@@ -9,6 +9,7 @@ use agistack_core::agent::session::{MessageSource, TurnEndReason};
 use agistack_core::agent::subagent::SubagentRecordSummary;
 use agistack_core::ports::{CoreError, CoreResult};
 
+pub use super::durable_hitl::ParkedAskUserReply;
 use crate::runtime::actor_registry::{ActiveTurnGuard, SessionSlot, SlotLockGuard};
 use crate::runtime::{approval_broker::ApprovalDecision, turn_executor::TurnInput, HarnessRuntime};
 use crate::session_ops::normalize_tenant_id;
@@ -278,13 +279,8 @@ impl HarnessRuntime {
             }
         }
         let pending = self
-            .take_pending_durable(session_id, call_id)
-            .await
-            .ok_or_else(|| {
-                CoreError::Tool(format!(
-                    "no pending approval '{call_id}' for session '{session_id}'"
-                ))
-            })?;
+            .take_pending_durable_matching(session_id, call_id, &decision)
+            .await?;
         let ttl_ms = i64::try_from(self.config.approval_ttl_ms).unwrap_or(i64::MAX);
         if ttl_ms > 0
             && pending.created_at_ms > 1_000_000_000_000
@@ -369,6 +365,7 @@ impl HarnessRuntime {
                 source,
                 allowed_tools_override: None,
                 max_steps_override: None,
+                parked_ask_user: None,
             },
             slot,
             turn_guard,
@@ -396,6 +393,7 @@ impl HarnessRuntime {
             source: MessageSource::User,
             allowed_tools_override: None,
             max_steps_override: None,
+            parked_ask_user: None,
         })
         .await
     }
@@ -420,6 +418,7 @@ impl HarnessRuntime {
             source: MessageSource::User,
             allowed_tools_override: None,
             max_steps_override: None,
+            parked_ask_user: None,
         })
         .await
     }
@@ -465,6 +464,7 @@ impl HarnessRuntime {
             source: MessageSource::User,
             allowed_tools_override: None,
             max_steps_override: None,
+            parked_ask_user: None,
         })
         .await
     }
@@ -490,6 +490,7 @@ impl HarnessRuntime {
             source: MessageSource::User,
             allowed_tools_override: None,
             max_steps_override: None,
+            parked_ask_user: None,
         })
         .await
     }

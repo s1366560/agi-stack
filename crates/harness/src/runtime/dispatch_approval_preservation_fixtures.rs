@@ -233,6 +233,7 @@ pub(super) fn send_req<'a>(
         source: MessageSource::User,
         allowed_tools_override: None,
         max_steps_override: None,
+        parked_ask_user: None,
     }
 }
 

@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261228-parked-ask-user-continuation",
+  "summary": "Resume parked and post-restart ordinary ask_user prompts with fenced continuation and non-default preset preservation",
+  "changes": [
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Support fenced parked and post-restart ask_user answer continuations, durable option hydration, decision-kind validation, and original turn preset_id preservation"
+    }
+  ]
+}

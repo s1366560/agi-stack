@@ -1,16 +1,143 @@
-//! Durable HITL hydration from `SessionLog` across host restarts and direct
-//! re-execution of approved parked tool calls on resume.
+//! Durable HITL hydration from `SessionLog` across host restarts, parked
+//! ordinary `ask_user` continuation, and direct re-execution of approved
+//! parked tool calls on resume.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use agistack_core::agent::session::{SessionEventPayload, TurnEndReason};
-use agistack_core::ports::ToolHost;
+use agistack_core::agent::loop_driver::LoopTurnResult;
+use agistack_core::agent::session::{
+    MessageSource, SessionEventPayload, SessionHeader, SessionLog, TurnEndReason,
+};
+use agistack_core::ports::{CoreError, CoreResult, ToolHost};
 
 use crate::event_bridge::{session_tool_principal, EventBusToolHost};
-use crate::runtime::approval_broker::PendingApproval;
+use crate::runtime::actor_registry::SessionSlot;
+use crate::runtime::approval_broker::{ApprovalDecision, ApprovalLedger, PendingApproval};
+use crate::runtime::turn_executor::TurnInput;
 use crate::runtime::HarnessRuntime;
 use crate::session_ops::normalize_tenant_id;
+
+/// Fenced parameters for resuming a parked or post-restart ordinary `ask_user` prompt.
+pub struct ParkedAskUserReply<'a> {
+    pub session_id: &'a str,
+    pub expected_tenant: &'a str,
+    pub call_id: &'a str,
+    pub expected_turn: u32,
+    pub expected_approval_ms: i64,
+    pub text: &'a str,
+    pub preset_id: Option<&'a str>,
+}
+
+pub(crate) fn decision_matches_kind(is_ask_user: bool, decision: &ApprovalDecision) -> bool {
+    matches!(decision, ApprovalDecision::Answer { .. }) == is_ask_user
+}
+
+impl ApprovalLedger {
+    /// Atomically consume a parked `ask_user` entry ONLY when no live inline
+    /// waiter exists and the entry matches `(call_id, kind == "ask_user", created_at_ms)`.
+    pub(crate) fn take_pending_ask_user_at(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        expected_ms: i64,
+    ) -> Option<PendingApproval> {
+        let item = {
+            let mut guard = self.inner.write().ok()?;
+            let key = (session_id.to_string(), call_id.to_string());
+            if guard.waiters.contains_key(&key) {
+                return None;
+            }
+            let matches = guard.pending.get(&key).is_some_and(|p| {
+                p.kind == "ask_user" && p.tool_name == "ask_user" && p.created_at_ms == expected_ms
+            });
+            if !matches {
+                return None;
+            }
+            guard.pending.remove(&key)
+        };
+        if item.is_some() {
+            self.notify_waiter_change();
+        }
+        item
+    }
+}
+
+fn parse_ask_user_prompt(raw_arguments: &str, fallback_reason: String) -> (String, Vec<String>) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_arguments) else {
+        return (fallback_reason, Vec::new());
+    };
+    let question = val
+        .get("question")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(fallback_reason);
+    let options = val
+        .get("options")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    (question, options)
+}
+
+fn non_empty_preset(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn resolve_parked_turn_preset(
+    explicit_preset: Option<&str>,
+    session: &SessionLog,
+    expected_turn: u32,
+    header: &SessionHeader,
+) -> Option<String> {
+    if let Some(id) = non_empty_preset(explicit_preset) {
+        return Some(id);
+    }
+    let bound_preset = session
+        .events()
+        .iter()
+        .rev()
+        .find_map(|ev| match &ev.payload {
+            SessionEventPayload::PluginCustom {
+                plugin_id,
+                event_type,
+                payload,
+            } if plugin_id == agistack_agent_runtime_contracts::AGENT_RUNTIME_PLUGIN_ID
+                && event_type == "operation.bound.v1"
+                && payload.get("turn").and_then(serde_json::Value::as_u64)
+                    == Some(u64::from(expected_turn)) =>
+            {
+                non_empty_preset(payload.get("preset_id").and_then(serde_json::Value::as_str))
+            }
+            _ => None,
+        });
+    if bound_preset.is_some() {
+        return bound_preset;
+    }
+    if let Some(id) = non_empty_preset(header.agent_preset.as_deref()) {
+        return Some(id);
+    }
+    session
+        .events()
+        .iter()
+        .rev()
+        .find_map(|ev| match &ev.payload {
+            SessionEventPayload::SystemMessage { source_id, .. } => {
+                non_empty_preset(Some(source_id))
+            }
+            _ => None,
+        })
+}
 
 impl HarnessRuntime {
     /// Return pending approvals for `session_id`, hydrating unresolved parked
@@ -33,6 +160,277 @@ impl HarnessRuntime {
         }
         let _ = self.hydrate_pending_approvals(session_id).await;
         self.approvals.take_pending(session_id, call_id)
+    }
+
+    pub(crate) async fn take_pending_durable_matching(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        decision: &ApprovalDecision,
+    ) -> CoreResult<PendingApproval> {
+        let pending = self
+            .take_pending_durable(session_id, call_id)
+            .await
+            .ok_or_else(|| {
+                CoreError::Tool(format!(
+                    "no pending approval '{call_id}' for session '{session_id}'"
+                ))
+            })?;
+        if !decision_matches_kind(pending.kind == "ask_user", decision) {
+            self.approvals.record_pending(pending);
+            return Err(CoreError::Tool(format!(
+                "decision does not match pending approval kind for '{call_id}'"
+            )));
+        }
+        Ok(pending)
+    }
+
+    pub(crate) async fn take_pending_ask_user_durable_at(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        expected_ms: i64,
+    ) -> Option<PendingApproval> {
+        if let Some(item) =
+            self.approvals
+                .take_pending_ask_user_at(session_id, call_id, expected_ms)
+        {
+            return Some(item);
+        }
+        let _ = self.hydrate_pending_approvals(session_id).await;
+        self.approvals
+            .take_pending_ask_user_at(session_id, call_id, expected_ms)
+    }
+
+    pub(super) fn can_resume_parked_ask_user(
+        session: &SessionLog,
+        expected_turn: u32,
+        call_id: &str,
+    ) -> bool {
+        if super::SupervisionPause::blocks_idle_wakeup(session) {
+            return false;
+        }
+        let expected_producer = format!("hitl_resolution|answer|{call_id}|ask_user");
+        let events = session.events();
+        let mut last_turn_start: Option<(u32, usize)> = None;
+        let mut last_turn_end: Option<(u32, TurnEndReason)> = None;
+        for (idx, ev) in events.iter().enumerate() {
+            match &ev.payload {
+                SessionEventPayload::UserMessage {
+                    source: MessageSource::Injected { producer, .. },
+                    ..
+                } if producer == &expected_producer => return false,
+                SessionEventPayload::TurnStart { turn } => {
+                    last_turn_start = Some((*turn, idx));
+                    last_turn_end = None;
+                }
+                SessionEventPayload::TurnEnd { turn, reason } => {
+                    last_turn_end = Some((*turn, *reason));
+                }
+                _ => {}
+            }
+        }
+        let Some((turn, start_idx)) = last_turn_start else {
+            return false;
+        };
+        if turn != expected_turn
+            || last_turn_end != Some((expected_turn, TurnEndReason::AwaitingHuman))
+        {
+            return false;
+        }
+        let mut calls: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut waiting: BTreeMap<&str, &str> = BTreeMap::new();
+        for ev in &events[start_idx..] {
+            match &ev.payload {
+                SessionEventPayload::ToolCall { call_id, name, .. } => {
+                    calls.insert(call_id.as_str(), name.as_str());
+                }
+                SessionEventPayload::ToolResult { call_id, error, .. } => {
+                    if error.as_ref().is_some_and(|e| e.outcome_unknown()) {
+                        return false;
+                    }
+                    let is_hitl = error.as_ref().is_some_and(|e| {
+                        e.code == "AWAITING_HUMAN" || e.code == "APPROVAL_REQUIRED"
+                    });
+                    if is_hitl {
+                        if let Some(&tool_name) = calls.get(call_id.as_str()) {
+                            waiting.insert(call_id.as_str(), tool_name);
+                        }
+                    } else {
+                        waiting.remove(call_id.as_str());
+                    }
+                }
+                _ => {}
+            }
+        }
+        waiting.get(call_id) == Some(&"ask_user")
+            && waiting.values().all(|&tool_name| tool_name == "ask_user")
+    }
+
+    /// Resume a parked or post-restart ordinary `ask_user` prompt in a normal new turn
+    /// within the same session, strictly fenced by tenant, session creation timestamp,
+    /// expected turn, `AwaitingHuman` end reason, absence of `TOOL_OUTCOME_UNKNOWN` or
+    /// unresolved `tool_approval` calls in that turn, single-consumption check, and
+    /// `InputFence`. Never executes or replays any protected or unknown tool.
+    pub async fn resume_parked_ask_user_for_tenant(
+        &self,
+        reply: ParkedAskUserReply<'_>,
+        mut operation: super::InputFence<'_>,
+    ) -> CoreResult<Option<LoopTurnResult>> {
+        let ParkedAskUserReply {
+            session_id,
+            expected_tenant,
+            call_id,
+            expected_turn,
+            expected_approval_ms,
+            text,
+            preset_id,
+        } = reply;
+        if expected_turn == 0 || !(operation.authorized)() {
+            return Ok(None);
+        }
+        let Ok(header) = self
+            .verify_session_tenant(session_id, expected_tenant)
+            .await
+        else {
+            return Ok(None);
+        };
+        if header.created_at_ms != operation.session_created_at_ms {
+            return Ok(None);
+        }
+        let norm_expected = normalize_tenant_id(expected_tenant);
+        let (slot, turn_guard) = loop {
+            if let Some(existing_slot) = self.actors.get_existing(session_id).await {
+                let mut slot_rx = existing_slot.subscribe_inbox_state();
+                let st = *slot_rx.borrow_and_update();
+                if st.deleted || existing_slot.active_tenant_mismatch(&norm_expected) {
+                    return Ok(None);
+                }
+                if st.turn_running {
+                    let active_turn = existing_slot.active_turn_number.load(Ordering::SeqCst);
+                    if active_turn != expected_turn
+                        || !self.approvals.has_pending(session_id, call_id)
+                        || self.approvals.has_waiter(session_id, call_id)
+                    {
+                        return Ok(None);
+                    }
+                    if slot_rx.changed().await.is_err() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                if let Some(guard) = SessionSlot::try_lock_slot(&existing_slot) {
+                    if self
+                        .actors
+                        .is_current_slot(session_id, &existing_slot)
+                        .await
+                    {
+                        existing_slot.touch();
+                        break (existing_slot, guard);
+                    }
+                    drop(guard);
+                    continue;
+                }
+                if !self
+                    .actors
+                    .is_current_slot(session_id, &existing_slot)
+                    .await
+                {
+                    continue;
+                }
+                if slot_rx.changed().await.is_err() {
+                    return Ok(None);
+                }
+            } else {
+                let slot = self.actors.slot_for(session_id).await;
+                if let Some(guard) = SessionSlot::try_lock_slot(&slot) {
+                    if self.actors.is_current_slot(session_id, &slot).await {
+                        slot.touch();
+                        break (slot, guard);
+                    }
+                    drop(guard);
+                }
+            }
+        };
+
+        let Ok(header) = self
+            .verify_session_tenant(session_id, expected_tenant)
+            .await
+        else {
+            return Ok(None);
+        };
+        if header.created_at_ms != operation.session_created_at_ms || !(operation.authorized)() {
+            return Ok(None);
+        }
+
+        let session = self.load_session(session_id).await?;
+        if !Self::can_resume_parked_ask_user(&session, expected_turn, call_id) {
+            return Ok(None);
+        }
+
+        // Verify journaled model admission and plugin input slot before consuming the prompt.
+        let _ = self.admitted_model(true)?;
+        if operation.admission.is_none() {
+            operation.admission = self.reserve_plugin_input()?;
+        }
+
+        let Some(pending) = self
+            .take_pending_ask_user_durable_at(session_id, call_id, expected_approval_ms)
+            .await
+        else {
+            return Ok(None);
+        };
+
+        let ttl_ms = i64::try_from(self.config.approval_ttl_ms).unwrap_or(i64::MAX);
+        if ttl_ms > 0
+            && pending.created_at_ms > 1_000_000_000_000
+            && chrono::Utc::now()
+                .timestamp_millis()
+                .saturating_sub(pending.created_at_ms)
+                >= ttl_ms
+        {
+            self.broadcast_approval_resolved(session_id, expected_tenant)
+                .await;
+            return Ok(None);
+        }
+
+        self.broadcast_approval_resolved(session_id, expected_tenant)
+            .await;
+
+        let resolved_preset =
+            resolve_parked_turn_preset(preset_id, &session, expected_turn, &header);
+        let continuation = format!("[Human Answer to '{}'] {}", pending.reason, text);
+        let source = MessageSource::injected(format!(
+            "hitl_resolution|answer|{}|{}",
+            pending.call_id, pending.tool_name
+        ));
+        match self
+            .execute_turn_with_post_unlock_drain(
+                TurnInput {
+                    session_id,
+                    expected_tenant: Some(expected_tenant),
+                    prompt: &continuation,
+                    operation: Some(operation),
+                    resume: None,
+                    enqueue_user_prompt: true,
+                    preset_id: resolved_preset.as_deref(),
+                    attachment_ids: &[],
+                    depth: 0,
+                    source,
+                    allowed_tools_override: None,
+                    max_steps_override: None,
+                    parked_ask_user: Some((expected_turn, call_id)),
+                },
+                slot,
+                turn_guard,
+                None,
+            )
+            .await
+        {
+            Ok(res) => Ok(Some(res)),
+            Err(CoreError::Checkpoint(msg)) if msg == "STALE_PARKED_ASK_USER" => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// Reconstruct unresolved `AWAITING_HUMAN` / `APPROVAL_REQUIRED` tool calls
@@ -111,10 +509,16 @@ impl HarnessRuntime {
             let Some((tool_name, raw_arguments, call_ts)) = calls.get(&call_id) else {
                 continue;
             };
-            let kind = if tool_name == "ask_user" {
+            let is_ask_user = tool_name == "ask_user";
+            let kind = if is_ask_user {
                 "ask_user".to_string()
             } else {
                 "tool_approval".to_string()
+            };
+            let (reason, options) = if is_ask_user {
+                parse_ask_user_prompt(raw_arguments, reason)
+            } else {
+                (reason, Vec::new())
             };
             let item = PendingApproval {
                 call_id: call_id.clone(),
@@ -123,7 +527,7 @@ impl HarnessRuntime {
                 kind,
                 reason,
                 raw_arguments: raw_arguments.clone(),
-                options: Vec::new(),
+                options,
                 created_at_ms: i64::try_from((*call_ts).max(ts_ms)).unwrap_or(0),
             };
             self.approvals.record_pending(item.clone());
@@ -200,3 +604,7 @@ impl HarnessRuntime {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "durable_hitl_tests.rs"]
+mod tests;
