@@ -95,6 +95,75 @@ export function isSafeExprMacroName(macroName) {
   return Boolean(stdPrefix && SAFE_STD_EXPR_MACROS.has(stdPrefix[1]));
 }
 
+export function cargoConfigCandidatePaths(backendDirPosix) {
+  const paths = [];
+  let dir = typeof backendDirPosix === 'string'
+    ? backendDirPosix.replace(/^\.\//, '').replace(/\/+$/, '')
+    : '';
+  while (true) {
+    const prefix = dir ? `${dir}/` : '';
+    paths.push(`${prefix}.cargo/config.toml`, `${prefix}.cargo/config`);
+    if (!dir) break;
+    const idx = dir.lastIndexOf('/');
+    dir = idx >= 0 ? dir.slice(0, idx) : '';
+  }
+  return paths;
+}
+
+// Fail closed whenever Cargo [patch.*] contains any redirection entry, because
+// either direct trusted crates or transitive proc-macro dependencies could be
+// replaced with arbitrary compile-time macro expansion code.
+function validatePatchTable(patchObj) {
+  if (patchObj === undefined) return { ok: true };
+  if (!patchObj || typeof patchObj !== 'object' || Array.isArray(patchObj)) {
+    return { ok: false, reason: 'invalid_cargo_patch' };
+  }
+  for (const [sourceKey, entries] of Object.entries(patchObj)) {
+    if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
+      return { ok: false, reason: `invalid_cargo_patch:${sourceKey}` };
+    }
+    const keys = Object.keys(entries);
+    if (keys.length > 0) {
+      return { ok: false, reason: `cargo_patch_present:${sourceKey}:${keys[0]}` };
+    }
+  }
+  return { ok: true };
+}
+
+function validateReplaceTable(replaceObj) {
+  if (replaceObj === undefined) return { ok: true };
+  if (!replaceObj || typeof replaceObj !== 'object' || Array.isArray(replaceObj)) {
+    return { ok: false, reason: 'invalid_cargo_replace' };
+  }
+  const keys = Object.keys(replaceObj);
+  if (keys.length > 0) {
+    return { ok: false, reason: `cargo_replace_present:${keys[0]}` };
+  }
+  return { ok: true };
+}
+
+function validateCargoConfigTrust(cargoConfig) {
+  if (!cargoConfig || typeof cargoConfig !== 'object') return { ok: true };
+  const patchCheck = validatePatchTable(cargoConfig.patch);
+  if (!patchCheck.ok) return patchCheck;
+  if (cargoConfig.source !== undefined) {
+    if (!cargoConfig.source || typeof cargoConfig.source !== 'object' || Array.isArray(cargoConfig.source)) {
+      return { ok: false, reason: 'invalid_cargo_source_config' };
+    }
+    for (const [srcName, srcSpec] of Object.entries(cargoConfig.source)) {
+      if (!srcSpec || typeof srcSpec !== 'object') continue;
+      if (
+        (typeof srcSpec['replace-with'] === 'string' && srcSpec['replace-with'].trim())
+        || (typeof srcSpec.directory === 'string' && srcSpec.directory.trim())
+        || (typeof srcSpec['local-registry'] === 'string' && srcSpec['local-registry'].trim())
+      ) {
+        return { ok: false, reason: `replaced_cargo_source:${srcName}` };
+      }
+    }
+  }
+  return { ok: true };
+}
+
 function checkDepSpec(depKey, spec, baseDir, rootWorkspaceDeps) {
   const crateIdent = depKey.replace(/-/g, '_');
   if (!TRUSTED_CRATE_NAMESPACES.has(crateIdent)) return { ok: true };
@@ -132,7 +201,19 @@ function checkDepSpec(depKey, spec, baseDir, rootWorkspaceDeps) {
   return { ok: true };
 }
 
-export function validateTrustedCargoDeps(cargoToml, backendDir, rootCargoToml = null) {
+export function validateTrustedCargoDeps(cargoToml, backendDir, rootCargoToml = null, cargoConfigs = []) {
+  const rootPatchCheck = validatePatchTable(rootCargoToml?.patch);
+  if (!rootPatchCheck.ok) return rootPatchCheck;
+  const rootReplaceCheck = validateReplaceTable(rootCargoToml?.replace);
+  if (!rootReplaceCheck.ok) return rootReplaceCheck;
+  const pkgPatchCheck = validatePatchTable(cargoToml?.patch);
+  if (!pkgPatchCheck.ok) return pkgPatchCheck;
+  const pkgReplaceCheck = validateReplaceTable(cargoToml?.replace);
+  if (!pkgReplaceCheck.ok) return pkgReplaceCheck;
+  for (const cfg of cargoConfigs) {
+    const cfgCheck = validateCargoConfigTrust(cfg);
+    if (!cfgCheck.ok) return cfgCheck;
+  }
   const rootWorkspaceDeps = rootCargoToml?.workspace?.dependencies ?? null;
   const tables = [cargoToml.dependencies];
   if (cargoToml.target && typeof cargoToml.target === 'object') {
@@ -223,12 +304,13 @@ export function createGitTreeSourceReader(repoRoot, commitOid, prefixDirPosix) {
       return null;
     }
   };
+  const allowedRootPaths = new Set(['Cargo.toml', ...cargoConfigCandidatePaths(prefixDirPosix)]);
   return {
     exists(relPosix) {
       return files.has(relPosix);
     },
     readText(relPosix) {
-      if (relPosix !== 'Cargo.toml' && !files.has(relPosix)) return null;
+      if (!allowedRootPaths.has(relPosix) && !files.has(relPosix)) return null;
       return readGitBlob(relPosix);
     },
   };

@@ -25,6 +25,7 @@ import {
   SAFE_UNSAFE_INNER_ATTRS,
   TRUSTED_CRATE_NAMESPACES,
   TRUSTED_INCLUDE_ASSET_MACROS,
+  cargoConfigCandidatePaths,
   createFsSourceReader,
   createGitTreeSourceReader,
   isProvenUnreachableWasmBackendRsFile,
@@ -583,11 +584,22 @@ export function resolveWasmModuleBackendReachability(repoRoot, backendRelDir, op
     try { rootCargoToml = parseToml(rootCargoText); } catch { return failClosedResult('invalid_root_cargo_toml'); }
   }
 
+  const cargoConfigs = [];
+  for (const cfgPath of cargoConfigCandidatePaths(backendDir)) {
+    const cfgText = reader.readText(cfgPath);
+    if (typeof cfgText !== 'string') continue;
+    try {
+      cargoConfigs.push(parseToml(cfgText));
+    } catch {
+      return failClosedResult(`invalid_cargo_config:${cfgPath}`);
+    }
+  }
+
   const pkgBuild = cargoToml.package?.build;
   if (typeof pkgBuild === 'string' && pkgBuild.trim()) return failClosedResult('build_script_present');
   if (pkgBuild !== false && reader.exists(`${backendDir}/build.rs`)) return failClosedResult('build_script_present');
   if (cargoToml.lib?.['proc-macro'] === true) return failClosedResult('proc_macro_crate');
-  const depTrust = validateTrustedCargoDeps(cargoToml, backendDir, rootCargoToml);
+  const depTrust = validateTrustedCargoDeps(cargoToml, backendDir, rootCargoToml, cargoConfigs);
   if (!depTrust.ok) return failClosedResult(depTrust.reason);
 
   const rawLibPath = typeof cargoToml.lib?.path === 'string' ? cargoToml.lib.path : 'src/lib.rs';

@@ -1,11 +1,15 @@
 // Exhaustive fail-closed TDD regressions for Rust wasm32 local imports,
 // use-tree bindings, disabled-mod shadowing, and Cargo.toml trusted namespace integrity.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { resolveWasmModuleBackendReachability } from './rust-wasm-reachability.mjs';
+import {
+  resolveWasmModuleBackendReachability,
+  resolveWasmModuleBackendReachabilityAtCommit,
+} from './rust-wasm-reachability.mjs';
 import {
   PROTECTED_BARE_SYMBOLS,
   SAFE_DERIVES,
@@ -306,4 +310,174 @@ test('trusted namespace completeness: local mod shadowing, extern crate alias, a
   assert.equal(okRes.complete, true, `Expected positive control complete=true, got ${okRes.reason}`);
   assert.equal(okRes.reachableRsFiles.has('plugins/agistack.demo/backend/src/active_mod.rs'), true);
   assert.deepEqual([...okRes.excludedRsFiles], ['plugins/agistack.demo/backend/src/host.rs']);
+});
+
+test('workspace Cargo patches, replacements, and .cargo/config source overrides fail closed on trusted macro providers', (t) => {
+  const libWithHostAndJson = [
+    '#[cfg(feature = "in-host")] mod host;',
+    'pub fn payload() -> serde_json::Value { serde_json::json!({ "ok": true }) }',
+    '',
+  ].join('\n');
+
+  const failClosedCases = [
+    ['root [patch.crates-io] redirects serde_json via local path', {
+      'Cargo.toml': [
+        '[workspace]', 'members = ["plugins/agistack.demo/backend"]',
+        '[patch.crates-io]',
+        'serde_json = { path = "vendor/evil-serde-json" }',
+        '',
+      ].join('\n'),
+      'plugins/agistack.demo/backend/src/lib.rs': libWithHostAndJson,
+      'plugins/agistack.demo/backend/src/host.rs': 'pub fn secret() {}\n',
+    }],
+    ['root [patch.crates-io] redirects serde_json via aliased package key', {
+      'Cargo.toml': [
+        '[workspace]', 'members = ["plugins/agistack.demo/backend"]',
+        '[patch.crates-io]',
+        'serde_json_patch = { package = "serde_json", path = "vendor/evil-serde-json" }',
+        '',
+      ].join('\n'),
+      'plugins/agistack.demo/backend/src/lib.rs': libWithHostAndJson,
+      'plugins/agistack.demo/backend/src/host.rs': '',
+    }],
+    ['root [patch.crates-io] redirects hyphenated serde-json', {
+      'Cargo.toml': [
+        '[workspace]', 'members = ["plugins/agistack.demo/backend"]',
+        '[patch.crates-io]',
+        'serde-json = { path = "vendor/evil-serde-json" }',
+        '',
+      ].join('\n'),
+      'plugins/agistack.demo/backend/src/lib.rs': libWithHostAndJson,
+      'plugins/agistack.demo/backend/src/host.rs': '',
+    }],
+    ['root [patch.crates-io] redirects transitive proc-macro provider serde_derive', {
+      'Cargo.toml': [
+        '[workspace]', 'members = ["plugins/agistack.demo/backend"]',
+        '[patch.crates-io]',
+        'serde_derive = { path = "vendor/evil-serde-derive" }',
+        '',
+      ].join('\n'),
+      'plugins/agistack.demo/backend/src/lib.rs': '#[cfg(feature = "in-host")] mod host;\n#[derive(serde::Serialize)]\nstruct S;\n',
+      'plugins/agistack.demo/backend/src/host.rs': '',
+    }],
+    ['root [patch.crates-io] redirects proc-macro toolchain crate syn', {
+      'Cargo.toml': [
+        '[workspace]', 'members = ["plugins/agistack.demo/backend"]',
+        '[patch.crates-io]',
+        'syn = { path = "vendor/evil-syn" }',
+        '',
+      ].join('\n'),
+      'plugins/agistack.demo/backend/src/lib.rs': libWithHostAndJson,
+      'plugins/agistack.demo/backend/src/host.rs': '',
+    }],
+    ['root [patch.<git-url>] redirects agistack-plugin-sdk', {
+      'Cargo.toml': [
+        '[workspace]', 'members = ["plugins/agistack.demo/backend"]',
+        '[patch."https://github.com/example/repo"]',
+        'agistack-plugin-sdk = { path = "vendor/evil-sdk" }',
+        '',
+      ].join('\n'),
+      'plugins/agistack.demo/backend/src/lib.rs': libWithHostAndJson,
+      'plugins/agistack.demo/backend/src/host.rs': '',
+    }],
+    ['root [replace] redirects serde_json version spec', {
+      'Cargo.toml': [
+        '[workspace]', 'members = ["plugins/agistack.demo/backend"]',
+        '[replace]',
+        '"serde_json:1.0.0" = { path = "vendor/evil-serde-json" }',
+        '',
+      ].join('\n'),
+      'plugins/agistack.demo/backend/src/lib.rs': libWithHostAndJson,
+      'plugins/agistack.demo/backend/src/host.rs': '',
+    }],
+    ['.cargo/config.toml [patch.crates-io] redirects serde_json', {
+      '.cargo/config.toml': [
+        '[patch.crates-io]',
+        'serde_json = { path = "vendor/evil-serde-json" }',
+        '',
+      ].join('\n'),
+      'plugins/agistack.demo/backend/src/lib.rs': libWithHostAndJson,
+      'plugins/agistack.demo/backend/src/host.rs': '',
+    }],
+    ['root [patch.crates-io] redirects transitive proc-macro dep winnow', {
+      'Cargo.toml': [
+        '[workspace]', 'members = ["plugins/agistack.demo/backend"]',
+        '[patch.crates-io]',
+        'winnow = { path = "vendor/evil-winnow" }',
+        '',
+      ].join('\n'),
+      'plugins/agistack.demo/backend/src/lib.rs': libWithHostAndJson,
+      'plugins/agistack.demo/backend/src/host.rs': '',
+    }],
+    ['nested ancestor plugins/.cargo/config.toml [patch.crates-io] redirects serde_json', {
+      'plugins/.cargo/config.toml': [
+        '[patch.crates-io]',
+        'serde_json = { path = "../vendor/evil-serde-json" }',
+        '',
+      ].join('\n'),
+      'plugins/agistack.demo/backend/src/lib.rs': libWithHostAndJson,
+      'plugins/agistack.demo/backend/src/host.rs': '',
+    }],
+    ['.cargo/config.toml [source.crates-io] replaces registry with vendored directory', {
+      '.cargo/config.toml': [
+        '[source.crates-io]',
+        'replace-with = "vendored-sources"',
+        '[source.vendored-sources]',
+        'directory = "vendor"',
+        '',
+      ].join('\n'),
+      'plugins/agistack.demo/backend/src/lib.rs': libWithHostAndJson,
+      'plugins/agistack.demo/backend/src/host.rs': '',
+    }],
+  ];
+
+  for (const [label, files] of failClosedCases) {
+    const dir = makeTempBackend(t, files);
+    const res = resolveWasmModuleBackendReachability(dir, 'plugins/agistack.demo/backend');
+    assert.equal(res.complete, false, `Case '${label}' must fail closed (complete=false)`);
+    assert.equal(res.excludedRsFiles.size, 0, `Case '${label}' must have empty excludedRsFiles`);
+  }
+
+  // Positive control: benign workspace Cargo.toml (no patches) and benign .cargo/config.toml settings remain complete=true.
+  const okDir = makeTempBackend(t, {
+    'Cargo.toml': [
+      '[workspace]', 'members = ["plugins/agistack.demo/backend"]',
+      '[patch.crates-io]',
+      '',
+    ].join('\n'),
+    '.cargo/config.toml': [
+      '[build]',
+      'jobs = 4',
+      '',
+    ].join('\n'),
+    'plugins/agistack.demo/backend/src/lib.rs': libWithHostAndJson,
+    'plugins/agistack.demo/backend/src/host.rs': 'pub fn host_only() {}\n',
+  });
+  const okRes = resolveWasmModuleBackendReachability(okDir, 'plugins/agistack.demo/backend');
+  assert.equal(okRes.complete, true, `Expected benign config complete=true, got ${okRes.reason}`);
+  assert.deepEqual([...okRes.excludedRsFiles], ['plugins/agistack.demo/backend/src/host.rs']);
+
+  // Git-tree reader parity: committed root [patch.crates-io] and .cargo/config.toml MUST also fail closed at commit ref.
+  const gitDir = makeTempBackend(t, {
+    'Cargo.toml': [
+      '[workspace]', 'members = ["plugins/agistack.demo/backend"]',
+      '',
+    ].join('\n'),
+    '.cargo/config.toml': [
+      '[patch.crates-io]',
+      'serde_json = { path = "vendor/evil-serde-json" }',
+      '',
+    ].join('\n'),
+    'plugins/agistack.demo/backend/src/lib.rs': libWithHostAndJson,
+    'plugins/agistack.demo/backend/src/host.rs': 'pub fn secret() {}\n',
+  });
+  execFileSync('git', ['init', '-q'], { cwd: gitDir });
+  execFileSync('git', ['config', 'user.email', 'test@agistack.invalid'], { cwd: gitDir });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: gitDir });
+  execFileSync('git', ['add', '-A'], { cwd: gitDir });
+  execFileSync('git', ['commit', '-q', '-m', 'patched'], { cwd: gitDir });
+  const patchedSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: gitDir, encoding: 'utf8' }).trim();
+  const gitRes = resolveWasmModuleBackendReachabilityAtCommit(gitDir, patchedSha, 'plugins/agistack.demo/backend');
+  assert.equal(gitRes.complete, false, 'Git-tree reader must fail closed on committed .cargo/config.toml patch');
+  assert.equal(gitRes.excludedRsFiles.size, 0);
 });
