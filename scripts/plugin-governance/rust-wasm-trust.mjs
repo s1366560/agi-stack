@@ -142,8 +142,22 @@ function validateReplaceTable(replaceObj) {
   return { ok: true };
 }
 
+const UNTRUSTED_CARGO_ENV_RE = /^(?:RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_RUSTFLAGS|CARGO_BUILD_RUSTC(?:_WRAPPER|_WORKSPACE_WRAPPER)?|CARGO_TARGET_.*_RUSTFLAGS|CARGO_PATHS.*)$/;
+
+function hasNonEmptyConfigValue(val) {
+  if (val === undefined || val === null) return false;
+  if (typeof val === 'string') return val.trim().length > 0;
+  if (Array.isArray(val)) return val.length > 0;
+  return true;
+}
+
 function validateCargoConfigTrust(cargoConfig) {
   if (!cargoConfig || typeof cargoConfig !== 'object') return { ok: true };
+  if (cargoConfig.paths !== undefined) {
+    if (!Array.isArray(cargoConfig.paths) || cargoConfig.paths.length > 0) {
+      return { ok: false, reason: 'cargo_paths_override' };
+    }
+  }
   const patchCheck = validatePatchTable(cargoConfig.patch);
   if (!patchCheck.ok) return patchCheck;
   if (cargoConfig.source !== undefined) {
@@ -153,12 +167,52 @@ function validateCargoConfigTrust(cargoConfig) {
     for (const [srcName, srcSpec] of Object.entries(cargoConfig.source)) {
       if (!srcSpec || typeof srcSpec !== 'object') continue;
       if (
-        (typeof srcSpec['replace-with'] === 'string' && srcSpec['replace-with'].trim())
-        || (typeof srcSpec.directory === 'string' && srcSpec.directory.trim())
-        || (typeof srcSpec['local-registry'] === 'string' && srcSpec['local-registry'].trim())
+        hasNonEmptyConfigValue(srcSpec['replace-with'])
+        || hasNonEmptyConfigValue(srcSpec.directory)
+        || hasNonEmptyConfigValue(srcSpec['local-registry'])
+        || hasNonEmptyConfigValue(srcSpec.git)
+        || hasNonEmptyConfigValue(srcSpec.registry)
       ) {
         return { ok: false, reason: `replaced_cargo_source:${srcName}` };
       }
+    }
+  }
+  if (cargoConfig.build !== undefined) {
+    if (!cargoConfig.build || typeof cargoConfig.build !== 'object' || Array.isArray(cargoConfig.build)) {
+      return { ok: false, reason: 'invalid_cargo_build_config' };
+    }
+    for (const key of ['rustc', 'rustc-wrapper', 'rustc-workspace-wrapper', 'rustflags']) {
+      if (hasNonEmptyConfigValue(cargoConfig.build[key])) {
+        return { ok: false, reason: `cargo_build_override:${key}` };
+      }
+    }
+  }
+  if (cargoConfig.target !== undefined) {
+    if (!cargoConfig.target || typeof cargoConfig.target !== 'object' || Array.isArray(cargoConfig.target)) {
+      return { ok: false, reason: 'invalid_cargo_target_config' };
+    }
+    for (const [targetKey, targetSpec] of Object.entries(cargoConfig.target)) {
+      if (targetSpec && typeof targetSpec === 'object' && hasNonEmptyConfigValue(targetSpec.rustflags)) {
+        return { ok: false, reason: `cargo_target_rustflags:${targetKey}` };
+      }
+    }
+  }
+  if (cargoConfig.env !== undefined) {
+    if (!cargoConfig.env || typeof cargoConfig.env !== 'object' || Array.isArray(cargoConfig.env)) {
+      return { ok: false, reason: 'invalid_cargo_env_config' };
+    }
+    for (const envKey of Object.keys(cargoConfig.env)) {
+      if (UNTRUSTED_CARGO_ENV_RE.test(envKey)) {
+        return { ok: false, reason: `cargo_env_override:${envKey}` };
+      }
+    }
+  }
+  if (cargoConfig.unstable !== undefined) {
+    if (!cargoConfig.unstable || typeof cargoConfig.unstable !== 'object' || Array.isArray(cargoConfig.unstable)) {
+      return { ok: false, reason: 'invalid_cargo_unstable_config' };
+    }
+    if (Object.keys(cargoConfig.unstable).length > 0) {
+      return { ok: false, reason: 'cargo_unstable_config' };
     }
   }
   return { ok: true };

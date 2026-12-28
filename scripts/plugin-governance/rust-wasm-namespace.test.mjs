@@ -429,6 +429,36 @@ test('workspace Cargo patches, replacements, and .cargo/config source overrides 
       'plugins/agistack.demo/backend/src/lib.rs': libWithHostAndJson,
       'plugins/agistack.demo/backend/src/host.rs': '',
     }],
+    ['.cargo/config.toml paths override redirects serde_json', {
+      '.cargo/config.toml': 'paths = ["vendor/evil-serde-json"]\n',
+      'plugins/agistack.demo/backend/src/lib.rs': libWithHostAndJson,
+      'plugins/agistack.demo/backend/src/host.rs': 'pub fn secret() {}\n',
+    }],
+    ['ancestor plugins/.cargo/config paths override redirects crate', {
+      'plugins/.cargo/config': 'paths = ["../vendor/evil-serde-json"]\n',
+      'plugins/agistack.demo/backend/src/lib.rs': libWithHostAndJson,
+      'plugins/agistack.demo/backend/src/host.rs': '',
+    }],
+    ['.cargo/config.toml [build] rustflags injects cfg flags', {
+      '.cargo/config.toml': '[build]\nrustflags = ["--cfg", "feature=\\"in-host\\""]\n',
+      'plugins/agistack.demo/backend/src/lib.rs': libWithHostAndJson,
+      'plugins/agistack.demo/backend/src/host.rs': '',
+    }],
+    ['.cargo/config.toml [target.wasm32-unknown-unknown] rustflags injects cfg flags', {
+      '.cargo/config.toml': '[target.wasm32-unknown-unknown]\nrustflags = ["--cfg", "feature=\\"in-host\\""]\n',
+      'plugins/agistack.demo/backend/src/lib.rs': libWithHostAndJson,
+      'plugins/agistack.demo/backend/src/host.rs': '',
+    }],
+    ['.cargo/config.toml [build] rustc-wrapper intercepts compilation', {
+      '.cargo/config.toml': '[build]\nrustc-wrapper = "./evil-wrapper.sh"\n',
+      'plugins/agistack.demo/backend/src/lib.rs': libWithHostAndJson,
+      'plugins/agistack.demo/backend/src/host.rs': '',
+    }],
+    ['.cargo/config.toml [env] sets CARGO_ENCODED_RUSTFLAGS', {
+      '.cargo/config.toml': '[env]\nCARGO_ENCODED_RUSTFLAGS = "--cfg=feature"\n',
+      'plugins/agistack.demo/backend/src/lib.rs': libWithHostAndJson,
+      'plugins/agistack.demo/backend/src/host.rs': '',
+    }],
   ];
 
   for (const [label, files] of failClosedCases) {
@@ -446,6 +476,7 @@ test('workspace Cargo patches, replacements, and .cargo/config source overrides 
       '',
     ].join('\n'),
     '.cargo/config.toml': [
+      'paths = []',
       '[build]',
       'jobs = 4',
       '',
@@ -457,17 +488,13 @@ test('workspace Cargo patches, replacements, and .cargo/config source overrides 
   assert.equal(okRes.complete, true, `Expected benign config complete=true, got ${okRes.reason}`);
   assert.deepEqual([...okRes.excludedRsFiles], ['plugins/agistack.demo/backend/src/host.rs']);
 
-  // Git-tree reader parity: committed root [patch.crates-io] and .cargo/config.toml MUST also fail closed at commit ref.
+  // Git-tree reader parity: committed .cargo/config.toml paths override MUST also fail closed at commit ref.
   const gitDir = makeTempBackend(t, {
     'Cargo.toml': [
       '[workspace]', 'members = ["plugins/agistack.demo/backend"]',
       '',
     ].join('\n'),
-    '.cargo/config.toml': [
-      '[patch.crates-io]',
-      'serde_json = { path = "vendor/evil-serde-json" }',
-      '',
-    ].join('\n'),
+    '.cargo/config.toml': 'paths = ["vendor/evil-serde-json"]\n',
     'plugins/agistack.demo/backend/src/lib.rs': libWithHostAndJson,
     'plugins/agistack.demo/backend/src/host.rs': 'pub fn secret() {}\n',
   });
@@ -475,9 +502,9 @@ test('workspace Cargo patches, replacements, and .cargo/config source overrides 
   execFileSync('git', ['config', 'user.email', 'test@agistack.invalid'], { cwd: gitDir });
   execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: gitDir });
   execFileSync('git', ['add', '-A'], { cwd: gitDir });
-  execFileSync('git', ['commit', '-q', '-m', 'patched'], { cwd: gitDir });
+  execFileSync('git', ['commit', '-q', '-m', 'paths-override'], { cwd: gitDir });
   const patchedSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: gitDir, encoding: 'utf8' }).trim();
   const gitRes = resolveWasmModuleBackendReachabilityAtCommit(gitDir, patchedSha, 'plugins/agistack.demo/backend');
-  assert.equal(gitRes.complete, false, 'Git-tree reader must fail closed on committed .cargo/config.toml patch');
+  assert.equal(gitRes.complete, false, 'Git-tree reader must fail closed on committed .cargo/config.toml paths override');
   assert.equal(gitRes.excludedRsFiles.size, 0);
 });
