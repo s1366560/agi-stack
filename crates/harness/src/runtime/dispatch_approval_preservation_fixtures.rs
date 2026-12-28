@@ -232,6 +232,7 @@ pub(super) fn send_req<'a>(
         depth: 0,
         source: MessageSource::User,
         allowed_tools_override: None,
+        system_prompt_override: None,
         max_steps_override: None,
         parked_ask_user: None,
     }

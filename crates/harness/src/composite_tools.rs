@@ -115,9 +115,7 @@ impl CompositeToolHost {
     }
 
     pub fn with_allowed_patterns(mut self, patterns: Vec<String>) -> Self {
-        if !patterns.is_empty() {
-            self.allowed_patterns = patterns;
-        }
+        self.allowed_patterns = patterns;
         self
     }
 
@@ -125,7 +123,10 @@ impl CompositeToolHost {
     /// Only an explicitly tool-free turn suppresses every provider.
     pub(crate) fn with_turn_tools(mut self, patterns: Option<Vec<String>>) -> Self {
         if let Some(patterns) = patterns {
-            return self.with_allowed_patterns(patterns);
+            if !patterns.is_empty() {
+                return self.with_allowed_patterns(patterns);
+            }
+            return self;
         }
         self.allowed_patterns.clear();
         self

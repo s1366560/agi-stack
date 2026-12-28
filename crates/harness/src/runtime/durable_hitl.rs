@@ -418,6 +418,7 @@ impl HarnessRuntime {
                     depth: 0,
                     source,
                     allowed_tools_override: None,
+                    system_prompt_override: None,
                     max_steps_override: None,
                     parked_ask_user: Some((expected_turn, call_id)),
                 },

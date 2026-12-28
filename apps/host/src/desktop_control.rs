@@ -126,6 +126,49 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn desktop_port_and_cua_factory_share_exact_same_hardware_arbiter_arc() {
+        use agistack_cua_plugin::CuaFactory;
+        use agistack_ptc_wasm::WasmtimePtcRuntime;
+        use agistack_runtime::PluginFactory;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = HostKernel::new(HostProfile::Desktop.as_str());
+        let desktop_port = attach_desktop_port_for_profile(
+            HostProfile::Desktop,
+            &kernel,
+            None,
+            tmp.path().to_path_buf(),
+        )
+        .expect("Desktop profile attaches DesktopControlPort");
+
+        let shared_arbiter = Arc::clone(desktop_port.arbiter());
+        let cua_factory = CuaFactory::new(
+            tmp.path().join("cua_permissions.json"),
+            Arc::new(WasmtimePtcRuntime::new()),
+        )
+        .with_hardware_arbiter(Some(shared_arbiter));
+
+        let plugin = cua_factory.build();
+        let grants = plugin.manifest().permissions.required.clone();
+        kernel
+            .mount_plugin(plugin, None, Some(grants))
+            .await
+            .expect("mount agistack.cua on Desktop profile");
+
+        let client = cua_factory
+            .active_cua_client()
+            .await
+            .expect("activated CuaFactory must initialize a CuaClient");
+        let cua_arbiter = client
+            .hardware_arbiter()
+            .expect("CuaClient must receive shared DesktopHardwareArbiter");
+        assert!(
+            Arc::ptr_eq(desktop_port.arbiter(), cua_arbiter),
+            "DesktopControlPort and agistack.cua CuaClient MUST share the exact same Arc<DesktopHardwareArbiter>"
+        );
+    }
+
     #[test]
     fn surface_bridge_env_config_validates_and_strips_process_env() {
         assert_eq!(resolve_desktop_surface_bridge_config(None, None), None);
