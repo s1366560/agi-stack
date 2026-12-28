@@ -17,6 +17,33 @@ use crate::runtime::HarnessRuntime;
 use crate::session_ops::normalize_tenant_id;
 use crate::subagent_tools::{SubagentSpawnOutcome, SubagentSpawnRequest};
 
+/// Strict internal classification for dispatch failures: `PreExecutionRejected`
+/// holds ONLY when pre-admission fails before any approval clear, persistence
+/// write, inbox drain, tool discovery, or `run_admitted_turn` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnFailureClass {
+    PreExecutionRejected,
+    OutcomeUnknown,
+}
+
+#[derive(Debug)]
+pub(crate) struct TurnDispatchError(pub(crate) CoreError, pub(crate) TurnFailureClass);
+type TurnDispatchResult<T> = Result<T, TurnDispatchError>;
+type SlotTurnOut = (TurnDispatchResult<LoopTurnResult>, bool, String, bool);
+
+impl TurnDispatchError {
+    pub(crate) fn pre_execution(error: CoreError) -> Self {
+        Self(error, TurnFailureClass::PreExecutionRejected)
+    }
+    pub(crate) fn unknown(error: CoreError) -> Self {
+        Self(error, TurnFailureClass::OutcomeUnknown)
+    }
+}
+
+pub(crate) fn is_hitl_resolution_source(source: &MessageSource) -> bool {
+    matches!(source, MessageSource::Injected { producer, .. } if producer.starts_with("hitl_resolution|"))
+}
+
 impl HarnessRuntime {
     /// Capture the exact live token. A later turn receives a different
     /// token, so a delayed cancel cannot abort it or clear its approvals.
@@ -472,24 +499,37 @@ impl HarnessRuntime {
     }
 
     async fn send_message_at_depth(&self, req: TurnInput<'_>) -> CoreResult<LoopTurnResult> {
-        self.check_pending_delete_pre_lock(req.session_id, req.expected_tenant)
-            .await?;
-        let (slot, turn_guard) = self.acquire_live_slot_for_turn(req.session_id).await?;
-        if let Some(fence) = &req.operation {
-            let header = self
-                .verify_session_tenant(req.session_id, req.expected_tenant.unwrap_or_default())
+        self.send_message_at_depth_classified(req)
+            .await
+            .map_err(|err| err.0)
+    }
+
+    pub(crate) async fn send_message_at_depth_classified(
+        &self,
+        req: TurnInput<'_>,
+    ) -> Result<LoopTurnResult, TurnDispatchError> {
+        let (slot, turn_guard) = async {
+            self.check_pending_delete_pre_lock(req.session_id, req.expected_tenant)
                 .await?;
-            if let Some(sender) = fence.sender {
-                sender
-                    .verify(req.session_id)
-                    .await
-                    .map_err(|_| CoreError::Storage("stale session sender".into()))?;
+            let acquired = self.acquire_live_slot_for_turn(req.session_id).await?;
+            if let Some(fence) = &req.operation {
+                let tenant = req.expected_tenant.unwrap_or_default();
+                let header = self.verify_session_tenant(req.session_id, tenant).await?;
+                if let Some(sender) = fence.sender {
+                    sender
+                        .verify(req.session_id)
+                        .await
+                        .map_err(|_| CoreError::Storage("stale session sender".into()))?;
+                }
+                if header.created_at_ms != fence.session_created_at_ms || !(fence.authorized)() {
+                    return Err(CoreError::Storage("stale agent operation".into()));
+                }
             }
-            if header.created_at_ms != fence.session_created_at_ms || !(fence.authorized)() {
-                return Err(CoreError::Storage("stale agent operation".into()));
-            }
+            Ok(acquired)
         }
-        self.execute_turn_with_post_unlock_drain(req, slot, turn_guard, None)
+        .await
+        .map_err(TurnDispatchError::pre_execution)?;
+        self.run_with_post_unlock_drain(req, slot, turn_guard, None)
             .await
     }
 
@@ -525,6 +565,18 @@ impl HarnessRuntime {
         turn_guard: SlotLockGuard,
         cancel_override: Option<LoopCancellation>,
     ) -> CoreResult<LoopTurnResult> {
+        self.run_with_post_unlock_drain(req, slot, turn_guard, cancel_override)
+            .await
+            .map_err(|err| err.0)
+    }
+
+    async fn run_with_post_unlock_drain(
+        &self,
+        req: TurnInput<'_>,
+        slot: Arc<SessionSlot>,
+        turn_guard: SlotLockGuard,
+        cancel_override: Option<LoopCancellation>,
+    ) -> Result<LoopTurnResult, TurnDispatchError> {
         let session_id = req.session_id;
         let expected_tenant = req.expected_tenant;
         let (result, post_turn_next_step, resolved_tenant, was_cancelled) = self
@@ -541,6 +593,9 @@ impl HarnessRuntime {
         {
             self.schedule_idle_wakeup(&slot, session_id, expected_tenant.map(normalize_tenant_id));
         }
+        if let Err(err) = &result {
+            tracing::debug!(session_id, failure_class = ?err.1, "turn dispatch exited with error");
+        }
         result
     }
 
@@ -549,15 +604,19 @@ impl HarnessRuntime {
         req: TurnInput<'_>,
         slot: Arc<SessionSlot>,
         cancel_override: Option<LoopCancellation>,
-    ) -> CoreResult<(CoreResult<LoopTurnResult>, bool, String, bool)> {
+    ) -> TurnDispatchResult<SlotTurnOut> {
+        let pre = TurnDispatchError::pre_execution;
         let session_id = req.session_id;
         let expected_tenant = req.expected_tenant;
+        let deleted = || {
+            pre(CoreError::Storage(format!(
+                "session '{session_id}' was deleted"
+            )))
+        };
         let resolved_tenant = if let Some(expected) = expected_tenant {
             let norm = normalize_tenant_id(expected);
             if slot.is_deleted() || slot.has_pending_delete_for_tenant(&norm) {
-                return Err(CoreError::Storage(format!(
-                    "session '{session_id}' was deleted"
-                )));
+                return Err(deleted());
             }
             if let Err(err) = self.verify_session_tenant(session_id, expected).await {
                 if matches!(self.persistence.read_header(session_id).await, Ok(None)) {
@@ -566,36 +625,27 @@ impl HarnessRuntime {
                     slot.mark_deleted();
                     self.evict_slot_if_current(session_id, &slot).await;
                 }
-                return Err(err);
+                return Err(pre(err));
             }
             norm
         } else {
             if slot.is_deleted() || slot.has_unscoped_pending_delete() {
-                return Err(CoreError::Storage(format!(
-                    "session '{session_id}' was deleted"
-                )));
+                return Err(deleted());
             }
             self.persistence
                 .read_header(session_id)
-                .await?
+                .await
+                .map_err(pre)?
                 .map(|h| normalize_tenant_id(&h.tenant_id))
                 .unwrap_or_else(|| "default".to_string())
         };
         if slot.is_deleted() || slot.has_pending_delete_for_tenant(&resolved_tenant) {
-            return Err(CoreError::Storage(format!(
-                "session '{session_id}' was deleted"
-            )));
+            return Err(deleted());
         }
-        let is_hitl_resolution = matches!(
-            &req.source,
-            MessageSource::Injected { producer, .. } if producer.starts_with("hitl_resolution|")
-        );
-        if req.resume.is_some() {
-            if !self.approvals.allows_resume(session_id) {
-                return Err(CoreError::Storage("approval pending at checkpoint".into()));
-            }
-        } else if !is_hitl_resolution {
-            self.approvals.clear_pending(session_id);
+        if req.resume.is_some() && !self.approvals.allows_resume(session_id) {
+            return Err(pre(CoreError::Storage(
+                "approval pending at checkpoint".into(),
+            )));
         }
 
         let cancel = cancel_override.unwrap_or_default();
@@ -609,9 +659,7 @@ impl HarnessRuntime {
         if slot.is_deleted() || slot.has_pending_delete_for_tenant(&resolved_tenant) {
             cancel.cancel();
             active_guard.finish().await;
-            return Err(CoreError::Storage(format!(
-                "session '{session_id}' was deleted"
-            )));
+            return Err(deleted());
         }
         let turn = Box::pin(self.run_locked_turn(req, &slot, &cancel));
         let turn_out = if let Some(bus) = self.event_bus() {
@@ -620,7 +668,7 @@ impl HarnessRuntime {
                 crate::event_bridge::session_tool_principal(&resolved_tenant, session_id);
             match bus.bind_session_turn(&scope, &principal) {
                 Ok(execution) => execution.run(turn).await,
-                Err(err) => Err(CoreError::Tool(err.to_string())),
+                Err(err) => Err(pre(CoreError::Tool(err.to_string()))),
             }
         } else {
             turn.await
@@ -630,7 +678,8 @@ impl HarnessRuntime {
         std::sync::atomic::fence(Ordering::SeqCst);
 
         let (result, mut post_turn_next_step) = match turn_out {
-            Ok((res, ns)) => (res, ns),
+            Ok((Ok(res), ns)) => (Ok(res), ns),
+            Ok((Err(err), ns)) => (Err(TurnDispatchError::unknown(err)), ns),
             Err(err) => (Err(err), false),
         };
         if slot.inbox.has_items_for_tenant(Some(&resolved_tenant)) {
@@ -739,3 +788,7 @@ impl HarnessRuntime {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "dispatch_approval_preservation_tests.rs"]
+mod approval_preservation_tests;
