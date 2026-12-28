@@ -703,6 +703,15 @@ impl DesktopControlPort {
 
         if !replaced.is_empty() {
             self.stop_audio_sessions_on_bridge(replaced).await;
+            let mid_epoch = self.bridge.disconnect_epoch();
+            if mid_epoch != conn_epoch || !self.bridge.is_connected() {
+                self.audio.sync_bridge_disconnect_epoch(mid_epoch);
+                self.audio.remove(&session_id);
+                pending_guard.disarm();
+                return Err(RuntimeError::Other(
+                    "desktop surface bridge disconnected while replacing audio capture".into(),
+                ));
+            }
         }
 
         let start_res = self
@@ -731,6 +740,17 @@ impl DesktopControlPort {
         if cur_conn_epoch != conn_epoch || !self.bridge.is_connected() {
             self.audio.sync_bridge_disconnect_epoch(cur_conn_epoch);
             self.audio.remove(&session_id);
+            if self.bridge.is_connected() {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.bridge.request(
+                        "capture.audio_stop",
+                        Some(&scope),
+                        json!({ "session_id": session_id }),
+                    ),
+                )
+                .await;
+            }
             pending_guard.disarm();
             return Err(RuntimeError::Other(
                 "desktop surface bridge disconnected while starting audio capture".into(),

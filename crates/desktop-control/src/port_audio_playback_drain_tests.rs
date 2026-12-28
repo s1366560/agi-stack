@@ -431,3 +431,142 @@ fn stale_disconnect_notification_does_not_clobber_reconnected_owner() {
     let _ = hub.handle_bridge_notification(&consent, &notif2);
     assert!(!hub.is_playback_active());
 }
+
+#[tokio::test]
+async fn open_audio_stream_stops_reconnected_capture_when_disconnect_occurs_during_start_or_replace(
+) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    use agistack_runtime::{DesktopAudioOpenRequest, PrincipalContext, ScopedDesktopPort};
+    use async_trait::async_trait;
+    use serde_json::Value;
+    use tokio::sync::broadcast;
+
+    use crate::arbiter::DesktopHardwareArbiter;
+    use crate::bridge_client::{SurfaceBridgeNotification, SurfaceBridgeTransport};
+    use crate::driver_fake::FakeDesktopDriver;
+    use crate::port::DesktopControlPort;
+
+    struct ReconnectDuringRpcBridge {
+        disconnect_epoch: AtomicU64,
+        bump_on_method: &'static str,
+        armed: AtomicBool,
+        calls: StdMutex<Vec<(String, Value)>>,
+        tx: broadcast::Sender<SurfaceBridgeNotification>,
+    }
+
+    impl ReconnectDuringRpcBridge {
+        fn new(bump_on_method: &'static str) -> Self {
+            Self {
+                disconnect_epoch: AtomicU64::new(0),
+                bump_on_method,
+                armed: AtomicBool::new(false),
+                calls: StdMutex::new(Vec::new()),
+                tx: broadcast::channel(16).0,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SurfaceBridgeTransport for ReconnectDuringRpcBridge {
+        async fn request(
+            &self,
+            method: &str,
+            _scope: Option<&DesktopLeaseScope>,
+            params: Value,
+        ) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_string(), params));
+            if method == self.bump_on_method && self.armed.swap(false, Ordering::SeqCst) {
+                self.disconnect_epoch.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(json!({ "ok": true }))
+        }
+
+        fn subscribe_notifications(&self) -> broadcast::Receiver<SurfaceBridgeNotification> {
+            self.tx.subscribe()
+        }
+
+        fn is_connected(&self) -> bool {
+            true
+        }
+
+        fn disconnect_epoch(&self) -> u64 {
+            self.disconnect_epoch.load(Ordering::SeqCst)
+        }
+    }
+
+    let principal = PrincipalContext::local_desktop();
+    let req = DesktopAudioOpenRequest {
+        sample_rate_hz: 16_000,
+        channels: 1,
+        frame_ms: 20,
+    };
+
+    // Case 1: Disconnect + reconnect happens during stop_audio_sessions_on_bridge(replaced).
+    // Replacing stream must abort cleanly without leaving an unstopped capture.audio_start.
+    let bridge1 = Arc::new(ReconnectDuringRpcBridge::new("capture.audio_stop"));
+    let port1 = DesktopControlPort::new(
+        Arc::new(DesktopHardwareArbiter::new()),
+        Arc::new(ConsentTokenRegistry::new()),
+        Arc::new(FakeDesktopDriver::default()),
+        bridge1.clone(),
+    );
+    let _stream1 = port1
+        .open_audio_stream(&principal, scope("agistack.opensky", 1, 1), req.clone())
+        .await
+        .unwrap();
+    bridge1.calls.lock().unwrap().clear();
+    bridge1.armed.store(true, Ordering::SeqCst);
+
+    let err1 = port1
+        .open_audio_stream(&principal, scope("agistack.opensky", 1, 2), req.clone())
+        .await
+        .err()
+        .expect("replacement across disconnect must fail");
+    assert!(err1.to_string().contains("disconnected"));
+    let calls1 = bridge1.calls.lock().unwrap().clone();
+    let started1 = calls1
+        .iter()
+        .filter(|(m, _)| m == "capture.audio_start")
+        .count();
+    assert_eq!(
+        started1, 0,
+        "must not invoke capture.audio_start after disconnect during replacement stop: {calls1:?}"
+    );
+
+    // Case 2: Disconnect + fast reconnect occurs right as capture.audio_start executes on
+    // the new connection. Host must issue a session-ID-scoped capture.audio_stop before returning Err.
+    let bridge2 = Arc::new(ReconnectDuringRpcBridge::new("capture.audio_start"));
+    bridge2.armed.store(true, Ordering::SeqCst);
+    let port2 = DesktopControlPort::new(
+        Arc::new(DesktopHardwareArbiter::new()),
+        Arc::new(ConsentTokenRegistry::new()),
+        Arc::new(FakeDesktopDriver::default()),
+        bridge2.clone(),
+    );
+    let err2 = port2
+        .open_audio_stream(&principal, scope("agistack.opensky", 1, 1), req)
+        .await
+        .err()
+        .expect("capture.audio_start across disconnect must fail");
+    assert!(err2.to_string().contains("disconnected"));
+    let calls2 = bridge2.calls.lock().unwrap().clone();
+    let started_sid = calls2
+        .iter()
+        .find(|(m, _)| m == "capture.audio_start")
+        .and_then(|(_, p)| p.get("session_id").and_then(Value::as_str))
+        .expect("expected capture.audio_start call")
+        .to_string();
+    let stopped_matching = calls2.iter().any(|(m, p)| {
+        m == "capture.audio_stop"
+            && p.get("session_id").and_then(Value::as_str) == Some(started_sid.as_str())
+    });
+    assert!(
+        stopped_matching,
+        "must stop reconnected capture session {started_sid} before returning error: {calls2:?}"
+    );
+}

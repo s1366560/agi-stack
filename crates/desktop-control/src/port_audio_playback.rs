@@ -441,11 +441,20 @@ impl DesktopControlPort {
             }
         };
 
+        let accepted = bridge_data
+            .get("accepted")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
         // If the bridge session dropped before we finalized this RPC response, invalidate
-        // session-bound playback state instead of retaining ownership across reconnect.
+        // session-bound playback state and silence any accepted reconnected playback.
         let cur_conn_epoch = self.bridge.disconnect_epoch();
         if cur_conn_epoch != conn_epoch {
             self.audio.sync_bridge_disconnect_epoch(cur_conn_epoch);
+            let should_stop = self.audio.finish_play_pcm_abort(&scope, claim_epoch, true);
+            if accepted && should_stop && self.bridge.is_connected() {
+                self.stop_playback_on_bridge(Some(scope)).await;
+            }
             pending_guard.disarm();
             return Ok(DesktopAudioResponse::ok(json!({
                 "accepted": false,
@@ -471,10 +480,6 @@ impl DesktopControlPort {
             })));
         }
 
-        let accepted = bridge_data
-            .get("accepted")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
         let bridge_gen = bridge_data.get("generation").and_then(Value::as_u64);
         match self
             .audio
