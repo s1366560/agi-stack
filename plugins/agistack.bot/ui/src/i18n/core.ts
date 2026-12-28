@@ -47,6 +47,7 @@ export const coreEn = {
   'bot.error.generic': 'Operation failed. Check your connection and settings.',
   'bot.error.controlNotAck': 'Control not acknowledged. Check task status.',
   'bot.error.noReceipt': 'No receipt. Check task status before continuing.',
+  'bot.error.draftUnsaved': 'Draft not saved. Copy your changes before checking other windows.',
   'bot.error.localSaveFailed': 'Could not save the action locally. Nothing was sent.',
   'bot.error.localRemoveFailed': 'Could not remove the local delivery record.',
 
@@ -423,6 +424,7 @@ export const coreZh: Record<keyof typeof coreEn, string> = {
   'bot.error.generic': '操作失败，请检查连接与设置。',
   'bot.error.controlNotAck': '未收到操作回执，请核对任务状态。',
   'bot.error.noReceipt': '未收到操作回执，请核对任务状态。',
+  'bot.error.draftUnsaved': '草稿尚未保存。请先复制内容，再核对其他窗口。',
   'bot.error.localSaveFailed': '无法保存操作记录，本次操作未发送。',
   'bot.error.localRemoveFailed': '未能移除本机的投递记录。',
 

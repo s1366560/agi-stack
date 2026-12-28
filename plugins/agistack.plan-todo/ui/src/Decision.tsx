@@ -2,7 +2,7 @@ import { useCallback } from 'react';
 import { useI18n } from '@agistack/plugin-ui-sdk';
 import { Button } from '@agistack/ui-primitives';
 import { usePlan } from './provider';
-import { lookupPlanMessage, type PlanMessageKey } from './locale';
+import { en, lookupPlanMessage, type PlanMessageKey } from './locale';
 
 export function PlanDecision() {
   const { sdk, plan, failed, deciding, approve, refreshPlanAndMode } = usePlan();
@@ -20,6 +20,11 @@ export function PlanDecision() {
   if (!sdk || !plan) return null;
   const receipt = plan.receipt;
   if (!receipt) return failed ? <span role="alert">{tr('plan.decisionUnconfirmed')}</span> : null;
+  // A confirmed execution outcome is more specific than the delivery state.
+  const execution = `plan.execution.${receipt.agent_status}`;
+  const message: PlanMessageKey = receipt.agent_status && Object.hasOwn(en, execution)
+    ? execution as PlanMessageKey
+    : `plan.${receipt.status}`;
   const verify = () => void refreshPlanAndMode(plan.session_id);
   const retry = () => void approve(receipt.approve, plan.version, receipt.feedback);
   const pending = receipt.status === 'pending' && receipt.retryable;
@@ -29,8 +34,7 @@ export function PlanDecision() {
   return (
     <div role="status" className="plan-dispatch" data-testid="plan-dispatch" data-status={receipt.status}>
       <strong>{tr(receipt.approve ? 'rightbar.plan.approved' : 'rightbar.plan.rejected')}</strong>
-      <span>{tr(`plan.${receipt.status}`)}</span>
-      {receipt.agent_status && <span>{receipt.agent_status}</span>}
+      <span>{tr(message)}</span>
       {failed && <span role="alert">{tr('plan.checkFailed')}</span>}
       {pending && (
         <Button type="button" className="btn sm" disabled={deciding} onClick={retry}>

@@ -391,3 +391,45 @@ bot = "^2.1.0"
         vec!["execution:process"]
     );
 }
+
+#[test]
+fn packing_never_clobbers_conflicting_or_signed_bytes_without_opt_in() {
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("example.agipkg");
+    let one = dir.path().join("first");
+    let two = dir.path().join("second");
+    fs::write(&one, b"first").unwrap();
+    fs::write(&two, b"second").unwrap();
+    super::super::save_package_file(&one, &dest, b"first", false).unwrap();
+    super::super::save_package_file(&one, &dest, b"first", false).unwrap();
+    let err = super::super::save_package_file(&two, &dest, b"second", false).unwrap_err();
+    assert!(err.contains("--out-dir"));
+    assert_eq!(fs::read(&dest).unwrap(), b"first");
+    super::super::save_package_file(&two, &dest, b"second", true).unwrap();
+    assert_eq!(fs::read(&dest).unwrap(), b"second");
+}
+
+#[test]
+fn concurrent_pack_has_one_winner_and_one_preserved_conflict() {
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("race.agipkg");
+    let threads: Vec<_> = ["a", "b"]
+        .into_iter()
+        .map(|name| {
+            let file = dir.path().join(name);
+            fs::write(&file, name).unwrap();
+            let target = dest.clone();
+            std::thread::spawn(move || {
+                super::super::save_package_file(&file, &target, name.as_bytes(), false)
+            })
+        })
+        .collect();
+    assert_eq!(
+        threads
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .filter(Result::is_ok)
+            .count(),
+        1
+    );
+}

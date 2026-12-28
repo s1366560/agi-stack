@@ -153,12 +153,25 @@ pub struct CuaApplicationIdRequest {
     pub id: String,
 }
 
+/// A currently running, uniquely addressable local application. No PID, path or handles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
+pub struct CuaApplicationCandidateDto {
+    pub id: String,
+    pub app_name: String,
+    pub icon_data_url: Option<String>,
+}
+
 /// Explicit desktop permission decision for one exact application ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
 pub struct CuaApplicationDecisionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub from_catalog: Option<bool>,
     pub id: String,
     pub decision: CuaApplicationDecision,
 }

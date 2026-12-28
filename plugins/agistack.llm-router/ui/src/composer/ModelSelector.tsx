@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Check, ChevronDown, Cpu, Settings, Sparkles } from 'lucide-react';
 import { useI18n, type PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import { useLlmStore } from '../llmStore';
+import { denied } from '../llm/access';
 import type { ConfigureLlmProviderRequest } from '@agistack/llm-router-contracts/generated/ConfigureLlmProviderRequest';
 import type { ConfigureLlmProviderResponse } from '@agistack/llm-router-contracts/generated/ConfigureLlmProviderResponse';
 import type { ModelsDevCatalogResponseDto } from '@agistack/llm-router-contracts/generated/ModelsDevCatalogResponseDto';
@@ -21,7 +22,18 @@ export function ModelSelector({ llmSdk, onOpenModelsSettings }: ModelSelectorPro
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [catalog, setCatalog] = useState<ModelsDevCatalogResponseDto | null>(null);
   const [switching, setSwitching] = useState(false);
-  const [switchError, setSwitchError] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<'denied'|'offline'|'verified'|'unchanged'|'switchFailed'|'changing'>();
+  const [confirmed, setConfirmed] = useState(false);
+  const loading = useLlmStore(s=>s.loading);
+  const permitted = confirmed && !loading && !switching && status?.can_configure === true;
+  const scopeVersion = useRef(0);
+  useLayoutEffect(() => {
+    setConfirmed(false);
+    setSwitching(false);
+    setFeedback(undefined);
+    setCatalog(null);
+    return () => { scopeVersion.current++; };
+  }, [routes]);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -31,7 +43,12 @@ export function ModelSelector({ llmSdk, onOpenModelsSettings }: ModelSelectorPro
   useEffect(() => {
     if (!popoverOpen) return;
     let active = true;
-    setSwitchError(null);
+    setConfirmed(false);
+    setFeedback(undefined);
+    setCatalog(null);
+    void fetchStatus(routes).then(current => {
+      if (active) setConfirmed(!!current);
+    });
     void routes
       .fetch<ModelsDevCatalogResponseDto>('/catalog', { cache: 'no-store' })
       .then((res) => {
@@ -58,7 +75,7 @@ export function ModelSelector({ llmSdk, onOpenModelsSettings }: ModelSelectorPro
       document.removeEventListener('mousedown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [popoverOpen, routes]);
+  }, [popoverOpen, routes, fetchStatus]);
 
   const scope = t('models.selector.globalScope');
   const label = !status
@@ -90,9 +107,10 @@ export function ModelSelector({ llmSdk, onOpenModelsSettings }: ModelSelectorPro
   })();
 
   const handleSelectModel = async (providerId: string, modelId?: string) => {
-    if (switching) return;
+    if (!permitted || useLlmStore.getState().status?.can_configure !== true || providerId===status?.provider) return;
+    const version = scopeVersion.current;
     setSwitching(true);
-    setSwitchError(null);
+    setFeedback('changing');
     try {
       const payload: ConfigureLlmProviderRequest = {
         provider_id: providerId,
@@ -105,17 +123,37 @@ export function ModelSelector({ llmSdk, onOpenModelsSettings }: ModelSelectorPro
         method: 'POST',
         body: JSON.stringify(payload),
       });
+      if (version !== scopeVersion.current) return;
       if (!result.ok) {
-        setSwitchError(t('models.selector.switchFailed'));
+        setFeedback('switchFailed');
         return;
       }
       useLlmStore.getState().applyConfigureResult(result);
       void useLlmStore.getState().notifyChanged(routes);
       setPopoverOpen(false);
-    } catch {
-      setSwitchError(t('models.selector.switchFailed'));
+    } catch (error) {
+      if (version !== scopeVersion.current) return;
+      const revoked = denied(error);
+      setConfirmed(false);
+      if (revoked) {
+        useLlmStore.setState(s => ({status:s.status && {...s.status,can_configure:false}}));
+        setFeedback('denied');
+      }
+      // A lost acknowledgement is never grounds for a second write.
+      const current = await useLlmStore.getState().notifyChanged(routes);
+      if (version !== scopeVersion.current) return;
+      if (revoked) {
+        useLlmStore.setState(s=>({status:s.status && {...s.status,can_configure:false}}));
+        return;
+      }
+      setConfirmed(!!current);
+      // Without the catalog we requested this provider's default, not a
+      // specific model ID. The host resolves that default during activation.
+      const selected = current?.provider === providerId && !!current.model?.trim() &&
+        (providerId === 'auto' || !modelId || current.model === modelId);
+      setFeedback(!current ? 'offline' : selected ? 'verified' : 'unchanged');
     } finally {
-      setSwitching(false);
+      if (version === scopeVersion.current) setSwitching(false);
     }
   };
 
@@ -143,12 +181,24 @@ export function ModelSelector({ llmSdk, onOpenModelsSettings }: ModelSelectorPro
           role="listbox"
           aria-label={scope}
         >
+          <div className="model-selector-scope">
+            <strong>{scope} · {label}</strong>
+            {' '}{t('models.selector.scope')}
+          </div>
+          {feedback ? (
+            <div role="status" className="model-selector-scope">{t(`models.selector.${feedback}`)}</div>
+          ) : !permitted && (
+            <div role="status" className="model-selector-scope">
+              {loading ? t('models.selector.checking') : status?.can_configure === false
+                ? t('models.selector.readOnly') : t('models.selector.unknown')}
+            </div>
+          )}
           <button
             type="button"
             role="option"
             aria-selected={status?.provider === 'auto'}
             className={`model-selector-option ${status?.provider === 'auto' ? 'active' : ''}`}
-            disabled={switching}
+            disabled={!permitted || status?.provider==='auto'}
             onClick={() => void handleSelectModel('auto', 'auto')}
           >
             <span className="model-selector-option-copy">
@@ -179,7 +229,7 @@ export function ModelSelector({ llmSdk, onOpenModelsSettings }: ModelSelectorPro
                   role="option"
                   aria-selected={active}
                   className={`model-selector-option ${active ? 'active' : ''}`}
-                  disabled={switching}
+                  disabled={!permitted || active}
                   onClick={() => void handleSelectModel(provider.id, modelId || undefined)}
                 >
                   <span className="model-selector-option-copy">
@@ -193,12 +243,6 @@ export function ModelSelector({ llmSdk, onOpenModelsSettings }: ModelSelectorPro
                 </button>
               );
             })
-          )}
-
-          {switchError && (
-            <div role="alert" className="model-selector-error">
-              {switchError}
-            </div>
           )}
 
           {onOpenModelsSettings && (

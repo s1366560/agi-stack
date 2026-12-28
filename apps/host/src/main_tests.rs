@@ -137,18 +137,21 @@ fn cli_parses_metrics_bind_flag_and_env() {
     let from_flag = HostCli::parse_from_args_with_env(
         ["--profile", "cloud", "--metrics-bind", "0.0.0.0:9090"],
         |_| None,
-    );
+    )
+    .unwrap();
     assert_eq!(from_flag.metrics_bind.as_deref(), Some("0.0.0.0:9090"));
 
     let from_env = HostCli::parse_from_args_with_env(["--profile", "cloud"], |k| {
         (k == "AGISTACK_METRICS_BIND").then(|| "127.0.0.1:9191".to_string())
-    });
+    })
+    .unwrap();
     assert_eq!(from_env.metrics_bind.as_deref(), Some("127.0.0.1:9191"));
 
     let flag_overrides_env = HostCli::parse_from_args_with_env(
         ["--profile", "cloud", "--metrics-bind", "0.0.0.0:9090"],
         |k| (k == "AGISTACK_METRICS_BIND").then(|| "127.0.0.1:9191".to_string()),
-    );
+    )
+    .unwrap();
     assert_eq!(
         flag_overrides_env.metrics_bind.as_deref(),
         Some("0.0.0.0:9090")
@@ -384,4 +387,27 @@ async fn sqlite_durable_inbox_adapter_recovers_staggered_steers_across_db_reopen
     drop(rt2);
     drop(sqlite2);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tool_permissions_distinguish_a_missing_preset_from_invalid_data() {
+    use agistack_harness::PermissionPreset::{FullAccess, ReadOnly, WorkspaceWrite};
+    use serde_json::json;
+    assert_eq!(super::initial_tool_permission(None), WorkspaceWrite);
+    assert_eq!(
+        super::initial_tool_permission(Some(&json!({}))),
+        WorkspaceWrite
+    );
+    for (value, expected) in [
+        ("full_access", FullAccess),
+        ("read_only", ReadOnly),
+        ("workspace_write", WorkspaceWrite),
+        ("bad", ReadOnly),
+    ] {
+        assert_eq!(
+            super::initial_tool_permission(Some(&json!({"preset":value}))),
+            expected
+        );
+    }
+    assert_eq!(super::initial_tool_permission(Some(&json!(null))), ReadOnly);
 }

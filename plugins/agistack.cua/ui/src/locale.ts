@@ -39,23 +39,17 @@ export const en = {
   'cua.alwaysDeny': 'Always deny',
   'cua.askAgain': 'Ask again',
   'cua.decisionHint':
-    'Copy the exact ID from cua.listApps(). Your decision applies to all sessions on this desktop until changed or removed. Allowing an app lets the model read and control it.',
+    'Your decision applies to all sessions on this desktop until changed or removed. Allowing an app lets the model read and control it.',
   'cua.bundleIdLabel': 'Bundle ID',
-  'cua.live.title': 'Computer Use Live',
-  'cua.live.stopTakeOver': 'Stop / Take Over',
-  'cua.live.stopping': 'Stopping...',
+  'cua.live.title': 'Computer control',
   'cua.live.connected': 'Connected',
   'cua.live.disconnected': 'Disconnected',
-  'cua.live.resetDone': 'Desktop input released and retained session handles reset.',
-  'cua.live.resetFailed': 'Could not reset desktop control state.',
   'cua.live.providerLabel': 'Provider',
   'cua.live.platformLabel': 'Platform',
   'cua.live.inputPolicyLabel': 'System Input',
   'cua.live.inputBlocked': 'Blocked',
   'cua.live.inputAllowed': 'Allowed',
   'cua.live.activeSessionsLabel': 'Active Sessions',
-  'cua.live.noPreview':
-    'Desktop preview appears here during Computer Use turns. Use Stop / Take Over at any time to release held mouse or keyboard inputs immediately.',
 } as const;
 
 export type CuaI18nKey = keyof typeof en;
@@ -100,23 +94,17 @@ export const zhCN: Record<CuaI18nKey, string> = {
   'cua.alwaysDeny': '始终拒绝',
   'cua.askAgain': '重新询问',
   'cua.decisionHint':
-    '从 cua.listApps() 复制完整的应用 ID。此决定适用于本机所有会话，直到你将其移除或更改。允许后，模型可读取并操作该应用。',
+    '此决定适用于本机所有会话，直到你将其移除或更改。允许后，模型可读取并操作该应用。',
   'cua.bundleIdLabel': '应用 ID',
   'cua.live.title': '桌面操控实时画面',
-  'cua.live.stopTakeOver': '停止 / 立即接管',
-  'cua.live.stopping': '正在释放...',
   'cua.live.connected': '已连接',
   'cua.live.disconnected': '未连接',
-  'cua.live.resetDone': '已立即释放键鼠输入并重置桌面会话句柄。',
-  'cua.live.resetFailed': '无法重置桌面控制状态。',
   'cua.live.providerLabel': '提供程序',
   'cua.live.platformLabel': '平台',
   'cua.live.inputPolicyLabel': '系统键鼠输入',
   'cua.live.inputBlocked': '已阻止',
   'cua.live.inputAllowed': '已允许',
   'cua.live.activeSessionsLabel': '活跃会话数',
-  'cua.live.noPreview':
-    '在电脑操作轮次执行期间，桌面实时预览将显示在此处。随时可点击「停止 / 立即接管」释放所有按键和鼠标占用。',
 };
 
 const DICTIONARIES: Readonly<Record<string, Readonly<Record<CuaI18nKey, string>>>> = {

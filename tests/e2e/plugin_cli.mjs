@@ -34,7 +34,8 @@ test('plugin dev uses the normal Desktop consent, install and update paths', asy
   const dev = ['dev', id, '--host', host.url, '--once'];
   await assert.rejects(cli(...dev), /host rejected installation/);
   for (let run = 0; run < 2; run++) {
-    await cli(...dev, '--accept-risk');
+    const receipt = await cli(...dev, '--accept-risk');
+    assert.match(receipt, /Task ptask-[\w.-]+ · installed/);
     const value = await host.json('GET', `/api/v1/p/${id}/hello`);
     assert.equal(value.message, 'Hello from QuickJS');
   }

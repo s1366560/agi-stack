@@ -142,6 +142,19 @@ async fn invoke(
         .find(|peer| peer.lease.name == server);
     let peer = peer.as_deref();
     check(host, env, peer, bot)?;
+    let browser = peer.and_then(|peer| peer.browser.clone());
+    let ticket = browser.as_ref().map(|b| b.ticket()).transpose()?;
+    let native = if peer.is_some_and(|p| p.device_id.is_some()) {
+        Some(
+            instance
+                .shared
+                .automation
+                .native_ticket()
+                .ok_or_else(super::automation::paused)?,
+        )
+    } else {
+        None
+    };
     let manager = peer.map(|p| &p.manager).unwrap_or(&instance.managed);
     let mut args = env
         .payload
@@ -176,6 +189,22 @@ async fn invoke(
     } else {
         None
     };
+    // Serialize before admission. Already queued calls cannot cross a pause
+    // or be replayed when automation is explicitly resumed.
+    let browser_permit = match (browser.as_ref(), ticket) {
+        (Some(browser), Some(ticket)) => Some(browser.admit(ticket).await?),
+        _ => None,
+    };
+    let _native_permit = native
+        .as_ref()
+        .map(|t| {
+            instance
+                .shared
+                .automation
+                .admit_native(t, true)
+                .ok_or_else(super::automation::paused)
+        })
+        .transpose()?;
     let actor = check(host, env, peer, bot)?;
     let meta = peer.filter(|p| p.signed).map(|p| {
         let revision = p
@@ -196,6 +225,7 @@ async fn invoke(
     let response = manager
         .call_scoped(name, binding, bot, workspace, args, meta)
         .await;
+    drop(browser_permit);
     drop(guard);
     check(host, env, peer, bot)?;
     let raw = match response {

@@ -1,5 +1,5 @@
-import { Fragment, useEffect, useRef, useState, type FormEvent } from 'react';
-import { Layers } from 'lucide-react';
+import { Fragment, useEffect, useRef, useState } from 'react';
+import { HostLogin } from './HostLogin';
 
 import { useI18n } from '@/i18n/localeRuntime';
 import { restoreStage } from './restoreStage';
@@ -58,17 +58,14 @@ async function loadSession(report: (stage: Stage, ok: boolean) => void): Promise
 export function HostBootstrap({ children }: {
   children: (session: HostSession) => React.JSX.Element;
 }): React.JSX.Element {
-  const { t, locale, setLocale } = useI18n();
+  const { t, locale } = useI18n();
   const [session, setSession] = useState<Bootstrap>('loading');
   const [progress, setProgress] = useState<Progress>({});
   const authenticating = useRef(false);
   const [stalled, setStalled] = useState(false);
-  const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
-  const mounted = useRef(false);
 
   useEffect(() => {
-    mounted.current = true;
     const login = () => {
       setFailed(authenticating.current);
       authenticating.current = false;
@@ -82,7 +79,6 @@ export function HostBootstrap({ children }: {
     window.addEventListener('agistack:login-required', login);
     window.addEventListener('agistack:auth-denied', retryIdentity);
     return () => {
-      mounted.current = false;
       window.removeEventListener('agistack:identity-ok', refresh);
       window.removeEventListener('agistack:login-required', login);
       window.removeEventListener('agistack:auth-denied', retryIdentity);
@@ -114,35 +110,6 @@ export function HostBootstrap({ children }: {
     });
     return () => { cancelled = true; clearTimeout(timeout); };
   }, [session]);
-
-  async function signIn(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (busy) return;
-    const form = event.currentTarget;
-    const fields = new FormData(form);
-    const password = form.elements.namedItem('password') as HTMLInputElement;
-    password.value = '';
-    setBusy(true);
-    setFailed(false);
-    try {
-      const { token } = await hostApiClient.login({
-        email: String(fields.get('email')).trim(),
-        password: String(fields.get('password')),
-        tenant_id: String(fields.get('tenant')).trim() || null,
-      });
-      if (!mounted.current) return;
-      if (!token) throw new Error();
-      setHostAuthToken(token);
-      authenticating.current = true;
-      setSession('loading');
-    } catch {
-      setHostAuthToken(null);
-      setFailed(true);
-      password.focus();
-    } finally {
-      setBusy(false);
-    }
-  }
 
   if (typeof session !== 'string') {
     const p = session.principal;
@@ -176,39 +143,11 @@ export function HostBootstrap({ children }: {
           </button>
         </>}
       </section>}
-      {session === 'login' && (
-        <form className="host-login" data-testid="host-login" onSubmit={signIn}
-          autoComplete="off" aria-busy={busy}>
-          <header>
-            <Layers size={18} /> AGI Stack
-            <button type="button" className="btn ghost sm"
-              onClick={() => setLocale(locale === 'zh-CN' ? 'en' : 'zh-CN')}>
-              {locale === 'zh-CN' ? 'English' : '简体中文'}
-            </button>
-          </header>
-          <h1>{t('auth.title')}</h1>
-          <label>
-            {t('auth.email')}
-            <input data-testid="host-login-email" className="text-input"
-              name="email" type="email" required readOnly={busy} autoCapitalize="none" />
-          </label>
-          <label>
-            {t('auth.password')}
-            <input data-testid="host-login-password" className="text-input"
-              name="password" type="password" required readOnly={busy} autoComplete="off" />
-          </label>
-          <label>
-            {t('auth.tenant')}
-            <input data-testid="host-login-tenant" className="text-input"
-              name="tenant" readOnly={busy} autoCapitalize="none" />
-          </label>
-          {failed && <p role="alert">{t('auth.failed')}</p>}
-          <button data-testid="host-login-submit" className="btn primary" type="submit" disabled={busy}>
-            {busy ? t('auth.signingIn') : t('auth.signIn')}
-          </button>
-          <small>{t('auth.temporary')}</small>
-        </form>
-      )}
+      {session === 'login' && <HostLogin sessionRejected={failed} onSignedIn={token => {
+        setHostAuthToken(token);
+        authenticating.current = true;
+        setSession('loading');
+      }} />}
     </main>
   );
 }

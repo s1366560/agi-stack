@@ -26,6 +26,7 @@ import { useReconnect } from './notifications/useReconnect';
 import { useFeedback } from './notifications/useFeedback';
 import { useSkillsPage } from './frame/skillsPage';
 import { useHostPluginSdk } from './useHostPluginSdk';
+import { useRecentSessions } from './useRecentSessions';
 import { usePaletteActions } from './usePaletteActions';
 import { useDesktopUpdater } from './useDesktopUpdater';
 import { useViewCommands } from './useViewCommands';
@@ -43,6 +44,7 @@ import {
   clampLeftWidth, computeLayoutColumns, needsPanelOverlay, readStoredNumber,
   SIDEBAR_AUTO_COLLAPSE, SIDEBAR_DEFAULT, SIDEBAR_DRAWER_BREAKPOINT,
 } from '@/host/layout/columns';
+import { useSidebarLayout } from './layout/useSidebarLayout';
 import { localizeViewTitle } from '@/host/layout/viewLabels';
 import {
   resolveRouteToViewId,
@@ -66,7 +68,8 @@ import { hostApiClient, subscribeHostEvents } from '@/services/hostApiClient';
 import { ChatSurface } from '@/plugins/packages/ChatSurface';
 import { SlotEntryBoundary, SlotHost, SlotSessionProvider, useSlotRegistry } from '@/slots/SlotRegistry';
 
-import { canOpen, categoryOf, inactiveSection, targetOf } from '@/host/settings/catalog';
+import { useSettingsNavigation } from '@/host/settings/navigation';
+import { canOpen, categoryOf, targetOf } from '@/host/settings/catalog';
 import type { InstalledPluginDto } from '@/generated/InstalledPluginDto';
 import type { UiAssemblyDto } from '@/generated/UiAssemblyDto';
 import type { UiAssemblyViewDto } from '@/generated/UiAssemblyViewDto';
@@ -95,7 +98,6 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
   const onReconnect = useReconnect(runtimeConnected);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
   const [activeScopeKey, setActiveScopeKey] = useState<string | null>(null);
-  const [recentSessions, setRecentSessions] = useState<Array<{ id: string; title: string }>>([]);
   // Upgrades remove a view before mounting its replacement. Only render live
   // contributions, but keep the selection until the user navigates elsewhere.
   const [canvas, setCanvas] = useState(() => initialAssembly.views.find(v => !isStandalone(v))?.full_view_id);
@@ -108,42 +110,21 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
   const assemblyRef = useRef(assembly);
   const openSidebarBtnRef = useRef<HTMLButtonElement>(null);
   const closeOverlay = useCallback(() => setOverlayId(undefined), []);
-  const [sidebarOpen, setSidebarOpen] = useState(
-    () => typeof window === 'undefined' || window.innerWidth <= 0 || window.innerWidth >= SIDEBAR_DRAWER_BREAKPOINT,
-  );
+  const { viewportWidth, sidebarOpen, setSidebarOpen } = useSidebarLayout();
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [settingsTarget, setSettingsTarget] = useState<PluginSettingsTarget>();
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsCategory, setSettingsCategory] = useState('general');
+  const settings = useSettingsNavigation(assemblyRef);
+  const { location: selection, configure, open, close: closeSettings, setInactive } = settings;
+  const settingsOpen = !!selection;
   const [origin, setOrigin] = useState<HTMLElement | null>(null);
   const grants = JSON.stringify([principal?.tenant_id, principal?.project_id, principal?.user_id, principal?.role, principal?.permissions.slice().sort()]);
   const notices = useMemo(() => new NotificationStore(), [grants]);
   const preferences = useNotificationPreferences(principal, health?.profile, assembly);
   const [notice, showNotice] = useFeedback(grants);
 
-  const [viewportWidth, setViewportWidth] = useState<number>(() =>
-    typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1440,
-  );
   const [leftWidth, setLeftWidth] = useState<number>(() =>
     clampLeftWidth(readStoredNumber('agistack.layout.leftWidth', SIDEBAR_DEFAULT)),
   );
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const onResize = (): void => {
-      if (window.innerWidth > 0) setViewportWidth(window.innerWidth);
-    };
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, []);
 
-  useEffect(() => {
-    if (!activeScopeKey) return;
-    setRecentSessions((prev) => {
-      if (prev.some((entry) => entry.id === activeScopeKey)) return prev;
-      return [{ id: activeScopeKey, title: activeScopeKey }, ...prev].slice(0, 12);
-    });
-  }, [activeScopeKey]);
-  const [inactive, setInactive] = useState<ReturnType<typeof inactiveSection>>();
   const openSettings = useCallback((cat = 'general', target?: PluginSettingsTarget, plugin?: InstalledPluginDto) => {
     if (!target && (cat === 'skills-mcp' || cat === 'extensions')) {
       if (canOpen('host:plugins', assemblyRef.current.host_access)) {
@@ -152,19 +133,10 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
         return;
       }
     }
-    setInactive(plugin ? inactiveSection(plugin) : undefined);
-    setSettingsTarget(target);
-    setSettingsCategory(cat);
     setPaletteOpen(false);
-    setSettingsOpen(true);
-  }, []);
+    open(cat, target, plugin);
+  }, [open]);
   useDesktopUpdater(notices, openSettings);
-  const configure = useCallback((plugin: InstalledPluginDto) => {
-    const section = assemblyRef.current.settings_sections.find(s => s.plugin_id === plugin.id);
-    if (!section && plugin.enabled) return;
-    openSettings('plugin', { viewId: targetOf(section ?? inactiveSection(plugin)), tab: '' },
-      section ? undefined : plugin);
-  }, [openSettings]);
 
   const setActiveViewId = useCallback((id: string) => {
     if (['host:settings', 'host:network', 'host:security', 'host:inspector'].includes(id)) {
@@ -176,10 +148,10 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
     const standalone = view && isStandalone(view);
     setOverlayId(standalone ? id : undefined);
     if (!standalone) {
-      setSettingsOpen(false);
+      closeSettings();
       setCanvas(id);
     }
-  }, [openSettings]);
+  }, [openSettings, closeSettings]);
   const selectPluginTab = useCallback((tab: PluginNavigation['tab']) => {
     setPluginTab(tab);
     setActiveViewId('host:plugins');
@@ -350,9 +322,9 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [available, handleToggleRightbar, overlayId, paletteOpen, settingsOpen, sidebarOpen, viewportWidth, openSettings]);
+  }, [available, handleToggleRightbar, overlayId, paletteOpen, settingsOpen, sidebarOpen, viewportWidth, openSettings, setSidebarOpen]);
 
-  const toggleSidebar = useCallback(() => setSidebarOpen((v) => !v), []);
+  const toggleSidebar = useCallback(() => setSidebarOpen((v) => !v), [setSidebarOpen]);
 
   const handleDragLeft = useCallback((delta: number) => {
     setLeftWidth((prev) => {
@@ -432,10 +404,12 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
     [activeViewId, assembly.views],
   );
 
+  const showSettingsRoute = settings.show;
   const applyHostRoute = useCallback(
     (route: HostParsedRoute) => {
       if (route.kind === 'settings') {
-        openSettings(route.category);
+        setPaletteOpen(false);
+        showSettingsRoute(route.category, route.viewId ? {viewId:route.viewId, tab:''} : undefined);
         return;
       }
       if (route.kind === 'plugins') {
@@ -451,7 +425,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
         setActiveScopeKey(route.sessionId);
       }
     },
-    [canvasViews, openSettings, setActiveViewId],
+    [canvasViews, showSettingsRoute, setActiveViewId],
   );
 
   useHostUrlRouter({
@@ -461,7 +435,9 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
     canvasViews,
     pluginTab,
     settingsOpen,
-    settingsCategory,
+    settingsCategory: selection?.category ?? 'general',
+    settingsViewId: selection?.viewId,
+    guard: settings.guard,
     onApplyRoute: applyHostRoute,
   });
 
@@ -469,10 +445,12 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
     assembly,
     canvasViews,
     sections: composition.sections,
-    recentSessions,
+    recentSessions: useRecentSessions(bindings.chat,activeScopeKey,paletteOpen),
     availableRightbar: available,
     makeSdk,
-    onSelectSession: setActiveScopeKey,
+    onSelectSession: id => {
+      if (bindings.chat?.read().sessions.includes(id)) bindings.chat.send('select',id);
+    },
     onSelectView: setActiveViewId,
     onOpenSettings: openSettings,
     onToggleRightbar: handleToggleRightbar,
@@ -738,20 +716,17 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
         identity={identity}
         feedback={paused ? undefined : notice}
         open={settingsOpen}
-        inactiveSection={inactive}
+        inactiveSection={settings.inactive}
         makeSdk={makeSdk}
         access={assembly.host_access}
-        initialCategory={settingsCategory}
-        initialTarget={settingsTarget}
+        navigation={settings}
+        pendingView={composition.unavailable.some(item => 'page' in item && item.page && !item.denied && !item.loaded?.error &&
+          assembly.settings_sections.some(section => section.plugin_id === item.id && targetOf(section) === selection?.viewId))}
         sections={composition.sections}
         generations={composition.generations}
         principal={principal}
         profile={health?.profile ?? 'local'}
-        onClose={() => {
-          setSettingsOpen(false);
-          setSettingsTarget(undefined);
-          setInactive(undefined);
-        }}
+        onClose={closeSettings}
         onNavigateView={setActiveViewId}
         onNotify={showNotice}
         onRefreshAssembly={refreshAssembly}

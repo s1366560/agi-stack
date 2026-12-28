@@ -24,10 +24,10 @@ describe('TeamBoardPanel', () => {
         id: 't-2',
         subject: 'Run CI bundle budget gate',
         description: 'Confirm gzipped JS stays below 500 KB',
-        status: 'blocked',
+        status: 'pending',
         owner_id: null,
         owner_name: null,
-        blocked_by: ['t-3'],
+        blocked_by: ['t-1', 't-3'],
         write_scopes: [],
         revision: 1,
       },
@@ -66,6 +66,6 @@ describe('TeamBoardPanel', () => {
     fireEvent.click(inspectButtons[0]);
     expect(screen.getByTestId('team-task-detail-t-3')).toBeInTheDocument();
     expect(screen.getByText(/#t-2 Run CI bundle budget gate/)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Cancel subagent' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Cancel subagent' })).toBeNull();
   });
 });

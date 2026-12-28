@@ -319,10 +319,27 @@ describe('PluginsPanel (Zero-Privilege Schema v2 Plugin Hub)', () => {
     expect(screen.queryByText('Custom Install')).toBeNull();
   });
 
+  it('only offers declared fixed grants and identifies the exact rejection without merging',async () => {
+    const plugin = sampleOverview.plugins[1]!;
+    vi.spyOn(hostApiClient,'updatePluginPermissions')
+      .mockRejectedValue(new HttpError(400,'{"error":"plugin_manager/undeclared_grant","grant_index":1}'));
+    render(<PluginsPanel access={admin}/>);
+    fireEvent.click(await screen.findByTestId('details-' + plugin.id));
+    fireEvent.click(screen.getByTestId('edit-perms-' + plugin.id));
+    const editor = screen.getByTestId('perms-editor-' + plugin.id);
+    expect(editor.querySelector('input:not([type=checkbox])')).toBeNull();
+    fireEvent.click(screen.getByText('Save Permissions'));
+    await screen.findByText(/not declared.*routes.register/i);
+    expect(editor.querySelectorAll('input')[1]).toHaveAttribute('aria-invalid','true');
+    expect(screen.queryByText('Merge my edits with latest')).toBeNull();
+    fireEvent.click(editor.querySelectorAll('input')[1]);
+    expect(screen.getByText('Save Permissions')).toBeEnabled();
+  });
+
   it('keeps a conflicted grant draft without restoring permissions revoked elsewhere', async () => {
     const plugin = sampleOverview.plugins[1]!;
     const write = vi.spyOn(hostApiClient, 'updatePluginPermissions')
-      .mockRejectedValueOnce(new Error('conflict'))
+      .mockRejectedValueOnce(new HttpError(409,'{"error":"plugin_manager/revision_conflict"}'))
       .mockResolvedValue({plugin_id:plugin.id,granted_permissions:[],reloaded:true});
     render(<PluginsPanel access={admin}/>);
     fireEvent.click(await screen.findByTestId('details-' + plugin.id));
@@ -343,6 +360,24 @@ describe('PluginsPanel (Zero-Privilege Schema v2 Plugin Hub)', () => {
     }));
   });
 
+  it('checks a lost acknowledgement once without replaying or merging a verified change',async () => {
+    const plugin = sampleOverview.plugins[1]!;
+    const write = vi.spyOn(hostApiClient,'updatePluginPermissions').mockRejectedValue(new Error('lost'));
+    render(<PluginsPanel access={admin}/>);
+    fireEvent.click(await screen.findByTestId('details-'+plugin.id));
+    fireEvent.click(screen.getByTestId('edit-perms-'+plugin.id));
+    fireEvent.click(screen.getByTestId('perms-editor-'+plugin.id).querySelectorAll('input')[1]);
+    const read = vi.mocked(hostApiClient.getPluginsOverview);
+    read.mockClear();
+    read.mockResolvedValue({...sampleOverview,patchRevision:7,
+      plugins:[{...plugin,permissions_granted:plugin.permissions_granted.slice(0,1)}]});
+    fireEvent.click(screen.getByText('Save Permissions'));
+    await waitFor(()=>expect(screen.queryByTestId('perms-editor-'+plugin.id)).toBeNull());
+    expect(write).toHaveBeenCalledOnce();
+    expect(read).toHaveBeenCalledOnce();
+    expect(screen.queryByText('Merge my edits with latest')).toBeNull();
+  });
+
   it('keeps an unverified permission change when its editor closes without resubmitting', async () => {
     const plugin = sampleOverview.plugins[1]!;
     const write = vi.spyOn(hostApiClient,'updatePluginPermissions').mockRejectedValue(new Error('private diagnostic'));
@@ -356,8 +391,12 @@ describe('PluginsPanel (Zero-Privilege Schema v2 Plugin Hub)', () => {
     </PanelFeedback>);
     fireEvent.click(await screen.findByTestId('details-'+plugin.id));
     fireEvent.click(screen.getByTestId('edit-perms-'+plugin.id));
+    const editor = screen.getByTestId('perms-editor-'+plugin.id);
+    fireEvent.click(editor.querySelectorAll('input')[1]);
     fireEvent.click(screen.getByText('Save Permissions'));
-    await screen.findByText('Merge my edits with latest');
+    await screen.findByText('Check current permissions');
+    expect(await screen.findByText(/These permissions still differ/)).toBeVisible();
+    expect(screen.queryByText('Merge my edits with latest')).toBeNull();
     fireEvent.click(screen.getByText('Cancel'));
     expect(await screen.findByText(/Change unconfirmed/)).toBeVisible();
     expect(container.textContent).not.toContain('private diagnostic');
@@ -466,11 +505,14 @@ describe('PluginsPanel (Zero-Privilege Schema v2 Plugin Hub)', () => {
     expect(preview).toHaveBeenCalledWith(plan.requested);
     expect(install).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: /Confirm & Install/ }));
-    await screen.findByTestId('plugin-task-ptask-1234');
+    await screen.findByTestId('plugin-task-receipt');
+    expect(screen.getByRole('tab',{name:/Market/i, selected:true})).toBeVisible();
     expect(install).toHaveBeenCalledWith({
       specs: plan.requested, plan_sha256: plan.plan_sha256, accept_risk: false, accept_compat_exception: false,
     });
     expect(refresh).toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button',{name:'View tasks'}));
+    expect(await screen.findByTestId('plugin-task-ptask-1234')).toBeVisible();
     vi.mocked(hostApiClient.listMarketPacks).mockResolvedValue([{ ...pack, installed_count: 2 }]);
     fireEvent.click(screen.getByRole('tab', { name: 'Market' }));
     await screen.findByText('2/2');

@@ -46,7 +46,7 @@ it('drops slow responses from the previous session and hides the form when disab
 it('decides on the returned workflow gate once and clears it on session change', async () => {
   const requests: unknown[] = [];
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
-    if (!path.endsWith('/run')) return [{ id: 'wf', name: 'Gated workflow', step_count: 1 }];
+    if (!path.split('?')[0].endsWith('/run')) return [{ id: 'wf', name: 'Gated workflow', step_count: 1 }];
     requests.push(JSON.parse(String(init?.body)));
     const status = requests.length === 1 ? 'awaiting_approval' : 'completed';
     return {
@@ -108,7 +108,7 @@ it('loads the original gate by run ID after remount without resubmitting new inp
   const sent: unknown[] = [];
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
     if (path.includes('run_id=')) return responses;
-    if (path.endsWith('/run')) {
+    if (path.split('?')[0].endsWith('/run')) {
       sent.push(JSON.parse(String(init?.body)));
       return sent.length === 1 ? responses : { ...responses, status: 'completed', steps: [] };
     }
@@ -206,7 +206,7 @@ it('drops a delayed restore and refuses a different session or run returned by t
 it('resumes only the returned run without submitting a new input', async () => {
   const requests: unknown[] = [];
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
-    if (!path.endsWith('/run')) return [{ id: 'wf', name: 'Workflow', step_count: 2 }];
+    if (!path.split('?')[0].endsWith('/run')) return [{ id: 'wf', name: 'Workflow', step_count: 2 }];
     requests.push(JSON.parse(String(init?.body)));
     const status = requests.length === 1 ? 'resumable' : 'completed';
     return {
@@ -257,7 +257,7 @@ it('loads workflow run history via GET /runs and cancels active runs via POST /r
         },
       ];
     }
-    if (path === '/runs/run-hist-1/cancel' && init?.method === 'POST') {
+    if (path === '/runs/run-hist-1/cancel?session_id=sid' && init?.method === 'POST') {
       return {
         run_id: 'run-hist-1',
         workflow_id: 'wf',
@@ -280,12 +280,12 @@ it('loads workflow run history via GET /runs and cancels active runs via POST /r
 
   fireEvent.click(screen.getByRole('button', { name: 'Cancel run' }));
   expect(await screen.findByText('cancelled')).toBeInTheDocument();
-  expect(fetch).toHaveBeenCalledWith('/runs/run-hist-1/cancel', { method: 'POST' });
+  expect(fetch).toHaveBeenCalledWith('/runs/run-hist-1/cancel?session_id=sid', { method: 'POST' });
 });
 
 it('keeps an unverified legacy step read-only', async () => {
   const fetch = vi.fn(async (path: string) =>
-    path.endsWith('/run')
+    path.split('?')[0].endsWith('/run')
       ? {
           workflow_id: 'w',
           run_id: 'wf-1',
@@ -304,13 +304,13 @@ it('keeps an unverified legacy step read-only', async () => {
   fireEvent.click(await screen.findByRole('button', { name: 'Run' }));
   expect(await screen.findByText(/no verified operation ID/)).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: /Resume|Check original step/ })).toBeNull();
-  expect(fetch.mock.calls.filter(([url]) => url.endsWith('/run'))).toHaveLength(1);
+  expect(fetch.mock.calls.filter(([url]) => url.split('?')[0].endsWith('/run'))).toHaveLength(1);
 });
 
 it('reuses an accepted workflow decision without accepting replacement guidance', async () => {
   const sent: unknown[] = [];
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
-    if (!path.endsWith('/run')) return [{ id: 'w', name: 'Steps', step_count: 1 }];
+    if (!path.split('?')[0].endsWith('/run')) return [{ id: 'w', name: 'Steps', step_count: 1 }];
     sent.push(JSON.parse(String(init?.body)));
     if (sent.length > 1) {
       return { workflow_id: 'w', run_id: 'wf-a', session_id: 's', status: 'completed', steps: [] };
@@ -367,7 +367,7 @@ it('reuses an accepted workflow decision without accepting replacement guidance'
 it('sends guidance only to the bound step and never approves a paused supervision check', async () => {
   const sent: unknown[] = [];
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
-    if (!path.endsWith('/run')) return [{ id: 'w', name: 'Steps', step_count: 2 }];
+    if (!path.split('?')[0].endsWith('/run')) return [{ id: 'w', name: 'Steps', step_count: 2 }];
     sent.push(JSON.parse(String(init?.body)));
     if (sent.length > 1) {
       return { workflow_id: 'w', run_id: 'wf-a', session_id: 's', status: 'completed', steps: [] };
@@ -421,4 +421,84 @@ it('sends guidance only to the bound step and never approves a paused supervisio
       },
     },
   });
+});
+
+it('puts approval before execution and leaves a newer form intact after the registration returns', async () => {
+  let finish!:(v:unknown)=>void;
+  const saved: {steps:{kind:string}[]}[]=[];
+  const {sdk}=createTestUiSdk('agistack.workflows',{scope:{sessionId:'s'}, fetch:async (_path,init)=>{
+    if (init?.method==='POST') {
+      saved.push(JSON.parse(String(init.body)));
+      return new Promise(resolve=>{finish=resolve});
+    }
+    return [];
+  }});
+  render(<WorkflowProvider sdk={sdk} hostRuntime={hostRuntime}><WorkflowPanel/></WorkflowProvider>);
+  const prompt=screen.getByLabelText('Workflow prompt');
+  for (const name of ['Workflow id','Workflow name','Workflow prompt']) {
+    fireEvent.change(screen.getByLabelText(name),{target:{value:'test'}});
+  }
+  fireEvent.click(screen.getByRole('checkbox'));
+  fireEvent.click(screen.getByRole('button',{name:'Register Workflow'}));
+  fireEvent.change(prompt,{target:{value:'new'}});
+  fireEvent.change(prompt,{target:{value:'test'}});
+  await act(async()=>finish({}));
+  expect(saved[0].steps.map(s=>s.kind)).toEqual(['approval_gate','agent_prompt']);
+  expect(prompt).toHaveValue('test');
+  expect(screen.getByLabelText('Workflow id')).toHaveValue('test');
+});
+
+it('stops two independent runs, waits for each receipt and rejects a stale history response', async () => {
+  const run = (run_id:string, status='running')=>({run_id,workflow_id:'wf',session_id:'sid',steps:[],status});
+  let finishA!:(v:unknown)=>void, finishB!:(v:unknown)=>void, history!:(v:unknown)=>void;
+  let loaded=false;
+  const fetch=vi.fn(async(path:string)=>{
+    if (path==='/workflows/wf/run?background=1') return run('A');
+    if (path.startsWith('/runs?')) {
+      if (loaded) return new Promise(resolve=>{history=resolve});
+      loaded=true;
+      return [run('B'),run('A')];
+    }
+    if (path==='/runs/A/cancel?session_id=sid') return new Promise(resolve=>{finishA=resolve});
+    if (path==='/runs/B/cancel?session_id=sid') return new Promise(resolve=>{finishB=resolve});
+    if (path.includes('run_id=B')) return run('B');
+    if (path.includes('run_id=A')) return run('A');
+    return [{id:'wf',name:'Task',step_count:1}];
+  });
+  const {sdk}=createTestUiSdk('agistack.workflows',{fetch,scope:{sessionId:'sid'}});
+  render(<WorkflowProvider sdk={sdk} hostRuntime={hostRuntime}><WorkflowPanel/></WorkflowProvider>);
+  fireEvent.click(await screen.findByRole('button',{name:'Run'}));
+  fireEvent.click(await screen.findByRole('button',{name:'Cancel run'}));
+  fireEvent.click(screen.getByRole('button',{name:'Load history'}));
+  fireEvent.click(await screen.findByRole('button',{name:'Cancel run'}));
+  expect(screen.queryByText('cancelled')).toBeNull();
+  fireEvent.click(screen.getByRole('button',{name:'Load history'}));
+  await act(async()=>finishB(run('B','cancelled')));
+  expect(screen.getAllByText('cancelled')).toHaveLength(1);
+  await act(async()=>finishA(run('A','cancelled')));
+  await act(async()=>history([run('A'),run('B')]));
+  expect(screen.getAllByText('cancelled')).toHaveLength(2);
+  expect(screen.queryByRole('button',{name:'Cancel run'})).toBeNull();
+});
+
+it('retains cancellation for older active runs when many newer records complete', async () => {
+  const run = (run_id:string,status:string) => ({run_id,status,session_id:'sid',workflow_id:'wf',steps:[]});
+  const fetch = vi.fn(async (path:string) => {
+    if (path.startsWith('/runs?')) return [
+      ...Array.from({length:19},(_,i)=>run('done-'+i,'completed')),run('old','awaiting_approval'),
+    ];
+    if (path === '/workflows/wf/run?background=1') return run('latest','completed');
+    if (path === '/runs/old/cancel?session_id=sid') return run('old','cancelled');
+    return [{id:'wf',name:'Task',step_count:1}];
+  });
+  const {sdk} = createTestUiSdk('agistack.workflows',{fetch,scope:{sessionId:'sid'}});
+  render(<WorkflowProvider sdk={sdk} hostRuntime={hostRuntime}><WorkflowPanel/></WorkflowProvider>);
+  fireEvent.click(await screen.findByRole('button',{name:'Load history'}));
+  await screen.findByText(/done-0/);
+  expect(screen.getByRole('button',{name:'Cancel run'})).toBeEnabled();
+  fireEvent.click(screen.getByRole('button',{name:'Run'}));
+  await screen.findByText(/latest/);
+  fireEvent.click(screen.getByRole('button',{name:'Cancel run'}));
+  expect(await screen.findByText('cancelled')).toBeInTheDocument();
+  expect(fetch).toHaveBeenCalledWith('/runs/old/cancel?session_id=sid',{method:'POST'});
 });

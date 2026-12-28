@@ -21,6 +21,9 @@ projections = []
 host_api = "^0.2.0"
 platforms = ["*"]
 
+[compatibility.service_contracts]
+orchestration = "^1.0.0"
+
 [runtime]
 parallel = true
 kind = "wasm_module"
@@ -60,7 +63,7 @@ required = [
     "ui:view",
     "ui:client_module",
 ]
-optional = ["ui:notify"]
+optional = ["ui:notify", "event:request:agent.command.suggest_schedule_title"]
 
 [[permissions.declares]]
 id = "agistack.orchestration:read"

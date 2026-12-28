@@ -132,6 +132,7 @@ describe('PluginMarket UX: detail visibility, icons, and official catalog locali
         onSortChange={vi.fn()}
         onSearch={vi.fn()}
         onInspect={onInspect}
+        onListVersions={() => new Promise(() => {})}
         onInstall={vi.fn()}
         onUpdate={vi.fn()}
       />,
@@ -140,7 +141,8 @@ describe('PluginMarket UX: detail visibility, icons, and official catalog locali
     const card = screen.getByTestId('market-card-agistack.llm-router');
     expect(within(card).getByTestId('market-plugin-icon-fallback')).toBeInTheDocument();
 
-    fireEvent.click(within(card).getByRole('button', { name: /Details/i }));
+    const opener = within(card).getByRole('button', { name: /Details/i });
+    fireEvent.click(opener);
 
     const detail = await screen.findByTestId('plugin-detail-card');
     expect(detail.tagName).toBe('SECTION');
@@ -158,7 +160,17 @@ describe('PluginMarket UX: detail visibility, icons, and official catalog locali
     fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => {
       expect(screen.queryByTestId('plugin-detail-card')).toBeNull();
+      expect(opener).toHaveFocus();
     });
+    vi.stubGlobal('matchMedia', vi.fn(() => ({matches:true})));
+    try {
+      scrollIntoView.mockClear();
+      fireEvent.click(opener);
+      const next = await screen.findByTestId('plugin-detail-card');
+      expect(scrollIntoView).not.toHaveBeenCalledWith(expect.objectContaining({behavior:'smooth'}));
+      fireEvent.click(within(next).getByRole('button',{name:'Close'}));
+      expect(opener).toHaveFocus();
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it('localizes official first-party plugins in zh-CN while keeping custom metadata intact', () => {

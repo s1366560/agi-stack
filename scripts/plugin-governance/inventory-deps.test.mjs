@@ -65,6 +65,10 @@ test('resolvePluginGraph matches exact real-repo wasm32 and native MCP workspace
   assert.equal(bundlerImpact.has('agistack.browser'), true);
   assert.equal(bundlerImpact.has('agistack.lsp'), false);
 
+  const bundledNames = affectedPluginsForFiles(graph, ['packages/plugin-ui-sdk/src/sessionNames.ts']);
+  assert.deepEqual([...bundledNames.keys()].sort(), ['agistack.agent-runtime', 'agistack.dev-workspace']);
+  assert.equal(affectedPluginsForFiles(graph, ['packages/plugin-ui-sdk/src/index.ts']).size, 0);
+
   const coreImpact = affectedPluginsForFiles(graph, ['crates/core/src/lib.rs']);
   assert.deepEqual(
     [...coreImpact.keys()].sort(),

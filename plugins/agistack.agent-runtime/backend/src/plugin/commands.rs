@@ -23,6 +23,8 @@ use super::auth::{
 use super::{events, parse_approval_decision, AgentRuntimePlugin};
 
 mod authorize;
+mod team;
+mod title;
 
 // Return the existing child reference before the default five-second guest
 // deadline. This budget only limits waiting for a reply, never child runtime.
@@ -31,6 +33,7 @@ const CHILD_REPLY: std::time::Duration = std::time::Duration::from_secs(3);
 impl AgentRuntimePlugin {
     pub(super) fn register_event_handlers(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
         self.register_targets(host)?;
+        self.register_schedule_title(host)?;
         self.register_plugin_event(host)?;
         let register = |topic: &str, next| self.operations.register_event(host, topic, next);
         {
@@ -403,6 +406,9 @@ impl AgentRuntimePlugin {
                     let provider = provider.clone();
                     let rt = Arc::clone(&h);
                     Box::pin(async move {
+                        if env.payload.get("team_control").is_some() {
+                            return team::control(&rt, &provider, &env).await;
+                        }
                         let until = tokio::time::Instant::now() + CHILD_REPLY;
                         let parent = env
                             .payload
@@ -522,6 +528,9 @@ impl AgentRuntimePlugin {
                     let rt = Arc::clone(&h);
                     let api = api.clone();
                     Box::pin(async move {
+                        if env.payload.get("team_control").is_some() {
+                            return team::control(&rt, &api, &env).await;
+                        }
                         let authorize = || {
                             api.check_principal_permission(
                                 &env.to_principal(),
@@ -599,11 +608,16 @@ impl AgentRuntimePlugin {
         }
         {
             let h = Arc::clone(&self.harness);
+            let api = host.clone();
             register(
                 TOPIC_AGENT_SUBAGENT_CANCEL,
                 Arc::new(move |env| {
                     let rt = Arc::clone(&h);
+                    let api = api.clone();
                     Box::pin(async move {
+                        if env.payload.get("team_control").is_some() {
+                            return team::control(&rt, &api, &env).await;
+                        }
                         let sid = env
                             .payload
                             .get("session_id")

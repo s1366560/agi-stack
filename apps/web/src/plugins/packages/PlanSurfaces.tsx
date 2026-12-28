@@ -41,6 +41,9 @@ export function planSurfaces(component:unknown,onLabels:(input:unknown)=>void) {
       if (method === 'select' && role === 'mode' && (args[0] === 'execute' || args[0] === 'plan')) {
         return onChangeExecutionMode?.(args[0]);
       }
+      if (method === 'editFeedback' && (role === 'review' || role === 'tab') &&
+          snapshot?.plan?.status === 'pending_approval' && args[0] === snapshot.plan.version &&
+          typeof args[1] === 'string') return channel.call(method,...args);
       if (method === 'approve' && ((role !== 'tab' && role !== 'review' && role !== 'todos') ||
           args[1] !== snapshot!.plan?.version || typeof args[0] !== 'boolean')) return;
       if (['approve','changeMode','refreshPlanAndMode','refreshTodos','verifyMode'].includes(method)) {
@@ -64,6 +67,8 @@ export function planSurfaces(component:unknown,onLabels:(input:unknown)=>void) {
       };
     },[channel]);
     return useMemo(()=>actions && snapshot ? {
+      planGate:snapshot.plan ? {session:snapshot.plan.session_id,version:snapshot.plan.version,state:snapshot.plan.status,
+        approved:snapshot.plan.receipt?.approve,dispatch:snapshot.plan.receipt?.status,operation:snapshot.plan.receipt?.operation_id}:undefined,
       ...actions,mode:snapshot.mode,pendingApproval:snapshot.plan?.status === 'pending_approval',todoCount:snapshot.todos.length,
     } : undefined,[actions,snapshot]);
   }

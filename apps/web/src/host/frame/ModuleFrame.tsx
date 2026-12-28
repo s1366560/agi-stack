@@ -5,7 +5,7 @@ import { useTheme } from '@/theme/themeRuntime';
 import { useI18n } from '@/i18n/localeRuntime';
 import type { FrameBoot } from './types';
 import { composerHeight, composerPopup, composerSlot } from './composerPopup';
-import { editorGuard, subscribeSelector } from './editorChannel';
+import { editorGuard, subscribeSelector, invalidateChatBinding } from './editorChannel';
 import { endpoint, type FrameChannel } from './channel';
 import { connectFrame } from './bridge';
 
@@ -84,7 +84,10 @@ export function frameComponent(descriptor: Descriptor, incompatible?:()=>void): 
         window.removeEventListener('message',connect);
         const port = event.ports[0];
         const send = (message: unknown) => { if (!signal.aborted) port.postMessage(message); };
-        if (selector) subscribeSelector(sdk,signal,()=>send({type:'invalidateSelector'}));
+        if (selector) subscribeSelector(sdk,signal,()=>{
+          send({type:'invalidateSelector'});
+          invalidateChatBinding('modelChanged');
+        });
         const guard = surface === 'settings' ?
           editorGuard(props.current.registerCloseGuard,signal,()=>t('settings.leave')) : undefined;
         const planController = role === 'controller'

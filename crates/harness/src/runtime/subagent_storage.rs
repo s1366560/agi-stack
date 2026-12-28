@@ -608,6 +608,8 @@ pub(crate) async fn execute_managed_child(
                         expected_tenant: spec.expected_tenant.as_deref(),
                         prompt: &spec.prompt,
                         operation: Some(super::InputFence {
+                            answer_only: false,
+                            follow_up: None,
                             operation_attempt: None,
                             sender: None,
                             admission: None,

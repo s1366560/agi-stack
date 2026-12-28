@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::TenantRole;
-use crate::identity_backend::IdentityBackend;
+use crate::identity_backend::{IdentityBackend, LoginError};
 use crate::secrets::{hash_password, verify_password};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -393,7 +393,7 @@ impl TenantUserStore {
         email: &str,
         password: &str,
         preferred_tenant: Option<&str>,
-    ) -> Result<(UserRecord, String, TenantRole), String> {
+    ) -> Result<(UserRecord, String, TenantRole), LoginError> {
         let conn_arc = match &self.backing {
             IdentityBacking::External(backend) => {
                 return backend.authenticate_user(email, password, preferred_tenant);
@@ -402,11 +402,11 @@ impl TenantUserStore {
         };
         let clean_email = email.trim().to_ascii_lowercase();
         if clean_email.is_empty() || password.is_empty() {
-            return Err("invalid email or password".into());
+            return Err(LoginError::Denied);
         }
 
-        let (user, hash): (UserRecord, String) = {
-            let conn = conn_arc.lock().map_err(|_| "identity db lock poisoned")?;
+        let row = {
+            let conn = conn_arc.lock().map_err(|_| LoginError::Unavailable)?;
             conn.query_row(
                 "SELECT id, email, display_name, created_at_ms, password_hash
                  FROM host_users WHERE email = ?1",
@@ -424,39 +424,32 @@ impl TenantUserStore {
                 },
             )
             .optional()
-            .map_err(|e| format!("lookup user: {e}"))?
-            .ok_or_else(|| "invalid email or password".to_string())?
+            .map_err(|_| LoginError::Unavailable)?
         };
-
+        let Some((user, hash)) = row else {
+            // Unknown accounts still incur a password check's work, outside the lock.
+            let _ = hash_password(password);
+            return Err(LoginError::Denied);
+        };
         if !verify_password(password, &hash) {
-            return Err("invalid email or password".to_string());
+            return Err(LoginError::Denied);
         }
-
-        let conn = conn_arc.lock().map_err(|_| "identity db lock poisoned")?;
-        let membership: Option<(String, String)> = if let Some(tid) = preferred_tenant {
-            conn.query_row(
-                "SELECT tenant_id, role FROM host_memberships
-                 WHERE user_id = ?1 AND tenant_id = ?2",
-                params![user.id, tid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+        let conn = conn_arc.lock().map_err(|_| LoginError::Unavailable)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.id, t.name, m.role FROM host_memberships m
+             JOIN host_tenants t ON t.id = m.tenant_id
+             JOIN host_users u ON u.id = m.user_id
+             WHERE m.user_id = ?1 AND u.password_hash = ?2 ORDER BY t.name, t.id",
             )
-            .optional()
-            .map_err(|e| format!("lookup membership: {e}"))?
-        } else {
-            conn.query_row(
-                "SELECT tenant_id, role FROM host_memberships
-                 WHERE user_id = ?1 ORDER BY created_at_ms ASC LIMIT 1",
-                params![user.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| format!("lookup membership: {e}"))?
-        };
-
-        let (tenant_id, role_str) =
-            membership.ok_or_else(|| "user does not belong to requested tenant".to_string())?;
-        let role = TenantRole::parse(&role_str).unwrap_or(TenantRole::Member);
-        Ok((user, tenant_id, role))
+            .map_err(|_| LoginError::Unavailable)?;
+        let rows = stmt
+            .query_map(params![user.id, hash], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .and_then(|iter| iter.collect::<rusqlite::Result<Vec<_>>>())
+            .map_err(|_| LoginError::Unavailable)?;
+        crate::identity_backend::select_membership(user, preferred_tenant, rows)
     }
 
     pub fn list_users(&self) -> Result<Vec<UserRecord>, String> {

@@ -14,7 +14,7 @@ use agistack_storage_pg::{
 use agistack_vault_auth::secrets::API_KEY_PREFIX;
 use agistack_vault_auth::{
     hash_password, mint_api_key, mint_device_token, sha256_hex, verify_password, ApiKeySummary,
-    IdentityBackend, MintedApiKey, TenantMembershipRecord, TenantRecord, TenantRole,
+    IdentityBackend, LoginError, MintedApiKey, TenantMembershipRecord, TenantRecord, TenantRole,
     TenantUserStore, UserRecord, VerifiedApiKey, DEVICE_TOKEN_PREFIX,
 };
 
@@ -252,50 +252,28 @@ impl IdentityBackend for PgIdentityBackend {
         email: &str,
         password: &str,
         preferred_tenant: Option<&str>,
-    ) -> Result<(UserRecord, String, TenantRole), String> {
+    ) -> Result<(UserRecord, String, TenantRole), LoginError> {
         let clean_email = email.trim().to_ascii_lowercase();
         if clean_email.is_empty() || password.is_empty() {
-            return Err("invalid email or password".into());
+            return Err(LoginError::Denied);
         }
         let store = self.store.clone();
-        let email_lookup = clean_email.clone();
-        let user_opt = block_on_cloud_io(async move {
-            store
-                .get_user_by_email(&email_lookup)
-                .await
-                .map_err(|e| e.to_string())
-        })?;
-        let user = user_opt
-            .filter(|u| u.is_active)
-            .ok_or_else(|| "invalid email or password".to_string())?;
-
+        let row = block_on_cloud_io(store.get_user_by_email(&clean_email))
+            .map_err(|_| LoginError::Unavailable)?;
+        let Some(user) = row.filter(|u| u.is_active) else {
+            let _ = hash_password(password);
+            return Err(LoginError::Denied);
+        };
         if !verify_password(password, &user.password_hash) {
-            return Err("invalid email or password".to_string());
+            return Err(LoginError::Denied);
         }
-
-        let user_id = user.id.clone();
-        let preferred = preferred_tenant.map(|t| t.trim().to_ascii_lowercase());
-        let store = self.store.clone();
-        let membership: Option<(String, String)> = block_on_cloud_io(async move {
-            if let Some(tid) = preferred {
-                let role = store
-                    .get_membership_role(&tid, &user_id)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok::<_, String>(role.map(|r| (tid, r)))
-            } else {
-                let rows = store
-                    .list_memberships_for_user(&user_id)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok::<_, String>(rows.into_iter().next().map(|m| (m.tenant_id, m.role)))
-            }
-        })?;
-
-        let (tenant_id, role_str) =
-            membership.ok_or_else(|| "user does not belong to requested tenant".to_string())?;
-        let role = TenantRole::parse(&role_str).unwrap_or(TenantRole::Member);
-        Ok((map_user(user), tenant_id, role))
+        let memberships = block_on_cloud_io(store.login_memberships(&user.id, &user.password_hash))
+            .map_err(|_| LoginError::Unavailable)?;
+        agistack_vault_auth::identity_backend::select_membership(
+            map_user(user),
+            preferred_tenant,
+            memberships,
+        )
     }
 
     fn list_users(&self) -> Result<Vec<UserRecord>, String> {

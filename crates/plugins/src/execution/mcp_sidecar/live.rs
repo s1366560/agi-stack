@@ -9,6 +9,8 @@ const DISCONNECT: &str = "mcp.server.disconnect";
 
 #[derive(Default)]
 struct Connection {
+    program_status: Option<status::SidecarProgramDto>,
+    active_args: Option<Value>,
     cleanup_registered: bool,
     error: Option<&'static str>,
     // Only a confirmed empty catalog or an already spawned peer closing
@@ -46,6 +48,7 @@ impl PublishedSidecars {
                     .filter(|prior| {
                         prior.offline
                             && prior.error == current.error
+                            && prior.active_args == current.active_args
                             && prior.workspace == current.workspace
                             && prior.workspace_provider == current.workspace_provider
                     });
@@ -109,7 +112,7 @@ impl LiveSidecar {
         // Compare the effective invocation after settings expansion. A signed
         // program has a new private pathname and digest for every release.
         let target = |server: &Self| {
-            let mut config = server.resolved.config.clone();
+            let (mut config, _) = server.invocation();
             if let Some(object) = config.as_object_mut() {
                 object.remove("program_sha256");
                 object.remove("command");
@@ -117,6 +120,31 @@ impl LiveSidecar {
             config
         };
         target(self) == target(old)
+    }
+
+    // The signed program, environment and working directory are never selected by the form.
+    // Re-expand only declared argument bindings from the current settings cell.
+    fn binding(&self) -> Option<&Value> {
+        self.host.manifest().runtime.mcp_servers.iter().find(|raw| {
+            raw["name"] == self.lease.name
+                && raw["workspace_snapshot"] == true
+                && raw["program"].is_string()
+                && raw["args_from_settings"].is_array()
+        })
+    }
+
+    fn invocation(&self) -> (Value, bool) {
+        let mut config = self.resolved.config.clone();
+        if let Some(raw) = self.binding() {
+            let Some(next) =
+                resolve_mcp_server_config(raw, &self.lease.plugin_id, &self.host.settings_get())
+            else {
+                return (config, true);
+            };
+            config["args"] = next.config["args"].clone();
+            return (config, next.override_denied);
+        }
+        (config, self.resolved.override_denied)
     }
 
     pub(super) async fn mount(
@@ -138,6 +166,21 @@ impl LiveSidecar {
             resolved,
             state: Default::default(),
         });
+        if this.binding().is_some() {
+            let weak = Arc::downgrade(&this);
+            let runtime = tokio::runtime::Handle::current();
+            host.on_settings_change(move |_| {
+                if let Some(server) = weak.upgrade() {
+                    runtime.spawn(async move {
+                        if server.host.effects().state() == agistack_runtime::EffectState::Active
+                            && !server.host.has_published_replacement()
+                        {
+                            server.refresh(true, false).await;
+                        }
+                    });
+                }
+            });
+        }
         if scoped {
             for topic in [
                 "workspace.switched",
@@ -179,12 +222,29 @@ impl LiveSidecar {
     async fn refresh(&self, scoped: bool, replacing: bool) {
         let mut state = self.state.lock().await;
         state.offline = false;
+        state.program_status = None;
         let system = PrincipalContext::system();
-        let mut config = self.resolved.config.clone();
+        let (mut config, denied) = self.invocation();
         let host = &self.host;
-        if self.resolved.override_denied {
-            state.error = Some("program_override_denied");
+        if denied {
+            self.invalidate(&mut state, "program_override_denied").await;
             return;
+        }
+        if self.binding().is_some() {
+            let args = &config["args"];
+            if state
+                .active_args
+                .as_ref()
+                .is_some_and(|previous| previous != args)
+            {
+                // Changing arguments must never retarget a live lease. Retire it first, even if
+                // the new executable is unavailable, so the old server cannot answer by mistake.
+                self.invalidate(&mut state, "reconnecting").await;
+                if state.error == Some("disconnect_denied") {
+                    return;
+                }
+            }
+            state.active_args = Some(args.clone());
         }
         state.workspace = None;
         state.workspace_provider = None;
@@ -232,6 +292,10 @@ impl LiveSidecar {
         // A no-tools response is a successful RPC. Its disposal hook stays
         // registered even if we invalidate the catalog until the next snapshot.
         state.cleanup_registered |= reply.is_ok();
+        state.program_status = reply
+            .as_ref()
+            .ok()
+            .and_then(|r| status::SidecarProgramDto::parse(&r["program_status"]));
         state.error = match reply {
             Ok(reply) if reply["connected"] == true && reply["tool_count"].is_u64() => {
                 (reply["tool_count"] == 0).then_some("no_tools")
@@ -275,9 +339,72 @@ impl LiveSidecar {
         }
     }
 
-    pub(super) async fn status(&self, principal: &PrincipalContext) -> Value {
+    /// Forward only the mounted lease. Never accept a peer name, an actor or
+    /// an execution identity from the renderer. The owner validates the command.
+    pub(super) fn register_control(self: &Arc<Self>) -> RuntimeResult<()> {
+        for route in self
+            .host
+            .manifest()
+            .routes
+            .iter()
+            .filter(|r| r.path == "/automation")
+        {
+            let write = route.method == "POST";
+            let server = self.clone();
+            self.host.routes_register(
+                &route.method,
+                &route.path,
+                route_handler(move |req| {
+                    let server = server.clone();
+                    async move {
+                        let command = if write {
+                            let Ok(body @ Value::Object(_)) = req.json_value() else {
+                                return PluginHttpResponse::error(400, "INVALID_OPERATION");
+                            };
+                            body
+                        } else {
+                            Value::Null
+                        };
+                        let payload = json!({"lease":server.lease,"command":command});
+                        match server
+                            .host
+                            .events_request(&req.principal, "mcp.server.automation", payload)
+                            .await
+                        {
+                            Ok(data) => PluginHttpResponse::ok_json(&data)
+                                .with_header("Cache-Control", "no-store"),
+                            Err(agistack_runtime::RuntimeError::PermissionDenied { .. }) => {
+                                PluginHttpResponse::error(403, "CONTROL_DENIED")
+                            }
+                            Err(agistack_runtime::RuntimeError::Other(code))
+                                if code == "STALE_TARGET" =>
+                            {
+                                PluginHttpResponse::error(409, "STALE_TARGET")
+                            }
+                            Err(_) => PluginHttpResponse::error(503, "CONTROL_UNAVAILABLE"),
+                        }
+                    }
+                }),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn status(&self, principal: &PrincipalContext) -> status::SidecarServerDto {
         let state = self.state.lock().await;
         let mut error = state.error;
+        // Settings notifications are asynchronous. Avoid reporting the last invocation as current
+        // in the brief interval between committing the form and the reconnect acquiring this lock.
+        if self.binding().is_some() {
+            let (config, denied) = self.invocation();
+            if denied {
+                error = Some("program_override_denied");
+            } else if state.active_args.as_ref() != Some(&config["args"])
+                && error != Some("disconnect_denied")
+            {
+                error = Some("reconnecting");
+            }
+        }
         let mut tool_count = 0;
         if error.is_none() {
             match self
@@ -292,15 +419,31 @@ impl LiveSidecar {
                 Err(_) => error = Some("status_unavailable"),
             }
         }
-        json!({
-            "name": self.lease.name,
-            "command": self.resolved.command.as_deref().and_then(|p| std::path::Path::new(p).file_name()).and_then(|s| s.to_str()),
-            "connected": error.is_none(),
-            "error": error,
-            "retryable": error.is_some() && error != Some("permission_denied"),
-            "tool_count": tool_count,
-            "workspace_revision": state.workspace.as_ref().map(|(_, revision)| revision),
-            "program_sha256": self.resolved.config.get("program_sha256"),
-        })
+        status::SidecarServerDto {
+            name: self.lease.name.clone(),
+            command: self
+                .resolved
+                .command
+                .as_deref()
+                .and_then(|p| std::path::Path::new(p).file_name())
+                .and_then(|s| s.to_str())
+                .map(str::to_owned),
+            connected: error.is_none(),
+            error,
+            retryable: error.is_some() && error != Some("permission_denied"),
+            tool_count: u32::try_from(tool_count).unwrap_or(u32::MAX),
+            workspace_revision: state.workspace.as_ref().map(|(_, revision)| *revision),
+            program_sha256: self
+                .resolved
+                .config
+                .get("program_sha256")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            program_status: if matches!(error, Some("reconnecting" | "program_override_denied")) {
+                None
+            } else {
+                state.program_status.clone()
+            },
+        }
     }
 }

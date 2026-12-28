@@ -7,8 +7,6 @@ pub fn manifest() -> agistack_plugin_sdk::PluginManifestV2 {
 #[cfg(feature = "in-host")]
 mod plugin;
 #[cfg(feature = "in-host")]
-mod plugin_runs;
-#[cfg(feature = "in-host")]
 pub use plugin::*;
 
 #[cfg(feature = "in-host")]

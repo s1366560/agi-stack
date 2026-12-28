@@ -64,3 +64,12 @@
   gap: 12px;
   font-size: 13px;
 }
+
+.host-login label[hidden] { display: none; }
+.host-login label, .host-login select, .host-login input { min-width: 0; }
+.host-login select { width: 100%; min-height: 38px; }
+.host-login .host-account { justify-self: start; color: var(--text-secondary); }
+.host-login .host-account[aria-expanded="true"] svg { transform: rotate(180deg); }
+.host-login .host-organization label { margin-top: 10px; }
+.host-login .host-organization small { text-align: start; }
+.host-login [role="alert"].host-online { color: var(--text-secondary); }

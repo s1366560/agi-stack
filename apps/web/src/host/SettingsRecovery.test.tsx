@@ -119,3 +119,73 @@ describe('versioned settings recovery', () => {
     expect(localStorage.getItem('demo.settings')).toBeNull();
   });
 });
+
+it('shows the original and requested file access before widening it, never on restriction', async () => {
+  const schema = {properties:{ mode: {type:'string',enum:['limited','full']}}};
+  const uiSchema = {mode: { label:'File access', confirm_value:'full', confirm_help:'Processes can write outside the workspace.',
+    option_labels:{limited:'Workspace only', full:'Full access'} }};
+  const onSave = vi.fn(async (_id:string, config: Record<string,unknown>) => ({
+    plugin_id:initial.pluginId, config, revision:2, patchRevision:9,
+  }));
+  render(<SchemaSettingsRenderer {...initial} schema={schema} uiSchema={uiSchema} value={{mode:'limited'}} onSave={onSave} />);
+  const input = screen.getByRole('combobox',{name:'File access'});
+  const save = screen.getByRole('button',{name:'Save Settings'});
+  fireEvent.change(input,{target:{value:'full'}});
+  fireEvent.click(save);
+  expect(screen.getByRole('dialog')).toHaveTextContent(/Workspace only.*Full access.*outside the workspace/);
+  expect(screen.getByText('Cancel')).toHaveFocus();
+  fireEvent.keyDown(screen.getByRole('dialog'),{key:'Escape'});
+  expect(onSave).not.toHaveBeenCalled();
+  fireEvent.click(save);
+  fireEvent.click(screen.getByText('Confirm'));
+  await waitFor(()=>expect(save).toBeDisabled());
+  expect(onSave).toHaveBeenCalledOnce();
+  expect(input).toHaveDisplayValue('Full access');
+  fireEvent.change(input,{target:{value:'limited'}});
+  fireEvent.click(save);
+  await waitFor(()=>expect(onSave).toHaveBeenCalledTimes(2));
+  expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+it('restores only permitted ordinary fields and never applies a draft after a server change', async()=>{
+  const {recoveryStore} = await import('./useRecoveryStore');
+  const store=recoveryStore('authorized',initial.pluginId,'form:settings');
+  const drafts={open:()=>store};
+  const onSave=vi.fn();
+  const view=render(<SchemaSettingsRenderer {...initial} drafts={drafts} onSave={onSave}/>);
+  fireEvent.change(screen.getByLabelText('label'),{target:{value:'resume'}});
+  fireEvent.change(screen.getByLabelText('api_key'),{target:{value:'excluded'}});
+  await waitFor(async()=>expect((await store.load()).draft).toContain('resume'));
+  expect((await store.load()).draft).not.toContain('excluded');
+  view.unmount();
+  const same=render(<SchemaSettingsRenderer {...initial} drafts={drafts} onSave={onSave}/>);
+  expect(await screen.findByDisplayValue('resume')).toBeInTheDocument();
+  expect(screen.getByLabelText('api_key')).not.toHaveValue('excluded');
+  same.unmount();
+  render(<SchemaSettingsRenderer {...initial} revision={2} drafts={drafts} onSave={onSave}/>);
+  expect(await screen.findByRole('alert')).toBeInTheDocument();
+  expect(screen.getByRole('button',{name:'Save Settings'})).toBeDisabled();
+  expect(onSave).not.toHaveBeenCalled();
+});
+
+it('only asks for a container image when needed and keeps unsaved input across switches', () => {
+  const save = vi.fn();
+  render(<SchemaSettingsRenderer {...initial} onSave={save} scope="tenant"
+    focusTarget={{viewId: initial.pluginId, tab:'', params:{field:'image'}}}
+    schema={{ properties: {
+      backend: { type: 'string', title: 'Backend', enum: ['local', 'docker'] },
+      image: { type: 'string', title: 'Image' },
+    } }} uiSchema={{ image: { visible_when: { field: 'backend', equals: 'docker' } } }}
+    value={{ backend: 'local', image: 'original' }} />);
+  expect(screen.queryByLabelText('Image')).toBeNull();
+  expect(screen.getByLabelText('Backend')).toHaveFocus();
+  expect(screen.getByText('Choose docker under Backend to see Image.')).toBeVisible();
+  const choose = (value: string) => fireEvent.change(screen.getByLabelText('Backend'), { target: {value} });
+  choose('docker');
+  fireEvent.change(screen.getByLabelText('Image'), { target: {value: 'next'} });
+  choose('local');
+  expect(screen.queryByLabelText('Image')).toBeNull();
+  choose('docker');
+  expect(screen.getByLabelText('Image')).toHaveValue('next');
+  expect(save).not.toHaveBeenCalled();
+});

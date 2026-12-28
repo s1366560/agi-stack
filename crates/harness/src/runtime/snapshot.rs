@@ -133,6 +133,24 @@ impl HarnessRuntime {
         self.persistence.session_project_id()
     }
 
+    /// Estimate only the active surface, including image and tool costs. This
+    /// read is separate from O(tail) projection refreshes. Never create an actor
+    /// to inspect a cold session or wait behind an in-progress turn.
+    pub async fn context_tokens(&self, session_id: &str, owner: &str) -> CoreResult<u64> {
+        use agistack_core::agent::compaction_seam::{CharEstimateTokenMeter, TokenMeterPort};
+        let header = self.verify_session_tenant(session_id, owner).await?;
+        let mut log = self.load_session(session_id).await?;
+        let current = self.verify_session_tenant(session_id, owner).await?;
+        if current.created_at_ms != header.created_at_ms || !current.visibility.is_public() {
+            return Err(CoreError::Storage("session changed".into()));
+        }
+        let messages = log.derive_messages();
+        Ok(match self.actors.get_existing(session_id).await {
+            Some(slot) => slot.token_meter.estimate_messages(&messages),
+            None => CharEstimateTokenMeter.estimate_messages(&messages),
+        })
+    }
+
     pub async fn load_session(&self, session_id: &str) -> CoreResult<SessionLog> {
         let events = self.persistence.load_events(session_id).await?;
         let inherited = self
