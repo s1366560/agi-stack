@@ -640,5 +640,56 @@ describe('ask_user pure UI display-state convergence across dual orderings and t
       }),
     });
     expect(client.getState().sessionStatusById[sidLag]).toBe('idle');
+
+    // Codex P2 5069508560: independent history/snapshot reads where cached history only
+    // contains settled Turn-1 events (seq 0..3) while a strictly newer Turn-2 snapshot
+    // (event_count: 7, current_turn: 2) explicitly lists reused pending call_0 MUST NOT
+    // prune Turn-2's live approval or resolving state on projection/hydration or Turn-1 replay.
+    const sidSnapAhead = 'sess-snapshot-ahead-reused-call';
+    const snapAheadApproval: PendingApprovalDto = { ...turn2Approval, session_id: sidSnapAhead };
+    const turn2SnapAhead = makeSnapshot({
+      session_id: sidSnapAhead,
+      event_count: 7,
+      current_turn: 2,
+      pending_hitl_calls: ['call_0'],
+      last_turn_end_reason: 'awaiting_human',
+    });
+    const turn1SettledEvents: SessionEventDto[] = [
+      { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+      { seq: 1, timestamp_ms: 11, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'call_0', name: 'read', raw_arguments: '{}' } } },
+      { seq: 2, timestamp_ms: 12, event_type: 'tool_result', text: 'ok', payload: { type: 'tool_result', data: { turn: 1, step: 1, call_id: 'call_0', is_error: false, content: [{ kind: 'text', text: 'ok' }] } } },
+      { seq: 3, timestamp_ms: 13, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'completed' } } },
+    ];
+    client.getState().setApprovals(sidSnapAhead, [snapAheadApproval]);
+    client.getState().hydrateSession(sidSnapAhead, turn1SettledEvents, turn2SnapAhead);
+    client.getState().ingestWireFrame({
+      wire: 'projection',
+      session_id: sidSnapAhead,
+      snapshot: turn2SnapAhead,
+    });
+    expect(client.getState().approvalsBySession[sidSnapAhead]?.map((a) => a.call_id)).toEqual(['call_0']);
+    expect(client.getState().sessionStatusById[sidSnapAhead]).toBe('awaiting_approval');
+
+    // Resolving Turn-2's call_0 while cached history still ends at Turn 1 must also stay intact.
+    client.getState().markApprovalResolving(sidSnapAhead, 'call_0', 'bash', 'approve_once');
+    client.getState().ingestWireFrame({
+      wire: 'projection',
+      session_id: sidSnapAhead,
+      snapshot: turn2SnapAhead,
+    });
+    expect(client.getState().resolvingApprovalsBySession[sidSnapAhead]?.['call_0']).toBeDefined();
+
+    // And WS replay of Turn-1 tool_result/turn_end before Turn-2 tool_call arrives must not prune.
+    const sidReplayBeforeTurn2 = 'sess-replay-before-turn2-call';
+    client.getState().setApprovals(sidReplayBeforeTurn2, [{ ...turn2Approval, session_id: sidReplayBeforeTurn2 }]);
+    client.getState().ingestWireFrame({
+      wire: 'projection',
+      session_id: sidReplayBeforeTurn2,
+      snapshot: { ...turn2SnapAhead, session_id: sidReplayBeforeTurn2 },
+    });
+    for (const ev of turn1SettledEvents) {
+      client.getState().ingestWireFrame({ wire: 'session_event', session_id: sidReplayBeforeTurn2, event: ev });
+    }
+    expect(client.getState().approvalsBySession[sidReplayBeforeTurn2]?.map((a) => a.call_id)).toEqual(['call_0']);
   });
 });

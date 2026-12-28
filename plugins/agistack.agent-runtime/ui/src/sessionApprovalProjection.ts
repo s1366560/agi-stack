@@ -110,6 +110,53 @@ export function isSnapshotBehindEvents(
   return false;
 }
 
+/**
+ * True when `snapshot` is strictly ahead of cached `events` (for example, when
+ * independent history/snapshot reads or a newer projection arrive before Turn-2 events).
+ */
+export function isSnapshotAheadOfEvents(
+  snapshot: SessionSnapshotDto | undefined,
+  events: readonly SessionEventDto[],
+  hasMoreEvents = false,
+): boolean {
+  if (!snapshot || isSnapshotBehindEvents(snapshot, events, hasMoreEvents)) {
+    return false;
+  }
+  if (events.length === 0) return snapshot.event_count > 0;
+  let maxTurn = 0;
+  for (const ev of events) {
+    const turn = eventTurnNumber(ev);
+    if (turn > maxTurn) maxTurn = turn;
+  }
+  if (maxTurn > 0 && snapshot.current_turn > maxTurn) return true;
+  const firstSeq = events[0].seq;
+  const lastSeq = events[events.length - 1].seq;
+  const coveredCount =
+    firstSeq === 0 || hasMoreEvents ? lastSeq + 1 : Math.max(lastSeq, events.length);
+  return snapshot.event_count > coveredCount;
+}
+
+/**
+ * True when cached `events` settle `callId` and no strictly newer `snapshot`
+ * explicitly re-declares `callId` as pending (e.g., reused `call_0` in a newer turn
+ * whose `tool_call` event is not yet cached).
+ */
+export function isApprovalSettledAgainstSnapshot(
+  snapshot: SessionSnapshotDto | undefined,
+  events: readonly SessionEventDto[],
+  callId: string,
+  hasMoreEvents = false,
+): boolean {
+  if (
+    snapshot &&
+    snapshot.pending_hitl_calls.includes(callId) &&
+    isSnapshotAheadOfEvents(snapshot, events, hasMoreEvents)
+  ) {
+    return false;
+  }
+  return isApprovalSettledInEvents(events, callId);
+}
+
 /** Immutably updates `resolvingApprovalsBySession[sessionId]` without churn. */
 export function applySessionResolving(
   map: Record<string, Record<string, ResolvingApproval>>,
@@ -143,19 +190,24 @@ export function pruneResolvingForSessionEvent(
   curResolving: Record<string, ResolvingApproval> | undefined,
   event: SessionEventDto,
   events: readonly SessionEventDto[] = [],
+  snapshot?: SessionSnapshotDto,
+  hasMoreEvents = false,
 ): Record<string, ResolvingApproval> | undefined {
   if (!curResolving) return undefined;
   const settledCallId = extractSettledApprovalCallId(event);
   if (
     settledCallId &&
     settledCallId in curResolving &&
-    (events.length === 0 || isApprovalSettledInEvents(events, settledCallId))
+    (events.length === 0 ||
+      isApprovalSettledAgainstSnapshot(snapshot, events, settledCallId, hasMoreEvents))
   ) {
     const next = { ...curResolving };
     delete next[settledCallId];
     return Object.keys(next).length > 0 ? next : undefined;
   }
-  const isLatestEvent = events.length === 0 || event.seq >= events[events.length - 1].seq;
+  const isLatestEvent =
+    (events.length === 0 || event.seq >= events[events.length - 1].seq) &&
+    !isSnapshotAheadOfEvents(snapshot, events, hasMoreEvents);
   const evType = event.event_type;
   if (
     isLatestEvent &&
@@ -193,8 +245,9 @@ export function pruneResolvingForSnapshot(
   },
 ): Record<string, ResolvingApproval> | undefined {
   if (!curResolving) return undefined;
+  const hasMoreEvents = opts?.hasMoreEvents ?? false;
   const authoritative =
-    Boolean(snapshot) && !isSnapshotBehindEvents(snapshot, events, opts?.hasMoreEvents ?? false);
+    Boolean(snapshot) && !isSnapshotBehindEvents(snapshot, events, hasMoreEvents);
   const liveIds = opts?.liveApprovals
     ? new Set(opts.liveApprovals.map((ap) => ap.call_id))
     : null;
@@ -202,7 +255,7 @@ export function pruneResolvingForSnapshot(
   const nextForSession: Record<string, ResolvingApproval> = {};
 
   for (const [cid, rec] of Object.entries(curResolving)) {
-    let settled = isApprovalSettledInEvents(events, cid);
+    let settled = isApprovalSettledAgainstSnapshot(snapshot, events, cid, hasMoreEvents);
     if (!settled && authoritative && snapshot) {
       const stillPendingInSnap = snapshot.pending_hitl_calls.includes(cid);
       const stillPendingInLive = liveIds ? liveIds.has(cid) : false;
@@ -236,18 +289,27 @@ export function pruneApprovalsForSessionEvent(
   curApprovals: PendingApprovalDto[] | undefined,
   event: SessionEventDto,
   events: readonly SessionEventDto[],
+  snapshot?: SessionSnapshotDto,
+  hasMoreEvents = false,
 ): PendingApprovalDto[] | undefined {
   if (!curApprovals || curApprovals.length === 0) return curApprovals;
   const settledCallId = extractSettledApprovalCallId(event);
-  if (settledCallId && isApprovalSettledInEvents(events, settledCallId)) {
+  if (
+    settledCallId &&
+    isApprovalSettledAgainstSnapshot(snapshot, events, settledCallId, hasMoreEvents)
+  ) {
     const filtered = curApprovals.filter((ap) => ap.call_id !== settledCallId);
     return filtered.length === curApprovals.length ? curApprovals : filtered;
   }
   if (isTerminalTurnEndEvent(event)) {
-    const isLatestEvent = events.length === 0 || event.seq >= events[events.length - 1].seq;
+    const isLatestEvent =
+      (events.length === 0 || event.seq >= events[events.length - 1].seq) &&
+      !isSnapshotAheadOfEvents(snapshot, events, hasMoreEvents);
     const endTurn = eventTurnNumber(event);
     const filtered = curApprovals.filter((ap) => {
-      if (isApprovalSettledInEvents(events, ap.call_id)) return false;
+      if (isApprovalSettledAgainstSnapshot(snapshot, events, ap.call_id, hasMoreEvents)) {
+        return false;
+      }
       if (!isLatestEvent) return true;
       if (endTurn <= 0) return false;
       for (let i = events.length - 1; i >= 0; i -= 1) {
@@ -282,7 +344,9 @@ export function pruneApprovalsForSnapshot(
     authoritative && snapshot !== undefined && snapshot.pending_hitl_calls.length > 0;
 
   const filtered = curApprovals.filter((ap) => {
-    if (isApprovalSettledInEvents(events, ap.call_id)) return false;
+    if (isApprovalSettledAgainstSnapshot(snapshot, events, ap.call_id, hasMoreEvents)) {
+      return false;
+    }
     if ((isTerminal || hasExplicitPendingSet) && snapshot) {
       return snapshot.pending_hitl_calls.includes(ap.call_id);
     }
@@ -298,17 +362,31 @@ export function reconcileEventApprovals(
   sessionId: string,
   event: SessionEventDto,
   events: readonly SessionEventDto[],
+  snapshot?: SessionSnapshotDto,
+  hasMoreEvents = false,
 ) {
   return {
     approvalsBySession: applySessionApprovals(
       approvalsBySession,
       sessionId,
-      pruneApprovalsForSessionEvent(approvalsBySession[sessionId], event, events),
+      pruneApprovalsForSessionEvent(
+        approvalsBySession[sessionId],
+        event,
+        events,
+        snapshot,
+        hasMoreEvents,
+      ),
     ),
     resolvingApprovalsBySession: applySessionResolving(
       resolvingBySession,
       sessionId,
-      pruneResolvingForSessionEvent(resolvingBySession[sessionId], event, events),
+      pruneResolvingForSessionEvent(
+        resolvingBySession[sessionId],
+        event,
+        events,
+        snapshot,
+        hasMoreEvents,
+      ),
     ),
   };
 }

@@ -32,7 +32,7 @@ import { DeliveryNotice } from './DeliveryNotice';
 import { download } from './media';
 import { useI18n } from '@agistack/plugin-ui-sdk';
 import { translateLocal } from './locale';
-import { isApprovalSettledInEvents, isSnapshotBehindEvents } from './sessionApprovalProjection';
+import { isApprovalSettledAgainstSnapshot, isSnapshotBehindEvents } from './sessionApprovalProjection';
 import {
   sessionPreset,
   useSessionStore,
@@ -204,9 +204,9 @@ export function ChatWorkbench({
   const unresolvedHitlCalls = useMemo(
     () =>
       (snapshot?.pending_hitl_calls ?? []).filter(
-        (cid) => !resolvingIds.has(cid) && !isApprovalSettledInEvents(events, cid),
+        (cid) => !resolvingIds.has(cid) && !isApprovalSettledAgainstSnapshot(snapshot, events, cid, hasMoreEvents),
       ),
-    [events, resolvingIds, snapshot?.pending_hitl_calls],
+    [events, hasMoreEvents, resolvingIds, snapshot],
   );
   const hasResolvingApprovals = resolvingIds.size > 0;
   const turnPendingInputs = useMemo(

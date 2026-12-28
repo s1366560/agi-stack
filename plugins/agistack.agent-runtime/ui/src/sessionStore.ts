@@ -618,8 +618,10 @@ export function createSessionStore(trackGlobalEpoch = false) {
           }
 
           const endReason = String(data.reason ?? '').toLowerCase();
+          const hasMore = Boolean(s.hasMoreEventsBySession[session_id]);
+          const snap = s.snapshotsBySession[session_id];
           const reconciled = reconcileEventApprovals(
-            s.approvalsBySession, s.resolvingApprovalsBySession, session_id, event, nextEvents,
+            s.approvalsBySession, s.resolvingApprovalsBySession, session_id, event, nextEvents, snap, hasMore,
           );
 
           let nextErrors = s.errorsBySession;
@@ -636,11 +638,7 @@ export function createSessionStore(trackGlobalEpoch = false) {
               ? 'awaiting_approval'
               : deriveSessionStatus({
                   approvals: reconciled.approvalsBySession[session_id],
-                  snapshot: authoritativeSnapshot(
-                    s.snapshotsBySession[session_id],
-                    nextEvents,
-                    Boolean(s.hasMoreEventsBySession[session_id]),
-                  ),
+                  snapshot: authoritativeSnapshot(snap, nextEvents, hasMore),
                   streaming: nextStreaming[session_id],
                   error: nextErrors[session_id],
                 });
