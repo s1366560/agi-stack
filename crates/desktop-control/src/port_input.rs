@@ -6,7 +6,7 @@ use std::sync::Arc;
 use agistack_runtime::{DesktopInputRequest, DesktopInputResponse, DesktopLeaseScope};
 use serde_json::json;
 
-use crate::clipboard::{paste_preserving_clipboard, ClipboardRestoreOutcome};
+use crate::clipboard::{ClipboardGuard, ClipboardRestoreOutcome};
 use crate::driver::{
     with_borrowed_cursor_threshold, CursorBorrowResult, CursorPoint, DesktopNativeDriver,
     DriverClipboardAdapter,
@@ -18,7 +18,7 @@ const TYPE_TEXT_CHUNK_CHARS: usize = 16;
 impl DesktopControlPort {
     /// Clipboard-preserving paste under the shared physical input mutex with
     /// pre-lock and in-flight `DesktopEpoch` watching, `WindowOnly` enforcement,
-    /// and unconditional modifier cleanup.
+    /// cancellation-safe clipboard restoration, and unconditional modifier cleanup.
     pub async fn clipboard_paste(
         &self,
         scope: &DesktopLeaseScope,
@@ -33,30 +33,47 @@ impl DesktopControlPort {
         } else {
             vec!["Control".to_string(), "v".to_string()]
         };
+        let staged_clipboard: Arc<std::sync::Mutex<Option<ClipboardGuard>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let cleanup_clipboard = Arc::clone(&staged_clipboard);
+        let restore_outcome: Arc<
+            std::sync::Mutex<Option<Result<ClipboardRestoreOutcome, String>>>,
+        > = Arc::new(std::sync::Mutex::new(None));
+        let cleanup_outcome = Arc::clone(&restore_outcome);
 
-        let (outcome, _epoch) = self
+        let ((), _epoch) = self
             .arbiter
             .run_with_epoch_guard(
                 move |_epoch| {
                     let drv = Arc::clone(&driver);
+                    let staged = Arc::clone(&staged_clipboard);
                     async move {
                         enforce_window_lock_on_driver(drv.as_ref()).await?;
                         let backend = Arc::new(DriverClipboardAdapter::new(Arc::clone(&drv)));
-                        let drv_paste = Arc::clone(&drv);
-                        let (_, outcome) =
-                            paste_preserving_clipboard(backend, &text_owned, || async move {
-                                drv_paste.key_combo(&paste_keys).await
-                            })
-                            .await?;
-                        Ok(outcome)
+                        let guard = ClipboardGuard::begin(backend, &text_owned).await?;
+                        *staged.lock().unwrap_or_else(|e| e.into_inner()) = Some(guard);
+                        drv.key_combo(&paste_keys).await
                     }
                 },
                 move || async move {
                     let _ = driver_release.release_all_modifiers().await;
+                    let pending = cleanup_clipboard
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some(guard) = pending {
+                        let res = guard.restore().await;
+                        *cleanup_outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                    }
                 },
             )
             .await?;
-        Ok(outcome)
+        let restored = restore_outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or(Ok(ClipboardRestoreOutcome::RestoredOriginal))?;
+        Ok(restored)
     }
 
     pub(crate) async fn execute_input_call(

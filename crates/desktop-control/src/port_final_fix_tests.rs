@@ -43,6 +43,8 @@ fn test_scope() -> DesktopLeaseScope {
 struct BridgeDisplayAndUnsupportedDirectInvokeDriver {
     inner: FakeDesktopDriver,
     launched: StdMutex<Vec<(String, Vec<String>)>>,
+    key_combo_entered: Option<Arc<tokio::sync::Notify>>,
+    key_combo_gate: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl BridgeDisplayAndUnsupportedDirectInvokeDriver {
@@ -50,7 +52,19 @@ impl BridgeDisplayAndUnsupportedDirectInvokeDriver {
         Self {
             inner: FakeDesktopDriver::new(),
             launched: StdMutex::new(Vec::new()),
+            key_combo_entered: None,
+            key_combo_gate: None,
         }
+    }
+
+    fn with_key_combo_barrier(
+        mut self,
+        entered: Arc<tokio::sync::Notify>,
+        gate: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        self.key_combo_entered = Some(entered);
+        self.key_combo_gate = Some(gate);
+        self
     }
 
     fn launched_apps(&self) -> Vec<(String, Vec<String>)> {
@@ -104,6 +118,12 @@ impl DesktopNativeDriver for BridgeDisplayAndUnsupportedDirectInvokeDriver {
         self.inner.key_press(key, modifiers).await
     }
     async fn key_combo(&self, keys: &[String]) -> Result<(), String> {
+        if let Some(entered) = &self.key_combo_entered {
+            entered.notify_one();
+        }
+        if let Some(gate) = &self.key_combo_gate {
+            gate.notified().await;
+        }
         self.inner.key_combo(keys).await
     }
     async fn release_all_modifiers(&self) -> Result<(), String> {
@@ -505,4 +525,97 @@ async fn c2_host_event_bridge_forwards_surface_notifications_to_event_bus() {
             && p["epoch"].as_u64().is_some()
     }));
     effects.dispose().await;
+}
+
+#[tokio::test]
+async fn clipboard_paste_restores_clipboard_on_epoch_cancel_and_respects_user_copy() {
+    // Case 1: Epoch bump cancels in-flight key_combo -> original clipboard MUST be restored
+    // before clipboard_paste returns / releases the physical-input lock.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let driver = Arc::new(
+        BridgeDisplayAndUnsupportedDirectInvokeDriver::new()
+            .with_key_combo_barrier(Arc::clone(&entered), Arc::clone(&gate)),
+    );
+    driver
+        .inner
+        .set_clipboard_text(Some("user original secret"));
+    let arbiter = Arc::new(DesktopHardwareArbiter::new());
+    let port = Arc::new(DesktopControlPort::new(
+        Arc::clone(&arbiter),
+        Arc::new(ConsentTokenRegistry::new()),
+        Arc::clone(&driver) as Arc<dyn DesktopNativeDriver>,
+        Arc::new(FakeSurfaceBridge::new()),
+    ));
+
+    let port_task = Arc::clone(&port);
+    let paste_handle = tokio::spawn(async move {
+        port_task
+            .clipboard_paste(&test_scope(), "staged paste payload")
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("clipboard_paste should stage clipboard and enter key_combo");
+    assert_eq!(
+        driver.inner.clipboard_snapshot().text.as_deref(),
+        Some("staged paste payload")
+    );
+
+    arbiter.bump_epoch();
+    let res = tokio::time::timeout(Duration::from_secs(2), paste_handle)
+        .await
+        .expect("cancelled clipboard_paste should exit promptly")
+        .unwrap();
+    assert_eq!(res, Err("aborted_by_epoch_bump".into()));
+    // Acquire the physical-input lock immediately: restoration MUST already be finished.
+    let _lock = arbiter.lock_physical_input().await;
+    assert_eq!(
+        driver.inner.clipboard_snapshot().text.as_deref(),
+        Some("user original secret"),
+        "cancelled clipboard_paste must restore the user's original clipboard before releasing input lock"
+    );
+    drop(_lock);
+
+    // Case 2: User copied new text concurrently before epoch bump -> MUST NOT clobber user's copy.
+    let entered2 = Arc::new(tokio::sync::Notify::new());
+    let gate2 = Arc::new(tokio::sync::Notify::new());
+    let driver2 = Arc::new(
+        BridgeDisplayAndUnsupportedDirectInvokeDriver::new()
+            .with_key_combo_barrier(Arc::clone(&entered2), Arc::clone(&gate2)),
+    );
+    driver2.inner.set_clipboard_text(Some("older original"));
+    let arbiter2 = Arc::new(DesktopHardwareArbiter::new());
+    let port2 = Arc::new(DesktopControlPort::new(
+        Arc::clone(&arbiter2),
+        Arc::new(ConsentTokenRegistry::new()),
+        Arc::clone(&driver2) as Arc<dyn DesktopNativeDriver>,
+        Arc::new(FakeSurfaceBridge::new()),
+    ));
+
+    let port_task2 = Arc::clone(&port2);
+    let paste_handle2 = tokio::spawn(async move {
+        port_task2
+            .clipboard_paste(&test_scope(), "staged paste payload 2")
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered2.notified())
+        .await
+        .expect("second clipboard_paste should enter key_combo");
+    driver2
+        .inner
+        .simulate_user_clipboard_copy("user concurrent copy");
+    arbiter2.bump_epoch();
+    let res2 = tokio::time::timeout(Duration::from_secs(2), paste_handle2)
+        .await
+        .expect("second cancelled clipboard_paste should exit promptly")
+        .unwrap();
+    assert_eq!(res2, Err("aborted_by_epoch_bump".into()));
+    let _lock2 = arbiter2.lock_physical_input().await;
+    assert_eq!(
+        driver2.inner.clipboard_snapshot().text.as_deref(),
+        Some("user concurrent copy"),
+        "cancelled clipboard_paste must never clobber a concurrent user clipboard copy"
+    );
 }

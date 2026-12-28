@@ -48,6 +48,8 @@ mac:
   gatekeeperAssess: false
   entitlements: build/entitlements.mac.plist
   entitlementsInherit: build/entitlements.mac.plist
+  extendInfo:
+    NSMicrophoneUsageDescription: AGI Stack uses the microphone only when you explicitly grant audio capture consent for a desktop voice session.
   artifactName: AGI-Stack-${version}-mac-${arch}.${ext}
   target:
     - dmg

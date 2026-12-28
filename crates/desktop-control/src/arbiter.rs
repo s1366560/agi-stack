@@ -7,7 +7,7 @@
 //! halts queued waiters and in-flight physical input, and invalidates pending
 //! consent tokens.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -21,7 +21,7 @@ pub struct DesktopHardwareArbiter {
     epoch_lock: StdMutex<u64>,
     epoch_tx: watch::Sender<u64>,
     physical_input: Arc<AsyncMutex<()>>,
-    leases: StdMutex<HashMap<String, Vec<DesktopLeaseScope>>>,
+    leases: StdMutex<HashMap<String, BTreeMap<u64, DesktopLeaseScope>>>,
 }
 
 /// Ensures `release_modifiers` always completes BEFORE releasing the shared
@@ -152,22 +152,24 @@ impl DesktopHardwareArbiter {
         Ok((guard, epoch_rx, start_epoch))
     }
 
-    /// Registers a generation-tagged lease scope for the owning plugin.
+    /// Registers or refreshes the active generation-scoped lease entry for the owning plugin.
+    ///
+    /// Tracking one entry per `(plugin_id, generation)` prevents unbounded state
+    /// retention and quadratic scans when long-lived plugins issue frequent calls
+    /// (such as continuous PCM audio playback chunks).
     pub fn register_lease(&self, scope: &DesktopLeaseScope) {
         let mut guard = self.leases.lock().unwrap_or_else(|e| e.into_inner());
-        let entries = guard.entry(scope.plugin_id.clone()).or_default();
-        if !entries.iter().any(|existing| {
-            existing.generation == scope.generation && existing.lease_id == scope.lease_id
-        }) {
-            entries.push(scope.clone());
-        }
+        guard
+            .entry(scope.plugin_id.clone())
+            .or_default()
+            .insert(scope.generation, scope.clone());
     }
 
     /// Releases all leases tagged with `(plugin_id, generation)`.
     pub fn release_generation(&self, plugin_id: &str, generation: u64) {
         let mut guard = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entries) = guard.get_mut(plugin_id) {
-            entries.retain(|scope| scope.generation != generation);
+            entries.remove(&generation);
             if entries.is_empty() {
                 guard.remove(plugin_id);
             }
@@ -183,13 +185,13 @@ impl DesktopHardwareArbiter {
         self.bump_epoch();
     }
 
-    /// Returns all currently active leases recorded for `plugin_id`.
+    /// Returns all currently active generation leases recorded for `plugin_id`.
     pub fn active_leases_for(&self, plugin_id: &str) -> Vec<DesktopLeaseScope> {
         self.leases
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(plugin_id)
-            .cloned()
+            .map(|entries| entries.values().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -632,5 +634,22 @@ mod tests {
                 .await
                 .expect("mutex must unlock once chunked cleanup completes");
         assert!(release_finished.load(AtomicOrdering::SeqCst));
+    }
+
+    #[test]
+    fn arbiter_per_call_leases_stay_bounded_per_generation() {
+        let arbiter = DesktopHardwareArbiter::new();
+        for seq in 0..200u64 {
+            arbiter.register_lease(&DesktopLeaseScope {
+                plugin_id: "agistack.opensky".into(),
+                generation: 1,
+                lease_id: format!("agistack.opensky:1:{seq}"),
+            });
+        }
+        assert_eq!(
+            arbiter.active_leases_for("agistack.opensky").len(),
+            1,
+            "per-call lease registrations within the same generation must stay bounded to 1 entry"
+        );
     }
 }

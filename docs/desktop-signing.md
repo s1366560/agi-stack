@@ -245,24 +245,30 @@ or release workflows.
   - `com.apple.security.cs.disable-library-validation`: Declared in the current packaged
     baseline (used when loading unsigned/third-party native modules or plugins); any tightening
     requires human security approval.
+  - `com.apple.security.device.audio-input`: Required under Hardened Runtime so the isolated
+    desktop capture window can acquire microphone audio after explicit host consent.
 - **App Sandbox network entitlements** (`apps/desktop/build/entitlements.mac.plist`):
   - `com.apple.security.network.client` and `com.apple.security.network.server`: Declared in the
     current baseline plist; they are no-op declarations while `com.apple.security.app-sandbox` is
     absent on Developer ID builds and remain unchanged pending human security review.
-- **macOS TCC `Info.plist` usage descriptions (`mac.extendInfo`)**: None declared. Packaged
-  `electron-builder.yml` intentionally omits `NSCameraUsageDescription`,
-  `NSMicrophoneUsageDescription`, `NSScreenCaptureUsageDescription`, and
-  `NSAppleEventsUsageDescription`. Local macOS CUA (`agistack-cua-helper`, compiled on demand
-  via `make dev-desktop LOCAL_MARKET=1 CUA=1`) is a local development workflow only and is not
-  bundled in packaged Desktop releases.
+- **macOS TCC `Info.plist` usage descriptions (`mac.extendInfo`)**:
+  - `NSMicrophoneUsageDescription`: Declared for explicit user-consented microphone capture inside
+    the isolated desktop capture window (`apps/desktop/electron/captureWindow.ts`).
+  - Packaged `electron-builder.yml` intentionally omits `NSCameraUsageDescription`,
+    `NSScreenCaptureUsageDescription`, and `NSAppleEventsUsageDescription`. Local macOS CUA
+    (`agistack-cua-helper`, compiled on demand via `make dev-desktop LOCAL_MARKET=1 CUA=1`) is a
+    local development workflow only and is not bundled in packaged Desktop releases.
 
 ### 6.2 Electron Renderer & Desktop Shell Boundaries
 
-- **Session permission handlers** (`apps/desktop/electron/main.ts`): Both
+- **Session permission handlers** (`apps/desktop/electron/main.ts` and
+  `apps/desktop/electron/captureWindowSession.ts`): On the main window session, both
   `setPermissionCheckHandler` and `setPermissionRequestHandler` default-deny all web
-  permissions (including OS notifications, camera, microphone, geolocation, and screen capture).
-  The sole permitted permission is `clipboard-sanitized-write`, restricted strictly to the live
-  `mainWindow` main frame on a trusted loopback host origin.
+  permissions (including OS notifications, camera, microphone, geolocation, and screen capture);
+  the sole permitted permission is `clipboard-sanitized-write`, restricted strictly to the live
+  `mainWindow` main frame on a trusted loopback host origin. Microphone capture (`media` /
+  `audioCapture`) is permitted exclusively inside the dedicated isolated `captureWindow` session
+  while a host-consented audio stream is active.
 - **External file opening (`desktop:open-in-app`)**: Opens validated, non-executable files
   inside active authorized workspace roots using the OS default application only
   (`shell.openPath`). Selecting a specific external editor or application via non-empty

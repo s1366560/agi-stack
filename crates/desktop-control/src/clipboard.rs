@@ -35,42 +35,15 @@ pub trait ClipboardBackend: Send + Sync {
     async fn clear_clipboard(&self) -> Result<(), String>;
 }
 
-/// Guard holding a saved clipboard snapshot and its unique UUID v4 ownership marker.
-pub struct ClipboardGuard {
+struct ClipboardGuardState {
     backend: Arc<dyn ClipboardBackend>,
     original: ClipboardSnapshot,
     pasted_text: String,
     marker: String,
 }
 
-impl ClipboardGuard {
-    /// Captures the current clipboard and writes `text_to_paste` with a unique
-    /// UUID ownership marker.
-    pub async fn begin(
-        backend: Arc<dyn ClipboardBackend>,
-        text_to_paste: &str,
-    ) -> Result<Self, String> {
-        let original = backend.read_snapshot().await?;
-        let marker = Uuid::new_v4().to_string();
-        backend
-            .write_with_marker(text_to_paste, Some(&marker))
-            .await?;
-        Ok(Self {
-            backend,
-            original,
-            pasted_text: text_to_paste.to_string(),
-            marker,
-        })
-    }
-
-    /// Returns the UUID v4 ownership marker written for this paste operation.
-    pub fn marker(&self) -> &str {
-        &self.marker
-    }
-
-    /// Restores the original clipboard strictly when the clipboard still holds
-    /// our UUID ownership marker and pasted text.
-    pub async fn restore(self) -> Result<ClipboardRestoreOutcome, String> {
+impl ClipboardGuardState {
+    async fn restore(self) -> Result<ClipboardRestoreOutcome, String> {
         let current = self.backend.read_snapshot().await?;
         let still_ours = current.ownership_marker.as_deref() == Some(self.marker.as_str())
             && current.text.as_deref() == Some(self.pasted_text.as_str());
@@ -92,8 +65,65 @@ impl ClipboardGuard {
     }
 }
 
+/// Guard holding a saved clipboard snapshot and its unique UUID v4 ownership marker.
+pub struct ClipboardGuard {
+    state: Option<ClipboardGuardState>,
+    marker: String,
+}
+
+impl ClipboardGuard {
+    /// Captures the current clipboard and writes `text_to_paste` with a unique
+    /// UUID ownership marker.
+    pub async fn begin(
+        backend: Arc<dyn ClipboardBackend>,
+        text_to_paste: &str,
+    ) -> Result<Self, String> {
+        let original = backend.read_snapshot().await?;
+        let marker = Uuid::new_v4().to_string();
+        backend
+            .write_with_marker(text_to_paste, Some(&marker))
+            .await?;
+        Ok(Self {
+            state: Some(ClipboardGuardState {
+                backend,
+                original,
+                pasted_text: text_to_paste.to_string(),
+                marker: marker.clone(),
+            }),
+            marker,
+        })
+    }
+
+    /// Returns the UUID v4 ownership marker written for this paste operation.
+    pub fn marker(&self) -> &str {
+        &self.marker
+    }
+
+    /// Restores the original clipboard strictly when the clipboard still holds
+    /// our UUID ownership marker and pasted text.
+    pub async fn restore(mut self) -> Result<ClipboardRestoreOutcome, String> {
+        match self.state.take() {
+            Some(state) => state.restore().await,
+            None => Ok(ClipboardRestoreOutcome::RestoredOriginal),
+        }
+    }
+}
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = state.restore().await;
+                });
+            }
+        }
+    }
+}
+
 /// Executes `paste_op` with `text` staged on the clipboard and always runs
-/// ownership-checked clipboard restoration afterward (even if `paste_op` fails).
+/// ownership-checked clipboard restoration afterward (even if `paste_op` fails
+/// or the future is cancelled).
 pub async fn paste_preserving_clipboard<F, Fut, T>(
     backend: Arc<dyn ClipboardBackend>,
     text: &str,
