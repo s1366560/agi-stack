@@ -462,7 +462,7 @@ impl HarnessRuntime {
                 plugin_id:agistack_agent_runtime_contracts::AGENT_RUNTIME_PLUGIN_ID.into(),event_type:"operation.bound.v1".into(),
                 payload:serde_json::json!({"message":message,"turn":turn,"policy":policy_digest,"limit":max_steps,"parent":parent,
                     "operation_attempt":operation_attempt,
-                    "model_binding":model_binding})
+                    "model_binding":model_binding,"preset_id":preset.id})
             },now_ms,None,vec![],"harness-v2",true)?;
             if let Some(i)=resume.as_ref().and_then(|cp|cp.intervention.as_ref()) {
                 i.record(&mut session,turn,now_ms)?;
