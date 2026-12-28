@@ -128,7 +128,13 @@ export function connectFrame({sdk, surface, name, channel, endpoint, props, fail
             record(host) && typeof host.onOpenSettings === 'function') return host.onOpenSettings(a);
         break;
       }
-      case 'indicator': case 'recovery': case 'modal': case 'changes': case 'pickWorkspace': case 'copyDiagnostic':
+      case 'indicator':
+        if (surface === 'views' && sdk.execution) {
+          if (typeof props().pageServices === 'function') return invoke('pageServices',method,args,!!gesture?.(),signal);
+          if (typeof props().publishIndicator === 'function') return invoke('publishIndicator',a,b);
+        }
+        break;
+      case 'recovery': case 'modal': case 'changes': case 'pickWorkspace': case 'copyDiagnostic':
         if (surface === 'views' && sdk.execution) return invoke('pageServices',method,args,!!gesture?.(),signal);
         break;
       case 'ready': return ready?.();
