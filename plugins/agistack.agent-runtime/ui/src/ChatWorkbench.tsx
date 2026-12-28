@@ -33,7 +33,7 @@ import { download } from './media';
 import { useI18n } from '@agistack/plugin-ui-sdk';
 import { translateLocal } from './locale';
 import {
-  collectActiveResolvingIds,
+  filterActiveResolvingApprovals,
   isApprovalSettledAgainstSnapshot,
   isResolvingForApproval,
   isSnapshotBehindEvents,
@@ -186,15 +186,16 @@ export function ChatWorkbench({
   ));
 
   const isStreaming = Boolean(streaming?.active);
-  const resolvingIds = useMemo(
-    () => collectActiveResolvingIds(resolvingApprovals, snapshot, events, hasMoreEvents),
+  const activeResolvingApprovals = useMemo(
+    () => filterActiveResolvingApprovals(resolvingApprovals, snapshot, events, hasMoreEvents),
     [events, hasMoreEvents, resolvingApprovals, snapshot],
   );
+  const resolvingIds = useMemo(() => new Set(Object.keys(activeResolvingApprovals)), [activeResolvingApprovals]);
   const lastEventSeq = events.length > 0 ? events[events.length - 1].seq : -1;
   const askUserUi = useAskUserUiState(
     activeSessionId,
     approvals,
-    resolvingApprovals,
+    activeResolvingApprovals,
     events.length,
     locale,
     onResolveApproval,
@@ -239,9 +240,9 @@ export function ChatWorkbench({
         streaming,
         snapshot,
         turnPendingInputs,
-        resolvingApprovals,
+        activeResolvingApprovals,
       ),
-    [activeSessionId, events, resolvingApprovals, snapshot, streaming, turnPendingInputs],
+    [activeResolvingApprovals, activeSessionId, events, snapshot, streaming, turnPendingInputs],
   );
 
   const toolReviews = useVisibleReviews(reviewInbox, activeSessionId, timelineTurns, routes);
@@ -522,7 +523,7 @@ export function ChatWorkbench({
                 <ApprovalCard
                   key={`${activeSessionId ?? ap.session_id}:${ap.call_id}:${ap.created_at_ms}`}
                   approval={ap}
-                  busy={isResolvingForApproval(ap, resolvingApprovals[ap.call_id], snapshot, events, hasMoreEvents) || (isAsk && askUserUi.isBusy(ap))}
+                  busy={isResolvingForApproval(ap, activeResolvingApprovals[ap.call_id], snapshot, events, hasMoreEvents) || (isAsk && askUserUi.isBusy(ap))}
                   draft={isAsk ? askUserUi.draftFor(ap) : undefined}
                   onDraftChange={isAsk ? (v) => askUserUi.setDraftFor(ap, v) : undefined}
                   feedback={isAsk ? askUserUi.feedbackFor(ap) : undefined}

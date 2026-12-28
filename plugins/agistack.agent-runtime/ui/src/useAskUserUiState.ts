@@ -156,22 +156,28 @@ export function useAskUserUiState(
     [activeSessionId, approvals],
   );
 
-  // Drop retained fallback entries once the exact live instance returns AND no
-  // submission is currently in flight (P1-2).
+  const liveAskCallIds = useMemo(
+    () => new Set(approvals.filter((ap) => ap.kind === 'ask_user').map((ap) => ap.call_id)),
+    [approvals],
+  );
+
+  // Drop retained fallback entries once a live ask_user with the same call_id arrives
+  // (exact instance OR a newer turn reusing call_id) and that retained key is not in flight.
   useEffect(() => {
-    if (!activeSessionId || liveAskKeys.size === 0) return;
+    if (!activeSessionId || liveAskCallIds.size === 0) return;
     setRetained((prev) => {
       let changed = false;
       const next = { ...prev };
-      for (const k of liveAskKeys) {
-        if (k in next && !inflight[k]) {
+      const prefix = `${activeSessionId}:`;
+      for (const [k, ap] of Object.entries(next)) {
+        if (k.startsWith(prefix) && liveAskCallIds.has(ap.call_id) && !inflight[k]) {
           delete next[k];
           changed = true;
         }
       }
       return changed ? next : prev;
     });
-  }, [activeSessionId, inflight, liveAskKeys]);
+  }, [activeSessionId, inflight, liveAskCallIds]);
 
   // Clear standalone receipt notice once session progress or terminal snapshot advances.
   useEffect(() => {
