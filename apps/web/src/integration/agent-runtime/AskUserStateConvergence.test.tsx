@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ChatWorkbench } from '@/integration/views';
 import { useSessionStore } from '@agistack/agent-runtime-ui/testing';
 import type { PendingApprovalDto } from '@agistack/plugin-contracts/generated/PendingApprovalDto';
+import type { SessionEventDto } from '@agistack/plugin-contracts/generated/SessionEventDto';
 import type { SessionSnapshotDto } from '@agistack/plugin-contracts/generated/SessionSnapshotDto';
 
 const makeSnapshot = (sid: string, overrides: Partial<SessionSnapshotDto> = {}): SessionSnapshotDto => ({
@@ -400,5 +401,229 @@ describe('ChatWorkbench ask_user display-state convergence (U1, U2, U3, U6)', ()
     expect(screen.queryByTestId('running-status')).not.toBeInTheDocument();
     expect(useSessionStore.getState().sessionStatusById[sid]).toBe('idle');
     expect(screen.getByRole('textbox', { name: 'Message' })).toBeInTheDocument();
+  });
+
+  it('P2-1 DOM: discontinuous cached history (seq 0..3 + seq 6) preserves Turn-2 pending approval until real Turn-2 completion', async () => {
+    const sid = 'sess-dom-p2-1-gap';
+    const store = useSessionStore.getState();
+    store.setActiveSession(sid);
+    const turn2Snap = makeSnapshot(sid, {
+      event_count: 7,
+      current_turn: 2,
+      pending_hitl_calls: ['call_0'],
+      last_turn_end_reason: 'awaiting_human',
+    });
+    const gappedEvents: SessionEventDto[] = [
+      { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+      { seq: 1, timestamp_ms: 11, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'call_0', name: 'bash', raw_arguments: '{"command":"ls"}' } } },
+      { seq: 2, timestamp_ms: 12, event_type: 'tool_result', text: 'ok', payload: { type: 'tool_result', data: { turn: 1, step: 1, call_id: 'call_0', is_error: false, content: [{ kind: 'text', text: 'ok' }] } } },
+      { seq: 3, timestamp_ms: 13, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'completed' } } },
+      { seq: 6, timestamp_ms: 26, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 2, reason: 'awaiting_human' } } },
+    ];
+    // Even before approvals HTTP loads, unresolvedHitlCalls must keep the pending fallback banner visible
+    store.hydrateSession(sid, gappedEvents, turn2Snap);
+    render(<ChatWorkbench onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} onFork={vi.fn()} />);
+    expect(screen.getByTestId('hitl-fallback-banner')).toBeInTheDocument();
+
+    // Once Turn-2 approval arrives and projection repeats, card stays visible and does not drop
+    act(() => {
+      const s = useSessionStore.getState();
+      s.setApprovals(sid, [{
+        call_id: 'call_0', session_id: sid, tool_name: 'bash', kind: 'tool_approval',
+        reason: 'Confirm Turn-2 command', raw_arguments: '{"command":"pwd"}',
+        options: ['approve_once', 'deny'], created_at_ms: 2000,
+      }]);
+      s.ingestWireFrame({ wire: 'projection', session_id: sid, snapshot: turn2Snap });
+    });
+    expect(screen.getByTestId('approval-card-call_0')).toBeInTheDocument();
+
+    // Real Turn-2 completion strictly after snapshot clears card and unlocks composer
+    act(() => {
+      const s = useSessionStore.getState();
+      s.ingestWireFrame({
+        wire: 'session_event', session_id: sid,
+        event: { seq: 7, timestamp_ms: 30, event_type: 'tool_result', text: 'done', payload: { type: 'tool_result', data: { turn: 2, step: 1, call_id: 'call_0', is_error: false, content: [{ kind: 'text', text: 'done' }] } } },
+      });
+      s.ingestWireFrame({
+        wire: 'session_event', session_id: sid,
+        event: { seq: 8, timestamp_ms: 31, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 2, reason: 'completed' } } },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('approval-card-call_0')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('hitl-fallback-banner')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('running-status')).not.toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'Message' })).toBeInTheDocument();
+  });
+
+  it('P2-2 DOM: old Turn-1 resolving for call_0 does not mask Turn-2 approval card or leak Turn-1 ask_user receipt', async () => {
+    const sid = 'sess-dom-p2-2-reuse';
+    const store = useSessionStore.getState();
+    store.setActiveSession(sid);
+    store.hydrateSession(
+      sid,
+      [
+        { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+        { seq: 1, timestamp_ms: 11, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'call_0', name: 'bash', raw_arguments: '{"command":"ls"}' } } },
+      ],
+      makeSnapshot(sid, { event_count: 2, current_turn: 1, pending_hitl_calls: ['call_0'], last_turn_end_reason: 'awaiting_human' }),
+    );
+    store.setApprovals(sid, [{
+      call_id: 'call_0', session_id: sid, tool_name: 'bash', kind: 'tool_approval',
+      reason: 'Confirm Turn-1 ls', raw_arguments: '{"command":"ls"}',
+      options: ['approve_once', 'deny'], created_at_ms: 1000,
+    }]);
+    store.markApprovalResolving(sid, 'call_0', 'bash', 'approve_once');
+
+    render(<ChatWorkbench onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} onFork={vi.fn()} />);
+    expect(screen.queryByTestId('approval-card-call_0')).not.toBeInTheDocument();
+
+    // Turn 2 reuses call_0 with a new instance (created_at_ms=2000) while Turn-1 resolving was still present
+    act(() => {
+      useSessionStore.getState().setApprovals(sid, [{
+        call_id: 'call_0', session_id: sid, tool_name: 'bash', kind: 'tool_approval',
+        reason: 'Confirm Turn-2 pwd', raw_arguments: '{"command":"pwd"}',
+        options: ['approve_once', 'deny'], created_at_ms: 2000,
+      }]);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('approval-card-call_0')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('approval-card-call_0')).toHaveTextContent('Confirm Turn-2 pwd');
+    expect(useSessionStore.getState().resolvingApprovalsBySession[sid]).toBeUndefined();
+    expect(useSessionStore.getState().sessionStatusById[sid]).toBe('awaiting_approval');
+    await waitFor(() => {
+      expect(screen.queryByTestId('running-status')).not.toBeInTheDocument();
+    });
+  });
+
+  it('P2-2b DOM: reused ask_user call_0 mounts fresh without leaking Turn-1 receipt, and failed submit still restores', async () => {
+    const sid = 'sess-dom-ask-reuse-and-restore';
+    const store = useSessionStore.getState();
+    store.setActiveSession(sid);
+    const askTurn1: PendingApprovalDto = {
+      call_id: 'call_0', session_id: sid, tool_name: 'ask_user', kind: 'ask_user',
+      reason: 'Turn 1 question?', raw_arguments: '{"question":"Turn 1 question?"}',
+      options: ['Alpha'], created_at_ms: 1000,
+    };
+    store.hydrateSession(
+      sid,
+      [
+        { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+        { seq: 1, timestamp_ms: 11, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'call_0', name: 'ask_user', raw_arguments: '{}' } } },
+      ],
+      makeSnapshot(sid, { event_count: 2, current_turn: 1, pending_hitl_calls: ['call_0'], last_turn_end_reason: 'awaiting_human' }),
+    );
+    store.setApprovals(sid, [askTurn1]);
+
+    let failFirst = true;
+    const onResolveApproval = vi.fn(async (callId: string, decision: string, text?: string) => {
+      const s = useSessionStore.getState();
+      s.markApprovalResolving(sid, callId, 'ask_user', decision, text);
+      if (failFirst) {
+        failFirst = false;
+        s.clearApprovalResolving(sid, callId);
+        s.setApprovals(sid, [askTurn1]);
+        return { status: 'unconfirmed' as const, message: 'Network unavailable; draft kept.' };
+      }
+      s.setApprovals(sid, []);
+      return { status: 'submitted' as const, message: 'Reply received. Waiting for the session to continue.' };
+    });
+
+    render(
+      <ChatWorkbench
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        onCancel={vi.fn()}
+        onFork={vi.fn()}
+        onResolveApproval={onResolveApproval}
+      />,
+    );
+
+    // Failed submit via clearApprovalResolving must NOT mark call_0@1000 settled; card restores cleanly
+    fireEvent.click(screen.getByRole('button', { name: 'Alpha' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('approval-card-call_0')).toHaveTextContent('Network unavailable; draft kept.');
+    });
+    expect(useSessionStore.getState().approvalsBySession[sid]?.[0]?.created_at_ms).toBe(1000);
+
+    // Second submit succeeds -> Turn-1 settles -> Turn-2 reuses call_0@2000 -> fresh card without Turn-1 receipt
+    fireEvent.click(screen.getByRole('button', { name: 'Alpha' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('hitl-question-receipt')).toBeInTheDocument();
+    });
+    act(() => {
+      const s = useSessionStore.getState();
+      s.ingestWireFrame({
+        wire: 'session_event', session_id: sid,
+        event: { seq: 2, timestamp_ms: 12, event_type: 'tool_result', text: 'Alpha', payload: { type: 'tool_result', data: { turn: 1, step: 1, call_id: 'call_0', is_error: false, content: [{ kind: 'text', text: 'Alpha' }] } } },
+      });
+      s.ingestWireFrame({
+        wire: 'session_event', session_id: sid,
+        event: { seq: 3, timestamp_ms: 13, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'completed' } } },
+      });
+      // Late stale Turn-1 HTTP approval list is dropped; brand-new Turn-2 call_0@2000 is preserved
+      s.setApprovals(sid, [askTurn1]);
+      expect(useSessionStore.getState().approvalsBySession[sid] ?? []).toHaveLength(0);
+      s.setApprovals(sid, [{
+        call_id: 'call_0', session_id: sid, tool_name: 'ask_user', kind: 'ask_user',
+        reason: 'Turn 2 question?', raw_arguments: '{"question":"Turn 2 question?"}',
+        options: ['Beta'], created_at_ms: 2000,
+      }]);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('approval-card-call_0')).toHaveTextContent('Turn 2 question?');
+    });
+    expect(screen.getByTestId('approval-card-call_0')).not.toHaveTextContent('Reply received');
+    expect(screen.queryByTestId('hitl-question-receipt')).not.toBeInTheDocument();
+  });
+
+  it('Adjacent DOM: Turn-2 projection/tool_call clears stale Turn-1 resolving and preserves sibling tool_approval', async () => {
+    const sid = 'sess-dom-sibling-and-turn2-clear';
+    const store = useSessionStore.getState();
+    store.setActiveSession(sid);
+    store.hydrateSession(
+      sid,
+      [
+        { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+        { seq: 1, timestamp_ms: 11, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'ask-1', name: 'ask_user', raw_arguments: '{}' } } },
+        { seq: 2, timestamp_ms: 12, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'bash-2', name: 'bash', raw_arguments: '{"command":"ls"}' } } },
+      ],
+      makeSnapshot(sid, { event_count: 3, current_turn: 1, pending_hitl_calls: ['ask-1', 'bash-2'], last_turn_end_reason: 'awaiting_human' }),
+    );
+    store.setApprovals(sid, [
+      { call_id: 'ask-1', session_id: sid, tool_name: 'ask_user', kind: 'ask_user', reason: 'Pick one', raw_arguments: '{}', options: ['Go'], created_at_ms: 1000 },
+      { call_id: 'bash-2', session_id: sid, tool_name: 'bash', kind: 'tool_approval', reason: 'Approve sibling bash', raw_arguments: '{"command":"ls"}', options: ['approve_once', 'deny'], created_at_ms: 1001 },
+    ]);
+    store.markApprovalResolving(sid, 'ask-1', 'ask_user', 'answer', 'Go');
+
+    render(<ChatWorkbench onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} onFork={vi.fn()} />);
+
+    // Settling ask-1 clears ONLY ask-1 and keeps sibling bash-2 visible and awaiting_approval
+    act(() => {
+      useSessionStore.getState().ingestWireFrame({
+        wire: 'session_event', session_id: sid,
+        event: { seq: 3, timestamp_ms: 13, event_type: 'tool_result', text: 'Go', payload: { type: 'tool_result', data: { turn: 1, step: 1, call_id: 'ask-1', is_error: false, content: [{ kind: 'text', text: 'Go' }] } } },
+      });
+    });
+    expect(useSessionStore.getState().resolvingApprovalsBySession[sid]).toBeUndefined();
+    expect(screen.getByTestId('approval-card-bash-2')).toBeInTheDocument();
+    expect(useSessionStore.getState().sessionStatusById[sid]).toBe('awaiting_approval');
+
+    // Marking bash-2 resolving in Turn 1, then Turn-2 projection (current_turn=2) clears stale Turn-1 resolving even before setApprovals
+    act(() => {
+      const s = useSessionStore.getState();
+      s.markApprovalResolving(sid, 'bash-2', 'bash', 'approve_once');
+      expect(useSessionStore.getState().resolvingApprovalsBySession[sid]?.['bash-2']).toBeDefined();
+      s.ingestWireFrame({
+        wire: 'projection', session_id: sid,
+        snapshot: makeSnapshot(sid, { event_count: 6, current_turn: 2, pending_hitl_calls: ['bash-2'], last_turn_end_reason: 'awaiting_human' }),
+      });
+    });
+    expect(useSessionStore.getState().resolvingApprovalsBySession[sid]).toBeUndefined();
+    expect(screen.getByTestId('hitl-fallback-banner')).toBeInTheDocument();
   });
 });

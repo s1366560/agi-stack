@@ -32,7 +32,12 @@ import { DeliveryNotice } from './DeliveryNotice';
 import { download } from './media';
 import { useI18n } from '@agistack/plugin-ui-sdk';
 import { translateLocal } from './locale';
-import { isApprovalSettledAgainstSnapshot, isSnapshotBehindEvents } from './sessionApprovalProjection';
+import {
+  collectActiveResolvingIds,
+  isApprovalSettledAgainstSnapshot,
+  isResolvingForApproval,
+  isSnapshotBehindEvents,
+} from './sessionApprovalProjection';
 import {
   sessionPreset,
   useSessionStore,
@@ -182,14 +187,14 @@ export function ChatWorkbench({
 
   const isStreaming = Boolean(streaming?.active);
   const resolvingIds = useMemo(
-    () => new Set(Object.keys(resolvingApprovals)),
-    [resolvingApprovals],
+    () => collectActiveResolvingIds(resolvingApprovals, snapshot, events, hasMoreEvents),
+    [events, hasMoreEvents, resolvingApprovals, snapshot],
   );
   const lastEventSeq = events.length > 0 ? events[events.length - 1].seq : -1;
   const askUserUi = useAskUserUiState(
     activeSessionId,
     approvals,
-    resolvingIds,
+    resolvingApprovals,
     events.length,
     locale,
     onResolveApproval,
@@ -198,6 +203,9 @@ export function ChatWorkbench({
       snapshotEventCount: snapshot?.event_count,
       lastTurnEndReason: snapshot?.last_turn_end_reason,
       pendingHitlCalls: snapshot?.pending_hitl_calls,
+      snapshot,
+      events,
+      hasMoreEvents,
     },
   );
   const effectiveApprovals = askUserUi.visibleApprovals;
@@ -512,23 +520,15 @@ export function ChatWorkbench({
               const isAsk = ap.kind === 'ask_user';
               return (
                 <ApprovalCard
-                  key={`${activeSessionId ?? ap.session_id}:${ap.call_id}`}
+                  key={`${activeSessionId ?? ap.session_id}:${ap.call_id}:${ap.created_at_ms}`}
                   approval={ap}
-                  busy={Boolean(resolvingApprovals[ap.call_id]) || (isAsk && askUserUi.isBusy(ap.call_id))}
-                  draft={isAsk ? askUserUi.draftFor(ap.call_id) : undefined}
-                  onDraftChange={isAsk ? (v) => askUserUi.setDraftFor(ap.call_id, v) : undefined}
-                  feedback={isAsk ? askUserUi.feedbackFor(ap.call_id) : undefined}
-                  onFeedbackChange={
-                    isAsk ? (next) => askUserUi.setFeedbackFor(ap.call_id, next) : undefined
-                  }
-                  onDismiss={
-                    isAsk && askUserUi.canDismiss(ap.call_id)
-                      ? () => askUserUi.dismiss(ap.call_id)
-                      : undefined
-                  }
-                  onResolve={(_callId, decision, text) =>
-                    askUserUi.resolveApproval(ap, decision, text)
-                  }
+                  busy={isResolvingForApproval(ap, resolvingApprovals[ap.call_id], snapshot, events, hasMoreEvents) || (isAsk && askUserUi.isBusy(ap))}
+                  draft={isAsk ? askUserUi.draftFor(ap) : undefined}
+                  onDraftChange={isAsk ? (v) => askUserUi.setDraftFor(ap, v) : undefined}
+                  feedback={isAsk ? askUserUi.feedbackFor(ap) : undefined}
+                  onFeedbackChange={isAsk ? (next) => askUserUi.setFeedbackFor(ap, next) : undefined}
+                  onDismiss={isAsk && askUserUi.canDismiss(ap) ? () => askUserUi.dismiss(ap) : undefined}
+                  onResolve={(_callId, decision, text) => askUserUi.resolveApproval(ap, decision, text)}
                 />
               );
             })}

@@ -692,4 +692,80 @@ describe('ask_user pure UI display-state convergence across dual orderings and t
     }
     expect(client.getState().approvalsBySession[sidReplayBeforeTurn2]?.map((a) => a.call_id)).toEqual(['call_0']);
   });
+
+  it('P2-1 / P2-2 / stale replay: discontinuous gaps, reused resolving instances, late setApprovals, and old awaiting_human', () => {
+    const client = createSessionStore();
+    const mkBash = (sid: string, createdAtMs: number, cmd: string): PendingApprovalDto => ({
+      call_id: 'call_0', session_id: sid, tool_name: 'bash', kind: 'tool_approval',
+      reason: `Confirm ${cmd}`, raw_arguments: JSON.stringify({ command: cmd }),
+      options: ['approve_once', 'deny'], created_at_ms: createdAtMs,
+    });
+    const turn1Settled: SessionEventDto[] = [
+      { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+      { seq: 1, timestamp_ms: 11, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'call_0', name: 'bash', raw_arguments: '{"command":"ls"}' } } },
+      { seq: 2, timestamp_ms: 12, event_type: 'tool_result', text: 'ok', payload: { type: 'tool_result', data: { turn: 1, step: 1, call_id: 'call_0', is_error: false, content: [{ kind: 'text', text: 'ok' }] } } },
+      { seq: 3, timestamp_ms: 13, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'completed' } } },
+    ];
+
+    // P2-1: discontinuous cache [seq 0..3, seq 6] missing Turn-2 tool_call at seq 5 while snapshot event_count=7 lists call_0
+    const sidGap = 'sess-p2-1-gap';
+    const turn2Snap = makeSnapshot({
+      session_id: sidGap, event_count: 7, current_turn: 2,
+      pending_hitl_calls: ['call_0'], last_turn_end_reason: 'awaiting_human',
+    });
+    const gappedEvents: SessionEventDto[] = [
+      ...turn1Settled,
+      { seq: 6, timestamp_ms: 26, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 2, reason: 'awaiting_human' } } },
+    ];
+    client.getState().setApprovals(sidGap, [mkBash(sidGap, 2000, 'pwd')]);
+    client.getState().hydrateSession(sidGap, gappedEvents, turn2Snap);
+    client.getState().ingestWireFrame({ wire: 'projection', session_id: sidGap, snapshot: turn2Snap });
+    expect(client.getState().approvalsBySession[sidGap]?.map((a) => a.call_id)).toEqual(['call_0']);
+    client.getState().markApprovalResolving(sidGap, 'call_0', 'bash', 'approve_once');
+    client.getState().ingestWireFrame({ wire: 'projection', session_id: sidGap, snapshot: turn2Snap });
+    expect(client.getState().resolvingApprovalsBySession[sidGap]?.['call_0']).toBeDefined();
+    // Real Turn-2 completion strictly after snapshot (seq 7..8) DOES clear resolving & approvals
+    client.getState().ingestWireFrame({
+      wire: 'session_event', session_id: sidGap,
+      event: { seq: 7, timestamp_ms: 30, event_type: 'tool_result', text: 'done', payload: { type: 'tool_result', data: { turn: 2, step: 1, call_id: 'call_0', is_error: false, content: [{ kind: 'text', text: 'done' }] } } },
+    });
+    client.getState().ingestWireFrame({
+      wire: 'session_event', session_id: sidGap,
+      event: { seq: 8, timestamp_ms: 31, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 2, reason: 'completed' } } },
+    });
+    expect(client.getState().resolvingApprovalsBySession[sidGap]).toBeUndefined();
+    expect(client.getState().approvalsBySession[sidGap] ?? []).toHaveLength(0);
+    expect(client.getState().sessionStatusById[sidGap]).toBe('idle');
+
+    // Late stale HTTP setApprovals returning settled Turn-2 call_0@2000 must be dropped; brand-new Turn-3 call_0@3000 is preserved
+    client.getState().setApprovals(sidGap, [mkBash(sidGap, 2000, 'pwd')]);
+    expect(client.getState().approvalsBySession[sidGap] ?? []).toHaveLength(0);
+    expect(client.getState().sessionStatusById[sidGap]).toBe('idle');
+    // Old replayed Turn-1 awaiting_human event (seq 2.5 -> use fresh completed session) must not overwrite idle status
+    const sidReplayAwait = 'sess-old-awaiting';
+    client.getState().hydrateSession(sidReplayAwait, [
+      { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+      { seq: 5, timestamp_ms: 25, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 2, reason: 'completed' } } },
+    ], makeSnapshot({ session_id: sidReplayAwait, event_count: 6, current_turn: 2, pending_hitl_calls: [], last_turn_end_reason: 'completed' }));
+    client.getState().ingestWireFrame({
+      wire: 'session_event', session_id: sidReplayAwait,
+      event: { seq: 3, timestamp_ms: 15, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'awaiting_human' } } },
+    });
+    expect(client.getState().sessionStatusById[sidReplayAwait]).toBe('idle');
+
+    // P2-2: old Turn-1 resolving for call_0@1000 must clear when Turn-2 reuses call_0@2000
+    const sidReuse = 'sess-p2-2-resolving-reuse';
+    client.getState().hydrateSession(
+      sidReuse,
+      turn1Settled.slice(0, 2),
+      makeSnapshot({ session_id: sidReuse, event_count: 2, current_turn: 1, pending_hitl_calls: ['call_0'], last_turn_end_reason: 'awaiting_human' }),
+    );
+    client.getState().setApprovals(sidReuse, [mkBash(sidReuse, 1000, 'ls')]);
+    client.getState().markApprovalResolving(sidReuse, 'call_0', 'bash', 'approve_once');
+    expect(client.getState().resolvingApprovalsBySession[sidReuse]?.['call_0']).toBeDefined();
+    client.getState().setApprovals(sidReuse, [mkBash(sidReuse, 2000, 'pwd')]);
+    expect(client.getState().resolvingApprovalsBySession[sidReuse]).toBeUndefined();
+    expect(client.getState().approvalsBySession[sidReuse]?.[0]?.created_at_ms).toBe(2000);
+    expect(client.getState().sessionStatusById[sidReuse]).toBe('awaiting_approval');
+  });
 });

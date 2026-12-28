@@ -40,9 +40,14 @@ import {
 import {
   applySessionResolving,
   authoritativeSnapshot,
-  pruneResolvingForSnapshot,
+  createBoundResolvingApproval,
+  isAwaitingHumanTurnEndEvent,
+  isLatestSessionEvent,
   reconcileEventApprovals,
+  reconcileSetApprovals,
   reconcileSnapshotApprovals,
+  recordSettledApprovalKeys,
+  type BoundResolvingApproval,
 } from './sessionApprovalProjection';
 
 export { MAX_CACHED_SESSIONS, mergeHydratedEvents };
@@ -121,7 +126,7 @@ export interface SessionStoreState {
   loadingOlderEventsBySession: Record<string, boolean>;
   snapshotsBySession: Record<string, SessionSnapshotDto>;
   approvalsBySession: Record<string, PendingApprovalDto[]>;
-  resolvingApprovalsBySession: Record<string, Record<string, ResolvingApproval>>;
+  resolvingApprovalsBySession: Record<string, Record<string, BoundResolvingApproval>>;
   attachmentsBySession: Record<string, AttachmentMetaDto[]>;
   streamingBySession: Record<string, ActiveStreamState>;
   pendingInputsBySession: Record<string, PendingUserInput[]>;
@@ -199,7 +204,7 @@ const initialState = {
   loadingOlderEventsBySession: {} as Record<string, boolean>,
   snapshotsBySession: {} as Record<string, SessionSnapshotDto>,
   approvalsBySession: {} as Record<string, PendingApprovalDto[]>,
-  resolvingApprovalsBySession: {} as Record<string, Record<string, ResolvingApproval>>,
+  resolvingApprovalsBySession: {} as Record<string, Record<string, BoundResolvingApproval>>,
   attachmentsBySession: {} as Record<string, AttachmentMetaDto[]>,
   streamingBySession: {} as Record<string, ActiveStreamState>,
   pendingInputsBySession: {} as Record<string, PendingUserInput[]>,
@@ -212,6 +217,7 @@ const initialState = {
 export function createSessionStore(trackGlobalEpoch = false) {
   let pendingStreamQueue: PendingStreamBatch[] = [];
   let rafHandle: number | null = null;
+  const settledApprovalKeys = new Map<string, Set<string>>();
   return create<SessionStoreState>((set, get) => ({
     ...initialState,
 
@@ -286,6 +292,7 @@ export function createSessionStore(trackGlobalEpoch = false) {
 
   removeSessionLocal: (sessionId) =>
     set((s) => {
+      settledApprovalKeys.delete(sessionId);
       const nextSessions = s.sessions.filter((id) => id !== sessionId);
       const nextErrors = omitKey(s.errorsBySession, sessionId);
       const nextActive =
@@ -348,21 +355,18 @@ export function createSessionStore(trackGlobalEpoch = false) {
       const sidEvents = s.eventsBySession[sessionId] ?? [];
       const hasMore = Boolean(s.hasMoreEventsBySession[sessionId]);
       const snap = s.snapshotsBySession[sessionId];
+      const rec = reconcileSetApprovals(
+        s.approvalsBySession, s.resolvingApprovalsBySession, sessionId, approvals, snap, sidEvents, hasMore,
+        settledApprovalKeys.get(sessionId),
+      );
+      recordSettledApprovalKeys(settledApprovalKeys, sessionId, rec.settledInstanceKeys);
       return {
-        approvalsBySession: { ...s.approvalsBySession, [sessionId]: approvals },
-        resolvingApprovalsBySession: applySessionResolving(
-          s.resolvingApprovalsBySession,
-          sessionId,
-          pruneResolvingForSnapshot(s.resolvingApprovalsBySession[sessionId], snap, sidEvents, {
-            terminalSnapshotOnly: true,
-            liveApprovals: approvals,
-            hasMoreEvents: hasMore,
-          }),
-        ),
+        approvalsBySession: rec.approvalsBySession,
+        resolvingApprovalsBySession: rec.resolvingApprovalsBySession,
         sessionStatusById: {
           ...s.sessionStatusById,
           [sessionId]: deriveSessionStatus({
-            approvals,
+            approvals: rec.approvals,
             snapshot: authoritativeSnapshot(snap, sidEvents, hasMore),
             streaming: s.streamingBySession[sessionId],
             error: s.errorsBySession[sessionId],
@@ -372,19 +376,23 @@ export function createSessionStore(trackGlobalEpoch = false) {
     }),
 
   markApprovalResolving: (sessionId, callId, toolName, decision, text) =>
-    set((s) => ({
-      approvalsBySession: {
-        ...s.approvalsBySession,
-        [sessionId]: (s.approvalsBySession[sessionId] ?? []).filter((a) => a.call_id !== callId),
-      },
-      resolvingApprovalsBySession: {
-        ...s.resolvingApprovalsBySession,
-        [sessionId]: {
-          ...(s.resolvingApprovalsBySession[sessionId] ?? {}),
-          [callId]: { callId, toolName, decision, text, startedAtMs: Date.now() },
+    set((s) => {
+      const curApprovals = s.approvalsBySession[sessionId] ?? [];
+      const matchedApproval = curApprovals.find((a) => a.call_id === callId);
+      const bound = createBoundResolvingApproval({
+        callId, toolName, decision, text, matchedApproval,
+        snapshot: s.snapshotsBySession[sessionId],
+        events: s.eventsBySession[sessionId],
+        hasMoreEvents: Boolean(s.hasMoreEventsBySession[sessionId]),
+      });
+      return {
+        approvalsBySession: { ...s.approvalsBySession, [sessionId]: curApprovals.filter((a) => a.call_id !== callId) },
+        resolvingApprovalsBySession: {
+          ...s.resolvingApprovalsBySession,
+          [sessionId]: { ...(s.resolvingApprovalsBySession[sessionId] ?? {}), [callId]: bound },
         },
-      },
-    })),
+      };
+    }),
 
   clearApprovalResolving: (sessionId, callId) =>
     set((s) => {
@@ -481,13 +489,14 @@ export function createSessionStore(trackGlobalEpoch = false) {
         nextErrors = { ...nextErrors };
         delete nextErrors[sessionId];
       }
-      const reconciled = reconcileSnapshotApprovals(
+      const rec = reconcileSnapshotApprovals(
         s.approvalsBySession, s.resolvingApprovalsBySession, sessionId, nextSnap, mergedEvents, nextHasMore,
       );
+      recordSettledApprovalKeys(settledApprovalKeys, sessionId, rec.settledInstanceKeys);
       const nextStatuses = {
         ...s.sessionStatusById,
         [sessionId]: deriveSessionStatus({
-          approvals: reconciled.approvalsBySession[sessionId],
+          approvals: rec.approvalsBySession[sessionId],
           snapshot: authoritativeSnapshot(nextSnap, mergedEvents, nextHasMore),
           streaming: nextStreaming[sessionId],
           error: nextErrors[sessionId],
@@ -499,7 +508,7 @@ export function createSessionStore(trackGlobalEpoch = false) {
         oldestEventSeqBySession: { ...s.oldestEventSeqBySession, [sessionId]: nextOldest },
         loadingOlderEventsBySession: { ...s.loadingOlderEventsBySession, [sessionId]: false },
         snapshotsBySession: { ...s.snapshotsBySession, [sessionId]: nextSnap },
-        approvalsBySession: reconciled.approvalsBySession,
+        approvalsBySession: rec.approvalsBySession,
         streamingBySession: nextStreaming,
         pendingInputsBySession: nextPending,
         sessionStatusById: nextStatuses,
@@ -507,11 +516,10 @@ export function createSessionStore(trackGlobalEpoch = false) {
 
       return {
         sessions: s.sessions.includes(sessionId) ? s.sessions : [sessionId, ...s.sessions],
-        lastError: sessionId === s.activeSessionId && coveredByNetworkNotice(s.lastError, mergedEvents)
-          ? null
-          : s.lastError,
+        lastError: sessionId === s.activeSessionId && coveredByNetworkNotice(s.lastError, mergedEvents) ? null : s.lastError,
         ...evicted,
-        ...reconciled,
+        approvalsBySession: rec.approvalsBySession,
+        resolvingApprovalsBySession: rec.resolvingApprovalsBySession,
         errorsBySession: nextErrors,
         sessionStatusById: nextStatuses,
         pendingInputsBySession: nextPending,
@@ -617,12 +625,12 @@ export function createSessionStore(trackGlobalEpoch = false) {
             }
           }
 
-          const endReason = String(data.reason ?? '').toLowerCase();
           const hasMore = Boolean(s.hasMoreEventsBySession[session_id]);
           const snap = s.snapshotsBySession[session_id];
-          const reconciled = reconcileEventApprovals(
+          const rec = reconcileEventApprovals(
             s.approvalsBySession, s.resolvingApprovalsBySession, session_id, event, nextEvents, snap, hasMore,
           );
+          recordSettledApprovalKeys(settledApprovalKeys, session_id, rec.settledInstanceKeys);
 
           let nextErrors = s.errorsBySession;
           if (
@@ -634,10 +642,10 @@ export function createSessionStore(trackGlobalEpoch = false) {
             delete nextErrors[session_id];
           }
           const nextStatus: SessionRuntimeStatus =
-            (evType === 'turn_end' || evType === 'turn_ended') && endReason === 'awaiting_human'
+            isAwaitingHumanTurnEndEvent(event) && isLatestSessionEvent(event, nextEvents, snap, hasMore)
               ? 'awaiting_approval'
               : deriveSessionStatus({
-                  approvals: reconciled.approvalsBySession[session_id],
+                  approvals: rec.approvalsBySession[session_id],
                   snapshot: authoritativeSnapshot(snap, nextEvents, hasMore),
                   streaming: nextStreaming[session_id],
                   error: nextErrors[session_id],
@@ -645,23 +653,20 @@ export function createSessionStore(trackGlobalEpoch = false) {
           const nextStatuses = { ...s.sessionStatusById, [session_id]: nextStatus };
           const evicted = applySessionLru(s, session_id, {
             eventsBySession: { ...s.eventsBySession, [session_id]: nextEvents },
-            approvalsBySession: reconciled.approvalsBySession,
+            approvalsBySession: rec.approvalsBySession,
             streamingBySession: nextStreaming,
             pendingInputsBySession: nextPending,
             sessionStatusById: nextStatuses,
           });
 
           return {
-            sessions: s.sessions.includes(session_id)
-              ? s.sessions
-              : [session_id, ...s.sessions],
+            sessions: s.sessions.includes(session_id) ? s.sessions : [session_id, ...s.sessions],
             lastError: session_id === s.activeSessionId &&
               (evType === 'turn_end' || evType === 'assistant_attempt') &&
-              coveredByNetworkNotice(s.lastError, nextEvents)
-                ? null
-                : s.lastError,
+              coveredByNetworkNotice(s.lastError, nextEvents) ? null : s.lastError,
             ...evicted,
-            ...reconciled,
+            approvalsBySession: rec.approvalsBySession,
+            resolvingApprovalsBySession: rec.resolvingApprovalsBySession,
             errorsBySession: nextErrors,
             sessionStatusById: nextStatuses,
             streamingBySession: nextStreaming,
@@ -671,10 +676,7 @@ export function createSessionStore(trackGlobalEpoch = false) {
         break;
       }
       case 'stream_frame': {
-        pendingStreamQueue.push({
-          sessionId: wireFrame.session_id,
-          frame: wireFrame.frame,
-        });
+        pendingStreamQueue.push({ sessionId: wireFrame.session_id, frame: wireFrame.frame });
         if (typeof requestAnimationFrame === 'function') {
           if (rafHandle === null) {
             rafHandle = requestAnimationFrame(() => {
@@ -693,18 +695,14 @@ export function createSessionStore(trackGlobalEpoch = false) {
           if (s.snapshotsBySession[sid]?.event_count > wireFrame.snapshot.event_count) return s;
           const sidEvents = s.eventsBySession[sid] ?? [];
           const hasMore = Boolean(s.hasMoreEventsBySession[sid]);
-          const reconciled = reconcileSnapshotApprovals(
-            s.approvalsBySession,
-            s.resolvingApprovalsBySession,
-            sid,
-            wireFrame.snapshot,
-            sidEvents,
-            hasMore,
+          const rec = reconcileSnapshotApprovals(
+            s.approvalsBySession, s.resolvingApprovalsBySession, sid, wireFrame.snapshot, sidEvents, hasMore,
           );
+          recordSettledApprovalKeys(settledApprovalKeys, sid, rec.settledInstanceKeys);
           const nextStatuses = {
             ...s.sessionStatusById,
             [sid]: deriveSessionStatus({
-              approvals: reconciled.approvalsBySession[sid],
+              approvals: rec.approvalsBySession[sid],
               snapshot: authoritativeSnapshot(wireFrame.snapshot, sidEvents, hasMore),
               streaming: s.streamingBySession[sid],
               error: s.errorsBySession[sid],
@@ -712,12 +710,13 @@ export function createSessionStore(trackGlobalEpoch = false) {
           };
           const evicted = applySessionLru(s, sid, {
             snapshotsBySession: { ...s.snapshotsBySession, [sid]: wireFrame.snapshot },
-            approvalsBySession: reconciled.approvalsBySession,
+            approvalsBySession: rec.approvalsBySession,
             sessionStatusById: nextStatuses,
           });
           return {
             ...evicted,
-            ...reconciled,
+            approvalsBySession: rec.approvalsBySession,
+            resolvingApprovalsBySession: rec.resolvingApprovalsBySession,
             sessionStatusById: nextStatuses,
           };
         });
@@ -768,7 +767,7 @@ export function createSessionStore(trackGlobalEpoch = false) {
         ...s.sessionStatusById,
         [sid]: deriveSessionStatus({
           approvals: s.approvalsBySession[sid],
-          snapshot: s.snapshotsBySession[sid],
+          snapshot: authoritativeSnapshot(s.snapshotsBySession[sid], s.eventsBySession[sid] ?? [], Boolean(s.hasMoreEventsBySession[sid])),
           streaming: s.streamingBySession[sid],
         }),
       },
@@ -781,6 +780,7 @@ export function createSessionStore(trackGlobalEpoch = false) {
       permissionRead += 1;
     }
     pendingStreamQueue = [];
+    settledApprovalKeys.clear();
     if (rafHandle !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(rafHandle);
       rafHandle = null;
