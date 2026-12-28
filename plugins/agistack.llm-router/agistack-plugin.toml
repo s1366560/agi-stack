@@ -14,6 +14,9 @@ projections = []
 host_api = "^0.2.0"
 platforms = ["*"]
 
+[compatibility.service_contracts]
+llm-router = "^0.3.8"
+
 [runtime]
 kind = "wasm_module"
 parallel = true
@@ -27,6 +30,7 @@ mcp_servers = []
 [permissions]
 required = [
     "event:publish:llm.model.rebound",
+    "event:publish:llm.realtime.rebound",
     "event:request:host.service.llm-router",
     "llm:bind",
     "llm:use",
@@ -37,6 +41,7 @@ required = [
     "route:register:/catalog/models",
     "route:register:/catalog/refresh",
     "route:register:/configure",
+    "route:register:/realtime",
     "route:register:/providers/{provider_id}/key",
     "secret:self",
     "storage:kv:self",
@@ -87,6 +92,12 @@ client_visible = false
 mode = "serial"
 topic = "llm.model.rebound"
 description = "Published whenever active LLM provider/model is hot-reloaded"
+
+[[events.publishes]]
+client_visible = false
+mode = "serial"
+topic = "llm.realtime.rebound"
+description = "Published whenever the optional Realtime multimodal model slot is configured, rebound, or cleared"
 
 [[events.handles]]
 topic = "llm.bot.generate"
@@ -151,6 +162,22 @@ path = "/configure"
 auth = "required"
 permission = "agistack.llm-router:configure"
 description = "Configure and activate any models.dev provider with just an API key"
+
+[[routes]]
+response_mode = "unary"
+method = "GET"
+path = "/realtime"
+auth = "required"
+permission = "agistack.llm-router:read"
+description = "Inspect optional Realtime multimodal model slot status and vault key availability"
+
+[[routes]]
+response_mode = "unary"
+method = "POST"
+path = "/realtime"
+auth = "required"
+permission = "agistack.llm-router:configure"
+description = "Configure, rebind, or clear the optional Realtime multimodal model slot"
 
 [[routes]]
 response_mode = "unary"

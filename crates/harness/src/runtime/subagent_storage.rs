@@ -597,6 +597,7 @@ pub(crate) async fn execute_managed_child(
                         },
                         allowed_tools_override: (!spec.allowed_tools.is_empty())
                             .then_some(spec.allowed_tools),
+                        system_prompt_override: None,
                         max_steps_override: (spec.max_steps > 0).then_some(spec.max_steps),
                         parked_ask_user: None,
                     },

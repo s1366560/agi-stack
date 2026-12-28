@@ -6,14 +6,12 @@ use std::sync::{atomic::Ordering, Arc};
 
 use agistack_core::agent::loop_driver::{LoopCancellation, LoopTurnResult};
 use agistack_core::agent::session::{MessageSource, TurnEndReason};
-use agistack_core::agent::subagent::SubagentRecordSummary;
 use agistack_core::ports::{CoreError, CoreResult};
 
 pub use super::durable_hitl::ParkedAskUserReply;
 use crate::runtime::actor_registry::{ActiveTurnGuard, SessionSlot, SlotLockGuard};
 use crate::runtime::{approval_broker::ApprovalDecision, turn_executor::TurnInput, HarnessRuntime};
 use crate::session_ops::normalize_tenant_id;
-use crate::subagent_tools::{SubagentSpawnOutcome, SubagentSpawnRequest};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TurnFailureClass {
@@ -364,6 +362,7 @@ impl HarnessRuntime {
                 depth: 0,
                 source,
                 allowed_tools_override: None,
+                system_prompt_override: None,
                 max_steps_override: None,
                 parked_ask_user: None,
             },
@@ -392,6 +391,7 @@ impl HarnessRuntime {
             depth: 0,
             source: MessageSource::User,
             allowed_tools_override: None,
+            system_prompt_override: None,
             max_steps_override: None,
             parked_ask_user: None,
         })
@@ -417,6 +417,7 @@ impl HarnessRuntime {
             depth: 0,
             source: MessageSource::User,
             allowed_tools_override: None,
+            system_prompt_override: None,
             max_steps_override: None,
             parked_ask_user: None,
         })
@@ -451,19 +452,41 @@ impl HarnessRuntime {
         attachment_ids: &[String],
         operation: Option<super::InputFence<'_>>,
     ) -> CoreResult<LoopTurnResult> {
+        self.send_operation_for_tenant_with_overrides(
+            session_id,
+            expected_tenant,
+            prompt,
+            super::SendOperationOptions {
+                preset_id,
+                attachment_ids,
+                operation,
+                overrides: super::TurnExecutionOverrides::default(),
+            },
+        )
+        .await
+    }
+
+    pub async fn send_operation_for_tenant_with_overrides(
+        &self,
+        session_id: &str,
+        expected_tenant: &str,
+        prompt: &str,
+        options: super::SendOperationOptions<'_>,
+    ) -> CoreResult<LoopTurnResult> {
         self.send_message_at_depth(TurnInput {
             session_id,
             expected_tenant: Some(expected_tenant),
             prompt,
-            operation,
+            operation: options.operation,
             resume: None,
             enqueue_user_prompt: true,
-            preset_id,
-            attachment_ids,
+            preset_id: options.preset_id,
+            attachment_ids: options.attachment_ids,
             depth: 0,
             source: MessageSource::User,
-            allowed_tools_override: None,
-            max_steps_override: None,
+            allowed_tools_override: options.overrides.allowed_tools_override,
+            system_prompt_override: options.overrides.system_prompt_override,
+            max_steps_override: options.overrides.max_steps_override,
             parked_ask_user: None,
         })
         .await
@@ -489,6 +512,7 @@ impl HarnessRuntime {
             depth: 0,
             source: MessageSource::User,
             allowed_tools_override: None,
+            system_prompt_override: None,
             max_steps_override: None,
             parked_ask_user: None,
         })
@@ -700,76 +724,6 @@ impl HarnessRuntime {
             post_turn_next_step |= flush.await.unwrap_or(false);
         }
         Ok((result, post_turn_next_step, resolved_tenant, was_cancelled))
-    }
-
-    pub async fn spawn_subagent_turn(
-        self: &Arc<Self>,
-        parent_session_id: &str,
-        prompt: &str,
-        preset_id: Option<&str>,
-        next_depth: u32,
-    ) -> CoreResult<SubagentSpawnOutcome> {
-        let req = SubagentSpawnRequest::simple(
-            parent_session_id,
-            prompt,
-            preset_id.map(str::to_string),
-            next_depth,
-        );
-        self.spawn_subagent_managed(req, None).await
-    }
-
-    pub async fn spawn_subagent_turn_for_tenant(
-        self: &Arc<Self>,
-        parent_session_id: &str,
-        expected_tenant: &str,
-        prompt: &str,
-        preset_id: Option<&str>,
-        next_depth: u32,
-    ) -> CoreResult<SubagentSpawnOutcome> {
-        let req = SubagentSpawnRequest::simple(
-            parent_session_id,
-            prompt,
-            preset_id.map(str::to_string),
-            next_depth,
-        );
-        self.spawn_subagent_managed(req, Some(expected_tenant))
-            .await
-    }
-
-    pub async fn spawn_subagent_managed(
-        self: &Arc<Self>,
-        req: SubagentSpawnRequest,
-        expected_tenant: Option<&str>,
-    ) -> CoreResult<SubagentSpawnOutcome> {
-        self.subagents
-            .spawn_managed(self, req, expected_tenant)
-            .await
-    }
-
-    pub fn list_subagents(&self, session_id: &str) -> Vec<SubagentRecordSummary> {
-        self.subagents.list_for_session(session_id)
-    }
-
-    pub fn list_subagents_for_tenant(
-        &self,
-        session_id: &str,
-        expected_tenant: Option<&str>,
-    ) -> Vec<SubagentRecordSummary> {
-        self.subagents
-            .list_for_session_for_tenant(session_id, expected_tenant)
-    }
-
-    pub fn subagent_depth(&self, session_id: &str) -> u32 {
-        self.subagents.depth_for_session(session_id)
-    }
-
-    pub fn subagent_depth_for_tenant(
-        &self,
-        session_id: &str,
-        expected_tenant: Option<&str>,
-    ) -> u32 {
-        self.subagents
-            .depth_for_session_for_tenant(session_id, expected_tenant)
     }
 
     pub async fn active_cancel_token(&self, session_id: &str) -> Option<LoopCancellation> {
