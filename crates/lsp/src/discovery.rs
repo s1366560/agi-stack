@@ -45,18 +45,15 @@ pub struct Selection {
 }
 
 fn executable(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         path.metadata()
-            .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
     }
     #[cfg(not(unix))]
     {
-        true
+        path.is_file()
     }
 }
 
@@ -179,13 +176,21 @@ fn resolve(
     selection
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt};
 
     #[test]
+    fn executable_rejects_directories_and_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!executable(dir.path()));
+        assert!(!executable(&dir.path().join("missing")));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn mixed_workspace_honors_language_checks_permissions_and_never_guesses_on_failure() {
+        use std::{fs, os::unix::fs::PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         for marker in [
