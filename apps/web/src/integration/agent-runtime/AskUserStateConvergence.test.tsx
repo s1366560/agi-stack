@@ -11,7 +11,7 @@ import type { SessionSnapshotDto } from '@agistack/plugin-contracts/generated/Se
 
 const makeSnapshot = (sid: string, overrides: Partial<SessionSnapshotDto> = {}): SessionSnapshotDto => ({
   session_id: sid,
-  event_count: 3,
+  event_count: 4,
   plugin_projections: {},
   active_surface_count: 1,
   current_turn: 1,
@@ -40,62 +40,40 @@ const pausedTurnEvents = (callId = 'ask-dom-1'): SessionEventDto[] => [
   { seq: 0, timestamp_ms: 100, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
   {
     seq: 1,
+    timestamp_ms: 105,
+    event_type: 'user_message',
+    text: 'Run read-only summary',
+    payload: {
+      type: 'user_message',
+      data: { message_id: 'op-t1', source: { kind: 'user' }, content: [{ kind: 'text', text: 'Run read-only summary' }] },
+    },
+  },
+  {
+    seq: 2,
     timestamp_ms: 110,
     event_type: 'tool_call',
     text: null,
     payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: callId, name: 'ask_user', raw_arguments: '{}' } },
   },
-  { seq: 2, timestamp_ms: 120, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'awaiting_human' } } },
+  {
+    seq: 3,
+    timestamp_ms: 115,
+    event_type: 'tool_result',
+    text: null,
+    payload: {
+      type: 'tool_result',
+      data: {
+        turn: 1,
+        step: 1,
+        call_id: callId,
+        is_error: true,
+        content: [{ kind: 'text', text: 'Awaiting human reply' }],
+        error: { name: 'ask_user', code: 'AWAITING_HUMAN', reason: 'Awaiting human reply' },
+      },
+    },
+  },
+  { seq: 4, timestamp_ms: 120, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'awaiting_human' } } },
 ];
-
-function emitCompletedTurn(sid: string): void {
-  const store = useSessionStore.getState();
-  store.ingestWireFrame({
-    wire: 'session_event',
-    session_id: sid,
-    event: { seq: 3, timestamp_ms: 200, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 2 } } },
-  });
-  store.ingestWireFrame({
-    wire: 'session_event',
-    session_id: sid,
-    event: {
-      seq: 4, timestamp_ms: 210, event_type: 'user_message', text: 'Proceed read-only',
-      payload: {
-        type: 'user_message',
-        data: {
-          message_id: 'op-dom-1',
-          source: { kind: 'injected', producer: 'hitl_resolution|answer|ask-dom-1|ask_user' },
-          content: [{ kind: 'text', text: 'Proceed read-only' }],
-        },
-      },
-    },
-  });
-  store.ingestWireFrame({
-    wire: 'session_event',
-    session_id: sid,
-    event: {
-      seq: 5, timestamp_ms: 220, event_type: 'assistant_message', text: 'Read-only report complete.',
-      payload: {
-        type: 'assistant_message',
-        data: {
-          turn: 2, step: 1, content: [{ kind: 'text', text: 'Read-only report complete.' }],
-          tool_calls: [], stream: [], interrupted: false,
-        },
-      },
-    },
-  });
-  store.ingestWireFrame({
-    wire: 'session_event',
-    session_id: sid,
-    event: { seq: 6, timestamp_ms: 230, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 2, reason: 'completed' } } },
-  });
-  store.ingestWireFrame({
-    wire: 'projection',
-    session_id: sid,
-    snapshot: makeSnapshot(sid, { event_count: 7, current_turn: 2, pending_hitl_calls: [], last_turn_end_reason: 'completed' }),
-  });
-  store.setApprovals(sid, []);
-}
 
 function DetachedNoopWorkbench() {
   const runtime = useAgentRuntime();
@@ -110,7 +88,7 @@ function DetachedNoopWorkbench() {
   );
 }
 
-describe('ChatWorkbench pure-display convergence and UNKNOWN/sibling DOM zero-regression (PR-A)', () => {
+describe('ChatWorkbench pure-display convergence & baseline control parity (PR-A)', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     act(() => {
@@ -118,68 +96,167 @@ describe('ChatWorkbench pure-display convergence and UNKNOWN/sibling DOM zero-re
     });
   });
 
-  it('U1 + U2 DOM (HTTP -> WS and WS -> HTTP): displays honest receipt then clears RunningStatus cleanly', async () => {
-    for (const order of ['http-ws', 'ws-http'] as const) {
-      const sid = `sess-dom-${order}`;
-      const store = useSessionStore.getState();
-      store.setActiveSession(sid);
-      store.hydrateSession(sid, pausedTurnEvents(), makeSnapshot(sid));
-      store.setApprovals(sid, [makeAsk(sid)]);
+  it('Baseline control parity (Composer, Send vs Steer, Stop, per-row Retry/Fork): display projection never unlocks gated composer or alters per-row controls while fixing read-only tool pill & navigator dot', async () => {
+    const sid = 'sess-dom-control-parity';
+    const onSend = vi.fn();
+    const onSteer = vi.fn();
+    const onCancel = vi.fn();
+    const onFork = vi.fn();
 
-      let settleHttp!: (v: { status: 'submitted'; message: string }) => void;
-      const onResolveApproval = vi.fn(() => {
-        useSessionStore.getState().markApprovalResolving(sid, 'ask-dom-1', 'ask_user', 'answer', 'Proceed read-only');
-        return new Promise<{ status: 'submitted'; message: string }>((resolve) => {
-          settleHttp = resolve;
-        });
-      });
+    // 1. Stale awaiting_human Turn 1 + Turn-2 completed snapshot carrying retained Turn-1 HITL pause card
+    // (Codex 5070563623 + P3 awaiting pill):
+    // - Baseline controls MUST stay identical: awaitingHuman remains true (lastTurn.status === 'awaiting_human'),
+    //   so Composer textbox stays unmounted (NOT unlocked by display projection), and per-row Retry/Fork stay hidden.
+    // - Pure display improves ONLY the read-only tool pill (neither .failed nor .awaiting nor tool-awaiting-pill)
+    //   and TurnNavigator rail dot.
+    const store = useSessionStore.getState();
+    store.setActiveSession(sid);
+    store.hydrateSession(
+      sid,
+      pausedTurnEvents('ask-parity-1'),
+      makeSnapshot(sid, {
+        event_count: 9,
+        current_turn: 2,
+        pending_hitl_calls: [],
+        last_turn_end_reason: 'completed',
+        tool_cards: [
+          {
+            call_id: 'ask-parity-1',
+            name: 'ask_user',
+            turn: 1,
+            step: 1,
+            status: 'failed',
+            is_error: true,
+            view: null,
+          },
+        ],
+      }),
+    );
+    store.setApprovals(sid, []);
 
-      const { unmount } = render(
-        <ChatWorkbench onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} onFork={vi.fn()} onResolveApproval={onResolveApproval} />,
+    const { unmount } = render(
+      <ChatWorkbench onSend={onSend} onSteer={onSteer} onCancel={onCancel} onFork={onFork} />,
+    );
+
+    // Control parity with origin/main: composer MUST NOT be unlocked by display projection, and per-row Regenerate/Fork MUST NOT appear.
+    expect(screen.queryByRole('textbox', { name: 'Message' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Regenerate|Retry/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Fork/i })).not.toBeInTheDocument();
+
+    // Read-only display improvement: expanding Turn-1 process group shows neither .failed (5070563623) nor .awaiting / tool-awaiting-pill (P3).
+    const turnEl = screen.getByTestId('timeline-turn-1');
+    const processToggle = turnEl.querySelector('.disclosure-header[role="button"]');
+    expect(processToggle).not.toBeNull();
+    fireEvent.click(processToggle!);
+    const toolRow = screen.getByTestId('timeline-tool-ask-parity-1');
+    expect(toolRow).not.toHaveClass('failed');
+    expect(toolRow).not.toHaveClass('awaiting');
+    expect(screen.queryByTestId('tool-awaiting-pill')).not.toBeInTheDocument();
+    unmount();
+
+    // 2. Active Turn 1 streaming -> composer selects Steer (not Send) and exposes Stop (onCancel), identical to baseline.
+    const sidStream = 'sess-dom-steer-stop-parity';
+    act(() => {
+      const s = useSessionStore.getState();
+      s.setActiveSession(sidStream);
+      s.hydrateSession(
+        sidStream,
+        [
+          { seq: 0, timestamp_ms: 100, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+          {
+            seq: 1, timestamp_ms: 105, event_type: 'user_message', text: 'Initial prompt',
+            payload: { type: 'user_message', data: { message_id: 'op-s1', source: { kind: 'user' }, content: [{ kind: 'text', text: 'Initial prompt' }] } },
+          },
+        ],
+        makeSnapshot(sidStream, { event_count: 2, current_turn: 1, pending_hitl_calls: [], last_turn_end_reason: null }),
       );
-      fireEvent.click(screen.getByRole('button', { name: 'Proceed read-only' }));
+      s.ingestWireFrame({ wire: 'stream_frame', session_id: sidStream, frame: { frame: 'start', turn: 1, step: 1 } });
+      s.flushStreamBuffer();
+    });
+    const { unmount: unmountStream } = render(
+      <ChatWorkbench onSend={onSend} onSteer={onSteer} onCancel={onCancel} onFork={onFork} />,
+    );
+    const steerInput = screen.getByRole('textbox', { name: 'Message' });
+    fireEvent.change(steerInput, { target: { value: 'Steer update' } });
+    await act(async () => {
+      fireEvent.keyDown(steerInput, { key: 'Enter' });
+    });
+    expect(onSteer).toHaveBeenCalledWith('Steer update');
+    expect(onSend).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: /Stop/i }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    unmountStream();
 
-      if (order === 'http-ws') {
-        await act(async () => {
-          settleHttp({
-            status: 'submitted',
-            message: 'Reply received. Waiting for the session to continue; receipt alone does not mean the task is complete.',
-          });
-        });
-        await waitFor(() => {
-          expect(screen.getByTestId('hitl-question-receipt')).toBeInTheDocument();
-        });
-        expect(screen.getByTestId('running-status')).toBeInTheDocument();
-      }
+    // 3. Completed Turn 1 -> composer selects Send (not Steer), and per-row Regenerate (onRetry) works identically to baseline;
+    // Failed Turn 2 with bound operationId suppresses per-row Retry identically to baseline (ChatWorkbench L691-715).
+    const sidIdle = 'sess-dom-send-retry-parity';
+    act(() => {
+      const s = useSessionStore.getState();
+      s.setActiveSession(sidIdle);
+      s.hydrateSession(
+        sidIdle,
+        [
+          { seq: 0, timestamp_ms: 100, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+          {
+            seq: 1, timestamp_ms: 105, event_type: 'user_message', text: 'Hello synthetic',
+            payload: { type: 'user_message', data: { message_id: 'op-i1', source: { kind: 'user' }, content: [{ kind: 'text', text: 'Hello synthetic' }] } },
+          },
+          {
+            seq: 2, timestamp_ms: 110, event_type: 'assistant_message', text: 'Synthetic reply',
+            payload: { type: 'assistant_message', data: { turn: 1, step: 1, content: [{ kind: 'text', text: 'Synthetic reply' }], tool_calls: [], stream: [], interrupted: false } },
+          },
+          { seq: 3, timestamp_ms: 120, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'completed' } } },
+          { seq: 4, timestamp_ms: 200, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 2 } } },
+          {
+            seq: 5, timestamp_ms: 205, event_type: 'user_message', text: 'Failed bound prompt',
+            payload: { type: 'user_message', data: { message_id: 'op-f2', source: { kind: 'user' }, content: [{ kind: 'text', text: 'Failed bound prompt' }] } },
+          },
+          { seq: 6, timestamp_ms: 220, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 2, reason: 'error' } } },
+        ],
+        makeSnapshot(sidIdle, { event_count: 7, current_turn: 2, pending_hitl_calls: [], last_turn_end_reason: 'error' }),
+      );
+    });
+    render(<ChatWorkbench onSend={onSend} onSteer={onSteer} onCancel={onCancel} onFork={onFork} />);
+    const sendInput = screen.getByRole('textbox', { name: 'Message' });
+    fireEvent.change(sendInput, { target: { value: 'Next prompt' } });
+    await act(async () => {
+      fireEvent.keyDown(sendInput, { key: 'Enter' });
+    });
+    expect(onSend).toHaveBeenCalledWith('Next prompt');
+    // Only Turn 1 (completed) exposes Regenerate; Turn 2 (failed with bound operationId) suppresses Retry.
+    const regenButtons = screen.getAllByRole('button', { name: 'Regenerate' });
+    expect(regenButtons).toHaveLength(1);
+    fireEvent.click(regenButtons[0]);
+    expect(onSend).toHaveBeenCalledWith('Hello synthetic');
+  });
 
-      act(() => {
-        emitCompletedTurn(sid);
-      });
+  it('TurnNavigator clears stale amber awaiting dot on trusted forward terminal snapshot without changing controls', () => {
+    const sid = 'sess-dom-nav-dot';
+    const store = useSessionStore.getState();
+    store.setActiveSession(sid);
+    store.hydrateSession(
+      sid,
+      [
+        { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+        { seq: 1, timestamp_ms: 20, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'completed' } } },
+        { seq: 2, timestamp_ms: 30, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 2 } } },
+        { seq: 3, timestamp_ms: 40, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 2, step: 1, call_id: 'ask-nav', name: 'ask_user', raw_arguments: '{}' } } },
+        { seq: 4, timestamp_ms: 50, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 2, reason: 'awaiting_human' } } },
+      ],
+      makeSnapshot(sid, { event_count: 8, current_turn: 2, pending_hitl_calls: [], last_turn_end_reason: 'completed' }),
+    );
+    store.setApprovals(sid, []);
 
-      if (order === 'ws-http') {
-        await act(async () => {
-          settleHttp({
-            status: 'submitted',
-            message: 'Reply received. Waiting for the session to continue; receipt alone does not mean the task is complete.',
-          });
-        });
-      }
-
-      await waitFor(() => {
-        expect(screen.queryByTestId('running-status')).not.toBeInTheDocument();
-      });
-      expect(screen.queryByTestId('hitl-question-receipt')).not.toBeInTheDocument();
-      expect(screen.queryByTestId('approval-card-ask-dom-1')).not.toBeInTheDocument();
-      expect(screen.getByRole('textbox', { name: 'Message' })).toBeInTheDocument();
-      unmount();
-    }
+    render(<ChatWorkbench onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} onFork={vi.fn()} />);
+    const nav = screen.getByTestId('turn-navigator');
+    expect(nav.querySelector('.turn-nav-tick.awaiting')).toBeNull();
   });
 
   it('M12-NOOP DOM: detached ChatWorkbench wired to default NOOP context keeps draft and shows honest not-submitted alert', async () => {
     const sid = 'sess-dom-noop';
     const store = useSessionStore.getState();
     store.setActiveSession(sid);
-    store.hydrateSession(sid, pausedTurnEvents(), makeSnapshot(sid));
+    store.hydrateSession(sid, pausedTurnEvents(), makeSnapshot(sid, { event_count: 5 }));
     store.setApprovals(sid, [makeAsk(sid)]);
 
     render(<DetachedNoopWorkbench />);
@@ -195,182 +272,8 @@ describe('ChatWorkbench pure-display convergence and UNKNOWN/sibling DOM zero-re
     expect(screen.queryByTestId('hitl-question-receipt')).not.toBeInTheDocument();
   });
 
-  it('M13 + M14 DOM: trusted forward terminal snapshot unlocks stale timeline waiting cue, while gapped cache and live approvals preserve waiting gate', async () => {
-    const sid = 'sess-dom-m13';
-    const store = useSessionStore.getState();
-    store.setActiveSession(sid);
-    store.hydrateSession(
-      sid,
-      pausedTurnEvents(),
-      makeSnapshot(sid, { event_count: 5, current_turn: 1, pending_hitl_calls: [], last_turn_end_reason: 'completed' }),
-    );
-    store.setApprovals(sid, []);
-
-    const { unmount } = render(<ChatWorkbench onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} onFork={vi.fn()} />);
-    expect(screen.getByRole('textbox', { name: 'Message' })).toBeInTheDocument();
-    expect(screen.queryByTestId('hitl-fallback-banner')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('running-status')).not.toBeInTheDocument();
-
-    // If a live approval card is present alongside an older terminal snapshot, composer MUST remain gated (Codex 5069883229 guard).
-    act(() => {
-      useSessionStore.getState().setApprovals(sid, [makeAsk(sid, 'ask-live-2', 2000)]);
-    });
-    expect(screen.getByTestId('approval-card-ask-live-2')).toBeInTheDocument();
-    expect(screen.queryByRole('textbox', { name: 'Message' })).not.toBeInTheDocument();
-    unmount();
-
-    // Discontinuous gapped history [seq 0, 1, 4] MUST NOT clear stale waiting cue.
-    const sidGap = 'sess-dom-m13-gap';
-    act(() => {
-      const s = useSessionStore.getState();
-      s.setActiveSession(sidGap);
-      s.hydrateSession(
-        sidGap,
-        [pausedTurnEvents()[0], pausedTurnEvents()[1], { ...pausedTurnEvents()[2], seq: 4 }],
-        makeSnapshot(sidGap, { event_count: 8, current_turn: 1, pending_hitl_calls: [], last_turn_end_reason: 'completed' }),
-      );
-      s.setApprovals(sidGap, []);
-    });
-    const { unmount: unmountGap } = render(<ChatWorkbench onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} onFork={vi.fn()} />);
-    expect(screen.queryByRole('textbox', { name: 'Message' })).not.toBeInTheDocument();
-    unmountGap();
-
-    // Codex P2 5070563623: Turn-2 completed snapshot arriving before Turn-2 events while retaining Turn-1's
-    // AWAITING_HUMAN pause tool_card (status='failed', is_error=true from builtin.rs) MUST settle neutrally
-    // and unlock composer without displaying a failed error indicator.
-    const sidPauseCard = 'sess-dom-m13-hitl-pause-card';
-    act(() => {
-      const s = useSessionStore.getState();
-      s.setActiveSession(sidPauseCard);
-      s.hydrateSession(
-        sidPauseCard,
-        [
-          { seq: 0, timestamp_ms: 100, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
-          { seq: 1, timestamp_ms: 110, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'ask-dom-p2', name: 'ask_user', raw_arguments: '{}' } } },
-          {
-            seq: 2, timestamp_ms: 115, event_type: 'tool_result', text: null,
-            payload: { type: 'tool_result', data: { turn: 1, step: 1, call_id: 'ask-dom-p2', is_error: true, content: [], error: { name: 'ask_user', code: 'AWAITING_HUMAN', reason: 'Awaiting human' } } },
-          },
-          { seq: 3, timestamp_ms: 120, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'awaiting_human' } } },
-        ],
-        makeSnapshot(sidPauseCard, {
-          event_count: 8,
-          current_turn: 2,
-          pending_hitl_calls: [],
-          last_turn_end_reason: 'completed',
-          tool_cards: [
-            { call_id: 'ask-dom-p2', name: 'ask_user', turn: 1, step: 1, status: 'failed', is_error: true, view: null },
-          ],
-        }),
-      );
-      s.setApprovals(sidPauseCard, []);
-    });
-    const { unmount: unmountPause } = render(
-      <ChatWorkbench onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} onFork={vi.fn()} />,
-    );
-    expect(screen.getByRole('textbox', { name: 'Message' })).toBeInTheDocument();
-    const turnEl = screen.getByTestId('timeline-turn-1');
-    const processToggle = turnEl.querySelector('.disclosure-header[role="button"]');
-    expect(processToggle).not.toBeNull();
-    fireEvent.click(processToggle!);
-    const toolRow = screen.getByTestId('timeline-tool-ask-dom-p2');
-    expect(toolRow).not.toHaveClass('failed');
-    expect(toolRow).not.toHaveClass('awaiting');
-    unmountPause();
-
-    // M14: Active Turn-2 stream frame over stale Turn-1 awaiting_human snapshot displays running status cleanly.
-    const sidStream = 'sess-dom-m14-stream';
-    act(() => {
-      const s = useSessionStore.getState();
-      s.setActiveSession(sidStream);
-      s.hydrateSession(sidStream, pausedTurnEvents(), makeSnapshot(sidStream, { pending_hitl_calls: [] }));
-      s.setApprovals(sidStream, []);
-      s.ingestWireFrame({
-        wire: 'stream_frame',
-        session_id: sidStream,
-        frame: { frame: 'start', turn: 2, step: 1 },
-      });
-      s.flushStreamBuffer();
-    });
-    render(<ChatWorkbench onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} onFork={vi.fn()} />);
-    expect(useSessionStore.getState().sessionStatusById[sidStream]).toBe('running');
-    expect(screen.getByTestId('running-status')).toBeInTheDocument();
-  });
-
-  it('M15 + M4 DOM: Turn-2 turn_start clears obsolete Turn-1 fallback banner while middle gaps keep Turn-2 fallback banner visible', async () => {
-    const sid = 'sess-dom-m15';
-    const store = useSessionStore.getState();
-    store.setActiveSession(sid);
-    store.hydrateSession(sid, pausedTurnEvents('ask-t1'), makeSnapshot(sid, { pending_hitl_calls: ['ask-t1'] }));
-    store.setApprovals(sid, []);
-
-    const { unmount } = render(<ChatWorkbench onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} onFork={vi.fn()} />);
-    expect(screen.getByTestId('hitl-fallback-banner')).toBeInTheDocument();
-
-    // Turn 2 starts -> clears obsolete Turn-1 pending_hitl_calls fallback banner cleanly.
-    act(() => {
-      const s = useSessionStore.getState();
-      s.ingestWireFrame({
-        wire: 'session_event',
-        session_id: sid,
-        event: { seq: 3, timestamp_ms: 200, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 2 } } },
-      });
-      s.ingestWireFrame({
-        wire: 'session_event',
-        session_id: sid,
-        event: { seq: 4, timestamp_ms: 210, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 2, reason: 'completed' } } },
-      });
-    });
-    expect(screen.queryByTestId('hitl-fallback-banner')).not.toBeInTheDocument();
-    expect(screen.getByRole('textbox', { name: 'Message' })).toBeInTheDocument();
-    expect(useSessionStore.getState().sessionStatusById[sid]).toBe('idle');
-    unmount();
-
-    // M4 middle gap: [seq 0..3, seq 6] keeps Turn-2 fallback banner visible until post-snapshot seq 7..8 completes.
-    const sidGap = 'sess-dom-m4-gap';
-    const turn2Snap = makeSnapshot(sidGap, {
-      event_count: 7,
-      current_turn: 2,
-      pending_hitl_calls: ['call_0'],
-      last_turn_end_reason: 'awaiting_human',
-    });
-    act(() => {
-      const s = useSessionStore.getState();
-      s.setActiveSession(sidGap);
-      s.hydrateSession(
-        sidGap,
-        [
-          { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
-          { seq: 1, timestamp_ms: 11, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'call_0', name: 'bash', raw_arguments: '{}' } } },
-          { seq: 2, timestamp_ms: 12, event_type: 'tool_result', text: 'ok', payload: { type: 'tool_result', data: { turn: 1, step: 1, call_id: 'call_0', is_error: false, content: [{ kind: 'text', text: 'ok' }] } } },
-          { seq: 3, timestamp_ms: 13, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'completed' } } },
-          { seq: 6, timestamp_ms: 26, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 2, reason: 'awaiting_human' } } },
-        ],
-        turn2Snap,
-      );
-    });
-    render(<ChatWorkbench onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} onFork={vi.fn()} />);
-    expect(screen.getByTestId('hitl-fallback-banner')).toBeInTheDocument();
-
-    act(() => {
-      const s = useSessionStore.getState();
-      s.ingestWireFrame({
-        wire: 'session_event',
-        session_id: sidGap,
-        event: { seq: 7, timestamp_ms: 30, event_type: 'tool_result', text: 'done', payload: { type: 'tool_result', data: { turn: 2, step: 1, call_id: 'call_0', is_error: false, content: [{ kind: 'text', text: 'done' }] } } },
-      });
-      s.ingestWireFrame({
-        wire: 'session_event',
-        session_id: sidGap,
-        event: { seq: 8, timestamp_ms: 31, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 2, reason: 'completed' } } },
-      });
-    });
-    expect(screen.queryByTestId('hitl-fallback-banner')).not.toBeInTheDocument();
-    expect(screen.getByRole('textbox', { name: 'Message' })).toBeInTheDocument();
-  });
-
-  it('M16 DOM: sibling ask_user receipts stay independent across prependOlderEvents and reused call_id mounts fresh', async () => {
-    const sid = 'sess-dom-m16';
+  it('M16 DOM: sibling ask_user receipts stay independent across prependOlderEvents and late historical seq growth below submit-time snapshot watermark', async () => {
+    const sid = 'sess-dom-m16-watermark';
     const store = useSessionStore.getState();
     store.setActiveSession(sid);
     store.hydrateSession(
@@ -379,7 +282,7 @@ describe('ChatWorkbench pure-display convergence and UNKNOWN/sibling DOM zero-re
         { seq: 10, timestamp_ms: 100, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 3 } } },
         { seq: 11, timestamp_ms: 110, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 3, reason: 'awaiting_human' } } },
       ],
-      makeSnapshot(sid, { event_count: 12, current_turn: 3, pending_hitl_calls: ['ask-a', 'ask-b'], last_turn_end_reason: 'awaiting_human' }),
+      makeSnapshot(sid, { event_count: 20, current_turn: 3, pending_hitl_calls: ['ask-a', 'ask-b'], last_turn_end_reason: 'awaiting_human' }),
       { hasMore: true, oldestSeq: 10 },
     );
     const askA = { ...makeAsk(sid, 'ask-a', 1000), options: ['Opt A'] };
@@ -413,7 +316,7 @@ describe('ChatWorkbench pure-display convergence and UNKNOWN/sibling DOM zero-re
       expect(screen.getAllByTestId('hitl-question-receipt')).toHaveLength(2);
     });
 
-    // Loading older history pages must NOT falsely dismiss either receipt.
+    // 1. prependOlderEvents MUST NOT clear receipts.
     act(() => {
       useSessionStore.getState().prependOlderEvents(
         sid,
@@ -426,53 +329,61 @@ describe('ChatWorkbench pure-display convergence and UNKNOWN/sibling DOM zero-re
     });
     expect(screen.getAllByTestId('hitl-question-receipt')).toHaveLength(2);
 
-    // Dismissing only the first receipt preserves the second.
+    // 2. Late historical event seq 15 (< submit-time snapshot event_count 20) increases lastSeq 11 -> 15 yet MUST NOT clear receipts.
+    act(() => {
+      useSessionStore.getState().ingestWireFrame({
+        wire: 'session_event',
+        session_id: sid,
+        event: { seq: 15, timestamp_ms: 150, event_type: 'step_start', text: null, payload: { type: 'step_start', data: { turn: 3, step: 2 } } },
+      });
+    });
+    expect(screen.getAllByTestId('hitl-question-receipt')).toHaveLength(2);
+
+    // 3. Dismissing only the first receipt leaves the second intact.
     fireEvent.click(screen.getAllByRole('button', { name: 'Dismiss' })[0]);
     expect(screen.getAllByTestId('hitl-question-receipt')).toHaveLength(1);
     expect(screen.getByTestId('hitl-question-receipt')).toHaveTextContent('Receipt for ask-b');
 
-    // Reusing `ask-b` at created_at_ms=2000 mounts fresh without leaking old receipt.
+    // 4. Real post-watermark event seq 20 (>= 20) clears the remaining receipt cleanly.
     act(() => {
-      useSessionStore.getState().setApprovals(sid, [
-        { ...makeAsk(sid, 'ask-b', 2000), reason: 'Fresh Turn-4 prompt', options: ['Opt B2'] },
-      ]);
-    });
-    await waitFor(() => {
-      expect(screen.getByTestId('approval-card-ask-b')).toHaveTextContent('Fresh Turn-4 prompt');
+      useSessionStore.getState().ingestWireFrame({
+        wire: 'session_event',
+        session_id: sid,
+        event: { seq: 20, timestamp_ms: 200, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 4 } } },
+      });
     });
     expect(screen.queryByTestId('hitl-question-receipt')).not.toBeInTheDocument();
   });
 
-  it('M17 DOM (display-only regression): keeps TOOL_OUTCOME_UNKNOWN stopped, renders visible read-only ToolReview diagnostics, suppresses SupervisionPanel, and disables Retry', async () => {
-    const sid = 'sess-dom-m17-unknown';
+  it('M17 + M18 DOM (display-only regression): preserves TOOL_OUTCOME_UNKNOWN ToolReview diagnostics, suppressed SupervisionPanel, disabled Retry, sibling tool_approval, and historical audit evidence', async () => {
+    const sid = 'sess-dom-m17-m18';
     const receipt = {
       operation_id: 'unk-1',
       session_id: sid,
       revision: 4,
       status: 'unknown' as const,
       tool_reviews: [
-        {
-          call_id: 'call-unk',
-          turn: 1,
-          step: 1,
-          seq: 4,
-          tracking_stopped: false,
-          evidence_chars: 0,
-        },
+        { call_id: 'call-unk', turn: 1, step: 1, seq: 4, tracking_stopped: false, evidence_chars: 0 },
       ],
     };
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const historicalReceipt = {
+      operation_id: 'hist-1',
+      session_id: 'sess-dom-m18-hist',
+      revision: 6,
+      status: 'unknown' as const,
+      tool_reviews: [
+        { call_id: 'call-hist', step: 1, turn: 1, seq: 4, outcome: 'verified' as const, tracking_stopped: false, evidence_chars: 14 },
+      ],
+    };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (url.includes('/operations/unk-1')) {
-        return new Response(JSON.stringify(receipt), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
+        return new Response(JSON.stringify(receipt), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
-      return new Response(JSON.stringify({}), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      if (url.includes('/operations/hist-1')) {
+        return new Response(JSON.stringify(historicalReceipt), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
     });
 
     const store = useSessionStore.getState();
@@ -481,56 +392,23 @@ describe('ChatWorkbench pure-display convergence and UNKNOWN/sibling DOM zero-re
       sid,
       [
         {
-          seq: 0,
-          timestamp_ms: 90,
-          event_type: 'plugin_custom',
-          text: null,
-          payload: {
-            type: 'plugin_custom',
-            data: {
-              plugin_id: 'agistack.agent-runtime',
-              event_type: 'operation.bound.v1',
-              payload: { message: 'op-unk-1', turn: 1 },
-            },
-          },
+          seq: 0, timestamp_ms: 90, event_type: 'plugin_custom', text: null,
+          payload: { type: 'plugin_custom', data: { plugin_id: 'agistack.agent-runtime', event_type: 'operation.bound.v1', payload: { message: 'op-unk-1', turn: 1 } } },
         },
         { seq: 1, timestamp_ms: 100, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
         {
-          seq: 2,
-          timestamp_ms: 105,
-          event_type: 'user_message',
-          text: 'Run read-only probe',
-          payload: {
-            type: 'user_message',
-            data: { message_id: 'op-unk-1', source: { kind: 'user' }, content: [{ kind: 'text', text: 'Run read-only probe' }] },
-          },
+          seq: 2, timestamp_ms: 105, event_type: 'user_message', text: 'Run read-only probe',
+          payload: { type: 'user_message', data: { message_id: 'op-unk-1', source: { kind: 'user' }, content: [{ kind: 'text', text: 'Run read-only probe' }] } },
         },
+        { seq: 3, timestamp_ms: 110, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'call-unk', name: 'web_fetch', raw_arguments: '{"url":"https://example.invalid"}' } } },
         {
-          seq: 3,
-          timestamp_ms: 110,
-          event_type: 'tool_call',
-          text: null,
-          payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'call-unk', name: 'web_fetch', raw_arguments: '{"url":"https://example.invalid"}' } },
-        },
-        {
-          seq: 4,
-          timestamp_ms: 120,
-          event_type: 'tool_result',
-          text: null,
+          seq: 4, timestamp_ms: 120, event_type: 'tool_result', text: null,
           payload: {
             type: 'tool_result',
             data: {
-              turn: 1,
-              step: 1,
-              call_id: 'call-unk',
-              is_error: true,
+              turn: 1, step: 1, call_id: 'call-unk', is_error: true,
               content: [{ kind: 'text', text: 'Outcome unconfirmed after timeout' }],
-              error: {
-                effect: 'unknown',
-                name: 'web_fetch',
-                code: 'EXECUTION_FAILED',
-                reason: 'Outcome unconfirmed after timeout',
-              },
+              error: { effect: 'unknown', name: 'web_fetch', code: 'EXECUTION_FAILED', reason: 'Outcome unconfirmed after timeout' },
             },
           },
         },
@@ -540,12 +418,10 @@ describe('ChatWorkbench pure-display convergence and UNKNOWN/sibling DOM zero-re
     );
     store.setApprovals(sid, []);
 
-    render(<ChatWorkbench onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} onFork={vi.fn()} />);
-
-    // Uncertain turn MUST stay paused/stopped with visible ToolReview, NOT promoted to completed or SupervisionPanel.
+    const { unmount } = render(<ChatWorkbench onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} onFork={vi.fn()} />);
     const inspectBtn = screen.getByRole('button', { name: 'Inspect tool status' });
     expect(inspectBtn).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /Retry/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Regenerate|Retry/i })).not.toBeInTheDocument();
     expect(screen.queryByText(/Continue supervision/i)).not.toBeInTheDocument();
 
     fireEvent.click(inspectBtn);
@@ -554,128 +430,71 @@ describe('ChatWorkbench pure-display convergence and UNKNOWN/sibling DOM zero-re
     expect(screen.getByRole('button', { name: 'Stop tracking' })).toBeInTheDocument();
     expect(screen.queryByRole('combobox')).toBeNull();
     expect(screen.queryByText('Save review')).toBeNull();
-    expect(fetchSpy).toHaveBeenCalled();
-  });
+    unmount();
 
-  it('M18 DOM (display-only regression): preserves sibling tool_approval alert card and historical saved ToolReview audit evidence', async () => {
-    const sid = 'sess-dom-m18-sibling-history';
-    const historicalReceipt = {
-      operation_id: 'hist-1',
-      session_id: sid,
-      revision: 6,
-      status: 'unknown' as const,
-      tool_reviews: [
+    // M18: sibling tool_approval alert card + historical saved read-only ToolReview outcome.
+    const sidHist = 'sess-dom-m18-hist';
+    act(() => {
+      const s = useSessionStore.getState();
+      s.setActiveSession(sidHist);
+      s.hydrateSession(
+        sidHist,
+        [
+          {
+            seq: 0, timestamp_ms: 90, event_type: 'plugin_custom', text: null,
+            payload: { type: 'plugin_custom', data: { plugin_id: 'agistack.agent-runtime', event_type: 'operation.bound.v1', payload: { message: 'op-hist-1', turn: 1 } } },
+          },
+          { seq: 1, timestamp_ms: 100, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+          {
+            seq: 2, timestamp_ms: 105, event_type: 'user_message', text: 'Historical unknown check',
+            payload: { type: 'user_message', data: { message_id: 'op-hist-1', source: { kind: 'user' }, content: [{ kind: 'text', text: 'Historical unknown check' }] } },
+          },
+          { seq: 3, timestamp_ms: 110, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'call-hist', name: 'web_fetch', raw_arguments: '{}' } } },
+          {
+            seq: 4, timestamp_ms: 120, event_type: 'tool_result', text: null,
+            payload: {
+              type: 'tool_result',
+              data: {
+                turn: 1, step: 1, call_id: 'call-hist', is_error: true,
+                content: [{ kind: 'text', text: 'Historical timeout' }],
+                error: { effect: 'unknown', name: 'web_fetch', code: 'TOOL_TIMEOUT', reason: 'Historical timeout' },
+              },
+            },
+          },
+          { seq: 5, timestamp_ms: 130, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'aborted' } } },
+        ],
+        makeSnapshot(sidHist, { event_count: 6, current_turn: 1, pending_hitl_calls: ['ask-sib', 'bash-sec-1'], last_turn_end_reason: 'awaiting_human' }),
+      );
+      s.setApprovals(sidHist, [
+        makeAsk(sidHist, 'ask-sib', 1000),
         {
-          call_id: 'call-hist',
-          step: 1,
-          turn: 1,
-          seq: 4,
-          outcome: 'verified' as const,
-          tracking_stopped: false,
-          evidence_chars: 14,
+          call_id: 'bash-sec-1',
+          session_id: sidHist,
+          tool_name: 'bash',
+          kind: 'tool_approval',
+          reason: 'Confirm shell execution',
+          raw_arguments: '{"command":"ls"}',
+          options: [],
+          created_at_ms: 1001,
         },
-      ],
-    };
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.includes('/operations/hist-1')) {
-        return new Response(JSON.stringify(historicalReceipt), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      return new Response(JSON.stringify({}), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      ]);
     });
-
-    const store = useSessionStore.getState();
-    store.setActiveSession(sid);
-    store.hydrateSession(
-      sid,
-      [
-        {
-          seq: 0,
-          timestamp_ms: 90,
-          event_type: 'plugin_custom',
-          text: null,
-          payload: {
-            type: 'plugin_custom',
-            data: {
-              plugin_id: 'agistack.agent-runtime',
-              event_type: 'operation.bound.v1',
-              payload: { message: 'op-hist-1', turn: 1 },
-            },
-          },
-        },
-        { seq: 1, timestamp_ms: 100, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
-        {
-          seq: 2,
-          timestamp_ms: 105,
-          event_type: 'user_message',
-          text: 'Historical unknown check',
-          payload: {
-            type: 'user_message',
-            data: { message_id: 'op-hist-1', source: { kind: 'user' }, content: [{ kind: 'text', text: 'Historical unknown check' }] },
-          },
-        },
-        { seq: 3, timestamp_ms: 110, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'call-hist', name: 'web_fetch', raw_arguments: '{}' } } },
-        {
-          seq: 4,
-          timestamp_ms: 120,
-          event_type: 'tool_result',
-          text: null,
-          payload: {
-            type: 'tool_result',
-            data: {
-              turn: 1,
-              step: 1,
-              call_id: 'call-hist',
-              is_error: true,
-              content: [{ kind: 'text', text: 'Historical timeout' }],
-              error: { effect: 'unknown', name: 'web_fetch', code: 'TOOL_TIMEOUT', reason: 'Historical timeout' },
-            },
-          },
-        },
-        { seq: 5, timestamp_ms: 130, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'aborted' } } },
-      ],
-      makeSnapshot(sid, { event_count: 6, current_turn: 1, pending_hitl_calls: ['ask-sib', 'bash-sec-1'], last_turn_end_reason: 'awaiting_human' }),
-    );
-    store.setApprovals(sid, [
-      makeAsk(sid, 'ask-sib', 1000),
-      {
-        call_id: 'bash-sec-1',
-        session_id: sid,
-        tool_name: 'bash',
-        kind: 'tool_approval',
-        reason: 'Confirm shell execution',
-        raw_arguments: '{"command":"ls"}',
-        options: [],
-        created_at_ms: 1001,
-      },
-    ]);
 
     const onResolve = vi.fn(async (callId: string) => {
       const s = useSessionStore.getState();
-      s.setApprovals(sid, (s.approvalsBySession[sid] ?? []).filter((ap) => ap.call_id !== callId));
+      s.setApprovals(sidHist, (s.approvalsBySession[sidHist] ?? []).filter((ap) => ap.call_id !== callId));
       return { status: 'submitted' as const, message: 'Reply received.' };
     });
 
     render(<ChatWorkbench onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} onFork={vi.fn()} onResolveApproval={onResolve} />);
-
-    // Answering sibling ask_user leaves tool_approval card and controls completely intact.
     fireEvent.click(screen.getByRole('button', { name: 'Proceed read-only' }));
     await waitFor(() => {
       expect(screen.queryByTestId('approval-card-ask-sib')).not.toBeInTheDocument();
     });
-    const secCard = screen.getByTestId('approval-card-bash-sec-1');
-    expect(secCard).toHaveAttribute('role', 'alert');
+    expect(screen.getByTestId('approval-card-bash-sec-1')).toHaveAttribute('role', 'alert');
     expect(screen.getByRole('button', { name: /Approve Once/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Deny/i })).toBeInTheDocument();
-    expect(screen.queryByTestId('running-status')).not.toBeInTheDocument();
 
-    // Historical saved ToolReview outcome remains inspectable read-only.
     fireEvent.click(screen.getByRole('button', { name: 'Inspect tool status' }));
     await screen.findByText(/Evidence saved · Executed as expected/);
     expect(screen.queryByRole('combobox')).toBeNull();

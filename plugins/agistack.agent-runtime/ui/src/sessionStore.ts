@@ -37,7 +37,6 @@ import {
   touchLruOrder,
   type SessionRuntimeStatus,
 } from './sessionCache';
-import { authoritativeSnapshot, isAwaitingHumanTurnEndEvent, isLatestSessionEvent } from './sessionApprovalProjection';
 
 export { MAX_CACHED_SESSIONS, mergeHydratedEvents };
 export type {
@@ -54,6 +53,8 @@ interface PendingStreamBatch {
   frame: StreamFrameDto;
 }
 
+let pendingStreamQueue: PendingStreamBatch[] = [];
+let rafHandle: number | null = null;
 let storeResetEpoch = 0;
 let permissionRead = 0;
 
@@ -203,13 +204,7 @@ const initialState = {
   lastError: null as string | null,
 };
 
-const authSnap = (s: SessionStoreState, sid: string): SessionSnapshotDto | undefined =>
-  authoritativeSnapshot(s.snapshotsBySession[sid], s.eventsBySession[sid] ?? [], s.hasMoreEventsBySession[sid]);
-
-export function createSessionStore(trackGlobalEpoch = false) {
-  let pendingStreamQueue: PendingStreamBatch[] = [];
-  let rafHandle: number | null = null;
-  return create<SessionStoreState>((set, get) => ({
+export const useSessionStore = create<SessionStoreState>((set, get) => ({
   ...initialState,
 
   setHealth: (health) => set({ health }),
@@ -347,7 +342,7 @@ export function createSessionStore(trackGlobalEpoch = false) {
         ...s.sessionStatusById,
         [sessionId]: deriveSessionStatus({
           approvals,
-          snapshot: authSnap(s, sessionId),
+          snapshot: s.snapshotsBySession[sessionId],
           streaming: s.streamingBySession[sessionId],
           error: s.errorsBySession[sessionId],
         }),
@@ -484,7 +479,7 @@ export function createSessionStore(trackGlobalEpoch = false) {
         ...s.sessionStatusById,
         [sessionId]: deriveSessionStatus({
           approvals: s.approvalsBySession[sessionId],
-          snapshot: authoritativeSnapshot(nextSnap, mergedEvents, nextHasMore),
+          snapshot: nextSnap,
           streaming: nextStreaming[sessionId],
           error: nextErrors[sessionId],
         }),
@@ -551,10 +546,9 @@ export function createSessionStore(trackGlobalEpoch = false) {
           item.frame,
         );
         nextStreaming[item.sessionId] = updated;
-        const snap = authSnap(s, item.sessionId);
         nextStatuses[item.sessionId] = deriveSessionStatus({
           approvals: s.approvalsBySession[item.sessionId],
-          snapshot: updated.active && snap && updated.turn > snap.current_turn ? undefined : snap,
+          snapshot: s.snapshotsBySession[item.sessionId],
           streaming: updated,
           error: s.errorsBySession[item.sessionId],
         });
@@ -634,13 +628,12 @@ export function createSessionStore(trackGlobalEpoch = false) {
             nextErrors = { ...nextErrors };
             delete nextErrors[session_id];
           }
-          const hasMore = Boolean(s.hasMoreEventsBySession[session_id]);
           const nextStatus: SessionRuntimeStatus =
-            isAwaitingHumanTurnEndEvent(event) && isLatestSessionEvent(event, nextEvents, s.snapshotsBySession[session_id], hasMore)
+            (evType === 'turn_end' || evType === 'turn_ended') && endReason === 'awaiting_human'
               ? 'awaiting_approval'
               : deriveSessionStatus({
                   approvals: s.approvalsBySession[session_id],
-                  snapshot: authoritativeSnapshot(s.snapshotsBySession[session_id], nextEvents, hasMore),
+                  snapshot: s.snapshotsBySession[session_id],
                   streaming: nextStreaming[session_id],
                   error: nextErrors[session_id],
                 });
@@ -715,7 +708,7 @@ export function createSessionStore(trackGlobalEpoch = false) {
             ...s.sessionStatusById,
             [sid]: deriveSessionStatus({
               approvals: s.approvalsBySession[sid],
-              snapshot: authoritativeSnapshot(wireFrame.snapshot, s.eventsBySession[sid] ?? [], s.hasMoreEventsBySession[sid]),
+              snapshot: wireFrame.snapshot,
               streaming: s.streamingBySession[sid],
               error: s.errorsBySession[sid],
             }),
@@ -777,7 +770,7 @@ export function createSessionStore(trackGlobalEpoch = false) {
         ...s.sessionStatusById,
         [sid]: deriveSessionStatus({
           approvals: s.approvalsBySession[sid],
-          snapshot: authSnap(s, sid),
+          snapshot: s.snapshotsBySession[sid],
           streaming: s.streamingBySession[sid],
         }),
       },
@@ -785,7 +778,8 @@ export function createSessionStore(trackGlobalEpoch = false) {
   }),
 
   reset: () => {
-    if (trackGlobalEpoch) { storeResetEpoch += 1; permissionRead += 1; }
+    storeResetEpoch += 1;
+    permissionRead += 1;
     pendingStreamQueue = [];
     if (rafHandle !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(rafHandle);
@@ -794,6 +788,3 @@ export function createSessionStore(trackGlobalEpoch = false) {
     set(initialState);
   },
 }));
-}
-
-export const useSessionStore = createSessionStore(true);

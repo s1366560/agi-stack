@@ -32,11 +32,7 @@ import { DeliveryNotice } from './DeliveryNotice';
 import { download } from './media';
 import { useI18n } from '@agistack/plugin-ui-sdk';
 import { translateLocal } from './locale';
-import {
-  isApprovalSettledAgainstSnapshot,
-  isSnapshotBehindEvents,
-  reconcileDisplayTimelineTurns,
-} from './sessionApprovalProjection';
+import { isZeroBasedHistory, projectDisplayTimelineTurns } from './sessionApprovalProjection';
 import {
   sessionPreset,
   useSessionStore,
@@ -185,7 +181,10 @@ export function ChatWorkbench({
   ));
 
   const isStreaming = Boolean(streaming?.active);
-  const resolvingIds = useMemo(() => new Set(Object.keys(resolvingApprovals)), [resolvingApprovals]);
+  const resolvingIds = useMemo(
+    () => new Set(Object.keys(resolvingApprovals)),
+    [resolvingApprovals],
+  );
   const lastEventSeq = events.length > 0 ? events[events.length - 1].seq : -1;
   const askUserUi = useAskUserUiState(
     activeSessionId,
@@ -199,15 +198,13 @@ export function ChatWorkbench({
       snapshotEventCount: snapshot?.event_count,
       lastTurnEndReason: snapshot?.last_turn_end_reason,
       pendingHitlCalls: snapshot?.pending_hitl_calls,
+      isZeroBased: isZeroBasedHistory(events, hasMoreEvents),
     },
   );
   const effectiveApprovals = askUserUi.visibleApprovals;
   const unresolvedHitlCalls = useMemo(
-    () =>
-      (snapshot?.pending_hitl_calls ?? []).filter(
-        (cid) => !resolvingIds.has(cid) && !isApprovalSettledAgainstSnapshot(snapshot, events, cid, hasMoreEvents),
-      ),
-    [events, hasMoreEvents, resolvingIds, snapshot],
+    () => (snapshot?.pending_hitl_calls ?? []).filter((cid) => !resolvingIds.has(cid)),
+    [resolvingIds, snapshot?.pending_hitl_calls],
   );
   const hasResolvingApprovals = resolvingIds.size > 0;
   const turnPendingInputs = useMemo(
@@ -224,7 +221,7 @@ export function ChatWorkbench({
     timelineAssemblerRef.current = new IncrementalTimelineAssembler();
   }
 
-  const rawTimelineTurns = useMemo(
+  const timelineTurns = useMemo(
     () =>
       timelineAssemblerRef.current!.assemble(
         activeSessionId ?? '__none__',
@@ -236,12 +233,12 @@ export function ChatWorkbench({
       ),
     [activeSessionId, events, resolvingApprovals, snapshot, streaming, turnPendingInputs],
   );
-  const timelineTurns = useMemo(
-    () => reconcileDisplayTimelineTurns(
-      rawTimelineTurns, snapshot, events, hasMoreEvents,
+  const displayProjection = useMemo(
+    () => projectDisplayTimelineTurns(
+      timelineTurns, snapshot, events, hasMoreEvents,
       isStreaming || hasResolvingApprovals || effectiveApprovals.length > 0,
     ),
-    [effectiveApprovals.length, events, hasMoreEvents, hasResolvingApprovals, isStreaming, rawTimelineTurns, snapshot],
+    [effectiveApprovals.length, events, hasMoreEvents, hasResolvingApprovals, isStreaming, snapshot, timelineTurns],
   );
 
   const toolReviews = useVisibleReviews(reviewInbox, activeSessionId, timelineTurns, routes);
@@ -267,15 +264,11 @@ export function ChatWorkbench({
   const settledStatus = settled?.key === reviewKey ? settled.status : undefined;
   useEffect(() => { setSettled(undefined); }, [reviewKey]);
   const checking = review?.phase === 'checking' && lastTurn?.status === 'running';
-  const snapshotAwaitingHuman =
-    snapshot?.current_turn === currentTurn &&
-    snapshot.last_turn_end_reason === 'awaiting_human' &&
-    !isSnapshotBehindEvents(snapshot, events, hasMoreEvents);
   const awaitingHuman =
     effectiveApprovals.length > 0 ||
     unresolvedHitlCalls.length > 0 ||
     (!settledStatus && !checking && !hasResolvingApprovals && (lastTurn?.status === 'awaiting_human' ||
-      snapshotAwaitingHuman));
+      (snapshot?.current_turn === currentTurn && snapshot.last_turn_end_reason === 'awaiting_human')));
   const isTurnActivelyRunning =
     !awaitingHuman &&
     (isStreaming ||
@@ -689,10 +682,11 @@ export function ChatWorkbench({
                     data-testid="agent-timeline"
                   >
                     {timelineTurns.map((turn, idx) => {
+                      const displayTurn = displayProjection.viewTurns[idx] ?? turn;
                       const boundId = operationFor(turn);
                       return <TimelineTurnView
                         key={`turn-${turn.turn}`}
-                        turn={turn}
+                        turn={displayTurn}
                         reviewTarget={toolReviews.target?.turn === turn.turn ? toolReviews.target : undefined}
                         reviewPending={turn.uncertainTool ? toolReviews.reviewPending(turn) : undefined}
                         toolReview={turn.uncertainTool && activeSessionId
@@ -752,7 +746,7 @@ export function ChatWorkbench({
               </div>
 
               <TurnNavigator
-                turns={timelineTurns}
+                turns={displayProjection.navigatorTurns}
                 activeTurn={activeTurn}
                 onJumpToTurn={scrollToTurn}
               />

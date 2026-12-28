@@ -28,6 +28,7 @@ export interface AskUserSessionProgress {
   readonly snapshotEventCount?: number;
   readonly lastTurnEndReason?: string | null;
   readonly pendingHitlCalls?: readonly string[];
+  readonly isZeroBased?: boolean;
 }
 
 interface StoredReceipt {
@@ -36,7 +37,7 @@ interface StoredReceipt {
   readonly createdAtMs: number;
   readonly text: string;
   readonly atProgressCount: number;
-  readonly atLastSeq: number;
+  readonly atMinNextSeq: number;
   readonly hadSnapshotAtStart: boolean;
   readonly startedWhileAwaitingHuman: boolean;
 }
@@ -45,14 +46,29 @@ interface ProgressSnapshot {
   readonly progressCount: number;
   readonly lastSeq: number;
   readonly hasSnapshot: boolean;
+  readonly isZeroBased: boolean;
   readonly endReason: string | null;
   readonly pendingHitlCalls: readonly string[];
 }
 
 const MAX_SESSION_RECEIPTS = 8;
 
+function snapshotWatermarkMinNextSeq(eventCount: number, isZeroBased: boolean): number {
+  return isZeroBased ? eventCount : eventCount + 1;
+}
+
 function isReceiptSuperseded(entry: StoredReceipt, current: ProgressSnapshot): boolean {
-  if (current.lastSeq > entry.atLastSeq) return true;
+  const effectiveMinNextSeq =
+    !entry.hadSnapshotAtStart &&
+    current.hasSnapshot &&
+    current.progressCount > 0 &&
+    current.endReason === 'awaiting_human'
+      ? Math.max(
+          entry.atMinNextSeq,
+          snapshotWatermarkMinNextSeq(current.progressCount, current.isZeroBased),
+        )
+      : entry.atMinNextSeq;
+  if (current.lastSeq >= effectiveMinNextSeq) return true;
   if (
     current.progressCount > entry.atProgressCount &&
     (entry.hadSnapshotAtStart || current.endReason !== 'awaiting_human')
@@ -101,10 +117,10 @@ export interface AskUserUiState {
 /**
  * Pure UI presentation state for `ask_user` cards inside `ChatWorkbench`.
  *
- * Scopes unsubmitted drafts, honest inline receipt/error notices, and standalone
- * receipts strictly to the active mounted workbench, session, and approval instance
- * `(session_id, call_id, created_at_ms)` without modifying shared `tool_approval`,
- * `RecoveryStore`, submit-control paths, or backend behavior.
+ * Preserves baseline `origin/main` submission, re-entrancy (`session:call_id`),
+ * and `retained`/`visibleApprovals` control semantics verbatim while scoping
+ * display-only drafts, feedback, and standalone receipts to `(session, call_id, created_at_ms)`
+ * with watermark-safe forward progress tracking.
  */
 export function useAskUserUiState(
   activeSessionId: string | null,
@@ -123,12 +139,12 @@ export function useAskUserUiState(
     Record<string, readonly StoredReceipt[]>
   >({});
   const inflightRef = useRef<Set<string>>(new Set());
-  // Use forward-only progress (snapshot event_count + tail seq) when provided so
-  // `prependOlderEvents` history pagination never falsely dismisses active receipts.
+
   const hasSnapshot = progress === undefined || progress.snapshotEventCount !== undefined;
   const progressCount =
     progress === undefined ? eventCount : (progress.snapshotEventCount ?? 0);
   const lastSeq = progress?.lastSeq ?? -1;
+  const isZeroBased = Boolean(progress?.isZeroBased);
   const endReason = progress?.lastTurnEndReason ?? null;
   const pendingHitlCalls = progress?.pendingHitlCalls;
   const currentProgress = useMemo<ProgressSnapshot>(
@@ -136,17 +152,30 @@ export function useAskUserUiState(
       progressCount,
       lastSeq,
       hasSnapshot,
+      isZeroBased,
       endReason,
       pendingHitlCalls: pendingHitlCalls ?? [],
     }),
-    [endReason, hasSnapshot, lastSeq, pendingHitlCalls, progressCount],
+    [endReason, hasSnapshot, isZeroBased, lastSeq, pendingHitlCalls, progressCount],
   );
   const progressRef = useRef(currentProgress);
   progressRef.current = currentProgress;
+  const hasProgressArgRef = useRef(progress !== undefined);
+  hasProgressArgRef.current = progress !== undefined;
   const activeSessionIdRef = useRef(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
 
-  const keyFor = useCallback(
+  const callIdOf = (target: AskUserTarget): string =>
+    typeof target === 'string' ? target : target.call_id;
+
+  // Baseline `session:call_id` key for submission re-entrancy, busy state, and retained cards.
+  const submitKeyFor = useCallback(
+    (target: AskUserTarget): string => `${activeSessionId ?? ''}:${callIdOf(target)}`,
+    [activeSessionId],
+  );
+
+  // Per-instance key strictly for display-only drafts and inline feedback notices.
+  const displayKeyFor = useCallback(
     (target: AskUserTarget): string => {
       const sid = activeSessionId ?? '';
       if (typeof target !== 'string') {
@@ -154,50 +183,38 @@ export function useAskUserUiState(
       }
       const live = approvals.find((ap) => ap.call_id === target);
       if (live) return `${sid}:${live.call_id}:${live.created_at_ms}`;
-      const prefix = `${sid}:${target}:`;
-      for (const k of Object.keys(retained)) {
-        if (k.startsWith(prefix)) return k;
-      }
+      const retainedEntry = retained[`${sid}:${target}`];
+      if (retainedEntry) return `${sid}:${retainedEntry.call_id}:${retainedEntry.created_at_ms}`;
       return `${sid}:${target}`;
     },
     [activeSessionId, approvals, retained],
   );
 
-  const liveAskKeys = useMemo(
-    () =>
-      new Set(
-        approvals
-          .filter((ap) => ap.kind === 'ask_user')
-          .map((ap) => `${activeSessionId ?? ''}:${ap.call_id}:${ap.created_at_ms}`),
-      ),
-    [activeSessionId, approvals],
-  );
-
-  const liveApprovalCallIds = useMemo(
-    () => new Set(approvals.map((ap) => ap.call_id)),
+  const liveAskCallIds = useMemo(
+    () => new Set(approvals.filter((ap) => ap.kind === 'ask_user').map((ap) => ap.call_id)),
     [approvals],
   );
 
-  // Drop retained fallback entries once any live approval with the same call_id arrives
-  // (exact instance, same-kind reuse, or cross-kind reuse) and that retained key is not in flight.
+  // Baseline retained drop semantics: drop once the live ask_user list contains call_id
+  // and no submission is currently in flight for `session:call_id`.
   useEffect(() => {
-    if (!activeSessionId || liveApprovalCallIds.size === 0) return;
+    if (!activeSessionId || liveAskCallIds.size === 0) return;
     setRetained((prev) => {
       let changed = false;
       const next = { ...prev };
-      const prefix = `${activeSessionId}:`;
-      for (const [k, ap] of Object.entries(next)) {
-        if (k.startsWith(prefix) && liveApprovalCallIds.has(ap.call_id) && !inflight[k]) {
+      for (const cid of liveAskCallIds) {
+        const k = submitKeyFor(cid);
+        if (k in next && !inflight[k]) {
           delete next[k];
           changed = true;
         }
       }
       return changed ? next : prev;
     });
-  }, [activeSessionId, inflight, liveApprovalCallIds]);
+  }, [activeSessionId, inflight, liveAskCallIds, submitKeyFor]);
 
-  // Clear standalone receipts once their owning session advances forward or a newer
-  // instance reuses the same call_id.
+  // Clear standalone receipts only on genuine post-submit forward progress (crossing
+  // submit-time snapshot watermark) or when a newer instance reuses the same call_id.
   useEffect(() => {
     if (!activeSessionId) return;
     setReceiptsBySession((prev) => {
@@ -220,7 +237,9 @@ export function useAskUserUiState(
   }, [activeSessionId, approvals, currentProgress]);
 
   const visibleApprovals = useMemo(() => {
-    const base = approvals.filter((ap) => ap.kind === 'ask_user' || !resolvingIds.has(ap.call_id));
+    const base = approvals.filter(
+      (ap) => ap.kind === 'ask_user' || !resolvingIds.has(ap.call_id),
+    );
     if (!activeSessionId) return base;
     const present = new Set(base.map((ap) => ap.call_id));
     const prefix = `${activeSessionId}:`;
@@ -233,7 +252,7 @@ export function useAskUserUiState(
     return extras.length > 0 ? [...base, ...extras] : base;
   }, [activeSessionId, approvals, resolvingIds, retained]);
 
-  // Surface per-instance standalone receipt notices after consumed ask_user cards unmount.
+  // Surface per-instance read-only receipt notices after consumed ask_user cards unmount.
   const receiptNotices = useMemo<readonly AskUserReceiptNotice[]>(() => {
     if (!activeSessionId) return [];
     const list = receiptsBySession[activeSessionId];
@@ -286,56 +305,58 @@ export function useAskUserUiState(
   );
 
   const isBusy = useCallback(
-    (target: AskUserTarget): boolean => Boolean(inflight[keyFor(target)]),
-    [inflight, keyFor],
+    (target: AskUserTarget): boolean => Boolean(inflight[submitKeyFor(target)]),
+    [inflight, submitKeyFor],
   );
 
   const draftFor = useCallback(
-    (target: AskUserTarget): string => drafts[keyFor(target)] ?? '',
-    [drafts, keyFor],
+    (target: AskUserTarget): string => drafts[displayKeyFor(target)] ?? '',
+    [displayKeyFor, drafts],
   );
 
   const feedbackFor = useCallback(
-    (target: AskUserTarget): ApprovalCardFeedback | null => feedback[keyFor(target)] ?? null,
-    [feedback, keyFor],
+    (target: AskUserTarget): ApprovalCardFeedback | null =>
+      feedback[displayKeyFor(target)] ?? null,
+    [displayKeyFor, feedback],
   );
 
   const setDraftFor = useCallback(
     (target: AskUserTarget, value: string): void => {
-      const k = keyFor(target);
+      const k = displayKeyFor(target);
       setDrafts((prev) => (prev[k] === value ? prev : { ...prev, [k]: value }));
     },
-    [keyFor],
+    [displayKeyFor],
   );
 
   const setFeedbackFor = useCallback(
     (target: AskUserTarget, next: ApprovalCardFeedback | null): void => {
-      const k = keyFor(target);
+      const k = displayKeyFor(target);
       setFeedback((prev) => ({ ...prev, [k]: next }));
     },
-    [keyFor],
+    [displayKeyFor],
   );
 
   const canDismiss = useCallback(
     (target: AskUserTarget): boolean => {
-      const k = keyFor(target);
-      return Boolean(retained[k]) && !liveAskKeys.has(k) && !inflight[k];
+      const sk = submitKeyFor(target);
+      return Boolean(retained[sk]) && !liveAskCallIds.has(callIdOf(target)) && !inflight[sk];
     },
-    [inflight, keyFor, liveAskKeys, retained],
+    [inflight, liveAskCallIds, retained, submitKeyFor],
   );
 
   const dismiss = useCallback(
     (target: AskUserTarget): void => {
-      const k = keyFor(target);
+      const sk = submitKeyFor(target);
+      const dk = displayKeyFor(target);
       setRetained((prev) => {
-        if (!(k in prev)) return prev;
+        if (!(sk in prev)) return prev;
         const next = { ...prev };
-        delete next[k];
+        delete next[sk];
         return next;
       });
-      setFeedback((prev) => ({ ...prev, [k]: null }));
+      setFeedback((prev) => ({ ...prev, [dk]: null }));
     },
-    [keyFor],
+    [displayKeyFor, submitKeyFor],
   );
 
   const resolveApproval = useCallback(
@@ -348,7 +369,8 @@ export function useAskUserUiState(
         return onResolveApproval?.(approval.call_id, decision, text);
       }
       const sid = activeSessionId ?? approval.session_id;
-      const k = `${sid}:${approval.call_id}:${approval.created_at_ms}`;
+      const submitKey = `${sid}:${approval.call_id}`;
+      const displayKey = `${sid}:${approval.call_id}:${approval.created_at_ms}`;
       const copy = askUserCopy(locale);
 
       // Guard missing handler without wiping the user's draft (P2-2).
@@ -357,23 +379,33 @@ export function useAskUserUiState(
           status: 'not_submitted',
           message: copy.notSubmittedBlocked,
         };
-        setFeedback((prev) => ({ ...prev, [k]: { tone: 'error', text: copy.notSubmittedBlocked } }));
+        setFeedback((prev) => ({
+          ...prev,
+          [displayKey]: { tone: 'error', text: copy.notSubmittedBlocked },
+        }));
         return blocked;
       }
 
-      // Guard concurrent submissions across unmount/remount or session switches (P1-3).
-      if (inflightRef.current.has(k)) {
+      // Baseline re-entrancy guard keyed strictly by `session:call_id` (P1-3).
+      if (inflightRef.current.has(submitKey)) {
         return { status: 'not_submitted' };
       }
 
-      // Snapshot the submitting session's forward progress BEFORE awaiting so WS->HTTP
-      // completions and mid-flight session switches cannot leave a stuck or mis-scoped notice.
+      // Snapshot the submitting session's forward progress + snapshot watermark BEFORE awaiting.
       const startProgress = progressRef.current;
+      const atMinNextSeq = !hasProgressArgRef.current
+        ? Number.POSITIVE_INFINITY
+        : startProgress.hasSnapshot && startProgress.progressCount > 0
+          ? Math.max(
+              startProgress.lastSeq + 1,
+              snapshotWatermarkMinNextSeq(startProgress.progressCount, startProgress.isZeroBased),
+            )
+          : startProgress.lastSeq + 1;
 
-      inflightRef.current.add(k);
-      setInflight((prev) => ({ ...prev, [k]: true }));
-      setRetained((prev) => ({ ...prev, [k]: approval }));
-      setFeedback((prev) => ({ ...prev, [k]: null }));
+      inflightRef.current.add(submitKey);
+      setInflight((prev) => ({ ...prev, [submitKey]: true }));
+      setRetained((prev) => ({ ...prev, [submitKey]: approval }));
+      setFeedback((prev) => ({ ...prev, [displayKey]: null }));
       try {
         const outcome = await onResolveApproval(approval.call_id, decision, text);
         if (isResolveApprovalOutcome(outcome)) {
@@ -385,17 +417,17 @@ export function useAskUserUiState(
               createdAtMs: approval.created_at_ms,
               text: receiptText,
               atProgressCount: startProgress.progressCount,
-              atLastSeq: startProgress.lastSeq,
+              atMinNextSeq,
               hadSnapshotAtStart: startProgress.hasSnapshot,
               startedWhileAwaitingHuman: startProgress.endReason === 'awaiting_human',
             };
             const alreadySuperseded =
               activeSessionIdRef.current === sid &&
               isReceiptSuperseded(stored, progressRef.current);
-            setDrafts((prev) => ({ ...prev, [k]: '' }));
+            setDrafts((prev) => ({ ...prev, [displayKey]: '' }));
             setFeedback((prev) => ({
               ...prev,
-              [k]: { tone: 'status', text: receiptText },
+              [displayKey]: { tone: 'status', text: receiptText },
             }));
             setReceiptsBySession((prev) => {
               const existing = prev[sid] ?? [];
@@ -417,18 +449,18 @@ export function useAskUserUiState(
               return { ...prev, [sid]: updated };
             });
             setRetained((prev) => {
-              if (!(k in prev)) return prev;
+              if (!(submitKey in prev)) return prev;
               const next = { ...prev };
-              delete next[k];
+              delete next[submitKey];
               return next;
             });
           } else {
             // Re-assert retention so an intermediate live refresh cannot drop the
             // card and hide the preserved draft / honest error notice (P1-2).
-            setRetained((prev) => ({ ...prev, [k]: approval }));
+            setRetained((prev) => ({ ...prev, [submitKey]: approval }));
             setFeedback((prev) => ({
               ...prev,
-              [k]: {
+              [displayKey]: {
                 tone: 'error',
                 text:
                   outcome.message ??
@@ -438,28 +470,28 @@ export function useAskUserUiState(
           }
           return outcome;
         }
-        setDrafts((prev) => ({ ...prev, [k]: '' }));
+        setDrafts((prev) => ({ ...prev, [displayKey]: '' }));
         setRetained((prev) => {
-          if (!(k in prev)) return prev;
+          if (!(submitKey in prev)) return prev;
           const next = { ...prev };
-          delete next[k];
+          delete next[submitKey];
           return next;
         });
         return outcome;
       } catch (err) {
         const classified = classifyAskUserResolveError(err, locale);
-        setRetained((prev) => ({ ...prev, [k]: approval }));
+        setRetained((prev) => ({ ...prev, [submitKey]: approval }));
         setFeedback((prev) => ({
           ...prev,
-          [k]: { tone: 'error', text: classified.message ?? copy.unconfirmed },
+          [displayKey]: { tone: 'error', text: classified.message ?? copy.unconfirmed },
         }));
         return classified;
       } finally {
-        inflightRef.current.delete(k);
+        inflightRef.current.delete(submitKey);
         setInflight((prev) => {
-          if (!(k in prev)) return prev;
+          if (!(submitKey in prev)) return prev;
           const next = { ...prev };
-          delete next[k];
+          delete next[submitKey];
           return next;
         });
       }
