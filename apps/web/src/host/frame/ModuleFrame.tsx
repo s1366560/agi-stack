@@ -18,8 +18,9 @@ type Descriptor = Pick<FrameBoot,'entry'|'resources'|'surface'|'name'|'config'> 
 function publicFields(child: Record<string,unknown>) {
   const fields: Record<string,unknown> = { canOpen: typeof child.open === 'function', canFocus:typeof child.focus === 'function',
     canPatch:typeof child.onPatch === 'function', canReload:typeof child.onReloadConfig === 'function',
-    canManageModels:typeof child.onOpenModelsSettings === 'function', canRescan:typeof child.rescan === 'function', canCountWorkflows:typeof child.countWorkflows === 'function' };
-  for (const key of ['section','canManageConfig','initialTarget','scope','id','params','visible','revision','viewMounted','indicator','canPickWorkspace','planRole','planSnapshot','draftMode']) {
+    canManageModels:typeof child.onOpenModelsSettings === 'function', canRescan:typeof child.rescan === 'function', canCountWorkflows:typeof child.countWorkflows === 'function',
+    canPublishIndicator:typeof child.publishIndicator === 'function' };
+  for (const key of ['section','canManageConfig','initialTarget','scope','id','params','visible','revision','viewMounted','indicator','requireStandaloneProvider','canPickWorkspace','planRole','planSnapshot','draftMode']) {
     if (typeof child[key] !== 'function') fields[key] = child[key];
   }
   return fields;
@@ -135,7 +136,7 @@ export function frameComponent(descriptor: Descriptor, incompatible?:()=>void): 
     useLayoutEffect(() => sendState.current(),[extension?.state]);
     useLayoutEffect(() => update.current(),[theme]);
     useLayoutEffect(() => updateFields.current(),
-      [revision,child.planSnapshot,child.draftMode,child.viewMounted,child.indicator,child.id,child.visible,child.revision,child.params,!!child.rescan,!!child.countWorkflows]);
+      [revision,child.planSnapshot,child.draftMode,child.viewMounted,child.indicator,child.id,child.visible,child.revision,child.params,!!child.rescan,!!child.countWorkflows,!!child.publishIndicator]);
     const restart = useCallback(() => {retry(n=>n+1);setFailed(false);}, []);
     if (failed) return <div role="alert" data-testid={`external-module-error-${sdk.pluginId}:${name}`}>
       {descriptor.providerPort && <BackgroundFailure source={sdk.pluginId} retry={restart} />}

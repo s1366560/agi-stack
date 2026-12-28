@@ -33,10 +33,11 @@ export interface HostCanvasRendererProps {
   onConfigure?: (plugin: InstalledPluginDto) => void;
   principal: PrincipalDto | null;
   hostContext: HostViewContext;
-  makeSdk: (pluginId: string) => PluginUiSdk;
+  makeSdk: (pluginId: string, fullViewId?: string) => PluginUiSdk;
   onNavigateView: (viewId: string) => void;
   onNotify: (msg: string) => void;
   onRefreshAssembly: () => Promise<void>;
+  standaloneIndicator?: boolean;
 }
 
 export function HostCanvasRenderer({
@@ -47,13 +48,17 @@ export function HostCanvasRenderer({
   hostContext,
   makeSdk,
   onRefreshAssembly,
+  standaloneIndicator,
 }: HostCanvasRendererProps): React.JSX.Element {
   const { t } = useI18n();
-  const lease = usePackageBindings().pages?.get(activePluginView?.plugin_id ?? '');
+  const { pages, viewPages, pageOwners } = usePackageBindings();
+  const isModuleView = activePluginView?.view.renderer === 'client_module' && !!activePluginView.view.entry;
+  const lease = viewPages?.get(activeViewId)
+    ?? (isModuleView || pageOwners?.has(activePluginView?.plugin_id ?? '') ? pages?.get(activePluginView?.plugin_id ?? '') : undefined);
 
   const owner = activePluginView?.plugin_id;
   const clientHost = useMemo(() => owner
-    ? {...hostContext, onNotify: makeSdk(owner).ui.notify} : hostContext, [hostContext, owner, makeSdk]);
+    ? {...hostContext, onNotify: makeSdk(owner, activeViewId).ui.notify} : hostContext, [hostContext, owner, activeViewId, makeSdk]);
 
   const loadingFallback = (
     <div className="workspace-body">
@@ -98,7 +103,7 @@ export function HostCanvasRenderer({
     );
   }
 
-  const sdk = makeSdk(activePluginView.plugin_id);
+  const sdk = makeSdk(activePluginView.plugin_id, activeViewId);
 
   const content = (() => {
     if (activePluginView.view.renderer === 'sandbox_iframe' && activePluginView.asset_url) {
@@ -143,6 +148,7 @@ export function HostCanvasRenderer({
           lease={lease}
           sdk={sdk}
           host={clientHost}
+          standaloneIndicator={!!standaloneIndicator && (!!viewPages?.has(activeViewId) || !!pageOwners?.has(activePluginView.plugin_id))}
         />
       );
     }

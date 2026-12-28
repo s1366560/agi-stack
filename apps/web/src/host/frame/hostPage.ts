@@ -66,6 +66,15 @@ function owner(sdk:PluginUiSdk) {
   return JSON.stringify([principal.tenant_id,principal.user_id,principal.project_id ?? 'default']);
 }
 
+/** Publish only bounded unread/pending counters for an authorized leased view. */
+export function pageIndicator(sdk:PluginUiSdk) {
+  const principal = owner(sdk);
+  return (unread:unknown,pending:unknown) => {
+    if (!principal || principal !== owner(sdk)) throw Error();
+    channel(sdk).publish(unread,pending);
+  };
+}
+
 // Only injected by the shell for the retained page. No frame supplies its
 // plugin, principal, IPC key or a desktop API name.
 export function pageServices(sdk:PluginUiSdk, active:()=>boolean, modal:(open:boolean)=>void,
