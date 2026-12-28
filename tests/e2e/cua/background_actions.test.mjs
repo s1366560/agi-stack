@@ -136,3 +136,26 @@ test('every generated program inspects one receipt per operation, including rele
     assert.deepEqual(receipts, methodsFor(action));
   }
 });
+
+test('observation passes native control text without opaque element IDs', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const win = {
+    title: 'CUA Background',
+    async getInputCapabilities() {
+      return { screenshot: true, coordinateSpace: 'screenshot' };
+    },
+    async getSnapshot() {
+      return {
+        elements: [
+          { title: 'Task: First', elementId: 'do-not-prompt-with-element-IDs' },
+          { title: 'Task: First', value: 'Second' },
+          { description: 'Result', value: 'OK-deadbeef' },
+        ],
+      };
+    },
+  };
+  const cua = { getApp: async () => ({ getWindows: async () => [win] }) };
+  const { code } = buildCall('windows.100.200', { action: 'observe' });
+  const observation = await runInNewContext('(async()=>{' + code + '})()', { cua }, { timeout: 500 });
+  assert.equal(observation.tree, 'Task: First\nSecond\nResult\nOK-deadbeef');
+});

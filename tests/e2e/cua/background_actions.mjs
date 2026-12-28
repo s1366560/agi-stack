@@ -23,7 +23,7 @@ export function generateTasks() {
       left: 'Single click with the left mouse button at ' + pt,
       middle: 'Click the middle mouse button once at ' + pt,
       right: 'Right-click once at ' + pt,
-      double: 'Double-click the left mouse button at ' + pt,
+      double: 'Double-click at ' + pt,
       toggle:
         'Move to ' +
         pt +
@@ -118,7 +118,14 @@ export function buildCall(id, decision) {
       op,
       'return {issued:true};',
     );
-  } else program.push('return {caps,tree:(await win.getSnapshot()).tree};');
+  } else {
+    program.push(
+      'const snapshot=await win.getSnapshot();',
+      'const fields=snapshot.elements.flatMap(e=>[e.title,e.description,e.value]);',
+      'const labels=new Set(fields.filter(v=>typeof v==="string" && v));',
+      'return {caps,tree:Array.from(labels).join("\\n")};',
+    );
+  }
   return { code: program.join('\n') };
 }
 
@@ -141,8 +148,7 @@ export function modelRequest(tree, phase) {
     return [lit('{"action":"' + name + '"'), ...params, lit('}')].join(' ');
   };
   const visible = /\bOK-[a-f0-9]{8}\b/.test(tree);
-  const allowed =
-    phase === 'act' ? kinds : phase === 'verify' && visible ? ['report'] : ['observe'];
+  const allowed = phase === 'act' ? kinds : phase === 'verify' && visible ? ['report'] : ['observe'];
   const grammar = [
     'root ::= ' + [...allowed, 'stop'].map(value).join(' | '),
     'coord ::= [1-9] digit digit | [1-9] digit | digit',

@@ -24,9 +24,9 @@ test(
       if (!ok) errors.push(task.kind);
       console.log('Command', task.kind, ok ? 'pass' : 'fail', JSON.stringify(decision), durationMs + 'ms');
     }
-    for(let i=0;i<3;i++) {
-      const receipt='OK-'+randomBytes(4).toString('hex');
-      const { decision } = await infer(url, 'Window CUA Background\nLabel Result '+receipt, 'verify');
+    for (let i = 0; i < 3; i++) {
+      const receipt = 'OK-' + randomBytes(4).toString('hex');
+      const { decision } = await infer(url, 'Window CUA Background\nLabel Result ' + receipt, 'verify');
       assert.deepEqual(decision, { action: 'report', receipt });
     }
     assert.deepEqual(errors, []);
