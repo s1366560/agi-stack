@@ -2,15 +2,16 @@
 //! resolved from the mounted transport, never from a session or a client URL.
 use super::*;
 use agistack_automation_control::{AutomationRequest, Control, Device, Drain, Refusal};
+use agistack_core::{agent::tool_pipeline::ToolRiskMetadata, tool_definition::ToolDefinition};
 use agistack_plugin_sdk::native::management::McpSidecarRequest;
-use tokio::sync::{Mutex, MutexGuard, OwnedRwLockReadGuard};
+use tokio::sync::{OwnedRwLockReadGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub(super) const TOPIC: &str = "mcp.server.automation";
 
 pub(super) struct Browser {
     device: Arc<Device>,
     pub(super) control: Arc<Control>,
-    serial: Mutex<()>,
+    access: RwLock<()>,
     isolated: bool,
 }
 
@@ -28,8 +29,54 @@ impl Drain for pool::Peer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Access {
+    ReadOnly,
+    Exclusive,
+}
+
+impl Access {
+    /// Use the selected transport's catalog, never a name or a caller's hint.
+    /// call_scoped verifies this same binding again after any queueing.
+    pub async fn resolve(
+        manager: &McpManager,
+        name: &str,
+        binding: Option<&str>,
+        bot: bool,
+    ) -> Self {
+        let Some(binding) = binding else {
+            return Self::Exclusive;
+        };
+        let Ok(catalog) = manager.catalog_entries(bot).await else {
+            return Self::Exclusive;
+        };
+        Self::from_catalog(name, binding, &catalog)
+    }
+
+    fn from_catalog(
+        name: &str,
+        binding: &str,
+        catalog: &[(ToolDefinition, ToolRiskMetadata, String)],
+    ) -> Self {
+        let mut matches = catalog.iter().filter(|(tool, _, _)| tool.name == name);
+        match (matches.next(), matches.next()) {
+            (Some((_, risk, receipt)), None)
+                if receipt == binding && *risk == ToolRiskMetadata::read_only() =>
+            {
+                Self::ReadOnly
+            }
+            _ => Self::Exclusive,
+        }
+    }
+}
+
+enum AccessGuard<'a> {
+    Read { _permit: RwLockReadGuard<'a, ()> },
+    Write { _permit: RwLockWriteGuard<'a, ()> },
+}
+
 pub(super) struct Admission<'a> {
-    _serial: MutexGuard<'a, ()>,
+    _access: AccessGuard<'a>,
     _device: OwnedRwLockReadGuard<()>,
     _target: OwnedRwLockReadGuard<()>,
 }
@@ -38,7 +85,7 @@ impl Browser {
     fn new(device: Arc<Device>, endpoint: &str, isolated: bool) -> Self {
         Self {
             control: device.browser(endpoint, !isolated),
-            serial: Mutex::new(()),
+            access: RwLock::new(()),
             device,
             isolated,
         }
@@ -51,12 +98,25 @@ impl Browser {
         ))
     }
 
-    pub async fn admit(&self, ticket: (u32, u32)) -> RuntimeResult<Admission<'_>> {
-        let serial = self.serial.lock().await;
+    pub async fn admit(&self, ticket: (u32, u32), access: Access) -> RuntimeResult<Admission<'_>> {
+        if self.ticket()? != ticket {
+            return Err(paused());
+        }
+        let access = match access {
+            Access::ReadOnly => AccessGuard::Read {
+                _permit: self.access.read().await,
+            },
+            Access::Exclusive => AccessGuard::Write {
+                _permit: self.access.write().await,
+            },
+        };
+        // Every call, including a concurrent read, must pass both fences
+        // after queueing and retain both permits until the response.
+
         let device = self.device.control.admit(ticket.0).ok_or_else(paused)?;
         let permit = self.control.admit(ticket.1).ok_or_else(paused)?;
         Ok(Admission {
-            _serial: serial,
+            _access: access,
             _device: device,
             _target: permit,
         })
@@ -183,6 +243,108 @@ pub(super) fn register(host: &ScopedHostApi, instance: &Arc<Instance>) -> Runtim
 mod tests {
     use super::*;
 
+    #[test]
+    fn sharing_requires_one_exact_read_only_catalog_binding() {
+        let tool = ToolDefinition::new("browser_tool", "Read", json!({"type":"object"}));
+        let row = (tool, ToolRiskMetadata::read_only(), "bound".to_string());
+        let entries = std::slice::from_ref(&row);
+        assert_eq!(
+            Access::from_catalog("browser_tool", "bound", entries),
+            Access::ReadOnly
+        );
+        assert_eq!(
+            Access::from_catalog("other", "bound", entries),
+            Access::Exclusive
+        );
+        assert_eq!(
+            Access::from_catalog("browser_tool", "stale", entries),
+            Access::Exclusive
+        );
+        assert_eq!(
+            Access::from_catalog("browser_tool", "bound", &[row.clone(), row.clone()]),
+            Access::Exclusive
+        );
+        for risk in [
+            ToolRiskMetadata::workspace_write(),
+            ToolRiskMetadata::elevated(),
+            ToolRiskMetadata::fail_closed(),
+            ToolRiskMetadata::safe_control(),
+        ] {
+            let mut item = row.clone();
+            item.1 = risk;
+            assert_eq!(
+                Access::from_catalog("browser_tool", "bound", &[item]),
+                Access::Exclusive
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_catalog_reads_drain_before_target_or_device_takeover() {
+        for whole_device in [false, true] {
+            let browser = Browser::new(Arc::default(), "external", false);
+            let actor = ("tenant".to_string(), "owner".to_string());
+            let gate = if whole_device {
+                &browser.device.control
+            } else {
+                browser.control.as_ref()
+            };
+            let ticket = browser.ticket().unwrap();
+            let first = browser.admit(ticket, Access::ReadOnly).await.unwrap();
+            let second = tokio::select! {
+                biased;
+                permit = browser.admit(ticket, Access::ReadOnly) => permit.unwrap(),
+                _ = tokio::task::yield_now() => panic!("a catalog read blocked the next read"),
+            };
+            let write = browser.admit(ticket, Access::Exclusive);
+            tokio::pin!(write);
+            tokio::select! {
+                biased;
+                _ = &mut write => panic!("write crossed live reads"),
+                _ = tokio::task::yield_now() => {}
+            }
+            let request = |pause, expected_revision, id: &str| AutomationRequest {
+                target_id: gate.status(&actor, true).target_id,
+                pause,
+                expected_revision,
+                operation_id: id.into(),
+            };
+            let pause = gate.apply(
+                actor.clone(),
+                request(true, 1, "8d60b0b0-4126-4c76-9315-aa970fcef05f"),
+                || async { true },
+            );
+            tokio::pin!(pause);
+            tokio::select! {
+                biased;
+                _ = &mut pause => panic!("takeover ignored live reads"),
+                _ = tokio::task::yield_now() => {}
+            }
+            assert!(browser.ticket().is_err());
+            drop(first);
+            tokio::select! {
+                biased;
+                _ = &mut pause => panic!("takeover ignored the second read"),
+                _ = tokio::task::yield_now() => {}
+            }
+            drop(second);
+            pause.await.unwrap();
+            gate.apply(
+                actor.clone(),
+                request(false, 2, "b470ae32-93d1-426b-b340-b81d036ebda2"),
+                || async { true },
+            )
+            .await
+            .unwrap();
+            assert!(write.await.is_err());
+            assert!(browser.admit(ticket, Access::ReadOnly).await.is_err());
+            assert!(browser
+                .admit(browser.ticket().unwrap(), Access::Exclusive)
+                .await
+                .is_ok());
+        }
+    }
+
     #[tokio::test]
     async fn whole_device_fences_all_browser_instances_including_queued_calls() {
         let device = Arc::new(Device::default());
@@ -210,16 +372,22 @@ mod tests {
                 .unwrap();
             assert_eq!(a.ticket().is_err(), pause);
             assert_eq!(b.ticket().is_err(), pause);
-            assert!(a.admit(old).await.is_err());
+            assert!(a.admit(old, Access::Exclusive).await.is_err());
         }
-        assert!(a.admit(a.ticket().unwrap()).await.is_ok());
+        assert!(a
+            .admit(a.ticket().unwrap(), Access::Exclusive)
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
     async fn queued_calls_cannot_run_after_a_pause_and_resume() {
         let browser = Browser::new(Arc::default(), "test", false);
         let actor = ("default".to_string(), "local".to_string());
-        let running = browser.admit(browser.ticket().unwrap()).await.unwrap();
+        let running = browser
+            .admit(browser.ticket().unwrap(), Access::Exclusive)
+            .await
+            .unwrap();
         let queued = browser.ticket().unwrap();
         let request = |pause, expected_revision, operation_id: &str| AutomationRequest {
             target_id: browser.control.status(&actor, true).target_id,
@@ -247,7 +415,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(browser.admit(queued).await.is_err());
-        assert!(browser.admit(browser.ticket().unwrap()).await.is_ok());
+        assert!(browser.admit(queued, Access::Exclusive).await.is_err());
+        assert!(browser
+            .admit(browser.ticket().unwrap(), Access::Exclusive)
+            .await
+            .is_ok());
     }
 }

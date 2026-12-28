@@ -189,10 +189,12 @@ async fn invoke(
     } else {
         None
     };
-    // Serialize before admission. Already queued calls cannot cross a pause
-    // or be replayed when automation is explicitly resumed.
+    // Only a verified read may overlap another read on this same browser.
     let browser_permit = match (browser.as_ref(), ticket) {
-        (Some(browser), Some(ticket)) => Some(browser.admit(ticket).await?),
+        (Some(browser), Some(ticket)) => {
+            let access = super::automation::Access::resolve(manager, name, binding, bot).await;
+            Some(browser.admit(ticket, access).await?)
+        }
         _ => None,
     };
     let _native_permit = native
