@@ -275,6 +275,7 @@ test('real workspace: all 22 wasm_module plugins resolve complete=true with exac
   // Real-repo unconditional wasm32 plugins must retain all runtime modules
   const team = byId.get('agistack.subagent-team');
   assert.deepEqual([...team.reachableRsFiles].sort(), [
+    'plugins/agistack.subagent-team/backend/src/controls.rs',
     'plugins/agistack.subagent-team/backend/src/lib.rs',
     'plugins/agistack.subagent-team/backend/src/plugin.rs',
     'plugins/agistack.subagent-team/backend/src/team_tasks.rs',
