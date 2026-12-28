@@ -59,6 +59,33 @@ final class Probe: NSObject {
   var presses = 0
   var shortcuts = 0
   var phase = ""
+  private var cursorSeen = false
+
+  // Inspect only the normal-window stack at the test's canvas hotspot. Keep
+  // unrelated window titles, contents and process identifiers out of feedback.
+  private func canvasSurface() -> String {
+    guard let target = field.window, let primary = NSScreen.screens.first,
+      let rows = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+    else { return "unknown" }
+    let point = CGPoint(
+      x: target.frame.minX + 120, y: primary.frame.maxY - target.frame.minY - 80)
+    for row in rows {
+      guard row[kCGWindowLayer as String] as? Int == 0,
+        (row[kCGWindowAlpha as String] as? CGFloat ?? 1) > 0,
+        let raw = row[kCGWindowBounds as String] as? [String: Any],
+        let rect = CGRect(dictionaryRepresentation: raw as CFDictionary), rect.contains(point)
+      else { continue }
+      if row[kCGWindowNumber as String] as? Int == target.windowNumber { return "fixture" }
+      if rect.size == CGSize(width: 24, height: 30),
+        abs(rect.minX + 2 - point.x) <= 1, abs(rect.minY + 2 - point.y) <= 1 {
+        cursorSeen = true
+        return "cursor"
+      }
+      return "covered"
+    }
+    return "unknown"
+  }
 
   @objc func apply() {
     presses += 1
@@ -66,6 +93,7 @@ final class Probe: NSObject {
   }
 
   func publish() {
+    let surface = canvasSurface()
     let state: [String: Any] = [
       "presses": presses, "text": field.stringValue, "phase": phase,
       "checked": toggle.state == .on, "pid": getpid(),
@@ -73,6 +101,7 @@ final class Probe: NSObject {
       "clicks": ticket.clicks, "drags": ticket.drags, "wheels": ticket.wheels,
       "shortcuts": shortcuts, "frontmost": NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0,
       "pointerX": NSEvent.mouseLocation.x, "pointerY": NSEvent.mouseLocation.y,
+      "canvasSurface": surface, "cursorSeen": cursorSeen,
       "minimized": field.window?.isMiniaturized ?? false,
     ]
     try? JSONSerialization.data(withJSONObject: state).write(to: out, options: .atomic)

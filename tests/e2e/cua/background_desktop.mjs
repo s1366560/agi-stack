@@ -19,12 +19,39 @@ export function desktopEnvironment(root, source = process.env) {
   // fixed switches and a quoted, literal path may enter that recipe.
   if (/["$%!`\r\n]/.test(root)) throw new Error('Unsupported character in the temporary directory');
   const names = new Set([
-    'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'COMSPEC', 'PROGRAMFILES',
-    'PROGRAMFILES(X86)', 'COMMONPROGRAMFILES', 'PROGRAMW6432', 'OS', 'PROCESSOR_ARCHITECTURE',
-    'LANG', 'LC_ALL', 'USER', 'USERNAME', 'SHELL', 'SDKROOT', 'DEVELOPER_DIR', 'MACOSX_DEPLOYMENT_TARGET',
-    'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'XAUTHORITY',
-    'CARGO_BUILD_JOBS', 'CARGO_NET_OFFLINE', 'CARGO_PROFILE_DEV_DEBUG', 'RUSTUP_TOOLCHAIN',
-    'CHROME_DEVEL_SANDBOX', 'PNPM_HOME', 'COREPACK_HOME', 'CARGO_INCREMENTAL',
+    'PATH',
+    'PATHEXT',
+    'SYSTEMROOT',
+    'WINDIR',
+    'SYSTEMDRIVE',
+    'COMSPEC',
+    'PROGRAMFILES',
+    'PROGRAMFILES(X86)',
+    'COMMONPROGRAMFILES',
+    'PROGRAMW6432',
+    'OS',
+    'PROCESSOR_ARCHITECTURE',
+    'LANG',
+    'LC_ALL',
+    'USER',
+    'USERNAME',
+    'SHELL',
+    'SDKROOT',
+    'DEVELOPER_DIR',
+    'MACOSX_DEPLOYMENT_TARGET',
+    'DISPLAY',
+    'WAYLAND_DISPLAY',
+    'XDG_RUNTIME_DIR',
+    'DBUS_SESSION_BUS_ADDRESS',
+    'XAUTHORITY',
+    'CARGO_BUILD_JOBS',
+    'CARGO_NET_OFFLINE',
+    'CARGO_PROFILE_DEV_DEBUG',
+    'RUSTUP_TOOLCHAIN',
+    'CHROME_DEVEL_SANDBOX',
+    'PNPM_HOME',
+    'COREPACK_HOME',
+    'CARGO_INCREMENTAL',
   ]);
   if (platform === 'linux') names.add('FONTCONFIG_FILE');
   const inherited = Object.fromEntries(Object.entries(source).filter(([k]) => names.has(k.toUpperCase())));
@@ -34,19 +61,30 @@ export function desktopEnvironment(root, source = process.env) {
   const target = resolve(REPO_ROOT, source.CARGO_TARGET_DIR || 'target');
   return {
     ...inherited,
-    HOME: root, USERPROFILE: root, ZDOTDIR: root, TMPDIR: tmp, TMP: tmp, TEMP: tmp,
-    APPDATA: join(root, 'roaming'), LOCALAPPDATA: join(root, 'local'),
-    XDG_CONFIG_HOME: join(root, 'config'), XDG_CACHE_HOME: join(root, 'cache'),
-    XDG_DATA_HOME: join(root, 'data'), XDG_STATE_HOME: join(root, 'state'),
+    HOME: root,
+    USERPROFILE: root,
+    ZDOTDIR: root,
+    TMPDIR: tmp,
+    TMP: tmp,
+    TEMP: tmp,
+    APPDATA: join(root, 'roaming'),
+    LOCALAPPDATA: join(root, 'local'),
+    XDG_CONFIG_HOME: join(root, 'config'),
+    XDG_CACHE_HOME: join(root, 'cache'),
+    XDG_DATA_HOME: join(root, 'data'),
+    XDG_STATE_HOME: join(root, 'state'),
     CARGO_HOME: source.CARGO_HOME || join(homedir(), '.cargo'),
     RUSTUP_HOME: source.RUSTUP_HOME || join(homedir(), '.rustup'),
     CARGO_TARGET_DIR: target,
-    AGISTACK_MODELS_DEV_OFFLINE: '1', AGISTACK_DISABLE_AUTO_UPDATE: '1',
+    AGISTACK_MODELS_DEV_OFFLINE: '1',
+    AGISTACK_DISABLE_AUTO_UPDATE: '1',
     AGISTACK_DESKTOP_BROWSER_BRIDGE: '0',
-    AGISTACK_WORKSPACE: workspace, AGISTACK_ALLOWED_WORKSPACE_ROOTS: workspace,
+    AGISTACK_WORKSPACE: workspace,
+    AGISTACK_ALLOWED_WORKSPACE_ROOTS: workspace,
     AGISTACK_WEB_DIST: join(REPO_ROOT, 'apps/web/dist'),
     LOCAL_MARKET: '0',
-    DEV_DESKTOP_ARGS: '--remote-debugging-address=127.0.0.1 --remote-debugging-port=0 --user-data-dir="' + profile + '"',
+    DEV_DESKTOP_ARGS:
+      '--remote-debugging-address=127.0.0.1 --remote-debugging-port=0 --user-data-dir="' + profile + '"',
   };
 }
 
@@ -59,11 +97,17 @@ export function debugAddress(contents) {
 // Never print build output, the CDP URL, host diagnostics, or a renderer payload.
 export function ownedProcess(command, args, env) {
   const child = spawn(command, args, {
-    cwd: REPO_ROOT, env, detached: platform !== 'win32', windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
+    cwd: REPO_ROOT,
+    env,
+    detached: platform !== 'win32',
+    windowsHide: true,
+    stdio: ['ignore', 'ignore', 'pipe'],
   });
   let reason = '';
-  child.stderr.on('data', chunk => {
-    if (/failed to move to new namespace|no usable sandbox|setuid sandbox|zygote_host_impl_linux/i.test(chunk))
+  child.stderr.on('data', (chunk) => {
+    if (
+      /failed to move to new namespace|no usable sandbox|setuid sandbox|zygote_host_impl_linux/i.test(chunk)
+    )
       reason = ' (Electron sandbox unavailable)';
     else if (/cannot find module|ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND/.test(chunk))
       reason = ' (missing Node dependency)';
@@ -71,8 +115,8 @@ export function ownedProcess(command, args, env) {
       reason = ' (Rust compilation failed)';
   });
   let finished = false;
-  const exit = new Promise(resolveExit => {
-    const done = code => {
+  const exit = new Promise((resolveExit) => {
+    const done = (code) => {
       finished = true;
       resolveExit(code ?? -1);
     };
@@ -83,25 +127,41 @@ export function ownedProcess(command, args, env) {
     if (!child.pid || finished) return;
     if (platform === 'win32') {
       try {
-        execFileSync(join(process.env.SystemRoot, 'System32', 'taskkill.exe'),
-          ['/PID', String(child.pid), '/T', '/F'], { env, windowsHide: true, stdio: 'ignore', timeout: 10000 });
+        execFileSync(
+          join(process.env.SystemRoot, 'System32', 'taskkill.exe'),
+          ['/PID', String(child.pid), '/T', '/F'],
+          { env, windowsHide: true, stdio: 'ignore', timeout: 10000 },
+        );
       } catch (error) {
         // The child may already have exited while its exit event is queued.
         if (error.status !== 128) throw error;
       }
     } else {
-      try { process.kill(-child.pid, 'SIGTERM'); }
-      catch (err) { if (err.code !== 'ESRCH') throw err; }
+      try {
+        process.kill(-child.pid, 'SIGTERM');
+      } catch (err) {
+        if (err.code !== 'ESRCH') throw err;
+      }
     }
   }
   async function stop() {
     terminate();
-    if (await Promise.race([exit, sleep(3000, null, { ref: false })]) === null) {
+    if ((await Promise.race([exit, sleep(3000, null, { ref: false })])) === null) {
       if (platform !== 'win32' && !finished) process.kill(-child.pid, 'SIGKILL');
       await exit;
     }
   }
-  return { exit, stop, terminate, get finished() { return finished; }, get reason() { return reason; } };
+  return {
+    exit,
+    stop,
+    terminate,
+    get finished() {
+      return finished;
+    },
+    get reason() {
+      return reason;
+    },
+  };
 }
 
 async function publish(root, env, build) {
@@ -117,25 +177,43 @@ async function publish(root, env, build) {
   }
   const opts = { root: REPO_ROOT, home: root, env, run };
   const { env: launch, archives } = prepareLocalMarket('desktop', [], opts);
-  const defaults = projects.map(p => p.name);
+  const defaults = projects.map((p) => p.name);
   assert.ok(defaults.includes('agistack.agent-runtime') && defaults.includes('agistack.llm-router'));
   assert.ok(!defaults.includes(id), 'CUA must be installed separately through the local market');
   prepareLocalMarket('publish', [], { ...opts, env: { ...env, PLUGIN: id } });
   for (const { host, args, name } of projects) await build(host, args, 'publish ' + name);
-  const files = readdirSync(archives).filter(name => name.startsWith(id + '-') && name.endsWith('.agipkg'));
+  const files = readdirSync(archives).filter((name) => name.startsWith(id + '-') && name.endsWith('.agipkg'));
   assert.equal(files.length, 1, 'expected one freshly signed CUA archive');
   const archive = join(archives, files[0]);
   const profile = join(launch.AGISTACK_DATA_DIR, 'profiles', 'desktop');
-  await build(launch.AGISTACK_HOST_BIN, ['plugin', 'verify', archive, '--trusted-keys',
-    join(profile, 'trusted_publishers.json')], 'verify local CUA signature');
+  await build(
+    launch.AGISTACK_HOST_BIN,
+    ['plugin', 'verify', archive, '--trusted-keys', join(profile, 'trusted_publishers.json')],
+    'verify local CUA signature',
+  );
   return {
-    launch, defaults, profile,
+    launch,
+    defaults,
+    profile,
     digest: createHash('sha256').update(readFileSync(archive)).digest('hex'),
   };
 }
 
-export function verifyInstallation({ packages, defaults, digest, spec, status, policy, applications, system }) {
-  assert.deepEqual(Object.keys(packages).sort(), [...defaults, id].sort(), 'unexpected installed package set');
+export function verifyInstallation({
+  packages,
+  defaults,
+  digest,
+  spec,
+  status,
+  policy,
+  applications,
+  system,
+}) {
+  assert.deepEqual(
+    Object.keys(packages).sort(),
+    [...defaults, id].sort(),
+    'unexpected installed package set',
+  );
   const installed = packages[id];
   assert.equal(installed.source, 'market:agistack-local');
   // The market spec names the archive. The ledger hashes extracted files
@@ -160,10 +238,13 @@ async function install(page, market) {
   await navigation.waitFor({ timeout: 120000 });
   // The shell appears before the first-boot installer has drained its queue.
   // An immediate manual install can otherwise race the remaining defaults.
-  const bootstrap = await waitUntil(async () => {
-    const state = await api(page, '/api/v1/plugins/bootstrap');
-    return ['completed', 'failed'].includes(state.status) && state;
-  }, { timeoutMs: 180000, intervalMs: 500, label: 'private Desktop bootstrap' });
+  const bootstrap = await waitUntil(
+    async () => {
+      const state = await api(page, '/api/v1/plugins/bootstrap');
+      return ['completed', 'failed'].includes(state.status) && state;
+    },
+    { timeoutMs: 180000, intervalMs: 500, label: 'private Desktop bootstrap' },
+  );
   assert.equal(bootstrap.completed, true);
   assert.deepEqual([...bootstrap.installed_plugins].sort(), [...defaults].sort());
   await navigation.click();
@@ -174,7 +255,9 @@ async function install(page, market) {
   assert.equal(await page.getByTestId('market-source-local').getAttribute('aria-pressed'), 'true');
   await page.getByTestId('market-install-' + id).click();
   const [res] = await Promise.all([
-    page.waitForResponse(r => new URL(r.url()).pathname === '/api/v1/plugins/install' && r.request().method() === 'POST'),
+    page.waitForResponse(
+      (r) => new URL(r.url()).pathname === '/api/v1/plugins/install' && r.request().method() === 'POST',
+    ),
     page.getByTestId('plugin-confirm-install').click(),
   ]);
   assert.ok(res.ok(), 'local CUA installation HTTP ' + res.status());
@@ -182,9 +265,11 @@ async function install(page, market) {
   assert.match(request.expected_sha256, /^[a-f0-9]{64}$/);
   await page.getByTestId('nav-view-agistack.cua:computer-use').waitFor({ timeout: 90000 });
   const { plugins } = await api(page, '/api/v1/plugins');
-  assert.equal(plugins.find(p => p.id === id)?.state, 'active');
+  assert.equal(plugins.find((p) => p.id === id)?.state, 'active');
   verifyInstallation({
-    defaults, digest, spec: request.local_spec ?? request.spec,
+    defaults,
+    digest,
+    spec: request.local_spec ?? request.spec,
     packages: JSON.parse(readFileSync(join(profile, 'installed-versions.json'), 'utf8')).packages,
     status: await api(page, base + '/status'),
     policy: await api(page, base + '/access/system-input'),
@@ -198,25 +283,34 @@ export async function startBackgroundDesktop(t, root) {
   root = realpathSync(root);
   assert.equal(readdirSync(root).length, 0, 'desktop test root must be empty');
   const env = desktopEnvironment(root);
-  for (const path of [env.AGISTACK_WORKSPACE, env.TMPDIR, env.APPDATA, env.LOCALAPPDATA, join(root, 'electron')]) {
+  for (const path of [
+    env.AGISTACK_WORKSPACE,
+    env.TMPDIR,
+    env.APPDATA,
+    env.LOCALAPPDATA,
+    join(root, 'electron'),
+  ]) {
     mkdirSync(path, { mode: 0o700 });
   }
 
   let current, browser;
   let closing;
-  const close = () => closing ??= (async () => {
-    try {
-      if (browser) await Promise.race([browser.close().catch(() => {}), sleep(3000, null, { ref: false })]);
-    }
-    finally { await current?.stop(); }
-  })();
+  const close = () =>
+    (closing ??= (async () => {
+      try {
+        if (browser) await Promise.race([browser.close().catch(() => {}), sleep(3000, null, { ref: false })]);
+      } finally {
+        await current?.stop();
+      }
+    })());
   const emergency = () => current?.terminate();
   const signals = ['exit', 'SIGINT', 'SIGTERM'];
   for (const signal of signals) process.once(signal, emergency);
   t.signal.addEventListener('abort', emergency, { once: true });
   t.after(async () => {
-    try { await close(); }
-    finally {
+    try {
+      await close();
+    } finally {
       for (const signal of signals) process.off(signal, emergency);
       t.signal.removeEventListener('abort', emergency);
     }
@@ -238,19 +332,30 @@ export async function startBackgroundDesktop(t, root) {
     const deadline = Date.now() + 180000;
     let address;
     while (!current.finished && Date.now() < deadline) {
-      try { address = debugAddress(readFileSync(endpoint, 'utf8')); break; }
-      catch { await sleep(100, undefined, { signal: t.signal }); }
+      try {
+        address = debugAddress(readFileSync(endpoint, 'utf8'));
+        break;
+      } catch {
+        await sleep(100, undefined, { signal: t.signal });
+      }
     }
-    if (!address) throw new Error('make dev-desktop did not produce a private Electron endpoint' + current.reason);
+    if (!address)
+      throw new Error('make dev-desktop did not produce a private Electron endpoint' + current.reason);
     const { chromium } = requireDesktop('playwright-core');
     const connectUntil = Date.now() + 15000;
     while (!current.finished && Date.now() < connectUntil && !browser) {
-      try { browser = await chromium.connectOverCDP(address, { timeout: 4000 }); }
-      catch { await sleep(200, undefined, { signal: t.signal }); }
+      try {
+        browser = await chromium.connectOverCDP(address, { timeout: 4000 });
+      } catch {
+        await sleep(200, undefined, { signal: t.signal });
+      }
     }
     if (!browser) throw new Error('Cannot attach to the private Electron renderer' + current.reason);
     while (!current.finished && Date.now() < deadline) {
-      const pages = browser.contexts().flatMap(c => c.pages()).filter(p => /^http:\/\/127\.0\.0\.1:\d+\//.test(p.url()));
+      const pages = browser
+        .contexts()
+        .flatMap((c) => c.pages())
+        .filter((p) => /^http:\/\/127\.0\.0\.1:\d+\//.test(p.url()));
       if (pages.length === 1) {
         await install(pages[0], market);
         return pages[0];

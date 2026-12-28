@@ -74,7 +74,7 @@ test('macOS MCP and QuickJS observe and operate only the disposable AppKit windo
   const move = await call(resume + `return await win.mouseMove(${canvas})`);
   assert.equal(move.systemPointerMoved, false);
   assert.equal(move.effect, 'unverified');
-  assert.equal(move.overlayVisible, true, 'unobscured AppKit fixture should display the virtual pointer');
+  t.diagnostic(`Canvas before move: ${before.canvasSurface}. Helper reported overlay: ${move.overlayVisible}`);
   assert.deepEqual(move.virtualCursor, {
     x: 120,
     y: shot.height - 80,
@@ -111,6 +111,8 @@ test('macOS MCP and QuickJS observe and operate only the disposable AppKit windo
   assert.deepEqual(await call('return await tools.cua({method:"getHeldInputs"})'), { held: [] });
   // Run this opt-in test on an idle desktop.
   for (const key of ['pointerX', 'pointerY', 'frontmost']) assert.equal(state()[key], before[key], key);
+  assert.equal(move.overlayVisible, true, 'unobscured AppKit fixture should display the virtual pointer');
+  assert.equal(state().cursorSeen, true, 'WindowServer should show the cursor panel above the canvas');
   await change('secureFocus');
   const secure = await call(resume + 'return await win.getInputCapabilities()');
   assert.ok(!secure.keyboard.press && !secure.keyboard.hold && !secure.keyboard.text);

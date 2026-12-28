@@ -174,3 +174,40 @@ offloaded by compaction. Without a decision, history keeps its usual behavior.
   total input tokens. Track the targets of at least 90% task success, zero
   duplicate or out-of-scope writes, 60% fewer image sends and 30% fewer input
   tokens separately. Offline transport tests cannot establish these results.
+
+### Ten live background tasks on hosted desktops
+
+The [CUA background desktop workflow](../.github/workflows/cua-background.yml)
+uses a signed-in macOS 15 (Arm64) or Windows Server 2025 (x64) runner with a
+graphical session. After installing the normal workspace dependencies, the
+same test can run in an idle disposable session with the required OS permissions.
+
+```bash
+AGISTACK_CUA_BACKGROUND_LIVE=1 node --test tests/e2e/cua/background_live.mjs
+```
+
+The test creates a private profile, signs and verifies the local package,
+launches `make dev-desktop CUA=1`, and installs CUA from the Plugins tab.
+Only the temporary AppKit or WinForms application receives a grant. System
+input stays blocked. The test downloads pinned llama.cpp and Qwen2.5-3B-Instruct
+Q4_K_M files (about 2.1 GB) and verifies their hashes before use. Inference
+runs on the runner CPU. No hosted model key is needed.
+
+A new chat starts each round. The model reads an accessibility tree, chooses
+a structured action and supplies its arguments. A local adapter translates
+the action into a bounded `cua_run_code` call. The plugin captures a fresh
+window screenshot for coordinate mapping. The model reads the task and
+receipt from accessibility text. The task order, coordinates, text, function
+keys and receipts vary.
+The ten tasks cover single left, right and middle clicks, double-click,
+scroll, drag, explicit mouse movement and button down/up, a shortcut,
+key down/up, and Unicode text.
+
+Each pass requires the native application to receive the expected gesture
+once and the model to read back the resulting random receipt. The test also
+checks the tool trace, held inputs, and samples the foreground window or
+application and system pointer every 25 ms. The JSON report under
+`target/cua-background/` contains only synthetic task data and checks.
+The workflow retains it for seven days, including partial results on failure.
+This covers the two runner images and the fixture toolkits. Other apps can
+ignore targeted messages or enforce additional restrictions.
