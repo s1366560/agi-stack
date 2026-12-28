@@ -765,4 +765,28 @@ describe('ask_user strictly read-only display state & baseline control parity', 
     expect(unkProj.viewTurns).toBe(unknownTurns);
     expect(unkProj.navigatorTurns).toBe(unknownTurns);
   });
+
+  it('cold-start answer completing after snapshot-less replay preserves receipt through initial hydration until genuine progress', async () => {
+    const sid = 'sess-cold-complete-before-snap';
+    const ap = makeAskApproval('ask-cold-done', sid, 1000);
+    let resolveCb!: (v: { status: 'submitted'; message: string }) => void;
+    const handler = vi.fn(() => new Promise<{ status: 'submitted'; message: string }>((r) => { resolveCb = r; }));
+    const { result, rerender } = renderHook(
+      ({ approvals, lastSeq, snapCount, endReason, isZeroBased }: { approvals: PendingApprovalDto[]; lastSeq: number; snapCount?: number; endReason?: string | null; isZeroBased?: boolean }) =>
+        useAskUserUiState(sid, approvals, new Set(), Math.max(0, lastSeq + 1), 'en', handler, {
+          lastSeq, snapshotEventCount: snapCount, lastTurnEndReason: endReason, isZeroBased,
+        }),
+      { initialProps: { approvals: [ap], lastSeq: -1, snapCount: undefined as number | undefined, endReason: null as string | null, isZeroBased: false } },
+    );
+    let pending!: Promise<unknown>;
+    act(() => { pending = result.current.resolveApproval(ap, 'answer', 'yes'); });
+    rerender({ approvals: [ap], lastSeq: 50, snapCount: undefined, endReason: null, isZeroBased: false });
+    await act(async () => { resolveCb({ status: 'submitted', message: 'Reply received.' }); await pending; });
+    rerender({ approvals: [], lastSeq: 50, snapCount: undefined, endReason: null, isZeroBased: false });
+    expect(result.current.receiptNotices).toHaveLength(1);
+    rerender({ approvals: [], lastSeq: 99, snapCount: 100, endReason: 'awaiting_human', isZeroBased: true });
+    expect(result.current.receiptNotices).toHaveLength(1);
+    rerender({ approvals: [], lastSeq: 100, snapCount: 101, endReason: 'completed', isZeroBased: true });
+    expect(result.current.receiptNotices).toEqual([]);
+  });
 });

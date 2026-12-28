@@ -90,7 +90,12 @@ function isReceiptSuperseded(entry: StoredReceipt, current: ProgressSnapshot): b
           snapshotWatermarkMinNextSeq(entry.atProgressCount, effectiveZeroBased),
         )
       : entry.atMinNextSeq;
-  if (current.lastSeq >= effectiveMinNextSeq) return true;
+  if (
+    (entry.watermarkAnchored || current.hasSnapshot) &&
+    current.lastSeq >= effectiveMinNextSeq
+  ) {
+    return true;
+  }
 
   const effectiveMinProgressCount = Math.max(
     entry.atProgressCount,
@@ -212,8 +217,7 @@ export function useAskUserUiState(
       tracker.entry = anchored;
       if (
         isReusedCallIdSuperseded(anchored, approvals) ||
-        ((anchored.watermarkAnchored || currentProgress.hasSnapshot) &&
-          isReceiptSuperseded(anchored, currentProgress))
+        isReceiptSuperseded(anchored, currentProgress)
       ) {
         tracker.superseded = true;
       }

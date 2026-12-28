@@ -197,9 +197,28 @@ describe('ChatWorkbench pure-display convergence & baseline control parity (PR-A
     // 3. Completed Turn 1 -> composer selects Send (not Steer), and per-row Regenerate (onRetry) works identically to baseline;
     // Failed Turn 2 with bound operationId suppresses per-row Retry identically to baseline (ChatWorkbench L691-715).
     const sidIdle = 'sess-dom-send-retry-parity';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ session_id: sidIdle, operation_id: 'retry-op-1', status: 'accepted' }), {
+        status: 202,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
     act(() => {
       const s = useSessionStore.getState();
       s.setActiveSession(sidIdle);
+      s.setSessionSummaries([
+        {
+          session_id: sidIdle,
+          title: 'Idle parity',
+          parent_session_id: null,
+          agent_preset: null,
+          workspace_root: null,
+          pinned: false,
+          archived: false,
+          created_at_ms: 100,
+          updated_at_ms: 220,
+        },
+      ]);
       s.hydrateSession(
         sidIdle,
         [
@@ -234,7 +253,16 @@ describe('ChatWorkbench pure-display convergence & baseline control parity (PR-A
     const regenButtons = screen.getAllByRole('button', { name: 'Regenerate' });
     expect(regenButtons).toHaveLength(1);
     fireEvent.click(regenButtons[0]);
-    expect(onSend).toHaveBeenCalledWith('Hello synthetic');
+    const runAgainBtn = screen.getByRole('button', { name: 'Run task again' });
+    await act(async () => {
+      fireEvent.click(runAgainBtn);
+    });
+    const retryCall = fetchSpy.mock.calls.find(([input]) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      return url.includes('intent=retry');
+    });
+    expect(retryCall).toBeDefined();
+    expect(JSON.parse(String(retryCall?.[1]?.body)).message).toBe('Hello synthetic');
   });
 
   it('TurnNavigator clears stale amber awaiting dot on trusted forward terminal snapshot without changing controls', () => {
