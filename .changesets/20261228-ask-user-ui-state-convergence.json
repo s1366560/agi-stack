@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
   "id": "20261228-ask-user-ui-state-convergence",
-  "summary": "Converge ask_user UI resolving, receipt, and observer approval projections across HTTP/WS arrival orders without stuck running state",
+  "summary": "Fix ask_user pure-display status, timeline reconciliation, detached NOOP feedback, and per-instance receipts without touching approval submit control",
   "changes": [
     {
       "plugin_id": "agistack.agent-runtime",
       "bump": "patch",
       "prerelease_tag": null,
-      "reason": "Prune settled resolving and observer approval display state on hydration, non-HITL tool results, and authoritative projections, and clear ask_user receipt notices monotonically across HTTP->WS and WS->HTTP arrival orders without modifying approval, recovery, or backend execution semantics"
+      "reason": "Reconcile stale awaiting_human display cues on trusted forward terminal snapshots and active streaming, scope ask_user standalone receipts per approval instance with forward-only progress, return deterministic not_submitted from detached NOOP context actions, and preserve TOOL_OUTCOME_UNKNOWN and approval submit-control boundaries"
     }
   ]
 }

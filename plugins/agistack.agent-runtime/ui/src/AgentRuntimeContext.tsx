@@ -24,7 +24,7 @@ const NOOP_AGENT_RUNTIME_ACTIONS: AgentRuntimeActions = {
   handleSteer: noopAsync,
   handleCancel: noopAsync,
   handleFork: noopAsync,
-  handleResolveApproval: noopAsync,
+  handleResolveApproval: async () => ({ status: 'not_submitted' as const }),
 };
 
 const AgentRuntimeContext = createContext<AgentRuntimeActions>(NOOP_AGENT_RUNTIME_ACTIONS);

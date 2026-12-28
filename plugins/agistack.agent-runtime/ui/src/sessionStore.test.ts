@@ -1,7 +1,14 @@
 import '@testing-library/jest-dom/vitest';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { beginPermissionRead, mergeHydratedEvents, sessionPreset, useSessionStore } from './sessionStore';
+import {
+  beginPermissionRead,
+  createSessionStore,
+  getSessionStoreResetEpoch,
+  mergeHydratedEvents,
+  sessionPreset,
+  useSessionStore,
+} from './sessionStore';
 
 import type { ServerWireFrame } from '@agistack/plugin-contracts/generated/ServerWireFrame';
 import type { SessionSnapshotDto } from '@agistack/plugin-contracts/generated/SessionSnapshotDto';
@@ -620,174 +627,122 @@ describe('sessionStore', () => {
     expect(state.sessions).toContain('s-1');
   });
 
-  it('clears stale resolvingApprovals on terminal hydrateSession and setApprovals without breaking active turns', () => {
+  it('M14: flushStreamBuffer ignores stale prior-turn awaiting_human snapshot and reflects active streaming as running', () => {
     const store = useSessionStore.getState();
-    const sid = 's-hydrate-clear';
-    const askApproval = {
-      call_id: 'ask-h1',
-      session_id: sid,
-      tool_name: 'ask_user',
-      kind: 'ask_user',
-      reason: 'Confirm read-only report',
-      raw_arguments: '{}',
-      options: ['Proceed'],
-      created_at_ms: 1000,
+    const sid = 's-m14-stream';
+    const staleSnap: SessionSnapshotDto = {
+      session_id: sid, event_count: 3, plugin_projections: {}, active_surface_count: 1,
+      current_turn: 1, total_usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, cache_write_tokens: 0 },
+      tool_cards: [], team_tasks: [], pending_inbox_next_turn: 0, pending_inbox_next_step: 0,
+      pending_hitl_calls: ['ask-1'], last_turn_end_reason: 'awaiting_human',
     };
 
     store.hydrateSession(
       sid,
       [
-        { seq: 1, timestamp_ms: 900, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
-        { seq: 2, timestamp_ms: 950, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'ask-h1', name: 'ask_user', raw_arguments: '{}' } } },
-        { seq: 3, timestamp_ms: 960, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'awaiting_human' } } },
+        { seq: 0, timestamp_ms: 100, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+        { seq: 1, timestamp_ms: 110, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'ask-1', name: 'ask_user', raw_arguments: '{}' } } },
+        { seq: 2, timestamp_ms: 120, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'awaiting_human' } } },
       ],
-      {
-        session_id: sid, event_count: 3, plugin_projections: {}, active_surface_count: 1,
-        current_turn: 1, total_usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, cache_write_tokens: 0 },
-        tool_cards: [], team_tasks: [], pending_inbox_next_turn: 0, pending_inbox_next_step: 0,
-        pending_hitl_calls: ['ask-h1'], last_turn_end_reason: 'awaiting_human',
-      },
+      staleSnap,
     );
-    store.setApprovals(sid, [askApproval]);
-    store.markApprovalResolving(sid, 'ask-h1', 'ask_user', 'answer', 'Proceed');
-    expect(useSessionStore.getState().resolvingApprovalsBySession[sid]?.['ask-h1']).toBeDefined();
-
-    // WS missed turn_end; HTTP hydrateSession delivers completed snapshot and events.
-    store.hydrateSession(
-      sid,
-      [
-        { seq: 4, timestamp_ms: 1100, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 2 } } },
-        { seq: 5, timestamp_ms: 1150, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 2, reason: 'completed' } } },
-      ],
-      {
-        session_id: sid, event_count: 5, plugin_projections: {}, active_surface_count: 1,
-        current_turn: 2, total_usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, cache_write_tokens: 0 },
-        tool_cards: [], team_tasks: [], pending_inbox_next_turn: 0, pending_inbox_next_step: 0,
-        pending_hitl_calls: [], last_turn_end_reason: 'completed',
-      },
-    );
-    expect(useSessionStore.getState().resolvingApprovalsBySession[sid]).toBeUndefined();
-    expect(useSessionStore.getState().sessionStatusById[sid]).toBe('idle');
-  });
-
-  it('prunes answered ask_user resolving state on non-HITL tool_result and sequential awaiting_human projection without dropping sibling tool_approval', () => {
-    const store = useSessionStore.getState();
-    const sid = 's-seq-hitl';
-    store.setApprovals(sid, [
-      {
-        call_id: 'ask-1', session_id: sid, tool_name: 'ask_user', kind: 'ask_user',
-        reason: 'Q1', raw_arguments: '{}', options: [], created_at_ms: 1000,
-      },
-      {
-        call_id: 'bash-2', session_id: sid, tool_name: 'bash', kind: 'tool_approval',
-        reason: 'Run script', raw_arguments: '{}', options: [], created_at_ms: 1001,
-      },
-    ]);
-    store.markApprovalResolving(sid, 'ask-1', 'ask_user', 'answer', 'Yes');
-
-    // Projection advances to sequential awaiting_human where only bash-2 (or ask-2) remains pending.
-    store.ingestWireFrame({
-      wire: 'projection',
-      session_id: sid,
-      snapshot: {
-        session_id: sid, event_count: 4, plugin_projections: {}, active_surface_count: 1,
-        current_turn: 1, total_usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, cache_write_tokens: 0 },
-        tool_cards: [], team_tasks: [], pending_inbox_next_turn: 0, pending_inbox_next_step: 0,
-        pending_hitl_calls: ['bash-2'], last_turn_end_reason: 'awaiting_human',
-      },
-    });
-    expect(useSessionStore.getState().resolvingApprovalsBySession[sid]?.['ask-1']).toBeUndefined();
-    expect(useSessionStore.getState().approvalsBySession[sid]?.map((a) => a.call_id)).toEqual(['bash-2']);
-  });
-
-  it('prunes stale approvals on passive observer client when terminal projection or settled tool_result arrives', () => {
-    const store = useSessionStore.getState();
-    const sid = 's-observer';
-    store.setApprovals(sid, [
-      {
-        call_id: 'ask-obs', session_id: sid, tool_name: 'ask_user', kind: 'ask_user',
-        reason: 'Observed question', raw_arguments: '{}', options: ['OK'], created_at_ms: 2000,
-      },
-    ]);
     expect(useSessionStore.getState().sessionStatusById[sid]).toBe('awaiting_approval');
 
     store.ingestWireFrame({
-      wire: 'projection',
+      wire: 'stream_frame',
       session_id: sid,
-      snapshot: {
-        session_id: sid, event_count: 6, plugin_projections: {}, active_surface_count: 1,
-        current_turn: 2, total_usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, cache_write_tokens: 0 },
-        tool_cards: [], team_tasks: [], pending_inbox_next_turn: 0, pending_inbox_next_step: 0,
-        pending_hitl_calls: [], last_turn_end_reason: 'completed',
-      },
+      frame: { frame: 'start', turn: 2, step: 1 },
     });
-    expect(useSessionStore.getState().approvalsBySession[sid]).toEqual([]);
-    expect(useSessionStore.getState().sessionStatusById[sid]).toBe('idle');
+    store.flushStreamBuffer();
+    expect(useSessionStore.getState().sessionStatusById[sid]).toBe('running');
   });
 
-  it('matches canonical JSON raw_arguments across LLM verbatim vs serde_json Value and avoids false snapshot/setApprovals poisoning (Round 7 + Codex 5069830139)', () => {
+  it('ignores lagging awaiting_human projections, replayed older awaiting_human events, and converges cold WS-only tails to idle', () => {
     const store = useSessionStore.getState();
-    const snap = (sid: string, overrides: Partial<{ event_count: number; current_turn: number; pending_hitl_calls: string[]; last_turn_end_reason: string | null }>) => ({
+    const makeSnap = (sid: string, overrides: Partial<SessionSnapshotDto> = {}): SessionSnapshotDto => ({
       session_id: sid, event_count: 1, plugin_projections: {}, active_surface_count: 1, current_turn: 1,
       total_usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, cache_write_tokens: 0 },
       tool_cards: [], team_tasks: [], pending_inbox_next_turn: 0, pending_inbox_next_step: 0,
       pending_hitl_calls: [], last_turn_end_reason: null, ...overrides,
     });
-    const verbatimAsk = '{"question": "Deploy to prod?", "options": ["Yes", "No"]}';
-    const sortedAsk = '{"options":["Yes","No"],"question":"Deploy to prod?"}';
 
-    // 1. Round 7 P1-1 (WS-before-HTTP): mismatched key order/whitespace still binds approvalToolCallSeq
-    const sidWsFirst = 's-canonical-ws';
-    store.hydrateSession(sidWsFirst, [
-      { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
-      { seq: 1, timestamp_ms: 11, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'call_0', name: 'ask_user', raw_arguments: verbatimAsk } } },
-    ], snap(sidWsFirst, { event_count: 2, current_turn: 1, pending_hitl_calls: ['call_0'], last_turn_end_reason: 'awaiting_human' }));
-    store.setApprovals(sidWsFirst, [{ call_id: 'call_0', session_id: sidWsFirst, tool_name: 'ask_user', kind: 'ask_user', reason: 'Deploy to prod?', raw_arguments: sortedAsk, options: ['Yes', 'No'], created_at_ms: 1000 }]);
-    store.markApprovalResolving(sidWsFirst, 'call_0', 'ask_user', 'answer', 'Yes');
-    expect(useSessionStore.getState().resolvingApprovalsBySession[sidWsFirst]?.['call_0']?.approvalToolCallSeq).toBe(1);
+    // 1. Lagging awaiting_human projection behind completed live events must not revert sessionStatusById.
+    const sidLag = 's-lag-projection';
+    store.ingestWireFrame({
+      wire: 'session_event', session_id: sidLag,
+      event: { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+    });
+    store.ingestWireFrame({
+      wire: 'session_event', session_id: sidLag,
+      event: { seq: 1, timestamp_ms: 11, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'completed' } } },
+    });
+    store.ingestWireFrame({
+      wire: 'projection', session_id: sidLag,
+      snapshot: makeSnap(sidLag, { event_count: 1, current_turn: 1, pending_hitl_calls: ['ask-stale'], last_turn_end_reason: 'awaiting_human' }),
+    });
+    expect(useSessionStore.getState().sessionStatusById[sidLag]).toBe('idle');
 
-    // 2. Round 7 P1-1 (HTTP-before-WS): delayed own verbatim tool_call must NOT supersede active resolving
-    const sidHttpFirst = 's-canonical-http';
-    store.ingestWireFrame({ wire: 'projection', session_id: sidHttpFirst, snapshot: snap(sidHttpFirst, { event_count: 2, current_turn: 1, pending_hitl_calls: ['call_0'], last_turn_end_reason: 'awaiting_human' }) });
-    store.setApprovals(sidHttpFirst, [{ call_id: 'call_0', session_id: sidHttpFirst, tool_name: 'ask_user', kind: 'ask_user', reason: 'Deploy to prod?', raw_arguments: sortedAsk, options: ['Yes', 'No'], created_at_ms: 1000 }]);
-    store.markApprovalResolving(sidHttpFirst, 'call_0', 'ask_user', 'answer', 'Yes');
-    store.ingestWireFrame({ wire: 'session_event', session_id: sidHttpFirst, event: { seq: 1, timestamp_ms: 11, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'call_0', name: 'ask_user', raw_arguments: verbatimAsk } } } });
-    expect(useSessionStore.getState().resolvingApprovalsBySession[sidHttpFirst]?.['call_0']).toBeDefined();
+    // 2. Replayed older awaiting_human turn_end behind a newer completed snapshot must not overwrite idle status.
+    const sidReplay = 's-replay-awaiting';
+    store.hydrateSession(
+      sidReplay,
+      [
+        { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+        { seq: 5, timestamp_ms: 25, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 2, reason: 'completed' } } },
+      ],
+      makeSnap(sidReplay, { event_count: 6, current_turn: 2, pending_hitl_calls: [], last_turn_end_reason: 'completed' }),
+    );
+    store.ingestWireFrame({
+      wire: 'session_event', session_id: sidReplay,
+      event: { seq: 3, timestamp_ms: 15, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'awaiting_human' } } },
+    });
+    expect(useSessionStore.getState().sessionStatusById[sidReplay]).toBe('idle');
 
-    // 3. Round 7 P2-1: same-turn multi-step call_0 reuse with running snapshot ahead of events must NOT evict or blacklist live Step-2 resolving
-    const sidMulti = 's-same-turn-running-snap';
-    store.hydrateSession(sidMulti, [
-      { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
-      { seq: 1, timestamp_ms: 11, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'call_0', name: 'bash', raw_arguments: '{"command":"ls"}' } } },
-      { seq: 2, timestamp_ms: 12, event_type: 'tool_result', text: 'ok', payload: { type: 'tool_result', data: { turn: 1, step: 1, call_id: 'call_0', is_error: false, content: [{ kind: 'text', text: 'ok' }] } } },
-    ], snap(sidMulti, { event_count: 4, current_turn: 1, pending_hitl_calls: [], last_turn_end_reason: null }));
-    const step2 = { call_id: 'call_0', session_id: sidMulti, tool_name: 'bash', kind: 'tool_approval', reason: 'Step 2', raw_arguments: '{"command":"pwd"}', options: ['approve_once'], created_at_ms: 2000 };
-    store.setApprovals(sidMulti, [step2]);
-    store.markApprovalResolving(sidMulti, 'call_0', 'bash', 'approve_once');
-    store.setApprovals(sidMulti, [step2]);
-    expect(useSessionStore.getState().resolvingApprovalsBySession[sidMulti]?.['call_0']?.approvalCreatedAtMs).toBe(2000);
-    store.clearApprovalResolving(sidMulti, 'call_0');
-    store.setApprovals(sidMulti, [step2]);
-    expect(useSessionStore.getState().approvalsBySession[sidMulti]?.[0]?.created_at_ms).toBe(2000);
+    // 3. Cold WS-only tail [seq 50] with snapshot event_count=50 settles awaiting_human cleanly to idle.
+    const sidCold = 's-cold-ws-tail';
+    store.ingestWireFrame({
+      wire: 'projection', session_id: sidCold,
+      snapshot: makeSnap(sidCold, { event_count: 50, current_turn: 5, pending_hitl_calls: ['ask-50'], last_turn_end_reason: 'awaiting_human' }),
+    });
+    store.ingestWireFrame({
+      wire: 'session_event', session_id: sidCold,
+      event: { seq: 50, timestamp_ms: 500, event_type: 'tool_result', text: 'ok', payload: { type: 'tool_result', data: { turn: 5, step: 1, call_id: 'ask-50', is_error: false, content: [{ kind: 'text', text: 'ok' }] } } },
+    });
+    expect(useSessionStore.getState().sessionStatusById[sidCold]).toBe('idle');
+  });
 
-    // 4. Codex 5069830139: replaying Turn-1 terminal snapshot (or empty setApprovals) must NOT poison new Turn-2 approval exposed early via HTTP
-    const sidCodex = 's-codex-5069830139';
-    const turn1Term = snap(sidCodex, { event_count: 4, current_turn: 1, pending_hitl_calls: [], last_turn_end_reason: 'completed' });
-    store.hydrateSession(sidCodex, [
-      { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
-      { seq: 1, timestamp_ms: 11, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'call_0', name: 'bash', raw_arguments: '{"command":"ls"}' } } },
-      { seq: 2, timestamp_ms: 12, event_type: 'tool_result', text: 'ok', payload: { type: 'tool_result', data: { turn: 1, step: 1, call_id: 'call_0', is_error: false, content: [{ kind: 'text', text: 'ok' }] } } },
-      { seq: 3, timestamp_ms: 13, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'completed' } } },
-    ], turn1Term);
-    const t2New = { call_id: 'ask-t2', session_id: sidCodex, tool_name: 'ask_user', kind: 'ask_user', reason: 'Turn 2 Q', raw_arguments: sortedAsk, options: ['Yes', 'No'], created_at_ms: 2000 };
-    const t2Reused = { call_id: 'call_0', session_id: sidCodex, tool_name: 'bash', kind: 'tool_approval', reason: 'Turn 2 pwd', raw_arguments: '{"command":"pwd"}', options: ['approve_once'], created_at_ms: 2001 };
-    store.setApprovals(sidCodex, [t2New, t2Reused]);
-    store.markApprovalResolving(sidCodex, 'ask-t2', 'ask_user', 'answer', 'Yes');
-    store.markApprovalResolving(sidCodex, 'call_0', 'bash', 'approve_once');
-    store.ingestWireFrame({ wire: 'projection', session_id: sidCodex, snapshot: turn1Term });
-    store.setApprovals(sidCodex, []);
-    store.ingestWireFrame({ wire: 'projection', session_id: sidCodex, snapshot: snap(sidCodex, { event_count: 6, current_turn: 2, pending_hitl_calls: ['ask-t2', 'call_0'], last_turn_end_reason: 'awaiting_human' }) });
-    store.setApprovals(sidCodex, [t2New, t2Reused]);
-    expect(useSessionStore.getState().approvalsBySession[sidCodex]?.map((a) => `${a.call_id}@${a.created_at_ms}`)).toEqual(['ask-t2@2000', 'call_0@2001']);
+  it('keeps approvalsBySession unmutated by terminal projections and isolates createSessionStore(false) instances', () => {
+    const epochBefore = getSessionStoreResetEpoch();
+    const isolated = createSessionStore(false);
+    const sid = 's-isolated-zero-coupling';
+    const pending = {
+      call_id: 'call_0',
+      session_id: sid,
+      tool_name: 'bash',
+      kind: 'tool_approval',
+      reason: 'Confirm Turn-2 command',
+      raw_arguments: '{"command":"pwd"}',
+      options: ['approve_once'],
+      created_at_ms: 2000,
+    };
+
+    // Old terminal projection arriving alongside a new pending approval must NEVER prune approvalsBySession (Codex 5069883229 guard).
+    isolated.getState().setApprovals(sid, [pending]);
+    isolated.getState().ingestWireFrame({
+      wire: 'projection',
+      session_id: sid,
+      snapshot: {
+        session_id: sid, event_count: 4, plugin_projections: {}, active_surface_count: 1, current_turn: 1,
+        total_usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, cache_write_tokens: 0 },
+        tool_cards: [], team_tasks: [], pending_inbox_next_turn: 0, pending_inbox_next_step: 0,
+        pending_hitl_calls: [], last_turn_end_reason: 'completed',
+      },
+    });
+    expect(isolated.getState().approvalsBySession[sid]).toEqual([pending]);
+    expect(isolated.getState().sessionStatusById[sid]).toBe('awaiting_approval');
+
+    // Resetting an isolated store must NOT advance the global storeResetEpoch used by singleton controller.
+    isolated.getState().reset();
+    expect(getSessionStoreResetEpoch()).toBe(epochBefore);
   });
 });
