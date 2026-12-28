@@ -369,6 +369,14 @@ describe('ask_user strictly read-only display state & baseline control parity', 
     act(() => {
       inflightPromise = rCold2.current.resolveApproval(askColdInflight, 'answer', 'Cold inflight');
     });
+    // Intermediate snapshot-less historical replay (seq 50) must NOT prematurely latch supersession (Codex P3 5071388458).
+    rerenderCold2({
+      approvals: [askColdInflight],
+      lastSeq: 50,
+      snapCount: undefined,
+      endReason: null,
+      isZeroBased: true,
+    });
     // Initial hydration catches up to event_count=100, lastSeq=99 while submit is still in flight.
     rerenderCold2({
       approvals: [askColdInflight],

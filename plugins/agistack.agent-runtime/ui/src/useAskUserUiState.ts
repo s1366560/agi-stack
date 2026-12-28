@@ -211,8 +211,9 @@ export function useAskUserUiState(
       const anchored = anchorReceiptWatermark(tracker.entry, currentProgress);
       tracker.entry = anchored;
       if (
-        isReceiptSuperseded(anchored, currentProgress) ||
-        isReusedCallIdSuperseded(anchored, approvals)
+        isReusedCallIdSuperseded(anchored, approvals) ||
+        ((anchored.watermarkAnchored || currentProgress.hasSnapshot) &&
+          isReceiptSuperseded(anchored, currentProgress))
       ) {
         tracker.superseded = true;
       }
