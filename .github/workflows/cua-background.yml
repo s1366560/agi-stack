@@ -1,0 +1,45 @@
+name: CUA background desktop
+
+on:
+  push:
+    branches: [cua-validation/background-desktop-9aeb33a32]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  models: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check desktop session and compile native helper
+        run: |
+          set -euo pipefail
+          df -h .
+          make disk-usage
+          make cua-helper
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            xcrun swift -e 'import AppKit
+            import ApplicationServices
+            print("Displays", NSScreen.screens.count, "AX", AXIsProcessTrusted(), "ScreenRecording", CGPreflightScreenCaptureAccess(), "Events", CGPreflightPostEventAccess())'
+          else
+            powershell.exe -NoProfile -Command 'Add-Type -AssemblyName System.Windows.Forms; Write-Host "Interactive" ([Environment]::UserInteractive) "Displays" ([Windows.Forms.Screen]::AllScreens.Count)'
+          fi
+      - name: Check GitHub Models availability
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node -e 'fetch("https://models.github.ai/catalog/models", {redirect:"error", headers:{Authorization:"Bearer "+process.env.GH_TOKEN}}).then(async r=>{ console.log("Model catalog HTTP",r.status); if(!r.ok)process.exit(1);const m=await r.json();console.log("gpt-4.1-mini catalog entry",m.some(x=>x.id==="openai/gpt-4.1-mini")); })'

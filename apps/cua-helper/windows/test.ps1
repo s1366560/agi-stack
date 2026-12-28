@@ -1,0 +1,236 @@
+param([string]$BuildDir = 'target\cua-windows-test')
+$ErrorActionPreference = 'Stop'
+$helper = [System.IO.Path]::GetFullPath((Join-Path $BuildDir 'agistack-cua-helper.exe'))
+$fixture = [System.IO.Path]::GetFullPath((Join-Path $BuildDir 'Fixture.exe'))
+& "$PSScriptRoot\build.ps1" -Output $helper
+& "$PSScriptRoot\build.ps1" -Output $fixture -Fixture
+
+function Start-FixtureProcess([string]$Path, [string]$Arguments) {
+    $config = New-Object System.Diagnostics.ProcessStartInfo
+    $config.FileName = $Path
+    $config.Arguments = $Arguments
+    $config.UseShellExecute = $false
+    $config.CreateNoWindow = $true
+    $config.RedirectStandardInput = $true
+    $config.RedirectStandardOutput = $true
+    $config.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    return [System.Diagnostics.Process]::Start($config)
+}
+
+function Read-FixtureLine {
+    $line = $app.StandardOutput.ReadLineAsync()
+    if (-not $line.Wait(5000)) { throw 'No feedback from the test app.' }
+    return $line.Result
+}
+
+function Send-CuaFixture([string]$Method, [hashtable]$Fields = @{}) {
+    $script:next += 1
+    $params = $session.Clone()
+    foreach ($entry in $Fields.GetEnumerator()) { $params[$entry.Key] = $entry.Value }
+    $req = @{ jsonrpc = '2.0'; id = $script:next; method = $Method; params = $params }
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes(($req | ConvertTo-Json -Depth 12 -Compress))
+    $writer.Write([int]$bytes.Length)
+    $writer.Write($bytes)
+    $writer.Flush()
+    return $script:next
+}
+
+function Read-CuaFixture([int]$Id, [string]$Method, [string]$ExpectedError = '') {
+    $length = $reader.ReadInt32()
+    if ($length -lt 1 -or $length -gt 8388608) { throw 'Unexpected frame size.' }
+    $text = [System.Text.Encoding]::UTF8.GetString($reader.ReadBytes($length))
+    if ($text.Contains('synthetic-sentinel')) { throw 'Password field was exposed.' }
+    $reply = $text | ConvertFrom-Json
+    if ($reply.id -ne $Id -or $reply.jsonrpc -ne '2.0') { throw 'Unexpected response.' }
+    if ($ExpectedError) {
+        if ($reply.error.data.kind -ne $ExpectedError) { throw "Expected $ExpectedError from $Method" }
+        return
+    }
+    if ($reply.error) { throw "Unexpected error from $Method ($($reply.error.data.kind))" }
+    return $reply.result
+}
+
+function Invoke-CuaFixture([string]$Method, [hashtable]$Fields = @{}, [string]$ExpectedError = '') {
+    $id = Send-CuaFixture $Method $Fields
+    return Read-CuaFixture $id $Method $ExpectedError
+}
+
+function Get-FixtureElement([string]$Title) {
+    $state = Invoke-CuaFixture 'getState' @{ details = $true }
+    $matches = @($state.elements | Where-Object { $_.title -eq $Title })
+    if ($matches.Count -ne 1 -or $state.truncated) { throw "Expected unique fixture element $Title" }
+    return @{ elementId = $matches[0].elementId; snapshotId = $state.snapshotId }
+}
+
+function Get-MessageReport {
+    $app.StandardInput.WriteLine([string]$proc.Id)
+    return (Read-FixtureLine) | ConvertFrom-Json
+}
+
+function Get-WindowImage {
+    $image = Invoke-CuaFixture 'screenshot'
+    if ($image.mimeType -ne 'image/jpeg' -or $image.width -le 0 -or $image.height -le 0 -or
+        $image.dataUrl -notmatch '^data:image/jpeg;base64,') { throw 'No WGC JPEG received.' }
+    $bytes = [Convert]::FromBase64String($image.dataUrl.Split(',')[1])
+    if ($bytes.Length -gt 46080) { throw 'Unbounded inline capture.' }
+    $stream = [System.IO.MemoryStream]::new($bytes)
+    try {
+        $bitmap = [System.Drawing.Bitmap]::new($stream)
+        try {
+            $pixel = $bitmap.GetPixel([int]($bitmap.Width/2), [int]($bitmap.Height/2))
+            if ($bitmap.Width -ne $image.width -or $bitmap.Height -ne $image.height -or
+                $pixel.G -lt 140 -or $pixel.R -gt 75 -or $pixel.B -gt 135) {
+                throw 'Captured image is not the green child surface.'
+            }
+        } finally { $bitmap.Dispose() }
+    } finally { $stream.Dispose() }
+    return $image
+}
+
+$session = @{}
+$script:next = 0
+$app = Start-FixtureProcess $fixture ''
+try {
+    if ((Read-FixtureLine) -ne 'ready') { throw 'Fixture unavailable.' }
+    $proc = Start-FixtureProcess $helper '--stdio'
+    $writer = [System.IO.BinaryWriter]::new($proc.StandardInput.BaseStream)
+    $reader = [System.IO.BinaryReader]::new($proc.StandardOutput.BaseStream)
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $key = New-Object byte[] 32
+    $rng.GetBytes($key)
+    $secret = [System.BitConverter]::ToString($key).Replace('-', '').ToLowerInvariant()
+    $rng.GetBytes($key)
+    $nonce = [System.BitConverter]::ToString($key).Replace('-', '').ToLowerInvariant()
+    $hello = Invoke-CuaFixture 'initialize' @{ client_api_version = 'AgiStackComputerUseIPC-4'; secret = $secret; nonce = $nonce }
+    $mac = New-Object System.Security.Cryptography.HMACSHA256
+    $mac.Key = [System.Text.Encoding]::UTF8.GetBytes($secret)
+    $proof = $mac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($nonce))
+    if ([System.BitConverter]::ToString($proof).Replace('-', '').ToLowerInvariant() -cne $hello.proof) { throw 'Bad proof.' }
+    $session = @{ session_id = 'fixture'; input_mode = 'background' }
+    $session.input_generation = (Invoke-CuaFixture 'begin_session').input_generation
+    Invoke-CuaFixture 'listApps' @{input_generation = 'wrong'} 'invalid_session'
+    if ((Invoke-CuaFixture 'getCapabilities').systemInput) { throw 'System input is unavailable by design.' }
+    $candidate = @(Invoke-CuaFixture 'listApps' | Where-Object { $_.pid -eq $app.Id })
+    if ($candidate.Count -ne 1) { throw 'Expected one fixture process.' }
+    $session.appHandle = (Invoke-CuaFixture 'getApp' @{selector = $candidate[0].id}).appHandle
+    $window = @(Invoke-CuaFixture 'listWindows' | Where-Object { $_.title -eq 'CUA fixture' })
+    if ($window.Count -ne 1) { throw 'Expected one fixture window.' }
+    $session.windowId = $window[0].windowId
+    Invoke-CuaFixture 'getState' @{windowId = 'wrong'} 'invalid_window'
+    if (-not (Invoke-CuaFixture 'getState' @{maxElements = 1}).truncated) { throw 'Missing truncation.' }
+    $old = Get-FixtureElement 'Apply'
+    $field = Get-FixtureElement 'Test field'
+    Invoke-CuaFixture 'invoke' $old 'stale_element'
+    $field.value = 'Test ' + [char]0x4e2d + [char]0x6587
+    if ((Invoke-CuaFixture 'setValue' $field).effect -ne 'matched') { throw 'No confirmed write.' }
+    if ((Invoke-CuaFixture 'getInputCapabilities').screenshot) { throw 'Protected window allowed capture.' }
+    Invoke-CuaFixture 'pressKey' @{key = 'a'} 'protected_window'
+    Invoke-CuaFixture 'screenshot' @{} 'protected_window'
+    $control = Get-FixtureElement 'Apply'
+    if (-not (Invoke-CuaFixture 'invoke' $control).dispatched) { throw 'No press.' }
+    if ((Read-FixtureLine) -cne ('1|' + $field.value)) { throw 'Application feedback mismatch.' }
+    $passwordApp = $app
+    $app = Start-FixtureProcess $fixture 'messages'
+    if ((Read-FixtureLine) -ne 'ready') { throw 'Message window unavailable.' }
+    $candidate = @(Invoke-CuaFixture 'listApps' | Where-Object { $_.pid -eq $app.Id })
+    if ($candidate.Count -ne 1) { throw 'Expected one message process.' }
+    $selector = $candidate[0].id
+    $session.appHandle = (Invoke-CuaFixture 'getApp' @{selector = $selector}).appHandle
+    $window = @(Invoke-CuaFixture 'listWindows' | Where-Object { $_.title -eq 'CUA messages' })
+    if ($window.Count -ne 1) { throw 'Expected the message window.' }
+    $session.windowId = $window[0].windowId
+    $cap = Invoke-CuaFixture 'getInputCapabilities'
+    if (-not ($cap.pointer.drag -and $cap.keyboard.hold -and $cap.screenshot -and $cap.overlay)) {
+        throw 'Run the native fixture on a Windows desktop with WGC and a D3D11 device.'
+    }
+    Add-Type -AssemblyName System.Drawing
+    $before = Get-MessageReport
+    Invoke-CuaFixture 'mouseMove' @{x = 10; y = 20} 'screenshot_required'
+    Invoke-CuaFixture 'pressKey' @{key = 'a'; useSystemInput = $true} 'unsupported'
+    [void](Invoke-CuaFixture 'typeText' @{text = [string][char]0x4e2d})
+    [void](Invoke-CuaFixture 'pressKey' @{key = 'k'; modifiers = @('control')})
+    [void](Invoke-CuaFixture 'sendKeyEvent' @{key = 'Shift'; direction = 'down'})
+    if ((Invoke-CuaFixture 'getHeldInputs').held[0].kind -ne 'key') { throw 'Missing held key.' }
+    $scope = $session
+    $session = @{ session_id = 'other'; input_mode = 'background' }
+    $session.input_generation = (Invoke-CuaFixture 'begin_session').input_generation
+    if ((Invoke-CuaFixture 'getHeldInputs').held.Count -ne 0) { throw 'Leaked held state.' }
+    $session.appHandle = (Invoke-CuaFixture 'getApp' @{selector = $selector}).appHandle
+    $session.windowId = $scope.windowId
+    Invoke-CuaFixture 'typeText' @{text = 'forbidden'} 'invalid_window'
+    [void](Invoke-CuaFixture 'end_session')
+    $session = $scope
+    if ((Invoke-CuaFixture 'releaseHeldInputs').released -ne 1) { throw 'Lost key release.' }
+    [void](Invoke-CuaFixture 'sendKeyEvent' @{key = 'g'; direction = 'down'})
+    $session.appHandle = (Invoke-CuaFixture 'getApp' @{selector = $selector}).appHandle
+    [void](Invoke-CuaFixture 'sendKeyEvent' @{key = 'g'; direction = 'up'})
+    if ((Invoke-CuaFixture 'getHeldInputs').held.Count -ne 0) { throw 'Lost cross-handle key release.' }
+    $image = Get-WindowImage
+    # A fresh QuickJS program gets another app handle in the same session.
+    $session.appHandle = (Invoke-CuaFixture 'getApp' @{selector = $selector}).appHandle
+    $cursor = Invoke-CuaFixture 'mouseMove' @{x = 500; y = 500; relative = $true}
+    if ($cursor.systemPointerMoved -or -not $cursor.overlayVisible -or
+        $cursor.virtualCursor.width -ne $image.width -or -not (Get-MessageReport).overlay) {
+        throw 'Missing transparent, non-activating helper HUD.'
+    }
+    [void](Invoke-CuaFixture 'toggleMouse' @{direction = 'down'; mouseButton = 'left'})
+    if ((Invoke-CuaFixture 'getHeldInputs').held[0].kind -ne 'mouse') { throw 'Missing mouse hold.' }
+    $session.appHandle = (Invoke-CuaFixture 'getApp' @{selector = $selector}).appHandle
+    [void](Invoke-CuaFixture 'mouseMove' @{x = 45; y = 30})
+    [void](Invoke-CuaFixture 'toggleMouse' @{direction = 'up'; mouseButton = 'left'})
+    Invoke-CuaFixture 'mouseMove' @{x = 1; y = 1} 'screenshot_required'
+    foreach ($button in @('right', 'middle', 'left')) {
+        [void](Get-WindowImage)
+        $count = if ($button -eq 'left') { 2 } else { 1 }
+        [void](Invoke-CuaFixture 'click' @{x = 60; y = 70; mouseButton = $button; clickCount = $count})
+    }
+    [void](Get-WindowImage)
+    [void](Invoke-CuaFixture 'scroll' @{x = 40; y = 35; deltaLinesX = 1; deltaLinesY = 2})
+    [void](Get-WindowImage)
+    [void](Invoke-CuaFixture 'drag' @{fromX = 25; fromY = 75; toX = 155; toY = 75})
+    [void](Get-WindowImage)
+    $app.StandardInput.WriteLine('move')
+    if ((Read-FixtureLine) -ne 'moved') { throw 'Fixture failed to move.' }
+    Invoke-CuaFixture 'click' @{x = 80; y = 80} 'stale_window'
+    $image = Get-WindowImage
+    Invoke-CuaFixture 'click' @{x = $image.width; y = 80} 'out_of_bounds'
+    [void](Get-WindowImage)
+    [void](Invoke-CuaFixture 'sendKeyEvent' @{key = 'Control'; direction = 'down'})
+    $downs = @((Get-MessageReport).messages | Where-Object { $_ -eq '201' }).Count
+    $ups = @((Get-MessageReport).messages | Where-Object { $_ -eq '202' }).Count
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $pending = Send-CuaFixture 'click' @{x = 40; y = 55; holdMs = 5000}
+    do {
+        Start-Sleep -Milliseconds 25
+        $seen = @((Get-MessageReport).messages | Where-Object { $_ -eq '201' }).Count
+        if ($watch.ElapsedMilliseconds -gt 2500) { throw 'Long press did not reach the child HWND.' }
+    } while ($seen -le $downs)
+    $stop = Send-CuaFixture 'stop_session'
+    Read-CuaFixture $pending 'click' 'cancelled'
+    [void](Read-CuaFixture $stop 'stop_session')
+    if ($watch.ElapsedMilliseconds -ge 4500) { throw 'Stop failed to interrupt a long press.' }
+    if ((Invoke-CuaFixture 'getHeldInputs').held.Count -ne 0) { throw 'Stop left held input.' }
+    $after = Get-MessageReport
+    if (@($after.messages | Where-Object { $_ -eq '202' }).Count -ne ($ups + 1)) {
+        throw 'Interrupted press did not release exactly once.'
+    }
+    if ($after.foreground -ne $before.foreground -or $after.x -ne $before.x -or $after.y -ne $before.y) {
+        throw 'Foreground or physical cursor changed. Rerun on an idle test desktop.'
+    }
+    foreach ($msg in @('102-20013', '100-17', '100-75', '101-75', '101-17', '100-16', '101-16', '100-71', '101-71',
+        '201', '202', '203', '204', '205', '207', '208', '20a--240', '20e-120', 'drag-45', 'drag-155')) {
+        if ($after.messages -notcontains $msg) { throw "Fixture never received $msg" }
+    }
+    if (@($after.messages | Where-Object { $_ -eq '101-17' }).Count -ne 2) {
+        throw 'Stop failed to release Control or sent duplicate releases.'
+    }
+    [void](Invoke-CuaFixture 'end_session')
+    Invoke-CuaFixture 'getCapabilities' @{} 'invalid_session'
+    Write-Output 'Passed UI Automation, protected capture, WGC, child HWND input, HUD and cleanup checks.'
+}
+finally {
+    if ($writer) { $writer.Close() }
+    if ($proc -and -not $proc.WaitForExit(2000)) { $proc.Kill() }
+    if ($passwordApp -and -not $passwordApp.HasExited) { $passwordApp.Kill() }
+    if (-not $app.HasExited) { $app.Kill() }
+}
