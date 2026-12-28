@@ -32,6 +32,7 @@ import { DeliveryNotice } from './DeliveryNotice';
 import { download } from './media';
 import { useI18n } from '@agistack/plugin-ui-sdk';
 import { translateLocal } from './locale';
+import { isApprovalSettledInEvents, isSnapshotBehindEvents } from './sessionApprovalProjection';
 import {
   sessionPreset,
   useSessionStore,
@@ -184,6 +185,7 @@ export function ChatWorkbench({
     () => new Set(Object.keys(resolvingApprovals)),
     [resolvingApprovals],
   );
+  const lastEventSeq = events.length > 0 ? events[events.length - 1].seq : -1;
   const askUserUi = useAskUserUiState(
     activeSessionId,
     approvals,
@@ -191,11 +193,20 @@ export function ChatWorkbench({
     events.length,
     locale,
     onResolveApproval,
+    {
+      lastSeq: lastEventSeq,
+      snapshotEventCount: snapshot?.event_count,
+      lastTurnEndReason: snapshot?.last_turn_end_reason,
+      pendingHitlCalls: snapshot?.pending_hitl_calls,
+    },
   );
   const effectiveApprovals = askUserUi.visibleApprovals;
   const unresolvedHitlCalls = useMemo(
-    () => (snapshot?.pending_hitl_calls ?? []).filter((cid) => !resolvingIds.has(cid)),
-    [resolvingIds, snapshot?.pending_hitl_calls],
+    () =>
+      (snapshot?.pending_hitl_calls ?? []).filter(
+        (cid) => !resolvingIds.has(cid) && !isApprovalSettledInEvents(events, cid),
+      ),
+    [events, resolvingIds, snapshot?.pending_hitl_calls],
   );
   const hasResolvingApprovals = resolvingIds.size > 0;
   const turnPendingInputs = useMemo(
@@ -248,11 +259,15 @@ export function ChatWorkbench({
   const settledStatus = settled?.key === reviewKey ? settled.status : undefined;
   useEffect(() => { setSettled(undefined); }, [reviewKey]);
   const checking = review?.phase === 'checking' && lastTurn?.status === 'running';
+  const snapshotAwaitingHuman =
+    snapshot?.current_turn === currentTurn &&
+    snapshot.last_turn_end_reason === 'awaiting_human' &&
+    !isSnapshotBehindEvents(snapshot, events);
   const awaitingHuman =
     effectiveApprovals.length > 0 ||
     unresolvedHitlCalls.length > 0 ||
     (!settledStatus && !checking && !hasResolvingApprovals && (lastTurn?.status === 'awaiting_human' ||
-      (snapshot?.current_turn === currentTurn && snapshot.last_turn_end_reason === 'awaiting_human')));
+      snapshotAwaitingHuman));
   const isTurnActivelyRunning =
     !awaitingHuman &&
     (isStreaming ||

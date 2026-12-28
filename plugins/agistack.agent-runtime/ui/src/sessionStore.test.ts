@@ -619,4 +619,109 @@ describe('sessionStore', () => {
     expect(state.eventsBySession['s-29']).toBeDefined();
     expect(state.sessions).toContain('s-1');
   });
+
+  it('clears stale resolvingApprovals on terminal hydrateSession and setApprovals without breaking active turns', () => {
+    const store = useSessionStore.getState();
+    const sid = 's-hydrate-clear';
+    const askApproval = {
+      call_id: 'ask-h1',
+      session_id: sid,
+      tool_name: 'ask_user',
+      kind: 'ask_user',
+      reason: 'Confirm read-only report',
+      raw_arguments: '{}',
+      options: ['Proceed'],
+      created_at_ms: 1000,
+    };
+
+    store.hydrateSession(
+      sid,
+      [
+        { seq: 1, timestamp_ms: 900, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+        { seq: 2, timestamp_ms: 950, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'ask-h1', name: 'ask_user', raw_arguments: '{}' } } },
+        { seq: 3, timestamp_ms: 960, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'awaiting_human' } } },
+      ],
+      {
+        session_id: sid, event_count: 3, plugin_projections: {}, active_surface_count: 1,
+        current_turn: 1, total_usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, cache_write_tokens: 0 },
+        tool_cards: [], team_tasks: [], pending_inbox_next_turn: 0, pending_inbox_next_step: 0,
+        pending_hitl_calls: ['ask-h1'], last_turn_end_reason: 'awaiting_human',
+      },
+    );
+    store.setApprovals(sid, [askApproval]);
+    store.markApprovalResolving(sid, 'ask-h1', 'ask_user', 'answer', 'Proceed');
+    expect(useSessionStore.getState().resolvingApprovalsBySession[sid]?.['ask-h1']).toBeDefined();
+
+    // WS missed turn_end; HTTP hydrateSession delivers completed snapshot and events.
+    store.hydrateSession(
+      sid,
+      [
+        { seq: 4, timestamp_ms: 1100, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 2 } } },
+        { seq: 5, timestamp_ms: 1150, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 2, reason: 'completed' } } },
+      ],
+      {
+        session_id: sid, event_count: 5, plugin_projections: {}, active_surface_count: 1,
+        current_turn: 2, total_usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, cache_write_tokens: 0 },
+        tool_cards: [], team_tasks: [], pending_inbox_next_turn: 0, pending_inbox_next_step: 0,
+        pending_hitl_calls: [], last_turn_end_reason: 'completed',
+      },
+    );
+    expect(useSessionStore.getState().resolvingApprovalsBySession[sid]).toBeUndefined();
+    expect(useSessionStore.getState().sessionStatusById[sid]).toBe('idle');
+  });
+
+  it('prunes answered ask_user resolving state on non-HITL tool_result and sequential awaiting_human projection without dropping sibling tool_approval', () => {
+    const store = useSessionStore.getState();
+    const sid = 's-seq-hitl';
+    store.setApprovals(sid, [
+      {
+        call_id: 'ask-1', session_id: sid, tool_name: 'ask_user', kind: 'ask_user',
+        reason: 'Q1', raw_arguments: '{}', options: [], created_at_ms: 1000,
+      },
+      {
+        call_id: 'bash-2', session_id: sid, tool_name: 'bash', kind: 'tool_approval',
+        reason: 'Run script', raw_arguments: '{}', options: [], created_at_ms: 1001,
+      },
+    ]);
+    store.markApprovalResolving(sid, 'ask-1', 'ask_user', 'answer', 'Yes');
+
+    // Projection advances to sequential awaiting_human where only bash-2 (or ask-2) remains pending.
+    store.ingestWireFrame({
+      wire: 'projection',
+      session_id: sid,
+      snapshot: {
+        session_id: sid, event_count: 4, plugin_projections: {}, active_surface_count: 1,
+        current_turn: 1, total_usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, cache_write_tokens: 0 },
+        tool_cards: [], team_tasks: [], pending_inbox_next_turn: 0, pending_inbox_next_step: 0,
+        pending_hitl_calls: ['bash-2'], last_turn_end_reason: 'awaiting_human',
+      },
+    });
+    expect(useSessionStore.getState().resolvingApprovalsBySession[sid]?.['ask-1']).toBeUndefined();
+    expect(useSessionStore.getState().approvalsBySession[sid]?.map((a) => a.call_id)).toEqual(['bash-2']);
+  });
+
+  it('prunes stale approvals on passive observer client when terminal projection or settled tool_result arrives', () => {
+    const store = useSessionStore.getState();
+    const sid = 's-observer';
+    store.setApprovals(sid, [
+      {
+        call_id: 'ask-obs', session_id: sid, tool_name: 'ask_user', kind: 'ask_user',
+        reason: 'Observed question', raw_arguments: '{}', options: ['OK'], created_at_ms: 2000,
+      },
+    ]);
+    expect(useSessionStore.getState().sessionStatusById[sid]).toBe('awaiting_approval');
+
+    store.ingestWireFrame({
+      wire: 'projection',
+      session_id: sid,
+      snapshot: {
+        session_id: sid, event_count: 6, plugin_projections: {}, active_surface_count: 1,
+        current_turn: 2, total_usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, cache_write_tokens: 0 },
+        tool_cards: [], team_tasks: [], pending_inbox_next_turn: 0, pending_inbox_next_step: 0,
+        pending_hitl_calls: [], last_turn_end_reason: 'completed',
+      },
+    });
+    expect(useSessionStore.getState().approvalsBySession[sid]).toEqual([]);
+    expect(useSessionStore.getState().sessionStatusById[sid]).toBe('idle');
+  });
 });

@@ -1,0 +1,442 @@
+import '@testing-library/jest-dom/vitest';
+import { act, cleanup, renderHook } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import type { PendingApprovalDto } from '@agistack/plugin-contracts/generated/PendingApprovalDto';
+import type { ServerWireFrame } from '@agistack/plugin-contracts/generated/ServerWireFrame';
+import type { SessionEventDto } from '@agistack/plugin-contracts/generated/SessionEventDto';
+import type { SessionSnapshotDto } from '@agistack/plugin-contracts/generated/SessionSnapshotDto';
+
+import { askUserCopy, type ResolveApprovalOutcome } from './askUserFeedback';
+import { createSessionStore } from './sessionStore';
+import { assembleTimeline } from './timeline/timelineAssembler';
+import { useAskUserUiState } from './useAskUserUiState';
+
+function makeSnapshot(overrides: Partial<SessionSnapshotDto> = {}): SessionSnapshotDto {
+  return {
+    session_id: 'sess-sync',
+    event_count: 3,
+    plugin_projections: {},
+    active_surface_count: 1,
+    current_turn: 1,
+    total_usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0, cache_write_tokens: 0 },
+    tool_cards: [],
+    team_tasks: [],
+    pending_inbox_next_turn: 0,
+    pending_inbox_next_step: 0,
+    pending_hitl_calls: ['ask-1'],
+    last_turn_end_reason: 'awaiting_human',
+    ...overrides,
+  };
+}
+
+function makeAskApproval(callId = 'ask-1', sessionId = 'sess-sync'): PendingApprovalDto {
+  return {
+    call_id: callId,
+    session_id: sessionId,
+    tool_name: 'ask_user',
+    kind: 'ask_user',
+    reason: 'Select deterministic local read-only mode',
+    raw_arguments: '{"question":"Select deterministic local read-only mode"}',
+    options: ['Proceed read-only'],
+    created_at_ms: 1700000001000,
+  };
+}
+
+const pausedTurnEvents: SessionEventDto[] = [
+  { seq: 1, timestamp_ms: 100, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+  {
+    seq: 2,
+    timestamp_ms: 110,
+    event_type: 'tool_call',
+    text: null,
+    payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'ask-1', name: 'ask_user', raw_arguments: '{}' } },
+  },
+  { seq: 3, timestamp_ms: 120, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'awaiting_human' } } },
+];
+
+const completionFrames = (sessionId: string): ServerWireFrame[] => [
+  {
+    wire: 'session_event',
+    session_id: sessionId,
+    event: { seq: 4, timestamp_ms: 200, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 2 } } },
+  },
+  {
+    wire: 'session_event',
+    session_id: sessionId,
+    event: {
+      seq: 5,
+      timestamp_ms: 210,
+      event_type: 'user_message',
+      text: '[Human Answer] Proceed read-only',
+      payload: {
+        type: 'user_message',
+        data: {
+          message_id: 'op-ans-1',
+          source: { kind: 'injected', producer: 'hitl_resolution|answer|ask-1|ask_user' },
+          content: [{ kind: 'text', text: '[Human Answer] Proceed read-only' }],
+        },
+      },
+    },
+  },
+  {
+    wire: 'session_event',
+    session_id: sessionId,
+    event: {
+      seq: 6,
+      timestamp_ms: 220,
+      event_type: 'assistant_message',
+      text: 'Verified read-only summary complete.',
+      payload: {
+        type: 'assistant_message',
+        data: {
+          turn: 2,
+          step: 1,
+          content: [{ kind: 'text', text: 'Verified read-only summary complete.' }],
+          tool_calls: [],
+          stream: [],
+          interrupted: false,
+        },
+      },
+    },
+  },
+  {
+    wire: 'session_event',
+    session_id: sessionId,
+    event: { seq: 7, timestamp_ms: 230, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 2, reason: 'completed' } } },
+  },
+  {
+    wire: 'projection',
+    session_id: sessionId,
+    snapshot: makeSnapshot({
+      session_id: sessionId,
+      event_count: 7,
+      current_turn: 2,
+      pending_hitl_calls: [],
+      last_turn_end_reason: 'completed',
+    }),
+  },
+];
+
+function isClientShowingRunning(store: ReturnType<typeof createSessionStore>, sid: string): boolean {
+  const s = store.getState();
+  const events = s.eventsBySession[sid] ?? [];
+  const snapshot = s.snapshotsBySession[sid];
+  const streaming = s.streamingBySession[sid];
+  const resolving = s.resolvingApprovalsBySession[sid] ?? {};
+  const approvals = s.approvalsBySession[sid] ?? [];
+  const resolvingIds = new Set(Object.keys(resolving));
+  const unresolvedHitl = (snapshot?.pending_hitl_calls ?? []).filter((cid) => !resolvingIds.has(cid));
+  const turns = assembleTimeline(events, streaming, snapshot, [], resolving);
+  const lastTurn = turns[turns.length - 1];
+  const awaitingHuman =
+    approvals.length > 0 ||
+    unresolvedHitl.length > 0 ||
+    (resolvingIds.size === 0 &&
+      (lastTurn?.status === 'awaiting_human' || snapshot?.last_turn_end_reason === 'awaiting_human'));
+  return !awaitingHuman && (Boolean(streaming?.active) || resolvingIds.size > 0 || lastTurn?.status === 'running');
+}
+
+describe('ask_user pure UI display-state convergence across dual orderings and two clients', () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('U1 + U4a (HTTP -> WS): both submitting Client A and observing Client B converge to non-running idle state', async () => {
+    const sid = 'sess-http-ws';
+    const clientA = createSessionStore();
+    const clientB = createSessionStore();
+    const ask = makeAskApproval('ask-1', sid);
+    const initialSnap = makeSnapshot({ session_id: sid });
+
+    for (const c of [clientA, clientB]) {
+      c.getState().setActiveSession(sid);
+      c.getState().hydrateSession(sid, pausedTurnEvents, initialSnap);
+      c.getState().setApprovals(sid, [ask]);
+    }
+
+    const broadcast = (frames: readonly ServerWireFrame[]) => {
+      for (const frame of frames) {
+        clientA.getState().ingestWireFrame(frame);
+        clientB.getState().ingestWireFrame(frame);
+      }
+    };
+
+    const onResolve = vi.fn(async (): Promise<ResolveApprovalOutcome> => {
+      clientA.getState().markApprovalResolving(sid, 'ask-1', 'ask_user', 'answer', 'Proceed read-only');
+      return { status: 'submitted', message: askUserCopy('en').received };
+    });
+
+    const { result, rerender } = renderHook(
+      () => {
+        const s = clientA.getState();
+        const evs = s.eventsBySession[sid] ?? [];
+        const snap = s.snapshotsBySession[sid];
+        return useAskUserUiState(
+          sid,
+          s.approvalsBySession[sid] ?? [],
+          new Set(Object.keys(s.resolvingApprovalsBySession[sid] ?? {})),
+          evs.length,
+          'en',
+          onResolve,
+          {
+            lastSeq: evs.length > 0 ? evs[evs.length - 1].seq : -1,
+            snapshotEventCount: snap?.event_count,
+            lastTurnEndReason: snap?.last_turn_end_reason,
+            pendingHitlCalls: snap?.pending_hitl_calls,
+          },
+        );
+      },
+    );
+
+    // Step 1: HTTP receipt returns BEFORE WS completion frames.
+    await act(async () => {
+      await result.current.resolveApproval(ask, 'answer', 'Proceed read-only');
+    });
+    rerender();
+    expect(result.current.receiptNotice?.text).toContain('receipt alone does not mean the task is complete');
+    expect(isClientShowingRunning(clientA, sid)).toBe(true);
+
+    // Step 2: WS completion frames arrive on BOTH clients (Client B receives NO GET /approvals).
+    act(() => {
+      broadcast(completionFrames(sid));
+    });
+    rerender();
+
+    expect(result.current.receiptNotice).toBeNull();
+    expect(clientA.getState().resolvingApprovalsBySession[sid]).toBeUndefined();
+    expect(clientB.getState().resolvingApprovalsBySession[sid]).toBeUndefined();
+    expect(clientA.getState().approvalsBySession[sid]).toEqual([]);
+    expect(clientB.getState().approvalsBySession[sid]).toEqual([]);
+    expect(clientA.getState().sessionStatusById[sid]).toBe('idle');
+    expect(clientB.getState().sessionStatusById[sid]).toBe('idle');
+    expect(isClientShowingRunning(clientA, sid)).toBe(false);
+    expect(isClientShowingRunning(clientB, sid)).toBe(false);
+  });
+
+  it('U2 + U4a (WS -> HTTP): completion arriving before HTTP receipt never leaves either client stuck running or showing stale receipt', async () => {
+    const sid = 'sess-ws-http';
+    const clientA = createSessionStore();
+    const clientB = createSessionStore();
+    const ask = makeAskApproval('ask-1', sid);
+    const initialSnap = makeSnapshot({ session_id: sid });
+
+    for (const c of [clientA, clientB]) {
+      c.getState().setActiveSession(sid);
+      c.getState().hydrateSession(sid, pausedTurnEvents, initialSnap);
+      c.getState().setApprovals(sid, [ask]);
+    }
+
+    let resolveHttp!: (v: ResolveApprovalOutcome) => void;
+    const onResolve = vi.fn(() => {
+      clientA.getState().markApprovalResolving(sid, 'ask-1', 'ask_user', 'answer', 'Proceed read-only');
+      return new Promise<ResolveApprovalOutcome>((resolve) => {
+        resolveHttp = resolve;
+      });
+    });
+
+    const { result, rerender } = renderHook(() => {
+      const s = clientA.getState();
+      const evs = s.eventsBySession[sid] ?? [];
+      const snap = s.snapshotsBySession[sid];
+      return useAskUserUiState(
+        sid,
+        s.approvalsBySession[sid] ?? [],
+        new Set(Object.keys(s.resolvingApprovalsBySession[sid] ?? {})),
+        evs.length,
+        'en',
+        onResolve,
+        {
+          lastSeq: evs.length > 0 ? evs[evs.length - 1].seq : -1,
+          snapshotEventCount: snap?.event_count,
+          lastTurnEndReason: snap?.last_turn_end_reason,
+          pendingHitlCalls: snap?.pending_hitl_calls,
+        },
+      );
+    });
+
+    let pendingSubmit!: Promise<ResolveApprovalOutcome | void>;
+    act(() => {
+      pendingSubmit = result.current.resolveApproval(ask, 'answer', 'Proceed read-only');
+    });
+
+    // WS completion frames arrive on BOTH clients BEFORE HTTP resolves.
+    act(() => {
+      for (const frame of completionFrames(sid)) {
+        clientA.getState().ingestWireFrame(frame);
+        clientB.getState().ingestWireFrame(frame);
+      }
+    });
+    rerender();
+
+    // Now HTTP resolves late with submitted receipt, followed by refreshApprovals([]).
+    await act(async () => {
+      resolveHttp({ status: 'submitted', message: askUserCopy('en').received });
+      await pendingSubmit;
+      clientA.getState().setApprovals(sid, []);
+    });
+    rerender();
+
+    expect(result.current.receiptNotice).toBeNull();
+    expect(clientA.getState().resolvingApprovalsBySession[sid]).toBeUndefined();
+    expect(clientB.getState().resolvingApprovalsBySession[sid]).toBeUndefined();
+    expect(clientA.getState().approvalsBySession[sid]).toEqual([]);
+    expect(clientB.getState().approvalsBySession[sid]).toEqual([]);
+    expect(isClientShowingRunning(clientA, sid)).toBe(false);
+    expect(isClientShowingRunning(clientB, sid)).toBe(false);
+  });
+
+  it('U3: stale Turn-1 terminal snapshot never clears an active Turn-2 approval, while authoritative Turn-2 hydration clears resolving state', () => {
+    const sid = 'sess-turn-guard';
+    const client = createSessionStore();
+    client.getState().hydrateSession(
+      sid,
+      [
+        { seq: 1, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+        { seq: 2, timestamp_ms: 20, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'completed' } } },
+      ],
+      makeSnapshot({ session_id: sid, event_count: 2, current_turn: 1, pending_hitl_calls: [], last_turn_end_reason: 'completed' }),
+    );
+    // Live Turn 2 starts and asks user before snapshot refreshes.
+    client.getState().ingestWireFrame({
+      wire: 'session_event',
+      session_id: sid,
+      event: { seq: 3, timestamp_ms: 30, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 2 } } },
+    });
+    client.getState().ingestWireFrame({
+      wire: 'session_event',
+      session_id: sid,
+      event: {
+        seq: 4, timestamp_ms: 40, event_type: 'tool_call', text: null,
+        payload: { type: 'tool_call', data: { turn: 2, step: 1, call_id: 'ask-t2', name: 'ask_user', raw_arguments: '{}' } },
+      },
+    });
+    const askT2 = makeAskApproval('ask-t2', sid);
+    client.getState().setApprovals(sid, [askT2]);
+    client.getState().markApprovalResolving(sid, 'ask-t2', 'ask_user', 'answer', 'Go');
+    // Stale Turn-1 snapshot must NOT clear active Turn-2 resolving state on setApprovals([]).
+    client.getState().setApprovals(sid, []);
+    expect(client.getState().resolvingApprovalsBySession[sid]?.['ask-t2']).toBeDefined();
+
+    // Authoritative Turn-2 terminal hydration DOES clear it cleanly.
+    client.getState().hydrateSession(
+      sid,
+      [{ seq: 5, timestamp_ms: 50, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 2, reason: 'completed' } } }],
+      makeSnapshot({ session_id: sid, event_count: 5, current_turn: 2, pending_hitl_calls: [], last_turn_end_reason: 'completed' }),
+    );
+    expect(client.getState().resolvingApprovalsBySession[sid]).toBeUndefined();
+    expect(isClientShowingRunning(client, sid)).toBe(false);
+  });
+
+  it('U4b: concurrent stale 409 submission on Client B preserves draft without showing running or auto-retrying', async () => {
+    const sid = 'sess-concurrent';
+    const clientB = createSessionStore();
+    const ask = makeAskApproval('ask-1', sid);
+    clientB.getState().setActiveSession(sid);
+    clientB.getState().hydrateSession(sid, pausedTurnEvents, makeSnapshot({ session_id: sid }));
+    clientB.getState().setApprovals(sid, [ask]);
+
+    const onResolveB = vi.fn(async (): Promise<ResolveApprovalOutcome> => {
+      clientB.getState().markApprovalResolving(sid, 'ask-1', 'ask_user', 'answer', 'Client B draft');
+      clientB.getState().clearApprovalResolving(sid, 'ask-1');
+      return { status: 'not_submitted', message: askUserCopy('en').notSubmittedStale };
+    });
+
+    const { result, rerender } = renderHook(() => {
+      const s = clientB.getState();
+      const evs = s.eventsBySession[sid] ?? [];
+      const snap = s.snapshotsBySession[sid];
+      return useAskUserUiState(
+        sid,
+        s.approvalsBySession[sid] ?? [],
+        new Set(Object.keys(s.resolvingApprovalsBySession[sid] ?? {})),
+        evs.length,
+        'en',
+        onResolveB,
+        {
+          lastSeq: evs.length > 0 ? evs[evs.length - 1].seq : -1,
+          snapshotEventCount: snap?.event_count,
+          lastTurnEndReason: snap?.last_turn_end_reason,
+          pendingHitlCalls: snap?.pending_hitl_calls,
+        },
+      );
+    });
+
+    act(() => {
+      result.current.setDraftFor('ask-1', 'Client B draft');
+    });
+    await act(async () => {
+      await result.current.resolveApproval(ask, 'answer', 'Client B draft');
+      for (const frame of completionFrames(sid)) {
+        clientB.getState().ingestWireFrame(frame);
+      }
+    });
+    rerender();
+
+    expect(onResolveB).toHaveBeenCalledTimes(1);
+    expect(result.current.draftFor('ask-1')).toBe('Client B draft');
+    expect(result.current.feedbackFor('ask-1')?.tone).toBe('error');
+    expect(result.current.canDismiss('ask-1')).toBe(true);
+    expect(isClientShowingRunning(clientB, sid)).toBe(false);
+
+    act(() => {
+      result.current.dismiss('ask-1');
+    });
+    rerender();
+    expect(result.current.visibleApprovals).toEqual([]);
+    expect(isClientShowingRunning(clientB, sid)).toBe(false);
+  });
+
+  it('U5: inline ask_user non-HITL tool_result and sequential ask_user #2 clear ask-1 without hiding sibling tool_approval', () => {
+    const sid = 'sess-inline-seq';
+    const client = createSessionStore();
+    const ask1 = makeAskApproval('ask-1', sid);
+    const ask2 = makeAskApproval('ask-2', sid);
+    const bashApproval: PendingApprovalDto = {
+      call_id: 'bash-sec',
+      session_id: sid,
+      tool_name: 'bash',
+      kind: 'tool_approval',
+      reason: 'Execute command',
+      raw_arguments: '{"command":"ls"}',
+      options: [],
+      created_at_ms: 1700000002000,
+    };
+    client.getState().setApprovals(sid, [ask1, bashApproval]);
+    client.getState().markApprovalResolving(sid, 'ask-1', 'ask_user', 'answer', 'Step 1 ok');
+
+    // Non-HITL tool_result for ask-1 clears only ask-1 from resolving state.
+    client.getState().ingestWireFrame({
+      wire: 'session_event',
+      session_id: sid,
+      event: {
+        seq: 4,
+        timestamp_ms: 150,
+        event_type: 'tool_result',
+        text: 'Step 1 ok',
+        payload: {
+          type: 'tool_result',
+          data: { turn: 1, step: 1, call_id: 'ask-1', is_error: false, content: [{ kind: 'text', text: 'Step 1 ok' }] },
+        },
+      },
+    });
+    expect(client.getState().resolvingApprovalsBySession[sid]).toBeUndefined();
+    expect(client.getState().approvalsBySession[sid]?.map((a) => a.call_id)).toEqual(['bash-sec']);
+
+    // Sequential ask-2 arrives alongside sibling bash-sec.
+    client.getState().setApprovals(sid, [ask2, bashApproval]);
+    client.getState().ingestWireFrame({
+      wire: 'projection',
+      session_id: sid,
+      snapshot: makeSnapshot({
+        session_id: sid,
+        event_count: 5,
+        current_turn: 1,
+        pending_hitl_calls: ['ask-2', 'bash-sec'],
+        last_turn_end_reason: 'awaiting_human',
+      }),
+    });
+    expect(client.getState().approvalsBySession[sid]?.map((a) => a.call_id)).toEqual(['ask-2', 'bash-sec']);
+    expect(isClientShowingRunning(client, sid)).toBe(false);
+  });
+});

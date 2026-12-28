@@ -20,6 +20,42 @@ export interface AskUserReceiptNotice {
   readonly text: string;
 }
 
+export interface AskUserSessionProgress {
+  readonly lastSeq?: number;
+  readonly snapshotEventCount?: number;
+  readonly lastTurnEndReason?: string | null;
+  readonly pendingHitlCalls?: readonly string[];
+}
+
+interface StoredReceipt {
+  readonly callId: string;
+  readonly text: string;
+  readonly atProgressCount: number;
+  readonly atLastSeq: number;
+  readonly startedWhileAwaitingHuman: boolean;
+}
+
+interface ProgressSnapshot {
+  readonly progressCount: number;
+  readonly lastSeq: number;
+  readonly endReason: string | null;
+  readonly pendingHitlCalls: readonly string[];
+}
+
+function isReceiptSuperseded(entry: StoredReceipt, current: ProgressSnapshot): boolean {
+  if (current.progressCount > entry.atProgressCount) return true;
+  if (current.lastSeq > entry.atLastSeq) return true;
+  if (
+    entry.startedWhileAwaitingHuman &&
+    current.endReason !== null &&
+    current.endReason !== 'awaiting_human' &&
+    !current.pendingHitlCalls.includes(entry.callId)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export interface AskUserUiState {
   readonly visibleApprovals: PendingApprovalDto[];
   readonly receiptNotice: AskUserReceiptNotice | null;
@@ -43,8 +79,7 @@ export interface AskUserUiState {
  *
  * Keeps unsubmitted drafts, honest inline receipt/error notices, and in-flight
  * or offline card visibility across transient `approvalsBySession` refreshes
- * without modifying shared `tool_approval`, `sessionStore`, `RecoveryStore`,
- * or backend execution paths.
+ * without modifying shared `tool_approval`, `RecoveryStore`, or backend paths.
  */
 export function useAskUserUiState(
   activeSessionId: string | null,
@@ -53,17 +88,31 @@ export function useAskUserUiState(
   eventCount: number,
   locale: string,
   onResolveApproval?: ResolveApprovalHandler,
+  progress?: AskUserSessionProgress,
 ): AskUserUiState {
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState<Record<string, ApprovalCardFeedback | null>>({});
   const [retained, setRetained] = useState<Record<string, PendingApprovalDto>>({});
   const [inflight, setInflight] = useState<Record<string, boolean>>({});
-  const [receiptsBySession, setReceiptsBySession] = useState<
-    Record<string, { readonly callId: string; readonly text: string; readonly atEventCount: number }>
-  >({});
+  const [receiptsBySession, setReceiptsBySession] = useState<Record<string, StoredReceipt>>({});
   const inflightRef = useRef<Set<string>>(new Set());
-  const eventCountRef = useRef(eventCount);
-  eventCountRef.current = eventCount;
+  const progressCount = Math.max(eventCount, progress?.snapshotEventCount ?? 0);
+  const lastSeq = progress?.lastSeq ?? -1;
+  const endReason = progress?.lastTurnEndReason ?? null;
+  const pendingHitlCalls = progress?.pendingHitlCalls;
+  const currentProgress = useMemo<ProgressSnapshot>(
+    () => ({
+      progressCount,
+      lastSeq,
+      endReason,
+      pendingHitlCalls: pendingHitlCalls ?? [],
+    }),
+    [endReason, lastSeq, pendingHitlCalls, progressCount],
+  );
+  const progressRef = useRef(currentProgress);
+  progressRef.current = currentProgress;
+  const activeSessionIdRef = useRef(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
 
   const keyFor = useCallback(
     (callId: string): string => `${activeSessionId ?? ''}:${callId}`,
@@ -93,17 +142,17 @@ export function useAskUserUiState(
     });
   }, [activeSessionId, inflight, keyFor, liveAskCallIds]);
 
-  // Clear standalone receipt notice once new session events arrive in the active session.
+  // Clear standalone receipt notice once session progress or terminal snapshot advances.
   useEffect(() => {
     if (!activeSessionId) return;
     setReceiptsBySession((prev) => {
       const current = prev[activeSessionId];
-      if (!current || eventCount <= current.atEventCount) return prev;
+      if (!current || !isReceiptSuperseded(current, currentProgress)) return prev;
       const next = { ...prev };
       delete next[activeSessionId];
       return next;
     });
-  }, [activeSessionId, eventCount]);
+  }, [activeSessionId, currentProgress]);
 
   const visibleApprovals = useMemo(() => {
     const base = approvals.filter(
@@ -125,10 +174,10 @@ export function useAskUserUiState(
   const receiptNotice = useMemo<AskUserReceiptNotice | null>(() => {
     if (!activeSessionId) return null;
     const entry = receiptsBySession[activeSessionId];
-    if (!entry || eventCount > entry.atEventCount) return null;
+    if (!entry || isReceiptSuperseded(entry, currentProgress)) return null;
     if (visibleApprovals.some((ap) => ap.call_id === entry.callId)) return null;
     return { callId: entry.callId, text: entry.text };
-  }, [activeSessionId, eventCount, receiptsBySession, visibleApprovals]);
+  }, [activeSessionId, currentProgress, receiptsBySession, visibleApprovals]);
 
   const dismissReceiptNotice = useCallback((): void => {
     if (!activeSessionId) return;
@@ -221,9 +270,9 @@ export function useAskUserUiState(
         return { status: 'not_submitted' };
       }
 
-      // Snapshot the submitting session's event count BEFORE awaiting so durable
-      // resumes and mid-flight session switches cannot leave a stuck or mis-scoped notice (P1-1).
-      const startEventCount = eventCountRef.current;
+      // Snapshot the submitting session's progress BEFORE awaiting so WS->HTTP
+      // completions and mid-flight session switches cannot leave a stuck or mis-scoped notice.
+      const startProgress = progressRef.current;
 
       inflightRef.current.add(k);
       setInflight((prev) => ({ ...prev, [k]: true }));
@@ -234,19 +283,30 @@ export function useAskUserUiState(
         if (isResolveApprovalOutcome(outcome)) {
           if (outcome.status === 'submitted') {
             const receiptText = outcome.message ?? copy.received;
+            const stored: StoredReceipt = {
+              callId: approval.call_id,
+              text: receiptText,
+              atProgressCount: startProgress.progressCount,
+              atLastSeq: startProgress.lastSeq,
+              startedWhileAwaitingHuman: startProgress.endReason === 'awaiting_human',
+            };
+            const alreadySuperseded =
+              activeSessionIdRef.current === sid &&
+              isReceiptSuperseded(stored, progressRef.current);
             setDrafts((prev) => ({ ...prev, [k]: '' }));
             setFeedback((prev) => ({
               ...prev,
               [k]: { tone: 'status', text: receiptText },
             }));
-            setReceiptsBySession((prev) => ({
-              ...prev,
-              [sid]: {
-                callId: approval.call_id,
-                text: receiptText,
-                atEventCount: startEventCount,
-              },
-            }));
+            setReceiptsBySession((prev) => {
+              if (alreadySuperseded) {
+                if (!(sid in prev)) return prev;
+                const next = { ...prev };
+                delete next[sid];
+                return next;
+              }
+              return { ...prev, [sid]: stored };
+            });
             setRetained((prev) => {
               if (!(k in prev)) return prev;
               const next = { ...prev };
