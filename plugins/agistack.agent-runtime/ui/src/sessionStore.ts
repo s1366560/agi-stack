@@ -39,6 +39,7 @@ import {
 } from './sessionCache';
 import {
   applySessionResolving,
+  authoritativeSnapshot,
   pruneResolvingForSnapshot,
   reconcileEventApprovals,
   reconcileSnapshotApprovals,
@@ -343,28 +344,32 @@ export function createSessionStore(trackGlobalEpoch = false) {
   setPermissionPreset: (permissionPreset) => set({ permissionPreset }),
 
   setApprovals: (sessionId, approvals) =>
-    set((s) => ({
-      approvalsBySession: { ...s.approvalsBySession, [sessionId]: approvals },
-      resolvingApprovalsBySession: applySessionResolving(
-        s.resolvingApprovalsBySession,
-        sessionId,
-        pruneResolvingForSnapshot(
-          s.resolvingApprovalsBySession[sessionId],
-          s.snapshotsBySession[sessionId],
-          s.eventsBySession[sessionId] ?? [],
-          { terminalSnapshotOnly: true, liveApprovals: approvals },
+    set((s) => {
+      const sidEvents = s.eventsBySession[sessionId] ?? [];
+      const hasMore = Boolean(s.hasMoreEventsBySession[sessionId]);
+      const snap = s.snapshotsBySession[sessionId];
+      return {
+        approvalsBySession: { ...s.approvalsBySession, [sessionId]: approvals },
+        resolvingApprovalsBySession: applySessionResolving(
+          s.resolvingApprovalsBySession,
+          sessionId,
+          pruneResolvingForSnapshot(s.resolvingApprovalsBySession[sessionId], snap, sidEvents, {
+            terminalSnapshotOnly: true,
+            liveApprovals: approvals,
+            hasMoreEvents: hasMore,
+          }),
         ),
-      ),
-      sessionStatusById: {
-        ...s.sessionStatusById,
-        [sessionId]: deriveSessionStatus({
-          approvals,
-          snapshot: s.snapshotsBySession[sessionId],
-          streaming: s.streamingBySession[sessionId],
-          error: s.errorsBySession[sessionId],
-        }),
-      },
-    })),
+        sessionStatusById: {
+          ...s.sessionStatusById,
+          [sessionId]: deriveSessionStatus({
+            approvals,
+            snapshot: authoritativeSnapshot(snap, sidEvents, hasMore),
+            streaming: s.streamingBySession[sessionId],
+            error: s.errorsBySession[sessionId],
+          }),
+        },
+      };
+    }),
 
   markApprovalResolving: (sessionId, callId, toolName, decision, text) =>
     set((s) => ({
@@ -477,7 +482,7 @@ export function createSessionStore(trackGlobalEpoch = false) {
         delete nextErrors[sessionId];
       }
       const reconciled = reconcileSnapshotApprovals(
-        s.approvalsBySession, s.resolvingApprovalsBySession, sessionId, nextSnap, mergedEvents,
+        s.approvalsBySession, s.resolvingApprovalsBySession, sessionId, nextSnap, mergedEvents, nextHasMore,
       );
       const nextStatuses = {
         ...s.sessionStatusById,
@@ -631,7 +636,11 @@ export function createSessionStore(trackGlobalEpoch = false) {
               ? 'awaiting_approval'
               : deriveSessionStatus({
                   approvals: reconciled.approvalsBySession[session_id],
-                  snapshot: s.snapshotsBySession[session_id],
+                  snapshot: authoritativeSnapshot(
+                    s.snapshotsBySession[session_id],
+                    nextEvents,
+                    Boolean(s.hasMoreEventsBySession[session_id]),
+                  ),
                   streaming: nextStreaming[session_id],
                   error: nextErrors[session_id],
                 });
@@ -685,7 +694,12 @@ export function createSessionStore(trackGlobalEpoch = false) {
           const sid = wireFrame.session_id;
           if (s.snapshotsBySession[sid]?.event_count > wireFrame.snapshot.event_count) return s;
           const reconciled = reconcileSnapshotApprovals(
-            s.approvalsBySession, s.resolvingApprovalsBySession, sid, wireFrame.snapshot, s.eventsBySession[sid] ?? [],
+            s.approvalsBySession,
+            s.resolvingApprovalsBySession,
+            sid,
+            wireFrame.snapshot,
+            s.eventsBySession[sid] ?? [],
+            Boolean(s.hasMoreEventsBySession[sid]),
           );
           const nextStatuses = {
             ...s.sessionStatusById,

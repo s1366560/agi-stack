@@ -55,45 +55,52 @@ export function extractSettledApprovalCallId(event: SessionEventDto): string | n
   return null;
 }
 
-/** True when ordered session events already prove `callId` has settled. */
+/**
+ * True when ordered session events prove the latest occurrence of `callId` has
+ * settled. Walks the full event slice without early-returning so a reused
+ * `call_id` (e.g., `call_0` in a newer turn) resets `settled` cleanly.
+ */
 export function isApprovalSettledInEvents(
   events: readonly SessionEventDto[],
   callId: string,
 ): boolean {
   let seenCall = false;
+  let settled = false;
   for (const ev of events) {
     if (ev.event_type === 'tool_call') {
       const data = unwrapEventData(ev);
       if (data.call_id === callId) {
         seenCall = true;
+        settled = false;
       }
-    }
-    if (extractSettledApprovalCallId(ev) === callId) {
-      return true;
-    }
-    if (seenCall && isTerminalTurnEndEvent(ev)) {
-      return true;
+    } else if (extractSettledApprovalCallId(ev) === callId) {
+      settled = true;
+    } else if (seenCall && isTerminalTurnEndEvent(ev)) {
+      settled = true;
     }
   }
-  return false;
+  return settled;
 }
 
 /**
- * True when `snapshot` lags behind live `events` (e.g. an older turn's
- * terminal snapshot while a newer turn has already emitted live events).
+ * True when `snapshot` lags behind live `events` (including paginated histories
+ * where `events[0].seq > 0` or `hasMoreEvents` is true, and older-turn snapshots).
  */
 export function isSnapshotBehindEvents(
   snapshot: SessionSnapshotDto | undefined,
   events: readonly SessionEventDto[],
+  hasMoreEvents = false,
 ): boolean {
   if (!snapshot) return true;
   if (events.length > snapshot.event_count) return true;
-  if (
-    events.length > 0 &&
-    events[0].seq === 0 &&
-    events[events.length - 1].seq >= snapshot.event_count
-  ) {
-    return true;
+  if (events.length > 0) {
+    const firstSeq = events[0].seq;
+    const lastSeq = events[events.length - 1].seq;
+    if (lastSeq > snapshot.event_count) return true;
+    const isZeroBased = firstSeq === 0 || hasMoreEvents;
+    if (isZeroBased && lastSeq >= snapshot.event_count) {
+      return true;
+    }
   }
   for (const ev of events) {
     if (eventTurnNumber(ev) > snapshot.current_turn) {
@@ -154,6 +161,15 @@ export function pruneResolvingForSessionEvent(
   return curResolving;
 }
 
+/** Returns `snapshot` only when it is not behind live `events` (for status derivation). */
+export function authoritativeSnapshot(
+  snapshot: SessionSnapshotDto | undefined,
+  events: readonly SessionEventDto[],
+  hasMoreEvents = false,
+): SessionSnapshotDto | undefined {
+  return isSnapshotBehindEvents(snapshot, events, hasMoreEvents) ? undefined : snapshot;
+}
+
 /**
  * Pure display-state pruning of optimistic resolving entries against an
  * incoming projection, HTTP hydration snapshot, or refreshed approval list.
@@ -162,10 +178,15 @@ export function pruneResolvingForSnapshot(
   curResolving: Record<string, ResolvingApproval> | undefined,
   snapshot: SessionSnapshotDto | undefined,
   events: readonly SessionEventDto[],
-  opts?: { readonly terminalSnapshotOnly?: boolean; readonly liveApprovals?: readonly PendingApprovalDto[] },
+  opts?: {
+    readonly terminalSnapshotOnly?: boolean;
+    readonly liveApprovals?: readonly PendingApprovalDto[];
+    readonly hasMoreEvents?: boolean;
+  },
 ): Record<string, ResolvingApproval> | undefined {
   if (!curResolving) return undefined;
-  const authoritative = Boolean(snapshot) && !isSnapshotBehindEvents(snapshot, events);
+  const authoritative =
+    Boolean(snapshot) && !isSnapshotBehindEvents(snapshot, events, opts?.hasMoreEvents ?? false);
   const liveIds = opts?.liveApprovals
     ? new Set(opts.liveApprovals.map((ap) => ap.call_id))
     : null;
@@ -236,9 +257,11 @@ export function pruneApprovalsForSnapshot(
   curApprovals: PendingApprovalDto[] | undefined,
   snapshot: SessionSnapshotDto | undefined,
   events: readonly SessionEventDto[],
+  hasMoreEvents = false,
 ): PendingApprovalDto[] | undefined {
   if (!curApprovals || curApprovals.length === 0) return curApprovals;
-  const authoritative = Boolean(snapshot) && !isSnapshotBehindEvents(snapshot, events);
+  const authoritative =
+    Boolean(snapshot) && !isSnapshotBehindEvents(snapshot, events, hasMoreEvents);
   const isTerminal =
     authoritative &&
     snapshot !== undefined &&
@@ -286,17 +309,18 @@ export function reconcileSnapshotApprovals(
   sessionId: string,
   snapshot: SessionSnapshotDto | undefined,
   events: readonly SessionEventDto[],
+  hasMoreEvents = false,
 ) {
   return {
     approvalsBySession: applySessionApprovals(
       approvalsBySession,
       sessionId,
-      pruneApprovalsForSnapshot(approvalsBySession[sessionId], snapshot, events),
+      pruneApprovalsForSnapshot(approvalsBySession[sessionId], snapshot, events, hasMoreEvents),
     ),
     resolvingApprovalsBySession: applySessionResolving(
       resolvingBySession,
       sessionId,
-      pruneResolvingForSnapshot(resolvingBySession[sessionId], snapshot, events),
+      pruneResolvingForSnapshot(resolvingBySession[sessionId], snapshot, events, { hasMoreEvents }),
     ),
   };
 }

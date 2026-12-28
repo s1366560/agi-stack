@@ -345,7 +345,60 @@ describe('ChatWorkbench ask_user display-state convergence (U1, U2, U3, U6)', ()
     });
     expect(screen.queryByTestId('hitl-fallback-banner')).not.toBeInTheDocument();
     expect(screen.queryByTestId('running-status')).not.toBeInTheDocument();
+    expect(useSessionStore.getState().sessionStatusById[sid]).toBe('idle');
     expect(screen.getByRole('textbox', { name: 'Message' })).toBeInTheDocument();
     expect(screen.getByTestId('agent-timeline')).toHaveTextContent('Observer saw completion.');
+  });
+
+  it('P1-1 DOM: paginated session same-turn completion unlocks composer without stale awaiting_human gate', async () => {
+    const sid = 'sess-dom-paginated';
+    const store = useSessionStore.getState();
+    store.setActiveSession(sid);
+    store.hydrateSession(
+      sid,
+      [
+        { seq: 298, timestamp_ms: 100, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 10 } } },
+        { seq: 299, timestamp_ms: 110, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 10, step: 1, call_id: 'ask-dom-1', name: 'ask_user', raw_arguments: '{}' } } },
+      ],
+      makeSnapshot(sid, { event_count: 300, current_turn: 10, pending_hitl_calls: ['ask-dom-1'], last_turn_end_reason: 'awaiting_human' }),
+      { hasMore: true, oldestSeq: 298 },
+    );
+    store.setApprovals(sid, [makeAsk(sid)]);
+
+    render(<ChatWorkbench onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} onFork={vi.fn()} />);
+    expect(screen.getByTestId('approval-card-ask-dom-1')).toBeInTheDocument();
+
+    act(() => {
+      const s = useSessionStore.getState();
+      s.ingestWireFrame({
+        wire: 'session_event',
+        session_id: sid,
+        event: {
+          seq: 300, timestamp_ms: 200, event_type: 'tool_result', text: 'Proceed read-only',
+          payload: { type: 'tool_result', data: { turn: 10, step: 1, call_id: 'ask-dom-1', is_error: false, content: [{ kind: 'text', text: 'Proceed read-only' }] } },
+        },
+      });
+      s.ingestWireFrame({
+        wire: 'session_event',
+        session_id: sid,
+        event: {
+          seq: 301, timestamp_ms: 210, event_type: 'assistant_message', text: 'Paginated same-turn done.',
+          payload: { type: 'assistant_message', data: { turn: 10, step: 2, content: [{ kind: 'text', text: 'Paginated same-turn done.' }], tool_calls: [], stream: [], interrupted: false } },
+        },
+      });
+      s.ingestWireFrame({
+        wire: 'session_event',
+        session_id: sid,
+        event: { seq: 302, timestamp_ms: 220, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 10, reason: 'completed' } } },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('approval-card-ask-dom-1')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('hitl-fallback-banner')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('running-status')).not.toBeInTheDocument();
+    expect(useSessionStore.getState().sessionStatusById[sid]).toBe('idle');
+    expect(screen.getByRole('textbox', { name: 'Message' })).toBeInTheDocument();
   });
 });

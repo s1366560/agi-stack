@@ -262,7 +262,7 @@ export function ChatWorkbench({
   const snapshotAwaitingHuman =
     snapshot?.current_turn === currentTurn &&
     snapshot.last_turn_end_reason === 'awaiting_human' &&
-    !isSnapshotBehindEvents(snapshot, events);
+    !isSnapshotBehindEvents(snapshot, events, hasMoreEvents);
   const awaitingHuman =
     effectiveApprovals.length > 0 ||
     unresolvedHitlCalls.length > 0 ||

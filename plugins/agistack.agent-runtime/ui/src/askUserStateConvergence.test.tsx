@@ -439,4 +439,140 @@ describe('ask_user pure UI display-state convergence across dual orderings and t
     expect(client.getState().approvalsBySession[sid]?.map((a) => a.call_id)).toEqual(['ask-2', 'bash-sec']);
     expect(isClientShowingRunning(client, sid)).toBe(false);
   });
+
+  it('P1-1 / Codex 5069420418: detects stale snapshots on paginated histories (seq > 0 and 201-event boundary) without hiding new ask-2', () => {
+    const sid = 'sess-paginated';
+    const client = createSessionStore();
+    const ask1 = makeAskApproval('ask-1', sid);
+    const ask2 = makeAskApproval('ask-2', sid);
+    const staleSnap = makeSnapshot({
+      session_id: sid,
+      event_count: 1000,
+      current_turn: 10,
+      pending_hitl_calls: ['ask-1'],
+      last_turn_end_reason: 'awaiting_human',
+    });
+
+    client.getState().hydrateSession(
+      sid,
+      [
+        { seq: 998, timestamp_ms: 998, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 10 } } },
+        {
+          seq: 999,
+          timestamp_ms: 999,
+          event_type: 'tool_call',
+          text: null,
+          payload: { type: 'tool_call', data: { turn: 10, step: 1, call_id: 'ask-1', name: 'ask_user', raw_arguments: '{}' } },
+        },
+      ],
+      staleSnap,
+      { hasMore: true, oldestSeq: 998 },
+    );
+    client.getState().setApprovals(sid, [ask1]);
+
+    // Same-turn live events advance past event_count=1000: ask-1 finishes at seq 1000, new ask-2 starts at seq 1001.
+    client.getState().ingestWireFrame({
+      wire: 'session_event',
+      session_id: sid,
+      event: {
+        seq: 1000,
+        timestamp_ms: 1000,
+        event_type: 'tool_result',
+        text: 'Proceed',
+        payload: { type: 'tool_result', data: { turn: 10, step: 1, call_id: 'ask-1', is_error: false, content: [{ kind: 'text', text: 'Proceed' }] } },
+      },
+    });
+    client.getState().ingestWireFrame({
+      wire: 'session_event',
+      session_id: sid,
+      event: {
+        seq: 1001,
+        timestamp_ms: 1001,
+        event_type: 'tool_call',
+        text: null,
+        payload: { type: 'tool_call', data: { turn: 10, step: 2, call_id: 'ask-2', name: 'ask_user', raw_arguments: '{}' } },
+      },
+    });
+    client.getState().setApprovals(sid, [ask2]);
+
+    // Stale projection (event_count: 1000, still listing ask-1) MUST NOT delete newer live ask-2.
+    client.getState().ingestWireFrame({
+      wire: 'projection',
+      session_id: sid,
+      snapshot: staleSnap,
+    });
+    expect(client.getState().approvalsBySession[sid]?.map((a) => a.call_id)).toEqual(['ask-2']);
+
+    // Also verify the exact 201-event pagination boundary (firstSeq === 1, hasMore === true, lastSeq === 201 === event_count).
+    const sid201 = 'sess-paginated-201';
+    const snap201 = makeSnapshot({
+      session_id: sid201,
+      event_count: 201,
+      current_turn: 3,
+      pending_hitl_calls: ['ask-1'],
+      last_turn_end_reason: 'awaiting_human',
+    });
+    const page200: SessionEventDto[] = Array.from({ length: 200 }, (_, i) => ({
+      seq: i + 1,
+      timestamp_ms: i + 1,
+      event_type: 'step_start',
+      text: null,
+      payload: { type: 'step_start', data: { turn: 3, step: i + 1 } },
+    }));
+    client.getState().hydrateSession(sid201, page200, snap201, { hasMore: true, oldestSeq: 1 });
+    client.getState().ingestWireFrame({
+      wire: 'session_event',
+      session_id: sid201,
+      event: {
+        seq: 201,
+        timestamp_ms: 201,
+        event_type: 'tool_call',
+        text: null,
+        payload: { type: 'tool_call', data: { turn: 3, step: 201, call_id: 'ask-2', name: 'ask_user', raw_arguments: '{}' } },
+      },
+    });
+    client.getState().setApprovals(sid201, [makeAskApproval('ask-2', sid201)]);
+    client.getState().ingestWireFrame({ wire: 'projection', session_id: sid201, snapshot: snap201 });
+    expect(client.getState().approvalsBySession[sid201]?.map((a) => a.call_id)).toEqual(['ask-2']);
+  });
+
+  it('P1-2: preserves active Turn-2 tool_approval when provider reuses a historical call_id (call_0)', () => {
+    const sid = 'sess-reused-call-id';
+    const client = createSessionStore();
+    const turn2Approval: PendingApprovalDto = {
+      call_id: 'call_0',
+      session_id: sid,
+      tool_name: 'bash',
+      kind: 'tool_approval',
+      reason: 'Confirm Turn-2 command',
+      raw_arguments: '{"command":"ls"}',
+      options: [],
+      created_at_ms: 1700000009000,
+    };
+    const snap = makeSnapshot({
+      session_id: sid,
+      event_count: 6,
+      current_turn: 2,
+      pending_hitl_calls: ['call_0'],
+      last_turn_end_reason: 'awaiting_human',
+    });
+
+    client.getState().setApprovals(sid, [turn2Approval]);
+    client.getState().hydrateSession(
+      sid,
+      [
+        { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+        { seq: 1, timestamp_ms: 11, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'call_0', name: 'read', raw_arguments: '{}' } } },
+        { seq: 2, timestamp_ms: 12, event_type: 'tool_result', text: 'ok', payload: { type: 'tool_result', data: { turn: 1, step: 1, call_id: 'call_0', is_error: false, content: [{ kind: 'text', text: 'ok' }] } } },
+        { seq: 3, timestamp_ms: 13, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'completed' } } },
+        { seq: 4, timestamp_ms: 20, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 2 } } },
+        { seq: 5, timestamp_ms: 21, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 2, step: 1, call_id: 'call_0', name: 'bash', raw_arguments: '{"command":"ls"}' } } },
+      ],
+      snap,
+    );
+    client.getState().ingestWireFrame({ wire: 'projection', session_id: sid, snapshot: snap });
+
+    expect(client.getState().approvalsBySession[sid]?.map((a) => a.call_id)).toEqual(['call_0']);
+    expect(client.getState().sessionStatusById[sid]).toBe('awaiting_approval');
+  });
 });
