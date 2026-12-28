@@ -6,6 +6,7 @@ private struct VisibleWindow {
   let pid: pid_t
   let frame: CGRect
   let layer: Int
+  let alpha: CGFloat
 
   init?(_ row: Object) {
     guard let number = row[kCGWindowNumber as String] as? CGWindowID,
@@ -18,6 +19,7 @@ private struct VisibleWindow {
     self.pid = pid
     self.frame = frame
     self.layer = layer
+    self.alpha = row[kCGWindowAlpha as String] as? CGFloat ?? 1
   }
 
   static func ordered() -> [VisibleWindow]? {
@@ -167,8 +169,14 @@ final class CursorOverlay {
   }
 
   private func visible(_ number: CGWindowID, _ pid: pid_t, _ point: CGPoint, _ frame: CGRect) -> Bool {
+    // WindowServer also lists screen-sized system layers (including transparent
+    // ones). The panel is ordered immediately above a normal window, so it can
+    // neither cover nor raise a higher-level window. Only an opaque sibling
+    // at the same level can change the normal-window stack at the hotspot.
     guard let windows = VisibleWindow.ordered(),
-      let top = windows.first(where: { $0.pid != getpid() && $0.frame.contains(point) })
+      let top = windows.first(where: {
+        $0.layer == 0 && $0.alpha > 0 && $0.pid != getpid() && $0.frame.contains(point)
+      })
     else { return false }
     return top.pid == pid && top.number == number && top.frame.integral == frame.integral
   }
@@ -190,6 +198,7 @@ final class CursorOverlay {
       cursor.hasShadow = false
       cursor.ignoresMouseEvents = true
       cursor.hidesOnDeactivate = false
+      cursor.level = .normal
       cursor.collectionBehavior = [.ignoresCycle, .transient]
       cursor.contentView = CursorView(frame: CGRect(origin: .zero, size: rect.size))
       cursor.setAccessibilityElement(false)
@@ -197,6 +206,9 @@ final class CursorOverlay {
     }
     cursor.setFrame(rect, display: true)
     cursor.order(.above, relativeTo: Int(number))
+    // An inactive accessory can decline a relative order across processes.
+    // A non-key, nonactivating panel may still be shown at its own level.
+    if !cursor.isVisible && visible(number, pid, point, frame) { cursor.orderFrontRegardless() }
     cursor.displayIfNeeded()
     dismissal = Task { [weak self] in
       for _ in 0..<10 {

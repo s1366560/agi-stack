@@ -85,7 +85,7 @@ export function buildCall(id, decision) {
   ];
   if (op) {
     program.push('if(!caps.screenshot || caps.coordinateSpace!=="screenshot") throw Error("Capture unavailable");',
-      'await win.getScreenshot();', op+';', 'return {issued:true};');
+      'await win.getScreenshot();', op.replace(/await win\.[a-zA-Z]+\([^;]*?\)(?=;|$)/g,'inspect($&)')+';', 'return {issued:true};');
   } else program.push('return {caps,tree:(await win.getSnapshot()).tree};');
   return {code:program.join('\n')};
 }
@@ -97,7 +97,6 @@ export function modelRequest(tree, phase) {
   assert.ok(typeof tree === 'string' && (tree || phase === 'start'));
   const lit = s=>JSON.stringify(s);
   const field = (key,value)=>lit(',"'+key+'":')+' '+value;
-  const number='digit digit digit | [1-9] digit | digit';
   const pt = field('x','coord')+' '+field('y','coord');
   const value = name => {
     const params = [];
@@ -108,13 +107,27 @@ export function modelRequest(tree, phase) {
     if (name==='report') params.push(field('receipt',lit('"OK-')+' '+Array(8).fill('hex').join(' ')+' '+lit('"')));
     return [lit('{"action":"'+name+'"'),...params,lit('}')].join(' ');
   };
-  const allowed=phase==='start'?['observe']:phase==='verify'?['report','observe']:kinds;
+  const visible = /\bOK-[a-f0-9]{8}\b/.test(tree);
+  const allowed=phase==='act'?kinds:phase==='verify' && visible?['report','observe']:['observe'];
   const grammar=['root ::= '+[...allowed,'stop'].map(value).join(' | '),
-    'coord ::= '+number.replace('digit digit digit','[1-9] digit digit'),
+    'coord ::= [1-9] digit digit | [1-9] digit | digit',
     'digit ::= [0-9]', 'hex ::= [a-f0-9]'].join('\n');
   const instruction={
     start:'Observe the single authorized window to read the task.',
-    act:'Execute the task in the current accessibility tree. Use its exact coordinates, function key or text. Use toggle for explicit mouse button down/up, key for keyboard down/up, shortcut for Shift chords. Use double for a double-click. Use left, middle or right for a single click.',
+    act:[
+      'Choose exactly one action from these examples. Copy all numbers and text from the new task, never from the examples.',
+      'Single left click at (90, 200) => {"action":"left","x":90,"y":200}',
+      'Click the middle button at (52, 314) => {"action":"middle","x":52,"y":314}',
+      'Right-click at (100, 371) => {"action":"right","x":100,"y":371}',
+      'Double-click at (15, 280) => {"action":"double","x":15,"y":280}',
+      'Scroll down at (32, 34) => {"action":"scroll","x":32,"y":34}',
+      'Drag from (12, 22) to (45, 74) => {"action":"drag","x":12,"y":22,"toX":45,"toY":74}',
+      'Move to (351, 70), press and release mouse button => {"action":"toggle","x":351,"y":70}',
+      'Keyboard shortcut Shift + F6 => {"action":"shortcut","key":"F6"}',
+      'Send key down and key up events for F7 => {"action":"key","key":"F7"}',
+      'Type exact text 窗-0123 => {"action":"text","code":"窗-0123"}',
+      'New task in the native window:'
+    ].join('\n'),
     verify:'Report the exact OK- receipt from the accessibility tree. Observe again only if no receipt is visible.',
   }[phase];
   return {model:'cua-local', stream:false, temperature:0, max_tokens:110, grammar,

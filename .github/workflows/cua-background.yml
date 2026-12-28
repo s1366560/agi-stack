@@ -9,62 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  preflight:
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-15, windows-2025]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Check desktop session and compile native helper
-        run: |
-          set -euo pipefail
-          df -h .
-          make disk-usage
-          make cua-helper
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            swiftc tests/e2e/cua/Background.swift -o "$RUNNER_TEMP/Background"
-            xcrun swift -e 'import AppKit
-            import ApplicationServices
-            print("Displays", NSScreen.screens.count, "AX", AXIsProcessTrusted(), "ScreenRecording", CGPreflightScreenCaptureAccess(), "Events", CGPreflightPostEventAccess())'
-          else
-            powershell.exe -NoProfile -Command 'Add-Type -AssemblyName System.Windows.Forms; Write-Host "Interactive" ([Environment]::UserInteractive) "Displays" ([Windows.Forms.Screen]::AllScreens.Count)'
-          fi
-      - name: Test native Windows fixture
-        if: ${{ !cancelled() && runner.os == 'Windows' }}
-        timeout-minutes: 4
-        run: make test-cua-windows
-
-      - name: Verify local inference and action interface
-        env:
-          AGISTACK_CUA_LLAMA_DIR: ${{ runner.temp }}/cua-local-model
-        run: |
-          node --test tests/e2e/cua/background_actions.test.mjs
-          node tests/e2e/cua/background_model.mjs --smoke
-          node --input-type=module <<'JS'
-          import { startModel } from './tests/e2e/cua/background_model.mjs';
-          import { modelRequest } from './tests/e2e/cua/background_actions.mjs';
-          import { tmpdir } from 'node:os';
-          let close;
-          try {
-            const url = await startModel({diagnostic:console.log,after(fn){close=fn}},tmpdir());
-            const response = await fetch(url, {method:'POST',headers:{'Content-Type':'application/json'},
-              body:JSON.stringify(modelRequest('Task: Drag from (252, 568) to (622, 633)', 'act'))});
-            if (!response.ok) throw Error('Inference HTTP ' + response.status);
-            const decision = JSON.parse((await response.json()).choices[0].message.content);
-            console.log('Example command',JSON.stringify(decision));
-          } finally { await close?.(); }
-          JS
-
   desktop:
-    if: "!contains(github.event.head_commit.message, '[preflight]')"
     strategy:
       fail-fast: false
       matrix:
@@ -96,9 +41,24 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: make cua-helper
+      - run: node --test tests/e2e/cua/background_actions.test.mjs tests/e2e/cua/background_desktop.test.mjs
       - run: make plugin-test-host
+      - name: Verify native Windows messages and capture
+        if: runner.os == 'Windows'
+        run: make test-cua-windows
+      - name: Run ten live Desktop tasks under local Qwen inference
+        env:
+          AGISTACK_CUA_BACKGROUND_LIVE: '1'
+        run: node --test tests/e2e/cua/background_live.mjs
+      - name: Save synthetic receipts and input checks
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cua-background-${{ runner.os }}
+          path: target/cua-background/*.json
+          retention-days: 7
       - name: Verify isolated AppKit input through the packaged helper
-        if: runner.os == 'macOS'
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: |
           export AGISTACK_CUA_TEST_HELPER="$PWD/target/debug/agistack-cua-helper"
           export AGISTACK_CUA_MCP_BIN="$PWD/target/debug/agistack-cua-mcp"

@@ -39,5 +39,5 @@ export async function fixture(t, source = 'Fixture.swift') {
     writeFileSync(file + '.phase', String(phase));
     await waitUntil(() => state().phase === phase, { label: 'fixture ' + phase });
   };
-  return { id, state, select, child, change };
+  return { id, state, select, child, change, file };
 }

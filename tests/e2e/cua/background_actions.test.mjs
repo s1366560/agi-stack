@@ -54,3 +54,22 @@ test('a receipt alone cannot pass a round or hide interference', () => {
     assert.throws(()=>judge(data,after,{...result,...changes}));
   }
 });
+
+test('model can only report after a new receipt is visible', () => {
+  const request = tree => modelRequest(tree, 'verify').grammar;
+  assert.doesNotMatch(request('No read-back yet'), /report/);
+  assert.match(request('Result: OK-1bb23cd4'), /report/);
+  assert.match(request('No read-back yet'), /observe/);
+});
+
+test('a new decision needs a complete, safe tool result', async () => {
+  const { observation } = await import('./background_transport.mjs');
+  const result = {caps:{screenshot:true,coordinateSpace:'screenshot'},tree:'Task: Example'};
+  const read = patch => observation({role:'tool',content:JSON.stringify({
+    output:{result},held_inputs:[],output_truncated:false,...patch,
+  })});
+  assert.deepEqual(read({}),result);
+  assert.throws(()=>read({output_truncated:true}));
+  assert.throws(()=>read({held_inputs:['shift']}));
+  assert.throws(()=>read({output:{result:{tree:'Task: Example'}}}));
+});
