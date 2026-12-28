@@ -14,6 +14,14 @@ fn before_runtime_skills(version: &str) -> PluginManifestV2 {
     let mut m = manifest();
     m.version = version.into();
     m.dependencies.clear();
+    m.routes
+        .retain(|r| !matches!(r.path.as_str(), "/automation" | "/access/catalog"));
+    m.permissions.required.retain(|p| {
+        !matches!(
+            p.as_str(),
+            "route:register:/automation" | "route:register:/access/catalog"
+        )
+    });
     m.events
         .subscribes
         .retain(|s| s.topic == "agent.session.deleted");
@@ -98,6 +106,14 @@ async fn legacy_activation_uses_the_original_grants_on_both_profiles() {
             .routes()
             .match_route(PLUGIN_ID, "GET", "/status")
             .is_some());
+        assert!(host
+            .routes()
+            .match_route(PLUGIN_ID, "POST", "/automation")
+            .is_none());
+        assert!(host
+            .routes()
+            .match_route(PLUGIN_ID, "GET", "/access/catalog")
+            .is_none());
         if profile == "cloud" {
             assert!(!dir.path().join("permissions.json").exists());
         }

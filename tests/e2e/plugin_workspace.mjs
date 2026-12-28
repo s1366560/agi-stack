@@ -8,7 +8,7 @@ import {randomSecret, waitUntil} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockBrowserBridgeServer, writeMockAnnotatedMcpServer} from './lib/mcp_stdio.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
-import {extractToolResultText, findToolResults, installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
+import {approveFixtureTools, extractToolResultText, findToolResults, installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
 import {signedPackages} from './lib/signed_packages.mjs';
 import {connectRawWs} from './lib/ws_client.mjs';
 
@@ -347,7 +347,12 @@ test('signed workspace tools, PTY, MCP sidecars, nested PTC and memory', async t
     const {session_id} = await host.createSession({title,workspace_root});
     const session = api+'agent-runtime/sessions/'+session_id;
     mock.enqueueTurns([{toolCalls:calls.map(([name,args],i)=>({id:title+i,name,arguments:args}))},{text:'done'}]);
-    await post(session+'/messages',{message:'Run the local checks for '+title});
+    const elevated = calls.flatMap(([name], i) =>
+      name === 'run_code' || name === 'cua' ? [[title + i, name]] : []);
+    await Promise.all([
+      post(session+'/messages',{message:'Run the local checks for '+title}),
+      approveFixtureTools(host,session_id,elevated),
+    ]);
     const events = await get(session+'/events');
     for (const [i,[name,,expected,failed=false]] of calls.entries()) {
       const result = findToolResults(events,title+i)[0];
@@ -388,7 +393,11 @@ test('signed workspace tools, PTY, MCP sidecars, nested PTC and memory', async t
     ['cua',{method:'listApps',params:{}},/helper|unavailable|No such file/i,true],
   ]);
   const revoke = await host.request('PUT','/api/v1/plugins/agistack.browser/permissions',{
-    json:{granted_permissions:['route:register:/status','event:request:mcp.server.status','event:request:mcp.server.disconnect']},
+    // Keep the declared routes mountable while withholding connection and input control.
+    json:{granted_permissions:[
+      'route:register:/status','route:register:/automation',
+      'event:request:mcp.server.status','event:request:mcp.server.disconnect',
+    ]},
   });
   assert.equal(revoke.status,200,revoke.text);
   assert.equal((await status('browser')).connected,false);

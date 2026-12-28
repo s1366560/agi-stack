@@ -1,0 +1,46 @@
+.audit-panel {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.audit-panel .card-title,
+.audit-panel .pill {
+  white-space: normal;
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.audit-panel .card-title > span {
+  min-width: 0;
+}
+
+.audit-panel .card-title svg {
+  flex-shrink: 0;
+}
+
+.audit-panel .audit-alert {
+  color: var(--danger-text);
+  font-size: 13px;
+}
+
+/* Switching from a light control to dark selection must keep the label legible. */
+.audit-panel .btn[aria-pressed] {
+  transition: none;
+}
+
+.audit-panel .session-details {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.audit-panel .session-details summary {
+  width: fit-content;
+  padding-block: 4px;
+  cursor: pointer;
+  color: var(--text-primary);
+}
+
+.audit-panel .session-details code {
+  white-space: normal;
+  user-select: text;
+}

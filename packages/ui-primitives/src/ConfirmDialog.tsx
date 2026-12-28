@@ -5,6 +5,7 @@ export interface ConfirmDialogProps {
   title: string;
   description?: ReactNode;
   confirmLabel?: string;
+  confirmAriaLabel?: string;
   cancelLabel?: string;
   tone?: 'default' | 'danger';
   destructive?: boolean;
@@ -29,6 +30,7 @@ export function ConfirmDialog({
   title,
   description,
   confirmLabel = 'Confirm',
+  confirmAriaLabel,
   cancelLabel = 'Cancel',
   tone = 'default',
   destructive = false,
@@ -152,6 +154,7 @@ export function ConfirmDialog({
           </button>
           <button
             ref={confirmRef}
+            aria-label={confirmAriaLabel}
             type="button"
             className={isDanger ? 'btn sm danger' : 'btn sm primary'}
             disabled={busy}

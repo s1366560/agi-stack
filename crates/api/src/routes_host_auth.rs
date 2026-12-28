@@ -3,7 +3,7 @@
 //! Extracted from `routes_host_admin.rs` to keep both modules compact and focused.
 
 use agistack_runtime::{PrincipalContext, HOST_PERM_TENANTS_ADMIN};
-use agistack_vault_auth::{sign_session_token, AuthClaims, TenantRole};
+use agistack_vault_auth::{sign_session_token, AuthClaims, LoginError, TenantRole};
 use axum::extract::{Extension, Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
@@ -16,8 +16,8 @@ use crate::contracts_device_auth::{
     MintDeviceTokenRequest, MintDeviceTokenResponse, RevokeDeviceTokensResponse, RevokeKeyResponse,
 };
 use crate::contracts_host::{
-    ApiKeySummaryDto, AuthLoginRequest, AuthLoginResponse, MintApiKeyRequest, MintApiKeyResponse,
-    PrincipalDto,
+    ApiKeySummaryDto, AuthLoginRequest, AuthLoginResponse, AuthOrganization,
+    AuthOrganizationChoice, MintApiKeyRequest, MintApiKeyResponse, PrincipalDto,
 };
 use crate::routes_host_admin::{bad_req, ensure_role_assignable, require_perm};
 use crate::state::ApiState;
@@ -43,14 +43,50 @@ pub fn host_auth_routes() -> Router<ApiState> {
 async fn auth_login(
     State(state): State<ApiState>,
     Json(req): Json<AuthLoginRequest>,
-) -> Result<Json<AuthLoginResponse>, (StatusCode, Json<Value>)> {
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     if req.email.trim().is_empty() || req.password.is_empty() {
         return Err(bad_req("email and password are required".into()));
     }
-    let (user, tenant_id, role) = state
-        .identity
-        .authenticate_user(&req.email, &req.password, req.tenant_id.as_deref())
-        .map_err(|e| (StatusCode::UNAUTHORIZED, Json(json!({ "error": e }))))?;
+    // Password checks are CPU-bound. Keep them off the async worker threads
+    // and never queue an unbounded number of requests holding credentials.
+    static LOGINS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let unavailable = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"login unavailable"})),
+        )
+    };
+    let permit = LOGINS.try_acquire().map_err(|_| unavailable())?;
+    let identity = state.identity;
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        identity.authenticate_user(&req.email, &req.password, req.tenant_id.as_deref())
+    })
+    .await
+    .map_err(|_| unavailable())?;
+    let private = [(header::CACHE_CONTROL, "no-store")];
+    let (user, tenant_id, role) = match result {
+        Ok(selected) => selected,
+        Err(LoginError::Denied) => {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error":"invalid credentials"})),
+            ))
+        }
+        Err(LoginError::Unavailable) => return Err(unavailable()),
+        Err(LoginError::OrganizationRequired(options)) => {
+            let organizations = options
+                .into_iter()
+                .map(|(id, name)| AuthOrganization { id, name })
+                .collect();
+            return Ok((
+                StatusCode::CONFLICT,
+                private,
+                Json(AuthOrganizationChoice { organizations }),
+            )
+                .into_response());
+        }
+    };
 
     if state.require_auth && role != TenantRole::Superadmin {
         if let Some(ref guard) = state.governance_guard {
@@ -74,19 +110,18 @@ async fn auth_login(
         issued_at_secs: now_secs,
         expires_at_secs: now_secs + 86_400,
     };
-    let token = sign_session_token(&claims, &state.jwt_secret).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-    })?;
-    Ok(Json(AuthLoginResponse {
-        token,
-        user_id: user.id,
-        email: user.email,
-        tenant_id,
-        role: role.as_str().to_string(),
-    }))
+    let token = sign_session_token(&claims, &state.jwt_secret).map_err(|_| unavailable())?;
+    Ok((
+        private,
+        Json(AuthLoginResponse {
+            token,
+            user_id: user.id,
+            email: user.email,
+            tenant_id,
+            role: role.as_str().to_string(),
+        }),
+    )
+        .into_response())
 }
 
 async fn auth_me(

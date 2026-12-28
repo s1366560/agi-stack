@@ -78,6 +78,23 @@ use crate::wiring::{
 
 const BUILTIN_PRESETS_YAML: &str = include_str!("../../../profiles/presets/builtins.yaml");
 
+fn initial_tool_permission(legacy: Option<&serde_json::Value>) -> PermissionPreset {
+    match legacy {
+        None => PermissionPreset::default(),
+        Some(row) if row.is_object() && row.get("preset").is_none() => PermissionPreset::default(),
+        Some(row) => row
+            .get("preset")
+            .and_then(serde_json::Value::as_str)
+            .and_then(PermissionPreset::parse)
+            .unwrap_or_else(|| {
+                tracing::warn!(
+                    "Tool settings unreadable. Using read-only permissions until restored."
+                );
+                PermissionPreset::ReadOnly
+            }),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Install the ring CryptoProvider process-wide before any TLS client
@@ -97,7 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 1. Parse CLI, strictly load & validate profile YAML, resolve bind address,
     //    and validate Cloud auth & vault policies BEFORE touching storage (fail-closed security).
-    let mut cli = HostCli::from_env_and_args();
+    let mut cli = HostCli::from_env_and_args()?;
     let profile_cfg = load_runtime_profile(cli.profile)?;
     let bind_addr: Option<SocketAddr> = match cli.profile {
         HostProfile::Desktop | HostProfile::Cloud => {
@@ -374,12 +391,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(agistack_llm::echo::LocalEchoModel);
     let enable_llm_intel = false;
 
-    let initial_perm_preset = legacy
-        .get("permissions")
-        .and_then(|v| v.get("preset"))
-        .and_then(Value::as_str)
-        .and_then(PermissionPreset::parse)
-        .unwrap_or(PermissionPreset::FullAccess);
+    let initial_perm_preset = initial_tool_permission(legacy.get("permissions"));
 
     // 5. Prepare plugin-owned runtime engines (Harness in pure Event-Bus-Only mode).
     let ptc_runtime = Arc::new(WasmtimePtcRuntime::new());
@@ -581,9 +593,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .provision_missing(&cli.plugin_packages)
             .await?;
     }
-    let skip_first_boot =
-        cli.disable_external_plugins || cli.skip_default_plugins || !cli.plugin_packages.is_empty();
+    let skip_first_boot = cli.skip_default_plugins;
     match cli.profile {
+        _ if !cli.plugin_packages.is_empty() && !skip_first_boot => {
+            plugin_manager.use_explicit_packages()
+        }
         HostProfile::Headless | HostProfile::Acp => {
             plugin_manager
                 .provision_default_plugins(

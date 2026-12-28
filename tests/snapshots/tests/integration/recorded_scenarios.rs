@@ -234,6 +234,8 @@ async fn snapshot_02_spill_progressive_inspection_and_quickjs_ptc_batch() {
     let pipeline = Arc::new(ToolExecutionPipeline::new(spill_cfg));
 
     let cfg = HarnessConfig {
+        // This fixture authorizes the recorded QuickJS program up front.
+        default_permission_preset: agistack_harness::PermissionPreset::FullAccess,
         use_llm_compaction_summarizer: false,
         default_tool_timeout_ms: 120_000,
         ..HarnessConfig::default()

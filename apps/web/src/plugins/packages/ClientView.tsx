@@ -14,6 +14,7 @@ const WORKSPACE_BODY_VIEWS = new Set([
 /** Bind shell-owned ports to the already authorized ESM component. */
 export function ClientView({ Component, id, version, ...props }: ClientPluginViewProps & {
   Component: ClientPluginViewComponent; id: string; config?: unknown; version?: string;
+  publishIndicator?: (unread: unknown, pending: unknown) => void;
 }) {
   if (id === 'agistack.mcp:mcp') {
     return <div className="workspace-body"><McpView sdk={props.sdk}

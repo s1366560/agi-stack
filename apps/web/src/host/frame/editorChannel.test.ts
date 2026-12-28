@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
-import { editorGuard, guestEditor, invalidateSelectors, subscribeSelector } from './editorChannel';
+import { editorGuard, guestEditor, invalidateSelectors, subscribeSelector, watchChatBindings, invalidateChatBinding } from './editorChannel';
 import { popupBounds } from './composerPopup';
 
 it('sends only guard states and lets the shell own the discard dialog', async () => {
@@ -54,4 +54,15 @@ it('only the shell selects the popup anchor and clamps the menu to the viewport'
   expect(popupBounds({left:23,bottom:800,width:160} as DOMRect,1440,4096)).toEqual({
     x:23,y:440,w:320,h:360,offset:0,trigger:160,
   });
+});
+
+it('invalidates only mounted chats without transferring a binding between plugins',()=>{
+  const signal=new AbortController();
+  const refresh=vi.fn();
+  watchChatBindings(signal.signal,refresh);
+  invalidateChatBinding('modelChanged');
+  invalidateChatBinding('permissionsChanged');
+  signal.abort();
+  invalidateChatBinding('modelChanged');
+  expect(refresh.mock.calls).toEqual([['modelChanged'], ['permissionsChanged']]);
 });

@@ -533,3 +533,75 @@ async fn configure_rejects_os_local_and_local_even_when_fallback_disabled() {
         assert!(!fb.eq_ignore_ascii_case("os_local") && !fb.eq_ignore_ascii_case("local"));
     }
 }
+
+#[tokio::test]
+async fn draft_tests_are_isolated_and_do_not_fall_back_or_expose_endpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockCloudSandboxProvider::with_id(
+        "mock",
+        "Mock",
+        dir.path().to_path_buf(),
+    ));
+    let kernel = HostKernel::new("cloud");
+    let factory = CloudSandboxFactory::new("execd:latest", DockerHardeningPolicy::default())
+        .with_extra_provider(mock);
+    kernel
+        .mount_plugin(factory.build(), None, None)
+        .await
+        .unwrap();
+    let cfg = json!({"active_provider":"mock","fallback_enabled":true,"fallback_provider":"mock"});
+    assert_eq!(
+        call_route(&kernel, "POST", "/configure", Some(cfg))
+            .await
+            .status,
+        200
+    );
+    let current = || async {
+        let r = call_route(&kernel, "POST", "/test", None).await;
+        let data: Value = serde_json::from_slice(&body_bytes(r)).unwrap();
+        assert_eq!(data["provider_id"], "mock");
+        assert_eq!(data["healthy"], true);
+        assert_eq!(data["draft"], false);
+    };
+    current().await;
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let target = format!("http://127.0.0.1:{port}");
+    let draft = json!({"active_provider":"cubesandbox","cubesandbox_api_url":format!("{target}/private-path"),
+        "cubesandbox_api_key":"test-only-placeholder"});
+    let r = call_route(&kernel, "POST", "/test", Some(draft)).await;
+    assert_eq!(r.status, 200);
+    let data: Value = serde_json::from_slice(&body_bytes(r)).unwrap();
+    assert_eq!(data["draft"], true);
+    assert_eq!(data["provider_id"], "cubesandbox");
+    assert_eq!(data["target"], target);
+    assert_eq!(data["healthy"], false);
+    assert!(!data.to_string().contains("private-path"));
+    assert!(!data.to_string().contains("test-only-placeholder"));
+    current().await;
+    let live: Value = serde_json::from_slice(&body_bytes(
+        call_route(&kernel, "GET", "/status", None).await,
+    ))
+    .unwrap();
+    assert_eq!(live["active_provider"], "mock");
+    assert!(!live["cubesandbox_api_url"]
+        .as_str()
+        .unwrap()
+        .contains("private-path"));
+    assert_eq!(live["cubesandbox_has_api_key"], false);
+    for invalid in [
+        json!({"active_provider":"unknown"}),
+        json!({"active_provider":"cubesandbox","cubesandbox_api_url":"invalid"}),
+        json!({"configuration":{}}),
+    ] {
+        assert_eq!(
+            call_route(&kernel, "POST", "/test", Some(invalid))
+                .await
+                .status,
+            400
+        );
+    }
+}

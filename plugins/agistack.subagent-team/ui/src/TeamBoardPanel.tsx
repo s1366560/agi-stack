@@ -1,18 +1,19 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, Eye, GitBranch, RotateCcw, ShieldCheck, Square, X } from 'lucide-react';
+import { CheckCircle2, Eye, GitBranch, ShieldCheck, X } from 'lucide-react';
 import { useI18n, usePluginScope } from '@agistack/plugin-ui-sdk';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { TeamTaskDto } from '@agistack/plugin-contracts/generated/TeamTaskDto';
 import { translateTeam } from './locale';
 import type { TeamI18nKey } from './locale';
+import { TeamControls } from './TeamControls';
+import { boardTasks } from './taskState';
 import { failureMessage, useTeamStatus } from './TeamProvider';
 
 export interface TeamBoardPanelProps {
   tasks: TeamTaskDto[];
   zh?: boolean;
   blocked?: boolean;
-  onCancelSubagent?: (task: TeamTaskDto) => void;
-  onRetryTask?: (task: TeamTaskDto) => void;
+  controls?: { sdk: PluginUiSdk; sid: string };
 }
 
 type DagFilter = 'all' | 'scoped' | 'blocked';
@@ -25,11 +26,10 @@ const COLUMNS: { key: string; labelKey: TeamI18nKey; dot: string }[] = [
 ];
 
 export function TeamBoardPanel({
-  tasks,
+  tasks: rawTasks,
   zh,
   blocked = false,
-  onCancelSubagent,
-  onRetryTask,
+  controls,
 }: TeamBoardPanelProps): React.JSX.Element {
   const { t, locale: i18nLocale } = useI18n();
   const isZh = zh ?? i18nLocale.startsWith('zh');
@@ -39,7 +39,7 @@ export function TeamBoardPanel({
 
   const [filter, setFilter] = useState<DagFilter>(blocked ? 'blocked' : 'all');
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const tasks = useMemo(() => boardTasks(rawTasks), [rawTasks]);
 
   const selectedTask = useMemo(
     () => (selectedTaskId ? (tasks.find((item) => item.id === selectedTaskId) ?? null) : null),
@@ -60,7 +60,7 @@ export function TeamBoardPanel({
   }
 
   const visibleTasks = tasks.filter((item) => {
-    if (filter === 'blocked') return item.status === 'blocked' || item.blocked_by.length > 0;
+    if (filter === 'blocked') return item.status === 'blocked';
     if (filter === 'scoped') return item.write_scopes.length > 0;
     return true;
   });
@@ -72,24 +72,8 @@ export function TeamBoardPanel({
     (item) => item.status === 'pending' && item.blocked_by.every((id) => completed.has(id)),
   ).length;
 
-  const triggerCancel = (task: TeamTaskDto): void => {
-    onCancelSubagent?.(task);
-    setActionNotice(tr('team.actionNotice', { action: tr('team.cancelTask'), id: task.id }));
-  };
-
-  const triggerRetry = (task: TeamTaskDto): void => {
-    onRetryTask?.(task);
-    setActionNotice(tr('team.actionNotice', { action: tr('team.retryTask'), id: task.id }));
-  };
-
   return (
     <div className="panel-stack">
-      {actionNotice && (
-        <div role="status">
-          <span className="pill">{actionNotice}</span>
-        </div>
-      )}
-
       <div className="dag-toolbar">
         <div className="dag-summary">
           <span>{tr('team.tasksCount', { count: tasks.length })}</span>
@@ -166,7 +150,7 @@ export function TeamBoardPanel({
               style={{ display: 'flex', flexWrap: 'wrap', gap: 12, fontSize: 12 }}
             >
               <span>
-                {tr('team.status')}: {selectedTask.status}
+                {tr('team.status')}: {tr(COLUMNS.find(col => col.key === selectedTask.status)?.labelKey ?? 'team.none')}
               </span>
               <span>
                 {tr('team.revision')}: {selectedTask.revision}
@@ -191,28 +175,9 @@ export function TeamBoardPanel({
                   : tr('team.noDependencies')}
               </span>
             </div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              {selectedTask.status === 'in_progress' && (
-                <button
-                  type="button"
-                  className="btn sm danger"
-                  onClick={() => triggerCancel(selectedTask)}
-                >
-                  <Square size={12} />
-                  {tr('team.cancelTask')}
-                </button>
-              )}
-              {(selectedTask.status === 'blocked' || selectedTask.status === 'pending') && (
-                <button
-                  type="button"
-                  className="btn sm"
-                  onClick={() => triggerRetry(selectedTask)}
-                >
-                  <RotateCcw size={12} />
-                  {tr('team.retryTask')}
-                </button>
-              )}
-            </div>
+            {controls && <TeamControls
+              key={JSON.stringify([selectedTask.id, selectedTask.revision, selectedTask.owner_id])}
+              sdk={controls.sdk} sid={controls.sid} task={selectedTask} zh={isZh} />}
           </div>
         </section>
       )}
@@ -264,7 +229,7 @@ export function TeamBoardPanel({
                       </div>
                     )}
 
-                    {task.blocked_by.length > 0 && (
+                    {task.status === 'blocked' && task.blocked_by.length > 0 && (
                       <div className="dag-blocked-callout">
                         <GitBranch size={12} style={{ flexShrink: 0 }} />
                         <span>{tr('team.blockedBy', { deps: task.blocked_by.join(', ') })}</span>
@@ -345,6 +310,7 @@ export function TeamBoardView({ sdk }: { sdk: PluginUiSdk }) {
       <TeamBoardPanel
         key={JSON.stringify([sessionId, blocked])}
         blocked={blocked}
+        controls={sessionId ? { sdk, sid:sessionId } : undefined}
         zh={zh}
         tasks={Array.isArray(tasks) ? tasks : []}
       />

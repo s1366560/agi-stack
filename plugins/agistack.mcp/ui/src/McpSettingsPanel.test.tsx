@@ -1,10 +1,24 @@
 import '@testing-library/jest-dom/vitest';
 import { afterEach, expect, it, vi } from 'vitest';
+import type { DraftEdit, LocalRecovery } from '@agistack/plugin-ui-sdk';
 import { createTestUiSdk } from '@agistack/plugin-testkit/ui';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { McpSettingsPanel } from './McpSettingsPanel';
 
 afterEach(cleanup);
+
+function createDraftStore() {
+  let saved: LocalRecovery = {draft:'',operations:[]};
+  const port = {
+    load: async () => saved,
+    saveDraft: vi.fn(async (draft: string, edit?: DraftEdit) => { saved = {draft,edit,operations:[]}; }),
+    clearDraft: vi.fn(async (revision: string) => {
+      if (saved.edit?.revision === revision) saved = {draft:'',operations:[]};
+    }),
+  };
+  return {port, get saved() { return saved; }};
+}
+
 
 it('keeps MCP independent of disabled workspace, model and capability providers', async () => {
   const fetch = vi.fn(async (_path: string) => [{ name: 'local docs', transport: 'stdio', enabled: true, tool_count: 3 }]);
@@ -27,7 +41,9 @@ it('filters callers by supported transport and removes writes immediately after 
       ? { can_manage, transports: ['http', 'ws', 'invalid'], execd_modes: [] }
       : [{ name: 'docs', transport: 'http', enabled: true, tool_count: 3 }],
   });
-  render(<McpSettingsPanel sdk={host.sdk} />);
+  const local = createDraftStore();
+  const sdk = {...host.sdk,drafts:{open:()=>local.port}};
+  render(<McpSettingsPanel sdk={sdk} />);
   const select = await screen.findByLabelText('MCP transport');
   expect(Array.from(select.querySelectorAll('option'), o => o.value)).toEqual(['http', 'ws']);
   expect(screen.queryByLabelText('MCP command')).toBeNull();
@@ -36,8 +52,10 @@ it('filters callers by supported transport and removes writes immediately after 
   fireEvent.change(screen.getByLabelText('MCP bearer token'), {target: {value: 'test-only'}});
   fireEvent.change(select, {target: {value: 'ws'}});
   expect(screen.getByLabelText('MCP bearer token')).toHaveValue('');
+  expect(local.saved.draft).toContain('before-revocation');
   can_manage = false;
   await act(async () => host.setScope({capabilityGeneration: 2}));
+  expect(local.saved.draft).toBe('');
   expect(screen.getByText('docs')).toBeInTheDocument();
   expect(screen.getByText('Server list is read-only')).toBeInTheDocument();
   expect(screen.queryByLabelText('MCP transport')).toBeNull();
@@ -104,4 +122,170 @@ it('disables connection fields and ignores the initial server list after connect
   expect(screen.getByText('1 server · 3 tools')).toBeVisible();
   await act(async () => initial([]));
   expect(screen.getByText('fresh')).toBeVisible();
+});
+
+it.each([true, false, null])('checks removal once and reports the actual result %s', async removed => {
+  const fetch = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path === '/capabilities') return { can_manage:true, transports:['http'], execd_modes:[] };
+    if (init?.method === 'DELETE') {
+      if (removed === null) throw Error('lost');
+      return { name:'docs', removed };
+    }
+    return [{ name:'docs', transport:'http', enabled:true, tool_count:3, sidecar:false }];
+  });
+  const { sdk } = createTestUiSdk('agistack.mcp',{fetch});
+  render(<McpSettingsPanel sdk={sdk} />);
+  const button = await screen.findByRole('button',{name:'Delete configuration'});
+  fireEvent.click(button);
+  expect(screen.getByRole('dialog')).toHaveTextContent(/docs.*3 tools.*credentials/);
+  expect(screen.getByText('Cancel')).toHaveFocus();
+  fireEvent.keyDown(screen.getByRole('dialog'),{key:'Escape'});
+  const writes = () => fetch.mock.calls.filter(([,init])=>init?.method==='DELETE');
+  expect(writes()).toHaveLength(0);
+  fireEvent.click(button);
+  const submit = screen.getByRole('button',{name:'Delete server'});
+  await act(async () => { fireEvent.click(submit); fireEvent.click(submit); });
+  expect(writes()).toHaveLength(1);
+  expect(writes()[0][0]).toBe('/servers/docs?sidecar=false');
+  expect(screen.getByRole('status')).toHaveTextContent(removed === true ? /Deleted/ : removed === false ? /no longer exists/ : /unconfirmed/);
+  expect(fetch.mock.calls.filter(([url])=>url==='/servers')).toHaveLength(2);
+});
+
+it('only offers to disconnect a live sidecar and forgets the prompt on revocation', async () => {
+  let can_manage = true;
+  const host = createTestUiSdk('agistack.mcp',{fetch: async path => path === '/capabilities'
+    ? {can_manage, transports:['http'], execd_modes:[]} : [{name:'browser',sidecar:true,tool_count:2}]});
+  render(<McpSettingsPanel sdk={host.sdk} />);
+  fireEvent.click(await screen.findByRole('button',{name:'Disconnect'}));
+  expect(screen.getByRole('dialog')).toHaveTextContent(/browser.*2 tools/);
+  expect(screen.queryByText('Reload')).toBeNull();
+  can_manage = false;
+  await act(async () => host.setScope({capabilityGeneration:3}));
+  expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+it('only recovers the name and transport and never reconnects on reopen', async () => {
+  const local = createDraftStore();
+  let complete!: (data: unknown) => void;
+  const post = vi.fn(() => new Promise(resolve => { complete = resolve; }));
+  const host = createTestUiSdk('agistack.mcp', {fetch: async (path,init) => {
+    if (path === '/capabilities') return {can_manage:true, transports:['stdio','http'],execd_modes:[]};
+    return init?.method === 'POST' ? post() : [];
+  }});
+  const sdk = {...host.sdk,drafts:{open:()=>local.port}};
+  const change = (name: string, value: string) =>
+    fireEvent.change(screen.getByLabelText('MCP '+name),{target:{value}});
+  const first = render(<McpSettingsPanel sdk={sdk}/>);
+  await screen.findByLabelText('MCP server name');
+  change('server name','资料库');
+  change('command','private-launcher');
+  change('args','--private-arg');
+  change('transport','http');
+  change('URL','https://private.invalid/mcp?key=test-only');
+  change('bearer token','private-value');
+  await waitFor(() => expect(local.saved.draft).toContain('资料库'));
+  for (const [draft] of local.port.saveDraft.mock.calls) {
+    expect(Object.keys(JSON.parse(draft)).sort()).toEqual(['name','transport']);
+    expect(draft).not.toMatch(/private|test-only/);
+  }
+  first.unmount();
+  const second = render(<McpSettingsPanel sdk={sdk}/>);
+  await waitFor(()=>expect(screen.getByLabelText('MCP server name')).toHaveValue('资料库'));
+  expect(screen.getByLabelText('MCP transport')).toHaveValue('http');
+  expect(screen.getByLabelText('MCP URL')).toHaveValue('');
+  expect(screen.getByLabelText('MCP bearer token')).toHaveValue('');
+  change('transport','stdio');
+  expect(screen.getByLabelText('MCP command')).toHaveValue('');
+  expect(screen.getByLabelText('MCP args')).toHaveValue('');
+  expect(post).not.toHaveBeenCalled();
+  change('command','launcher');
+  fireEvent.click(screen.getByRole('button',{name:'Connect MCP'}));
+  second.unmount();
+  render(<McpSettingsPanel sdk={sdk}/>);
+  await waitFor(()=>expect(screen.getByLabelText('MCP server name')).toHaveValue('资料库'));
+  change('server name','另一个服务');
+  await act(async()=>complete({name:'资料库',tool_count:1}));
+  expect(screen.getByLabelText('MCP server name')).toHaveValue('另一个服务');
+  expect(local.saved.draft).toContain('另一个服务');
+  change('command','launcher');
+  fireEvent.click(screen.getByRole('button',{name:'Connect MCP'}));
+  await act(async()=>complete({name:'另一个服务',tool_count:1}));
+  expect(local.saved.draft).toBe('');
+});
+
+it('previews argv boundaries without values, rejects invalid JSON and preserves literal rows', async () => {
+  const post = vi.fn(async (_body: string) => ({name:'docs',tool_count:1}));
+  const local = createDraftStore();
+  const {sdk} = createTestUiSdk('agistack.mcp',{fetch:async (path,init) =>
+    path==='/capabilities' ? {can_manage:true,transports:['stdio'],execd_modes:[]} :
+      init?.method==='POST' ? post(String(init.body)) : []});
+  render(<McpSettingsPanel sdk={{...sdk,drafts:{open:()=>local.port}}}/>);
+  fireEvent.change(await screen.findByLabelText('MCP server name'),{target:{value:'docs'}});
+  fireEvent.change(screen.getByLabelText('MCP command'),{target:{value:'reader'}});
+  fireEvent.change(screen.getByLabelText('MCP args'),{target:{value:'--root'}});
+  const click = (name:string)=>fireEvent.click(screen.getByRole('button',{name}));
+  click('Add argument');
+  fireEvent.change(screen.getByLabelText('Argument 2'),{target:{value:'/tmp/中文 "My Project"'}});
+  click('Add argument');
+  click('Add argument');
+  click('Remove argument 4');
+  click('Edit as JSON');
+  const json = screen.getByLabelText('Argument array');
+  expect(JSON.parse((json as HTMLTextAreaElement).value)).toEqual(['--root','/tmp/中文 "My Project"','']);
+  for (const value of ['[','["--root",123]','["\\u0000"]','{}']) {
+    fireEvent.change(json,{target:{value}});
+    expect(screen.getByRole('alert')).toHaveTextContent(/array|argument/i);
+    click('Connect MCP');
+    expect(post).not.toHaveBeenCalled();
+  }
+  click('Cancel JSON edits');
+  expect(screen.getByLabelText('Argument 2')).toHaveValue('/tmp/中文 "My Project"');
+  click('Edit as JSON');
+  const args = ['--root','/tmp/中文 "My Project"','','  private-value  '];
+  fireEvent.change(screen.getByLabelText('Argument array'),{target:{value:JSON.stringify(args)}});
+  click('Edit as rows');
+  expect(screen.getByLabelText('Argument preview')).toHaveTextContent(/4 arguments.*3.*empty/);
+  expect(screen.getByLabelText('Argument preview')).not.toHaveTextContent(/private-value/);
+  expect(local.saved.draft).not.toMatch(/private-value|My Project/);
+  click('Connect MCP');
+  await waitFor(()=>expect(screen.getByLabelText('MCP args')).toHaveValue(''));
+  expect(JSON.parse(post.mock.calls[0][0]).args).toEqual(args);
+});
+
+it('offers only a read retry if both deletion and reconciliation failed', async () => {
+  let state = 'initial';
+  const fetch = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path === '/capabilities') return { can_manage:true, transports:['http'], execd_modes:[] };
+    if (init?.method === 'DELETE') state = 'offline';
+    if (state === 'offline') throw Error('lost');
+    return state === 'initial' ? [{name:'docs',transport:'http',enabled:true,tool_count:1}] : [];
+  });
+  const {sdk} = createTestUiSdk('agistack.mcp',{fetch});
+  render(<McpSettingsPanel sdk={sdk}/>);
+  fireEvent.click(await screen.findByRole('button',{name:'Delete configuration'}));
+  await act(async () => fireEvent.click(screen.getByRole('button',{name:'Delete server'})));
+  expect(screen.queryByRole('button',{name:'Delete configuration'})).toBeNull();
+  expect(screen.getByRole('alert')).toHaveTextContent('Could not load MCP servers');
+  expect(screen.getByRole('status')).toHaveTextContent(/unconfirmed/);
+  state = 'recovered';
+  await act(async () => fireEvent.click(screen.getByRole('button',{name:'Retry'})));
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(fetch.mock.calls.filter(([,init])=>init?.method)).toHaveLength(1);
+  expect(fetch.mock.calls.filter(([path])=>path==='/servers')).toHaveLength(3);
+});
+
+it('does not expose a previous server after losing permission to read the list', async () => {
+  let granted=true;
+  const host=createTestUiSdk('agistack.mcp',{fetch:async path=>{
+    if(path==='/capabilities')return {can_manage:granted,transports:['http'],execd_modes:[]};
+    if(!granted)throw Object.assign(Error('denied'),{status:403});
+    return [{name:'private-docs',enabled:true,transport:'http',tool_count:3}];
+  }});
+  render(<McpSettingsPanel sdk={host.sdk}/>);
+  await screen.findByText('private-docs');
+  await screen.findByRole('button',{name:'Delete configuration'});
+  granted=false;
+  await act(async()=>host.setScope({capabilityGeneration:1}));
+  expect(screen.queryByText('private-docs')).toBeNull();
+  expect(screen.queryByRole('button',{name:'Delete configuration'})).toBeNull();
 });

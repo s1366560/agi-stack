@@ -22,3 +22,41 @@ fn manifest_matches_package_directory() {
 
 #[cfg(any(feature = "in-host", target_arch = "wasm32", test))]
 mod policy;
+
+#[test]
+fn unrestricted_process_access_requires_explicit_confirmation() {
+    let settings = manifest().settings;
+    let mode = &settings.ui_schema["sandbox_mode"];
+    assert_eq!(mode["confirm_value"], "danger_full_access");
+    assert_ne!(settings.defaults["sandbox_mode"], mode["confirm_value"]);
+}
+
+#[test]
+fn the_workspace_form_localizes_every_field_and_hides_the_image_by_default() {
+    let settings = manifest().settings;
+    let fields = settings.schema.as_ref().unwrap()["properties"]
+        .as_object()
+        .unwrap();
+    let ui = &settings.ui_schema;
+    for (field, property) in fields {
+        for labels in [&ui[field], &ui[field]["translations"]["zh-CN"]] {
+            for key in ["label", "help"] {
+                assert!(
+                    labels[key]
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty()),
+                    "{field} needs {key}"
+                );
+            }
+            if let Some(options) = property["enum"].as_array() {
+                for key in options {
+                    assert!(labels["option_labels"][key.as_str().unwrap()].is_string());
+                }
+            }
+        }
+    }
+    let gate = &ui["docker_image"]["visible_when"];
+    assert_eq!(gate["field"], "backend");
+    assert_eq!(gate["equals"], "docker");
+    assert_ne!(gate["equals"], settings.defaults["backend"]);
+}

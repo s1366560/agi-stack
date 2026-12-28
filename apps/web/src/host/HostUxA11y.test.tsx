@@ -203,7 +203,8 @@ describe('Host UX-04 / UX-05 / UX-07: narrow drawer, zh-CN localization, and ARI
 
   it('localizes SettingsModal sections, GeneralSettingsPane steppers, Security Admin, and Event Inspector in zh-CN', async () => {
     localeRuntime.setLocale('zh-CN');
-    vi.spyOn(hostApiClient, 'listTenants').mockResolvedValue([]);
+    const tenants = vi.spyOn(hostApiClient, 'listTenants').mockResolvedValue([]);
+    vi.spyOn(hostApiClient, 'listTenantMembers').mockResolvedValue([]);
     vi.spyOn(hostApiClient, 'listUsers').mockResolvedValue([]);
     vi.spyOn(hostApiClient, 'listApiKeys').mockResolvedValue([]);
     vi.spyOn(hostApiClient, 'listPermissionCatalog').mockResolvedValue([]);
@@ -242,8 +243,22 @@ describe('Host UX-04 / UX-05 / UX-07: narrow drawer, zh-CN localization, and ARI
     );
     expect(await screen.findByText('宿主安全、租户与权限')).toBeInTheDocument();
     expect(screen.getByText('租户（0）')).toBeInTheDocument();
-    expect(screen.getByLabelText('成员用户 ID')).toBeInTheDocument();
+    expect(screen.queryByLabelText('成员用户 ID')).toBeNull();
     security.unmount();
+
+    tenants.mockResolvedValue([{id:principal.tenant_id,name:'默认租户',created_at_ms:0}]);
+    const directory = render(
+      <HostSecurityAdminPanel principal={principal} access={{...sampleAssembly.host_access, can_manage_users:true}}/>,
+    );
+    expect(await screen.findByRole('searchbox',{name:'姓名、邮箱或用户 ID'})).toBeInTheDocument();
+    expect(screen.getByRole('button',{name:'分配角色'})).toBeDisabled();
+    expect(screen.getByText('请先搜索并选择成员，再分配角色。')).toBeVisible();
+    directory.rerender(
+      <HostSecurityAdminPanel principal={principal} access={{...sampleAssembly.host_access, can_manage_users:false}}/>,
+    );
+    expect(await screen.findByLabelText('成员用户 ID')).toBeInTheDocument();
+    expect(screen.queryByRole('searchbox')).toBeNull();
+    directory.unmount();
 
     render(<HostEventRouteInspector access={sampleAssembly.host_access!} />);
     expect(await screen.findByText('宿主事件总线与动态路由注册表')).toBeInTheDocument();

@@ -222,6 +222,8 @@ async fn ptc_parallel_spawn_and_readonly_tool_keeps_parent_reservation_and_honor
 
         let rt = HarnessRuntime::new(
             HarnessConfig {
+                // Synthetic run_code + probe tools are explicitly authorized for this quota test.
+                default_permission_preset: crate::guards::PermissionPreset::FullAccess,
                 use_llm_compaction_summarizer: false,
                 ..HarnessConfig::default()
             },

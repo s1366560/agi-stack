@@ -17,6 +17,26 @@ impl AgentRuntimePlugin {
                     let rt = Arc::clone(&h);
                     let provider = policy_host.clone();
                     async move {
+                        if req.query_param("view") == Some("model") {
+                            if provider
+                                .require_capability(&req.principal.tenant_id, "llm:use")
+                                .is_err()
+                            {
+                                return PluginHttpResponse::error(403, "model access denied");
+                            }
+                            let Some(binding) = rt.execution_model_metadata() else {
+                                return PluginHttpResponse::error(503, "model unavailable");
+                            };
+                            return PluginHttpResponse::ok_json(
+                                &agistack_contracts::session::AgentModelStateDto {
+                                    provider: binding.provider,
+                                    model: binding.model,
+                                    llm_intelligence: binding.llm_intelligence,
+                                    context_limit: binding.context_limit.filter(|n| *n > 0),
+                                },
+                            )
+                            .with_header("Cache-Control", "no-store");
+                        }
                         let Ok(ids) =
                             policy::presets(&provider, &req.principal, rt.presets(), None).await
                         else {

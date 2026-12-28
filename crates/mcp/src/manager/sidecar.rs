@@ -171,6 +171,40 @@ impl McpManager {
         true
     }
 
+    /// A private transport barrier, never exposed as a tool. The serial
+    /// stdio reader only replies after earlier (including abandoned) calls.
+    pub async fn drain_browser(&self, owner: &str, name: &str) -> bool {
+        let client = {
+            let active = self.servers.read().await;
+            let Some(entry) = active
+                .get(name)
+                .filter(|e| e.sidecar_owners.contains(owner))
+            else {
+                return false;
+            };
+            Arc::clone(&entry.client)
+        };
+        let ConnectedTransport::Stdio(client) = client.as_ref() else {
+            return false;
+        };
+        client
+            .request("agistack/browserDrain", serde_json::json!({}))
+            .await
+            .is_ok_and(|result| result["drained"] == true)
+    }
+
+    /// Optional metadata from the same owner-bound stdio handshake, even with an empty tool list.
+    pub async fn sidecar_program(&self, owner: &str, name: &str) -> Option<serde_json::Value> {
+        let active = self.servers.read().await;
+        let entry = active
+            .get(name)
+            .filter(|entry| entry.sidecar_owners.contains(owner))?;
+        let ConnectedTransport::Stdio(client) = entry.client.as_ref() else {
+            return None;
+        };
+        client.program_status.clone()
+    }
+
     pub async fn sidecar_status(&self, owner: &str, name: &str) -> Option<usize> {
         let (client, count) = {
             let active = self.servers.read().await;

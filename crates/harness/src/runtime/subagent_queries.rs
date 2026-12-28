@@ -154,6 +154,7 @@ impl SubagentCoordinator {
         caller_session_id: &str,
         target: &str,
         expected_tenant: Option<&str>,
+        team_guard: Option<&agistack_contracts::automation::TeamActionRequest>,
     ) -> CoreResult<Vec<String>> {
         let (tree_tenant, cancelled_ids, slot_cancel_ids) = {
             let guard = self
@@ -179,6 +180,16 @@ impl SubagentCoordinator {
                 .unwrap_or("lead");
             let target_path = Self::resolve_target_path(tree, target)
                 .ok_or_else(|| CoreError::Plan(format!("unknown subagent target '{target}'")))?;
+            if let Some(command) = team_guard {
+                managed.confirm_cancellation(command)?;
+                if tree
+                    .resolve(&target_path)
+                    .map(|r| r.child_session_id.as_str())
+                    != command.expected_attempt.as_deref()
+                {
+                    return Err(CoreError::Plan("execution changed".into()));
+                }
+            }
             let cancelled_ids = tree.cancel_subtree(caller_path, &target_path)?;
             let slot_cancel_ids: Vec<String> = cancelled_ids
                 .iter()
@@ -483,7 +494,43 @@ impl HarnessRuntime {
             return Ok(vec![id]);
         }
         self.subagents
-            .cancel_subagent_for_tenant(self, caller_session_id, target, expected_tenant)
+            .cancel_subagent_for_tenant(self, caller_session_id, target, expected_tenant, None)
             .await
+    }
+}
+
+impl SubagentCoordinator {
+    /// Prune finished `JoinHandle` entries and any settled trees whose root is not in `active_roots`.
+    pub(crate) fn prune_idle_trees(
+        &self,
+        active_roots: &std::collections::BTreeSet<String>,
+    ) -> usize {
+        let Ok(mut guard) = self.state.lock() else {
+            return 0;
+        };
+        guard.join_handles.retain(|_, handle| !handle.is_finished());
+        let removable: Vec<String> = guard
+            .trees
+            .iter()
+            .filter(|(root_id, managed)| {
+                !active_roots.contains(root_id.as_str())
+                    && managed
+                        .tree
+                        .summaries()
+                        .iter()
+                        .all(|rec| rec.status != SubagentStatus::Active)
+            })
+            .map(|(root_id, _)| root_id.clone())
+            .collect();
+        let mut pruned = 0usize;
+        for root_id in removable {
+            if let Some(managed) = guard.trees.remove(&root_id) {
+                for rec in managed.tree.summaries() {
+                    guard.remove_child_entries_for_root(&root_id, &rec.child_session_id);
+                }
+                pruned += 1;
+            }
+        }
+        pruned
     }
 }

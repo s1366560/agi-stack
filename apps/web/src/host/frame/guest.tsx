@@ -169,6 +169,11 @@ async function mount(boot: FrameBoot, port: MessagePort) {
       },
     },
     auth:{getPrincipal:() => boot.principal},
+    drafts:{open:scope => ({
+      load:()=>request('formDraft','load',scope),
+      saveDraft:(text,edit,expected)=>request('formDraft','save',scope,text,edit,expected),
+      clearDraft:revision=>request('formDraft','clear',scope,revision),
+    })},
     commands:{
       available:name => boot.commands.includes(name),
       execute:(name, args) => request('command',name,args),
@@ -209,8 +214,10 @@ async function mount(boot: FrameBoot, port: MessagePort) {
   });
   const tabUpdate=(value:unknown)=>send('panelUpdate',value);
   const standalone = boot.providerPort === 'StandaloneProvider';
-  if ((standalone || boot.props.indicator !== undefined) && (ui?.provider || ui?.ports?.version !== 1 ||
-    typeof ui.ports.bindings?.StandaloneProvider !== 'function')) return send('incompatible');
+  if ((standalone || (boot.props.indicator !== undefined && boot.props.requireStandaloneProvider === true)) &&
+    (ui?.provider || ui?.ports?.version !== 1 || typeof ui.ports.bindings?.StandaloneProvider !== 'function')) {
+    return send('incompatible');
+  }
   const page = standalone ? guestPage(request,send) : undefined;
   const restore = page && pageFocus(send,()=>boot.props);
   const pickWorkspace = () => request<string|null>('pickWorkspace');
@@ -223,6 +230,7 @@ async function mount(boot: FrameBoot, port: MessagePort) {
   if (boot.hydrationPort || (plan && boot.props.planRole === 'controller')) send('labels',ui?.translations);
   const app = createRoot(root, {onUncaughtError:() => send('failed')});
   const reportIssue = (kind:'read'|'write',active:boolean)=>send('reportIssue',kind,active);
+  const publishIndicator = (unread:number|null,pending:number|null)=>send('indicator',unread,pending);
   const open = () => send('open');
   let activeAction:number | undefined;
   const focus = () => { if (activeAction) send('focus',activeAction); };
@@ -236,6 +244,7 @@ async function mount(boot: FrameBoot, port: MessagePort) {
       onCloseView:()=>send('close'),onOpenSettings:(category:string) => send('settings',category)};
     const props = { ...boot.props, sdk, planPort:planBridge?.port, config:boot.config, host, portalTarget:root, sessionId:scope.sessionId,
       ...(boot.props.canOpen ? {open} : {}),
+      ...(boot.surface === 'views' && !page && boot.props.canPublishIndicator ? {publishIndicator} : {}),
       ...(selector && boot.props.canManageModels ? {onOpenModelsSettings:()=>send('manageModels')} : {}),
       ...(boot.props.canRescan ? {rescan:()=>request('rescan')} : {}),
       ...(boot.props.canCountWorkflows ? {countWorkflows:()=>request('countWorkflows')} : {}),

@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Briefcase, CalendarClock, Plus, RefreshCw, Target, Trash2 } from 'lucide-react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Briefcase, CalendarClock, RefreshCw, Target, Trash2 } from 'lucide-react';
 import { SlotHost, useI18n, usePluginScope } from '@agistack/plugin-ui-sdk';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { ScheduleDto } from '@agistack/orchestration-contracts/generated/ScheduleDto';
@@ -8,7 +8,8 @@ import type { OrchestrationI18nKey } from './locale';
 import { OccurrenceReview } from './OccurrenceReview';
 import { ScheduleIssues } from './SchedulesProvider';
 
-type ScheduleKind = 'after' | 'at' | 'every' | 'daily' | 'weekly' | 'cron' | 'rrule';
+import { ScheduleEditor } from './ScheduleEditor';
+import type { PlanScheduleRequest } from '@agistack/orchestration-contracts/generated/PlanScheduleRequest';
 type OrchestrationTab = 'schedules' | 'jobs' | 'goals';
 
 interface BackgroundJobItem {
@@ -27,114 +28,6 @@ interface SessionGoalItem {
   updated_at_ms?: number;
 }
 
-const DEFAULT_SPEC_BY_KIND: Readonly<Record<ScheduleKind, string>> = {
-  after: '60',
-  at: '2027-01-01T09:00:00Z',
-  every: '300',
-  daily: '09:00',
-  weekly: '1,3,5@09:00',
-  cron: '0 9 * * 1-5',
-  rrule: 'WEEKLY@09:00',
-};
-
-const SCHEDULE_KINDS: readonly ScheduleKind[] = [
-  'after',
-  'at',
-  'every',
-  'daily',
-  'weekly',
-  'cron',
-  'rrule',
-];
-
-function buildSchedulePayload(
-  scopeId: string,
-  title: string,
-  kind: ScheduleKind,
-  specValue: string,
-  timeZone: string,
-): Record<string, unknown> {
-  const tz = timeZone.trim() || 'UTC';
-  if (kind === 'every') {
-    return {
-      scope_id: scopeId,
-      title,
-      kind,
-      interval_secs: Math.max(60, Number(specValue) || 300),
-    };
-  }
-  if (kind === 'after') {
-    return {
-      scope_id: scopeId,
-      title,
-      kind,
-      after_seconds: Math.max(1, Number(specValue) || 60),
-    };
-  }
-  if (kind === 'daily') {
-    return {
-      scope_id: scopeId,
-      title,
-      kind,
-      timezone: tz,
-      time: specValue.trim() || '09:00',
-    };
-  }
-  if (kind === 'cron') {
-    return {
-      scope_id: scopeId,
-      title,
-      kind,
-      timezone: tz,
-      expression: specValue.trim() || '0 9 * * 1-5',
-    };
-  }
-  if (kind === 'at') {
-    return {
-      scope_id: scopeId,
-      title,
-      prompt: title,
-      spec: {
-        kind: 'at',
-        timestamp_utc: specValue.trim() || DEFAULT_SPEC_BY_KIND.at,
-      },
-    };
-  }
-  if (kind === 'weekly') {
-    const [daysRaw, timeRaw] = specValue.split('@');
-    const weekdays = (daysRaw || '1,3,5')
-      .split(',')
-      .map((s) => Number(s.trim()))
-      .filter((n) => Number.isInteger(n) && n >= 1 && n <= 7);
-    return {
-      scope_id: scopeId,
-      title,
-      prompt: title,
-      spec: {
-        kind: 'weekly',
-        time: (timeRaw || '09:00').trim(),
-        time_zone: tz,
-        weekdays: weekdays.length > 0 ? weekdays : [1],
-      },
-    };
-  }
-  const [freqRaw, timeRaw] = specValue.split('@');
-  const freqLower = (freqRaw || 'weekly').trim().toLowerCase();
-  const freq = freqLower === 'daily' || freqLower === 'monthly' ? freqLower : 'weekly';
-  return {
-    scope_id: scopeId,
-    title,
-    prompt: title,
-    spec: {
-      kind: 'rrule',
-      freq,
-      interval: 1,
-      time: (timeRaw || '09:00').trim(),
-      time_zone: tz,
-    },
-  };
-}
-
 export function SchedulesPanel({
   sdk,
   children,
@@ -144,12 +37,15 @@ export function SchedulesPanel({
 }) {
   const { routes } = sdk;
   const { t, locale: i18nLocale } = useI18n();
-  const { sessionId, locale: scopeLocale } = usePluginScope(sdk);
+  const { sessionId, locale: scopeLocale, capabilityGeneration } = usePluginScope(sdk);
   const activeLocale = scopeLocale || i18nLocale;
   const zh = activeLocale.startsWith('zh');
   const tr = (key: OrchestrationI18nKey, params?: Record<string, string | number>) =>
     translateOrchestration(key, activeLocale, t, params);
-  const scope = sdk.auth.getPrincipal()?.tenant_id || 'default';
+  const principal = sdk.auth.getPrincipal();
+  const scope = principal?.tenant_id || 'default';
+  const owner = JSON.stringify([scope, principal?.project_id, principal?.user_id]);
+  const access = JSON.stringify([owner, principal?.role, principal?.permissions, capabilityGeneration]);
 
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<
@@ -164,20 +60,22 @@ export function SchedulesPanel({
   const [goal, setGoal] = useState<SessionGoalItem | null>(null);
   const [loadingAux, setLoadingAux] = useState(false);
   const [auxError, setAuxError] = useState<string | null>(null);
-  const [title, setTitle] = useState('');
-  const [kind, setKind] = useState<ScheduleKind>('every');
-  const [specValue, setSpecValue] = useState(DEFAULT_SPEC_BY_KIND.every);
-  const [timeZone, setTimeZone] = useState('UTC');
-
   const load = useCallback(
     async (result: 'created' | 'cancelled' | 'unchanged' | null = null) => {
       const ticket = ++generation.current;
       try {
-        const scheds = await routes.fetch<ScheduleDto[]>(
-          '/schedules?scope=' + encodeURIComponent(scope),
-        );
+        // The administrator's tenant list excludes session schedules. A member
+        // may already see them there, so merge by the server-assigned ID.
+        const list = (id: string) => routes.fetch<ScheduleDto[]>('/schedules?scope=' + encodeURIComponent(id));
+        const current = sessionId && sessionId !== scope
+          ? list(sessionId).catch(error => {
+              if ([403, 404].includes(error?.status)) return [];
+              throw error;
+            })
+          : [];
+        const [tenant, session] = await Promise.all([list(scope), current]);
         if (ticket !== generation.current) return;
-        setSchedules(scheds);
+        setSchedules([...new Map([...tenant, ...session].map(row => [row.id, row])).values()]);
         setFeedback(result);
       } catch (error) {
         if (ticket !== generation.current) return;
@@ -189,24 +87,29 @@ export function SchedulesPanel({
         if (ticket === generation.current) setBusy(false);
       }
     },
-    [routes, scope],
+    [routes, scope, sessionId],
   );
 
+  const auxRequest = useRef(0);
   const loadJobs = useCallback(async () => {
+    const ticket = ++auxRequest.current;
     setLoadingAux(true);
     setAuxError(null);
     try {
       const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
       const rows = await routes.fetch<BackgroundJobItem[]>(`/jobs${qs}`);
-      setJobs(Array.isArray(rows) ? rows : []);
+      if (ticket === auxRequest.current) setJobs(Array.isArray(rows) ? rows : []);
     } catch {
+      if (ticket !== auxRequest.current) return;
+      setJobs([]);
       setAuxError(zh ? '无法读取后台任务列表。' : 'Could not load background jobs.');
     } finally {
-      setLoadingAux(false);
+      if (ticket === auxRequest.current) setLoadingAux(false);
     }
   }, [routes, sessionId, zh]);
 
   const loadGoal = useCallback(async () => {
+    const ticket = ++auxRequest.current;
     if (!sessionId) {
       setGoal(null);
       return;
@@ -217,18 +120,28 @@ export function SchedulesPanel({
       const data = await routes.fetch<SessionGoalItem | null>(
         `/goals/${encodeURIComponent(sessionId)}`,
       );
-      setGoal(data ?? null);
+      if (ticket === auxRequest.current) setGoal(data ?? null);
     } catch {
+      if (ticket !== auxRequest.current) return;
       setGoal(null);
       setAuxError(zh ? '无法读取当前会话目标。' : 'Could not load the active session goal.');
     } finally {
-      setLoadingAux(false);
+      if (ticket === auxRequest.current) setLoadingAux(false);
     }
   }, [routes, sessionId, zh]);
 
+  useLayoutEffect(() => {
+    setLoadingAux(false);
+    setJobs([]);
+    setGoal(null);
+    setAuxError(null);
+    if (tab === 'jobs') void loadJobs();
+    if (tab === 'goals') void loadGoal();
+    return () => { auxRequest.current++; };
+  }, [access, tab, loadJobs, loadGoal]);
+
   useEffect(() => {
     setSchedules([]);
-    setTitle('');
     setFeedback(null);
     setAuxError(null);
     setBusy(false);
@@ -236,34 +149,28 @@ export function SchedulesPanel({
     return () => {
       generation.current++;
     };
-  }, [load]);
+  }, [load, access]);
 
-  const selectTab = (next: OrchestrationTab): void => {
-    setTab(next);
-    setAuxError(null);
-    if (next === 'jobs') void loadJobs();
-    if (next === 'goals') void loadGoal();
-  };
-
-  const handleCreate = async (e: React.FormEvent): Promise<void> => {
-    e.preventDefault();
-    if (locked || !title.trim()) return;
+  const handleCreate = async (payload: PlanScheduleRequest) => {
+    if (locked) return false;
     const ticket = ++generation.current;
     setBusy(true);
     setFeedback(null);
     try {
-      const payload = buildSchedulePayload(scope, title.trim(), kind, specValue, timeZone);
-      await routes.fetch<ScheduleDto>('/schedules', {
+      const created = await routes.fetch<ScheduleDto>('/schedules?action=create', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
-      if (ticket !== generation.current) return;
-      setTitle('');
+      if (ticket !== generation.current) return false;
+      if (!created?.id) throw Error('Creation was not confirmed');
       await load('created');
-    } catch {
-      if (ticket !== generation.current) return;
-      setFeedback('unknown');
+      return true;
+    } catch (error) {
+      if (ticket !== generation.current) return false;
       setBusy(false);
+      if ([400, 403, 404, 409].includes((error as {status?: number})?.status ?? 0)) throw error;
+      setFeedback('unknown');
+      return false;
     }
   };
 
@@ -335,7 +242,7 @@ export function SchedulesPanel({
           role="tab"
           aria-selected={tab === 'schedules'}
           className={tab === 'schedules' ? 'active' : ''}
-          onClick={() => selectTab('schedules')}
+          onClick={() => setTab('schedules')}
         >
           <CalendarClock size={13} />
           {tr('orchestration.tab.schedules')}
@@ -345,7 +252,7 @@ export function SchedulesPanel({
           role="tab"
           aria-selected={tab === 'jobs'}
           className={tab === 'jobs' ? 'active' : ''}
-          onClick={() => selectTab('jobs')}
+          onClick={() => setTab('jobs')}
         >
           <Briefcase size={13} />
           {tr('orchestration.tab.jobs')}
@@ -355,15 +262,14 @@ export function SchedulesPanel({
           role="tab"
           aria-selected={tab === 'goals'}
           className={tab === 'goals' ? 'active' : ''}
-          onClick={() => selectTab('goals')}
+          onClick={() => setTab('goals')}
         >
           <Target size={13} />
           {tr('orchestration.tab.goals')}
         </button>
       </div>
 
-      {tab === 'schedules' && (
-        <>
+      <div hidden={tab !== 'schedules'}>
           <section className="card">
             <div className="card-title">
               <span className="card-title-left">
@@ -377,61 +283,12 @@ export function SchedulesPanel({
                 })}
               </span>
             </div>
-            <form
-              onSubmit={(e) => void handleCreate(e)}
-              style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}
-            >
-              <input
-                className="text-input"
-                style={{ flex: 2, minWidth: 180 }}
-                disabled={busy}
-                aria-label={zh ? '调度名称' : 'Schedule title'}
-                placeholder={tr('orchestration.titlePlaceholder')}
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-              />
-              <select
-                className="select-input"
-                aria-label={tr('orchestration.kindLabel')}
-                disabled={busy}
-                value={kind}
-                onChange={(e) => {
-                  const next = e.target.value as ScheduleKind;
-                  setKind(next);
-                  setSpecValue(DEFAULT_SPEC_BY_KIND[next]);
-                }}
-              >
-                {SCHEDULE_KINDS.map((k) => (
-                  <option key={k} value={k}>
-                    {tr(`orchestration.kind.${k}` as OrchestrationI18nKey)}
-                  </option>
-                ))}
-              </select>
-              <input
-                className="text-input mono"
-                style={{ flex: 1, minWidth: 140 }}
-                disabled={busy}
-                aria-label={zh ? '调度时间或间隔' : 'Schedule time or interval'}
-                value={specValue}
-                onChange={(e) => setSpecValue(e.target.value)}
-              />
-              {(kind === 'daily' || kind === 'weekly' || kind === 'cron' || kind === 'rrule') && (
-                <input
-                  className="text-input mono"
-                  style={{ width: 130 }}
-                  disabled={busy}
-                  placeholder={tr('orchestration.timezonePlaceholder')}
-                  value={timeZone}
-                  onChange={(e) => setTimeZone(e.target.value)}
-                />
-              )}
-              <button type="submit" className="btn primary" disabled={locked}>
-                <Plus size={14} />
-                {tr('orchestration.create')}
-              </button>
-            </form>
+            <ScheduleEditor key={owner} access={access} sdk={sdk} scope={scope} sessionId={sessionId} zh={zh} tr={tr}
+              visible={tab === 'schedules'} locked={locked} onCreate={handleCreate}/>
           </section>
-
+      </div>
+      {tab === 'schedules' && (
+        <>
           <OccurrenceReview sdk={sdk} />
 
           {schedules.length === 0 ? (
@@ -459,7 +316,7 @@ export function SchedulesPanel({
                       </span>
                       <span style={{ color: 'var(--text-primary)' }}>
                         {s.next_fire_at_ms !== null
-                          ? new Date(s.next_fire_at_ms).toLocaleString()
+                          ? new Date(s.next_fire_at_ms).toLocaleString(zh ? 'zh-CN' : 'en', {timeZoneName:'short'})
                           : '-'}
                       </span>
                     </div>

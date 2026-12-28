@@ -1,7 +1,10 @@
 //! The host verifies installation witnesses. Only the owner-scoped journal
 //! maps them to requests. A witness by itself cannot authorize a generation.
 use super::*;
-use agistack_harness::runtime::{AgentAdmission, ResumeCheckpoint};
+use agistack_harness::runtime::{
+    approval_broker::{is_unattended, without_inline_approval},
+    AgentAdmission, ResumeCheckpoint,
+};
 use agistack_plugin_sdk::native::{journal::JournalBatch, ScopedHostApi};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -14,6 +17,8 @@ struct Pending {
     attempt: String,
     role: String,
     local: bool,
+    #[serde(default)]
+    unattended: bool,
     turn: u32,
     step: u32,
 }
@@ -77,6 +82,7 @@ pub(super) fn track(
     }
     let store = store.clone();
     let record = record.clone();
+    let unattended = is_unattended();
     admission.map(|a| {
         a.on_pause(move |id, turn, step| {
             let store = store.clone();
@@ -87,6 +93,7 @@ pub(super) fn track(
                 attempt: record.attempt.clone(),
                 role: store.principal.role.clone(),
                 local: matches!(store.principal.auth_method.as_str(), "local_ipc" | "system"),
+                unattended,
                 turn,
                 step,
             };
@@ -177,7 +184,13 @@ impl Operations {
                             let ops = ops.clone();
                             active.spawn(async move {
                                 if let Ok(binding) = store.host.bind_execution(&store.principal) {
-                                    let _ = binding.run(ops.restart(&store, &id, p)).await;
+                                    let unattended = p.unattended;
+                                    let work = binding.run(ops.restart(&store, &id, p));
+                                    if unattended {
+                                        let _ = without_inline_approval(work).await;
+                                    } else {
+                                        let _ = work.await;
+                                    }
                                 }
                             });
                         }
@@ -255,6 +268,8 @@ impl Operations {
             revision: record.receipt.revision.ok_or_else(storage)?,
         };
         let fence = InputFence {
+            answer_only: record.answer_only,
+            follow_up: None,
             operation_attempt: Some(&record.attempt),
             admission: track(Some(admission), store, &record),
             message_id: message,
@@ -277,5 +292,26 @@ impl Operations {
             store.commit(&mut record, None).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn journal_preserves_background_dispatch_across_restart_without_marking_online_turns() {
+        let online = serde_json::json!({
+            "project":"p","operation":"op","session":"s","attempt":"a",
+            "role":"member","local":false,"turn":2,"step":1
+        });
+        let mut background = online.clone();
+        background["unattended"] = serde_json::json!(true);
+        let body = serde_json::json!({"upgrades":{"online":online, "background":background}});
+        let stored = Index::parse(&body.to_string()).unwrap().encode().unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        let tasks = &stored["upgrades"];
+        assert_eq!(tasks["background"]["unattended"], true);
+        assert_ne!(tasks["online"]["unattended"], true);
     }
 }

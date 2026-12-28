@@ -171,7 +171,7 @@ pub(super) async fn connect(
     instance: &Arc<Instance>,
     req: McpSidecarRequest,
     is_cloud: bool,
-) -> RuntimeResult<usize> {
+) -> RuntimeResult<(usize, Option<Value>)> {
     let activation = host
         .execution_activation(&req.plugin_id)
         .ok_or_else(|| denied("unavailable MCP owner"))?;
@@ -226,6 +226,7 @@ pub(super) async fn connect(
     }
     let device_id = configure(&mut cfg, &req, hash)?;
     let isolated_chrome = desktop_bridge::configure(host, &req, &mut cfg, hash);
+    let browser = automation::bind(instance, &req, &cfg, isolated_chrome);
     let manager = Arc::new(McpManager::new());
     let owner = format!("{}:{}", req.plugin_id, req.instance_id);
     let tools = manager
@@ -244,8 +245,9 @@ pub(super) async fn connect(
             };
             RuntimeError::Other(reason.into())
         })?;
+    let program = manager.sidecar_program(&owner, &req.name).await;
     if tools.is_empty() {
-        return Ok(0);
+        return Ok((0, program));
     }
     let signed = hash.is_some();
     instance.install(
@@ -257,9 +259,10 @@ pub(super) async fn connect(
             device_id,
             signed,
             isolated_chrome,
+            browser,
         },
     )?;
-    Ok(tools.len())
+    Ok((tools.len(), program))
 }
 
 async fn handle(
@@ -274,11 +277,15 @@ async fn handle(
     let req = lease(&env)?;
     match env.topic.as_str() {
         TOPIC_MCP_CONNECT => {
-            let count = connect(host, instance, req, is_cloud).await?;
+            let (count, program) = connect(host, instance, req, is_cloud).await?;
+            let mut result = json!({"connected":count>0, "tool_count":count});
             if count == 0 {
-                return Ok(json!({"connected":false, "tool_count":0, "error":"no_tools"}));
+                result["error"] = json!("no_tools");
             }
-            Ok(json!({"connected":true, "tool_count":count}))
+            if let Some(info) = program {
+                result["program_status"] = info;
+            }
+            Ok(result)
         }
         TOPIC_MCP_DISCONNECT => {
             let _registration = instance.registration.lock().await;
@@ -308,6 +315,15 @@ pub(super) fn register(
     instance: &Arc<Instance>,
     is_cloud: bool,
 ) -> RuntimeResult<()> {
+    if host
+        .manifest()
+        .events
+        .handles
+        .iter()
+        .any(|h| h.topic == automation::TOPIC)
+    {
+        automation::register(host, instance)?;
+    }
     for topic in [TOPIC_MCP_CONNECT, TOPIC_MCP_DISCONNECT, TOPIC_MCP_STATUS] {
         let h = host.clone();
         let m = instance.clone();

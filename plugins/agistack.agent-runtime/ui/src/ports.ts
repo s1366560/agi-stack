@@ -51,6 +51,7 @@ export interface AgentPorts {
   readonly onResume: (listener: (id: string) => void) => () => void;
   readonly mode: string;
   readonly pendingApproval: boolean;
+  readonly planGate?: { session:string; version:number; state:string; approved?:boolean; dispatch?:string; operation?:string };
   readonly todoCount: number;
   readonly changeMode?: ModeProps['onChangeExecutionMode'];
   readonly applyDraftMode?: (id: string, mode: DraftMode) => Promise<void>;

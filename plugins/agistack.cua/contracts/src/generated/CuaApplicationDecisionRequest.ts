@@ -4,4 +4,4 @@ import type { CuaApplicationDecision } from "./CuaApplicationDecision";
 /**
  * Explicit desktop permission decision for one exact application ID.
  */
-export type CuaApplicationDecisionRequest = { id: string, decision: CuaApplicationDecision, };
+export type CuaApplicationDecisionRequest = { from_catalog?: boolean, id: string, decision: CuaApplicationDecision, };

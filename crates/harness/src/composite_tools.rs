@@ -121,6 +121,16 @@ impl CompositeToolHost {
         self
     }
 
+    /// Keep the established preset semantics, including an empty default.
+    /// Only an explicitly tool-free turn suppresses every provider.
+    pub(crate) fn with_turn_tools(mut self, patterns: Option<Vec<String>>) -> Self {
+        if let Some(patterns) = patterns {
+            return self.with_allowed_patterns(patterns);
+        }
+        self.allowed_patterns.clear();
+        self
+    }
+
     pub fn update_session_snapshot(&self, snapshot: SessionLog) {
         if let Ok(mut guard) = self.session_snapshot.lock() {
             *guard = snapshot;

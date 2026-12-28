@@ -742,3 +742,39 @@ async fn restore_completes_resume_and_verify_even_if_source_backup_cr_deleted_af
         RestorePhase::Succeeded
     );
 }
+
+#[tokio::test]
+async fn replaced_backup_with_same_key_cannot_reuse_another_buckets_validation() {
+    let api = FakeK8sApiPort::new();
+    let cfg = ControllerConfig::default();
+    boot_ready_cluster(&api, sample_cluster("v1.0.0"), t0()).await;
+    seed_succeeded_backup(&api, "bk-good");
+    let mut rs = sample_restore_cr("restore", "bk-good");
+    rs.spec.suspend_cluster_during_restore = false;
+    let rs = api.put_restore(rs);
+    reconcile_restore(&rs, &api, &cfg, &t0).await.unwrap();
+    let rs = api.restore(TEST_NS, "restore").unwrap();
+    let job = rs
+        .status
+        .as_ref()
+        .unwrap()
+        .validation_job_name
+        .as_ref()
+        .unwrap();
+    api.mark_job_succeeded(
+        TEST_NS,
+        job,
+        Some(restore_termination_json("restore", true, true, "ok")),
+    );
+    let mut replaced = api.backup(TEST_NS, "bk-good").unwrap();
+    let mut destination = sample_backup_dest();
+    destination.bucket = "bucket-b".into();
+    replaced.status.as_mut().unwrap().resolved_destination = Some(destination);
+    api.put_backup(replaced);
+    let count = api.all_jobs(TEST_NS).len();
+    reconcile_restore(&rs, &api, &cfg, &t0).await.unwrap();
+    assert_eq!(api.all_jobs(TEST_NS).len(), count);
+    let status = api.restore(TEST_NS, "restore").unwrap().status.unwrap();
+    assert_eq!(status.phase, RestorePhase::Failed);
+    assert!(status.restore_job_name.is_none());
+}

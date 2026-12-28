@@ -1,0 +1,66 @@
+//! No schedule is created or executed by this endpoint. Probing never contacts the model.
+use super::{AgentRuntimePlugin, Arc, RuntimeError, RuntimeResult, ScopedHostApi};
+use serde_json::json;
+
+const TITLE_TOPIC: &str = "agent.command.suggest_schedule_title";
+
+impl AgentRuntimePlugin {
+    pub(super) fn register_schedule_title(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
+        if !host
+            .manifest()
+            .events
+            .handles
+            .iter()
+            .any(|h| h.topic == TITLE_TOPIC)
+        {
+            return Ok(());
+        }
+        let harness = self.harness.clone();
+        let api = host.clone();
+        let result = host.events_handle(
+            TITLE_TOPIC,
+            Arc::new(move |env| {
+                let rt = harness.clone();
+                let scoped = api.clone();
+                Box::pin(async move {
+                    if env.source_plugin != "agistack.orchestration"
+                        || env.payload.get("principal").is_some()
+                    {
+                        return Err(RuntimeError::Other("unauthorized caller".into()));
+                    }
+                    let caller = env.to_principal();
+                    scoped.check_principal_permission(&caller, "agistack.orchestration:write")?;
+                    scoped.check_principal_permission(&caller, "agistack.agent-runtime:write")?;
+                    scoped.require_capability(&caller.tenant_id, "llm:use")?;
+                    let available = rt
+                        .execution_model_metadata()
+                        .is_some_and(|m| m.llm_intelligence);
+                    if env.payload["probe"] == true {
+                        return Ok(json!({"available":available}));
+                    }
+                    let prompt = env.payload["prompt"].as_str().unwrap_or_default();
+                    let locale = env.payload["locale"].as_str().unwrap_or("en");
+                    if !available || prompt.trim().is_empty() {
+                        return Err(RuntimeError::Other("title unavailable".into()));
+                    }
+                    let title = rt
+                        .suggest_schedule_title(prompt, locale)
+                        .await
+                        .ok_or_else(|| RuntimeError::Other("title unavailable".into()))?;
+                    scoped.check_principal_permission(&caller, "agistack.orchestration:write")?;
+                    scoped.check_principal_permission(&caller, "agistack.agent-runtime:write")?;
+                    scoped.require_capability(&caller.tenant_id, "llm:use")?;
+                    Ok(json!({"title":title}))
+                })
+            }),
+        );
+        match result {
+            Err(RuntimeError::PermissionDenied { capability, .. })
+                if capability == format!("event:handle:{TITLE_TOPIC}") =>
+            {
+                Ok(())
+            }
+            other => other,
+        }
+    }
+}

@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "20261228-ux-navigation",
+  "summary": "Keep session names consistent, identify permission actions and show only results for the current query.",
+  "changes": [
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Use the same localized conversation names in the title, menus and confirmations while keeping explicit ID copying available."
+    },
+    {
+      "plugin_id": "agistack.dev-workspace",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Identify untitled conversations consistently in the workspace tree and its actions."
+    },
+    {
+      "plugin_id": "agistack.cua",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Name the selected system permission on each request and settings button for keyboard and screen reader users."
+    },
+    {
+      "plugin_id": "agistack.memory-graph",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Search memories independently of graph availability, retry each read separately and clear restricted data when access changes. Restore locally drafted memory titles, text and tags only after confirming access."
+    },
+    {
+      "plugin_id": "agistack.observability",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Bind audit rows to the active filter and access scope. Distinguish loading, empty results and partial service errors."
+    }
+  ]
+}

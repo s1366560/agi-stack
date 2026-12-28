@@ -33,6 +33,8 @@ cmp dist/acme.hello-0.1.0.agipkg repeat/acme.hello-0.1.0.agipkg
 
 `check` 校验清单、入口、权限与本地化数据，并构建声明的后端和 UI。`--strict` 还检查宽泛授权和 `locale/en.json`、`locale/zh-CN.json` 的完整性。源码模式的 `pack` 使用严格检查。QuickJS 插件会同时生成 `backend/entry.mjs` 和 `backend/entry.qjsc`。相同输入和工具链的两次打包应给出相同的字节和 SHA-256。签名操作另行记录时间。
 
+重复打包到同一路径时，完全相同的文件可复用。遇到已签名或内容不同的文件会保留原件。使用 `--out-dir dist-next` 另存。只有确定要替换已有文件及其签名时才加 `--overwrite`。
+
 已有构建流程可用 `plugin pack <dir> --prebuilt --out-dir <dir>` 导入独立的发布目录。输入使用 `agistack-plugin.json` 和已构建的 `backend/`、`ui/` 等资源。只放可发布文件，输出目录置于输入之外。已有签名、摘要、制品元数据和外部字节码会被拒绝。该模式不会检查 TypeScript 源码或运行 Rust 构建，调用方负责原始项目的检查。包上限 64 MiB，单个文件上限 16 MiB。
 
 ## 独立进程插件（Schema 2.2）
@@ -196,7 +198,7 @@ target/debug/agistack-host plugin publish plugins/agistack.plan-todo \
 agistack-host plugin dev acme.hello --host http://127.0.0.1:8000 --once --accept-risk
 ```
 
-`dev` 限回环地址。它通过正常的预检与安装队列等待结果。去掉 `--once` 后会监听项目改动并重新部署。`--accept-risk` 显式接受本地未受信开发包，不能跳过兼容性检查或放宽 Cloud 策略。若安装被拒绝，可在插件管理页查看任务原因。详细的离线验证见 `make test-plugin-cli`。
+`dev` 限回环地址。它通过正常的预检与安装队列等待结果。去掉 `--once` 后会监听项目改动并重新部署。`--accept-risk` 显式接受本地未受信开发包，不能跳过兼容性检查或放宽 Cloud 策略。终端按任务编号显示阶段与进度，区分已生效、待重载、待重启、失败和取消。连接中断后先按原编号检查结果，避免重复安装。详细的离线验证见 `make test-plugin-cli`。
 
 ## 签名和验证
 

@@ -42,7 +42,7 @@ it('keeps cloud connection diagnostics out of settings and rechecks a disconnect
 it('does not show sandbox diagnostics or replay a failed deletion on refresh', async () => {
   const {props,fetch,reportIssue} = fixture('agistack.cloud-sandbox');
   fetch.mockImplementation(async (url,opts) => {
-    if (url === '/test') return {healthy:false,latency_ms:42,message:'private diagnostic'};
+    if (url === '/test') return {provider_id:'docker',target:'Docker',draft:false,healthy:false,latency_ms:42,message:'private diagnostic'};
     if (opts?.method === 'DELETE') throw Error('private diagnostic');
     if (url === '/sandboxes') return {sandboxes:[{sandbox_id:'box',state:'running'}]};
     if (url === '/providers') return {providers:[]};
@@ -52,8 +52,9 @@ it('does not show sandbox diagnostics or replay a failed deletion on refresh', a
   });
   render(<CloudSandboxSettingsView {...props}/>);
   const button = await screen.findByTitle('Destroy');
-  fireEvent.click(screen.getByRole('button',{name:'Test Connection'}));
-  await screen.findByText(/42ms/);
+  fireEvent.click(screen.getByRole('button',{name:'Check current connection'}));
+  await screen.findByText(/Current.*docker.*Connection failed.*daemon only.*42ms/);
+  expect(fetch.mock.calls.filter(([path])=>path === '/test')).toHaveLength(1);
   expect(screen.queryByText(/private diagnostic/)).toBeNull();
   fireEvent.click(button);
   fireEvent.click(within(screen.getByRole('dialog')).getByRole('button',{name:'Destroy'}));

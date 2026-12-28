@@ -388,3 +388,37 @@ async fn permission_preset_enforces_dynamic_risk_for_third_party_and_annotated_m
     assert!(ww_deploy.is_error);
     assert_eq!(ww_deploy.error.unwrap().code, "APPROVAL_REQUIRED");
 }
+
+#[tokio::test]
+async fn ending_a_temporary_elevation_gates_the_next_command_in_both_sessions() {
+    let preset = Arc::new(Volatile::new(PermissionPreset::FullAccess));
+    let ledger = ApprovalLedger::new();
+    let mut pipe = ToolExecutionPipeline::new(SpillPolicyConfig::default());
+    pipe.add_pre_policy(Arc::new(PermissionPresetPolicy::new(
+        preset.clone(),
+        ledger,
+    )));
+    let step =
+        ToolStep::from_definitions(vec![ToolDefinition::new("bash", "shell", json!({}))], &[]);
+    for tier in [
+        PermissionPreset::FullAccess,
+        PermissionPreset::WorkspaceWrite,
+    ] {
+        preset.set(tier);
+        for session in ["session-one", "session-two"] {
+            let call = ToolCallSpec {
+                call_id: format!("{session}-{}", tier.as_str()),
+                name: "bash".into(),
+                raw_arguments: r#"{"command":"pwd"}"#.into(),
+            };
+            let result = pipe
+                .execute_call(session, &call, &step, &SlowAndFastHost, None, None)
+                .await;
+            if tier == PermissionPreset::FullAccess {
+                assert!(!result.is_error);
+            } else {
+                assert_eq!(result.error.unwrap().code, "APPROVAL_REQUIRED");
+            }
+        }
+    }
+}

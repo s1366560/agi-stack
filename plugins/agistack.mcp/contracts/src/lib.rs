@@ -40,6 +40,16 @@ pub struct McpServerSummaryDto {
     #[cfg_attr(test, ts(type = "number"))]
     pub call_timeout_ms: u64,
     pub tool_count: usize,
+    #[serde(default)]
+    pub sidecar: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
+pub struct RemoveMcpServerResponse {
+    pub name: String,
+    pub removed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

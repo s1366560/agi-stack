@@ -665,3 +665,21 @@ fn helpers_image_pdb_condition_and_cron_edge_cases() {
     assert!(parse_k8s_cron("*/15 * * * *").is_ok());
     assert!(parse_k8s_cron("0 3 * * 5-2").is_err());
 }
+
+#[test]
+fn offline_seed_configuration_identifies_both_conflicting_fields() {
+    for seed in ["seedImage", "seedVolumeClaimName"] {
+        for flag in ["skipDefaultPlugins", "disableExternalPlugins"] {
+            let mut plugins: PluginsSpec =
+                serde_json::from_value(json!({(seed):"packages",(flag):true})).unwrap();
+            let message = plugins.validate().unwrap_err();
+            assert!(
+                message.contains(seed) && message.contains(flag),
+                "{message}"
+            );
+            plugins.skip_default_plugins = false;
+            plugins.disable_external_plugins = false;
+            plugins.validate().unwrap();
+        }
+    }
+}

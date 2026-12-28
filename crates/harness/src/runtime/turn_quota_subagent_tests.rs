@@ -444,7 +444,7 @@ async fn user_cancellation_mid_tool_preserves_post_tool_drain_terminal_events_an
             _input: &str,
             cancel: Option<&LoopCancellation>,
         ) -> CoreResult<ToolResult> {
-            self.entered.notify_waiters();
+            self.entered.notify_one();
             if let Some(tok) = cancel {
                 let _ = tok
                     .until_cancelled(tokio::time::sleep(Duration::from_secs(10)))
@@ -521,6 +521,8 @@ async fn user_cancellation_mid_tool_preserves_post_tool_drain_terminal_events_an
     let entered = Arc::new(Notify::new());
     let rt = HarnessRuntime::new(
         HarnessConfig {
+            // Synthetic cancellable tool is explicitly authorized for this quota test.
+            default_permission_preset: crate::guards::PermissionPreset::FullAccess,
             use_llm_compaction_summarizer: false,
             ..HarnessConfig::default()
         },

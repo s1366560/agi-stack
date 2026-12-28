@@ -31,6 +31,7 @@ import { extractPartialField } from './partialJson';
 import { SkillContextRow, summarizeSkillProcessGroup, UserInvokedSkillChips } from './SkillTimelineViews';
 import { DisclosureRow, SpecializedToolRow } from './ToolViews';
 import { TurnReviewFocus, useReviewFocus, type ReviewTarget } from './reviewFocus';
+import { RetryChoices } from './RetryChoices';
 import { TurnErrorNotice } from './TurnErrorNotice';
 
 import type { LlmNetworkErrorDto } from '@agistack/plugin-contracts/generated/LlmNetworkErrorDto';
@@ -57,9 +58,10 @@ export interface TimelineTurnViewProps {
   onOpenFile?: (path: string, line?: number) => void;
   onOpenChanges?: (path?: string) => void;
   onFork?: () => void;
+  onRewrite?: (reply:string)=>void;
   onRetry?: (prompt: string, attachmentIds?: string[]) => void;
   onOpenModelsSettings?: (error?: LlmNetworkErrorDto) => void;
-  onEditPrompt?: (prompt: string) => void;
+  onEditPrompt?: (prompt: string, ids?: readonly string[]) => void;
 }
 
 const CATEGORY_KEY: Record<ProcessCategory, I18nKey> = {
@@ -453,7 +455,7 @@ function TimelineTurnViewImpl({
   onOpenFile,
   onOpenChanges,
   onFork,
-  onRetry,
+  onRetry, onRewrite,
   onOpenModelsSettings,
   onEditPrompt,
 }: TimelineTurnViewProps): React.JSX.Element {
@@ -583,7 +585,7 @@ function TimelineTurnViewImpl({
               copyText={item.text}
               timestampMs={item.timestampMs}
               alwaysVisible={false}
-              onEditPrompt={onEditPrompt && item.text ? () => onEditPrompt(item.text) : undefined}
+              onEditPrompt={onEditPrompt && item.text ? () => onEditPrompt(item.text,item.images) : undefined}
             />
           </div>
         );
@@ -653,9 +655,8 @@ function TimelineTurnViewImpl({
     !hasNotice &&
     ((turn.status !== 'running' && turn.status !== 'awaiting_human') || !isLatestTurn);
 
-  const retryReply = !hasNotice && turn.status !== 'failed' && onRetry && openingPrompt
-    ? () => onRetry(openingPrompt)
-    : undefined;
+  const retryReply = !hasNotice && turn.status === 'completed' && onRetry &&
+    (openingPrompt || turn.userMessages.some(m=>m.images.length)) ? onRetry : undefined;
   const showAssistantActions =
     turn.status !== 'running' &&
     turn.status !== 'awaiting_human' &&
@@ -687,7 +688,7 @@ function TimelineTurnViewImpl({
             copyText={u.text}
             timestampMs={u.timestampMs}
             alwaysVisible={isLatestTurn && idx === turn.userMessages.length - 1}
-            onEditPrompt={onEditPrompt && u.text ? () => onEditPrompt(u.text) : undefined}
+            onEditPrompt={onEditPrompt && u.text ? () => onEditPrompt(u.text,u.images) : undefined}
           />
         </div>
       ))}
@@ -777,15 +778,10 @@ function TimelineTurnViewImpl({
           )}
 
           {showAssistantActions && (
-            <MessageIconActions
-              variant="assistant"
-              copyText={lastReplyText}
-              timestampMs={turn.endedAtMs ?? lastReply?.timestampMs}
-              alwaysVisible={isLatestTurn}
-              onFork={onFork}
-              onRetry={retryReply}
-              usage={turn.usage}
-            />
+            <RetryChoices turn={turn} isLatestTurn={isLatestTurn} onFork={onFork}
+              prompt={openingPrompt} reply={lastReplyText} timestamp={turn.endedAtMs ?? lastReply?.timestampMs}
+              attachmentMetaById={attachmentMetaById} onEditPrompt={onEditPrompt}
+              onRetry={retryReply} onRewrite={hasNotice ? undefined : onRewrite} />
           )}
         </div>
       )}

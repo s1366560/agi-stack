@@ -58,6 +58,22 @@ const DEVICE_STATUS_KEYS: Record<Device['status'], CloudEdgeI18nKey> = {
   offline: 'cloudEdge.deviceStatus.offline',
 };
 
+const unconfirmed = (task: Task) => task.error === 'AGENT_COMPLETION_UNCONFIRMED';
+
+function issue(task: Task): CloudEdgeI18nKey | undefined {
+  if (task.status === 'waiting_approval') return 'cloudEdge.approval';
+  if (unconfirmed(task)) return 'cloudEdge.unconfirmed';
+  if (task.status === 'waiting_intervention') {
+    switch (task.error) {
+      case 'SUPERVISOR_UNAVAILABLE': return 'cloudEdge.supervisor';
+      case 'LOOP_PAUSED': return 'cloudEdge.paused';
+      case 'AWAITING_HUMAN': return 'cloudEdge.human';
+    }
+    return 'cloudEdge.taskIssue';
+  }
+  return task.error && task.status !== 'cancelled' ? 'cloudEdge.taskIssue' : undefined;
+}
+
 const cancellable = (task: Task) =>
   ['queued', 'dispatched', 'running', 'waiting_approval'].includes(task.status);
 
@@ -87,6 +103,7 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
   const [pending, setPending] = useState<string[]>([]);
   const [pendingForget, setPendingForget] = useState<Device | null>(null);
   const [busy, setBusy] = useState(true);
+  const checked = useRef(new Map<string, Task | undefined>());
   const processing = useRef(false);
   const intent = useRef<{ device_id: string; prompt: string; idempotency_key: string } | null>(
     null,
@@ -119,7 +136,32 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
       }
       const targets = available(d.devices, current);
       setDevices(d.devices);
-      setTasks(tResp.tasks);
+
+      // Probe once per uncertain receipt. Later refreshes keep following the
+      // list, even if this lookup fails. Never repeat dispatch or approval.
+      const uncertain = tResp.tasks.filter(unconfirmed);
+      const key = (row: Task) => JSON.stringify([
+        row.tenant_id, row.user_id, row.target_device_id, row.remote_session_id,
+        row.task_id, row.idempotency_key, String(row.updated_at_ms),
+      ]);
+      const remaining = new Set(uncertain.map(key));
+      for (const id of checked.current.keys()) if (!remaining.has(id)) checked.current.delete(id);
+      // A stale list response cannot undo a newer receipt for this exact request.
+      const merged = tResp.tasks.map(row => checked.current.get(key(row)) ?? row);
+      setTasks(merged);
+      for (const row of uncertain.filter(row => !checked.current.has(key(row))).slice(0, 4)) {
+        checked.current.set(key(row), undefined);
+        void sdk.routes.fetch<Task>('/tasks/' + encodeURIComponent(row.task_id)).then(next => {
+          if (request !== generation.current || next?.task_id !== row.task_id ||
+              next.target_device_id !== row.target_device_id || next.idempotency_key !== row.idempotency_key ||
+              next.tenant_id !== row.tenant_id || next.user_id !== row.user_id ||
+              (row.remote_session_id && row.remote_session_id !== next.remote_session_id) ||
+              next.updated_at_ms < row.updated_at_ms) return;
+          checked.current.set(key(row), next);
+          setTasks(rows => rows.map(item => item === row ? next : item));
+          if (!cancellable(next)) setPending(ids => ids.filter(id => id !== row.task_id));
+        }).catch(() => { /* The last verified status remains visible. */ });
+      }
       setStatus(current);
       setSelected((previous) => {
         if (previous === undefined) {
@@ -128,7 +170,7 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
         return targets.some((device) => device.device_id === previous) ? previous : '';
       });
       setPending((ids) =>
-        ids.filter((id) => tResp.tasks.some((task) => task.task_id === id && cancellable(task))),
+        ids.filter((id) => merged.some((task) => task.task_id === id && cancellable(task))),
       );
       setError(undefined);
     } catch {
@@ -328,7 +370,8 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
           {tr('cloudEdge.tasksTitle', { count: tasks.length })}
         </h4>
         {tasks.map((task) => {
-          const statusKey = TASK_STATUS_KEYS[task.status];
+          const reason = issue(task);
+          const statusKey = unconfirmed(task) ? 'cloudEdge.checking' : TASK_STATUS_KEYS[task.status];
           const pillClass =
             task.status === 'completed'
               ? 'pill ok'
@@ -371,11 +414,10 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
                   {task.final_text}
                 </pre>
               )}
-              {(task.error ||
-                task.status === 'waiting_approval' ||
-                task.status === 'waiting_intervention') && (
-                <div className="pill warn" style={{ marginTop: 6 }}>
-                  {tr('cloudEdge.taskIssue')}
+              {reason && (
+                <div role="status" style={{ marginTop: 6 }}>
+                  {tr(reason)}
+                  {task.remote_session_id && <div>{tr('cloudEdge.remoteSession')} <code>{task.remote_session_id}</code></div>}
                 </div>
               )}
             </div>

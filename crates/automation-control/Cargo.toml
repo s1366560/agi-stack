@@ -1,0 +1,16 @@
+[package]
+name = "agistack-automation-control"
+description = "Execution admission and confirmed pause for shared automation targets"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+agistack-contracts = { path = "../contracts" }
+sha2.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

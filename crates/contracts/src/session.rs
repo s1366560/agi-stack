@@ -12,6 +12,41 @@ fn default_attachment_mime() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(
+    export,
+    export_to = "../../../packages/plugin-contracts/src/generated/"
+)]
+pub struct StarterRequest {
+    pub workspace_binding: SessionWorkspaceBindingDto,
+    pub preset_id: Option<String>,
+    pub recommend: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(
+    export,
+    export_to = "../../../packages/plugin-contracts/src/generated/"
+)]
+pub struct StarterOptionsDto {
+    pub available: Vec<String>,
+    pub recommended: Option<String>,
+}
+
+/// The same binding used for a new turn. Never includes endpoints or credentials.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(
+    export,
+    export_to = "../../../packages/plugin-contracts/src/generated/"
+)]
+pub struct AgentModelStateDto {
+    pub provider: String,
+    pub model: String,
+    pub llm_intelligence: bool,
+    pub context_limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(
     export,
     export_to = "../../../packages/plugin-contracts/src/generated/"

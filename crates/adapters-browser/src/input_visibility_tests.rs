@@ -49,6 +49,9 @@ impl BridgeEndpoint for Endpoint {
         self.request_on("chrome-extension", method, params).await
     }
     async fn request_on(&self, _backend: &str, method: &str, params: Value) -> CoreResult<Value> {
+        if method == "hello" {
+            return Ok(json!({"protocolVersion":1,"extensionId":"test"}));
+        }
         if method != "executeCdp" {
             return Ok(json!({}));
         }
@@ -340,4 +343,21 @@ async fn cancelled_recovery_does_not_forget_unacknowledged_release() {
             ]
         );
     }
+}
+
+#[tokio::test]
+async fn takeover_requires_confirmation_of_held_input_release() {
+    let host = BrowserToolHost::new(Endpoint::new(true));
+    host.endpoint.fail_releases.store(3, Ordering::SeqCst);
+    assert!(click(&host, Backend::Chrome).await.is_err());
+    assert!(!host.confirm_bridge().await);
+    assert!(host.confirm_bridge().await);
+    assert_eq!(
+        host.endpoint
+            .events()
+            .iter()
+            .filter(|e| e.as_str() == "mousePressed")
+            .count(),
+        1
+    );
 }

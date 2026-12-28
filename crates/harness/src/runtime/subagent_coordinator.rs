@@ -26,21 +26,14 @@ use crate::runtime::HarnessRuntime;
 use crate::session_ops::normalize_tenant_id;
 use crate::subagent_tools::{SubagentSpawnOutcome, SubagentSpawnRequest};
 
+mod team;
+
 pub(super) struct ManagedTree {
+    attempts: BTreeMap<String, team::Attempt>,
     pub(super) tree_gen: u64,
     pub(super) mutation_gen: u64,
     pub(super) tenant_id: String,
     pub(super) tree: SubagentTree,
-}
-
-impl ManagedTree {
-    pub(super) fn matches_child(&self, tree_gen: u64, path: &str, child_session_id: &str) -> bool {
-        self.tree_gen == tree_gen
-            && self
-                .tree
-                .resolve(path)
-                .is_some_and(|rec| rec.child_session_id == child_session_id)
-    }
 }
 
 #[derive(Default)]
@@ -181,7 +174,8 @@ impl SubagentCoordinator {
         req: SubagentSpawnRequest,
         expected_tenant: Option<&str>,
     ) -> CoreResult<SubagentSpawnOutcome> {
-        self.spawn_until(runtime, req, expected_tenant, None).await
+        self.spawn_until(runtime, req, expected_tenant, None, None)
+            .await
     }
 
     async fn spawn_until(
@@ -190,6 +184,7 @@ impl SubagentCoordinator {
         req: SubagentSpawnRequest,
         expected_tenant: Option<&str>,
         deadline: Option<tokio::time::Instant>,
+        retry: Option<&agistack_contracts::automation::TeamActionRequest>,
     ) -> CoreResult<SubagentSpawnOutcome> {
         let parent_session_id = req.parent_session_id.clone();
         let external_provider = if req.mode == SubagentMode::External {
@@ -229,7 +224,11 @@ impl SubagentCoordinator {
         }
         // Both the authorized event route and the native tool enter here.
         // A change to wait mode or call ID does not authorize another child.
-        if let Some(mut prior) = super::subagent_storage::previous_spawn(&ctx.parent_log, &req)? {
+        if let Some(action) = retry {
+            team::validate_binding(&ctx, action)?;
+        } else if let Some(mut prior) =
+            super::subagent_storage::previous_spawn(&ctx.parent_log, &req)?
+        {
             if let Some(tenant) = expected_tenant {
                 runtime
                     .verify_session_tenant(&parent_session_id, tenant)
@@ -291,12 +290,16 @@ impl SubagentCoordinator {
                     Some((root_id, existing.tree_gen, existing.mutation_gen))
                 } else {
                     let inserted_new = !guard.trees.contains_key(&root_id);
+                    if inserted_new && retry.is_some() {
+                        return Err(CoreError::Plan("execution expired".into()));
+                    }
                     if inserted_new {
                         guard.next_tree_gen = guard.next_tree_gen.saturating_add(1);
                         let next_gen = guard.next_tree_gen;
                         guard.trees.insert(
                             root_id.clone(),
                             ManagedTree {
+                                attempts: BTreeMap::new(),
                                 tree_gen: next_gen,
                                 mutation_gen: 0,
                                 tenant_id: caller_tenant.clone(),
@@ -307,6 +310,9 @@ impl SubagentCoordinator {
                         );
                     }
                     let managed = guard.trees.get_mut(&root_id).expect("inserted above");
+                    if let Some(action) = retry {
+                        managed.check_retry(action, &ctx)?;
+                    }
                     let tree_gen = managed.tree_gen;
                     let parent_path = managed
                         .tree
@@ -360,6 +366,11 @@ impl SubagentCoordinator {
                             return Err(err);
                         }
                     };
+                    managed.record_attempt(
+                        &child_session_id,
+                        retry,
+                        team::Attempt::from_spawn(&req, &ctx),
+                    );
                     managed.mutation_gen = managed.mutation_gen.saturating_add(1);
                     let child_depth = SubagentTree::depth_of_path(&path);
                     if req.mode != SubagentMode::External {
@@ -511,7 +522,7 @@ impl SubagentCoordinator {
         };
 
         let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel::<(u32, u32)>();
-        let handle = tokio::spawn(async move {
+        let run_child = async move {
             // A nested spawn can already be deep in the parent tool call.
             // Keep the child turn's state off that stack when spawning it.
             let (summary, stop_reason, failed, turn, steps_executed) =
@@ -534,7 +545,8 @@ impl SubagentCoordinator {
                     },
                 )
                 .await;
-        });
+        };
+        let handle = tokio::spawn(super::approval_broker::inherit_approval_scope(run_child));
 
         let still_alive = self
             .state
@@ -634,6 +646,7 @@ impl SubagentCoordinator {
             let remove_empty = guard.trees.get_mut(root_id).is_some_and(|managed| {
                 if managed.matches_child(tree_gen, path, child_session_id) {
                     managed.tree.rollback_activation(path);
+                    managed.forget_attempt(child_session_id);
                     managed.tree.summaries().is_empty()
                 } else {
                     false
@@ -738,40 +751,6 @@ impl SubagentCoordinator {
         }
         child_ids.len().max(1)
     }
-
-    /// Prune finished `JoinHandle` entries and any settled trees whose root is not in `active_roots`.
-    pub(crate) fn prune_idle_trees(
-        &self,
-        active_roots: &std::collections::BTreeSet<String>,
-    ) -> usize {
-        let Ok(mut guard) = self.state.lock() else {
-            return 0;
-        };
-        guard.join_handles.retain(|_, handle| !handle.is_finished());
-        let removable: Vec<String> = guard
-            .trees
-            .iter()
-            .filter(|(root_id, managed)| {
-                !active_roots.contains(root_id.as_str())
-                    && managed
-                        .tree
-                        .summaries()
-                        .iter()
-                        .all(|rec| rec.status != SubagentStatus::Active)
-            })
-            .map(|(root_id, _)| root_id.clone())
-            .collect();
-        let mut pruned = 0usize;
-        for root_id in removable {
-            if let Some(managed) = guard.trees.remove(&root_id) {
-                for rec in managed.tree.summaries() {
-                    guard.remove_child_entries_for_root(&root_id, &rec.child_session_id);
-                }
-                pruned += 1;
-            }
-        }
-        pruned
-    }
 }
 
 impl HarnessRuntime {
@@ -784,7 +763,7 @@ impl HarnessRuntime {
         deadline: tokio::time::Instant,
     ) -> CoreResult<SubagentSpawnOutcome> {
         self.subagents
-            .spawn_until(self, req, Some(tenant), Some(deadline))
+            .spawn_until(self, req, Some(tenant), Some(deadline), None)
             .await
     }
 }

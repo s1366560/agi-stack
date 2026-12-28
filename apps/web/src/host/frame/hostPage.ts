@@ -1,3 +1,4 @@
+import { draftEdit } from '../draftAccess';
 import { useSyncExternalStore } from 'react';
 import type { BotCapabilities } from '@agistack/bot-contracts/generated/BotCapabilities';
 import type { LocalOperation, PluginUiSdk } from '@agistack/plugin-ui-sdk';
@@ -66,6 +67,15 @@ function owner(sdk:PluginUiSdk) {
   return JSON.stringify([principal.tenant_id,principal.user_id,principal.project_id ?? 'default']);
 }
 
+/** Publish only bounded unread/pending counters for an authorized leased view. */
+export function pageIndicator(sdk:PluginUiSdk) {
+  const principal = owner(sdk);
+  return (unread:unknown,pending:unknown) => {
+    if (!principal || principal !== owner(sdk)) throw Error();
+    channel(sdk).publish(unread,pending);
+  };
+}
+
 // Only injected by the shell for the retained page. No frame supplies its
 // plugin, principal, IPC key or a desktop API name.
 export function pageServices(sdk:PluginUiSdk, active:()=>boolean, modal:(open:boolean)=>void,
@@ -73,7 +83,7 @@ export function pageServices(sdk:PluginUiSdk, active:()=>boolean, modal:(open:bo
   let selection = false;
   const principal = owner(sdk);
   const current = () => !!principal && principal === owner(sdk);
-  return async (method:string,[a,b,c,d]:unknown[],gesture:boolean,lifetime?:AbortSignal) => {
+  return async (method:string,[a,b,c,d,expected]:unknown[],gesture:boolean,lifetime?:AbortSignal) => {
     lifetime?.throwIfAborted();
     if (!current()) throw Error();
     switch (method) {
@@ -106,8 +116,13 @@ export function pageServices(sdk:PluginUiSdk, active:()=>boolean, modal:(open:bo
           if (!current()) throw Error();
           return result;
         }
-        if (a === 'draft' && !controls) return store.saveDraft(bounded(c,262144));
-        if (a === 'remember') return store.remember(operation(c,controls),d === true);
+        if (a === 'draft' && !controls) {
+          const text = bounded(c,262144);
+          return expected === undefined ? store.saveDraft(text,draftEdit(d))
+            : store.writeForm(text,draftEdit(d),bounded(expected,128));
+        }
+        if (a === 'clear' && !controls) return store.clearDraft(bounded(c,128));
+        if (a === 'remember') return store.remember(operation(c,controls),typeof d === 'string' ? bounded(d,128) : d === true);
         if (a === 'forget' && c) return store.forget(bounded(c,128));
       }
     }

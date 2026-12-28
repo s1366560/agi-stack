@@ -50,13 +50,23 @@ it('rolls back the revision shown to the administrator even for two builds of th
   vi.mocked(hostApiClient.getPluginsOverview).mockResolvedValue({
     ...sampleOverview, plugins: [{ ...plugin, release }], patchRevision: 6,
   });
-  const preview = vi.spyOn(hostApiClient, 'previewPluginRollback').mockResolvedValue(null);
+  const unchanged = {
+    plugin_id: plugin.id, current_version: plugin.version, target_version: plugin.version,
+    expected_sha256: 'e'.repeat(64), review_token: 'd'.repeat(64),
+    signer_key_id:'unchanged', previous_signer_key_id:'unchanged', missing_permissions:[],
+  };
+  const preview = vi.spyOn(hostApiClient, 'previewPluginRollback').mockResolvedValue(unchanged);
   const rollback = vi.spyOn(hostApiClient, 'rollbackPlugin').mockResolvedValue(sampleOverview.tasks[0]);
-  render(<PluginsPanel access={admin} />);
+  render(<PluginsPanel access={{...admin,can_manage_grants:false}} />);
   fireEvent.click(await screen.findByTestId('details-' + plugin.id));
   expect(screen.getByText(/demo.optional/)).toBeInTheDocument();
-  fireEvent.click(screen.getByRole('button', { name: /Roll back to bbbbbbbbbbbb/ }));
-  await waitFor(() => expect(rollback).toHaveBeenCalledExactlyOnceWith(plugin.id, release.revision));
+  fireEvent.click(screen.getByRole('button', { name: /Review rollback/ }));
+  const confirm = await screen.findByTestId('plugin-rollback-confirm');
+  expect(screen.getByTestId('plugin-rollback-review')).toHaveTextContent(/aaaaaaaaaaaa.*bbbbbbbbbbbb/);
+  expect(rollback).not.toHaveBeenCalled();
+  fireEvent.click(confirm);
+  fireEvent.click(confirm);
+  await waitFor(() => expect(rollback).toHaveBeenCalledExactlyOnceWith(plugin.id, release.revision, unchanged));
   expect(preview).toHaveBeenCalledExactlyOnceWith(plugin.id, release.revision, expect.any(AbortSignal));
 });
 

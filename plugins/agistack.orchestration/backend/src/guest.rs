@@ -21,11 +21,10 @@ impl AgiStackPlugin for OrchestrationGuest {
     }
 
     fn service(&self, operation: &str) -> Option<&'static str> {
-        Self::build_manifest()
-            .permissions
-            .required
-            .iter()
-            .any(|grant| grant == operation)
+        let grants = Self::build_manifest().permissions;
+        let optional_title = operation == "event:request:agent.command.suggest_schedule_title"
+            && grants.optional.iter().any(|grant| grant == operation);
+        (optional_title || grants.required.iter().any(|grant| grant == operation))
             .then_some("orchestration")
     }
 
