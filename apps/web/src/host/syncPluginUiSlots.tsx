@@ -25,8 +25,9 @@ type Slot = UiAssemblySlotDto | Legacy;
 type Dispose = () => void;
 const registries = new WeakMap<SlotRegistry, Map<string, Dispose>>();
 
-function SlotModule({ item, context, props, next, children, load, lease, shared }: {
+function SlotModule({ item, context, props, next, children, load, lease, shared, requireStandaloneProvider }: {
   shared?: boolean;
+  requireStandaloneProvider?: boolean;
   lease?: UiLeaseDto;
   item: UiAssemblySlotDto;
   context: SlotContext;
@@ -95,7 +96,7 @@ function SlotModule({ item, context, props, next, children, load, lease, shared 
     return <WorkspacePanel {...extraProps} Frame={Component} sdk={scoped} name={item.id} props={props}/>;
   }
   const render = () => <PluginSurface messages={messages}><Component {...extraProps} {...context} {...local} sdk={scoped} props={props}
-    open={open} {...{indicator}} config={state.config} next={next}>{children}</Component></PluginSurface>;
+    open={open} {...{indicator}} {...(requireStandaloneProvider && indicator !== undefined ? {requireStandaloneProvider:true} : {})} config={state.config} next={next}>{children}</Component></PluginSurface>;
   if (!lease || shared) return render();
   const Provider = ui?.provider ?? Fragment;
   if (load && isPanelLayout(item.slot)) return render();
@@ -106,7 +107,7 @@ function SlotModule({ item, context, props, next, children, load, lease, shared 
 
 type SlotSdkFactory = (id: string, target?: UiLeaseDto | string | null) => PluginUiSdk;
 
-function PageSlot({ item, makeSdk, ...rest }: Omit<Parameters<typeof SlotModule>[0], 'lease' | 'shared'> & {
+function PageSlot({ item, makeSdk, ...rest }: Omit<Parameters<typeof SlotModule>[0], 'lease' | 'shared' | 'requireStandaloneProvider'> & {
   makeSdk: SlotSdkFactory;
 }) {
   const { pages, viewPages, pageOwners } = usePackageBindings();
@@ -129,7 +130,7 @@ function PageSlot({ item, makeSdk, ...rest }: Omit<Parameters<typeof SlotModule>
   const sdk = makeSdk(item.plugin_id, sdkTarget);
   if (sdk.pluginId !== item.plugin_id) throw Error('Slot owner mismatch');
   return <PluginSdkProvider sdk={sdk} sessionId={rest.context.sessionId}>
-    <SlotModule key={activeLease?.lease_id} item={bound} {...rest} lease={activeLease} shared />
+    <SlotModule key={activeLease?.lease_id} item={bound} {...rest} lease={activeLease} shared requireStandaloneProvider={owned} />
   </PluginSdkProvider>;
 }
 

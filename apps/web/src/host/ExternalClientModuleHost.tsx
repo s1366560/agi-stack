@@ -47,6 +47,7 @@ export function ExternalClientModuleHost({
   const localId = fullViewId.slice(sdk.pluginId.length + 1);
   const loaded = useClientModule(sdk.pluginId, moduleUrl, localId, moduleLoader, 'views',lease?.generation,lease);
   const canPublishIndicator = !!standaloneIndicator && !!lease
+    && moduleUrl === lease.entry
     && sdk.pluginId === lease.plugin_id
     && sdk.execution?.id === lease.lease_id
     && lease.assembly.views.some(v =>

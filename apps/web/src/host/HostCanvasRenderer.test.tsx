@@ -194,5 +194,39 @@ describe('HostCanvasRenderer empty state messaging', () => {
     expect(call.lease?.lease_id).toBe(detailLease.lease_id);
     expect(call.moduleUrl).toBe(detailLease.entry);
     expect(call.sdk?.execution?.id).toBe(detailLease.lease_id);
+    expect((call as { standaloneIndicator?: boolean }).standaloneIndicator).toBe(false);
+
+    // When standaloneIndicator is requested for an unvisited view that only has a sibling's
+    // fallback lease in pages, HostCanvasRenderer must gate standaloneIndicator off until
+    // viewPages holds this exact view's lease.
+    renderedModules.mockClear();
+    cleanup();
+    const unvisitedViewId = `${pluginId}:sibling`;
+    const unvisitedView: UiAssemblyViewDto = {
+      ...activeView,
+      full_view_id: unvisitedViewId,
+      view: { ...activeView.view, id: 'sibling', nav_group: 'standalone' },
+    };
+    const renderStandalone = (viewPages: Map<string, UiLeaseDto>) => render(
+      <PackageBindings value={{ pages: new Map([[pluginId, fallbackLease]]), viewPages, pageOwners: new Set() }}>
+        <HostCanvasRenderer
+          activeViewId={unvisitedViewId}
+          activePluginView={unvisitedView}
+          assembly={{ ...assembly, views: [activeView, unvisitedView] }}
+          principal={null}
+          hostContext={hostContext}
+          makeSdk={makeSdk}
+          onNavigateView={vi.fn()}
+          onNotify={vi.fn()}
+          onRefreshAssembly={vi.fn().mockResolvedValue(undefined)}
+          standaloneIndicator
+        />
+      </PackageBindings>,
+    );
+    renderStandalone(new Map([[activeViewId, detailLease]]));
+    expect((renderedModules.mock.calls.at(-1)?.[0] as { standaloneIndicator?: boolean }).standaloneIndicator).toBe(false);
+    cleanup();
+    renderStandalone(new Map([[activeViewId, detailLease], [unvisitedViewId, detailLease]]));
+    expect((renderedModules.mock.calls.at(-1)?.[0] as { standaloneIndicator?: boolean }).standaloneIndicator).toBe(true);
   });
 });

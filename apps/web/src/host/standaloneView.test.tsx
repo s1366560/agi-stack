@@ -234,6 +234,8 @@ it('lets a rendered non-retained standalone view publish its own indicator while
 
   let seenViewProps: Record<string, unknown> | undefined;
   let seenNonStandaloneProps: Record<string, unknown> | undefined;
+  let seenMismatchedLeaseProps: Record<string, unknown> | undefined;
+  let seenMismatchedUrlProps: Record<string, unknown> | undefined;
   const SecondView = (props: Record<string, unknown>) => {
     seenViewProps = props;
     const publish = props.publishIndicator as ((u: number | null, p: number | null) => void) | undefined;
@@ -243,15 +245,30 @@ it('lets a rendered non-retained standalone view publish its own indicator while
     seenNonStandaloneProps = props;
     return <span data-testid="insights-view">insights</span>;
   };
-  const renderAction = (testId: string) => ({
-    sdk, indicator,
-  }: { sdk: { execution?: { id: string } }; indicator?: { unread: number; pending: number } | null }) => (
-    <span
-      data-testid={testId}
-      data-lease={sdk.execution?.id ?? 'none'}
-      data-indicator={indicator === undefined ? 'disabled' : indicator === null ? 'neutral' : `${indicator.unread}/${indicator.pending}`}
-    />
-  );
+  const MismatchedLeaseView = (props: Record<string, unknown>) => {
+    seenMismatchedLeaseProps = props;
+    return <span data-testid="mismatched-lease-view">mismatch-lease</span>;
+  };
+  const MismatchedUrlView = (props: Record<string, unknown>) => {
+    seenMismatchedUrlProps = props;
+    return <span data-testid="mismatched-url-view">mismatch-url</span>;
+  };
+  const seenActionProps = new Map<string, Record<string, unknown>>();
+  const renderAction = (testId: string) => (props: {
+    sdk: { execution?: { id: string } };
+    indicator?: { unread: number; pending: number } | null;
+    requireStandaloneProvider?: boolean;
+  }) => {
+    seenActionProps.set(testId, props as Record<string, unknown>);
+    const { sdk, indicator } = props;
+    return (
+      <span
+        data-testid={testId}
+        data-lease={sdk.execution?.id ?? 'none'}
+        data-indicator={indicator === undefined ? 'disabled' : indicator === null ? 'neutral' : `${indicator.unread}/${indicator.pending}`}
+      />
+    );
+  };
 
   const registry = new SlotRegistry();
   const load = vi.fn(async () => ({
@@ -260,7 +277,17 @@ it('lets a rendered non-retained standalone view publish its own indicator while
     ThirdAction: renderAction('header-third'),
     SplitAction: renderAction('header-split'),
   }));
-  const viewLoader = vi.fn(async () => ({ agistackUi: { sdkVersion: 1, views: { second: SecondView, insights: InsightsView } } }));
+  const viewLoader = vi.fn(async () => ({
+    agistackUi: {
+      sdkVersion: 1,
+      views: {
+        second: SecondView,
+        insights: InsightsView,
+        mismatchLease: MismatchedLeaseView,
+        mismatchUrl: MismatchedUrlView,
+      },
+    },
+  }));
   vi.stubGlobal('fetch', vi.fn(async () => Response.json({
     plugins: [{
       plugin_id: pluginId, rev, config: {}, sandbox: true, external_imports: [],
@@ -276,6 +303,25 @@ it('lets a rendered non-retained standalone view publish its own indicator while
     onOpenChanges: vi.fn(), onOpenSettings: vi.fn(), onOpenCommandPalette: vi.fn(),
     onNavigateView: vi.fn(), onNotify: vi.fn(), onAssemblyChanged: vi.fn().mockResolvedValue(undefined),
   };
+  const secondOtherEntry = `/api/v1/plugins/${pluginId}/leases/${secondLeaseId}/modules/${rev}/ui/other.mjs`;
+  const secondLeaseWithInsights = {
+    ...secondLease,
+    graph: {
+      plugins: [{
+        ...secondLease.graph.plugins[0],
+        entries: [secondEntry, secondOtherEntry],
+      }],
+    },
+    assembly: {
+      ...secondLease.assembly,
+      views: [
+        ...secondLease.assembly.views,
+        viewDto('insights', secondEntry, 'insights'),
+        viewDto('mismatchLease', secondEntry, 'standalone'),
+        viewDto('mismatchUrl', secondEntry, 'standalone'),
+      ],
+    },
+  };
 
   try {
     syncPluginUiSlots(registry, [firstSlot, secondSlot, thirdSlot, splitSlot], vi.fn(), sdkHook.result.current, load);
@@ -287,7 +333,7 @@ it('lets a rendered non-retained standalone view publish its own indicator while
             fullViewId={secondViewId}
             title="Second"
             moduleUrl={secondEntry}
-            lease={secondLease}
+            lease={secondLeaseWithInsights}
             sdk={sdkHook.result.current(pluginId, secondViewId)}
             host={hostContext}
             moduleLoader={viewLoader as never}
@@ -297,10 +343,31 @@ it('lets a rendered non-retained standalone view publish its own indicator while
             fullViewId={`${pluginId}:insights`}
             title="Insights"
             moduleUrl={secondEntry}
-            lease={secondLease}
+            lease={secondLeaseWithInsights}
             sdk={sdkHook.result.current(pluginId, secondViewId)}
             host={hostContext}
             moduleLoader={viewLoader as never}
+            standaloneIndicator
+          />
+          <ExternalClientModuleHost
+            fullViewId={`${pluginId}:mismatchLease`}
+            title="MismatchLease"
+            moduleUrl={secondEntry}
+            lease={secondLeaseWithInsights}
+            sdk={sdkHook.result.current(pluginId, firstViewId)}
+            host={hostContext}
+            moduleLoader={viewLoader as never}
+            standaloneIndicator
+          />
+          <ExternalClientModuleHost
+            fullViewId={`${pluginId}:mismatchUrl`}
+            title="MismatchUrl"
+            moduleUrl={secondOtherEntry}
+            lease={secondLeaseWithInsights}
+            sdk={sdkHook.result.current(pluginId, secondViewId)}
+            host={hostContext}
+            moduleLoader={viewLoader as never}
+            standaloneIndicator
           />
         </SlotRegistryProvider>
       </PackageBindings>,
@@ -312,10 +379,15 @@ it('lets a rendered non-retained standalone view publish its own indicator while
     const splitEl = await screen.findByTestId('header-split');
     const emitBtn = await screen.findByTestId('emit-second-indicator');
     await screen.findByTestId('insights-view');
+    await screen.findByTestId('mismatched-lease-view');
+    await screen.findByTestId('mismatched-url-view');
 
     expect(seenViewProps?.pageServices).toBeUndefined();
     expect(typeof seenViewProps?.publishIndicator).toBe('function');
     expect(seenNonStandaloneProps?.publishIndicator).toBeUndefined();
+    expect(seenMismatchedLeaseProps?.publishIndicator).toBeUndefined();
+    expect(seenMismatchedUrlProps?.publishIndicator).toBeUndefined();
+    expect(seenActionProps.get('header-second')?.requireStandaloneProvider).toBeUndefined();
     expect(secondEl).toHaveAttribute('data-indicator', 'neutral');
 
     await act(async () => { fireEvent.click(emitBtn); });
@@ -333,6 +405,70 @@ it('lets a rendered non-retained standalone view publish its own indicator while
   } finally {
     clearPluginUiSlots(registry);
     vi.unstubAllGlobals();
+    cleanup();
+  }
+});
+
+it('requires StandaloneProvider compatibility on owned provider header actions while keeping non-owned header actions unconstrained', async () => {
+  const { act, cleanup, renderHook } = await import('@testing-library/react');
+  const { PackageBindings } = await import('@/plugins/packages/composition');
+  const { useHostPluginSdk } = await import('./useHostPluginSdk');
+  const { clearPluginUiSlots, syncPluginUiSlots } = await import('./syncPluginUiSlots');
+  const { SlotHost } = await import('@/slots/SlotRegistry');
+  const pluginId = 'agistack.bot';
+  const viewId = `${pluginId}:workspace`;
+  const leaseId = crypto.randomUUID();
+  const rev = 'b'.repeat(64);
+  const entry = 'ui/client.mjs';
+  const leasedUrl = `/api/v1/plugins/${pluginId}/leases/${leaseId}/modules/${rev}/${entry}`;
+  const slot = {
+    plugin_id: pluginId, id: 'open-bot', title: 'Bot', slot: 'header.actions', badge: null,
+    renderer: 'client_module' as const, description: '', order: 1,
+    action_view: viewId, action_event: null, scope: 'root' as const,
+    entry, export_name: 'BotAction', match_key: null,
+    module_url: `/api/v1/plugins/${pluginId}/assets/${entry}?rev=${rev}`, asset_url: null,
+  };
+  const lease = {
+    scope: 'page' as const, plugin_id: pluginId, lease_id: leaseId, entry: leasedUrl, generation: 'gen-1',
+    expires_at_ms: Date.now() + 60_000,
+    graph: { plugins: [{ plugin_id: pluginId, rev, config: {}, sandbox: true, external_imports: [], entries: [leasedUrl] }] },
+    assembly: {
+      ...baseAssembly, active_plugins: [pluginId],
+      views: [{
+        plugin_id: pluginId, plugin_name: 'Bot', full_view_id: viewId, asset_url: null, module_url: leasedUrl,
+        view: {
+          id: 'workspace', title: 'Bot', description: '', icon: 'bot', nav_group: 'standalone',
+          order: 1, chrome: 'standard' as const, renderer: 'client_module' as const, entry, declarative_spec: null,
+        },
+      }],
+      slots: [{ ...slot, module_url: leasedUrl }],
+    },
+  };
+  const principal = { tenant_id: 't1', user_id: 'u1', auth_method: 'ipc', email: '', role: 'member', permissions: [] };
+  const pages = new Map([[pluginId, lease]]);
+  const sdkHook = renderHook(() => useHostPluginSdk(
+    [pluginId], principal, vi.fn(), vi.fn(), vi.fn(), { [pluginId]: 'gen-1' }, undefined, undefined, pages,
+  ));
+  let seenOwnedProps: Record<string, unknown> | undefined;
+  const registry = new SlotRegistry();
+  const load = vi.fn(async () => ({
+    BotAction: (props: Record<string, unknown>) => {
+      seenOwnedProps = props;
+      return <span data-testid="owned-bot-action" />;
+    },
+  }));
+  try {
+    syncPluginUiSlots(registry, [slot], vi.fn(), sdkHook.result.current, load);
+    render(
+      <PackageBindings value={{ pages, viewPages: new Map(), pageOwners: new Set([pluginId]) }}>
+        <SlotRegistryProvider registry={registry}><SlotHost name="header.actions" props={{}} /></SlotRegistryProvider>
+      </PackageBindings>,
+    );
+    await screen.findByTestId('owned-bot-action');
+    expect(seenOwnedProps?.requireStandaloneProvider).toBe(true);
+    act(() => clearPluginUiSlots(registry));
+  } finally {
+    clearPluginUiSlots(registry);
     cleanup();
   }
 });

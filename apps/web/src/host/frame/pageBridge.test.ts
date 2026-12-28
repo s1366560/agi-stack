@@ -183,26 +183,32 @@ it('allows indicator-only publication on leased views while keeping all other pa
   lifetime.abort();
   channel.port2.close();
 
-  // Slot frames and unleased views must never publish indicators even if a callback is supplied.
-  const unleased={...session().sdk,execution:undefined} as unknown as PluginUiSdk;
+  // Slot frames, settings frames, and unleased views must never publish indicators even if a callback is supplied.
+  const unleased={...session().sdk,ui:{},execution:undefined} as unknown as PluginUiSdk;
   expect(()=>pageIndicator(unleased)(1,1)).toThrow();
-  const slotChannel=new MessageChannel();
-  const slotLife=new AbortController();
-  const slotReplies=new Map<number,Record<string,unknown>>();
-  slotChannel.port2.onmessage=({data})=>{ if (typeof data?.id==='number') slotReplies.set(data.id,data); };
-  connectFrame({
-    sdk:{...session().sdk,ui:{}} as unknown as PluginUiSdk, surface:'slot', name:'SecondAction', slot:'header.actions',
-    props:()=>({publishIndicator:vi.fn()}),
-    fail:vi.fn(), width:vi.fn(),
-    send:msg=>slotChannel.port1.postMessage(msg),
-  },slotChannel.port1,slotLife.signal);
-  const slotReply=await new Promise<Record<string,unknown>>(resolve=>{
-    const wait=()=>{ const found=slotReplies.get(1); if (found) return resolve(found); setTimeout(wait,5); };
-    slotChannel.port2.postMessage({id:1,method:'indicator',args:[2,2]});
-    wait();
-  });
-  expect(slotReply.error).toBe(true);
-  slotLife.abort();
-  slotChannel.port2.close();
+  for (const [surface,targetSdk,slot] of [
+    ['slot',{...session().sdk,ui:{}} as unknown as PluginUiSdk,'header.actions'],
+    ['settings',{...session().sdk,ui:{}} as unknown as PluginUiSdk,undefined],
+    ['views',unleased,undefined],
+  ] as const) {
+    const ch=new MessageChannel();
+    const life=new AbortController();
+    const resMap=new Map<number,Record<string,unknown>>();
+    ch.port2.onmessage=({data})=>{ if (typeof data?.id==='number') resMap.set(data.id,data); };
+    connectFrame({
+      sdk:targetSdk, surface, name:'Target', slot,
+      props:()=>({publishIndicator:vi.fn()}),
+      fail:vi.fn(), width:vi.fn(),
+      send:msg=>ch.port1.postMessage(msg),
+    },ch.port1,life.signal);
+    const reply=await new Promise<Record<string,unknown>>(resolve=>{
+      const wait=()=>{ const found=resMap.get(1); if (found) return resolve(found); setTimeout(wait,5); };
+      ch.port2.postMessage({id:1,method:'indicator',args:[2,2]});
+      wait();
+    });
+    expect(reply.error,`${surface} (leased=${Boolean(targetSdk.execution)}) must reject indicator`).toBe(true);
+    life.abort();
+    ch.port2.close();
+  }
 });
 

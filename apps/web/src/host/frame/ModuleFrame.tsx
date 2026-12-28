@@ -20,7 +20,7 @@ function publicFields(child: Record<string,unknown>) {
     canPatch:typeof child.onPatch === 'function', canReload:typeof child.onReloadConfig === 'function',
     canManageModels:typeof child.onOpenModelsSettings === 'function', canRescan:typeof child.rescan === 'function', canCountWorkflows:typeof child.countWorkflows === 'function',
     canPublishIndicator:typeof child.publishIndicator === 'function' };
-  for (const key of ['section','canManageConfig','initialTarget','scope','id','params','visible','revision','viewMounted','indicator','canPickWorkspace','planRole','planSnapshot','draftMode']) {
+  for (const key of ['section','canManageConfig','initialTarget','scope','id','params','visible','revision','viewMounted','indicator','requireStandaloneProvider','canPickWorkspace','planRole','planSnapshot','draftMode']) {
     if (typeof child[key] !== 'function') fields[key] = child[key];
   }
   return fields;

@@ -209,8 +209,10 @@ async function mount(boot: FrameBoot, port: MessagePort) {
   });
   const tabUpdate=(value:unknown)=>send('panelUpdate',value);
   const standalone = boot.providerPort === 'StandaloneProvider';
-  if ((standalone || boot.props.indicator !== undefined) && (ui?.provider || ui?.ports?.version !== 1 ||
-    typeof ui.ports.bindings?.StandaloneProvider !== 'function')) return send('incompatible');
+  if ((standalone || (boot.props.indicator !== undefined && boot.props.requireStandaloneProvider === true)) &&
+    (ui?.provider || ui?.ports?.version !== 1 || typeof ui.ports.bindings?.StandaloneProvider !== 'function')) {
+    return send('incompatible');
+  }
   const page = standalone ? guestPage(request,send) : undefined;
   const restore = page && pageFocus(send,()=>boot.props);
   const pickWorkspace = () => request<string|null>('pickWorkspace');
