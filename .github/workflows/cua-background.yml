@@ -37,29 +37,31 @@ jobs:
           else
             powershell.exe -NoProfile -Command 'Add-Type -AssemblyName System.Windows.Forms; Write-Host "Interactive" ([Environment]::UserInteractive) "Displays" ([Windows.Forms.Screen]::AllScreens.Count)'
           fi
-      - name: Verify model and inference runtime availability
-        if: ${{ !cancelled() }}
-        run: |
-          node --input-type=module <<'JS'
-          const urls = ['https://huggingface.co/api/models/Qwen/Qwen2.5-3B-Instruct-GGUF?blobs=true',
-               'https://huggingface.co/api/models/bartowski/Qwen2.5-3B-Instruct-GGUF?blobs=true',
-               'https://registry.ollama.ai/v2/library/qwen2.5/manifests/3b'];
-          for (const url of urls) {
-            try {
-              const res=await fetch(url,{signal:AbortSignal.timeout(15000)});
-              console.log('Source',new URL(url).hostname,res.status,res.headers.get('content-type'));
-              const spec=await res.json();
-              const file=spec.siblings?.find(i=>/q4_k_m[.]gguf$/i.test(i.rfilename));
-              if (file) console.log('GGUF',spec.id,spec.sha,file.rfilename,file.lfs.sha256,file.size);
-              const layer=spec.layers?.find(i=>i.mediaType.endsWith('.model'));
-              if (layer) console.log('Ollama model',layer.digest,layer.size);
-            }catch(e){ console.log('Unable to read model metadata',e.name); }
-          }
-          JS
       - name: Test native Windows fixture
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         timeout-minutes: 4
         run: make test-cua-windows
+
+      - name: Verify local inference and action interface
+        env:
+          AGISTACK_CUA_LLAMA_DIR: ${{ runner.temp }}/cua-local-model
+        run: |
+          node --test tests/e2e/cua/background_actions.test.mjs
+          node tests/e2e/cua/background_model.mjs --smoke
+          node --input-type=module <<'JS'
+          import { startModel } from './tests/e2e/cua/background_model.mjs';
+          import { modelRequest } from './tests/e2e/cua/background_actions.mjs';
+          import { tmpdir } from 'node:os';
+          let close;
+          try {
+            const url = await startModel({diagnostic:console.log,after(fn){close=fn}},tmpdir());
+            const response = await fetch(url, {method:'POST',headers:{'Content-Type':'application/json'},
+              body:JSON.stringify(modelRequest('Task: Drag from (252, 568) to (622, 633)', 'act'))});
+            if (!response.ok) throw Error('Inference HTTP ' + response.status);
+            const decision = JSON.parse((await response.json()).choices[0].message.content);
+            console.log('Example command',JSON.stringify(decision));
+          } finally { await close?.(); }
+          JS
 
   desktop:
     if: "!contains(github.event.head_commit.message, '[preflight]')"

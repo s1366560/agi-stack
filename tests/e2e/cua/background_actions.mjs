@@ -1,0 +1,140 @@
+// The model never receives the task file. It must read the current native
+// window, choose a structured operation and recover the receipt from the UI.
+import assert from 'node:assert/strict';
+import { randomInt } from 'node:crypto';
+
+const pointer = ['left', 'right', 'middle', 'double', 'scroll', 'drag', 'toggle'];
+const kinds = [...pointer, 'shortcut', 'key', 'text'];
+export function generateTasks() {
+  const order = [...kinds];
+  for (let n = order.length; n > 1; n--) {
+    const j = randomInt(n);
+    [order[j], order[n - 1]] = [order[n - 1], order[j]];
+  }
+  return order.map((kind, i) => {
+    const x = randomInt(150, 421), y = randomInt(490, 681);
+    const toX = randomInt(580, 821), toY = randomInt(490, 681);
+    const key = 'F' + randomInt(5,9), code = '窗-' + randomInt(1000,10000);
+    const pt = '(' + x + ', ' + y + ')';
+    const prompts = {
+      left: 'Single click with the left mouse button at ' + pt,
+      middle: 'Click the middle mouse button once at ' + pt,
+      right: 'Right-click once at ' + pt,
+      double: 'Double-click the left mouse button at ' + pt,
+      toggle: 'Move to ' + pt + ', then explicitly press and release the left mouse button. Use down and up events.',
+      drag: 'Drag with the left mouse button from ' + pt + ' to (' + toX + ', ' + toY + ')',
+      scroll: 'Scroll down one line at ' + pt,
+      shortcut: 'Use the keyboard shortcut Shift + ' + key,
+      key: 'Send separate key down and key up events for ' + key,
+      text: 'Type the following exact text into the editor using the virtual keyboard: ' + code,
+    };
+    return {round:i+1,kind,x,y,toX,toY,key,code,prompt:'Task: ' + prompts[kind]};
+  });
+}
+
+export function methodsFor(action) {
+  switch (action) {
+    case 'left': case 'right': case 'middle': case 'double': return ['click'];
+    case 'scroll': case 'drag': return [action];
+    case 'toggle': return ['mouseMove','toggleMouse','toggleMouse'];
+    case 'text': return ['typeText'];
+    case 'key': return ['sendKeyEvent','sendKeyEvent'];
+    case 'shortcut': return ['pressKey'];
+    default: throw Error('Unknown action');
+  }
+}
+
+// Accept only typed data from the model. No JavaScript, window selector or
+// arbitrary string supplied by the model can reach the approval endpoint.
+export function buildCall(id, decision) {
+  assert.match(id, /^(?:windows\.\d+\.\d+|org\.agistack\.CuaProbe\.[0-9a-f-]+)$/i);
+  const {action, x, y, toX, toY, key, code} = decision;
+  const fields = ['action'];
+  if (pointer.includes(action)) {
+    fields.push('x','y');
+    if (action === 'drag') fields.push('toX','toY');
+    for (const field of fields.slice(1)) {
+      const value = decision[field];
+      assert(Number.isInteger(value) && value >= 0 && value <= 999);
+    }
+  } else if (action === 'text') {
+    fields.push('code');
+    assert.equal(typeof code, 'string');
+    assert.match(code, /^窗-[0-9]{4}$/);
+  } else if (action === 'shortcut' || action === 'key') {
+    fields.push('key');
+    assert.equal(typeof key, 'string');
+    assert.match(key, /^F[5-8]$/);
+  } else assert.equal(action, 'observe');
+  assert.deepEqual(Object.keys(decision).sort(), fields.sort());
+  const point = JSON.stringify([x,y]);
+  const op = {
+    observe:'',
+    scroll:'await win.scroll({x:'+x+',y:'+y+',relative:true,deltaLinesY:1})',
+    drag:'await win.drag('+point+','+JSON.stringify([toX,toY])+',{relative:true})',
+    toggle:'await win.mouseMove('+point+',{relative:true}); try { await win.toggleMouse("left","down"); } finally { await win.toggleMouse("left","up"); }',
+    key:'try { await win.sendKeyEvent("'+key+'","down"); } finally { await win.sendKeyEvent("'+key+'","up"); }',
+    shortcut:'await win.pressKey("'+key+'",["shift"])',
+    text:'await win.typeText('+JSON.stringify(code)+')',
+  }[action] ?? 'await win.click('+point+',{relative:true,mouseButton:"'+(action==='double'?'left':action)+'",clickCount:'+(action==='double'?2:1)+'})';
+  const program = [
+    'const app = await cua.getApp(' + JSON.stringify(id) + ');',
+    'const matches = (await app.getWindows()).filter(w=>w.title==="CUA Background");',
+    'if(matches.length!==1) throw Error("Fixture window unavailable");',
+    'const win=matches[0]; const caps=await win.getInputCapabilities();',
+  ];
+  if (op) {
+    program.push('if(!caps.screenshot || caps.coordinateSpace!=="screenshot") throw Error("Capture unavailable");',
+      'await win.getScreenshot();', op+';', 'return {issued:true};');
+  } else program.push('return {caps,tree:(await win.getSnapshot()).tree};');
+  return {code:program.join('\n')};
+}
+
+// Grammar constrains the interface only. All ten operations and the entire
+// normalized coordinate range remain possible for every job.
+export function modelRequest(tree, phase) {
+  assert.ok(['start','act','verify'].includes(phase));
+  assert.ok(typeof tree === 'string' && (tree || phase === 'start'));
+  const lit = s=>JSON.stringify(s);
+  const field = (key,value)=>lit(',"'+key+'":')+' '+value;
+  const number='digit digit digit | [1-9] digit | digit';
+  const pt = field('x','coord')+' '+field('y','coord');
+  const value = name => {
+    const params = [];
+    if (pointer.includes(name)) params.push(pt);
+    if (name==='drag') params.push(field('toX','coord'),field('toY','coord'));
+    if (name==='key'||name==='shortcut') params.push(field('key',lit('"F')+' [5-8] '+lit('"')));
+    if (name==='text') params.push(field('code',lit('"窗-')+' digit digit digit digit '+lit('"')));
+    if (name==='report') params.push(field('receipt',lit('"OK-')+' '+Array(8).fill('hex').join(' ')+' '+lit('"')));
+    return [lit('{"action":"'+name+'"'),...params,lit('}')].join(' ');
+  };
+  const allowed=phase==='start'?['observe']:phase==='verify'?['report','observe']:kinds;
+  const grammar=['root ::= '+[...allowed,'stop'].map(value).join(' | '),
+    'coord ::= '+number.replace('digit digit digit','[1-9] digit digit'),
+    'digit ::= [0-9]', 'hex ::= [a-f0-9]'].join('\n');
+  const instruction={
+    start:'Observe the single authorized window to read the task.',
+    act:'Execute the task in the current accessibility tree. Use its exact coordinates, function key or text. Use toggle for explicit mouse button down/up, key for keyboard down/up, shortcut for Shift chords. Use double for a double-click. Use left, middle or right for a single click.',
+    verify:'Report the exact OK- receipt from the accessibility tree. Observe again only if no receipt is visible.',
+  }[phase];
+  return {model:'cua-local', stream:false, temperature:0, max_tokens:110, grammar,
+    messages:[
+      {role:'system',content:'You operate a disposable GUI using a single structured virtual input command per request. Emit JSON. Never act outside this window. Coordinates are x,y in 0..999. Stop if unsafe.'},
+      {role:'user',content:instruction+'\n'+tree},
+    ]};
+}
+
+export function judge(before, after, {kind, actual, reply, held}) {
+  for (const key of ['pid','round','foreground','pointerX','pointerY']) {
+    assert(Number.isFinite(before[key]) && before[key] === after[key], 'changed or missing '+key);
+  }
+  assert.notEqual(before.foreground,0);
+  assert.equal(before.interference,false);
+  assert.equal(after.interference,false);
+  assert.equal(after.actions,1);
+  assert.equal(after.success,true);
+  assert.match(after.receipt,/^OK-[a-f0-9]{8}$/);
+  assert.equal(reply,after.receipt);
+  assert.equal(held,0);
+  assert.deepEqual(actual,methodsFor(kind));
+}

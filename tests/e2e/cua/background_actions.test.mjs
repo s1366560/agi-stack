@@ -1,0 +1,56 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { buildCall, generateTasks, judge, methodsFor, modelRequest } from './background_actions.mjs';
+
+test('one real native job per input family and randomized positions inside the canvas', () => {
+  const tasks = generateTasks();
+  assert.equal(tasks.length, 10);
+  assert.equal(new Set(tasks.map(t => t.kind)).size, 10);
+  for (const [i, t] of tasks.entries()) {
+    assert.equal(t.round, i + 1);
+    assert.ok(t.x >= 150 && t.x <= 420 && t.y >= 490 && t.y <= 680);
+    assert.ok(t.toX >= 580 && t.toX <= 820 && t.toY >= 490 && t.toY <= 680);
+    assert.match(t.key, /^F[5-8]$/);
+    assert.match(t.code, /^窗-[0-9]{4}$/);
+    assert.ok(t.prompt.length < 235);
+    assert.ok(!t.prompt.includes('OK-'));
+  }
+});
+
+test('allow only bounded operations, literal arguments and the exact fixture', () => {
+  const app = 'org.agistack.CuaProbe.33';
+  const run = value => buildCall(app, value);
+  for (const bad of [
+    {action:'activate'}, {action:'text',code:'"); return 1; //'}, {action:'key',key:'Meta'},
+    {action:'left',x:42,y:-1}, {action:'drag',x:300,y:550,toX:9999,toY:500},
+    {action:'right',x:345,y:666, useSystemInput:true},
+  ]) assert.throws(() => run(bad));
+  const call = run({action:'toggle',x:240,y:505});
+  assert.ok(call.code.includes(JSON.stringify(app)));
+  assert.match(call.code,/mouseMove.*toggleMouse.*down.*finally.*toggleMouse.*up/s);
+  assert.doesNotMatch(call.code,/useSystemInput|activate|listApps|clipboard/);
+  for (const kind of generateTasks().map(t => t.kind)) {
+    assert.ok(methodsFor(kind).length > 0);
+  }
+});
+
+test('model receives UI evidence only, never the native scoring channel', () => {
+  const request = modelRequest('Task: roll down here', 'act');
+  assert.equal(request.model,'cua-local');
+  assert.ok(request.messages.some(m => m.content.includes('Task: roll down here')));
+  assert.doesNotMatch(JSON.stringify(request), /\.task|feedback\.json/);
+  assert.throws(() => modelRequest('', 'act'));
+});
+
+test('a receipt alone cannot pass a round or hide interference', () => {
+  const data = {pid:101,round:1,foreground:40,pointerX:100,pointerY:50,interference:false};
+  const after = {...data,success:true,receipt:'OK-10be77ad',actions:1};
+  const result = {kind:'key', actual:['sendKeyEvent','sendKeyEvent'], reply:after.receipt, held:0};
+  assert.doesNotThrow(()=>judge(data,after,result));
+  for (const changes of [{success:false},{interference:true},{actions:2},{foreground:41},{pointerX:0},{round:2},{pid:111}]) {
+    assert.throws(()=>judge(data,{...after,...changes},result));
+  }
+  for (const changes of [{reply:'OK-other'},{held:1},{actual:['pressKey']}]) {
+    assert.throws(()=>judge(data,after,{...result,...changes}));
+  }
+});
