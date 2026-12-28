@@ -1,6 +1,8 @@
 import type { InstalledPluginDto } from '@/generated/InstalledPluginDto';
 import type { UiAssemblySettingsSectionDto as Section } from '@/generated/UiAssemblySettingsSectionDto';
 import type { UiHostAccessDto } from '@/generated/UiHostAccessDto';
+import type { I18nKey } from '@/i18n/localeRuntime';
+import { PLUGIN_IDS } from '@/services/httpBase';
 
 export type Access = Partial<UiHostAccessDto>;
 export const common = ['models', 'agent-loop', 'workspace'];
@@ -37,6 +39,24 @@ export function inactiveSection(p: InstalledPluginDto): Section {
 
 function metadata(value: unknown) {
   return value && typeof value === 'object' ? value as Record<string, unknown> : {};
+}
+
+// Installed packages may still describe the Bot backend as the default for all commands.
+// Keep the original field definitions, options and visibility rules for both search and editing.
+export function desktopSettings(section: Section, locale: string, t: (key: I18nKey) => string): Section {
+  if (section.plugin_id !== PLUGIN_IDS.TOOLS_WORKSPACE) return section;
+  const ui_schema = { ...section.ui_schema };
+  for (const field of ['backend', 'docker_image'] as const) {
+    const meta = metadata(ui_schema[field]);
+    const translations = metadata(meta.translations);
+    const localized = {
+      ...metadata(translations[locale]),
+      label: t(`settings.desktop.${field}.label`),
+      help: t(`settings.desktop.${field}.help`),
+    };
+    ui_schema[field] = { ...meta, translations: { ...translations, [locale]: localized } };
+  }
+  return { ...section, ui_schema };
 }
 
 export function searchResult(section: Section, term: string, locale = 'en') {

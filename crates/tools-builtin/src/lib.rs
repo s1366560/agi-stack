@@ -168,6 +168,15 @@ impl BuiltinToolsHost {
         self.allow_network.load(Ordering::Relaxed)
     }
 
+    /// Share live workspace grants, limits and file locks while selecting a
+    /// backend independently of later updates to the original host.
+    pub fn clone_with_sandbox_backend(&self, backend: SandboxBackendMode) -> Self {
+        Self {
+            sandbox_backend: Arc::new(RwLock::new(backend)),
+            ..self.clone()
+        }
+    }
+
     pub fn set_sandbox_backend(&self, mode: SandboxBackendMode) {
         if let Ok(mut guard) = self.sandbox_backend.write() {
             *guard = mode;

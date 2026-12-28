@@ -360,7 +360,7 @@ function CloudSandboxEditor({
             borderRadius: 8,
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
             <strong>{tr('cloudSandbox.healthCardTitle')}</strong>
             <span className={status.degraded ? 'pill warn' : 'pill ok'}>
               {status.degraded

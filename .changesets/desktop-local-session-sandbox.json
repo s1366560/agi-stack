@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "desktop-local-session-sandbox",
+  "summary": "Run Desktop local sessions in the authorized host workspace even when a cloud sandbox is installed.",
+  "changes": [
+    {
+      "plugin_id": "agistack.cloud-sandbox",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Clarify that provider health and failover indicators describe cloud sandboxes."
+    }
+  ]
+}

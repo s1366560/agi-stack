@@ -256,6 +256,57 @@ describe('SettingsModal', () => {
     expect(field).toHaveFocus();
   });
 
+  it('scopes the installed workspace sandbox settings to Bot terminals only on desktop', async () => {
+    localeRuntime.setLocale('zh-CN');
+    const item = {
+      ...sampleSections[0], plugin_id: 'agistack.tools-workspace', category: 'workspace',
+      schema: { type: 'object', properties: {
+        backend: { type: 'string', enum: ['local', 'docker'] },
+        docker_image: { type: 'string' },
+      } },
+      ui_schema: {
+        backend: { label: 'Sandbox backend', translations: { 'zh-CN': {
+          label: '沙箱运行环境', help: '选择命令在哪里执行。',
+          option_labels: { local: '本机', docker: 'Docker 容器' },
+        } } },
+        docker_image: { label: 'Docker image', visible_when: { field: 'backend', equals: 'docker' } },
+      },
+      value: { backend: 'local', docker_image: 'example/execd' },
+    };
+    vi.spyOn(hostApiClient, 'getPluginConfigVersioned').mockResolvedValue({
+      plugin_id: item.plugin_id, config: item.value, revision: 1, patchRevision: 2,
+    });
+    const modal = (profile: string) => <SettingsModal open profile={profile} principal={null} sections={[item]}
+      initialCategory="workspace" access={{ can_manage_plugins: true }} onNotify={vi.fn()}
+      onRefreshAssembly={vi.fn()} onNavigateView={vi.fn()} onClose={vi.fn()} />;
+    const view = render(modal('desktop'));
+    const backend = await screen.findByLabelText('Bot 终端沙箱');
+    expect(backend).toHaveDisplayValue('本机');
+    expect(screen.getByText(/本地会话.*本机/)).toBeVisible();
+    expect(screen.queryByDisplayValue('example/execd')).toBeNull();
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'Bot 终端' } });
+    fireEvent.click(screen.getByRole('button', { name: /Bot 终端沙箱/ }));
+    expect(backend).toHaveFocus();
+    fireEvent.change(backend, { target: { value: 'docker' } });
+    expect(backend).toHaveDisplayValue('Docker 容器');
+    expect(screen.getByLabelText('Bot 终端 Docker 镜像')).toHaveValue('example/execd');
+    view.rerender(modal('cloud'));
+    expect(screen.getByLabelText('沙箱运行环境')).toBeVisible();
+    expect(screen.getByText('选择命令在哪里执行。')).toBeVisible();
+  });
+
+  it('distinguishes cloud sandbox status from desktop local sessions even with older packages', () => {
+    const section = { ...sampleSections[0], plugin_id: 'agistack.cloud-sandbox', plugin_name: 'Cloud Sandbox Infrastructure',
+      category: 'sandbox', placement: 'settings' as const, schema: null, value: {} };
+    const modal = (profile: string) => <SettingsModal open profile={profile} principal={null} sections={[section]}
+      initialCategory="section:agistack.cloud-sandbox" onNotify={vi.fn()} onRefreshAssembly={vi.fn()}
+      onNavigateView={vi.fn()} onClose={vi.fn()} />;
+    const view = render(modal('desktop'));
+    expect(screen.getByText(/Local chats run on this computer/)).toBeVisible();
+    view.rerender(modal('cloud'));
+    expect(screen.queryByText(/Local chats run on this computer/)).toBeNull();
+  });
+
   it('opens the global network security settings pane from the sidebar', async () => {
     vi.spyOn(hostApiClient, 'getGlobalNetworkPolicy').mockResolvedValue({
       profile: 'desktop',
