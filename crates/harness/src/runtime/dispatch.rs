@@ -365,6 +365,7 @@ impl HarnessRuntime {
                 source,
                 allowed_tools_override: None,
                 max_steps_override: None,
+                parked_ask_user: None,
             },
             slot,
             turn_guard,
@@ -392,6 +393,7 @@ impl HarnessRuntime {
             source: MessageSource::User,
             allowed_tools_override: None,
             max_steps_override: None,
+            parked_ask_user: None,
         })
         .await
     }
@@ -416,6 +418,7 @@ impl HarnessRuntime {
             source: MessageSource::User,
             allowed_tools_override: None,
             max_steps_override: None,
+            parked_ask_user: None,
         })
         .await
     }
@@ -461,6 +464,7 @@ impl HarnessRuntime {
             source: MessageSource::User,
             allowed_tools_override: None,
             max_steps_override: None,
+            parked_ask_user: None,
         })
         .await
     }
@@ -486,6 +490,7 @@ impl HarnessRuntime {
             source: MessageSource::User,
             allowed_tools_override: None,
             max_steps_override: None,
+            parked_ask_user: None,
         })
         .await
     }

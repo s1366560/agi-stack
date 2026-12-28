@@ -456,7 +456,7 @@ impl Operations {
                             || matches!(
                                 &cmd,
                                 Command::ResolveApproval { decision, .. }
-                                    if decision.eq_ignore_ascii_case("answer")
+                                    if decision.trim().eq_ignore_ascii_case("answer")
                             );
                         if !spawn_durable {
                             return ops.submit(store, cmd).await;

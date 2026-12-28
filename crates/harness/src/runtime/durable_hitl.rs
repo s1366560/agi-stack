@@ -202,7 +202,11 @@ impl HarnessRuntime {
             .take_pending_ask_user_at(session_id, call_id, expected_ms)
     }
 
-    fn can_resume_parked_ask_user(session: &SessionLog, expected_turn: u32, call_id: &str) -> bool {
+    pub(super) fn can_resume_parked_ask_user(
+        session: &SessionLog,
+        expected_turn: u32,
+        call_id: &str,
+    ) -> bool {
         if super::SupervisionPause::blocks_idle_wakeup(session) {
             return false;
         }
@@ -400,27 +404,33 @@ impl HarnessRuntime {
             "hitl_resolution|answer|{}|{}",
             pending.call_id, pending.tool_name
         ));
-        self.execute_turn_with_post_unlock_drain(
-            TurnInput {
-                session_id,
-                expected_tenant: Some(expected_tenant),
-                prompt: &continuation,
-                operation: Some(operation),
-                resume: None,
-                enqueue_user_prompt: true,
-                preset_id: resolved_preset.as_deref(),
-                attachment_ids: &[],
-                depth: 0,
-                source,
-                allowed_tools_override: None,
-                max_steps_override: None,
-            },
-            slot,
-            turn_guard,
-            None,
-        )
-        .await
-        .map(Some)
+        match self
+            .execute_turn_with_post_unlock_drain(
+                TurnInput {
+                    session_id,
+                    expected_tenant: Some(expected_tenant),
+                    prompt: &continuation,
+                    operation: Some(operation),
+                    resume: None,
+                    enqueue_user_prompt: true,
+                    preset_id: resolved_preset.as_deref(),
+                    attachment_ids: &[],
+                    depth: 0,
+                    source,
+                    allowed_tools_override: None,
+                    max_steps_override: None,
+                    parked_ask_user: Some((expected_turn, call_id)),
+                },
+                slot,
+                turn_guard,
+                None,
+            )
+            .await
+        {
+            Ok(res) => Ok(Some(res)),
+            Err(CoreError::Checkpoint(msg)) if msg == "STALE_PARKED_ASK_USER" => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// Reconstruct unresolved `AWAITING_HUMAN` / `APPROVAL_REQUIRED` tool calls
@@ -594,3 +604,7 @@ impl HarnessRuntime {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "durable_hitl_tests.rs"]
+mod tests;

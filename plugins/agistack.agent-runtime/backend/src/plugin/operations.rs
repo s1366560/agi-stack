@@ -254,7 +254,8 @@ impl Operations {
         receipt.session_id = Some(sid.into());
         let is_answer = matches!(
             &cmd,
-            Command::ResolveApproval { decision, .. } if decision.eq_ignore_ascii_case("answer")
+            Command::ResolveApproval { decision, .. }
+                if decision.trim().eq_ignore_ascii_case("answer")
         );
         if send || matches!(&cmd, Command::Steer { .. }) || is_answer {
             receipt.message_id = Some(format!("op-{id}"));

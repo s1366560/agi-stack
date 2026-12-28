@@ -65,10 +65,13 @@ impl Operations {
         record: &mut Record,
         req: ApprovalResolution<'_>,
     ) -> Status {
-        let affirmative = matches!(req.decision, "approve_once" | "approve_session");
         let Some(decision) = parse_approval_decision(req.decision, req.text) else {
             return Status::Rejected;
         };
+        let affirmative = matches!(
+            decision,
+            ApprovalDecision::ApproveOnce | ApprovalDecision::ApproveSession
+        );
         if let Some(token) = self
             .rt
             .active_turn_token_for_tenant(req.sid, req.owner, req.expected_turn)

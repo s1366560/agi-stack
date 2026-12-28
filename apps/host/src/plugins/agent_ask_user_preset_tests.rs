@@ -310,3 +310,86 @@ async fn parked_and_post_restart_chained_ask_user_preserve_non_default_preset() 
     );
     kernel2.dispose().await;
 }
+
+#[tokio::test]
+async fn trimmed_answer_decision_gets_message_id_and_resumes_parked_prompt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("trimmed-answer.sqlite");
+    let p = make_principal("tenant-a", "member");
+    let sid = "sess-ask-trimmed-decision";
+
+    let model = Arc::new(PresetObservingAskModel::new(1));
+    let (kernel, _pm, harness) = boot_preset_stack(
+        tmp.path(),
+        &db,
+        Arc::clone(&model) as Arc<dyn SurfaceModelPort>,
+    )
+    .await;
+
+    let (st1, body1) = call_route(
+        &kernel,
+        AGENT_RUNTIME_PLUGIN_ID,
+        "POST",
+        &format!("/sessions/{sid}/messages"),
+        BTreeMap::new(),
+        p.clone(),
+        Some(json!({ "operation_id": "op-trim-ask", "message": "ask question" })),
+    )
+    .await;
+    assert_eq!(st1, 200, "turn 1 failed: {body1}");
+    assert_eq!(body1["status"], "awaiting_user");
+
+    let (_, ap_body) = call_route(
+        &kernel,
+        AGENT_RUNTIME_PLUGIN_ID,
+        "GET",
+        &format!("/sessions/{sid}/approvals"),
+        BTreeMap::new(),
+        p.clone(),
+        None,
+    )
+    .await;
+    let ap = &ap_body[0];
+    let ap_ms = ap["created_at_ms"].as_i64().unwrap();
+
+    // Send whitespace-padded " answer " which policy::prepare accepts and normalizes.
+    let (st2, body2) = call_route(
+        &kernel,
+        AGENT_RUNTIME_PLUGIN_ID,
+        "POST",
+        &format!("/sessions/{sid}/approvals/ask-preset-1"),
+        BTreeMap::new(),
+        p.clone(),
+        Some(json!({
+            "operation_id": "op-trim-reply",
+            "decision": " answer ",
+            "text": "Proceed strictly",
+            "expected_turn": 1,
+            "expected_approval_ms": ap_ms,
+        })),
+    )
+    .await;
+    assert_eq!(st2, 200, "trimmed answer failed: {body2}");
+    assert_eq!(body2["status"], "completed");
+    assert_eq!(
+        body2["message_id"], "op-op-trim-reply",
+        "trimmed answer decision must receive op-<id> message_id: {body2}"
+    );
+
+    let log = harness.load_session(sid).await.unwrap();
+    let has_bound = log.events().iter().any(|ev| {
+        matches!(
+            &ev.payload,
+            SessionEventPayload::PluginCustom {
+                event_type,
+                payload,
+                ..
+            } if event_type == "operation.bound.v1" && payload["message"] == "op-op-trim-reply"
+        )
+    });
+    assert!(
+        has_bound,
+        "trimmed answer continuation must bind operation.bound.v1 with its message_id"
+    );
+    kernel.dispose().await;
+}

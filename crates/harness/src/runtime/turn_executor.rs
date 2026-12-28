@@ -58,6 +58,7 @@ pub(crate) struct TurnInput<'a> {
     pub source: MessageSource,
     pub allowed_tools_override: Option<Vec<String>>,
     pub max_steps_override: Option<u32>,
+    pub parked_ask_user: Option<(u32, &'a str)>,
 }
 
 pub(crate) struct FlushBroadcast<'a> {
@@ -90,6 +91,7 @@ impl HarnessRuntime {
             source,
             allowed_tools_override,
             max_steps_override,
+            parked_ask_user,
         } = req;
         let execution = match operation.as_mut().and_then(|f| f.admission.take()) {
             Some(ticket) => Some(ticket),
@@ -163,6 +165,11 @@ impl HarnessRuntime {
         }
 
         let mut session = self.load_session(session_id).await?;
+        if let Some((expected_turn, call_id)) = parked_ask_user {
+            if !same_session || !Self::can_resume_parked_ask_user(&session, expected_turn, call_id) {
+                return Err(CoreError::Checkpoint("STALE_PARKED_ASK_USER".into()).into());
+            }
+        }
         let answer_only = operation.as_ref().is_some_and(|f| f.answer_only);
         let follow_up = operation.as_ref().and_then(|f| f.follow_up);
         if let Some(rule) = follow_up {
