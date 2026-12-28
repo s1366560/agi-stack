@@ -499,24 +499,6 @@ async fn group_task_board_enforces_owner_updates_admin_cancel_and_user_note_post
         Some("Please add edge-case tests")
     );
 
-    // Wait for Coder's invited job spawned by the user note to complete.
-    wait_until(|| {
-        let rt = rt.clone();
-        let key = c.owner.clone();
-        let tid = task_id.clone();
-        let rid = room.id.clone();
-        Box::pin(async move {
-            let snap = rt.snapshot(&key, 0).await.unwrap();
-            snap.rooms
-                .iter()
-                .find(|r| r.id == rid)
-                .and_then(|r| r.board_tasks.as_ref())
-                .and_then(|ts| ts.iter().find(|t| t.id == tid))
-                .is_some_and(|t| t.status == BotBoardTaskStatus::Review)
-        })
-    })
-    .await;
-
     let snap = rt.snapshot(&c.owner, 0).await.unwrap();
     let user_note_msg = snap
         .messages
@@ -528,6 +510,20 @@ async fn group_task_board_enforces_owner_updates_admin_cancel_and_user_note_post
         })
         .expect("user note must post a real @Member user message in the room");
     assert_eq!(user_note_msg.room_mode, Some(BotRoomMessageKind::Invite));
+
+    // Wait for Coder's invited job spawned by the user note to complete before
+    // queueing the next turn's mock LLM responses.
+    let note_task = wait_task(&rt, &c.owner, &user_note_msg.task_id, BotState::Completed).await;
+    assert_eq!(note_task.bot_id, coder.id);
+    let snap = rt.snapshot(&c.owner, 0).await.unwrap();
+    let reviewed = snap
+        .rooms
+        .iter()
+        .find(|r| r.id == room.id)
+        .and_then(|r| r.board_tasks.as_ref())
+        .and_then(|ts| ts.iter().find(|t| t.id == task_id))
+        .expect("board task must remain present after user note turn");
+    assert_eq!(reviewed.status, BotBoardTaskStatus::Review);
 
     // 5) Owner (Coder) completes own task.
     ports.push_llm(Ok(json!({
