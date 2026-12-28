@@ -282,15 +282,18 @@ describe('ask_user strictly read-only display state & baseline control parity', 
     expect(r1.current.receiptNotices).toEqual([]);
     unmount1();
 
-    // 3. Cold-start (snapshot undefined at submit) receiving paused snapshot event_count=100 + late seq 51 preserves receipt.
+    // 3. Cold-start (snapshot undefined at submit) receiving paused snapshot event_count=100 + late seq 51..99
+    //    preserves receipt and freezes watermark ONCE, so a subsequent awaiting_human pause with a different
+    //    call ID (event_count=110, lastSeq=109) DOES supersede the prior question's receipt (Codex P3 5070832169).
     const askCold = makeAskApproval('ask-cold', sid, 3000);
-    const { result: rCold, rerender: rerenderCold } = renderHook(
-      ({ approvals, lastSeq, snapCount, endReason }) =>
+    const askColdNext = makeAskApproval('ask-cold-next', sid, 3500);
+    const { result: rCold, rerender: rerenderCold, unmount: unmountCold } = renderHook(
+      ({ approvals, lastSeq, snapCount, endReason, pendingCalls }) =>
         useAskUserUiState(sid, approvals, new Set(), 51, 'en', onResolve, {
           lastSeq,
           snapshotEventCount: snapCount,
           lastTurnEndReason: endReason,
-          pendingHitlCalls: endReason === 'awaiting_human' ? ['ask-cold'] : [],
+          pendingHitlCalls: pendingCalls,
           isZeroBased: true,
         }),
       {
@@ -299,18 +302,124 @@ describe('ask_user strictly read-only display state & baseline control parity', 
           lastSeq: 50,
           snapCount: undefined as number | undefined,
           endReason: null as string | null,
+          pendingCalls: [] as readonly string[],
         },
       },
     );
     await act(async () => {
       await rCold.current.resolveApproval(askCold, 'answer', 'Cold');
     });
-    rerenderCold({ approvals: [], lastSeq: 51, snapCount: 100, endReason: 'awaiting_human' });
+    // Initial hydration at event_count=100 with incomplete seq=51 freezes watermark at 100 and keeps receipt.
+    rerenderCold({
+      approvals: [],
+      lastSeq: 51,
+      snapCount: 100,
+      endReason: 'awaiting_human',
+      pendingCalls: ['ask-cold'],
+    });
     expect(rCold.current.receiptNotices).toHaveLength(1);
-    act(() => {
-      rCold.current.dismissReceiptNotice(null as unknown as undefined);
+    // Late historical backfill up to seq=99 (still inside initial watermark 100) keeps receipt.
+    rerenderCold({
+      approvals: [],
+      lastSeq: 99,
+      snapCount: 100,
+      endReason: 'awaiting_human',
+      pendingCalls: ['ask-cold'],
+    });
+    expect(rCold.current.receiptNotices).toHaveLength(1);
+    // Subsequent awaiting_human pause with a different call ID (event_count=110, seq=109) crosses frozen watermark -> clears.
+    rerenderCold({
+      approvals: [askColdNext],
+      lastSeq: 109,
+      snapCount: 110,
+      endReason: 'awaiting_human',
+      pendingCalls: ['ask-cold-next'],
     });
     expect(rCold.current.receiptNotices).toEqual([]);
+    unmountCold();
+
+    // 4. Cold-start submit with empty events (lastSeq=-1) where initial paused hydration (100/99) arrives
+    //    DURING inflight submit freezes once on resolve, then clears on next paused question (110/109) and
+    //    supports null-safe dismissReceiptNotice.
+    const askColdInflight = makeAskApproval('ask-cold-inflight', sid, 4000);
+    let resolveInflight!: (outcome: ResolveApprovalOutcome) => void;
+    const inflightHandler = vi.fn(
+      () => new Promise<ResolveApprovalOutcome>((resolve) => { resolveInflight = resolve; }),
+    );
+    const { result: rCold2, rerender: rerenderCold2, unmount: unmountCold2 } = renderHook(
+      ({ approvals, lastSeq, snapCount, endReason, isZeroBased }) =>
+        useAskUserUiState(sid, approvals, new Set(), 0, 'en', inflightHandler, {
+          lastSeq,
+          snapshotEventCount: snapCount,
+          lastTurnEndReason: endReason,
+          pendingHitlCalls: endReason === 'awaiting_human' ? ['ask-cold-inflight'] : [],
+          isZeroBased,
+        }),
+      {
+        initialProps: {
+          approvals: [askColdInflight] as readonly PendingApprovalDto[],
+          lastSeq: -1,
+          snapCount: undefined as number | undefined,
+          endReason: null as string | null,
+          isZeroBased: false,
+        },
+      },
+    );
+    let inflightPromise!: Promise<ResolveApprovalOutcome | void>;
+    act(() => {
+      inflightPromise = rCold2.current.resolveApproval(askColdInflight, 'answer', 'Cold inflight');
+    });
+    // Initial hydration catches up to event_count=100, lastSeq=99 while submit is still in flight.
+    rerenderCold2({
+      approvals: [askColdInflight],
+      lastSeq: 99,
+      snapCount: 100,
+      endReason: 'awaiting_human',
+      isZeroBased: true,
+    });
+    await act(async () => {
+      resolveInflight({ status: 'submitted', message: askUserCopy('en').received });
+      await inflightPromise;
+    });
+    rerenderCold2({
+      approvals: [],
+      lastSeq: 99,
+      snapCount: 100,
+      endReason: 'awaiting_human',
+      isZeroBased: true,
+    });
+    expect(rCold2.current.receiptNotices).toHaveLength(1);
+    // Moving directly to another awaiting_human pause (110/109, different call ID) clears old receipt.
+    rerenderCold2({
+      approvals: [askColdNext],
+      lastSeq: 109,
+      snapCount: 110,
+      endReason: 'awaiting_human',
+      isZeroBased: true,
+    });
+    expect(rCold2.current.receiptNotices).toEqual([]);
+    // Submitting the subsequent question creates its own receipt, and null-safe dismiss clears it.
+    let nextPromise!: Promise<ResolveApprovalOutcome | void>;
+    act(() => {
+      nextPromise = rCold2.current.resolveApproval(askColdNext, 'answer', 'Second answer');
+    });
+    await act(async () => {
+      resolveInflight({ status: 'submitted', message: askUserCopy('en').received });
+      await nextPromise;
+    });
+    rerenderCold2({
+      approvals: [],
+      lastSeq: 109,
+      snapCount: 110,
+      endReason: 'awaiting_human',
+      isZeroBased: true,
+    });
+    expect(rCold2.current.receiptNotices).toHaveLength(1);
+    act(() => {
+      rCold2.current.dismissReceiptNotice(null as unknown as undefined);
+    });
+    expect(rCold2.current.receiptNotices).toEqual([]);
+    unmountCold2();
   });
 
   it('M16: sibling receipts stay independent across prependOlderEvents, reused call_id drops old receipt, and switch-back reconciles owning session', async () => {

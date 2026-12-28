@@ -38,7 +38,8 @@ interface StoredReceipt {
   readonly text: string;
   readonly atProgressCount: number;
   readonly atMinNextSeq: number;
-  readonly hadSnapshotAtStart: boolean;
+  readonly watermarkAnchored: boolean;
+  readonly isZeroBased: boolean;
   readonly startedWhileAwaitingHuman: boolean;
 }
 
@@ -57,21 +58,39 @@ function snapshotWatermarkMinNextSeq(eventCount: number, isZeroBased: boolean): 
   return isZeroBased ? eventCount : eventCount + 1;
 }
 
+function anchorReceiptWatermark(entry: StoredReceipt, current: ProgressSnapshot): StoredReceipt {
+  if (
+    entry.watermarkAnchored ||
+    !current.hasSnapshot ||
+    current.progressCount <= 0 ||
+    current.endReason !== 'awaiting_human'
+  ) {
+    return entry;
+  }
+  return {
+    ...entry,
+    atProgressCount: current.progressCount,
+    watermarkAnchored: true,
+    isZeroBased: entry.isZeroBased || current.isZeroBased,
+    startedWhileAwaitingHuman: true,
+  };
+}
+
 function isReceiptSuperseded(entry: StoredReceipt, current: ProgressSnapshot): boolean {
   const effectiveMinNextSeq =
-    !entry.hadSnapshotAtStart &&
-    current.hasSnapshot &&
-    current.progressCount > 0 &&
-    current.endReason === 'awaiting_human'
+    entry.watermarkAnchored && entry.atProgressCount > 0
       ? Math.max(
           entry.atMinNextSeq,
-          snapshotWatermarkMinNextSeq(current.progressCount, current.isZeroBased),
+          snapshotWatermarkMinNextSeq(
+            entry.atProgressCount,
+            entry.isZeroBased || current.isZeroBased,
+          ),
         )
       : entry.atMinNextSeq;
   if (current.lastSeq >= effectiveMinNextSeq) return true;
   if (
     current.progressCount > entry.atProgressCount &&
-    (entry.hadSnapshotAtStart || current.endReason !== 'awaiting_human')
+    (entry.watermarkAnchored || current.endReason !== 'awaiting_human')
   ) {
     return true;
   }
@@ -213,19 +232,30 @@ export function useAskUserUiState(
     });
   }, [activeSessionId, inflight, liveAskCallIds, submitKeyFor]);
 
-  // Clear standalone receipts only on genuine post-submit forward progress (crossing
-  // submit-time snapshot watermark) or when a newer instance reuses the same call_id.
+  // Clear standalone receipts on genuine post-submit forward progress (crossing the
+  // submit-time or once-anchored initial hydration watermark) or reused call_id.
   useEffect(() => {
     if (!activeSessionId) return;
     setReceiptsBySession((prev) => {
       const list = prev[activeSessionId];
       if (!list || list.length === 0) return prev;
-      const remaining = list.filter(
-        (entry) =>
-          !isReceiptSuperseded(entry, currentProgress) &&
-          !isReusedCallIdSuperseded(entry, approvals),
-      );
-      if (remaining.length === list.length) return prev;
+      let changed = false;
+      const remaining: StoredReceipt[] = [];
+      for (const entry of list) {
+        const anchored = anchorReceiptWatermark(entry, currentProgress);
+        if (
+          isReceiptSuperseded(anchored, currentProgress) ||
+          isReusedCallIdSuperseded(anchored, approvals)
+        ) {
+          changed = true;
+          continue;
+        }
+        if (anchored !== entry) {
+          changed = true;
+        }
+        remaining.push(anchored);
+      }
+      if (!changed) return prev;
       const next = { ...prev };
       if (remaining.length === 0) {
         delete next[activeSessionId];
@@ -258,12 +288,14 @@ export function useAskUserUiState(
     const list = receiptsBySession[activeSessionId];
     if (!list || list.length === 0) return [];
     return list
-      .filter(
-        (entry) =>
-          !isReceiptSuperseded(entry, currentProgress) &&
-          !isReusedCallIdSuperseded(entry, approvals) &&
-          !visibleApprovals.some((ap) => ap.call_id === entry.callId),
-      )
+      .filter((entry) => {
+        const anchored = anchorReceiptWatermark(entry, currentProgress);
+        return (
+          !isReceiptSuperseded(anchored, currentProgress) &&
+          !isReusedCallIdSuperseded(anchored, approvals) &&
+          !visibleApprovals.some((ap) => ap.call_id === entry.callId)
+        );
+      })
       .map((entry) => ({
         callId: entry.callId,
         createdAtMs: entry.createdAtMs,
@@ -395,12 +427,7 @@ export function useAskUserUiState(
       const startProgress = progressRef.current;
       const atMinNextSeq = !hasProgressArgRef.current
         ? Number.POSITIVE_INFINITY
-        : startProgress.hasSnapshot && startProgress.progressCount > 0
-          ? Math.max(
-              startProgress.lastSeq + 1,
-              snapshotWatermarkMinNextSeq(startProgress.progressCount, startProgress.isZeroBased),
-            )
-          : startProgress.lastSeq + 1;
+        : startProgress.lastSeq + 1;
 
       inflightRef.current.add(submitKey);
       setInflight((prev) => ({ ...prev, [submitKey]: true }));
@@ -411,16 +438,21 @@ export function useAskUserUiState(
         if (isResolveApprovalOutcome(outcome)) {
           if (outcome.status === 'submitted') {
             const receiptText = outcome.message ?? copy.received;
-            const stored: StoredReceipt = {
+            const rawStored: StoredReceipt = {
               sessionId: sid,
               callId: approval.call_id,
               createdAtMs: approval.created_at_ms,
               text: receiptText,
               atProgressCount: startProgress.progressCount,
               atMinNextSeq,
-              hadSnapshotAtStart: startProgress.hasSnapshot,
+              watermarkAnchored: startProgress.hasSnapshot,
+              isZeroBased: startProgress.isZeroBased,
               startedWhileAwaitingHuman: startProgress.endReason === 'awaiting_human',
             };
+            const stored =
+              activeSessionIdRef.current === sid
+                ? anchorReceiptWatermark(rawStored, progressRef.current)
+                : rawStored;
             const alreadySuperseded =
               activeSessionIdRef.current === sid &&
               isReceiptSuperseded(stored, progressRef.current);
