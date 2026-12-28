@@ -1,405 +1,37 @@
+#[path = "dispatch_approval_preservation_fixtures.rs"]
+mod fixtures;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use agistack_adapters_mem::InMemorySessionPersistence;
-use agistack_core::agent::loop_driver::{ModelStepOutput, SurfaceModelPort};
 use agistack_core::agent::projections::fold_session_inbox;
 use agistack_core::agent::session::{
-    ContentBlock, DerivedModelMessage, EpochHeader, InboxTarget, MessageSource, QueuedInput,
-    SessionEventEnvelope, SessionEventPayload as Event, SessionHeader, SessionLog,
-    SessionMetaUpdate, SessionPersistencePort, StopReason, SurfaceOp, ToolErrorInfo, TurnEndReason,
+    InboxTarget, MessageSource, QueuedInput, SessionEventPayload as Event, SessionPersistencePort,
+    TurnEndReason,
 };
-use agistack_core::agent::session_lease::{SessionLeasePort, SessionLeaseToken};
-use agistack_core::ports::{CoreError, CoreResult};
-use agistack_runtime::{HostEventBus, HostModelMetadata};
-use async_trait::async_trait;
+use agistack_runtime::HostEventBus;
 use serde_json::json;
 use tokio::sync::{mpsc, Mutex};
 
-use super::{
-    TurnDispatchError,
-    TurnFailureClass::{OutcomeUnknown, PreExecutionRejected},
-};
-use crate::attachments::{AttachmentMeta, AttachmentStorePort};
-use crate::guards::PendingApproval;
+use super::TurnFailureClass::OutcomeUnknown;
 use crate::runtime::approval_broker::without_inline_approval;
 use crate::runtime::approval_broker::ApprovalDecision::{Answer, ApproveOnce};
-use crate::runtime::checkpoint::{InputFence, ResumeCheckpoint};
-use crate::runtime::turn_executor::TurnInput;
-use crate::runtime_types::HarnessConfig;
+use crate::runtime::checkpoint::ResumeCheckpoint;
 use crate::session_actor::HarnessRuntime;
-
-static FOLLOW_UP: crate::runtime::FollowUp = crate::runtime::FollowUp {
-    turn: 1,
-    expires_at_ms: u64::MAX,
-    require_success: true,
-    rewrite: false,
-    parent: None,
-};
-
-fn text(value: &str) -> Vec<ContentBlock> {
-    vec![ContentBlock::Text { text: value.into() }]
-}
-
-struct CountingModel(Arc<AtomicUsize>, bool);
-
-#[async_trait]
-impl SurfaceModelPort for CountingModel {
-    async fn generate_step(
-        &self,
-        _: &EpochHeader,
-        _: &[DerivedModelMessage],
-    ) -> CoreResult<ModelStepOutput> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        if self.1 {
-            // The same text as the admission gate cannot prove rejection inside the driver.
-            return Err(CoreError::Tool(
-                "MODEL_UNAVAILABLE: no authorized model provider".into(),
-            ));
-        }
-        Ok(ModelStepOutput {
-            content: text("ok"),
-            tool_calls: vec![],
-            stream: vec![],
-            usage: None,
-            stop_reason: Some(StopReason::EndTurn),
-            resolved_route: None,
-        })
-    }
-}
-
-struct BarrierDenyLease {
-    entered_tx: mpsc::UnboundedSender<()>,
-    release_rx: Mutex<mpsc::UnboundedReceiver<()>>,
-}
-
-#[async_trait]
-impl SessionLeasePort for BarrierDenyLease {
-    async fn acquire_session_lease(
-        &self,
-        _: &str,
-        _: Option<&str>,
-        _: &str,
-        _: i64,
-        _: i64,
-    ) -> CoreResult<Option<SessionLeaseToken>> {
-        let _ = self.entered_tx.send(());
-        let _ = self.release_rx.lock().await.recv().await;
-        Ok(None)
-    }
-    async fn renew_session_lease(
-        &self,
-        _: &str,
-        _: Option<&str>,
-        _: &str,
-        _: i64,
-        _: i64,
-        _: i64,
-    ) -> CoreResult<Option<SessionLeaseToken>> {
-        Ok(None)
-    }
-    async fn release_session_lease(
-        &self,
-        _: &str,
-        _: Option<&str>,
-        _: &str,
-        _: i64,
-    ) -> CoreResult<bool> {
-        Ok(true)
-    }
-    async fn append_events_with_lease(
-        &self,
-        _: &str,
-        _: Option<&str>,
-        _: &SessionLeaseToken,
-        _: i64,
-        _: &[SessionEventEnvelope],
-    ) -> CoreResult<()> {
-        Ok(())
-    }
-}
-
-struct FailingAttachments;
-impl AttachmentStorePort for FailingAttachments {
-    fn save_bytes(&self, _: &str, _: &str, _: &str, _: &[u8]) -> CoreResult<AttachmentMeta> {
-        Err(CoreError::Storage("attachment write error".into()))
-    }
-    fn get_meta(&self, _: &str) -> CoreResult<Option<AttachmentMeta>> {
-        Ok(None)
-    }
-    fn read_bytes(&self, _: &str) -> CoreResult<Option<(AttachmentMeta, Vec<u8>)>> {
-        Err(CoreError::Storage("synthetic attachment read error".into()))
-    }
-    fn list_for_session(&self, _: &str) -> CoreResult<Vec<AttachmentMeta>> {
-        Ok(vec![])
-    }
-    fn exists_for_session(&self, _: &str, _: &str) -> CoreResult<bool> {
-        Ok(false)
-    }
-}
-
-struct FailMetaPersistence {
-    inner: Arc<InMemorySessionPersistence>,
-    fail_meta: AtomicBool,
-    probe: std::sync::Mutex<Option<Arc<super::SessionSlot>>>,
-}
-
-#[async_trait]
-impl SessionPersistencePort for FailMetaPersistence {
-    async fn read_header(&self, sid: &str) -> CoreResult<Option<SessionHeader>> {
-        self.inner.read_header(sid).await
-    }
-    async fn write_header(&self, h: &SessionHeader) -> CoreResult<()> {
-        self.inner.write_header(h).await
-    }
-    async fn append_events(&self, sid: &str, ev: &[SessionEventEnvelope]) -> CoreResult<()> {
-        self.inner.append_events(sid, ev).await
-    }
-    async fn load_events(&self, sid: &str) -> CoreResult<Vec<SessionEventEnvelope>> {
-        if let Some(slot) = self.probe.lock().unwrap().take() {
-            let policy = slot.active_spawn_policy.lock().unwrap().unwrap();
-            assert!(!policy.can_spawn);
-            assert_eq!((policy.current_depth, policy.max_spawn_depth), (0, 1));
-        }
-        self.inner.load_events(sid).await
-    }
-    async fn list_session_ids(&self) -> CoreResult<Vec<String>> {
-        self.inner.list_session_ids().await
-    }
-    async fn update_session_meta_for_tenant(
-        &self,
-        sid: &str,
-        t: &str,
-        u: &SessionMetaUpdate,
-        ms: u64,
-    ) -> CoreResult<bool> {
-        let updated = self
-            .inner
-            .update_session_meta_for_tenant(sid, t, u, ms)
-            .await?;
-        if self.fail_meta.load(Ordering::SeqCst) {
-            return Err(CoreError::Storage("synthetic metadata error".into()));
-        }
-        Ok(updated)
-    }
-}
-
-fn mk_appr(sid: &str, call_id: &str, kind: &str, created_at_ms: i64) -> PendingApproval {
-    let tool = if kind == "ask_user" {
-        kind
-    } else {
-        "shell_exec"
-    };
-    PendingApproval {
-        call_id: call_id.into(),
-        session_id: sid.into(),
-        tool_name: tool.into(),
-        kind: kind.into(),
-        reason: format!("confirm {call_id}"),
-        raw_arguments: format!(r#"{{"cmd":"echo {call_id}"}}"#),
-        options: vec!["approve_once".into(), "deny".into()],
-        created_at_ms,
-    }
-}
-
-fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
-}
-
-fn base_cfg(ttl_ms: u64) -> HarnessConfig {
-    HarnessConfig {
-        use_llm_compaction_summarizer: false,
-        approval_ttl_ms: ttl_ms,
-        ..HarnessConfig::default()
-    }
-}
-
-fn send_req<'a>(
-    sid: &'a str,
-    tenant: &'a str,
-    prompt: &'a str,
-    atts: &'a [String],
-    op: Option<InputFence<'a>>,
-) -> TurnInput<'a> {
-    TurnInput {
-        session_id: sid,
-        expected_tenant: Some(tenant),
-        prompt,
-        operation: op,
-        resume: None,
-        enqueue_user_prompt: true,
-        preset_id: None,
-        attachment_ids: atts,
-        depth: 0,
-        source: MessageSource::User,
-        allowed_tools_override: None,
-        max_steps_override: None,
-    }
-}
-
-fn mk_fence<'a>(attempt: &'a str, msg_id: &'a str, created_ms: u64) -> InputFence<'a> {
-    InputFence {
-        answer_only: false,
-        follow_up: None,
-        operation_attempt: Some(attempt),
-        sender: None,
-        admission: None,
-        message_id: msg_id,
-        session_created_at_ms: created_ms,
-        authorized: &|| true,
-    }
-}
-
-async fn send_err(rt: &HarnessRuntime, sid: &str, t: &str, p: &str) -> TurnDispatchError {
-    rejected(rt, send_req(sid, t, p, &[], None)).await
-}
-
-fn assert_unknown(err: TurnDispatchError, needle: &str) {
-    assert_eq!(err.1, OutcomeUnknown);
-    assert!(err.0.to_string().contains(needle), "unexpected: {}", err.0);
-}
-
-fn assert_pre_exec(err: TurnDispatchError, needle: &str) {
-    assert_eq!(err.1, PreExecutionRejected);
-    assert!(err.0.to_string().contains(needle), "unexpected: {}", err.0);
-}
-
-async fn mk_session(rt: &HarnessRuntime, sid: &str, tenant: &str) {
-    rt.create_session_header_for_tenant(sid, tenant, None, None, None)
-        .await
-        .unwrap();
-}
-
-fn mk_mem_rt(
-    store: &Arc<InMemorySessionPersistence>,
-    calls: &Arc<AtomicUsize>,
-    ttl_ms: u64,
-) -> HarnessRuntime {
-    HarnessRuntime::new(
-        base_cfg(ttl_ms),
-        store.clone(),
-        Arc::new(CountingModel(Arc::clone(calls), false)),
-    )
-}
-
-fn mk_stream_rt(
-    store: &Arc<InMemorySessionPersistence>,
-    calls: &Arc<AtomicUsize>,
-    ready: &Arc<AtomicBool>,
-    bus: Option<HostEventBus>,
-) -> Arc<HarnessRuntime> {
-    let model: Arc<dyn SurfaceModelPort> = Arc::new(CountingModel(Arc::clone(calls), false));
-    let mut rt = HarnessRuntime::new(base_cfg(60_000), store.clone(), model.clone())
-        .with_model_stream({
-            let ready = Arc::clone(ready);
-            move || {
-                ready.load(Ordering::SeqCst).then(|| {
-                    (
-                        HostModelMetadata {
-                            owner_plugin: "test-model".into(),
-                            provider: "local".into(),
-                            model: "test".into(),
-                            llm_intelligence: false,
-                            context_limit: Some(32_000),
-                        },
-                        Arc::clone(&model),
-                    )
-                })
-            }
-        });
-    if let Some(b) = bus {
-        rt = rt.with_event_bus(b);
-    }
-    rt.with_attachments(Arc::new(FailingAttachments)).into_arc()
-}
-
-fn assert_staged(rt: &HarnessRuntime, expected: &PendingApproval) {
-    let ledger = &rt.approvals;
-    let (sid, id) = (&expected.session_id, &expected.call_id);
-    assert_eq!(ledger.call_presence(sid, id), (false, true, false));
-    // Promote the original staged value after all rejection checks, without re-recording it.
-    let _rx = ledger.activate_staged_and_register_waiter(sid, id, "tenant-a", &expected.tool_name);
-    assert!(ledger.list_pending(sid).contains(expected));
-    ledger.remove_waiter(sid, id);
-}
-
-async fn rejected(rt: &HarnessRuntime, req: TurnInput<'_>) -> TurnDispatchError {
-    rt.send_message_at_depth_classified(req).await.unwrap_err()
-}
-
-async fn seed_awaiting_human(store: &InMemorySessionPersistence, sid: &str, ts: u64) {
-    let mut log = SessionLog::new(sid);
-    let mut push = |payload, op| {
-        log.append(payload, ts, op, vec![], "harness-v2", false)
-            .unwrap();
-    };
-    push(Event::TurnStart { turn: 1 }, None);
-    push(
-        Event::UserMessage {
-            message_id: "seed-msg-1".into(),
-            source: MessageSource::User,
-            content: text("seed"),
-        },
-        Some(SurfaceOp::Append),
-    );
-    push(
-        Event::ToolCall {
-            turn: 1,
-            step: 1,
-            call_id: "call-durable".into(),
-            name: "shell_exec".into(),
-            raw_arguments: r#"{"cmd":"ls"}"#.into(),
-        },
-        None,
-    );
-    push(
-        Event::ToolResult {
-            turn: 1,
-            step: 1,
-            call_id: "call-durable".into(),
-            is_error: true,
-            content: text("awaiting approval"),
-            error: Some(ToolErrorInfo {
-                effect: None,
-                name: "shell_exec".into(),
-                code: "APPROVAL_REQUIRED".into(),
-                reason: Some("confirm durable shell".into()),
-            }),
-            meta: None,
-        },
-        Some(SurfaceOp::Append),
-    );
-    push(
-        Event::PluginCustom {
-            plugin_id: agistack_agent_runtime_contracts::AGENT_RUNTIME_PLUGIN_ID.into(),
-            event_type: "supervisor.review.v1".into(),
-            payload: json!({ "turn": 1, "decision": "paused" }),
-        },
-        None,
-    );
-    push(
-        Event::TurnEnd {
-            turn: 1,
-            reason: TurnEndReason::AwaitingHuman,
-        },
-        None,
-    );
-    store.append_events(sid, log.events()).await.unwrap();
-}
+use fixtures::*;
 
 #[tokio::test]
 async fn a1_rejected_input_preserves_all_approval_carriers_and_grants() {
-    let store = Arc::new(InMemorySessionPersistence::new());
-    let calls = Arc::new(AtomicUsize::new(0));
-    let ready = Arc::new(AtomicBool::new(false));
-    let bus = HostEventBus::new();
+    let (store, calls) = (
+        Arc::new(InMemorySessionPersistence::new()),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let (ready, bus) = (Arc::new(AtomicBool::new(false)), HostEventBus::new());
     let rt = mk_stream_rt(&store, &calls, &ready, Some(bus.clone()));
-
-    let ledger = &rt.approvals;
-    let sid = "s-stage0-a1";
-    mk_session(&rt, sid, "tenant-a").await;
-    let hdr_ms = store.read_header(sid).await.unwrap().unwrap().created_at_ms;
+    let (ledger, sid) = (&rt.approvals, "s-stage0-a1");
+    let hdr_ms = mk_session_ms(&rt, &store, sid, "tenant-a").await;
     let ts = now_ms();
     seed_awaiting_human(&store, sid, ts as u64).await;
     let hydrated = rt.hydrate_pending_approvals(sid).await;
@@ -634,34 +266,41 @@ async fn a3_policy_precedes_load_and_uncertain_failures_stay_unknown() {
 #[tokio::test]
 async fn a4_independent_queue_commits_and_delivers_once_after_rejection() {
     let store = Arc::new(InMemorySessionPersistence::new());
-    let calls = Arc::new(AtomicUsize::new(0));
-    let ready = Arc::new(AtomicBool::new(false));
+    let (calls, ready) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
     let rt = mk_stream_rt(&store, &calls, &ready, None);
+    let q_msg = |id: &str, body: &str| QueuedInput {
+        message_id: id.into(),
+        content: text(body),
+        source: MessageSource::User,
+    };
     let sid = "s-queue-nonfreeze";
     mk_session(&rt, sid, "t1").await;
     let created = store.read_header(sid).await.unwrap().unwrap().created_at_ms;
     let expected = mk_appr(sid, "call-q", "tool_approval", now_ms());
     rt.approvals.record_pending(expected.clone());
     let slot = rt.actors.slot_for(sid).await;
-    let queued = QueuedInput {
-        message_id: "legit-queued-msg".into(),
-        content: text("queued note"),
-        source: MessageSource::User,
-    };
+    let queued = q_msg("legit-queued-msg", "queued note");
     let seq = slot
         .inbox
         .push(InboxTarget::NextTurn, queued.clone(), Some("t1".into()));
     let fence = mk_fence("att-rej", "rejected-send-msg", created);
-    let req = send_req(sid, "t1", "rejected", &[], Some(fence));
-    assert_pre_exec(rejected(&rt, req).await, "MODEL_UNAVAILABLE");
+    assert_pre_exec(
+        rejected(&rt, send_req(sid, "t1", "rejected", &[], Some(fence))).await,
+        "MODEL_UNAVAILABLE",
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(rt.approvals.list_pending(sid), vec![expected]);
     assert!(slot
         .inbox
         .is_seq_committed_for_lane("t1", InboxTarget::NextTurn, seq));
     let log = rt.load_session(sid).await.unwrap();
-    let snapshot = fold_session_inbox(&log).unwrap();
-    assert_eq!(snapshot.next_turn, std::slice::from_ref(&queued));
+    assert_eq!(
+        fold_session_inbox(&log).unwrap().next_turn,
+        std::slice::from_ref(&queued)
+    );
     assert!(!log.events().iter().any(|e| matches!(
         e.payload,
         Event::TurnStart { .. } | Event::UserMessage { .. }
@@ -673,16 +312,14 @@ async fn a4_independent_queue_commits_and_delivers_once_after_rejection() {
         .await
         .unwrap();
     assert_eq!(ok.reason, TurnEndReason::Completed);
-    assert!(rt.approvals.list_pending(sid).is_empty());
-    assert!(rt.approvals.allows_resume(sid));
+    assert!(rt.approvals.list_pending(sid).is_empty() && rt.approvals.allows_resume(sid));
     // Each turn claims one ordinary input. Finish the second without another enqueue.
     let mut drain = send_req(sid, "t1", "", &[], None);
     drain.enqueue_user_prompt = false;
     rt.send_message_at_depth(drain).await.unwrap();
     let log = rt.load_session(sid).await.unwrap();
     assert_eq!(fold_session_inbox(&log).unwrap(), Default::default());
-    let mut inserted = vec![];
-    let mut delivered = vec![];
+    let (mut inserted, mut delivered) = (vec![], vec![]);
     for event in log.events() {
         match &event.payload {
             Event::InboxSpliced {
@@ -701,13 +338,44 @@ async fn a4_independent_queue_commits_and_delivers_once_after_rejection() {
             _ => {}
         }
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!((calls.load(Ordering::SeqCst), delivered.len()), (2, 2));
     assert_eq!(inserted, delivered);
-    assert_eq!(delivered.len(), 2);
     assert_eq!(delivered[0], queued);
     assert_ne!(delivered[1].message_id, "rejected-send-msg");
-    assert_eq!(delivered[1].source, MessageSource::User);
-    assert_eq!(delivered[1].content, text("admitted"));
+    assert_eq!(
+        (&delivered[1].source, &delivered[1].content),
+        (&MessageSource::User, &text("admitted"))
+    );
+
+    // NextStep steer queued during a pre-execution rejection must commit durably without spawning
+    // an idle wakeup turn that clears preserved pending approvals.
+    let sid_step = "s-queue-nextstep";
+    let created_step = mk_session_ms(&rt, &store, sid_step, "t1").await;
+    let step_appr = mk_appr(sid_step, "call-step", "tool_approval", now_ms());
+    rt.approvals.record_pending(step_appr.clone());
+    let step_slot = rt.actors.slot_for(sid_step).await;
+    let step_input = q_msg("legit-nextstep-msg", "steer note");
+    let step_seq =
+        step_slot
+            .inbox
+            .push(InboxTarget::NextStep, step_input.clone(), Some("t1".into()));
+    let sf = mk_fence("att-step", "rej-step-msg", created_step);
+    assert_pre_exec(
+        rejected(&rt, send_req(sid_step, "t1", "rej-step", &[], Some(sf))).await,
+        "MODEL_UNAVAILABLE",
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(rt.approvals.list_pending(sid_step), vec![step_appr]);
+    assert!(step_slot
+        .inbox
+        .is_seq_committed_for_lane("t1", InboxTarget::NextStep, step_seq));
+    assert_eq!(
+        fold_session_inbox(&rt.load_session(sid_step).await.unwrap())
+            .unwrap()
+            .next_step,
+        vec![step_input]
+    );
 }
 
 #[tokio::test]
@@ -724,14 +392,18 @@ async fn a5_resolver_waits_without_deadlock_across_rejection() {
         .with_session_leases(lease)
         .into_arc();
     let sid = "s-concurrent-resolve";
-    mk_session(&rt, sid, "t1").await;
+    let created = mk_session_ms(&rt, &store, sid, "t1").await;
     let pending = mk_appr(sid, "call-race", "ask_user", now_ms());
     rt.approvals.record_pending(pending.clone());
     let busy = "currently leased by another writer";
     tokio::time::timeout(Duration::from_secs(3), async {
-        let created = store.read_header(sid).await.unwrap().unwrap().created_at_ms;
-        let fence = mk_fence("att", "msg", created);
-        let req = send_req(sid, "t1", "contended", &[], Some(fence));
+        let req = send_req(
+            sid,
+            "t1",
+            "contended",
+            &[],
+            Some(mk_fence("att", "msg", created)),
+        );
         let mut send = Box::pin(rejected(&rt, req));
         assert!(futures::poll!(&mut send).is_pending());
         entered_rx.recv().await.unwrap();
@@ -763,11 +435,8 @@ async fn a6_cross_tenant_send_and_resolution_fail_closed() {
     let store = Arc::new(InMemorySessionPersistence::new());
     let calls = Arc::new(AtomicUsize::new(0));
     let rt = mk_mem_rt(&store, &calls, 60_000).into_arc();
-
-    let ledger = &rt.approvals;
-    let sid = "s-tenant-iso";
+    let (ledger, sid, ts) = (&rt.approvals, "s-tenant-iso", now_ms());
     mk_session(&rt, sid, "tenant-a").await;
-    let ts = now_ms();
     let pending_a = mk_appr(sid, "call-a-pending", "tool_approval", ts);
     ledger.record_pending(pending_a.clone());
     ledger.mark_inline_broker_attached();
@@ -781,13 +450,11 @@ async fn a6_cross_tenant_send_and_resolution_fail_closed() {
         "tenant ownership changed",
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-
-    let res_err = rt
+    let err = rt
         .resolve_approval_for_tenant(sid, "tenant-b", "call-a-pending", ApproveOnce)
         .await
         .unwrap_err();
-    assert!(res_err.to_string().contains("tenant ownership changed"));
-
+    assert!(err.to_string().contains("tenant ownership changed"));
     assert!(!ledger.allows_resume(sid));
     assert_eq!(ledger.list_pending(sid), vec![pending_a]);
     assert_eq!(

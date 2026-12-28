@@ -2,8 +2,7 @@
 //! on `HarnessRuntime`. Live steering, Dekker inbox flush, idle wakeup, and
 //! startup durable-inbox recovery live in [`super::steer_inbox`].
 
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 
 use agistack_core::agent::loop_driver::{LoopCancellation, LoopTurnResult};
 use agistack_core::agent::session::{MessageSource, TurnEndReason};
@@ -11,9 +10,7 @@ use agistack_core::agent::subagent::SubagentRecordSummary;
 use agistack_core::ports::{CoreError, CoreResult};
 
 use crate::runtime::actor_registry::{ActiveTurnGuard, SessionSlot, SlotLockGuard};
-use crate::runtime::approval_broker::ApprovalDecision;
-use crate::runtime::turn_executor::TurnInput;
-use crate::runtime::HarnessRuntime;
+use crate::runtime::{approval_broker::ApprovalDecision, turn_executor::TurnInput, HarnessRuntime};
 use crate::session_ops::normalize_tenant_id;
 use crate::subagent_tools::{SubagentSpawnOutcome, SubagentSpawnRequest};
 
@@ -591,8 +588,7 @@ impl HarnessRuntime {
         turn_guard: SlotLockGuard,
         cancel_override: Option<LoopCancellation>,
     ) -> DispatchResult<LoopTurnResult> {
-        let session_id = req.session_id;
-        let expected_tenant = req.expected_tenant;
+        let (session_id, expected_tenant) = (req.session_id, req.expected_tenant);
         let (result, post_turn_next_step, resolved_tenant, was_cancelled) = self
             .run_turn_on_locked_slot(req, Arc::clone(&slot), cancel_override)
             .await?;
@@ -604,6 +600,11 @@ impl HarnessRuntime {
             && !was_cancelled
             && !slot.is_deleted()
             && !slot.has_pending_delete_for_tenant(&resolved_tenant)
+            && self.approvals.allows_resume(session_id)
+            && self
+                .list_pending_approvals_durable(session_id)
+                .await
+                .is_empty()
         {
             self.schedule_idle_wakeup(&slot, session_id, expected_tenant.map(normalize_tenant_id));
         }
@@ -619,8 +620,7 @@ impl HarnessRuntime {
         slot: Arc<SessionSlot>,
         cancel_override: Option<LoopCancellation>,
     ) -> CoreResult<SlotTurnOut> {
-        let session_id = req.session_id;
-        let expected_tenant = req.expected_tenant;
+        let (session_id, expected_tenant) = (req.session_id, req.expected_tenant);
         let deleted = || CoreError::Storage(format!("session '{session_id}' was deleted"));
         let resolved_tenant = if let Some(expected) = expected_tenant {
             let norm = normalize_tenant_id(expected);
@@ -689,18 +689,14 @@ impl HarnessRuntime {
             Err(err) => (Err(err), false),
         };
         if slot.inbox.has_items_for_tenant(Some(&resolved_tenant)) {
-            if let Ok(ns) = self
-                .flush_inbox_while_locked(
-                    &slot,
-                    session_id,
-                    expected_tenant,
-                    &resolved_tenant,
-                    None,
-                )
-                .await
-            {
-                post_turn_next_step |= ns;
-            }
+            let flush = self.flush_inbox_while_locked(
+                &slot,
+                session_id,
+                expected_tenant,
+                &resolved_tenant,
+                None,
+            );
+            post_turn_next_step |= flush.await.unwrap_or(false);
         }
         Ok((result, post_turn_next_step, resolved_tenant, was_cancelled))
     }
