@@ -394,6 +394,7 @@ impl DesktopControlPort {
                 "desktop_surface_bridge_disconnected",
             ));
         }
+        let conn_epoch = self.bridge.disconnect_epoch();
 
         // Arm cancel-safety guard BEFORE awaiting bridge RPC so dropping the
         // future mid-flight releases ownership and silences Electron playback.
@@ -439,6 +440,20 @@ impl DesktopControlPort {
                 return Ok(DesktopAudioResponse::err("audio_playback_bridge_timeout"));
             }
         };
+
+        // If the bridge session dropped before we finalized this RPC response, invalidate
+        // session-bound playback state instead of retaining ownership across reconnect.
+        let cur_conn_epoch = self.bridge.disconnect_epoch();
+        if cur_conn_epoch != conn_epoch {
+            self.audio.sync_bridge_disconnect_epoch(cur_conn_epoch);
+            pending_guard.disarm();
+            return Ok(DesktopAudioResponse::ok(json!({
+                "accepted": false,
+                "stopped": true,
+                "sample_rate_hz": sample_rate_hz,
+                "channels": channels,
+            })));
+        }
 
         // Defense-in-depth: if an Approval Window opened while capture.audio_play was in flight,
         // stop speaker playback immediately and report consent suppression.

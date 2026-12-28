@@ -158,3 +158,276 @@ fn older_generation_drain_does_not_release_newer_accepted_generation() {
     })));
     assert!(!hub.is_playback_active());
 }
+
+#[tokio::test]
+async fn bridge_disconnect_clears_playback_owner_and_closes_mic_stream_across_reconnect() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use agistack_runtime::{
+        DesktopAudioOpenRequest, DesktopAudioRequest, PrincipalContext, ScopedDesktopPort,
+    };
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use base64::Engine as _;
+    use futures::{SinkExt, StreamExt};
+    use serde_json::Value;
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use crate::arbiter::DesktopHardwareArbiter;
+    use crate::bridge_client::{SurfaceBridgeClient, SurfaceBridgeTransport};
+    use crate::driver_fake::FakeDesktopDriver;
+    use crate::port::DesktopControlPort;
+
+    let token = "disconnect-audio-token".to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_num = listener.local_addr().unwrap().port();
+    let drop_session_1 = Arc::new(Notify::new());
+    let drop_for_server = Arc::clone(&drop_session_1);
+    let allow_session_2 = Arc::new(Notify::new());
+    let allow_for_server = Arc::clone(&allow_session_2);
+
+    let server_task = tokio::spawn(async move {
+        // Session 1: accept audio_start + audio_play, then close socket abruptly without
+        // sending epoch.bump or capture.audio_playback_drained.
+        let (s1, _) = listener.accept().await.unwrap();
+        let mut ws1 = tokio_tungstenite::accept_async(s1).await.unwrap();
+        let mut handled_rpcs = 0usize;
+        while handled_rpcs < 2 {
+            let Some(Ok(Message::Text(text))) = ws1.next().await else {
+                break;
+            };
+            let rpc: Value = serde_json::from_str(&text).unwrap();
+            let method = rpc["method"].as_str().unwrap_or_default();
+            let result = match method {
+                "capture.audio_start" => json!({ "started": true }),
+                "capture.audio_play" => json!({ "accepted": true, "generation": 1 }),
+                _ => json!({ "ok": true }),
+            };
+            let reply = json!({ "jsonrpc": "2.0", "id": rpc["id"], "result": result });
+            ws1.send(Message::Text(reply.to_string())).await.unwrap();
+            handled_rpcs += 1;
+        }
+        drop_for_server.notified().await;
+        let _ = ws1.close(None).await;
+        drop(ws1);
+
+        allow_for_server.notified().await;
+
+        // Session 2: accept reconnect and reply to scope_b's audio_play + audio_start.
+        let (s2, _) = listener.accept().await.unwrap();
+        let mut ws2 = tokio_tungstenite::accept_async(s2).await.unwrap();
+        while let Some(Ok(Message::Text(text))) = ws2.next().await {
+            let rpc: Value = serde_json::from_str(&text).unwrap();
+            let method = rpc["method"].as_str().unwrap_or_default();
+            let result = match method {
+                "capture.audio_play" => json!({ "accepted": true, "generation": 1 }),
+                "capture.audio_start" => json!({ "started": true }),
+                _ => json!({ "ok": true }),
+            };
+            let reply = json!({ "jsonrpc": "2.0", "id": rpc["id"], "result": result });
+            if ws2.send(Message::Text(reply.to_string())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let arbiter = Arc::new(DesktopHardwareArbiter::new());
+    let consent = Arc::new(ConsentTokenRegistry::new());
+    let driver = Arc::new(FakeDesktopDriver::default());
+    let bridge = SurfaceBridgeClient::connect(port_num, token, Arc::clone(&arbiter))
+        .await
+        .unwrap();
+    let bridge_trait: Arc<dyn SurfaceBridgeTransport> = bridge.clone();
+    let port = DesktopControlPort::new(arbiter, consent, driver, bridge_trait);
+    let principal = PrincipalContext::local_desktop();
+    let scope_a = scope("agistack.opensky", 1, 1);
+    let scope_b = scope("agistack.other", 1, 1);
+    let pcm_b64 = BASE64_STANDARD.encode([1u8, 0, 2, 0, 3, 0, 4, 0]);
+
+    // 1. Open mic stream and start playback for scope_a on session 1.
+    let mut stream_a = port
+        .open_audio_stream(
+            &principal,
+            scope_a.clone(),
+            DesktopAudioOpenRequest {
+                sample_rate_hz: 16_000,
+                channels: 1,
+                frame_ms: 20,
+            },
+        )
+        .await
+        .unwrap();
+    let play_a = port
+        .audio_call(
+            &principal,
+            scope_a.clone(),
+            DesktopAudioRequest::PlayPcm {
+                sample_rate_hz: 24_000,
+                channels: 1,
+                pcm_le_base64: pcm_b64.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        play_a.ok,
+        "session 1 playback must succeed: {:?}",
+        play_a.error
+    );
+
+    let devices_before = port
+        .audio_call(
+            &principal,
+            scope_a.clone(),
+            DesktopAudioRequest::QueryDevices,
+        )
+        .await
+        .unwrap();
+    assert_eq!(devices_before.data["active_streams"], 1);
+    assert_eq!(devices_before.data["playback_active"], true);
+
+    // 2. Drop session 1 abruptly on the Electron bridge side.
+    drop_session_1.notify_one();
+
+    // Active mic stream channel must close promptly on disconnect.
+    let next = tokio::time::timeout(Duration::from_secs(2), stream_a.next_frame())
+        .await
+        .expect("mic stream must close promptly when bridge disconnects");
+    assert!(
+        next.is_none(),
+        "mic stream must return None after bridge disconnect"
+    );
+
+    // Wait briefly for pump state update, then assert host cleared audio ownership.
+    let mut cleared = false;
+    for _ in 0..40 {
+        let devices = port
+            .audio_call(
+                &principal,
+                scope_a.clone(),
+                DesktopAudioRequest::QueryDevices,
+            )
+            .await
+            .unwrap();
+        if devices.data["active_streams"] == 0 && devices.data["playback_active"] == false {
+            cleared = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        cleared,
+        "bridge disconnect must clear both playback_active and active_streams"
+    );
+
+    // 3. Reconnect session 2; another plugin must be able to claim playback and mic capture.
+    allow_session_2.notify_one();
+    for _ in 0..80 {
+        if bridge.is_connected() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(bridge.is_connected(), "bridge must reconnect to session 2");
+
+    let play_b = port
+        .audio_call(
+            &principal,
+            scope_b.clone(),
+            DesktopAudioRequest::PlayPcm {
+                sample_rate_hz: 24_000,
+                channels: 1,
+                pcm_le_base64: pcm_b64,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        play_b.ok,
+        "another plugin must claim playback after bridge reconnect: {:?}",
+        play_b.error
+    );
+
+    let mut stream_b = port
+        .open_audio_stream(
+            &principal,
+            scope_b,
+            DesktopAudioOpenRequest {
+                sample_rate_hz: 16_000,
+                channels: 1,
+                frame_ms: 20,
+            },
+        )
+        .await
+        .expect("another plugin must open mic capture after bridge reconnect");
+    stream_b.close().await.unwrap();
+
+    bridge.shutdown().await;
+    server_task.abort();
+}
+
+#[test]
+fn stale_disconnect_notification_does_not_clobber_reconnected_owner() {
+    use crate::bridge_client::{SurfaceBridgeNotification, BRIDGE_DISCONNECTED_METHOD};
+
+    let hub = AudioStreamHub::new();
+    let consent = ConsentTokenRegistry::new();
+    let scope_a = scope("agistack.opensky", 1, 1);
+    let scope_b = scope("agistack.other", 1, 1);
+
+    let ClaimPlaybackOutcome::Claimed { epoch } = hub
+        .claim_playback_owner(&scope_a, &consent, consent.audio_mute_epoch())
+        .unwrap()
+    else {
+        panic!("expected claim");
+    };
+    assert_eq!(
+        hub.finish_play_pcm_ok(&scope_a, epoch, Some(1), true),
+        FinishPlayOutcome::Active
+    );
+    assert!(hub.is_playback_active());
+
+    // Fast reconnect synchronizes disconnect_epoch = 1 before pump dequeues notification.
+    assert!(hub.sync_bridge_disconnect_epoch(1));
+    assert!(!hub.is_playback_active());
+
+    // New owner claims playback on the reconnected session.
+    let ClaimPlaybackOutcome::Claimed { epoch: epoch_b } = hub
+        .claim_playback_owner(&scope_b, &consent, consent.audio_mute_epoch())
+        .unwrap()
+    else {
+        panic!("expected scope_b claim");
+    };
+    assert_eq!(
+        hub.finish_play_pcm_ok(&scope_b, epoch_b, Some(1), true),
+        FinishPlayOutcome::Active
+    );
+    assert!(hub.is_playback_active());
+
+    // Delayed bridge.disconnected for epoch 1 arrives at the notification pump -> must be a no-op.
+    let notif = SurfaceBridgeNotification {
+        method: BRIDGE_DISCONNECTED_METHOD.to_string(),
+        params: json!({
+            "reason": "desktop surface bridge connection lost",
+            "disconnect_epoch": 1,
+        }),
+    };
+    let _ = hub.handle_bridge_notification(&consent, &notif);
+    assert!(
+        hub.is_playback_active(),
+        "stale disconnect_epoch=1 notification must not clear reconnected scope_b owner"
+    );
+
+    // Subsequent disconnect_epoch = 2 DOES clear scope_b.
+    let notif2 = SurfaceBridgeNotification {
+        method: BRIDGE_DISCONNECTED_METHOD.to_string(),
+        params: json!({
+            "reason": "desktop surface bridge connection lost",
+            "disconnect_epoch": 2,
+        }),
+    };
+    let _ = hub.handle_bridge_notification(&consent, &notif2);
+    assert!(!hub.is_playback_active());
+}

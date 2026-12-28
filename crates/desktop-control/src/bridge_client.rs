@@ -32,6 +32,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use crate::arbiter::DesktopHardwareArbiter;
 
 pub const SURFACE_BRIDGE_PATH: &str = "/api/v1/desktop-surface/ws";
+pub const BRIDGE_DISCONNECTED_METHOD: &str = "bridge.disconnected";
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type PendingMap = HashMap<u64, oneshot::Sender<Result<Value, String>>>;
@@ -68,6 +69,11 @@ pub trait SurfaceBridgeTransport: Send + Sync {
     fn is_connected(&self) -> bool {
         true
     }
+
+    /// Monotonic counter incremented each time an established bridge session disconnects.
+    fn disconnect_epoch(&self) -> u64 {
+        0
+    }
 }
 
 struct BridgeSessionState {
@@ -79,6 +85,7 @@ struct SharedState {
     session: StdMutex<BridgeSessionState>,
     notifications: broadcast::Sender<SurfaceBridgeNotification>,
     arbiter: Arc<DesktopHardwareArbiter>,
+    disconnect_epoch: AtomicU64,
     shutdown: AtomicBool,
     notify_shutdown: Notify,
 }
@@ -133,6 +140,7 @@ impl SurfaceBridgeClient {
             }),
             notifications,
             arbiter,
+            disconnect_epoch: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             notify_shutdown: Notify::new(),
         });
@@ -159,6 +167,7 @@ impl SurfaceBridgeClient {
             }),
             notifications,
             arbiter,
+            disconnect_epoch: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             notify_shutdown: Notify::new(),
         });
@@ -261,6 +270,10 @@ impl SurfaceBridgeTransport for SurfaceBridgeClient {
             .unwrap_or_else(|e| e.into_inner())
             .outbound
             .is_some()
+    }
+
+    fn disconnect_epoch(&self) -> u64 {
+        self.shared.disconnect_epoch.load(Ordering::SeqCst)
     }
 }
 
@@ -428,13 +441,24 @@ fn handle_inbound_frame(raw: &str, shared: &Arc<SharedState>) {
 }
 
 fn clear_session_and_fail_waiters(shared: &Arc<SharedState>, reason: &str) {
-    let drained: Vec<oneshot::Sender<Result<Value, String>>> = {
+    let (had_session, drained): (bool, Vec<oneshot::Sender<Result<Value, String>>>) = {
         let mut session = shared.session.lock().unwrap_or_else(|e| e.into_inner());
-        session.outbound = None;
-        session.waiters.drain().map(|(_, tx)| tx).collect()
+        let had_session = session.outbound.take().is_some();
+        let drained = session.waiters.drain().map(|(_, tx)| tx).collect();
+        (had_session, drained)
     };
     for tx in drained {
         let _ = tx.send(Err(reason.to_string()));
+    }
+    if had_session {
+        let epoch = shared.disconnect_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = shared.notifications.send(SurfaceBridgeNotification {
+            method: BRIDGE_DISCONNECTED_METHOD.to_string(),
+            params: json!({
+                "reason": reason,
+                "disconnect_epoch": epoch,
+            }),
+        });
     }
 }
 

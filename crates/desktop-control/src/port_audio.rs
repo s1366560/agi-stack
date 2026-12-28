@@ -26,7 +26,9 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::bridge_client::{SurfaceBridgeNotification, SurfaceBridgeTransport};
+use crate::bridge_client::{
+    SurfaceBridgeNotification, SurfaceBridgeTransport, BRIDGE_DISCONNECTED_METHOD,
+};
 use crate::consent::ConsentTokenRegistry;
 use crate::port::audio_playback::PlaybackHubState;
 use crate::port::DesktopControlPort;
@@ -68,6 +70,7 @@ pub(crate) struct AudioStreamHub {
     streams: StdMutex<HashMap<String, ActiveAudioEntry>>,
     soft_muted_plugins: StdMutex<HashMap<String, bool>>,
     pub(crate) playback_owner: StdMutex<PlaybackHubState>,
+    disconnect_epoch_gate: StdMutex<u64>,
     pump_task: StdMutex<Option<JoinHandle<()>>>,
 }
 
@@ -96,8 +99,35 @@ impl AudioStreamHub {
             streams: StdMutex::new(HashMap::new()),
             soft_muted_plugins: StdMutex::new(HashMap::new()),
             playback_owner: StdMutex::new(PlaybackHubState::default()),
+            disconnect_epoch_gate: StdMutex::new(0),
             pump_task: StdMutex::new(None),
         }
+    }
+
+    /// Clears all session-bound mic streams and playback ownership after bridge loss.
+    pub(crate) fn clear_all_for_disconnect(&self) {
+        let drained: Vec<ActiveAudioEntry> = {
+            let mut guard = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain().map(|(_, entry)| entry).collect()
+        };
+        drop(drained);
+        let _ = self.take_any_playback_owner();
+    }
+
+    /// Synchronizes host audio state with the bridge's monotonic disconnect epoch.
+    /// Clears session-bound mic streams and playback ownership at most once per
+    /// disconnect epoch so delayed notifications cannot clobber post-reconnect owners.
+    pub(crate) fn sync_bridge_disconnect_epoch(&self, epoch: u64) -> bool {
+        let mut last = self
+            .disconnect_epoch_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if epoch <= *last {
+            return false;
+        }
+        self.clear_all_for_disconnect();
+        *last = epoch;
+        true
     }
 
     pub(crate) fn is_plugin_soft_muted(&self, plugin_id: &str) -> bool {
@@ -346,6 +376,14 @@ impl AudioStreamHub {
                 let _ = self.handle_playback_drained_notification(&notif.params);
                 (Vec::new(), None)
             }
+            BRIDGE_DISCONNECTED_METHOD => {
+                if let Some(epoch) = notif.params.get("disconnect_epoch").and_then(Value::as_u64) {
+                    self.sync_bridge_disconnect_epoch(epoch);
+                } else {
+                    self.clear_all_for_disconnect();
+                }
+                (Vec::new(), None)
+            }
             "epoch.bump" => {
                 let reason = notif.params.get("reason").and_then(Value::as_str);
                 if matches!(
@@ -413,8 +451,16 @@ impl AudioStreamHub {
                             }
                         }
                     }
-                    Err(RecvError::Lagged(_)) => continue,
-                    Err(RecvError::Closed) => break,
+                    Err(RecvError::Lagged(_)) => {
+                        let epoch = bridge.disconnect_epoch();
+                        if !hub.sync_bridge_disconnect_epoch(epoch) && !bridge.is_connected() {
+                            hub.clear_all_for_disconnect();
+                        }
+                    }
+                    Err(RecvError::Closed) => {
+                        hub.clear_all_for_disconnect();
+                        break;
+                    }
                 }
             }
         });
@@ -516,6 +562,8 @@ impl DesktopControlPort {
         request: DesktopAudioRequest,
     ) -> RuntimeResult<DesktopAudioResponse> {
         self.arbiter.register_lease(&scope);
+        self.audio
+            .sync_bridge_disconnect_epoch(self.bridge.disconnect_epoch());
         let soft_muted = self.audio.is_plugin_soft_muted(&scope.plugin_id);
         match request {
             DesktopAudioRequest::QueryMuteState => Ok(DesktopAudioResponse::ok(json!({
@@ -568,6 +616,8 @@ impl DesktopControlPort {
         request: DesktopAudioOpenRequest,
     ) -> RuntimeResult<Box<dyn DesktopAudioStream>> {
         self.arbiter.register_lease(&scope);
+        self.audio
+            .sync_bridge_disconnect_epoch(self.bridge.disconnect_epoch());
         if request.channels != 1 {
             return Err(RuntimeError::Other(
                 "only mono (channels = 1) PCM16 audio capture is supported".into(),
@@ -590,6 +640,7 @@ impl DesktopControlPort {
                 "desktop surface bridge is not connected for audio capture".into(),
             ));
         }
+        let conn_epoch = self.bridge.disconnect_epoch();
 
         // Start bridge notification pump BEFORE opening capture so no initial frame is missed.
         self.audio.ensure_pump(&self.bridge, &self.consent);
@@ -674,6 +725,16 @@ impl DesktopControlPort {
             return Err(RuntimeError::Other(format!(
                 "failed to start hidden capture audio stream: {err}"
             )));
+        }
+
+        let cur_conn_epoch = self.bridge.disconnect_epoch();
+        if cur_conn_epoch != conn_epoch || !self.bridge.is_connected() {
+            self.audio.sync_bridge_disconnect_epoch(cur_conn_epoch);
+            self.audio.remove(&session_id);
+            pending_guard.disarm();
+            return Err(RuntimeError::Other(
+                "desktop surface bridge disconnected while starting audio capture".into(),
+            ));
         }
 
         pending_guard.disarm();
