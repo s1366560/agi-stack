@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261228-agent-runtime-disclosure-title-wrap",
+  "summary": "Wrap long spaceless timeline disclosure titles cleanly without horizontal overflow or visual clipping on narrow viewports",
+  "changes": [
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Replace flex-shrink: 0 on .disclosure-title in timeline.css with shrinkable wrap-anywhere rules and matching nested shimmer wrapping so long spaceless tool names stay legible without clipping down to 320px"
+    }
+  ]
+}
