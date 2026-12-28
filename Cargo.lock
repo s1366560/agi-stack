@@ -78,6 +78,7 @@ dependencies = [
  "agistack-automation-control",
  "agistack-core",
  "agistack-cua-contracts",
+ "agistack-desktop-control",
  "async-trait",
  "getrandom 0.2.17",
  "hmac 0.12.1",
@@ -499,6 +500,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "agistack-desktop-control"
+version = "0.2.0"
+dependencies = [
+ "agistack-runtime",
+ "async-trait",
+ "base64 0.22.1",
+ "futures",
+ "getrandom 0.2.17",
+ "image",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tokio",
+ "tokio-tungstenite 0.24.0",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "agistack-dev-workspace"
 version = "0.3.6"
 dependencies = [
@@ -557,6 +578,7 @@ dependencies = [
  "agistack-cloud-sandbox",
  "agistack-core",
  "agistack-cua-plugin",
+ "agistack-desktop-control",
  "agistack-dev-workspace",
  "agistack-dev-workspace-contracts",
  "agistack-harness",
@@ -642,6 +664,7 @@ dependencies = [
  "agistack-cua-plugin",
  "agistack-deliverables",
  "agistack-deliverables-contracts",
+ "agistack-desktop-control",
  "agistack-dev-workspace",
  "agistack-dev-workspace-contracts",
  "agistack-guest-adapters",
@@ -706,6 +729,7 @@ dependencies = [
  "agistack-core",
  "agistack-net-guard",
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "futures",
  "rustls 0.23.48",

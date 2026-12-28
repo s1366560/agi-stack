@@ -23,7 +23,7 @@ help:
 	@echo "  Add LOCAL_MARKET=1 to make dev or make dev-desktop to use isolated development profiles"
 	@echo "  make plugin-seeds - Build signed default packages in isolated development profiles"
 	@echo "  make headless     - Run a quick headless smoke turn"
-	@echo "  make test         - Run all Rust tests (including ts-rs export) + Web tests"
+	@echo "  make test         - Run all Rust tests (including ts-rs export), Web, Desktop and QuickJS tests"
 	@echo "  make test-scripts-node - Run pure-Node script and governance unit tests without Cargo"
 	@echo "  make test-k8s     - Validate operator CRD parity, Helm chart, examples, and helm lint/template matrix"
 	@echo "  make test-desktop - Run Electron desktop shell and release script tests"
@@ -221,7 +221,7 @@ test-plugin-delivery:
 test-quickjs:
 	pnpm --filter @agistack/plugin-sdk test:quickjs
 
-test: test-rust test-web test-quickjs
+test: test-rust test-web test-desktop test-quickjs
 
 wasm:
 	cargo build -p agistack-plugin-host

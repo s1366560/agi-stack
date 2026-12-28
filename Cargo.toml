@@ -78,6 +78,7 @@ members = [
     "crates/adapters-mem",
     "crates/adapters-browser",
     "crates/adapters-cua",
+    "crates/desktop-control",
     "crates/plugins",
     "crates/api",
     "apps/execd",
