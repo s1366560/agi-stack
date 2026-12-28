@@ -725,5 +725,43 @@ describe('ChatWorkbench ask_user display-state convergence (U1, U2, U3, U6)', ()
     await waitFor(() => expect(screen.getByTestId('approval-card-call_0')).toHaveTextContent('New T2 question'));
     fireEvent.click(screen.getByRole('button', { name: 'T2' }));
     await waitFor(() => expect(screen.queryByTestId('approval-card-call_0')).not.toBeInTheDocument());
+
+    // 6. Round 6 P1-1: same-turn multi-step call_0 reuse (Step 1 settled at seq 1..2, Step 2 pending before seq 3)
+    const sidMultiStep = 'sess-same-turn-multistep';
+    store.hydrateSession(sidMultiStep, [
+      { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+      { seq: 1, timestamp_ms: 11, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'call_0', name: 'bash', raw_arguments: '{"command":"ls"}' } } },
+      { seq: 2, timestamp_ms: 12, event_type: 'tool_result', text: 'ok', payload: { type: 'tool_result', data: { turn: 1, step: 1, call_id: 'call_0', is_error: false, content: [{ kind: 'text', text: 'ok' }] } } },
+    ], makeSnapshot(sidMultiStep, { event_count: 4, current_turn: 1, pending_hitl_calls: ['call_0'], last_turn_end_reason: 'awaiting_human' }));
+    store.setApprovals(sidMultiStep, [{
+      call_id: 'call_0', session_id: sidMultiStep, tool_name: 'bash', kind: 'tool_approval',
+      reason: 'Step 2 pwd', raw_arguments: '{"command":"pwd"}', options: ['approve_once'], created_at_ms: 2000,
+    }]);
+    store.markApprovalResolving(sidMultiStep, 'call_0', 'bash', 'approve_once');
+    // Step 2's own delayed tool_call at seq 3 must NOT supersede Step 2's active resolving
+    store.ingestWireFrame({
+      wire: 'session_event', session_id: sidMultiStep,
+      event: { seq: 3, timestamp_ms: 13, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 2, call_id: 'call_0', name: 'bash', raw_arguments: '{"command":"pwd"}' } } },
+    });
+    expect(useSessionStore.getState().resolvingApprovalsBySession[sidMultiStep]?.['call_0']).toBeDefined();
+
+    // 7. Round 6 P1-2 & Codex 5069794436: late older HTTP setApprovals (call_0@1000) during Turn-2 resolving (call_0@2000) must be rejected
+    const sidLateOld = 'sess-late-older-approval';
+    const oldCall0: PendingApprovalDto = { call_id: 'call_0', session_id: sidLateOld, tool_name: 'bash', kind: 'tool_approval', reason: 'Old T1', raw_arguments: '{"command":"ls"}', options: ['approve_once'], created_at_ms: 1000 };
+    const newCall0: PendingApprovalDto = { call_id: 'call_0', session_id: sidLateOld, tool_name: 'bash', kind: 'tool_approval', reason: 'New T2', raw_arguments: '{"command":"pwd"}', options: ['approve_once'], created_at_ms: 2000 };
+    store.setApprovals(sidLateOld, [oldCall0]);
+    store.ingestWireFrame({ wire: 'session_event', session_id: sidLateOld, event: { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } } });
+    store.ingestWireFrame({ wire: 'session_event', session_id: sidLateOld, event: { seq: 1, timestamp_ms: 11, event_type: 'tool_result', text: 'ok', payload: { type: 'tool_result', data: { turn: 1, step: 1, call_id: 'call_0', is_error: false, content: [{ kind: 'text', text: 'ok' }] } } } });
+    store.ingestWireFrame({ wire: 'projection', session_id: sidLateOld, snapshot: makeSnapshot(sidLateOld, { event_count: 6, current_turn: 2, pending_hitl_calls: ['call_0'], last_turn_end_reason: 'awaiting_human' }) });
+    store.setApprovals(sidLateOld, [newCall0]);
+    store.markApprovalResolving(sidLateOld, 'call_0', 'bash', 'approve_once');
+    // Slow Turn-1 GET /approvals returns [oldCall0@1000]: must be dropped, keeping Turn-2 resolving@2000 intact
+    store.setApprovals(sidLateOld, [oldCall0]);
+    expect(useSessionStore.getState().resolvingApprovalsBySession[sidLateOld]?.['call_0']?.approvalCreatedAtMs).toBe(2000);
+    expect(useSessionStore.getState().approvalsBySession[sidLateOld] ?? []).toHaveLength(0);
+    // Subsequent refresh returning Turn-2 live newCall0@2000 must NOT have been poisoned into settledKeys
+    store.clearApprovalResolving(sidLateOld, 'call_0');
+    store.setApprovals(sidLateOld, [newCall0]);
+    expect(useSessionStore.getState().approvalsBySession[sidLateOld]?.[0]?.created_at_ms).toBe(2000);
   });
 });

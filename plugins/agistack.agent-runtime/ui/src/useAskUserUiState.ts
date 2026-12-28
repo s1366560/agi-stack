@@ -156,28 +156,28 @@ export function useAskUserUiState(
     [activeSessionId, approvals],
   );
 
-  const liveAskCallIds = useMemo(
-    () => new Set(approvals.filter((ap) => ap.kind === 'ask_user').map((ap) => ap.call_id)),
+  const liveApprovalCallIds = useMemo(
+    () => new Set(approvals.map((ap) => ap.call_id)),
     [approvals],
   );
 
-  // Drop retained fallback entries once a live ask_user with the same call_id arrives
-  // (exact instance OR a newer turn reusing call_id) and that retained key is not in flight.
+  // Drop retained fallback entries once any live approval with the same call_id arrives
+  // (exact instance, same-kind reuse, or cross-kind reuse) and that retained key is not in flight.
   useEffect(() => {
-    if (!activeSessionId || liveAskCallIds.size === 0) return;
+    if (!activeSessionId || liveApprovalCallIds.size === 0) return;
     setRetained((prev) => {
       let changed = false;
       const next = { ...prev };
       const prefix = `${activeSessionId}:`;
       for (const [k, ap] of Object.entries(next)) {
-        if (k.startsWith(prefix) && liveAskCallIds.has(ap.call_id) && !inflight[k]) {
+        if (k.startsWith(prefix) && liveApprovalCallIds.has(ap.call_id) && !inflight[k]) {
           delete next[k];
           changed = true;
         }
       }
       return changed ? next : prev;
     });
-  }, [activeSessionId, inflight, liveAskCallIds]);
+  }, [activeSessionId, inflight, liveApprovalCallIds]);
 
   // Clear standalone receipt notice once session progress or terminal snapshot advances.
   useEffect(() => {

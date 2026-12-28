@@ -284,19 +284,31 @@ export function createBoundResolvingApproval(opts: {
     effectiveSnapTurn !== undefined && turnFromCall !== undefined
       ? Math.max(effectiveSnapTurn, turnFromCall)
       : (effectiveSnapTurn ?? turnFromCall);
+  const effectiveToolName = matchedApproval?.tool_name ?? toolName;
+  const callTurnMatches =
+    latestCall !== null &&
+    (latestCall.turn === 0
+      ? approvalTurn === undefined
+      : approvalTurn === undefined || latestCall.turn >= approvalTurn);
+  const callPayloadMatches =
+    latestCall !== null &&
+    (!latestCall.name || !effectiveToolName || latestCall.name === effectiveToolName) &&
+    (!latestCall.rawArguments || !matchedApproval?.raw_arguments || latestCall.rawArguments === matchedApproval.raw_arguments);
+  // Bind toolCallSeq only when the cached tool_call is live (not settled), turn-consistent, and payload-consistent.
   const approvalToolCallSeq =
-    latestCall && (latestCall.turn === 0 || approvalTurn === undefined || latestCall.turn >= approvalTurn)
+    latestCall && callTurnMatches && callPayloadMatches && !isApprovalSettledInEvents(events, callId)
       ? latestCall.seq
       : undefined;
+  const zeroBasedWatermark = hasMoreEvents || events.length === 0 || events[0].seq === 0 || events[0].seq > 1;
   const boundWatermarkSeq =
     snapIsCurrent && snapshot && snapshot.pending_hitl_calls.includes(callId) && snapshot.event_count > 0
-      ? isZeroBasedHistory(events, hasMoreEvents)
+      ? zeroBasedWatermark
         ? snapshot.event_count - 1
         : snapshot.event_count
       : undefined;
   return {
     callId,
-    toolName: matchedApproval?.tool_name ?? toolName,
+    toolName: effectiveToolName,
     decision,
     text,
     startedAtMs: startedAtMs ?? Date.now(),
@@ -325,10 +337,15 @@ export function isResolvingSupersededByEvents(
   if (resolving.approvalTurn !== undefined && latestCall.turn > 0 && latestCall.turn > resolving.approvalTurn) {
     return true;
   }
+  // When the bound tool_call was uncached at submit time, only a newly arriving tool_call
+  // (seq > atLastEventSeq) in the bound scope whose name/args contradict proves a different call.
   if (resolving.approvalToolCallSeq === undefined) {
+    const isNewerThanSubmit =
+      resolving.atLastEventSeq === undefined || latestCall.seq > resolving.atLastEventSeq;
     const matchesBoundScope =
-      (resolving.approvalTurn !== undefined && latestCall.turn === resolving.approvalTurn) ||
-      (latestCall.turn === 0 && resolving.atLastEventSeq !== undefined && latestCall.seq > resolving.atLastEventSeq);
+      isNewerThanSubmit &&
+      ((resolving.approvalTurn !== undefined && latestCall.turn === resolving.approvalTurn) ||
+        latestCall.turn === 0);
     if (matchesBoundScope) {
       if (latestCall.name !== undefined && resolving.toolName && latestCall.name !== resolving.toolName) return true;
       if (
@@ -357,6 +374,7 @@ export function isResolvingSupersededBySnapshot(
   );
 }
 
+/** True when `approval` does not match `resolving`'s bound instance (used for display matching). */
 export function isApprovalDifferentFromResolving(
   approval: PendingApprovalDto,
   resolving: BoundResolvingApproval | undefined,
@@ -374,6 +392,25 @@ export function isApprovalDifferentFromResolving(
     isResolvingSupersededByEvents(resolving, events) ||
     isResolvingSupersededBySnapshot(resolving, snapshot, events, hasMoreEvents)
   );
+}
+
+/**
+ * Directional supersession check: true ONLY when `approval` is genuinely newer than `resolving`
+ * (never when a stale HTTP refresh returns an older `created_at_ms < resolving.approvalCreatedAtMs`).
+ */
+export function isApprovalNewerThanResolving(
+  approval: PendingApprovalDto,
+  resolving: BoundResolvingApproval | undefined,
+  snapshot?: SessionSnapshotDto,
+  events: readonly SessionEventDto[] = [],
+  hasMoreEvents = false,
+): boolean {
+  if (!resolving || approval.call_id !== resolving.callId) return false;
+  if (resolving.approvalCreatedAtMs !== undefined) {
+    if (approval.created_at_ms < resolving.approvalCreatedAtMs) return false;
+    if (approval.created_at_ms > resolving.approvalCreatedAtMs) return true;
+  }
+  return isApprovalDifferentFromResolving(approval, resolving, snapshot, events, hasMoreEvents);
 }
 
 export function isResolvingForApproval(
@@ -458,20 +495,21 @@ export function recordSettledApprovalKeys(
 export function filterPreviouslySettledApprovals(
   approvals: PendingApprovalDto[],
   settledKeys: ReadonlySet<string> | undefined,
-  snapshot?: SessionSnapshotDto,
-  events: readonly SessionEventDto[] = [],
-  hasMoreEvents = false,
+  prevResolving?: Readonly<Record<string, BoundResolvingApproval>>,
 ): PendingApprovalDto[] {
-  if (!settledKeys || settledKeys.size === 0 || approvals.length === 0) return approvals;
-  const authoritative = Boolean(snapshot) && !isSnapshotBehindEvents(snapshot, events, hasMoreEvents);
+  if (approvals.length === 0) return approvals;
   const filtered = approvals.filter((ap) => {
-    if (!settledKeys.has(approvalInstanceKey(ap.call_id, ap.created_at_ms))) return true;
-    return (
-      authoritative &&
-      snapshot !== undefined &&
-      snapshot.pending_hitl_calls.includes(ap.call_id) &&
-      !isApprovalSettledAgainstSnapshot(snapshot, events, ap.call_id, hasMoreEvents)
-    );
+    if (settledKeys && settledKeys.has(approvalInstanceKey(ap.call_id, ap.created_at_ms))) {
+      return false;
+    }
+    const activeResolving = prevResolving?.[ap.call_id];
+    if (
+      activeResolving?.approvalCreatedAtMs !== undefined &&
+      ap.created_at_ms < activeResolving.approvalCreatedAtMs
+    ) {
+      return false;
+    }
+    return true;
   });
   return filtered.length === approvals.length ? approvals : filtered;
 }
@@ -541,7 +579,7 @@ export function pruneResolvingForSnapshot(
   for (const [cid, rec] of Object.entries(curResolving)) {
     const liveMatch = liveByCallId?.get(cid);
     const supersededByLive =
-      liveMatch !== undefined && isApprovalDifferentFromResolving(liveMatch, rec, snapshot, events, hasMoreEvents);
+      liveMatch !== undefined && isApprovalNewerThanResolving(liveMatch, rec, snapshot, events, hasMoreEvents);
     let settled =
       supersededByLive ||
       isResolvingSupersededByEvents(rec, events) ||
@@ -678,9 +716,10 @@ export function reconcileSnapshotApprovals(
   const prevResolving = resolvingBySession[sessionId];
   const nextApprovals = pruneApprovalsForSnapshot(prevApprovals, snapshot, events, hasMoreEvents);
   const nextResolving = pruneResolvingForSnapshot(prevResolving, snapshot, events, { hasMoreEvents });
+  const snapAhead = isSnapshotAheadOfEvents(snapshot, events, hasMoreEvents);
   const terminal = Boolean(snapshot) && !isSnapshotBehindEvents(snapshot, events, hasMoreEvents) && isTerminalSnapshot(snapshot);
   const hasSnapshotProof = (cid: string): boolean =>
-    isApprovalSettledAgainstSnapshot(snapshot, events, cid, hasMoreEvents) ||
+    (!snapAhead && isApprovalSettledAgainstSnapshot(snapshot, events, cid, hasMoreEvents)) ||
     (terminal && snapshot !== undefined && !snapshot.pending_hitl_calls.includes(cid));
   return {
     approvalsBySession: applySessionApprovals(approvalsBySession, sessionId, nextApprovals),
@@ -688,7 +727,7 @@ export function reconcileSnapshotApprovals(
     settledInstanceKeys: collectSettledKeysFromDiff(
       prevApprovals, nextApprovals, prevResolving, nextResolving,
       (ap) =>
-        isApprovalSettledAgainstSnapshot(snapshot, events, ap.call_id, hasMoreEvents) ||
+        (!snapAhead && isApprovalSettledAgainstSnapshot(snapshot, events, ap.call_id, hasMoreEvents)) ||
         (terminal && snapshot !== undefined && !snapshot.pending_hitl_calls.includes(ap.call_id) && findLatestToolCallMeta(events, ap.call_id) !== null),
       (rec) => hasSnapshotProof(rec.callId),
     ),
@@ -705,8 +744,8 @@ export function reconcileSetApprovals(
   hasMoreEvents: boolean,
   settledKeys: ReadonlySet<string> | undefined,
 ) {
-  const filteredApprovals = filterPreviouslySettledApprovals(incomingApprovals, settledKeys, snapshot, events, hasMoreEvents);
   const prevResolving = resolvingBySession[sessionId];
+  const filteredApprovals = filterPreviouslySettledApprovals(incomingApprovals, settledKeys, prevResolving);
   const nextResolving = pruneResolvingForSnapshot(prevResolving, snapshot, events, {
     terminalSnapshotOnly: true,
     liveApprovals: filteredApprovals,
@@ -724,7 +763,7 @@ export function reconcileSetApprovals(
       (rec) => {
         const live = liveByCallId.get(rec.callId);
         return (
-          (live !== undefined && isApprovalDifferentFromResolving(live, rec, snapshot, events, hasMoreEvents)) ||
+          (live !== undefined && isApprovalNewerThanResolving(live, rec, snapshot, events, hasMoreEvents)) ||
           isApprovalSettledAgainstSnapshot(snapshot, events, rec.callId, hasMoreEvents) ||
           (terminal && snapshot !== undefined && !snapshot.pending_hitl_calls.includes(rec.callId) && live === undefined)
         );
