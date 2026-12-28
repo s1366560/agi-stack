@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use agistack_core::ports::{EmbeddingPort, GraphStore, MemoryRepository, VectorIndexPort};
 use agistack_core::SandboxMode;
+use agistack_desktop_control::DesktopHardwareArbiter;
 use agistack_harness::{HarnessRuntime, StatePersistencePort};
 use agistack_llm::{ImageBlobResolver, ModelsDevRegistry};
 use agistack_orchestration_contracts::SchedulePersistencePort;
@@ -59,6 +60,7 @@ pub struct Resources {
     pub runtime_profile: String,
     pub workspace_root: PathBuf,
     pub data_dir: PathBuf,
+    pub desktop_arbiter: Option<Arc<DesktopHardwareArbiter>>,
     pub harness: Arc<HarnessRuntime>,
     pub models_registry: Arc<ModelsDevRegistry>,
     pub ptc_runtime: Arc<WasmtimePtcRuntime>,

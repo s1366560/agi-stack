@@ -217,6 +217,7 @@ fn build_in_memory_kernel(profile: HostProfile) -> Result<HostKernel, String> {
         runtime_profile: profile.as_str().to_owned(),
         workspace_root: PathBuf::from("."),
         data_dir: PathBuf::from("."),
+        desktop_arbiter: None,
         harness,
         models_registry,
         ptc_runtime,

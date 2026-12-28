@@ -16,6 +16,7 @@ mod adapters;
 mod auth_bootstrap;
 mod cli;
 mod cloud_bootstrap;
+mod desktop_control;
 mod desktop_watchdog;
 mod governance_wiring;
 mod headless;
@@ -185,6 +186,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             None
         };
+    let desktop_surface_bridge = desktop_control::take_desktop_surface_bridge_env();
 
     let root = cli.workspace.canonicalize()?;
     cli.workspace =
@@ -353,6 +355,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &cloud_bootstrap::CubeSandboxEnvConfig::from_process_env(),
     )
     .await;
+    let desktop_arbiter = desktop_control::attach(&cli, &kernel, desktop_surface_bridge);
 
     // 4. Hydrate initial plugin defaults (lossless migration from legacy SQLite rows if present).
     let local_attachments = Arc::new(SqliteAttachmentAdapter(sqlite.attachments()));
@@ -527,6 +530,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         runtime_profile: cli.profile.as_str().to_string(),
         workspace_root: cli.workspace.clone(),
         data_dir: cli.data_dir.clone(),
+        desktop_arbiter,
         harness,
         models_registry,
         ptc_runtime,
