@@ -552,6 +552,9 @@ fn format_index_kind(k: MarketIndexKind) -> &'static str {
 pub struct BootstrapStateDto {
     pub completed: bool,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub skip_reason: Option<String>,
     pub requested_plugins: Vec<String>,
     pub installed_plugins: Vec<String>,
     pub failed_plugins: std::collections::BTreeMap<String, String>,
@@ -574,6 +577,7 @@ impl From<agistack_plugins::BootstrapState> for BootstrapStateDto {
         Self {
             completed: s.completed,
             status,
+            skip_reason: s.skip_reason,
             requested_plugins: s.requested_plugins,
             installed_plugins: s.installed_plugins,
             failed_plugins: s.failed_plugins,

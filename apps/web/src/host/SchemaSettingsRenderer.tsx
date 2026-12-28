@@ -1,3 +1,5 @@
+import { PresetField, SidecarStatus } from './SidecarSettings';
+import { localizeSectionName } from '@/host/layout/viewLabels';
 import React, { useLayoutEffect, useRef, useState } from 'react';
 import { Eye, EyeOff, RotateCcw, Save } from 'lucide-react';
 import { ConfirmDialog } from '@agistack/ui-primitives';
@@ -19,14 +21,22 @@ interface JsonSchemaProperty {
 }
 
 interface UiFieldMeta {
+  allow_custom?: boolean;
+  legacy_only?: boolean;
   label?: string;
   help?: string;
   widget?: string;
   placeholder?: string;
+  visible_when?: { field: string; equals: string | boolean | number };
   confirm_value?: string;
+  confirm_help?: string;
+  option_labels?: Record<string, string>;
+  translations?: Record<string, Pick<UiFieldMeta,'label' | 'help' | 'confirm_help' | 'option_labels'>>;
 }
 
 export interface SchemaSettingsRendererProps {
+  routes?: Pick<import('@agistack/plugin-ui-sdk').PluginUiSdk['routes'],'fetch'>;
+  drafts?: import('@agistack/plugin-ui-sdk').DraftAccess;
   pluginId: string;
   pluginName: string;
   description?: string;
@@ -54,7 +64,7 @@ export interface SchemaSettingsRendererProps {
  * badges with Reset to schema default, and JSON fallback.
  */
 export function SchemaSettingsRenderer({
-  pluginId,
+  pluginId, drafts, routes,
   pluginName,
   description,
   scope,
@@ -67,27 +77,53 @@ export function SchemaSettingsRenderer({
   extraActions,
   registerCloseGuard, patchRevision, readOnly, focusTarget,
 }: SchemaSettingsRendererProps): React.JSX.Element {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const fieldMeta = (key: string) => {
+    const meta = (uiSchema[key] as UiFieldMeta | undefined) ?? {};
+    return { ...meta, ...meta.translations?.[locale] };
+  };
+  const translated = (uiSchema.translations as Record<string, {description?: unknown}> | undefined)?.[locale];
+  const summary = typeof translated?.description === 'string' ? translated.description : description;
   const form = useRef<HTMLFormElement>(null);
   useLayoutEffect(() => {
     const focusField = focusTarget?.params?.field;
     if (!focusField) return;
     const controls = form.current?.querySelectorAll<HTMLElement>('[data-setting]');
-    Array.from(controls ?? []).find(el => el.dataset.setting === focusField)?.focus();
+    const all = Array.from(controls ?? []);
+    const control = all.find(el => el.dataset.setting === focusField);
+    const parent = fieldMeta(focusField).visible_when?.field;
+    (control ?? all.find(el => el.dataset.setting === parent))?.focus();
   }, [focusTarget]);
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
-  const [pendingConfirm, setPendingConfirm] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<React.ReactNode>(null);
   const propsMap =
     schema && typeof schema.properties === 'object' && schema.properties !== null
       ? (schema.properties as Record<string, JsonSchemaProperty>)
       : null;
 
-  const { baseValue, draft, setDraft, rawJson, setRawJson, dirty, saving, verify, error, notice, submit, reconcile } =
-    useSettingsDraft(pluginId, value, revision, !propsMap, onSave, patchRevision, onReload);
+  // Only named primitive fields in the authenticated schema are eligible.
+  const safeFields = new Map(Object.entries(propsMap ?? {}).flatMap(([key,prop]) => {
+    if (!prop.type || !['boolean','number','integer','string'].includes(prop.type) ||
+        secretFields.includes(key) || fieldMeta(key).widget === 'password' ||
+        /secret|password|token|credential|api[_-]?key|authorization|cookie|private[_-]?key|headers|arguments|^args$|^env$/i.test(key)) return [];
+    return [[key,prop.type] as const];
+  }));
+  const { baseValue, draft, setDraft, rawJson, setRawJson, dirty, saving, verify, error, notice, submit, reconcile, protectedDraft } =
+    useSettingsDraft(pluginId, value, revision, !propsMap, onSave, patchRevision, onReload, readOnly ? undefined : drafts, safeFields);
+  const hiddenBy = (key: string) => {
+    const gate = fieldMeta(key).visible_when;
+    if (!gate || !propsMap || !Object.hasOwn(propsMap, gate.field)) return;
+    const parent = propsMap[gate.field]!;
+    const value = draft[gate.field] ?? parent.default ?? parent.enum?.[0];
+    return value !== gate.equals ? gate : undefined;
+  };
+  const target = focusTarget?.params?.field;
+  const hint = target && propsMap && Object.hasOwn(propsMap, target) ? hiddenBy(target) : undefined;
+  const labelOf = (name:string) => fieldMeta(name).label ?? propsMap?.[name]?.title ?? name;
   // A denied save unmounts this editor. Remove its guard in that same commit
   // so the replacement alert is never blocked by a discarded secret draft.
-  useLayoutEffect(() => registerCloseGuard?.(() => (saving ? false : dirty ? t('settings.leave') : true)),
-    [registerCloseGuard, saving, dirty, t]);
+  useLayoutEffect(() => registerCloseGuard?.(() => (saving ? false : dirty && !protectedDraft ? t('settings.leave') : true)),
+    [registerCloseGuard, saving, dirty, protectedDraft, t]);
 
   // Remember only the non-secret context in which a replacement was entered.
   // A conflict merge may change that context even without an input event.
@@ -102,17 +138,27 @@ export function SchemaSettingsRenderer({
     if (!destination) return false;
     return destination !== (draft[key] === '[REDACTED]' ? secretScope(key, baseValue) : typedScopes.current.get(key));
   });
-  const movedLabel = moved && ((uiSchema[moved] as UiFieldMeta | undefined)?.label ?? propsMap?.[moved]?.title ?? moved);
+  const movedLabel = moved && (fieldMeta(moved).label ?? propsMap?.[moved]?.title ?? moved);
 
   const handleSubmit = (e: React.FormEvent): void => {
     e.preventDefault();
     if (readOnly || saving || verify || moved) return;
-    for (const key of Object.keys(propsMap ?? {})) {
-      const meta = uiSchema[key] as UiFieldMeta | undefined;
-      if (meta?.confirm_value && draft[key] === meta.confirm_value && draft[key] !== baseValue[key]) {
-        setPendingConfirm(t('settings.confirmField', { field: meta.label ?? key, value: meta.confirm_value }));
-        return;
-      }
+    const changes = Object.keys(propsMap ?? {}).flatMap(key => {
+      const meta = fieldMeta(key);
+      if (!meta.confirm_value || draft[key] !== meta.confirm_value || draft[key] === baseValue[key]) return [];
+      const previous = String(baseValue[key] ?? propsMap?.[key]?.default ?? '');
+      const from = meta.option_labels?.[previous];
+      const to = meta.option_labels?.[meta.confirm_value] ?? meta.confirm_value;
+      const field = meta.label ?? propsMap?.[key]?.title ?? key;
+      return [<div key={key}>
+        <strong>{field}</strong>
+        <div>{from ? `${from} → ${to}` : t('settings.confirmField', {field, value:to})}</div>
+        {meta.confirm_help && <p>{meta.confirm_help}</p>}
+      </div>];
+    });
+    if (changes.length) {
+      setPendingConfirm(changes);
+      return;
     }
     setRevealed({});
     void submit();
@@ -157,23 +203,27 @@ export function SchemaSettingsRenderer({
       style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
     >
       <div className="card-title">
-        <span>{pluginName}</span>
+        <span>{localizeSectionName(t, pluginId, pluginName)}</span>
         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-          <span className="pill mono" style={{ fontSize: 11 }}>
-            {pluginId}
-          </span>
           {scope && (
             <span className="pill" style={{ fontSize: 11 }}>
-              scope: {scope}
+              {scope === 'tenant' ? t('settings.forTenant') : scope === 'user' ? t('settings.forUser')
+                : scope === 'profile' ? t('settings.forProfile') : scope}
             </span>
           )}
         </div>
       </div>
 
-      {description && (
-        <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{description}</div>
+      {summary && (
+        <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{summary}</div>
       )}
 
+      {hint && target && <div role="status" className="settings-row-desc">
+        {t('settings.conditional', {parent: labelOf(hint.field), field: labelOf(target),
+          option:fieldMeta(hint.field).option_labels?.[String(hint.equals)] ?? String(hint.equals)})}
+      </div>}
+      {!readOnly && routes && uiSchema.status_path === '/status' &&
+        <SidecarStatus routes={routes} revision={revision} saving={saving}/>}
       <fieldset disabled={saving || readOnly} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
         {propsMap ? (
           <div
@@ -184,7 +234,9 @@ export function SchemaSettingsRenderer({
             }}
           >
             {Object.entries(propsMap).map(([key, prop]) => {
-              const uiMeta = (uiSchema[key] as UiFieldMeta | undefined) ?? {};
+              const uiMeta = fieldMeta(key);
+              if (uiMeta.legacy_only && !baseValue[key] && !draft[key]) return null;
+              if (hiddenBy(key)) return null;
               const label = uiMeta.label ?? prop.title ?? key;
               const isSecret = secretFields.includes(key) || uiMeta.widget === 'password';
               const current = draft[key];
@@ -218,6 +270,14 @@ export function SchemaSettingsRenderer({
                 );
               }
 
+              if (!isSecret && prop.type === 'string' && !prop.enum && uiMeta.allow_custom === true && uiMeta.option_labels) {
+                return <div key={key} style={{display:'flex',flexDirection:'column',gap:4,fontSize:12}}>
+                  {renderFieldHeader(key, label, prop, current)}
+                  <PresetField name={key} label={label} value={String(current ?? prop.default ?? '')}
+                    options={uiMeta.option_labels} change={next => setDraft(prev => ({ ...prev, [key]:next }))}/>
+                  {uiMeta.help && <small>{uiMeta.help}</small>}
+                </div>;
+              }
               if (Array.isArray(prop.enum) && prop.enum.length > 0) {
                 return (
                   <label
@@ -233,7 +293,7 @@ export function SchemaSettingsRenderer({
                     >
                       {prop.enum.map((opt) => (
                         <option key={opt} value={opt}>
-                          {opt}
+                          {uiMeta.option_labels?.[opt] ?? opt}
                         </option>
                       ))}
                     </select>
@@ -353,8 +413,17 @@ export function SchemaSettingsRenderer({
           <Save size={12} />
           {saving ? t('common.saving') : t('settings.saveButton')}
         </button>
+        {protectedDraft && !verify && <button type="button" className="btn ghost sm" disabled={saving}
+          onClick={()=>void reconcile(false)}>{t('settings.discard')}</button>}
         {extraActions}
       </div>
+      <details style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+        <summary style={{ cursor: 'pointer' }}>{t('settings.details')}</summary>
+        <code style={{ userSelect:'all', overflowWrap:'anywhere' }}>{pluginId}</code>
+        {Object.keys(propsMap ?? {}).map(name => <div key={name}>
+          {labelOf(name)} · <code style={{userSelect:'all'}}>{name}</code>
+        </div>)}
+      </details>
       <ConfirmDialog
         open={pendingConfirm !== null}
         tone="danger"
@@ -365,6 +434,7 @@ export function SchemaSettingsRenderer({
         onCancel={() => setPendingConfirm(null)}
         onConfirm={() => {
           setPendingConfirm(null);
+          if (readOnly || saving || verify || moved) return;
           setRevealed({});
           void submit();
         }}

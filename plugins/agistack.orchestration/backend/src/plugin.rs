@@ -589,6 +589,37 @@ impl OrchestrationFactory {
     }
 }
 
+pub fn legacy_service_manifest(_profile: &str, version: &str) -> Option<PluginManifestV2> {
+    if !matches!(
+        version,
+        "0.2.1"
+            | "0.2.2"
+            | "0.3.0"
+            | "0.3.1"
+            | "0.3.2"
+            | "0.3.3"
+            | "0.3.4"
+            | "0.3.5"
+            | "0.3.6"
+            | "0.3.7"
+            | "0.3.8"
+    ) {
+        return None;
+    }
+    let mut old = crate::manifest();
+    old.version = version.into();
+    old.permissions
+        .optional
+        .retain(|cap| cap != "event:request:agent.command.suggest_schedule_title");
+    if matches!(version, "0.2.1" | "0.2.2" | "0.3.0" | "0.3.1") {
+        old.runtime.parallel = matches!(version, "0.3.0" | "0.3.1");
+        old.permissions
+            .required
+            .retain(|cap| cap != "storage:journal:self");
+    }
+    Some(old)
+}
+
 impl PluginFactory for OrchestrationFactory {
     fn manifest(&self) -> PluginManifestV2 {
         OrchestrationPlugin::build_manifest()
@@ -598,16 +629,7 @@ impl PluginFactory for OrchestrationFactory {
         _profile: &str,
         base_version: &str,
     ) -> Option<PluginManifestV2> {
-        if !matches!(base_version, "0.2.1" | "0.2.2" | "0.3.0" | "0.3.1") {
-            return None;
-        }
-        let mut old = self.guest_contract();
-        old.version = base_version.into();
-        old.runtime.parallel = matches!(base_version, "0.3.0" | "0.3.1");
-        old.permissions
-            .required
-            .retain(|cap| cap != "storage:journal:self");
-        Some(old)
+        legacy_service_manifest(_profile, base_version)
     }
     fn guest_contract(&self) -> PluginManifestV2 {
         crate::manifest()

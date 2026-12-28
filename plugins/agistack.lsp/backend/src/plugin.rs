@@ -7,10 +7,9 @@ use agistack_plugin_sdk::native::{
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use crate::detect::detect_workspace_lsps;
 use agistack_agent_runtime_contracts::{tool_invoke_topic, TOPIC_TOOLS_CATALOG};
 use agistack_core::ports::ToolHost;
-use agistack_lsp::{LspHost, LspServerConfig};
+use agistack_lsp::LspHost;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
@@ -62,42 +61,29 @@ impl LspPlugin {
                     .ok()
                     .filter(|s| !s.trim().is_empty())
             });
-        let chosen: Option<(String, String, Vec<String>)> = if let Some(cmd) = cmd_override {
-            let lang = settings
-                .get("language")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_string)
-                .or_else(|| std::env::var("AGISTACK_LSP_LANGUAGE").ok())
-                .unwrap_or_else(|| "rust".into());
-            let args = std::env::var("AGISTACK_LSP_ARGS")
-                .ok()
-                .map(|r| r.split_whitespace().map(str::to_string).collect())
-                .unwrap_or_default();
-            Some((lang, cmd, args))
-        } else if auto_detect {
-            detect_workspace_lsps(workspace)
-                .into_iter()
-                .find(|s| s.available_in_path)
-                .map(|s| (s.language_id, s.command, s.args))
-        } else {
-            None
-        };
-
+        let language = settings
+            .get("language")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| std::env::var("AGISTACK_LSP_LANGUAGE").ok());
         let mut next_host: Option<Arc<dyn ToolHost>> = None;
         let mut next_lang = None;
         let mut next_cmd = None;
-        if let Some((lang, cmd, args)) = chosen {
-            if let Ok(h) = LspHost::new(LspServerConfig {
-                language_id: lang.clone(),
-                command: cmd.clone(),
-                args,
-                workspace_root: workspace.to_path_buf(),
-                request_timeout_ms: 15_000,
-            }) {
+        if auto_detect || cmd_override.is_some() {
+            let selection = agistack_lsp::discovery::select(
+                workspace,
+                cmd_override.as_deref(),
+                language.as_deref(),
+            );
+            if let Some(h) = selection
+                .config
+                .and_then(|config| LspHost::new(config).ok())
+            {
                 next_host = Some(Arc::new(h));
-                next_lang = Some(lang);
-                next_cmd = Some(cmd);
+                next_lang = Some(selection.language);
+                next_cmd = Some(selection.executable);
             }
         }
         if let Ok(mut g) = state.write() {
@@ -239,7 +225,7 @@ impl ZeroPrivilegePlugin for LspPlugin {
                                 )
                             })
                             .unwrap_or((false, None, None, PathBuf::from(".")));
-                        let detected: Vec<String> = detect_workspace_lsps(&ws)
+                        let detected: Vec<String> = crate::detect::detect_workspace_lsps(&ws)
                             .into_iter()
                             .map(|d| {
                                 if d.available_in_path {

@@ -74,6 +74,7 @@ members = [
     "crates/ptc-wasm",
     "crates/vault-auth",
     "crates/schedule",
+    "crates/automation-control",
     "crates/adapters-mem",
     "crates/adapters-browser",
     "crates/adapters-cua",

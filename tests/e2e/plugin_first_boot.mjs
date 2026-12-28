@@ -44,7 +44,10 @@ test('first boot and starter packs with signed release archives', {timeout:Math.
     for (const flags of [{disableExternalPlugins:true},{skipDefaultPlugins:true}]) {
       const host = await startHost({...opts,...flags});
       try {
-        assert.equal((await host.json('POST',bootstrap+'/retry')).status,'completed');
+        const skipped = await host.json('POST',bootstrap+'/retry');
+        assert.equal(skipped.status,'completed');
+        assert.equal(skipped.skip_reason,flags.disableExternalPlugins ? 'disable_external_plugins' : 'skip_default_plugins');
+        assert.deepEqual(skipped.installed_plugins, []);
         assert.deepEqual(await host.json('GET',tasks),[]);
         assert.ok(!existsSync(marker('desktop')));
       } finally { await host.stop(); }
@@ -189,6 +192,15 @@ test('first boot and starter packs with signed release archives', {timeout:Math.
       const frames=result.stdout.trim().split('\n').map(line=>JSON.parse(line));
       const output=profile==='acp'?frames.find(f=>f.id===2)?.result?.text:frames.at(-1).final_text;
       assert.match(output,/first-boot-turn/);
+      if (profile === 'headless') {
+        const batch = spawnSync(assertBinaryExists('host'),[
+          '--profile',profile,'--workspace',workspaceDir,'--data-dir',dataDir,'--session','batch',
+        ],{input:'first-job\r\n\n  \r\nsecond-job\n/exit\nthird-job\n',encoding:'utf8',
+          timeout:DEFAULT_TIMEOUT_MS,cwd:workspaceDir,env:{...env,AGISTACK_SEED_PLUGINS_DIR:seeds,AGISTACK_MODELS_DEV_OFFLINE:'1'}});
+        assert.equal(batch.status,0,batch.stderr.slice(-450));
+        assert.match(batch.stdout,/first-job[\s\S]*second-job/);
+        assert.doesNotMatch(batch.stdout,/third-job/);
+      }
     });
   }
 });

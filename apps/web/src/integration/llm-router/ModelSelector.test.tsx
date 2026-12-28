@@ -105,4 +105,72 @@ describe('ModelSelector', () => {
     fireEvent.click(screen.getByTestId('composer-model-manage-btn'));
     expect(open).toHaveBeenCalledOnce();
   });
+
+  it.each([undefined, false])('explains global scope and keeps writes locked with permission %s', async can_configure => {
+    const fetch = vi.fn(async (input: RequestInfo | URL) =>
+      jsonRes(String(input).endsWith('/catalog') ? {providers:[]} : {...activeDeepSeekStatus,can_configure}));
+    globalThis.fetch = fetch;
+    render(<ModelSelector llmSdk={testSdk('llm-router')} />);
+    fireEvent.click(await screen.findByRole('button', {name:/Global model.*DeepSeek/}));
+    expect(screen.getByText(/all sessions/i)).toHaveTextContent(/DeepSeek/);
+    const auto = screen.getByRole('option', {name:/AutoBroker/});
+    await screen.findByText(can_configure === false ? /read.only/i : /permission.*unconfirmed/i);
+    expect(auto).toBeDisabled();
+    fireEvent.click(auto);
+    expect(fetch.mock.calls.filter(([path])=>String(path).endsWith('/configure'))).toHaveLength(0);
+  });
+
+  it('verifies the chosen provider default when the catalog and acknowledgement are unavailable',async()=>{
+    let writes=0;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const path=String(input);
+      if (path.endsWith('/catalog')) throw new Error('no catalog');
+      if (path.endsWith('/configure')) {
+        writes++;
+        throw new Error('response lost');
+      }
+      return jsonRes({...(writes ? activeDeepSeekStatus : localEchoStatus),can_configure:true,
+        configured_providers:['deepseek']});
+    });
+    render(<ModelSelector llmSdk={testSdk('llm-router')} />);
+    fireEvent.click(await screen.findByRole('button', {name:/Global model.*echo/i}));
+    const option = await screen.findByRole('option',{name:'deepseek'});
+    await waitFor(()=>expect(option).toBeEnabled());
+    fireEvent.click(option);
+    await screen.findByText(/verified the selected model/i);
+    expect(screen.getByRole('button',{name:/Global model.*DeepSeek/})).toBeVisible();
+    expect(writes).toBe(1);
+  });
+
+  it.each(['denied','changed','unchanged','offline'])('rechecks a model switch without posting twice (%s)',async result => {
+    let writes=0;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const path=String(input);
+      if (path.endsWith('/catalog')) return jsonRes({providers:[]});
+      if (path.endsWith('/configure')) {
+        writes++;
+        if (result==='denied') return jsonRes({},403);
+        throw new Error('response lost');
+      }
+      if (writes && result==='offline') throw new Error('network unavailable');
+      return jsonRes({...activeDeepSeekStatus,can_configure: !writes || result!=='denied',
+        ...(writes && result==='changed' ? {provider:'auto',model:'auto-broker'} : {})});
+    });
+    render(<ModelSelector llmSdk={testSdk('llm-router')} />);
+    fireEvent.click(await screen.findByRole('button', {name:/Global model.*DeepSeek/}));
+    const auto = screen.getByRole('option',{name:/AutoBroker/});
+    await waitFor(()=>expect(auto).toBeEnabled());
+    fireEvent.click(auto);
+    if (result==='denied') {
+      await screen.findByText(/permission changed/i);
+      expect(auto).toBeDisabled();
+    } else if (result==='changed') {
+      await screen.findByText(/verified/i);
+      expect(auto).toHaveAttribute('aria-selected','true');
+    } else if (result==='offline') {
+      await screen.findByText(/could not verify/i);
+      expect(auto).toBeDisabled();
+    } else await screen.findByText(/different model/i);
+    expect(writes).toBe(1);
+  });
 });

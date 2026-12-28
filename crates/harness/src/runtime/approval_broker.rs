@@ -16,6 +16,10 @@ use tokio_util::sync::CancellationToken;
 use crate::runtime::actor_registry::SessionActorRegistry;
 use crate::session_ops::normalize_tenant_id;
 
+#[path = "approval_scope.rs"]
+mod scope;
+pub use scope::{inherit_approval_scope, is_unattended, without_inline_approval};
+
 /// A pending human-in-the-loop approval or question awaiting user resolution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingApproval {
@@ -699,6 +703,9 @@ impl ApprovalPort for ApprovalBroker {
         }
 
         let park_sleep = async {
+            if is_unattended() {
+                return;
+            }
             match self.inline_park_timeout {
                 Some(dur) => tokio::time::sleep(dur).await,
                 None => std::future::pending::<()>().await,

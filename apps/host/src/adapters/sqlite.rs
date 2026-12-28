@@ -146,18 +146,23 @@ impl ScopedStoragePort for SqliteScopedStorageAdapter {
 /// Read any previously saved settings from SQLite so first-boot migration into
 /// per-plugin Schema v2 settings is lossless.
 pub fn load_legacy_settings_map(state_store: &SqliteStateStore) -> BTreeMap<String, Value> {
-    state_store
+    let rows = state_store
         .load_settings()
-        .unwrap_or_default()
-        .into_iter()
+        .or_else(|_| state_store.load_settings());
+    let Ok(rows) = rows else {
+        // Never turn a failed policy read into a fresh installation.
+        return BTreeMap::from([("permissions".to_owned(), Value::Null)]);
+    };
+    rows.into_iter()
         .filter(|row| {
             !row.namespace
                 .starts_with(agistack_harness::DURABLE_INBOX_KEY_PREFIX)
         })
         .filter_map(|row| {
-            serde_json::from_str::<Value>(&row.value_json)
+            let value = serde_json::from_str::<Value>(&row.value_json)
                 .ok()
-                .map(|v| (row.namespace, v))
+                .or_else(|| (row.namespace == "permissions").then_some(Value::Null))?;
+            Some((row.namespace, value))
         })
         .collect()
 }

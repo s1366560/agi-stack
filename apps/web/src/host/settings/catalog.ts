@@ -39,16 +39,20 @@ function metadata(value: unknown) {
   return value && typeof value === 'object' ? value as Record<string, unknown> : {};
 }
 
-export function searchResult(section: Section, term: string) {
+export function searchResult(section: Section, term: string, locale = 'en') {
   // Index names and labels only, never defaults, submitted values or credentials.
   const has = (...parts: unknown[]) => parts.some(part =>
     typeof part === 'string' && part.toLowerCase().includes(term));
   const properties = metadata(section.schema?.properties);
   for (const [field, schema] of Object.entries(properties)) {
-    const { label, search_keywords, tab } = metadata(section.ui_schema[field]);
+    const fieldMeta = metadata(section.ui_schema[field]);
+    const { label, search_keywords, tab } = fieldMeta;
+    const localized = metadata(metadata(fieldMeta.translations)[locale]);
+    const shown = typeof localized.label === 'string' ? localized.label : label;
     const { title } = metadata(schema);
-    if (has(field, title, label, search_keywords)) {
-      return { section, label: String(label ?? title ?? field), target: {
+    if (has(field, title, label, shown, search_keywords, ...Object.values(metadata(localized.option_labels)),
+        ...Object.values(metadata(fieldMeta.option_labels)))) {
+      return { section, label: String(shown ?? title ?? field), target: {
         viewId: targetOf(section), tab: typeof tab === 'string' ? tab : '', params: { field },
       } };
     }

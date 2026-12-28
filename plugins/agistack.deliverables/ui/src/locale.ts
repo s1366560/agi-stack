@@ -32,6 +32,11 @@ export const en = {
   'deliverables.confirmRevertDescription':
     'Discard uncommitted edits in "{path}" and restore the file to HEAD? This action cannot be undone.',
   'deliverables.confirmRevertAction': 'Revert File',
+  'deliverables.deleteNew': 'Delete new file',
+  'deliverables.deleteNewTitle': 'Delete this new file permanently?',
+  'deliverables.deleteNewDescription': '"{path}" has no committed version. This permanently deletes the file from disk and cannot be undone.',
+  'deliverables.deleteNewAction': 'Permanently delete new file',
+  'deliverables.deleted': 'Deleted "{path}" from disk.',
   'deliverables.cancel': 'Cancel',
 } as const;
 
@@ -65,6 +70,11 @@ export const zhCN: Record<keyof typeof en, string> = {
   'deliverables.confirmRevertTitle': '确认还原文件变更？',
   'deliverables.confirmRevertDescription': '将丢弃 “{path}” 中未提交的修改并恢复到 HEAD，此操作无法撤销。',
   'deliverables.confirmRevertAction': '还原文件',
+  'deliverables.deleteNew': '删除新文件',
+  'deliverables.deleteNewTitle': '永久删除这个新文件？',
+  'deliverables.deleteNewDescription': '“{path}” 没有已提交的版本。文件将从磁盘永久删除，无法撤销。',
+  'deliverables.deleteNewAction': '永久删除新文件',
+  'deliverables.deleted': '已从磁盘删除 “{path}”。',
   'deliverables.cancel': '取消',
 };
 

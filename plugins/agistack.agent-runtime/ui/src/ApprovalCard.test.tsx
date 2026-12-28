@@ -51,19 +51,22 @@ describe('ApprovalCard', () => {
     expect(onResolve).toHaveBeenCalledWith('call-42', 'deny', 'Use dry-run flag first');
   });
 
-  it('supports Enter to approve and Escape to deny while ignoring IME composition events', () => {
+  it('keeps unrelated keys and IME events out of all pending decisions', () => {
     const onResolve = vi.fn();
-    render(<ApprovalCard approval={sampleApproval} onResolve={onResolve} />);
-
-    const imeEnter = new KeyboardEvent('keydown', { key: 'Enter', isComposing: true });
-    window.dispatchEvent(imeEnter);
+    render(<><textarea aria-label="Draft" />
+      <ApprovalCard approval={sampleApproval} onResolve={onResolve} />
+      <ApprovalCard approval={{...sampleApproval,call_id:'other'}} onResolve={onResolve} /></>);
+    const editor = screen.getByLabelText('Draft');
+    editor.focus();
+    for (const target of [window, editor, document.body, screen.getAllByRole('textbox')[1]]) {
+      for (const event of [{key:'Enter'},{key:'Enter',isComposing:true},{key:'Escape'},{key:'Enter',keyCode:229}]) {
+        fireEvent.keyDown(target, event);
+      }
+    }
+    expect(editor).toHaveFocus();
     expect(onResolve).not.toHaveBeenCalled();
-
-    fireEvent.keyDown(window, { key: 'Escape' });
-    expect(onResolve).toHaveBeenLastCalledWith('call-42', 'deny', undefined);
-
-    fireEvent.keyDown(window, { key: 'Enter' });
-    expect(onResolve).toHaveBeenLastCalledWith('call-42', 'approve_once');
+    fireEvent.click(screen.getAllByRole('button', {name:/hitl\.approveOnce|Approve Once/i})[0]);
+    expect(onResolve).toHaveBeenCalledExactlyOnceWith('call-42','approve_once');
   });
 
   it('renders ask_user as an accessible region with wrapping option buttons and semantic form', () => {
@@ -341,4 +344,31 @@ describe('classifyAskUserResolveError', () => {
       message: askUserCopy('zh-CN').unconfirmed,
     });
   });
+});
+
+it('restores only editable text for the same request and never restores a decision', async () => {
+  const data = new Map<string, string>();
+  const drafts = { open: (scope: string) => ({
+    load: async () => ({ draft: data.get(scope) ?? '', operations: [] }),
+    saveDraft: async (text: string) => { data.set(scope, text); },
+    clearDraft: async () => { data.delete(scope); },
+  }) };
+  const resolve = vi.fn().mockResolvedValue({ status: 'submitted' });
+  const open = (approval: PendingApprovalDto) => render(
+    <ApprovalCard drafts={drafts} approval={approval} onResolve={resolve} />,
+  );
+  const first = open(sampleQuestion);
+  fireEvent.change(screen.getByRole('textbox'), {target:{value:'保留这个问题的答复'}});
+  first.unmount();
+  const other = open({...sampleQuestion, created_at_ms:sampleQuestion.created_at_ms + 1});
+  await act(async () => {});
+  expect(screen.getByRole('textbox')).toHaveValue('');
+  other.unmount();
+  open(sampleQuestion);
+  await screen.findByDisplayValue('保留这个问题的答复');
+  expect(resolve).not.toHaveBeenCalled();
+  expect([...data.values()]).toEqual(['保留这个问题的答复']);
+  fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+  await waitFor(() => expect(data.size).toBe(0));
+  expect(resolve).toHaveBeenCalledOnce();
 });

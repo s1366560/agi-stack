@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Globe, Hand, Play, RefreshCw } from 'lucide-react';
-import { useI18n, usePluginScope, type PluginUiSdk } from '@agistack/plugin-ui-sdk';
+import { Globe, RefreshCw } from 'lucide-react';
+import { AutomationControls, useI18n, usePluginScope, type PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import { translateBrowser, type BrowserI18nKey } from './locale';
 
 interface BrowserStatusResponse {
@@ -10,7 +10,7 @@ interface BrowserStatusResponse {
   current_url?: string;
   page_title?: string;
   preview_data_url?: string;
-  server?: string;
+  mcp_server?: string;
   error?: string;
 }
 
@@ -19,14 +19,13 @@ export interface BrowserLiveTabProps {
 }
 
 export function BrowserLiveTab({ sdk }: BrowserLiveTabProps): React.JSX.Element {
-  const { t, locale } = useI18n();
-  const { sessionId } = usePluginScope(sdk);
+  const { t, locale: hostLocale } = useI18n();
+  const { sessionId, locale: scopeLocale } = usePluginScope(sdk);
+  const locale = scopeLocale || hostLocale;
   const tr = (key: BrowserI18nKey) => translateBrowser(key, locale, t);
 
   const [status, setStatus] = useState<BrowserStatusResponse | null>(null);
   const [loading, setLoading] = useState(false);
-  const [takenOver, setTakenOver] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadStatus = useCallback(async () => {
@@ -36,6 +35,7 @@ export function BrowserLiveTab({ sdk }: BrowserLiveTabProps): React.JSX.Element 
       const data = await sdk.routes.fetch<BrowserStatusResponse>('/status');
       setStatus(data ?? null);
     } catch {
+      setStatus(null);
       setError(tr('browser.live.statusUnavailable'));
     } finally {
       setLoading(false);
@@ -45,26 +45,6 @@ export function BrowserLiveTab({ sdk }: BrowserLiveTabProps): React.JSX.Element 
   useEffect(() => {
     void loadStatus();
   }, [loadStatus]);
-
-  const handleStopAndTakeOver = async (): Promise<void> => {
-    setTakenOver(true);
-    setNotice(tr('browser.live.takeoverNotice'));
-    setError(null);
-    try {
-      await sdk.events.publish('browser.automation.takeover', {
-        session_id: sessionId,
-        action: 'stop_and_take_over',
-      });
-    } catch {
-      // Publishing takeover intent is best-effort if event topic is not declared.
-    }
-  };
-
-  const handleResume = async (): Promise<void> => {
-    setTakenOver(false);
-    setNotice(tr('browser.live.resumedNotice'));
-    await loadStatus();
-  };
 
   const connected = Boolean(status?.connected);
 
@@ -85,12 +65,10 @@ export function BrowserLiveTab({ sdk }: BrowserLiveTabProps): React.JSX.Element 
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
           <Globe size={16} />
           <strong>{tr('browser.live.title')}</strong>
-          <span className={takenOver ? 'pill warn' : connected ? 'pill ok' : 'pill'}>
-            {takenOver
-              ? tr('browser.live.takenOver')
-              : connected
-                ? tr('browser.live.connected')
-                : tr('browser.live.disconnected')}
+          <span className={connected ? 'pill ok' : 'pill'}>
+            {typeof status?.connected === 'boolean'
+              ? connected ? tr('browser.live.connected') : tr('browser.live.disconnected')
+              : locale.startsWith('zh') ? '未知' : 'Unknown'}
           </span>
         </div>
 
@@ -104,35 +82,9 @@ export function BrowserLiveTab({ sdk }: BrowserLiveTabProps): React.JSX.Element 
             <RefreshCw size={12} />
             {tr('browser.live.refresh')}
           </button>
-          {takenOver ? (
-            <button
-              type="button"
-              className="btn sm primary"
-              data-testid="browser-resume-btn"
-              onClick={() => void handleResume()}
-            >
-              <Play size={12} />
-              {tr('browser.live.resumeAutomation')}
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="btn sm danger"
-              data-testid="browser-stop-takeover-btn"
-              onClick={() => void handleStopAndTakeOver()}
-            >
-              <Hand size={12} />
-              {tr('browser.live.stopTakeOver')}
-            </button>
-          )}
         </div>
       </div>
-
-      {notice && (
-        <div role="status" className="pill warn">
-          {notice}
-        </div>
-      )}
+      <AutomationControls sdk={sdk} target="browser" onChange={loadStatus} zh={locale.startsWith('zh')} />
 
       {error && (
         <div role="alert" style={{ color: 'var(--danger-text)', fontSize: 12.5 }}>
@@ -155,7 +107,7 @@ export function BrowserLiveTab({ sdk }: BrowserLiveTabProps): React.JSX.Element 
       >
         <div>
           {tr('browser.live.sidecarStatus')}:{' '}
-          <strong>{status?.server ?? 'agistack-browser-mcp'}</strong>
+          <strong>{status?.mcp_server ?? '—'}</strong>
         </div>
         {status?.bridge_url && (
           <div>
@@ -189,20 +141,7 @@ export function BrowserLiveTab({ sdk }: BrowserLiveTabProps): React.JSX.Element 
             style={{ width: '100%', height: 'auto', display: 'block' }}
           />
         </div>
-      ) : (
-        <div
-          style={{
-            padding: 20,
-            border: '1px dashed var(--border-subtle)',
-            borderRadius: 8,
-            color: 'var(--text-muted)',
-            fontSize: 12.5,
-            textAlign: 'center',
-          }}
-        >
-          {tr('browser.live.noPreview')}
-        </div>
-      )}
+      ) : null}
     </div>
   );
 }

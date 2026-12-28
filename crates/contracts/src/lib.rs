@@ -6,6 +6,7 @@
 //! opt-in `core-conversions` feature in `apps/host` and integration tests for
 //! `From<&agistack_core::...>` conversions.
 
+pub mod automation;
 #[cfg(feature = "core-conversions")]
 pub mod core_conversions;
 #[cfg(feature = "core-conversions")]

@@ -99,7 +99,7 @@ export function ChatSurface({chat,session,sdk,host,active,covered}:Props) {
     session,headerWidth,active,covered,sidebar:host.sidebarOpen,rightbar:host.rightbarOpen,canBottom:!!host.onToggleBottom,canRight:!!host.onToggleRightbar,
     workspaceInfo,workspaceRevision:selection?.workspaceRevision,skillsRevision,timeline,turnTail:tails?.ticket,
     plan:!!extensions?.applyDraftMode,mode:extensions?.mode??'unknown',todoCount:extensions?.todoCount??0,
-    pendingApproval:!!extensions?.pendingApproval,
+    pendingApproval:!!extensions?.pendingApproval,planGate:extensions?.planGate,
   }),[session,headerWidth,active,covered,host.sidebarOpen,host.rightbarOpen,host.onToggleBottom,host.onToggleRightbar,workspaceInfo,
     selection?.workspaceRevision,skillsRevision,timeline,extensions,tails]);
   useLayoutEffect(()=>runtime?.onMenuCommand?.(command=>chat.send('command',command)),[chat,runtime]);
@@ -140,7 +140,7 @@ export function ChatSurface({chat,session,sdk,host,active,covered}:Props) {
           case 'connected':if(typeof a==='boolean') return runtime?.setConnectionStatus(a);break;
           case 'error':return runtime?.setRuntimeError(a===true?'agent':null);
           case 'navigate':if(a===sdk.pluginId+':chat') return runtime?.navigate(a);break;
-          case 'recovery':return agentRecovery(sdk,args);
+          case 'recovery':return agentRecovery(sdk,args,active && !covered);
           case 'tail':
             if (tails && chat.activeSession.getSnapshot().sessionId===tails.session) tails.place(a,b,c);
             return;

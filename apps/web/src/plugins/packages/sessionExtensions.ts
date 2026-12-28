@@ -3,7 +3,7 @@ import type { AgentPorts } from '@agistack/agent-runtime-ui/ports';
 import type { Bindings } from './composition';
 
 type Plan = NonNullable<Bindings['plan']>;
-export type PlanPorts = Pick<AgentPorts, 'mode' | 'pendingApproval' | 'todoCount' | 'applyDraftMode' |
+export type PlanPorts = Pick<AgentPorts, 'mode' | 'pendingApproval' | 'planGate' | 'todoCount' | 'applyDraftMode' |
   'changeMode' | 'onResume' | 'refreshByTool'> & { module: Plan };
 
 // Session leases can rotate without remounting the socket or composer. Invoke
@@ -30,10 +30,12 @@ function LocalBridge({module,publish}:{module:Extract<Plan,{usePlan:unknown}>;pu
   const pending = pendingApproval ?? plan?.status === 'pending_approval';
   useLayoutEffect(()=>{
     publish({module,mode,pendingApproval:pending,todoCount:todos.length,
+    planGate:plan ? {session:plan.session_id,version:plan.version,state:plan.status,
+      approved:plan.receipt?.approve,dispatch:plan.receipt?.status,operation:plan.receipt?.operation_id}:undefined,
     applyDraftMode:sdk ? applyDraftMode : undefined,changeMode:sdk ? changeMode : undefined,
     refreshByTool:refresh,onResume});
     return () => publish(undefined);
-  },[module,publish,mode,pending,todos.length,sdk,changeMode,applyDraftMode,refresh,onResume]);
+  },[module,publish,mode,pending,plan,todos.length,sdk,changeMode,applyDraftMode,refresh,onResume]);
   return null;
 }
 

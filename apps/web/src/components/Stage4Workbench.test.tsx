@@ -1,5 +1,5 @@
 import { render } from '@/integration/render';
-import { act, fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createPluginUiSdk } from '@/integration/packages';
@@ -153,6 +153,7 @@ describe('Stage 4 Local Developer Workbench', () => {
 
     const store = useSessionStore.getState();
     store.setActiveSession('sess-child');
+    store.updateSessionTitle('sess-root', 'Planning notes');
 
     const host = {
       getPrincipal: () => null, notify: vi.fn(), navigate: vi.fn(),
@@ -191,9 +192,13 @@ describe('Stage 4 Local Developer Workbench', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Session actions' }));
     expect(screen.getByRole('link', { name: 'Export JSONL' })).toHaveAttribute('href', expect.stringContaining('format=jsonl'));
     fireEvent.click(screen.getByRole('button', { name: 'Session lineage' }));
-    await waitFor(() => expect(screen.getByText('sess-root')).toBeInTheDocument());
-    fireEvent.click(screen.getByRole('button', { name: 'sess-root' }));
-    expect(onSelectSession).toHaveBeenCalledWith('sess-root');
+    const panel = within(await screen.findByTestId('lineage-popover'));
+    const root = await panel.findByRole('button', { name: 'Planning notes' });
+    expect(panel.queryByText(/sess-(root|grandchild)/)).not.toBeInTheDocument();
+    fireEvent.click(root);
+    expect(onSelectSession).toHaveBeenLastCalledWith('sess-root');
+    fireEvent.click(panel.getByRole('button', { name: /^New chat/ }));
+    expect(onSelectSession).toHaveBeenLastCalledWith('sess-grandchild');
   });
 
   it('McpSettingsPanel displays Project Rules, Rescan Workspace, without global plugin settings', async () => {

@@ -51,7 +51,7 @@ export function FirstBootSetup({ manage, onRefresh, onOpen, emptyCanvas, activeP
             next.requested_plugins.length ? `${done}/${next.requested_plugins.length}` : undefined);
         } else if (panel.read().has('boot')) {
           panel.resolve('boot', 'removed');
-          if (next.completed) panel.remember('notice.setupDone');
+          if (next.completed && !next.skip_reason) panel.remember('notice.setupDone');
         }
         if (next.status === 'running') {
           polling = true;
@@ -106,6 +106,10 @@ export function FirstBootSetupOverlay({
   onOpenCustom,
 }: FirstBootSetupOverlayProps): React.JSX.Element | null {
   const { t } = useI18n();
+  if (bootstrap.skip_reason === 'disable_external_plugins' || bootstrap.skip_reason === 'skip_default_plugins') {
+    return <p role="status" className="card">{t(bootstrap.skip_reason === 'disable_external_plugins'
+      ? 'notice.safeBoot' : 'notice.skippedBoot')}</p>;
+  }
   if (bootstrap.status !== 'running' && bootstrap.status !== 'failed') {
     return null;
   }

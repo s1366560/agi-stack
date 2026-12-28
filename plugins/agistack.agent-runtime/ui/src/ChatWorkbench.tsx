@@ -14,14 +14,18 @@ import {
 } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 
+import { useRetryTurn } from './useRetryTurn';
+import { useApprovalQueue } from './useApprovalQueue';
 import { ApprovalCard } from './ApprovalCard';
 import { useAskUserUiState, type ResolveApprovalHandler } from './useAskUserUiState';
 import { ChatStatusCards } from './ChatStatusCards';
+import { ModelNotice } from './composer/ModelNotice';
 import { ComposerDock } from './composer/ComposerDock';
 import { ComposerGate } from './composer/ComposerGate';
 import { MarkdownBody } from '@agistack/ui-primitives';
 import { useComposerDraft } from './composer/useComposerDraft';
 import { ActionPopover } from './ActionPopover';
+import { CopySessionId } from './CopySessionId';
 import { useAgentRuntime } from './AgentRuntimeContext';
 import { useVisibleReviews } from './useReviewNotifications';
 import { ToolReview } from './ToolReview';
@@ -31,6 +35,7 @@ import { reviewHistory } from './supervision';
 import { DeliveryNotice } from './DeliveryNotice';
 import { download } from './media';
 import { useI18n } from '@agistack/plugin-ui-sdk';
+import { sessionNames } from '@agistack/plugin-ui-sdk/session-names';
 import { translateLocal } from './locale';
 import { isZeroBasedHistory, projectDisplayTimelineTurns } from './sessionApprovalProjection';
 import {
@@ -52,7 +57,8 @@ import type { LlmNetworkErrorDto } from '@agistack/plugin-contracts/generated/Ll
 import type { AttachmentMetaDto } from '@agistack/plugin-contracts/generated/AttachmentMetaDto';
 import type { PendingApprovalDto } from '@agistack/plugin-contracts/generated/PendingApprovalDto';
 import type { SessionEventDto } from '@agistack/plugin-contracts/generated/SessionEventDto';
-import type { SessionLineageDto } from '@agistack/plugin-contracts/generated/SessionLineageDto';
+import { StarterActions } from './StarterActions';
+import { useLineage } from './useLineage';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 
 export interface ChatWorkbenchProps {
@@ -113,14 +119,11 @@ export function ChatWorkbench({
   const { t, locale } = useI18n();
   const { reviews: reviewInbox, waitingForSession, restoreIssue, retryRestore, handleLoadOlderEvents, localSession, editDraft } = useAgentRuntime();
   const routes = sdk.routes;
-  const { mode: savedMode, pendingApproval: hasPendingPlan, todoCount, changeMode, PlanReviewCard, workspace, media } = useAgentPorts();
+  const { mode: savedMode, pendingApproval: hasPendingPlan, planGate, todoCount, changeMode, PlanReviewCard, workspace, media } = useAgentPorts();
   const executionMode = localSession?.mode ?? savedMode;
   const onChangeExecutionMode = localSession && changeMode
     ? (mode:'execute'|'plan') => editDraft?.({mode}) : changeModeOverride ?? changeMode;
-  const [lineageOpen, setLineageOpen] = useState(false);
-  const [lineage, setLineage] = useState<SessionLineageDto | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const lineageRequest = useRef(0);
 
   const {
     activeSessionId,
@@ -170,8 +173,9 @@ export function ChatWorkbench({
   );
 
   const {
-    text: draft, staged: stagedAttachments, uploading, sending, error: uploadErr,
+    text: draft, staged: stagedAttachments, uploading, sending, error: uploadErr, revision:editorRevision,
     setDraft, attachFiles, removeAttachment, send, uploadStaged,
+    editCopy, cancelCopy, takeDraft, restoreDraft, original, pending, failed, missing, retryAttachment, saveSelection, edit: draftEdit,
   } = useComposerDraft(activeSessionId, routes, locale, localSession?.id);
   const selectedPresetId = localSession ? localSession.preset : recordedPreset;
   const recordedAvailability = activeSummary?.agent_preset === selectedPresetId
@@ -186,21 +190,13 @@ export function ChatWorkbench({
     [resolvingApprovals],
   );
   const lastEventSeq = events.length > 0 ? events[events.length - 1].seq : -1;
-  const askUserUi = useAskUserUiState(
-    activeSessionId,
-    approvals,
-    resolvingIds,
-    events.length,
-    locale,
-    onResolveApproval,
-    {
-      lastSeq: lastEventSeq,
-      snapshotEventCount: snapshot?.event_count,
-      lastTurnEndReason: snapshot?.last_turn_end_reason,
-      pendingHitlCalls: snapshot?.pending_hitl_calls,
-      isZeroBased: isZeroBasedHistory(events, hasMoreEvents),
-    },
-  );
+  const askUserUi = useAskUserUiState(activeSessionId, approvals, resolvingIds, events.length, locale, onResolveApproval, {
+    lastSeq: lastEventSeq,
+    snapshotEventCount: snapshot?.event_count,
+    lastTurnEndReason: snapshot?.last_turn_end_reason,
+    pendingHitlCalls: snapshot?.pending_hitl_calls,
+    isZeroBased: isZeroBasedHistory(events, hasMoreEvents),
+  });
   const effectiveApprovals = askUserUi.visibleApprovals;
   const unresolvedHitlCalls = useMemo(
     () => (snapshot?.pending_hitl_calls ?? []).filter((cid) => !resolvingIds.has(cid)),
@@ -316,6 +312,7 @@ export function ChatWorkbench({
     void handleLoadOlderEvents(activeSessionId ?? undefined, preparePrependAnchor);
   }, [activeSessionId, handleLoadOlderEvents, preparePrependAnchor]);
 
+  const {lineageOpen,lineage,setLineageOpen,toggleLineage} = useLineage(activeSessionId,routes);
   const isWelcomeEmpty =
     timelineTurns.length === 0 &&
     !streaming?.active &&
@@ -326,30 +323,6 @@ export function ChatWorkbench({
     !lineageOpen &&
     todoCount === 0 &&
     (snapshot?.tool_cards.length ?? 0) === 0;
-
-  useEffect(() => {
-    ++lineageRequest.current;
-    setLineageOpen(false);
-    setLineage(null);
-  }, [activeSessionId]);
-
-  const toggleLineage = async (): Promise<void> => {
-    if (!activeSessionId) return;
-    const request = ++lineageRequest.current;
-    if (lineageOpen) {
-      setLineageOpen(false);
-      return;
-    }
-    setLineageOpen(true);
-    try {
-      const data = await routes.fetch<SessionLineageDto>(
-        `/sessions/${encodeURIComponent(activeSessionId)}/lineage`,
-      );
-      if (request === lineageRequest.current) setLineage(data);
-    } catch {
-      if (request === lineageRequest.current) setLineage(null);
-    }
-  };
 
   const exportPath = (format: 'md' | 'jsonl') =>
     `/sessions/${encodeURIComponent(activeSessionId ?? '')}/export?format=${format}`;
@@ -362,53 +335,75 @@ export function ChatWorkbench({
 
   // Keep disabled built-ins reserved. A removed plugin must never turn its
   // command (and any staged attachments) into a message or a steering request.
-  const command = (run: () => void) => () => {
-    run();
+  const { modelState, checkModel } = useAgentRuntime();
+  const modelReady = modelState===undefined || modelState==='ready';
+  const blocked = awaitingHuman || hasPendingPlan || hasResolvingApprovals;
+  const [cleared, setCleared] = useState<{scope:string; text:string}>();
+  const scope = activeSessionId ?? localSession?.id ?? '';
+  const clearText = () => {
+    if (draft && draft.trim().toLowerCase() !== '/clear') setCleared({scope,text:draft});
     setDraft('');
   };
   const slashCommands = new Map<string, (() => void) | undefined>([
-    ['/compact', activeSessionId && !isTurnActivelyRunning ? command(() => { void onSend('/compact'); }) : undefined],
-    ['/plan', (activeSessionId || localSession) && onChangeExecutionMode ? command(() => onChangeExecutionMode('plan')) : undefined],
-    ['/execute', (activeSessionId || localSession) && onChangeExecutionMode ? command(() => onChangeExecutionMode('execute')) : undefined],
-    ['/fork', activeSessionId ? command(() => onFork()) : undefined],
-    ['/reload', workspace && onReloadWorkspace ? command(onReloadWorkspace) : undefined],
-    ['/export-md', activeSessionId ? command(() => exportSession('md')) : undefined],
-    ['/export-jsonl', activeSessionId ? command(() => exportSession('jsonl')) : undefined],
-    ['/clear', () => setDraft('')],
+    ['/compact', modelReady && activeSessionId && !blocked && !isTurnActivelyRunning ? () => { void onSend('/compact'); } : undefined],
+    ['/plan', !blocked && (activeSessionId || localSession) && onChangeExecutionMode ? () => onChangeExecutionMode('plan') : undefined],
+    ['/execute', !blocked && (activeSessionId || localSession) && onChangeExecutionMode ? () => onChangeExecutionMode('execute') : undefined],
+    ['/fork', activeSessionId && !blocked ? () => onFork() : undefined],
+    ['/reload', workspace && !blocked ? onReloadWorkspace : undefined],
+    ['/export-md', activeSessionId ? () => exportSession('md') : undefined],
+    ['/export-jsonl', activeSessionId ? () => exportSession('jsonl') : undefined],
+    ['/clear', draft ? clearText : undefined],
   ]);
   const text = draft.trim();
   const key = text.startsWith('/') ? text.toLowerCase() : '';
-  const steer = isTurnActivelyRunning && (checking || !stagedAttachments.length);
+  const steer = !blocked && isTurnActivelyRunning && (checking || !stagedAttachments.length);
   const ready = activeSessionId || !workspace?.draft || (localSession?.selection?.folders.length &&
     localSession.selection.folders.every(f=>!f.mode || !!f.branch?.trim()));
-  const canSubmit = !!ready && !sending && !uploading && (!!text || !!stagedAttachments.length)
+  const canSubmit = !blocked && !!ready && !sending && !uploading && !missing.length && !failed.length && (!!text || !!stagedAttachments.length)
     && !(checking && stagedAttachments.length)
-    && (slashCommands.has(key) ? !!slashCommands.get(key) : steer || !unavailablePreset);
+    && (slashCommands.has(key) ? !!slashCommands.get(key) : modelReady && (steer || !unavailablePreset));
+  const connected = useSessionStore(state=>state.wsConnected);
+  const queue = useApprovalQueue({
+    connected,
+    sdk, session:activeSessionId, created:activeSummary?.created_at_ms, turn:currentTurn, preset:selectedPresetId,
+    turnState:lastTurn?.turn===currentTurn ? lastTurn.status : 'unknown',
+    approvals, pending:unresolvedHitlCalls, resolving:hasResolvingApprovals, plan:planGate,
+    checkModel, modelReady, canQueue:modelReady && !sending && !uploading && !missing.length && !failed.length && !original &&
+      !unavailablePreset && (!!text || !!stagedAttachments.length) && !stagedAttachments.some(a=>a.id.startsWith('local-')),
+    draft:{text:draft,staged:stagedAttachments}, take:takeDraft, restore:restoreDraft, ready:editorRevision>0,
+    attachments:sessionAttachments, zh:locale.startsWith('zh'),
+  });
   const submit = () => {
     if (!canSubmit) return;
-    if (slashCommands.has(key)) return slashCommands.get(key)?.();
-    void send(() => steer ? (checking ? onSteer(text, currentTurn) : onSteer(text)) : stagedAttachments.length
+    if (slashCommands.has(key)) {
+      slashCommands.get(key)?.();
+      if (key !== '/clear') setDraft('');
+      return;
+    }
+    void send(async () => checkModel && !await checkModel() ? false : steer ? (checking ? onSteer(text, currentTurn) : onSteer(text)) : stagedAttachments.length
       ? stagedAttachments.some(a=>a.id.startsWith('local-'))
         ? onSend(text, stagedAttachments.map(a => a.id), uploadStaged)
         : onSend(text, stagedAttachments.map(a => a.id))
       : onSend(text), () => scrollToBottom('smooth'));
   };
 
+  // A session created before the workspace provider mounted follows the current
+  // workspace. A pinned session may only resolve its own root or binding.
+  const binding = activeSummary?.workspace_binding;
+  const starterWorkspace = !isWelcomeEmpty ? null : activeSessionId
+    ? binding ? workspace?.restoreDraft?.(binding) ?? binding
+      : activeSummary && workspace?.draft?.(activeSummary.workspace_root ?? undefined)
+    : localSession?.selection;
   const handleStarterSelect = (prompt: string): void => {
     setDraft(prompt);
     textareaRef.current?.focus();
   };
 
-  const handleRetryTurn = (prompt: string, attachmentIds?: string[]): void => {
-    const trimmed = prompt.trim();
-    if ((!trimmed && !attachmentIds?.length) || isTurnActivelyRunning || unavailablePreset) return;
-    if (attachmentIds?.length) onSend(trimmed, attachmentIds);
-    else onSend(trimmed);
-    scrollToBottom('smooth');
-  };
+  const retries=useRetryTurn(sdk,activeSessionId,activeSummary?.created_at_ms,currentTurn,selectedPresetId,
+    blocked || !modelReady || isTurnActivelyRunning || unavailablePreset,locale.startsWith('zh'),checkModel);
 
-  const handleEditPrompt = (prompt: string): void => {
-    setDraft(prompt);
+  const handleEditPrompt = (prompt: string, ids?: readonly string[]): void => {
+    editCopy(prompt,ids);
     textareaRef.current?.focus();
   };
 
@@ -425,16 +420,10 @@ export function ChatWorkbench({
     return maxSeq;
   };
 
-  const starterPrompts = [
-    { label: t('timeline.starter.diff.label'), prompt: t('timeline.starter.diff.prompt') },
-    { label: t('timeline.starter.plan.label'), prompt: t('timeline.starter.plan.prompt') },
-    { label: t('timeline.starter.test.label'), prompt: t('timeline.starter.test.prompt') },
-    { label: t('timeline.starter.memory.label'), prompt: t('timeline.starter.memory.prompt') },
-  ];
-
-  const sessionChipLabel = activeSummary?.title
-    ? `${activeSummary.title} (${activeSessionId})`
-    : (activeSessionId ?? 'Local Workspace');
+  const sessions = useSessionStore(s => s.sessions);
+  const summaries = useSessionStore(s => s.sessionSummaries);
+  const sessionName = useMemo(() => sessionNames(sessions,summaries,locale),[sessions,summaries,locale]);
+  const sessionChipLabel = sessionName(activeSessionId);
 
   const hasHitlGate =
     effectiveApprovals.length > 0 || (awaitingHuman && Boolean(activeSessionId)) || hasPendingPlan;
@@ -446,10 +435,16 @@ export function ChatWorkbench({
       canSubmit={canSubmit}
       steer={steer}
       reviewing={checking}
+      awaitingApproval={blocked}
       unavailablePreset={unavailablePreset}
       activeSessionId={activeSessionId}
       draft={draft}
       onDraftChange={setDraft}
+      editCopy={original ? cancelCopy : undefined}
+      fileState={{pending, failed, missing, retryAttachment}}
+      draftEdit={draftEdit}
+      onSelection={saveSelection}
+      sending={sending}
       isStreaming={isTurnActivelyRunning}
       isWelcomeEmpty={isWelcomeEmpty}
       executionMode={executionMode}
@@ -480,19 +475,9 @@ export function ChatWorkbench({
     >
       <div className={`composer-takeover-stack ${isWelcomeEmpty ? 'centered' : ''}`}>
         {askUserUi.receiptNotices.map((notice) => (
-          <div
-            key={`${notice.callId}:${notice.createdAtMs}`}
-            className="hitl-feedback-row hitl-receipt-notice"
-            data-testid="hitl-question-receipt"
-          >
-            <p className="hitl-feedback info" role="status">
-              {notice.text}
-            </p>
-            <button
-              type="button"
-              className="btn ghost sm"
-              onClick={() => askUserUi.dismissReceiptNotice(notice)}
-            >
+          <div key={`${notice.callId}:${notice.createdAtMs}`} className="hitl-feedback-row hitl-receipt-notice" data-testid="hitl-question-receipt">
+            <p className="hitl-feedback info" role="status">{notice.text}</p>
+            <button type="button" className="btn ghost sm" onClick={() => askUserUi.dismissReceiptNotice(notice)}>
               {locale === 'zh-CN' ? '关闭提示' : 'Dismiss'}
             </button>
           </div>
@@ -514,19 +499,20 @@ export function ChatWorkbench({
               const isAsk = ap.kind === 'ask_user';
               return (
                 <ApprovalCard
-                  key={
-                    isAsk
-                      ? `${activeSessionId ?? ap.session_id}:${ap.call_id}:${ap.created_at_ms}`
-                      : `${activeSessionId ?? ap.session_id}:${ap.call_id}`
-                  }
+                  key={`${activeSessionId ?? ap.session_id}:${ap.call_id}:${ap.created_at_ms}`}
                   approval={ap}
+                  drafts={sdk.drafts}
                   busy={Boolean(resolvingApprovals[ap.call_id]) || (isAsk && askUserUi.isBusy(ap))}
                   draft={isAsk ? askUserUi.draftFor(ap) : undefined}
                   onDraftChange={isAsk ? (v) => askUserUi.setDraftFor(ap, v) : undefined}
                   feedback={isAsk ? askUserUi.feedbackFor(ap) : undefined}
                   onFeedbackChange={isAsk ? (next) => askUserUi.setFeedbackFor(ap, next) : undefined}
                   onDismiss={isAsk && askUserUi.canDismiss(ap) ? () => askUserUi.dismiss(ap) : undefined}
-                  onResolve={(_callId, decision, text) => askUserUi.resolveApproval(ap, decision, text)}
+                  onResolve={async (_callId, decision, text) => {
+                    const result = await askUserUi.resolveApproval(ap, decision, text);
+                    queue.decided(ap, decision, result);
+                    return result;
+                  }}
                 />
               );
             })}
@@ -561,7 +547,21 @@ export function ChatWorkbench({
               <PlanReviewCard key={activeSessionId} onApprovePlan={onApprovePlan} />
             )}
           </ComposerGate>
-        ) : composerDock}
+        ) : null}
+        {cleared?.scope === scope && !draft && (
+          <div className="hitl-actions" role="status">
+            {locale.startsWith('zh') ? '已清空文字' : 'Text cleared'}
+            <button type="button" className="btn sm" onClick={() => {
+              setDraft(cleared.text);
+              setCleared(undefined);
+              textareaRef.current?.focus();
+            }}>{locale.startsWith('zh') ? '撤销' : 'Undo'}</button>
+          </div>
+        )}
+        {retries.notice}
+        {queue.notice}
+        <ModelNotice key={'model-'+scope} draft={draft} configure={onOpenModelsSettings}/>
+        {composerDock}
       </div>
     </SlotHost>
   );
@@ -582,7 +582,7 @@ export function ChatWorkbench({
             </button>
           )}
           <span className="session-title-chip" data-session-id={activeSessionId} title={sessionChipLabel}>
-            {activeSummary?.title || t('session.untitled')}
+            {sessionChipLabel}
           </span>
         </div>
 
@@ -595,6 +595,7 @@ export function ChatWorkbench({
               <button type="button" onClick={() => { close(); void toggleLineage(); }}>
                 <GitBranch size={14} />{t('timeline.lineage')}
               </button>
+              <CopySessionId id={activeSessionId} copyId={media ? () => media.copyText(activeSessionId) : undefined}/>
               {(['md', 'jsonl'] as const).map(format => {
                 const label = <><Download size={14} />{t(format === 'md' ? 'timeline.exportMd' : 'timeline.exportJsonl')}</>;
                 return protectedMedia ? <button key={format} type="button" data-testid={'export-'+format}
@@ -708,9 +709,10 @@ export function ChatWorkbench({
                         onOpenChanges={onOpenChanges}
                         onFork={() => onFork(turnForkBoundarySeq(turn))}
                         onRetry={turn.uncertainTool || (turn.status === 'failed' && boundId)
-                          ? undefined : handleRetryTurn}
+                          ? undefined : retries.retry}
+                        onRewrite={turn.uncertainTool ? undefined : retries.rewrite}
                         onOpenModelsSettings={onOpenModelsSettings}
-                        onEditPrompt={handleEditPrompt}
+                        onEditPrompt={original || uploading || sending ? undefined : handleEditPrompt}
                       />;
                     })}
                     {review && (checking || review.phase === 'guided') && <ReviewProgress review={review} />}
@@ -772,20 +774,10 @@ export function ChatWorkbench({
           {waitingForSession ? !restoreIssue && (
             <p className="welcome-subtitle" role="status">{t('timeline.loadingSession')}</p>
           ) : composerElement}
-          {isWelcomeEmpty && !waitingForSession && (
-            <div className="starter-grid">
-              {starterPrompts.map((item) => (
-                <button
-                  key={item.label}
-                  type="button"
-                  className="starter-chip"
-                  onClick={() => handleStarterSelect(item.prompt)}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-          )}
+          {isWelcomeEmpty && !waitingForSession && !blocked && !draft && !stagedAttachments.length &&
+            !unavailablePreset && modelState === 'ready' && permissionPreset && workspace && starterWorkspace &&
+            <StarterActions key={JSON.stringify([scope, permissionPreset])} sdk={sdk} locale={locale}
+              workspace={starterWorkspace} session={activeSessionId} preset={selectedPresetId ?? null} onChoose={handleStarterSelect} />}
         </div>
       </div>
     </div>

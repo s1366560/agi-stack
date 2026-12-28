@@ -154,3 +154,13 @@ it('clears an obsolete setup failure when a repaired plugin joins the assembly',
   view.rerender(status(2));
   await waitFor(() => expect(screen.queryByText('Retry Core Setup')).toBeNull());
 });
+
+it.each([
+  ['disable_external_plugins', '--disable-external-plugins'],
+  ['skip_default_plugins', '--skip-default-plugins'],
+])('explains %s without offering an ineffective retry', async (skip_reason, flag) => {
+  vi.mocked(hostApiClient.getBootstrapStatus).mockResolvedValue({ ...ready, skip_reason });
+  render(<FirstBootSetup manage onRefresh={vi.fn()} onOpen={vi.fn()} />);
+  expect(await screen.findByRole('status')).toHaveTextContent(flag);
+  expect(screen.queryByRole('button')).toBeNull();
+});

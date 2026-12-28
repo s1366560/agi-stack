@@ -11,12 +11,19 @@ export interface LocalOperation {
   preset?: string | null;
   turn?: number;
 }
-export interface LocalRecovery { draft: string; operations: LocalOperation[] }
+export interface DraftEdit {
+  revision: string;
+  selection?: [number, number];
+  focused?: boolean;
+  attachmentIds?: string[];
+}
+export interface LocalRecovery { draft: string; edit?: DraftEdit; operations: LocalOperation[] }
 
 export interface RecoveryStore {
   load(): Promise<LocalRecovery>;
-  saveDraft(draft: string): Promise<void>;
-  remember(operation: LocalOperation, clearMatchingDraft?: boolean): Promise<boolean>;
+  saveDraft(draft: string, edit?: DraftEdit, expectedRevision?: string): Promise<void>;
+  clearDraft?(revision: string): Promise<void>;
+  remember(operation: LocalOperation, clearMatchingDraft?: boolean | string): Promise<boolean>;
   onForget(callback: (id: string) => void): () => void;
   forget(id: string): Promise<boolean>;
 }

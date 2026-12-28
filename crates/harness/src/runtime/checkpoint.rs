@@ -8,6 +8,9 @@ use agistack_core::{
 
 /// Request identity and authority rechecked after acquiring a session actor.
 pub struct InputFence<'a> {
+    pub follow_up: Option<&'a super::FollowUp>,
+    /// Inherited by explicit continuations, even after a restart.
+    pub answer_only: bool,
     /// Journal attempt identifies a specific writer even if two users choose
     /// the same message ID in a shared session.
     pub operation_attempt: Option<&'a str>,
@@ -176,6 +179,8 @@ mod tests {
         };
         rt.approvals.record_pending(pending.clone());
         let fence = InputFence {
+            answer_only: false,
+            follow_up: None,
             operation_attempt: None,
             sender: None,
             admission: None,

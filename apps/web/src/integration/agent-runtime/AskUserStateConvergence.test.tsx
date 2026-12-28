@@ -138,8 +138,15 @@ describe('ChatWorkbench pure-display convergence & baseline control parity (PR-A
       <ChatWorkbench onSend={onSend} onSteer={onSteer} onCancel={onCancel} onFork={onFork} />,
     );
 
-    // Control parity with origin/main: composer MUST NOT be unlocked by display projection, and per-row Regenerate/Fork MUST NOT appear.
-    expect(screen.queryByRole('textbox', { name: 'Message' })).not.toBeInTheDocument();
+    // Control parity with origin/main (#324): composer stays editable for drafting while awaiting_human,
+    // yet display projection MUST NOT unlock submission or expose per-row Regenerate/Fork.
+    const gatedInput = screen.getByRole('textbox', { name: 'Message' });
+    fireEvent.change(gatedInput, { target: { value: 'Draft while awaiting' } });
+    await act(async () => {
+      fireEvent.keyDown(gatedInput, { key: 'Enter' });
+    });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(onSteer).not.toHaveBeenCalled();
     expect(screen.queryByRole('button', { name: /Regenerate|Retry/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Fork/i })).not.toBeInTheDocument();
 
@@ -501,7 +508,7 @@ describe('ChatWorkbench pure-display convergence & baseline control parity (PR-A
     expect(screen.queryByText('Stop tracking')).toBeNull();
   });
 
-  it('Ordinary tool_approval preserves ApprovalCard mount, local deny reason, and lazy callback parity across created_at_ms refresh (no real dispatch)', () => {
+  it('Ordinary tool_approval preserves mount on same instance and isolates deny reason across new created_at_ms alongside sibling ask_user', () => {
     const sid = 'sess-ordinary-approval-key-parity';
     const onResolve = vi.fn();
 
@@ -544,8 +551,8 @@ describe('ChatWorkbench pure-display convergence & baseline control parity (PR-A
     fireEvent.change(askInput, { target: { value: 'Old ask_user draft' } });
     expect(askInput).toHaveValue('Old ask_user draft');
 
-    // Refresh approvals: same call_id ordinary tool_approval gets a newer created_at_ms,
-    // while ask_user reuses call_id with a newer instance created_at_ms.
+    // Refresh approvals: same created_at_ms keeps ordinary tool_approval mounted with its deny reason,
+    // while ask_user reuses call_id with a newer instance created_at_ms and starts isolated.
     act(() => {
       useSessionStore.getState().setApprovals(sid, [
         {
@@ -556,23 +563,40 @@ describe('ChatWorkbench pure-display convergence & baseline control parity (PR-A
           reason: 'Approve local command',
           raw_arguments: '{"command":"ls"}',
           options: [],
-          created_at_ms: 2002,
+          created_at_ms: 1001,
         },
         makeAsk(sid, 'ask-key-1', 2003),
       ]);
     });
 
-    // Ordinary tool_approval MUST keep the exact mounted DOM node and local deny reason.
-    const toolCardAfter = screen.getByTestId('approval-card-bash-key-1');
-    expect(toolCardAfter).toBe(toolCardBefore);
-    expect(within(toolCardAfter).getByRole('textbox')).toHaveValue('Keep this local deny reason');
-    // Sibling ask_user with new created_at_ms starts with an isolated clean draft.
+    const toolCardSameInstance = screen.getByTestId('approval-card-bash-key-1');
+    expect(toolCardSameInstance).toBe(toolCardBefore);
+    expect(within(toolCardSameInstance).getByRole('textbox')).toHaveValue('Keep this local deny reason');
     const askCardAfter = screen.getByTestId('approval-card-ask-key-1');
     expect(within(askCardAfter).getByRole('textbox')).toHaveValue('');
 
-    // Clicking Deny passes the preserved local deny reason directly to the mocked callback (no real dispatch).
-    fireEvent.click(within(toolCardAfter).getByRole('button', { name: /Deny/i }));
+    // Clicking Deny passes the preserved local deny reason directly to the mocked callback.
+    fireEvent.click(within(toolCardSameInstance).getByRole('button', { name: /Deny/i }));
     expect(onResolve).toHaveBeenCalledTimes(1);
     expect(onResolve).toHaveBeenCalledWith('bash-key-1', 'deny', 'Keep this local deny reason');
+
+    // A newer tool_approval instance (reused call_id, newer created_at_ms) remounts cleanly per #324 instance binding.
+    act(() => {
+      useSessionStore.getState().setApprovals(sid, [
+        {
+          call_id: 'bash-key-1',
+          session_id: sid,
+          tool_name: 'bash',
+          kind: 'tool_approval',
+          reason: 'Approve second command',
+          raw_arguments: '{"command":"pwd"}',
+          options: [],
+          created_at_ms: 2002,
+        },
+      ]);
+    });
+    const toolCardNewInstance = screen.getByTestId('approval-card-bash-key-1');
+    expect(toolCardNewInstance).not.toBe(toolCardBefore);
+    expect(within(toolCardNewInstance).getByRole('textbox')).toHaveValue('');
   });
 });

@@ -212,3 +212,17 @@ it('allows indicator-only publication on leased views while keeping all other pa
   }
 });
 
+
+it('checks the original sidebar draft revision across the guest bridge and reports a lost write', async () => {
+  const {sdk} = session();
+  const editor = () => {
+    const page = pageServices(sdk, () => true, vi.fn());
+    return guestPage(((method,...args) => page(method,args,false)) as Request, vi.fn()).recovery('bot:side');
+  };
+  const a = editor(), b = editor();
+  await a.saveDraft('base', {revision:'base'}, '');
+  await b.saveDraft('newer window', {revision:'b'}, 'base');
+  await expect(a.saveDraft('late', {revision:'a'}, 'base')).rejects.toThrow();
+  await a.clearDraft?.('a');
+  expect(await editor().load()).toMatchObject({draft:'newer window', edit:{revision:'b'}});
+});

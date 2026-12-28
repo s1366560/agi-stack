@@ -226,7 +226,7 @@ function Editor(props: UnifiedSettingsAssemblerProps) {
     if (sdk && view?.renderer === 'sandbox_iframe' && section.settings_asset_url) return <SandboxIframeHost
       pluginId={id} title={section.plugin_name} assetUrl={section.settings_asset_url} sdk={sdk} height={360} />;
     if (!section.schema && !inactive) return status(t('settings.unavailable'));
-    return <SchemaSettingsRenderer
+    return <SchemaSettingsRenderer routes={sdk?.routes} drafts={canManageConfig ? sdk?.drafts : undefined}
       pluginId={id} pluginName={section.plugin_name} description={section.description}
       scope={section.scope} schema={section.schema} uiSchema={section.ui_schema}
       secretFields={section.secret_fields} value={value} revision={revision}

@@ -1,13 +1,14 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { FileCode2, FileDiff, PackageCheck, RefreshCw, RotateCcw } from 'lucide-react';
+import React, { useLayoutEffect, useMemo, useState } from 'react';
+import { FileCode2, FileDiff, PackageCheck, RefreshCw, RotateCcw, Trash2 } from 'lucide-react';
 import type {
   HostViewContext,
   PluginSlotProps,
   PluginUiSdk,
   RightbarTabProps,
 } from '@agistack/plugin-ui-sdk';
-import { Button, ConfirmDialog, MarkdownBody } from '@agistack/ui-primitives';
+import { Button, MarkdownBody } from '@agistack/ui-primitives';
 import type { WorkspaceChangeDto } from '@agistack/dev-workspace-contracts/generated/WorkspaceChangeDto';
+import { RevertDialog } from './RevertDialog';
 import { lookupDeliverablesMessage } from './locale';
 import type { DeliverablesMessageKey } from './locale';
 import { changeKey, diffLineClass, useChanges } from './useChanges';
@@ -104,7 +105,9 @@ export function ChangesReviewTab({
     return val !== key ? val : lookupDeliverablesMessage(locale, key, vars);
   };
 
-  useEffect(() => {
+  // Select the requested root before painting. A same-named file in the first
+  // folder must never be the temporary action target.
+  useLayoutEffect(() => {
     const paramPath = typeof params?.path === 'string' ? params.path : null;
     if (paramPath) {
       const folderRoot = params?.folderRoot;
@@ -224,8 +227,8 @@ export function ChangesReviewTab({
               disabled={busyKey !== null || inspection === 'loading' || failure === 'revert'}
               onClick={() => setPendingRevert(activeChange)}
             >
-              <RotateCcw size={12} />
-              {t('rightbar.changes.revert')}
+              {activeChange.status === 'untracked' ? <Trash2 size={12} /> : <RotateCcw size={12} />}
+              {activeChange.status === 'untracked' ? tr('deliverables.deleteNew') : t('rightbar.changes.revert')}
             </Button>
             <Button
               type="button"
@@ -330,25 +333,10 @@ export function ChangesReviewTab({
         )}
       </div>
 
-      <ConfirmDialog
-        open={pendingRevert !== null}
-        destructive
-        busy={busyKey !== null}
-        title={tr('deliverables.confirmRevertTitle')}
-        description={
-          pendingRevert
-            ? tr('deliverables.confirmRevertDescription', {
-                path: pendingRevert.folder_name
-                  ? `${pendingRevert.folder_name}/${pendingRevert.path}`
-                  : pendingRevert.path,
-              })
-            : undefined
-        }
-        confirmLabel={tr('deliverables.confirmRevertAction')}
-        cancelLabel={tr('deliverables.cancel')}
-        onConfirm={handleConfirmRevert}
-        onCancel={() => setPendingRevert(null)}
-      />
+      {pendingRevert && changes.includes(pendingRevert) && (
+        <RevertDialog file={pendingRevert} busy={busyKey !== null} tr={tr}
+          onConfirm={handleConfirmRevert} onCancel={() => setPendingRevert(null)} />
+      )}
     </div>
   );
 }

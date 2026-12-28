@@ -2,6 +2,7 @@ export type ResolveApprovalStatus = 'submitted' | 'not_submitted' | 'unconfirmed
 
 export interface ResolveApprovalOutcome {
   readonly status: ResolveApprovalStatus;
+  readonly operationId?: string;
   readonly message?: string;
 }
 

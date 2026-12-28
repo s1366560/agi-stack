@@ -18,6 +18,8 @@ struct Input {
     message: Option<String>,
     preset_id: Option<String>,
     query_only: bool,
+    #[serde(default)]
+    local_only: bool,
     supervision: Option<AgentSupervisionRequest>,
     resume: Option<AgentResumeRequest>,
 }
@@ -28,7 +30,7 @@ fn invalid() -> RuntimeError {
 
 impl Operations {
     pub(super) async fn automation_message(
-        &self,
+        mut self,
         env: &EventEnvelope,
         store: Store,
     ) -> RuntimeResult<Value> {
@@ -38,6 +40,7 @@ impl Operations {
         let sid = &input.session_id;
         let id = &input.operation_id;
         if !store.authorized()
+            || (input.local_only && (workflow || input.query_only))
             || !input.require_existing
             || !valid_operation_id(id)
             || id
@@ -61,6 +64,7 @@ impl Operations {
             if message.trim().is_empty() {
                 return Err(invalid());
             }
+            self.device_local = input.local_only;
             let cmd = Command::SendMessage {
                 session_id: sid.clone(),
                 operation_id: Some(id.clone()),

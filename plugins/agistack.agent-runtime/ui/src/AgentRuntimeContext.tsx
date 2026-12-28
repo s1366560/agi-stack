@@ -1,4 +1,5 @@
-import { useLayoutEffect } from 'react';
+import { useLayoutEffect, useMemo } from 'react';
+import { useAgentModel } from './useAgentModel';
 import { useSessionStore } from './sessionStore';
 import React, { createContext, useContext } from 'react';
 
@@ -42,7 +43,9 @@ export function AgentRuntimeProvider({
 }: ClientPluginProviderProps): React.JSX.Element {
   useLayoutEffect(() => () => { useSessionStore.getState().reset(); }, []);
   const actions = useAgentRuntimeController(sdk, hostRuntime);
-  return <AgentRuntimeContext.Provider value={actions}>{children}</AgentRuntimeContext.Provider>;
+  const model = useAgentModel(sdk,hostRuntime,actions.localSession?.id);
+  const value = useMemo(()=>({...actions,...model}),[actions,model]);
+  return <AgentRuntimeContext.Provider value={value}>{children}</AgentRuntimeContext.Provider>;
 }
 
 /**

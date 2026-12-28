@@ -1,7 +1,8 @@
+import { useSessionStore } from './sessionStore';
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Check, CheckCheck, MessageCircleQuestion, ShieldAlert, X } from 'lucide-react';
 
-import { useI18n } from '@agistack/plugin-ui-sdk';
+import { useI18n, useLocalDraft, type DraftAccess } from '@agistack/plugin-ui-sdk';
 import {
   askUserCopy,
   classifyAskUserResolveError,
@@ -21,6 +22,7 @@ export interface ApprovalCardProps {
   approval: PendingApprovalDto;
   busy?: boolean;
   draft?: string;
+  drafts?: DraftAccess;
   onDraftChange?: (value: string) => void;
   feedback?: ApprovalCardFeedback | null;
   onFeedbackChange?: (feedback: ApprovalCardFeedback | null) => void;
@@ -62,6 +64,7 @@ export function ApprovalCard({
   approval,
   busy = false,
   draft,
+  drafts,
   onDraftChange,
   feedback,
   onFeedbackChange,
@@ -69,10 +72,14 @@ export function ApprovalCard({
   onResolve,
 }: ApprovalCardProps): React.JSX.Element {
   const { t, locale } = useI18n();
+  const workspaceWrite = useSessionStore(s => s.permissionPreset === 'workspace_write');
   const [uncontrolledReply, setUncontrolledReply] = useState('');
   const [uncontrolledFeedback, setUncontrolledFeedback] = useState<ApprovalCardFeedback | null>(null);
   const [localBusy, setLocalBusy] = useState(false);
-  const [denyReason, setDenyReason] = useState('');
+  // Save only text typed by the user, never tool inputs, choices or decisions.
+  const note = useLocalDraft({drafts}, JSON.stringify([
+    'reply', approval.session_id, approval.kind, approval.call_id, approval.created_at_ms,
+  ]));
   const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
   const generationRef = useRef(0);
@@ -81,12 +88,13 @@ export function ApprovalCard({
   const isQuestion = approval.kind === 'ask_user';
   const copy = useMemo(() => askUserCopy(locale), [locale]);
   const effectiveBusy = busy || localBusy;
-  const currentReply = draft !== undefined ? draft : uncontrolledReply;
+  const currentReply = (draft ?? uncontrolledReply) || note.value;
   const activeFeedback = feedback !== undefined ? feedback : uncontrolledFeedback;
   const isFeedbackControlled = feedback !== undefined;
   const isQuestionReceived = isQuestion && activeFeedback?.tone === 'status';
 
   const updateReply = (next: string): void => {
+    if (drafts) note.setValue(next);
     if (draft === undefined) setUncontrolledReply(next);
     onDraftChange?.(next);
   };
@@ -112,8 +120,7 @@ export function ApprovalCard({
     setLocalBusy(false);
     setUncontrolledReply('');
     setUncontrolledFeedback(null);
-    setDenyReason('');
-  }, [approval.session_id, approval.call_id]);
+  }, [approval.session_id, approval.call_id, approval.created_at_ms]);
 
   const formattedArgs = useMemo(
     () =>
@@ -122,6 +129,35 @@ export function ApprovalCard({
         : '',
     [approval.raw_arguments, approval.tool_name, isQuestion],
   );
+
+  async function decide(decision: string) {
+    if (inFlightRef.current || effectiveBusy) return;
+    inFlightRef.current = true;
+    const generation = generationRef.current;
+    setLocalBusy(true);
+    setUncontrolledFeedback(null);
+    const report = (message?: string) => {
+      if (generation !== generationRef.current || !mountedRef.current) return;
+      setUncontrolledFeedback({tone: 'error', text: message || (locale.startsWith('zh')
+        ? '尚未确认审批结果。请先查看当前任务的状态。'
+        : 'Approval is unconfirmed. Check the task status before retrying.')});
+    };
+    try {
+      const reason = decision === 'deny' ? note.value.trim() || undefined : undefined;
+      const result = reason
+        ? await onResolve(approval.call_id, decision, reason)
+        : await onResolve(approval.call_id, decision);
+      if (result?.status === 'submitted') note.clear(note.revision);
+      else if (result) report(result.message);
+    } catch {
+      report();
+    } finally {
+      if (generation === generationRef.current) {
+        inFlightRef.current = false;
+        if (mountedRef.current) setLocalBusy(false);
+      }
+    }
+  }
 
   const submitQuestionReply = async (
     text: string,
@@ -135,6 +171,7 @@ export function ApprovalCard({
     if (!isFeedbackControlled) setUncontrolledFeedback(null);
     try {
       const outcome = await onResolve(approval.call_id, 'answer', trimmed);
+      if (outcome?.status === 'submitted') note.clear(note.revision);
       if (!mountedRef.current || generationRef.current !== gen) return;
       if (isResolveApprovalOutcome(outcome)) {
         if (outcome.status === 'submitted') {
@@ -171,27 +208,6 @@ export function ApprovalCard({
     e.preventDefault();
     void submitQuestionReply(currentReply, true);
   };
-
-  useEffect(() => {
-    if (isQuestion || busy) return undefined;
-    const handleKeyDown = (e: KeyboardEvent): void => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        const reason = denyReason.trim();
-        onResolve(approval.call_id, 'deny', reason || undefined);
-        return;
-      }
-      if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        const tag = (e.target as HTMLElement | null)?.tagName;
-        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return;
-        e.preventDefault();
-        onResolve(approval.call_id, 'approve_once');
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [approval.call_id, busy, denyReason, isQuestion, onResolve]);
 
   return (
     <section
@@ -240,6 +256,13 @@ export function ApprovalCard({
       </div>
 
       <div className="hitl-reason">{approval.reason}</div>
+      {!isQuestion && uncontrolledFeedback &&
+        <p role="status" className="hitl-feedback error">{uncontrolledFeedback.text}</p>}
+      {approval.kind==='tool_approval' && workspaceWrite && <div className="hitl-reason">
+        {locale.startsWith('zh')
+          ? '工作区写入允许日常文件读写。此操作需要额外授权，文件隔离仍然生效。'
+          : 'Workspace Write permits everyday file edits. This action requires approval. File restrictions still apply.'}
+      </div>}
 
       {formattedArgs && <pre className="code-well">{formattedArgs}</pre>}
 
@@ -316,7 +339,7 @@ export function ApprovalCard({
                   type="button"
                   className="btn ghost sm"
                   data-testid="hitl-question-dismiss"
-                  onClick={onDismiss}
+                  onClick={() => { note.clear(note.revision); onDismiss(); }}
                 >
                   {copy.dismissNotice}
                 </button>
@@ -330,8 +353,8 @@ export function ApprovalCard({
             <button
               type="button"
               className="btn primary"
-              disabled={busy}
-              onClick={() => onResolve(approval.call_id, 'approve_once')}
+              disabled={effectiveBusy}
+              onClick={() => void decide('approve_once')}
             >
               <Check size={14} />
               {t('hitl.approveOnce')}
@@ -339,8 +362,8 @@ export function ApprovalCard({
             <button
               type="button"
               className="btn"
-              disabled={busy}
-              onClick={() => onResolve(approval.call_id, 'approve_session')}
+              disabled={effectiveBusy}
+              onClick={() => void decide('approve_session')}
             >
               <CheckCheck size={14} />
               {t('hitl.approveSession')}
@@ -351,26 +374,20 @@ export function ApprovalCard({
               style={{ flex: 1, minWidth: 180 }}
               aria-label={translateLocal('hitl.denyReasonPlaceholder', locale, t)}
               placeholder={translateLocal('hitl.denyReasonPlaceholder', locale, t)}
-              value={denyReason}
-              disabled={busy}
-              onChange={(e) => setDenyReason(e.target.value)}
+              value={note.value}
+              disabled={effectiveBusy}
+              onChange={(e) => note.setValue(e.target.value)}
             />
             <button
               type="button"
               className="btn danger"
-              disabled={busy}
-              onClick={() => {
-                const reason = denyReason.trim();
-                onResolve(approval.call_id, 'deny', reason || undefined);
-              }}
+              disabled={effectiveBusy}
+              onClick={() => void decide('deny')}
             >
               <X size={14} />
               {t('hitl.deny')}
             </button>
           </div>
-          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            {translateLocal('hitl.shortcutsHint', locale, t)}
-          </span>
         </div>
       )}
     </section>

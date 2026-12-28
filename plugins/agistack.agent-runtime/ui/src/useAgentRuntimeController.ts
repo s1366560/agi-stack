@@ -1,6 +1,9 @@
+import type { AgentModel } from './useAgentModel';
+import { sessionTitle } from '@agistack/plugin-ui-sdk/session-names';
 import { useWorkspaceDraft, type LocalSession, type UploadStaged } from './useWorkspaceDraft';
 import { useAgentPorts, type SessionSocket, type WorkspaceDraft } from './ports';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useStopTurn } from './useStopTurn';
 import { lastContinuous, useAgentDelivery } from './useAgentDelivery';
 import { useShallow } from 'zustand/react/shallow';
 
@@ -23,8 +26,9 @@ import {
 
 type RestoreIssue = 'catalog' | 'history' | 'creation';
 
-export interface AgentRuntimeActions {
+export interface AgentRuntimeActions extends AgentModel {
   readonly reviews?: ReviewState;
+  readonly refreshPermissions?: () => Promise<void>;
   readonly waitingForSession?: boolean;
   readonly restoreIssue?: RestoreIssue;
   readonly retryRestore?: () => void;
@@ -78,6 +82,13 @@ export function useAgentRuntimeController(
   const {session, start, edit, restore, create, finish, sending} = useWorkspaceDraft(workspace,workspaceRevision);
   const wsRef = useRef<SessionSocket | null>(null);
   const client = useMemo(() => createAgentRuntimeClient(sdk), [sdk]);
+
+  const refreshPermissions = useCallback(async () => {
+    const update = beginPermissionRead();
+    const epoch = getSessionStoreResetEpoch();
+    const current = await client.getPermissionPreset().catch(()=>null);
+    if (epoch===getSessionStoreResetEpoch()) update(current?.preset ?? null);
+  }, [client]);
 
   const [restoreIssue, setRestoreIssue] = useState<RestoreIssue>();
   const [restoring, setRestoring] = useState(true);
@@ -155,7 +166,7 @@ export function useAgentRuntimeController(
   });
 
   // Report low-frequency runtime status to the pure Host shell.
-  const {send, ingest: ingestWireFrame, owner} = useAgentDelivery(sdk, client, wsRef, activeSessionId, wsConnected);
+  const {send, ingest: ingestWireFrame, owner, preventRetry} = useAgentDelivery(sdk, client, wsRef, activeSessionId, wsConnected);
 
   useEffect(() => {
     hostRuntime.setConnectionStatus(wsConnected);
@@ -194,11 +205,17 @@ export function useAgentRuntimeController(
     }
   }, []);
 
+  const summaryRead = useRef(0);
   const refreshSummaries = useCallback(async () => {
+    const request = ++summaryRead.current;
     try {
       const epoch = getSessionStoreResetEpoch();
+      const before = useSessionStore.getState().sessionSummaries;
       const meta = await client.listSessionSummaries();
-      if (epoch === getSessionStoreResetEpoch()) setSessionSummaries(meta);
+      if (epoch !== getSessionStoreResetEpoch() || request !== summaryRead.current) return;
+      const current = useSessionStore.getState().sessionSummaries;
+      // A read already in flight must not roll back a rename or resurrect a removed row.
+      setSessionSummaries(meta.filter(({session_id:id}) => current[id] === before[id]));
     } catch {
       // Optional when agent-runtime plugin is unavailable
     }
@@ -537,8 +554,11 @@ export function useAgentRuntimeController(
     async (sessionId: string, title: string): Promise<void> => {
       const epoch = getSessionStoreResetEpoch();
       try {
-        await client.renameSession(sessionId, { title });
-        if (epoch === getSessionStoreResetEpoch()) updateSessionTitle(sessionId, title);
+        const {updated} = await client.renameSession(sessionId, { title });
+        if (!updated) throw new Error('Rename declined');
+        if (epoch === getSessionStoreResetEpoch() && useSessionStore.getState().sessions.includes(sessionId)) {
+          updateSessionTitle(sessionId, title);
+        }
       } catch {
         if (epoch === getSessionStoreResetEpoch()) hostRuntime.notify(zh ? '未能重命名会话。' : 'Could not rename the session.');
       }
@@ -625,14 +645,14 @@ export function useAgentRuntimeController(
       }
       if (upload) attachmentIds = await upload(sid,attachmentIds);
       if (epoch !== getSessionStoreResetEpoch()) return false;
+      const sent = await send(sid, {id:crypto.randomUUID(),kind:'send',text:message,attachmentIds,preset:activeSessionId ? selectedPresetId : session?.preset ?? null});
       const trimmed = message.trim();
-      if (trimmed) {
-        const existingTitle = useSessionStore.getState().sessionSummaries[sid]?.title;
-        if (!existingTitle) {
-          updateSessionTitle(sid, trimmed.slice(0, 80));
-        }
+      const state = useSessionStore.getState();
+      if (sent && trimmed && epoch === getSessionStoreResetEpoch() && state.sessions.includes(sid)
+          && !sessionTitle(sid,state.sessionSummaries[sid])) {
+        updateSessionTitle(sid, Array.from(trimmed).slice(0,80).join(''));
       }
-      return send(sid, {id:crypto.randomUUID(),kind:'send',text:message,attachmentIds,preset:activeSessionId ? selectedPresetId : session?.preset ?? null});
+      return sent;
     },
     [
       activeSessionId, session, sending, create, finish, workspace, applyDraftMode, hostRuntime, zh, setSessionSummaries,
@@ -655,12 +675,7 @@ export function useAgentRuntimeController(
     [activeSessionId, send],
   );
 
-  const handleCancel = useCallback(async (expectedTurn?: number): Promise<void> => {
-    if (!activeSessionId) return;
-    const turn = expectedTurn ?? useSessionStore.getState().snapshotsBySession[activeSessionId]?.current_turn;
-    if (turn === undefined) return;
-    await send(activeSessionId, {id:crypto.randomUUID(),kind:'cancel',turn});
-  }, [activeSessionId,send]);
+  const handleCancel = useStopTurn(activeSessionId,client,send,hostRuntime,zh,preventRetry);
 
   const handleFork = useCallback(async (atSeq?: number): Promise<void> => {
     if (!activeSessionId) return;
@@ -707,11 +722,15 @@ export function useAgentRuntimeController(
           return { status: 'not_submitted', message: isQuestion ? copy.notSubmittedBlocked : undefined };
         }
         if (useSessionStore.getState().resolvingApprovalsBySession[sid]?.[callId] === undefined) return { status: 'not_submitted' };
-        await client.resolveApproval(sid, callId, {
+        const receipt = await client.resolveApproval(sid, callId, {
           decision, text: text ?? null, operation_id:id, expected_turn:turn, expected_approval_ms:approval.created_at_ms,
         });
+        if (!isQuestion && (!receipt || !('operation_id' in receipt) || receipt.operation_id !== id ||
+            receipt.session_id !== sid || receipt.status !== 'completed')) {
+          throw new Error('Approval outcome unconfirmed');
+        }
         await storage.forget(id);
-        return { status: 'submitted', message: isQuestion ? copy.received : undefined };
+        return isQuestion ? {status:'submitted',message:copy.received} : {status:'submitted',operationId:id};
       } catch (err) {
         if (epoch !== getSessionStoreResetEpoch()) return { status: 'unconfirmed' };
         clearApprovalResolving(sid, callId);
@@ -736,7 +755,7 @@ export function useAgentRuntimeController(
     () => ({
       // A selected session can accept input while history loads. Without the
       // workspace plugin a settled, empty catalog also supports first send.
-      reviews,
+      reviews, refreshPermissions,
       waitingForSession: !activeSessionId && (workspace?.draft ? !session : restoring || !!restoreIssue),
       localSession: !activeSessionId && workspace?.draft ? session ?? undefined : undefined,
       editDraft: edit,
@@ -760,7 +779,7 @@ export function useAgentRuntimeController(
     }),
     [
       activeSessionId, workspace, session, edit, copyEnvironment,
-      reviews, restoreIssue, restoring,
+      reviews, restoreIssue, restoring, refreshPermissions,
       handleCancel,
       handleDeleteSession,
       handleFork,

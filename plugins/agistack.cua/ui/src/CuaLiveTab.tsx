@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Hand, Monitor, RefreshCw } from 'lucide-react';
-import { useI18n, usePluginScope, type PluginUiSdk } from '@agistack/plugin-ui-sdk';
+import { Monitor, RefreshCw } from 'lucide-react';
+import { AutomationControls, useI18n, usePluginScope, type PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { CuaStatusDto } from '@agistack/cua-contracts/generated/CuaStatusDto';
-import { fetchCuaStatus, resetCuaSession } from './cuaApi';
+import { fetchCuaStatus } from './cuaApi';
 import { translateCua, type CuaI18nKey } from './locale';
 
 export interface CuaLiveTabProps {
@@ -10,15 +10,13 @@ export interface CuaLiveTabProps {
 }
 
 export function CuaLiveTab({ sdk }: CuaLiveTabProps): React.JSX.Element {
-  const { locale: scopeLocale, sessionId } = usePluginScope(sdk);
+  const { locale: scopeLocale } = usePluginScope(sdk);
   const { t, locale: i18nLocale } = useI18n();
   const activeLocale = scopeLocale || i18nLocale || 'en';
   const tr = (key: CuaI18nKey) => translateCua(key, activeLocale, t);
 
   const [status, setStatus] = useState<CuaStatusDto | null>(null);
   const [loading, setLoading] = useState(false);
-  const [stopping, setStopping] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadStatus = useCallback(async () => {
@@ -27,32 +25,17 @@ export function CuaLiveTab({ sdk }: CuaLiveTabProps): React.JSX.Element {
     try {
       const next = await fetchCuaStatus(sdk);
       setStatus(next);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+    } catch {
+      setStatus(null);
+      setError(activeLocale.startsWith('zh') ? '无法读取电脑状态，请刷新。' : 'Could not check the computer. Refresh to try again.');
     } finally {
       setLoading(false);
     }
-  }, [sdk]);
+  }, [sdk, activeLocale]);
 
   useEffect(() => {
     void loadStatus();
   }, [loadStatus]);
-
-  const handleStopAndTakeOver = async (): Promise<void> => {
-    if (stopping) return;
-    setStopping(true);
-    setError(null);
-    setNotice(null);
-    try {
-      await resetCuaSession(sdk, sessionId);
-      setNotice(tr('cua.live.resetDone'));
-      await loadStatus();
-    } catch {
-      setError(tr('cua.live.resetFailed'));
-    } finally {
-      setStopping(false);
-    }
-  };
 
   return (
     <div
@@ -72,7 +55,9 @@ export function CuaLiveTab({ sdk }: CuaLiveTabProps): React.JSX.Element {
           <Monitor size={16} />
           <strong>{tr('cua.live.title')}</strong>
           <span className={status?.connected ? 'pill ok' : 'pill'}>
-            {status?.connected ? tr('cua.live.connected') : tr('cua.live.disconnected')}
+            {typeof status?.connected === 'boolean'
+              ? status.connected ? tr('cua.live.connected') : tr('cua.live.disconnected')
+              : tr('cua.status.unknown')}
           </span>
         </div>
 
@@ -80,30 +65,16 @@ export function CuaLiveTab({ sdk }: CuaLiveTabProps): React.JSX.Element {
           <button
             type="button"
             className="btn sm"
-            disabled={loading || stopping}
+            disabled={loading}
             onClick={() => void loadStatus()}
           >
             <RefreshCw size={12} />
             {tr('cua.refresh')}
           </button>
-          <button
-            type="button"
-            className="btn sm danger"
-            data-testid="cua-stop-takeover-btn"
-            disabled={stopping}
-            onClick={() => void handleStopAndTakeOver()}
-          >
-            <Hand size={12} />
-            {stopping ? tr('cua.live.stopping') : tr('cua.live.stopTakeOver')}
-          </button>
         </div>
       </div>
 
-      {notice && (
-        <div role="status" className="cua-notice">
-          {notice}
-        </div>
-      )}
+      <AutomationControls sdk={sdk} target="cua" onChange={loadStatus} zh={activeLocale.startsWith('zh')} />
 
       {error && (
         <div role="alert" className="cua-error-banner">
@@ -134,25 +105,12 @@ export function CuaLiveTab({ sdk }: CuaLiveTabProps): React.JSX.Element {
         <div>
           {tr('cua.live.inputPolicyLabel')}:{' '}
           <strong>
-            {status?.system_input_blocked ? tr('cua.live.inputBlocked') : tr('cua.live.inputAllowed')}
+            {typeof status?.system_input_blocked !== 'boolean' ? (activeLocale.startsWith('zh') ? '未知' : 'Unknown') : status.system_input_blocked ? tr('cua.live.inputBlocked') : tr('cua.live.inputAllowed')}
           </strong>
         </div>
         <div>
-          {tr('cua.live.activeSessionsLabel')}: <strong>{status?.active_sessions ?? 0}</strong>
+          {tr('cua.live.activeSessionsLabel')}: <strong>{status?.active_sessions ?? '—'}</strong>
         </div>
-      </div>
-
-      <div
-        style={{
-          padding: 20,
-          border: '1px dashed var(--border-subtle)',
-          borderRadius: 8,
-          color: 'var(--text-muted)',
-          fontSize: 12.5,
-          textAlign: 'center',
-        }}
-      >
-        {tr('cua.live.noPreview')}
       </div>
     </div>
   );

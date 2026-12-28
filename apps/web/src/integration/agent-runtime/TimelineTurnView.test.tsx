@@ -452,9 +452,21 @@ describe('Quiet Studio TimelineTurnView, ToolViews, PartialJson, TurnNavigator &
     expect(screen.getByRole('dialog', { name: /Turn token usage/i })).toHaveTextContent('42%');
 
     fireEvent.click(screen.getByRole('button', { name: /Regenerate/i }));
-    expect(onRetry).toHaveBeenCalledWith('Refactor timeline');
+    expect(onRetry).not.toHaveBeenCalled();
+    expect(screen.getByRole('button',{name:'Run task again'})).toBeDisabled();
+    const photo = { id:'att-shot-1', session_id:'s', filename:'capture.png', mime_type:'image/png',
+      byte_size:100, sha256:'sha', created_at_ms:1, url:'https://example.org/capture' };
+    const onRewrite = vi.fn();
+    rerender(<TimelineTurnView turn={completedTurn} isLatestTurn onRetry={onRetry} onRewrite={onRewrite}
+      onEditPrompt={onEditPrompt} attachmentMetaById={new Map([[photo.id,photo]])} />);
+    fireEvent.click(screen.getByRole('button',{name:'Rewrite answer only'}));
+    expect(onRetry).not.toHaveBeenCalled();
+    expect(onRewrite).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole('button', {name:/Regenerate/i}));
+    fireEvent.click(screen.getByRole('button',{name:'Run task again'}));
+    expect(onRetry).toHaveBeenCalledWith('Refactor timeline', [photo.id]);
 
     fireEvent.click(screen.getByRole('button', { name: /Edit in input/i }));
-    expect(onEditPrompt).toHaveBeenCalledWith('Refactor timeline');
+    expect(onEditPrompt).toHaveBeenCalledWith('Refactor timeline',[photo.id]);
   });
 });

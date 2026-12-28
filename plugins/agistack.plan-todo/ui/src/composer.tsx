@@ -4,6 +4,7 @@ import { Button } from '@agistack/ui-primitives';
 import { ModeIssue, PlanDecision } from './Decision';
 import { en, zhCN } from './locale';
 import { usePlan } from './provider';
+import { useFeedback } from './Feedback';
 
 function checklistProgress(markdown: string) {
   let fence = '';
@@ -33,11 +34,9 @@ export function PlanReviewCard({ onApprovePlan }: {
   const { plan, sdk, approve, deciding } = usePlan();
   const markdown = plan?.status === 'pending_approval' ? plan.content_markdown : '';
   const checklist = useMemo(() => checklistProgress(markdown), [markdown]);
-  const [feedbackDraft, setFeedback] = useState<{key:string; text:string}>();
-  const key = JSON.stringify([plan?.session_id, plan?.version]);
-  const planFeedback = feedbackDraft?.key === key ? feedbackDraft.text : '';
+  const { key, text: planFeedback, field, busy, comparison } = useFeedback();
   const [submitting, setPlanBusy] = useState(false);
-  const planBusy = submitting || !!deciding;
+  const planBusy = submitting || !!deciding || busy;
   const [openFailure, setOpenFailure] = useState<string>();
   if (!sdk) return null;
   const t = sdk.ui.translate;
@@ -46,7 +45,7 @@ export function PlanReviewCard({ onApprovePlan }: {
     const feedback = planFeedback.trim() || undefined;
     const result = onApprovePlan
       ? onApprovePlan(accepted, feedback)
-      : approve(accepted, plan.version, feedback);
+      : approve(accepted, plan.version, feedback, plan.updated_at_ms);
     if (result) {
       setPlanBusy(true);
       void result.finally(() => setPlanBusy(false));
@@ -67,31 +66,13 @@ export function PlanReviewCard({ onApprovePlan }: {
           {checklist.total > 0 && <output className="pill">
             {t('plan.checklistProgress')} {checklist.done}/{checklist.total}
           </output>}
-          <span className="hitl-status">
-            <span className="status-dot warn" />
-            {planBusy ? t('hitl.planResolving') : 'plan_gate'}
-          </span>
         </div>
         <pre className="code-well" style={{ maxHeight: 240, overflowY: 'auto' }}>
           {plan.content_markdown}
         </pre>
+        {comparison}
         <div className="hitl-actions">
-          <input
-            aria-label="Plan feedback"
-            className="text-input"
-            style={{ flex: 1, minWidth: 180 }}
-            placeholder={t('hitl.planFeedbackPlaceholder')}
-            value={planFeedback}
-            disabled={planBusy}
-            onChange={(e) => setFeedback({key,text:e.target.value})}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-              if (e.key === 'Enter' && !planBusy) {
-                e.preventDefault();
-                submit(true);
-              }
-            }}
-          />
+          {field(planBusy)}
           <Button
             type="button"
             data-testid="plan-approve"
@@ -102,7 +83,7 @@ export function PlanReviewCard({ onApprovePlan }: {
             }}
           >
             <CheckCircle2 size={14} />
-            {planBusy ? t('hitl.planResolving') : t('hitl.planApprove')}
+            {submitting || deciding ? t('hitl.planResolving') : t('hitl.planApprove')}
           </Button>
           <Button
             type="button"

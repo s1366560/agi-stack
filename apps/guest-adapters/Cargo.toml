@@ -12,7 +12,7 @@ current = ["cua", "cloud-edge", "cloud-sandbox", "agent-runtime", "dev-workspace
 agent-runtime = ["dep:agistack-agent-runtime", "dep:agistack-dev-workspace"]
 dev-workspace = ["dep:agistack-dev-workspace"]
 llm-router = ["dep:agistack-llm-router"]
-mcp = ["dep:agistack-mcp-plugin"]
+mcp = ["dep:agistack-mcp-plugin", "dep:agistack-automation-control"]
 memory-graph = ["dep:agistack-memory-graph-plugin"]
 ptc-wasm = ["dep:agistack-ptc-wasm-plugin"]
 skills-rules = ["dep:agistack-skills-rules-plugin", "dep:agistack-dev-workspace"]
@@ -24,11 +24,12 @@ orchestration = ["dep:agistack-orchestration-plugin"]
 workflows = ["dep:agistack-workflows-plugin", "dep:agistack-dev-workspace"]
 legacy-plans = ["dep:agistack-plan-todo"]
 
-cua = ["dep:agistack-cua-plugin"]
+cua = ["dep:agistack-cua-plugin", "dep:agistack-automation-control"]
 cloud-edge = ["dep:agistack-cloud-edge"]
 cloud-sandbox = ["dep:agistack-cloud-sandbox"]
 
 [dependencies]
+agistack-automation-control = { path = "../../crates/automation-control", optional = true }
 agistack-cua-plugin = { path = "../../plugins/agistack.cua/backend", features = ["in-host"], optional = true }
 agistack-cloud-edge = { path = "../../plugins/agistack.cloud-edge/backend", features = ["in-host"], optional = true }
 agistack-cloud-sandbox = { path = "../../plugins/agistack.cloud-sandbox/backend", features = ["in-host"], optional = true }

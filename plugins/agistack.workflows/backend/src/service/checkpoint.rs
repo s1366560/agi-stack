@@ -122,7 +122,16 @@ impl WorkflowService {
         // Native runs also publish a pending operation before dispatch. Keep
         // a second SQLite process from interrupting the live owner on mount.
         let id = decision.map_or_else(
-            || format!("wf-{}", Uuid::new_v4().simple()),
+            || {
+                let id = format!("wf-{}", Uuid::new_v4().simple());
+                if self.first.is_some() {
+                    // Native requests have no policy checkpoint. Bind even an empty
+                    // first step to the same scope as its later gates.
+                    format!("{id}-{:x}", Sha256::digest(format!("{id}:{binding}")))
+                } else {
+                    id
+                }
+            },
             |d| d.run_id.clone(),
         );
         let mut owner = executor
@@ -223,6 +232,10 @@ impl WorkflowService {
             guard.checkpoints.insert(run.run_id.clone(), run.clone());
         }
         remember(&mut guard, run);
+        drop(guard);
+        if let Some(tx) = self.first.as_ref().and_then(|m| m.lock().ok()?.take()) {
+            let _ = tx.send(run.clone());
+        }
         Ok(())
     }
 

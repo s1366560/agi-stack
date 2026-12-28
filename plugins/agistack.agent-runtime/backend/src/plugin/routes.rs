@@ -48,11 +48,35 @@ fn session_summary(header: SessionHeader, presets: &PresetCatalog) -> SessionSum
     }
 }
 
+// Explicit grants saved before a new feature do not automatically acquire
+// its route. Leave that route unmounted and keep the user's other tools usable.
+pub(super) fn optional_route<T>(path: &str, result: RuntimeResult<T>) -> RuntimeResult<()> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(agistack_plugin_sdk::native::RuntimeError::PermissionDenied { capability, .. })
+            if capability == format!("route:register:{path}") =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+const FOLLOW_UP_PATH: &str = "/sessions/{id}/follow-up";
+
+fn supports_follow_up(manifest: &agistack_plugin_sdk::native::PluginManifestV2) -> bool {
+    manifest
+        .routes
+        .iter()
+        .any(|r| r.method == "POST" && r.path == FOLLOW_UP_PATH)
+}
+
 impl AgentRuntimePlugin {
     pub(super) fn register_http_routes(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
         self.operations.register_query(host)?;
         let is_cloud = host.runtime_profile().eq_ignore_ascii_case("cloud");
         self.register_preset_routes(host)?;
+        self.register_starters(host)?;
         {
             let h = Arc::clone(&self.harness);
             host.routes_register(
@@ -209,8 +233,16 @@ impl AgentRuntimePlugin {
                     let rt = Arc::clone(&h);
                     async move {
                         let sid = req.param("id").unwrap_or("");
-                        if let Err(resp) = authorize_http_existing(&rt, sid, &req.principal).await {
-                            return resp;
+                        let owner = match authorize_http_existing(&rt, sid, &req.principal).await {
+                            Ok(owner) => owner,
+                            Err(resp) => return resp,
+                        };
+                        if req.query_param("view") == Some("context") {
+                            return match rt.context_tokens(sid, &owner).await {
+                                Ok(tokens) => PluginHttpResponse::ok_json(&tokens)
+                                    .with_header("Cache-Control", "no-store"),
+                                Err(_) => PluginHttpResponse::error(503, "context unavailable"),
+                            };
                         }
                         match rt.snapshot(sid).await {
                             Ok(snap) => {
@@ -419,6 +451,20 @@ impl AgentRuntimePlugin {
                         }
                     }
                 }),
+            )?;
+        }
+        // Do not register a new effect against an older signed contract.
+        if supports_follow_up(host.manifest()) {
+            optional_route(
+                FOLLOW_UP_PATH,
+                self.operations.register_write(
+                    host,
+                    "follow_up",
+                    FOLLOW_UP_PATH,
+                    route_handler(|_| async {
+                        PluginHttpResponse::error(400, "operation ID required")
+                    }),
+                ),
             )?;
         }
         {
@@ -731,3 +777,15 @@ impl AgentRuntimePlugin {
 #[cfg(test)]
 #[path = "routes_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod compatibility {
+    use super::*;
+
+    #[test]
+    fn only_contracts_with_a_follow_up_write_route_enable_guarded_submission() {
+        assert!(supports_follow_up(&crate::manifest()));
+        let legacy = super::super::legacy_service_manifest("desktop", "0.3.14").unwrap();
+        assert!(!supports_follow_up(&legacy));
+    }
+}

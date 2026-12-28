@@ -221,6 +221,11 @@ async fn acp_via_kernel_routes_all_seven_methods_and_wire_updates_over_event_bus
     let requests = [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
         json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"sessionId":"s-bus","mode":"plan"}}),
+        json!({"jsonrpc":"2.0","id":10,"method":"session/new","params":{"sessionId":"invalid","mode":"wrong"}}),
+        json!({"jsonrpc":"2.0","id":11,"method":"session/new","params":{"sessionId":"invalid","mode":null}}),
+        json!({"jsonrpc":"2.0","id":12,"method":"session/new","params":{"sessionId":"invalid","mode":3}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"session/set_mode","params":{"sessionId":"s-bus"}}),
+        json!({"jsonrpc":"2.0","id":9,"method":"session/set_mode","params":{"sessionId":"s-bus","mode":false}}),
         json!({"jsonrpc":"2.0","id":3,"method":"session/set_mode","params":{"sessionId":"s-bus","mode":"execute"}}),
         json!({"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"s-bus","prompt":"hi"}}),
         json!({"jsonrpc":"2.0","id":5,"method":"session/resolve_approval","params":{"sessionId":"s-bus","callId":"call-hitl-1","decision":"approve_once"}}),
@@ -246,6 +251,11 @@ async fn acp_via_kernel_routes_all_seven_methods_and_wire_updates_over_event_bus
     }
     server.await.unwrap().unwrap();
 
+    for invalid_id in [8, 9, 10, 11, 12] {
+        assert!(lines
+            .iter()
+            .any(|v| v["id"] == invalid_id && v["error"]["code"] == -32602));
+    }
     // All 7 request IDs must receive valid JSON-RPC results.
     for expected_id in 1..=7 {
         let msg = lines

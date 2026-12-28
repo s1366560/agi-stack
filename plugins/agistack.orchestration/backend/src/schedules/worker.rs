@@ -26,6 +26,58 @@ pub(super) fn principal(tenant: &str) -> PrincipalContext {
     }
 }
 
+/// Only the schedule's persisted creator can check their routing preference.
+/// The observer never sends a command or supplies an identity in a payload.
+pub(super) fn route_reader(profile: &str, tenant: &str, owner: &str) -> Option<PrincipalContext> {
+    if owner.trim().is_empty() {
+        return None;
+    }
+    if profile == "desktop" {
+        let local = PrincipalContext::local_desktop();
+        return (local.tenant_id == tenant && local.user_id == owner).then_some(local);
+    }
+    Some(PrincipalContext {
+        tenant_id: tenant.to_owned(),
+        user_id: owner.to_owned(),
+        email: String::new(),
+        role: "member".into(),
+        permissions: BTreeSet::new(),
+        auth_method: "event_bus".into(),
+    })
+}
+
+pub(super) async fn local_target(
+    host: &ScopedHostApi,
+    actor: &PrincipalContext,
+    sid: &str,
+) -> bool {
+    let mut request = AuthorizeSession::existing(sid).payload();
+    request["probe_schedule_route"] = json!(true);
+    host.events_request_to(
+        actor,
+        AGENT_RUNTIME_PLUGIN_ID,
+        TOPIC_AGENT_CMD_AUTHORIZE,
+        request,
+    )
+    .await
+    .is_ok_and(|r| r["schedule_local"] == true)
+}
+
+async fn check_route(host: &ScopedHostApi, meta: &ScheduleOwnerMeta, sid: &str) -> bool {
+    let Some(reader) = meta
+        .owner_user_id
+        .as_deref()
+        .and_then(|id| route_reader(host.runtime_profile(), &meta.owner_tenant_id, id))
+    else {
+        return false;
+    };
+    host.verify_identity(&reader).is_ok() && local_target(host, &reader, sid).await
+}
+
+pub(super) fn rejected(sid: &str, id: &str) -> Value {
+    json!({"operation_id":id,"session_id":sid,"status":"rejected","failure":{"code":"SCHEDULE_TARGET_UNAVAILABLE"}})
+}
+
 pub(super) async fn session_stamp(
     host: &ScopedHostApi,
     p: &PrincipalContext,
@@ -266,6 +318,7 @@ async fn claim(
             "id": item.id,
             "title": item.title,
             "prompt": item.prompt,
+            "prompt_only":meta.prompt_only,
         });
         let response = policy::evaluate(host, p, "schedule.occurrence", input).await?;
         if response.get("next_ms") != Some(&json!(next)) {
@@ -276,6 +329,9 @@ async fn claim(
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(stale)?
             .to_owned();
+        if meta.prompt_only && msg != item.prompt {
+            return Err(stale());
+        }
         Some(msg)
     };
     {
@@ -429,6 +485,22 @@ async fn deliver(
         {
             return Err(stale());
         }
+        let meta = metas
+            .lock()
+            .await
+            .get(&d.schedule_id)
+            .filter(|m| {
+                !m.purged
+                    && m.owner_tenant_id == p.tenant_id
+                    && (if d.require_existing {
+                        !m.is_tenant_wide() && m.scope_id == d.session_id
+                    } else {
+                        m.is_tenant_wide() && d.session_id == format!("sched-{}", d.schedule_id)
+                    })
+            })
+            .cloned()
+            .ok_or_else(stale)?;
+        let local = !meta.prompt_only || check_route(host, &meta, &d.session_id).await;
         let (latest, _) = root.view(owners, host, &p.tenant_id).await?;
         if !host.is_current()
             || !latest
@@ -441,11 +513,17 @@ async fn deliver(
         {
             return Err(stale());
         }
-        command["query_only"] = json!(false);
-        command["message"] = json!(d.message);
-        reply = host
-            .events_request_to(p, AGENT_RUNTIME_PLUGIN_ID, TOPIC_AGENT_CMD_SEND, command)
-            .await?;
+        reply = if local {
+            if meta.prompt_only {
+                command["local_only"] = json!(true);
+            }
+            command["query_only"] = json!(false);
+            command["message"] = json!(d.message);
+            host.events_request_to(p, AGENT_RUNTIME_PLUGIN_ID, TOPIC_AGENT_CMD_SEND, command)
+                .await?
+        } else {
+            rejected(&d.session_id, id)
+        };
     }
     let final_action = classify(host, p, &d, &reply).await?;
     let cancelled = final_action == "send" && d.cancelled && !d.received;

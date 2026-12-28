@@ -52,6 +52,26 @@ pub struct AuthLoginResponse {
     pub role: String,
 }
 
+#[derive(Clone, Serialize, Deserialize, TS)]
+#[ts(
+    export,
+    export_to = "../../../packages/plugin-contracts/src/generated/"
+)]
+pub struct AuthOrganization {
+    pub id: String,
+    pub name: String,
+}
+
+/// Returned instead of a signed session when multiple memberships are valid.
+#[derive(Clone, Serialize, Deserialize, TS)]
+#[ts(
+    export,
+    export_to = "../../../packages/plugin-contracts/src/generated/"
+)]
+pub struct AuthOrganizationChoice {
+    pub organizations: Vec<AuthOrganization>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(
     export,

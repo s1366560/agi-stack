@@ -44,8 +44,11 @@ pub(crate) fn process(topic: &str, v: Value) -> Result<Value, &'static str> {
                 _ => return Err("invalid schedule"),
             };
             let (id, title, prompt) = (text("id")?, text("title")?, text("prompt")?);
-            let message =
-                format!("[Scheduled Trigger: {title}]\n[Occurrence {id}@{due}]\n{prompt}");
+            let message = if v["prompt_only"] == true {
+                prompt.to_owned()
+            } else {
+                format!("[Scheduled Trigger: {title}]\n[Occurrence {id}@{due}]\n{prompt}")
+            };
             Ok(json!({"next_ms":next_ms,"message":message}))
         }
         "schedule.receipt" => {
@@ -91,9 +94,9 @@ fn schedule(v: &Value) -> Result<Value, &'static str> {
                 .get("interval_secs")
                 .or_else(|| a.get("every_seconds"))
                 .or_else(|| a.get("interval_seconds"))
-                .and_then(Value::as_u64)
-                .unwrap_or(300)
-                .max(minimum);
+                .map_or(Some(300), Value::as_u64)
+                .filter(|s| (minimum..=u64::from(u32::MAX)).contains(s))
+                .ok_or("invalid schedule interval")?;
             json!({"kind":"every","every_seconds":seconds,"anchor_utc":now})
         }
         "after" => {
@@ -101,9 +104,9 @@ fn schedule(v: &Value) -> Result<Value, &'static str> {
                 .get("after_seconds")
                 .or_else(|| a.get("delay_seconds"))
                 .or_else(|| a.get("delay_secs"))
-                .and_then(Value::as_u64)
-                .unwrap_or(60)
-                .max(1);
+                .map_or(Some(60), Value::as_u64)
+                .filter(|s| (1..=u64::from(u32::MAX)).contains(s))
+                .ok_or("invalid schedule interval")?;
             json!({"kind":"after","after_seconds":seconds,"created_at_utc":now})
         }
         "weekdays" => {
@@ -198,6 +201,21 @@ mod tests {
         }
     }
     #[test]
+    fn reviewed_task_delivers_only_the_requested_instruction() {
+        for title in ["周报", "改名后"] {
+            let response = process(
+                "schedule.occurrence",
+                json!({
+                    "id":"sched-1","kind":"after","now_ms":100,"due_ms":99,"title":title,
+                    "prompt":"汇总本周提交","prompt_only":true,
+                }),
+            )
+            .unwrap();
+            assert_eq!(response["message"], "汇总本周提交");
+        }
+    }
+
+    #[test]
     fn schedule_input_resolves_shorthand_with_the_supplied_clock_and_zone() {
         let call = |args| {
             process(
@@ -205,7 +223,10 @@ mod tests {
                 json!({"args":args,"now":"2026-01-01T00:00:00Z","minimum":60}),
             )
         };
-        let recurring = call(json!({"title":"task","interval_secs":1})).unwrap();
+        for invalid in [json!(1), json!(0), json!("abc"), json!(u64::MAX)] {
+            assert!(call(json!({"title":"task","interval_secs":invalid})).is_err());
+        }
+        let recurring = call(json!({"title":"task","interval_secs":60})).unwrap();
         assert_eq!(
             recurring,
             json!({"title":"task","prompt":"task","spec":{"kind":"every","every_seconds":60,"anchor_utc":"2026-01-01T00:00:00Z"}})

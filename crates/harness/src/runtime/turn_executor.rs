@@ -130,7 +130,7 @@ impl HarnessRuntime {
             guard.cancel_on_loss(cancel);
         }
         let outcome: CoreResult<(CoreResult<LoopTurnResult>, bool)> = crate::event_bridge::with_turn_visibility(header.as_ref(), async {
-        let selected = self.turn_model()?;
+        let selected = self.admitted_model(operation.is_some())?;
         let model_binding = operation.as_ref().and_then(|_|selected.supervision_target()).map(|t|t.binding);
         if let Some(i) = resume.as_ref().and_then(|cp| cp.intervention.as_ref()) {
             if selected.supervisor.is_none() || Some(&i.binding) != model_binding.as_ref() {
@@ -155,6 +155,22 @@ impl HarnessRuntime {
         }
 
         let mut session = self.load_session(session_id).await?;
+        let answer_only = operation.as_ref().is_some_and(|f| f.answer_only);
+        let follow_up = operation.as_ref().and_then(|f| f.follow_up);
+        if let Some(rule) = follow_up {
+            if !rule.accepts(&session, now_ms)
+                || !self.approvals.list_pending(session_id).is_empty()
+                || header.as_ref().map(|h| h.created_at_ms) != operation.as_ref().map(|f| f.session_created_at_ms)
+            {
+                return Err(CoreError::Checkpoint("STALE_FOLLOW_UP".into()));
+            }
+            for id in attachment_ids {
+                let store = self.attachments.as_ref().ok_or(CoreError::NotFound)?;
+                if store.read_bytes(id)?.is_none_or(|(meta, _)| meta.session_id != session_id) {
+                    return Err(CoreError::Checkpoint("STALE_FOLLOW_UP".into()));
+                }
+            }
+        }
         // A different host may have committed a pause between the local
         // wakeup check and acquisition of this session's write lease.
         if !enqueue_user_prompt && resume.is_none() && super::SupervisionPause::blocks_idle_wakeup(&session) {
@@ -303,13 +319,12 @@ impl HarnessRuntime {
             spawner,
         ));
 
-        let allowed_patterns = allowed_tools_override
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| preset.allowed_tools.clone());
+        let allowed_patterns = (!answer_only).then(|| allowed_tools_override
+            .filter(|v| !v.is_empty()).unwrap_or_else(|| preset.allowed_tools.clone()));
 
         let initial_composite = Arc::new(
             CompositeToolHost::new(session_id, session.clone(), Arc::clone(&self.pipeline))
-                .with_allowed_patterns(allowed_patterns.clone()),
+                .with_turn_tools(allowed_patterns.clone()),
         );
         let journal = SyncedSessionJournal::new(Arc::clone(&turn_persistence), persisted_len);
         requeue_guard.attach_journal(journal.clone());
