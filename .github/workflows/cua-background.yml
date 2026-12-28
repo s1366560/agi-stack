@@ -13,7 +13,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, windows-2025]
+        runner: >-
+          ${{ fromJSON(contains(github.event.head_commit.message, '[windows-only]') && '["windows-2025"]' ||
+          contains(github.event.head_commit.message, '[macos-only]') && '["macos-15"]' ||
+          '["macos-15","windows-2025"]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     defaults:
@@ -39,9 +42,10 @@ jobs:
         with:
           node-version-file: .node-version
           cache: pnpm
+      - run: rustup target add wasm32-unknown-unknown
       - run: pnpm install --frozen-lockfile
       - run: make cua-helper
-      - run: node --test tests/e2e/cua/background_actions.test.mjs tests/e2e/cua/background_desktop.test.mjs
+      - run: node --test apps/host/src/plugin_cli/project/build.test.mjs tests/e2e/cua/background_actions.test.mjs tests/e2e/cua/background_desktop.test.mjs
       - run: make plugin-test-host
       - name: Verify native Windows messages and capture
         if: runner.os == 'Windows'
@@ -50,6 +54,12 @@ jobs:
         env:
           AGISTACK_CUA_BACKGROUND_LIVE: '1'
         run: node --test tests/e2e/cua/background_live.mjs
+      - name: Diagnose default package build without signing material
+        if: failure() && runner.os == 'Windows'
+        run: |
+          if [[ -x target/debug/agistack-host.exe ]]; then
+            target/debug/agistack-host.exe plugin check plugins/agistack.llm-router
+          fi
       - name: Save synthetic receipts and input checks
         if: always()
         uses: actions/upload-artifact@v7

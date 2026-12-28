@@ -113,6 +113,17 @@ export function ownedProcess(command, args, env) {
       reason = ' (missing Node dependency)';
     else if (/linker .*not found|failed to run custom build|could not compile/.test(chunk))
       reason = ' (Rust compilation failed)';
+    else if (/cargo failed to compile the wasm32 plugin|target may not be installed/.test(chunk))
+      reason = ' (Wasm compilation failed)';
+    else if (/ui compilation failed|TS[1-9][0-9]{3}|failed to resolve import/i.test(chunk))
+      reason = ' (plugin UI compilation failed)';
+    else if (/failed to resolve|ENOENT|cannot find the path|os error [23]\b/i.test(chunk))
+      reason = ' (missing file or directory)';
+    else if (/permission denied|access is denied|EPERM/i.test(chunk)) reason = ' (access denied)';
+    else if (/is not recognized|command not found|not found in PATH/i.test(chunk))
+      reason = ' (executable not on PATH)';
+    else if (/memory allocation|out of memory|paging file is too small/i.test(chunk))
+      reason = ' (out of memory)';
   });
   let finished = false;
   const exit = new Promise((resolveExit) => {
