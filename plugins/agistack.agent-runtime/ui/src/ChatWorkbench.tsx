@@ -514,7 +514,11 @@ export function ChatWorkbench({
               const isAsk = ap.kind === 'ask_user';
               return (
                 <ApprovalCard
-                  key={`${activeSessionId ?? ap.session_id}:${ap.call_id}:${ap.created_at_ms}`}
+                  key={
+                    isAsk
+                      ? `${activeSessionId ?? ap.session_id}:${ap.call_id}:${ap.created_at_ms}`
+                      : `${activeSessionId ?? ap.session_id}:${ap.call_id}`
+                  }
                   approval={ap}
                   busy={Boolean(resolvingApprovals[ap.call_id]) || (isAsk && askUserUi.isBusy(ap))}
                   draft={isAsk ? askUserUi.draftFor(ap) : undefined}

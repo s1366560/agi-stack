@@ -1,5 +1,5 @@
 import { render } from '@/integration/render';
-import { act, fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ChatWorkbench } from '@/integration/views';
@@ -499,5 +499,80 @@ describe('ChatWorkbench pure-display convergence & baseline control parity (PR-A
     await screen.findByText(/Evidence saved · Executed as expected/);
     expect(screen.queryByRole('combobox')).toBeNull();
     expect(screen.queryByText('Stop tracking')).toBeNull();
+  });
+
+  it('Ordinary tool_approval preserves ApprovalCard mount, local deny reason, and lazy callback parity across created_at_ms refresh (no real dispatch)', () => {
+    const sid = 'sess-ordinary-approval-key-parity';
+    const onResolve = vi.fn();
+
+    act(() => {
+      const s = useSessionStore.getState();
+      s.setActiveSession(sid);
+      s.hydrateSession(
+        sid,
+        [
+          { seq: 0, timestamp_ms: 100, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+          { seq: 1, timestamp_ms: 110, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'bash-key-1', name: 'bash', raw_arguments: '{"command":"ls"}' } } },
+          { seq: 2, timestamp_ms: 120, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'awaiting_human' } } },
+        ],
+        makeSnapshot(sid, { event_count: 3, current_turn: 1, pending_hitl_calls: ['bash-key-1'], last_turn_end_reason: 'awaiting_human' }),
+      );
+      s.setApprovals(sid, [
+        {
+          call_id: 'bash-key-1',
+          session_id: sid,
+          tool_name: 'bash',
+          kind: 'tool_approval',
+          reason: 'Approve local command',
+          raw_arguments: '{"command":"ls"}',
+          options: [],
+          created_at_ms: 1001,
+        },
+        makeAsk(sid, 'ask-key-1', 1002),
+      ]);
+    });
+
+    render(<ChatWorkbench onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} onFork={vi.fn()} onResolveApproval={onResolve} />);
+    const toolCardBefore = screen.getByTestId('approval-card-bash-key-1');
+    const denyInput = within(toolCardBefore).getByRole('textbox');
+    fireEvent.change(denyInput, { target: { value: 'Keep this local deny reason' } });
+    expect(denyInput).toHaveValue('Keep this local deny reason');
+
+    // Type a draft into the sibling ask_user card as well.
+    const askCardBefore = screen.getByTestId('approval-card-ask-key-1');
+    const askInput = within(askCardBefore).getByRole('textbox');
+    fireEvent.change(askInput, { target: { value: 'Old ask_user draft' } });
+    expect(askInput).toHaveValue('Old ask_user draft');
+
+    // Refresh approvals: same call_id ordinary tool_approval gets a newer created_at_ms,
+    // while ask_user reuses call_id with a newer instance created_at_ms.
+    act(() => {
+      useSessionStore.getState().setApprovals(sid, [
+        {
+          call_id: 'bash-key-1',
+          session_id: sid,
+          tool_name: 'bash',
+          kind: 'tool_approval',
+          reason: 'Approve local command',
+          raw_arguments: '{"command":"ls"}',
+          options: [],
+          created_at_ms: 2002,
+        },
+        makeAsk(sid, 'ask-key-1', 2003),
+      ]);
+    });
+
+    // Ordinary tool_approval MUST keep the exact mounted DOM node and local deny reason.
+    const toolCardAfter = screen.getByTestId('approval-card-bash-key-1');
+    expect(toolCardAfter).toBe(toolCardBefore);
+    expect(within(toolCardAfter).getByRole('textbox')).toHaveValue('Keep this local deny reason');
+    // Sibling ask_user with new created_at_ms starts with an isolated clean draft.
+    const askCardAfter = screen.getByTestId('approval-card-ask-key-1');
+    expect(within(askCardAfter).getByRole('textbox')).toHaveValue('');
+
+    // Clicking Deny passes the preserved local deny reason directly to the mocked callback (no real dispatch).
+    fireEvent.click(within(toolCardAfter).getByRole('button', { name: /Deny/i }));
+    expect(onResolve).toHaveBeenCalledTimes(1);
+    expect(onResolve).toHaveBeenCalledWith('bash-key-1', 'deny', 'Keep this local deny reason');
   });
 });

@@ -37,6 +37,7 @@ interface StoredReceipt {
   readonly createdAtMs: number;
   readonly text: string;
   readonly atProgressCount: number;
+  readonly atLastSeq: number;
   readonly atMinNextSeq: number;
   readonly watermarkAnchored: boolean;
   readonly isZeroBased: boolean;
@@ -58,6 +59,10 @@ function snapshotWatermarkMinNextSeq(eventCount: number, isZeroBased: boolean): 
   return isZeroBased ? eventCount : eventCount + 1;
 }
 
+function eventWatermarkMinProgressCount(lastSeq: number): number {
+  return lastSeq >= 0 ? lastSeq + 1 : 0;
+}
+
 function anchorReceiptWatermark(entry: StoredReceipt, current: ProgressSnapshot): StoredReceipt {
   if (
     entry.watermarkAnchored ||
@@ -77,25 +82,36 @@ function anchorReceiptWatermark(entry: StoredReceipt, current: ProgressSnapshot)
 }
 
 function isReceiptSuperseded(entry: StoredReceipt, current: ProgressSnapshot): boolean {
+  const effectiveZeroBased = entry.isZeroBased || current.isZeroBased;
   const effectiveMinNextSeq =
     entry.watermarkAnchored && entry.atProgressCount > 0
       ? Math.max(
           entry.atMinNextSeq,
-          snapshotWatermarkMinNextSeq(
-            entry.atProgressCount,
-            entry.isZeroBased || current.isZeroBased,
-          ),
+          snapshotWatermarkMinNextSeq(entry.atProgressCount, effectiveZeroBased),
         )
       : entry.atMinNextSeq;
   if (current.lastSeq >= effectiveMinNextSeq) return true;
+
+  const effectiveMinProgressCount = Math.max(
+    entry.atProgressCount,
+    eventWatermarkMinProgressCount(entry.atLastSeq),
+  );
   if (
-    current.progressCount > entry.atProgressCount &&
+    current.hasSnapshot &&
+    current.progressCount > effectiveMinProgressCount &&
     (entry.watermarkAnchored || current.endReason !== 'awaiting_human')
   ) {
     return true;
   }
+
+  const endReasonMinProgressCount = Math.max(
+    entry.atProgressCount,
+    entry.atLastSeq >= 0 ? (effectiveZeroBased ? entry.atLastSeq + 1 : entry.atLastSeq) : 0,
+  );
   if (
     entry.startedWhileAwaitingHuman &&
+    current.hasSnapshot &&
+    current.progressCount >= endReasonMinProgressCount &&
     current.endReason !== null &&
     current.endReason !== 'awaiting_human' &&
     !current.pendingHitlCalls.includes(entry.callId)
@@ -444,6 +460,7 @@ export function useAskUserUiState(
               createdAtMs: approval.created_at_ms,
               text: receiptText,
               atProgressCount: startProgress.progressCount,
+              atLastSeq: startProgress.lastSeq,
               atMinNextSeq,
               watermarkAnchored: startProgress.hasSnapshot,
               isZeroBased: startProgress.isZeroBased,

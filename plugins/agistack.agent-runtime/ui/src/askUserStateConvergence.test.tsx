@@ -420,6 +420,80 @@ describe('ask_user strictly read-only display state & baseline control parity', 
     });
     expect(rCold2.current.receiptNotices).toEqual([]);
     unmountCold2();
+
+    // 5. Bidirectional watermark (reverse direction): submit at zero-based lastSeq=12 with lagging
+    //    snapshot event_count=8 -> lagging snapshot catching up 8->9->13 (including a stale completed
+    //    snapshot below watermark 13) MUST NOT clear receipt; genuine forward progress (count=14 or
+    //    seq=13) DOES clear cleanly.
+    const askLagSnap = makeAskApproval('ask-lag-snap', sid, 5000);
+    const { result: rLag, rerender: rerenderLag, unmount: unmountLag } = renderHook(
+      ({ approvals, lastSeq, snapCount, endReason, isZeroBased }) =>
+        useAskUserUiState(sid, approvals, new Set(), 13, 'en', onResolve, {
+          lastSeq,
+          snapshotEventCount: snapCount,
+          lastTurnEndReason: endReason,
+          pendingHitlCalls: endReason === 'awaiting_human' ? ['ask-lag-snap'] : [],
+          isZeroBased,
+        }),
+      {
+        initialProps: {
+          approvals: [askLagSnap] as readonly PendingApprovalDto[],
+          lastSeq: 12,
+          snapCount: 8 as number | undefined,
+          endReason: 'awaiting_human' as string | null,
+          isZeroBased: true,
+        },
+      },
+    );
+    await act(async () => {
+      await rLag.current.resolveApproval(askLagSnap, 'answer', 'Lagging snapshot');
+    });
+    rerenderLag({ approvals: [], lastSeq: 12, snapCount: 8, endReason: 'awaiting_human', isZeroBased: true });
+    expect(rLag.current.receiptNotices).toHaveLength(1);
+    // Lagging snapshot catches up 8 -> 9 -> 12 -> 13 while lastSeq stays 12 -> preserved.
+    for (const count of [9, 12, 13]) {
+      rerenderLag({ approvals: [], lastSeq: 12, snapCount: count, endReason: 'awaiting_human', isZeroBased: true });
+      expect(rLag.current.receiptNotices).toHaveLength(1);
+    }
+    // Even a stale lagging snapshot from an earlier completed turn (count=9 < 13) MUST NOT clear.
+    rerenderLag({ approvals: [], lastSeq: 12, snapCount: 9, endReason: 'completed', isZeroBased: true });
+    expect(rLag.current.receiptNotices).toHaveLength(1);
+    // Genuine post-submit snapshot crossing event boundary (14 > 13) clears even before WS event arrives.
+    rerenderLag({ approvals: [], lastSeq: 12, snapCount: 14, endReason: 'awaiting_human', isZeroBased: true });
+    expect(rLag.current.receiptNotices).toEqual([]);
+    unmountLag();
+
+    // 6. Reverse direction cleared by live post-submit event seq=13 while snapshot is still lagging at 9,
+    //    plus conservative cold-tail (isZeroBased=false, seq=12, count=8->9->13 preserved; seq=13 clears).
+    const askLagEv = makeAskApproval('ask-lag-ev', sid, 6000);
+    const { result: rLag2, rerender: rerenderLag2, unmount: unmountLag2 } = renderHook(
+      ({ approvals, lastSeq, snapCount }) =>
+        useAskUserUiState(sid, approvals, new Set(), 3, 'en', onResolve, {
+          lastSeq,
+          snapshotEventCount: snapCount,
+          lastTurnEndReason: 'awaiting_human',
+          pendingHitlCalls: ['ask-lag-ev'],
+          isZeroBased: false,
+        }),
+      {
+        initialProps: {
+          approvals: [askLagEv] as readonly PendingApprovalDto[],
+          lastSeq: 12,
+          snapCount: 8 as number | undefined,
+        },
+      },
+    );
+    await act(async () => {
+      await rLag2.current.resolveApproval(askLagEv, 'answer', 'Cold tail lagging snap');
+    });
+    rerenderLag2({ approvals: [], lastSeq: 12, snapCount: 9 });
+    expect(rLag2.current.receiptNotices).toHaveLength(1);
+    rerenderLag2({ approvals: [], lastSeq: 12, snapCount: 13 });
+    expect(rLag2.current.receiptNotices).toHaveLength(1);
+    // Genuine post-submit event seq=13 crosses effectiveMinNextSeq=13 even while snapshot lags at 9 -> clears.
+    rerenderLag2({ approvals: [], lastSeq: 13, snapCount: 9 });
+    expect(rLag2.current.receiptNotices).toEqual([]);
+    unmountLag2();
   });
 
   it('M16: sibling receipts stay independent across prependOlderEvents, reused call_id drops old receipt, and switch-back reconciles owning session', async () => {
