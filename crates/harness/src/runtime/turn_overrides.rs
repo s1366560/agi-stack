@@ -71,7 +71,8 @@ pub fn narrow_allowed_tools(
     let Some(requested) = override_tools else {
         return (preset_allowed.to_vec(), true);
     };
-    let preset_wildcard = preset_allowed.iter().any(|p| p.trim() == "*");
+    let preset_wildcard =
+        preset_allowed.is_empty() || preset_allowed.iter().any(|p| p.trim() == "*");
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     if preset_wildcard {

@@ -157,12 +157,51 @@ impl HarnessRuntime {
             .cloned()
             .unwrap_or_else(AgentPreset::fallback_default);
         preset.can_spawn &= !workspace_binding.is_some_and(|b| b.is_no_workspace());
+        let effective_max_spawn_depth = preset.max_spawn_depth.min(self.config.max_subagent_depth);
+        if let Ok(mut policy) = slot.active_spawn_policy.lock() {
+            // Publish active spawn policy BEFORE load_session (fail-closed while reading
+            // persisted resume overrides so concurrent callers never observe None or widened spawn).
+            *policy = Some(ActiveSpawnPolicy {
+                can_spawn: preset.can_spawn && allowed_tools_override.is_none() && resume.is_none(),
+                current_depth: depth,
+                max_spawn_depth: effective_max_spawn_depth,
+            });
+        }
+
+        let mut session = self.load_session(session_id).await?;
+        let (allowed_tools_override, system_prompt_override, max_steps_override) =
+            if let Some(cp) = &resume {
+                if allowed_tools_override.is_none()
+                    && system_prompt_override.is_none()
+                    && max_steps_override.is_none()
+                {
+                    match cp.persisted_overrides(&session)? {
+                        Some(saved) => (
+                            saved.allowed_tools_override,
+                            saved.system_prompt_override,
+                            saved.max_steps_override,
+                        ),
+                        None => (None, None, None),
+                    }
+                } else {
+                    (
+                        allowed_tools_override,
+                        system_prompt_override,
+                        max_steps_override,
+                    )
+                }
+            } else {
+                (
+                    allowed_tools_override,
+                    system_prompt_override,
+                    max_steps_override,
+                )
+            };
         let (narrowed_patterns, prompt_override) = super::turn_overrides::apply_turn_overrides(
             &mut preset,
             allowed_tools_override.as_deref(),
             system_prompt_override.as_deref(),
         );
-        let effective_max_spawn_depth = preset.max_spawn_depth.min(self.config.max_subagent_depth);
         if let Ok(mut policy) = slot.active_spawn_policy.lock() {
             *policy = Some(ActiveSpawnPolicy {
                 can_spawn: preset.can_spawn,
@@ -170,8 +209,6 @@ impl HarnessRuntime {
                 max_spawn_depth: effective_max_spawn_depth,
             });
         }
-
-        let mut session = self.load_session(session_id).await?;
         if let Some((expected_turn, call_id)) = parked_ask_user {
             if !same_session || !Self::can_resume_parked_ask_user(&session, expected_turn, call_id) {
                 return Err(CoreError::Checkpoint("STALE_PARKED_ASK_USER".into()).into());
@@ -213,10 +250,18 @@ impl HarnessRuntime {
             .min(self.config.max_steps_per_turn);
         let identity = operation.as_ref().map(|f| f.message_id);
         let operation_attempt = operation.as_ref().and_then(|f| f.operation_attempt);
+        let tool_free_override =
+            allowed_tools_override.is_some() && narrowed_patterns.is_empty();
         let policy_digest = if identity.is_some() {
-            let data = match &prompt_override {
-                Some(p) => serde_json::to_string(&(&roots, workspace_binding, &preset, p)),
-                None => serde_json::to_string(&(&roots, workspace_binding, &preset)),
+            let data = match (&prompt_override, tool_free_override) {
+                (Some(p), true) => {
+                    serde_json::to_string(&(&roots, workspace_binding, &preset, p, true))
+                }
+                (Some(p), false) => {
+                    serde_json::to_string(&(&roots, workspace_binding, &preset, p))
+                }
+                (None, true) => serde_json::to_string(&(&roots, workspace_binding, &preset, true)),
+                (None, false) => serde_json::to_string(&(&roots, workspace_binding, &preset)),
             }
             .map_err(|_| CoreError::Storage("invalid checkpoint policy".into()))?;
             agistack_core::tool_permission::permission_input_digest(&data)?
@@ -391,7 +436,7 @@ impl HarnessRuntime {
             super::workspace_model::WorkspaceModel::for_turn(
                 selected.port, &tool_step_provider, &session,
             ),
-            prompt_override,
+            prompt_override.clone(),
         );
 
         let model_name = if preset.model == "inherit" || preset.model.trim().is_empty() {
@@ -478,11 +523,28 @@ impl HarnessRuntime {
             let parent=resume.as_ref().map(|cp|serde_json::json!({
                 "message":cp.parent_message,"tail":cp.tail,"revision":cp.revision,"turn":cp.turn,"step":cp.step
             }));
+            let effective_overrides = super::TurnExecutionOverrides {
+                allowed_tools_override: allowed_tools_override.clone(),
+                system_prompt_override: prompt_override.clone(),
+                max_steps_override: max_steps_override.filter(|&m| m > 0),
+            };
+            let mut bound_payload = serde_json::json!({
+                "message": message,
+                "turn": turn,
+                "policy": policy_digest,
+                "limit": max_steps,
+                "parent": parent,
+                "operation_attempt": operation_attempt,
+                "model_binding": model_binding,
+                "preset_id": preset.id,
+            });
+            if !effective_overrides.is_empty() {
+                bound_payload["overrides"] = serde_json::to_value(&effective_overrides)
+                    .map_err(|_| CoreError::Storage("invalid checkpoint overrides".into()))?;
+            }
             session.append(SessionEventPayload::PluginCustom{
                 plugin_id:agistack_agent_runtime_contracts::AGENT_RUNTIME_PLUGIN_ID.into(),event_type:"operation.bound.v1".into(),
-                payload:serde_json::json!({"message":message,"turn":turn,"policy":policy_digest,"limit":max_steps,"parent":parent,
-                    "operation_attempt":operation_attempt,
-                    "model_binding":model_binding,"preset_id":preset.id})
+                payload:bound_payload
             },now_ms,None,vec![],"harness-v2",true)?;
             if let Some(i)=resume.as_ref().and_then(|cp|cp.intervention.as_ref()) {
                 i.record(&mut session,turn,now_ms)?;

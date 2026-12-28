@@ -498,3 +498,280 @@ async fn turn_1_system_prompt_override_is_ephemeral_and_reverts_on_turn_2() {
         "Turn 2 without override MUST revert to canonical preset system prompt"
     );
 }
+
+#[tokio::test]
+async fn legacy_empty_preset_allowed_tools_normalizes_to_wildcard_for_narrowing_overrides() {
+    // 1. Unit checks: legacy empty preset behaves as wildcard when narrowing, while explicit
+    // empty override or spawn_subagent-only override remains strictly tool-free.
+    let (only_read, allow_spawn) = narrow_allowed_tools(&[], Some(&["read".to_string()]));
+    assert_eq!(
+        only_read,
+        vec!["read".to_string()],
+        "legacy empty preset narrowed to ['read'] must retain 'read'"
+    );
+    assert!(!allow_spawn);
+
+    let (tool_free, allow_spawn_empty) = narrow_allowed_tools(&[], Some(&[]));
+    assert!(tool_free.is_empty());
+    assert!(!allow_spawn_empty);
+
+    let (no_spawn, allow_spawn_only) =
+        narrow_allowed_tools(&[], Some(&["spawn_subagent".to_string()]));
+    assert!(no_spawn.is_empty());
+    assert!(!allow_spawn_only);
+
+    // 2. End-to-end HarnessRuntime verification with a preset omitting `allowed_tools` (vec![]).
+    let mut presets = PresetCatalog::builtin_default();
+    presets.insert(AgentPreset {
+        id: "legacy-empty-preset".into(),
+        name: "legacy-empty-preset".into(),
+        display_name: "Legacy Empty Preset".into(),
+        allowed_tools: vec![],
+        can_spawn: true,
+        ..AgentPreset::fallback_default()
+    });
+
+    let model = Arc::new(RecordingModel::new());
+    let harness = HarnessRuntime::new(
+        HarnessConfig {
+            use_llm_compaction_summarizer: false,
+            ..HarnessConfig::default()
+        },
+        Arc::new(InMemorySessionPersistence::new()),
+        Arc::clone(&model) as Arc<dyn SurfaceModelPort>,
+    )
+    .with_presets(Arc::new(presets))
+    .with_tool_provider(Arc::new(MultiToolHost))
+    .into_arc();
+
+    harness
+        .create_session_header_for_tenant("sess-legacy-empty", "default", None, None, None)
+        .await
+        .unwrap();
+
+    // Non-empty narrowing override on legacy empty preset selects requested tool only.
+    harness
+        .send_operation_for_tenant_with_overrides(
+            "sess-legacy-empty",
+            "default",
+            "read only",
+            SendOperationOptions {
+                preset_id: Some("legacy-empty-preset"),
+                overrides: TurnExecutionOverrides {
+                    allowed_tools_override: Some(vec!["read".into()]),
+                    ..TurnExecutionOverrides::default()
+                },
+                ..SendOperationOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Explicit empty override on legacy empty preset stays strictly tool-free.
+    harness
+        .send_operation_for_tenant_with_overrides(
+            "sess-legacy-empty",
+            "default",
+            "no tools",
+            SendOperationOptions {
+                preset_id: Some("legacy-empty-preset"),
+                overrides: TurnExecutionOverrides {
+                    allowed_tools_override: Some(vec![]),
+                    ..TurnExecutionOverrides::default()
+                },
+                ..SendOperationOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let headers = model.seen_headers.lock().unwrap().clone();
+    assert_eq!(headers.len(), 2);
+    assert_eq!(headers[0].tool_names, vec!["read".to_string()]);
+    assert!(
+        headers[1].tool_names.is_empty(),
+        "explicit empty override must keep legacy empty preset tool-free, got {:?}",
+        headers[1].tool_names
+    );
+}
+
+#[tokio::test]
+async fn fenced_turn_with_overrides_resumes_from_checkpoint_preserving_prompt_and_tools() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::runtime::{InputFence, ResumeCheckpoint};
+
+    struct FailOnceThenRecordModel {
+        calls: AtomicUsize,
+        seen_headers: Mutex<Vec<EpochHeader>>,
+        seen_messages: Mutex<Vec<Vec<DerivedModelMessage>>>,
+    }
+
+    #[async_trait]
+    impl SurfaceModelPort for FailOnceThenRecordModel {
+        async fn generate_step(
+            &self,
+            header: &EpochHeader,
+            messages: &[DerivedModelMessage],
+        ) -> CoreResult<ModelStepOutput> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.seen_headers.lock().unwrap().push(header.clone());
+            self.seen_messages.lock().unwrap().push(messages.to_vec());
+            if n == 0 {
+                return Err(agistack_core::ports::CoreError::Llm(
+                    "transient model outage".into(),
+                ));
+            }
+            Ok(ModelStepOutput {
+                content: vec![ContentBlock::Text {
+                    text: "resumed ok".into(),
+                }],
+                tool_calls: vec![],
+                stream: vec![],
+                usage: None,
+                stop_reason: Some(StopReason::EndTurn),
+                resolved_route: None,
+            })
+        }
+    }
+
+    let model = Arc::new(FailOnceThenRecordModel {
+        calls: AtomicUsize::new(0),
+        seen_headers: Mutex::new(Vec::new()),
+        seen_messages: Mutex::new(Vec::new()),
+    });
+    let harness = HarnessRuntime::new(
+        HarnessConfig {
+            use_llm_compaction_summarizer: false,
+            ..HarnessConfig::default()
+        },
+        Arc::new(InMemorySessionPersistence::new()),
+        Arc::clone(&model) as Arc<dyn SurfaceModelPort>,
+    )
+    .with_presets(Arc::new(PresetCatalog::builtin_default()))
+    .with_tool_provider(Arc::new(MultiToolHost))
+    .into_arc();
+
+    let sid = "sess-resume-overrides";
+    harness
+        .create_session_header_for_tenant(sid, "default", None, None, None)
+        .await
+        .unwrap();
+    let header = harness.verify_session_tenant(sid, "default").await.unwrap();
+
+    // 1. Run a fenced turn with prompt, tool, and step overrides that hits a resumable error.
+    let fence1 = InputFence {
+        follow_up: None,
+        answer_only: false,
+        operation_attempt: Some("attempt-1"),
+        sender: None,
+        admission: None,
+        message_id: "op-overrides-1",
+        session_created_at_ms: header.created_at_ms,
+        authorized: &|| true,
+    };
+    let turn1 = harness
+        .send_operation_for_tenant_with_overrides(
+            sid,
+            "default",
+            "inspect desktop",
+            SendOperationOptions {
+                preset_id: Some("builtin:all-access"),
+                operation: Some(fence1),
+                overrides: TurnExecutionOverrides {
+                    allowed_tools_override: Some(vec!["desktop".into()]),
+                    system_prompt_override: Some("Checkpoint override prompt.".into()),
+                    max_steps_override: Some(3),
+                },
+                ..SendOperationOptions::default()
+            },
+        )
+        .await;
+    assert!(
+        turn1.is_err(),
+        "transient model outage must fail Turn 1 at a resumable error checkpoint"
+    );
+
+    let log_after_err = harness.load_session(sid).await.unwrap();
+    let cp = ResumeCheckpoint {
+        intervention: None,
+        parent_message: "op-overrides-1",
+        tail: log_after_err.next_seq(),
+        turn: 1,
+        step: 1,
+        revision: 1,
+        upgrade: None,
+    };
+    let fence_resume = InputFence {
+        follow_up: None,
+        answer_only: false,
+        operation_attempt: Some("attempt-1"),
+        sender: None,
+        admission: None,
+        message_id: "op-overrides-resume",
+        session_created_at_ms: header.created_at_ms,
+        authorized: &|| true,
+    };
+
+    // 2. Resume must succeed (not stale checkpoint) and preserve prompt + tool narrowing.
+    let resumed = harness
+        .resume_operation_for_tenant(sid, "default", Some("builtin:all-access"), fence_resume, cp)
+        .await
+        .expect("resuming fenced turn with overrides must not fail as stale checkpoint");
+    assert_eq!(
+        resumed.reason,
+        agistack_core::agent::session::TurnEndReason::Completed
+    );
+
+    // 3. Subsequent ordinary turn reverts to canonical prompt and full tools.
+    harness
+        .send_operation_for_tenant_with_overrides(
+            sid,
+            "default",
+            "ordinary turn",
+            SendOperationOptions {
+                preset_id: Some("builtin:all-access"),
+                ..SendOperationOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let headers = model.seen_headers.lock().unwrap().clone();
+    let messages = model.seen_messages.lock().unwrap().clone();
+    assert_eq!(headers.len(), 3);
+    assert_eq!(headers[0].tool_names, vec!["desktop".to_string()]);
+    assert_eq!(
+        headers[1].tool_names,
+        vec!["desktop".to_string()],
+        "resumed turn must retain narrowed tool list"
+    );
+    assert!(
+        headers[2].tool_names.iter().any(|t| t == "bash"),
+        "ordinary follow-up turn must revert to full preset tools: {:?}",
+        headers[2].tool_names
+    );
+
+    let sys_text = |msgs: &[DerivedModelMessage]| -> String {
+        msgs.iter()
+            .find(|m| m.role == DerivedRole::System)
+            .and_then(|m| {
+                m.content.iter().find_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+            })
+            .expect("expected system message")
+    };
+    assert_eq!(sys_text(&messages[0]), "Checkpoint override prompt.");
+    assert_eq!(
+        sys_text(&messages[1]),
+        "Checkpoint override prompt.",
+        "resumed turn must retain system_prompt_override"
+    );
+    assert_ne!(
+        sys_text(&messages[2]),
+        "Checkpoint override prompt.",
+        "ordinary follow-up turn must revert to canonical preset system prompt"
+    );
+}
