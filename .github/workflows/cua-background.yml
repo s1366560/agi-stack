@@ -25,6 +25,7 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -47,19 +48,22 @@ jobs:
       - run: make cua-helper
       - run: node --test apps/host/src/plugin_cli/project/build.test.mjs tests/e2e/cua/background_actions.test.mjs tests/e2e/cua/background_desktop.test.mjs
       - run: make plugin-test-host
+        id: host
+      - run: cargo test --locked -p agistack-workspace-policy --lib dev_workspace_fs::tests
       - name: Verify native Windows messages and capture
         if: runner.os == 'Windows'
         run: make test-cua-windows
+      - name: Verify isolated AppKit input through the packaged helper
+        if: runner.os == 'macOS'
+        run: |
+          export AGISTACK_CUA_TEST_HELPER="$PWD/target/debug/agistack-cua-helper"
+          export AGISTACK_CUA_MCP_BIN="$PWD/target/debug/agistack-cua-mcp"
+          node --test --test-name-pattern='macOS MCP and QuickJS' tests/e2e/cua/native.mjs
       - name: Run ten live Desktop tasks under local Qwen inference
+        if: ${{ !cancelled() && steps.host.outcome == 'success' }}
         env:
           AGISTACK_CUA_BACKGROUND_LIVE: '1'
-        run: node --test tests/e2e/cua/background_live.mjs
-      - name: Diagnose default package build without signing material
-        if: failure() && runner.os == 'Windows'
-        run: |
-          if [[ -x target/debug/agistack-host.exe ]]; then
-            target/debug/agistack-host.exe plugin check plugins/agistack.llm-router
-          fi
+        run: node --test --test-force-exit tests/e2e/cua/background_live.mjs
       - name: Save synthetic receipts and input checks
         if: always()
         uses: actions/upload-artifact@v7
@@ -67,9 +71,3 @@ jobs:
           name: cua-background-${{ runner.os }}
           path: target/cua-background/*.json
           retention-days: 7
-      - name: Verify isolated AppKit input through the packaged helper
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
-        run: |
-          export AGISTACK_CUA_TEST_HELPER="$PWD/target/debug/agistack-cua-helper"
-          export AGISTACK_CUA_MCP_BIN="$PWD/target/debug/agistack-cua-mcp"
-          node --test --test-name-pattern='macOS MCP and QuickJS' tests/e2e/cua/native.mjs

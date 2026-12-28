@@ -135,3 +135,10 @@ test('cleanup stops the owned child and remains safe when repeated', { timeout: 
   assert.notEqual(await processTree.exit, 0);
   await processTree.stop();
 });
+
+test('only the fixed cause of a failed startup is exposed', async () => {
+  const { startupFailure } = await import('./background_desktop.mjs');
+  assert.equal(startupFailure('sensitive HOST_READY_TIMEOUT 60000ms'), 'host readiness timeout');
+  assert.equal(startupFailure('sensitive path is outside AGISTACK_ALLOWED_WORKSPACE_ROOTS'), 'workspace rejected');
+  assert.equal(startupFailure('sensitive data'), 'host startup failed');
+});

@@ -76,17 +76,17 @@ pub fn validate_in_allowed_roots_env(
     allowed_roots_env: Option<&str>,
 ) -> Result<(), String> {
     if let Some(allowed_env) = allowed_roots_env.filter(|s| !s.is_empty()) {
-        let configured: Vec<&str> = allowed_env
-            .split(':')
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .collect();
-        let roots: Vec<PathBuf> = configured
-            .iter()
-            .filter_map(|v| PathBuf::from(v).canonicalize().ok())
-            .collect();
-        if configured.is_empty() || roots.is_empty() || !roots.iter().any(|r| canon.starts_with(r))
-        {
+        // Match the desktop's native path-list delimiter and preserve Windows drive letters.
+        let allowed = std::env::split_paths(allowed_env)
+            .filter_map(|path| {
+                let entry = path.to_str()?.trim();
+                if entry.is_empty() {
+                    return None;
+                }
+                Path::new(entry).canonicalize().ok()
+            })
+            .any(|root| canon.starts_with(root));
+        if !allowed {
             return Err("path is outside AGISTACK_ALLOWED_WORKSPACE_ROOTS".into());
         }
     }
@@ -160,6 +160,32 @@ pub fn validate_session_workspace_root_syntax(raw: &str) -> Result<String, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_workspace_allowlist_preserves_drive_prefixes_and_multiple_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let first = root.join("workspace one");
+        let second = root.join("workspace two");
+        let nested = second.join("child");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        let list = std::env::join_paths([&first, &second]).unwrap();
+        let allowed = Some(list.to_str().unwrap());
+        for path in [&first, &second, &nested] {
+            validate_in_allowed_roots_env(path, allowed).unwrap();
+        }
+        assert!(validate_in_allowed_roots_env(&root, allowed).is_err());
+        assert!(validate_in_allowed_roots_env(&root.join("workspace two other"), allowed).is_err());
+    }
+
+    #[test]
+    fn nonempty_allowlist_without_valid_entries_denies_access() {
+        let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let invalid = std::env::join_paths(["", "   ", ""]).unwrap();
+        assert!(validate_in_allowed_roots_env(&root, Some(invalid.to_str().unwrap())).is_err());
+        assert!(validate_in_allowed_roots_env(&root, None).is_ok());
+    }
 
     #[test]
     fn compiled_plugin_code_is_not_a_workspace() {

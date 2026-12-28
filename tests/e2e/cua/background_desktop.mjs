@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
@@ -289,6 +289,18 @@ async function install(page, market) {
   });
 }
 
+// Startup recovery may be waiting in a native dialog before there is a
+// renderer to attach to. Avoid emitting any of the host's log contents.
+export function startupFailure(log) {
+  if (log.includes('outside AGISTACK_ALLOWED_WORKSPACE_ROOTS')) return 'workspace rejected';
+  if (log.includes('HOST_READY_TIMEOUT')) return 'host readiness timeout';
+  if (log.includes('HOST_SPAWN_FAILED')) return 'host spawn failed';
+  if (/os error 5|permission denied|access is denied/i.test(log)) return 'host access denied';
+  if (/invalid (path|directory)|os error 123/i.test(log)) return 'invalid host path';
+  if (/database|sqlite/i.test(log)) return 'host storage error';
+  return 'host startup failed';
+}
+
 export async function startBackgroundDesktop(t, root) {
   assert.ok(lstatSync(root).isDirectory(), 'expected a fresh test directory');
   root = realpathSync(root);
@@ -362,7 +374,13 @@ export async function startBackgroundDesktop(t, root) {
       }
     }
     if (!browser) throw new Error('Cannot attach to the private Electron renderer' + current.reason);
-    while (!current.finished && Date.now() < deadline) {
+    const reports = join(market.launch.AGISTACK_DATA_DIR, 'crash-reports');
+    const readyDeadline = Date.now() + 90000;
+    while (!current.finished && Date.now() < readyDeadline) {
+      if (existsSync(reports)) {
+        const report = readdirSync(reports).find(name => /^crash-.*\.log$/.test(name));
+        if (report) throw new Error(startupFailure(readFileSync(join(reports, report), 'utf8')));
+      }
       const pages = browser
         .contexts()
         .flatMap((c) => c.pages())
@@ -373,7 +391,7 @@ export async function startBackgroundDesktop(t, root) {
       }
       await sleep(100, undefined, { signal: t.signal });
     }
-    throw new Error('No unique loopback Desktop renderer');
+    throw new Error('No unique loopback Desktop renderer' + current.reason);
   } catch (err) {
     await close();
     throw err;
