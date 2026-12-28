@@ -1,8 +1,9 @@
 import type { SessionEventDto } from '@agistack/plugin-contracts/generated/SessionEventDto';
 import type { SessionSnapshotDto } from '@agistack/plugin-contracts/generated/SessionSnapshotDto';
+import type { ToolCardDto } from '@agistack/plugin-contracts/generated/ToolCardDto';
 
 import { unwrapEventData } from './sessionStreamHelpers';
-import type { TimelineBodyItem, TimelineTurn } from './timeline/timelineExtractors';
+import type { TimelineBodyItem, TimelineToolItem, TimelineTurn } from './timeline/timelineExtractors';
 
 const HITL_PAUSE_CODES = new Set(['AWAITING_HUMAN', 'APPROVAL_REQUIRED']);
 
@@ -115,9 +116,10 @@ export function isSnapshotAheadOfEvents(
   }
   if (maxTurn > 0 && snapshot.current_turn > maxTurn) return true;
   const lastSeq = events[events.length - 1].seq;
-  const coveredCount = isZeroBasedHistory(events, hasMoreEvents)
-    ? lastSeq + 1
-    : Math.max(lastSeq, events.length);
+  const coveredCount =
+    isZeroBasedHistory(events, hasMoreEvents) || events[0].seq > 1
+      ? lastSeq + 1
+      : Math.max(lastSeq, events.length);
   return snapshot.event_count > coveredCount;
 }
 
@@ -297,11 +299,20 @@ export function reconcileDisplayTimelineTurns(
   if (!isTrustedTerminalSnapshotForTurn(snapshot, lastTurn.turn, events, hasMoreEvents)) {
     return turns;
   }
-  const nextStatus = terminalTurnStatusFromReason(snapshot.last_turn_end_reason);
-  const cardsByCallId = new Map(snapshot.tool_cards.map((card) => [card.call_id, card]));
+  const sameTurn = snapshot.current_turn === lastTurn.turn;
+  const nextStatus = sameTurn
+    ? terminalTurnStatusFromReason(snapshot.last_turn_end_reason)
+    : 'stopped';
+  const cardsByKey = new Map<string, ToolCardDto>();
+  for (const card of snapshot.tool_cards) {
+    if (card.turn === lastTurn.turn) {
+      cardsByKey.set(`${card.turn}:${card.step}:${card.call_id}`, card);
+    }
+  }
   const nextItems: TimelineBodyItem[] = lastTurn.items.map((item) => {
     if (item.kind !== 'process_group') return item;
     let groupChanged = false;
+    const updatedByOriginal = new Map<TimelineToolItem, TimelineToolItem>();
     const nextTools = item.tools.map((tool) => {
       if (
         (tool.status !== 'awaiting_human' && tool.status !== 'running' && tool.status !== 'preparing') ||
@@ -309,36 +320,48 @@ export function reconcileDisplayTimelineTurns(
       ) {
         return tool;
       }
-      const snapCard = cardsByCallId.get(tool.callId);
-      if (nextStatus === 'stopped') {
-        groupChanged = true;
-        return { ...tool, status: 'stopped' as const, isAborted: true };
-      }
-      if (nextStatus === 'failed') {
-        groupChanged = true;
-        return { ...tool, status: 'failed' as const, isError: true };
-      }
+      const candidateCard = cardsByKey.get(`${tool.turn}:${tool.step}:${tool.callId}`);
+      const snapCard = candidateCard && candidateCard.name === tool.name ? candidateCard : undefined;
+      // 1. Explicit matching snapshot tool_card proof takes precedence over turn-level fallback.
       if (snapCard?.status === 'succeeded') {
         groupChanged = true;
-        return { ...tool, status: 'succeeded' as const, isError: false, card: snapCard };
+        const updated: TimelineToolItem = { ...tool, status: 'succeeded', isError: false, card: snapCard };
+        updatedByOriginal.set(tool, updated);
+        return updated;
       }
       if (snapCard?.status === 'failed' || snapCard?.is_error) {
         groupChanged = true;
-        return { ...tool, status: 'failed' as const, isError: true, card: snapCard };
+        const updated: TimelineToolItem = { ...tool, status: 'failed', isError: true, card: snapCard };
+        updatedByOriginal.set(tool, updated);
+        return updated;
+      }
+      // 2. Turn-level fallback (superseded earlier turns settle neutrally as 'stopped', never 'failed').
+      if (nextStatus === 'stopped') {
+        groupChanged = true;
+        const updated: TimelineToolItem = { ...tool, status: 'stopped', isAborted: true };
+        updatedByOriginal.set(tool, updated);
+        return updated;
+      }
+      if (sameTurn && nextStatus === 'failed') {
+        groupChanged = true;
+        const updated: TimelineToolItem = { ...tool, status: 'failed', isError: true };
+        updatedByOriginal.set(tool, updated);
+        return updated;
       }
       return tool;
     });
     if (!groupChanged) return item;
-    const byId = new Map(nextTools.map((tool) => [tool.callId, tool]));
     const nextEntries = item.entries.map((entry) =>
-      entry.kind === 'tool' ? { kind: 'tool' as const, item: byId.get(entry.item.callId) ?? entry.item } : entry,
+      entry.kind === 'tool'
+        ? { kind: 'tool' as const, item: updatedByOriginal.get(entry.item) ?? entry.item }
+        : entry,
     );
     return { ...item, running: false, tools: nextTools, entries: nextEntries };
   });
   const updatedLast: TimelineTurn = {
     ...lastTurn,
     status: nextStatus,
-    endReason: snapshot.last_turn_end_reason.toLowerCase(),
+    endReason: sameTurn ? snapshot.last_turn_end_reason.toLowerCase() : lastTurn.endReason,
     items: nextItems,
   };
   return [...turns.slice(0, -1), updatedLast];

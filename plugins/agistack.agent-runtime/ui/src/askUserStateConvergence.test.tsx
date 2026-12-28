@@ -574,4 +574,136 @@ describe('ask_user pure-display state convergence (PR-A isolated scope)', () => 
     rerender({ activeSid: sidA, approvals: [], eventCount: 13, lastSeq: 12, snapCount: 13 });
     expect(result.current.receiptNotices).toEqual([]);
   });
+
+  it('Review regressions (P1-1, P2-1, P3-1, P3-2): call_0 cross-turn/multi-step safety, snapCard precedence, cold WS tail watermark, null dismiss, and cold-start hydration', async () => {
+    // P1-1a: Cross-turn reused call_0 in Turn 2 MUST NOT forge 'succeeded' or attach Turn-2 card onto Turn 1;
+    // Turn-2 'error' MUST NOT stamp failed/isError onto Turn 1.
+    const turn1PausedEvents: SessionEventDto[] = [
+      { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+      { seq: 1, timestamp_ms: 11, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'call_0', name: 'bash', raw_arguments: '{"command":"ls"}' } } },
+      {
+        seq: 2, timestamp_ms: 12, event_type: 'tool_result', text: null,
+        payload: { type: 'tool_result', data: { turn: 1, step: 1, call_id: 'call_0', is_error: true, content: [], error: { name: 'bash', code: 'APPROVAL_REQUIRED', reason: 'Approve' } } },
+      },
+      { seq: 3, timestamp_ms: 13, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'awaiting_human' } } },
+    ];
+    const turn1Turns = assembleTimeline(turn1PausedEvents);
+    const turn2CompletedWithReusedCard = makeSnapshot({
+      event_count: 8,
+      current_turn: 2,
+      pending_hitl_calls: [],
+      last_turn_end_reason: 'error',
+      tool_cards: [
+        {
+          call_id: 'call_0',
+          name: 'read_file',
+          turn: 2,
+          step: 1,
+          status: 'succeeded',
+          is_error: false,
+          view: { card: 'generic', title: 'read_file', summary: 'Turn 2 read' },
+        },
+      ],
+    });
+    const crossTurn = reconcileDisplayTimelineTurns(turn1Turns, turn2CompletedWithReusedCard, turn1PausedEvents, false, false);
+    expect(crossTurn[0].status).toBe('stopped');
+    expect(crossTurn[0].endReason).toBe('awaiting_human');
+    const crossPg = crossTurn[0].items.find((it) => it.kind === 'process_group');
+    expect(crossPg && crossPg.kind === 'process_group' ? crossPg.tools[0].status : '').toBe('stopped');
+    expect(crossPg && crossPg.kind === 'process_group' ? crossPg.tools[0].isError : true).toBe(false);
+    expect(crossPg && crossPg.kind === 'process_group' ? crossPg.tools[0].card : 'x').toBeUndefined();
+
+    // P1-1b: Same-turn multi-step call_0 reuse MUST NOT clobber Step-1 entry when Step 2 updates,
+    // AND proven Step-1 snapCard takes precedence over turn-level 'aborted'/'error'.
+    const multiStepEvents: SessionEventDto[] = [
+      { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+      { seq: 1, timestamp_ms: 11, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'call_0', name: 'read_file', raw_arguments: '{}' } } },
+      { seq: 2, timestamp_ms: 12, event_type: 'tool_result', text: 'ok', payload: { type: 'tool_result', data: { turn: 1, step: 1, call_id: 'call_0', is_error: false, content: [{ kind: 'text', text: 'ok' }] } } },
+      { seq: 3, timestamp_ms: 13, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 2, call_id: 'call_0', name: 'bash', raw_arguments: '{}' } } },
+      {
+        seq: 4, timestamp_ms: 14, event_type: 'tool_result', text: null,
+        payload: { type: 'tool_result', data: { turn: 1, step: 2, call_id: 'call_0', is_error: true, content: [], error: { name: 'bash', code: 'APPROVAL_REQUIRED', reason: 'Approve' } } },
+      },
+      { seq: 5, timestamp_ms: 15, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'awaiting_human' } } },
+    ];
+    const multiTurns = assembleTimeline(multiStepEvents);
+    const abortedSnap = makeSnapshot({ event_count: 8, current_turn: 1, pending_hitl_calls: [], last_turn_end_reason: 'aborted' });
+    const reconciledMulti = reconcileDisplayTimelineTurns(multiTurns, abortedSnap, multiStepEvents, false, false);
+    const multiPg = reconciledMulti[0].items.find((it) => it.kind === 'process_group');
+    expect(multiPg && multiPg.kind === 'process_group' ? multiPg.tools.map((t) => `${t.step}:${t.name}:${t.status}`) : []).toEqual([
+      '1:read_file:succeeded',
+      '2:bash:stopped',
+    ]);
+    const toolEntries = multiPg && multiPg.kind === 'process_group'
+      ? multiPg.entries.filter((e) => e.kind === 'tool').map((e) => `${e.item.step}:${e.item.name}:${e.item.status}`)
+      : [];
+    expect(toolEntries).toEqual(['1:read_file:succeeded', '2:bash:stopped']);
+
+    // P1-1c: Proven snapCard for Step 1 ('succeeded') beats turn-level 'error' fallback on same turn.
+    const erroredWithCardSnap = makeSnapshot({
+      event_count: 6,
+      current_turn: 1,
+      pending_hitl_calls: [],
+      last_turn_end_reason: 'error',
+      tool_cards: [
+        {
+          call_id: 'call_0',
+          name: 'bash',
+          turn: 1,
+          step: 1,
+          status: 'succeeded',
+          is_error: false,
+          view: { card: 'generic', title: 'bash', summary: 'Ran ok' },
+        },
+      ],
+    });
+    const precedenceReconciled = reconcileDisplayTimelineTurns(turn1Turns, erroredWithCardSnap, turn1PausedEvents, false, false);
+    const precPg = precedenceReconciled[0].items.find((it) => it.kind === 'process_group');
+    expect(precPg && precPg.kind === 'process_group' ? precPg.tools[0].status : '').toBe('succeeded');
+
+    // P2-1: Unhydrated cold WS-only tail [seq 10, 11, 12] (hasMoreEvents=false) at snapshot event_count=13
+    // is AT watermark, NOT ahead of events.
+    const coldTail: SessionEventDto[] = [
+      { seq: 10, timestamp_ms: 100, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 3 } } },
+      { seq: 11, timestamp_ms: 110, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 3, step: 1, call_id: 'ask-3', name: 'ask_user', raw_arguments: '{}' } } },
+      { seq: 12, timestamp_ms: 120, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 3, reason: 'awaiting_human' } } },
+    ];
+    const atWatermarkSnap = makeSnapshot({ event_count: 13, current_turn: 3, pending_hitl_calls: [], last_turn_end_reason: 'completed' });
+    expect(isTrustedTerminalSnapshotForTurn(atWatermarkSnap, 3, coldTail, false)).toBe(false);
+
+    // P3-1 + P3-2: Cold-start initial paused hydration (snapshotEventCount undefined -> 12, awaiting_human)
+    // preserves active receipt, and dismissReceiptNotice(null as unknown as undefined) does not throw.
+    const sidCold = 'sess-cold-p3';
+    const askCold = makeAskApproval('ask-cold', sidCold, 1000);
+    const resolveOk = vi.fn(async (): Promise<ResolveApprovalOutcome> => ({
+      status: 'submitted',
+      message: askUserCopy('en').received,
+    }));
+    const { result, rerender } = renderHook(
+      ({ approvals, snapCount, endReason, lastSeq }) =>
+        useAskUserUiState(sidCold, approvals, new Set(), 2, 'en', resolveOk, {
+          lastSeq,
+          snapshotEventCount: snapCount,
+          lastTurnEndReason: endReason,
+          pendingHitlCalls: endReason === 'awaiting_human' ? ['ask-cold'] : [],
+        }),
+      {
+        initialProps: {
+          approvals: [askCold] as readonly PendingApprovalDto[],
+          snapCount: undefined as number | undefined,
+          endReason: null as string | null,
+          lastSeq: 11,
+        },
+      },
+    );
+    await act(async () => {
+      await result.current.resolveApproval(askCold, 'answer', 'Cold answer');
+    });
+    rerender({ approvals: [], snapCount: 12, endReason: 'awaiting_human', lastSeq: 11 });
+    expect(result.current.receiptNotices).toHaveLength(1);
+    act(() => {
+      result.current.dismissReceiptNotice(null as unknown as undefined);
+    });
+    expect(result.current.receiptNotices).toEqual([]);
+  });
 });

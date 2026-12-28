@@ -37,12 +37,14 @@ interface StoredReceipt {
   readonly text: string;
   readonly atProgressCount: number;
   readonly atLastSeq: number;
+  readonly hadSnapshotAtStart: boolean;
   readonly startedWhileAwaitingHuman: boolean;
 }
 
 interface ProgressSnapshot {
   readonly progressCount: number;
   readonly lastSeq: number;
+  readonly hasSnapshot: boolean;
   readonly endReason: string | null;
   readonly pendingHitlCalls: readonly string[];
 }
@@ -50,8 +52,13 @@ interface ProgressSnapshot {
 const MAX_SESSION_RECEIPTS = 8;
 
 function isReceiptSuperseded(entry: StoredReceipt, current: ProgressSnapshot): boolean {
-  if (current.progressCount > entry.atProgressCount) return true;
   if (current.lastSeq > entry.atLastSeq) return true;
+  if (
+    current.progressCount > entry.atProgressCount &&
+    (entry.hadSnapshotAtStart || current.endReason !== 'awaiting_human')
+  ) {
+    return true;
+  }
   if (
     entry.startedWhileAwaitingHuman &&
     current.endReason !== null &&
@@ -118,6 +125,7 @@ export function useAskUserUiState(
   const inflightRef = useRef<Set<string>>(new Set());
   // Use forward-only progress (snapshot event_count + tail seq) when provided so
   // `prependOlderEvents` history pagination never falsely dismisses active receipts.
+  const hasSnapshot = progress === undefined || progress.snapshotEventCount !== undefined;
   const progressCount =
     progress === undefined ? eventCount : (progress.snapshotEventCount ?? 0);
   const lastSeq = progress?.lastSeq ?? -1;
@@ -127,10 +135,11 @@ export function useAskUserUiState(
     () => ({
       progressCount,
       lastSeq,
+      hasSnapshot,
       endReason,
       pendingHitlCalls: pendingHitlCalls ?? [],
     }),
-    [endReason, lastSeq, pendingHitlCalls, progressCount],
+    [endReason, hasSnapshot, lastSeq, pendingHitlCalls, progressCount],
   );
   const progressRef = useRef(currentProgress);
   progressRef.current = currentProgress;
@@ -250,7 +259,7 @@ export function useAskUserUiState(
     (target?: Pick<AskUserReceiptNotice, 'callId' | 'createdAtMs'>): void => {
       if (!activeSessionId) return;
       const hasTarget =
-        target !== undefined &&
+        target != null &&
         typeof target.callId === 'string' &&
         typeof target.createdAtMs === 'number';
       setReceiptsBySession((prev) => {
@@ -377,6 +386,7 @@ export function useAskUserUiState(
               text: receiptText,
               atProgressCount: startProgress.progressCount,
               atLastSeq: startProgress.lastSeq,
+              hadSnapshotAtStart: startProgress.hasSnapshot,
               startedWhileAwaitingHuman: startProgress.endReason === 'awaiting_human',
             };
             const alreadySuperseded =
