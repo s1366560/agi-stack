@@ -494,6 +494,51 @@ describe('ask_user strictly read-only display state & baseline control parity', 
     rerenderLag2({ approvals: [], lastSeq: 13, snapCount: 9 });
     expect(rLag2.current.receiptNotices).toEqual([]);
     unmountLag2();
+
+    // 7. Cold-start submit where BOTH initial hydration (100/99) AND subsequent paused question (110/109,
+    //    different call_id) arrive BEFORE the async resolve callback settles: old receipt must NOT linger
+    //    (covers both awaiting_human -> awaiting_human and completed -> awaiting_human before resolve).
+    for (const firstEndReason of ['awaiting_human', 'completed'] as const) {
+      const askPre = makeAskApproval(`ask-pre-${firstEndReason}`, sid, 7000);
+      const askPreNext = makeAskApproval(`ask-pre-next-${firstEndReason}`, sid, 7500);
+      let finishPre!: (outcome: ResolveApprovalOutcome) => void;
+      const preHandler = vi.fn(
+        () => new Promise<ResolveApprovalOutcome>((resolve) => { finishPre = resolve; }),
+      );
+      const { result: rPre, rerender: rerenderPre, unmount: unmountPre } = renderHook(
+        ({ approvals, lastSeq, snapCount, endReason, isZeroBased }) =>
+          useAskUserUiState(sid, approvals, new Set(), 0, 'en', preHandler, {
+            lastSeq,
+            snapshotEventCount: snapCount,
+            lastTurnEndReason: endReason,
+            pendingHitlCalls: endReason === 'awaiting_human' ? approvals.map((a) => a.call_id) : [],
+            isZeroBased,
+          }),
+        {
+          initialProps: {
+            approvals: [askPre] as readonly PendingApprovalDto[],
+            lastSeq: -1,
+            snapCount: undefined as number | undefined,
+            endReason: null as string | null,
+            isZeroBased: false,
+          },
+        },
+      );
+      let prePromise!: Promise<ResolveApprovalOutcome | void>;
+      act(() => {
+        prePromise = rPre.current.resolveApproval(askPre, 'answer', 'Cold dual pre-resolve');
+      });
+      // First snapshot arrives while submit is still in flight -> anchors watermark at 100 (or supersedes on completed).
+      rerenderPre({ approvals: [askPre], lastSeq: 99, snapCount: 100, endReason: firstEndReason, isZeroBased: true });
+      // Second snapshot (subsequent paused question with different call_id) ALSO arrives before callback settles.
+      rerenderPre({ approvals: [askPreNext], lastSeq: 109, snapCount: 110, endReason: 'awaiting_human', isZeroBased: true });
+      await act(async () => {
+        finishPre({ status: 'submitted', message: askUserCopy('en').received });
+        await prePromise;
+      });
+      expect(rPre.current.receiptNotices).toEqual([]);
+      unmountPre();
+    }
   });
 
   it('M16: sibling receipts stay independent across prependOlderEvents, reused call_id drops old receipt, and switch-back reconciles owning session', async () => {

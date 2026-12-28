@@ -199,6 +199,25 @@ export function useAskUserUiState(
   hasProgressArgRef.current = progress !== undefined;
   const activeSessionIdRef = useRef(activeSessionId);
   activeSessionIdRef.current = activeSessionId;
+  const approvalsRef = useRef(approvals);
+  approvalsRef.current = approvals;
+  const pendingReceiptTrackersRef = useRef<
+    Map<string, { entry: StoredReceipt; superseded: boolean }>
+  >(new Map());
+
+  if (activeSessionId && pendingReceiptTrackersRef.current.size > 0) {
+    for (const tracker of pendingReceiptTrackersRef.current.values()) {
+      if (tracker.entry.sessionId !== activeSessionId || tracker.superseded) continue;
+      const anchored = anchorReceiptWatermark(tracker.entry, currentProgress);
+      tracker.entry = anchored;
+      if (
+        isReceiptSuperseded(anchored, currentProgress) ||
+        isReusedCallIdSuperseded(anchored, approvals)
+      ) {
+        tracker.superseded = true;
+      }
+    }
+  }
 
   const callIdOf = (target: AskUserTarget): string =>
     typeof target === 'string' ? target : target.call_id;
@@ -444,6 +463,22 @@ export function useAskUserUiState(
       const atMinNextSeq = !hasProgressArgRef.current
         ? Number.POSITIVE_INFINITY
         : startProgress.lastSeq + 1;
+      const baseReceipt: StoredReceipt = {
+        sessionId: sid,
+        callId: approval.call_id,
+        createdAtMs: approval.created_at_ms,
+        text: '',
+        atProgressCount: startProgress.progressCount,
+        atLastSeq: startProgress.lastSeq,
+        atMinNextSeq,
+        watermarkAnchored: startProgress.hasSnapshot,
+        isZeroBased: startProgress.isZeroBased,
+        startedWhileAwaitingHuman: startProgress.endReason === 'awaiting_human',
+      };
+      pendingReceiptTrackersRef.current.set(displayKey, {
+        entry: baseReceipt,
+        superseded: false,
+      });
 
       inflightRef.current.add(submitKey);
       setInflight((prev) => ({ ...prev, [submitKey]: true }));
@@ -454,25 +489,20 @@ export function useAskUserUiState(
         if (isResolveApprovalOutcome(outcome)) {
           if (outcome.status === 'submitted') {
             const receiptText = outcome.message ?? copy.received;
+            const tracker = pendingReceiptTrackersRef.current.get(displayKey);
             const rawStored: StoredReceipt = {
-              sessionId: sid,
-              callId: approval.call_id,
-              createdAtMs: approval.created_at_ms,
+              ...(tracker ? tracker.entry : baseReceipt),
               text: receiptText,
-              atProgressCount: startProgress.progressCount,
-              atLastSeq: startProgress.lastSeq,
-              atMinNextSeq,
-              watermarkAnchored: startProgress.hasSnapshot,
-              isZeroBased: startProgress.isZeroBased,
-              startedWhileAwaitingHuman: startProgress.endReason === 'awaiting_human',
             };
             const stored =
               activeSessionIdRef.current === sid
                 ? anchorReceiptWatermark(rawStored, progressRef.current)
                 : rawStored;
             const alreadySuperseded =
-              activeSessionIdRef.current === sid &&
-              isReceiptSuperseded(stored, progressRef.current);
+              Boolean(tracker?.superseded) ||
+              (activeSessionIdRef.current === sid &&
+                (isReceiptSuperseded(stored, progressRef.current) ||
+                  isReusedCallIdSuperseded(stored, approvalsRef.current)));
             setDrafts((prev) => ({ ...prev, [displayKey]: '' }));
             setFeedback((prev) => ({
               ...prev,
@@ -536,6 +566,7 @@ export function useAskUserUiState(
         }));
         return classified;
       } finally {
+        pendingReceiptTrackersRef.current.delete(displayKey);
         inflightRef.current.delete(submitKey);
         setInflight((prev) => {
           if (!(submitKey in prev)) return prev;
