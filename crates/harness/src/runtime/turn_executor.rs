@@ -4,9 +4,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use agistack_core::agent::compaction::{
-    close_interrupted_compaction, open_compaction, CompactionRequest, CompactionSummarizerPort,
-};
+use agistack_core::agent::compaction::CompactionSummarizerPort;
 use agistack_core::agent::compaction_seam::{
     CompactionLoopHook, CompactionSeam, ExtractiveCompactionSummarizer, PrefixReusingLlmSummarizer,
     SyncedSessionJournal,
@@ -17,11 +15,10 @@ use agistack_core::agent::loop_driver::{
 };
 use agistack_core::agent::projections::enqueue_session_input;
 use agistack_core::agent::session::{
-    ContentBlock, EpochHeader, InboxTarget, MessageSource, QueuedInput, SessionEventPayload,
-    SessionHeader, SessionLog, SessionMetaUpdate, SessionPersistencePort, SurfaceOp, TurnEndReason,
+    EpochHeader, InboxTarget, MessageSource, QueuedInput, SessionEventPayload,
+    SessionPersistencePort, TurnEndReason,
 };
 use agistack_core::ports::{CoreError, CoreResult};
-use agistack_runtime::PrincipalContext;
 use uuid::Uuid;
 
 use crate::attachments::LocalImageOffloadAuthority;
@@ -33,7 +30,6 @@ use crate::runtime::dispatch::TurnDispatchError;
 use crate::runtime::durable_inbox::{
     PendingDurableAcks, PendingLaneMarks, PendingRequeueItems, TurnInboxRequeueGuard,
 };
-use crate::runtime::prompt_assembler::SystemPromptAssembler;
 use crate::runtime::step_hooks::{
     BroadcastLoopHook, DynamicCompositeToolHost, DynamicEventBusToolStepProvider, PreStepContext,
 };
@@ -44,7 +40,9 @@ use crate::session_ops::normalize_tenant_id;
 use crate::subagent_tools::{CoordinationTools, SubagentRunnerPort};
 use agistack_workspace_policy::workspace_snapshot_digest;
 
+mod init;
 mod summary;
+use init::FirstSurfaceInit;
 use summary::TurnSummarizer;
 
 pub(crate) struct TurnInput<'a> {
@@ -69,17 +67,6 @@ pub(crate) struct FlushBroadcast<'a> {
     pub expected_tenant: Option<&'a str>,
     pub broadcast_tenant: Option<&'a str>,
     pub persistence: Option<&'a dyn SessionPersistencePort>,
-}
-
-struct FirstSurfaceInit<'a> {
-    session_id: &'a str,
-    verified_tenant: Option<&'a str>,
-    tool_principal: &'a PrincipalContext,
-    preset: &'a AgentPreset,
-    prompt: &'a str,
-    source: &'a MessageSource,
-    header_workspace_root: Option<&'a str>,
-    now_ms: u64,
 }
 
 impl HarnessRuntime {
@@ -127,13 +114,27 @@ impl HarnessRuntime {
         let header_workspace_root = header.as_ref().and_then(|h| h.workspace_root.as_deref());
         let workspace_binding = header.as_ref().and_then(|h| h.workspace_binding.as_ref());
         let tool_principal = session_tool_principal(&session_tenant_id, session_id);
-        let (turn_lease, turn_persistence) = self
+        let (mut turn_lease, turn_persistence) = self
             .acquire_turn_lease_and_persistence(session_id, verified_tenant.as_deref())
             .await?;
         if let Some(guard) = &turn_lease {
             guard.cancel_on_loss(cancel);
         }
-        let outcome: Result<_, TurnDispatchError> = crate::event_bridge::with_turn_visibility(header.as_ref(), async {
+        let attempt_id = operation.as_ref().and_then(|f| f.operation_attempt);
+        let turn_quota = self
+            .acquire_turn_quota_with_lease(
+                &session_tenant_id,
+                session_id,
+                attempt_id,
+                depth,
+                cancel,
+                &mut turn_lease,
+            )
+            .await?;
+        let outcome: Result<_, TurnDispatchError> = super::turn_quota::run_with_turn_guards(
+            turn_lease,
+            turn_quota,
+            crate::event_bridge::with_turn_visibility(header.as_ref(), async {
         let same_session = header.as_ref().map(|h| h.created_at_ms) == operation.as_ref().map(|f| f.session_created_at_ms);
         let selected = self.admitted_model(operation.is_some()).map_err(|e| {
             if same_session { TurnDispatchError(e, rejection) } else { e.into() }
@@ -612,189 +613,9 @@ impl HarnessRuntime {
 
         requeue_guard.disarm();
         Ok((turn_res, post_turn_next_step))
-        })
-        .await;
-        if let Some(guard) = turn_lease {
-            guard.release().await;
-        }
-        outcome
-    }
-
-    async fn close_stale_compaction_if_open(
-        &self,
-        session: &mut SessionLog,
-        persistence: &dyn SessionPersistencePort,
-        session_id: &str,
-        now_ms: u64,
-    ) {
-        let Some(open_id) = open_compaction(session).map(str::to_owned) else {
-            return;
-        };
-        let open_meta = session.iter_events().rev().find_map(|ev| {
-            if let SessionEventPayload::CompactionStart {
-                compaction_id,
-                turn,
-            } = &ev.payload
-            {
-                if compaction_id == &open_id {
-                    return Some((*turn, ev.generation_digest.clone()));
-                }
-            }
-            None
-        });
-        if let Some((start_turn, gen_digest)) = open_meta {
-            let (provider, model) = self.current_provider_model();
-            let req = CompactionRequest {
-                id: &open_id,
-                start_seq: 0,
-                end_seq: 0,
-                turn: start_turn,
-                timestamp_ms: now_ms,
-                provider: &provider,
-                model: &model,
-                generation_digest: &gen_digest,
-            };
-            if let Err(err) = close_interrupted_compaction(session, persistence, req).await {
-                tracing::warn!(
-                    session_id = %session_id,
-                    compaction_id = %open_id,
-                    error = %err,
-                    "failed to close interrupted compaction marker"
-                );
-            }
-        }
-    }
-
-    async fn initialize_first_surface_turn(
-        &self,
-        session: &mut SessionLog,
-        init: FirstSurfaceInit<'_>,
-    ) -> CoreResult<()> {
-        let FirstSurfaceInit {
-            session_id,
-            verified_tenant,
-            tool_principal,
-            preset,
-            prompt,
-            source,
-            header_workspace_root,
-            now_ms,
-        } = init;
-        let static_prompt = SystemPromptAssembler::assemble_static_prompt(
-            self.event_bus.as_ref(),
-            session_id,
-            tool_principal,
-            preset,
+        }),
         )
         .await;
-        let auto_title = if matches!(source, MessageSource::User) && !prompt.trim().is_empty() {
-            Some(prompt.trim().chars().take(80).collect())
-        } else {
-            None
-        };
-        if let Some(expected) = verified_tenant {
-            let hdr = self.verify_session_tenant(session_id, expected).await?;
-            let title_to_set = if hdr
-                .title
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|t| !t.is_empty())
-            {
-                None
-            } else {
-                auto_title
-            };
-            let updated = self
-                .persistence
-                .update_session_meta_for_tenant(
-                    session_id,
-                    expected,
-                    &SessionMetaUpdate {
-                        title: title_to_set,
-                        workspace_root: None,
-                        pinned: None,
-                        archived: None,
-                    },
-                    now_ms,
-                )
-                .await?;
-            if !updated {
-                let _ = self.verify_session_tenant(session_id, expected).await?;
-                return Err(CoreError::Storage(format!(
-                    "session '{session_id}' was deleted"
-                )));
-            }
-        } else {
-            let existing = self.persistence.read_header(session_id).await?;
-            let title = existing
-                .as_ref()
-                .and_then(|h| h.title.clone())
-                .filter(|t| !t.trim().is_empty())
-                .or(auto_title);
-            let existing_tenant = existing
-                .as_ref()
-                .map(|h| h.tenant_id.trim())
-                .filter(|t| !t.is_empty())
-                .unwrap_or("default")
-                .to_string();
-            let _ = self
-                .persistence
-                .write_header(&SessionHeader {
-                    visibility: existing
-                        .as_ref()
-                        .map(|h| h.visibility.clone())
-                        .unwrap_or_default(),
-                    session_id: session_id.to_string(),
-                    tenant_id: existing_tenant,
-                    format_version: 3,
-                    parent_session_id: existing.as_ref().and_then(|h| h.parent_session_id.clone()),
-                    inherited_event_count: existing.as_ref().map_or(0, |h| h.inherited_event_count),
-                    agent_preset: Some(preset.id.clone()),
-                    title,
-                    workspace_root: existing.as_ref().and_then(|h| h.workspace_root.clone()),
-                    workspace_binding: existing.as_ref().and_then(|h| h.workspace_binding.clone()),
-                    pinned: existing.as_ref().is_some_and(|h| h.pinned),
-                    archived: existing.as_ref().is_some_and(|h| h.archived),
-                    created_at_ms: existing.as_ref().map_or(now_ms, |h| h.created_at_ms),
-                    updated_at_ms: now_ms,
-                })
-                .await;
-        }
-        if !static_prompt.trim().is_empty() {
-            session.append(
-                SessionEventPayload::SystemMessage {
-                    turn: 0,
-                    step: 0,
-                    content: vec![ContentBlock::Text {
-                        text: static_prompt,
-                    }],
-                    source_id: preset.id.clone(),
-                    reset: false,
-                },
-                now_ms,
-                Some(SurfaceOp::Append),
-                vec![],
-                "harness-v2",
-                false,
-            )?;
-        }
-        if let Some(ws) = header_workspace_root
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if session.fold_workspace_root(None).is_none() {
-                session.append(
-                    SessionEventPayload::WorkspaceRootChanged {
-                        workspace_root: ws.to_string(),
-                    },
-                    now_ms,
-                    None,
-                    vec![],
-                    "harness-v2",
-                    false,
-                )?;
-            }
-        }
-        Ok(())
+        outcome
     }
 }

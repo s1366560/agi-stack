@@ -136,7 +136,15 @@ impl SubagentCoordinator {
 
         match rx_or_settled {
             Ok(settled) => Ok(settled),
-            Err(rx) => await_settled_watch(rx, cancel).await,
+            Err(rx) => {
+                crate::runtime::turn_quota::await_with_parent_yield(
+                    caller_session_id,
+                    expected_tenant,
+                    cancel,
+                    await_settled_watch(rx, cancel),
+                )
+                .await
+            }
         }
     }
 
@@ -488,5 +496,41 @@ impl HarnessRuntime {
         self.subagents
             .cancel_subagent_for_tenant(self, caller_session_id, target, expected_tenant, None)
             .await
+    }
+}
+
+impl SubagentCoordinator {
+    /// Prune finished `JoinHandle` entries and any settled trees whose root is not in `active_roots`.
+    pub(crate) fn prune_idle_trees(
+        &self,
+        active_roots: &std::collections::BTreeSet<String>,
+    ) -> usize {
+        let Ok(mut guard) = self.state.lock() else {
+            return 0;
+        };
+        guard.join_handles.retain(|_, handle| !handle.is_finished());
+        let removable: Vec<String> = guard
+            .trees
+            .iter()
+            .filter(|(root_id, managed)| {
+                !active_roots.contains(root_id.as_str())
+                    && managed
+                        .tree
+                        .summaries()
+                        .iter()
+                        .all(|rec| rec.status != SubagentStatus::Active)
+            })
+            .map(|(root_id, _)| root_id.clone())
+            .collect();
+        let mut pruned = 0usize;
+        for root_id in removable {
+            if let Some(managed) = guard.trees.remove(&root_id) {
+                for rec in managed.tree.summaries() {
+                    guard.remove_child_entries_for_root(&root_id, &rec.child_session_id);
+                }
+                pruned += 1;
+            }
+        }
+        pruned
     }
 }
