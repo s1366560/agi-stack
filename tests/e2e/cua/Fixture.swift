@@ -182,12 +182,16 @@ Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { _ in
       let sibling = NSWindow(
         contentRect: window.contentRect(forFrameRect: window.frame),
         styleMask: window.styleMask, backing: .buffered, defer: false)
+      sibling.isReleasedWhenClosed = false
       sibling.title = "CUA Other Window"
       sibling.setFrame(window.frame, display: true)
       sibling.orderFrontRegardless()
       other = sibling
     case "minimized":
-      other?.orderOut(nil)
+      // ScreenCaptureKit can still enumerate an ordered-out window. Retire
+      // the overlap fixture before testing visibility of the restored target.
+      other?.close()
+      other = nil
       window.miniaturize(nil)
     case "disabled":
       apply.isEnabled = false

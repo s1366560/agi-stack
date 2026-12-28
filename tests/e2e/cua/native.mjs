@@ -375,6 +375,18 @@ test('macOS MCP and QuickJS observe and operate only the disposable AppKit windo
   await call(`return await tools.cua({method:"invoke",params:${JSON.stringify(stale)}})`, /stale_element/i);
   const params = JSON.stringify({ ...target, x: 280, y: 165 });
   await call(`return await tools.cua({method:"click",params:${params}})`, /stale_window/i);
+  // Check a disabled control in isolation. Once two windows share a frame,
+  // capture must reject the window before any hit testing can take place.
+  await change('disabled');
+  const disabled = await call(inspectBar);
+  assert.ok(!disabled.bar.canIncrement && !disabled.bar.canDecrement && !disabled.bar.canShowMenu);
+  assert.deepEqual(disabled.actions, []);
+  await call(bar + 'return await win.scroll({elementId:bar.elementId,deltaLinesY:1})', /unsupported/i);
+  await call(bar + 'return await win.performAction(bar.elementId,"AXShowMenu")', /unsupported/i);
+  const renamed = select + find + 'const button=el("Different Action");';
+  assert.deepEqual(await call(renamed + 'return await win.listActions(button)'), []);
+  await call(renamed + 'return await win.invoke(button)', /not_pressable/i);
+  await call(click + 'return await win.click([280,165])', /ambiguous_hit/);
   await change('overlap');
   const blocked = await call(select + 'return await win.getInputCapabilities()');
   assert.ok(!blocked.pointer.move && !blocked.keyboard.press && !blocked.overlay);
@@ -393,16 +405,10 @@ test('macOS MCP and QuickJS observe and operate only the disposable AppKit windo
   assert.equal(restore.systemPointerMoved, false);
   await waitUntil(() => !state().minimized, { label: 'AX window restore' });
   assert.equal((await call(select + 'return await win.show()')).effect, 'unchanged');
-  await change('disabled');
-  const disabled = await call(inspectBar);
-  assert.ok(!disabled.bar.canIncrement && !disabled.bar.canDecrement && !disabled.bar.canShowMenu);
-  assert.deepEqual(disabled.actions, []);
-  await call(bar + 'return await win.scroll({elementId:bar.elementId,deltaLinesY:1})', /unsupported/i);
-  await call(bar + 'return await win.performAction(bar.elementId,"AXShowMenu")', /unsupported/i);
-  const renamed = select + find + 'const button=el("Different Action");';
-  assert.deepEqual(await call(renamed + 'return await win.listActions(button)'), []);
-  await call(renamed + 'return await win.invoke(button)', /not_pressable/i);
-  await call(click + 'return await win.click([280,165])', /ambiguous_hit/);
+  await waitUntil(
+    async () => (await call(select + 'return (await win.getScreenshot()).width')) === shot.width,
+    { label: 'unique visible fixture after AppKit restore' },
+  );
   assert.equal(state().menus, 1);
   assert.equal(state().position, 0);
   assert.equal(state().presses, 3);

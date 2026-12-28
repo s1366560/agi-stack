@@ -9,23 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  inference:
-    if: contains(github.event.head_commit.message, '[inference]')
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-15, windows-2025]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - run: node --test tests/e2e/cua/background_inference.mjs
-        env:
-          AGISTACK_CUA_MODEL_CHECK: '1'
   desktop:
-    if: "!contains(github.event.head_commit.message, '[inference]')"
     strategy:
       fail-fast: false
       matrix:
@@ -52,30 +36,20 @@ jobs:
         with:
           shared-key: cua-background
           cache-on-failure: true
-      - name: Build just the Mac MCP for a focused native probe
-        if: contains(github.event.head_commit.message, '[native]')
-        run: cargo build --locked -p agistack-cua-mcp
       - uses: pnpm/action-setup@v6
-        if: "!contains(github.event.head_commit.message, '[native]')"
         with:
           version: 12.30.1
       - uses: actions/setup-node@v7
-        if: "!contains(github.event.head_commit.message, '[native]')"
         with:
           node-version-file: .node-version
           cache: pnpm
       - run: rustup target add wasm32-unknown-unknown
-        if: "!contains(github.event.head_commit.message, '[native]')"
       - run: pnpm install --frozen-lockfile
-        if: "!contains(github.event.head_commit.message, '[native]')"
       - run: make cua-helper
       - run: node --test apps/host/src/plugin_cli/project/build.test.mjs tests/e2e/cua/background_actions.test.mjs tests/e2e/cua/background_desktop.test.mjs
-        if: "!contains(github.event.head_commit.message, '[native]')"
       - run: make plugin-test-host
-        if: "!contains(github.event.head_commit.message, '[native]')"
         id: host
       - run: cargo test --locked -p agistack-workspace-policy --lib dev_workspace_fs::tests
-        if: "!contains(github.event.head_commit.message, '[native]')"
       - name: Verify native Windows messages and capture
         if: runner.os == 'Windows'
         run: make test-cua-windows
