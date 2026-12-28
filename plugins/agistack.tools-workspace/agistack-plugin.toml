@@ -213,6 +213,57 @@ timeout_ms = 30000
 [settings.ui_schema]
 search_keywords = "沙箱 容器 镜像 网络 超时 工作区"
 
+[settings.ui_schema.translations.zh-CN]
+description = "在已授权的工作区内查找、读写文件，运行命令和管理 Git 工作树。"
+
+[settings.ui_schema.backend]
+label = "Sandbox backend"
+help = "Choose where commands run. Docker requires a running container engine."
+option_labels = { local = "Local machine", docker = "Docker container" }
+
+[settings.ui_schema.backend.translations.zh-CN]
+label = "沙箱运行环境"
+help = "选择命令在哪里执行。使用 Docker 时需要启动容器引擎。"
+option_labels = { local = "本机", docker = "Docker 容器" }
+
+[settings.ui_schema.docker_image]
+label = "Docker image"
+help = "Use an image containing agistack-execd."
+visible_when = { field = "backend", equals = "docker" }
+
+[settings.ui_schema.docker_image.translations.zh-CN]
+label = "Docker 镜像"
+help = "填写包含 agistack-execd 的镜像名称。"
+
+[settings.ui_schema.allow_network]
+label = "Allow outbound connections"
+help = "Allow sandboxed commands to connect to the network."
+
+[settings.ui_schema.allow_network.translations.zh-CN]
+label = "允许访问网络"
+help = "允许沙箱内的命令向外发起网络连接。"
+
+[settings.ui_schema.timeout_ms]
+label = "Command timeout (ms)"
+help = "Stop a command after 1,000 to 300,000 milliseconds."
+
+[settings.ui_schema.timeout_ms.translations.zh-CN]
+label = "命令超时（毫秒）"
+help = "超过设定时长后停止命令。可填 1,000 到 300,000 毫秒。"
+
+[settings.ui_schema.sandbox_mode]
+label = "Process file access"
+help = "Controls file access for sandboxed commands. Tool approval is configured separately."
+option_labels = { read_only = "Read only", workspace_write = "Write within the workspace", danger_full_access = "Full file access" }
+confirm_value = "danger_full_access"
+confirm_help = "This changes the default for future commands on this host. Local commands lose file system isolation and may modify or delete files outside the workspace with your account’s permissions. Tool approval settings stay unchanged."
+
+[settings.ui_schema.sandbox_mode.translations.zh-CN]
+label = "命令的文件访问范围"
+help = "控制沙箱内命令可以读写哪些文件。工具何时需要批准由另一项设置控制。"
+option_labels = { read_only = "只读", workspace_write = "仅在工作区内写入", danger_full_access = "完全访问文件" }
+confirm_help = "此设置将影响本机之后运行的命令。本地命令将失去文件系统隔离，可在当前系统账户的权限范围内修改或删除工作区外的文件。工具审批设置保持不变。"
+
 [ui]
 views = []
 slots = []

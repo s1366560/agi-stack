@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use super::commit::{ConfigCommit, CONFLICT};
 use super::secret::secret_scope;
-use super::settings::remove_json_path;
+use super::settings::{preserve_explicit, remove_json_path};
 use crate::fiber_bridge::PluginConfigUpdateResult;
 use crate::manager::PluginManager;
 
@@ -60,6 +60,7 @@ impl PluginManager {
             "$",
         )?;
         settings.validate_candidate(&ns, &candidate)?;
+        preserve_explicit(spec.schema.as_ref(), &persisted, &mut defaults);
         let secrets = collect_secret_field_names(&manifest);
         for field in &secrets {
             remove_json_path(&mut defaults, field);

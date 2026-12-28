@@ -64,7 +64,8 @@ it('shows each new permission and signer change before applying exactly the appr
   fireEvent.click(confirm);
   await act(async () => { fireEvent.click(confirm); });
   expect(hostApiClient.applyPluginUpdates).toHaveBeenCalledExactlyOnceWith({ reviewed_updates: fresh });
-  await screen.findByTestId('plugin-task-ptask-1234');
+  await screen.findByTestId('plugin-task-receipt');
+  expect(screen.getByRole('tab',{name:/Installed/i, selected:true})).toBeVisible();
 });
 
 it('applies the filtered selection immediately when there is no change in grants or signer', async () => {
@@ -73,7 +74,8 @@ it('applies the filtered selection immediately when there is no change in grants
   vi.mocked(hostApiClient.previewPluginUpdates).mockResolvedValueOnce([unchanged]);
   fireEvent.click(screen.getByText('Compiled WASM (1)'));
   fireEvent.click(screen.getByText('Update All (1)'));
-  await screen.findByTestId('plugin-task-ptask-1234');
+  await screen.findByTestId('plugin-task-receipt');
+  expect(screen.getByRole('tab',{name:/Installed/i, selected:true})).toBeVisible();
   expect(hostApiClient.previewPluginUpdates).toHaveBeenCalledWith([unchanged.plugin_id], expect.anything());
   expect(hostApiClient.applyPluginUpdates).toHaveBeenCalledExactlyOnceWith({ reviewed_updates: [unchanged] });
 });
@@ -103,7 +105,8 @@ it('requires approval for signer changes alone and localizes the review without 
   expect(confirm).toHaveTextContent('授权并全部更新（1）');
   expect(hostApiClient.applyPluginUpdates).not.toHaveBeenCalled();
   fireEvent.click(confirm);
-  await screen.findByTestId('plugin-task-ptask-1234');
+  await screen.findByTestId('plugin-task-receipt');
+  expect(screen.getByRole('tab',{name:/已安装/i, selected:true})).toBeVisible();
   expect(hostApiClient.applyPluginUpdates).toHaveBeenCalledExactlyOnceWith({ reviewed_updates: [reviews[1]] });
 });
 
@@ -243,7 +246,8 @@ it('binds individual approval to the inspected update and does not also send a l
   expect(submit).toBeDisabled();
   fireEvent.click(consent);
   fireEvent.click(submit);
-  await screen.findByTestId('plugin-task-ptask-1234');
+  await screen.findByTestId('plugin-task-receipt');
+  expect(screen.getByRole('tab',{name:/Installed/i, selected:true})).toBeVisible();
   expect(update).toHaveBeenCalledWith(review.plugin_id, expect.objectContaining({
     approved_review: review, expected_sha256: review.expected_sha256, target_version: review.target_version,
     allow_downgrade: false, accept_risk: false,
@@ -255,7 +259,8 @@ async function clickAdvancedUpdate() {
   render(<PluginsPanel access={admin} />);
   fireEvent.click(await screen.findByTestId('details-' + reviews[1].plugin_id));
   fireEvent.click(screen.getByText('Advanced'));
-  const button = screen.getByRole('button', { name: 'Update' });
+  const button = screen.getByTestId('advanced-update-' + reviews[1].plugin_id);
+  expect(button).toHaveAccessibleName(/^Update .+/);
   await waitFor(() => expect(button).toBeEnabled());
   await act(async () => { fireEvent.click(button); });
 }
@@ -275,7 +280,8 @@ it('checks for a market release before Advanced Update and requires approval of 
   expect(screen.getByTestId('plugin-confirm-install')).toBeDisabled();
   fireEvent.click(consent);
   fireEvent.click(screen.getByTestId('plugin-confirm-install'));
-  await screen.findByTestId('plugin-task-ptask-1234');
+  await screen.findByTestId('plugin-task-receipt');
+  expect(screen.getByRole('tab',{name:/Installed/i, selected:true})).toBeVisible();
   expect(update).toHaveBeenCalledWith(review.plugin_id, expect.objectContaining({ approved_review: review }));
 });
 
@@ -283,7 +289,8 @@ it('keeps the original source for Advanced Update only after checking for a mark
   vi.mocked(hostApiClient.checkPluginUpdates).mockResolvedValueOnce([candidates[0]]);
   const update = vi.spyOn(hostApiClient, 'updatePlugin').mockResolvedValue(sampleOverview.tasks[0]);
   await clickAdvancedUpdate();
-  await screen.findByTestId('plugin-task-ptask-1234');
+  await screen.findByTestId('plugin-task-receipt');
+  expect(screen.getByRole('tab',{name:/Installed/i, selected:true})).toBeVisible();
   expect(hostApiClient.checkPluginUpdates).toHaveBeenCalledBefore(update);
   expect(update).toHaveBeenCalledWith(reviews[1].plugin_id, undefined);
 });
@@ -374,7 +381,12 @@ it('polls queued updates without piling up profile reads on each assembly event'
   overview.mockClear().mockResolvedValue({ ...sampleOverview, patchRevision: 7, tasks: [task] });
   fireEvent.click(screen.getByText('Compiled WASM (1)'));
   fireEvent.click(screen.getByText('Update All (1)'));
+  const progress = await screen.findByTestId('plugin-row-task-batch-1');
+  expect(screen.getByRole('tab',{name:/Installed/i, selected:true})).toBeVisible();
+  expect(progress).toHaveTextContent(/0%/);
+  fireEvent.click(progress);
   const card = await screen.findByTestId('plugin-task-batch-1');
+  expect(card).toHaveFocus();
   expect(screen.queryByText(/queued .*update task/i)).toBeNull();
   expect(within(card).getByRole('button', { name: 'Cancel' })).toBeEnabled();
   for (let i = 0; i < 8; i++) {
@@ -474,6 +486,10 @@ it('keeps cards in queue display order and refreshes the assembly for a fast bat
   });
   vi.spyOn(hostApiClient, 'listPluginTasks').mockResolvedValue(newestFirst);
   fireEvent.click(screen.getByTestId('plugin-update-all'));
+  await screen.findByTestId('plugin-row-task-fast-0');
+  await screen.findByTestId('plugin-row-task-fast-1');
+  expect(screen.getByRole('tab',{name:/Installed/i, selected:true})).toBeVisible();
+  fireEvent.click(screen.getByRole('button',{name:'View tasks'}));
   const cards = await screen.findAllByTestId(/^plugin-task-fast-/);
   expect(cards.map(card => card.dataset.testid)).toEqual(newestFirst.map(task => 'plugin-task-' + task.id));
   await waitFor(() => expect(refresh).toHaveBeenCalledOnce(), { timeout: 2500 });
@@ -496,5 +512,28 @@ it('includes signed updates skipped at startup in All and submits their exact re
   expect(hostApiClient.previewPluginUpdates).toHaveBeenCalledWith(candidates.map(p => p.plugin_id), expect.anything());
   fireEvent.click(confirm);
   expect(hostApiClient.applyPluginUpdates).toHaveBeenCalledExactlyOnceWith({ reviewed_updates: reviews });
-  await screen.findByTestId('plugin-task-ptask-1234');
+  await screen.findByTestId('plugin-task-receipt');
+  expect(screen.getByRole('tab',{name:/Installed/i, selected:true})).toBeVisible();
+});
+
+it('returns from tasks to the same filtered, expanded item and scroll position', async () => {
+  const id = candidates[1].plugin_id;
+  const task = {...sampleOverview.tasks[0], plugin_id:id, status:'running', progress:33};
+  vi.spyOn(hostApiClient,'listPluginTasks').mockResolvedValue([task]);
+  vi.mocked(hostApiClient.getPluginsOverview).mockResolvedValue({...sampleOverview,patchRevision:6,tasks:[task]});
+  const {container} = render(<div className="workspace-body"><PluginsPanel access={admin} /></div>);
+  const scroller = container.firstElementChild!;
+  fireEvent.click(await screen.findByText('Compiled WASM (1)'));
+  const details = screen.getByTestId('details-'+id);
+  fireEvent.click(details);
+  scroller.scrollTop = 385;
+  fireEvent.click(screen.getByTestId('plugin-row-task-'+task.id));
+  expect(screen.getByRole('tab',{name:/Tasks/,selected:true})).toBeVisible();
+  expect(scroller.scrollTop).toBe(0);
+  expect(screen.getByTestId('plugin-task-'+task.id)).toHaveFocus();
+  fireEvent.click(screen.getByRole('tab',{name:/Installed/}));
+  expect(screen.getByTestId('details-'+id)).toHaveAttribute('aria-expanded','true');
+  expect(screen.queryByTestId('details-'+candidates[0].plugin_id)).toBeNull();
+  expect(scroller.scrollTop).toBe(385);
+  expect(screen.getByTestId('details-'+id)).toHaveFocus();
 });

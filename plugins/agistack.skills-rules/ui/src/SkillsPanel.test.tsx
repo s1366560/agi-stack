@@ -2,6 +2,7 @@ import '@testing-library/jest-dom/vitest';
 import { expect, it, vi } from 'vitest';
 import { createTestUiSdk } from '@agistack/plugin-testkit/ui';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { SkillDetailDrawer } from './SkillDetailDrawer';
 import { SkillsPanel, SkillsSettingsView } from './SkillsPanel';
 import { SkillsProvider, useListSkills } from './SkillsProvider';
 
@@ -302,4 +303,56 @@ it('queries /skills?workspace=none for no-workspace drafts in useListSkills', as
     '/skills?workspace=none',
     '/skills?workspace=none',
   ]);
+});
+
+it('renaming a new skill edits only its automatic name, preserving a partially edited body',async () => {
+  const {sdk}=createTestUiSdk('agistack.skills-rules',{fetch:async()=>[]});
+  render(<SkillsProvider sdk={sdk} hostRuntime={hostRuntime}><SkillsPanel /></SkillsProvider>);
+  await screen.findByText('0 enabled / 0');
+  fireEvent.click(screen.getByRole('button',{name:'New skill'}));
+  const editor=screen.getByLabelText('SKILL.md content') as HTMLTextAreaElement;
+  const name=screen.getByLabelText('Create workspace skill');
+  fireEvent.change(editor,{target:{value:editor.value+'\n不能覆盖'}});
+  for (const value of ['a','abc']) fireEvent.change(name,{target:{value}});
+  expect(editor.value).toContain('name: abc\n');
+  expect(editor.value).toContain('不能覆盖');
+  fireEvent.change(editor,{target:{value:editor.value.replace('name: abc','name: custom')}});
+  fireEvent.change(name,{target:{value:'other'}});
+  expect(editor.value).toContain('name: custom');
+  const click = (label: string) => fireEvent.click(screen.getByRole('button', {name:label}));
+  click('Discard draft');
+  click('Keep editing');
+  expect(editor.value).toContain('不能覆盖');
+  click('Discard draft');
+  click('Confirm discard');
+  click('New skill');
+  expect(screen.getByLabelText('Create workspace skill')).toHaveValue('');
+  expect(screen.queryByDisplayValue(/不能覆盖/)).toBeNull();
+});
+
+it('only promises to keep a skill on close once this exact edit is stored', async () => {
+  let stored!: () => void;
+  const {sdk} = createTestUiSdk('agistack.skills-rules',{fetch:async()=>({
+    summary:{name:'example',source_scope:'workspace',resources:[],allowed_tools:[]},content:'old',revision:1,editable:true,
+  })});
+  const port = {
+    load:async()=>({draft:'',operations:[]}),
+    saveDraft:vi.fn(()=>new Promise<void>(r=>{stored=r;})),
+  };
+  const close=vi.fn();
+  render(<SkillDetailDrawer sdk={{...sdk,drafts:{open:()=>port}}} routes={sdk.routes}
+    skillName="example" locale="en" onSaved={vi.fn()} onClose={close}/>);
+  fireEvent.click(await screen.findByRole('button',{name:'Edit SKILL.md'}));
+  const editor=screen.getByLabelText('SKILL.md content');
+  fireEvent.change(editor,{target:{value:'unsynced'}});
+  fireEvent.click(screen.getByRole('button',{name:'Close'}));
+  const keep=screen.getByRole('button',{name:'Keep draft and close'});
+  expect(keep).toBeDisabled();
+  fireEvent.click(keep);
+  expect(close).not.toHaveBeenCalled();
+  expect(editor).toHaveValue('unsynced');
+  await act(async()=>stored());
+  expect(keep).toBeEnabled();
+  fireEvent.click(keep);
+  expect(close).toHaveBeenCalledOnce();
 });

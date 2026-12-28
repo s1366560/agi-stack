@@ -61,6 +61,79 @@ async fn login(app: &axum::Router, email: &str, password: &str, tenant_id: &str)
 }
 
 #[tokio::test]
+async fn login_requires_authorized_selection_only_after_password_verification() {
+    let dir = std::env::temp_dir().join(format!("agistack-login-{}", uuid::Uuid::new_v4()));
+    let kernel = HostKernel::new("cloud");
+    let pm = PluginManager::new("cloud", &dir, kernel.clone(), Arc::new(NoopWasmJsExecutor));
+    let identity = Arc::new(TenantUserStore::open_in_memory().unwrap());
+    for (id, name) in [
+        ("one", "One Inc"),
+        ("two", "Two Labs"),
+        ("third", "Other group"),
+    ] {
+        identity.ensure_tenant(id, name).unwrap();
+    }
+    let email = "example@test.invalid";
+    let password = uuid::Uuid::new_v4().to_string();
+    let (user, _) = identity
+        .create_user(email, "Person", &password, "one", TenantRole::Member)
+        .unwrap();
+    let state = ApiState::new("cloud", kernel, pm, Arc::clone(&identity))
+        .with_require_auth(true)
+        .with_jwt_secret(uuid::Uuid::new_v4().simple().to_string().into_bytes());
+    let app = build_router(state, None);
+    let submit = |email: &str, password: &str, org: Option<&str>| {
+        app.clone().oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"email":email,"password":password,"tenant_id":org}).to_string(),
+                ))
+                .unwrap(),
+        )
+    };
+    let single = submit(email, &password, None).await.unwrap();
+    assert_eq!(single.status(), StatusCode::OK);
+    assert_eq!(json_body(single).await["tenant_id"], "one");
+    identity
+        .assign_membership("two", &user.id, TenantRole::Viewer)
+        .unwrap();
+    let choices = submit(email, &password, None).await.unwrap();
+    assert_eq!(choices.status(), StatusCode::CONFLICT);
+    assert_eq!(choices.headers()["cache-control"], "no-store");
+    let payload = json_body(choices).await;
+    assert_eq!(
+        payload,
+        json!({"organizations":[{"id":"one","name":"One Inc"},{"id":"two","name":"Two Labs"}]})
+    );
+    for (mail, pwd, tenant) in [
+        (email, "bad", None),
+        ("unknown@test.invalid", password.as_str(), None),
+        (email, &password, Some("third")),
+        (email, "bad", Some("two")),
+    ] {
+        let response = submit(mail, pwd, tenant).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let payload = json_body(response).await;
+        assert_eq!(payload["error"], "invalid credentials");
+        assert_eq!(payload["failure"]["code"], "AUTH_REQUIRED");
+        assert!(payload.get("organizations").is_none());
+        assert!(payload.get("token").is_none());
+    }
+    identity
+        .assign_membership("two", &user.id, TenantRole::Member)
+        .unwrap();
+    let selected = submit(email, &password, Some("two")).await.unwrap();
+    assert_eq!(selected.status(), StatusCode::OK);
+    let session = json_body(selected).await;
+    assert!(session["token"].is_string());
+    assert_eq!(session["tenant_id"], "two");
+    assert_eq!(session["role"], "member");
+}
+
+#[tokio::test]
 async fn device_token_lifecycle_caps_role_enforces_membership_and_revokes_on_forget() {
     let dir = std::env::temp_dir().join(format!("agistack-api-devtok-{}", uuid::Uuid::new_v4()));
     let kernel = HostKernel::new("cloud");

@@ -113,6 +113,38 @@ sidecar_bin = ""
 
 [settings.ui_schema]
 search_keywords = "语言服务器 代码智能 跳转"
+status_path = "/status"
+
+[settings.ui_schema.translations.zh-CN]
+description = "跳转到定义、查找引用与实现，或查看符号信息。需要 MCP、桌面工作区和语言服务器。"
+
+[settings.ui_schema.language]
+label = "Code language"
+help = "Automatic uses project files and installed servers. A selected language never falls back to another language. For other languages, enter a language ID and a custom program."
+allow_custom = true
+option_labels = { "" = "Automatic", rust = "Rust", typescript = "TypeScript", go = "Go", python = "Python" }
+
+[settings.ui_schema.language.translations.zh-CN]
+label = "代码语言"
+help = "自动模式会按项目文件和已安装的程序选择。指定语言后不会切换到其他语言。其他语言请填写语言 ID 和自定义程序。"
+option_labels = { "" = "自动选择", rust = "Rust", typescript = "TypeScript", go = "Go", python = "Python" }
+
+[settings.ui_schema.command]
+label = "Custom language server (optional)"
+help = "Leave blank for the standard server. Otherwise enter a trusted executable name or absolute path, without arguments."
+
+[settings.ui_schema.command.translations.zh-CN]
+label = "自定义语言服务器（可选）"
+help = "留空使用标准程序。自定义时请填写可信的可执行文件名或绝对路径，不带参数。"
+
+[settings.ui_schema.sidecar_bin]
+legacy_only = true
+label = "Legacy launcher path"
+help = "Clear this field to use the signed launcher."
+
+[settings.ui_schema.sidecar_bin.translations.zh-CN]
+label = "旧版启动器路径"
+help = "请清空此项以使用签名启动器。"
 
 [ui]
 views = []

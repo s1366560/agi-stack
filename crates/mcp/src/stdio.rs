@@ -27,6 +27,7 @@ pub fn program_sha256(path: &std::path::Path) -> Result<String, McpError> {
 }
 
 pub struct StdioMcpClient {
+    pub(crate) program_status: Option<Value>,
     tx: mpsc::Sender<String>,
     pending: Pending,
     next_id: AtomicI64,
@@ -166,7 +167,8 @@ impl StdioMcpClient {
             reader_pending.close();
         });
 
-        let client = Self {
+        let mut client = Self {
+            program_status: None,
             tx,
             pending,
             next_id: AtomicI64::new(1),
@@ -188,8 +190,8 @@ impl StdioMcpClient {
         *self.tools_changed_rx.borrow()
     }
 
-    async fn initialize(&self) -> Result<(), McpError> {
-        let _ = self
+    async fn initialize(&mut self) -> Result<(), McpError> {
+        let response = self
             .request(
                 "initialize",
                 json!({
@@ -199,6 +201,23 @@ impl StdioMcpClient {
                 }),
             )
             .await?;
+        // Optional initialize metadata. Keep only bounded, display-safe scalar labels.
+        if let Some(program) = response["_meta"]["agistack/program"].as_object() {
+            let label = |key: &str| {
+                program.get(key).and_then(Value::as_str).filter(|s| {
+                    s.len() <= 128
+                        && s.chars().all(|c| {
+                            c.is_alphanumeric() || matches!(c, '.' | '+' | '-' | '_' | ' ' | '#')
+                        })
+                })
+            };
+            if let (Some(language), Some(executable), Some(state)) =
+                (label("language"), label("executable"), label("state"))
+            {
+                self.program_status =
+                    Some(json!({"language":language,"executable":executable,"state":state}));
+            }
+        }
         self.notify("notifications/initialized", json!({})).await
     }
 

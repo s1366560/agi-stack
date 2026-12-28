@@ -31,6 +31,8 @@ use serde_json::{json, Value};
 /// Save-only host port for a screenshot captured in the bound desktop session.
 pub type CuaImageStore = Arc<dyn Fn(&str, &str, &[u8]) -> CoreResult<String> + Send + Sync>;
 
+#[path = "control.rs"]
+mod control;
 #[path = "desktop.rs"]
 mod desktop;
 #[path = "listing.rs"]
@@ -266,6 +268,8 @@ impl ZeroPrivilegePlugin for CuaPlugin {
                 .with_observer(Arc::new(HostBusObserver { host: host.clone() })),
         );
 
+        engine.device.register_native(engine.clone());
+
         // 1. Register HTTP routes for Settings & Permission UI.
         routes::register_routes(host, Arc::clone(&engine))?;
 
@@ -390,12 +394,12 @@ impl ZeroPrivilegePlugin for CuaPlugin {
                             .unwrap_or_else(|| env.payload.clone());
                         let req: DshCuaRequest = serde_json::from_value(args)
                             .map_err(|e| env.reject_tool(format!("INVALID_PARAMS: {e}")))?;
+                        let effects = eng.effects();
                         let listing = if req.method == "listApps" {
                             Listing::select(&api, &env.to_principal()).await?
                         } else {
                             Listing::Provider
                         };
-                        let effects = CuaEffects::default();
                         let result = eng
                             .execute_tracked(&session_id, &req, &effects)
                             .await
@@ -442,11 +446,12 @@ impl ZeroPrivilegePlugin for CuaPlugin {
                         let req =
                             build_cua_request(format!("cua-ptc-{}", uuid::Uuid::new_v4()), &args)
                                 .map_err(|e| env.reject_tool(e.to_string()))?;
+                        let effects = eng.effects();
                         let invoker = Arc::new(EnginePtcInvoker {
                             listing: Listing::select(&api, &env.to_principal()).await?,
                             engine: Arc::clone(&eng),
                             session_id: session_id.clone(),
-                            effects: CuaEffects::default(),
+                            effects,
                         });
                         let result = ptc.execute_with_arc_invoker(&req, invoker.clone()).await;
                         // A script can catch a helper error or exit while a write
@@ -539,10 +544,54 @@ impl CuaFactory {
     }
 
     #[must_use]
+    pub fn with_device(mut self, device: Arc<agistack_automation_control::Device>) -> Self {
+        self.desktop.1 = device;
+        self
+    }
+
+    #[must_use]
     pub fn with_image_store(mut self, store: Option<CuaImageStore>) -> Self {
         self.image_store = store;
         self
     }
+}
+
+pub fn legacy_service_manifest(_profile: &str, version: &str) -> Option<PluginManifestV2> {
+    // These parallel releases predate runtime skills. The kernel compares
+    // the entire authorization surface and mounts the original grants.
+    if !matches!(version, "0.3.2" | "0.3.3" | "0.3.4" | "0.3.9") {
+        return None;
+    }
+    let mut previous = crate::manifest();
+    previous.version = version.into();
+    previous
+        .routes
+        .retain(|route| !matches!(route.path.as_str(), "/automation" | "/access/catalog"));
+    previous.permissions.required.retain(|cap| {
+        !matches!(
+            cap.as_str(),
+            "route:register:/automation" | "route:register:/access/catalog"
+        )
+    });
+    if version == "0.3.9" {
+        return Some(previous);
+    }
+    previous
+        .dependencies
+        .retain(|d| d.target != "capability:skills" || !d.optional);
+    previous
+        .events
+        .subscribes
+        .retain(|s| s.topic != "host.plugin.activated");
+    previous.permissions.required.retain(|cap| {
+        !matches!(
+            cap.as_str(),
+            "event:subscribe:host.plugin.activated"
+                | "event:request:skills.register_runtime"
+                | "event:request:skills.unregister_runtime"
+        )
+    });
+    Some(previous)
 }
 
 impl PluginFactory for CuaFactory {
@@ -551,29 +600,7 @@ impl PluginFactory for CuaFactory {
     }
 
     fn legacy_guest_contract(&self, _profile: &str, version: &str) -> Option<PluginManifestV2> {
-        // These parallel releases predate runtime skills. The kernel compares
-        // the entire authorization surface and mounts the original grants.
-        if !matches!(version, "0.3.2" | "0.3.3" | "0.3.4") {
-            return None;
-        }
-        let mut previous = self.guest_contract();
-        previous.version = version.into();
-        previous
-            .dependencies
-            .retain(|d| d.target != "capability:skills" || !d.optional);
-        previous
-            .events
-            .subscribes
-            .retain(|s| s.topic != "host.plugin.activated");
-        previous.permissions.required.retain(|cap| {
-            !matches!(
-                cap.as_str(),
-                "event:subscribe:host.plugin.activated"
-                    | "event:request:skills.register_runtime"
-                    | "event:request:skills.unregister_runtime"
-            )
-        });
-        Some(previous)
+        legacy_service_manifest(_profile, version)
     }
 
     fn manifest(&self) -> PluginManifestV2 {

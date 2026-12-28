@@ -111,8 +111,8 @@ export function Conversation({
   const [goalPending, setGoalPending] = useState(false);
   const [commandHint, setCommandHint] = useState('');
   const [caret, setCaret] = useState(() => draft.text.length);
-  const draftTextRef = useRef(draft.text);
-  draftTextRef.current = draft.text;
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
   const composerKeyRef = useRef<(event: KeyboardEvent<HTMLTextAreaElement>) => boolean>(() => false);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -195,7 +195,7 @@ export function Conversation({
         await client.newPart(conversation, targetArg);
       }
       if (!mountedRef.current) return;
-      if (clearDraftOnSuccess) {
+      if (clearDraftOnSuccess && draftRef.current === draft) {
         setDraft({ text: '' });
         setCaret(0);
       }
@@ -208,13 +208,12 @@ export function Conversation({
 
   async function runGoalCommand(goalArgs: string, clearDraftOnSuccess: boolean) {
     if (goalPending) return;
-    const submittedText = draftTextRef.current;
     setGoalPending(true);
     setCommandHint('');
     try {
       const outcome = await onGoalCommand?.(goalArgs);
       if (!mountedRef.current || outcome === false) return;
-      if (clearDraftOnSuccess && draftTextRef.current === submittedText) {
+      if (clearDraftOnSuccess && draftRef.current === draft) {
         setDraft({ text: '' });
         setCaret(0);
       }
@@ -491,6 +490,10 @@ export function Conversation({
         <span className="bot-cut" title={draft.remember}>{bt('bot.conversation.rememberOnSend')} · {draft.remember}</span>
         <button className="btn ghost icon-only sm" aria-label={bt('bot.conversation.removeMemorySelection')}
           onClick={() => setDraft({ remember: undefined })}><X size={14} /></button>
+      </div>}
+      {outbox.draftSaveFailed && <div className="bot-banner" role="alert">
+        <CircleAlert size={16} />
+        <span>{bt('bot.error.draftUnsaved')}</span>
       </div>}
       {privateMention && <div className="bot-banner" role="alert">
         <CircleAlert size={16} />

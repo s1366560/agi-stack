@@ -209,6 +209,7 @@ impl Operations {
             store.host.require_capability(&session_owner, "llm:use")?;
         }
         let preset = parent.preset.clone();
+        let answer_only = parent.answer_only;
         let r = self.reconcile(store, parent).await?;
         let eligible = if decision.is_some() {
             supervision::is_pause(&r)
@@ -292,6 +293,8 @@ impl Operations {
             session_owner,
             session_created,
             cancel_turn: None,
+            approved_turn: None,
+            answer_only,
         };
         let input = match &decision {
             Some(d) => serde_json::to_string(d),
@@ -341,7 +344,7 @@ impl Operations {
             intervention,
             ..
         } = cp;
-        tokio::spawn(async move {
+        let continuation = async move {
             binding
                 .run(async move {
                     let store = &store;
@@ -360,6 +363,8 @@ impl Operations {
                     };
                     let _attempt = Attempt(&ops, record.attempt.clone());
                     let fence = InputFence {
+                        answer_only: record.answer_only,
+                        follow_up: None,
                         operation_attempt: Some(&record.attempt),
                         admission: recovery::track(admission, store, &record),
                         message_id: &message,
@@ -411,7 +416,10 @@ impl Operations {
                         .receipt)
                 })
                 .await
-        })
+        };
+        tokio::spawn(
+            agistack_harness::runtime::approval_broker::inherit_approval_scope(continuation),
+        )
         .await
         .map_err(|_| error("OPERATION_STORAGE"))?
     }

@@ -37,6 +37,11 @@ pub mod dev_workspace_registry;
 ))]
 pub mod workspace_sync;
 
+#[cfg(feature = "memory-graph")]
+pub mod memory_graph {
+    pub use agistack_memory_graph_plugin::{MemoryGraphFactory, MEMORY_PLUGIN_ID};
+}
+
 pub const DUPLEX_ENDPOINT_SOURCES: &[(&str, &str)] = &[
     #[cfg(feature = "bot-acp")]
     (agistack_bot_acp::PLUGIN_ID, "AGISTACK_BOT_ACP_ENDPOINTS"),
@@ -88,6 +93,23 @@ impl Resources {
     pub fn bind(self, kernel: &HostKernel) -> RuntimeResult<()> {
         // A distribution with no native continuations supports standalone guests.
         let _ = kernel;
+        // Contract discovery must never open a device or inspect its latches.
+        // The first loaded adapter restores them before either can send input.
+        #[cfg(any(feature = "cua", feature = "mcp"))]
+        let load_device = {
+            let directory = (self.runtime_profile == "desktop").then(|| self.data_dir.clone());
+            let shared = Arc::new(std::sync::OnceLock::new());
+            move || {
+                Arc::clone(shared.get_or_init(|| {
+                    Arc::new(
+                        directory
+                            .as_deref()
+                            .map(agistack_automation_control::Device::persistent)
+                            .unwrap_or_default(),
+                    )
+                }))
+            }
+        };
         #[cfg(feature = "cloud-edge")]
         {
             let profile = self.runtime_profile.clone();
@@ -118,24 +140,35 @@ impl Resources {
             let attachments = (self.runtime_profile == "desktop")
                 .then(|| self.harness.attachments().cloned())
                 .flatten();
-            kernel.register_guest_adapter(agistack_cua_plugin::manifest(), move || {
-                let mut cua = CuaFactory::new(path, ptc);
-                if let Some(attachments) = attachments {
-                    // Only expose the write operation. The host assigns the attachment ID.
-                    let save: CuaImageStore = Arc::new(move |session, mime, bytes| {
-                        let filename = match mime {
-                            "image/jpeg" => "screenshot.jpg",
-                            _ => "screenshot.png",
-                        };
-                        attachments
-                            .save_bytes(session, filename, mime, bytes)
-                            .map(|meta| meta.id)
-                    });
-                    cua = cua.with_image_store(Some(save));
-                }
+            let load_device = load_device.clone();
+            kernel.register_guest_adapter_with_contracts(
+                agistack_cua_plugin::manifest(),
+                service_versions(
+                    "cua",
+                    agistack_cua_plugin::manifest(),
+                    &self.runtime_profile,
+                    &["0.3.2", "0.3.3", "0.3.4", "0.3.9"],
+                    agistack_cua_plugin::legacy_service_manifest,
+                ),
+                move || {
+                    let mut cua = CuaFactory::new(path, ptc).with_device(load_device());
+                    if let Some(attachments) = attachments {
+                        // Only expose the write operation. The host assigns the attachment ID.
+                        let save: CuaImageStore = Arc::new(move |session, mime, bytes| {
+                            let filename = match mime {
+                                "image/jpeg" => "screenshot.jpg",
+                                _ => "screenshot.png",
+                            };
+                            attachments
+                                .save_bytes(session, filename, mime, bytes)
+                                .map(|meta| meta.id)
+                        });
+                        cua = cua.with_image_store(Some(save));
+                    }
 
-                Arc::new(cua)
-            })?;
+                    Arc::new(cua)
+                },
+            )?;
         }
         #[cfg(feature = "bot")]
         kernel.register_guest_adapter_with_contracts(
@@ -168,8 +201,18 @@ impl Resources {
                 .as_ref()
                 .map(|docs| docs.goals.clone());
             let storage = self.state_persistence.clone();
-            kernel.register_guest_adapter(
+            kernel.register_guest_adapter_with_contracts(
                 agistack_orchestration_plugin::manifest(),
+                service_versions(
+                    "orchestration",
+                    agistack_orchestration_plugin::manifest(),
+                    &self.runtime_profile,
+                    &[
+                        "0.2.1", "0.2.2", "0.3.0", "0.3.1", "0.3.2", "0.3.3", "0.3.4", "0.3.5",
+                        "0.3.6", "0.3.7", "0.3.8",
+                    ],
+                    agistack_orchestration_plugin::legacy_service_manifest,
+                ),
                 move || {
                     use agistack_orchestration_plugin::OrchestrationFactory;
                     let scheduler = Some(self.schedule_persistence);
@@ -222,11 +265,23 @@ impl Resources {
             ))
         })?;
         #[cfg(feature = "mcp")]
-        kernel.register_guest_adapter(agistack_mcp_plugin::manifest(), move || {
-            Arc::new(agistack_mcp_plugin::McpClientFactory::new(
-                self.data_dir.join("mcp_servers.json"),
-            ))
-        })?;
+        kernel.register_guest_adapter_with_contracts(
+            agistack_mcp_plugin::manifest(),
+            service_versions(
+                "mcp",
+                agistack_mcp_plugin::manifest(),
+                &self.runtime_profile,
+                &["0.3.5"],
+                agistack_mcp_plugin::legacy_service_manifest,
+            ),
+            move || {
+                let factory = agistack_mcp_plugin::McpClientFactory::new(
+                    self.data_dir.join("mcp_servers.json"),
+                );
+                let factory = factory.with_device(load_device());
+                Arc::new(factory)
+            },
+        )?;
         #[cfg(feature = "skills-rules")]
         {
             let root = self.workspace_root.clone();
@@ -257,13 +312,27 @@ impl Resources {
             })?;
         }
         #[cfg(feature = "agent-runtime")]
-        kernel.register_guest_adapter(agistack_agent_runtime::manifest(), move || {
-            Arc::new(agistack_agent_runtime::AgentRuntimeFactory::new(
-                self.harness,
-                self.default_permission_preset,
-                Arc::new(workspace_sync::WorkspaceAdapter),
-            ))
-        })?;
+        kernel.register_guest_adapter_with_contracts(
+            agistack_agent_runtime::manifest(),
+            service_versions(
+                "agent-runtime",
+                agistack_agent_runtime::manifest(),
+                &self.runtime_profile,
+                &[
+                    "0.2.1", "0.2.2", "0.2.3", "0.2.4", "0.2.5", "0.2.6", "0.2.7", "0.3.0",
+                    "0.3.1", "0.3.2", "0.3.3", "0.3.4", "0.3.5", "0.3.6", "0.3.7", "0.3.8",
+                    "0.3.9", "0.3.10", "0.3.11", "0.3.12", "0.3.13", "0.3.14",
+                ],
+                agistack_agent_runtime::legacy_service_manifest,
+            ),
+            move || {
+                Arc::new(agistack_agent_runtime::AgentRuntimeFactory::new(
+                    self.harness,
+                    self.default_permission_preset,
+                    Arc::new(workspace_sync::WorkspaceAdapter),
+                ))
+            },
+        )?;
         #[cfg(feature = "llm-router")]
         kernel.register_guest_adapter(agistack_llm_router::manifest(), move || {
             Arc::new(agistack_llm_router::LlmRouterFactory::new(
@@ -289,6 +358,36 @@ impl Resources {
 /// Build the independent Bot service contract revisions supported by this Host
 /// binary from declaration metadata alone (without touching the Bot `.wasm`
 /// guest or forcing the lazy runtime adapter loader).
+// Bind protocol revisions independently of the plugin package version. Older
+// guests are accepted only with their original grants and exact legacy version.
+#[cfg(any(
+    feature = "agent-runtime",
+    feature = "mcp",
+    feature = "cua",
+    feature = "orchestration"
+))]
+fn service_versions(
+    service: &str,
+    current: agistack_runtime::PluginManifestV2,
+    profile: &str,
+    versions: &[&str],
+    legacy: fn(&str, &str) -> Option<agistack_runtime::PluginManifestV2>,
+) -> Vec<agistack_runtime::ServiceContractSpec> {
+    use agistack_runtime::ServiceContractSpec;
+    let mut result = vec![ServiceContractSpec::from_manifest(
+        service, "1.0.0", current,
+    )];
+    for version in versions {
+        if let Some(previous) = legacy(profile, version) {
+            result.push(
+                ServiceContractSpec::from_manifest(service, *version, previous)
+                    .with_legacy_versions([*version]),
+            );
+        }
+    }
+    result
+}
+
 #[cfg(feature = "bot")]
 fn bot_service_contracts(profile: &str) -> Vec<agistack_runtime::ServiceContractSpec> {
     use agistack_runtime::PluginFactory;

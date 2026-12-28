@@ -9,6 +9,7 @@ use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 mod live;
+mod status;
 use live::LiveSidecar;
 pub(crate) use live::PublishedSidecars;
 
@@ -219,6 +220,15 @@ pub(crate) async fn activate_mcp_servers(
             .iter()
             .any(|r| r.method.eq_ignore_ascii_case("GET") && r.path == "/status")
     {
+        if servers.len() == 1
+            && manifest
+                .permissions
+                .required
+                .iter()
+                .any(|grant| grant == "event:request:mcp.server.automation")
+        {
+            servers[0].register_control()?;
+        }
         let fallback = plugin_id.to_owned();
         host.routes_register(
             "GET",
@@ -232,15 +242,16 @@ pub(crate) async fn activate_mcp_servers(
                         statuses.push(server.status(&req.principal).await);
                     }
                     let primary = statuses.first();
-                    let connected = statuses.iter().any(|s| s["connected"] == true);
-                    PluginHttpResponse::ok_json(&json!({
-                        "mounted": true,
-                        "connected": connected,
-                        "mode": "mcp_sidecar",
-                        "sidecar_bin": primary.and_then(|p| p["command"].as_str()).unwrap_or_default(),
-                        "mcp_server": primary.and_then(|p| p["name"].as_str()).unwrap_or(&fallback),
-                        "servers": statuses,
-                    }))
+                    let connected = statuses.iter().any(|s| s.connected);
+                    PluginHttpResponse::ok_json(&status::SidecarStatusDto {
+                        mounted: true,
+                        connected,
+                        mode: "mcp_sidecar",
+                        sidecar_bin: primary.and_then(|p| p.command.clone()).unwrap_or_default(),
+                        mcp_server: primary.map(|p| p.name.clone()).unwrap_or(fallback),
+                        servers: statuses,
+                    })
+                    .with_header("Cache-Control", "no-store")
                 }
             }),
         )?;

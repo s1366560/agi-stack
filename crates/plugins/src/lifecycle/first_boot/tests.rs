@@ -35,7 +35,10 @@ async fn skip_never_makes_retry_available() {
             .await
             .completed
     );
-    assert!(pm.retry_first_boot().await.completed);
+    let retry = pm.retry_first_boot().await;
+    assert!(retry.completed);
+    assert_eq!(retry.skip_reason.as_deref(), Some("skip_default_plugins"));
+    assert!(retry.installed_plugins.is_empty());
     assert!(!pm.marker_path().exists());
 }
 

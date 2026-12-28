@@ -13,6 +13,9 @@ projections = []
 host_api = "^0.2.0"
 platforms = ["*"]
 
+[compatibility.service_contracts]
+agent-runtime = "^1.0.0"
+
 [runtime]
 kind = "wasm_module"
 parallel = true
@@ -45,6 +48,7 @@ required = [
     "event:handle:agent.command.targets",
     "event:handle:agent.command.open_private",
     "event:handle:agent.command.steer_private",
+    "event:handle:agent.command.suggest_schedule_title",
     "event:handle:agent.command.authorize",
     "event:handle:agent.command.snapshot",
     "event:handle:agent.command.send_message",
@@ -69,6 +73,7 @@ required = [
     "llm:use",
     "route:register:/operations/{id}",
     "route:register:/operations/{id}/review",
+    "route:register:/starters",
     "route:register:/presets",
     "route:register:/permissions",
     "route:register:/sessions",
@@ -80,6 +85,7 @@ required = [
     "route:register:/sessions/{id}/lineage",
     "route:register:/sessions/{id}/export",
     "route:register:/sessions/{id}/messages",
+    "route:register:/sessions/{id}/follow-up",
     "route:register:/sessions/{id}/steer",
     "route:register:/sessions/{id}/cancel",
     "route:register:/sessions/{id}/fork",
@@ -192,6 +198,10 @@ topic = "agent.command.steer_private"
 description = "Agent runtime handler for agent.command.steer_private"
 
 [[events.handles]]
+topic = "agent.command.suggest_schedule_title"
+description = "Suggest a schedule title on explicit request without executing a task"
+
+[[events.handles]]
 topic = "agent.command.authorize"
 description = "Agent runtime handler for agent.command.authorize"
 
@@ -270,6 +280,14 @@ path = "/operations/{id}/review"
 auth = "required"
 permission = "agistack.agent-runtime:write"
 description = "Review an unconfirmed tool outcome or stop tracking it"
+
+[[routes]]
+response_mode = "unary"
+method = "POST"
+path = "/starters"
+auth = "required"
+permission = "agistack.agent-runtime:write"
+description = "Check available starter actions and optionally ask the model to choose one"
 
 [[routes]]
 response_mode = "unary"
@@ -386,6 +404,14 @@ description = "Send message and run turn"
 [[routes]]
 response_mode = "unary"
 method = "POST"
+path = "/sessions/{id}/follow-up"
+auth = "required"
+permission = "agistack.agent-runtime:write"
+description = "Submit a time-limited message to a specific existing conversation"
+
+[[routes]]
+response_mode = "unary"
+method = "POST"
 path = "/sessions/{id}/steer"
 auth = "required"
 permission = "agistack.agent-runtime:write"
@@ -463,10 +489,11 @@ enum = [
     "full_access",
 ]
 title = "Tool Permission Preset"
+x-preserve-explicit = true
 type = "string"
 
 [settings.defaults]
-preset = "full_access"
+preset = "workspace_write"
 
 [settings.ui_schema.preset]
 confirm_value = "full_access"

@@ -2,7 +2,7 @@
 //! reconciliation as interactive messages, in its own sender namespace.
 use super::{error, Command, OperationReceipt, Operations, Status, Store, Uuid};
 use agistack_harness::event_contracts::TOPIC_AGENT_CMD_SEND;
-use agistack_plugin_sdk::native::{EventEnvelope, RuntimeResult};
+use agistack_plugin_sdk::native::{EventEnvelope, PrincipalContext, RuntimeResult, ScopedHostApi};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -16,6 +16,29 @@ pub(super) fn trusted(env: &EventEnvelope) -> bool {
         && !env.tenant_id.trim().is_empty()
 }
 
+// The dedicated session may not exist until its first occurrence. Query only
+// the authenticated reader's routing preference, never session data or tools.
+// The caller must authorize an existing session separately.
+pub(super) async fn probe_route(
+    host: &ScopedHostApi,
+    env: &EventEnvelope,
+    actor: PrincipalContext,
+) -> RuntimeResult<Value> {
+    let invalid = || error("SCHEDULE_TARGET_UNAVAILABLE");
+    if env.source_plugin != "agistack.orchestration"
+        || env.payload["create_if_missing"] != false
+        || env.payload.get("principal").is_some()
+        || actor.tenant_id != env.tenant_id
+        || actor.user_id != env.user_id
+    {
+        return Err(invalid());
+    }
+    let sid = env.payload["session_id"].as_str().ok_or_else(invalid)?;
+    agistack_agent_runtime_contracts::validate_session_id(sid).map_err(|_| invalid())?;
+    let local = super::super::execution_router::confirmed_local(host, &actor, sid).await;
+    Ok(json!({"schedule_local":local}))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
@@ -27,6 +50,8 @@ struct Input {
     message: Option<String>,
     #[serde(default)]
     query_only: bool,
+    #[serde(default)]
+    local_only: bool,
     supervision: Option<agistack_contracts::recovery::AgentSupervisionRequest>,
 }
 
@@ -52,7 +77,7 @@ fn parse(payload: &Value) -> RuntimeResult<Input> {
 
 impl Operations {
     pub(super) async fn schedule_message(
-        &self,
+        mut self,
         env: &EventEnvelope,
         store: Store,
     ) -> RuntimeResult<Value> {
@@ -85,6 +110,10 @@ impl Operations {
             }
             return Ok(receipt);
         }
+        // Only the authenticated scheduler can reach this path. A reviewed
+        // occurrence was checked under the owner's read grant immediately
+        // before admission. The service identity must never re-route it.
+        self.device_local = input.local_only;
         let cmd = Command::SendMessage {
             session_id: input.session_id,
             operation_id: Some(input.operation_id),
@@ -137,6 +166,11 @@ mod tests {
         input["require_existing"] = json!(true);
         input["session_created_at_ms"] = json!(123);
         assert!(parse(&input).is_ok());
+        input["local_only"] = json!(true);
+        assert!(parse(&input).unwrap().local_only);
+        input["principal"] = json!("u");
+        assert!(parse(&input).is_err());
+        input.as_object_mut().unwrap().remove("principal");
         input["attachment_ids"] = json!(["secret"]);
         assert!(parse(&input).is_err());
     }

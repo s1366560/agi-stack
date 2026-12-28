@@ -77,7 +77,7 @@ describe('McpSettingsPanel', () => {
         reloadedNames.push('docs');
         return jsonRes({ name: 'docs', tool_count: 3 });
       }
-      if (url === '/api/v1/p/agistack.mcp/servers/docs' && method === 'DELETE') {
+      if (url === '/api/v1/p/agistack.mcp/servers/docs?sidecar=false' && method === 'DELETE') {
         deletedNames.push('docs');
         return jsonRes({ removed: true, name: 'docs' });
       }
@@ -118,6 +118,7 @@ describe('McpSettingsPanel', () => {
     expect(screen.getByText(/http · 3 tools/i)).toBeInTheDocument();
 
     // Verify canonical pill toggle markup (.toggle-switch-labeled + .toggle-track + .toggle-thumb)
+    await screen.findByLabelText('Enable skill rust-audit');
     const toggleLabels = container.querySelectorAll('label.toggle-switch.toggle-switch-labeled');
     expect(toggleLabels).toHaveLength(1);
     expect(vi.mocked(globalThis.fetch).mock.calls.some(([url]) => String(url) === '/api/v1/ui/assembly')).toBe(false);
@@ -140,7 +141,11 @@ describe('McpSettingsPanel', () => {
       target: { value: 'npx' },
     });
     fireEvent.change(screen.getByLabelText('MCP args'), {
-      target: { value: '-y @modelcontextprotocol/server-github' },
+      target: { value: '-y' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Add argument' }));
+    fireEvent.change(screen.getByLabelText('Argument 2'), {
+      target: { value: '@modelcontextprotocol/server-github' },
     });
     fireEvent.click(screen.getByRole('button', { name: /Connect MCP/i }));
 
@@ -158,8 +163,11 @@ describe('McpSettingsPanel', () => {
       ]),
     );
 
-    const removeButtons = screen.getAllByRole('button', { name: /Remove/i });
+    const removeButtons = screen.getAllByRole('button', { name: 'Delete configuration' });
     fireEvent.click(removeButtons[0]);
+    expect(deletedNames).toEqual([]);
+    expect(screen.getByRole('dialog')).toHaveTextContent('docs');
+    fireEvent.click(screen.getByRole('button', { name: 'Delete server' }));
     await waitFor(() => expect(deletedNames).toEqual(['docs']));
     expect(listCount).toBeGreaterThanOrEqual(2);
   });

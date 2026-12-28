@@ -140,11 +140,11 @@ pub fn register_llm_config_routes(
                         .unwrap_or_default();
 
                     if body.activate {
-                        let context_limit = catalog
-                            .provider(&resolved_provider)
-                            .and_then(|prov| prov.models.get(&resolved_model))
-                            .map(|m| m.context_limit())
-                            .filter(|&n| n > 0);
+                        let context_limit = super::llm_catalog_dto::active_context_limit(
+                            &catalog,
+                            &resolved_provider,
+                            &resolved_model,
+                        );
                         let binding = active_binding(
                             &resolved_provider,
                             &resolved_model,

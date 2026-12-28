@@ -32,7 +32,7 @@ beforeEach(() => {
 async function open(access = admin) {
   const panel = render(<PluginsPanel access={access} />);
   fireEvent.click(await screen.findByTestId('details-' + plugin.id));
-  const button = screen.getByRole('button', { name: /Roll back to bbbbbbbbbbbb/ });
+  const button = screen.getByRole('button', { name: /Review rollback/ });
   await waitFor(() => expect(button).toBeEnabled());
   await act(async () => { fireEvent.click(button); });
   return { panel, button };
@@ -42,6 +42,7 @@ it('shows the signed build, revision and grants, then submits only a freshly app
   const { button } = await open();
   const box = within(await screen.findByTestId('plugin-rollback-review'));
   expect(box.getByText('v1.0.0 → v1.0.0')).toBeVisible();
+  fireEvent.click(box.getByText('Build details'));
   expect(box.getByText(new RegExp(release.revision))).toBeVisible();
   expect(box.getByText(release.previous_artifact)).toBeVisible();
   expect(box.getByText(review.expected_sha256)).toBeVisible();
@@ -58,7 +59,8 @@ it('shows the signed build, revision and grants, then submits only a freshly app
   fireEvent.click(approve);
   fireEvent.click(approve);
   expect(hostApiClient.rollbackPlugin).toHaveBeenCalledExactlyOnceWith(plugin.id, release.revision, fresh);
-  await screen.findByTestId('plugin-task-ptask-1234');
+  await screen.findByTestId('plugin-task-receipt');
+  expect(screen.getByRole('tab',{name:/Installed/i, selected:true})).toBeVisible();
 });
 
 it('requires plugin grant management and discards the pending review when permission changes', async () => {
@@ -114,7 +116,7 @@ it.each([
   };
   const panel = render(<PluginInstalledTab {...actions} plugins={[{ ...plugin, release }]} />);
   fireEvent.click(screen.getByTestId('details-' + plugin.id));
-  fireEvent.click(screen.getByRole('button', { name: /Roll back to/ }));
+  fireEvent.click(screen.getByRole('button', { name: /Review rollback/ }));
   const confirm = await screen.findByTestId('plugin-rollback-confirm');
   const updated = { ...plugin, release: { ...release, ...change } };
   panel.rerender(<PluginInstalledTab {...actions} plugins={[updated]} />);
@@ -152,7 +154,28 @@ it.each(['can_manage_plugins', 'can_inspect_plugins'] as const)(
     const { panel } = await open();
     panel.rerender(<PluginsPanel access={{ ...admin, [permission]: false }} />);
     await act(async () => finish(null));
-    expect(screen.queryByRole('button', { name: /Roll back to/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Review rollback/ })).toBeNull();
     expect(hostApiClient.rollbackPlugin).not.toHaveBeenCalled();
   },
 );
+
+it('does not act on a legacy empty preview', async () => {
+  vi.mocked(hostApiClient.previewPluginRollback).mockResolvedValueOnce(null);
+  await open();
+  expect(await screen.findByRole('alert')).toBeVisible();
+  expect(screen.queryByTestId('plugin-rollback-confirm')).toBeNull();
+  expect(hostApiClient.rollbackPlugin).not.toHaveBeenCalled();
+});
+
+it('makes cancellation the safe keyboard default and restores the reviewed plugin trigger on Escape', async () => {
+  const {button} = await open();
+  const box = await screen.findByTestId('plugin-rollback-review');
+  const cancel = within(box).getByRole('button', {name:'Cancel'});
+  expect(cancel).toHaveFocus();
+  fireEvent.keyDown(cancel, {key:'Escape', isComposing:true});
+  expect(cancel).toHaveFocus();
+  fireEvent.keyDown(cancel, {key:'Escape'});
+  expect(screen.queryByTestId('plugin-rollback-review')).toBeNull();
+  expect(button).toHaveFocus();
+  expect(hostApiClient.rollbackPlugin).not.toHaveBeenCalled();
+});

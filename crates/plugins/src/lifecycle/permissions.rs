@@ -39,7 +39,9 @@ impl PluginManager {
         let manifest = self
             .manifest_for(plugin_id)
             .ok_or_else(|| format!("plugin '{plugin_id}' not found"))?;
-        validate_grants(&manifest, &grants)?;
+        if let Some(index) = invalid_grant(&manifest, &grants) {
+            return Err(format!("plugin_manager/undeclared_grant/{index}"));
+        }
         let previous = tx
             .next
             .granted_permissions_for(plugin_id, &manifest.permissions.required);
@@ -192,8 +194,15 @@ pub(super) fn validate_grants(
     manifest: &PluginManifestV2,
     grants: &[String],
 ) -> Result<(), String> {
+    if invalid_grant(manifest, grants).is_some() {
+        return Err("plugin_manager/undeclared_grant".into());
+    }
+    Ok(())
+}
+
+fn invalid_grant(manifest: &PluginManifestV2, grants: &[String]) -> Option<usize> {
     let allowed = &manifest.permissions;
-    if grants.iter().any(|grant| {
+    grants.iter().position(|grant| {
         grant.is_empty()
             || (grant == PERM_UI_NOTIFY && manifest.ui.notifications.is_none())
             || !allowed
@@ -201,8 +210,5 @@ pub(super) fn validate_grants(
                 .iter()
                 .chain(&allowed.optional)
                 .any(|declared| agistack_runtime::permission_matches(declared, grant))
-    }) {
-        return Err("plugin_manager/undeclared_grant".into());
-    }
-    Ok(())
+    })
 }

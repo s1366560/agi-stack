@@ -1,3 +1,4 @@
+import { useLocalDraft } from '@agistack/plugin-ui-sdk';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, BookOpen, Eye, FileCode2, Plus, RefreshCw, Search } from 'lucide-react';
 import type { PluginSettingsViewProps } from '@agistack/plugin-ui-sdk';
@@ -108,8 +109,18 @@ function Panel({
   const [filter, setFilter] = useState<FilterKind>('all');
   const [selectedSkill, setSelectedSkill] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
-  const [newName, setNewName] = useState('');
-  const [newContent, setNewContent] = useState(() => skillTemplate('my-skill'));
+  const [discarding, setDiscarding] = useState<string>();
+  const session = owner.sdk.scope.getSnapshot().sessionId;
+  const form = useLocalDraft(owner.sdk, JSON.stringify(['skill-create',session]));
+  const {name:newName,content:newContent} = useMemo(() => {
+    try {
+      const value = JSON.parse(form.value);
+      if (typeof value?.name === 'string' && typeof value.content === 'string')
+        return {name:value.name as string,content:value.content as string};
+    } catch { /* No saved editor. */ }
+    return {name:'',content:skillTemplate('my-skill')};
+  },[form.value]);
+  const updateNew = (name:string,content:string) => form.setValue(JSON.stringify({name,content}));
   const [createBusy, setCreateBusy] = useState(false);
 
   const load = useCallback(async () => {
@@ -239,11 +250,13 @@ function Panel({
         body: JSON.stringify(payload),
       });
       if (!owner.active) return;
-      setCreating(false);
-      setNewName('');
-      setNewContent(skillTemplate('my-skill'));
+      const unchanged = form.isCurrent(form.revision);
+      if (unchanged) {
+        form.clear(form.revision);
+        setCreating(false);
+        setSelectedSkill(created.summary.name);
+      }
       await load();
-      setSelectedSkill(created.summary.name);
       setStatus(tr('saveDone', { name: created.summary.name }));
     } catch (err) {
       if (owner.active) setStatus(tr('saveFailed', { err: String(err) }));
@@ -348,14 +361,15 @@ function Panel({
             <button
               type="button"
               className="btn sm"
-              disabled={blocked}
+              disabled={blocked || !form.ready}
               onClick={() => {
+                setDiscarding(undefined);
                 setCreating((v) => !v);
                 setSelectedSkill(null);
               }}
             >
               <Plus size={12} />
-              {tr('newSkill')}
+              {!creating && form.edited ? (zh ? '继续新建技能' : 'Resume new skill') : tr('newSkill')}
             </button>
           </div>
         </div>
@@ -413,10 +427,12 @@ function Panel({
               value={newName}
               onChange={(e) => {
                 const next = e.target.value;
-                setNewName(next);
-                if (newContent.includes('Concise description of when to use this skill')) {
-                  setNewContent(skillTemplate(next));
-                }
+                const previous = newName.trim() || 'my-skill';
+                const name = next.trim() || 'my-skill';
+                const prefix = '---\nname: ' + previous + '\n';
+                const content = newContent === skillTemplate(previous) ? skillTemplate(name)
+                  : newContent.startsWith(prefix) ? '---\nname: ' + name + '\n' + newContent.slice(prefix.length) : newContent;
+                updateNew(next,content);
               }}
               style={{
                 padding: '6px 10px',
@@ -432,7 +448,7 @@ function Panel({
               className="mono"
               rows={8}
               value={newContent}
-              onChange={(e) => setNewContent(e.target.value)}
+              onChange={(e) => updateNew(newName,e.target.value)}
               style={{
                 padding: 8,
                 borderRadius: 6,
@@ -443,6 +459,23 @@ function Panel({
               }}
             />
             <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+              {form.edited && !createBusy && (discarding === form.revision ? (
+                <div role="alertdialog" aria-label={zh ? '放弃新技能草稿' : 'Discard new skill draft'}>
+                  <span>{zh ? '将删除尚未保存的名称和正文。' : 'The unsaved name and body will be lost.'}</span>
+                  <button type="button" className="btn sm" autoFocus onClick={() => setDiscarding(undefined)}>
+                    {zh ? '继续编辑' : 'Keep editing'}
+                  </button>
+                  <button type="button" className="btn sm" onClick={() => {
+                    form.clear(form.revision);
+                    setDiscarding(undefined);
+                    setCreating(false);
+                  }}>{zh ? '确认放弃' : 'Confirm discard'}</button>
+                </div>
+              ) : (
+                <button type="button" className="btn sm" onClick={() => setDiscarding(form.revision)}>
+                  {zh ? '放弃草稿' : 'Discard draft'}
+                </button>
+              ))}
               <button type="button" className="btn sm" onClick={() => setCreating(false)}>
                 {tr('cancel')}
               </button>
@@ -602,6 +635,8 @@ function Panel({
 
       {selectedSkill && (
         <SkillDetailDrawer
+          key={JSON.stringify([session,selectedSkill])}
+          sdk={owner.sdk}
           skillName={selectedSkill}
           routes={routes}
           Markdown={owner.sdk.ui?.Markdown}

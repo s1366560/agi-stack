@@ -11,10 +11,26 @@ use serde::{Deserialize, Serialize};
 pub(super) const RECEIPT: &str = "operation.v1";
 const INPUT: &str = "operation.input.v1";
 
+pub(super) fn input_digest(
+    input: &str,
+    follow_up: Option<&agistack_harness::runtime::FollowUp>,
+) -> RuntimeResult<String> {
+    use super::{Digest, Sha256};
+    if let Some(follow) = follow_up {
+        let protected_input =
+            serde_json::to_vec(&(follow, input)).map_err(|_| super::error("INVALID_OPERATION"))?;
+        Ok(format!("follow:{:x}", Sha256::digest(protected_input)))
+    } else {
+        Ok(format!("{:x}", Sha256::digest(input.as_bytes())))
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Record {
     #[serde(default)]
     pub remote: bool,
+    #[serde(default)]
+    pub answer_only: bool,
     pub receipt: OperationReceipt,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender: Option<String>,
@@ -28,6 +44,8 @@ pub(super) struct Record {
     #[serde(default)]
     pub parent: Option<String>,
     pub cancel_turn: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_turn: Option<u32>,
 }
 
 #[derive(Clone)]

@@ -118,6 +118,14 @@ fn independent_project_reproducible_pack_and_public_key_verification() {
     run(root, &["sign", file, "--key", "publisher.key"]);
     let result = run(root, &["verify", file]);
     assert!(result.contains("self-signed"));
+    let signed = fs::read(file).unwrap();
+    let conflict = invoke(root, &args);
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("--out-dir"));
+    assert!(
+        fs::read(file).unwrap() == signed,
+        "signed archive was replaced"
+    );
     let public = fs::read_to_string(root.join("publisher.pub")).unwrap();
     let trusted = root.join("trusted-keys.json");
     fs::write(&trusted, serde_json::json!([public.trim()]).to_string()).unwrap();
@@ -339,4 +347,42 @@ fn host_standard_help_and_version_exit_cleanly_with_zero_disk_side_effects() {
         0,
         "help/version commands must not create data directories or files"
     );
+}
+
+#[test]
+fn host_rejects_invalid_invocations_before_storage_or_execution() {
+    for (args, expected) in [
+        (
+            &["--profile", "deskotp", "-p", "example-content"][..],
+            "--profile",
+        ),
+        (
+            &["--profile", "headless", "--promtp", "example-content"],
+            "--promtp",
+        ),
+        (&["--profile", "headless", "--prompt"], "--prompt"),
+        (
+            &["--profile", "headless", "-p", "--disable-external-plugins"],
+            "-p",
+        ),
+        (&["--prompt", "--skip-default-plugins"], "--prompt"),
+        (&["--prompt=  "], "--prompt"),
+        (
+            &["--session", "--workspace", "example-content"],
+            "--session",
+        ),
+        (&["--plugin-package", ""], "--plugin-package"),
+        (&["example-content"], "--help"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = invoke_host(dir.path(), args);
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(
+            message.contains(expected) && message.contains("--help"),
+            "{message}"
+        );
+        assert!(!message.contains("example-content"));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 }

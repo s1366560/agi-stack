@@ -8,7 +8,8 @@ afterEach(() => {
   act(() => useSessionStore.getState().reset());
 });
 
-function settings(canChange: boolean, canManageConfig = true) {
+function settings(canChange: boolean, canManageConfig = true, holdRead?: Promise<void>) {
+  const guards: (boolean|string)[]=[];
   const sdk = testSdk('agent-runtime');
   let preset = 'read_only';
   const requests: string[] = [];
@@ -17,6 +18,7 @@ function settings(canChange: boolean, canManageConfig = true) {
     fetch: async <T,>(path: string, init?: RequestInit) => {
       requests.push((init?.method ?? 'GET') + ' ' + path);
       if (init?.method === 'PUT') preset = JSON.parse(String(init.body)).preset;
+      if (requests.length===3 && holdRead) await holdRead;
       return { preset, can_change: canChange } as T;
     },
   };
@@ -27,8 +29,8 @@ function settings(canChange: boolean, canManageConfig = true) {
     scope: 'tenant', category: 'agent-loop', schema: null, ui_schema: {}, secret_fields: [],
     value: { preset: 'workspace_write' }, settings_view: null, settings_asset_url: null,
   }} canManageConfig={canManageConfig} onSave={onSave} onReloadConfig={onReloadConfig}
-    onRefreshAssembly={vi.fn()} />);
-  return { onSave, requests, onReloadConfig };
+    registerCloseGuard={guard=>{guards.push(guard());return ()=>{};}} onRefreshAssembly={vi.fn()} />);
+  return { onSave, requests, onReloadConfig, guards };
 }
 
 it('separates runtime changes from saved permissions and confirms each elevation', async () => {
@@ -80,4 +82,32 @@ it('requires reloading permission values after a lost acknowledgement', async ()
   expect(screen.getByRole('button', { name: 'Save default' })).toBeEnabled();
   expect(onReloadConfig).toHaveBeenCalledOnce();
   expect(onSave).toHaveBeenCalledOnce();
+});
+
+it('can withdraw temporary access without changing the saved policy', async () => {
+  const { onSave } = settings(true);
+  const runtime = screen.getByLabelText('Current runtime');
+  await waitFor(() => expect(runtime).toHaveValue('read_only'));
+  expect(screen.queryByText(/End temporary access/)).toBeNull();
+  fireEvent.change(runtime, { target: {value: 'full_access'} });
+  fireEvent.click(screen.getByRole('button', { name: 'Apply temporarily' }));
+  fireEvent.click(screen.getByRole('button', {name: 'Enable Full Access'}));
+  fireEvent.click(await screen.findByRole('button', {name: /End temporary access/}));
+  await waitFor(() => expect(runtime).toHaveValue('workspace_write'));
+  expect(useSessionStore.getState().permissionPreset).toBe('workspace_write');
+  expect(onSave).not.toHaveBeenCalled();
+});
+
+it('releases the settings frame after the post-write verification finishes', async () => {
+  let finish!: ()=>void;
+  const read=new Promise<void>(resolve=>{finish=resolve;});
+  const {guards,requests}=settings(true,true,read);
+  const runtime=screen.getByLabelText('Current runtime');
+  await waitFor(()=>expect(runtime).toHaveValue('read_only'));
+  fireEvent.change(runtime,{target:{value:'workspace_write'}});
+  fireEvent.click(screen.getByRole('button',{name:'Apply temporarily'}));
+  await waitFor(()=>expect(requests).toHaveLength(3));
+  expect(guards.at(-1)).toBe(false);
+  await act(async()=>finish());
+  await waitFor(()=>expect(guards.at(-1)).toBe(true));
 });

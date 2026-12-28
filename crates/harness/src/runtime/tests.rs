@@ -110,6 +110,7 @@ async fn harness_executes_quickjs_ptc_and_broadcasts_canonical_three_frames() {
     let cfg = HarnessConfig {
         use_llm_compaction_summarizer: false,
         default_tool_timeout_ms: 120_000,
+        default_permission_preset: PermissionPreset::FullAccess,
         ..HarnessConfig::default()
     };
 
@@ -411,3 +412,116 @@ async fn default_agent_can_run_past_the_legacy_step_limits() {
 
 #[path = "tests_plugin_projections.rs"]
 mod plugin_projections;
+
+#[tokio::test]
+async fn model_readiness_rejects_echo_for_journaled_work_before_writing_input() {
+    let model = Arc::new(PtcCallingModel(AtomicUsize::new(0)));
+    let port = model.clone();
+    let runtime = HarnessRuntime::new(
+        HarnessConfig::default(),
+        Arc::new(InMemorySessionPersistence::new()),
+        model.clone(),
+    )
+    .with_model_stream(move || {
+        Some((
+            agistack_runtime::HostModelMetadata {
+                owner_plugin: "router".into(),
+                provider: "local".into(),
+                model: "echo".into(),
+                llm_intelligence: false,
+                context_limit: None,
+            },
+            port.clone(),
+        ))
+    });
+    runtime
+        .create_session_header_if_absent_for_tenant("s", "t", None, None, None)
+        .await
+        .unwrap();
+    let header = runtime.verify_session_tenant("s", "t").await.unwrap();
+    let fence = InputFence {
+        admission: None,
+        message_id: "op-1",
+        session_created_at_ms: header.created_at_ms,
+        sender: None,
+        follow_up: None,
+        answer_only: false,
+        operation_attempt: Some("attempt"),
+        authorized: &|| true,
+    };
+    let result = runtime
+        .send_operation_for_tenant("s", "t", "message", None, &[], Some(fence))
+        .await;
+    assert!(matches!(result,Err(CoreError::Tool(e)) if e.starts_with("MODEL_UNAVAILABLE:")));
+    assert_eq!(model.0.load(Ordering::Relaxed), 0);
+    assert_eq!(runtime.load_session("s").await.unwrap().event_count(), 0);
+}
+
+#[tokio::test]
+async fn context_tokens_use_the_active_surface_and_live_meter_after_compaction() {
+    use agistack_core::agent::session::{MessageSource, SessionLog, SurfaceOp};
+    let store = Arc::new(InMemorySessionPersistence::new());
+    let runtime = HarnessRuntime::new(
+        HarnessConfig::default(),
+        store.clone(),
+        Arc::new(PtcCallingModel(AtomicUsize::new(0))),
+    );
+    runtime
+        .create_session_header_if_absent_for_tenant("s", "t", None, None, None)
+        .await
+        .unwrap();
+    let mut log = SessionLog::new("s");
+    log.append(
+        SessionEventPayload::UserMessage {
+            message_id: "input".into(),
+            content: vec![ContentBlock::Text {
+                text: "a".repeat(40_000),
+            }],
+            source: MessageSource::User,
+        },
+        1,
+        Some(SurfaceOp::Append),
+        vec![],
+        "",
+        false,
+    )
+    .unwrap();
+    store
+        .append_events_for_tenant("s", "t", log.events())
+        .await
+        .unwrap();
+    assert!(runtime.context_tokens("s", "other").await.is_err());
+    assert_eq!(runtime.context_tokens("s", "t").await.unwrap(), 10_004);
+    runtime
+        .slot_for("s")
+        .await
+        .token_meter
+        .record_provider_usage_for_surface(0, 8_000, &log.derive_messages());
+    assert_eq!(runtime.context_tokens("s", "t").await.unwrap(), 8_000);
+    log.append(
+        SessionEventPayload::UserMessage {
+            message_id: "summary".into(),
+            content: vec![ContentBlock::Text {
+                text: "summary!".into(),
+            }],
+            source: MessageSource::CompactionCheckpoint {
+                compaction_id: "compact-1".into(),
+            },
+        },
+        2,
+        Some(SurfaceOp::Replace {
+            start_seq: 0,
+            end_seq: 0,
+            shadowed_seqs: vec![0],
+        }),
+        vec![0],
+        "",
+        false,
+    )
+    .unwrap();
+    store
+        .append_events_for_tenant("s", "t", &log.events()[1..])
+        .await
+        .unwrap();
+    assert_eq!(runtime.context_tokens("s", "t").await.unwrap(), 6);
+}

@@ -107,6 +107,7 @@ impl OperationBinding {
 #[derive(Clone)]
 pub(crate) struct Operations {
     device_local: bool,
+    follow_up: Option<agistack_harness::runtime::FollowUp>,
     rt: Arc<HarnessRuntime>,
     live: Arc<Mutex<BTreeSet<String>>>,
 }
@@ -140,6 +141,7 @@ impl Operations {
         Self {
             rt,
             device_local: false,
+            follow_up: None,
             live: Default::default(),
         }
     }
@@ -202,7 +204,7 @@ impl Operations {
         let sid = cmd.session_id();
         let send = matches!(&cmd, Command::SendMessage { .. });
         let input = serde_json::to_string(&cmd).map_err(|_| error("INVALID_OPERATION"))?;
-        let digest = format!("{:x}", Sha256::digest(input.as_bytes()));
+        let digest = store::input_digest(&input, self.follow_up.as_ref())?;
         let admission = if send || matches!(&cmd, Command::Steer { .. }) {
             match self.rt.reserve_plugin_input() {
                 Ok(ticket) => ticket,
@@ -271,6 +273,8 @@ impl Operations {
             session_created: created,
             attempt: Uuid::new_v4().to_string(),
             floor: snapshot.event_count as u64,
+            approved_turn: None,
+            answer_only: self.follow_up.as_ref().is_some_and(|f| f.rewrite),
             cancel_turn: if let Command::Cancel { expected_turn, .. } = &cmd {
                 *expected_turn
             } else {
@@ -399,6 +403,8 @@ impl Operations {
             }
         }
         let fence = InputFence {
+            answer_only: record.answer_only,
+            follow_up: self.follow_up.as_ref(),
             operation_attempt: Some(&record.attempt),
             admission: recovery::track(admission, store, record),
             message_id: record.receipt.message_id.as_deref().unwrap_or_default(),
@@ -427,6 +433,11 @@ impl Operations {
                 Ok(result) => status(store, result.reason, false)
                     .await
                     .unwrap_or(Status::Unknown),
+                Err(agistack_core::ports::CoreError::Checkpoint(code))
+                    if code == "STALE_FOLLOW_UP" =>
+                {
+                    Status::Rejected
+                }
                 Err(err) if super::auth::model_unavailable(&err) => {
                     record.receipt.message_id = None;
                     record.receipt.failure = Some(
@@ -485,6 +496,7 @@ impl Operations {
                 expected_approval_ms: Some(ms),
                 ..
             } => {
+                let affirmative = matches!(decision.as_str(), "approve_once" | "approve_session");
                 let Some(decision) = parse_approval_decision(decision, text.as_deref()) else {
                     return Status::Rejected;
                 };
@@ -505,7 +517,10 @@ impl Operations {
                     decision,
                     Some(*ms),
                 ) {
-                    Ok(true) => Status::Completed,
+                    Ok(true) => {
+                        record.approved_turn = affirmative.then_some(*turn);
+                        Status::Completed
+                    }
                     Ok(false) => Status::Rejected,
                     Err(_) => Status::Unknown,
                 }

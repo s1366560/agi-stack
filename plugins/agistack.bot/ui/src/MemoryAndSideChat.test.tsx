@@ -358,8 +358,61 @@ describe('SideChatPane standalone behavior', () => {
     await screen.findByText('Fresh thread answer.');
     expect(askSideChat).toHaveBeenLastCalledWith({ bot_id: 'alpha', question: 'Separate question' });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete side chat Separate question' }));
-    await waitFor(() => expect(deleteSideChat).toHaveBeenCalledWith('side-2', 'alpha'));
+    const more = screen.getByRole('button', { name: 'More options for Separate question' });
+    fireEvent.click(more);
+    expect(screen.getByRole('dialog')).toHaveTextContent('Separate question');
+    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    expect(deleteSideChat).not.toHaveBeenCalled();
+    fireEvent.click(more);
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Delete side chat' }));
+      expect(deleteSideChat).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: 'Undo deletion' }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      expect(deleteSideChat).not.toHaveBeenCalled();
+      expect(screen.getByText('Fresh thread answer.')).toBeInTheDocument();
+      fireEvent.click(more);
+      fireEvent.click(screen.getByRole('button', { name: 'Delete side chat' }));
+      fireEvent.change(textarea, {target: {value: 'Keep working in this chat'}});
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      expect(deleteSideChat).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('shows the latest question before removing one of two identically named chats', async () => {
+    const chats = [
+      { ...makeSideChat('first', 'Question A', 'Answer A', 2500), title: 'Status' },
+      { ...makeSideChat('second', 'Question B', 'Answer B', 1500), title: 'Status' },
+    ];
+    const request = deferred<{ ok: boolean }>();
+    const deleteSideChat = vi.fn(() => request.promise);
+    const client = {
+      listSideChats: vi.fn(async () => chats),
+      askSideChat: vi.fn(),
+      deleteSideChat,
+      getLocale: () => 'en',
+    } as unknown as BotClient;
+    render(<SideChatPane bot={makeBot()} client={client} />);
+    const more = await screen.findAllByRole('button', { name: 'More options for Status' });
+    fireEvent.click(more[1]);
+    const prompt = screen.getByRole('dialog');
+    expect(prompt).toHaveTextContent('Question B');
+    expect(prompt).not.toHaveTextContent('Question A');
+    const confirm = within(prompt).getByRole('button', { name: 'Delete side chat' });
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(confirm);
+      fireEvent.click(confirm);
+      await act(async () => { await vi.advanceTimersByTimeAsync(9999); });
+      expect(deleteSideChat).not.toHaveBeenCalled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(deleteSideChat).toHaveBeenCalledExactlyOnceWith('second', 'alpha');
+    } finally { vi.useRealTimers(); }
+    await act(async () => request.resolve({ ok: true }));
+    expect(screen.getByText('Answer A')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'More options for Status' })).toHaveLength(1);
   });
 
   it('handles repeated identical string pendingQuestion and out-of-order concurrent /side completions cleanly', async () => {
@@ -581,4 +634,58 @@ describe('useBotClient M3 REST endpoints', () => {
     expect(calls).toContainEqual({ path: '/usage?range=30d', method: 'GET', body: undefined });
     expect(calls).toContainEqual({ path: '/bots/batch-model', method: 'POST', body: { bot_ids: ['alpha'], provider: 'openai', model: 'gpt-5' } });
   });
+});
+
+it('keeps the side question editable after a failed or unconfirmed request',async()=>{
+  const client={listSideChats:vi.fn(async()=>[]),askSideChat:vi.fn().mockRejectedValue(new Error('offline')),
+    deleteSideChat:vi.fn(),getLocale:()=> 'en'} as unknown as BotClient;
+  render(<SideChatPane bot={makeBot()} client={client}/>);
+  const input=await screen.findByLabelText('Side chat question');
+  fireEvent.change(input,{target:{value:'keep my question'}});
+  fireEvent.click(screen.getByRole('button',{name:'Ask'}));
+  await waitFor(()=>expect(input).toBeEnabled());
+  expect(client.askSideChat).toHaveBeenCalledOnce();
+  expect(input).toHaveValue('keep my question');
+});
+
+it('keeps a side question and its late reply in the original thread after switching', async () => {
+  const first = makeSideChat('one', 'First', 'First reply', 2000);
+  const second = makeSideChat('two', 'Second', 'Second reply', 1000);
+  const pending = deferred<BotSideChat>();
+  const client = {
+    listSideChats: vi.fn(async () => [first, second]),
+    askSideChat: vi.fn(() => pending.promise),
+    deleteSideChat: vi.fn(), getLocale: () => 'en',
+  } as unknown as BotClient;
+  render(<SideChatPane bot={makeBot()} client={client} />);
+  await screen.findByText('First reply');
+  const input = screen.getByLabelText('Side chat question');
+  fireEvent.change(input, {target: {value: 'Only for first'}});
+  fireEvent.click(screen.getByRole('button', {name: 'Ask'}));
+  fireEvent.click(screen.getByRole('button', {name: 'Second'}));
+  expect(screen.queryByText('Only for first')).toBeNull();
+  expect(input).toBeEnabled();
+  fireEvent.change(input, {target: {value: 'Second draft'}});
+  await act(async () => pending.resolve(makeSideChat('one', 'Only for first', 'Late reply', 3200)));
+  expect(screen.getByText('Second reply')).toBeVisible();
+  expect(screen.queryByText('Late reply')).toBeNull();
+  expect(input).toHaveValue('Second draft');
+  fireEvent.click(screen.getByRole('button', { name: 'Only for first' }));
+  expect(screen.getByText('Late reply')).toBeVisible();
+  expect(client.askSideChat).toHaveBeenCalledTimes(1);
+});
+
+it('keeps the question editable when the server records a failed side turn',async()=>{
+  const failed=makeSideChat('failed','Keep me','',1000);
+  failed.turns[0].status='failed';
+  failed.turns[0].error='Service unavailable';
+  const client={listSideChats:vi.fn(async()=>[]),askSideChat:vi.fn(async()=>failed),
+    deleteSideChat:vi.fn(),getLocale:()=> 'en'} as unknown as BotClient;
+  render(<SideChatPane bot={makeBot()} client={client}/>);
+  const input=screen.getByLabelText('Side chat question');
+  fireEvent.change(input,{target:{value:'Keep me'}});
+  fireEvent.click(screen.getByRole('button',{name:'Ask'}));
+  await screen.findByText('Failed to answer this side question.');
+  expect(input).toHaveValue('Keep me');
+  expect(client.askSideChat).toHaveBeenCalledOnce();
 });

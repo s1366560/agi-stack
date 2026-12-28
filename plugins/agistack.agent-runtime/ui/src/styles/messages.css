@@ -1,4 +1,7 @@
 .composer-gate-wrap {
+  max-height: min(40vh, 420px);
+  overflow: auto;
+  overscroll-behavior: contain;
   box-sizing: border-box;
   min-width: 0;
 }

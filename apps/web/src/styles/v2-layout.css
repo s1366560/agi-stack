@@ -201,6 +201,16 @@
 }
 
 @media (max-width: 767px) {
+  .settings-layer .modal-backdrop {
+    padding: 0;
+  }
+  .settings-rail-nav > .btn,
+  .settings-rail-nav > .settings-group-title {
+    flex: none;
+    max-width: 85%;
+    margin-block: 0;
+    align-self: center;
+  }
   .settings-modal {
     max-width: 100%;
     height: 100%;

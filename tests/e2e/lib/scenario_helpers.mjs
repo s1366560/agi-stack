@@ -297,6 +297,25 @@ export function waitForPendingApproval(host, sessionId, { auth, timeoutMs = DEFA
   );
 }
 
+// Exercise the normal approval path for a known set of scripted tool calls.
+// The caller supplies the fixture's exact IDs and tool names for this turn.
+export async function approveFixtureTools(host, sessionId, calls) {
+  const remaining = new Map(calls);
+  assert.equal(remaining.size, calls.length);
+  while (remaining.size) {
+    const pending = await waitForPendingApproval(host, sessionId, {timeoutMs: 10000});
+    for (const item of pending) {
+      assert.equal(item.session_id, sessionId);
+      assert.equal(item.kind, 'tool_approval');
+      assert.equal(remaining.get(item.call_id), item.tool_name);
+      assert.ok(remaining.delete(item.call_id));
+      const path = '/api/v1/p/agistack.agent-runtime/sessions/' + encodeURIComponent(sessionId)
+        + '/approvals/' + encodeURIComponent(item.call_id);
+      await host.json('POST', path, {json: {decision: 'approve_once'}});
+    }
+  }
+}
+
 export function createSteerBarrier(safetyTimeoutMs = 5000) {
   let resolveFirstChunk;
   let resolveGate;

@@ -79,6 +79,7 @@ pub(crate) async fn restore_local(
         let id = format!("shared-{old}");
         schedule.id = id.clone();
         let row = Entry {
+            prompt_only: guard.get(&old).is_some_and(|m| m.prompt_only),
             schedule,
             session_id: sid.clone(),
             session_identity,

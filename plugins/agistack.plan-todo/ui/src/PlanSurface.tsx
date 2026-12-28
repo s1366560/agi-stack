@@ -8,7 +8,7 @@ export type PlanSnapshot = Snapshot & { sessionId:string|null; modeUnconfirmed?:
 type Mode = 'execute'|'plan';
 type Port = {
   publish:(event:string,value:unknown)=>void;
-  bind:(actions:Pick<ReturnType<typeof usePlan>,'applyDraftMode'|'changeMode'|'approve'|'refreshPlanAndMode'|'refreshTodos'|'verifyMode'>)=>()=>void;
+  bind:(actions:Pick<ReturnType<typeof usePlan>,'applyDraftMode'|'changeMode'|'approve'|'refreshPlanAndMode'|'refreshTodos'|'verifyMode'|'editFeedback'>)=>()=>void;
   invoke:(method:string,...args:unknown[])=>Promise<void>;
 };
 
@@ -16,14 +16,14 @@ type Port = {
 // Each other document renders the same lease's data without replaying effects.
 function Controller({port}:{port:Port}) {
   const value = usePlan();
-  const {mode,plan,todos,failed,deciding,modeUnconfirmed,sdk,onResume} = value;
+  const {mode,plan,todos,failed,deciding,modeUnconfirmed,previousFeedback,feedback,feedbackReady,editFeedback,sdk,onResume} = value;
   const sessionId = sdk?.scope.getSnapshot().sessionId ?? null;
   const {applyDraftMode,changeMode,approve,refreshPlanAndMode,refreshTodos,verifyMode} = value;
-  useLayoutEffect(()=>port.bind({applyDraftMode,changeMode,approve,refreshPlanAndMode,refreshTodos,verifyMode}),
-    [port,applyDraftMode,changeMode,approve,refreshPlanAndMode,refreshTodos,verifyMode]);
+  useLayoutEffect(()=>port.bind({applyDraftMode,changeMode,approve,refreshPlanAndMode,refreshTodos,verifyMode,editFeedback}),
+    [port,applyDraftMode,changeMode,approve,refreshPlanAndMode,refreshTodos,verifyMode,editFeedback]);
   useLayoutEffect(()=>{
-    port.publish('snapshot',{sessionId,mode,plan,todos,failed,deciding,modeUnconfirmed} satisfies PlanSnapshot);
-  },[port,sessionId,mode,plan,todos,failed,deciding,modeUnconfirmed]);
+    port.publish('snapshot',{sessionId,mode,plan,todos,failed,deciding,modeUnconfirmed,previousFeedback,feedback,feedbackReady} satisfies PlanSnapshot);
+  },[port,sessionId,mode,plan,todos,failed,deciding,modeUnconfirmed,previousFeedback,feedback,feedbackReady]);
   useEffect(()=>onResume(id=>port.publish('resume',id)),[port,onResume]);
   return null;
 }
@@ -39,7 +39,8 @@ export function PlanSurface({sdk,planRole,planSnapshot,planPort:port,draftMode}:
     refreshTodos:id=>invoke('refreshTodos',id),
     changeMode:mode=>invoke('changeMode',mode),
     verifyMode:()=>invoke('verifyMode'),
-    approve:(accept,version,feedback)=>invoke('approve',accept,version,feedback),
+    editFeedback:(version,text)=>void invoke('editFeedback',version,text,planSnapshot.plan?.updated_at_ms).catch(()=>{}),
+    approve:(accept,version,feedback)=>invoke('approve',accept,version,feedback,planSnapshot.plan?.updated_at_ms),
     applyDraftMode:async()=>{ throw Error('Draft belongs to the session controller'); },
     onResume:()=>()=>{},
   }}>

@@ -49,7 +49,8 @@ describe('host-configured local market', () => {
     expect(confirm).toBeDisabled();
     fireEvent.click(consent);
     fireEvent.click(confirm);
-    await screen.findByTestId('plugin-task-ptask-1234');
+    await screen.findByTestId('plugin-task-receipt');
+    expect(screen.getByRole('tab',{name:/Market/i, selected:true})).toBeVisible();
     expect(update).toHaveBeenCalledWith(item.id, expect.objectContaining({
       expected_sha256: sampleInspection.package_sha256, session_document_migration: migration,
       local_spec: item.install_spec, accept_risk: false,
@@ -74,7 +75,8 @@ describe('host-configured local market', () => {
     expect(confirm).toBeDisabled();
     fireEvent.click(consent);
     fireEvent.click(confirm);
-    await screen.findByTestId('plugin-task-ptask-1234');
+    await screen.findByTestId('plugin-task-receipt');
+    expect(screen.getByRole('tab',{name:/Market/i, selected:true})).toBeVisible();
     expect(update).toHaveBeenCalledWith(item.id, expect.objectContaining({
       expected_sha256: sampleInspection.package_sha256, ui_module_migration: migration,
       local_spec: item.install_spec, accept_risk: false,
@@ -102,7 +104,8 @@ describe('host-configured local market', () => {
     fireEvent.click(card.getByText('Install'));
     fireEvent.click(await screen.findByLabelText(/Accept development risk/));
     fireEvent.click(screen.getByTestId('plugin-confirm-install'));
-    await screen.findByTestId('plugin-task-ptask-1234');
+    await screen.findByTestId('plugin-task-receipt');
+    expect(screen.getByRole('tab',{name:/Market/i, selected:true})).toBeVisible();
     expect(install).toHaveBeenCalledWith(expect.objectContaining({
       spec: item.install_spec, expected_sha256: sampleInspection.package_sha256, accept_risk: true,
     }));
@@ -170,7 +173,8 @@ describe('host-configured local market', () => {
     expect(hostApiClient.inspectPlugin).toHaveBeenCalledWith({ spec: item.install_spec });
     fireEvent.click(await screen.findByLabelText(/Accept development risk/));
     fireEvent.click(screen.getByTestId('plugin-confirm-install'));
-    await screen.findByTestId('plugin-task-ptask-1234');
+    await screen.findByTestId('plugin-task-receipt');
+    expect(screen.getByRole('tab',{name:/Market/i, selected:true})).toBeVisible();
     expect(update).toHaveBeenCalledWith(item.id, expect.objectContaining({
       target_version: item.version, local_spec: item.install_spec, expected_sha256: sampleInspection.package_sha256,
       force: true, allow_downgrade: false,

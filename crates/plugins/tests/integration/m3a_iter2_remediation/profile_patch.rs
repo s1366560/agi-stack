@@ -300,10 +300,12 @@ async fn activation_failure_rolls_back_grants_children_and_patch_then_cascade_co
     }
     pm.bootstrap_all(&[]).await;
     let observed = observe_changes(&pm);
-    assert!(pm
-        .update_plugin_permissions_at_revision(A, vec!["*".to_string()], Some(0))
-        .await
-        .is_err());
+    assert_eq!(
+        pm.update_plugin_permissions_at_revision(A, vec!["*".to_string()], Some(0))
+            .await
+            .unwrap_err(),
+        "plugin_manager/undeclared_grant/0"
+    );
     assert_eq!(pm.patch_revision().unwrap(), 0);
     assert!(pm
         .update_plugin_permissions_at_revision(A, vec![], Some(0))

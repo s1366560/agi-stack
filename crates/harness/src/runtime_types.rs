@@ -82,7 +82,7 @@ impl Default for HarnessConfig {
             default_provider: "openai".into(),
             default_model: "gpt-4o".into(),
             default_preset_id: "builtin:all-access".into(),
-            default_permission_preset: PermissionPreset::FullAccess,
+            default_permission_preset: PermissionPreset::default(),
             default_tool_timeout_ms: 30_000,
             max_steps_per_turn: 99_999,
             max_parallel_tool_calls: 8,

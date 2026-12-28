@@ -3,10 +3,29 @@ import { renderHook,act } from '@testing-library/react';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import { agentSurface } from './agentSurface';
 import { agentRecovery } from './agentRecovery';
+import { guestPage } from './guestPage';
+import type { Request } from './guestRoutes';
 import { placement, menuClip } from '@/plugins/packages/ChatSurface';
 import { useStorageRisks } from '@/host/notifications/storage';
 
 afterEach(()=>{localStorage.clear();vi.unstubAllGlobals();});
+
+it('keeps the newer revision when an old chat window saves an upload or restores a queue',async()=>{
+  const user={tenant_id:'t',user_id:crypto.randomUUID()};
+  const sdk={pluginId:'agistack.agent-runtime',auth:{getPrincipal:()=>user}} as PluginUiSdk;
+  const editor=()=>guestPage(((_method,...args)=>agentRecovery(sdk,args)) as Request,vi.fn()).recovery('chat');
+  const a=editor(), b=editor();
+  await a.saveDraft('first',{revision:'1'},'');
+  await b.saveDraft('other',{revision:'2',selection:[1,3]},'1');
+  await expect(a.saveDraft('first',{revision:'1',selection:[0,1]},'1')).resolves.toBeUndefined();
+  await expect(a.saveDraft('first',{revision:'3',attachmentIds:['late']},'1')).rejects.toThrow();
+  await a.clearDraft?.('1');
+  await expect(a.saveDraft('withdrawn',{revision:'4'},'')).rejects.toThrow();
+  await expect(b.load()).resolves.toMatchObject({draft:'other',edit:{revision:'2',selection:[1,3]}});
+  await b.clearDraft?.('2');
+  await b.saveDraft('retyped',{revision:'5'},'');
+  await expect(a.load()).resolves.toMatchObject({draft:'retyped',edit:{revision:'5'}});
+});
 
 it('drops stale navigation replies and detaches the projected session on disconnect',async()=>{
   const chat=agentSurface(()=>null)!;
@@ -105,4 +124,32 @@ it('binds recovery to the authenticated owner and stores only supported operatio
   await agentRecovery(sdk,['remember','s',{id:'op',kind:'send',text:'draft',owner:'other',irrelevant:true},true]);
   expect(recovery).toHaveBeenCalledWith(JSON.stringify([JSON.stringify(['t','u','default']),sdk.pluginId,'s']),
     {put:{id:'op',kind:'send',text:'draft'},clearMatchingDraft:true});
+});
+
+it('restores the selection without taking focus from the shell or a sibling guest', async () => {
+  const edit = {revision:'rev',selection:[1,3],focused:true};
+  const saved = {draft:'中文草稿',edit,operations:[]};
+  vi.stubGlobal('agistackDesktop',{recovery:vi.fn().mockResolvedValue(saved)});
+  const sdk = {pluginId:'agistack.agent-runtime',auth:{getPrincipal:()=>({tenant_id:'t',user_id:'u'})}} as PluginUiSdk;
+  const load = () => agentRecovery(sdk,['load','chat']);
+  const search = document.createElement('input');
+  const sibling = document.createElement('iframe');
+  document.body.append(search,sibling);
+  try {
+    await expect(load()).resolves.toEqual(saved);
+    search.focus();
+    const pending = load();
+    search.blur();
+    const unfocused = {...saved,edit:{...edit,focused:false}};
+    await expect(pending).resolves.toEqual(unfocused);
+    await expect(agentRecovery(sdk,['load','chat'],false)).resolves.toEqual(unfocused);
+    const next = load();
+    sibling.focus();
+    await expect(next).resolves.toEqual(unfocused);
+    expect(document.activeElement).toBe(sibling);
+    expect(edit.focused).toBe(true);
+  } finally {
+    sibling.remove();
+    search.remove();
+  }
 });

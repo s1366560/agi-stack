@@ -522,6 +522,14 @@ export function resolvePluginGraph(repoRoot, inventory) {
       ? ['packages/plugin-bundler', 'apps/host/src/plugin_cli/project/build.mjs']
       : [];
     if (usesUiBundler) watchedExactFiles.push('.node-version');
+    // The SDK root is supplied by the host. Only the pure formatter subpath
+    // contributes bytes to the plugin packages that import it.
+    if (usesUiBundler && ownFiles.some(file =>
+      file.startsWith(plugin.dir + '/ui/') && /\.[cm]?[jt]sx?$/.test(file)
+      && readFileSync(path.join(root, file), 'utf8').includes('@agistack/plugin-ui-sdk/session-names')
+    )) {
+      watchedExactFiles.push('packages/plugin-ui-sdk/src/sessionNames.ts', 'packages/plugin-ui-sdk/package.json');
+    }
 
     const activeWorkspaceCrates = [];
     if (plugin.backendPackageName) activeWorkspaceCrates.push(plugin.backendPackageName);

@@ -13,6 +13,25 @@ use crate::config::commit::{ConfigCommit, CONFLICT};
 use crate::fiber_bridge::PluginConfigUpdateResult;
 use crate::manager::PluginManager;
 
+// A saved policy can equal today's factory default. Keep that explicit choice
+// across upgrades even when set_config would otherwise prune the entire row.
+pub(super) fn preserve_explicit(schema: Option<&Value>, persisted: &Value, defaults: &mut Value) {
+    let Some(properties) = schema
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object)
+    else {
+        return;
+    };
+    let Some(defaults) = defaults.as_object_mut() else {
+        return;
+    };
+    for (field, spec) in properties {
+        if spec["x-preserve-explicit"] == true && persisted.get(field).is_some() {
+            defaults.remove(field);
+        }
+    }
+}
+
 pub(crate) const CONFIG_SECRET_TENANT: &str = "default";
 
 pub(crate) enum SecretVaultOp {
@@ -325,6 +344,11 @@ impl PluginManager {
         // profile.patch.yaml contains neither plaintext secrets nor "[REDACTED]".
         let mut persist_cfg = next_config.clone();
         let mut persist_defaults = self.kernel.effective_settings(manifest).defaults.clone();
+        preserve_explicit(
+            manifest.settings.schema.as_ref(),
+            &persist_cfg,
+            &mut persist_defaults,
+        );
         for field_path in &secret_fields {
             remove_json_path(&mut persist_cfg, field_path);
             remove_json_path(&mut persist_defaults, field_path);
@@ -535,5 +559,25 @@ fn remove_json_path_segments(cur: &mut Value, segs: &[&str]) {
     }
     if let Some(child) = map.get_mut(segs[0]) {
         remove_json_path_segments(child, &segs[1..]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::patch::ProfilePatchFile;
+
+    #[test]
+    fn explicit_workspace_write_survives_default_changes_and_ordinary_defaults_still_prune() {
+        let chosen = json!({"preset":"workspace_write"});
+        let schema = json!({"properties":{"preset":{"x-preserve-explicit":true}}});
+        let mut defaults = chosen.clone();
+        let mut patch = ProfilePatchFile::default();
+        preserve_explicit(Some(&schema), &chosen, &mut defaults);
+        patch.set_config("example.agent", chosen.clone(), &defaults);
+        patch.set_config("example.other", chosen.clone(), &chosen);
+        let next = json!({"preset":"full_access"});
+        assert_eq!(patch.config_for("example.agent", &next), chosen);
+        assert_eq!(patch.config_for("example.other", &next), next);
     }
 }
