@@ -7,11 +7,14 @@ let out = URL(fileURLWithPath: CommandLine.arguments[1])
 // A canvas-only label. Its contents must come from the screenshot, not AX.
 final class Ticket: NSView {
   var text = "LANTERN"
+  var downs = 0
   var clicks = 0
   var drags = 0
   var wheels = 0
 
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+  override var mouseDownCanMoveWindow: Bool { false }
+  override func mouseDown(with event: NSEvent) { downs += 1 }
   override func mouseUp(with event: NSEvent) { clicks += 1 }
   override func mouseDragged(with event: NSEvent) { drags += 1 }
   override func scrollWheel(with event: NSEvent) { wheels += 1 }
@@ -58,6 +61,7 @@ final class Probe: NSObject {
   let scroll = ScrollProbe(frame: NSRect(x: 355, y: 20, width: 16, height: 120))
   var presses = 0
   var shortcuts = 0
+  var pointerEvents = [[String: Any]]()
   var phase = ""
   private var cursorSeen = false
 
@@ -99,6 +103,7 @@ final class Probe: NSObject {
       "checked": toggle.state == .on, "pid": getpid(),
       "position": scroll.position, "menus": scroll.menus,
       "clicks": ticket.clicks, "drags": ticket.drags, "wheels": ticket.wheels,
+      "downs": ticket.downs, "pointerEvents": pointerEvents,
       "shortcuts": shortcuts, "frontmost": NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0,
       "pointerX": NSEvent.mouseLocation.x, "pointerY": NSEvent.mouseLocation.y,
       "canvasSurface": surface, "cursorSeen": cursorSeen,
@@ -137,6 +142,25 @@ window.initialFirstResponder = probe.field
 app.setActivationPolicy(.regular)
 window.orderFrontRegardless()
 _ = window.makeFirstResponder(probe.field)
+// Log only pointer events delivered to this process. Never use the monitor
+// to route a gesture or update the independent NSView action counters.
+let mouseEvents: NSEvent.EventTypeMask = [
+  .leftMouseDown, .leftMouseUp, .leftMouseDragged, .scrollWheel,
+]
+_ = NSEvent.addLocalMonitorForEvents(matching: mouseEvents) { event in
+  var info: [String: Any] = [
+    "kind": event.type.rawValue, "target": event.window === window,
+    "noWindow": event.windowNumber == 0,
+  ]
+  if event.window === window {
+    info["x"] = event.locationInWindow.x
+    info["y"] = event.locationInWindow.y
+    info["onCanvas"] = ticket.frame.contains(event.locationInWindow)
+  }
+  if probe.pointerEvents.count == 12 { probe.pointerEvents.removeFirst() }
+  probe.pointerEvents.append(info)
+  return event
+}
 // Local events only. Count one fixture shortcut without recording user text.
 _ = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
   if event.keyCode == 96 && event.modifierFlags.contains(.shift) {

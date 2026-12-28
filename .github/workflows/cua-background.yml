@@ -52,20 +52,30 @@ jobs:
         with:
           shared-key: cua-background
           cache-on-failure: true
+      - name: Build just the Mac MCP for a focused native probe
+        if: contains(github.event.head_commit.message, '[native]')
+        run: cargo build --locked -p agistack-cua-mcp
       - uses: pnpm/action-setup@v6
+        if: "!contains(github.event.head_commit.message, '[native]')"
         with:
           version: 12.30.1
       - uses: actions/setup-node@v7
+        if: "!contains(github.event.head_commit.message, '[native]')"
         with:
           node-version-file: .node-version
           cache: pnpm
       - run: rustup target add wasm32-unknown-unknown
+        if: "!contains(github.event.head_commit.message, '[native]')"
       - run: pnpm install --frozen-lockfile
+        if: "!contains(github.event.head_commit.message, '[native]')"
       - run: make cua-helper
       - run: node --test apps/host/src/plugin_cli/project/build.test.mjs tests/e2e/cua/background_actions.test.mjs tests/e2e/cua/background_desktop.test.mjs
+        if: "!contains(github.event.head_commit.message, '[native]')"
       - run: make plugin-test-host
+        if: "!contains(github.event.head_commit.message, '[native]')"
         id: host
       - run: cargo test --locked -p agistack-workspace-policy --lib dev_workspace_fs::tests
+        if: "!contains(github.event.head_commit.message, '[native]')"
       - name: Verify native Windows messages and capture
         if: runner.os == 'Windows'
         run: make test-cua-windows
@@ -81,7 +91,7 @@ jobs:
           AGISTACK_CUA_BACKGROUND_LIVE: '1'
         run: node --test --test-force-exit tests/e2e/cua/background_live.mjs
       - name: Save synthetic receipts and input checks
-        if: always()
+        if: always() && steps.host.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
           name: cua-background-${{ runner.os }}

@@ -4,7 +4,7 @@ import ApplicationServices
 private enum Button: String {
   case left, right, middle
 
-  var events: (button: CGMouseButton, down: CGEventType, drag: CGEventType, up: CGEventType) {
+  var events: (button: CGMouseButton, down: NSEvent.EventType, drag: NSEvent.EventType, up: NSEvent.EventType) {
     switch self {
     case .left: return (.left, .leftMouseDown, .leftMouseDragged, .leftMouseUp)
     case .right: return (.right, .rightMouseDown, .rightMouseDragged, .rightMouseUp)
@@ -27,20 +27,31 @@ extension VirtualInput {
   }
 
   private func mouse(
-    _ type: CGEventType, button: Button, point: CGPoint, number: CGWindowID,
+    _ type: NSEvent.EventType, button: Button, point: CGPoint, frame: CGRect, number: CGWindowID,
     flags: CGEventFlags, count: Int = 1
   ) throws -> CGEvent {
-    guard let event = CGEvent(
-      mouseEventSource: try source(), mouseType: type, mouseCursorPosition: point,
-      mouseButton: button.events.button)
-    else { throw Failure("unsupported", "cannot create pointer event") }
+    // postToPid chooses a process. Only the AppKit constructor also
+    // associates a window number and a window-local event location. For a
+    // foreign window AppKit flips y around the primary display, then the
+    // receiving process flips the encoded offset around its own frame.
+    guard let primary = NSScreen.screens.first, frame.contains(point) else {
+      throw Failure("invalid_window", "window coordinate transform unavailable")
+    }
+    let local = CGPoint(x: point.x - frame.minX, y: primary.frame.maxY - (point.y - frame.minY))
+    let modifiers = NSEvent.ModifierFlags(rawValue: UInt(flags.rawValue))
+    guard let event = NSEvent.mouseEvent(
+      with: type, location: local, modifierFlags: modifiers,
+      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: Int(number),
+      context: nil, eventNumber: 1, clickCount: count, pressure: type == button.events.down ? 1 : 0
+    )?.cgEvent?.copy()
+    else { throw Failure("unsupported", "cannot bind pointer event to the window") }
     address(event, number: number, flags: flags)
-    event.setIntegerValueField(.mouseEventClickState, value: Int64(count))
+    event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button.events.button.rawValue))
     return event
   }
 
   private func wheel(
-    _ p: Object, point: CGPoint, number: CGWindowID, flags: CGEventFlags
+    _ p: Object, point: CGPoint, frame: CGRect, number: CGWindowID, flags: CGEventFlags
   ) throws -> CGEvent {
     let dx = p["deltaLinesX"] as? Double ?? 0
     let dy = p["deltaLinesY"] as? Double ?? 0
@@ -50,9 +61,21 @@ extension VirtualInput {
         scrollWheelEvent2Source: try source(), units: .line, wheelCount: 2,
         wheel1: -y, wheel2: -x, wheel3: 0)
     else { throw Failure("invalid_value", "use whole wheel deltas up to 1000 lines") }
-    event.location = point
-    address(event, number: number, flags: flags)
-    return event
+    // Use CoreGraphics for the line/point conversion. A standalone Quartz
+    // wheel event has no AppKit window, so preserve the binding above.
+    let wheel = try mouse(
+      .mouseMoved, button: .left, point: point, frame: frame, number: number, flags: flags, count: 0)
+    wheel.type = .scrollWheel
+    let fields: [CGEventField] = [
+      .scrollWheelEventDeltaAxis1, .scrollWheelEventDeltaAxis2,
+      .scrollWheelEventPointDeltaAxis1, .scrollWheelEventPointDeltaAxis2,
+      .scrollWheelEventFixedPtDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis2,
+      .scrollWheelEventIsContinuous,
+    ]
+    for field in fields {
+      wheel.setIntegerValueField(field, value: event.getIntegerValueField(field))
+    }
+    return wheel
   }
 
   private func pressButton(
@@ -63,11 +86,12 @@ extension VirtualInput {
       throw Failure("stale_window", "window moved before pointer input")
     }
     let press = try mouse(
-      button.events.down, button: button, point: point, number: number, flags: flags, count: count)
+      button.events.down, button: button, point: point, frame: frame, number: number, flags: flags, count: count)
     let release = try mouse(
-      button.events.up, button: button, point: point, number: number, flags: flags, count: count)
+      button.events.up, button: button, point: point, frame: frame, number: number, flags: flags, count: count)
     down(press, input: HeldInput(
-      target: target, number: number, focus: nil, frame: frame, code: button.rawValue, release: release))
+      target: target, number: number, focus: nil, frame: frame, code: button.rawValue,
+      release: release, releasePoint: point))
   }
 
   private func drag(
@@ -84,8 +108,12 @@ extension VirtualInput {
       }
       _ = try map.resolve(target.window, point, from: start)
       let event = try mouse(
-        button.events.drag, button: button, point: point, number: map.number, flags: flags)
-      held.last?.release.location = point
+        button.events.drag, button: button, point: point, frame: map.frame,
+        number: map.number, flags: flags)
+      let release = try mouse(
+        button.events.up, button: button, point: point, frame: map.frame,
+        number: map.number, flags: flags)
+      updateMouseRelease(held.count - 1, event: release, point: point)
       event.postToPid(target.pid)
       _ = overlay.show(map.number, pid: map.pid, at: point, in: map.frame)
     }
@@ -149,12 +177,17 @@ extension VirtualInput {
       let dragging = index.flatMap { Button(rawValue: held[$0].code) }
       let event = try mouse(
         dragging?.events.drag ?? .mouseMoved, button: dragging ?? .left, point: point.global,
-        number: map.number, flags: flags, count: dragging == nil ? 0 : 1)
-      if let index { held[index].release.location = point.global }
+        frame: map.frame, number: map.number, flags: flags, count: dragging == nil ? 0 : 1)
+      if let index, let dragging {
+        let release = try mouse(
+          dragging.events.up, button: dragging, point: point.global, frame: map.frame,
+          number: map.number, flags: flags)
+        updateMouseRelease(index, event: release, point: point.global)
+      }
       event.postToPid(target.pid)
       lastMove = (map.generation, point)
     case "scroll":
-      let event = try wheel(p, point: point.global, number: map.number, flags: flags)
+      let event = try wheel(p, point: point.global, frame: map.frame, number: map.number, flags: flags)
       event.postToPid(target.pid)
     case "toggleMouse":
       if p["direction"] as? String == "down", index == nil {

@@ -70,6 +70,15 @@ test('macOS MCP and QuickJS observe and operate only the disposable AppKit windo
   );
   assert.deepEqual(inputCapabilities.pointer.buttons, ['left', 'right', 'middle']);
   const before = state();
+  async function waitForInput(predicate, label) {
+    try {
+      await waitUntil(() => predicate(state()), { label, timeoutMs: 5000 });
+    } catch (error) {
+      const { pointerEvents, downs, clicks, drags, wheels, shortcuts } = state();
+      t.diagnostic(JSON.stringify({ pointerEvents, downs, clicks, drags, wheels, shortcuts }));
+      throw error;
+    }
+  }
   const canvas = `[120,${shot.height - 80}]`;
   const move = await call(resume + `return await win.mouseMove(${canvas})`);
   assert.equal(move.systemPointerMoved, false);
@@ -82,21 +91,21 @@ test('macOS MCP and QuickJS observe and operate only the disposable AppKit windo
     height: shot.height,
   });
   await call(resume + `return await win.click(${canvas})`);
-  await waitUntil(() => state().clicks === 1, { label: 'background canvas click' });
+  await waitForInput((s) => s.downs === 1 && s.clicks === 1, 'background canvas click');
   await call(resume + 'return await win.click([280,165])', /screenshot_required/);
   const capture = resume + 'await win.getScreenshot();';
   await call(capture + `return await win.drag(${canvas}, [192,${shot.height - 80}])`);
-  await waitUntil(() => state().drags > 0, { label: 'background canvas drag' });
+  await waitForInput((s) => s.drags > 0 && s.clicks === 2, 'background canvas drag');
   await call(capture + `return await win.scroll({x:120,y:${shot.height - 80},deltaLinesY:1})`);
-  await waitUntil(() => state().wheels > 0, { label: 'background wheel' });
+  await waitForInput((s) => s.wheels === 1, 'background wheel');
   await call(
     capture +
       `await win.mouseMove(${canvas}); await win.toggleMouse("left","down");
     await win.mouseMove([135,${shot.height - 80}]); return await win.toggleMouse("left","up")`,
   );
-  await waitUntil(() => state().clicks === 3, { label: 'released canvas drag' });
+  await waitForInput((s) => s.downs === 3 && s.clicks === 3, 'released canvas drag');
   await call(resume + 'return await win.pressKey("F5", ["shift"])');
-  await waitUntil(() => state().shortcuts === 1, { label: 'window-scoped shortcut' });
+  await waitForInput((s) => s.shortcuts === 1, 'window-scoped shortcut');
   const held = await call(
     resume + 'await win.sendKeyEvent("Shift","down"); return await tools.cua({method:"getHeldInputs"})',
   );

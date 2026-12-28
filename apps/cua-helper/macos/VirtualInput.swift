@@ -25,7 +25,8 @@ struct HeldInput {
   let focus: AXUIElement?
   let frame: CGRect?
   let code: String
-  let release: CGEvent
+  var release: CGEvent
+  var releasePoint: CGPoint? = nil
   var kind: String { focus == nil ? "mouse" : "key" }
 
   var info: Object {
@@ -40,9 +41,9 @@ struct HeldInput {
     if let focus {
       guard let current = try? target.focusedControl(), CFEqual(focus, current) else { return false }
     } else {
-      guard let frame, bounds(target.window) == frame, frame.contains(release.location),
+      guard let frame, let releasePoint, bounds(target.window) == frame, frame.contains(releasePoint),
         let masks = PressMap.protectedFrames(target.window, target.pid),
-        !masks.contains(where: { $0.insetBy(dx: -1, dy: -1).contains(release.location) })
+        !masks.contains(where: { $0.insetBy(dx: -1, dy: -1).contains(releasePoint) })
       else { return false }
     }
     return true
@@ -91,6 +92,11 @@ final class VirtualInput {
   func down(_ event: CGEvent, input: HeldInput) {
     held.append(input)
     event.postToPid(input.target.pid)
+  }
+
+  func updateMouseRelease(_ index: Int, event: CGEvent, point: CGPoint) {
+    held[index].release = event
+    held[index].releasePoint = point
   }
 
   func up(_ index: Int, flags: CGEventFlags) throws {
