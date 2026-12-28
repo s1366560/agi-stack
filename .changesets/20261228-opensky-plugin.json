@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "20261228-opensky-plugin",
+  "summary": "Introduce agistack.opensky Desktop Assistant plugin",
+  "changes": [
+    {
+      "plugin_id": "agistack.opensky",
+      "bump": "minor",
+      "initial": true,
+      "prerelease_tag": null,
+      "reason": "Initial 0.1.0 release of the zero-privilege Opensky Desktop Assistant plugin with floating surface bar, risk review, isolated browser control, voice loop, and replayable workflows"
+    }
+  ]
+}

@@ -5,7 +5,9 @@ import { UNIFIED_MANIFEST_NAMES } from '../desktop-update-manifest.mjs';
 import { findReadyClientRelease, parseDesktopReleaseTag } from './client-readiness.mjs';
 import { auditPluginContractChange, baselineSupportsRequirements } from './contract-audit.mjs';
 import { validatePolicyPackageOverrides } from './contract-continuity.mjs';
+import { validateReleaseStateIntegrity } from './release-state.mjs';
 import { compareSemver, isPrerelease, trySatisfiesRange } from './semver.mjs';
+import { computePlanSha256 } from './version-planner.mjs';
 
 export const DEFAULT_DESKTOP_RELEASE_REPO = 's1366560/agi-stack-releases';
 const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -263,14 +265,50 @@ export function evaluatePublisherGate({
   policy,
   clientReleases = [],
   trustedClientKeys = {},
+  releaseState = null,
+  releasePlan = null,
 }) {
   const blockers = [];
   const checkedPlugins = [];
   const newReleases = [];
+  const deferredInitialPlugins = [];
 
   const baselineAudit = auditBaselineRollbackCoverage(policy);
   blockers.push(...baselineAudit.blockers);
   blockers.push(...validatePolicyPackageOverrides(policy));
+
+  let stateIntegrityValid = true;
+  if (releaseState !== null) {
+    const stateIssues = validateReleaseStateIntegrity({ releaseState, inventory });
+    if (stateIssues.length > 0) {
+      stateIntegrityValid = false;
+      blockers.push(...stateIssues);
+    }
+  }
+
+  let planIntegrityValid = true;
+  const plannedPublishIds = new Set();
+  if (releasePlan !== null) {
+    const validPlan = releasePlan
+      && typeof releasePlan === 'object'
+      && releasePlan.schema_version === 1
+      && Array.isArray(releasePlan.items)
+      && computePlanSha256(releasePlan) === releasePlan.plan_sha256;
+    if (!validPlan) {
+      planIntegrityValid = false;
+      blockers.push({
+        code: 'PLAN_TAMPERED',
+        plugin_id: '*',
+        message: 'market/release-plan.json failed schema or plan_sha256 integrity verification',
+      });
+    } else {
+      for (const item of releasePlan.items) {
+        if (item && item.action === 'publish' && typeof item.plugin_id === 'string') {
+          plannedPublishIds.add(item.plugin_id);
+        }
+      }
+    }
+  }
 
   const v2ById = new Map(
     (Array.isArray(v2Index?.packages) ? v2Index.packages : []).map((pkg) => [pkg.id, pkg]),
@@ -298,12 +336,23 @@ export function evaluatePublisherGate({
       targetVersion: plugin.version,
     });
 
+    const isKnownInReleaseState = Boolean(
+      releaseState?.packages && Object.prototype.hasOwnProperty.call(releaseState.packages, plugin.id),
+    );
+    const isUnplannedNewInitial = Boolean(releaseState)
+      && stateIntegrityValid
+      && planIntegrityValid
+      && v2Pkg === null
+      && !isKnownInReleaseState
+      && !plannedPublishIds.has(plugin.id);
+
     checkedPlugins.push({
       plugin_id: plugin.id,
       version: plugin.version,
       already_published: alreadyPublished,
       requires_client_first: audit.requiresClientFirst,
       blocked: audit.blocked,
+      ...(isUnplannedNewInitial ? { unpublished_initial_unplanned: true } : {}),
     });
 
     // Always block invalid SemVer ranges, undeclared contract mutations, dropped/weakened
@@ -318,6 +367,17 @@ export function evaluatePublisherGate({
       if (selfErr) blockers.push(selfErr);
       continue;
     }
+
+    // Stage 4B: a brand-new unpublished plugin absent from both live signed v2/index.json
+    // and market/release-state.json that is not scheduled as action=publish in a verified
+    // market/release-plan.json will NOT be published by publish-dispatch. Contract/runtime
+    // feature auditing above already ran; defer Client-First release availability until
+    // a Unified Release PR actually schedules it for publication.
+    if (isUnplannedNewInitial) {
+      deferredInitialPlugins.push(`${plugin.id}@${plugin.version}`);
+      continue;
+    }
+
     newReleases.push(`${plugin.id}@${plugin.version}`);
 
     const legacySupported = legacyBaseline
@@ -366,6 +426,7 @@ export function evaluatePublisherGate({
     status: blockers.length > 0 ? 'BLOCKED' : 'READY',
     checked_plugins: checkedPlugins,
     new_releases: newReleases,
+    ...(deferredInitialPlugins.length > 0 ? { deferred_initial_plugins: deferredInitialPlugins } : {}),
     blockers,
     unverified_rollback_entries: baselineAudit.unverified_rollback_entries,
   };

@@ -28,7 +28,7 @@ import {
   evaluatePublisherGate,
 } from './publisher-gate.mjs';
 import { applyReleasePlanTransaction } from './tx-sync.mjs';
-import { buildReleasePlan } from './version-planner.mjs';
+import { buildReleasePlan, computePlanSha256 } from './version-planner.mjs';
 
 function makeSignedDesktopRelease({
   version = '0.3.0',
@@ -534,3 +534,226 @@ test('baseline rollback audit blocks beta-as-stable forgery and flags missing de
   assert.equal(cleanAudit.blockers.length, 0);
   assert.equal(cleanAudit.unverified_rollback_entries.length, 0);
 });
+
+test('Stage 4B: publisher-gate defers unplanned/deferred brand-new initial plugins while keeping contract audits and planned/published releases fail-closed', async (t) => {
+  const ws = createSyntheticWorkspace(t, { includeCurated: false, botVersion: '0.3.7' });
+  const inv0 = loadWorkspaceInventory(ws.root);
+  const trustedKeyId = inv0.trustedPublisherKeyIds[0];
+
+  // Build published live v2 index + Stage 4B market/release-state.json for existing plugins only.
+  const v2Index = {
+    schema_version: 2,
+    version: 2,
+    host_releases: DESKTOP_020_POLICY.host_releases,
+    packages: inv0.officialPlugins.map((p) => (
+      p.id === 'agistack.bot'
+        ? {
+          id: p.id,
+          version: '0.3.7',
+          versions: [
+            { version: '0.3.7', sha256: '2a4eabf7e134401f3ff80898c4f19be7d660079aef7596554a48268c31c0676d', contracts: { schema_version: p.schemaVersion, host_api: p.hostApiRange, service_contracts: { bot: '^2.0.0' } } },
+            { version: '0.3.6', sha256: 'be20cdb893be31779befeb4d0e853ea1cee8e7395c8e7218e013be6df5c5efd5', contracts: { schema_version: p.schemaVersion, host_api: p.hostApiRange, service_contracts: { bot: '^2.0.0' } } },
+          ],
+        }
+        : {
+          id: p.id,
+          version: p.version,
+          versions: [{
+            version: p.version,
+            contracts: {
+              schema_version: p.schemaVersion,
+              host_api: p.hostApiRange,
+              service_contracts: p.serviceContracts,
+              service_fingerprints: p.serviceNames.length > 0
+                ? Object.fromEntries(p.serviceNames.map((s) => [s, p.contractFingerprint]))
+                : {},
+              required_capabilities: p.requiredCapabilities,
+            },
+          }],
+        }
+    )),
+  };
+  const releaseState = {
+    schema_version: 1,
+    trusted_publisher_key_id: trustedKeyId,
+    packages: Object.fromEntries(inv0.officialPlugins.map((p) => {
+      const ver = p.id === 'agistack.bot' ? '0.3.7' : p.version;
+      return [p.id, {
+        kind: 'official',
+        latest_stable_version: ver,
+        latest_prerelease_version: null,
+        signer_key_id: trustedKeyId,
+        release_tag: `${p.id}@${ver}`,
+        archive_sha256: 'a'.repeat(64),
+      }];
+    })),
+  };
+  ws.write('market/release-state.json', `${JSON.stringify(releaseState, null, 2)}\n`);
+
+  // Add a brand-new unpublished plugin requiring an unreleased host service (`host.service.opensky`).
+  ws.write('plugins/agistack.opensky/agistack-plugin.toml', `schema_version = "2.1"
+id = "agistack.opensky"
+name = "Opensky"
+version = "0.1.0"
+
+[compatibility]
+host_api = "^0.2.0"
+
+[runtime]
+kind = "wasm_module"
+entry = "backend/plugin.wasm"
+
+[permissions]
+required = ["event:request:host.service.opensky"]
+`);
+  ws.write('plugins/agistack.opensky/backend/Cargo.toml', `[package]
+name = "agistack-opensky-plugin"
+version = "0.1.0"
+edition = "2021"
+`);
+
+  const invWithNew = loadWorkspaceInventory(ws.root);
+  const oldClient = makeSignedDesktopRelease({ version: '0.3.0', serviceContracts: { bot: ['2.0.0', '2.1.0'] } });
+
+  // 1) Unplanned initial plugin (not in v2Index, not in releaseState, no releasePlan) -> READY & deferred.
+  const gateUnplanned = evaluatePublisherGate({
+    inventory: invWithNew,
+    v2Index,
+    policy: DESKTOP_020_POLICY,
+    clientReleases: [oldClient.release],
+    trustedClientKeys: oldClient.trustedKeys,
+    releaseState,
+  });
+  assert.equal(gateUnplanned.status, 'READY', JSON.stringify(gateUnplanned.blockers));
+  assert.deepEqual(gateUnplanned.new_releases, []);
+  assert.deepEqual(gateUnplanned.deferred_initial_plugins, ['agistack.opensky@0.1.0']);
+
+  // 1b) CLI publisher-gate auto-loads market/release-state.json and succeeds without requiring Desktop 0.4.0.
+  const v2Path = path.join(ws.root, 'live-v2.json');
+  const policyPath = path.join(ws.root, 'policy.json');
+  const releasesPath = path.join(ws.root, 'client-releases.json');
+  const keysPath = path.join(ws.root, 'trusted-client-keys.json');
+  fs.writeFileSync(v2Path, JSON.stringify(v2Index, null, 2));
+  fs.writeFileSync(policyPath, JSON.stringify(DESKTOP_020_POLICY, null, 2));
+  fs.writeFileSync(releasesPath, JSON.stringify([oldClient.release], null, 2));
+  fs.writeFileSync(keysPath, JSON.stringify(oldClient.trustedKeys, null, 2));
+  let cliOut = '';
+  const origWrite = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk) => { cliOut += String(chunk); return true; };
+  let cliCode;
+  try {
+    cliCode = await runCli([
+      'publisher-gate',
+      '--root', ws.root,
+      '--v2-index', v2Path,
+      '--policy', policyPath,
+      '--client-releases', releasesPath,
+      '--trusted-client-keys', keysPath,
+    ]);
+  } finally {
+    process.stdout.write = origWrite;
+  }
+  assert.equal(cliCode, 0, cliOut);
+  assert.deepEqual(JSON.parse(cliOut).deferred_initial_plugins, ['agistack.opensky@0.1.0']);
+
+  // 2) Planned release (action = "publish") BEFORE supporting client ships -> MUST FAIL CLOSED!
+  const makeSignedPlan = (items) => {
+    const body = { consumed_changesets: [], deferred_changesets: [], items, blockers: [] };
+    const planSha = computePlanSha256(body);
+    return { schema_version: 1, plan_id: `plan-${planSha.slice(0, 12)}`, plan_sha256: planSha, ...body };
+  };
+  const plannedPublish = makeSignedPlan([
+    { plugin_id: 'agistack.opensky', origin: 'official', action: 'publish', from_version: null, to_version: '0.1.0' },
+  ]);
+  const gatePlanned = evaluatePublisherGate({
+    inventory: invWithNew,
+    v2Index,
+    policy: DESKTOP_020_POLICY,
+    clientReleases: [oldClient.release],
+    trustedClientKeys: oldClient.trustedKeys,
+    releaseState,
+    releasePlan: plannedPublish,
+  });
+  assert.equal(gatePlanned.status, 'BLOCKED');
+  assert.ok(gatePlanned.blockers.some((b) => b.plugin_id === 'agistack.opensky' && b.code === 'BLOCK_CLIENT_CONTRACT_UNSATISFIED'));
+
+  // 3) Plan with action = "deferred_waiting_for_client" -> READY & deferred.
+  const plannedDeferred = makeSignedPlan([
+    { plugin_id: 'agistack.opensky', origin: 'official', action: 'deferred_waiting_for_client', from_version: null, to_version: null },
+  ]);
+  const gateDeferred = evaluatePublisherGate({
+    inventory: invWithNew,
+    v2Index,
+    policy: DESKTOP_020_POLICY,
+    clientReleases: [oldClient.release],
+    trustedClientKeys: oldClient.trustedKeys,
+    releaseState,
+    releasePlan: plannedDeferred,
+  });
+  assert.equal(gateDeferred.status, 'READY', JSON.stringify(gateDeferred.blockers));
+  assert.deepEqual(gateDeferred.deferred_initial_plugins, ['agistack.opensky@0.1.0']);
+
+  // 4) Tampered release plan MUST FAIL CLOSED (never skip Client-First gating).
+  const tamperedPlan = { ...plannedDeferred, plan_sha256: '0'.repeat(64) };
+  const gateTampered = evaluatePublisherGate({
+    inventory: invWithNew,
+    v2Index,
+    policy: DESKTOP_020_POLICY,
+    clientReleases: [oldClient.release],
+    trustedClientKeys: oldClient.trustedKeys,
+    releaseState,
+    releasePlan: tamperedPlan,
+  });
+  assert.equal(gateTampered.status, 'BLOCKED');
+  assert.ok(gateTampered.blockers.some((b) => b.code === 'PLAN_TAMPERED'));
+
+  // 5) Spoofing releaseState by omitting already-published agistack.bot while bumping it to 0.4.0 MUST FAIL CLOSED!
+  for (const rel of ['plugins/agistack.bot/agistack-plugin.toml', 'plugins/agistack.bot/backend/Cargo.toml']) {
+    const abs = path.join(ws.root, rel);
+    fs.writeFileSync(abs, fs.readFileSync(abs, 'utf8').replace('0.3.7', '0.4.0'));
+  }
+  const spoofedState = structuredClone(releaseState);
+  delete spoofedState.packages['agistack.bot'];
+  const invBotBumped = loadWorkspaceInventory(ws.root);
+  assert.equal(invBotBumped.byId.get('agistack.bot').version, '0.4.0');
+  const gateSpoof = evaluatePublisherGate({
+    inventory: invBotBumped,
+    v2Index,
+    policy: DESKTOP_020_POLICY,
+    clientReleases: [],
+    trustedClientKeys: {},
+    releaseState: spoofedState,
+  });
+  assert.equal(gateSpoof.status, 'BLOCKED');
+  assert.ok(gateSpoof.blockers.some((b) => b.plugin_id === 'agistack.bot'));
+
+  // 6) Unpublished brand-new plugin with undeclared runtime feature MUST STILL FAIL CLOSED!
+  ws.write('plugins/agistack.opensky/agistack-plugin.toml', `schema_version = "2.2"
+id = "agistack.opensky"
+name = "Opensky"
+version = "0.1.0"
+
+[compatibility]
+host_api = "^0.2.0"
+
+[runtime]
+kind = "wasm_module"
+activation = "on_tool"
+entry = "backend/plugin.wasm"
+
+[permissions]
+required = ["event:request:host.service.opensky"]
+`);
+  const invBadFeature = loadWorkspaceInventory(ws.root);
+  const gateBadFeature = evaluatePublisherGate({
+    inventory: invBadFeature,
+    v2Index,
+    policy: DESKTOP_020_POLICY,
+    clientReleases: [oldClient.release],
+    trustedClientKeys: oldClient.trustedKeys,
+    releaseState,
+  });
+  assert.equal(gateBadFeature.status, 'BLOCKED');
+  assert.ok(gateBadFeature.blockers.some((b) => b.plugin_id === 'agistack.opensky' && b.code === 'BLOCK_UNDECLARED_RUNTIME_FEATURE'));
+});
+

@@ -22,7 +22,7 @@ import {
   evaluatePublisherGate,
   fetchGithubDesktopReleases,
 } from './publisher-gate.mjs';
-import { buildReleaseStateFromLiveIndex } from './release-state.mjs';
+import { buildReleaseStateFromLiveIndex, loadReleaseState } from './release-state.mjs';
 import { parseToml } from './toml.mjs';
 import { applyReleasePlanTransaction } from './tx-sync.mjs';
 import { buildReleasePlan, formatPlanMarkdown } from './version-planner.mjs';
@@ -31,7 +31,7 @@ const USAGE = `Usage: node scripts/plugin-governance/cli.mjs <command> [options]
   inventory          [--root <dir>] [--json]
   deps               [--root <dir>] [--plugin <id>] [--base-ref <ref>] [--changed-files <a,b>] [--json]
   contract-audit     [--root <dir>] [--baseline <file>] [--policy <file>] [--json]
-  publisher-gate     [--root <dir>] --v2-index <file> [--policy <file>] [--client-releases <file>] [--trusted-client-keys <file>] [--desktop-release-repo <owner/repo>] [--json]
+  publisher-gate     [--root <dir>] --v2-index <file> [--policy <file>] [--release-state <file>] [--plan <file>] [--client-releases <file>] [--trusted-client-keys <file>] [--desktop-release-repo <owner/repo>] [--json]
   init-release-state [--root <dir>] --v2-index <file> [--v2-sig <file>] [--prev-state <file>] [--plan <file>] [--bootstrap] [--record-workspace-digests --source-sha <sha>] [--out <file>] [--skip-sig-verify]
   publish-dispatch   [--root <dir>] --v2-index <file> [--v2-sig <file>] [--require-v2-sig] [--release-state <file>] [--plan <file>] [--policy <file>] [--github-releases <file>] [--out <file>] [--github-output <file>]
   pr-gate            [--root <dir>] [--base-ref <ref>] [--pr-merge] [--changed-files <a,b>] [--mode strict|warn] [--policy <file>]
@@ -41,7 +41,7 @@ const USAGE = `Usage: node scripts/plugin-governance/cli.mjs <command> [options]
   apply-plan         [--root <dir>] --plan <file> [--dry-run] [--write]
   verify-plan        [--root <dir>] [--plan <file>] [--baseline <file>] [--allow-resume]
   publish-dry-run    [--root <dir>] [--plan <file>] [--baseline <file>] [--client-releases <file>] [--trusted-client-keys <file>]
-  (precheck/plan/verify-plan/publish-dry-run/pr-gate auto-load market/release-state.json if present; never touch live credentials or GitHub)`;
+  (precheck/plan/verify-plan/publish-dry-run/pr-gate/publisher-gate auto-load market/release-state.json if present; never touch live credentials or GitHub)`;
 
 function parseFlags(args) {
   const opts = {};
@@ -498,6 +498,18 @@ async function runPublisherGate(root, opts) {
   const trustedClientKeys = existsSync(keysPath)
     ? JSON.parse(readFileSync(keysPath, 'utf8'))
     : {};
+  const defaultStatePath = path.join(root, 'market/release-state.json');
+  const releaseState = typeof opts['release-state'] === 'string'
+    ? loadReleaseState(path.resolve(root, opts['release-state']))
+    : existsSync(defaultStatePath)
+      ? loadReleaseState(defaultStatePath)
+      : null;
+  const defaultPlanPath = path.join(root, 'market/release-plan.json');
+  const releasePlan = typeof opts.plan === 'string'
+    ? JSON.parse(readFileSync(path.resolve(root, opts.plan), 'utf8'))
+    : existsSync(defaultPlanPath)
+      ? JSON.parse(readFileSync(defaultPlanPath, 'utf8'))
+      : null;
   let clientReleases = [];
   const desktopReleaseRepo = typeof opts['desktop-release-repo'] === 'string'
     ? opts['desktop-release-repo']
@@ -517,6 +529,8 @@ async function runPublisherGate(root, opts) {
       policy,
       clientReleases,
       trustedClientKeys,
+      releaseState,
+      releasePlan,
     });
   } else {
     // Run offline contract/continuity/rollback checks first so deterministic local
@@ -528,6 +542,8 @@ async function runPublisherGate(root, opts) {
       policy,
       clientReleases: [],
       trustedClientKeys,
+      releaseState,
+      releasePlan,
     });
     const needsLiveClientFeed = offlineResult.blockers.some((b) => b.code === 'BLOCK_CLIENT_NOT_RELEASED');
     if (needsLiveClientFeed) {
@@ -538,6 +554,8 @@ async function runPublisherGate(root, opts) {
         policy,
         clientReleases,
         trustedClientKeys,
+        releaseState,
+        releasePlan,
       });
     } else {
       result = offlineResult;

@@ -175,6 +175,29 @@ impl Resources {
                 },
             )?;
         }
+        #[cfg(feature = "opensky")]
+        {
+            use agistack_opensky_plugin::{OpenskyFactory, OpenskyImageStore};
+            let attachments = (self.runtime_profile == "desktop")
+                .then(|| self.harness.attachments().cloned())
+                .flatten();
+            kernel.register_guest_adapter(agistack_opensky_plugin::manifest(), move || {
+                let mut opensky = OpenskyFactory::new();
+                if let Some(attachments) = attachments {
+                    let save: OpenskyImageStore = Arc::new(move |session, mime, bytes| {
+                        let filename = match mime {
+                            "image/jpeg" => "opensky-screenshot.jpg",
+                            _ => "opensky-screenshot.png",
+                        };
+                        attachments
+                            .save_bytes(session, filename, mime, bytes)
+                            .map(|meta| meta.id)
+                    });
+                    opensky = opensky.with_image_store(Some(save));
+                }
+                Arc::new(opensky)
+            })?;
+        }
         #[cfg(feature = "bot")]
         kernel.register_guest_adapter_with_contracts(
             agistack_bot::manifest(),

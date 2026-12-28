@@ -589,6 +589,7 @@ dependencies = [
  "agistack-mcp-plugin",
  "agistack-memory-graph-contracts",
  "agistack-memory-graph-plugin",
+ "agistack-opensky-plugin",
  "agistack-orchestration-contracts",
  "agistack-orchestration-plugin",
  "agistack-plan-todo",
@@ -922,6 +923,42 @@ dependencies = [
  "serde",
  "serde_json",
  "ts-rs",
+]
+
+[[package]]
+name = "agistack-opensky-contracts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "ts-rs",
+]
+
+[[package]]
+name = "agistack-opensky-plugin"
+version = "0.1.0"
+dependencies = [
+ "agistack-agent-runtime-contracts",
+ "agistack-core",
+ "agistack-desktop-control",
+ "agistack-llm",
+ "agistack-llm-router-contracts",
+ "agistack-opensky-contracts",
+ "agistack-plugin-sdk",
+ "agistack-runtime",
+ "agistack-skills-rules-contracts",
+ "async-trait",
+ "base64 0.22.1",
+ "futures",
+ "getrandom 0.2.17",
+ "image",
+ "jsonschema",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "toml",
+ "uuid",
 ]
 
 [[package]]
@@ -1308,17 +1345,25 @@ dependencies = [
 name = "agistack-snapshots"
 version = "0.2.0"
 dependencies = [
+ "agistack-adapters-cua",
+ "agistack-adapters-mem",
+ "agistack-agent-runtime",
+ "agistack-agent-runtime-contracts",
  "agistack-api",
  "agistack-core",
  "agistack-deliverables",
  "agistack-deliverables-contracts",
+ "agistack-desktop-control",
  "agistack-dev-workspace",
+ "agistack-dev-workspace-contracts",
  "agistack-guest-adapters",
  "agistack-harness",
  "agistack-llm",
  "agistack-lsp-plugin",
  "agistack-mcp",
  "agistack-mcp-plugin",
+ "agistack-opensky-contracts",
+ "agistack-opensky-plugin",
  "agistack-orchestration-contracts",
  "agistack-orchestration-plugin",
  "agistack-plan-todo",
