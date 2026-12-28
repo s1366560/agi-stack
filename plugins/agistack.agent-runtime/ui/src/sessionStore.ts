@@ -488,7 +488,7 @@ export function createSessionStore(trackGlobalEpoch = false) {
         ...s.sessionStatusById,
         [sessionId]: deriveSessionStatus({
           approvals: reconciled.approvalsBySession[sessionId],
-          snapshot: nextSnap,
+          snapshot: authoritativeSnapshot(nextSnap, mergedEvents, nextHasMore),
           streaming: nextStreaming[sessionId],
           error: nextErrors[sessionId],
         }),
@@ -693,19 +693,21 @@ export function createSessionStore(trackGlobalEpoch = false) {
         set((s) => {
           const sid = wireFrame.session_id;
           if (s.snapshotsBySession[sid]?.event_count > wireFrame.snapshot.event_count) return s;
+          const sidEvents = s.eventsBySession[sid] ?? [];
+          const hasMore = Boolean(s.hasMoreEventsBySession[sid]);
           const reconciled = reconcileSnapshotApprovals(
             s.approvalsBySession,
             s.resolvingApprovalsBySession,
             sid,
             wireFrame.snapshot,
-            s.eventsBySession[sid] ?? [],
-            Boolean(s.hasMoreEventsBySession[sid]),
+            sidEvents,
+            hasMore,
           );
           const nextStatuses = {
             ...s.sessionStatusById,
             [sid]: deriveSessionStatus({
               approvals: reconciled.approvalsBySession[sid],
-              snapshot: wireFrame.snapshot,
+              snapshot: authoritativeSnapshot(wireFrame.snapshot, sidEvents, hasMore),
               streaming: s.streamingBySession[sid],
               error: s.errorsBySession[sid],
             }),

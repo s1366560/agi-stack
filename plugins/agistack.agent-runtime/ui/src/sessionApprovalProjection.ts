@@ -142,21 +142,29 @@ export function applySessionApprovals(
 export function pruneResolvingForSessionEvent(
   curResolving: Record<string, ResolvingApproval> | undefined,
   event: SessionEventDto,
+  events: readonly SessionEventDto[] = [],
 ): Record<string, ResolvingApproval> | undefined {
   if (!curResolving) return undefined;
-  const evType = event.event_type;
-  if (
-    evType === 'user_message' ||
-    evType === 'assistant_message' ||
-    isTerminalTurnEndEvent(event)
-  ) {
-    return undefined;
-  }
   const settledCallId = extractSettledApprovalCallId(event);
-  if (settledCallId && settledCallId in curResolving) {
+  if (
+    settledCallId &&
+    settledCallId in curResolving &&
+    (events.length === 0 || isApprovalSettledInEvents(events, settledCallId))
+  ) {
     const next = { ...curResolving };
     delete next[settledCallId];
     return Object.keys(next).length > 0 ? next : undefined;
+  }
+  const isLatestEvent = events.length === 0 || event.seq >= events[events.length - 1].seq;
+  const evType = event.event_type;
+  if (
+    isLatestEvent &&
+    settledCallId === null &&
+    (evType === 'user_message' ||
+      evType === 'assistant_message' ||
+      isTerminalTurnEndEvent(event))
+  ) {
+    return undefined;
   }
   return curResolving;
 }
@@ -231,13 +239,16 @@ export function pruneApprovalsForSessionEvent(
 ): PendingApprovalDto[] | undefined {
   if (!curApprovals || curApprovals.length === 0) return curApprovals;
   const settledCallId = extractSettledApprovalCallId(event);
-  if (settledCallId) {
+  if (settledCallId && isApprovalSettledInEvents(events, settledCallId)) {
     const filtered = curApprovals.filter((ap) => ap.call_id !== settledCallId);
     return filtered.length === curApprovals.length ? curApprovals : filtered;
   }
   if (isTerminalTurnEndEvent(event)) {
+    const isLatestEvent = events.length === 0 || event.seq >= events[events.length - 1].seq;
     const endTurn = eventTurnNumber(event);
     const filtered = curApprovals.filter((ap) => {
+      if (isApprovalSettledInEvents(events, ap.call_id)) return false;
+      if (!isLatestEvent) return true;
       if (endTurn <= 0) return false;
       for (let i = events.length - 1; i >= 0; i -= 1) {
         const ev = events[i];
@@ -297,7 +308,7 @@ export function reconcileEventApprovals(
     resolvingApprovalsBySession: applySessionResolving(
       resolvingBySession,
       sessionId,
-      pruneResolvingForSessionEvent(resolvingBySession[sessionId], event),
+      pruneResolvingForSessionEvent(resolvingBySession[sessionId], event, events),
     ),
   };
 }

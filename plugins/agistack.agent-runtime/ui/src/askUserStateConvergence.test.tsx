@@ -574,5 +574,71 @@ describe('ask_user pure UI display-state convergence across dual orderings and t
 
     expect(client.getState().approvalsBySession[sid]?.map((a) => a.call_id)).toEqual(['call_0']);
     expect(client.getState().sessionStatusById[sid]).toBe('awaiting_approval');
+
+    // Codex P2 5069475764: an older, previously uncached Turn-1 tool_result reusing call_0
+    // arriving via out-of-order WS replay MUST NOT prune Turn-2's live approval or resolving state.
+    const sidReplay = 'sess-replayed-call-0';
+    const replayApproval: PendingApprovalDto = { ...turn2Approval, session_id: sidReplay };
+    client.getState().hydrateSession(
+      sidReplay,
+      [
+        { seq: 4, timestamp_ms: 20, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 2 } } },
+        { seq: 5, timestamp_ms: 21, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 2, step: 1, call_id: 'call_0', name: 'bash', raw_arguments: '{"command":"ls"}' } } },
+      ],
+      { ...snap, session_id: sidReplay },
+    );
+    client.getState().setApprovals(sidReplay, [replayApproval]);
+    client.getState().ingestWireFrame({
+      wire: 'session_event',
+      session_id: sidReplay,
+      event: {
+        seq: 2,
+        timestamp_ms: 12,
+        event_type: 'tool_result',
+        text: 'old Turn-1 ok',
+        payload: { type: 'tool_result', data: { turn: 1, step: 1, call_id: 'call_0', is_error: false, content: [{ kind: 'text', text: 'old Turn-1 ok' }] } },
+      },
+    });
+    expect(client.getState().approvalsBySession[sidReplay]?.map((a) => a.call_id)).toEqual(['call_0']);
+
+    // Same replay must not prematurely clear active Turn-2 resolving state either.
+    client.getState().markApprovalResolving(sidReplay, 'call_0', 'bash', 'approve_once');
+    client.getState().ingestWireFrame({
+      wire: 'session_event',
+      session_id: sidReplay,
+      event: {
+        seq: 3,
+        timestamp_ms: 13,
+        event_type: 'turn_end',
+        text: null,
+        payload: { type: 'turn_end', data: { turn: 1, reason: 'completed' } },
+      },
+    });
+    expect(client.getState().resolvingApprovalsBySession[sidReplay]?.['call_0']).toBeDefined();
+
+    // Lagging projection behind completed live events must not revert sessionStatusById.
+    const sidLag = 'sess-lagging-projection';
+    client.getState().ingestWireFrame({
+      wire: 'session_event',
+      session_id: sidLag,
+      event: { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+    });
+    client.getState().ingestWireFrame({
+      wire: 'session_event',
+      session_id: sidLag,
+      event: { seq: 1, timestamp_ms: 11, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'completed' } } },
+    });
+    client.getState().ingestWireFrame({
+      wire: 'projection',
+      session_id: sidLag,
+      snapshot: makeSnapshot({
+        session_id: sidLag,
+        event_count: 1,
+        current_turn: 1,
+        pending_hitl_calls: ['ask-stale'],
+        last_turn_end_reason: 'awaiting_human',
+      }),
+    });
+    expect(client.getState().sessionStatusById[sidLag]).toBe('idle');
   });
 });
