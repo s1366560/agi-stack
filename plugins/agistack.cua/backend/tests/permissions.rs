@@ -20,6 +20,14 @@ async fn request(
     body: Value,
 ) -> (u16, Value) {
     let method = if body.is_null() { "GET" } else { "POST" };
+    let (path, query) =
+        path.split_once("?session_id=")
+            .map_or((path, Default::default()), |(path, id)| {
+                (
+                    path,
+                    std::collections::BTreeMap::from([("session_id".into(), id.into())]),
+                )
+            });
     let route = kernel
         .routes()
         .match_route(PLUGIN_ID, method, path)
@@ -37,7 +45,7 @@ async fn request(
         relative_path: path.into(),
         full_path: format!("/api/v1/p/{PLUGIN_ID}{path}"),
         path_params: Default::default(),
-        query: Default::default(),
+        query,
         headers: Default::default(),
         body: serde_json::to_vec(&body).unwrap(),
         principal,
@@ -539,5 +547,61 @@ async fn catalog_is_local_read_only_and_rechecks_identity_before_consent() {
         403
     );
     assert!(provider.dispatched_methods().is_empty());
+    kernel.dispose().await;
+}
+
+#[tokio::test]
+async fn desktop_owner_sees_only_the_selected_sessions_input_and_revoking_releases_it() {
+    let (kernel, provider) = with_mock("desktop").await;
+    owner(
+        &kernel,
+        DECISION,
+        json!({"id":NOTES,"decision":"always_allow"}),
+    )
+    .await;
+    let handle = invoke(&kernel, "getApp", json!({"selector":NOTES}))
+        .await
+        .unwrap()["output"]["appHandle"]
+        .clone();
+    invoke(&kernel, "getCapabilities", json!({})).await.unwrap();
+    invoke(
+        &kernel,
+        "sendKeyEvent",
+        json!({"appHandle":handle,"windowId":"win-1","key":"Shift","direction":"down"}),
+    )
+    .await
+    .unwrap();
+    let input =
+        owner(&kernel, "/status?session_id=permissions", Value::Null).await["input"].clone();
+    assert_eq!(input["held"], 1);
+    assert_eq!(input["method"], "sendKeyEvent");
+    assert!(!input.to_string().contains("Shift"));
+    assert!(owner(&kernel, "/status?session_id=other", Value::Null)
+        .await
+        .get("input")
+        .is_none());
+    assert!(owner(&kernel, "/status", Value::Null)
+        .await
+        .get("input")
+        .is_none());
+    let (_, remote) = request(
+        &kernel,
+        PrincipalContext::anonymous("default"),
+        "/status?session_id=permissions",
+        Value::Null,
+    )
+    .await;
+    assert!(remote.get("input").is_none());
+    owner(&kernel, "/access/revoke", json!({"id":NOTES})).await;
+    assert_eq!(
+        provider.dispatched_methods().last().unwrap(),
+        "releaseHeldInputs"
+    );
+    assert!(
+        owner(&kernel, "/status?session_id=permissions", Value::Null)
+            .await
+            .get("input")
+            .is_none()
+    );
     kernel.dispose().await;
 }

@@ -77,3 +77,18 @@
 .cua-app-picker button { justify-content: flex-start; flex-wrap: wrap; text-align: start; }
 .cua-app-picker code, .cua-decision-editor code { overflow-wrap: anywhere; }
 .cua-decision-actions + .cua-decision-actions, .cua-decision-editor [role="group"] { margin-top: 10px; }
+
+.cua-last-input {
+  display: grid;
+  gap: 7px;
+  padding: 12px;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-subcard);
+  font-variant-numeric: tabular-nums;
+}
+.cua-live-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.cua-live-heading .pill { margin-inline-start: auto; }
+.cua-last-input [role=alert] { color: var(--danger-text); }

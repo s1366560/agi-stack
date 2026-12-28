@@ -1,0 +1,176 @@
+# Desktop Computer Use
+
+Use the built-in `agistack.cua` plugin with the matching host and native helper.
+Rebuild both and the standalone MCP server after upgrading to `AgiStackComputerUseIPC-4`.
+A version mismatch fails during initialization. The helper runs over private
+stdio in the signed-in user's session.
+
+## Getting started
+
+Run `make plugin-local PLUGIN=agistack.cua` followed by
+`make dev-desktop LOCAL_MARKET=1 CUA=1`. Install the local package and grant
+the intended running application in Computer Use settings. For use with an
+existing host, `make cua-helper` builds the helper for this OS. Set `helper_bin`
+to the absolute executable path. Check `await cua.getCapabilities()` after
+permission changes. A supported method may still be unavailable on a particular
+control. The native helper verifies the application, window and control again
+before acting.
+
+| Platform | Target and observations | Supported input examples |
+| --- | --- | --- |
+| [macOS 14+](../apps/cua-helper/macos/README.md) | Running app with the exact bundle ID. Accessibility for AX, Screen Recording for window capture and Vision OCR. | AX actions and text, public CGEvent delivery to a verified process with a single eligible window. The app decides how to route events. |
+| [Linux](../apps/cua-helper/linux/README.md) | Running process on the AT-SPI bus. XComposite capture requires a verified local X11 or XWayland window. | AT-SPI text and actions, XSendEvent to a matching window. Native Wayland retains AT-SPI actions only. |
+| [Windows](../apps/cua-helper/windows/README.md) | Process and start time in the current desktop session. Windows Graphics Capture for permitted windows. | UI Automation and window messages to a validated HWND. Some apps ignore messages or depend on physical modifier state. |
+
+Linux and Windows require a new grant when the target restarts. Background
+actions reuse the application's existing grant. The helpers never fall back
+to global input or activate a window to make an action work. A menu or window
+restoration can change focus through the application or OS. Use an advertised
+`AccessKey` only with its exact element and an entry from `row.accessKeys`.
+
+## Background mouse and keyboard
+
+Check `(await cua.getCapabilities()).methods` for `getInputCapabilities`
+before using the extension on an older helper. Ask the exact window about
+support, including limitations. A true flag means the helper can attempt
+delivery. A native application may ignore synthetic events. After dispatch,
+read back a visible result before deciding on any further action.
+
+```js
+const app = await cua.getApp('authorized-id');
+const matches = (await app.getWindows()).filter(w => w.title === 'Test');
+if (matches.length !== 1) return { matches: matches.length };
+const [win] = matches;
+const caps = await win.getInputCapabilities();
+if (!caps.screenshot || !caps.pointer.move || caps.coordinateSpace !== 'screenshot') {
+  return caps.limitations;
+}
+const image = await win.getScreenshot();
+const center = [Math.floor(image.width / 2), Math.floor(image.height / 2)];
+return await win.mouseMove(center);
+```
+
+Prefer an exact element from a fresh snapshot. For coordinates take a full
+window screenshot first. The origin is the top left of the returned image.
+Use pixels or `{relative:true}` with coordinates from 0 to 999. Refresh
+after each gesture, layout change or 30 seconds. A crop cannot arm input.
+When `overlay` is supported the native cursor marker lets clicks pass through.
+The action receipt can include `virtualCursor`, `overlayVisible` and
+`systemPointerMoved`. The Live panel shows the most recent receipt and
+held count for the selected session without exposing text or key names.
+
+| Intent | Examples on a compatible window |
+| --- | --- |
+| Control or point | `win.click(elementId)`, `win.mouseMove([50,60])` |
+| Mouse buttons | `win.click([50,60], {mouseButton:"middle"})`, `win.click([50,60], {clickCount:2})` |
+| Scroll or drag | `win.scroll({x:50,y:60,deltaLinesY:1})`, `win.drag([50,60],[120,90])` |
+| Mouse hold after moving | `win.toggleMouse("left","down")` then `win.toggleMouse("left","up")` |
+| Text or shortcut | `win.typeText("中文")`, `win.pressKey("a",["control"])` |
+| Key hold | `win.sendKeyEvent("Shift","down")` then `win.sendKeyEvent("Shift","up")` |
+
+Await each call. Pair holds with a release in a `finally` block on the same
+window. For an interrupted session use `cua_reset` or **Reset session input**
+in Computer Use Live. This releases holds and clears the session's handles.
+Pause automation to
+stop new writes and drain held inputs. A failed or unconfirmed release
+requires checking the target before continuing. The public APIs cannot
+guarantee that a closed or unresponsive app processes a release.
+
+### Implementation references
+
+The [Cua project](https://github.com/trycua/cua) demonstrates separating the
+agent loop from native computer control. [pywinauto](https://github.com/pywinauto/pywinauto)
+documents the practical differences between Win32 messages and UI Automation.
+For X11, [xdotool](https://github.com/jordansissel/xdotool) describes the
+limitations of window-directed synthetic events and
+[python-xlib](https://github.com/python-xlib/python-xlib) illustrates window
+and extension handling. These projects are design references. The bundled
+helpers use platform APIs directly. In particular the Linux helper requires
+X-Resource ownership checks and never routes events through XTest.
+
+## Observe, act once, verify
+
+Desktop exposes `cua_run_code`, `cua_get_api_reference`, `cua_reset` and the
+low-level `cua` tool. Standalone MCP exposes the first three. Each QuickJS
+program starts fresh. Use top-level await and return only the evidence needed.
+This example targets a disposable editor with a known window and unique field.
+Replace the two target strings with the selected application's exact values.
+
+```js
+const app = await cua.getApp('authorized-id');
+const windows = (await app.getWindows()).filter(w => w.title === 'Test');
+if (windows.length !== 1) return { windows: windows.length };
+const [win] = windows;
+const target = { title: 'Message', canSetValue: true };
+const before = await win.waitForElement(target);
+if (before.status !== 'matched') return before;
+const receipt = await win.setValue(before.element.elementId, '中文 café');
+const after = await win.waitForElement({ ...target, value: '中文 café' }, { timeoutMs: 2000 });
+return { receipt, status: after.status };
+```
+
+- `getSnapshot()` returns the latest `snapshotId`, `tree`, `elements` and
+  `truncated`. The defaults are 150 controls and depth 12, capped at 500 and
+  30. A new read replaces previous IDs on that app handle. For a subtree,
+  pass `{rootElementId}` from the latest read when `caps.rootElementId` is true.
+- `getSnapshot({showDiff:true})` compares the previous complete structured
+  observation in this session with the same handle, window and limits.
+  Structural paths and roles determine which slots changed. Updated and
+  added rows carry fresh IDs. Removed slots carry only path and role.
+  A reordered list can change many slots. Re-read before using an unchanged
+  control. A subtree, missing baseline or clipped data prevents comparison and
+  returns the full observation. Do not combine a subtree with a diff.
+- `waitForElement` compares every supplied field exactly. It polls reads
+  for up to 2 seconds by default, configurable from 1 to 10,000 ms. A unique
+  match supplies an element and snapshot ID. Ambiguous or incomplete evidence
+  returns immediately. Timeout means no match was confirmed. Each poll
+  rechecks authorization and the automation pause. It never repeats input.
+- `dispatched` reports native delivery. An `effect` of `matched`, `unchanged`
+  or `unverified` describes the observed property. The agent still needs to
+  verify the requested outcome. If delivery is uncertain, observe the app in
+  a new call before deciding how to proceed. Never replay a submission on
+  timeout alone.
+
+## Pixels and context
+
+When text is missing from accessibility data, use `await win.getText()` on
+macOS. Local Vision recognition has language correction disabled. Each line
+has text, confidence and bounds in full screenshot pixels from the top left.
+The response includes the full raster size and a truncation flag. Check
+ambiguous identifiers independently. OCR produces no actionable IDs.
+
+For a crop, supply `{region:{x:10,y:10,width:100,height:40}}` to `getText`
+or `getScreenshot` within the window raster. Inspect a screenshot to send it
+as an image. Only a fresh full window screenshot can provide the single-use
+pixel mapping. The helper masks known secure fields or rejects capture. Other
+sensitive content can remain visible in a window or its accessibility data.
+
+On Desktop, omit an already examined screenshot from later model requests by
+passing the following arguments to `cua_run_code`.
+
+```json
+{"code":"return null","screenshotHistory":{"release":["attachment-id"]}}
+```
+
+Use `restore` to revisit an available screenshot. Supply at most 64 distinct
+IDs across both arrays. Only successful calls affect earlier CUA images in
+the same session and provider. Fresh captures, user uploads and the original
+transcript are preserved. The operation cannot restore images permanently
+offloaded by compaction. Without a decision, history keeps its usual behavior.
+
+## Verification
+
+- Run `make test-cua-linux` for the isolated AT-SPI application and packaged
+  helper through MCP. Run `make test-cua-windows` on an interactive Windows
+  machine to build and exercise the WPF fixture.
+- Run `make test-cua-macos` with Accessibility and Screen Recording granted.
+  Run `make test-cua-apps` for the temporary Chrome, Finder and TextEdit tasks.
+- Run `cargo test -p agistack-adapters-cua compiled_large_snapshot_projection_benchmark -- --nocapture`
+  for a compiled comparison of unchanged 500-element observations.
+- Live model runs are optional and billed. The [setup guide](../README.md#desktop-computer-use)
+  describes what leaves the machine. Compare matched sets of 30 independently
+  verified tasks with the same model and scenario mix. Record success, duplicate
+  or out-of-scope writes, elapsed time, image sends, cache hits and misses, and
+  total input tokens. Track the targets of at least 90% task success, zero
+  duplicate or out-of-scope writes, 60% fewer image sends and 30% fewer input
+  tokens separately. Offline transport tests cannot establish these results.

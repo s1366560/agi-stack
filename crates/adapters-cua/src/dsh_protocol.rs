@@ -12,6 +12,7 @@ pub const DEFAULT_MAX_CLICK_HOLD_MS: u64 = 5_000;
 /// Canonical DSH Computer Use operation methods.
 pub const DSH_CUA_METHODS: &[&str] = &[
     "getCapabilities",
+    "getInputCapabilities",
     "listApps",
     "findApps",
     "getApp",
@@ -21,6 +22,8 @@ pub const DSH_CUA_METHODS: &[&str] = &[
     "show",
     "getState",
     "screenshot",
+    "getText",
+    "waitForElement",
     "listActions",
     "getActionSchema",
     "performAction",
@@ -57,9 +60,12 @@ pub fn method_is_mutating(method: &str) -> bool {
         "getCapabilities"
             | "listApps"
             | "findApps"
+            | "getInputCapabilities"
             | "listWindows"
             | "getState"
             | "screenshot"
+            | "getText"
+            | "waitForElement"
             | "listActions"
             | "getActionSchema"
             | "getHeldInputs"
@@ -186,6 +192,7 @@ pub fn validate_dsh_request(
         ));
     }
     validate_method_parameters(req)?;
+    crate::window_input::validate(req)?;
 
     if let Some(use_sys) = params.get("useSystemInput") {
         let Some(flag) = use_sys.as_bool() else {
@@ -328,6 +335,7 @@ fn validate_method_parameters(req: &DshCuaRequest) -> Result<(), DshCuaError> {
         "appHandle",
         "windowId",
         "snapshotId",
+        "rootElementId",
         "elementId",
         "action",
         "key",
@@ -341,7 +349,56 @@ fn validate_method_parameters(req: &DshCuaRequest) -> Result<(), DshCuaError> {
             return Err(invalid(&format!("{key} must not be blank")));
         }
     }
+    if (has("match") || has("timeoutMs")) && req.method != "waitForElement" {
+        return Err(invalid("cannot use wait options"));
+    }
+    if ["timeoutMs", "maxElements", "maxDepth"]
+        .iter()
+        .any(|key| has(key) && !req.params[key].is_u64())
+    {
+        return Err(invalid("requires whole numeric limits"));
+    }
+    if req.method == "getText"
+        && req.params.as_object().is_some_and(|obj| {
+            obj.keys()
+                .any(|key| !matches!(key.as_str(), "windowId" | "appHandle" | "region"))
+        })
+    {
+        return Err(invalid("unexpected OCR option"));
+    }
+    if has("region") && !matches!(req.method.as_str(), "getText" | "screenshot") {
+        return Err(invalid("cannot use a capture region"));
+    }
+    if has("rootElementId")
+        && (req.method != "getState"
+            || !has("windowId")
+            || !has("snapshotId")
+            || has("elementId")
+            || req.params["showDiff"] == true)
+    {
+        return Err(invalid(
+            "subtree reads require a window, snapshot and rootElementId without showDiff",
+        ));
+    }
+    if req.method == "waitForElement"
+        && req.params.as_object().is_some_and(|obj| {
+            obj.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "appHandle" | "windowId" | "match" | "timeoutMs" | "maxDepth" | "maxElements"
+                )
+            })
+        })
+    {
+        return Err(invalid("unexpected wait option"));
+    }
     let required: &[&str] = match req.method.as_str() {
+        "getText" | "getInputCapabilities" => &["appHandle", "windowId"],
+        "waitForElement" => &["appHandle", "windowId", "match"],
+        "screenshot" if has("region") => &["appHandle", "windowId"],
+        "scroll" if has("elementId") && (has("x") || has("y") || has("relative")) => {
+            return Err(invalid("cannot mix element and coordinate scroll"))
+        }
         "invoke" | "listActions" => &["elementId"],
         "getActionSchema" => &["action"],
         "performAction" => &["elementId", "action"],
@@ -395,7 +452,7 @@ fn parameter_schema(system_input_blocked: bool, max_click_hold_ms: u64) -> Value
         "key": { "type": "string" },
         "modifiers": { "type": "array", "items": { "type": "string" } },
         "direction": { "type": "string", "enum": ["down", "up"] },
-        "action": { "type": "string", "description": "On macOS performAction supports AXSelect only, for Finder list items with canSelect=true." },
+        "action": { "type": "string", "description": "Use an action advertised for this element. On macOS use AXSelect for a selectable Finder item or AXShowMenu for canShowMenu. AccessKey requires an exact advertised shortcut." },
         "argument": {},
         "maxElements": { "type": "integer", "minimum": 1 },
         "maxDepth": { "type": "integer", "minimum": 1 },
@@ -406,6 +463,27 @@ fn parameter_schema(system_input_blocked: bool, max_click_hold_ms: u64) -> Value
         "suffix": { "type": "string" },
         "selectionType": { "type": "string", "enum": ["select", "before", "after"] }
     });
+    let observations = json!({
+        "match": {"type":"object","minProperties":1,"additionalProperties":false,
+            "description":"Exact equality on all supplied attributes of one window element.",
+            "properties":{
+                "role":{"type":"string","minLength":1},"title":{"type":"string"},"description":{"type":"string"},
+                "value":{"type":["string","number","boolean"]},"selected":{"type":"boolean"},
+                "canPress":{"type":"boolean"},"canSelect":{"type":"boolean"},"canSetValue":{"type":"boolean"}
+            }
+        },
+        "timeoutMs":{"type":"integer","minimum":1,"maximum":10000,"default":2000},
+        "rootElementId":{"type":"string","minLength":1,"description":"Subtree of the latest window getState, requires its snapshotId."},
+        "region":{"type":"object","required":["x","y","width","height"],"additionalProperties":false,
+            "properties":{
+                "x":{"type":"integer","minimum":0,"maximum":8191},"y":{"type":"integer","minimum":0,"maximum":8191},
+                "width":{"type":"integer","minimum":1,"maximum":8192},"height":{"type":"integer","minimum":1,"maximum":8192}
+            }
+        },
+    });
+    if let (Some(params), Value::Object(fields)) = (param_props.as_object_mut(), observations) {
+        params.extend(fields);
+    }
     if !system_input_blocked {
         param_props["useSystemInput"] = json!({
             "type": "boolean",
@@ -455,13 +533,21 @@ pub(crate) fn catalog_entries(plugin_id: &str, policy: DshValidationPolicy) -> V
         json!({
             "plugin_id": plugin_id,
             "name": TOOL_CUA_RUN_CODE,
-            "description": "Preferred desktop tool for vision and multi-step actions. Bundled macOS helper: background controls only, no activate or pressKey. Each call is fresh QuickJS without setTimeout or sleep. Example: const app = await cua.getApp(bundleId); const win = (await app.getWindows()).find(w => w.title === title); Use inspect(await win.getScreenshot()) for vision. On macOS await win.getElements() returns [{elementId, role, title?, description?, value?, canSetValue, canPress}]. Look up fresh IDs inside each JS program. Use win.setValue(elementId, value) directly for text without clicking. Use win.invoke(elementId) for pressable controls. In Finder list view use await win.selectItem(elementId) on a canSelect row, then re-read selected. Await every operation.",
+            "description": "Fresh QuickJS with no timers. Check await cua.getCapabilities() first. Use background controls. Query win.getInputCapabilities() when advertised before virtual input. Never activate or escalate automatically. Use await cua.getApp(exactId), require one matching window in await app.getWindows(), then await win.getSnapshot(). Use fresh element IDs with win.setValue or win.invoke. Verify via win.waitForElement(match) without replaying input. On macOS use win.selectItem for selectable Finder rows. If supported, read local OCR with win.getText() or inspect(await win.getScreenshot()). Await every operation.",
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "code": {
                         "type": "string",
-                        "description": "Async QuickJS with cua and inspect(...). No timers or setTimeout. Use const win = (await app.getWindows()).find(w => w.title === title); const fields = await win.getElements(); Use IDs from fields in this program."
+                        "description": "Async QuickJS using cua and inspect(...). No timers or setTimeout. Use fresh element IDs from this program. Check available methods with cua.getCapabilities()."
+                    },
+                    "screenshotHistory":{
+                        "type":"object","additionalProperties":false,"minProperties":1,
+                        "description":"After success, omit or restore earlier CUA screenshot attachmentIds in later model requests. Up to 64 distinct IDs total. Use code 'return null' for a history-only change.",
+                        "properties":{
+                            "release":{"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":512}},
+                            "restore":{"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":512}}
+                        }
                     },
                     "timeout_ms": {
                         "type": "integer",
@@ -480,7 +566,7 @@ pub(crate) fn catalog_entries(plugin_id: &str, policy: DshValidationPolicy) -> V
         json!({
             "plugin_id": plugin_id,
             "name": TOOL_CUA,
-            "description": "One low-level desktop operation. Bundled macOS helper: background controls only, no activate or pressKey. First getApp with params.selector, then listWindows with the returned appHandle. Use those exact appHandle and windowId values for screenshot or getState. Never guess IDs. Every window element operation needs appHandle, windowId, snapshotId and elementId together. For editable fields use setValue with those four IDs and value directly. For multiple operations prefer cua_run_code. Check getCapabilities for supported methods.",
+            "description": "One low-level desktop operation. Use background controls. Query win.getInputCapabilities() when advertised before virtual input. Never activate or escalate automatically. First getApp with params.selector, then listWindows with the returned appHandle. Use those exact appHandle and windowId values for screenshot or getState. Never guess IDs. Every window element operation needs appHandle, windowId, snapshotId and elementId together. For editable fields use setValue with those four IDs and value directly. For multiple operations prefer cua_run_code. Check getCapabilities for supported methods.",
             "input_schema": raw_tool_schema(policy),
             "read_only": false,
             "mutating": true,
@@ -515,80 +601,7 @@ pub(crate) fn catalog_entries(plugin_id: &str, policy: DshValidationPolicy) -> V
     ]
 }
 
-/// Generate the DSH-aligned API reference documentation shown to the model.
-pub fn api_reference_markdown(system_input_blocked: bool, max_click_hold_ms: u64) -> String {
-    let level1_line = if system_input_blocked {
-        "- Level 1 (System mouse/keyboard input): **DISABLED** by current policy (`useSystemInput` is not available)."
-    } else {
-        "- Level 1 (System mouse/keyboard input): If `caps.systemInput` is true, request it via `{ useSystemInput: true }` on `mouseMove`, `toggleMouse`, `click`, `drag`, `pressKey`, and `sendKeyEvent`."
-    };
-
-    format!(
-        r#"# Computer Use (`cua`) Object API Reference
-
-Use `cua_run_code` with top-level `await` and `inspect(...values)` to display selected text or screenshots. QuickJS has no timers or setTimeout. Observe again directly or in another call.
-
-```js
-const app = await cua.getApp(bundleId);
-const win = (await app.getWindows()).find(w => w.title === title);
-inspect(await win.getScreenshot());
-```
-
-First read `const caps = await cua.getCapabilities()`. Check `caps.methods` before calling a method. The available subset depends on the provider and OS permissions. The bundled macOS helper accepts only the exact bundle ID of a single running app and supports background accessibility operations only (no activate or pressKey). Secure fields are protected. System mouse and keyboard events are unavailable on this helper.
-
-On macOS, `await win.getElements()` returns structured controls with elementId, role, optional title, description and value, canSetValue and canPress. Long fields are limited to 256 characters. If valueTruncated, titleTruncated or descriptionTruncated is true, the field is only a prefix. It refreshes the snapshot. Resolve the current ID in the same program before acting. Use `await win.setValue(elementId, text)` on writable fields without clicking them. `getAccessibilityTree()` returns a string.
-
-For Finder in list view, `await win.getElements({{maxElements:500,maxDepth:30}})` identifies file names by value, canSelect and selected. Use `await win.selectItem(elementId)` on one canSelect entry. This replaces the selection without opening or renaming the item. Refresh to confirm selected. Finder text changes are disabled.
-
-On macOS, `click` performs a single unmodified left AXPress. Pass an element ID from the current tree, or get a fresh screenshot of the same window and click a point that matches exactly one pressable control.
-For a click in a later call, use `inspect(await win.getScreenshot()); return {{ appHandle: app.appHandle, windowId: win.windowId }}`. In the same session, reuse those exact values with `await tools.cua({{method:"click", params:{{appHandle, windowId, x, y}}}})`. A new `getApp` creates a different handle. The macOS screenshot mapping is single-use and expires after 30 seconds.
-
-## Least-Disruptive Interaction Levels
-- Level 4 (Background): Start here. Observe with `getAccessibilityTree()` and prefer `invoke(elementId)` or `setValue(elementId, value)` without activating the app.
-- Level 3 (Background restore): Restore a minimized window with `await win.show()`.
-- Level 2 (Foreground): Bring the target app forward with `await app.activate()`.
-{level1_line}
-
-## Global `cua` Entry Point
-- `await cua.getCapabilities()` -> platform, supported methods, keyboard scopes, `systemInput` boolean
-- `await cua.listApps()` -> running applications with `id`, `displayName`, `pid?`
-- `await cua.findApps(query)` -> search available apps (`""` or `null` lists all, running apps only on macOS)
-- `await cua.getState()` -> `{{ apps, browsers: [] }}`
-- `const app = await cua.getApp(selector)` -> select an application by its exact authorized ID from `listApps()` (`CuaApp`)
-
-## `CuaApp` (extends `CuaSurface`)
-- `app.appHandle` -> opaque handle
-- `await app.launch()` -> launch a new instance
-- `await app.activate()` -> bring application to foreground
-- `await app.getWindows()` or `await app.listWindows()` -> window objects with methods and metadata (`[{{ windowId, title, bounds, ... }}]`). Only metadata is serialized.
-- `const win = await app.getWindow(windowId)` -> obtain a `CuaWindow`
-
-## `CuaWindow` (extends `CuaSurface`)
-- `win.windowId` -> provider window ID
-- `const img = await win.getScreenshot()` -> capture a window screenshot. The macOS helper returns `{{ width, height, mimeType, dataUrl }}`. Use `inspect(img)` to emit the image in standalone MCP.
-- `await win.click(elementId | [x, y], {{ mouseButton?, clickCount?, modifiers?, holdMs?, relative? }})` (max `holdMs`: {max_click_hold_ms}ms)
-- `await win.mouseMove(elementId | [x, y], {{ relative? }})`
-- `await win.toggleMouse('left' | 'right' | 'middle', 'down' | 'up')`
-- `await win.scroll({{ x, y, deltaLinesX, deltaLinesY, relative? }})`
-- `await win.drag([fromX, fromY], [toX, toY], {{ mouseButton?, modifiers?, relative? }})`
-
-## Shared `CuaSurface` Methods (`app` and `win`)
-- `await surface.show()` -> restore minimized window in background
-- `await surface.getAccessibilityTree({{ maxElements?, maxDepth?, includeMenus?, details?, showDiff? }})` -> refreshes snapshot ID
-- `await surface.invoke(elementId)` -> invoke control's default action
-- `await surface.listActions(elementId)` / `await surface.performAction(elementId, name, arg?)`
-- `await surface.setValue(elementId, value)`
-- `await surface.selectText(elementId, text, {{ prefix?, suffix?, selectionType? }})`
-- `await surface.typeText(text)` / `await surface.paste(text, {{ format?: 'text' | 'md' | 'html' }})`
-- `await surface.pressKey(key, modifiers?)` / `await surface.sendKeyEvent(key, 'down' | 'up')`
-
-## Coordinates & Snapshots
-- Read `getElements()` or `getAccessibilityTree()` before using `elementId`; each read invalidates the previous snapshot for that `appHandle`. Use element IDs only on the exact app or window surface that produced the snapshot.
-- Absolute coordinates default to pixels in the latest screenshot; `relative: true` accepts integers `0..=999` scaled to window dimensions.
-- Call `cua_reset` to clear session handles and session-only consent, and release held keys or mouse buttons. Saved grants are preserved.
-"#
-    )
-}
+pub use crate::capabilities::api_reference_markdown;
 
 #[cfg(test)]
 mod tests {
@@ -605,11 +618,11 @@ mod tests {
         assert!(raw["description"]
             .as_str()
             .unwrap()
-            .contains("no activate or pressKey"));
+            .contains("getInputCapabilities"));
         let help = api_reference_markdown(true, 1000);
         for doc in [js["description"].as_str().unwrap(), help.as_str()] {
             assert!(doc.contains("macOS"));
-            assert!(doc.contains("no activate or pressKey"));
+            assert!(doc.contains("getInputCapabilities"));
             assert!(doc.contains("setValue") && doc.contains("selectItem"));
         }
     }

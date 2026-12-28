@@ -364,3 +364,38 @@ while True:
     }
     kernel.dispose().await;
 }
+
+#[tokio::test]
+async fn only_an_accepted_desktop_call_can_project_screenshot_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let (kernel, host) = desktop(&dir).await;
+    let step = ToolStep::from_definitions(host.tool_definitions().unwrap(), &[]);
+    let pipeline = ToolExecutionPipeline::default();
+    let history = json!({"release":["fixture"]});
+    for (index, code) in ["return null", "throw new Error('cancelled')"]
+        .into_iter()
+        .enumerate()
+    {
+        let call = ToolCallSpec {
+            call_id: format!("history-{index}"),
+            name: "cua_run_code".into(),
+            raw_arguments: json!({"code":code,"screenshotHistory":history}).to_string(),
+        };
+        let result = pipeline
+            .execute_call("session", &call, &step, &host, None, None)
+            .await;
+        assert_eq!(result.is_error, index == 1, "{:?}", result.content);
+        let meta = result.meta.unwrap_or_default();
+        if result.is_error {
+            assert!(meta.get("screenshot_history").is_none());
+        } else {
+            assert_eq!(meta["screenshot_history"]["session"], "session");
+            assert_eq!(meta["screenshot_history"]["change"], history);
+            assert_eq!(
+                meta["screenshot_history"]["provider"],
+                host.dispatch_provider("cua_run_code")
+            );
+        }
+    }
+    kernel.dispose().await;
+}

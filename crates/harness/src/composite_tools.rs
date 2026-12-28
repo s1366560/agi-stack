@@ -656,6 +656,13 @@ impl ToolHost for CompositeToolHost {
             .unwrap_or_default()
     }
 
+    fn screenshot_history_provider(&self, name: &str) -> Option<String> {
+        self.providers
+            .iter()
+            .find(|p| p.can_dispatch(name))
+            .and_then(|p| p.screenshot_history_provider(name))
+    }
+
     fn guarantees_read_only(&self, name: &str) -> bool {
         if !self.permits(name) || name == RUN_CODE_TOOL {
             return false;

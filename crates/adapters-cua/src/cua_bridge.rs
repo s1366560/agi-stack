@@ -7,6 +7,46 @@ use serde_json::{json, Value};
 
 use crate::{CuaHeldInput, DshCuaEngine, DshCuaError, DshCuaRequest, DSH_CUA_METHODS};
 
+/// Model history is owned by the Desktop host. Keep this option out of the
+/// standalone MCP contract, where there is no model context to project.
+pub fn build_desktop_request(
+    program_id: String,
+    mut args: Value,
+) -> Result<PtcRequest, DshCuaError> {
+    if let Some(history) = args
+        .as_object_mut()
+        .and_then(|o| o.remove("screenshotHistory"))
+    {
+        let invalid = || {
+            DshCuaError::new("INVALID_PARAMS","screenshotHistory requires release and/or restore arrays with at most 64 distinct attachment IDs")
+        };
+        let fields = history
+            .as_object()
+            .filter(|o| !o.is_empty())
+            .ok_or_else(invalid)?;
+        let mut seen = std::collections::BTreeSet::new();
+        for (key, ids) in fields {
+            if !matches!(key.as_str(), "release" | "restore") {
+                return Err(invalid());
+            }
+            for id in ids
+                .as_array()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(invalid)?
+            {
+                let id = id
+                    .as_str()
+                    .filter(|id| !id.trim().is_empty() && id.chars().count() <= 512)
+                    .ok_or_else(invalid)?;
+                if !seen.insert(id) || seen.len() > 64 {
+                    return Err(invalid());
+                }
+            }
+        }
+    }
+    build_cua_request(program_id, &args)
+}
+
 /// Apply the same input schema at the MCP and plugin execution boundaries.
 pub fn build_cua_request(program_id: String, args: &Value) -> Result<PtcRequest, DshCuaError> {
     let invalid = |message: &str| DshCuaError::new("INVALID_PARAMS", message);
@@ -48,7 +88,10 @@ pub fn cua_run_output(outcome: PtcOutcome, held: Vec<CuaHeldInput>) -> Value {
         && records.iter().any(|record| {
             record.tool == TOOL_CUA
                 && !record.is_error
-                && record.arguments["method"] == "screenshot"
+                && matches!(
+                    record.arguments["method"].as_str(),
+                    Some("screenshot" | "getText")
+                )
         })
     {
         if let Some(fields) = output.as_object_mut() {
@@ -147,7 +190,16 @@ function __cuaCreateApi(dispatch) {
   }
 
   function createSurface(target, capabilities, paramsFor, requireAx, requireKb) {
-    const scopedCall = (method, params) => dispatch({ method, params: paramsFor(params || {}) });
+    function checkMethod(method) {
+      const native = method === "waitForElement" ? "getState" : method;
+      if (Array.isArray(capabilities.methods) && !capabilities.methods.includes(native)) {
+        throw new Error("UNSUPPORTED_OPERATION: " + method + " is not supported. Refresh cua.getCapabilities().");
+      }
+    }
+    const scopedCall = (method, params) => {
+      checkMethod(method);
+      return dispatch({ method, params: paramsFor(params || {}) });
+    };
     const systemInputOpt = (method, useSystemInput) => {
       if (useSystemInput === undefined || useSystemInput === false) return {};
       if (useSystemInput !== true) {
@@ -162,8 +214,9 @@ function __cuaCreateApi(dispatch) {
 
     const observe = async (options, details) => {
       requireAx();
+      const req = { ...checkedOptions(options, ["maxElements", "maxDepth", "includeMenus", "details", "showDiff", "rootElementId"]) };
+      if (req.rootElementId !== undefined) req.snapshotId = currentSnapshot(target);
       observed.delete(target.appHandle);
-      const req = checkedOptions(options, ["maxElements", "maxDepth", "includeMenus", "details", "showDiff"]);
       const state = await scopedCall("getState", details ? { ...req, details: true } : req);
       observed.set(target.appHandle, {
         snapshotId: state.snapshotId,
@@ -175,11 +228,16 @@ function __cuaCreateApi(dispatch) {
       async show() {
         return await scopedCall("show", {});
       },
+      async getSnapshot(options) {
+        return await observe(options, true);
+      },
       async getAccessibilityTree(options) {
-        return (await observe(options, false)).tree;
+        const state = await observe(options, false);
+        return state.delta ? JSON.stringify(state.delta) : state.tree;
       },
       async getElements(options) {
         const state = await observe(options, true);
+        if (state.delta) return [...state.delta.added, ...state.delta.updated];
         if (!Array.isArray(state.elements)) {
           throw new Error("Structured elements unavailable. Use getAccessibilityTree() for text.");
         }
@@ -190,6 +248,7 @@ function __cuaCreateApi(dispatch) {
         return await scopedCall("listActions", { ...elementParams(), elementId });
       },
       async getActionSchema(action) {
+        checkMethod("getActionSchema");
         return await dispatch({ method: "getActionSchema", params: { action } });
       },
       async performAction(elementId, name, argument) {
@@ -258,8 +317,21 @@ function __cuaCreateApi(dispatch) {
     return {
       ...base.surface,
       windowId,
-      async getScreenshot() {
-        return await base.scopedCall("screenshot", {});
+      async getInputCapabilities() {
+        return await base.scopedCall("getInputCapabilities", {});
+      },
+      async waitForElement(match, options) {
+        const opts = checkedOptions(options, ["timeoutMs","maxElements","maxDepth"]);
+        observed.delete(appHandle);
+        const result = await base.scopedCall("waitForElement", { ...opts, match });
+        if (result.status === "matched") observed.set(appHandle, { windowId, snapshotId: result.snapshotId });
+        return result;
+      },
+      async getScreenshot(options) {
+        return await base.scopedCall("screenshot", checkedOptions(options, ["region"]));
+      },
+      async getText(options) {
+        return await base.scopedCall("getText", checkedOptions(options, ["region"]));
       },
       async mouseMove(targetPoint, options) {
         const opts = checkedOptions(options, ["relative", "useSystemInput"]);
@@ -317,7 +389,7 @@ function __cuaCreateApi(dispatch) {
         });
       },
       async scroll(options) {
-        const opts = checkedOptions(options, ["x", "y", "deltaLinesX", "deltaLinesY", "relative"]);
+        const opts = checkedOptions(options, ["elementId", "x", "y", "deltaLinesX", "deltaLinesY", "relative"]);
         const { deltaLinesX = 0, deltaLinesY = 0 } = opts;
         if (!Number.isFinite(deltaLinesX) || !Number.isFinite(deltaLinesY)) {
           throw new Error("INVALID_PARAMS: scroll deltas must be finite numbers");
@@ -326,7 +398,7 @@ function __cuaCreateApi(dispatch) {
           throw new Error("At least one scroll delta must be nonzero");
         }
         return await base.scopedCall("scroll", {
-          ...coordinateParams(appHandle, windowId),
+          ...(opts.elementId === undefined ? coordinateParams(appHandle, windowId) : { ...base.elementParams(), elementId: opts.elementId }),
           x: opts.x,
           y: opts.y,
           deltaLinesX,
@@ -444,4 +516,34 @@ pub fn wrap_cua_program(user_code: &str) -> String {
     format!(
         "{CUA_JS_PRELUDE}\nconst __userResult = await (async () => {{\n{user_code}\n}})();\nreturn {{ inspected: __cuaInspected, result: __userResult === undefined ? null : __userResult }};\n"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn history_controls_are_desktop_only_and_never_become_script_source() {
+        let good = json!({"code":"return null","screenshotHistory":{"release":["fixture-id"],"restore":["other"]}});
+        assert!(build_cua_request("mcp".into(), &good).is_err());
+        let program = build_desktop_request("desktop".into(), good).unwrap();
+        assert!(!program.source.contains("fixture-id"));
+        for bad in [
+            json!({}),
+            json!({"release":[]}),
+            json!({"release":[""]}),
+            json!({"release":[false]}),
+            json!({"release":["a","a"]}),
+            json!({"release":["a"],"restore":["a"]}),
+            json!({"retain":["a"]}),
+            json!({"release":(0..65).map(|n|n.to_string()).collect::<Vec<_>>()}),
+        ] {
+            let args = json!({"code":"return null","screenshotHistory":bad});
+            assert_eq!(
+                build_desktop_request("desktop".into(), args)
+                    .unwrap_err()
+                    .code,
+                "INVALID_PARAMS"
+            );
+        }
+    }
 }

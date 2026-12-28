@@ -58,7 +58,7 @@ function makeMockSdk(overrides?: {
             mounted: true,
             connected: true,
             mode: 'dsh_wasm_service',
-            provider_name: platform === 'darwin' ? 'cua-macos' : 'cua-windows',
+            provider_name: platform === 'darwin' ? 'cua-macos' : 'cua-' + platform,
             platform,
             helper_bin: 'default',
             system_input_blocked: blocked,
@@ -319,6 +319,17 @@ describe('ComputerUseSettingsPanel', () => {
         expect.objectContaining({ method: 'POST', body: JSON.stringify({ id: 'com.apple.Mail' }) }),
       );
     });
+  });
+
+  it('shows Linux accessibility scope and process-bound identifiers', async () => {
+    const { sdk } = makeMockSdk({ platform: 'linux', supportsSystemInput: false });
+    render(<ComputerUseSettingsPanel sdk={sdk} />);
+    const guidance = await screen.findByTestId('cua-linux-guidance');
+    expect(guidance.textContent).toContain('AT-SPI2');
+    expect(guidance.textContent).toContain('Allowed');
+    expect(screen.queryByTestId('cua-perm-screen_recording')).toBeNull();
+    fireEvent.click(await screen.findByRole('button', { name: 'Enter ID manually' }));
+    expect(screen.getByRole('textbox', { name: 'Application ID' })).toBeTruthy();
   });
 
   it('renders Windows guidance layout when platform is windows', async () => {

@@ -340,6 +340,12 @@ pub trait ToolHost: Send + Sync {
         std::any::type_name::<Self>().to_owned()
     }
 
+    /// Host-attested scope for tools which can manage their own screenshot
+    /// history. A name, schema or tool output alone never proves ownership.
+    fn screenshot_history_provider(&self, _name: &str) -> Option<String> {
+        None
+    }
+
     /// Stronger than concurrency metadata or remote annotations. Only a
     /// provider with a verified no-side-effect contract may return true.
     fn guarantees_read_only(&self, _name: &str) -> bool {

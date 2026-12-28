@@ -384,6 +384,16 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
               );
             })}
           </div>
+        ) : platform === 'linux' ? (
+          <div className="cua-generic-status" data-testid="cua-linux-guidance">
+            <p>{tr('cua.linuxGuidance')}</p>
+            <div className="cua-perm-row">
+              <span>{tr('cua.perm.accessibility')}</span>
+              <span className={`cua-status-pill status-${sysPerms?.accessibility ?? 'unknown'}`}>
+                {tr(statusBadgeKey(sysPerms?.accessibility ?? 'unknown'))}
+              </span>
+            </div>
+          </div>
         ) : platform === 'windows' ? (
           <div className="cua-windows-status" data-testid="cua-windows-guidance">
             <p>{tr('cua.windowsGuidance')}</p>
@@ -465,6 +475,7 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
 
         {apps?.persistence_available ? (
           <ApplicationDecisionEditor sdk={sdk}
+            platform={platform}
             locale={locale}
             busy={busyAction !== null}
             checked={checked} onDecision={handleDecision}

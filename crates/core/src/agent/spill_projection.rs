@@ -116,6 +116,16 @@ pub async fn spill_tool_result_blocks(
         return Ok(None);
     }
 
+    // The replacement has a new sequence. Carry forward durable image
+    // offloads so restoring a screenshot can never undo compaction.
+    let mut image_index = 0;
+    for block in &mut replacement_content {
+        if let ContentBlock::ImageRef { offloaded, .. } = block {
+            *offloaded |= session.image_is_offloaded(request.target_seq, image_index);
+            image_index += 1;
+        }
+    }
+
     let payload = SessionEventPayload::ToolResult {
         turn: *turn,
         step: *step,

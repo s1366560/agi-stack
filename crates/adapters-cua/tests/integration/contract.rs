@@ -16,6 +16,7 @@ use std::{
 
 mod audio;
 mod input_generation;
+mod wait;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Helper {
@@ -82,6 +83,10 @@ while True:
         if MODE=='lost_action': os._exit(0)
         result={'ok':True,'echo':params['action'],'session_id':params['session_id'],'input_mode':params['input_mode'],'input_generation':params['input_generation']}
         if MODE=='action_generation':result['input_generation']='unauthorized-generation'
+    elif method=='getState' and MODE=='defer_read':
+        DEFERRED={'jsonrpc':'2.0','id':rid,'result':{'snapshotId':'late'}}
+        with open(os.path.join(ROOT,'read_pending'),'w') as f:f.write('yes')
+        continue
     elif method=='slow':
         with open(os.path.join(ROOT,'slow_started'),'w') as f: f.write('yes')
         if MODE=='delayed_exit':

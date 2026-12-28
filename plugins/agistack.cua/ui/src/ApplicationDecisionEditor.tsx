@@ -11,6 +11,7 @@ import type { CuaI18nKey } from './locale';
 type Props = {
   sdk: PluginUiSdk;
   locale: string;
+  platform: string;
   checked?: number;
   busy: boolean;
   onDecision: (request: CuaApplicationDecisionRequest) => Promise<void>;
@@ -28,7 +29,7 @@ export function refusal(error: unknown) {
   if ([401,403,404,422].includes(response?.status ?? 0)) return 'denied';
 }
 
-export function ApplicationDecisionEditor({ sdk, locale, checked, busy, onDecision }: Props) {
+export function ApplicationDecisionEditor({ sdk, locale, platform, checked, busy, onDecision }: Props) {
   const { t } = useI18n();
   const zh = locale.startsWith('zh');
   const tr = (key: CuaI18nKey) => translateCua(key, locale, t);
@@ -45,9 +46,11 @@ export function ApplicationDecisionEditor({ sdk, locale, checked, busy, onDecisi
   const malformed = !!id && (id.length > 255 || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(id));
   const disabled = busy || !id || malformed || error === 'unknown';
   const confirm = zh ? '确认决定' : 'Confirm decision';
+  const processBound = platform === 'linux' || platform === 'windows';
+  const idLabel = tr(processBound ? 'cua.applicationIdLabel' : 'cua.bundleIdLabel');
   const search = zh ? '搜索运行中的应用' : 'Search running apps';
   const messages = {
-    invalid: zh ? '应用标识格式不正确，请输入完整的应用 ID。' : 'Invalid application ID. Enter the full bundle ID.',
+    invalid: zh ? '应用标识格式不正确，请输入完整的应用 ID。' : 'Invalid application ID. Enter the full application ID.',
     forbidden: zh ? '此应用不允许电脑操作，未更改授权。' : 'Computer Use cannot control this app. Permission unchanged.',
     denied: zh ? '无权更改应用授权，请在本机桌面客户端检查管理权限。' : 'Permission unchanged. Check management access on this desktop.',
     gone: zh ? '无法确认该应用仍在运行，未更改授权。请重新搜索。' : 'Cannot verify the running app. Permission unchanged. Search again.',
@@ -92,9 +95,9 @@ export function ApplicationDecisionEditor({ sdk, locale, checked, busy, onDecisi
   const reason = malformed ? 'invalid' : error;
   return <div className="cua-decision-editor">
     <div className="cua-decision-actions">
-      <label>{manual ? tr('cua.bundleIdLabel') : search}
+      <label>{manual ? idLabel : search}
         <input type={manual ? 'text':'search'} autoComplete="off" autoCapitalize="off" spellCheck={false}
-          placeholder={manual ? 'com.example.Editor' : zh ? '名称或应用 ID' : 'Name or bundle ID'}
+          placeholder={manual ? (processBound ? idLabel : 'com.example.Editor') : zh ? '名称或应用 ID' : 'Name or application ID'}
           value={query} maxLength={255} disabled={busy} onFocus={() => {if (!manual && !chosen) setOpen(true);}}
           onChange={e => edit(e.target.value)} onKeyDown={e => {if(e.key==='Escape')setOpen(false);}}/>
       </label>

@@ -227,6 +227,10 @@ impl ToolHost for DynamicCompositeToolHost {
         self.current().dispatch_provider(name)
     }
 
+    fn screenshot_history_provider(&self, name: &str) -> Option<String> {
+        self.current().screenshot_history_provider(name)
+    }
+
     fn guarantees_read_only(&self, name: &str) -> bool {
         self.current().guarantees_read_only(name)
     }

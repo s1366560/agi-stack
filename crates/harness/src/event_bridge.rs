@@ -335,6 +335,19 @@ impl ToolHost for EventBusToolHost {
         }
     }
 
+    fn screenshot_history_provider(&self, name: &str) -> Option<String> {
+        let tool = self.tools.get(name)?;
+        if !matches!(name, "cua" | "cua_run_code")
+            || self
+                .requests
+                .provider_for(&tool_invoke_topic(name), "capability:cua")?
+                != tool.plugin_id
+        {
+            return None;
+        }
+        Some(self.dispatch_provider(name)).filter(|id| !id.is_empty())
+    }
+
     // An untrusted catalog or an MCP readOnlyHint cannot establish this.
     // Only local reads routed to the specified provider qualify.
     fn guarantees_read_only(&self, name: &str) -> bool {
@@ -752,6 +765,8 @@ mod workspace;
 pub(crate) use workspace::with_binding;
 pub use workspace::{resolve_call_roots, resolve_tool_roots};
 mod registration;
+#[cfg(test)]
+mod screenshot_history_tests;
 pub use registration::{
     mount_tool_host_on_bus, register_scoped_tool_host, register_tool_host_on_event_bus,
 };

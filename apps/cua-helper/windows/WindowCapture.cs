@@ -43,9 +43,19 @@ namespace AgiStack.Cua
             IntPtr d3d = IntPtr.Zero, dxgi = IntPtr.Zero, device = IntPtr.Zero;
             try
             {
-                const int Hardware = 1, BgraSupport = 32, SdkVersion = 7;
-                Marshal.ThrowExceptionForHR(D3D11CreateDevice(IntPtr.Zero, Hardware, IntPtr.Zero,
-                    BgraSupport, IntPtr.Zero, 0, SdkVersion, out d3d, IntPtr.Zero, IntPtr.Zero));
+                const int Hardware = 1, Warp = 5, BgraSupport = 32, SdkVersion = 7;
+                int status = D3D11CreateDevice(IntPtr.Zero, Hardware, IntPtr.Zero,
+                    BgraSupport, IntPtr.Zero, 0, SdkVersion, out d3d, IntPtr.Zero, IntPtr.Zero);
+                // A virtual desktop can lack a hardware D3D driver. WARP supplies
+                // the frame pool device only. WGC still captures the exact HWND.
+                if (status == unchecked((int)0x887A0004)) // DXGI_ERROR_UNSUPPORTED
+                {
+                    if (d3d != IntPtr.Zero) Marshal.Release(d3d);
+                    d3d = IntPtr.Zero;
+                    status = D3D11CreateDevice(IntPtr.Zero, Warp, IntPtr.Zero,
+                        BgraSupport, IntPtr.Zero, 0, SdkVersion, out d3d, IntPtr.Zero, IntPtr.Zero);
+                }
+                Marshal.ThrowExceptionForHR(status);
                 var iid = new Guid("54EC77FA-1377-44E6-8C32-88FD5F44C84C"); // IDXGIDevice
                 Marshal.ThrowExceptionForHR(Marshal.QueryInterface(d3d, ref iid, out dxgi));
                 Marshal.ThrowExceptionForHR(CreateDirect3D11DeviceFromDXGIDevice(dxgi, out device));

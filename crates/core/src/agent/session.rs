@@ -22,6 +22,7 @@ pub struct SessionSurface {
     replace_generation: u64,
     content_generation: u64,
     offloaded_images: BTreeMap<SessionSeq, BTreeSet<usize>>,
+    screenshots: super::screenshot_history::ScreenshotHistory,
 }
 
 impl SessionSurface {
@@ -120,6 +121,9 @@ impl SessionSurface {
                 self.content_generation += 1;
             }
             _ => {}
+        }
+        if self.screenshots.update(event) {
+            self.content_generation += 1;
         }
         Ok(())
     }
@@ -313,10 +317,13 @@ impl SessionLog {
                 .iter()
                 .map(|b| match b {
                     ContentBlock::ImageRef {
-                        offloaded: stored, ..
+                        media_id,
+                        offloaded: stored,
+                        ..
                     } => {
-                        let omitted =
-                            *stored || offloaded.is_some_and(|set| set.contains(&img_idx));
+                        let omitted = *stored
+                            || offloaded.is_some_and(|set| set.contains(&img_idx))
+                            || self.surface.screenshots.omits(event, media_id);
                         img_idx += 1;
                         if omitted {
                             // Do not hand the provider a resolvable media ID or URL.

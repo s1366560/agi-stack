@@ -24,9 +24,10 @@ async function fixture(kind, elements = []) {
       const rows = state.elements.map((e, i) => ({ ...e, elementId: 'el-' + i }));
       result = { elements: rows, tree: rows.map((e) => '[' + e.elementId + '] ' + e.value).join('\n') };
     }
-    if (method === 'screenshot') {
+    if (method === 'screenshot' || method === 'getText') {
       state.afterCapture?.();
-      result = { image: 'sensitive data' };
+      result =
+        method === 'screenshot' ? { image: 'sensitive data' } : { lines: [{ text: 'sensitive data' }] };
     }
     return { id, result };
   };
@@ -59,6 +60,36 @@ test('proxy rechecks ownership before editing and before returning a screenshot'
   assert.ok(reply.error);
   assert.equal(reply.result, undefined);
   assert.equal(audit.filter((e) => e.method === 'listWindows').length, 2);
+});
+
+test('local OCR has the same window limits and post-read checks as screenshots', async () => {
+  for (const kind of ['finder', 'text']) {
+    const { send, calls } = await fixture(kind);
+    assert.ok((await send('getText')).error);
+    assert.ok(!calls.includes('getText'));
+  }
+  const { send, state, audit } = await fixture('browser');
+  const region = { x: 0, y: 0, width: 30, height: 40 };
+  assert.equal((await send('getText', { region })).result.lines[0].text, 'sensitive data');
+  state.afterCapture = () => {
+    state.windows[0].title = 'Another tab';
+  };
+  const reply = await send('getText');
+  assert.ok(reply.error);
+  assert.equal(reply.result, undefined);
+  assert.ok(!JSON.stringify(audit).includes('sensitive data'));
+});
+
+test('subtree reads require an admitted root from this handle and hide filtered parents', async () => {
+  const { send, calls } = await fixture('browser', [
+    { role: 'AXGroup', value: 'Other' },
+    { ...receipt, parentId: 'el-0' },
+  ]);
+  const { result } = await send('getState', { details: true });
+  assert.equal(result.elements[0].parentId, undefined);
+  assert.ok((await send('getState', { rootElementId: 'el-0' })).error);
+  assert.equal(calls.filter((method) => method === 'getState').length, 1);
+  assert.ok((await send('getState', { rootElementId: 'el-1' })).result);
 });
 
 test('receipt, button and status rows cannot stand in for one another', async () => {

@@ -434,8 +434,11 @@ impl ToolExecutionPipeline {
             }
         };
 
-        self.settle_outcome(&view, ctx.step, outcome, &present_text)
-            .await
+        let mut settled = self
+            .settle_outcome(&view, ctx.step, outcome, &present_text)
+            .await;
+        super::screenshot_history::record(&ctx, &view, &mut settled);
+        settled
     }
 
     async fn finalize_success(
