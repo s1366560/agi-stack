@@ -123,16 +123,23 @@ impl AudioStreamHub {
                 existing.in_flight_plays = existing.in_flight_plays.saturating_sub(1);
                 if accepted {
                     existing.confirmed_accepted = true;
-                    existing.pending_drained_gen = None;
                     if let Some(gen) = bridge_gen {
                         existing.bridge_generation =
                             Some(existing.bridge_generation.map_or(gen, |cur| cur.max(gen)));
                     }
-                } else if existing.in_flight_plays == 0
-                    && (!existing.confirmed_accepted
-                        || (existing.pending_drained_gen.is_some()
-                            && existing.pending_drained_gen == existing.bridge_generation))
-                {
+                    if existing
+                        .pending_drained_gen
+                        .zip(existing.bridge_generation)
+                        .is_some_and(|(drained_gen, cur_gen)| cur_gen > drained_gen)
+                    {
+                        existing.pending_drained_gen = None;
+                    }
+                }
+                let drained = existing
+                    .pending_drained_gen
+                    .zip(existing.bridge_generation)
+                    .is_some_and(|(drained_gen, cur_gen)| drained_gen >= cur_gen);
+                if existing.in_flight_plays == 0 && (drained || !existing.confirmed_accepted) {
                     hub.owner = None;
                 }
                 FinishPlayOutcome::Active
@@ -161,8 +168,10 @@ impl AudioStreamHub {
                 if existing.epoch == claim_epoch && same_owner(&existing.scope, scope) =>
             {
                 existing.in_flight_plays = existing.in_flight_plays.saturating_sub(1);
-                let drained_while_inflight = existing.pending_drained_gen.is_some()
-                    && existing.pending_drained_gen == existing.bridge_generation;
+                let drained_while_inflight = existing
+                    .pending_drained_gen
+                    .zip(existing.bridge_generation)
+                    .is_some_and(|(drained_gen, cur_gen)| drained_gen >= cur_gen);
                 if force_clear
                     || (existing.in_flight_plays == 0
                         && (!existing.confirmed_accepted || drained_while_inflight))
@@ -178,9 +187,10 @@ impl AudioStreamHub {
 
     /// Clears `playback_owner` ONLY when no `PlayPcm` RPC is in flight and the
     /// Electron notification's `(generation, plugin_id, lease_generation)` matches
-    /// the current owner's active playback generation. If a sibling `PlayPcm` is
-    /// currently in flight for the matching generation, records `pending_drained_gen`
-    /// so an immediate bridge error on that sibling does not strand ownership.
+    /// the current owner's active playback generation. If a `PlayPcm` RPC is still
+    /// in flight (including before `bridge_generation` is populated on the first
+    /// chunk), records the maximum `pending_drained_gen` so `finish_play_pcm_ok`
+    /// and `finish_play_pcm_abort` reconcile ownership cleanly once in-flight RPCs settle.
     pub(crate) fn handle_playback_drained_notification(&self, params: &Value) -> bool {
         let Some(notif_gen) = params.get("generation").and_then(Value::as_u64) else {
             return false;
@@ -198,14 +208,24 @@ impl AudioStreamHub {
         let Some(state) = hub.owner.as_mut() else {
             return false;
         };
-        if state.scope.plugin_id != notif_plugin_id
-            || state.scope.generation != notif_lease_gen
-            || state.bridge_generation != Some(notif_gen)
+        if state.scope.plugin_id != notif_plugin_id || state.scope.generation != notif_lease_gen {
+            return false;
+        }
+        if state
+            .bridge_generation
+            .is_some_and(|cur_gen| notif_gen < cur_gen)
         {
             return false;
         }
         if state.in_flight_plays > 0 {
-            state.pending_drained_gen = Some(notif_gen);
+            state.pending_drained_gen = Some(
+                state
+                    .pending_drained_gen
+                    .map_or(notif_gen, |cur| cur.max(notif_gen)),
+            );
+            return false;
+        }
+        if state.bridge_generation != Some(notif_gen) {
             return false;
         }
         hub.owner = None;
@@ -512,3 +532,7 @@ impl DesktopControlPort {
         .await;
     }
 }
+
+#[cfg(test)]
+#[path = "port_audio_playback_drain_tests.rs"]
+mod drain_tests;
