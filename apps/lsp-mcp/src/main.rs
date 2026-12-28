@@ -1,10 +1,10 @@
 //! `agistack-lsp-mcp`: standalone MCP stdio sidecar exposing `agistack-lsp`
 //! (4 closed read-only code intelligence operations) out-of-process.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use agistack_core::ports::{mcp_sidecar::SidecarCaller, ToolHost, ToolResult};
-use agistack_lsp::{LspHost, LspServerConfig};
+use agistack_lsp::{discovery, LspHost};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -40,7 +40,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|| std::env::var("AGISTACK_LSP_LANGUAGE").ok())
         .filter(|s| !s.trim().is_empty());
 
-    let host = build_lsp_host(&workspace, command, language);
+    let choice = discovery::select(&workspace, command.as_deref(), language.as_deref());
+    let host = choice.config.and_then(|config| LspHost::new(config).ok());
+    // Only expose the basename, never arguments, working directory or the executable path.
+    let status = json!({
+        "language": choice.language, "executable":choice.executable,
+        "state": if host.is_none() && choice.state=="selected" {"workspace_unavailable"} else {choice.state},
+    });
 
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
@@ -69,7 +75,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "isError":true,"content":[{"type":"text","text":"LSP workspace binding denied"}]
             }})
         } else {
-            handle_rpc(host.as_ref(), req_id, method, params).await
+            handle_rpc(host.as_ref(), &status, req_id, method, params).await
         };
         let out = serde_json::to_string(&response)?;
         stdout.write_all(out.as_bytes()).await?;
@@ -77,73 +83,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         stdout.flush().await?;
     }
     Ok(())
-}
-
-fn build_lsp_host(
-    workspace: &Path,
-    command: Option<String>,
-    language: Option<String>,
-) -> Option<LspHost> {
-    let (lang, cmd, args) = if let Some(cmd) = command {
-        if !in_path(&cmd) {
-            return None;
-        }
-        let lang = language.unwrap_or_else(|| "rust".into());
-        let args = std::env::var("AGISTACK_LSP_ARGS")
-            .ok()
-            .map(|r| r.split_whitespace().map(str::to_string).collect())
-            .unwrap_or_default();
-        (lang, cmd, args)
-    } else {
-        auto_detect_lsp(workspace)?
-    };
-    LspHost::new(LspServerConfig {
-        language_id: lang,
-        command: cmd,
-        args,
-        workspace_root: workspace.to_path_buf(),
-        request_timeout_ms: 15_000,
-    })
-    .ok()
-}
-
-fn auto_detect_lsp(workspace: &Path) -> Option<(String, String, Vec<String>)> {
-    let candidates: &[(&str, &str, &str, &[&str])] = &[
-        ("Cargo.toml", "rust", "rust-analyzer", &[]),
-        (
-            "package.json",
-            "typescript",
-            "typescript-language-server",
-            &["--stdio"],
-        ),
-        ("go.mod", "go", "gopls", &[]),
-        (
-            "pyproject.toml",
-            "python",
-            "pyright-langserver",
-            &["--stdio"],
-        ),
-    ];
-    for (marker, lang, bin, args) in candidates {
-        if workspace.join(marker).exists() && in_path(bin) {
-            return Some((
-                (*lang).into(),
-                (*bin).into(),
-                args.iter().map(|s| (*s).into()).collect(),
-            ));
-        }
-    }
-    None
-}
-
-fn in_path(bin: &str) -> bool {
-    if Path::new(bin).is_absolute() {
-        return Path::new(bin).is_file();
-    }
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file())
 }
 
 fn parse_arg(flag: &str) -> Option<String> {
@@ -156,13 +95,20 @@ fn parse_arg(flag: &str) -> Option<String> {
     None
 }
 
-async fn handle_rpc(host: Option<&LspHost>, id: Value, method: &str, params: Value) -> Value {
+async fn handle_rpc(
+    host: Option<&LspHost>,
+    status: &Value,
+    id: Value,
+    method: &str,
+    params: Value,
+) -> Value {
     match method {
         "initialize" => json!({
             "jsonrpc": "2.0",
             "id": id,
             "result": {
                 "protocolVersion": PROTOCOL_VERSION,
+                "_meta": {"agistack/program":status},
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": "agistack-lsp-mcp", "version": env!("CARGO_PKG_VERSION") }
             }

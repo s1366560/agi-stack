@@ -1,8 +1,10 @@
-import { useLayoutEffect, useSyncExternalStore } from 'react';
+import { sessionNames } from '@agistack/plugin-ui-sdk/session-names';
+import { useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import type { AgentPorts } from '@agistack/agent-runtime-ui/ports';
 import type { HostRuntimeBridgeApi,HostViewContext } from '@agistack/plugin-ui-sdk';
 import { draftWorkspace,restoreWorkspace } from '@/plugins/packages/WorkspaceSnapshot';
 import { restoreStage } from '../restoreStage';
+import { openSessionMenu } from './focus';
 import { guestPage } from './guestPage';
 import { agentAnchors } from './agentAnchors';
 import { bindChatLinks } from './chatLinks';
@@ -53,10 +55,21 @@ function auxiliary(env:GuestEnvironment,plugin:Agent):GuestExtension {
     };
     const close=()=>queueMicrotask(()=>send('close'));
     bindMenuEscape(window,close);
-    const {id,summary}=env.getState() as {id:string;summary:SessionList['sessionSummaries'][string]};
-    return {Component:()=> <div className="session-action-panel" style={{position:'static',width:'100%',height:'100%'}}>
-      <plugin.SessionActions id={id} actions={actions} snapshot={summary} close={close}/>
-    </div>};
+    const copyId=()=>request<void>('copy');
+    return {Component() {
+      const {id,summary,name}=env.getState() as {id:string;summary:SessionList['sessionSummaries'][string];name:string};
+      const panel=useRef<HTMLDivElement>(null);
+      useLayoutEffect(()=>{
+        const node=panel.current!;
+        const observer=new ResizeObserver(()=>send('height',node.offsetHeight));
+        observer.observe(node);
+        return ()=>observer.disconnect();
+      },[]);
+      return <div ref={panel} className="session-action-panel" role="group" aria-label={name}
+        style={{position:'static',width:'100%',maxWidth:'100%',maxHeight:260}}>
+        <plugin.SessionActions id={id} name={name} actions={actions} snapshot={summary} close={close} copyId={copyId}/>
+      </div>;
+    }};
   }
   if (boot.channel!=='agent-sidebar') return {};
   const read=()=>env.getState() as SessionList;
@@ -64,9 +77,12 @@ function auxiliary(env:GuestEnvironment,plugin:Agent):GuestExtension {
     search:(query:string)=>request<Awaited<ReturnType<ReturnType<Agent['useSessionNavigation']>['search']>>>('search',query),
     handleNewSession:()=>request<void>('new'),
     selectAndHydrate:(id:string)=>request<void>('select',id),
-    SessionMenu:({id}:{id:string})=><button type="button" className="session-action-btn"
-      aria-label={sdk.ui.translate('session.manage',{name:read().sessionSummaries[id]?.title||id})}
-      onClick={event=>{const box=event.currentTarget.getBoundingClientRect();send('menu',id,box.right,box.bottom);}}>...</button>,
+    SessionMenu:({id,name}:{id:string;name?:string})=>{
+      const label=sdk.ui.translate('session.manage',{name:name ??
+        sessionNames(read().sessions,read().sessionSummaries,sdk.scope.getSnapshot().locale)(id)});
+      return <button type="button" className="session-action-btn" aria-label={label} title={label}
+        onClick={event=>void openSessionMenu(request,id,event.currentTarget)}>...</button>;
+    },
   };
   return {Component:()=> <plugin.SessionNavigator sdk={sdk} actions={{...read(),...actions}} openChat={()=>{}}/>};
 }
@@ -167,11 +183,11 @@ export function agentGuest(env:GuestEnvironment, transport?:ReturnType<typeof gu
   function Component() {
     const bound=useSyncExternalStore(activeSession.subscribe,currentSession)===state().session;
     const {timeline,active,sidebar,rightbar,canRight,canBottom,plan,workspaceInfo,workspaceRevision,
-      skillsRevision,mode,todoCount,pendingApproval}=state();
+      skillsRevision,mode,todoCount,pendingApproval,planGate}=state();
     useLayoutEffect(()=>plugin.useTimelinePreferences.setState(timeline),[timeline]);
     useLayoutEffect(()=>bindChatLinks(href=>send('externalLink',href)),[]);
     const ports:AgentPorts={...common,workspace:workspaceInfo===undefined?undefined:workspace,workspaceRevision,
-      skillsRevision,mode,todoCount,pendingApproval,changeMode:plan?changeMode:undefined,applyDraftMode:plan?applyDraftMode:undefined};
+      skillsRevision,mode,todoCount,pendingApproval,planGate,changeMode:plan?changeMode:undefined,applyDraftMode:plan?applyDraftMode:undefined};
     return <RecoveryProvider value={recovery}><Ports value={ports}><Provider sdk={sdk} hostRuntime={runtime}>
       <Publish/>
       {active && <Chat sdk={sdk} host={{...host,sidebarOpen:sidebar,rightbarOpen:rightbar,
@@ -181,6 +197,8 @@ export function agentGuest(env:GuestEnvironment, transport?:ReturnType<typeof gu
   }
   async function execute(method:string,[a,b]:any[]) {
     switch (method) {
+      case 'modelChanged':return actions?.refreshModel?.();
+      case 'permissionsChanged':return actions?.refreshPermissions?.();
       case 'resize':return anchors.resize(a,b);
       case 'change':return anchors.change(a);
       case 'copy':return anchors.copy(a);

@@ -163,12 +163,17 @@ async fn malformed_or_forbidden_selectors_cannot_create_a_grant() {
         ("com.apple.systempreferences", 403),
     ] {
         let body = json!({"id":id,"decision":"always_allow"});
+        let (status, response) =
+            request(&kernel, PrincipalContext::local_desktop(), DECISION, body).await;
+        assert_eq!(status, expected, "{id}");
+        assert_eq!(response["failure"]["effect"], "none");
         assert_eq!(
-            request(&kernel, PrincipalContext::local_desktop(), DECISION, body)
-                .await
-                .0,
-            expected,
-            "{id}"
+            response["failure"]["code"],
+            if expected == 400 {
+                "INVALID_APP_ID"
+            } else {
+                "APP_TARGET_FORBIDDEN"
+            }
         );
     }
     for body in [
@@ -481,5 +486,58 @@ async fn deleting_an_unused_session_never_starts_the_helper() {
         .unwrap();
     assert_eq!(kernel.events().publish(deletion("unused")).await, 1);
     assert!(!dir.path().join("helper.started").exists());
+    kernel.dispose().await;
+}
+
+#[tokio::test]
+async fn catalog_is_local_read_only_and_rechecks_identity_before_consent() {
+    let path = "/access/catalog";
+    let (kernel, provider) = with_mock("desktop").await;
+    let mut remote = PrincipalContext::local_desktop();
+    remote.auth_method = "jwt".into();
+    let grant = json!({"id":NOTES,"decision":"always_allow","from_catalog":true});
+    for (path, body) in [(path, Value::Null), (DECISION, grant.clone())] {
+        assert_eq!(request(&kernel, remote.clone(), path, body).await.0, 403);
+    }
+    assert!(provider.dispatched_methods().is_empty());
+    let rows = owner(&kernel, path, Value::Null).await;
+    assert_eq!(
+        rows[0],
+        json!({"id":NOTES,"app_name":"Notes","icon_data_url":null})
+    );
+    assert_eq!(
+        owner(&kernel, "/access/applications", Value::Null).await["grants"],
+        json!([])
+    );
+    let (status, refusal) = request(
+        &kernel,
+        PrincipalContext::local_desktop(),
+        DECISION,
+        json!({"id":"com.demo.Gone","decision":"always_allow","from_catalog":true}),
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(refusal["failure"]["code"], "APP_NOT_AVAILABLE");
+    let result = owner(&kernel, DECISION, grant).await;
+    assert_eq!(result["grants"][0]["app_name"], "Notes");
+    assert_eq!(result["grants"][0]["id"], NOTES);
+    assert_eq!(
+        provider.dispatched_methods(),
+        ["listApps", "listApps", "listApps"]
+    );
+    kernel.dispose().await;
+    let (kernel, provider) = with_mock("cloud").await;
+    assert_eq!(
+        request(
+            &kernel,
+            PrincipalContext::local_desktop(),
+            path,
+            Value::Null
+        )
+        .await
+        .0,
+        403
+    );
+    assert!(provider.dispatched_methods().is_empty());
     kernel.dispose().await;
 }

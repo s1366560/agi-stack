@@ -24,3 +24,46 @@
 .schedule-issues .schedule-kv-row {
   flex-wrap: wrap;
 }
+
+.schedule-editor {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr));
+  align-items: end;
+  gap: 12px;
+}
+
+.schedule-editor .span-all {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
+.schedule-editor > label {
+  display: grid;
+  gap: 5px;
+  font-size: 13px;
+  min-width: 0;
+}
+
+.schedule-editor input,
+.schedule-editor select,
+.schedule-editor textarea {
+  min-width: 0;
+}
+
+.schedule-editor fieldset {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+
+.schedule-editor [role="alert"] { color: var(--danger-text); }
+
+.schedule-suggestion {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}

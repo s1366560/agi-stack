@@ -1,4 +1,5 @@
 //! agistack.subagent-team plugin compiled to `wasm32-unknown-unknown` (`wasm_module`) or `in-host`.
+mod controls;
 mod plugin;
 mod team_tasks;
 pub use plugin::*;

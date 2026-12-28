@@ -8,7 +8,7 @@ import type { SessionSearchHitDto } from '@agistack/plugin-contracts/generated/S
 import type { createFileClient } from './fileClient';
 
 export interface SessionNavigation {
-  readonly SessionMenu: ComponentType<{ id: string }>;
+  readonly SessionMenu: ComponentType<{ id: string; name?: string }>;
   readonly sessions: readonly string[];
   readonly sessionSummaries: Readonly<Record<string, SessionSummaryDto>>;
   readonly activeSessionId: string | null;

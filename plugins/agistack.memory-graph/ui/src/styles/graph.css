@@ -24,5 +24,33 @@
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--text-secondary);
-  white-space: nowrap;
+  white-space: normal;
+}
+
+.memory-panel,
+.memory-panel .sidebar-search {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.memory-panel .panel-grid-2 {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+}
+
+.memory-panel .card-title,
+.memory-panel .pill,
+.memory-panel .graph-node-row,
+.memory-panel .graph-node-row > div {
+  flex-wrap: wrap;
+  white-space: normal;
+  max-width: 100%;
+}
+
+.memory-retry {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--danger-text);
 }

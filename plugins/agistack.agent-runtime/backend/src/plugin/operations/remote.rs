@@ -62,21 +62,28 @@ pub(super) async fn dispatch(
     }
     let receipt = &mut record.receipt;
     let id = &receipt.operation_id;
+    // For a locally guarded follow-up only probe the configured route.
+    // Never expose its input to a remote target that cannot enforce the guard.
+    let guarded = record.digest.starts_with("follow:");
+    let mut payload = json!({
+        "session_id": session_id,
+        "operation_id": id,
+        "tenant_id": record.session_owner,
+    });
+    if guarded {
+        payload["query_only"] = json!(true);
+    } else {
+        payload["message"] = json!(message);
+        payload["preset_id"] = json!(preset_id);
+        payload["attachment_ids"] = json!(attachment_ids);
+    }
     let response = store
         .host
-        .events_bail(
-            &store.principal,
-            TOPIC_AGENT_EXECUTION_DISPATCH,
-            json!({
-                "session_id": session_id,
-                "operation_id": id,
-                "tenant_id": record.session_owner,
-                "message": message,
-                "preset_id": preset_id,
-                "attachment_ids": attachment_ids,
-            }),
-        )
+        .events_bail(&store.principal, TOPIC_AGENT_EXECUTION_DISPATCH, payload)
         .await;
+    if guarded && !matches!(response, Ok(None)) {
+        return Some(Status::Rejected);
+    }
     let response = match response {
         Ok(None) => return None,
         Ok(Some(value))

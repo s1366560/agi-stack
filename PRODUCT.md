@@ -26,7 +26,12 @@
   - Make Work and Code two capability modes of one Task/Conversation/Run model.
   - Let a user identify status, execution location, required input, and latest evidence within three seconds.
   - Keep plans, permissions, changes, sources, checks, and artifacts reviewable next to the action they authorize.
-  - Restore authoritative work after restart or disconnection without repeating side effects.
+  - Restore authoritative work after restart or disconnection without repeating side effects. Keep drafts on the same client profile, isolated by signed-in account, tenant, project, plugin and object. Restore only ordinary editable fields, never credentials or a pending approval decision.
+  - Acknowledging a submission can clear only its own draft revision. Keep new input, selection and unaffected uploads. Let users return to their current draft after editing an older message. A failed upload must be removable or individually retryable. Check the previous revision before saving across windows. If another editor has already saved a change, preserve the local input and disclose that it is unsaved.
+  - Default to workspace writes for new and previously unconfigured environments. Honor explicit settings and stricter policies. Ask for an elevated tool when needed. If the policy cannot be verified, withhold additional access. File sandbox restrictions apply independently.
+  - Separate disconnecting from deleting and rewriting an answer from executing again. Prefer reversible actions. For irreversible changes show the exact object, scope, and effect before committing. Verify an uncertain result before retrying.
+  - Take control of the entire selected device or independent browser. Block new actions while stopping ongoing work. Report success only after every live connection for that target confirms release. Leave independent targets alone.
+  - Keep the verified backup source fixed through restoration. Before suspending service or starting a restore, check the validation job identity and its actual source, manifest and credential reference. A reused name alone cannot authorize a restore.
   - Govern Models, Skills, Plugins, Workspaces, and Agents from one searchable, versioned Settings workbench.
 - Non-goals:
   - A full IDE, full Git GUI, or general-purpose browser replacement.
@@ -68,25 +73,33 @@
   - `/environment/:tab` (`devices`, `skills`, `mcp`, `browser`, `cua`)
   - `/insights/:tab` (`memory`, `observability`)
   - `/plugins/:tab` (`installed`, `market`)
-  - `/settings/:cat` (`general`, `models`, `agent-loop`, `workspace`, `network`, promoted plugin sections, `security`, `inspector`, `plugins`)
+  - `/settings/:cat` opens a category. `/settings/:cat/:viewId` restores the exact authorized plugin instance. Keep drafts, search terms, field values and plugin parameters out of history. A removed or unauthorized destination opens General with an explanation.
   - Plus Login / trusted-session recovery and global native `<dialog>` Command Palette (`Cmd/Ctrl+K`).
 - **Persistent Status Header Bar (`48px` `.workspace-header`)**:
-  - Always visible across workbench views with three semantic pills:
+  - Keep the active context available across views. Prioritize information that changes what the user can do.
     1. **Connection Pill** (`Live` / `Reconnecting` / `Offline` / `Auth Expired`).
     2. **Execution Target Badge** (`Local Desktop` / `Cloud Remote` / `Device: <name>`).
     3. **Global Attention Queue Pill** (aggregating pending human approvals, plan reviews, workflow gates, bot requests, and background failures across all sessions with count and 1-click jump).
 - **Content hierarchy**:
   - `Tenant -> Project -> Workspace -> Conversation -> Task/Run/Artifact` relationships remain explicit.
   - The left sidebar shows Workspaces and Conversations only for the current Project.
-  - The center Thread owns intent, explanation, key events, grouped activity, HITL composer takeover, and Steering.
+  - The center Thread owns intent, explanation, key events, grouped activity, decisions alongside the composer, and Steering.
   - The Right Sidebar Canvas owns Files, Changes/Artifacts, Terminal/Sources, Preview, Plan, and Live Browser/CUA verification.
   - Settings owns tenant/project switching and all resource governance.
+
+## Navigation, sign-in and reading results
+
+- The settings rail, search, plugin links and browser history use one confirmed destination. Restore a protected draft on return. If an edit could be lost, allow cancellation before changing the editor. Preserve the URL and current input on cancellation.
+- Give each empty conversation a localized, distinguishable name. Resolve the same name in the workspace tree, header, command palette, action menus and removal dialog. Follow title changes immediately. Keep the identifier available through an explicit copy action.
+- Start cloud sign-in with email and password. Offer an optional organization ID for people who received one from their administrator. Only return organization choices after verifying credentials, and only for current memberships. When multiple choices exist, recheck access to the selected organization before issuing a session.
+- Keep login failures private. Distinguish a connection failure, service unavailability and rejected credentials. Preserve retryable input within the current form, clear the password on rejection or success, and never write passwords to drafts or browser storage. Wait for the user to retry.
+- Search memories independently of the graph. Retry a failed read without replaying a write. Bind audit results to their query and access scope. Only a successful empty response means zero records. Invalidate pending reads and remove restricted data immediately on loss of access. Restore the local title, text and tags of a new memory only after checking read access for the active scope. Saving to the project always requires a separate action.
 
 ## Design principles
 
 - Status before process: authoritative state, environment, and required action precede logs.
 - Work surface before chat: the Conversation explains; the Canvas proves and delivers.
-- One current decision: highlight one human gate in the active composer seat and queue all others in the Global Attention Queue.
+- Highlight one current decision beside the editor. Keep other requests available in the Global Attention Queue. Incoming work must preserve focus, selection, and ongoing composition.
 - Environment never disappears: Code shows Local/Worktree/Cloud/Device target, branch, and working directory; Work shows project, privacy, and external-data scope.
 - Explicit state over semantic inference: UI states derive from structured fields, not text matching.
 - Progressive technical depth: default to outcome and evidence; reveal raw calls and identifiers on demand.
@@ -109,11 +122,14 @@ Exact token values and component styles are governed by [DESIGN.md](DESIGN.md) a
   - Shared primitives in `@agistack/ui-primitives` (`Button`, `Panel`, `ConfirmDialog`, `Card`, `Badge`, `Tabs`, `Select`, `EmptyState`, `StatusBanner`, `Toast` -- zero `window.confirm()`), tokens in `apps/web/src/styles/tokens.css`, generated DTOs (`@/generated/*`, `@agistack/*-contracts/generated/*`), Web API adapters, and authoritative Rust runtime stores.
 - Core product surfaces:
   - **Global Attention Queue & Command Palette**: Persistent header queue plus native `<dialog>` Command Palette (`Cmd/Ctrl+K`) grounded in live data.
-  - **HITL Composer Takeover**: Active session pending tool approvals and plan reviews replace the bottom `ComposerDock` seat with amber-edged cards supporting `Enter` (approve once), `Esc` (deny), IME-safe keyboard handling, and optional deny-reason input.
+  - **Approvals and follow-ups** Keep the composer editable. Approval alone leaves unsent text in place. Only an explicit queue action authorizes a follow-up after approval. Allow withdrawal before dispatch. Denial, expiry, or an unsent restart returns the text to a draft. Check the original receipt if delivery is uncertain. Global Enter and Escape never authorize or reject work. A changed plan starts with an empty feedback field. Offer previous feedback separately for comparison after checking access.
   - **Unified Automations & Runs Center**: Master/detail uses an explicit `Manual | Schedule | Event` Trigger union. Schedule owns all 7 civil-time kinds (`After | At | Every | Daily | Weekly | Cron | RRule`) with timezone, prompt, pause/resume, run-now, and execution history; Environment and Permission profile belong to the definition, not inferred run state. Create, edit, enable/pause, and Run now remain fail-closed unless the server returns the corresponding action capability, revision, and idempotent mutation contract.
   - Every automation mutation enters one `AutomationCommandService`. A Run now intent carries the authenticated Tenant/Project/actor scope, `expected_revision`, and `Idempotency-Key`; one caller-owned database transaction reserves a replayable receipt and writes the queued Run plus fenced `execute_run` operation. The Run ID is also the Agent `message_id`/runtime execution ID, so dispatch retries and terminal projection never correlate by job name, prompt text, or time. Receipt acceptance means queued, not successful. Capabilities remain false until a production worker, real Agent terminal lifecycle persistence, and idempotent terminal projection are all enabled and fault-injection verified.
-  - **Models & Context**: Inline `ModelSelector` popover (`Provider / Model / AutoBroker`), `ContextMeter` with `/compact` and cache hit percentage, and Provider Overview/Connection/Models/Routing/Usage Settings tabs.
-  - **Live Browser & CUA Canvas**: Right-sidebar `Browser Live` and `CUA Live` preview tabs with explicit `--danger` **Stop / Take Over** kill switch; CUA permissions governed inside Settings.
+  - **Models and context** Distinguish a local echo check from an inference task. Keep text and attachments when inference is unavailable. Never activate a paid provider or send the draft during setup. Explain whether a change applies to every session. Show context usage against the active model’s known capacity and keep cumulative token totals separate.
+  - **Workspace actions** Only offer tasks supported by the authorized workspace, enabled tools, selected preset and permissions. An explicit recommendation request lets an Agent choose among those actions with an audited structured call. Clicking an action prepares a draft.
+  - **Scheduled work** Keep the name editable independently of the execution instructions. Offer an audited model-generated name only on explicit request when the necessary grant and model are available. Show the validated next run, time zone and target before creation. Block invalid times and unavailable targets without changing input or switching environments.
+  - **Setup and recovery** Preserve each command argument verbatim. Reject malformed host options before opening storage. Ignore empty input lines until an explicit exit or EOF. Distinguish restricted network access from skipping installation. Show the reason when a startup policy skips local seed packages.
+  - **Browser and computer control** Stop targets one operation. Take over pauses all automation on that browser instance or computer across sessions, including new sessions. Confirm only after execution is blocked, in-flight work is settled and inputs are released. Keep independent pauses until explicitly resumed. Resume admits only new actions.
   - **Recovery & Fork**: Explicit recovery diagnosis with environment-specific Reattach, Resume, Retry, and `at_seq` Fork actions.
 - Variants and states: loading, empty, read-only, dirty edit, saving, validation-only, externally probed, connected, attention, revision conflict, disabled, offline, and permission denied.
 - Keep a single design system across browser and desktop by extending `apps/web/src/styles/tokens.css` and `@agistack/ui-primitives`.

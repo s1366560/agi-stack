@@ -108,11 +108,16 @@ impl McpManager {
                     }
                 }
             }
-            let info = entry
-                .tools
-                .iter()
-                .find(|info| info.name == raw_tool)
+            // A refreshed list can retain a valid receipt for the first
+            // entry while adding a second definition with the same name.
+            // MCP calls address tools by name, so recheck uniqueness here.
+            let mut matches = entry.tools.iter().filter(|info| info.name == raw_tool);
+            let info = matches
+                .next()
                 .ok_or_else(|| CoreError::ToolObservation("MCP tool unavailable".into()))?;
+            if matches.next().is_some() {
+                return Err(CoreError::ToolObservation("Ambiguous MCP tool name".into()));
+            }
             if let Some(expected) = expected {
                 if entry.receipt(info, durable)? != expected {
                     return Err(CoreError::ToolObservation(

@@ -89,7 +89,7 @@ async fn rollback_requires_explicit_consent_for_removed_grants_and_pins_both_rev
     assert_eq!(pm.parallel_entry(ID).unwrap(), current);
 
     assert!(pm.rollback_review(ID, original.1).is_err());
-    let review = pm.rollback_review(ID, revision).unwrap().unwrap();
+    let review = pm.rollback_review(ID, revision).unwrap();
     assert_eq!(review.missing_permissions, [new_grant]);
     assert_eq!(review.target_version, old.version);
     let confirm = |r| pm.enqueue_confirmed_rollback(ID, revision, r);
@@ -109,7 +109,7 @@ async fn rollback_requires_explicit_consent_for_removed_grants_and_pins_both_rev
     pm.toggle_plugin(ID, false, false).await.unwrap();
     pm.toggle_plugin(ID, true, false).await.unwrap();
     assert!(confirm(review).is_err());
-    let fresh = pm.rollback_review(ID, revision).unwrap().unwrap();
+    let fresh = pm.rollback_review(ID, revision).unwrap();
     let job = confirm(fresh.clone()).unwrap();
     let done = pm.tasks().wait_for(&job.id, 10000).await.unwrap();
     assert_eq!(done.status, PluginTaskStatus::Done, "{done:?}");
@@ -117,7 +117,10 @@ async fn rollback_requires_explicit_consent_for_removed_grants_and_pins_both_rev
     assert_eq!(original.0, restored.0);
     assert!(restored.1 > revision);
     assert!(confirm(fresh).is_err());
-    assert!(pm.rollback_review(ID, restored.1).unwrap().is_none());
+    let plain = pm.rollback_review(ID, restored.1).unwrap();
+    assert!(!plain.requires_consent());
+    assert_eq!(plain.target_version, new.version);
+    assert_eq!(plain.current_version, old.version);
     assert_eq!(
         pm.patch
             .read()
@@ -125,6 +128,12 @@ async fn rollback_requires_explicit_consent_for_removed_grants_and_pins_both_rev
             .granted_permissions_for(ID, &old.permissions.required),
         old.permissions.required
     );
+    let plain_job = pm
+        .enqueue_confirmed_rollback(ID, restored.1, plain)
+        .unwrap();
+    let done = pm.tasks().wait_for(&plain_job.id, 10000).await.unwrap();
+    assert_eq!(done.status, PluginTaskStatus::Done, "{done:?}");
+    assert_eq!(pm.parallel_entry(ID).unwrap().0, current.0);
 }
 
 fn additional_publisher(root: &Path, pm: &PluginManager, key: &Path) -> std::path::PathBuf {
@@ -160,7 +169,7 @@ async fn rollback_to_another_trusted_signer_requires_a_separate_review() {
         assert_eq!(done.status, PluginTaskStatus::Done, "{done:?}");
     }
     let current = pm.parallel_entry(ID).unwrap();
-    let review = pm.rollback_review(ID, current.1).unwrap().unwrap();
+    let review = pm.rollback_review(ID, current.1).unwrap();
     assert!(review.missing_permissions.is_empty());
     assert_ne!(review.signer_key_id, review.previous_signer_key_id);
     let unapproved = pm.enqueue_rollback(ID, current.1).unwrap();

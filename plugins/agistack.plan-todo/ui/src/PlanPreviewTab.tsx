@@ -5,11 +5,13 @@ import { Button } from '@agistack/ui-primitives';
 import { ModeIssue, PlanDecision } from './Decision';
 import { en, zhCN } from './locale';
 import { usePlan } from './provider';
+import { useFeedback } from './Feedback';
 
 function PlanHeading({ sdk }: { sdk: PluginUiSdk }) {
   const { plan, approve, deciding } = usePlan();
   const [submitting, setBusy] = useState(false);
-  const busy = submitting || !!deciding;
+  const feedback = useFeedback();
+  const busy = submitting || !!deciding || feedback.busy;
   if (!plan) return null;
   const t = sdk.ui.translate;
   const title = t('hitl.planReview', { version: plan.version, title: plan.title });
@@ -21,10 +23,11 @@ function PlanHeading({ sdk }: { sdk: PluginUiSdk }) {
   const submit = (accept: boolean) => {
     if (busy) return;
     setBusy(true);
-    void approve(accept, plan.version, accept ? undefined : t('rightbar.plan.revisionNote'))
+    void approve(accept, plan.version, feedback.text.trim() || undefined, plan.updated_at_ms)
       .finally(() => setBusy(false));
   };
   return (
+    <>
     <div className="rightbar-toolbar">
       <div className="rightbar-toolbar-left">
         <ClipboardList size={13} />
@@ -37,7 +40,7 @@ function PlanHeading({ sdk }: { sdk: PluginUiSdk }) {
         <div className="rightbar-toolbar-actions">
           <Button className="btn primary sm" disabled={busy} onClick={() => submit(true)}>
             <CheckCircle2 size={12} />
-            {busy ? t('hitl.planResolving') : t('hitl.planApprove')}
+            {submitting || deciding ? t('hitl.planResolving') : t('hitl.planApprove')}
           </Button>
           <Button className="btn ghost sm" disabled={busy} onClick={() => submit(false)}>
             <RefreshCw size={12} />
@@ -46,6 +49,9 @@ function PlanHeading({ sdk }: { sdk: PluginUiSdk }) {
         </div>
       )}
     </div>
+    {pending && feedback.comparison}
+    {pending && <div style={{display:'flex', padding:'4px 10px'}}>{feedback.field(busy)}</div>}
+    </>
   );
 }
 

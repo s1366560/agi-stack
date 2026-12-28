@@ -6,6 +6,7 @@ import { GeneralSettingsPane } from '@/host/settings/GeneralSettingsPane';
 import type { NotificationPreferences } from '@/host/notifications/preferences';
 import { NotificationSettingsPane } from '@/host/settings/NotificationSettingsPane';
 import { canOpen, categoryOf, common, searchResult, targetOf, type Access } from '@/host/settings/catalog';
+import { orderedSections, settingsLocation, type useSettingsNavigation } from './settings/navigation';
 import { localizeSectionName } from '@/host/layout/viewLabels';
 import { UnifiedSettingsAssembler, type UnifiedSettingsAssemblerProps } from '@/host/UnifiedSettingsAssembler';
 import { useI18n } from '@/i18n/localeRuntime';
@@ -27,6 +28,8 @@ interface Props extends Omit<UnifiedSettingsAssemblerProps, 'section' | 'inactiv
   notificationPreferences?: NotificationPreferences;
   feedback?: string;
   initialCategory?: string;
+  navigation?: ReturnType<typeof useSettingsNavigation>;
+  pendingView?: boolean;
   sections: Section[];
   generations?: Record<string, string>;
   inactiveSection?: Section;
@@ -42,8 +45,8 @@ export function SettingsModal(props: Props) {
 }
 
 function SettingsDialog({ initialCategory = 'general', initialTarget, inactiveSection, sections, generations, principal, identity, feedback, notificationPreferences,
-  access = {}, profile = 'local', onClose, onNavigateView, onNotify, onRefreshAssembly, makeSdk }: Props) {
-  const { t } = useI18n();
+  navigation, pendingView, access = {}, profile = 'local', onClose, onNavigateView, onNotify, onRefreshAssembly, makeSdk }: Props) {
+  const { t, locale } = useI18n();
   const ref = useRef<HTMLDialogElement>(null);
   const guards = useRef(new Set<SettingsCloseGuard>());
   const [leavePrompt, setLeavePrompt] = useState<{ message: string; proceed: () => void } | null>(null);
@@ -56,20 +59,30 @@ function SettingsDialog({ initialCategory = 'general', initialTarget, inactiveSe
   }, []);
 
   const runGuarded = useCallback((proceed: () => void) => {
+    if (leavePromptRef.current) return false;
     let promptMessage: string | null = null;
     for (const guard of guards.current) {
       const result = guard();
-      if (result === false) return;
+      if (result === false) return false;
       if (typeof result === 'string' && promptMessage === null) {
         promptMessage = result;
       }
     }
     if (promptMessage !== null) {
-      setLeavePrompt({ message: promptMessage, proceed });
-      return;
+      leavePromptRef.current = {message: promptMessage, proceed};
+      setLeavePrompt(leavePromptRef.current);
+      return false;
     }
     proceed();
+    return true;
   }, []);
+
+  const externalGuard = navigation?.guard;
+  useLayoutEffect(() => {
+    if (!externalGuard) return;
+    externalGuard.current = runGuarded;
+    return () => { externalGuard.current = null; };
+  }, [externalGuard, runGuarded]);
 
   const close = useCallback(() => {
     runGuarded(onClose);
@@ -114,17 +127,13 @@ function SettingsDialog({ initialCategory = 'general', initialTarget, inactiveSe
 
   const [query, setQuery] = useState('');
   const term = query.trim().toLowerCase();
-  const catalog = [...sections].sort((a, b) => (a.settings_view?.order ?? 0) - (b.settings_view?.order ?? 0));
+  const catalog = orderedSections(sections);
   if (inactiveSection && access.can_manage_plugins && !sections.some(s => s.plugin_id === inactiveSection.plugin_id)) {
     catalog.push(inactiveSection);
   }
-  const [selection, select] = useState(() => {
-    const item = initialTarget
-      ? catalog.find(s => targetOf(s) === initialTarget.viewId)
-      : catalog.find(s => categoryOf(s) === initialCategory);
-    if (!item && initialTarget) return { category: 'general', id: undefined, target: undefined };
-    return { category: item ? categoryOf(item) : initialCategory, id: item?.plugin_id, target: initialTarget };
-  });
+  const [local, chooseLocal] = useState(() => settingsLocation(catalog, initialCategory, initialTarget));
+  const selection = navigation?.location ?? local;
+  const select = navigation?.select ?? chooseLocal;
   const entries = [
     { id: 'general', label: t('settings.cat.general'), icon: Sliders, keywords: 'general 通用 语言 language theme 外观 主题 font 字号 message 消息 shortcuts 快捷键' },
     ...(notificationPreferences ? [{ id: 'notifications', label: t('notice.title'), icon: Bell, keywords: 'notifications mute 通知 插件 静音' }] : []),
@@ -144,20 +153,35 @@ function SettingsDialog({ initialCategory = 'general', initialTarget, inactiveSe
   ].filter(e => canOpen('host:' + e.id, access) && (!common.includes(e.id) || catalog.some(s => categoryOf(s) === e.id)));
   const group = catalog.filter(s => categoryOf(s) === selection.category);
   // Pin the selected instance even when lifecycle events reorder the catalog.
-  const selected = group.find(s => s.plugin_id === selection.id);
-  const entry = entries.find(e => e.id === selection.category);
-  const category = selected ? selection.category
-    : entry && !selection.id && !group.length ? entry.id : 'general';
+  const selected = group.find(s => targetOf(s) === selection.viewId);
+  const entry = entries.find(e => e.id === selection.category && e.id !== 'plugins');
+  const unavailable = !pendingView && !selected && (!!selection.viewId || !entry || !!group.length);
+  const category = unavailable ? 'general' : selection.category;
   const title = category === 'plugin' ? t('settings.details') : entries.find(e => e.id === category)?.label;
+  const heading = useRef<HTMLHeadingElement>(null);
+  useLayoutEffect(() => {
+    setQuery('');
+    ref.current?.querySelector<HTMLElement>('[aria-current="page"]')?.scrollIntoView?.({
+      block: 'nearest', inline: 'nearest',
+    });
+  }, [selection]);
+  useLayoutEffect(() => {
+    if (!unavailable) return;
+    setLeavePrompt(null);
+    setQuery('');
+    select({category: 'general', unavailable: true});
+  }, [unavailable, select]);
+
   const choose = (cat: string, item?: Section, target?: Props['initialTarget']) => {
     if (cat === 'plugins') return navigate('host:plugins');
     const same = cat === category && (!item || selected === item);
     const applyChoice = () => {
-      if (!same || target) {
+      if (!same || target || selection.unavailable) {
         const next = item ?? catalog.find(s => categoryOf(s) === cat);
-        select({ category: cat, id: next?.plugin_id, target });
+        select({ category: cat, viewId: next && targetOf(next), target });
       }
       setQuery('');
+      if (term && !target?.params?.field) queueMicrotask(() => heading.current?.focus());
     };
     if (!same) {
       runGuarded(applyChoice);
@@ -166,7 +190,14 @@ function SettingsDialog({ initialCategory = 'general', initialTarget, inactiveSe
     applyChoice();
   };
   const related = catalog.filter(s => categoryOf(s) === 'plugin' && s.category === category);
-  const results = term ? catalog.flatMap(section => searchResult(section, term) ?? []) : [];
+  const results = term ? catalog.flatMap(section => {
+    const match = searchResult(section, term, locale);
+    const name = localizeSectionName(t, section.plugin_id, section.plugin_name);
+    const named = name.toLowerCase().includes(term);
+    if (!match?.target && named && categoryOf(section).startsWith('section:')) return [];
+    if (match) return [match];
+    return named ? [{section, target: undefined, label: undefined}] : [];
+  }) : [];
   const visible = entries.filter(e => !term || (e.keywords + ' ' + e.label).toLowerCase().includes(term));
   const firstAdmin = visible.find(e => ['security', 'inspector', 'plugins'].includes(e.id));
   const label = (s: Section) => {
@@ -206,19 +237,21 @@ function SettingsDialog({ initialCategory = 'general', initialTarget, inactiveSe
         </aside>
         <section className="settings-content">
           <header className="settings-content-header">
-            <h2>{title}</h2>
+            <h2 ref={heading} tabIndex={-1}>{title ?? t('settings.details')}</h2>
             {feedback && <span role="status" className="host-settings-feedback">{feedback}</span>}
             <button type="button" className="btn ghost icon-only" aria-label={t('common.close')}
               onClick={close} data-testid="settings-close-btn"><X size={16} /></button>
           </header>
           {identity}
           <div className="settings-content-scroll" key={category}>
+            {pendingView && <p role="status">{t('common.loading')}</p>}
+            {selection.unavailable && <p role="status">{t('settings.destinationUnavailable')}</p>}
             {category === 'general' && <><GeneralSettingsPane /><SlotHost name="settings.section" props={{}} /></>}
             {category === 'notifications' && notificationPreferences &&
               <NotificationSettingsPane preferences={notificationPreferences} />}
             {selected && <>
               {category !== 'plugin' && group.length > 1 && !term && <div className="settings-targets">
-                {group.map(s => <button key={s.plugin_id} className={'btn sm ' + (s === selected ? 'primary' : 'ghost')}
+                {group.map(s => <button key={s.plugin_id} aria-pressed={s === selected} className={'btn sm ' + (s === selected ? 'primary' : 'ghost')}
                   onClick={() => choose(category, s)}>{label(s)}</button>)}
               </div>}
               {selected === inactiveSection && <p>{t('settings.inactive')}</p>}

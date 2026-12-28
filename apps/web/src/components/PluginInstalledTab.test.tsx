@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 
 import { PluginInstalledTab } from './PluginInstalledTab';
@@ -46,7 +46,7 @@ it('translates installed plugin controls without losing a pending permission gra
   const save = vi.fn().mockResolvedValue(undefined);
   render(
     <PluginInstalledTab
-      plugins={[plugin]}
+      plugins={[{...plugin, permissions_optional: ['event:publish:demo.*']}]}
       access={{ can_manage_plugins: true, can_manage_grants: true }}
       patchRevision={9}
       onToggle={vi.fn()}
@@ -60,7 +60,11 @@ it('translates installed plugin controls without losing a pending permission gra
   fireEvent.click(screen.getByText('Metrics'));
   fireEvent.click(screen.getByText('Advanced'));
   fireEvent.click(screen.getByText('Permissions'));
-  const grant = 'events.publish:demo.*';
+  const grant = 'updated';
+  for (const value of ['*','../other','bad name','event:publish:other']) {
+    fireEvent.change(screen.getByLabelText('Add capability grant for demo.metrics'), { target: { value } });
+    expect(screen.getByText('Add')).toBeDisabled();
+  }
   fireEvent.change(screen.getByLabelText('Add capability grant for demo.metrics'), { target: { value: grant } });
   act(() => localeRuntime.setLocale('zh-CN'));
 
@@ -73,7 +77,7 @@ it('translates installed plugin controls without losing a pending permission gra
   expect(screen.getByLabelText('为 demo.metrics 添加权限')).toHaveValue(grant);
   fireEvent.click(screen.getByText('添加'));
   await act(async () => { fireEvent.click(screen.getByText('保存权限')); });
-  expect(save).toHaveBeenCalledWith(plugin.id, [grant], 9);
+  expect(save).toHaveBeenCalledWith(plugin.id, ['event:publish:demo.updated'], 9);
 });
 
 it('includes optional notification grants in the installed permission count', () => {
@@ -84,4 +88,28 @@ it('includes optional notification grants in the installed permission count', ()
     onToggle={vi.fn()} onUpdatePermissions={vi.fn()} onUpdate={vi.fn()} onUninstall={vi.fn()} />);
   fireEvent.click(screen.getByText('Metrics'));
   expect(screen.getByText('2/2')).toBeVisible();
+});
+
+it('names identical plugins by target and restores the exact action after a reorder', () => {
+  const twin = { ...plugin, id: 'demo.twin' };
+  const props = {
+    access: { can_manage_plugins: true, can_manage_grants: true }, patchRevision: 7,
+    onToggle: vi.fn(), onUpdatePermissions: vi.fn(), onUpdate: vi.fn(), onUninstall: vi.fn(),
+  };
+  const app = render(<PluginInstalledTab {...props} plugins={[plugin, twin]} />);
+  const button = screen.getByRole('button', {name: /Disable.*Metrics.*demo.twin/});
+  button.focus();
+  fireEvent.click(button);
+  expect(screen.getByRole('dialog', {name:/Disable.*Metrics.*demo.twin/})).toBeVisible();
+  app.rerender(<PluginInstalledTab {...props} plugins={[twin, plugin]} />);
+  act(() => localeRuntime.setLocale('zh-CN'));
+  const confirmation = screen.getByRole('dialog', { name:/停用.*Metrics.*demo.twin/ });
+  expect(within(confirmation).getByRole('button', {name:/停用.*Metrics.*demo.twin/})).toBeVisible();
+  fireEvent.click(within(confirmation).getByRole('button', {name:'取消'}));
+  expect(button).toHaveFocus();
+  expect(button).toHaveAccessibleName(/停用.*Metrics.*demo.twin/);
+  fireEvent.click(screen.getByTestId('details-demo.metrics'));
+  expect(screen.getByTestId('edit-perms-demo.metrics')).toHaveAccessibleName(/权限.*Metrics.*demo.metrics/);
+  expect(screen.getByTestId('cascade-disable-demo.metrics')).toHaveAccessibleName(/级联停用.*Metrics.*demo.metrics/);
+  expect(props.onToggle).not.toHaveBeenCalled();
 });

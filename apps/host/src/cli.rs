@@ -64,11 +64,11 @@ impl HostCli {
         Ok(self.dev_market_fake_dns)
     }
 
-    pub fn from_env_and_args() -> Self {
+    pub fn from_env_and_args() -> Result<Self, String> {
         Self::parse_from_args(std::env::args().skip(1))
     }
 
-    pub fn parse_from_args<I, S>(raw_args: I) -> Self
+    pub fn parse_from_args<I, S>(raw_args: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
@@ -76,7 +76,7 @@ impl HostCli {
         Self::parse_from_args_with_env(raw_args, |key| std::env::var(key).ok())
     }
 
-    pub fn parse_from_args_with_env<I, S, F>(raw_args: I, env_get: F) -> Self
+    pub fn parse_from_args_with_env<I, S, F>(raw_args: I, env_get: F) -> Result<Self, String>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
@@ -107,61 +107,64 @@ impl HostCli {
 
         let mut args = raw_args.into_iter().map(Into::into);
         while let Some(arg) = args.next() {
+            if let Some(text) = arg.strip_prefix("--prompt=") {
+                if text.trim().is_empty() {
+                    return Err("Missing value for --prompt. See agistack-host --help.".into());
+                }
+                prompt = Some(text.to_owned());
+                continue;
+            }
+            let mut value = || {
+                let text = args
+                    .next()
+                    .filter(|v| !v.trim().is_empty())
+                    .ok_or_else(|| format!("Missing value for {arg}. See agistack-host --help."))?;
+                if (text.starts_with("--") || text == "-p")
+                    && !(matches!(arg.as_str(), "--prompt" | "-p")
+                        && matches!(text.as_str(), "--help" | "--version"))
+                {
+                    let hint = if matches!(arg.as_str(), "--prompt" | "-p") {
+                        " Use --prompt=<TEXT> for literal option names."
+                    } else {
+                        ""
+                    };
+                    return Err(format!(
+                        "Missing value for {arg}.{hint} See agistack-host --help."
+                    ));
+                }
+                Ok::<String, String>(text)
+            };
             match arg.as_str() {
-                "--profile" => {
-                    if let Some(v) = args.next().and_then(|s| HostProfile::parse(&s)) {
-                        profile = v;
-                    }
-                }
-                "--bind" => bind = args.next(),
-                "--metrics-bind" => {
-                    metrics_bind = args
-                        .next()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                }
-                "--workspace" => {
-                    if let Some(v) = args.next() {
-                        workspace = PathBuf::from(v);
-                    }
-                }
+                "--profile" => profile = HostProfile::parse(&value()?).ok_or(
+                    "Invalid --profile. Use cloud, desktop, headless or acp. See agistack-host --help.")?,
+                "--bind" => bind = Some(value()?),
+                "--metrics-bind" => metrics_bind = Some(value()?.trim().to_owned()),
+                "--workspace" => workspace = value()?.into(),
                 "--data-dir" => {
-                    if let Some(v) = args.next() {
-                        data_dir = PathBuf::from(v);
-                        data_dir_explicit = true;
-                    }
+                    data_dir = value()?.into();
+                    data_dir_explicit = true;
                 }
-                "--web-dist" => {
-                    if let Some(v) = args.next() {
-                        web_dist = Some(PathBuf::from(v));
-                    }
-                }
-                "--prompt" | "-p" => prompt = args.next(),
-                "--session" => {
-                    if let Some(v) = args.next() {
-                        session_id = v;
-                    }
-                }
-                "--preset" => preset = args.next(),
-                "--plugin-package" => {
-                    plugin_packages.push(PathBuf::from(args.next().unwrap_or_default()))
-                }
+                "--web-dist" => web_dist = Some(value()?.into()),
+                "--prompt" | "-p" => prompt = Some(value()?),
+                "--session" => session_id = value()?,
+                "--preset" => preset = Some(value()?),
+                "--plugin-package" => plugin_packages.push(value()?.into()),
                 "--disable-external-plugins" => disable_external_plugins = true,
                 "--dev-market-fake-dns" => dev_market_fake_dns = true,
-                "--local-market-dir" => {
-                    local_market_dir = Some(PathBuf::from(args.next().unwrap_or_default()));
-                }
-                "--seed-plugins-dir" => {
-                    if let Some(v) = args.next() {
-                        seed_plugins_dir = Some(PathBuf::from(v));
-                    }
-                }
+                "--local-market-dir" => local_market_dir = Some(value()?.into()),
+                "--seed-plugins-dir" => seed_plugins_dir = Some(value()?.into()),
                 "--skip-default-plugins" => skip_default_plugins = true,
-                _ => {}
+                _ => {
+                    let flag = arg.split('=').next().unwrap_or_default();
+                    if flag.starts_with('-') && flag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                        return Err(format!("Unknown option {flag}. See agistack-host --help."));
+                    }
+                    return Err("Unexpected argument. Use --prompt <TEXT> or see agistack-host --help.".into());
+                }
             }
         }
 
-        Self {
+        Ok(Self {
             profile,
             bind,
             metrics_bind,
@@ -182,7 +185,7 @@ impl HostCli {
             },
             dev_market_fake_dns,
             skip_default_plugins,
-        }
+        })
     }
 }
 
@@ -211,6 +214,8 @@ Options:
   --data-dir <DIR>        Data directory path (default: <workspace>/.agistack-data)
   --web-dist <DIR>        Static web SPA distribution directory
   -p, --prompt <TEXT>     Single-turn prompt for headless profile
+                          Use --prompt=<TEXT> for literal option names
+                          Without -p, reads nonempty lines until /exit or EOF
   --session <ID>          Session identifier (default: default-session)
   --preset <NAME>         Agent preset override
   --plugin-package <PATH> Additional .agipkg package to provision (repeatable)
@@ -396,11 +401,12 @@ mod tests {
 
     #[test]
     fn dev_market_fake_dns_requires_opt_in_and_a_loopback_cloud_listener() {
-        let disabled = HostCli::parse_from_args(["--profile", "cloud"]);
+        let disabled = HostCli::parse_from_args(["--profile", "cloud"]).unwrap();
         let public = Some("0.0.0.0:8000".parse().unwrap());
         assert_eq!(disabled.dev_market_fake_dns_for(public), Ok(false));
-        let enabled =
-            |profile| HostCli::parse_from_args(["--profile", profile, "--dev-market-fake-dns"]);
+        let enabled = |profile| {
+            HostCli::parse_from_args(["--profile", profile, "--dev-market-fake-dns"]).unwrap()
+        };
         let cloud = enabled("cloud");
         for address in ["127.0.0.1:8000", "127.0.0.2:0", "[::1]:0"] {
             let addr = Some(address.parse().unwrap());
@@ -422,18 +428,51 @@ mod tests {
             "--local-market-dir",
             "/tmp/local packages",
         ];
-        let cli = HostCli::parse_from_args(args);
+        let cli = HostCli::parse_from_args(args).unwrap();
         assert_eq!(
             cli.local_market_dir,
             Some(PathBuf::from("/tmp/local packages"))
         );
-        let safe = HostCli::parse_from_args(args.into_iter().chain(["--disable-external-plugins"]));
+        let safe = HostCli::parse_from_args(args.into_iter().chain(["--disable-external-plugins"]))
+            .unwrap();
         assert!(safe.local_market_dir.is_none());
     }
 
     #[test]
+    fn explicit_prompts_preserve_text_including_meta_flags() {
+        for flag in ["-p", "--prompt"] {
+            for text in ["--help", "--version", "-h", "-V", " a b "] {
+                let cli = HostCli::parse_from_args([flag, text]).unwrap();
+                assert_eq!(cli.prompt.as_deref(), Some(text));
+                assert_eq!(cli.profile, HostProfile::Headless);
+            }
+        }
+    }
+
+    #[test]
+    fn prompt_does_not_consume_runtime_flags() {
+        for flag in ["-p", "--prompt"] {
+            for next in [
+                "--disable-external-plugins",
+                "--skip-default-plugins",
+                "--profile",
+                "-p",
+                "--promtp",
+            ] {
+                let err = HostCli::parse_from_args([flag, next]).unwrap_err();
+                assert!(err.contains(flag) && err.contains("--prompt="), "{err}");
+            }
+        }
+        for text in ["--disable-external-plugins", "--prompt=foo", "  a=b "] {
+            let cli = HostCli::parse_from_args([format!("--prompt={text}")]).unwrap();
+            assert_eq!(cli.prompt.as_deref(), Some(text));
+        }
+    }
+
+    #[test]
     fn parse_from_args_defaults_safe_mode_off() {
-        let cli = HostCli::parse_from_args(["--profile", "desktop", "--bind", "127.0.0.1:0"]);
+        let cli =
+            HostCli::parse_from_args(["--profile", "desktop", "--bind", "127.0.0.1:0"]).unwrap();
         assert_eq!(cli.profile, HostProfile::Desktop);
         assert_eq!(cli.bind.as_deref(), Some("127.0.0.1:0"));
         assert!(!cli.data_dir_explicit);
@@ -452,7 +491,8 @@ mod tests {
             "/tmp/ws",
             "--data-dir",
             "/tmp/data",
-        ]);
+        ])
+        .unwrap();
         assert_eq!(cli.profile, HostProfile::Desktop);
         assert_eq!(cli.bind.as_deref(), Some("127.0.0.1:0"));
         assert_eq!(cli.workspace, PathBuf::from("/tmp/ws"));

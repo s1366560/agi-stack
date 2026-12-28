@@ -48,6 +48,11 @@ import type { WorkspaceFileEntryDto } from '@agistack/dev-workspace-contracts/ge
 export interface ComposerDockProps {
   activeSessionId: string | null;
   draft: string;
+  editCopy?: () => void;
+  sending?: boolean;
+  draftEdit?: import('@agistack/plugin-ui-sdk').DraftEdit;
+  onSelection?: (start:number,end:number,focused:boolean)=>void;
+  fileState?: {pending:string[];failed:string[];missing:string[];retryAttachment:(id:string)=>Promise<void>};
   onDraftChange: (next: string) => void;
   isStreaming: boolean;
   isWelcomeEmpty: boolean;
@@ -56,6 +61,7 @@ export interface ComposerDockProps {
   unavailablePreset: boolean;
   steer: boolean;
   reviewing?: boolean;
+  awaitingApproval?: boolean;
   canSubmit: boolean;
   presets: readonly PresetSummaryDto[];
   selectedPresetId: string | null;
@@ -130,20 +136,35 @@ export function ComposerDock({
   canSubmit: readyToSubmit,
   steer,
   reviewing,
+  awaitingApproval,
   onChangeExecutionMode,
   onOpenModelsSettings,
   stagedAttachments,
   uploading,
   uploadErr,
   onAttachFiles,
-  onRemoveAttachment,
+  onRemoveAttachment, editCopy, sending, fileState, draftEdit, onSelection,
   snapshot,
   slashCommands,
   onSubmit,
   onCancel,
   textareaRef,
 }: ComposerDockProps): React.JSX.Element {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const zh = locale.startsWith('zh');
+  const touched = useRef(false);
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el || touched.current || !draftEdit?.selection || !draftEdit.focused) return;
+    touched.current = true;
+    if (document.activeElement !== document.body || document.querySelector('[role="dialog"]')) return;
+    el.focus({preventScroll:true});
+    el.setSelectionRange(...draftEdit.selection);
+  },[draftEdit, textareaRef]);
+  const select = (el:HTMLTextAreaElement,focused:boolean) => {
+    touched.current = true;
+    onSelection?.(el.selectionStart,el.selectionEnd,focused);
+  };
   const { localSession, editDraft, copyEnvironment } = useAgentRuntime();
   const summary = useSessionStore(s => activeSessionId ? s.sessionSummaries[activeSessionId] : undefined);
   const selection = localSession?.selection;
@@ -159,8 +180,8 @@ export function ComposerDock({
   const suggestions = useRef<HTMLDivElement>(null);
   const addButton = useRef<HTMLButtonElement>(null);
   const [draggingFiles, setDraggingFiles] = useState(false);
-  const canAttach = !isStreaming;
-  const showSubmit = !isStreaming || reviewing || !!draft.trim() || stagedAttachments.length > 0;
+  const canAttach = !isStreaming && !sending;
+  const showSubmit = !awaitingApproval && (!isStreaming || reviewing || !!draft.trim() || stagedAttachments.length > 0);
   usePlusMenuPosition(plusOpen, addButton, suggestions);
 
   const detected = useMemo(() => detectDraftTrigger(draft), [draft]);
@@ -374,7 +395,8 @@ export function ComposerDock({
       return;
     }
     setPlusOpen(false);
-    slashCommands.get(item.value)?.();
+    if (!plusOpen && item.value === draft.trim().toLowerCase() && canSubmit) onSubmit();
+    else slashCommands.get(item.value)?.();
     textareaRef.current?.focus();
   };
 
@@ -436,7 +458,7 @@ export function ComposerDock({
                   : 'slash-popover'
             }
           >
-            {plusOpen && (
+            {plusOpen && !awaitingApproval && (
               <div className="composer-menu-settings">
                 <ModeToggle draftMode={localSession?.mode} onChangeExecutionMode={mode => {
                   const change = onChangeExecutionMode?.(mode);
@@ -565,6 +587,14 @@ export function ComposerDock({
         </div>
         <div className="composer-pill">
           {unavailablePreset && <div role="alert" className="pill warn">{t('composer.missingPreset')}</div>}
+          {editCopy && <div role="status" className="hitl-reason">
+            {zh ? '正在编辑历史消息副本，当前草稿已保留。' : 'Editing a copy. Your draft is saved.'}
+            <button type="button" disabled={sending} onClick={editCopy}>{zh ? '返回草稿' : 'Return to draft'}</button>
+          </div>}
+          {fileState?.missing.map((id,i) => <div role="alert" className="hitl-reason" key={id}>
+            {zh ? '附件不可用，请重新选择或移除' : 'Attachment unavailable. Reattach or remove'} ({i+1})
+            <button type="button" onClick={()=>onRemoveAttachment(id)}>{zh ? '移除' : 'Remove'}</button>
+          </div>)}
           {uploadErr && <div className="pill err">{uploadErr}</div>}
 
           {reviewing && stagedAttachments.length > 0 &&
@@ -573,12 +603,22 @@ export function ComposerDock({
             <div className="composer-attachments">
               {stagedAttachments.map((att) => (
                 <span key={att.id} className="pill neutral">
-                  {att.mime_type.startsWith('image/') && <StagedImage file={att}/>}
+                  {fileState?.failed.includes(att.id) && <span role="alert">
+                    {t('composer.uploadFailed')}
+                    <button type="button" onClick={()=>void fileState.retryAttachment(att.id)}>
+                      {zh ? '重试' : 'Retry'}
+                    </button>
+                  </span>}
+                  {fileState?.pending.includes(att.id) && <span role="status">
+                    {fileState.pending[0]===att.id ? (zh?'上传中':'Uploading') : (zh?'等待上传':'Queued')}
+                  </span>}
+                  {att.mime_type?.startsWith('image/') && <StagedImage file={att}/>}
                   <span title={att.filename}>{att.filename}</span>
                   <button
                     type="button"
                     aria-label={t('composer.removeAttachment', { filename: att.filename })}
                     className="terminal-tab-close"
+                    disabled={sending}
                     onClick={() => onRemoveAttachment(att.id)}
                   >
                     <X size={11} />
@@ -595,9 +635,14 @@ export function ComposerDock({
             rows={isWelcomeEmpty ? 2 : 1}
             placeholder={placeholder}
             value={draft}
+            onPointerDown={() => { if (plusOpen) dismiss(); }}
+            onSelect={e=>select(e.currentTarget,true)}
+            onFocus={e=>select(e.currentTarget,true)}
+            onBlur={e=>{if(e.relatedTarget && e.relatedTarget !== document.body) select(e.currentTarget,false);}}
             onChange={(e) => {
               setDismissed(false);
               onDraftChange(e.target.value);
+              select(e.currentTarget,true);
               if (plusOpen) setPlusOpen(false);
             }}
             onPaste={(e) => {
@@ -610,6 +655,7 @@ export function ComposerDock({
             }}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (awaitingApproval && e.key === 'Enter') return;
               if (activeMode && e.key === 'Escape') {
                 e.preventDefault();
                 e.stopPropagation();
@@ -681,7 +727,7 @@ export function ComposerDock({
                 aria-expanded={plusOpen}
                 aria-label={t('composer.plusAria')}
                 title={t('composer.plusAria')}
-                disabled={uploading || changingMode}
+                disabled={sending || changingMode}
                 aria-busy={changingMode}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => {
@@ -701,7 +747,8 @@ export function ComposerDock({
                 disabled={!onOpenPermissionsSettings}
                 onClick={onOpenPermissionsSettings}
               >
-                {permissionPreset === 'full_access' ? <ShieldAlert size={17} /> : <Shield size={17} />}
+                {permissionPreset === 'full_access' ? <><ShieldAlert size={17} />
+                  <span>{t('permissions.all')} · {permissions}</span></> : <Shield size={17} />}
               </button>
             </div>
 

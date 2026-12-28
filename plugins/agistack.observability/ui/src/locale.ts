@@ -1,4 +1,13 @@
 export const en = {
+  'obs.auditLoading': 'Loading audit records for {kind}…',
+  'obs.auditCount': '{kind} · {count} records',
+  'obs.auditFilters': 'Filter audit records',
+  'obs.auditDenied': 'Access to telemetry and audit records is unavailable.',
+  'obs.auditFailure': 'Audit records could not be refreshed.',
+  'obs.readFailure': 'Telemetry and audit records could not be refreshed.',
+  'obs.bindingFailure': 'The runtime changed. Refresh to see current data.',
+  'obs.average': '{count} turns per session',
+  'obs.viewAudit': 'View audit',
   'obs.title': 'Observability, KV-Cache Telemetry & Agent-First Audit Ledger',
   'obs.binding': 'v{version} · Agent #{instance}',
   'obs.refresh': 'Refresh',
@@ -28,10 +37,11 @@ export const en = {
   'obs.distillTitle': 'Agent-First Session Memory Distillation',
   'obs.distilling': 'Distilling...',
   'obs.distillAction': 'Distill Active Session',
-  'obs.distillDescriptionPrefix':
-    'Invokes the active model with structured `memory_save`, `graph_upsert`, and `skip_distillation` tools to distill durable facts from session',
-  'obs.distillDescriptionSuffix': 'with full audit logging.',
-  'obs.noneSession': '(none)',
+  'obs.distillDescription':
+    'The current model will extract memories from this session. It may save memories and update the knowledge graph. The action is logged for audit.',
+  'obs.noSession': 'Select a session before extracting memories.',
+  'obs.sessionDetails': 'Session details',
+  'obs.sessionId': 'Session ID',
   'obs.distillFailed': 'Memory distillation failed: {error}',
   'obs.distillIndexFailures': '{count} index updates failed. ',
   'obs.distillSkipped': 'Skipped ({latency}ms): {rationale}',
@@ -48,6 +58,15 @@ export const en = {
 } as const;
 
 export const zhCN: Record<keyof typeof en, string> = {
+  'obs.auditLoading': '正在读取审计记录 · {kind}…',
+  'obs.auditCount': '{kind} · {count} 条记录',
+  'obs.auditFilters': '筛选审计记录',
+  'obs.auditDenied': '当前无法访问运行统计和审计记录。',
+  'obs.auditFailure': '无法刷新审计记录。',
+  'obs.readFailure': '无法刷新运行统计和审计记录。',
+  'obs.bindingFailure': '运行实例已切换，请刷新以查看当前数据。',
+  'obs.average': '平均每个会话 {count} 轮',
+  'obs.viewAudit': '查看审计',
   'obs.title': '可观测性、KV 缓存遥测与 Agent-First 审计台账',
   'obs.binding': 'v{version} · Agent #{instance}',
   'obs.refresh': '刷新',
@@ -77,10 +96,11 @@ export const zhCN: Record<keyof typeof en, string> = {
   'obs.distillTitle': 'Agent-First 会话记忆提炼',
   'obs.distilling': '正在提炼...',
   'obs.distillAction': '提炼当前会话',
-  'obs.distillDescriptionPrefix':
-    '调用当前模型，通过结构化的 `memory_save`、`graph_upsert` 和 `skip_distillation` 工具从会话',
-  'obs.distillDescriptionSuffix': '提炼长期事实并完整记录审计日志。',
-  'obs.noneSession': '（无）',
+  'obs.distillDescription':
+    '将调用当前模型，从当前会话中提炼记忆。结果可能写入记忆库和知识图谱，操作会留下审计记录。',
+  'obs.noSession': '请先选择会话，才能提炼记忆。',
+  'obs.sessionDetails': '会话详情',
+  'obs.sessionId': '会话编号',
   'obs.distillFailed': '记忆提炼失败：{error}',
   'obs.distillIndexFailures': '{count} 项索引更新失败。',
   'obs.distillSkipped': '已跳过（{latency}ms）：{rationale}',
@@ -107,7 +127,7 @@ export function lookupObservabilityMessage(
   key: ObservabilityMessageKey,
   params?: Record<string, string | number>,
 ): string {
-  const template = DICTIONARIES[locale]?.[key] ?? en[key] ?? key;
+  const template = DICTIONARIES[locale.startsWith('zh') ? 'zh-CN' : locale]?.[key] ?? en[key] ?? key;
   if (!params) return template;
   return template.replace(/\{(\w+)\}/g, (match, token) =>
     Object.hasOwn(params, token) ? String(params[token]) : match,

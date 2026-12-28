@@ -17,7 +17,7 @@ pub use auth::{
     MintedApiKey, Permission, TenantRole,
 };
 pub use cipher::SecretCipher;
-pub use identity_backend::IdentityBackend;
+pub use identity_backend::{IdentityBackend, LoginError};
 pub use secrets::{
     decrypt_secret, encrypt_secret, generate_api_key, generate_device_token,
     generate_device_user_code, generate_urlsafe_token, hash_password, sha256_hex,

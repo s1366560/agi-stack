@@ -7,7 +7,7 @@ import type { BotEnvelope } from '@agistack/bot-contracts/generated/BotEnvelope'
 import type { BotAcpSelection } from '@agistack/bot-contracts/generated/BotAcpSelection';
 import type { BotMessage } from '@agistack/bot-contracts/generated/BotMessage';
 
-export type Draft = { text: string; reply?: string; nonce?: string; remember?: string };
+export type Draft = { text: string; revision?: string; reply?: string; nonce?: string; remember?: string };
 type Pending = { message: BotMessage; reselect?: 'workspace' | 'acp'; status: 'saving' | 'unsaved' | 'sending' | 'delivered' | 'checking' | 'unknown' | 'absent' };
 
 // An operation keeps its exact payload until a durable receipt or authoritative
@@ -27,11 +27,41 @@ export function useOutbox(client: BotClient, conversation: string, events?: BotE
   }, []);
   const known = useRef(new Set<string>());
 
+  // Draft writes are ordered per conversation by the host. Remember the last
+  // version seen here, never the revision from another window after a conflict.
+  const versions = useRef(new Map<string, { expected: string; committed: string; ticket: number }>());
+  const [failures, setFailures] = useState<Record<string, boolean>>({});
+  function version() {
+    const current = versions.current.get(conversation);
+    if (current) return current;
+    const initial = { expected: '', committed: '', ticket: 0 };
+    versions.current.set(conversation, initial);
+    return initial;
+  }
+  const report = (failed: boolean) => {
+    if (alive.current) setFailures(prev => !!prev[conversation] === failed
+      ? prev : { ...prev, [conversation]: failed });
+  };
+
   function setDraft(change: Partial<Draft>) {
-    if (change.text != null) void store.saveDraft(change.text);
+    const revision = change.text == null ? draft.revision : change.text ? crypto.randomUUID() : undefined;
+    if (change.text != null) {
+      const cursor = version();
+      const ticket = ++cursor.ticket;
+      const previous = cursor.expected;
+      cursor.expected = revision ?? '';
+      void store.saveDraft(change.text, revision ? { revision } : undefined, previous).then(() => {
+        cursor.committed = revision ?? '';
+        if (ticket === cursor.ticket) report(false);
+      }).catch(() => {
+        if (ticket !== cursor.ticket) return;
+        cursor.expected = cursor.committed;
+        report(true);
+      });
+    }
     // Consent is ephemeral and specific to this exact draft. An edit, reply,
     // account change or recovered draft always needs a new selection.
-    setDrafts(prev => ({ ...prev, [conversation]: { ...(prev[conversation] ?? {text:''}), nonce: undefined, remember: undefined, ...change } }));
+    setDrafts(prev => ({ ...prev, [conversation]: { ...(prev[conversation] ?? {text:''}), nonce: undefined, remember: undefined, revision, ...change } }));
   }
 
   const settle = useCallback((message: BotMessage, status: Pending['status']) => {
@@ -70,9 +100,13 @@ export function useOutbox(client: BotClient, conversation: string, events?: BotE
   useEffect(() => {
     if (!conversation) return;
     let active = true;
-    void store.load().then(({ draft: text, operations }) => {
+    void store.load().then(({ draft: text, operations, edit }) => {
       if (!active) return;
-      if (text) setDrafts(prev => prev[conversation] ? prev : { ...prev, [conversation]: { text } });
+      if (text && !versions.current.has(conversation)) {
+        const current = edit?.revision ?? '';
+        versions.current.set(conversation, { expected: current, committed: current, ticket: 0 });
+        setDrafts(prev => prev[conversation] ? prev : { ...prev, [conversation]: { text, revision:edit?.revision } });
+      }
       for (const op of operations) {
         if ((op.kind !== 'message' && op.kind !== 'workspace_message' && op.kind !== 'acp_message') || !op.text || sending.current.has(op.id)) continue;
         if (known.current.has(op.id)) { void store.forget(op.id); continue; }
@@ -110,7 +144,14 @@ export function useOutbox(client: BotClient, conversation: string, events?: BotE
     }
     notices?.delivery(conversation,id,false,true);
     setPending(list => list.filter(item => item.message.message_id !== id));
-    if (draft.nonce === id) setDraft({ text: '', reply: undefined });
+    // A local handoff failure can leave the original draft in storage.
+    // Retire only that revision: typing may have continued during forget().
+    if (draft.nonce === id && draft.revision && version().expected === draft.revision) {
+      setDraft({ text: '', reply: undefined });
+      return;
+    }
+    setDrafts(prev => prev[conversation]?.nonce === id
+      ? { ...prev, [conversation]: { text: '' } } : prev);
   }
 
   async function submit(message: BotMessage, clear: boolean) {
@@ -122,14 +163,25 @@ export function useOutbox(client: BotClient, conversation: string, events?: BotE
     if (clear) setDrafts(prev => prev[conversation] === draft
       ? { ...prev, [conversation]: { text: '', nonce: id } } : prev);
     setPending(list => [...list.filter(item => item.message.message_id !== id), { message, reselect: message.acp_selection ? 'acp' : undefined, status: 'saving' }]);
+    // The same ordered transaction clears the submitted revision. New typing
+    // starts from an empty draft, even before the transaction returns.
+    const cursor = version();
+    const ticket = clear ? ++cursor.ticket : undefined;
+    const previous = cursor.expected;
+    if (clear) cursor.expected = '';
     const persisted = await store.remember({
       id, text: message.text, reply: message.reply_to, kind: message.acp_selection ? 'acp_message' : message.workspace_once ? 'workspace_message' : 'message', mentions: message.mentions,
-    }, clear);
+    }, clear ? (draft.revision ?? true) : false);
+    if (clear && persisted) {
+      cursor.committed = '';
+      if (ticket === cursor.ticket) report(false);
+    }
     if (!persisted) {
+      if (ticket === cursor.ticket) cursor.expected = previous;
       sending.current.delete(id);
       if (lastSubmitted.current === draft) lastSubmitted.current = undefined;
       if (clear) setDrafts(prev => prev[conversation]?.nonce === id
-        ? { ...prev, [conversation]: { text: message.text, reply: message.reply_to, nonce: id } } : prev);
+        ? { ...prev, [conversation]: { text: message.text, reply: message.reply_to, nonce: id, revision: draft.revision } } : prev);
       settle(message, 'unsaved');
       return;
     }
@@ -173,6 +225,7 @@ export function useOutbox(client: BotClient, conversation: string, events?: BotE
   const delivered = new Set(events?.map(e => e.message_id));
   return {
     draft, setDraft, send, discard, requiresWorkspace, requiresAcp,
+    draftSaveFailed: !!failures[conversation],
     retry(item: Pending) {
       if (item.status !== 'absent' && item.status !== 'unsaved') return void check(item.message);
       if (!item.reselect) return void submit(item.message, item.message.message_id === draft.nonce);

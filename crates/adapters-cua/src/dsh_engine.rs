@@ -1,8 +1,11 @@
 //! Shared DSH Computer Use execution engine combining provider registry,
 //! durable permission store, per-session handle/held-input state, and operation hooks.
+use agistack_automation_control::{
+    Actor, AutomationReceipt, AutomationRequest, Device, Drain, NativeTicket, Refusal,
+};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use agistack_cua_contracts::{
     CuaApplicationStateDto, CuaOperationPrepareEventDto, CuaOperationSubmitEventDto, CuaStatusDto,
@@ -31,6 +34,7 @@ pub trait CuaOperationObserver: Send + Sync {
 /// erase a dispatch, and a later rejection cannot erase an earlier write.
 #[derive(Default)]
 pub struct CuaEffects {
+    admission: OnceLock<Option<NativeTicket>>,
     pending: AtomicUsize,
     wrote: AtomicBool,
 }
@@ -47,6 +51,7 @@ impl CuaEffects {
 
 /// Unified DSH Computer Use engine shared by `agistack.cua` and `agistack-cua-mcp`.
 pub struct DshCuaEngine {
+    pub device: Arc<Device>,
     pub registry: Arc<CuaProviderRegistry>,
     pub permissions: Arc<CuaPermissionStore>,
     pub sessions: Arc<CuaSessionState>,
@@ -54,6 +59,20 @@ pub struct DshCuaEngine {
     max_click_hold_ms: u64,
     unattended_consent: bool,
     observer: Option<Arc<dyn CuaOperationObserver>>,
+}
+
+impl Drain for DshCuaEngine {
+    fn drain(&self) -> agistack_automation_control::Confirmation<'_> {
+        Box::pin(async move {
+            let mut confirmed = true;
+            for id in self.sessions.input_owners() {
+                if self.reset_session(&id).await.is_err() {
+                    confirmed = false;
+                }
+            }
+            confirmed
+        })
+    }
 }
 
 impl DshCuaEngine {
@@ -66,6 +85,7 @@ impl DshCuaEngine {
             registry,
             permissions,
             sessions: Arc::new(CuaSessionState::new()),
+            device: Arc::default(),
             helper_bin: helper_bin.into(),
             max_click_hold_ms: DEFAULT_MAX_CLICK_HOLD_MS,
             unattended_consent: false,
@@ -215,6 +235,41 @@ impl DshCuaEngine {
 
     /// Execute one DSH CUA operation with full validation, consent gating,
     /// event emission, and session handle/held-input bookkeeping.
+    /// Capture once, before an asynchronous script starts. Even a script that
+    /// catches a pause error must not carry queued inputs across a resume.
+    pub fn effects(&self) -> CuaEffects {
+        CuaEffects {
+            admission: OnceLock::from(self.device.native_ticket()),
+            ..Default::default()
+        }
+    }
+
+    pub fn control_status(&self, actor: &Actor) -> AutomationReceipt {
+        let mut receipt = self.device.control.status(actor, true);
+        receipt.blocked_by_other = self.device.interactive_paused();
+        receipt
+    }
+
+    pub async fn change_control(
+        &self,
+        actor: Actor,
+        command: AutomationRequest,
+    ) -> Result<AutomationReceipt, Refusal> {
+        let mut receipt = self
+            .device
+            .control
+            .apply(actor, command, || async {
+                let (native, browsers) = tokio::join!(
+                    self.device.drain_native_including(self),
+                    self.device.drain_browsers()
+                );
+                native && browsers
+            })
+            .await?;
+        receipt.blocked_by_other = self.device.interactive_paused();
+        Ok(receipt)
+    }
+
     pub async fn execute(
         &self,
         session_id: &str,
@@ -230,7 +285,23 @@ impl DshCuaEngine {
         req: &DshCuaRequest,
         effects: &CuaEffects,
     ) -> Result<Value, DshCuaError> {
+        let ticket = effects
+            .admission
+            .get_or_init(|| self.device.native_ticket());
         let _operation = self.sessions.begin_operation(session_id).await;
+        let _permit = ticket
+            .as_ref()
+            .and_then(|revision| {
+                self.device
+                    .admit_native(revision, crate::method_is_mutating(&req.method))
+            })
+            .ok_or_else(|| {
+                DshCuaError::new(
+                    "AUTOMATION_PAUSED",
+                    "Automatic input is paused or the request expired",
+                )
+                .rejected()
+            })?;
         let policy = self.validation_policy();
         validate_dsh_request(req, policy)?;
         let (_, provider) = self.require_provider()?;
@@ -340,6 +411,8 @@ impl DshCuaEngine {
         let armed_down = matches!(req.method.as_str(), "sendKeyEvent" | "toggleMouse")
             && req.params["direction"] == "down"
             && self.sessions.begin_input_down(session_id);
+        // Track before awaiting. A dropped future is not proof of non-delivery.
+        self.sessions.dispatched(session_id);
         let mut output = provider
             .dispatch(session_id, req)
             .await
@@ -475,7 +548,9 @@ impl DshCuaEngine {
                     "missing native released input count",
                 )
             })?;
-        if released < self.sessions.held_inputs(session_id).len() as u64 {
+        if released < self.sessions.held_inputs(session_id).len() as u64
+            || (release["binding_missing"] == true && self.sessions.needs_input_cleanup(session_id))
+        {
             return Err(DshCuaError::new(
                 "INPUT_RELEASE_UNCONFIRMED",
                 "native provider did not confirm release of all held inputs",
@@ -653,3 +728,7 @@ mod tests {
             .contains(&"releaseHeldInputs".to_string()));
     }
 }
+
+#[cfg(test)]
+#[path = "takeover_tests.rs"]
+mod takeover_tests;

@@ -55,7 +55,7 @@ spec:
 
   plugins:
     # Skip remote plugin download for fast offline Kind evaluation.
-    # Set to false (or provide seedImage) to bootstrap signed default plugins.
+    # Set both flags to false before adding a seedImage or a seedVolumeClaimName.
     skipDefaultPlugins: true
     disableExternalPlugins: false
 

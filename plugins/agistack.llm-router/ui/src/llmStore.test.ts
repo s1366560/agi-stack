@@ -50,3 +50,20 @@ it('refreshes the binding after configuration even with a previous read in fligh
   await before;
   expect(useLlmStore.getState().status?.provider).toBe('selected');
 });
+
+it('does not share an outstanding permission check with another SDK scope', async () => {
+  let finish!: (value: unknown) => void;
+  const previous = createTestUiSdk('agistack.llm-router', {
+    fetch: () => new Promise(resolve => { finish = resolve; }),
+  });
+  const current = createTestUiSdk('agistack.llm-router', {
+    fetch: async () => ({provider:'own',can_configure:false}),
+  });
+  const store = useLlmStore.getState();
+  const old = store.fetchStatus(previous.sdk.routes);
+  const active = store.fetchStatus(current.sdk.routes);
+  finish({provider:'other',can_configure:true});
+  expect(await active).toMatchObject({provider:'own',can_configure:false});
+  expect(await old).toBeNull();
+  expect(useLlmStore.getState().status).toMatchObject({provider:'own',can_configure:false});
+});

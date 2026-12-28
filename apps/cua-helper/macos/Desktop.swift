@@ -83,6 +83,22 @@ final class Session {
       throw Failure("unsupported", "this helper supports AXPress via invoke or click")
     case "getHeldInputs": return ["held": []]
     case "releaseHeldInputs": return ["released": 0]
+    case "applicationIcons":
+      // Internal desktop settings request only. No file paths, persistent handles or prompts.
+      let ids = Set(((p["ids"] as? [String]) ?? []).prefix(32))
+      var icons = [String: String]()
+      for app in running {
+        guard let id = app.bundleIdentifier, ids.contains(id), let image = app.icon else { continue }
+        let thumbnail = NSImage(size: NSSize(width: 40, height: 40))
+        thumbnail.lockFocus()
+        image.draw(in: NSRect(origin: .zero, size: thumbnail.size))
+        thumbnail.unlockFocus()
+        guard let data = thumbnail.tiffRepresentation, let bitmap = NSBitmapImageRep(data: data),
+          let png = bitmap.representation(using: .png, properties: [:]), png.count < 12000
+        else { continue }
+        icons[id] = "data:image/png;base64," + png.base64EncodedString()
+      }
+      return icons
     case "listApps", "list_apps", "findApps":
       let query = p["query"] as? String ?? ""
       let apps: [Object] = running.compactMap { app in

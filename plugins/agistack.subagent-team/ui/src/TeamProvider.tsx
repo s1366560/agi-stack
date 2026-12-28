@@ -1,6 +1,8 @@
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { createSessionContext, usePluginScope, type ClientPluginProviderProps } from '@agistack/plugin-ui-sdk';
 
+import { boardTasks } from './taskState';
+
 const viewId = 'agistack.subagent-team:team';
 const blockedId = 'team-blocked';
 const failedId = 'subagent-failed';
@@ -26,7 +28,7 @@ export function TeamProvider({ sdk, children, hostRuntime }: ClientPluginProvide
   const [target, setTarget] = useState<string | null>(null);
   const [result, setResult] = useState<Pick<BoardState, 'sessionId' | 'failures' | 'unavailable'> | null>(null);
   const tasks = projections.team_tasks;
-  const count = Array.isArray(tasks) ? tasks.filter(task => task?.status === 'blocked').length : null;
+  const count = Array.isArray(tasks) ? boardTasks(tasks).filter(task => task?.status === 'blocked').length : null;
   const zh = locale.startsWith('zh');
   const { onReconnect } = hostRuntime;
   const check = useMemo(() => {

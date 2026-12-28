@@ -11,6 +11,7 @@ crate-type = ["rlib", "cdylib"]
 [features]
 default = ["in-host"]
 in-host = [
+    "dep:agistack-automation-control",
     "agistack-plugin-sdk/in-host",
     "dep:agistack-agent-runtime-contracts",
     "dep:agistack-bot-contracts",
@@ -25,6 +26,7 @@ in-host = [
 ]
 
 [dependencies]
+agistack-automation-control = { version = "0.2.0", path = "../../../crates/automation-control", optional = true }
 tokio = { version = "1", features = ["sync"], optional = true }
 agistack-agent-runtime-contracts = { version = "0.2.0", path = "../../agistack.agent-runtime/contracts", optional = true }
 agistack-bot-contracts = { version = "0.2.0", path = "../../agistack.bot/contracts", features = ["in-host"], optional = true }

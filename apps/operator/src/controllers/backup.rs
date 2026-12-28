@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use k8s_openapi::api::core::v1::ObjectReference;
 use kube::{Resource, ResourceExt};
 
-use crate::backup_exec::{backup_root_prefix, object_parent_prefix, validate_backup_s3_prefixes};
+use crate::backup_exec::{backup_root_prefix, validate_backup_s3_prefixes};
 use crate::builders::build_backup_job;
 use crate::crd::{
     upsert_condition, AgiStackBackup, AgiStackBackupStatus, BackupPhase, S3BackupDestination,
@@ -34,6 +34,23 @@ struct BackupCtx<'a> {
     gen: Option<i64>,
     obj_ref: ObjectReference,
     now: DateTime<Utc>,
+}
+
+/// A legacy backup with an explicit destination and an unchanged spec can
+/// still be located. An inherited destination cannot be reconstructed from
+/// today's cluster defaults, even if the manifest prefix matches.
+pub(super) fn recorded_destination(backup: &AgiStackBackup) -> Option<&S3BackupDestination> {
+    backup
+        .status
+        .as_ref()
+        .and_then(|s| s.resolved_destination.as_ref())
+        .or_else(|| {
+            if backup.metadata.generation == Some(1) {
+                backup.spec.destination.as_ref()
+            } else {
+                None
+            }
+        })
 }
 
 /// Reconcile an `AgiStackBackup` CR.
@@ -71,7 +88,7 @@ pub async fn reconcile_backup(
     }
 
     // 3. Ensure s3-cleanup finalizer is attached before creating Jobs.
-    let current_backup = ensure_cleanup_finalizer(&ctx, backup).await?;
+    let mut current_backup = ensure_cleanup_finalizer(&ctx, backup).await?;
     let mut status = current_backup.status.clone().unwrap_or_default();
 
     // 4. Resolve cluster + destination and check recursive S3 guard.
@@ -93,21 +110,43 @@ pub async fn reconcile_backup(
         .await;
     };
 
-    let Some(dest) = current_backup
-        .spec
-        .destination
-        .as_ref()
-        .or_else(|| cluster.spec.backup.as_ref().map(|b| &b.destination))
-    else {
+    let job_name = status
+        .job_name
+        .clone()
+        .unwrap_or_else(|| make_k8s_name(&format!("backup-{}", ctx.name), &ctx.name));
+    let existing_job = ctx.api.get_job(&ctx.ns, &job_name).await?;
+    let new_backup = status.phase == BackupPhase::Pending
+        && status.job_name.is_none()
+        && existing_job.is_none()
+        && status.manifest_key.is_none();
+    let dest = recorded_destination(&current_backup).or_else(|| {
+        if !new_backup {
+            return None;
+        }
+        current_backup
+            .spec
+            .destination
+            .as_ref()
+            .or_else(|| cluster.spec.backup.as_ref().map(|b| &b.destination))
+    });
+    let Some(dest) = dest.cloned() else {
         return fail_backup(
             &ctx,
             &current_backup,
             status,
             "BackupDestinationMissing",
-            "No backup S3 destination configured on AgiStackBackup or AgiStackCluster".to_string(),
+            if new_backup {
+                "No backup S3 destination configured on AgiStackBackup or AgiStackCluster"
+            } else {
+                "Unknown backup destination. Verify the original bucket and prefix before using spec.externalSource to restore."
+            }.to_string(),
         )
         .await;
     };
+
+    if let Err(err) = dest.validate("backup destination") {
+        return fail_backup(&ctx, &current_backup, status, "BackupValidationFailed", err).await;
+    }
 
     if let Err(err) = validate_backup_s3_prefixes(
         &cluster.spec.storage.s3.bucket,
@@ -129,15 +168,40 @@ pub async fn reconcile_backup(
         config,
     );
 
-    let job_name = status
-        .job_name
-        .clone()
-        .unwrap_or_else(|| make_k8s_name(&format!("backup-{}", ctx.name), &ctx.name));
+    // Store the target before any Job is created. Verify it survived the
+    // status round trip: an outdated CRD can prune an unrecognized field.
+    if status.resolved_destination.is_none() {
+        status.resolved_destination = Some(dest.clone());
+        current_backup = api
+            .update_backup_status(&current_backup, status.clone())
+            .await?;
+        if current_backup
+            .status
+            .as_ref()
+            .and_then(|s| s.resolved_destination.as_ref())
+            != Some(&dest)
+        {
+            let message = "Update the AgiStackBackup CRD to persist status.resolvedDestination. No new backup Job was started.";
+            api.emit_event(
+                &ctx.obj_ref,
+                K8sEventSpec::warning(
+                    "BackupDestinationNotRecorded",
+                    "RecordBackupDestination",
+                    message,
+                ),
+            )
+            .await?;
+            return Err(ControllerError::Validation(message.into()));
+        }
+        if current_backup.metadata.deletion_timestamp.is_some() {
+            return reconcile_backup_deletion(&ctx, &current_backup).await;
+        }
+    }
 
     // 5. Observe existing Job or launch a new backup Job.
-    if let Some(job) = ctx.api.get_job(&ctx.ns, &job_name).await? {
+    if let Some(job) = existing_job {
         if is_job_succeeded(&job) {
-            return handle_backup_job_succeeded(&ctx, &current_backup, dest, &job_name, status)
+            return handle_backup_job_succeeded(&ctx, &current_backup, &dest, &job_name, status)
                 .await;
         }
         if is_job_failed(&job) {
@@ -170,7 +234,7 @@ pub async fn reconcile_backup(
         .as_ref()
         .and_then(|s| s.current_image.clone())
         .unwrap_or_else(|| cluster.spec.image.resolved_image());
-    let job = build_backup_job(&cluster, &current_backup, dest, &tools_image, &job_name);
+    let job = build_backup_job(&cluster, &current_backup, &dest, &tools_image, &job_name);
     ctx.api.create_job(&ctx.ns, &job).await?;
 
     status.phase = BackupPhase::Running;
@@ -236,20 +300,11 @@ async fn reconcile_backup_deletion(
         .is_some_and(|s| s.job_name.is_some() || s.manifest_key.is_some());
 
     if backup.spec.delete_remote_on_delete && may_have_remote_objects {
-        let resolved_dest = match backup.spec.destination.clone() {
-            Some(dest) => Some(dest),
-            None => ctx
-                .api
-                .get_cluster(&ctx.ns, backup.spec.cluster_ref.trim())
-                .await?
-                .and_then(|c| c.spec.backup.map(|b| b.destination)),
-        };
-
-        if let Some(dest) = resolved_dest {
-            match resolve_cleanup_prefix(backup, &dest, &ctx.name) {
+        if let Some(dest) = recorded_destination(backup) {
+            match resolve_cleanup_prefix(dest, &ctx.name) {
                 Ok(prefix) => match ctx
                     .api
-                    .delete_remote_backup_prefix(&ctx.ns, &dest, &prefix)
+                    .delete_remote_backup_prefix(&ctx.ns, dest, &prefix)
                     .await
                 {
                     Ok(deleted_count) => {
@@ -312,7 +367,7 @@ async fn reconcile_backup_deletion(
                     K8sEventSpec::warning(
                         "RemoteCleanupSkipped",
                         "CleanupRemoteBackup",
-                        "Could not resolve S3 backup destination on deletion; removing finalizer",
+                        "Remote objects were kept. Verify the original bucket and prefix in the backup Job before manual cleanup.",
                     ),
                 )
                 .await?;
@@ -330,21 +385,13 @@ async fn reconcile_backup_deletion(
 }
 
 fn resolve_cleanup_prefix(
-    backup: &AgiStackBackup,
     dest: &S3BackupDestination,
     backup_name: &str,
 ) -> Result<String, ControllerError> {
-    if let Some(mk) = backup
-        .status
-        .as_ref()
-        .and_then(|s| s.manifest_key.as_deref())
-    {
-        if let Some(parent) = object_parent_prefix(mk) {
-            if let Ok(validated) = validate_remote_cleanup_prefix(dest, parent) {
-                return Ok(validated);
-            }
-        }
-    }
+    // The runner owns exactly <recorded prefix>/<backup name>. A manifest
+    // key can never expand or redirect deletion to a sibling backup.
+    dest.validate("backup destination")
+        .map_err(ControllerError::Validation)?;
     let root = backup_root_prefix(dest.prefix.as_deref(), backup_name)
         .map_err(ControllerError::Validation)?;
     validate_remote_cleanup_prefix(dest, &root)

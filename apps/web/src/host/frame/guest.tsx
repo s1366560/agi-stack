@@ -169,6 +169,11 @@ async function mount(boot: FrameBoot, port: MessagePort) {
       },
     },
     auth:{getPrincipal:() => boot.principal},
+    drafts:{open:scope => ({
+      load:()=>request('formDraft','load',scope),
+      saveDraft:(text,edit,expected)=>request('formDraft','save',scope,text,edit,expected),
+      clearDraft:revision=>request('formDraft','clear',scope,revision),
+    })},
     commands:{
       available:name => boot.commands.includes(name),
       execute:(name, args) => request('command',name,args),

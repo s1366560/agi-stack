@@ -51,6 +51,7 @@ required = [
     "event:request:agent.subagent.wait",
     "event:request:agent.subagent.cancel",
     "route:register:/status",
+    "route:register:/control",
     "ui:view",
     "ui:client_module",
 ]
@@ -100,6 +101,22 @@ method = "GET"
 path = "/status"
 auth = "required"
 description = "Inspect subagent & team plugin status"
+
+[[routes]]
+response_mode = "unary"
+method = "GET"
+path = "/control"
+permission = "agistack.agent-runtime:write"
+auth = "required"
+description = "Inspect available controls for an exact team task attempt"
+
+[[routes]]
+response_mode = "unary"
+method = "POST"
+path = "/control"
+permission = "agistack.agent-runtime:write"
+auth = "required"
+description = "Stop or retry an authorized team task attempt"
 
 [settings]
 scope = "tenant"

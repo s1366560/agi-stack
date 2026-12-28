@@ -85,3 +85,18 @@ it('waits for transmission before retrying a verified pre-admission rejection on
   await act(()=>vi.advanceTimersByTimeAsync(20000));
   expect(send).toHaveBeenCalledTimes(2);
 });
+
+it('keeps a targeted stop available when both the durable outbox and the socket fail',async()=>{
+  const {finish,hook,store,send,fetch}=await setup();
+  await finish(true);
+  store.remember=vi.fn().mockResolvedValue(false);
+  send.mockResolvedValue(false);
+  fetch.mockResolvedValue({session_id:'one',operation_id:'cancel-one',status:'cancelling'});
+  await act(async()=>{
+    expect(await hook.result.current.send('one',{kind:'cancel',id:'cancel-one',turn:1})).toBe(true);
+  });
+  expect(fetch).toHaveBeenCalledOnce();
+  const [url,init]=fetch.mock.calls[0];
+  expect(url).toBe('/sessions/one/cancel');
+  expect(JSON.parse(init.body)).toMatchObject({operation_id:'cancel-one',expected_turn:1});
+});

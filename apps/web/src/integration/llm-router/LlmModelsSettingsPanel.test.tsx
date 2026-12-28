@@ -488,6 +488,25 @@ describe('LlmModelsSettingsPanel (models.dev zero-friction API key setup)', () =
     expect(activate).toBeEnabled();
   });
 
+  it('clears typed credentials and rechecks access before showing a replacement scope', async () => {
+    const provider = createMockSdk(async path => {
+      if (path === '/status') return {can_configure:true};
+      if (path === '/catalog/providers/anthropic') return anthropicDetail;
+      return sampleCatalog;
+    });
+    const readOnly = createMockSdk(async path => path === '/status' ? {can_configure:false} : sampleCatalog);
+    const form = (sdk:PluginUiSdk) => <LlmModelsSettingsPanel sdk={sdk} section={llmSettingsSection}
+      onSave={vi.fn()} onRefreshAssembly={vi.fn()} />;
+    const {rerender} = render(form(provider));
+    fireEvent.change(await screen.findByTestId('llm-api-key-input'), {target:{value:'transient'}});
+    rerender(form(readOnly));
+    expect(screen.queryByTestId('llm-api-key-input')).toBeNull();
+    await screen.findByTestId('llm-active-model');
+    expect(screen.queryByTestId('llm-add-provider')).toBeNull();
+    rerender(form(provider));
+    expect(await screen.findByTestId('llm-api-key-input')).toHaveValue('');
+  });
+
   it('hides provider controls when provider configuration is unavailable and omits legacy model network tab', async () => {
     render(<LlmModelsSettingsPanel sdk={createMockSdk(async path => path === '/status' ? {can_configure:false} : sampleCatalog)}
       section={llmSettingsSection} onRefreshAssembly={vi.fn()} onSave={vi.fn()} />);

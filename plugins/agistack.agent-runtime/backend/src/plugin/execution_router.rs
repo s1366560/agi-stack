@@ -72,3 +72,41 @@ pub(super) async fn bail_control(
         .events_bail(principal, TOPIC_AGENT_EXECUTION_CONTROL, payload)
         .await
 }
+
+// Probing must not send task data or reserve an operation. A remote binding
+// and an unavailable provider both disqualify host-local workspace actions.
+fn route_probe(actor: &PrincipalContext, sid: &str) -> Value {
+    json!({"session_id":sid,"tenant_id":actor.tenant_id,"query_only":true})
+}
+
+pub(super) async fn confirmed_local(
+    host: &ScopedHostApi,
+    actor: &PrincipalContext,
+    sid: &str,
+) -> bool {
+    !local_only(host)
+        && matches!(
+            host.events_bail(
+                actor,
+                TOPIC_AGENT_EXECUTION_DISPATCH,
+                route_probe(actor, sid)
+            )
+            .await,
+            Ok(None)
+        )
+}
+
+#[cfg(test)]
+mod local_tests {
+    use super::*;
+    #[test]
+    fn local_probe_never_transmits_task_content_or_an_operation() {
+        let mut p = PrincipalContext::anonymous("acme");
+        p.user_id = "owner".into();
+        let raw = route_probe(&p, "active-session");
+        assert_eq!(
+            raw,
+            json!({"session_id":"active-session","tenant_id":"acme","query_only":true})
+        );
+    }
+}

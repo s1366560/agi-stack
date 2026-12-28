@@ -56,6 +56,9 @@ it('recovers only current failures, rechecks links without writing and retires s
 
 it('keeps a draft and checks the schedule list instead of repeating an unconfirmed write', async () => {
   const fetch = vi.fn(async (_path: string, init?: RequestInit) => {
+    if (_path==='/schedules?action=preview') return {scope_id:'tenant:default',
+      anchor_ms:Date.now(),next_fire_at_ms:Date.now()+300000,session_created_at_ms:null,
+      time_zone:JSON.parse(String(init?.body)).time_zone};
     if (init?.method === 'POST') throw Error('private /path token');
     return [];
   });
@@ -63,6 +66,8 @@ it('keeps a draft and checks the schedule list instead of repeating an unconfirm
   render(<SchedulesPanel sdk={sdk} />);
   const draft = screen.getByPlaceholderText(/Schedule title/);
   fireEvent.change(draft, { target: { value: 'Draft' } });
+  fireEvent.change(screen.getByLabelText('Task instructions'),{target:{value:'Describe the diff'}});
+  await waitFor(()=>expect(screen.getByRole('button',{name:'Create'})).toBeEnabled());
   fireEvent.click(screen.getByRole('button', { name: 'Create' }));
   expect(await screen.findByText(/not confirmed/i)).toBeInTheDocument();
   expect(screen.queryByText(/private/)).toBeNull();
@@ -70,7 +75,7 @@ it('keeps a draft and checks the schedule list instead of repeating an unconfirm
   expect(screen.getByRole('button', { name: 'Create' })).toBeDisabled();
   fireEvent.click(screen.getByRole('button', { name: 'Check schedules' }));
   await waitFor(() => expect(screen.getByRole('button', { name: 'Create' })).toBeEnabled());
-  expect(fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+  expect(fetch.mock.calls.filter(([url, init]) => init?.method === 'POST' && url==='/schedules?action=create')).toHaveLength(1);
 });
 
 it('drops a pending check after a session switch and removes access-denied notices without claiming recovery', async () => {

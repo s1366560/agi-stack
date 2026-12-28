@@ -129,11 +129,18 @@ where
                     .unwrap_or_else(|| {
                         format!("acp-{}", &Uuid::new_v4().simple().to_string()[..10])
                     });
-                let mode = params
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .and_then(ExecutionMode::parse)
-                    .unwrap_or(ExecutionMode::Execute);
+                let Some(mode) = requested_mode(&params, Some(ExecutionMode::Execute)) else {
+                    if let Some(id) = id {
+                        send_error(
+                            &out_tx,
+                            id,
+                            -32602,
+                            "invalid mode (expected execute or plan)",
+                        )
+                        .await;
+                    }
+                    continue;
+                };
                 if !available_modes(Some(&bus)).contains(&mode.as_str()) {
                     if let Some(id) = id {
                         send_error(&out_tx, id, -32000, "plan mode unavailable").await;
@@ -236,11 +243,7 @@ where
             }
             "session/set_mode" => {
                 let sid = extract_session_id(&params);
-                let mode_str = params
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .unwrap_or("execute");
-                if let Some(mode) = ExecutionMode::parse(mode_str) {
+                if let Some(mode) = requested_mode(&params, None) {
                     match bus_set_mode(&bus, ACP_SOURCE_ID, &principal, &sid, mode).await {
                         Ok(resolved) => {
                             if let Some(id) = id {
@@ -638,6 +641,17 @@ async fn run_prompt_via_bus(
                 send_error(&tx, id, -32000, &err.to_string()).await;
             }
         }
+    }
+}
+
+/// Only a new session with no mode field may default to execute.
+pub(crate) fn requested_mode(
+    params: &Value,
+    default: Option<ExecutionMode>,
+) -> Option<ExecutionMode> {
+    match params.as_object()?.get("mode") {
+        Some(mode) => ExecutionMode::parse(mode.as_str()?),
+        None => default,
     }
 }
 

@@ -98,7 +98,8 @@ it('offers reassessment alone on older history and does not require a composer d
   expect(screen.queryByRole('button',{name:/跳过/})).toBeNull();
   fireEvent.click(button);
   expect(await screen.findByText('任务已继续')).toBeVisible();
-  expect(screen.queryByRole('textbox')).toBeNull();
+  expect(screen.getByRole('textbox')).toBeEnabled();
+  expect(screen.queryByRole('button',{name:/^Send$|^发送$/})).toBeNull();
   expect(fetch).toHaveBeenCalledTimes(2);
   expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({
     session_id:'s',request_id:expect.any(String),expected_revision:7,action:'reassess',
@@ -130,7 +131,8 @@ it('reconciles a lost reply by following a cancelled successor without another w
     .mockResolvedValueOnce({session_id:'s',operation_id:'child',status:'cancelled'}));
   fireEvent.click(await screen.findByRole('button',{name:'End task'}));
   const check = await screen.findByRole('button',{name:'Check progress'});
-  expect(screen.queryByRole('textbox')).toBeNull();
+  expect(screen.getByRole('textbox')).toBeEnabled();
+  expect(screen.queryByRole('button',{name:/^Send$|^发送$/})).toBeNull();
   fireEvent.click(check);
   await screen.findByText('Task ended');
   expect(fetch.mock.calls.filter(([,init])=>init?.method==='POST')).toHaveLength(1);
@@ -243,7 +245,8 @@ it('never opens a supervision action when a pending approval owns the turn', () 
   seed([bound,review],'awaiting_human',['call-id']);
   const {fetch} = open();
   expect(screen.getByRole('button',{name:'Reload approval'})).toBeVisible();
-  expect(screen.queryByRole('textbox')).toBeNull();
+  expect(screen.getByRole('textbox')).toBeEnabled();
+  expect(screen.queryByRole('button',{name:/^Send$|^发送$/})).toBeNull();
   expect(screen.queryByRole('button',{name:skip})).toBeNull();
   expect(fetch).not.toHaveBeenCalled();
 });

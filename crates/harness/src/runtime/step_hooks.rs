@@ -281,7 +281,7 @@ pub(crate) struct DynamicEventBusToolStepProvider {
     pub workspace_snapshot: Option<String>,
     pub workspace_binding: Option<Arc<SessionWorkspaceBinding>>,
     pub can_spawn_subagents: bool,
-    pub allowed_patterns: Vec<String>,
+    pub allowed_patterns: Option<Vec<String>>,
     pub concurrency_safe_tools: Vec<String>,
     pub event_bus: Option<HostEventBus>,
     pub persistence: Arc<dyn SessionPersistencePort>,
@@ -309,7 +309,7 @@ impl DynamicEventBusToolStepProvider {
             session.clone(),
             Arc::clone(&self.pipeline),
         )
-        .with_allowed_patterns(self.allowed_patterns.clone());
+        .with_turn_tools(self.allowed_patterns.clone());
         let mut safe_names = self.concurrency_safe_tools.clone();
 
         let mut event_host_arc = None;

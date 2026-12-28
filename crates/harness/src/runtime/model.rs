@@ -25,6 +25,25 @@ impl HarnessRuntime {
         self.stream_resolver = Some(Arc::new(resolve));
         self
     }
+    /// Resolve the same authorized binding as a turn without running a model.
+    pub fn execution_model_metadata(&self) -> Option<agistack_runtime::HostModelMetadata> {
+        let resolve = self.stream_resolver.as_ref()?;
+        resolve().map(|(meta, _)| meta)
+    }
+
+    /// Commands with a durable receipt promise task execution. A model can
+    /// disappear or switch to echo between the UI check and actor admission.
+    /// Direct offline probes and explicitly injected standalone ports remain usable.
+    pub(super) fn admitted_model(&self, journaled: bool) -> CoreResult<TurnModel> {
+        let selected = self.turn_model()?;
+        if journaled && self.stream_resolver.is_some() && !selected.intelligent {
+            return Err(CoreError::Tool(
+                "MODEL_UNAVAILABLE: no authorized model provider".into(),
+            ));
+        }
+        Ok(selected)
+    }
+
     pub(crate) fn turn_model(&self) -> CoreResult<TurnModel> {
         let Some(resolve) = &self.stream_resolver else {
             let (provider, name) = self.current_provider_model();

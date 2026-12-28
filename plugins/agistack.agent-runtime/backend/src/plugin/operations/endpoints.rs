@@ -6,6 +6,7 @@ use agistack_contracts::recovery::{EffectStatus, FailureDomain, FailureInfo, Ope
 use agistack_harness::event_contracts::{
     TOPIC_AGENT_CMD_APPROVAL, TOPIC_AGENT_CMD_CANCEL, TOPIC_AGENT_CMD_SEND, TOPIC_AGENT_CMD_STEER,
 };
+use agistack_harness::runtime::approval_broker::without_inline_approval;
 use agistack_plugin_sdk::native::{
     EventRequestHandler, PluginHttpResponse as Response, PluginRouteHandler, RuntimeError,
     RuntimeResult, ScopedHostApi,
@@ -93,6 +94,14 @@ impl Operations {
                     let check = check.clone();
                     let provider = provider.clone();
                     async move {
+                        if env.payload["probe_schedule_route"] == true {
+                            return super::schedule::probe_route(
+                                &provider,
+                                &env,
+                                journal?.bound_principal()?,
+                            )
+                            .await;
+                        }
                         if env.payload["legacy_schedule_id"].is_null() {
                             return check(env).await;
                         }
@@ -134,6 +143,14 @@ impl Operations {
                     if env.payload["operation_id"].is_null() {
                         policy::command(&provider, &env.to_principal(), kind, &mut env.payload)
                             .await?;
+                        if kind == "send_message"
+                            && matches!(
+                                env.source_plugin.as_str(),
+                                "host.headless" | "agistack.workflows" | "agistack.orchestration"
+                            )
+                        {
+                            return without_inline_approval(legacy(env)).await;
+                        }
                         return legacy(env).await;
                     }
                     let store = Store {
@@ -143,7 +160,7 @@ impl Operations {
                         journal: journal?,
                     };
                     if super::schedule::trusted(&env) {
-                        return ops.schedule_message(&env, store).await;
+                        return without_inline_approval(ops.schedule_message(&env, store)).await;
                     }
                     if env.source_plugin != "host.ws" {
                         if kind != "send_message" {
@@ -153,10 +170,11 @@ impl Operations {
                             env.source_plugin.as_str(),
                             "agistack.workflows" | "agistack.orchestration"
                         ) {
-                            return ops.automation_message(&env, store).await;
+                            return without_inline_approval(ops.automation_message(&env, store))
+                                .await;
                         }
                         if env.source_plugin == "agistack.cloud-edge" {
-                            return ops.device_command(&env, store).await;
+                            return without_inline_approval(ops.device_command(&env, store)).await;
                         }
                         return ops.session_message(&provider, &env, store).await;
                     }
@@ -320,6 +338,9 @@ impl Operations {
                 let Ok(mut payload) = req.json_value() else {
                     return Response::error(400, "invalid command");
                 };
+                if kind == "follow_up" && payload["operation_id"].is_null() {
+                    return Response::error(400, "operation ID required");
+                }
                 if payload["operation_id"].is_null() {
                     if kind == "cancel" && payload.is_null() {
                         payload = json!({});
@@ -331,6 +352,49 @@ impl Operations {
                     }
                     req.body = serde_json::to_vec(&payload).expect("JSON value");
                     return legacy(req).await;
+                }
+                let mut ops = ops;
+                let mut expected = None;
+                let mut proofs = Vec::new();
+                let mut parent = None;
+                if kind == "follow_up" {
+                    let kind = req.query_param("intent").unwrap_or("");
+                    let turn = req.query_param("turn").and_then(|s| s.parse::<u32>().ok());
+                    expected = req
+                        .query_param("created")
+                        .and_then(|s| s.parse::<u64>().ok());
+                    let expiry = req
+                        .query_param("expires")
+                        .and_then(|s| s.parse::<u64>().ok());
+                    parent = req.query_param("parent").map(str::to_owned);
+                    proofs = req
+                        .query_param("approvals")
+                        .unwrap_or("")
+                        .split(',')
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    if !matches!(kind, "queue" | "rewrite" | "retry")
+                        || expected.is_none()
+                        || expiry.is_none()
+                        || turn.is_none()
+                        || proofs.len() > 64
+                        || proofs.iter().any(|s| !super::valid_operation_id(s))
+                        || parent
+                            .as_ref()
+                            .is_some_and(|id| !super::valid_operation_id(id))
+                        || (kind == "queue" && proofs.is_empty() != parent.is_some())
+                        || (kind != "queue" && (!proofs.is_empty() || parent.is_some()))
+                    {
+                        return Response::error(400, "invalid follow-up");
+                    }
+                    ops.follow_up = Some(agistack_harness::runtime::FollowUp {
+                        turn: turn.unwrap_or_default(),
+                        expires_at_ms: expiry.unwrap_or_default(),
+                        require_success: kind == "queue",
+                        rewrite: kind == "rewrite",
+                        parent: None,
+                    });
                 }
                 let operation_id = payload["operation_id"].as_str().map(str::to_owned);
                 payload["session_id"] = json!(req.param("id"));
@@ -345,16 +409,62 @@ impl Operations {
                             principal: req.principal,
                             journal: journal?,
                         };
-                        let cmd = command(kind, payload)?;
+                        let cmd = command(
+                            if kind == "follow_up" {
+                                "send_message"
+                            } else {
+                                kind
+                            },
+                            payload,
+                        )?;
+                        if let Some(rule) = &mut ops.follow_up {
+                            if let Some(id) = parent {
+                                let origin = store
+                                    .lookup(&id)
+                                    .await?
+                                    .filter(|r| {
+                                        r.sender.is_some()
+                                            && Some(r.session_created) == expected
+                                            && r.receipt.session_id.as_deref()
+                                                == Some(cmd.session_id())
+                                            && !matches!(
+                                                r.receipt.status,
+                                                Status::Cancelled
+                                                    | Status::Rejected
+                                                    | Status::Failed
+                                            )
+                                    })
+                                    .ok_or_else(|| error("STALE_OPERATION"))?;
+                                rule.parent = Some((format!("op-{id}"), origin.attempt));
+                            }
+                            for proof in proofs {
+                                let approval = store
+                                    .lookup(&proof)
+                                    .await?
+                                    .filter(|r| {
+                                        r.receipt.session_id.as_deref() == Some(cmd.session_id())
+                                            && Some(r.session_created) == expected
+                                            && r.receipt.status == Status::Completed
+                                    })
+                                    .and_then(|r| r.approved_turn);
+                                if approval != Some(rule.turn) {
+                                    return Err(error("STALE_OPERATION"));
+                                }
+                            }
+                        }
                         if !matches!(cmd, Command::SendMessage { .. }) {
                             return ops.submit(store, cmd).await;
                         }
                         // An HTTP disconnect is not a stop request. Like host.ws,
                         // keep the original admission through durable settlement.
                         let binding = store.host.bind_execution(&store.principal)?;
-                        tokio::spawn(async move { binding.run(ops.submit(store, cmd)).await })
-                            .await
-                            .map_err(|_| error("OPERATION_UNCONFIRMED"))?
+                        tokio::spawn(async move {
+                            binding
+                                .run(ops.submit_scoped(store, cmd, None, expected, None))
+                                .await
+                        })
+                        .await
+                        .map_err(|_| error("OPERATION_UNCONFIRMED"))?
                     }
                     .await,
                     operation_id.as_deref(),

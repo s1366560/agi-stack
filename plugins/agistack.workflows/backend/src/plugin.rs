@@ -243,6 +243,8 @@ impl WorkflowExecutorPort for EventBusWorkflowExecutor {
                     "model timeout before dispatch".into(),
                 ))
             }
+            Some("awaiting_human"|"awaiting_user") if res["session_id"]==session_id =>
+                Err(CoreError::Tool(format!("Approval required. Review the pending request in session {session_id} before continuing this step."))),
             Some("aborted") => Err(CoreError::Cancelled("agent turn aborted".into())),
             _ => Err(CoreError::Tool("agent turn did not complete".into())),
         }
@@ -509,8 +511,8 @@ impl ZeroPrivilegePlugin for WorkflowsPlugin {
                 }),
             )?;
         }
-        let tracker = crate::plugin_runs::ActiveRunTracker::default();
-        crate::plugin_runs::register_run_routes(host, self.service.clone(), tracker.clone())?;
+        let tracker = plugin_runs::ActiveRunTracker::default();
+        plugin_runs::register_run_routes(host, self, tracker.clone())?;
         {
             let svc = self.service.clone();
             let host_c = host.clone();
@@ -613,82 +615,81 @@ impl ZeroPrivilegePlugin for WorkflowsPlugin {
                             Err(resp) => return resp,
                         };
                         let decision = body.decision.is_some() || resume_id.is_some();
-                        if background
-                            && !decision
-                            && !exec.host.has_stream_policy()
-                            && body.input.is_none()
-                        {
-                            let tracking_id =
-                                format!("bg-{}-{}", id, uuid::Uuid::new_v4().simple());
-                            let tid_inner = tracking_id.clone();
-                            let sid_resp = sid.clone();
-                            let id_resp = id.clone();
-                            let tracker_done = tracker.clone();
-                            let join = tokio::spawn(async move {
-                                let _ = s
-                                    .run_as(&id, &sid, &roots, exec.identity(), None, &exec)
-                                    .await;
-                                tracker_done.remove(&tid_inner);
-                            });
-                            tracker.register(tracking_id.clone(), join.abort_handle());
-                            return PluginHttpResponse::ok_json(&json!({
-                                "run_id": tracking_id,
-                                "workflow_id": id_resp,
-                                "session_id": sid_resp,
-                                "status": "running",
-                                "steps": [],
-                            }));
-                        }
-                        let result = if exec.host.has_stream_policy() {
-                            let Ok(_admission) = (!decision)
-                                .then(|| exec.host.admit_policy_run())
-                                .transpose()
-                            else {
-                                return PluginHttpResponse::error(409, "workflow version changed");
+                        let background_binding = if background && !decision {
+                            let Ok(binding) = exec.host.bind_execution(&exec.principal) else {
+                                return PluginHttpResponse::error(403, "execution unavailable");
                             };
-                            let Some(artifact) = exec.host.policy_artifact() else {
+                            Some(binding)
+                        } else {
+                            None
+                        };
+                        let (s, started) = s.watch_first();
+                        let execute = async move {
+                            let resume_id = body.resume_run_id.as_deref();
+                            let result = if exec.host.has_stream_policy() {
+                                let Ok(_admission) = (!decision)
+                                    .then(|| exec.host.admit_policy_run())
+                                    .transpose()
+                                else {
+                                    return PluginHttpResponse::error(
+                                        409,
+                                        "workflow version changed",
+                                    );
+                                };
+                                let Some(artifact) = exec.host.policy_artifact() else {
+                                    return PluginHttpResponse::error(
+                                        503,
+                                        "workflow policy unavailable",
+                                    );
+                                };
+                                s.run_signed(
+                                    (&id, &sid),
+                                    &roots,
+                                    exec.identity(),
+                                    body,
+                                    artifact,
+                                    &exec,
+                                )
+                                .await
+                            } else if body.input.is_some() {
                                 return PluginHttpResponse::error(
-                                    503,
-                                    "workflow policy unavailable",
+                                    400,
+                                    "workflow inputs require a signed policy",
                                 );
+                            } else if let Some(run_id) = resume_id {
+                                s.resume_as(&id, &sid, &roots, exec.identity(), run_id, &exec)
+                                    .await
+                            } else {
+                                s.run_as(
+                                    &id,
+                                    &sid,
+                                    &roots,
+                                    exec.identity(),
+                                    body.decision.as_ref(),
+                                    &exec,
+                                )
+                                .await
                             };
-                            s.run_signed(
-                                (&id, &sid),
-                                &roots,
-                                exec.identity(),
-                                body,
-                                artifact,
-                                &exec,
-                            )
-                            .await
-                        } else if body.input.is_some() {
-                            return PluginHttpResponse::error(
-                                400,
-                                "workflow inputs require a signed policy",
-                            );
-                        } else if let Some(run_id) = resume_id {
-                            s.resume_as(&id, &sid, &roots, exec.identity(), run_id, &exec)
+                            match result {
+                                Ok(run) => PluginHttpResponse::ok_json(&run),
+                                Err(agistack_core::ports::CoreError::Storage(_)) => {
+                                    PluginHttpResponse::error(
+                                        503,
+                                        "workflow persistence unavailable",
+                                    )
+                                }
+                                Err(_) if decision => {
+                                    PluginHttpResponse::error(409, "approval unavailable or stale")
+                                }
+                                Err(e) => PluginHttpResponse::error(400, e.to_string()),
+                            }
+                        };
+                        if let Some(binding) = background_binding {
+                            tracker
+                                .start(async move { binding.run(execute).await }, started)
                                 .await
                         } else {
-                            s.run_as(
-                                &id,
-                                &sid,
-                                &roots,
-                                exec.identity(),
-                                body.decision.as_ref(),
-                                &exec,
-                            )
-                            .await
-                        };
-                        match result {
-                            Ok(run) => PluginHttpResponse::ok_json(&run),
-                            Err(agistack_core::ports::CoreError::Storage(_)) => {
-                                PluginHttpResponse::error(503, "workflow persistence unavailable")
-                            }
-                            Err(_) if decision => {
-                                PluginHttpResponse::error(409, "approval unavailable or stale")
-                            }
-                            Err(e) => PluginHttpResponse::error(400, e.to_string()),
+                            execute.await
                         }
                     }
                 },
@@ -697,6 +698,9 @@ impl ZeroPrivilegePlugin for WorkflowsPlugin {
         Ok(())
     }
 }
+
+#[path = "plugin_runs.rs"]
+mod plugin_runs;
 
 #[path = "plugin_factory.rs"]
 mod factory;

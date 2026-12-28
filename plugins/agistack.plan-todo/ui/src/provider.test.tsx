@@ -123,3 +123,31 @@ it('keeps a pending mode write authoritative over earlier reads and concurrent p
   expect(screen.getByText('plan Plan refreshed')).toBeTruthy();
   unmount();
 });
+
+it('ignores a stale decision after feedback was erased in the other view', async () => {
+  const writes: unknown[] = [];
+  const { sdk } = createTestUiSdk('agistack.plan-todo', { scope: { sessionId:'one' },
+    fetch: async (path, init) => {
+      if (init?.method === 'POST') { writes.push(JSON.parse(String(init.body))); return {}; }
+      if (path.endsWith('/mode')) return { mode:'plan' };
+      return { session_id:'one', version:7, title:'Plan', status:'pending_approval',
+        content_markdown:'Body', updated_at_ms:1000 };
+    },
+  });
+  const { result, unmount } = renderHook(() => usePlan(), {
+    wrapper: ({ children }) => <PlanProvider sdk={sdk}>{children}</PlanProvider>,
+  });
+  await act(async () => result.current.refreshPlanAndMode('one'));
+  act(() => result.current.editFeedback?.(7, 'obsolete'));
+  expect(result.current.feedback).toBe('obsolete');
+  act(() => result.current.editFeedback?.(7, ''));
+  await act(async () => result.current.approve(false, 7, 'obsolete'));
+  expect(writes).toEqual([]);
+  act(() => result.current.editFeedback?.(7, 'replaced plan', 999));
+  await act(async () => result.current.approve(true, 7, undefined, 999));
+  expect(result.current.feedback).toBe('');
+  expect(writes).toEqual([]);
+  await act(async () => result.current.approve(false, 7));
+  expect(writes).toEqual([{ approve:false, version:7, feedback:null }]);
+  unmount();
+});
