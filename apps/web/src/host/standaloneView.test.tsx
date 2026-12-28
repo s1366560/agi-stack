@@ -159,3 +159,181 @@ it('keeps an open leased standalone overlay mounted across live publication upda
   expect(screen.getByRole('dialog')).toBe(dialog);
   expect(screen.getByLabelText('Overlay draft')).toHaveValue('keep-me');
 });
+
+it('lets a rendered non-retained standalone view publish its own indicator while isolating sibling views and split-entry root launchers', async () => {
+  const { act, cleanup, renderHook } = await import('@testing-library/react');
+  const { ExternalClientModuleHost } = await import('./ExternalClientModuleHost');
+  const { PackageBindings } = await import('@/plugins/packages/composition');
+  const { useHostPluginSdk } = await import('./useHostPluginSdk');
+  const { clearPluginUiSlots, syncPluginUiSlots } = await import('./syncPluginUiSlots');
+  const { SlotHost } = await import('@/slots/SlotRegistry');
+  const pluginId = 'vendor.multi';
+  const firstViewId = `${pluginId}:first`;
+  const secondViewId = `${pluginId}:second`;
+  const thirdViewId = `${pluginId}:third`;
+  const firstLeaseId = crypto.randomUUID();
+  const secondLeaseId = crypto.randomUUID();
+  const rev = 'a'.repeat(64);
+  const clientEntry = 'ui/client.mjs';
+  const splitEntry = 'ui/launcher.mjs';
+  const firstEntry = `/api/v1/plugins/${pluginId}/leases/${firstLeaseId}/modules/${rev}/${clientEntry}`;
+  const secondEntry = `/api/v1/plugins/${pluginId}/leases/${secondLeaseId}/modules/${rev}/${clientEntry}`;
+  const publishedClientUrl = `/api/v1/plugins/${pluginId}/assets/${clientEntry}?rev=${rev}`;
+  const publishedSplitUrl = `/api/v1/plugins/${pluginId}/assets/${splitEntry}?rev=${rev}`;
+
+  const viewDto = (id: string, moduleUrl: string, navGroup = 'standalone') => ({
+    plugin_id: pluginId, plugin_name: 'Multi', full_view_id: `${pluginId}:${id}`,
+    asset_url: null, module_url: moduleUrl,
+    view: {
+      id, title: id, description: '', icon: 'box', nav_group: navGroup, order: 1,
+      chrome: 'standard' as const, renderer: 'client_module' as const, entry: clientEntry, declarative_spec: null,
+    },
+  });
+  const slotDto = (id: string, actionView: string, entry: string, moduleUrl: string, exportName: string) => ({
+    plugin_id: pluginId, id, title: id, slot: 'header.actions', badge: null,
+    renderer: 'client_module' as const, description: '', order: 1,
+    action_view: actionView, action_event: null, scope: 'root' as const,
+    entry, export_name: exportName, match_key: null, module_url: moduleUrl, asset_url: null,
+  });
+
+  const firstSlot = slotDto('open-first', firstViewId, clientEntry, publishedClientUrl, 'FirstAction');
+  const secondSlot = slotDto('open-second', secondViewId, clientEntry, publishedClientUrl, 'SecondAction');
+  const thirdSlot = slotDto('open-third', thirdViewId, clientEntry, publishedClientUrl, 'ThirdAction');
+  const splitSlot = slotDto('open-split', secondViewId, splitEntry, publishedSplitUrl, 'SplitAction');
+
+  const firstLease = {
+    scope: 'page' as const, plugin_id: pluginId, lease_id: firstLeaseId, entry: firstEntry, generation: 'gen-1',
+    expires_at_ms: Date.now() + 60_000,
+    graph: { plugins: [{ plugin_id: pluginId, rev, config: {}, sandbox: true, external_imports: [], entries: [firstEntry] }] },
+    assembly: {
+      ...baseAssembly, active_plugins: [pluginId],
+      views: [viewDto('first', firstEntry)],
+      slots: [{ ...firstSlot, module_url: firstEntry }],
+    },
+  };
+  const secondLease = {
+    scope: 'page' as const, plugin_id: pluginId, lease_id: secondLeaseId, entry: secondEntry, generation: 'gen-2',
+    expires_at_ms: Date.now() + 60_000,
+    graph: { plugins: [{ plugin_id: pluginId, rev, config: {}, sandbox: true, external_imports: [], entries: [secondEntry] }] },
+    assembly: {
+      ...baseAssembly, active_plugins: [pluginId],
+      views: [viewDto('second', secondEntry)],
+      slots: [{ ...secondSlot, module_url: secondEntry }],
+    },
+  };
+
+  const pages = new Map([[pluginId, firstLease]]);
+  const viewPages = new Map([[firstViewId, firstLease], [secondViewId, secondLease]]);
+  const principal = {
+    tenant_id: 't1', user_id: 'u1', auth_method: 'ipc', email: '', role: 'member', permissions: [],
+  };
+  const sdkHook = renderHook(() => useHostPluginSdk(
+    [pluginId], principal, vi.fn(), vi.fn(), vi.fn(), { [pluginId]: 'gen-2' },
+    undefined, undefined, pages, undefined, undefined, viewPages,
+  ));
+
+  let seenViewProps: Record<string, unknown> | undefined;
+  let seenNonStandaloneProps: Record<string, unknown> | undefined;
+  const SecondView = (props: Record<string, unknown>) => {
+    seenViewProps = props;
+    const publish = props.publishIndicator as ((u: number | null, p: number | null) => void) | undefined;
+    return <button type="button" data-testid="emit-second-indicator" onClick={() => publish?.(3, 1)}>Emit</button>;
+  };
+  const InsightsView = (props: Record<string, unknown>) => {
+    seenNonStandaloneProps = props;
+    return <span data-testid="insights-view">insights</span>;
+  };
+  const renderAction = (testId: string) => ({
+    sdk, indicator,
+  }: { sdk: { execution?: { id: string } }; indicator?: { unread: number; pending: number } | null }) => (
+    <span
+      data-testid={testId}
+      data-lease={sdk.execution?.id ?? 'none'}
+      data-indicator={indicator === undefined ? 'disabled' : indicator === null ? 'neutral' : `${indicator.unread}/${indicator.pending}`}
+    />
+  );
+
+  const registry = new SlotRegistry();
+  const load = vi.fn(async () => ({
+    FirstAction: renderAction('header-first'),
+    SecondAction: renderAction('header-second'),
+    ThirdAction: renderAction('header-third'),
+    SplitAction: renderAction('header-split'),
+  }));
+  const viewLoader = vi.fn(async () => ({ agistackUi: { sdkVersion: 1, views: { second: SecondView, insights: InsightsView } } }));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    plugins: [{
+      plugin_id: pluginId, rev, config: {}, sandbox: true, external_imports: [],
+      entries: [
+        `/api/v1/plugins/${pluginId}/modules/${rev}/${clientEntry}`,
+        `/api/v1/plugins/${pluginId}/modules/${rev}/${splitEntry}`,
+      ],
+    }],
+  })));
+  const hostContext = {
+    principal, sidebarOpen: true, rightbarOpen: false,
+    onToggleSidebar: vi.fn(), onToggleRightbar: vi.fn(), onOpenFile: vi.fn(),
+    onOpenChanges: vi.fn(), onOpenSettings: vi.fn(), onOpenCommandPalette: vi.fn(),
+    onNavigateView: vi.fn(), onNotify: vi.fn(), onAssemblyChanged: vi.fn().mockResolvedValue(undefined),
+  };
+
+  try {
+    syncPluginUiSlots(registry, [firstSlot, secondSlot, thirdSlot, splitSlot], vi.fn(), sdkHook.result.current, load);
+    render(
+      <PackageBindings value={{ pages, viewPages, pageOwners: new Set() }}>
+        <SlotRegistryProvider registry={registry}>
+          <SlotHost name="header.actions" props={{}} />
+          <ExternalClientModuleHost
+            fullViewId={secondViewId}
+            title="Second"
+            moduleUrl={secondEntry}
+            lease={secondLease}
+            sdk={sdkHook.result.current(pluginId, secondViewId)}
+            host={hostContext}
+            moduleLoader={viewLoader as never}
+            standaloneIndicator
+          />
+          <ExternalClientModuleHost
+            fullViewId={`${pluginId}:insights`}
+            title="Insights"
+            moduleUrl={secondEntry}
+            lease={secondLease}
+            sdk={sdkHook.result.current(pluginId, secondViewId)}
+            host={hostContext}
+            moduleLoader={viewLoader as never}
+          />
+        </SlotRegistryProvider>
+      </PackageBindings>,
+    );
+
+    const firstEl = await screen.findByTestId('header-first');
+    const secondEl = await screen.findByTestId('header-second');
+    const thirdEl = await screen.findByTestId('header-third');
+    const splitEl = await screen.findByTestId('header-split');
+    const emitBtn = await screen.findByTestId('emit-second-indicator');
+    await screen.findByTestId('insights-view');
+
+    expect(seenViewProps?.pageServices).toBeUndefined();
+    expect(typeof seenViewProps?.publishIndicator).toBe('function');
+    expect(seenNonStandaloneProps?.publishIndicator).toBeUndefined();
+    expect(secondEl).toHaveAttribute('data-indicator', 'neutral');
+
+    await act(async () => { fireEvent.click(emitBtn); });
+
+    expect(secondEl).toHaveAttribute('data-lease', secondLeaseId);
+    expect(secondEl).toHaveAttribute('data-indicator', '3/1');
+    expect(firstEl).toHaveAttribute('data-lease', firstLeaseId);
+    expect(firstEl).toHaveAttribute('data-indicator', 'neutral');
+    expect(thirdEl).toHaveAttribute('data-lease', 'none');
+    expect(thirdEl).toHaveAttribute('data-indicator', 'disabled');
+    expect(splitEl).toBeVisible();
+    expect(splitEl).toHaveAttribute('data-lease', 'none');
+    expect(splitEl).toHaveAttribute('data-indicator', 'disabled');
+    act(() => clearPluginUiSlots(registry));
+  } finally {
+    clearPluginUiSlots(registry);
+    vi.unstubAllGlobals();
+    cleanup();
+  }
+});
+

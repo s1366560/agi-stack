@@ -2,10 +2,11 @@ import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 
+import { connectFrame } from './bridge';
 import { frameError, frameRoutes } from './frameRoutes';
 import { guestPage } from './guestPage';
 import { guestRoutes, type Request } from './guestRoutes';
-import { pageServices, usePageIndicator } from './hostPage';
+import { pageIndicator, pageServices, usePageIndicator } from './hostPage';
 
 function session() {
   const user = {tenant_id:'example',user_id:crypto.randomUUID(),project_id:'demo'};
@@ -129,3 +130,79 @@ it('cancels scoped fetches individually and returns only bounded failure hints',
   expect(frameError({status:429,message:'private',failure:{code:'RATE_LIMITED',retry_after_ms:300,reason:'hidden'}}))
     .toEqual({status:429,error:true,failure:{code:'RATE_LIMITED',retry_after_ms:300}});
 });
+
+it('allows indicator-only publication on leased views while keeping all other pageServices fail-closed',async()=>{
+  const {sdk:base,user}=session();
+  const sdk={...base,ui:{}} as unknown as PluginUiSdk;
+  const sibling=session().sdk;
+  const publishIndicator=pageIndicator(sdk);
+  const header=renderHook(()=>[usePageIndicator(sdk,true),usePageIndicator(sibling,true)]);
+  const channel=new MessageChannel();
+  const lifetime=new AbortController();
+  const replies=new Map<number,Record<string,unknown>>();
+  channel.port2.onmessage=({data})=>{ if (typeof data?.id==='number') replies.set(data.id,data); };
+  const call=(id:number,method:string,args:unknown[])=>new Promise<Record<string,unknown>>(resolve=>{
+    const wait=()=>{
+      const found=replies.get(id);
+      if (found) return resolve(found);
+      setTimeout(wait,5);
+    };
+    channel.port2.postMessage({id,method,args});
+    wait();
+  });
+  connectFrame({
+    sdk, surface:'views', name:'second',
+    props:()=>({publishIndicator}),
+    fail:vi.fn(), width:vi.fn(),
+    send:msg=>channel.port1.postMessage(msg),
+    gesture:()=>true,
+  },channel.port1,lifetime.signal);
+
+  await act(async()=>{
+    expect(await call(1,'indicator',[3,1])).toEqual({id:1,result:undefined});
+  });
+  expect(header.result.current).toEqual([{unread:3,pending:1},null]);
+
+  for (const [id,method,args] of [
+    [2,'recovery',['load','bot:one']],
+    [3,'modal',[true]],
+    [4,'changes',[true]],
+    [5,'pickWorkspace',[]],
+    [6,'copyDiagnostic',['CODE NET-0123456789ABCDEF']],
+  ] as const) {
+    const reply=await call(id,method,[...args]);
+    expect(reply.error,`${method} must remain rejected without pageServices`).toBe(true);
+  }
+
+  // A principal switch must immediately fail closed on the bound indicator publisher.
+  user.user_id=crypto.randomUUID();
+  const afterSwitch=await call(7,'indicator',[9,9]);
+  expect(afterSwitch.error).toBe(true);
+  expect(header.result.current).toEqual([{unread:3,pending:1},null]);
+
+  lifetime.abort();
+  channel.port2.close();
+
+  // Slot frames and unleased views must never publish indicators even if a callback is supplied.
+  const unleased={...session().sdk,execution:undefined} as unknown as PluginUiSdk;
+  expect(()=>pageIndicator(unleased)(1,1)).toThrow();
+  const slotChannel=new MessageChannel();
+  const slotLife=new AbortController();
+  const slotReplies=new Map<number,Record<string,unknown>>();
+  slotChannel.port2.onmessage=({data})=>{ if (typeof data?.id==='number') slotReplies.set(data.id,data); };
+  connectFrame({
+    sdk:{...session().sdk,ui:{}} as unknown as PluginUiSdk, surface:'slot', name:'SecondAction', slot:'header.actions',
+    props:()=>({publishIndicator:vi.fn()}),
+    fail:vi.fn(), width:vi.fn(),
+    send:msg=>slotChannel.port1.postMessage(msg),
+  },slotChannel.port1,slotLife.signal);
+  const slotReply=await new Promise<Record<string,unknown>>(resolve=>{
+    const wait=()=>{ const found=slotReplies.get(1); if (found) return resolve(found); setTimeout(wait,5); };
+    slotChannel.port2.postMessage({id:1,method:'indicator',args:[2,2]});
+    wait();
+  });
+  expect(slotReply.error).toBe(true);
+  slotLife.abort();
+  slotChannel.port2.close();
+});
+

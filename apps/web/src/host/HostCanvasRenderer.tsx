@@ -37,6 +37,7 @@ export interface HostCanvasRendererProps {
   onNavigateView: (viewId: string) => void;
   onNotify: (msg: string) => void;
   onRefreshAssembly: () => Promise<void>;
+  standaloneIndicator?: boolean;
 }
 
 export function HostCanvasRenderer({
@@ -47,6 +48,7 @@ export function HostCanvasRenderer({
   hostContext,
   makeSdk,
   onRefreshAssembly,
+  standaloneIndicator,
 }: HostCanvasRendererProps): React.JSX.Element {
   const { t } = useI18n();
   const { pages, viewPages, pageOwners } = usePackageBindings();
@@ -146,6 +148,7 @@ export function HostCanvasRenderer({
           lease={lease}
           sdk={sdk}
           host={clientHost}
+          standaloneIndicator={!!standaloneIndicator && (!!viewPages?.has(activeViewId) || !!pageOwners?.has(activePluginView.plugin_id))}
         />
       );
     }

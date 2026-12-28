@@ -223,6 +223,7 @@ async function mount(boot: FrameBoot, port: MessagePort) {
   if (boot.hydrationPort || (plan && boot.props.planRole === 'controller')) send('labels',ui?.translations);
   const app = createRoot(root, {onUncaughtError:() => send('failed')});
   const reportIssue = (kind:'read'|'write',active:boolean)=>send('reportIssue',kind,active);
+  const publishIndicator = (unread:number|null,pending:number|null)=>send('indicator',unread,pending);
   const open = () => send('open');
   let activeAction:number | undefined;
   const focus = () => { if (activeAction) send('focus',activeAction); };
@@ -236,6 +237,7 @@ async function mount(boot: FrameBoot, port: MessagePort) {
       onCloseView:()=>send('close'),onOpenSettings:(category:string) => send('settings',category)};
     const props = { ...boot.props, sdk, planPort:planBridge?.port, config:boot.config, host, portalTarget:root, sessionId:scope.sessionId,
       ...(boot.props.canOpen ? {open} : {}),
+      ...(boot.surface === 'views' && !page && boot.props.canPublishIndicator ? {publishIndicator} : {}),
       ...(selector && boot.props.canManageModels ? {onOpenModelsSettings:()=>send('manageModels')} : {}),
       ...(boot.props.canRescan ? {rescan:()=>request('rescan')} : {}),
       ...(boot.props.canCountWorkflows ? {countWorkflows:()=>request('countWorkflows')} : {}),

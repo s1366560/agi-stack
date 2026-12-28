@@ -1,4 +1,4 @@
-import React, { Suspense } from 'react';
+import React, { Suspense, useMemo } from 'react';
 
 import {
   type ClientPluginViewComponent,
@@ -8,6 +8,7 @@ import {
 import { ClientView } from '@/plugins/packages/ClientView';
 import { PluginSdkProvider } from '@agistack/plugin-ui-sdk';
 import { IncompatibleUi } from './clientBootGraph';
+import { pageIndicator } from './frame/hostPage';
 import { PausedPlugin } from './PausedPlugin';
 import { useClientModule } from './useClientModule';
 import { useI18n } from '@/i18n/localeRuntime';
@@ -30,6 +31,7 @@ export interface ExternalClientModuleHostProps {
   moduleLoader?: ExternalModuleLoader;
   lease?: UiLeaseDto;
   assembly?: import('@/generated/UiAssemblyDto').UiAssemblyDto;
+  standaloneIndicator?: boolean;
 }
 
 export function ExternalClientModuleHost({
@@ -40,9 +42,23 @@ export function ExternalClientModuleHost({
   host,
   moduleLoader, assembly,
   lease,
+  standaloneIndicator,
 }: ExternalClientModuleHostProps): React.JSX.Element {
   const localId = fullViewId.slice(sdk.pluginId.length + 1);
   const loaded = useClientModule(sdk.pluginId, moduleUrl, localId, moduleLoader, 'views',lease?.generation,lease);
+  const canPublishIndicator = !!standaloneIndicator && !!lease
+    && sdk.pluginId === lease.plugin_id
+    && sdk.execution?.id === lease.lease_id
+    && lease.assembly.views.some(v =>
+      v.plugin_id === lease.plugin_id &&
+      v.full_view_id === fullViewId &&
+      v.view.nav_group === 'standalone' &&
+      v.view.renderer === 'client_module' &&
+      v.module_url === lease.entry);
+  const publishIndicator = useMemo(
+    () => (canPublishIndicator ? pageIndicator(sdk) : undefined),
+    [canPublishIndicator, sdk],
+  );
   const Component = loaded?.component as ClientPluginViewComponent | undefined;
   const { t } = useI18n();
   if (loaded?.error instanceof IncompatibleUi) {
@@ -70,7 +86,7 @@ export function ExternalClientModuleHost({
       <div data-plugin={sdk.pluginId} style={{ display: 'contents' }}>
         <PluginSdkProvider sdk={sdk}>
           <ClientView Component={Component} id={fullViewId} sdk={sdk} host={host}
-            config={loaded?.config} version={loaded?.version} />
+            config={loaded?.config} version={loaded?.version} publishIndicator={publishIndicator} />
         </PluginSdkProvider>
       </div>
     </Suspense>

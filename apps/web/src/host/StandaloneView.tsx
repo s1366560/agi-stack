@@ -97,7 +97,7 @@ export function StandaloneView(props: SurfaceProps & {
       {props.blocked ?? (retained && sdk ? <retained.Component sdk={sdk} host={host} viewMounted={active && mounted}
         onPageClosed={()=>{setModal(false);setDirty(false);}}
         visible={foreground} pageServices={services} canPickWorkspace={!!window.agistackDesktop?.pickWorkspace}
-        /> : <HostCanvasRenderer {...props} />)}
+        /> : <HostCanvasRenderer {...props} standaloneIndicator />)}
       {active && props.feedback}
     </dialog>
   );
