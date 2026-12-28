@@ -3,6 +3,7 @@ import type { CloudSandboxStatusDto } from '@agistack/cloud-sandbox-contracts/ge
 export const draftLabels = {
   activeProvider: 'cloudSandbox.activeProviderLabel',
   lifecycle: 'cloudSandbox.lifecycleLabel',
+  persistenceMode: 'cloudSandbox.persistenceModeLabel',
   idleTimeout: 'cloudSandbox.idleTimeoutLabel',
   allowInternet: 'cloudSandbox.allowInternet',
   cubeApiUrl: 'cloudSandbox.cubeUrlLabel',
@@ -26,10 +27,10 @@ export function ordinary(value: unknown): value is Value {
 // or a digest of a sensitive URL. An unverifiable target requires comparison.
 export function configurationBase(st: CloudSandboxStatusDto) {
   const fields = [
-    st.active_provider, st.lifecycle, Number(st.idle_timeout_secs), st.allow_internet_access,
-    st.cubesandbox_api_url, st.cubesandbox_domain, st.cubesandbox_proxy_node_ip,
-    st.cubesandbox_proxy_port, st.cubesandbox_template_id, st.docker_image,
-    st.cubesandbox_has_api_key, st.fallback_enabled, st.fallback_provider,
+    st.active_provider, st.lifecycle, st.persistence_mode, Number(st.idle_timeout_secs),
+    st.allow_internet_access, st.cubesandbox_api_url, st.cubesandbox_domain,
+    st.cubesandbox_proxy_node_ip, st.cubesandbox_proxy_port, st.cubesandbox_template_id,
+    st.docker_image, st.cubesandbox_has_api_key, st.fallback_enabled, st.fallback_provider,
   ];
   if (fields.some(field => typeof field === 'string' && !ordinary(field))) return '';
   let checksum = 0xcbf29ce484222325n;

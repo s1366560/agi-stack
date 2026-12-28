@@ -53,6 +53,7 @@ function CloudSandboxEditor({
   const keyVersion = useRef(0);
   const [activeProvider, setActiveProvider] = useState('cubesandbox');
   const [lifecycle, setLifecycle] = useState('per_session');
+  const [persistenceMode, setPersistenceMode] = useState('ephemeral_local_dev');
   const [idleTimeout, setIdleTimeout] = useState(600);
   const [allowInternet, setAllowInternet] = useState(false);
   const [cubeApiUrl, setCubeApiUrl] = useState('http://127.0.0.1:3000');
@@ -112,6 +113,7 @@ function CloudSandboxEditor({
       if (edited.current === version) {
         setActiveProvider(st.active_provider);
         setLifecycle(st.lifecycle);
+        setPersistenceMode(st.persistence_mode || 'ephemeral_local_dev');
         setIdleTimeout(Number(st.idle_timeout_secs));
         setAllowInternet(st.allow_internet_access);
         setCubeApiUrl(st.cubesandbox_api_url);
@@ -166,6 +168,7 @@ function CloudSandboxEditor({
     edited.current++;
     if (typeof data.activeProvider === 'string') setActiveProvider(data.activeProvider);
     if (typeof data.lifecycle === 'string') setLifecycle(data.lifecycle);
+    if (typeof data.persistenceMode === 'string') setPersistenceMode(data.persistenceMode);
     if (typeof data.idleTimeout === 'number') setIdleTimeout(data.idleTimeout);
     if (typeof data.allowInternet === 'boolean') setAllowInternet(data.allowInternet);
     if (typeof data.cubeApiUrl === 'string') setCubeApiUrl(data.cubeApiUrl);
@@ -210,7 +213,8 @@ function CloudSandboxEditor({
   const hasEdits = edited.current > 0 || !!cubeApiKey.trim();
   const configuration = (): ConfigureCloudSandboxRequest => ({
     active_provider: activeProvider,
-    lifecycle,
+    lifecycle: persistenceMode === 'durable_volume' ? 'per_session' : lifecycle,
+    persistence_mode: persistenceMode,
     idle_timeout_secs: idleTimeout,
     allow_internet_access: allowInternet,
     cubesandbox_api_url: cubeApiUrl,
@@ -383,6 +387,14 @@ function CloudSandboxEditor({
                   : tr('cloudSandbox.fallbackDisabled')}
               </strong>
             </span>
+            <span>
+              {tr('cloudSandbox.persistenceStatusLabel')}:{' '}
+              <strong>
+                {status.durable_workspace_supported
+                  ? tr('cloudSandbox.persistenceDurableBadge')
+                  : tr('cloudSandbox.persistenceEphemeralBadge')}
+              </strong>
+            </span>
           </div>
           {status.degraded && (
             <div
@@ -451,11 +463,31 @@ function CloudSandboxEditor({
           <span>{tr('cloudSandbox.lifecycleLabel')}</span>
           <select
             className="select-input"
-            value={lifecycle}
-            onChange={(e) => { change('lifecycle',e.target.value); setLifecycle(e.target.value); }}
+            value={persistenceMode === 'durable_volume' ? 'per_session' : lifecycle}
+            disabled={persistenceMode === 'durable_volume'}
+            onChange={(e) => { change('lifecycle', e.target.value); setLifecycle(e.target.value); }}
           >
             <option value="per_session">{tr('cloudSandbox.lifecyclePerSession')}</option>
             <option value="ephemeral">{tr('cloudSandbox.lifecycleEphemeral')}</option>
+          </select>
+        </label>
+
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 4, gridColumn: '1 / -1' }}>
+          <span>{tr('cloudSandbox.persistenceModeLabel')}</span>
+          <select
+            className="select-input"
+            value={persistenceMode}
+            onChange={(e) => {
+              const nextMode = e.target.value;
+              change('persistenceMode', nextMode);
+              setPersistenceMode(nextMode);
+              if (nextMode === 'durable_volume') {
+                setLifecycle('per_session');
+              }
+            }}
+          >
+            <option value="ephemeral_local_dev">{tr('cloudSandbox.persistenceEphemeral')}</option>
+            <option value="durable_volume">{tr('cloudSandbox.persistenceDurable')}</option>
           </select>
         </label>
       </div>
