@@ -61,6 +61,7 @@ pub struct SessionSandboxManager {
     pub(crate) writable_volume_owners: RwLock<HashMap<String, SessionKey>>,
     pub(crate) durable_epoch: AtomicI64,
     pub(crate) session_locks: SessionLockMap,
+    pub(crate) mode_transition_lock: tokio::sync::RwLock<()>,
     pub(crate) circuit: RwLock<FallbackCircuitState>,
     pub(crate) on_degraded: RwLock<Option<DegradationCallback>>,
     pub(crate) persistence_mode: RwLock<WorkspacePersistenceMode>,
@@ -83,6 +84,7 @@ impl SessionSandboxManager {
             writable_volume_owners: RwLock::new(HashMap::new()),
             durable_epoch: AtomicI64::new(1),
             session_locks: Mutex::new(HashMap::new()),
+            mode_transition_lock: tokio::sync::RwLock::new(()),
             circuit: RwLock::new(FallbackCircuitState::default()),
             on_degraded: RwLock::new(None),
             persistence_mode: RwLock::new(WorkspacePersistenceMode::EphemeralLocalDev),
@@ -378,51 +380,18 @@ impl SessionSandboxManager {
 
         let existing = self.leases.read().ok().and_then(|g| g.get(key).cloned());
         if let Some(ref lease) = existing {
-            if lease.provider_id == provider.provider_id() {
-                let live_opt = if require_durable {
-                    match provider.get_sandbox(&lease.sandbox_id).await {
-                        Ok(v) => v,
-                        Err(err) => {
-                            self.rollback_writable_volume_reservations(key, &newly_reserved);
-                            return Err(err);
-                        }
-                    }
-                } else {
-                    provider.get_sandbox(&lease.sandbox_id).await.ok().flatten()
-                };
-                let mounts_compatible = !require_durable
-                    || live_opt
-                        .as_ref()
-                        .is_some_and(|live| Self::instance_matches_durable_mounts(live, &mounts));
-                if mounts_compatible {
-                    if lease.state == SandboxState::Paused
-                        && provider.capabilities().supports_pause_resume
-                    {
-                        let resumed = match provider.resume_sandbox(&lease.sandbox_id).await {
-                            Ok(r) => r,
-                            Err(err) => {
-                                self.rollback_writable_volume_reservations(key, &newly_reserved);
-                                return Err(err);
-                            }
-                        };
-                        let updated = SessionSandboxLease::from(&resumed);
-                        if let Ok(mut leases) = self.leases.write() {
-                            leases.insert(key.clone(), updated.clone());
-                        }
-                        return Ok(updated);
-                    }
-                    if live_opt
-                        .as_ref()
-                        .is_some_and(|live| live.state == SandboxState::Running)
-                    {
-                        let mut updated = lease.clone();
-                        updated.last_used_at_ms = now_ms();
-                        if let Ok(mut leases) = self.leases.write() {
-                            leases.insert(key.clone(), updated.clone());
-                        }
-                        return Ok(updated);
-                    }
-                }
+            if let Some(reused) = self
+                .try_reuse_or_resume_existing_lease(
+                    key,
+                    lease,
+                    provider,
+                    require_durable,
+                    &mounts,
+                    &newly_reserved,
+                )
+                .await?
+            {
+                return Ok(reused);
             }
         }
 
@@ -476,6 +445,23 @@ impl SessionSandboxManager {
 
     /// Lazily create or resume the isolated sandbox bound to `(tenant_id, session_id)`.
     pub async fn ensure_session_sandbox(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        provider_override: Option<&str>,
+        template_override: Option<&str>,
+    ) -> SandboxProviderResult<(Arc<dyn CloudSandboxProvider>, SessionSandboxLease)> {
+        let _mode_guard = self.mode_transition_lock.read().await;
+        self.ensure_session_sandbox_with_mode_read(
+            tenant_id,
+            session_id,
+            provider_override,
+            template_override,
+        )
+        .await
+    }
+
+    async fn ensure_session_sandbox_with_mode_read(
         &self,
         tenant_id: &str,
         session_id: &str,
@@ -580,6 +566,12 @@ impl SessionSandboxManager {
         &self,
         params: MidSessionFallbackParams<'_>,
     ) -> SandboxProviderResult<SessionSandboxLease> {
+        let _mode_guard = self.mode_transition_lock.read().await;
+        if self.persistence_mode() == WorkspacePersistenceMode::DurableVolume {
+            return Err(SandboxProviderError::DurabilityViolation(
+                "DurableVolume mode forbids mid-session fallback degradation".into(),
+            ));
+        }
         let fallback_id = params.fallback.provider_id();
         let lock = self.session_lock(params.key).await;
         let _guard = lock.lock().await;
@@ -672,7 +664,12 @@ impl SessionSandboxManager {
                     combine_dual_failure_error(&primary_id, &primary_err, &fallback_id, &fb_err)
                 })
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                if matches!(err, SandboxProviderError::NotFound(_)) {
+                    self.sync_lease_state(&key, &lease.sandbox_id, SandboxState::Unknown);
+                }
+                Err(err)
+            }
         }
     }
 
@@ -683,29 +680,40 @@ impl SessionSandboxManager {
         session_id: Option<&str>,
         req: SandboxFsRequest,
     ) -> SandboxProviderResult<SandboxFsResult> {
-        let cfg = self.config();
         let trimmed_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
-        if self.persistence_mode() == WorkspacePersistenceMode::DurableVolume {
-            if cfg.lifecycle == SandboxLifecycleMode::Ephemeral {
-                return Err(SandboxProviderError::DurabilityViolation(
-                    "SandboxLifecycleMode::Ephemeral is forbidden under DurableVolume mode".into(),
-                ));
-            }
-            if trimmed_sid.is_none() {
-                return Err(SandboxProviderError::DurabilityViolation(
-                    "DurableVolume mode requires an explicit non-empty session_id for fs operations".into(),
-                ));
-            }
-        }
-        let sid = trimmed_sid.unwrap_or("default");
-        let key = (tenant_id.to_string(), sid.to_string());
         let has_override = req
             .provider
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
-        let (provider, lease) = self
-            .ensure_session_sandbox(tenant_id, sid, req.provider.as_deref(), None)
-            .await?;
+        let (cfg, sid, provider, lease) = {
+            let _mode_guard = self.mode_transition_lock.read().await;
+            let cfg = self.config();
+            if self.persistence_mode() == WorkspacePersistenceMode::DurableVolume {
+                if cfg.lifecycle == SandboxLifecycleMode::Ephemeral {
+                    return Err(SandboxProviderError::DurabilityViolation(
+                        "SandboxLifecycleMode::Ephemeral is forbidden under DurableVolume mode"
+                            .into(),
+                    ));
+                }
+                if trimmed_sid.is_none() {
+                    return Err(SandboxProviderError::DurabilityViolation(
+                        "DurableVolume mode requires an explicit non-empty session_id for fs operations"
+                            .into(),
+                    ));
+                }
+            }
+            let sid = trimmed_sid.unwrap_or("default").to_string();
+            let (provider, lease) = self
+                .ensure_session_sandbox_with_mode_read(
+                    tenant_id,
+                    &sid,
+                    req.provider.as_deref(),
+                    None,
+                )
+                .await?;
+            (cfg, sid, provider, lease)
+        };
+        let key = (tenant_id.to_string(), sid);
 
         let primary_id = self.active_provider_id();
         let res = provider.fs_op(&lease.sandbox_id, req.clone()).await;
@@ -742,7 +750,12 @@ impl SessionSandboxManager {
                     combine_dual_failure_error(&primary_id, &primary_err, &fallback_id, &fb_err)
                 })
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                if matches!(err, SandboxProviderError::NotFound(_)) {
+                    self.sync_lease_state(&key, &lease.sandbox_id, SandboxState::Unknown);
+                }
+                Err(err)
+            }
         }
     }
 

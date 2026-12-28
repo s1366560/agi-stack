@@ -40,7 +40,12 @@ describe('SchedulesPanel', () => {
           },
         ]);
       }
-      if (url === '/api/v1/p/agistack.orchestration/schedules' && method === 'POST') {
+      if (url.endsWith('/schedules?action=preview') && method === 'POST') {
+        const body = JSON.parse(String(init?.body));
+        return jsonRes({scope_id:'tenant:default', time_zone:body.time_zone, anchor_ms:Date.now(),
+          next_fire_at_ms:Date.now()+300000, session_created_at_ms:null});
+      }
+      if (url === '/api/v1/p/agistack.orchestration/schedules?action=create' && method === 'POST') {
         createdSchedules.push(JSON.parse(String(init?.body ?? '{}')));
         return jsonRes({
           id: 'sched-2',
@@ -96,8 +101,8 @@ describe('SchedulesPanel', () => {
       id: 'wf-audit',
       name: 'Audit Pipeline',
       steps: [
-        expect.objectContaining({ kind: 'agent_prompt' }),
-        expect.objectContaining({ kind: 'approval_gate' }),
+        expect.objectContaining({ kind: 'approval_gate', prompt:'Approve running "Audit Pipeline"?' }),
+        expect.objectContaining({ kind: 'agent_prompt', prompt:'Run checks' }),
       ],
     });
 
@@ -105,7 +110,10 @@ describe('SchedulesPanel', () => {
     fireEvent.change(screen.getByPlaceholderText(/Schedule title/i), {
       target: { value: 'Hourly Sync' },
     });
-    fireEvent.click(screen.getByRole('button', { name: /Create/i }));
+    fireEvent.change(screen.getByLabelText('Task instructions'),{target:{value:'Sync reports'}});
+    const create=screen.getByRole('button', { name: /Create/i });
+    await waitFor(()=>expect(create).toBeEnabled());
+    fireEvent.click(create);
     await waitFor(() => {
       expect(createdSchedules).toHaveLength(1);
     });

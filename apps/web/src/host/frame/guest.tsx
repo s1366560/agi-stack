@@ -46,10 +46,47 @@ function mapImports(boot: FrameBoot) {
   }
 }
 
+const SCROLLABLE_FLOW_VIEWS = new Set([
+  'agistack.mcp:mcp',
+  'agistack.memory-graph:memory',
+  'agistack.orchestration:schedules',
+  'agistack.subagent-team:team',
+  'agistack.cloud-edge:cloud-edge-devices',
+]);
+
+export function configureSettingsSurface(
+  root: HTMLElement,
+  boot: Pick<FrameBoot, 'surface' | 'inline' | 'channel' | 'slot'> & Partial<Pick<FrameBoot, 'plugin' | 'name'>>,
+) {
+  if (boot.inline) {
+    root.classList.add('inline');
+    return;
+  }
+  const viewKey = boot.plugin && boot.name ? `${boot.plugin}:${boot.name}` : '';
+  const scrollableFrame =
+    boot.surface === 'settings' ||
+    boot.slot === 'workspace.resources' ||
+    boot.slot === 'orchestration.workflows' ||
+    (boot.surface === 'views' && SCROLLABLE_FLOW_VIEWS.has(viewKey));
+  if (scrollableFrame) root.classList.add('settings-surface');
+}
+
+export function observePreferencesHeight(root: HTMLElement, send: (method: string, ...args: unknown[]) => void) {
+  root.ownerDocument.body.style.overflowY = 'auto';
+  root.style.height = 'max-content';
+  const report = () => {
+    const measured = Math.ceil(Math.max(root.offsetHeight, root.scrollHeight, root.getBoundingClientRect().height));
+    if (measured > 0) send('height', measured);
+  };
+  const observer = new ResizeObserver(report);
+  observer.observe(root);
+  return observer;
+}
+
 async function mount(boot: FrameBoot, port: MessagePort) {
   const root = document.getElementById('root')!;
   root.dataset.plugin = boot.plugin;
-  if (boot.inline) root.classList.add('inline');
+  configureSettingsSurface(root, boot);
   if (boot.inline || boot.channel === 'agent-sidebar') {
     for (const node of [document.documentElement, document.body, root]) node.style.background = 'transparent';
   }
@@ -132,6 +169,11 @@ async function mount(boot: FrameBoot, port: MessagePort) {
       },
     },
     auth:{getPrincipal:() => boot.principal},
+    drafts:{open:scope => ({
+      load:()=>request('formDraft','load',scope),
+      saveDraft:(text,edit,expected)=>request('formDraft','save',scope,text,edit,expected),
+      clearDraft:revision=>request('formDraft','clear',scope,revision),
+    })},
     commands:{
       available:name => boot.commands.includes(name),
       execute:(name, args) => request('command',name,args),
@@ -172,8 +214,10 @@ async function mount(boot: FrameBoot, port: MessagePort) {
   });
   const tabUpdate=(value:unknown)=>send('panelUpdate',value);
   const standalone = boot.providerPort === 'StandaloneProvider';
-  if ((standalone || boot.props.indicator !== undefined) && (ui?.provider || ui?.ports?.version !== 1 ||
-    typeof ui.ports.bindings?.StandaloneProvider !== 'function')) return send('incompatible');
+  if ((standalone || (boot.props.indicator !== undefined && boot.props.requireStandaloneProvider === true)) &&
+    (ui?.provider || ui?.ports?.version !== 1 || typeof ui.ports.bindings?.StandaloneProvider !== 'function')) {
+    return send('incompatible');
+  }
   const page = standalone ? guestPage(request,send) : undefined;
   const restore = page && pageFocus(send,()=>boot.props);
   const pickWorkspace = () => request<string|null>('pickWorkspace');
@@ -186,6 +230,7 @@ async function mount(boot: FrameBoot, port: MessagePort) {
   if (boot.hydrationPort || (plan && boot.props.planRole === 'controller')) send('labels',ui?.translations);
   const app = createRoot(root, {onUncaughtError:() => send('failed')});
   const reportIssue = (kind:'read'|'write',active:boolean)=>send('reportIssue',kind,active);
+  const publishIndicator = (unread:number|null,pending:number|null)=>send('indicator',unread,pending);
   const open = () => send('open');
   let activeAction:number | undefined;
   const focus = () => { if (activeAction) send('focus',activeAction); };
@@ -199,6 +244,7 @@ async function mount(boot: FrameBoot, port: MessagePort) {
       onCloseView:()=>send('close'),onOpenSettings:(category:string) => send('settings',category)};
     const props = { ...boot.props, sdk, planPort:planBridge?.port, config:boot.config, host, portalTarget:root, sessionId:scope.sessionId,
       ...(boot.props.canOpen ? {open} : {}),
+      ...(boot.surface === 'views' && !page && boot.props.canPublishIndicator ? {publishIndicator} : {}),
       ...(selector && boot.props.canManageModels ? {onOpenModelsSettings:()=>send('manageModels')} : {}),
       ...(boot.props.canRescan ? {rescan:()=>request('rescan')} : {}),
       ...(boot.props.canCountWorkflows ? {countWorkflows:()=>request('countWorkflows')} : {}),
@@ -271,6 +317,7 @@ async function mount(boot: FrameBoot, port: MessagePort) {
     root.style.height = 'max-content';
     new ResizeObserver(()=>send('height',root.offsetHeight)).observe(root);
   }
+  if (boot.channel === 'agent-preferences') observePreferencesHeight(root, send);
   send('ready');
 }
 

@@ -1,4 +1,5 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
+import type { GuardNavigation } from '@/host/settings/navigation';
 import { NAV_GROUP_META, resolveNavGroup, type NavGroupId } from '@/host/layout/navGroups';
 import type { PluginNavigation } from '@/components/PluginsPanel';
 import type { UiAssemblyViewDto } from '@/generated/UiAssemblyViewDto';
@@ -6,7 +7,7 @@ import type { UiAssemblyViewDto } from '@/generated/UiAssemblyViewDto';
 export type HostParsedRoute =
   | { kind: 'view'; group: NavGroupId; tab?: string; sessionId?: string }
   | { kind: 'plugins'; tab?: PluginNavigation['tab'] }
-  | { kind: 'settings'; category: string };
+  | { kind: 'settings'; category: string; viewId?: string };
 
 const PLUGIN_TABS = new Set<string>(['market', 'installed', 'custom', 'tasks', 'diagnostics']);
 
@@ -44,7 +45,7 @@ export function parseHostRoute(raw: string): HostParsedRoute | null {
     return { kind: 'plugins', tab };
   }
   if (head === 'settings') {
-    return { kind: 'settings', category: second || 'general' };
+    return { kind: 'settings', category: second || 'general', ...(segments[2] ? {viewId:segments[2]} : {}) };
   }
   return null;
 }
@@ -83,6 +84,7 @@ export interface HostRouteFormatInput {
   pluginTab: PluginNavigation['tab'];
   settingsOpen: boolean;
   settingsCategory: string;
+  settingsViewId?: string;
 }
 
 export function formatHostRoute({
@@ -92,9 +94,13 @@ export function formatHostRoute({
   pluginTab,
   settingsOpen,
   settingsCategory,
+  settingsViewId,
 }: HostRouteFormatInput): string {
   if (settingsOpen) {
-    return `/settings/${encodeURIComponent(settingsCategory || 'general')}`;
+    // Only the public view identifier belongs in history. Field values, search
+    // terms, tabs and opaque plugin parameters stay in the current document.
+    const suffix = settingsViewId ? '/' + encodeURIComponent(settingsViewId) : '';
+    return `/settings/${encodeURIComponent(settingsCategory || 'general')}${suffix}`;
   }
   if (activeViewId === 'host:plugins') {
     return `/plugins/${encodeURIComponent(pluginTab)}`;
@@ -110,14 +116,9 @@ export function formatHostRoute({
   return '/chat';
 }
 
-export interface UseHostUrlRouterOptions {
-  activeViewId: string;
-  activePluginView?: UiAssemblyViewDto;
-  activeSessionId?: string | null;
+export interface UseHostUrlRouterOptions extends HostRouteFormatInput {
   canvasViews: readonly UiAssemblyViewDto[];
-  pluginTab: PluginNavigation['tab'];
-  settingsOpen: boolean;
-  settingsCategory: string;
+  guard?: RefObject<GuardNavigation | null>;
   onApplyRoute: (route: HostParsedRoute) => void;
 }
 
@@ -126,14 +127,10 @@ export interface UseHostUrlRouterOptions {
  * Uses `pushState` / `replaceState` and listens to `popstate` and `hashchange`.
  */
 export function useHostUrlRouter(options: UseHostUrlRouterOptions): void {
-  const {
-    activeViewId,
-    activePluginView,
-    activeSessionId,
-    pluginTab,
-    settingsOpen,
-    settingsCategory,
-  } = options;
+  const nextRoute = formatHostRoute(options);
+  const routeRef = useRef<string | null>(null);
+  const position = useRef(0);
+  const fromHistory = useRef(false);
   const latest = useRef(options);
   latest.current = options;
   const initialHashRef = useRef<string | null>(null);
@@ -145,14 +142,54 @@ export function useHostUrlRouter(options: UseHostUrlRouterOptions): void {
     if (typeof window === 'undefined') return;
     initialHashRef.current = window.location.hash;
     const initial = readCurrentLocationRoute();
+    position.current = window.history.state?.agistackPosition ?? 0;
     if (initial) {
+      fromHistory.current = true;
       latest.current.onApplyRoute(initial);
     }
     hydratedRef.current = true;
 
-    const handleNav = () => {
+    let lastUrl = '';
+    let replay: {index: number; hash: string; origin: string} | undefined;
+    const handleNav = (event: Event) => {
+      // A single traversal can emit both popstate and hashchange.
+      if (event.type === 'hashchange' && lastUrl === window.location.href) return;
+      lastUrl = window.location.href;
+      const previous = routeRef.current;
+      const hash = window.location.hash;
+      if (hash === '#' + previous) return;
       const parsed = readCurrentLocationRoute();
-      if (parsed) latest.current.onApplyRoute(parsed);
+      if (!parsed) return;
+      const index = window.history.state?.agistackPosition;
+      const approved = replay && replay.index === index && replay.hash === hash && replay.origin === previous;
+      replay = undefined;
+      const guard = latest.current.guard?.current;
+      const apply = () => {
+        if (typeof index === 'number') position.current = index;
+        fromHistory.current = true;
+        latest.current.onApplyRoute(parsed);
+      };
+      if (!guard || !previous || approved) return apply();
+      const delta = typeof index === 'number' ? index - position.current : 0;
+      let delayed = false;
+      const proceed = () => {
+        if (delayed && delta) {
+          // Replay exactly the confirmed traversal, preserving Forward history.
+          replay = {index, hash, origin: previous};
+          window.history.go(delta);
+        } else {
+          apply();
+        }
+      };
+      if (guard(proceed)) return;
+      delayed = true;
+      // The browser already changed the address. Undo its traversal while the
+      // draft is guarded, keeping the original entry available on cancellation.
+      if (delta) {
+        window.history.go(-delta);
+      } else {
+        window.history.replaceState({agistackPosition: position.current}, '', '#' + previous);
+      }
     };
     window.addEventListener('popstate', handleNav);
     window.addEventListener('hashchange', handleNav);
@@ -171,28 +208,24 @@ export function useHostUrlRouter(options: UseHostUrlRouterOptions): void {
   }, []);
 
   // Push/replace hash route when active shell destination changes after mount.
-  const prevRouteRef = useRef<string | null>(null);
   useEffect(() => {
     if (typeof window === 'undefined' || !hydratedRef.current) return;
-    const nextRoute = formatHostRoute({
-      activeViewId,
-      activePluginView,
-      activeSessionId,
-      pluginTab,
-      settingsOpen,
-      settingsCategory,
-    });
-    if (prevRouteRef.current === null) {
-      prevRouteRef.current = nextRoute;
+    if (routeRef.current === null) {
+      routeRef.current = nextRoute;
       return;
     }
-    if (prevRouteRef.current === nextRoute) return;
-    prevRouteRef.current = nextRoute;
-    const nextHash = `#${nextRoute}`;
+    if (routeRef.current === nextRoute && !fromHistory.current) return;
+    routeRef.current = nextRoute;
+    const replace = fromHistory.current;
+    fromHistory.current = false;
+    const nextHash = '#' + nextRoute;
     if (window.location.hash === nextHash) return;
+    const index = position.current + (replace ? 0 : 1);
+    const state = {agistackRoute: nextRoute, agistackPosition: index};
     try {
-      const targetUrl = `${window.location.pathname}${window.location.search}${nextHash}`;
-      window.history.pushState({ agistackRoute: nextRoute }, '', targetUrl);
+      if (replace) window.history.replaceState(state, '', nextHash);
+      else window.history.pushState(state, '', nextHash);
+      position.current = index;
       wroteHashRef.current = true;
     } catch {
       try {
@@ -202,5 +235,5 @@ export function useHostUrlRouter(options: UseHostUrlRouterOptions): void {
         // Ignore restricted history errors
       }
     }
-  }, [activeViewId, activePluginView, activeSessionId, pluginTab, settingsOpen, settingsCategory]);
+  });
 }

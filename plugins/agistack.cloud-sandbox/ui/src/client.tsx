@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Box,
@@ -10,22 +10,32 @@ import {
   XCircle,
 } from 'lucide-react';
 import { ConfirmDialog } from '@agistack/ui-primitives';
-import { useI18n, usePluginScope } from '@agistack/plugin-ui-sdk';
+import { useI18n, useLocalDraft, usePluginScope } from '@agistack/plugin-ui-sdk';
 import type { ClientUiContributions, PluginSettingsViewProps } from '@agistack/plugin-ui-sdk';
 import type { CloudSandboxInstanceDto } from '@agistack/cloud-sandbox-contracts/generated/CloudSandboxInstanceDto';
 import type { CloudSandboxStatusDto } from '@agistack/cloud-sandbox-contracts/generated/CloudSandboxStatusDto';
 import type { SandboxProviderSummaryDto } from '@agistack/cloud-sandbox-contracts/generated/SandboxProviderSummaryDto';
+import type { ConfigureCloudSandboxRequest } from '@agistack/cloud-sandbox-contracts/generated/ConfigureCloudSandboxRequest';
 import type { TestCloudSandboxResponse } from '@agistack/cloud-sandbox-contracts/generated/TestCloudSandboxResponse';
 import { en, translateCloudSandbox, zhCN } from './locale';
+import { configurationBase, draftLabels, ordinary, readDraft } from './configurationDraft';
+import type { Draft, DraftField } from './configurationDraft';
 import type { CloudSandboxI18nKey } from './locale';
 
-export function CloudSandboxSettingsView({
+export function CloudSandboxSettingsView(props: PluginSettingsViewProps) {
+  const principal = props.sdk.auth?.getPrincipal?.();
+  const owner = JSON.stringify([principal?.tenant_id, principal?.project_id, principal?.user_id,
+    principal?.role, principal?.permissions, principal?.auth_method]);
+  return <CloudSandboxEditor key={owner} {...props} />;
+}
+
+function CloudSandboxEditor({
   sdk,
   registerCloseGuard,
   reportIssue,
 }: PluginSettingsViewProps) {
   const { t, locale } = useI18n();
-  const scopeLocale = usePluginScope(sdk).locale;
+  const { locale: scopeLocale, capabilityGeneration } = usePluginScope(sdk);
   const effectiveLocale = scopeLocale || locale;
   const zh = effectiveLocale.startsWith('zh');
   const tr = (key: CloudSandboxI18nKey, params?: Record<string, string | number>) =>
@@ -34,8 +44,16 @@ export function CloudSandboxSettingsView({
   const [status, setStatus] = useState<CloudSandboxStatusDto | null>(null);
   const [providers, setProviders] = useState<SandboxProviderSummaryDto[]>([]);
   const [sandboxes, setSandboxes] = useState<CloudSandboxInstanceDto[]>([]);
+  const form = useLocalDraft(sdk,'sandbox:configuration');
+  const [comparison, setComparison] = useState<Draft | null>(null);
+  const [startFresh, setStartFresh] = useState(false);
+  const reviewing = !!comparison && !startFresh;
+  const excluded = useRef(new Set<DraftField>());
+  const edited = useRef(0);
+  const keyVersion = useRef(0);
   const [activeProvider, setActiveProvider] = useState('cubesandbox');
   const [lifecycle, setLifecycle] = useState('per_session');
+  const [persistenceMode, setPersistenceMode] = useState('ephemeral_local_dev');
   const [idleTimeout, setIdleTimeout] = useState(600);
   const [allowInternet, setAllowInternet] = useState(false);
   const [cubeApiUrl, setCubeApiUrl] = useState('http://127.0.0.1:3000');
@@ -46,19 +64,33 @@ export function CloudSandboxSettingsView({
   const [cubeApiKey, setCubeApiKey] = useState('');
   const [dockerImage, setDockerImage] = useState('agistack/execd:latest');
   const [saving, setSaving] = useState(false);
-  const [testing, setTesting] = useState(false);
+  const [testing, setTesting] = useState<'current'|'draft'|null>(null);
+  const probeVersion = useRef(0);
+  const [clearKey, setClearKey] = useState(false);
   const [testResult, setTestResult] = useState<TestCloudSandboxResponse | null>(null);
   const [pendingDestroy, setPendingDestroy] = useState<CloudSandboxInstanceDto | null>(null);
   const [error, setError] = useState<'read' | 'write' | 'test' | null>(null);
   const [loading, setLoading] = useState(true);
-  const busy = loading || saving || testing;
-  const locked = busy || error === 'write' || error === 'read';
+  const busy = loading || saving || testing !== null;
+  const locked = !form.ready || !status || busy || error === 'write' || error === 'read';
 
   const request = useRef(0);
-  useEffect(() => registerCloseGuard?.(() => !saving), [registerCloseGuard, saving]);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const unsaved = !!status && ((form.edited && !form.saved) || !!cubeApiKey || clearKey || excluded.current.size > 0);
+  useLayoutEffect(() => {
+    const register = registerCloseGuard as ((guard: () => boolean | string) => () => void) | undefined;
+    return register?.(() => saving ? false : unsaved ? t('settings.leave') : true);
+  }, [registerCloseGuard, saving, unsaved, t]);
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async (version=0) => {
     const token = ++request.current;
+    probeVersion.current++;
+    setTesting(null);
+    setTestResult(null);
     try {
       setLoading(true);
       const [st, provData, sbxData] = await Promise.all([
@@ -78,20 +110,33 @@ export function CloudSandboxSettingsView({
       reportIssue?.('write', false);
       setError(null);
       setStatus(st);
-      setActiveProvider(st.active_provider);
-      setLifecycle(st.lifecycle);
-      setIdleTimeout(Number(st.idle_timeout_secs));
-      setAllowInternet(st.allow_internet_access);
-      setCubeApiUrl(st.cubesandbox_api_url);
-      setCubeDomain(st.cubesandbox_domain);
-      setCubeProxyIp(st.cubesandbox_proxy_node_ip);
-      setCubeProxyPort(st.cubesandbox_proxy_port);
-      setCubeTemplate(st.cubesandbox_template_id);
-      setDockerImage(st.docker_image);
+      if (edited.current === version) {
+        setActiveProvider(st.active_provider);
+        setLifecycle(st.lifecycle);
+        setPersistenceMode(st.persistence_mode || 'ephemeral_local_dev');
+        setIdleTimeout(Number(st.idle_timeout_secs));
+        setAllowInternet(st.allow_internet_access);
+        setCubeApiUrl(st.cubesandbox_api_url);
+        setCubeDomain(st.cubesandbox_domain);
+        setCubeProxyIp(st.cubesandbox_proxy_node_ip);
+        setCubeProxyPort(st.cubesandbox_proxy_port);
+        setCubeTemplate(st.cubesandbox_template_id);
+        setDockerImage(st.docker_image);
+      }
       setProviders(provData.providers);
       setSandboxes(sbxData.sandboxes);
-    } catch {
+    } catch (error) {
       if (token !== request.current) return;
+      if (error && typeof error === 'object' && 'status' in error &&
+          (error.status === 401 || error.status === 403)) {
+        setStatus(null);
+        setProviders([]);
+        setSandboxes([]);
+        setPendingDestroy(null);
+        keyVersion.current++;
+        setCubeApiKey('');
+        setClearKey(false);
+      }
       reportIssue?.('read', true);
       setError((previous) => (previous === 'write' ? previous : 'read'));
     } finally {
@@ -100,41 +145,117 @@ export function CloudSandboxSettingsView({
   }, [sdk, reportIssue]);
 
   useEffect(() => {
+    setPendingDestroy(null);
     void loadAll();
     return () => {
       request.current++;
+      probeVersion.current++;
     };
-  }, [loadAll]);
+  }, [loadAll, capabilityGeneration]);
+
+  const restored = useRef(false);
+  useLayoutEffect(() => {
+    if (!status || !form.ready || restored.current) return;
+    restored.current = true;
+    if (!form.value || edited.current) return;
+    const data = readDraft(form.value);
+    if (!Object.keys(data).some(key => key in draftLabels)) return;
+    // Older drafts did not include a baseline. Stamp them on their next edit.
+    if (data.base !== undefined && (!data.base || data.base !== configurationBase(status))) {
+      setComparison(data);
+      return;
+    }
+    edited.current++;
+    if (typeof data.activeProvider === 'string') setActiveProvider(data.activeProvider);
+    if (typeof data.lifecycle === 'string') setLifecycle(data.lifecycle);
+    if (typeof data.persistenceMode === 'string') setPersistenceMode(data.persistenceMode);
+    if (typeof data.idleTimeout === 'number') setIdleTimeout(data.idleTimeout);
+    if (typeof data.allowInternet === 'boolean') setAllowInternet(data.allowInternet);
+    if (typeof data.cubeApiUrl === 'string') setCubeApiUrl(data.cubeApiUrl);
+    if (typeof data.cubeDomain === 'string') setCubeDomain(data.cubeDomain);
+    if (typeof data.cubeProxyIp === 'string') setCubeProxyIp(data.cubeProxyIp);
+    if (typeof data.cubeProxyPort === 'number') setCubeProxyPort(data.cubeProxyPort);
+    if (typeof data.cubeTemplate === 'string') setCubeTemplate(data.cubeTemplate);
+    if (typeof data.dockerImage === 'string') setDockerImage(data.dockerImage);
+  }, [status,form.ready,form.value]);
+
+  function invalidateTest() {
+    probeVersion.current++;
+    setTesting(null);
+    setTestResult(null);
+    setError(error => error === 'test' ? null : error);
+  }
+
+  // Persist only edited, ordinary fields. The API key never enters the local draft.
+  function change(field:DraftField,value:string|number|boolean) {
+    if (!status || reviewing) return;
+    edited.current++;
+    invalidateTest();
+    if (field === 'cubeApiUrl' || field === 'activeProvider') {
+      keyVersion.current++;
+      setCubeApiKey('');
+      setClearKey(false);
+    }
+    if (ordinary(value)) excluded.current.delete(field);
+    else excluded.current.add(field);
+    form.setValue(previous => {
+      const values = comparison ? {} : readDraft(previous);
+      return JSON.stringify({...values, base: values.base ?? configurationBase(status),
+        [field]: ordinary(value) ? value : undefined});
+    });
+    setComparison(null);
+  }
+  const changedEndpoint = !!status?.cubesandbox_has_api_key &&
+    status.cubesandbox_api_url.trim().replace(/\/+$/, '') !== cubeApiUrl.trim().replace(/\/+$/, '');
+  const needsKey = changedEndpoint && !cubeApiKey.trim() && !clearKey;
+  const invalidNumbers = !Number.isInteger(cubeProxyPort) || cubeProxyPort < 1 || cubeProxyPort > 65535
+    || !Number.isInteger(idleTimeout) || idleTimeout < 30 || idleTimeout > 86400;
+  const hasEdits = edited.current > 0 || !!cubeApiKey.trim();
+  const configuration = (): ConfigureCloudSandboxRequest => ({
+    active_provider: activeProvider,
+    lifecycle: persistenceMode === 'durable_volume' ? 'per_session' : lifecycle,
+    persistence_mode: persistenceMode,
+    idle_timeout_secs: idleTimeout,
+    allow_internet_access: allowInternet,
+    cubesandbox_api_url: cubeApiUrl,
+    cubesandbox_domain: cubeDomain,
+    cubesandbox_proxy_node_ip: cubeProxyIp,
+    cubesandbox_proxy_port: cubeProxyPort,
+    cubesandbox_template_id: cubeTemplate,
+    docker_image: dockerImage,
+    cubesandbox_api_key: changedEndpoint && clearKey ? '' : cubeApiKey.trim() || null,
+    fallback_enabled: null,
+    fallback_provider: null,
+  });
 
   const handleSave = async () => {
-    if (locked) return;
+    if (locked || reviewing || needsKey || invalidNumbers) return;
+    const submitted=edited.current;
+    const secret=keyVersion.current;
     setSaving(true);
     setTestResult(null);
     setError(null);
     try {
-      const payload: Record<string, unknown> = {
-        active_provider: activeProvider,
-        lifecycle,
-        idle_timeout_secs: Number(idleTimeout) || 600,
-        allow_internet_access: allowInternet,
-        cubesandbox_api_url: cubeApiUrl,
-        cubesandbox_domain: cubeDomain,
-        cubesandbox_proxy_node_ip: cubeProxyIp,
-        cubesandbox_proxy_port: Number(cubeProxyPort) || 80,
-        cubesandbox_template_id: cubeTemplate,
-        docker_image: dockerImage,
-      };
-      if (cubeApiKey.trim()) {
-        payload.cubesandbox_api_key = cubeApiKey.trim();
-      }
+      const payload = configuration();
       await sdk.routes.fetch('/configure', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      setCubeApiKey('');
+      if (!mounted.current) return;
+      if (keyVersion.current === secret) {
+        setCubeApiKey('');
+        setClearKey(false);
+      }
+      if (submitted===edited.current) {
+        excluded.current.clear();
+        setComparison(null);
+        form.clear(form.revision);
+        edited.current=0;
+      }
       await loadAll();
     } catch {
+      if (!mounted.current) return;
       reportIssue?.('write', true);
       setError('write');
     } finally {
@@ -142,18 +263,31 @@ export function CloudSandboxSettingsView({
     }
   };
 
-  const handleTest = async () => {
-    if (locked) return;
-    setTesting(true);
+  const handleTest = async (draft: boolean) => {
+    if (locked || (draft && (reviewing || needsKey || invalidNumbers))) return;
+    const ticket = ++probeVersion.current;
+    setTesting(draft ? 'draft' : 'current');
     setError(null);
     setTestResult(null);
     try {
-      const data = await sdk.routes.fetch<TestCloudSandboxResponse>('/test', { method: 'POST' });
+      const data = await sdk.routes.fetch<TestCloudSandboxResponse>('/test', {
+        method: 'POST',
+        ...(draft && {
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(configuration()),
+        }),
+      });
+      if (ticket !== probeVersion.current) return;
+      const expected = draft ? activeProvider : status?.active_provider;
+      if (data.draft !== draft || data.provider_id !== expected || !data.target || typeof data.healthy !== 'boolean') {
+        setError('test');
+        return;
+      }
       setTestResult(data);
     } catch {
-      setError('test');
+      if (ticket === probeVersion.current) setError('test');
     } finally {
-      setTesting(false);
+      if (ticket === probeVersion.current) setTesting(null);
     }
   };
 
@@ -165,8 +299,9 @@ export function CloudSandboxSettingsView({
     setTestResult(null);
     try {
       await sdk.routes.fetch(path, { method: action === 'delete' ? 'DELETE' : 'POST' });
-      await loadAll();
+      if (mounted.current) await loadAll();
     } catch {
+      if (!mounted.current) return;
       reportIssue?.('write', true);
       setError('write');
     } finally {
@@ -211,7 +346,10 @@ export function CloudSandboxSettingsView({
         </div>
       )}
 
-      {status && (
+      {(!status || !form.ready) && !error && <span role="status">
+        {zh ? '正在读取沙箱配置…' : 'Loading sandbox settings…'}
+      </span>}
+      {status && form.ready && <>
         <section
           style={{
             display: 'flex',
@@ -249,6 +387,14 @@ export function CloudSandboxSettingsView({
                   : tr('cloudSandbox.fallbackDisabled')}
               </strong>
             </span>
+            <span>
+              {tr('cloudSandbox.persistenceStatusLabel')}:{' '}
+              <strong>
+                {status.durable_workspace_supported
+                  ? tr('cloudSandbox.persistenceDurableBadge')
+                  : tr('cloudSandbox.persistenceEphemeralBadge')}
+              </strong>
+            </span>
           </div>
           {status.degraded && (
             <div
@@ -272,15 +418,31 @@ export function CloudSandboxSettingsView({
             </div>
           )}
         </section>
-      )}
+      {comparison && <div role="alert" style={{overflowWrap:'anywhere'}}>
+        <strong>{zh ? '配置已变更，旧草稿仅供对照。' : 'Configuration changed. Your previous draft is read-only.'}</strong>
+        <dl>
+          {(Object.keys(draftLabels) as DraftField[]).map(field => {
+            const value = comparison[field];
+            if (value === undefined) return null;
+            const display = typeof value === 'boolean' ? value ? (zh ? '是' : 'Yes') : (zh ? '否' : 'No') : value;
+            return <div key={field}><dt>{tr(draftLabels[field])}</dt><dd>{display === '' ? (zh ? '空白' : 'Blank') : display}</dd></div>;
+          })}
+        </dl>
+        <p>{zh ? '下方是当前配置。开始修改时，新草稿会替换旧草稿。'
+          : 'The current configuration is shown below. Your first change will replace the old draft.'}</p>
+        {reviewing && <button type="button" className="btn" disabled={locked} onClick={()=>setStartFresh(true)}>
+          {zh ? '编辑当前配置' : 'Edit current configuration'}
+        </button>}
+      </div>}
 
+      <fieldset disabled={reviewing} style={{display:'contents'}}>
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
         <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
           <span>{tr('cloudSandbox.activeProviderLabel')}</span>
           <select
             className="select-input"
             value={activeProvider}
-            onChange={(e) => setActiveProvider(e.target.value)}
+            onChange={(e) => { change('activeProvider',e.target.value); setActiveProvider(e.target.value); }}
           >
             {providers.length > 0 ? (
               providers.map((p) => (
@@ -301,11 +463,31 @@ export function CloudSandboxSettingsView({
           <span>{tr('cloudSandbox.lifecycleLabel')}</span>
           <select
             className="select-input"
-            value={lifecycle}
-            onChange={(e) => setLifecycle(e.target.value)}
+            value={persistenceMode === 'durable_volume' ? 'per_session' : lifecycle}
+            disabled={persistenceMode === 'durable_volume'}
+            onChange={(e) => { change('lifecycle', e.target.value); setLifecycle(e.target.value); }}
           >
             <option value="per_session">{tr('cloudSandbox.lifecyclePerSession')}</option>
             <option value="ephemeral">{tr('cloudSandbox.lifecycleEphemeral')}</option>
+          </select>
+        </label>
+
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 4, gridColumn: '1 / -1' }}>
+          <span>{tr('cloudSandbox.persistenceModeLabel')}</span>
+          <select
+            className="select-input"
+            value={persistenceMode}
+            onChange={(e) => {
+              const nextMode = e.target.value;
+              change('persistenceMode', nextMode);
+              setPersistenceMode(nextMode);
+              if (nextMode === 'durable_volume') {
+                setLifecycle('per_session');
+              }
+            }}
+          >
+            <option value="ephemeral_local_dev">{tr('cloudSandbox.persistenceEphemeral')}</option>
+            <option value="durable_volume">{tr('cloudSandbox.persistenceDurable')}</option>
           </select>
         </label>
       </div>
@@ -326,7 +508,7 @@ export function CloudSandboxSettingsView({
             <input
               className="text-input"
               value={cubeApiUrl}
-              onChange={(e) => setCubeApiUrl(e.target.value)}
+              onChange={(e) => { change('cubeApiUrl',e.target.value); setCubeApiUrl(e.target.value); }}
               placeholder="http://127.0.0.1:3000"
             />
           </label>
@@ -335,7 +517,7 @@ export function CloudSandboxSettingsView({
             <input
               className="text-input"
               value={cubeTemplate}
-              onChange={(e) => setCubeTemplate(e.target.value)}
+              onChange={(e) => { change('cubeTemplate',e.target.value); setCubeTemplate(e.target.value); }}
               placeholder="base"
             />
           </label>
@@ -344,7 +526,7 @@ export function CloudSandboxSettingsView({
             <input
               className="text-input"
               value={cubeDomain}
-              onChange={(e) => setCubeDomain(e.target.value)}
+              onChange={(e) => { change('cubeDomain',e.target.value); setCubeDomain(e.target.value); }}
               placeholder="cube.app"
             />
           </label>
@@ -358,8 +540,8 @@ export function CloudSandboxSettingsView({
               type="password"
               className="text-input"
               value={cubeApiKey}
-              onChange={(e) => setCubeApiKey(e.target.value)}
-              placeholder={tr('cloudSandbox.cubeApiKeyPlaceholder')}
+              onChange={(e) => { keyVersion.current++; invalidateTest(); setClearKey(false); setCubeApiKey(e.target.value); }}
+              placeholder={changedEndpoint ? (zh ? '输入新地址的密钥' : 'Enter a key for the new endpoint') : tr('cloudSandbox.cubeApiKeyPlaceholder')}
             />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -367,7 +549,7 @@ export function CloudSandboxSettingsView({
             <input
               className="text-input"
               value={cubeProxyIp}
-              onChange={(e) => setCubeProxyIp(e.target.value)}
+              onChange={(e) => { change('cubeProxyIp',e.target.value); setCubeProxyIp(e.target.value); }}
               placeholder="10.0.0.12"
             />
           </label>
@@ -377,7 +559,7 @@ export function CloudSandboxSettingsView({
               type="number"
               className="text-input"
               value={cubeProxyPort}
-              onChange={(e) => setCubeProxyPort(Number(e.target.value))}
+              onChange={(e) => { change('cubeProxyPort',Number(e.target.value)); setCubeProxyPort(Number(e.target.value)); }}
             />
           </label>
         </div>
@@ -399,7 +581,7 @@ export function CloudSandboxSettingsView({
             <input
               className="text-input"
               value={dockerImage}
-              onChange={(e) => setDockerImage(e.target.value)}
+              onChange={(e) => { change('dockerImage',e.target.value); setDockerImage(e.target.value); }}
             />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -408,7 +590,7 @@ export function CloudSandboxSettingsView({
               type="number"
               className="text-input"
               value={idleTimeout}
-              onChange={(e) => setIdleTimeout(Number(e.target.value))}
+              onChange={(e) => { change('idleTimeout',Number(e.target.value)); setIdleTimeout(Number(e.target.value)); }}
             />
           </label>
         </div>
@@ -418,16 +600,33 @@ export function CloudSandboxSettingsView({
         <input
           type="checkbox"
           checked={allowInternet}
-          onChange={(e) => setAllowInternet(e.target.checked)}
+          onChange={(e) => { change('allowInternet',e.target.checked); setAllowInternet(e.target.checked); }}
         />
         <span>{tr('cloudSandbox.allowInternet')}</span>
       </label>
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+      </fieldset>
+      {invalidNumbers && <span role="alert">
+        {zh ? '代理端口需在 1 至 65535 之间，空闲超时需在 30 至 86400 秒之间。'
+          : 'Use port 1–65535 and an idle timeout of 30–86400 seconds.'}
+      </span>}
+      {changedEndpoint && !cubeApiKey.trim() && <div>
+        <span>{zh ? '地址已更改。请输入新密钥，旧密钥不会发送到新地址。'
+          : 'Endpoint changed. Enter a new key. The saved key stays with the original endpoint.'}</span>
+        <label style={{display:'block'}}>
+          <input type="checkbox" checked={clearKey} onChange={e => {
+            keyVersion.current++;
+            invalidateTest();
+            setClearKey(e.target.checked);
+          }}/>
+          {zh ? '新地址无需密钥，应用时删除旧密钥' : 'Use no key for this endpoint and delete the old key on apply'}
+        </label>
+      </div>}
+      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
         <button
           type="button"
           className="btn primary"
-          disabled={locked}
+          disabled={locked || reviewing || needsKey || invalidNumbers}
           onClick={() => void handleSave()}
         >
           {saving ? tr('cloudSandbox.applying') : tr('cloudSandbox.applySwitch')}
@@ -436,10 +635,14 @@ export function CloudSandboxSettingsView({
           type="button"
           className="btn"
           disabled={locked}
-          onClick={() => void handleTest()}
+          onClick={() => void handleTest(false)}
         >
-          {testing ? tr('cloudSandbox.testing') : tr('cloudSandbox.testConnection')}
+          {testing === 'current' ? tr('cloudSandbox.testing') : tr('cloudSandbox.testConnection')}
         </button>
+        {hasEdits && <button type="button" className="btn" disabled={locked || needsKey || invalidNumbers}
+          onClick={() => void handleTest(true)}>
+          {testing === 'draft' ? tr('cloudSandbox.testing') : zh ? '测试待保存配置' : 'Test unsaved configuration'}
+        </button>}
         {testResult && (
           <span
             role="status"
@@ -450,6 +653,8 @@ export function CloudSandboxSettingsView({
             ) : (
               <XCircle size={14} style={{ color: 'var(--danger-text)' }} />
             )}
+            {testResult.draft ? (zh ? '待保存配置' : 'Unsaved') : (zh ? '当前配置' : 'Current')}
+            {' · '}{testResult.provider_id}{' · '}{testResult.target}{' · '}
             {testResult.healthy
               ? zh
                 ? '连接正常'
@@ -457,6 +662,7 @@ export function CloudSandboxSettingsView({
               : zh
                 ? '连接失败'
                 : 'Connection failed'}
+            {testResult.provider_id === 'docker' && (zh ? '（仅检查 Docker 守护进程）' : ' (daemon only)')}
             {Number.isFinite(latencyMs) && ` (${latencyMs}ms)`}
           </span>
         )}
@@ -555,6 +761,7 @@ export function CloudSandboxSettingsView({
           if (target) void handleSandboxAction(target.sandbox_id, 'delete');
         }}
       />
+      </>}
     </div>
   );
 }

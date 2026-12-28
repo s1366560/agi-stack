@@ -9,7 +9,7 @@ import {startHost} from './lib/host_process.mjs';
 import {startMockBrowserBridgeServer} from './lib/mcp_stdio.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
 import {processFixtures} from './lib/process_fixtures.mjs';
-import {extractToolResultText, findToolResults, installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
+import {approveFixtureTools, extractToolResultText, findToolResults, installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
 import {release} from './lib/stream_upgrade.mjs';
 import {recordingDesktop} from './lib/recording_desktop.mjs';
 import {signedPackages} from './lib/signed_packages.mjs';
@@ -208,7 +208,10 @@ test('signed CUA versions share a desktop helper and retain their own app orderi
       const tool=ptc?{name:'cua_run_code',arguments:{code:'return await cua.listApps()'}}:
         {name:'cua',arguments:{method:'listApps',params:{}}};
       mock.enqueueTurn({toolCalls:[{id,...tool}]});
-      await host.json('POST',session(id)+'/messages',{json:{message:'List the fixture apps'},timeoutMs:90000});
+      await Promise.all([
+        host.json('POST',session(id)+'/messages',{json:{message:'List the fixture apps'},timeoutMs:90000}),
+        approveFixtureTools(host,id,[[id,tool.name]]),
+      ]);
       const calls=findToolResults(await get(session(id)+'/events'),id);
       assert.equal(calls.length,1,id);
       const text=extractToolResultText(calls[0]);

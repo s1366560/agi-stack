@@ -10,6 +10,49 @@ use crate::tenant_store::{
     ApiKeySummary, TenantMembershipRecord, TenantRecord, UserRecord, VerifiedApiKey,
 };
 
+#[derive(Debug, thiserror::Error)]
+pub enum LoginError {
+    #[error("invalid credentials")]
+    Denied,
+    #[error("identity service unavailable")]
+    Unavailable,
+    #[error("select an organization")]
+    OrganizationRequired(Vec<(String, String)>),
+}
+
+/// Call only after checking the password. Both storage backends supply rows for
+/// this active user, never the global tenant list. Unknown roles grant no access.
+pub fn select_membership(
+    user: UserRecord,
+    preferred_tenant: Option<&str>,
+    rows: Vec<(String, String, String)>,
+) -> Result<(UserRecord, String, TenantRole), LoginError> {
+    let requested = preferred_tenant.map(|id| id.trim().to_ascii_lowercase());
+    let mut allowed: Vec<_> = rows
+        .into_iter()
+        .filter_map(|(id, name, role)| {
+            if requested.as_ref().is_some_and(|target| target != &id) {
+                return None;
+            }
+            Some((id, name, TenantRole::parse(&role)?))
+        })
+        .collect();
+    match allowed.len() {
+        0 => Err(LoginError::Denied),
+        1 => {
+            let (id, _, role) = allowed.remove(0);
+            Ok((user, id, role))
+        }
+        _ if requested.is_some() => Err(LoginError::Denied),
+        _ => Err(LoginError::OrganizationRequired(
+            allowed
+                .into_iter()
+                .map(|(id, name, _)| (id, name))
+                .collect(),
+        )),
+    }
+}
+
 /// Pluggable persistence backend for multi-tenant identity, memberships,
 /// API keys (`as_sk_`), and revocable device tokens (`as_dev_`).
 pub trait IdentityBackend: Send + Sync {
@@ -40,7 +83,7 @@ pub trait IdentityBackend: Send + Sync {
         email: &str,
         password: &str,
         preferred_tenant: Option<&str>,
-    ) -> Result<(UserRecord, String, TenantRole), String>;
+    ) -> Result<(UserRecord, String, TenantRole), LoginError>;
 
     fn list_users(&self) -> Result<Vec<UserRecord>, String>;
 

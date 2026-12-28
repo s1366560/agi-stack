@@ -19,6 +19,27 @@ use crate::plugin::llm_secrets::{
 
 pub const ACTIVE_BINDING_STORAGE_KEY: &str = "active_binding";
 
+/// Resolve the same catalog entry displayed in /status for every binding path.
+/// Auto routing and custom IDs have no confirmed window until a concrete
+/// catalog entry is available.
+pub(super) fn active_context_limit(
+    catalog: &ModelsDevCatalog,
+    provider: &str,
+    model: &str,
+) -> Option<u64> {
+    let provider = match provider {
+        "openai_responses" | "openai-responses" => "openai",
+        "auto" | "local" => return None,
+        _ => provider,
+    };
+    catalog
+        .provider(provider)?
+        .models
+        .get(model)
+        .map(ModelsDevModel::context_limit)
+        .filter(|&limit| limit > 0)
+}
+
 #[derive(Clone)]
 pub struct LlmRouteDeps {
     /// Local display metadata `(provider, model, llm_intelligence)` owned by `llm-router`.
@@ -268,4 +289,25 @@ pub async fn build_status_dto_via_host(
         catalog_source: sync.source,
         catalog_synced_at_ms: sync.synced_at_ms,
     }
+}
+
+#[test]
+fn active_context_limit_maps_responses_without_manufacturing_a_default() {
+    let catalog = ModelsDevCatalog::builtin();
+    let model = catalog
+        .provider("openai")
+        .unwrap()
+        .models
+        .values()
+        .find(|m| m.context_limit() > 0)
+        .unwrap();
+    assert_eq!(
+        active_context_limit(&catalog, "openai_responses", &model.id),
+        Some(model.context_limit())
+    );
+    assert_eq!(
+        active_context_limit(&catalog, "openai", "unlisted-model"),
+        None
+    );
+    assert_eq!(active_context_limit(&catalog, "auto", "auto-broker"), None);
 }

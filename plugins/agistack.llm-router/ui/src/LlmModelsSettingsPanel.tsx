@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ChevronRight, Plus } from 'lucide-react';
 import { useI18n } from '@agistack/plugin-ui-sdk';
 import { ConfirmDialog } from '@agistack/ui-primitives';
@@ -31,6 +31,21 @@ interface PendingConfirm {
 }
 
 export function LlmModelsSettingsPanel(props: PluginSettingsViewProps) {
+  const {routes, auth, execution} = props.sdk;
+  const user = auth.getPrincipal();
+  // Provider secrets, open confirmations and pending saves belong to one
+  // verified route binding. A replaced SDK may serve the same account.
+  const [binding, bind] = useState({routes, version:0});
+  if (binding.routes !== routes) {
+    bind({routes, version:binding.version + 1});
+    return null;
+  }
+  const key = JSON.stringify([binding.version, execution?.generation, user?.tenant_id, user?.project_id,
+    user?.user_id, user?.role, user?.permissions, props.canManageConfig]);
+  return <BoundModelSettings key={key} {...props} />;
+}
+
+function BoundModelSettings(props: PluginSettingsViewProps) {
   const { sdk, onRefreshAssembly, initialTarget, registerCloseGuard } = props;
   const { t } = useI18n();
   const initialTab: PanelTab = initialTarget?.tab === 'runtime' && props.onPatch ? 'runtime' : 'providers';
@@ -101,7 +116,7 @@ export function LlmModelsSettingsPanel(props: PluginSettingsViewProps) {
   }, [sdk, revokeRead]);
 
   const needCatalog = !catalog && !failed;
-  useEffect(() => {
+  useLayoutEffect(() => {
     current.current = true;
     return () => { current.current = false; request.current?.abort(); };
   }, [sdk]);

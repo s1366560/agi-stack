@@ -1,4 +1,16 @@
 export const en = {
+  'memory.loading': 'Loading memories…',
+  'memory.searching': 'Searching memories…',
+  'memory.loadingGraph': 'Loading graph…',
+  'memory.listFailed': 'Memories could not be refreshed.',
+  'memory.graphFailed': 'The graph could not be refreshed.',
+  'memory.retryGraph': 'Retry graph',
+  'memory.denied': 'Access to memories and the graph is unavailable.',
+  'memory.view': 'View memories',
+  'memory.refresh': 'Refresh',
+  'memory.noMatch': 'No matching memories.',
+  'memory.results': '{count} memories',
+  'memory.writeDenied': 'You do not have permission to change memories.',
   'memory.saveCardTitle': 'Save Memory (Hybrid Vector + FTS5)',
   'memory.distilling': 'Distilling...',
   'memory.distillActiveSession': 'Distill Active Session',
@@ -31,6 +43,18 @@ export const en = {
 } as const;
 
 export const zhCN: Record<keyof typeof en, string> = {
+  'memory.loading': '正在读取记忆…',
+  'memory.searching': '正在搜索记忆…',
+  'memory.loadingGraph': '正在读取知识图谱…',
+  'memory.listFailed': '无法刷新记忆。',
+  'memory.graphFailed': '无法刷新知识图谱。',
+  'memory.retryGraph': '重试图谱',
+  'memory.denied': '当前无法访问记忆和知识图谱。',
+  'memory.view': '查看记忆',
+  'memory.refresh': '刷新',
+  'memory.noMatch': '没有匹配的记忆。',
+  'memory.results': '{count} 条记忆',
+  'memory.writeDenied': '当前没有修改记忆的权限。',
   'memory.saveCardTitle': '保存记忆（混合向量 + FTS5）',
   'memory.distilling': '正在提炼...',
   'memory.distillActiveSession': '提炼当前会话',
@@ -72,7 +96,7 @@ export function lookupMemoryGraphMessage(
   key: MemoryGraphMessageKey,
   params?: Record<string, string | number>,
 ): string {
-  const template = DICTIONARIES[locale]?.[key] ?? en[key] ?? key;
+  const template = DICTIONARIES[locale.startsWith('zh') ? 'zh-CN' : locale]?.[key] ?? en[key] ?? key;
   if (!params) return template;
   return template.replace(/\{(\w+)\}/g, (match, token) =>
     Object.hasOwn(params, token) ? String(params[token]) : match,

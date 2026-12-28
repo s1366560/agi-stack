@@ -13,7 +13,7 @@ const HELP: &str = "Usage: agistack-host plugin <command>
   check <dir> [--strict]
   preview <index.json|package.json> [--base-url <https://...>]
   dev <dir> [--host http://127.0.0.1:8000] [--once] [--accept-risk]
-  pack <dir> [--prebuilt] [--out-dir ./dist]
+  pack <dir> [--prebuilt] [--out-dir ./dist] [--overwrite]
   keygen --out <publisher.key>
   sign <package.agipkg> --key <publisher.key>
   verify <package.agipkg> [--trusted-keys <keys.json>] [--same-payload-as <file>]
@@ -34,7 +34,7 @@ impl Args {
             "dev" => (true, &["--host"], &["--once", "--accept-risk"]),
             "preview" => (true, &["--base-url"], &[]),
             "check" => (true, &[], &["--strict"]),
-            "pack" => (true, &["--out-dir"], &["--prebuilt"]),
+            "pack" => (true, &["--out-dir"], &["--prebuilt", "--overwrite"]),
             "keygen" => (false, &["--out"], &[]),
             "sign" => (true, &["--key"], &[]),
             "verify" => (true, &["--trusted-keys", "--same-payload-as"], &[]),
@@ -115,8 +115,21 @@ pub(crate) async fn run(args: &[String]) -> Result<(), String> {
     let Some((command, tail)) = args.split_first() else {
         return Err(HELP.into());
     };
-    if matches!(command.as_str(), "--help" | "help" | "-h") || tail == ["--help"] {
+    if matches!(command.as_str(), "--help" | "help" | "-h")
+        || matches!(tail, [flag] if matches!(flag.as_str(), "--help" | "-h"))
+    {
         println!("{HELP}");
+        return Ok(());
+    }
+    if matches!(command.as_str(), "--version" | "-V") && tail.is_empty() {
+        let version = crate::host_contracts_cli::host_release_version()?;
+        println!(
+            "{}",
+            crate::cli::format_version_line(
+                &version,
+                agistack_plugins::AGISTACK_PLUGIN_API_VERSION
+            )
+        );
         return Ok(());
     }
     let args = Args::parse(tail, command)?;
@@ -162,7 +175,12 @@ pub(crate) async fn run(args: &[String]) -> Result<(), String> {
                         .map(String::as_str)
                         .unwrap_or("./dist"),
                 );
-                pack(stage.path(), out, &manifest)?;
+                pack_to(
+                    stage.path(),
+                    out,
+                    &manifest,
+                    args.flags.contains("--overwrite"),
+                )?;
             } else {
                 println!("Checked {}@{}", manifest.id, manifest.version);
             }
@@ -383,6 +401,40 @@ async fn publish_package(args: &Args) -> Result<(), String> {
 }
 
 fn pack(stage: &Path, out: &Path, manifest: &PluginManifestV2) -> Result<(), String> {
+    pack_to(stage, out, manifest, false)
+}
+
+// The completed temporary file and destination are on the same filesystem.
+// Creating a link publishes it atomically without a check-then-rename race.
+fn save_package_file(tmp: &Path, dest: &Path, bytes: &[u8], overwrite: bool) -> Result<(), String> {
+    if overwrite {
+        return fs::rename(tmp, dest).map_err(|e| e.to_string());
+    }
+    match fs::hard_link(tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if dest
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+                && agipkg::read_archive(dest).is_ok_and(|existing| existing == bytes)
+            {
+                return Ok(());
+            }
+            Err(format!("Kept existing package {}. A signed or different build may be present. Pack with --out-dir <new-directory> to keep both. Only use --overwrite to intentionally replace the existing package.",dest.display()))
+        }
+        Err(e) => Err(format!(
+            "Cannot publish {} ({e}). Choose --out-dir on a filesystem supporting hard links.",
+            dest.display()
+        )),
+    }
+}
+
+fn pack_to(
+    stage: &Path,
+    out: &Path,
+    manifest: &PluginManifestV2,
+    overwrite: bool,
+) -> Result<(), String> {
     if !agistack_runtime::is_valid_plugin_id(&manifest.id)
         || manifest.version.is_empty()
         || !manifest
@@ -402,7 +454,7 @@ fn pack(stage: &Path, out: &Path, manifest: &PluginManifestV2) -> Result<(), Str
     if package.manifest.id != manifest.id || package.manifest.version != manifest.version {
         return Err("packaged identity changed during build".into());
     }
-    fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+    save_package_file(&tmp, &dest, &bytes, overwrite)?;
     println!("{} sha256={:x}", dest.display(), Sha256::digest(&bytes));
     Ok(())
 }

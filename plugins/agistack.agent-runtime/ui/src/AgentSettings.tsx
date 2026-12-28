@@ -38,7 +38,7 @@ export function AgentSettings({
   useEffect(() => {
     const register = registerCloseGuard as ((guard: () => boolean | string) => () => void) | undefined;
     return register?.(() => (locked.current ? false : dirty ? t('permissions.discard') : true));
-  }, [registerCloseGuard, dirty, t]);
+  }, [registerCloseGuard, dirty, busy, t]);
 
   const read = useCallback(async () => {
     const sequence = ++request.current;
@@ -74,8 +74,7 @@ export function AgentSettings({
   const editable = (scope: Scope) => current?.can_change === true &&
     (scope === 'runtime' || canManageConfig === true) && !error && !busy;
 
-  const apply = async (scope: Scope) => {
-    const preset = draft[scope];
+  const apply = async (scope: Scope, preset = draft[scope]) => {
     if (!editable(scope) || locked.current || !preset || !tiers.includes(preset)) return;
     if (preset === 'full_access' && confirm !== scope) {
       setConfirm(scope);
@@ -135,6 +134,12 @@ export function AgentSettings({
                   onClick={() => void apply(scope)}>
                   {t(scope === 'runtime' ? 'permissions.apply' : 'permissions.save')}
                 </button>
+                {scope === 'runtime' && current?.can_change && !draft.runtime &&
+                  tiers.includes(saved) && tiers.indexOf(baseline) > tiers.indexOf(saved) &&
+                  <button type="button" className="btn sm ghost" disabled={!editable(scope) || !!confirm}
+                    onClick={() => void apply(scope, saved)}>
+                    {t('permissions.end', {value: t('composer.perm.' + saved)})}
+                  </button>}
               </div>
               {confirm === scope && <div role="alert" className="permission-warning"
                 onKeyDown={event => {

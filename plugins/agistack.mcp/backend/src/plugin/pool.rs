@@ -13,6 +13,8 @@ pub(super) struct Shared {
     pub writer: Arc<AsyncMutex<()>>,
     current: Mutex<Weak<Instance>>,
     pub device: Arc<AsyncMutex<()>>,
+    pub automation: Arc<agistack_automation_control::Device>,
+    pub browser_targets: Mutex<BTreeMap<String, Arc<automation::Browser>>>,
 }
 
 pub(super) struct Instance {
@@ -32,6 +34,7 @@ pub(super) struct Peer {
     pub device_id: Option<String>,
     pub signed: bool,
     pub isolated_chrome: bool,
+    pub browser: Option<Arc<automation::Browser>>,
 }
 
 struct Snapshot {
@@ -115,6 +118,13 @@ impl Instance {
             return Err(RuntimeError::Other(
                 "MCP owner retired while connecting".into(),
             ));
+        }
+        if let Some(browser) = &token.browser {
+            self.shared
+                .automation
+                .register_browser_for(&browser.control, token.clone());
+        } else if token.device_id.is_some() {
+            self.shared.automation.register_native(token.clone());
         }
         peers.insert(key, token);
         Ok(())
@@ -205,7 +215,11 @@ impl Instance {
                 }
             }
             for peer in previous.selected(host) {
-                if sidecars::connect(host, self, peer.lease.clone(), is_cloud).await? == 0 {
+                if sidecars::connect(host, self, peer.lease.clone(), is_cloud)
+                    .await?
+                    .0
+                    == 0
+                {
                     return Err(RuntimeError::Other("lost MCP sidecar tools".into()));
                 }
             }

@@ -8,7 +8,7 @@ import {assertBinaryExists, DEFAULT_TIMEOUT_MS} from './lib/env.mjs';
 import {verifyPublication} from '../../scripts/check-market-publication.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
-import {extractToolResultText, findToolResults, startCloudWithSuperadmin} from './lib/scenario_helpers.mjs';
+import {approveFixtureTools, extractToolResultText, findToolResults, startCloudWithSuperadmin} from './lib/scenario_helpers.mjs';
 
 test('6. signed offline market, DSH previews and full package restart', async t => {
   const kit = signedPackages();
@@ -42,11 +42,12 @@ test('6. signed offline market, DSH previews and full package restart', async t 
   const ids = readdirSync('plugins').filter(dir => dir.startsWith('agistack.') && existsSync(join('plugins',dir,'agistack-plugin.toml')));
   assert.ok(ids.length >= 22);
   const files = new Map();
-  for (const id of ids) {
-    const signed = kit.pack(id.slice('agistack.'.length));
-    const target = join(packages,basename(signed));
-    copyFileSync(signed,target);
-    files.set(id,target);
+  const signedPaths = await kit.packAll(ids.map(id => id.slice('agistack.'.length)));
+  for (let i = 0; i < ids.length; i += 1) {
+    const id = ids[i];
+    const target = join(packages, basename(signedPaths[i]));
+    copyFileSync(signedPaths[i], target);
+    files.set(id, target);
   }
   const [first,second] = files.values();
   const compare = file => cli('verify',first,'--trusted-keys',join(stage,'trusted.json'),'--same-payload-as',file);
@@ -118,13 +119,19 @@ test('6. signed offline market, DSH previews and full package restart', async t 
     {id:'inspect',name:'runtime_inspect',arguments:{scope:'services'}},
     {id:'deny-install',name:'plugin_manager',arguments:{action:'disable',plugin_id:'agistack.observability'}},
   ]},{text:'Done'}]);
-  await host.json('POST',api+session+'/messages',{json:{message:'Show report'}});
+  // Let the scripted call reach the host's independent administration check.
+  // A one-time tool approval must never grant permission to disable a plugin.
+  await Promise.all([
+    host.json('POST',api+session+'/messages',{json:{message:'Show report'}}),
+    approveFixtureTools(host,session_id,[['deny-install','plugin_manager']]),
+  ]);
   const events=await get(session+'/events');
   for(const call of ['present','inspect']) {
     const [result]=findToolResults(events,call);
     assert.equal(result?.is_error,false, result ? extractToolResultText(result).slice(0,120):call);
   }
   assert.equal(findToolResults(events,'deny-install')[0]?.is_error,true);
+  await assertStates('active');
   const items=()=>get('deliverables/sessions/'+session_id+'/deliverables');
   assert.equal((await items())[0].content,'Package result');
   const firstPage = await get('deliverables/sessions/'+session_id+'/deliverables?limit=1');

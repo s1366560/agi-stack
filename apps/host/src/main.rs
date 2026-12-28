@@ -17,8 +17,11 @@ mod auth_bootstrap;
 mod cli;
 mod cloud_bootstrap;
 mod desktop_watchdog;
+mod governance_wiring;
 mod headless;
+mod host_contracts_cli;
 mod identity_adapter;
+mod logging;
 #[cfg(test)]
 use agistack_llm::echo as mock_model;
 mod plugin_cli;
@@ -75,6 +78,23 @@ use crate::wiring::{
 
 const BUILTIN_PRESETS_YAML: &str = include_str!("../../../profiles/presets/builtins.yaml");
 
+fn initial_tool_permission(legacy: Option<&serde_json::Value>) -> PermissionPreset {
+    match legacy {
+        None => PermissionPreset::default(),
+        Some(row) if row.is_object() && row.get("preset").is_none() => PermissionPreset::default(),
+        Some(row) => row
+            .get("preset")
+            .and_then(serde_json::Value::as_str)
+            .and_then(PermissionPreset::parse)
+            .unwrap_or_else(|| {
+                tracing::warn!(
+                    "Tool settings unreadable. Using read-only permissions until restored."
+                );
+                PermissionPreset::ReadOnly
+            }),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Install the ring CryptoProvider process-wide before any TLS client
@@ -86,31 +106,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            std::env::var("RUST_LOG").unwrap_or_else(|_| "agistack=info,warn".to_string()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+    logging::init_host_logging();
 
-    let mut arguments = std::env::args().skip(1);
-    match arguments.next().as_deref() {
-        Some("plugin") => {
-            plugin_cli::run(&arguments.collect::<Vec<_>>())
-                .await
-                .map_err(std::io::Error::other)?;
-            return Ok(());
-        }
-        Some("migrate") => {
-            cloud_bootstrap::run_migrate_cli().await?;
-            return Ok(());
-        }
-        _ => {}
+    if cli::dispatch_early_cli().await? {
+        return Ok(());
     }
 
     // 1. Parse CLI, strictly load & validate profile YAML, resolve bind address,
     //    and validate Cloud auth & vault policies BEFORE touching storage (fail-closed security).
-    let mut cli = HostCli::from_env_and_args();
+    let mut cli = HostCli::from_env_and_args()?;
     let profile_cfg = load_runtime_profile(cli.profile)?;
     let bind_addr: Option<SocketAddr> = match cli.profile {
         HostProfile::Desktop | HostProfile::Cloud => {
@@ -387,12 +391,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(agistack_llm::echo::LocalEchoModel);
     let enable_llm_intel = false;
 
-    let initial_perm_preset = legacy
-        .get("permissions")
-        .and_then(|v| v.get("preset"))
-        .and_then(Value::as_str)
-        .and_then(PermissionPreset::parse)
-        .unwrap_or(PermissionPreset::FullAccess);
+    let initial_perm_preset = initial_tool_permission(legacy.get("permissions"));
 
     // 5. Prepare plugin-owned runtime engines (Harness in pure Event-Bus-Only mode).
     let ptc_runtime = Arc::new(WasmtimePtcRuntime::new());
@@ -487,6 +486,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(durable_inbox) = storage.durable_inbox {
         builder = builder.with_durable_inbox(durable_inbox);
     }
+    let builder = governance_wiring::maybe_attach_turn_quota(builder, cloud_pg.as_ref());
     let harness = builder.into_arc();
     let boot_context_limit = boot_catalog
         .provider(&provider_name)
@@ -503,12 +503,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     // 6. Initialize unified Zero-Privilege PluginManager and bootstrap profile plugin stack.
-    let plugin_manager = PluginManager::new(
+    let plugin_manager = PluginManager::new_with_host_version(
         cli.profile.as_str(),
         &cli.data_dir,
         kernel.clone(),
         Arc::clone(&ptc_runtime) as Arc<dyn agistack_runtime::WasmJsExecutorPort>,
-    );
+        host_contracts_cli::COMPILED_RELEASE_VERSION,
+    )?;
     if let Some(ui_lease_backend) = storage.ui_lease_backend {
         plugin_manager.attach_ui_lease_backend(ui_lease_backend);
     }
@@ -592,9 +593,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .provision_missing(&cli.plugin_packages)
             .await?;
     }
-    let skip_first_boot =
-        cli.disable_external_plugins || cli.skip_default_plugins || !cli.plugin_packages.is_empty();
+    let skip_first_boot = cli.skip_default_plugins;
     match cli.profile {
+        _ if !cli.plugin_packages.is_empty() && !skip_first_boot => {
+            plugin_manager.use_explicit_packages()
+        }
         HostProfile::Headless | HostProfile::Acp => {
             plugin_manager
                 .provision_default_plugins(
@@ -684,10 +687,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(readiness) = storage.readiness_check {
                 state = state.with_readiness_check(readiness);
             }
-            if cloud_pg.is_some() {
+            if let Some(ref pg) = cloud_pg {
                 state = state
                     .with_deterministic_plugin_generations(true)
-                    .with_require_plugin_bootstrap_ready(!skip_first_boot);
+                    .with_require_plugin_bootstrap_ready(!skip_first_boot)
+                    .with_governance_guard(governance_wiring::PgTenantGovernanceGuard::from_pg(pg));
             }
             state.project_id = project_id;
             if let Some(policy) = cloud_network_policy {

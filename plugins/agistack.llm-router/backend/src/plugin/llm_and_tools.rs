@@ -173,11 +173,7 @@ impl ZeroPrivilegePlugin for LlmRouterPlugin {
         }
         let bound_endpoint = Arc::new(RwLock::new(endpoint));
 
-        let context_limit = catalog
-            .provider(&p)
-            .and_then(|prov| prov.models.get(&m))
-            .map(|meta| meta.context_limit())
-            .filter(|&n| n > 0);
+        let context_limit = super::llm_catalog_dto::active_context_limit(&catalog, &p, &m);
         host.model_bind(
             p.clone(),
             m.clone(),
@@ -381,11 +377,7 @@ impl ZeroPrivilegePlugin for LlmRouterPlugin {
                         }
                     }
                 }
-                let context_limit = catalog
-                    .provider(&p)
-                    .and_then(|prov| prov.models.get(&m))
-                    .map(|model_meta| model_meta.context_limit())
-                    .filter(|&n| n > 0);
+                let context_limit = super::llm_catalog_dto::active_context_limit(&catalog, &p, &m);
                 let committed = {
                     let _guard = commit_lock_async.lock().unwrap_or_else(|e| e.into_inner());
                     if rebind_gen_async.load(Ordering::Acquire) != my_gen {

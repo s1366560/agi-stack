@@ -1,11 +1,32 @@
-import React from 'react';
-import { Minimize2 } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { CircleHelp, Minimize2 } from 'lucide-react';
 import { useI18n } from '@agistack/plugin-ui-sdk';
 import { ActionPopover } from '../ActionPopover';
 import { translateLocal } from '../locale';
 import type { SessionSnapshotDto } from '@agistack/plugin-contracts/generated/SessionSnapshotDto';
 
-const DEFAULT_CONTEXT_WINDOW = 128_000;
+import { useAgentRuntime } from '../AgentRuntimeContext';
+
+function useSurfaceEstimate(snapshot?:SessionSnapshotDto) {
+  const {readContext,contextLimit}=useAgentRuntime();
+  const [estimate,setEstimate]=useState<{id:string; count:number; tokens:number}>();
+  const id=snapshot?.session_id;
+  const count=snapshot?.event_count;
+  useEffect(()=>{
+    if (!id || !count || !readContext) return;
+    let current=true;
+    // Coalesce projections while tools are writing. Never replay a full
+    // session per stream frame and never reuse a count across sessions.
+    const timer=setTimeout(()=>{
+      void readContext(id).then(tokens=>{
+        if (current && Number.isSafeInteger(tokens) && tokens>=0) setEstimate({id,count,tokens});
+      }).catch(()=>{ if (current) setEstimate(undefined); });
+    },250);
+    return ()=>{current=false;clearTimeout(timer);};
+  },[readContext,id,count]);
+  const tokens=count===0 ? 0 : estimate && estimate.id===id && estimate.count===count ? estimate.tokens : undefined;
+  return {tokens,contextLimit};
+}
 
 export interface ContextMeterProps {
   snapshot?: SessionSnapshotDto;
@@ -23,32 +44,28 @@ export function ContextMeter({
   onCompact,
 }: ContextMeterProps): React.JSX.Element | null {
   const { t, locale } = useI18n();
+  const {tokens,contextLimit} = useSurfaceEstimate(snapshot);
   if (!snapshot) return null;
 
   const usage = snapshot.total_usage;
   const totalTokens = usage.prompt_tokens + usage.completion_tokens;
-  const contextWindow = DEFAULT_CONTEXT_WINDOW;
-  const contextRatio = Math.min(1, totalTokens / contextWindow);
-  const contextPercent = Math.round(contextRatio * 100);
-  const count = formatTokens(totalTokens);
+  const contextRatio = tokens!==undefined && contextLimit ? Math.min(1,tokens/contextLimit) : undefined;
+  const contextPercent = contextRatio===undefined ? undefined : Math.round(contextRatio * 100);
   const meterLabel = translateLocal('composer.contextMeter', locale, t);
-  const ratioLabel = translateLocal('composer.contextWindowUsed', locale, t, {
-    used: count,
-    limit: formatTokens(contextWindow),
-    percent: contextPercent,
-  });
-
+  const count = tokens===undefined ? '—' : formatTokens(tokens);
+  const zh=locale.startsWith('zh');
+  const capacity = contextLimit ? formatTokens(contextLimit) : zh ? '容量未知' : 'Window unknown';
+  const ratioLabel = contextPercent===undefined ? count+' / '+capacity :
+    translateLocal('composer.contextWindowUsed',locale,t,{used:count,limit:capacity,percent:contextPercent});
+  const totalLabel = zh ? '会话累计用量' : 'Session total';
   const barTone =
-    contextPercent >= 85
-      ? 'var(--danger-text)'
-      : contextPercent >= 65
-        ? 'var(--warning-text)'
-        : 'var(--accent)';
+    contextRatio!==undefined && contextRatio>=0.85 ? 'var(--danger-text)'
+      : contextRatio!==undefined && contextRatio>=0.65 ? 'var(--warning-text)' : 'var(--accent)';
 
   return (
     <ActionPopover
-      label={`${meterLabel} · ${ratioLabel}`}
-      trigger={
+      label={`${meterLabel} · ${ratioLabel} · ${totalLabel} ${totalTokens}`}
+      trigger={contextRatio===undefined ? <CircleHelp aria-hidden="true" size={14}/> :
         <span
           className="composer-context-ring"
           aria-hidden="true"
@@ -64,10 +81,10 @@ export function ContextMeter({
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
             <span>{meterLabel}</span>
-            <span className="mono">{contextPercent}%</span>
+            {contextPercent!==undefined && <span className="mono">{contextPercent}%</span>}
           </div>
-          <span className="mono" data-testid="context-meter-count">{count} / {formatTokens(contextWindow)}</span>
-          <div
+          <span className="mono" data-testid="context-meter-count">{count} / {capacity}</span>
+          {contextPercent!==undefined && <div
             role="progressbar"
             aria-label={meterLabel}
             aria-valuenow={contextPercent}
@@ -87,9 +104,9 @@ export function ContextMeter({
                 background: barTone,
               }}
             />
-          </div>
+          </div>}
           <dl className="composer-usage" tabIndex={-1}>
-            <dt>{t('timeline.turnNavLabel', { turn: snapshot.current_turn })}</dt>
+            <dt>{totalLabel}</dt>
             <dd>{totalTokens}</dd>
             <dt>{t('timeline.usagePrompt')}</dt>
             <dd>{usage.prompt_tokens}</dd>

@@ -266,7 +266,12 @@ impl ZeroPrivilegePlugin for OrchestrationPlugin {
                             OrchestrationTools::new(sid, p.goals, p.jobs, p.schedules)
                                 .call(&name, &raw)
                                 .await
-                                .map_err(|e| RuntimeError::Other(e.to_string()))?
+                                .map_err(|e| match e {
+                                    agistack_core::ports::CoreError::ToolRejected(msg) => {
+                                        env.reject_tool(msg)
+                                    }
+                                    other => RuntimeError::Other(other.to_string()),
+                                })?
                         };
                         Ok(json!({ "output": out }))
                     })
@@ -584,6 +589,37 @@ impl OrchestrationFactory {
     }
 }
 
+pub fn legacy_service_manifest(_profile: &str, version: &str) -> Option<PluginManifestV2> {
+    if !matches!(
+        version,
+        "0.2.1"
+            | "0.2.2"
+            | "0.3.0"
+            | "0.3.1"
+            | "0.3.2"
+            | "0.3.3"
+            | "0.3.4"
+            | "0.3.5"
+            | "0.3.6"
+            | "0.3.7"
+            | "0.3.8"
+    ) {
+        return None;
+    }
+    let mut old = crate::manifest();
+    old.version = version.into();
+    old.permissions
+        .optional
+        .retain(|cap| cap != "event:request:agent.command.suggest_schedule_title");
+    if matches!(version, "0.2.1" | "0.2.2" | "0.3.0" | "0.3.1") {
+        old.runtime.parallel = matches!(version, "0.3.0" | "0.3.1");
+        old.permissions
+            .required
+            .retain(|cap| cap != "storage:journal:self");
+    }
+    Some(old)
+}
+
 impl PluginFactory for OrchestrationFactory {
     fn manifest(&self) -> PluginManifestV2 {
         OrchestrationPlugin::build_manifest()
@@ -593,16 +629,7 @@ impl PluginFactory for OrchestrationFactory {
         _profile: &str,
         base_version: &str,
     ) -> Option<PluginManifestV2> {
-        if !matches!(base_version, "0.2.1" | "0.2.2" | "0.3.0" | "0.3.1") {
-            return None;
-        }
-        let mut old = self.guest_contract();
-        old.version = base_version.into();
-        old.runtime.parallel = matches!(base_version, "0.3.0" | "0.3.1");
-        old.permissions
-            .required
-            .retain(|cap| cap != "storage:journal:self");
-        Some(old)
+        legacy_service_manifest(_profile, base_version)
     }
     fn guest_contract(&self) -> PluginManifestV2 {
         crate::manifest()
@@ -626,5 +653,37 @@ impl PluginFactory for OrchestrationFactory {
             crate::schedules::authority::Authority::new(self.history.clone());
         plugin.jobs = self.jobs.clone();
         Arc::new(plugin)
+    }
+}
+
+#[cfg(test)]
+mod tool_rejection_tests {
+    use super::*;
+    use agistack_core::ports::{CoreError, ToolHost};
+
+    #[tokio::test]
+    async fn orchestration_tools_invalid_inputs_return_tool_rejected() {
+        let tools = OrchestrationTools::new(
+            "sess-1",
+            GoalService::new(),
+            JobsService::new(),
+            ScheduleService::new(),
+        );
+        assert!(matches!(
+            tools.call("goal_get", "{bad").await.unwrap_err(),
+            CoreError::ToolRejected(_)
+        ));
+        assert!(matches!(
+            tools.call("goal_set", "{}").await.unwrap_err(),
+            CoreError::ToolRejected(_)
+        ));
+        assert!(matches!(
+            tools.call("schedule_cancel", "{}").await.unwrap_err(),
+            CoreError::ToolRejected(_)
+        ));
+        assert!(matches!(
+            tools.call("unknown_tool", "{}").await.unwrap_err(),
+            CoreError::ToolRejected(_)
+        ));
     }
 }

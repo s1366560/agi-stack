@@ -66,6 +66,7 @@ impl SessionEntry {
 #[derive(Debug, Default)]
 pub struct CuaSessionState {
     sessions: Mutex<BTreeMap<String, SessionEntry>>,
+    dispatched: Mutex<std::collections::BTreeSet<String>>,
     operations: Mutex<BTreeMap<String, Weak<AsyncMutex<()>>>>,
 }
 
@@ -90,6 +91,22 @@ impl CuaSessionState {
                 })
         };
         lock.lock_owned().await
+    }
+
+    pub(crate) fn dispatched(&self, session_id: &str) {
+        self.dispatched
+            .lock()
+            .expect("input owners")
+            .insert(session_id.into());
+    }
+
+    pub(crate) fn input_owners(&self) -> Vec<String> {
+        self.dispatched
+            .lock()
+            .expect("input owners")
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub fn active_session_count(&self) -> usize {
@@ -246,6 +263,10 @@ impl CuaSessionState {
 
     /// Clear all handles and held inputs for one session (called by `cua_reset`).
     pub fn reset_session(&self, session_id: &str) -> Vec<CuaHeldInput> {
+        self.dispatched
+            .lock()
+            .expect("input owners")
+            .remove(session_id);
         let mut guard = self.sessions.lock().expect("session state lock");
         guard
             .remove(session_id)

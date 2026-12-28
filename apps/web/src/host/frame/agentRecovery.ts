@@ -1,3 +1,4 @@
+import { draftEdit } from '../draftAccess';
 import type { LocalOperation,PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import { recoveryStore } from '../useRecoveryStore';
 
@@ -25,18 +26,29 @@ function operation(input:unknown):LocalOperation {
   return out;
 }
 
-export function agentRecovery(sdk:PluginUiSdk,[method,session,data,clear]:unknown[]) {
+// A sandboxed editor sees its own body as active even when focus is in
+// another frame or the host shell. Never persist a transient focus decision.
+async function loadDraft(store: ReturnType<typeof recoveryStore>, visible: boolean) {
+  const mayFocus = visible && document.activeElement === document.body;
+  const saved = await store.load();
+  if (!saved.edit?.focused || (mayFocus && document.activeElement === document.body)) return saved;
+  return {...saved,edit:{...saved.edit,focused:false}};
+}
+
+export function agentRecovery(sdk:PluginUiSdk,[method,session,data,clear,expected]:unknown[],visible = true) {
   const p=sdk.auth.getPrincipal();
   if (!p?.tenant_id || !p.user_id || sdk.pluginId!=='agistack.agent-runtime') throw Error();
   const owner=JSON.stringify([p.tenant_id,p.user_id,p.project_id??'default']);
   const key=bounded(session,512);
   const store=recoveryStore(owner,sdk.pluginId,key,true);
   switch (method) {
-    case 'load':return store.load();
+    case 'load':return loadDraft(store, visible);
     case 'draft':
       if (typeof data!=='string') throw Error('Invalid draft');
-      return data.length>maxTextLength ? store.rejectDraft() : store.saveDraft(data);
-    case 'remember':return store.remember(operation(data),clear===true);
+      if (data.length>maxTextLength) return store.rejectDraft();
+      return store.saveDraft(data,draftEdit(clear),expected === undefined ? undefined : bounded(expected,128));
+    case 'clear':return store.clearDraft(bounded(data,128));
+    case 'remember':return store.remember(operation(data),typeof clear === 'string' ? bounded(clear,128) : clear===true);
     case 'forget':return store.forget(bounded(data,128));
     default:throw Error('Unknown recovery method');
   }

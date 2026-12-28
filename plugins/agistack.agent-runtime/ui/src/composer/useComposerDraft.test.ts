@@ -1,14 +1,25 @@
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
+import type { DraftEdit, PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import { useSessionStore } from '../sessionStore';
 import { useComposerDraft } from './useComposerDraft';
 
 const saved = vi.hoisted(() => new Map<string, string>());
+const edits = vi.hoisted(() => new Map<string, DraftEdit>());
 vi.mock('../recovery', () => ({
   useRecoveryStore: (key: string) => ({
-    load: async () => ({ draft: saved.get(key) ?? '' }),
-    saveDraft: async (draft: string) => { saved.set(key, draft); },
+    load: async () => ({ draft: saved.get(key) ?? '',edit:edits.get(key) }),
+    saveDraft: async (draft: string, edit?:DraftEdit, expected?:string) => {
+      if (expected !== undefined && (edits.get(key)?.revision ?? '') !== expected) throw Error('conflict');
+      if (edit && (draft || edit.attachmentIds?.length)) edits.set(key,edit);
+      else edits.delete(key);
+      saved.set(key, draft);
+    },
+    clearDraft:async (rev:string)=>{
+      if ((edits.get(key)?.revision ?? '')!==rev) return;
+      saved.delete(key);
+      edits.delete(key);
+    },
   }),
 }));
 
@@ -28,8 +39,61 @@ function setup() {
 afterEach(() => {
   cleanup();
   saved.clear();
+  edits.clear();
   useSessionStore.getState().reset();
   vi.restoreAllMocks();
+});
+
+it('does not consume identical text typed again while a queue snapshot is being saved', async()=>{
+  const {result}=setup();
+  act(()=>result.current.setDraft('same'));
+  const before=result.current;
+  act(()=>{result.current.setDraft('');result.current.setDraft('same');});
+  act(()=>{expect(before.takeDraft({text:'same',staged:[]})).toBeNull();});
+  expect(result.current.text).toBe('same');
+  expect(saved.get('pending')).toBe('same');
+});
+
+it('keeps a newer window draft and selection after a stale upload completes',async()=>{
+  const {result,fetch,rerender}=setup();
+  rerender({sid:'pending',key:'pending'});
+  act(()=>result.current.setDraft('old text'));
+  let complete!:(value:{session_id:string;filename:string;id:string})=>void;
+  fetch.mockImplementationOnce(()=>new Promise(r=>{complete=r;}));
+  let task!: Promise<void>;
+  act(()=>{task=result.current.attachFiles(files('x'));});
+  await waitFor(()=>expect(fetch).toHaveBeenCalledOnce());
+  saved.set('pending','other window');
+  edits.set('pending',{revision:'newer',selection:[1,3]});
+  await act(async()=>{
+    result.current.saveSelection(0,2,true);
+    complete({session_id:'pending',filename:'x',id:'uploaded'});
+    await task;
+  });
+  expect(result.current.staged[0].id).toBe('uploaded');
+  expect(saved.get('pending')).toBe('other window');
+  expect(edits.get('pending')).toEqual({revision:'newer',selection:[1,3]});
+  expect(result.current.error).toBeTruthy();
+});
+
+it('preserves versioned writes through clear, retype, copy cancellation and a late send',async()=>{
+  const {result}=setup();
+  act(()=>result.current.setDraft('old'));
+  act(()=>result.current.setDraft(''));
+  act(()=>result.current.setDraft('same'));
+  act(()=>result.current.editCopy('historic'));
+  expect(saved.get('copy:pending')).toBe('historic');
+  act(()=>result.current.cancelCopy());
+  await act(()=>result.current.send(async()=>{
+    result.current.setDraft('');
+    result.current.setDraft('same');
+    result.current.saveSelection(1,3,true);
+    return true;
+  },vi.fn()));
+  expect(result.current.text).toBe('same');
+  expect(saved.get('pending')).toBe('same');
+  expect(edits.get('pending')?.selection).toEqual([1,3]);
+  expect(saved.get('copy:pending')).toBeUndefined();
 });
 
 describe('new conversation draft', () => {
@@ -92,4 +156,39 @@ describe('new conversation draft', () => {
     await expect(result.current.uploadStaged('pending', [id])).rejects.toThrow();
     expect(fetch).not.toHaveBeenCalled();
   });
+});
+
+it('keeps the live attachment list through removals, concurrent pastes and failed files', async () => {
+  const { result, fetch, rerender } = setup();
+  rerender({sid:'pending',key:'pending'});
+  await act(() => result.current.attachFiles(files('a')));
+  let reject!: (error:Error)=>void;
+  fetch.mockImplementationOnce(() => new Promise((_,fail) => {reject=fail;}));
+  let batch!: Promise<void>;
+  act(() => { batch = result.current.attachFiles(files('b','d')); });
+  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+  await act(async () => {
+    result.current.removeAttachment('remote-a');
+    const later = result.current.attachFiles(files('c'));
+    reject(Error('offline'));
+    await Promise.all([batch,later]);
+  });
+  expect(result.current.failed.length).toBe(1);
+  expect(result.current.staged.map(a=>a.filename)).toEqual(['b','d','c']);
+  await act(() => result.current.retryAttachment(result.current.failed[0]));
+  expect(result.current.staged.map(a=>a.id)).toEqual(['remote-b','remote-d','remote-c']);
+  expect(fetch).toHaveBeenCalledTimes(5);
+});
+
+it('edits a history copy independently of the current message and attachment', async () => {
+  const {result,rerender} = setup();
+  rerender({sid:'pending',key:'pending'});
+  act(()=>result.current.setDraft('new'));
+  await act(()=>result.current.attachFiles(files('new.jpg')));
+  act(()=>result.current.editCopy('old',['gone']));
+  expect(result.current.missing).toEqual(['gone']);
+  expect(result.current.staged).toEqual([]);
+  act(()=>result.current.cancelCopy());
+  expect(result.current.text).toBe('new');
+  expect(result.current.staged[0].filename).toBe('new.jpg');
 });

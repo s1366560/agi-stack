@@ -1,5 +1,9 @@
 //! HTTP route handlers for `/api/v1/p/agistack.cua/*`.
+use agistack_contracts::recovery::{EffectStatus, FailureDomain, FailureInfo};
 use std::sync::Arc;
+
+#[path = "catalog.rs"]
+mod catalog;
 
 use agistack_adapters_cua::{
     is_forbidden_app_target, CuaAppDescriptor, CuaConsentChoice, DshCuaEngine,
@@ -19,7 +23,21 @@ fn err_resp(status: u16, code: &str, message: &str) -> PluginHttpResponse {
     PluginHttpResponse::json(status, &json!({ "error": code, "message": message }))
 }
 
-fn save_decision(
+fn refusal(status: u16, code: &str) -> PluginHttpResponse {
+    let mut failure = FailureInfo::new(FailureDomain::Permission, code);
+    failure.effect = EffectStatus::None;
+    PluginHttpResponse::json(status, &json!({"error":code,"failure":failure}))
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() <= 255
+        && id.contains('.')
+        && id.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+async fn save_decision(
     host: &ScopedHostApi,
     engine: &DshCuaEngine,
     request: &PluginHttpRequest,
@@ -34,35 +52,41 @@ fn save_decision(
             "Desktop Computer Use management access required",
         );
     }
-    let CuaApplicationDecisionRequest { id, decision } = match request.json_body() {
+    let CuaApplicationDecisionRequest {
+        id,
+        decision,
+        from_catalog,
+    } = match request.json_body() {
         Ok(parsed) => parsed,
         Err(error) => return err_resp(400, "INVALID_BODY", &error),
     };
     if is_forbidden_app_target(&id) {
-        return err_resp(
-            403,
-            "APP_TARGET_FORBIDDEN",
-            "This application is forbidden for Computer Use",
-        );
+        return refusal(403, "APP_TARGET_FORBIDDEN");
     }
-    // Do not accept display names, patterns, paths or caller-supplied identity aliases.
-    if id.len() > 255
-        || !id.contains('.')
-        || !id.split('.').all(|part| {
-            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-    {
-        return err_resp(
-            400,
-            "INVALID_APP_ID",
-            "Provide one exact bundle ID such as com.example.Editor",
-        );
+    if !valid_id(&id) {
+        return refusal(400, "INVALID_APP_ID");
     }
+    let from_catalog = from_catalog.unwrap_or_default();
+    let app_name = if from_catalog {
+        let rows = match catalog::applications(host, engine, request).await {
+            Ok(rows) => rows,
+            Err(error) => return error,
+        };
+        let Some(selected) = rows.into_iter().find(|candidate| candidate.id == id) else {
+            return refusal(409, "APP_NOT_AVAILABLE");
+        };
+        if !catalog::authorized(host, request) {
+            return refusal(403, "DESKTOP_OWNER_REQUIRED");
+        }
+        selected.app_name
+    } else {
+        id.clone()
+    };
     let app = CuaAppDescriptor {
-        app_name: id.clone(),
+        app_name,
+        icon_target: from_catalog.then(|| id.clone()),
         id,
         executable_path: None,
-        icon_target: None,
         attributes: Default::default(),
     };
     let choice = match decision {
@@ -86,6 +110,8 @@ pub(crate) fn register_routes(
     engine: Arc<DshCuaEngine>,
 ) -> RuntimeResult<()> {
     let desktop = host.runtime_profile() == "desktop";
+    super::control::register(host, engine.clone())?;
+    catalog::register(host, engine.clone())?;
     {
         let eng = Arc::clone(&engine);
         host.routes_register(
@@ -141,12 +167,20 @@ pub(crate) fn register_routes(
     }
     {
         let eng = Arc::clone(&engine);
+        let access = host.clone();
         host.routes_register(
             "GET",
             "/access/icons",
-            route_handler(move |_| {
+            route_handler(move |req| {
                 let eng = Arc::clone(&eng);
-                async move { PluginHttpResponse::ok_json(&eng.application_icons().await) }
+                let access = access.clone();
+                async move {
+                    if !catalog::authorized(&access, &req) {
+                        return PluginHttpResponse::ok_json(&json!({}));
+                    }
+                    PluginHttpResponse::ok_json(&eng.application_icons().await)
+                        .with_header("Cache-Control", "no-store")
+                }
             }),
         )?;
     }
@@ -167,7 +201,12 @@ pub(crate) fn register_routes(
     }
     if !desktop {
         // Keep the management view readable without exposing local effects.
-        for route in host.manifest().routes.iter().filter(|r| r.method == "POST") {
+        for route in host
+            .manifest()
+            .routes
+            .iter()
+            .filter(|r| r.method == "POST" && r.path != "/automation")
+        {
             host.routes_register(
                 "POST",
                 &route.path,
@@ -262,7 +301,7 @@ pub(crate) fn register_routes(
             route_handler(move |req| {
                 let eng = Arc::clone(&eng);
                 let access = access.clone();
-                async move { save_decision(&access, &eng, &req) }
+                async move { save_decision(&access, &eng, &req).await }
             }),
         )?;
     }

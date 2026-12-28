@@ -290,7 +290,18 @@ impl ScheduleService {
         scope_id: &str,
         title: String,
         prompt: String,
+        spec: ScheduleSpec,
+    ) -> CoreResult<ManagedSchedule> {
+        self.create_checked(scope_id, title, prompt, spec, None)
+    }
+
+    pub(crate) fn create_checked(
+        &self,
+        scope_id: &str,
+        title: String,
+        prompt: String,
         mut spec: ScheduleSpec,
+        reviewed_fire: Option<i64>,
     ) -> CoreResult<ManagedSchedule> {
         let now = Utc::now();
         if let ScheduleSpec::RRule {
@@ -307,6 +318,9 @@ impl ScheduleService {
             .next_fire_after(now)
             .map_err(|e| CoreError::Plan(format!("invalid schedule: {e}")))?
             .map(|dt| dt.timestamp_millis());
+        if reviewed_fire.is_some() && next != reviewed_fire {
+            return Err(CoreError::Plan("schedule preview expired".into()));
+        }
         let record = ManagedSchedule {
             id: format!("sched-{}", Uuid::new_v4()),
             scope_id: scope_id.to_string(),
@@ -634,13 +648,13 @@ impl ToolHost for OrchestrationTools {
 
     async fn call(&self, tool: &str, input_json: &str) -> CoreResult<String> {
         let v: Value = serde_json::from_str(input_json)
-            .map_err(|e| CoreError::Tool(format!("invalid JSON: {e}")))?;
+            .map_err(|e| CoreError::ToolRejected(format!("invalid JSON: {e}")))?;
         match tool {
             "goal_set" => {
                 let title = v
                     .get("title")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| CoreError::Tool("missing title".into()))?
+                    .ok_or_else(|| CoreError::ToolRejected("missing title".into()))?
                     .to_string();
                 let acceptance_criteria = v
                     .get("acceptance_criteria")
@@ -680,11 +694,11 @@ impl ToolHost for OrchestrationTools {
                 let id = v
                     .get("schedule_id")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| CoreError::Tool("missing schedule_id".into()))?;
+                    .ok_or_else(|| CoreError::ToolRejected("missing schedule_id".into()))?;
                 let ok = self.schedules.cancel_schedule(&self.session_id, id).await?;
                 Ok(json!({ "cancelled": ok }).to_string())
             }
-            _ => Err(CoreError::Tool(format!(
+            _ => Err(CoreError::ToolRejected(format!(
                 "unknown orchestration tool: {tool}"
             ))),
         }

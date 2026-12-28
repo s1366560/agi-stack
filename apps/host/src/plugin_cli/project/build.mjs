@@ -9,6 +9,7 @@ const [dir, stage, part, sdk, pluginId, version, imports] = process.argv.slice(1
 const root = join(dir, part);
 const parent = pathToFileURL(join(root, 'package.json')).href;
 const local = path => join(sdk, 'packages', path);
+const sessionNames = 'plugin-ui-sdk/src/sessionNames.ts';
 
 async function compileBackend() {
   const builder = sdk ? pathToFileURL(local('plugin-sdk/build.mjs')).href
@@ -26,6 +27,7 @@ function checkTypes(entry) {
     strict: true, noEmit: true, skipLibCheck: true,
     paths: sdk ? {
       '@agistack/plugin-ui-sdk': [local('plugin-ui-sdk/src/index.ts')],
+      '@agistack/plugin-ui-sdk/session-names': [local(sessionNames)],
       '@agistack/ui-primitives': [local('ui-primitives/src/index.ts')],
       '@agistack/plugin-contracts': [local('plugin-contracts/src/index.ts')],
       'react': [local('plugin-ui-sdk/node_modules/@types/react/index.d.ts')],
@@ -53,6 +55,9 @@ async function normalizeMaps(output) {
       const absolute = resolve(dirname(path), source);
       const name = relative(dir, absolute).split(sep).join('/');
       if (!name.startsWith('../')) return name;
+      // pnpm resolves this bundled public SDK module to its checkout path.
+      // Keep the same portable source name as an installed npm dependency.
+      if (sdk && absolute === local(sessionNames)) return 'node_modules/@agistack/' + sessionNames;
       const pkg = name.split('/node_modules/').at(-1);
       if (pkg === name) throw new Error('Source outside plugin root');
       return 'node_modules/' + pkg;

@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261228-ask-user-ui-state-convergence",
+  "summary": "Improve ask_user read-only receipts, detached NOOP draft feedback, and stale timeline tool/navigator display cues without altering controls",
+  "changes": [
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Scope ask_user read-only receipts and draft/feedback per approval instance with snapshot-watermark progress checks, return deterministic not_submitted from detached NOOP context, and clear stale read-only awaiting tool pills and navigator dots on trusted forward terminal snapshots without altering Composer, Retry, Fork, Stop, submit re-entrancy, store/LRU, approval, or TOOL_OUTCOME_UNKNOWN behavior"
+    }
+  ]
+}

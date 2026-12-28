@@ -389,21 +389,21 @@ impl crate::IdentityBackend for MockIdentityBackend {
         email: &str,
         password: &str,
         preferred_tenant: Option<&str>,
-    ) -> Result<(UserRecord, String, TenantRole), String> {
+    ) -> Result<(UserRecord, String, TenantRole), crate::LoginError> {
         self.record("authenticate_user");
         let users = self.users.lock().unwrap();
         let (user, stored_pw) = users
             .iter()
             .find(|(u, _)| u.email == email)
-            .ok_or_else(|| "invalid email or password".to_string())?;
+            .ok_or(crate::LoginError::Denied)?;
         if stored_pw != password {
-            return Err("invalid email or password".to_string());
+            return Err(crate::LoginError::Denied);
         }
         let memberships = self.memberships.lock().unwrap();
         let mem = memberships
             .iter()
             .find(|m| m.user_id == user.id && preferred_tenant.is_none_or(|tid| m.tenant_id == tid))
-            .ok_or_else(|| "user does not belong to requested tenant".to_string())?;
+            .ok_or(crate::LoginError::Denied)?;
         Ok((user.clone(), mem.tenant_id.clone(), mem.role))
     }
 

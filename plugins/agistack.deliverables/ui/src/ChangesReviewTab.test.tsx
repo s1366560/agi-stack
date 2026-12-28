@@ -73,3 +73,46 @@ it('requires ConfirmDialog approval before reverting a file and renders markdown
   expect(await screen.findByText(/Reverted "src\/app\.ts" to HEAD/)).toBeInTheDocument();
   expect(fetch.mock.calls.some(([p]) => p.startsWith('/revert'))).toBe(true);
 });
+
+it.each(['main','sidebar'])('identifies the exact untracked file before deletion in %s', async view => {
+  const files = ['/a/project', '/b/project'].map(folder_root => ({
+    path: 'draft.ts', folder_root, folder_name: 'project', status:'untracked',
+    diff: '+draft', added_lines: 1, removed_lines: 0, revision: 5, file_version: folder_root,
+  }));
+  const fetch = vi.fn(async (path: string, _init?: RequestInit) =>
+    path.startsWith('/changes') ? files : { path: 'draft.ts', reverted: true });
+  const { sdk } = createTestUiSdk('agistack.deliverables', { scope: { folderCount: 2, workspaceRevision: 5 }, fetch });
+  render(<DeliverablesProvider sdk={sdk}>{view === 'main' ? <ChangesDeliverablesPanel sdk={sdk} />
+    : <ChangesReviewTab sdk={sdk} revision={1} params={{folderRoot:'/b/project', path:'draft.ts'}} />}</DeliverablesProvider>);
+  const trigger = (await screen.findAllByRole('button',{name:'Delete new file'})).at(-1)!;
+  fireEvent.click(trigger);
+  const dialog = screen.getByRole('dialog');
+  expect(dialog).toHaveTextContent('/b/project/draft.ts');
+  expect(dialog).toHaveTextContent('no committed version');
+  expect(screen.getByText('Cancel')).toHaveFocus();
+  fireEvent.keyDown(dialog,{key:'Escape'});
+  expect(fetch.mock.calls.filter(([url]) => url.startsWith('/revert'))).toHaveLength(0);
+  fireEvent.click(trigger);
+  await act(async () => fireEvent.click(screen.getByRole('button',{name:'Permanently delete new file'})));
+  const writes = fetch.mock.calls.filter(([url]) => url.startsWith('/revert'));
+  expect(writes).toHaveLength(1);
+  expect(JSON.parse(String(writes[0][1]?.body))).toMatchObject({folder_root:'/b/project', file_version:'/b/project', revision:5});
+});
+
+it('drops the delete confirmation before a capability change can be acknowledged',async()=>{
+  let denied=false;
+  const fetch=vi.fn(async(path:string)=>{
+    if(denied)throw Object.assign(Error('revoked'),{status:403});
+    return path.startsWith('/changes')?[{
+      path:'draft.ts', folder_root:'/repo', status:'untracked', diff:'+work', file_version:'a', revision:4,
+    }]:[];
+  });
+  const {sdk,setScope}=createTestUiSdk('agistack.deliverables',{scope:{folderCount:1,workspaceRevision:4},fetch});
+  render(<DeliverablesProvider sdk={sdk}><ChangesDeliverablesPanel sdk={sdk}/></DeliverablesProvider>);
+  fireEvent.click(await screen.findByRole('button',{name:'Delete new file'}));
+  expect(screen.getByRole('dialog')).toBeVisible();
+  denied=true;
+  await act(async()=>setScope({capabilityGeneration:2}));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(fetch.mock.calls.some(([p])=>p.startsWith('/revert'))).toBe(false);
+});

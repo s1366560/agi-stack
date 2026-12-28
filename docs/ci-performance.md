@@ -6,19 +6,30 @@
 
 | 变更 | 入口和约束 |
 | --- | --- |
-| Rust、Wasm 和生成类型 | 在 `rust` 保留格式、严格 Clippy、`make wasm`、`make test-rust`、QuickJS 与生成文件检查。发布模式的 `make bench` 在 `bench` 独立运行。 |
+| Rust、Wasm 和生成类型 | `rust`（展示名 `Rust Workspace & Wasm32`）运行插件工作区校验、Cargo 脚本单测、批处理 `export-ts --check`、`cargo-nextest` 与 `cargo test --doc` 和生成文件检查；并行的 `rust-lint-wasm` 运行格式、严格 Clippy、`make wasm`、`make test-k8s` 与 QuickJS；发布模式的 `make bench` 在 `bench` 独立运行。 |
 | 需要单独编译离线 Guest 的原生测试 | 放进 `make test-plugin-tools-rust`。先按锁文件预取 wasm32 依赖，显式运行被默认忽略的用例。不要让它依赖签名 Host、pnpm 或 clangd。 |
 | 签名包 E2E | 把测试加入对应的 `test-plugin-*` 目标。Catalog 覆盖目录、首装和 Profile，Sessions 覆盖会话和数据，Automation 覆盖 Bot 和调度，Tools E2E 覆盖工作区、进程和 MCP。仅 Tools E2E 安装 clangd。按实测耗时平衡分组，迁移后检查用例没有丢失或重复。 |
-| Web 与 Electron | 先运行架构检查。安装依赖时跳过不需要的 Electron 二进制下载。工作区类型检查只跑一次，随后执行 `make test-web` 和 `make ci-web-bundle`，保留 JS gzip 总量小于 512000 字节的限制。独立 Web 构建仍需类型检查。 |
+| Web 与 Electron | 先运行架构检查。安装依赖时跳过不需要的 Electron 二进制下载。工作区类型检查只跑一次，随后执行 `make test-web`、`make test-desktop` 和 `make ci-web-bundle`，保留 JS gzip 总量小于 512000 字节的限制。纯 Desktop 改动（`frontend_scope=desktop_only`）仅运行 `@agistack/desktop` 类型检查与 `make test-desktop`。独立 Web 构建仍需类型检查。 |
 
-保留原有检查名称。`rust-check` 汇总 `rust` 和 `bench`，`tools-check` 汇总 `tools-rust` 和 `tools-e2e`。两个汇总作业都要在上游失败时运行，并逐项要求 `success`。新增依赖时同步检查 `needs` 和成功条件，避免跳过、取消或失败被当作通过。保留其他签名套件各自的结果。
+保留原有检查名称。`rust-check` 汇总 `rust`、`rust-lint-wasm` 和 `bench`，`tools-check` 汇总 `tools-rust` 和 `tools-e2e`。两个汇总作业都要在上游失败时运行，并依据 `plan` 的输出逐项要求执行作业为 `success`、未触发作业为 `skipped`，避免规划失败、取消或非授权跳过被当作通过。`signed-catalog`、`signed-sessions`、`signed-automation` 共享 `&signed-steps` 锚点并保留各自原检查名称。
+
+## PR 增量规划与全量兜底
+
+- [ci-impact.mjs](../scripts/ci-impact.mjs) 与 [ci-graph.mjs](../scripts/lib/ci-graph.mjs) 在 `plan` 作业中用纯 Node.js 解析 Cargo 依赖图（正向与反向闭包）及签名 E2E 映射，无需下载 Rust 工具链即可计算本次 PR 需要执行的作业（含独立的 `run_rust`、`run_rust_lint_wasm` 与 `frontend_scope`）、受影响的 crate 子集、受影响的 wasm32 目标（由 [ci-run-wasm.mjs](../scripts/ci-run-wasm.mjs) 执行）以及受影响的 `ts-rs` 输出目录（由批处理编译的 [export-ts.mjs](../scripts/export-ts.mjs) 执行）。
+- **Fail-Closed 与全量兜底**：`push` 到 `main`、`workflow_dispatch`、带 `ci:full` PR 标签、提交信息含 `[ci full]`、改动全局构建或工作流文件（`Cargo.toml`、`Cargo.lock`、`Makefile`、`rust-toolchain.toml`、`.node-version`、`.github/workflows/ci.yml` 及 `scripts/ci-impact.mjs` / `scripts/lib/ci-graph.mjs` / `scripts/plugin-governance/toml.mjs` / `scripts/ci-run-wasm.mjs` / `scripts/export-ts.mjs`）、增删未注册成员 `Cargo.toml`、`git diff` 失败或为空，或出现未归类路径 / 未映射新插件时，自动回退全量 CI；反向受影响 crate 达到 60 个以上时，自动将 `rust_scope` 与 `wasm_plan` 升级为全工作区执行。
+- **零测试丢失**：`plan` 作业在每次运行必跑 `scripts/check-arch-constraints.mjs`、`scripts/check-toolchains.mjs`，改动 `scripts/`、`tests/e2e/lib/`、`tests/e2e/cua/window_filter*.mjs`、`Dockerfile*`、`pnpm-lock.yaml`、`pnpm-workspace.yaml`、`packages/plugin-sdk/package.json` 或插件清单/`package.json` 时运行纯 Node 的 `make test-scripts-node`（`Dockerfile*` 同时在 `rust-lint-wasm` 触发 `make test-k8s`）；依赖 `cargo` 的 `scripts/plugin-workspace.test.mjs`、`scripts/export-ts.test.mjs` 与聚合入口 `scripts/plugin-governance.test.mjs`（含 `inventory-deps.test.mjs` 的真实清单、版本一致性与 `pnpm-lock.yaml` 校验）留在 `rust` 作业并在全量或相关脚本、依赖闭包、`pnpm-lock.yaml` / `pnpm-workspace.yaml`（对称覆盖）或插件清单/UI `package.json` 改动时执行（全量模式不再重复跑 `plan` 已完成的纯 Node 单测）；依赖已编译 `agistack-host` 与 `pnpm` 依赖的 `scripts/plugin-governance/policy-parity.test.mjs` 随 `make test-plugin-catalog` 在 `signed-catalog` 与市场验证中真实执行，`scripts/lib/check-market-publication.test.mjs` 与 `scripts/check-market-drift.test.mjs` 由市场工作流 `build-and-verify` 覆盖；[snapshot.js](../crates/adapters-browser/assets/snapshot.js) 改动同时触发 `desktop_only` 前端校验。
+- **市场只读 PR 与定时巡检提效**：[plugin-market-index.yml](../.github/workflows/plugin-market-index.yml) 在 `pull_request` 上向 [plugin-programs.yml](../.github/workflows/plugin-programs.yml) 传入 `changed_only=true`，仅在触及 `agistack-browser-mcp` / `agistack-lsp-mcp` 的 5-crate 闭包、`plugins/agistack.{browser,lsp}`、`apps/host/src/plugin_cli`、`crates/plugins/src/program.rs`、`scripts/plugin-programs.mjs` 或市场工作流本身（以及 `ci:full` / `[ci full]`）时才触发 6 平台交叉编译；定时巡检改为每日一次（`15 3 * * *`）并由纯 Node 的 `schedule-preflight`（[check-market-drift.mjs](../scripts/check-market-drift.mjs)）校验线上双索引 Ed25519 签名、兼容性策略、官方清单与 GitHub Releases 资产一致性，确认零漂移时跳过重编与 Pages 重复部署，任何异常或漂移均 Fail-Closed 回退全量发布；主分支推送、`repository_dispatch` 和手动发布始终全量执行。
+- **防漂移维护**：新增官方插件、签名 E2E 文件、跨目录脚本助手或 `make wasm` 目标 crate 时，同步更新 [ci-graph.mjs](../scripts/lib/ci-graph.mjs) 与 [ci-impact.mjs](../scripts/ci-impact.mjs)，[ci-impact.test.mjs](../scripts/ci-impact.test.mjs)（含全部 CI 测试套件与 Desktop 壳测试的传递导入闭合守卫）与 [export-ts.test.mjs](../scripts/export-ts.test.mjs) 会自动检测覆盖漂移。本地可用 `make ci-plan` 预览已提交分支相对 `main` 的增量执行计划。
+- **Desktop Release 发布提效**：[desktop-release.yml](../.github/workflows/desktop-release.yml) 让 `build-web` 与 `preflight` 并行（`package` 仍强制依赖 `[preflight, build-web]`）；Linux `ubuntu:22.04` 容器通过只读挂载宿主机 `$RUSTUP_HOME` 与 `$CARGO_HOME/bin` 复用 `dtolnay/rust-toolchain@1.100.1` 工具链，消除每次重装 `rustup` 开销并继续执行 `check-glibc --max 2.35`；6 平台桌面 Host（`agistack-host` / `agistack-plugin-host`）的 `cargo build --locked --release` 步骤通过步骤级环境变量 `CARGO_PROFILE_RELEASE_LTO=false` 与 `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`（配合独立缓存键 `desktop-host-fast-${{ matrix.target }}`）仅关闭跨 crate LTO，自动保留根 [Cargo.toml](../Cargo.toml) `[profile.release]` 的 `opt-level = "z"`、`strip = true`、`panic = "unwind"` 与 `wasmi`/`cranelift-codegen`/`regalloc2` 覆盖；根 `Cargo.toml` 保持零改动，确保 Stage 4B 治理下 28 个插件零 Layer-1 漂移且 24 个已发布官方插件与 MCP 产物字节零变化。本地 Linux x86_64（4 vCPU）微基准实测：`agistack-host` 单二进制 warm relink 为 `39.58s`（对比同机 `lto = "thin"` `367s`），全部 `agistack-bench` 延迟与 `VmRSS < 256 MiB` 硬预算均以 40x+ 余量通过；二进制体积相对 `0.3.0` 正式发布（`run 51714700023`、`[profile.release]` fat LTO）的 Linux x86_64 实测对比为：`agistack-host` `61.83 MiB` -> `94.41 MiB`（`+32.58 MiB` raw，`gzip -6` `34.95 MiB`）、`agistack-plugin-host` `12.50 MiB` -> `17.98 MiB`（`+5.48 MiB` raw，`gzip -6` `5.89 MiB`），两者合计未压缩增量 `+38.06 MiB`（`gzip -6` 合计 `40.84 MiB`）。注意：`39.58s` 仅代表 Linux 本地单二进制热重链微基准，不可直接外推为正式六平台 Desktop Release 全流程墙钟（`0.3.0` 正式六平台基线 `run 51714700023` 含编译、打包、签名、公证、验签与上传共 `51m 11s`，其中 `darwin-x64` `47m 50s`、`darwin-arm64` `45m 32s`）；正式六平台墙钟收益与各平台压缩后安装包（AppImage / DMG / NSIS）最终体积增量须以真实六平台 `dry_run` 或正式发布实测为准。
 
 ## 构建一次，隔离签名
 
 - 同一次运行由 `plugin-host` 编译 Host、独立插件宿主 `agistack-plugin-host` 与 Browser、CUA、LSP 三个 MCP。只对传输副本移除调试信息，归档保留可执行权限。消费方恢复到同一目录并检查五个文件的执行权限，成功后才用 `make -o plugin-test-host`。默认共享构建失败时必须报错。
-- 对照实验可将仓库变量 `CI_SHARE_PLUGIN_HOST` 设为 `false`，让每组在自己的 Runner 上构建。比较时计入共享构建、上传、下载、缓存写回与等待 Runner 的时间。实验后恢复原设置。共享与独立构建使用不同的 Cargo 缓存，签名套件中只由 Catalog 写回。
-- [签名助手](../tests/e2e/lib/signed_packages.mjs)只在单个作业的新临时目录 `AGISTACK_E2E_UNSIGNED_CACHE` 里共享官方源码 `pack(id)` 的未签名归档。每个发布者复制后独立签名和验签。自定义目录、修改后的测试包和预构建输入各自打包。不要在发布者之间共享私钥、信任配置、已签名副本或可变 Profile。
+- 对照实验可将仓库变量 `CI_SHARE_PLUGIN_HOST` 设为 `false`，让每组在自己的 Runner 上构建。比较时计入共享构建、上传、下载、缓存写回与等待 Runner 的时间。实验后恢复原设置。共享与独立构建使用不同的 Cargo 缓存，签名套件中只由 Catalog 写回官方 Guest 缓存（`signed-guests` -> `target/plugin-wasm`），并由 Sessions 在主分支写回离线升级夹具共享的默认 release profile 缓存（`signed-guests-staged` -> `target/plugin-wasm-staged`）。
+- [工具链构建器](../apps/host/src/plugin_cli/project/toolchain.rs)在非工作区插件显式设置 `AGISTACK_PLUGIN_WASM_TARGET_DIR` 时复用共享 wasm32 target 目录，并通过 `cargo rustc -- --remap-path-prefix=<dir>=/plugin` 仅重映射最终 `cdylib` 路径，使跨临时目录编译的升级夹具共享完全一致的依赖 `CARGO_ENCODED_RUSTFLAGS` 且保持产物字节级可复现；工作区官方插件与未显式设置的外部用户构建保持原有行为不变。
+- [签名助手](../tests/e2e/lib/signed_packages.mjs)只在单个作业的新临时目录 `AGISTACK_E2E_UNSIGNED_CACHE` 里共享官方源码 `pack(id)` 的未签名归档，并用按插件粒度的跨进程锁避免并发 worker 重复冷编译同一官方插件，同时提供有界并发 `packAll` 加速全目录打包。每个发布者复制后独立签名和验签。自定义目录、修改后的测试包和预构建输入各自打包。不要在发布者之间共享私钥、信任配置、已签名副本或可变 Profile。
 - 普通源码 `plugin pack` 已执行严格检查。保留 [CLI 负例](../apps/host/tests/plugin_cli.rs)，避免每次打包前再执行一遍 `plugin check --strict`。单独测试检查命令以及 `--prebuilt` 输入时，分别遵循各自的校验流程。
+- 多文件 Rust 集成测试优先按 crate 收拢为单一 `tests/integration/main.rs` 入口（显式通过 `--test <name>` 调用的契约/CLI/Wasm/PG 入口除外），在不减少用例数与 `cargo-nextest` 进程级隔离的前提下减少重复链接开销。
 
 ## 让市场验证复用 Cargo 依赖
 
@@ -43,7 +54,8 @@ CI 和[市场工作流](../.github/workflows/plugin-market-index.yml)分别按 P
 ```sh
 actionlint
 make -n test-plugin-packages
-node --test scripts/ci-timings.test.mjs scripts/signed-packages.test.mjs
+make ci-plan
+node --test scripts/ci-impact.test.mjs scripts/export-ts.test.mjs scripts/ci-timings.test.mjs scripts/signed-packages.test.mjs
 ```
 
 `make -n` 只展示命令。实际运行受影响的目标，例如 `make test-plugin-tools` 同时覆盖原生测试和 Tools E2E。`make ci` 覆盖本地平台检查、编译基准和 Web 构建，四组签名测试另跑 `make test-plugin-packages`。修改工作流后查看 GitHub 上真实的作业依赖、失败传播和执行耗时。

@@ -1,7 +1,10 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, ExternalLink, Eye, Puzzle, RotateCcw, Star } from 'lucide-react';
 
+import type { PluginTaskDto } from '@/generated/PluginTaskDto';
+import type { RenderTask } from './PluginListNavigation';
 import { LocalBuildInfo, LocalMarketEmpty } from './LocalMarketInfo';
+import { MarketPluginIcon } from './MarketPluginIcon';
 import {
   PluginInstallReview,
   PluginPublisher,
@@ -25,6 +28,8 @@ import type { InstalledPluginDto } from '@/generated/InstalledPluginDto';
 import './PluginMarket.css';
 
 export interface PluginMarketTabProps extends PluginMarketSearchProps {
+  progress?: RenderTask;
+  submitted?: PluginTaskDto[];
   market: MarketSearchResponseDto | null;
   packs?: MarketPackSummaryDto[];
   page?: number;
@@ -40,18 +45,16 @@ export interface PluginMarketTabProps extends PluginMarketSearchProps {
   onInspect: (spec: string) => Promise<PluginInspectDto | null>;
 }
 
-function isSafeIconUrl(url: string | null | undefined, local: boolean): boolean {
-  if (!url) return false;
-  return (!local && url.startsWith('https://')) || url.startsWith('data:image/svg+xml;base64,');
-}
-
 function catalogText(item: MarketPluginSummaryDto, locale: string, t: PluginTranslate) {
   const metadata = item.locales?.[locale] ?? item.locales?.[locale.split('-')[0]];
   function fallback(field: 'name' | 'description') {
     if (item.index_id !== 'agistack-official' && item.index_id !== 'agistack-github') return item[field];
     // The signed online examples share the embedded names but ship different descriptions.
-    const source = item.index_id === 'agistack-github' && field === 'description' ? 'online' : 'builtin';
-    return catalogDefault(t, `${source}.${item.id}.${field}`, item[field]);
+    if (item.index_id === 'agistack-github' && field === 'description') {
+      const online = catalogDefault(t, `online.${item.id}.description`, item.description);
+      if (online !== item.description) return online;
+    }
+    return catalogDefault(t, `builtin.${item.id}.${field}`, item[field]);
   }
   const title = [metadata?.title, metadata?.name].find(
     (value): value is string => typeof value === 'string' && !!value.trim(),
@@ -68,7 +71,7 @@ export function PluginMarketTab({
   packs = [],
   profile,
   canManageGrants,
-  installedPlugins,
+  installedPlugins, progress, submitted,
   page = 1,
   onPageChange,
   onListVersions,
@@ -81,6 +84,9 @@ export function PluginMarketTab({
 }: PluginMarketTabProps): React.JSX.Element {
   const { locale, t } = useI18n();
   const searchInput = useRef<HTMLInputElement>(null);
+  const detailRef = useRef<HTMLElement>(null);
+  const detailTrigger = useRef<HTMLButtonElement | null>(null);
+  const versionRequest = useRef(0);
   const { loading, query, category, kind = 'all', indexId = '', updatesOnly, sort, indexes = [], onIndexIdChange } = search;
   const localIndex = indexes.find(i => i.kind === 'local_dir' && i.enabled);
   const local = indexId === localIndex?.id;
@@ -97,6 +103,7 @@ export function PluginMarketTab({
     searchInput.current?.focus();
   };
   const [detail, setDetail] = useState<PluginInspectDto | null>(null);
+  const [detailMeta, setDetailMeta] = useState<{ iconUrl?: string | null; category?: string } | null>(null);
   const [detailVersions, setDetailVersions] = useState<MarketVersionDto[]>([]);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [pending, setPending] = useState<{
@@ -105,14 +112,50 @@ export function PluginMarketTab({
     mode: ReviewMode;
   } | null>(null);
 
+  useEffect(() => {
+    if (submitted) setPending(current =>
+      current && submitted.some(task => task.plugin_id === current.report.id) ? null : current);
+  }, [submitted]);
+
+  const closeDetail = () => {
+    versionRequest.current++;
+    setDetail(null);
+    const previous = detailTrigger.current;
+    const target = previous?.isConnected && !previous.disabled ? previous : searchInput.current;
+    target?.focus({preventScroll:true});
+    target?.scrollIntoView?.({behavior:'instant', block:'nearest'});
+  };
+
+  useEffect(() => {
+    if (!detail) return;
+    const node = detailRef.current;
+    if (node) {
+      if (typeof node.scrollIntoView === 'function') {
+        const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+        node.scrollIntoView({ behavior: reduceMotion ? 'instant' : 'smooth', block: 'nearest' });
+      }
+      node.focus?.({ preventScroll: true });
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing) {
+        event.preventDefault();
+        closeDetail();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [detail]);
+
   const handleInspect = async (
     spec: string,
     mode?: 'install' | 'update',
     item?: MarketPluginSummaryDto,
   ): Promise<void> => {
+    const request = ++versionRequest.current;
     setBusyId(spec);
     setPending(null);
     setDetail(null);
+    setDetailMeta(null);
     setDetailVersions([]);
     try {
       const report = await onInspect(spec);
@@ -122,12 +165,15 @@ export function PluginMarketTab({
           : mode;
         setPending({ spec, report, mode: action });
       } else if (report) {
+        setDetailMeta(item ? { iconUrl: item.icon_url, category: item.category } : null);
         setDetail(report);
         if (local) {
           setDetailVersions(item?.versions ?? []);
         } else if (onListVersions) {
-          const versions = await onListVersions(item?.id ?? report.id).catch(() => []);
-          setDetailVersions(versions);
+          // Optional history must not lock the opener while details are visible.
+          void onListVersions(item?.id ?? report.id).then(versions => {
+            if (versionRequest.current === request) setDetailVersions(versions);
+          }).catch(() => {});
         }
       }
     } finally {
@@ -255,20 +301,19 @@ export function PluginMarketTab({
           const olderLocal = local && item.installed && !item.update_available && item.version !== item.installed_version;
           const { name, description } = catalogText(item, locale, t);
           return (
-            <div key={item.id} className="card" style={{ overflowWrap: 'anywhere' }} data-testid={`market-card-${item.id}`}>
+            <div key={item.id} data-plugin-item={item.id} className="card" style={{ overflowWrap: 'anywhere' }} data-testid={`market-card-${item.id}`}>
               <div className="card-title">
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                  {isSafeIconUrl(item.icon_url, local) && (
-                    <img
-                      src={item.icon_url ?? ''}
-                      alt=""
-                      width={18}
-                      height={18}
-                      style={{ borderRadius: 4, objectFit: 'contain' }}
-                    />
-                  )}
+                  <MarketPluginIcon
+                    iconUrl={item.icon_url}
+                    category={item.category}
+                    kind={item.kind}
+                    local={local}
+                    size={18}
+                  />
                   {name}
                 </span>
+                {progress?.(item.id)}
                 <span className="pill">{pluginKindLabel(t, item.kind)}</span>
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 6 }}>
@@ -342,7 +387,7 @@ export function PluginMarketTab({
                       ? t('plugin.marketUpgradeNotice', { version: upgradeVersion, minVersion: minRequired })
                       : t('plugin.marketUpgradeNoticeGeneric', { version: upgradeVersion })}
                   </span>
-                  {desktopUpdater && (
+                  {desktopUpdater ? (
                     <button
                       type="button"
                       className="btn ghost sm"
@@ -351,6 +396,15 @@ export function PluginMarketTab({
                     >
                       {t('plugin.marketUpgradeClientCta')}
                     </button>
+                  ) : (
+                    <span
+                      style={{ fontSize: 11, color: 'var(--text-muted)' }}
+                      data-testid={`market-web-upgrade-guidance-${item.id}`}
+                    >
+                      {minRequired
+                        ? t('plugin.webUpgradeGuidance', { minVersion: minRequired })
+                        : t('plugin.webUpgradeGuidanceGeneric')}
+                    </span>
                   )}
                 </div>
               )}
@@ -402,7 +456,11 @@ export function PluginMarketTab({
                   type="button"
                   className="btn ghost sm"
                   disabled={busyId !== null || refreshing}
-                  onClick={() => void handleInspect(item.install_spec, undefined, item)}
+                  data-list-control
+                  onClick={event => {
+                    detailTrigger.current = event.currentTarget;
+                    void handleInspect(item.install_spec, undefined, item);
+                  }}
                 >
                   <Eye size={12} />
                   {t('plugin.marketDetails')}
@@ -444,12 +502,27 @@ export function PluginMarketTab({
       )}
 
       {detail && (
-        <div className="card" data-testid="plugin-detail-card">
+        <section
+          ref={detailRef}
+          tabIndex={-1}
+          aria-labelledby="plugin-detail-heading"
+          className="card plugin-detail-card"
+          data-testid="plugin-detail-card"
+        >
           <div className="card-title">
-            <span>
-              {detail.name} ({detail.id} v{detail.version})
-            </span>
-            <button type="button" className="btn ghost sm" onClick={() => setDetail(null)}>
+            <h3 id="plugin-detail-heading" className="plugin-detail-title">
+              <MarketPluginIcon
+                iconUrl={detailMeta?.iconUrl}
+                category={detailMeta?.category}
+                kind={detail.kind}
+                local={local}
+                size={20}
+              />
+              <span>
+                {detail.name} ({detail.id} v{detail.version})
+              </span>
+            </h3>
+            <button type="button" className="btn ghost sm" onClick={closeDetail}>
               {t('common.close')}
             </button>
           </div>
@@ -473,6 +546,66 @@ export function PluginMarketTab({
               <span className="pill mono">{t('plugin.catalog.permissions', { count: detail.permissions_required.length })}</span>
             )}
           </div>
+          {(detail.permissions_required.length > 0 || (detail.permissions_optional?.length ?? 0) > 0) && (
+            <details style={{ marginBottom: 10, fontSize: 12 }} data-testid="plugin-detail-permissions">
+              <summary style={{ cursor: 'pointer', fontWeight: 500 }}>
+                {detail.permissions_required.length > 0
+                  ? t('plugin.install.requiredPermissions', { count: detail.permissions_required.length })
+                  : t('plugin.install.optionalPermissions', { count: detail.permissions_optional?.length ?? 0 })}
+              </summary>
+              <div style={{ display: 'grid', gap: 6, marginTop: 6 }}>
+                {detail.permissions_required.length > 0 && (
+                  <ul
+                    role="list"
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: 6,
+                      margin: 0,
+                      padding: 0,
+                      listStyle: 'none',
+                    }}
+                  >
+                    {detail.permissions_required.map((perm) => (
+                      <li key={`detail-req-${perm}`}>
+                        <code className="pill mono" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
+                          {perm}
+                        </code>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {(detail.permissions_optional?.length ?? 0) > 0 && (
+                  <div style={{ display: 'grid', gap: 4 }}>
+                    {detail.permissions_required.length > 0 && (
+                      <span style={{ color: 'var(--text-muted)', fontWeight: 500 }}>
+                        {t('plugin.install.optionalPermissions', { count: detail.permissions_optional?.length ?? 0 })}
+                      </span>
+                    )}
+                    <ul
+                      role="list"
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        gap: 6,
+                        margin: 0,
+                        padding: 0,
+                        listStyle: 'none',
+                      }}
+                    >
+                      {(detail.permissions_optional ?? []).map((perm) => (
+                        <li key={`detail-opt-${perm}`}>
+                          <code className="pill mono" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
+                            {perm}
+                          </code>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            </details>
+          )}
           {detailVersions.length > 0 && (
             <div style={{ marginBottom: 10 }} data-testid="market-versions-list">
               <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
@@ -524,7 +657,12 @@ export function PluginMarketTab({
                       type="button"
                       className="btn sm"
                       data-testid={`market-version-action-${ver.version}`}
-                      disabled={busyId !== null || (local && !ver.install_spec) || verBlocked}
+                      disabled={
+                        busyId !== null ||
+                        (local && !ver.install_spec) ||
+                        (!local && detail.installed && detail.installed_version === ver.version) ||
+                        verBlocked
+                      }
                       onClick={() => {
                         const spec = local
                           ? ver.install_spec
@@ -540,6 +678,7 @@ export function PluginMarketTab({
                           : t('plugin.marketUnsupported')
                         : local && !ver.install_spec ? t('plugin.olderBuild')
                         : local && detail.installed_version === ver.version ? t('plugin.action.reinstall')
+                        : !local && detail.installed && detail.installed_version === ver.version ? t('plugin.installed')
                         : t(detail.installed ? 'plugin.marketSwitch' : 'plugin.marketInstall', { version: ver.version })}
                     </button>
                   </div>
@@ -549,22 +688,11 @@ export function PluginMarketTab({
             </div>
           )}
           {detail.readme_markdown && (
-            <pre
-              className="mono"
-              style={{
-                whiteSpace: 'pre-wrap',
-                fontSize: 12,
-                padding: 10,
-                background: 'var(--bg-subcard)',
-                borderRadius: 8,
-                maxHeight: 240,
-                overflow: 'auto',
-              }}
-            >
+            <pre className="mono plugin-detail-readme">
               {detail.readme_markdown}
             </pre>
           )}
-        </div>
+        </section>
       )}
     </div>
   );

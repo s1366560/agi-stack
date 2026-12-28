@@ -285,10 +285,44 @@ impl CuaProvider for HelperCuaProvider {
             .map_err(native_error)
     }
 
+    async fn application_icons(&self, targets: &[String]) -> BTreeMap<String, String> {
+        // Only request icons by exact bundle ID. Never pass a frontend-selected file path.
+        let ids: Vec<_> = targets
+            .iter()
+            .filter(|id| {
+                id.len() <= 255
+                    && id.contains('.')
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            })
+            .take(32)
+            .collect();
+        if ids.is_empty() {
+            return BTreeMap::new();
+        }
+        let Ok(Value::Object(icons)) = self
+            .system_request("applicationIcons", json!({"ids":ids}))
+            .await
+        else {
+            return BTreeMap::new();
+        };
+        icons
+            .into_iter()
+            .filter_map(|(id, icon)| {
+                let url = icon.as_str()?;
+                (ids.contains(&&id)
+                    && url.starts_with("data:image/png;base64,")
+                    && url.len() <= 16384)
+                    .then(|| (id, url.to_owned()))
+            })
+            .collect()
+    }
+
     async fn reset_session(&self, session_id: &str) -> Result<Value, DshCuaError> {
         // A reset must never launch a new helper merely to release a past binding.
         if self.client.current_input_generation(session_id).is_none() {
-            return Ok(json!({"released": 0}));
+            return Ok(json!({"released": 0, "binding_missing":true}));
         }
         let released = self.release_held_inputs(session_id).await;
         self.client

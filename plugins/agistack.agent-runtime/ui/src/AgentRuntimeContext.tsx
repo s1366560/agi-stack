@@ -1,4 +1,5 @@
-import { useLayoutEffect } from 'react';
+import { useLayoutEffect, useMemo } from 'react';
+import { useAgentModel } from './useAgentModel';
 import { useSessionStore } from './sessionStore';
 import React, { createContext, useContext } from 'react';
 
@@ -24,7 +25,7 @@ const NOOP_AGENT_RUNTIME_ACTIONS: AgentRuntimeActions = {
   handleSteer: noopAsync,
   handleCancel: noopAsync,
   handleFork: noopAsync,
-  handleResolveApproval: noopAsync,
+  handleResolveApproval: async () => ({ status: 'not_submitted' as const }),
 };
 
 const AgentRuntimeContext = createContext<AgentRuntimeActions>(NOOP_AGENT_RUNTIME_ACTIONS);
@@ -42,7 +43,9 @@ export function AgentRuntimeProvider({
 }: ClientPluginProviderProps): React.JSX.Element {
   useLayoutEffect(() => () => { useSessionStore.getState().reset(); }, []);
   const actions = useAgentRuntimeController(sdk, hostRuntime);
-  return <AgentRuntimeContext.Provider value={actions}>{children}</AgentRuntimeContext.Provider>;
+  const model = useAgentModel(sdk,hostRuntime,actions.localSession?.id);
+  const value = useMemo(()=>({...actions,...model}),[actions,model]);
+  return <AgentRuntimeContext.Provider value={value}>{children}</AgentRuntimeContext.Provider>;
 }
 
 /**

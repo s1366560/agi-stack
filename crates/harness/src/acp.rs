@@ -19,7 +19,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufRea
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::acp_bus::{available_modes, bus_set_mode};
+use crate::acp_bus::{available_modes, bus_set_mode, requested_mode};
 use crate::acp_frames::{
     build_projection_resync_update, extract_prompt_text, extract_session_id,
     harness_event_to_acp_update, pending_approval_to_update, send_error, send_json, send_update,
@@ -125,11 +125,18 @@ where
                     .unwrap_or_else(|| {
                         format!("acp-{}", &Uuid::new_v4().simple().to_string()[..10])
                     });
-                let mode = params
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .and_then(ExecutionMode::parse)
-                    .unwrap_or(ExecutionMode::Execute);
+                let Some(mode) = requested_mode(&params, Some(ExecutionMode::Execute)) else {
+                    if let Some(id) = id {
+                        send_error(
+                            &out_tx,
+                            id,
+                            -32602,
+                            "invalid mode (expected execute or plan)",
+                        )
+                        .await;
+                    }
+                    continue;
+                };
                 if !available_modes(harness.event_bus()).contains(&mode.as_str()) {
                     if let Some(id) = id {
                         send_error(&out_tx, id, -32000, "plan mode unavailable").await;
@@ -201,11 +208,7 @@ where
             }
             "session/set_mode" => {
                 let sid = extract_session_id(&params);
-                let mode_str = params
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .unwrap_or("execute");
-                if let Some(mode) = ExecutionMode::parse(mode_str) {
+                if let Some(mode) = requested_mode(&params, None) {
                     match acp_set_mode(harness, &mut fallback_modes, &sid, mode).await {
                         Ok(resolved) => {
                             if let Some(id) = id {

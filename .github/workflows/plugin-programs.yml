@@ -9,6 +9,9 @@ on:
       reuse_published:
         type: boolean
         default: false
+      changed_only:
+        type: boolean
+        default: false
     outputs:
       source:
         description: Build from native artifacts, use existing signed assets, or skip unrelated plugins
@@ -26,11 +29,19 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: ${{ inputs.changed_only && 2 || 1 }}
+      - uses: actions/setup-node@v7
+        if: ${{ inputs.changed_only || inputs.reuse_published }}
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
       - id: choose
         env:
           GH_TOKEN: ${{ github.token }}
           PLUGIN_DIR: ${{ inputs.plugin_dir }}
           REUSE: ${{ inputs.reuse_published }}
+          CHANGED_ONLY: ${{ inputs.changed_only }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
           set -euo pipefail
           programs=(plugins/agistack.browser plugins/agistack.lsp)
@@ -42,18 +53,38 @@ jobs:
                 source=build
               fi
             done
+          elif [[ "$CHANGED_ONLY" == true ]]; then
+            COMMIT_MSG="$(git log -1 --pretty=%B HEAD^2 2>/dev/null || git log -1 --pretty=%B HEAD 2>/dev/null || true)"
+            if [[ "$(node scripts/ci-impact.mjs --event="$GITHUB_EVENT_NAME" --pr-merge --labels="$PR_LABELS" --commit-message="$COMMIT_MSG" --market-programs)" == "skip" ]]; then
+              source=skip
+            else
+              source=build
+            fi
           elif [[ "$REUSE" == true ]]; then
-            # Hourly refreshes still repair missing releases. Rebuild the full
-            # matrix if even one of the current signed assets is unavailable.
-            source=published
-            for dir in "${programs[@]}"; do
-              id="$(basename "$dir")"
-              version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$dir/agistack-plugin.toml" | head -n 1)"
-              if ! gh release view "$id@$version" --json assets --jq '.assets[].name' | grep -Fxq "$id-$version.agipkg"; then
-                source=build
-                break
+            # Reuse verified published MCP releases strictly via the signed Stage 4B dispatcher
+            # (cryptographically verifying v2/index.json + v2/index.json.sig against
+            # market/trusted-publishers.json and checking GitHub Releases). Any fetch, signature,
+            # or dispatch failure fails closed to source=build.
+            source=build
+            LIVE_V2_DIR="$RUNNER_TEMP/programs-live-v2"
+            GH_RELEASES="$RUNNER_TEMP/programs-gh-releases.json"
+            DISPATCH="$RUNNER_TEMP/programs-dispatch.json"
+            rm -rf "$LIVE_V2_DIR" "$GH_RELEASES" "$DISPATCH"
+            mkdir -p "$LIVE_V2_DIR"
+            if curl -fsSL --retry 3 "https://s1366560.github.io/agi-stack/v2/index.json" -o "$LIVE_V2_DIR/index.json" \
+              && curl -fsSL --retry 3 "https://s1366560.github.io/agi-stack/v2/index.json.sig" -o "$LIVE_V2_DIR/index.json.sig" \
+              && gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" | jq 'add // []' > "$GH_RELEASES" \
+              && node scripts/plugin-governance/cli.mjs publish-dispatch \
+                --v2-index "$LIVE_V2_DIR/index.json" \
+                --v2-sig "$LIVE_V2_DIR/index.json.sig" \
+                --require-v2-sig \
+                --policy market/host-compatibility.json \
+                --github-releases "$GH_RELEASES" \
+                --out "$DISPATCH"; then
+              if [[ "$(jq -r '.status' "$DISPATCH")" == "READY" && "$(jq -r '.needs_mcp_build' "$DISPATCH")" == "false" ]]; then
+                source=published
               fi
-            done
+            fi
           fi
           echo "source=$source" >> "$GITHUB_OUTPUT"
 

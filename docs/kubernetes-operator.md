@@ -98,6 +98,10 @@ If a migration Job fails, the Deployment remains untouched on the previous image
 
 ## Scheduled and Ad-Hoc Backups
 
+Apply the [AgiStackBackup CRD](../charts/agistack-operator/crds/agistackbackups.yaml) before upgrading the operator. The operator records the effective bucket, prefix, endpoint and credential Secret reference in `status.resolvedDestination` before starting a backup Job. If Kubernetes drops this field, the operator emits `BackupDestinationNotRecorded` and waits for the updated CRD.
+
+Restore and optional remote cleanup use the recorded location even after a change to the cluster defaults. Keep the referenced Secret available while you retain the backup. For legacy backups, an explicit destination in an unchanged spec can still be used. If the original destination is unknown, the operator keeps remote objects and emits `RemoteCleanupSkipped` on cleanup. Verify the original bucket and prefix against the backup Job or your storage records, then restore using `spec.externalSource` with the original destination and manifest key.
+
 - **Scheduled Backups**: Configure `spec.backup.schedule` using standard 5-field Kubernetes cron syntax (for example, `"0 2 * * *"`). The cluster controller creates owned `AgiStackBackup` CRs with `deleteRemoteOnDelete: true` and prunes completed scheduled backups exceeding `retention.maxBackups` or `retention.maxAgeDays`.
 - **Ad-Hoc Backups**: Apply [backup-adhoc.yaml](../deploy/examples/backup-adhoc.yaml):
 
@@ -156,7 +160,9 @@ By default, fresh pods bootstrap signed plugins before `GET /ready` returns `200
 
 1. Package verified `.agipkg` seed files into a container image at `/seed-plugins/` (or a `ReadOnlyMany` PVC).
 2. Configure `spec.plugins.seedImage` (or `spec.plugins.seedVolumeClaimName`, mutually exclusive) on `AgiStackCluster`.
-3. Optionally set `spec.plugins.disableExternalPlugins: true` and `spec.networkPolicy.egressMode: DenyAllExceptExtra`.
+3. Set both `spec.plugins.disableExternalPlugins` and `spec.plugins.skipDefaultPlugins` to `false`. Safe mode disables external packages, including local seeds. Skipping default installation also skips seeds. The operator rejects either flag combined with a seed source.
+4. Enable `spec.networkPolicy.enabled` and set `spec.networkPolicy.egressMode` to `DenyAllExceptExtra`. Use a CNI that enforces the policy and allow only the required internal endpoints through `extraEgressRules`.
+5. Provide every default package for the profile and its dependencies, signed by trusted publishers. Name archives `<plugin-id>.agipkg` or `<plugin-id>-<stable-version>.agipkg`. A missing seed can trigger a market lookup. Keep outbound restrictions in place and check the authenticated `GET /api/v1/plugins/bootstrap` response for `installed_plugins`, `failed_plugins` and `skip_reason`. A completed startup with a skip reason installed no default packages.
 
 The operator mounts the seed directory read-only at `/var/lib/agistack/seed-plugins` and sets `AGISTACK_SEED_PLUGINS_DIR` so every replica boots deterministically from identical verified packages.
 

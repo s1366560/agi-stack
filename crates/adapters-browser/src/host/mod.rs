@@ -156,6 +156,20 @@ pub struct BrowserToolHost<E: BridgeEndpoint> {
 }
 
 impl<E: BridgeEndpoint> BrowserToolHost<E> {
+    /// Observe a live bridge after earlier input calls have returned.
+    pub async fn confirm_bridge(&self) -> bool {
+        if !self.drain_inputs().await {
+            return false;
+        }
+        self.endpoint
+            .request("hello", json!({}))
+            .await
+            .is_ok_and(|hello| {
+                hello["protocolVersion"] == 1
+                    && hello["extensionId"].as_str().is_some_and(|v| !v.is_empty())
+            })
+    }
+
     /// Create the host and spawn the console-notification feeder task.
     pub fn new(endpoint: E) -> Self {
         let endpoint = Arc::new(endpoint);

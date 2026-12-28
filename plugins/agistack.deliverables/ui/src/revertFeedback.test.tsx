@@ -31,7 +31,7 @@ it('keeps an uncertain revert in its panel until a new review and never resubmit
   const revert = await screen.findByRole('button',{name:'rightbar.changes.revert'});
   fireEvent.click(revert);
   fireEvent.click((await screen.findByRole('dialog')).querySelector('button.danger') as HTMLButtonElement);
-  expect(await screen.findByRole('alert')).toHaveTextContent('Revert unconfirmed');
+  expect(await screen.findByRole('alert')).toHaveTextContent('File change unconfirmed');
   expect(revert).toBeDisabled();
   expect(issue().inline).toBe(true);
   expect(issue().viewId).toBeUndefined();

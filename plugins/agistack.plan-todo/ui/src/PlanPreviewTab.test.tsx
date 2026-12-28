@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { createTestUiSdk } from '@agistack/plugin-testkit/ui';
 import { PlanPreviewTab, PlanTabSlot } from './PlanPreviewTab';
 import { PlanProvider } from './provider';
+import { PlanReviewCard } from './composer';
 
 afterEach(cleanup);
 
@@ -84,4 +85,88 @@ it('keeps a failed file command local and clears the error on session change', a
   expect(ui.notify).not.toHaveBeenCalled();
   act(()=>setScope({sessionId:'B'}));
   expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('shares the actual multiline revision across the chat and sidebar for the same version', async () => {
+  const plan = {session_id:'s', version:7, title:'Scope', content_markdown:'Steps', status:'pending_approval', updated_at_ms:1};
+  const decisions:unknown[] = [];
+  const {sdk,emit} = createTestUiSdk('agistack.plan-todo', {scope:{sessionId:'s'},fetch:async (path,init)=>{
+    if (path.endsWith('/mode')) return {mode:'plan'};
+    if (path.endsWith('/approve')) {
+      decisions.push(JSON.parse(String(init?.body)));
+      return {plan:{...plan,status:'rejected'}};
+    }
+    return plan;
+  }});
+  render(<PlanProvider sdk={sdk}><PlanReviewCard/><PlanPreviewTab sdk={sdk}/></PlanProvider>);
+  await act(async()=>emit('plan.updated',{session_id:'s'}));
+  const [chat,tab] = screen.getAllByLabelText('Plan feedback');
+  const feedback = '保留原文\n补充验收步骤';
+  fireEvent.change(chat,{target:{value:feedback}});
+  expect(tab).toHaveValue(feedback);
+  await act(async()=>fireEvent.click(screen.getAllByRole('button',{name:'hitl.planRevise'})[1]));
+  expect(decisions).toEqual([{version:7,approve:false,feedback}]);
+});
+
+it.each([401,403])('hides previous feedback after HTTP %i until access is reverified', async status => {
+  const decisions:unknown[] = [];
+  let version = 7;
+  let denied = false;
+  const host = createTestUiSdk('agistack.plan-todo', {scope:{sessionId:'s',locale:'zh-CN'},fetch:async (path,init)=>{
+    if (path.endsWith('/mode')) return {mode:'plan'};
+    if (denied) throw Object.assign(Error('access revoked'),{status});
+    const plan = {session_id:path.split('/')[2],version,updated_at_ms:version,title:'Scope',
+      content_markdown:'Steps',status:'pending_approval'};
+    if (path.endsWith('/approve')) {
+      decisions.push(JSON.parse(String(init?.body)));
+      return {plan:{...plan,status:'approved'}};
+    }
+    return plan;
+  }});
+  const saved = new Map<string,{draft:string;edit?:{revision:string}}>();
+  const sdk:typeof host.sdk = {...host.sdk,drafts:{open:scope=>({
+    load:async()=>({draft:'',operations:[],...saved.get(scope)}),
+    saveDraft:async(draft,edit,expected)=>{
+      if ((saved.get(scope)?.edit?.revision ?? '')!==expected) throw Error('conflict');
+      saved.set(scope,{draft,edit});
+    },
+    clearDraft:async rev=>{if(saved.get(scope)?.edit?.revision===rev) saved.delete(scope);},
+  })}};
+  const open = () => render(<PlanProvider sdk={sdk}><PlanReviewCard/><PlanPreviewTab sdk={sdk}/></PlanProvider>);
+  const refresh = (id='s') => act(async()=>host.emit('plan.updated',{session_id:id}));
+  let view = open();
+  await refresh();
+  const original = '请保留第七版附件';
+  fireEvent.change(screen.getAllByRole('textbox')[0],{target:{value:original}});
+  view.unmount();
+  version++;
+  view = open();
+  await refresh();
+  expect(screen.getAllByText(/第 7 版/)).toHaveLength(2);
+  expect(screen.getAllByText(original)).toHaveLength(2);
+  for (const field of screen.getAllByRole('textbox')) expect(field).toHaveValue('');
+  fireEvent.change(screen.getAllByRole('textbox')[1],{target:{value:'仅第八版'}});
+  view.unmount();
+  open();
+  await refresh();
+  expect(screen.getAllByText(original)).toHaveLength(2);
+  expect(screen.getAllByRole('textbox')[0]).toHaveValue('仅第八版');
+  act(()=>host.setScope({sessionId:'other'}));
+  await refresh('other');
+  expect(screen.queryByText(original)).toBeNull();
+  act(()=>host.setScope({sessionId:'s'}));
+  await refresh();
+  await act(async()=>fireEvent.click(screen.getByTestId('plan-approve')));
+  expect(decisions).toEqual([{version:8,approve:true,feedback:'仅第八版'}]);
+  version++;
+  await refresh();
+  expect(screen.getAllByText(original)).toHaveLength(2);
+  denied = true;
+  await refresh();
+  expect(screen.queryByText(original)).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
+  denied = false;
+  await refresh();
+  expect(screen.getAllByText(original)).toHaveLength(2);
+  expect(screen.getAllByRole('textbox')[0]).toHaveValue('');
 });

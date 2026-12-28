@@ -11,7 +11,7 @@ import type { WorkspaceController } from './workspaceController';
 export type SelectorProps = ComponentProps<NonNullable<NonNullable<AgentPorts['workspace']>['WorkspaceSelector']>>;
 export type SidebarProps = Omit<WorkspaceTreeSidebarProps,'navigation'> & {
   navigation:Omit<WorkspaceTreeSidebarProps['navigation'],'SessionMenu'> & {
-    openSessionMenu?:(id:string,x:number,y:number)=>void;
+    openSessionMenu?:(id:string,x:number,y:number)=>Promise<boolean>;
   };
 };
 export type WorkspaceRole = 'controller'|'selector'|'sidebar'|'terminal'|'panel';

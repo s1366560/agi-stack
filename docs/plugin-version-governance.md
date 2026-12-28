@@ -369,6 +369,37 @@ stateDiagram-v2
 1. **优先合入窗口**：在 `#256` 紧急修复与 `#253`/`#254` 按协调顺序合入并完成一次绿色发布后，再初始化 `market/release-state.json` 并开启严格门禁，避免中途强迫在途大 PR 返工。
 2. **若切换时仍有带手工版本号的旧分支**：PR 预检先运行 **Warn-Only（宽限期）** 提示将版本改动迁移为 `.changesets/*.json` 并还原版本文件，确认无未迁旧 PR 后再开启 Hard-Fail 门禁。
 
+### 7.4 Stage 4B 正式切换运行手册与旧分支迁移步骤
+
+Stage 4B 切换后，`market/release-state.json` 记录当前已签名发布的受审计基线，PR 与主线按以下闭环运行：
+
+1. **普通开发 PR（零版本编辑）**：
+   - 修改已有插件自有源码时，保持 `plugins/agistack.*/agistack-plugin.toml`、`backend/Cargo.toml`、`ui/package.json`、`Cargo.lock` 与 `origin/main` 一致，并新增独立 `.changesets/<unique-id>.json` 声明变更等级（`patch`/`minor`/`major`/`prerelease`/`graduate`）。
+   - `CI` 的 `pr-gate --pr-merge` 自动校验 changeset 合法性、禁止对已发布插件手工改版本、要求直接插件源码改动声明 changeset，并执行契约连续性审计（无签名密钥、不发包）。
+   - 已有手工预填版本号的旧分支迁移命令：
+     ```bash
+     git checkout origin/main -- plugins/<plugin-id>/agistack-plugin.toml plugins/<plugin-id>/backend/Cargo.toml plugins/<plugin-id>/ui/package.json Cargo.lock
+     # 新增 .changesets/<unique-id>.json 后本地校验：
+     node scripts/plugin-governance/cli.mjs pr-gate --base-ref origin/main
+     ```
+2. **统一 Release PR（唯一正式版本分配，计划与已发布状态严格分离）**：
+   - 基于最新绿色 `main` 运行 `plan` 生成计划（在 bootstrap 无历史摘要基线上必须显式传入 `--base-ref <ref>`、`--changed-files <list>` 或 Layer-2 payload 校验，缺变更影响证据时 fail-closed 阻断 `BLOCK_MISSING_CHANGE_IMPACT_EVIDENCE`，避免共享依赖修改被静默复用）；随后执行 `apply-plan --plan <file> --write` 事务式同步清单、`Cargo.lock`、归档已消费 changeset，并**仅写入 `market/release-plan.json`**；在真实签名发布并部署上线前，**绝不预修改 `market/release-state.json`** 或清空既有真实 `archive_sha256`/历史回执。
+   - `pr-gate --pr-merge` 与 `Plugin Market Index` 预检按 `HEAD^1:market/release-state.json` 及线上受信签名 `v2/index.json` + `.sig` 校验计划完整性、`content_digest`（在拼装生成 MCP 二进制前的干净检出树上）、版本一致性、计划/状态分离约束与 Client-First 门禁。
+3. **主线串行发布、未变复用与发布后账本刷新 PR**：
+   - 仅 `Plugin Market Index`（`main` 上）拥有官方插件发布归属；`plugin-release.yml` 硬拒绝绕过 `main` 抢发 `agistack.*` 官方插件。
+   - `plugin-programs.yml` 与 `plugin-market-index.yml` 共用同一份校验 `v2/index.json` + `v2/index.json.sig` 与 GitHub Releases 的 `publish-dispatch`：`INDEX_ONLY_REUSE_PUBLISHED` / `PLAN_ALREADY_FULFILLED_INDEX_ONLY`（`publish_targets = []`，不重打包、不覆写既有 Release，同时允许在不可变 GitHub Release 资产完好时仅修复索引）；`EXECUTE_RELEASE_PLAN` 仅打包签名尚未完成上线的计划项，并通过 Phase 1 `--same-payload-as` 全量验签后再执行 Phase 2 写入与原子双索引 Pages 部署。
+   - 发布上线后，通过独立**发布后账本刷新 PR**（仅更新 `market/release-state.json` 及可选移除已完成的 `market/release-plan.json`）执行 `init-release-state --v2-index ... --v2-sig ... --out market/release-state.json`：自动继承本次已完成计划中已发布包的 `content_digest`（不吞并发布后新合入开发 PR 的未发布源码改动），并原样保留未发布包的既有/空来源摘要与历史 `version_digests`；`pr-gate` 以 `ledger_refresh_pr` 路径校验已合入计划授权、未变包 `archive_sha256` 与历史来源摘要不可变，`Plugin Market Index` 预检则用真实 Ed25519 签名线上 `v2/index.json` 逐版本核对 `archive_sha256`/`version_digests`（含稳定版与预发布并存场景），未发布伪造摘要或错位版本均 fail-closed 阻断。
+4. **仅 `in-host` 插件后端改动的 L1 判定与 Host/Desktop 交付追踪**：
+   - `wasm_module` 插件打包进 `.agipkg` 的后端产物通过 `cargo build --lib --release --no-default-features --target wasm32-unknown-unknown` 编译。`scripts/plugin-governance/rust-wasm-reachability.mjs`、`rust-wasm-trust.mjs` 与 `rust-lexer.mjs` 在 `(baseRef, HEAD)` 双侧严格以 fail-closed 静态可达性分析识别仅归属 `#[cfg(...)] == false`（如 `#[cfg(feature = "in-host")]`）模块子树的 `.rs` 文件：任何语法/词法错误、未知 `cfg` 谓词、未知宏/属性/derive、`include!`、`#[path]` 越界或跨模块引用（如 `agistack.bot-acp/backend/src/policy.rs` 的 `#[path = "plugin/acp/cursor.rs"]`）、`build.rs`、孤立 `.rs` 文件、非 `.rs` 文件、局部导入或受信任命名空间遮蔽/重命名、或缺失 `baseRef` 均保守回退为全量 `backend/**` 影响，绝不放宽门禁或使用硬编码插件白名单。
+   - **已核证 Host-Only 交付待办登记**：
+     - **`#311` (`48affdaf4`) — Pre-dispatch local input `ToolRejected` classification**：修改 `crates/harness`、`crates/tools-builtin` 及 4 个插件后端的 6 个 `#[cfg(feature = "in-host")]` 专属文件（`agistack.memory-graph/backend/src/plugin.rs`、`agistack.orchestration/backend/src/{plugin,service}.rs`、`agistack.plan-todo/backend/src/{handlers,tools}.rs`、`agistack.tools-workspace/backend/src/plugin.rs`）。
+     - **独立标准打包实证**：Ubuntu `24.04 x86_64` 只读核验 Run `51875587632`（attempt 1，Job `160382660263`，`rustc 1.100.1`，checkout `d4b77841d0ac21470ec7036a8338ca34606d0868`，且 `d4b77841..8b256cdc` 对上述 4 包输入零变更）独立重建 4 个插件并与现行线上签名发布逐字节比对，结果 **`4/4 MATCH`**：
+       - `agistack.memory-graph@0.3.6`: `CHECKSUMS.sha256` = `896bea4e1a6d1ba9f68ebf4bfddfc5e04dcc13c0121d9eb9127f8d55d3e66e82`, `backend/plugin.wasm` = `170e7f2bd87d758f21a5e0e2313db279ee32e3d38175e14c757362ee292bdf0c`
+       - `agistack.orchestration@0.3.8`: `CHECKSUMS.sha256` = `8a0c0ddc8116649e03c0f2500aa64feb4f48da8af5e94ee549a4be158b72868c`, `backend/plugin.wasm` = `5262f5ad9ddcf1e8f1b16cb9f831c8025185d6bf2a82c311a57725939fcc0fec`
+       - `agistack.plan-todo@0.3.7`: `CHECKSUMS.sha256` = `769cfd1aeb9f755f6c482148182314df432a6c7bd92ef8196bf99eff71b8d477`, `backend/plugin.wasm` = `fb07e5b62bdfb9e82080f312e7f28cf1688e44fc87a2816176e328d610961646`
+       - `agistack.tools-workspace@0.3.5`: `CHECKSUMS.sha256` = `9a64388b4f60fc20c82b57519ca100099001eccfc466bd8855105dd9015514d6`, `backend/plugin.wasm` = `ae6d1c17d2de746c31d4dedd70d29f8a6562b36777edd092b41aeda1ade6efbc`
+     - **交付归属**：原市场意图文件 `.changesets/20261225-b1-tool-rejected-local-input.json`（SHA-256 `040eda33af29fedb1581314f613b9ca7fdd798a7f10fea1a13eeeb0625e05695`）据此退役，不触发 4 个市场 `.agipkg` 空升版；`#311` 变更随下一版 **Host / Desktop 发布**统一交付。
+
 ---
 
 ## 8. Stage 4 合成防御验收矩阵（规划）

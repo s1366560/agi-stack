@@ -16,7 +16,9 @@ use agistack_agent_runtime_contracts::TOPIC_TOOLS_CATALOG;
 use agistack_mcp::{McpError, McpManager, McpSecretStore, McpServerConfig, McpTransportConfig};
 use agistack_mcp_contracts::{
     AddMcpServerRequest, ConnectExecdRequest, McpCapabilitiesDto, McpServerSummaryDto,
+    RemoveMcpServerResponse,
 };
+mod automation;
 mod desktop_bridge;
 mod dispatch;
 mod pool;
@@ -162,16 +164,14 @@ fn parse_mcp_config_from_json(v: &Value, is_cloud: bool) -> Result<McpServerConf
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| (400, "stdio transport requires command".to_string()))?
                 .to_string();
-            let args = v
-                .get("args")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let args = match v.get("args") {
+                None => Vec::new(),
+                Some(value) => serde_json::from_value::<Vec<String>>(value.clone())
+                    .map_err(|_| (400, "stdio args must be an array of strings".to_owned()))?,
+            };
+            if command.contains('\0') || args.iter().any(|arg| arg.contains('\0')) {
+                return Err((400, "stdio command and args cannot contain NUL".into()));
+            }
             let env = v
                 .get("env")
                 .and_then(Value::as_object)
@@ -261,12 +261,14 @@ impl ZeroPrivilegePlugin for McpClientPlugin {
                     let h = h.clone();
                     async move {
                         let mut summaries = m.managed.server_summaries().await;
+                        let managed_count = summaries.len();
                         for peer in m.selected(&h) {
                             summaries.extend(peer.manager.server_summaries().await)
                         }
                         let list: Vec<McpServerSummaryDto> = summaries
                             .into_iter()
-                            .map(|(cfg, tool_count)| {
+                            .enumerate()
+                            .map(|(index, (cfg, tool_count))| {
                                 let transport = match cfg.transport {
                                     McpTransportConfig::Stdio { .. } => "stdio",
                                     McpTransportConfig::StreamableHttp { .. } => "http",
@@ -274,6 +276,7 @@ impl ZeroPrivilegePlugin for McpClientPlugin {
                                 }
                                 .to_string();
                                 McpServerSummaryDto {
+                                    sidecar: index >= managed_count,
                                     name: cfg.name,
                                     transport,
                                     enabled: cfg.enabled,
@@ -372,9 +375,14 @@ impl ZeroPrivilegePlugin for McpClientPlugin {
                         // An administrator can disconnect a live sidecar. Only
                         // remove the activation selected by this request. A
                         // retained task still owns its earlier client.
-                        let removed = if let Some(peer) =
-                            m.selected(&h).into_iter().find(|p| p.lease.name == name)
-                        {
+                        let peer = m.selected(&h).into_iter().find(|p| p.lease.name == name);
+                        // A temporary disconnect must never delete a saved replacement.
+                        if let Some(expected) = req.query.get("sidecar") {
+                            if expected.parse::<bool>().ok() != Some(peer.is_some()) {
+                                return PluginHttpResponse::error(409, "MCP server changed");
+                            }
+                        }
+                        let removed = if let Some(peer) = peer {
                             m.remove(&peer.lease, peer.activation)
                         } else {
                             match m.managed.try_disconnect_server(name).await {
@@ -387,7 +395,10 @@ impl ZeroPrivilegePlugin for McpClientPlugin {
                                 }
                             }
                         };
-                        PluginHttpResponse::ok_json(&json!({ "name": name, "removed": removed }))
+                        PluginHttpResponse::ok_json(&RemoveMcpServerResponse {
+                            name: name.to_owned(),
+                            removed,
+                        })
                     }
                 }),
             )?;
@@ -495,6 +506,14 @@ pub struct McpClientFactory {
 }
 
 impl McpClientFactory {
+    #[must_use]
+    pub fn with_device(mut self, device: Arc<agistack_automation_control::Device>) -> Self {
+        Arc::get_mut(&mut self.shared)
+            .expect("factory not published")
+            .automation = device;
+        self
+    }
+
     pub fn new(config_file: PathBuf) -> Self {
         Self {
             config_file,
@@ -503,12 +522,30 @@ impl McpClientFactory {
     }
 }
 
+pub fn legacy_service_manifest(_profile: &str, version: &str) -> Option<PluginManifestV2> {
+    if version != "0.3.5" {
+        return None;
+    }
+    let mut old = crate::manifest();
+    old.version = version.into();
+    old.permissions
+        .required
+        .retain(|cap| cap != "event:handle:mcp.server.automation");
+    old.events
+        .handles
+        .retain(|entry| entry.topic != "mcp.server.automation");
+    Some(old)
+}
+
 impl PluginFactory for McpClientFactory {
     fn manifest(&self) -> PluginManifestV2 {
         McpClientPlugin::build_manifest()
     }
     fn guest_contract(&self) -> PluginManifestV2 {
         crate::manifest()
+    }
+    fn legacy_guest_contract(&self, _profile: &str, version: &str) -> Option<PluginManifestV2> {
+        legacy_service_manifest(_profile, version)
     }
     fn build(&self) -> Arc<dyn ZeroPrivilegePlugin> {
         Arc::new(McpClientPlugin {
@@ -520,6 +557,48 @@ impl PluginFactory for McpClientFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_stdio_arguments_are_not_silently_dropped() {
+        for args in [json!(["a", 1]), json!("--not-an-array"), json!(["a\0b"])] {
+            let input = json!({"name":"local","command":"helper","args":args});
+            assert!(matches!(
+                parse_mcp_config_from_json(&input, false),
+                Err((400, _))
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_process_receives_each_argument_unmodified() {
+        let expected = json!(["--root", "/tmp/中文 \"My Project\"", "", "  literal  "]);
+        let script = r#"import json,sys
+for line in sys.stdin:
+    data = json.loads(line)
+    if "id" in data:
+        print(json.dumps({"jsonrpc":"2.0","id":data["id"],"result":sys.argv[1:]}),flush=True)"#;
+        let mut argv = vec![json!("-c"), json!(script)];
+        argv.extend(expected.as_array().unwrap().iter().cloned());
+        let input = json!({"name":"local","command":"python3","args":argv});
+        let McpTransportConfig::Stdio {
+            command, args, env, ..
+        } = parse_mcp_config_from_json(&input, false).unwrap().transport
+        else {
+            panic!()
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let client =
+                    agistack_mcp::StdioMcpClient::connect(&command, &args, &env, None, 5000)
+                        .await
+                        .unwrap();
+                assert_eq!(client.request("echo", json!({})).await.unwrap(), expected);
+            });
+    }
 
     #[test]
     fn cloud_registration_rejects_both_explicit_and_default_stdio() {

@@ -14,6 +14,9 @@ projections = []
 host_api = "^0.2.0"
 platforms = ["*"]
 
+[compatibility.service_contracts]
+mcp = "^1.0.0"
+
 [runtime]
 kind = "wasm_module"
 parallel = true
@@ -29,6 +32,7 @@ required = [
     "event:intercept:tools.catalog",
     "event:handle:mcp.server.connect",
     "event:handle:mcp.server.status",
+    "event:handle:mcp.server.automation",
     "event:handle:tools.invoke.mcp__*",
     "event:handle:mcp.server.disconnect",
     "event:handle:tools.invoke.bot_mcp",
@@ -89,6 +93,10 @@ description = "Disconnect an MCP server on plugin unload"
 [[events.handles]]
 topic = "tools.invoke.bot_mcp"
 description = "Handle authorized Bot requests"
+
+[[events.handles]]
+topic = "mcp.server.automation"
+description = "Authorize and fence automation on a leased target"
 
 [[events.handles]]
 topic = "mcp.server.status"

@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { cleanup, fireEvent, screen } from '@testing-library/react';
+import { cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ChatWorkbench } from '@/integration/views';
@@ -181,6 +181,16 @@ describe('Agent network failure recovery', () => {
 
   it('preserves the composer draft through settings and manual retry', async () => {
     useSessionStore.getState().setActiveSession('active');
+    useSessionStore.getState().setSessionSummaries([{
+      session_id:'active', agent_preset:null, title:null, parent_session_id:null, workspace_root:null,
+      pinned:false, archived:false, created_at_ms:10, updated_at_ms:20,
+    }]);
+    const requests: {path:string; body:unknown}[]=[];
+    vi.spyOn(globalThis,'fetch').mockImplementation(async (url,init)=>{
+      const body=JSON.parse(String(init?.body));
+      requests.push({path:String(url),body});
+      return Response.json({session_id:'active',operation_id:body.operation_id,status:'running'});
+    });
     for (const event of [start, input, attempt, end]) stream(event);
     const onSend = vi.fn();
     const onOpenModelsSettings = vi.fn();
@@ -197,7 +207,10 @@ describe('Agent network failure recovery', () => {
     expect(onOpenModelsSettings).toHaveBeenCalledWith(networkError);
     expect(onSend).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    expect(onSend).toHaveBeenCalledExactlyOnceWith('Question', ['img-id']);
+    await waitFor(()=>expect(requests).toHaveLength(1));
+    expect(requests[0].path).toContain('/sessions/active/follow-up?created=10&turn=1&intent=retry');
+    expect(requests[0].body).toMatchObject({message:'Question',attachment_ids:['img-id']});
+    expect(onSend).not.toHaveBeenCalled();
     expect(draft).toHaveValue('Unsent question');
   });
 

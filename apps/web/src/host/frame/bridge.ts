@@ -1,10 +1,11 @@
+import { draftAccess } from '../draftAccess';
 import type { PluginUiSdk, PluginNotice } from '@agistack/plugin-ui-sdk';
 import { parsePluginNotice } from '../notifications/noticeSchema';
 import { pendingViewClient } from '../notifications/pending';
 import { maxRecords } from '../notifications/pendingSource';
 import { validateEventTopicPattern } from '@/services/hostEventStream';
 import { skillsFrame } from './skillsPage';
-import { invalidateSelectors } from './editorChannel';
+import { invalidateSelectors, watchChatBindings, invalidateChatBinding } from './editorChannel';
 import { frameError, frameRoutes } from './frameRoutes';
 import { agentTransport } from './agentTransport';
 import { frameGestures } from './gesture';
@@ -49,6 +50,8 @@ export function connectFrame({sdk, surface, name, channel, endpoint, props, fail
   const skills = skillsFrame(sdk,surface,name,signal);
   const transport = channel === 'agent' && surface === 'views' && name === 'chat' &&
     sdk.pluginId === 'agistack.agent-runtime' ? agentTransport(sdk,signal,send,gesture) : undefined;
+  if (transport) watchChatBindings(signal, method => send({type:'channel', data:{method, args:[]}}));
+  const permissionEditor = surface==='settings' && sdk.pluginId==='agistack.agent-runtime';
   const route = frameRoutes(skills ? {...sdk,routes:skills.routes} : sdk,signal);
   const notices = new Map<string,string>();
   let focusGrant:{token:unknown;until:number} | undefined;
@@ -107,9 +110,18 @@ export function connectFrame({sdk, surface, name, channel, endpoint, props, fail
     notices.set(notice.id,id);
     sdk.ui.publishNotice?.({...notice,id});
   }
+  const forms = sdk.auth ? draftAccess(sdk) : undefined;
   async function dispatch(method:string, args:unknown[]) {
     const [a,b,c] = args;
     switch (method) {
+      case 'formDraft': {
+        if (!forms || typeof b !== 'string' || signal.aborted) throw Error();
+        const port = forms.open(b);
+        if (a === 'load') return port.load();
+        if (a === 'save' && typeof c === 'string') return port.saveDraft(c, args[3] as import('@agistack/plugin-ui-sdk').DraftEdit,args[4] as string|undefined);
+        if (a === 'clear' && typeof c === 'string') return port.clearDraft?.(c);
+        break;
+      }
       case 'failed': return fail();
       case 'agentTransport': if (transport) return transport(args); break;
       case 'channel': if (channel && endpoint) return endpoint(a,b,!!gesture?.()); break;
@@ -128,7 +140,13 @@ export function connectFrame({sdk, surface, name, channel, endpoint, props, fail
             record(host) && typeof host.onOpenSettings === 'function') return host.onOpenSettings(a);
         break;
       }
-      case 'indicator': case 'recovery': case 'modal': case 'changes': case 'pickWorkspace': case 'copyDiagnostic':
+      case 'indicator':
+        if (surface === 'views' && sdk.execution) {
+          if (typeof props().pageServices === 'function') return invoke('pageServices',method,args,!!gesture?.(),signal);
+          if (typeof props().publishIndicator === 'function') return invoke('publishIndicator',a,b);
+        }
+        break;
+      case 'recovery': case 'modal': case 'changes': case 'pickWorkspace': case 'copyDiagnostic':
         if (surface === 'views' && sdk.execution) return invoke('pageServices',method,args,!!gesture?.(),signal);
         break;
       case 'ready': return ready?.();
@@ -227,7 +245,10 @@ export function connectFrame({sdk, surface, name, channel, endpoint, props, fail
         break;
       case 'get': return sdk.settings.get();
       case 'update': if (record(a)) return sdk.settings.update(a); break;
-      case 'save': if (a === sdk.pluginId && record(b)) return invoke('onSave',a,b); break;
+      case 'save':
+        if (a !== sdk.pluginId || !record(b)) break;
+        try { return await invoke('onSave',a,b); }
+        finally { if (permissionEditor) invalidateChatBinding('permissionsChanged'); }
       case 'patch': if (record(a)) return invoke('onPatch',a); break;
       case 'reload': return invoke('onReloadConfig');
       case 'event': if (record(b)) return sdk.events.publish(eventName(a),b); break;
@@ -256,7 +277,16 @@ export function connectFrame({sdk, surface, name, channel, endpoint, props, fail
         break;
       case 'blob': case 'pagination':
       case 'stream': case 'eventSource': case 'next': case 'stop':
-      case 'fetch': case 'cancel': return route(method,args);
+      case 'fetch': case 'cancel': {
+        const response=route(method,args);
+        if (method==='fetch') {
+          if (popup && c==='POST') return response.finally(()=>invalidateChatBinding('modelChanged'));
+          if (permissionEditor && b==='/permissions' && c==='PUT') {
+            return response.finally(()=>invalidateChatBinding('permissionsChanged'));
+          }
+        }
+        return response;
+      }
     }
     throw Error('Unsupported frame request');
   }

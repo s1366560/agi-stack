@@ -206,18 +206,18 @@ impl PluginManager {
 
     /// Use the retained files even when the market is offline. The review
     /// expires on either a profile change or a change of the selected release.
-    pub fn rollback_review(&self, id: &str, release: u64) -> Result<Option<Review>, String> {
+    pub fn rollback_review(&self, id: &str, release: u64) -> Result<Review, String> {
         crate::task_queue::package_step(|| {
             let previous = self.rollback_target(id, release)?;
             let pkg = self.open_artifact(id, &previous)?;
-            let review = self.review_at(
+            // Even an unchanged grant set needs a target version and a pinned preview.
+            self.review_at(
                 &pkg.manifest,
                 previous.package_trust.as_ref().ok_or(TRUST)?,
                 pkg.package_binding.as_deref().ok_or(STALE)?,
                 self.patch_revision()?,
                 Some(release),
-            )?;
-            Ok(review.requires_consent().then_some(review))
+            )
         })
     }
 
@@ -228,7 +228,7 @@ impl PluginManager {
         review: Review,
     ) -> Result<PluginTaskSnapshot, String> {
         let revision = self.patch_revision()?;
-        if self.rollback_review(id, release)?.as_ref() != Some(&review) {
+        if self.rollback_review(id, release)? != review {
             return Err(STALE.into());
         }
         self.queue_rollback(

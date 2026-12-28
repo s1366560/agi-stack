@@ -237,11 +237,13 @@ impl ToolHost for DynamicCompositeToolHost {
 
     async fn call(&self, tool: &str, input_json: &str) -> CoreResult<String> {
         self.upgrade.check()?;
+        crate::runtime::turn_quota::ensure_current_turn_active(None).await?;
         self.current().call(tool, input_json).await
     }
 
     async fn call_with_content(&self, tool: &str, input_json: &str) -> CoreResult<ToolResult> {
         self.upgrade.check()?;
+        crate::runtime::turn_quota::ensure_current_turn_active(None).await?;
         self.current().call_with_content(tool, input_json).await
     }
 
@@ -252,6 +254,7 @@ impl ToolHost for DynamicCompositeToolHost {
         input_json: &str,
     ) -> CoreResult<ToolResult> {
         self.upgrade.check()?;
+        crate::runtime::turn_quota::ensure_current_turn_active(None).await?;
         self.current()
             .call_with_context(call_id, tool, input_json)
             .await
@@ -265,6 +268,7 @@ impl ToolHost for DynamicCompositeToolHost {
         cancel: Option<&LoopCancellation>,
     ) -> CoreResult<ToolResult> {
         self.upgrade.check()?;
+        crate::runtime::turn_quota::ensure_current_turn_active(cancel).await?;
         self.current()
             .call_with_cancel(call_id, tool, input_json, cancel)
             .await
@@ -281,7 +285,7 @@ pub(crate) struct DynamicEventBusToolStepProvider {
     pub workspace_snapshot: Option<String>,
     pub workspace_binding: Option<Arc<SessionWorkspaceBinding>>,
     pub can_spawn_subagents: bool,
-    pub allowed_patterns: Vec<String>,
+    pub allowed_patterns: Option<Vec<String>>,
     pub concurrency_safe_tools: Vec<String>,
     pub event_bus: Option<HostEventBus>,
     pub persistence: Arc<dyn SessionPersistencePort>,
@@ -309,7 +313,7 @@ impl DynamicEventBusToolStepProvider {
             session.clone(),
             Arc::clone(&self.pipeline),
         )
-        .with_allowed_patterns(self.allowed_patterns.clone());
+        .with_turn_tools(self.allowed_patterns.clone());
         let mut safe_names = self.concurrency_safe_tools.clone();
 
         let mut event_host_arc = None;
@@ -604,6 +608,7 @@ impl LoopHookPort for BroadcastLoopHook {
         turn: u32,
         step: u32,
     ) -> CoreResult<()> {
+        crate::runtime::turn_quota::ensure_current_turn_active(None).await?;
         self.host_slot
             .current()
             .update_session_snapshot(session.clone());
@@ -644,6 +649,9 @@ impl LoopHookPort for BroadcastLoopHook {
         _turn: u32,
         _step: u32,
     ) -> CoreResult<()> {
+        // Post-tool cleanup also runs on the `aborted_mid_tools` cancellation path before
+        // `StepEnd` / `TurnEnd(Aborted)`. Quota admission remains enforced at `run_locked_turn`,
+        // `await_with_parent_yield`, `DynamicCompositeToolHost::call*`, and `on_before_model`.
         let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
         for (parent_call_id, records) in self.host_slot.current().drain_ptc_records() {
             record_ptc_dispatches(session, &parent_call_id, &records, now_ms, "harness-v2")?;

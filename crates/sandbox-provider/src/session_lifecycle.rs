@@ -36,6 +36,7 @@ impl SessionSandboxManager {
         tenant_id: &str,
         sandbox_id: &str,
     ) -> SandboxProviderResult<()> {
+        let _mode_guard = self.mode_transition_lock.read().await;
         let lease = self.find_lease_by_sandbox_id(tenant_id, sandbox_id)?;
         let key = (lease.tenant_id, lease.session_id);
         let lock = self.session_lock(&key).await;
@@ -48,14 +49,13 @@ impl SessionSandboxManager {
             .filter(|cur| cur.sandbox_id == sandbox_id)
             .ok_or_else(|| SandboxProviderError::NotFound(sandbox_id.to_string()))?;
         let provider = self.resolve_provider(Some(&current.provider_id))?;
-        provider.pause_sandbox(sandbox_id).await?;
-        if let Ok(mut leases) = self.leases.write() {
-            if let Some(entry) = leases.get_mut(&key) {
-                if entry.sandbox_id == sandbox_id {
-                    entry.state = SandboxState::Paused;
-                }
+        if let Err(err) = provider.pause_sandbox(sandbox_id).await {
+            if matches!(err, SandboxProviderError::NotFound(_)) {
+                self.sync_lease_state(&key, sandbox_id, SandboxState::Unknown);
             }
+            return Err(err);
         }
+        self.sync_lease_state(&key, sandbox_id, SandboxState::Paused);
         Ok(())
     }
 
@@ -64,6 +64,7 @@ impl SessionSandboxManager {
         tenant_id: &str,
         sandbox_id: &str,
     ) -> SandboxProviderResult<SessionSandboxLease> {
+        let _mode_guard = self.mode_transition_lock.read().await;
         let lease = self.find_lease_by_sandbox_id(tenant_id, sandbox_id)?;
         let key = (lease.tenant_id, lease.session_id);
         let lock = self.session_lock(&key).await;
@@ -73,23 +74,67 @@ impl SessionSandboxManager {
             .read()
             .ok()
             .and_then(|g| g.get(&key).cloned())
-            .filter(|cur| cur.sandbox_id == sandbox_id)
+            .filter(|cur| cur.sandbox_id == sandbox_id && cur.tenant_id == tenant_id)
             .ok_or_else(|| SandboxProviderError::NotFound(sandbox_id.to_string()))?;
         let provider = self.resolve_provider(Some(&current.provider_id))?;
         self.enforce_provider_durability(&provider)?;
-        if self.persistence_mode() == WorkspacePersistenceMode::DurableVolume {
-            let mounts = self.session_volume_mounts(&current.tenant_id, &current.session_id);
-            let live = provider
-                .get_sandbox(sandbox_id)
-                .await?
-                .ok_or_else(|| SandboxProviderError::NotFound(sandbox_id.to_string()))?;
-            if mounts.is_empty() || !Self::instance_matches_durable_mounts(&live, &mounts) {
+
+        let is_durable = self.persistence_mode() == WorkspacePersistenceMode::DurableVolume;
+        let mounts = if is_durable {
+            if self.has_pending_durable_create(&current.tenant_id, &current.session_id) {
+                return Err(SandboxProviderError::Conflict(format!(
+                    "WORKSPACE_RECONCILING: cannot resume sandbox '{sandbox_id}' while a durable create intent is unresolved"
+                )));
+            }
+            let bound = self.session_volume_mounts(&current.tenant_id, &current.session_id);
+            if bound.is_empty() {
+                return Err(SandboxProviderError::DurabilityViolation(format!(
+                    "paused sandbox '{sandbox_id}' has no DurableVolume bindings for session ({}, {})",
+                    current.tenant_id, current.session_id
+                )));
+            }
+            bound
+        } else {
+            Vec::new()
+        };
+
+        let live = match provider.get_sandbox(sandbox_id).await? {
+            Some(inst) => inst,
+            None => {
+                self.sync_lease_state(&key, sandbox_id, SandboxState::Unknown);
+                return Err(SandboxProviderError::NotFound(sandbox_id.to_string()));
+            }
+        };
+        if live.tenant_id != current.tenant_id
+            || (!live.session_id.is_empty() && live.session_id != current.session_id)
+        {
+            return Err(SandboxProviderError::DurabilityViolation(format!(
+                "sandbox '{sandbox_id}' remote tenant/session identity does not match authorized session ({}, {})",
+                current.tenant_id, current.session_id
+            )));
+        }
+        if is_durable {
+            if !Self::instance_matches_durable_mounts(&live, &mounts) {
                 return Err(SandboxProviderError::DurabilityViolation(format!(
                     "paused sandbox '{sandbox_id}' mounts do not satisfy DurableVolume bindings for session ({}, {})",
                     current.tenant_id, current.session_id
                 )));
             }
+            if !self.session_owns_writable_mounts(&key, &live.volume_mounts) {
+                return Err(SandboxProviderError::Conflict(format!(
+                    "WORKSPACE_LEASE_HELD: session ({}, {}) does not hold writer ownership for paused sandbox '{sandbox_id}' writable mounts",
+                    current.tenant_id, current.session_id
+                )));
+            }
         }
+        if live.state != SandboxState::Paused {
+            self.sync_lease_state(&key, sandbox_id, live.state);
+            return Err(SandboxProviderError::Conflict(format!(
+                "cannot resume sandbox '{sandbox_id}' in state {:?}; expected Paused",
+                live.state
+            )));
+        }
+
         let resumed = provider.resume_sandbox(sandbox_id).await?;
         let updated = SessionSandboxLease::from(&resumed);
         if let Ok(mut leases) = self.leases.write() {
@@ -103,6 +148,7 @@ impl SessionSandboxManager {
         tenant_id: &str,
         sandbox_id: &str,
     ) -> SandboxProviderResult<()> {
+        let _mode_guard = self.mode_transition_lock.read().await;
         let lease = self.find_lease_by_sandbox_id(tenant_id, sandbox_id)?;
         let key = (lease.tenant_id, lease.session_id);
         let lock = self.session_lock(&key).await;
@@ -145,6 +191,7 @@ impl SessionSandboxManager {
 
     /// Destroy all active per-session sandboxes cleanly during plugin unload/shutdown.
     pub async fn destroy_all_sandboxes(&self) -> usize {
+        let _mode_guard = self.mode_transition_lock.read().await;
         if self.persistence_mode() == WorkspacePersistenceMode::DurableVolume {
             let candidates: Vec<SessionSandboxLease> = self
                 .leases
@@ -258,6 +305,7 @@ impl SessionSandboxManager {
     /// Drain local in-memory leases and locks during graceful Pod shutdown without destroying
     /// remote persistent MicroVMs or external Volumes (RFC 0002 section 5.1 SIGTERM pre-drain).
     pub async fn detach_local_leases_only(&self) -> Vec<SessionSandboxLease> {
+        let _mode_guard = self.mode_transition_lock.read().await;
         let drained = self
             .leases
             .write()
@@ -293,6 +341,7 @@ impl SessionSandboxManager {
 
         let mut reaped = 0;
         for lease in candidates {
+            let _mode_guard = self.mode_transition_lock.read().await;
             let key = (lease.tenant_id.clone(), lease.session_id.clone());
             let lock = self.session_lock(&key).await;
             let _guard = lock.lock().await;
@@ -367,8 +416,11 @@ impl SessionSandboxManager {
         tenant_id: &str,
         effective_session: Option<String>,
         req: SandboxExecRequest,
-        cfg: &SessionSandboxConfig,
+        _initial_cfg: &SessionSandboxConfig,
     ) -> SandboxProviderResult<SandboxExecResult> {
+        let _mode_guard = self.mode_transition_lock.read().await;
+        let cfg = self.config();
+        let cfg = &cfg;
         if self.persistence_mode() == WorkspacePersistenceMode::DurableVolume {
             return Err(SandboxProviderError::DurabilityViolation(
                 "ephemeral execution (anonymous session or SandboxLifecycleMode::Ephemeral) is forbidden under DurableVolume mode to enforce single-writer workspace fencing".into(),

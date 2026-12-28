@@ -79,6 +79,10 @@ async fn replace_with_workspace(
                 "provider",
                 topic,
                 Arc::new(move |event| {
+                    if event.topic == "mcp.server.connect" && event.payload["config"]["args"] == json!(["--language","typescript"]) {
+                        return Box::pin(async { Ok(json!({"connected":false,"tool_count":0,"error":"no_tools",
+                            "program_status":{"language":"typescript","executable":"typescript-language-server","state":"missing_program"}})) });
+                    }
                     let reply = if event.topic != "mcp.server.connect" {
                         Reply::Ready
                     } else if event.payload["replacing"] == true {
@@ -220,6 +224,26 @@ async fn replace_with_workspace(
             }
         );
     }
+    if expected && changes["args_from_settings"].is_array() {
+        kernel
+            .context()
+            .settings()
+            .update(&format!("plugin:{ID}"), json!({"language":"typescript"}))
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let observed = status(&kernel).await;
+                if observed["program_status"]["state"] == "missing_program" {
+                    assert_eq!(observed["connected"], false);
+                    assert_eq!(observed["program_status"]["language"], "typescript");
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
     kernel.dispose().await;
 }
 
@@ -260,4 +284,16 @@ async fn empty_catalog_can_only_remain_offline_for_the_same_workspace_snapshot()
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn workspace_settings_reconnect_and_report_an_unavailable_selected_program() {
+    replace_with_workspace(
+        Reply::Ready,
+        Reply::Ready,
+        json!({"args_from_settings":[{"flag":"--language","setting":"language"}]}),
+        Some(("/one", 1)),
+        true,
+    )
+    .await;
 }

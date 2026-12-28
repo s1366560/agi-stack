@@ -407,6 +407,23 @@ impl PluginsSpec {
                     .into(),
             );
         }
+        if self.seed_image.is_some() || self.seed_volume_claim_name.is_some() {
+            let source = if self.seed_image.is_some() {
+                "seedImage"
+            } else {
+                "seedVolumeClaimName"
+            };
+            let conflicts: Vec<_> = [
+                (self.disable_external_plugins, "disableExternalPlugins"),
+                (self.skip_default_plugins, "skipDefaultPlugins"),
+            ]
+            .into_iter()
+            .filter_map(|(enabled, name)| enabled.then_some(name))
+            .collect();
+            if !conflicts.is_empty() {
+                return Err(format!("spec.plugins.{source} is ignored when {} is enabled. For offline installation set both plugin flags to false and keep networkPolicy.egressMode set to DenyAllExceptExtra. To skip installation remove {source}.",conflicts.join(" or ")));
+            }
+        }
         if let Some(ref img) = self.seed_image {
             if img.trim().is_empty() {
                 return Err("spec.plugins.seedImage must be non-empty when set".into());

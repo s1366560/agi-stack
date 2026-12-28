@@ -18,11 +18,19 @@ function gate() {
   return { pending, release };
 }
 
-function start({ workspace = false, empty = false, failFirst = false } = {}) {
+function start({ workspace = false, empty = false, failFirst = false, initialModel = 'ready' } = {}) {
+  let model = initialModel, capacity: number|null=32000, contextTokens=8000;
+  const openSettings=vi.fn();
   const catalog = gate(), history = gate();
   let attempts = 0;
   const client = testSdk('agent-runtime');
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path==='/presets?view=model') {
+      if (model==='offline') throw new Error('offline');
+      const echo=model==='echo';
+      return {provider:echo?'local':'provider',model,llm_intelligence:!echo,context_limit:echo?null:capacity};
+    }
+    if (path==='/sessions/saved?view=context') return contextTokens;
     if (path === '/sessions') {
       if (init?.method === 'POST') return { session_id: 'created' };
       await catalog.pending;
@@ -66,13 +74,17 @@ function start({ workspace = false, empty = false, failFirst = false } = {}) {
     const runtime = useAgentRuntime();
     return <>
       <button onClick={() => void runtime.handleNewSession()}>New local draft</button>
-      <ChatWorkbench sdk={sdk} onSend={send} onSteer={vi.fn()} onCancel={vi.fn()} onFork={vi.fn()} />
+      <ChatWorkbench sdk={sdk} onOpenModelsSettings={openSettings} onSend={send} onSteer={vi.fn()} onCancel={vi.fn()} onFork={vi.fn()} />
     </>;
   }
   render(<AgentPortsProvider value={ports}>
     <AgentRuntimeProvider sdk={sdk} hostRuntime={host}><Chat /></AgentRuntimeProvider>
   </AgentPortsProvider>);
-  return { catalog, history, send };
+  return { catalog, history, send, openSettings, fetch,
+    binding(next:string,limit:number|null=32000) {model=next;capacity=limit;},
+    context(n:number) {contextTokens=n;},
+    focus() { fireEvent(window,new Event('focus')); },
+  };
 }
 
 it.each([false, true])('waits for a session owner before accepting the first input (workspace %s)', async workspace => {
@@ -131,4 +143,73 @@ it('never moves unbound input into a conversation discovered on retry', async ()
   await act(async () => history.release());
   expect(screen.getByRole('textbox')).toHaveValue('');
   expect(send).not.toHaveBeenCalled();
+});
+
+it('keeps user text and files while explicitly previewing echo and configuring a model',async()=>{
+  const runner=start({workspace:true,initialModel:'echo'});
+  fireEvent.click(screen.getByText('New local draft'));
+  const editor=await screen.findByRole('textbox');
+  await act(async()=>runner.catalog.release());
+  expect(await screen.findByText(/cannot run tasks/i)).toBeVisible();
+  fireEvent.change(editor,{target:{value:'show my files'}});
+  fireEvent.change(document.querySelector('input[type=file]')!,{target:{files:[new File(['secret'],'draft.txt')]}});
+  expect(await screen.findByText('draft.txt')).toBeVisible();
+  expect(document.querySelector('.composer-send-btn')).toBeDisabled();
+  fireEvent.keyDown(editor,{key:'Enter'});
+  fireEvent.click(screen.getByRole('button',{name:/try echo/i}));
+  const result=await screen.findByTestId('echo-preview');
+  expect(result.textContent).toBe('show my files');
+  fireEvent.change(editor,{target:{value:'new question'}});
+  expect(screen.queryByTestId('echo-preview')).toBeNull();
+  fireEvent.change(editor,{target:{value:'show my files'}});
+  expect(screen.queryByTestId('echo-preview')).toBeNull();
+  expect(screen.queryByText('Completed')).not.toBeInTheDocument();
+  expect(runner.fetch.mock.calls.every(([path,init])=>!path.includes('show my files') && !init?.body)).toBe(true);
+  fireEvent.click(screen.getByRole('button',{name:'Configure model'}));
+  expect(runner.openSettings).toHaveBeenCalledOnce();
+  runner.binding('ready');
+  runner.focus();
+  await waitFor(()=>expect(document.querySelector('.composer-send-btn')).toBeEnabled());
+  expect(editor).toHaveValue('show my files');
+  expect(screen.getByText('draft.txt')).toBeVisible();
+  expect(screen.queryByTestId('echo-preview')).toBeNull();
+  expect(runner.send).not.toHaveBeenCalled();
+});
+
+it.each(['echo','offline','another'])('holds a draft if the binding changes to %s at submit',async next=>{
+  const runner=start();
+  await act(async()=>{runner.catalog.release();runner.history.release();});
+  const editor=await screen.findByRole('textbox');
+  fireEvent.change(editor,{target:{value:'keep me'}});
+  runner.binding(next);
+  await act(async()=>fireEvent.click(document.querySelector('.composer-send-btn')!));
+  expect(runner.send).not.toHaveBeenCalled();
+  expect(editor).toHaveValue('keep me');
+});
+
+it('compares the current surface with the selected window, independent of cumulative usage',async()=>{
+  const runner=start();
+  await act(async()=>{runner.catalog.release();runner.history.release();});
+  const store = useSessionStore.getState();
+  const refresh=(count:number)=>act(()=>store.hydrateSession('saved',[],{
+    ...useSessionStore.getState().snapshotsBySession.saved!, event_count:count,active_surface_count:2,
+    current_turn:1,last_turn_end_reason:'completed',
+    total_usage:{prompt_tokens:30000,completion_tokens:10000,cached_tokens:0,cache_write_tokens:0}
+  }));
+  refresh(5);
+  fireEvent.click(await screen.findByRole('button',{name:/Context usage/}));
+  expect(await screen.findByRole('progressbar')).toHaveAttribute('aria-valuenow','25');
+  expect(screen.getByTestId('context-meter-count')).toHaveTextContent('8.0k / 32.0k');
+  runner.binding('larger',128000);
+  runner.focus();
+  await waitFor(()=>expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow','6'));
+  runner.context(4000);
+  refresh(8);
+  await waitFor(()=>expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow','3'));
+  expect(screen.getByText('40000')).toBeVisible();
+  runner.binding('unlisted',null);
+  runner.focus();
+  await waitFor(()=>expect(screen.queryByRole('progressbar')).toBeNull());
+  expect(screen.getByTestId('context-meter-count')).toHaveTextContent('4.0k');
+  expect(screen.getByText('40000')).toBeVisible();
 });

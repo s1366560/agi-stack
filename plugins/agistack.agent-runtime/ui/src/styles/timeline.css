@@ -309,6 +309,9 @@
   align-items: center;
   gap: 6px;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   min-height: 26px;
   padding: 2px 4px;
   border: none;
@@ -384,8 +387,22 @@
 
 .disclosure-title {
   font-weight: 500;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   color: var(--text-secondary);
+}
+
+.disclosure-title .text-shimmer {
+  display: block;
+  max-width: 100%;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .disclosure-header:hover .disclosure-title,

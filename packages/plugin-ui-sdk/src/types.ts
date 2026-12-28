@@ -55,6 +55,7 @@ export interface PluginSlotProps<P = Record<string, unknown>> {
  * strictly through the Host Event Bus.
  */
 export interface PluginUiSdk {
+  readonly drafts?: import('./localDraft').DraftAccess;
   /** Opaque execution identity for local state. Never a credential. */
   readonly execution?: Readonly<{ id: string; generation: string }>;
   readonly rightbar?: import('./rightbar').RightbarNavigation;

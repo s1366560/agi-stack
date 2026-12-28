@@ -71,11 +71,19 @@ export function Conversation({
   const visible = useMemo(() => {
     const received = new Set<string>();
     const approvals = new Map<string, number>();
+    const cancelledTasks = new Set<string>();
     for (const e of timeline.messages) {
       if (e.type === 'task.approval_required' && inChat(e)) approvals.set(e.task_id, e.seq);
+      if (e.type === 'task.cancelled') cancelledTasks.add(e.task_id);
     }
     return timeline.messages.filter(event => {
       if (event.type === 'task.accepted') return false;
+      if (event.type === 'task.cancel') {
+        const task = byId.get(event.task_id);
+        if (cancelledTasks.has(event.task_id) || (task && task.state !== 'cancelling')) {
+          return false;
+        }
+      }
       if (legacyCheckpointNotice(event) && !byId.get(event.task_id)?.budget_block) return false;
       if (event.type === 'task.approval_required') {
         const task = byId.get(event.task_id);
@@ -103,8 +111,8 @@ export function Conversation({
   const [goalPending, setGoalPending] = useState(false);
   const [commandHint, setCommandHint] = useState('');
   const [caret, setCaret] = useState(() => draft.text.length);
-  const draftTextRef = useRef(draft.text);
-  draftTextRef.current = draft.text;
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
   const composerKeyRef = useRef<(event: KeyboardEvent<HTMLTextAreaElement>) => boolean>(() => false);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -134,10 +142,15 @@ export function Conversation({
     (t.state === 'waiting_input' && (t.blocked_tool || t.workspace_choices?.length) && !lastResponse.has(t.task_id))));
   const runningTasks = useMemo(
     () => tasks.filter(t =>
-      !t.control && isActive(t) && !['waiting_approval', 'waiting_input', 'unknown', 'cancelling'].includes(t.state),
+      !t.control && isActive(t) && !['waiting_approval', 'waiting_input', 'unknown'].includes(t.state),
     ),
     [tasks],
   );
+  const stoppableTasks = useMemo(
+    () => runningTasks.filter(t => t.state !== 'cancelling'),
+    [runningTasks],
+  );
+  const allCancelling = runningTasks.length > 0 && stoppableTasks.length === 0;
   const mentionTargets = useMemo(() => {
     if (!room) return authorized;
     const roomMembers = data.bots.filter(b => !b.archived && !b.disabled && room.members.includes(b.id));
@@ -182,7 +195,7 @@ export function Conversation({
         await client.newPart(conversation, targetArg);
       }
       if (!mountedRef.current) return;
-      if (clearDraftOnSuccess) {
+      if (clearDraftOnSuccess && draftRef.current === draft) {
         setDraft({ text: '' });
         setCaret(0);
       }
@@ -195,13 +208,12 @@ export function Conversation({
 
   async function runGoalCommand(goalArgs: string, clearDraftOnSuccess: boolean) {
     if (goalPending) return;
-    const submittedText = draftTextRef.current;
     setGoalPending(true);
     setCommandHint('');
     try {
       const outcome = await onGoalCommand?.(goalArgs);
       if (!mountedRef.current || outcome === false) return;
-      if (clearDraftOnSuccess && draftTextRef.current === submittedText) {
+      if (clearDraftOnSuccess && draftRef.current === draft) {
         setDraft({ text: '' });
         setCaret(0);
       }
@@ -321,16 +333,16 @@ export function Conversation({
   }
 
   async function handleStopLive() {
-    if (stopping || runningTasks.length === 0) return;
+    if (stopping || stoppableTasks.length === 0) return;
     setStopping(true);
     try {
       if (room) {
         client.setError('');
         await client.stopRoom(room.id);
       } else {
-        const runningIds = new Set(runningTasks.map(t => t.task_id));
-        const targets = runningTasks.filter(t => !t.parent_task_id || !runningIds.has(t.parent_task_id));
-        const toCancel = targets.length > 0 ? targets : runningTasks;
+        const runningIds = new Set(stoppableTasks.map(t => t.task_id));
+        const targets = stoppableTasks.filter(t => !t.parent_task_id || !runningIds.has(t.parent_task_id));
+        const toCancel = targets.length > 0 ? targets : stoppableTasks;
         await Promise.all(
           toCancel.map(t =>
             client.control({ action: 'cancel', task_id: t.task_id, expected_revision: t.revision }),
@@ -340,7 +352,7 @@ export function Conversation({
     } catch (e) {
       client.setError(errorText(e, client.getLocale()));
     } finally {
-      setStopping(false);
+      if (mountedRef.current) setStopping(false);
     }
   }
 
@@ -394,7 +406,7 @@ export function Conversation({
             runningTasks={runningTasks}
             bots={data.bots}
             room={room}
-            stopping={stopping}
+            stopping={stopping || allCancelling}
             onStop={() => void handleStopLive()}
           />
         </div>
@@ -478,6 +490,10 @@ export function Conversation({
         <span className="bot-cut" title={draft.remember}>{bt('bot.conversation.rememberOnSend')} · {draft.remember}</span>
         <button className="btn ghost icon-only sm" aria-label={bt('bot.conversation.removeMemorySelection')}
           onClick={() => setDraft({ remember: undefined })}><X size={14} /></button>
+      </div>}
+      {outbox.draftSaveFailed && <div className="bot-banner" role="alert">
+        <CircleAlert size={16} />
+        <span>{bt('bot.error.draftUnsaved')}</span>
       </div>}
       {privateMention && <div className="bot-banner" role="alert">
         <CircleAlert size={16} />

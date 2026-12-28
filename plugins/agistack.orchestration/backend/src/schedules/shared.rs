@@ -17,6 +17,8 @@ struct State {
 #[derive(Clone, Serialize, Deserialize)]
 struct Entry {
     schedule: ManagedSchedule,
+    #[serde(default)]
+    prompt_only: bool,
     session_identity: String,
     session_id: String,
     pending: Option<i64>,
@@ -120,7 +122,7 @@ pub(crate) fn register_tool(host: &ScopedHostApi, name: &'static str) -> Runtime
                 let args = &env.payload["arguments"];
                 let result = match name {
                     "schedule_create" => {
-                        json!(create(&host, &j, &p, sid, false, args.clone()).await?)
+                        json!(create(&host, &j, &p, sid, false, args.clone().into()).await?)
                     }
                     "schedule_list" => json!(list(&host, &j, &p, Some(sid)).await?),
                     "schedule_cancel" => {
@@ -210,13 +212,16 @@ pub(super) async fn create(
     p: &PrincipalContext,
     scope: &str,
     wide: bool,
-    payload: Value,
+    payload: planning::Registration,
 ) -> RuntimeResult<ScheduledTriggerInfo> {
-    let (title, prompt, spec) = crate::service::parse_schedule_create_payload(payload)
-        .map_err(|_| RuntimeError::Other("invalid schedule".into()))?;
-    let mut schedule = ScheduleService::new()
-        .create(scope, title, prompt, spec)
-        .map_err(|_| unavailable())?;
+    let prompt_only = payload.review.is_some();
+    let expected_stamp = payload
+        .review
+        .as_ref()
+        .and_then(|review| review.session_created_at_ms);
+    let mut schedule = payload
+        .persist(&ScheduleService::new(), scope)
+        .map_err(RuntimeError::Other)?;
     schedule.id = format!("shared-{}", uuid::Uuid::new_v4());
     let sid = if wide {
         format!("sched-{}", schedule.id)
@@ -224,7 +229,11 @@ pub(super) async fn create(
         scope.into()
     };
     let session_identity = identity(host, p, &sid, wide).await?;
+    if expected_stamp.is_some_and(|stamp| !session_identity.ends_with(&format!(":{stamp}"))) {
+        return Err(unavailable());
+    }
     let entry = Entry {
+        prompt_only,
         schedule: schedule.clone(),
         session_id: sid,
         session_identity,
@@ -433,10 +442,14 @@ async fn fire(
         return Ok(());
     };
     j.check(&p.tenant_id, &p.user_id)?;
-    let message = format!(
-        "[Scheduled Trigger: {}]\n[Occurrence {}@{}]\n{}",
-        claim.schedule.title, id, due, claim.schedule.prompt
-    );
+    let message = if claim.prompt_only {
+        claim.schedule.prompt.clone()
+    } else {
+        format!(
+            "[Scheduled Trigger: {}]\n[Occurrence {}@{}]\n{}",
+            claim.schedule.title, id, due, claim.schedule.prompt
+        )
+    };
     let reply = command(&host, &p, &claim, due, Some(message), None).await?;
     settle(&host, &j, &p, &claim, due, &reply).await
 }
@@ -450,18 +463,20 @@ async fn command(
     request: Option<&delivery::Intervention>,
 ) -> RuntimeResult<Value> {
     let op = e.key(due).ok_or_else(unavailable)?;
+    let mut payload = json!({
+        "session_id":e.session_id, "require_existing":true,
+        "query_only":message.is_none(),"message":message,"supervision":request.map(|r| &r.supervision),
+        "current_operation_id":request.and_then(|r| r.current_operation_id.as_deref()),
+        "expected_session_identity":e.session_identity, "operation_id":op,
+    });
+    if e.prompt_only && message.is_some() {
+        if !worker::local_target(host, p, &e.session_id).await {
+            return Ok(worker::rejected(&e.session_id, op));
+        }
+        payload["local_only"] = json!(true);
+    }
     let reply = host
-        .events_request_to(
-            p,
-            AGENT_RUNTIME_PLUGIN_ID,
-            TOPIC_AGENT_CMD_SEND,
-            json!({
-                "session_id":e.session_id, "require_existing":true,
-                "query_only":message.is_none(),"message":message,"supervision":request.map(|r| &r.supervision),
-                "current_operation_id":request.and_then(|r| r.current_operation_id.as_deref()),
-                "expected_session_identity":e.session_identity, "operation_id":op,
-            }),
-        )
+        .events_request_to(p, AGENT_RUNTIME_PLUGIN_ID, TOPIC_AGENT_CMD_SEND, payload)
         .await?;
     if reply["session_id"] != e.session_id || reply["operation_id"] != op {
         return Err(unavailable());
@@ -648,6 +663,7 @@ pub(super) async fn claim_reviewed(
                 tenant_wide: Some(false),
                 legacy_id: Some(source.into()),
                 session_created_at_ms: None,
+                prompt_only: false,
             },
         );
         if let Err(e) = save_schedule_owners(schedules, host, &guard, &p.tenant_id).await {
@@ -656,6 +672,7 @@ pub(super) async fn claim_reviewed(
         }
     }
     let entry = Entry {
+        prompt_only: false,
         schedule,
         session_id: scope.into(),
         session_identity,

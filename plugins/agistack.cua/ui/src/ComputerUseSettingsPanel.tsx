@@ -23,7 +23,7 @@ import type { CuaSystemInputConfigDto } from '@agistack/cua-contracts/generated/
 import type { CuaSystemPermission } from '@agistack/cua-contracts/generated/CuaSystemPermission';
 import type { CuaSystemPermissionStateDto } from '@agistack/cua-contracts/generated/CuaSystemPermissionStateDto';
 
-import { ApplicationDecisionEditor } from './ApplicationDecisionEditor';
+import { ApplicationDecisionEditor, refusal } from './ApplicationDecisionEditor';
 import { translateCua } from './locale';
 import type { CuaI18nKey } from './locale';
 import {
@@ -218,14 +218,29 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
     setNotice(null);
     setActionError(null);
     try {
-      const updated = await saveApplicationDecision(sdk, request);
-      // A slower focus refresh must not replace this newer decision.
+      const confirmed = (state:CuaApplicationStateDto) => {
+        const rows = request.decision === 'always_allow' ? state.grants : state.refusals;
+        return rows.some(row => row.id === request.id && row.decision === request.decision);
+      };
+      let updated: CuaApplicationStateDto;
+      try {
+        updated = await saveApplicationDecision(sdk, request);
+        if (!confirmed(updated)) throw Error();
+      } catch (error) {
+        if (refusal(error)) throw error;
+        // A lost write acknowledgement is checked with a read only. Never replay consent.
+        const state = await fetchSavedApplications(sdk).catch(() => null);
+        if (!state || !confirmed(state)) {
+          report('write',true);
+          throw error;
+        }
+        updated = state;
+      }
       appRead.current++;
       setApps(updated);
       setAppsError(null);
-    } catch (error) {
-      report('write',true);
-      throw error;
+      setNotice(zh ? '应用授权已保存。' : 'Application permission saved.');
+      if (request.from_catalog) void fetchApplicationIcons(sdk).then(setIcons, () => {});
     } finally {
       setBusyAction(null);
     }
@@ -346,6 +361,7 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
                     {permStatus !== 'granted' && (
                       <button
                         type="button"
+                        aria-label={tr('cua.requestPermission') + ' · ' + label}
                         onClick={() => void handleRequestPerm(perm)}
                         disabled={!sysPerms?.helper_available || busyAction !== null}
                         data-testid={`cua-request-${perm}`}
@@ -355,6 +371,7 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
                     )}
                     <button
                       type="button"
+                      aria-label={tr('cua.openSettings') + ' · ' + label}
                       onClick={() => void handleOpenSettings(perm)}
                       disabled={!sysPerms?.helper_available || busyAction !== null}
                       data-testid={`cua-open-settings-${perm}`}
@@ -447,7 +464,7 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
         )}
 
         {apps?.persistence_available ? (
-          <ApplicationDecisionEditor
+          <ApplicationDecisionEditor sdk={sdk}
             locale={locale}
             busy={busyAction !== null}
             checked={checked} onDecision={handleDecision}

@@ -19,6 +19,7 @@ mod session_durable;
 mod session_fallback;
 mod session_lifecycle;
 pub mod session_manager;
+mod session_transition;
 pub mod workspace_reconcile;
 
 pub use cubesandbox::{CubeSandboxConfig, CubeSandboxProvider};
@@ -32,16 +33,18 @@ pub use provider::{
 pub use provider_workspace::{
     ensure_durable_workdir_mount, generate_scoped_volume_id, validate_vm_snapshot_name,
     validate_volume_id, validate_volume_mount_path, validate_volume_mounts,
-    validate_volume_private_data, volume_id_matches_scope, RemotePersistenceStatus,
-    VmSnapshotCreateSpec, VmSnapshotInfo, VmSnapshotMode, VolumeAttachSpec, VolumeContentUrl,
-    VolumeContentUrlSpec, VolumeCreateSpec, VolumeInfo, VolumeMountSpec, WorkspacePersistenceMode,
-    MAX_VM_SNAPSHOT_NAME_LEN, MAX_VOLUME_ID_LEN, MAX_VOLUME_PRIVATE_DATA_BYTES,
+    validate_volume_private_data, verify_durable_volume_mounts_contract, volume_id_matches_scope,
+    RemotePersistenceStatus, VmSnapshotCreateSpec, VmSnapshotInfo, VmSnapshotMode,
+    VolumeAttachSpec, VolumeContentUrl, VolumeContentUrlSpec, VolumeCreateSpec, VolumeInfo,
+    VolumeMountSpec, WorkspacePersistenceMode, MAX_VM_SNAPSHOT_NAME_LEN, MAX_VOLUME_ID_LEN,
+    MAX_VOLUME_PRIVATE_DATA_BYTES,
 };
 pub use session_manager::{
     BoundCloudSandboxHandle, DegradationCallback, DegradationEvent, SandboxFallbackStatus,
     SandboxLifecycleMode, SessionSandboxConfig, SessionSandboxLease, SessionSandboxManager,
     DEFAULT_FALLBACK_COOLDOWN_MS,
 };
+pub use session_transition::{RuntimeManagerSnapshot, RuntimeTransitionGuard};
 pub use workspace_reconcile::{
     apply_workspace_create_metadata, reconcile_readonly_create_intent_stateful,
     reconcile_workspace_attachments, reconcile_workspace_attachments_stateful, PendingCreateIntent,
@@ -58,7 +61,7 @@ mod tests {
     use agistack_runtime::{SandboxExecRequest, SandboxFsOp, SandboxFsRequest};
     use axum::extract::{Path, Query, State};
     use axum::http::{HeaderMap, StatusCode};
-    use axum::routing::{delete, get, post};
+    use axum::routing::{get, post};
     use axum::{Json, Router};
     use base64::Engine;
     use serde_json::{json, Value};
@@ -104,7 +107,31 @@ mod tests {
             )
             .route(
                 "/sandboxes/{id}",
-                delete(
+                get(
+                    |State(st): State<Arc<Mutex<MockCubeState>>>, Path(id): Path<String>| async move {
+                        let g = st.lock().await;
+                        let Some(sbx) = g.sandboxes.get(&id) else {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({ "message": "not found" })),
+                            );
+                        };
+                        let state = if g.paused.contains(&id) {
+                            "paused"
+                        } else {
+                            "running"
+                        };
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "sandboxID": id,
+                                "templateID": sbx.get("templateID").and_then(Value::as_str).unwrap_or("base"),
+                                "state": state,
+                            })),
+                        )
+                    },
+                )
+                .delete(
                     |State(st): State<Arc<Mutex<MockCubeState>>>, Path(id): Path<String>| async move {
                         st.lock().await.sandboxes.remove(&id);
                         StatusCode::NO_CONTENT

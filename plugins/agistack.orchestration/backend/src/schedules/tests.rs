@@ -20,6 +20,7 @@ fn defect16_schedule_scope_purge_and_superadmin_filter_defense_in_depth() {
         tenant_wide: wide,
         legacy_id: None,
         session_created_at_ms: None,
+        prompt_only: false,
     };
     let spoof = mk("tenant-b", "tenant:default", Some(false));
     let legit = mk("tenant-a", "tenant:tenant-a", Some(true));
@@ -37,4 +38,17 @@ fn defect16_schedule_scope_purge_and_superadmin_filter_defense_in_depth() {
     assert!(!vis("tenant:default", &spoof, None));
     assert!(!vis("tenant:default", &spoof, Some("tenant:default")));
     assert!(vis("tenant:tenant-a", &legit, Some("tenant:tenant-a")));
+}
+
+#[test]
+fn schedule_route_reader_has_no_cloud_administrator_or_write_grant() {
+    let p = worker::route_reader("cloud", "default", "local-owner").unwrap();
+    assert_eq!(p.user_id, "local-owner");
+    assert_eq!(p.role, "member");
+    assert!(p.permissions.is_empty());
+    assert!(!p.is_platform_superadmin());
+    assert!(worker::route_reader("cloud", "default", "").is_none());
+    assert!(worker::route_reader("desktop", "other", "local-owner").is_none());
+    assert!(worker::route_reader("desktop", "default", "other").is_none());
+    assert!(worker::route_reader("desktop", "default", "local-owner").is_some());
 }
