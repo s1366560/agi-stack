@@ -371,7 +371,7 @@ export function ChatWorkbench({
     checkModel, modelReady, canQueue:modelReady && !sending && !uploading && !missing.length && !failed.length && !original &&
       !unavailablePreset && (!!text || !!stagedAttachments.length) && !stagedAttachments.some(a=>a.id.startsWith('local-')),
     draft:{text:draft,staged:stagedAttachments}, take:takeDraft, restore:restoreDraft, ready:editorRevision>0,
-    attachments:sessionAttachments, zh:locale.startsWith('zh'),
+    attachments:sessionAttachments, locale,
   });
   const submit = () => {
     if (!canSubmit) return;
@@ -400,7 +400,7 @@ export function ChatWorkbench({
   };
 
   const retries=useRetryTurn(sdk,activeSessionId,activeSummary?.created_at_ms,currentTurn,selectedPresetId,
-    blocked || !modelReady || isTurnActivelyRunning || unavailablePreset,locale.startsWith('zh'),checkModel);
+    blocked || !modelReady || isTurnActivelyRunning || unavailablePreset,locale,checkModel);
 
   const handleEditPrompt = (prompt: string, ids?: readonly string[]): void => {
     editCopy(prompt,ids);
@@ -478,7 +478,7 @@ export function ChatWorkbench({
           <div key={`${notice.callId}:${notice.createdAtMs}`} className="hitl-feedback-row hitl-receipt-notice" data-testid="hitl-question-receipt">
             <p className="hitl-feedback info" role="status">{notice.text}</p>
             <button type="button" className="btn ghost sm" onClick={() => askUserUi.dismissReceiptNotice(notice)}>
-              {locale === 'zh-CN' ? '关闭提示' : 'Dismiss'}
+              {translateLocal('chat.dismissNotice', locale, t)}
             </button>
           </div>
         ))}
@@ -550,12 +550,12 @@ export function ChatWorkbench({
         ) : null}
         {cleared?.scope === scope && !draft && (
           <div className="hitl-actions" role="status">
-            {locale.startsWith('zh') ? '已清空文字' : 'Text cleared'}
+            {translateLocal('composer.cleared', locale, t)}
             <button type="button" className="btn sm" onClick={() => {
               setDraft(cleared.text);
               setCleared(undefined);
               textareaRef.current?.focus();
-            }}>{locale.startsWith('zh') ? '撤销' : 'Undo'}</button>
+            }}>{translateLocal('composer.undo', locale, t)}</button>
           </div>
         )}
         {retries.notice}

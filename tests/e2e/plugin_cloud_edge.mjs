@@ -1,19 +1,95 @@
 // Use separate signed hosts and a real reverse tunnel. The two independent
 // model endpoints make an accidental local fallback observable.
 import assert from 'node:assert/strict';
-import {mkdirSync} from 'node:fs';
+import {mkdirSync,readFileSync,realpathSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import test from 'node:test';
 import {randomSecret,waitUntil} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
 import {pgFixture} from './lib/plan_pg.mjs';
-import {startCloudWithSuperadmin} from './lib/scenario_helpers.mjs';
-import {allowLoopbackNetworkPolicy} from './lib/phase_mocks.mjs';
+import {extractToolResultText,findToolResults,startCloudWithSuperadmin} from './lib/scenario_helpers.mjs';
+import {allowLoopbackNetworkPolicy,startMockCubeSandboxServer} from './lib/phase_mocks.mjs';
 import {signedPackages} from './lib/signed_packages.mjs';
 
 const edge='/api/v1/p/agistack.cloud-edge';
 const agent='/api/v1/p/agistack.agent-runtime';
+
+test('disconnected Desktop runs local tools in the selected folder despite a bound cloud sandbox', async t=>{
+  const kit=signedPackages();
+  const root=realpathSync(kit.options.workspaceDir);
+  const model=await startMockLlm();
+  const cube=await startMockCubeSandboxServer({mode:'unavailable_503'});
+  let host;
+  t.after(async()=>{
+    await host?.stop();
+    await cube.close();
+    await model.close();
+    kit.cleanup();
+  });
+  host=await startHost(kit.options);
+  await kit.install(host,['dev-workspace','tools-workspace','llm-router','agent-runtime','cloud-edge','cloud-sandbox']);
+  const sandbox='/api/v1/p/agistack.cloud-sandbox';
+  await host.json('POST',sandbox+'/configure',{json:{
+    active_provider:'cubesandbox',cubesandbox_api_url:cube.url,
+    cubesandbox_proxy_node_ip:cube.proxyNodeIp,cubesandbox_proxy_port:cube.proxyPort,
+  }});
+  const {session_id:sid}=await host.createSession({title:'Desktop workspace',workspace_root:root});
+  const target=edge+'/sessions/'+sid+'/target';
+  assert.equal((await host.json('GET',target)).target.mode,'local');
+  await host.json('PUT','/api/v1/plugins/agistack.tools-workspace/config',{
+    json:{config:{backend:'docker',sandbox_mode:'workspace_write'}},
+  });
+  await host.json('PUT',target,{json:{mode:'cloud'}});
+  await host.json('PUT',target,{json:{mode:'local'}});
+  await host.stop({keepDirs:true});
+  host=await startHost(kit.options);
+  assert.equal((await host.json('GET',edge+'/cloud/status')).connected,false);
+  assert.equal((await host.json('GET',target)).target.mode,'local');
+  const status=await host.json('GET','/api/v1/p/agistack.tools-workspace/status');
+  assert.equal(status.sandbox_backend,'local');
+  assert.equal(status.enforced_backend,'local');
+  assert.equal((await host.json('GET',sandbox+'/status')).cubesandbox_api_url,cube.url);
+  await host.configureMockLlm(model);
+  await host.json('PUT',agent+'/permissions',{json:{preset:'full_access'}});
+  const calls=cube.requests.length;
+  const marker=randomSecret(8);
+  writeFileSync(join(root,'from-host'),marker);
+  const command='uname -s && pwd -P && cat from-tool'+(process.platform==='darwin'?' && sw_vers -productVersion':'');
+  model.enqueueTurns([
+    {toolCalls:[{id:'local-read',name:'read',arguments:{path:'from-host'}}]},
+    {toolCalls:[{id:'local-write',name:'write',arguments:{path:'from-tool',content:'from-agent\n'}}]},
+    {toolCalls:[{id:'local-shell',name:'bash',arguments:{command}}]},
+    {text:'Done'},
+  ]);
+  const session=agent+'/sessions/'+sid;
+  await host.json('POST',session+'/messages',{json:{message:'Verify the local workspace'}});
+  const events=await host.json('GET',session+'/events');
+  const result=id=>extractToolResultText(findToolResults(events,id)[0]);
+  assert.equal(cube.requests.length,calls);
+  assert.equal((await host.json('GET',sandbox+'/status')).degraded,false);
+  assert.ok(result('local-read').includes(marker));
+  assert.equal(readFileSync(join(root,'from-tool'),'utf8'),'from-agent\n');
+  if (!status.os_confinement_available) {
+    assert.match(result('local-shell'),/OS confinement is unavailable/);
+    t.diagnostic('Local command refused because OS confinement is unavailable');
+    return;
+  }
+  const shell=JSON.parse(result('local-shell'));
+  assert.equal(shell.exit_code,0,shell.stderr);
+  const [os,cwd,content,version]=shell.stdout.split('\n');
+  t.diagnostic(`Local command ran on ${os} with ${shell.sandbox_backend}`);
+  assert.equal(cwd,root);
+  assert.equal(content,'from-agent');
+  if (process.platform==='darwin') {
+    assert.equal(os,'Darwin');
+    assert.equal(shell.sandbox_backend,'macos_seatbelt');
+    assert.match(version,/^\d+\./);
+  } else {
+    assert.equal(os,'Linux');
+    assert.match(shell.sandbox_backend,/^linux_(bubblewrap|landlock)$/);
+  }
+});
 
 async function verify(t,storage) {
   const kit=signedPackages();

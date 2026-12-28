@@ -46,7 +46,7 @@ use agistack_harness::{HarnessConfig, HarnessRuntime, PermissionPreset, PresetCa
 use agistack_llm::{ImageBlobResolver, ModelsDevRegistry};
 use agistack_plugins::{PluginBootstrapOptions, PluginManager};
 use agistack_ptc_wasm::WasmtimePtcRuntime;
-use agistack_runtime::HostKernel;
+use agistack_runtime::{HostKernel, ScopedSandboxPort};
 use agistack_sandbox_docker::DockerContainerRuntime;
 use agistack_storage_sqlite::SqliteStore;
 use agistack_tools_builtin::BuiltinToolsHost;
@@ -318,7 +318,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    kernel.attach_sandbox_port(Arc::new(HostScopedSandboxAdapter::with_config_and_kernel(
+    let sandbox = Arc::new(HostScopedSandboxAdapter::with_config_and_kernel(
         HostSandboxConfig {
             endpoint_sources: plugins::DUPLEX_ENDPOINT_SOURCES,
             default_workspace_root: cli.workspace.clone(),
@@ -330,7 +330,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             docker_hardening: resolved_sandbox.docker_hardening.clone(),
         },
         kernel.clone(),
-    )));
+    ));
+    kernel.attach_sandbox_port(sandbox.clone());
     if let (Some(pg), Some(cipher)) = (&cloud_pg, shared_vault_cipher) {
         let adapter = Arc::new(PgScopedSecretAdapter::new(pg.secret_store(), cipher));
         tracing::info!(
@@ -434,7 +435,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let is_cloud_profile = cli.profile == HostProfile::Cloud;
-    let fs_kernel = kernel.clone();
     let mut builder = HarnessRuntime::new(
         harness_cfg,
         Arc::clone(&storage.sessions),
@@ -443,11 +443,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_event_bus(kernel.events().clone())
     .with_file_commit_observer(
         Arc::new(agistack_tools_builtin::FileCommitObserver),
-        Arc::new(move || {
-            fs_kernel
-                .active_sandbox_provider_metadata()
-                .is_none_or(|m| !m.remote_fs_enabled)
-        }),
+        Arc::new(move || !sandbox.uses_remote_fs(None)),
     )
     .with_model_stream({
         let kernel = kernel.clone();
@@ -553,7 +549,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         default_model: model_name,
         default_base_url: initial_base_url,
         default_permission_preset: initial_perm_preset.as_str().to_string(),
-        default_sandbox_backend: resolved_sandbox.backend.as_str().to_string(),
+        default_sandbox_backend: resolved_sandbox.configured_backend.as_str().to_string(),
         default_sandbox_mode: resolved_sandbox.sandbox_mode,
         default_allow_network: resolved_sandbox.allow_network,
         default_timeout_ms: resolved_sandbox.timeout_ms,

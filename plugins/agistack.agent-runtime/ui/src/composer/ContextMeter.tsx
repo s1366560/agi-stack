@@ -53,11 +53,10 @@ export function ContextMeter({
   const contextPercent = contextRatio===undefined ? undefined : Math.round(contextRatio * 100);
   const meterLabel = translateLocal('composer.contextMeter', locale, t);
   const count = tokens===undefined ? '—' : formatTokens(tokens);
-  const zh=locale.startsWith('zh');
-  const capacity = contextLimit ? formatTokens(contextLimit) : zh ? '容量未知' : 'Window unknown';
+  const capacity = contextLimit ? formatTokens(contextLimit) : translateLocal('composer.unknownWindow', locale, t);
   const ratioLabel = contextPercent===undefined ? count+' / '+capacity :
     translateLocal('composer.contextWindowUsed',locale,t,{used:count,limit:capacity,percent:contextPercent});
-  const totalLabel = zh ? '会话累计用量' : 'Session total';
+  const totalLabel = translateLocal('composer.sessionTotal', locale, t);
   const barTone =
     contextRatio!==undefined && contextRatio>=0.85 ? 'var(--danger-text)'
       : contextRatio!==undefined && contextRatio>=0.65 ? 'var(--warning-text)' : 'var(--accent)';

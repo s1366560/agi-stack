@@ -1,3 +1,4 @@
+import { translateLocal } from './locale';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AttachmentMetaDto } from '@agistack/plugin-contracts/generated/AttachmentMetaDto';
 import type { PendingApprovalDto } from '@agistack/plugin-contracts/generated/PendingApprovalDto';
@@ -14,7 +15,7 @@ type Props = {
   checkModel?:()=>Promise<boolean>; modelReady?:boolean;
   draft:Draft; canQueue:boolean; ready?:boolean; take:(draft:Draft)=>Draft|null;
   restore:(draft:Draft & {missing?:string[]},onSaved:()=>void)=>boolean;
-  attachments:AttachmentMetaDto[]; zh:boolean;
+  attachments:AttachmentMetaDto[]; locale:string;
 };
 type Phase = 'saving'|'waiting'|'claiming'|'sent'|'returning'|'draft'|'unknown';
 type Entry = {
@@ -35,7 +36,7 @@ function fromDisk(draft:string):Request|undefined {
 }
 
 export function useApprovalQueue(props:Props) {
-  const {session,created,sdk,zh,plan,approvals,pending,turn} = props;
+  const {session,created,sdk,locale,plan,approvals,pending,turn} = props;
   const latest = useRef(props);
   latest.current = props;
   const scope = scopeOf(props);
@@ -226,26 +227,26 @@ export function useApprovalQueue(props:Props) {
   }
   const unavailable = !storage || failure===scope;
   const notice = entry ? <div className="hitl-actions" role="status">
-    <span>{entry.phase==='waiting' ? (zh?'全部批准且本轮完成后发送':'Queued for the next turn')
-      : entry.phase==='draft' ? (zh?'已保留为草稿':'Draft retained')
-      : entry.phase==='unknown' ? (zh?'送达情况待核实':'Delivery unconfirmed')
-      : (zh?'正在处理…':'Working…')}</span>
+    <span>{entry.phase==='waiting' ? translateLocal('queue.waiting', locale)
+      : entry.phase==='draft' ? translateLocal('queue.retained', locale)
+      : entry.phase==='unknown' ? translateLocal('queue.unknown', locale)
+      : translateLocal('queue.working', locale)}</span>
     {entry.request.text.length>100 ? <details>
       <summary>{entry.request.text.slice(0,100)}…</summary>
       <p style={{whiteSpace:'pre-wrap'}}>{entry.request.text}</p>
     </details> : <span className="delivery-preview">{entry.request.text}</span>}
-    {!!entry.request.attachments.length && <span>{zh?'附件':'Attachments'} · {entry.request.attachments.length}</span>}
+    {!!entry.request.attachments.length && <span>{translateLocal('queue.attachments', locale)} · {entry.request.attachments.length}</span>}
     {entry.phase==='waiting' && <button type="button" className="btn sm" onClick={()=>void withdraw(entry)}>
-      {zh?'撤回排队':'Withdraw from queue'}</button>}
+      {translateLocal('queue.withdraw', locale)}</button>}
     {entry.phase==='draft' && <button type="button" className="btn sm"
-      disabled={!!props.draft.text || !!props.draft.staged.length} onClick={()=>restore(entry)}>{zh?'恢复草稿':'Restore draft'}</button>}
+      disabled={!!props.draft.text || !!props.draft.staged.length} onClick={()=>restore(entry)}>{translateLocal('queue.restore', locale)}</button>}
     {entry.phase==='unknown' && <button type="button" className="btn sm"
-      onClick={()=>void checkFollowUp(sdk,entry.request).then(result=>settle(entry,result))}>{zh?'核对回执':'Check receipt'}</button>}
+      onClick={()=>void checkFollowUp(sdk,entry.request).then(result=>settle(entry,result))}>{translateLocal('delivery.checkReceipt', locale)}</button>}
   </div> : queueable ? <div className="hitl-actions">
-    <span>{unavailable ? (zh?'本机排队不可用，输入会保留':'Queue unavailable. Your draft is retained.')
-      : (zh?'可以继续写。排队不会批准操作。':'Keep writing. Queueing does not grant approval.')}</span>
+    <span>{unavailable ? translateLocal('queue.unavailable', locale)
+      : translateLocal('queue.keepWriting', locale)}</span>
     {!unavailable && <button className="btn sm" type="button" disabled={!props.canQueue || loaded!==scope}
-      onClick={()=>void queue()}>{zh?'批准后发送':'Send after approval'}</button>}
+      onClick={()=>void queue()}>{translateLocal('queue.submit', locale)}</button>}
   </div> : null;
   return {notice,decided};
 }

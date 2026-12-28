@@ -38,7 +38,6 @@ export function SkillDetailDrawer({
   const [showRaw, setShowRaw] = useState(false);
   const local = useLocalDraft(sdk,detail?.editable ?
     JSON.stringify(['skill',sdk?.scope.getSnapshot().sessionId,skillName]) : null);
-  const zh = locale.startsWith('zh');
   const [confirm,setConfirm] = useState<'leave'|'discard'>();
   const savedDraft = (() => {
     if (!local.value) return;
@@ -240,28 +239,27 @@ export function SkillDetailDrawer({
           {editing ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               {conflict && <div role="alert">
-                {zh ? '技能已有新版本，已保留原稿。请对照新版本后再编辑。' : 'The skill changed. Compare the saved version before editing.'}
+                {tr('versionChanged')}
                 <pre>{detail.content}</pre>
                 <button type="button" className="btn sm" onClick={()=>local.setValue(JSON.stringify({base:detail.revision,content:draft}))}>
-                  {zh ? '在新版本上继续编辑' : 'Continue editing against this version'}
+                  {tr('resumeOnVersion')}
                 </button>
               </div>}
               {confirm && <div role="alertdialog" aria-label={tr('closeDrawer')}>
-                <p>{zh ? '放弃将丢失本次对 ' + skillName + ' 正文的修改。' : 'Discarding removes your edits to ' + skillName + '.'}</p>
-                <button type="button" className="btn sm" autoFocus onClick={()=>setConfirm(undefined)}>{zh?'继续编辑':'Keep editing'}</button>
+                <p>{tr('discardBody', { name: skillName })}</p>
+                <button type="button" className="btn sm" autoFocus onClick={()=>setConfirm(undefined)}>{tr('keepEditing')}</button>
                 {confirm === 'leave' && sdk?.drafts && <>
                   {!local.saved && <p role="status">
-                    {zh ? '尚未确认本机已保存。请继续编辑或先复制正文。'
-                      : 'Local save not confirmed. Keep editing or copy the text before closing.'}
+                    {tr('saveUnconfirmed')}
                   </p>}
                   <button type="button" className="btn sm" disabled={!local.saved} onClick={onClose}>
-                    {zh ? '保留草稿并关闭' : 'Keep draft and close'}
+                    {tr('keepDraftClose')}
                   </button>
                 </>}
                 <button type="button" className="btn sm" disabled={saving} onClick={()=>{
                   local.clear(local.revision); setConfirm(undefined); setEditing(false);
                   if (confirm==='leave') onClose();
-                }}>{zh?'放弃修改':'Discard edits'}</button>
+                }}>{tr('discardEdits')}</button>
               </div>}
               <textarea
                 aria-label={tr('skillContentLabel')}

@@ -366,14 +366,22 @@ export function auditPhase5NavigationAndShell(repoRoot) {
 
   // F5.1b: <SlotHost> decoupling in ClientView.tsx & McpView.tsx / independent skills-rules view
   const clientView = stripJsComments(readFileOrEmpty(path.join(repoRoot, 'apps/web/src/plugins/packages/ClientView.tsx')));
-  if (/WorkflowContribution|agistack\.orchestration:schedules/.test(clientView)) failures.push('F5.1b: ClientView.tsx still hardcodes WorkflowContribution / orchestration:schedules coupling');
+  // The workspace layout lists schedules. Only legacy module versions may
+  // receive a workflow slot from the shell (ExternalClientModuleHost.test.tsx).
+  const renderClient = extractNamedFunctionBody(clientView, 'ClientView');
+  const scheduleBranches = renderClient?.match(/agistack\.orchestration:schedules/g) ?? [];
+  const legacySlot = /id\s*===\s*['"]agistack\.orchestration:schedules['"]\s*&&\s*\([^;]*\bversion\b[^;]*\)\s*\?\s*\{\s*children:\s*<SlotHost\s+name=['"]orchestration\.workflows['"]/.test(renderClient);
+  if (!renderClient || /WorkflowContribution|@agistack\/workflows-ui/.test(clientView)
+    || scheduleBranches.length > (legacySlot ? 1 : 0)) {
+    failures.push('F5.1b: ClientView.tsx must delegate workflow rendering to the schedules plugin or its versioned legacy slot');
+  }
   const mcpViewPath = path.join(repoRoot, 'apps/web/src/plugins/packages/McpView.tsx');
   if (fs.existsSync(mcpViewPath) && /SkillsPanel|skills-rules/.test(stripJsComments(fs.readFileSync(mcpViewPath, 'utf8')))) {
     failures.push('F5.1b: McpView.tsx still hardcodes SkillsPanel coupling instead of <SlotHost>');
   }
   const orchUi = readDirStripped(path.join(repoRoot, 'plugins/agistack.orchestration/ui/src'));
   const mcpUi = readDirStripped(path.join(repoRoot, 'plugins/agistack.mcp/ui/src'));
-  if (!/SlotHost/.test(orchUi.combined)) failures.push('F5.1b: agistack.orchestration/ui must render workflow/automation contributions via <SlotHost>');
+  if (!extractJsxOpeningTag(orchUi.combined, 'SlotHost', /name=['"]orchestration\.workflows['"]/)) failures.push('F5.1b: agistack.orchestration/ui must render workflow/automation contributions via <SlotHost>');
   const skillsTomlClean = readTomlStripped(path.join(pluginsRoot, 'agistack.skills-rules/agistack-plugin.toml'));
   if (!/SlotHost/.test(mcpUi.combined) && !/\[\[\s*ui\.views\s*\]\]/.test(skillsTomlClean)) {
     failures.push('F5.1b: agistack.mcp/ui must decouple resources via <SlotHost> or independent [[ui.views]] in agistack.skills-rules');
@@ -419,21 +427,49 @@ export function auditPhase5ChatWorkbench(repoRoot) {
   if (/if\s*\(\s*sid\s*&&\s*sid\s*!==\s*s\.activeSessionId\s*\)\s*return\s+s\s*;/.test(storeSrc)) failures.push('F5.2a: sessionStore.ts still discards background session error frames');
   if (!/awaiting_approval/.test(agentUi.combined) || !/(lru|evict|MAX_CACHED_SESSIONS|MAX_SESSIONS)/i.test(storeSrc)) failures.push('F5.2a: sessionStore must track awaiting_approval status and enforce LRU session cache eviction');
 
-  // F5.2b: Structural HITL takeover + ApprovalCard deny reason + Escape/Enter+IME shortcuts
+  // F5.2b: The approval queue keeps a draft editable while blocking ordinary sends.
   const workbenchSrc = agentFile('ChatWorkbench.tsx');
   const approvalSrc = agentFile('ApprovalCard.tsx');
-  if (!isComposerDockHitlGated(workbenchSrc)) failures.push('F5.2b: ChatWorkbench.tsx must hide/replace <ComposerDock> when HITL approval is active');
+  const composerSrc = agentFile('composer/ComposerDock.tsx');
+  const attr = (tag, name) => extractJsxAttrExpr(tag ?? '', name)?.trim() ?? '';
+  const dock = extractJsxOpeningTag(workbenchSrc, 'ComposerDock');
+  const editor = extractJsxOpeningTag(composerSrc, 'textarea', /onKeyDown/);
+  const gatedSend = /hasHitlGate\s*\?\s*\(\s*<ComposerGate>\s*\{effectiveApprovals\.map\(/.test(workbenchSrc)
+    && extractJsxOpeningTag(workbenchSrc, 'ApprovalCard', /onResolve\s*=/)
+    && /blocked\s*=\s*awaitingHuman\s*\|\|\s*hasPendingPlan\s*\|\|\s*hasResolvingApprovals/.test(workbenchSrc)
+    && /canSubmit\s*=\s*!blocked\s*&&/.test(workbenchSrc)
+    && attr(dock, 'canSubmit') === 'canSubmit'
+    && attr(dock, 'awaitingApproval') === 'blocked'
+    && attr(dock, 'onSubmit') === 'submit'
+    && /if\s*\(\s*!canSubmit\s*\)\s*return/.test(extractNamedFunctionBody(workbenchSrc, 'submit'))
+    && /showSubmit\s*=\s*!awaitingApproval\s*&&/.test(composerSrc)
+    && /showSubmit\s*&&\s*\(\s*<button\b[^>]*onClick=\{onSubmit\}/.test(composerSrc)
+    && /if\s*\(awaitingApproval\s*&&\s*e\.key\s*===\s*['"]Enter['"]\)\s*return/.test(attr(editor, 'onKeyDown'));
+  if (!isComposerDockHitlGated(workbenchSrc) && !gatedSend) failures.push('F5.2b: HITL must hide the composer or block send and Enter while drafting');
   if (/onResolve\s*\([^)]*['"]deny['"]\s*,\s*['"]Denied in workbench['"]\s*\)/.test(approvalSrc)) failures.push("F5.2b: ApprovalCard.tsx still hardcodes 'Denied in workbench' instead of optional deny reason");
-  const inputCount = (approvalSrc.match(/<(?:input|textarea)\b/g) || []).length;
-  const approveIdx = approvalSrc.indexOf('approve_once');
-  const afterApprove = approveIdx >= 0 ? approvalSrc.slice(approveIdx) : '';
-  const hasToolDenyInput = (inputCount >= 2 || /<(?:input|textarea)\b/.test(afterApprove)) && /onResolve\s*\([^)]*['"]deny['"]\s*,\s*[^'"\s)][^)]*\)/.test(approvalSrc);
+  const note = extractJsxOpeningTag(approvalSrc, 'input', /hitl\.denyReasonPlaceholder/);
+  const decide = extractNamedFunctionBody(approvalSrc, 'decide') ?? '';
+  const hasToolDenyInput = attr(note, 'value') === 'note.value'
+    && /note\.setValue\(e\.target\.value\)/.test(attr(note, 'onChange'))
+    && /reason\s*=\s*decision\s*===\s*['"]deny['"]\s*\?\s*note\.value\.trim\(\)\s*\|\|\s*undefined\s*:\s*undefined/.test(decide)
+    && /onResolve\(approval\.call_id,\s*decision,\s*reason\)/.test(decide)
+    && /onResolve\(approval\.call_id,\s*decision\)/.test(decide);
   if (!hasToolDenyInput) failures.push('F5.2b: ApprovalCard.tsx tool-approval branch must wire optional deny-reason input into onResolve');
-  const hasKeyListener = /addEventListener\s*\(\s*['"]keydown['"]|onKeyDown\s*=/.test(approvalSrc);
-  const escIdx = approvalSrc.indexOf('Escape');
-  const escContext = escIdx >= 0 ? approvalSrc.slice(Math.max(0, escIdx - 320), escIdx + 320) : '';
-  if (!hasKeyListener || escIdx === -1 || !/Enter/.test(escContext)) failures.push('F5.2b: ApprovalCard.tsx must handle Enter (approve) and Escape (deny) in a keydown handler');
-  else if (!/isComposing|keyCode\s*===?\s*229/.test(escContext)) failures.push('F5.2b: ApprovalCard.tsx keydown handler must guard Enter/Escape shortcuts against IME composition');
+  // Multiple decisions can be pending. Enter belongs to the focused ask_user reply only.
+  for (const decision of ['approve_once', 'approve_session', 'deny']) {
+    const button = extractJsxOpeningTag(approvalSrc, 'button', decision) ?? '';
+    const action = /decide\(\s*['"](\w+)['"]\s*\)/.exec(attr(button, 'onClick'))?.[1];
+    if (!/type=['"]button['"]/.test(button) || attr(button, 'disabled') !== 'effectiveBusy' || action !== decision) {
+      failures.push('F5.2b: ApprovalCard.tsx needs a dedicated, busy-guarded button for ' + decision);
+    }
+  }
+  const reply = extractJsxOpeningTag(approvalSrc, 'input', /name=['"]ask_user_reply['"]/);
+  const onKey = attr(reply, 'onKeyDown');
+  if (/addEventListener\s*\(\s*['"]keydown['"]/.test(approvalSrc) || approvalSrc.match(/\bonKeyDown\s*=/g)?.length !== 1
+    || !/e\.key\s*===\s*['"]Enter['"]/.test(onKey) || /decide\(|onResolve\(/.test(onKey)
+    || !/preventDefault\(\);\s*if\s*\(e\.nativeEvent\.isComposing\s*\|\|\s*e\.keyCode\s*===\s*229\)\s*return;\s*e\.currentTarget\.form\?\.requestSubmit\(\)/.test(onKey)) {
+    failures.push('F5.2b: ApprovalCard.tsx must scope Enter to an IME-guarded reply and avoid global decision shortcuts');
+  }
 
   // F5.2c: ModelSelector popover state (not bare onOpenModelsSettings), ContextMeter + '/compact', ComposerDock
   const modelSelSrc = llmComposerUi.byFile[path.join(llmComposerRoot, 'ModelSelector.tsx')]?.stripped ?? '';
@@ -451,7 +487,6 @@ export function auditPhase5ChatWorkbench(repoRoot) {
   if (!/['"`]\/compact['"`]/.test(agentUi.combined) || !/\b(?:ContextMeter|contextWindow|context_window|contextUsage|contextRatio|contextPercent)\b/.test(agentUi.combined)) {
     failures.push("F5.2c: agent-runtime UI must expose ContextMeter with literal '/compact' trigger");
   }
-  const composerSrc = agentFile('composer/ComposerDock.tsx');
   if (!hasPlusCommandsMenu(composerSrc)) failures.push("F5.2c: ComposerDock.tsx '+' menu must expose COMMANDS section items alongside add items");
   const hasStreamAttachGuard = /(?:canAttach\s*=[^;\n]*(?:!isStreaming|!steer)|(?:onDrop|onPaste|__attach__)[\s\S]{0,180}(?:isStreaming|steer|canAttach)|type\s*=\s*['"]file['"][\s\S]{0,160}disabled\s*=\s*\{[^}]*(?:isStreaming|steer|canAttach))/.test(composerSrc);
   if (!hasStreamAttachGuard) failures.push('F5.2c: ComposerDock.tsx must disable/guard attachments during active streaming');
@@ -462,6 +497,12 @@ export function auditPhase5ChatWorkbench(repoRoot) {
   if (!/\bat_seq\b/.test(forkDto)) failures.push('F5.2d: generated ForkSessionRequest.ts missing at_seq field');
   if (!/at_seq|atSeq/.test(agentUi.combined)) failures.push('F5.2d: agent-runtime UI must pass turn boundary at_seq when forking');
   return { ok: failures.length === 0, failures };
+}
+
+function hasAutomationControls(repoRoot, tab, target) {
+  const src = stripJsComments(readFileOrEmpty(path.join(repoRoot, 'plugins', 'agistack.' + target, 'ui/src', tab)));
+  const tag = extractJsxOpeningTag(src, 'AutomationControls');
+  return tag && extractJsxAttrExpr(tag, 'sdk')?.trim() === 'sdk' && tag.match(/\btarget=['"]([^'"]+)['"]/)?.[1] === target;
 }
 
 export function auditPhase5UiAndPlugins(repoRoot) {
@@ -519,15 +560,22 @@ export function auditPhase5UiAndPlugins(repoRoot) {
   }
 
   // F5.3c: agistack.browser/ui & agistack.cua settings + live preview kill switch
-  const browserUiDir = path.join(repoRoot, 'plugins/agistack.browser/ui');
+  // Both tabs delegate pause and resume to the same authorized SDK control.
+  const automation = stripJsComments(readFileOrEmpty(path.join(repoRoot, 'packages/plugin-ui-sdk/src/automation.tsx')));
+  const control = extractNamedFunctionBody(automation, 'AutomationControls') ?? '';
+  const button = extractJsxOpeningTag(control, 'button', '-stop-takeover-btn');
+  const change = extractNamedFunctionBody(control, 'change') ?? '';
+  if (!button || !/\bchange\(\)/.test(extractJsxAttrExpr(button, 'onClick'))
+    || !/pause:\s*current\.status\s*!==\s*['"]paused['"]/.test(change)
+    || !/sdk\.routes\.fetch[^;]*['"]\/automation['"][^;]*method:\s*['"]POST['"]/.test(change)) {
+    failures.push('F5.3c: shared AutomationControls must send a pause or resume request from its takeover button');
+  }
   const browserToml = readTomlStripped(path.join(repoRoot, 'plugins/agistack.browser/agistack-plugin.toml'));
-  if (!fs.existsSync(path.join(browserUiDir, 'src/BrowserLiveTab.tsx'))) failures.push('F5.3c: plugins/agistack.browser/ui/src/BrowserLiveTab.tsx missing');
-  else if (!/(stop|take\s*over|kill|takeover)/i.test(readDirStripped(path.join(browserUiDir, 'src')).combined)) failures.push('F5.3c: BrowserLiveTab.tsx missing Stop / Take Over kill switch');
+  if (!hasAutomationControls(repoRoot, 'BrowserLiveTab.tsx', 'browser')) failures.push('F5.3c: BrowserLiveTab.tsx missing browser takeover control');
   if (!/rightbar\.tab\.body/.test(browserToml)) failures.push('F5.3c: plugins/agistack.browser/agistack-plugin.toml must register rightbar.tab.body live preview slot');
   const cuaToml = readTomlStripped(path.join(repoRoot, 'plugins/agistack.cua/agistack-plugin.toml'));
-  const cuaUi = readDirStripped(path.join(repoRoot, 'plugins/agistack.cua/ui/src'));
   if (!/placement\s*=\s*['"]settings['"]/.test(cuaToml) || !/rightbar\.tab\.body/.test(cuaToml)) failures.push('F5.3c: plugins/agistack.cua/agistack-plugin.toml must place permissions in settings and register rightbar.tab.body');
-  if (!/(stop|take\s*over|kill|takeover)/i.test(cuaUi.combined)) failures.push('F5.3c: agistack.cua/ui missing Stop / Take Over kill switch');
+  if (!hasAutomationControls(repoRoot, 'CuaLiveTab.tsx', 'cua')) failures.push('F5.3c: CuaLiveTab.tsx missing computer takeover control');
 
   // F5.3d: handleUpdateAll -> PluginInstallReview, ConfirmDialog across 5 surfaces, onboarding, MemoryGraph
   const pluginsPanel = stripJsComments(readFileOrEmpty(path.join(repoRoot, 'apps/web/src/components/PluginsPanel.tsx')));

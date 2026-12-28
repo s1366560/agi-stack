@@ -2,11 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { ScheduleTitleRequest } from '@agistack/orchestration-contracts/generated/ScheduleTitleRequest';
 import type { ScheduleTitleResponse } from '@agistack/orchestration-contracts/generated/ScheduleTitleResponse';
+import { scheduleLanguage, type OrchestrationTranslator } from './locale';
 
 type Props = {
   routes: PluginUiSdk['routes'];
   prompt: string;
-  zh: boolean;
+  locale: string;
+  tr: OrchestrationTranslator;
   locked: boolean;
   onTitle: (title: string) => void;
 };
@@ -18,7 +20,8 @@ function request(routes: Props['routes'], input: ScheduleTitleRequest) {
   });
 }
 
-export function ScheduleTitleSuggestion({routes, prompt, zh, locked, onTitle}: Props) {
+export function ScheduleTitleSuggestion({routes, prompt, locale, tr, locked, onTitle}: Props) {
+  const language = scheduleLanguage(locale);
   const [available, setAvailable] = useState(false);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -37,7 +40,7 @@ export function ScheduleTitleSuggestion({routes, prompt, zh, locked, onTitle}: P
   useEffect(() => {
     setFailed(false);
     return () => { generation.current++; };
-  }, [prompt, routes, zh]);
+  }, [prompt, routes, language]);
 
   const suggest = async () => {
     if (locked || busy) return;
@@ -45,7 +48,7 @@ export function ScheduleTitleSuggestion({routes, prompt, zh, locked, onTitle}: P
     setBusy(true);
     setFailed(false);
     try {
-      const result = await request(routes, {prompt,locale:zh ? 'zh' : 'en'});
+      const result = await request(routes, { prompt, locale: language });
       const title = 'title' in result && typeof result.title === 'string' ? result.title.trim() : '';
       if (!title || [...title].length > 80 || /[\r\n]/.test(title)) throw Error('Invalid title');
       if (ticket === generation.current) onTitle(title);
@@ -60,12 +63,10 @@ export function ScheduleTitleSuggestion({routes, prompt, zh, locked, onTitle}: P
   return (
     <div className="span-all schedule-suggestion">
       <button type="button" className="btn sm" disabled={busy || locked} onClick={() => void suggest()}>
-        {busy ? (zh ? '正在生成…' : 'Generating…') : (zh ? '建议名称' : 'Suggest a title')}
+        {busy ? tr('orchestration.generating') : tr('orchestration.suggestTitle')}
       </button>
-      <small>{zh ? '点击后将任务内容发送给模型，可能产生费用。'
-        : 'Sends your instructions to the model and may incur charges.'}</small>
-      {failed && <small role="alert">{zh ? '暂时无法生成，请手动输入名称。'
-        : 'Could not generate a title. Please enter a title manually.'}</small>}
+      <small>{tr('orchestration.suggestCost')}</small>
+      {failed && <small role="alert">{tr('orchestration.suggestFailed')}</small>}
     </div>
   );
 }

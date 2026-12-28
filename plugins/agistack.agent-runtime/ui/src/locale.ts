@@ -1,4 +1,7 @@
+import { chatEn, chatZhCN } from './chatLocale';
+
 export const en = {
+  ...chatEn,
   'permissions.global': 'Global tool permissions',
   'permissions.unknown': 'Unconfirmed',
   'permissions.runtime': 'Current runtime',
@@ -393,6 +396,7 @@ export const en = {
 export type I18nKey = keyof typeof en;
 
 export const zhCN: Record<I18nKey, string> = {
+  ...chatZhCN,
   'permissions.global': '全局工具权限',
   'permissions.unknown': '未确认',
   'permissions.runtime': '当前运行时',
@@ -776,11 +780,6 @@ export const zhCN: Record<I18nKey, string> = {
   'composer.skill.userOnly': '仅手动触发',
 };
 
-const DICTIONARIES: Readonly<Record<string, Readonly<Record<I18nKey, string>>>> = {
-  en,
-  'zh-CN': zhCN,
-};
-
 export function translateLocal(
   key: I18nKey,
   locale: string,
@@ -789,7 +788,7 @@ export function translateLocal(
 ): string {
   const fromHost = hostT?.(key, params);
   if (fromHost && fromHost !== key) return fromHost;
-  const dict = DICTIONARIES[locale] ?? en;
+  const dict = locale.startsWith('zh') ? zhCN : en;
   let value = dict[key] ?? en[key] ?? key;
   if (params) {
     for (const [k, v] of Object.entries(params)) {

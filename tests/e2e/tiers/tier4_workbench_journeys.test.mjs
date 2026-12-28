@@ -31,9 +31,10 @@ import {
   auditPhase5UiAndPlugins,
   evaluateLayoutColumnsContract,
 } from '../lib/phase_audits_ux.mjs';
-import { createLazySignedKit, ensureHostWithPlugins, sendWsTurnAndWait, waitForProcessExit } from '../lib/phase_mocks.mjs';
+import { startMockLlm } from '../lib/mock_llm.mjs';
+import { allowLoopbackNetworkPolicy, createLazySignedKit, ensureHostWithPlugins, sendWsTurnAndWait, waitForProcessExit } from '../lib/phase_mocks.mjs';
 import { pgFixture } from '../lib/plan_pg.mjs';
-import { provisionTenantActors, registerCleanup, selectLocalEcho } from '../lib/scenario_helpers.mjs';
+import { provisionTenantActors, registerCleanup } from '../lib/scenario_helpers.mjs';
 import { auditGeneratedDtos, measureWebBundleGzip, runArchConstraintsGuard } from '../lib/static_audit.mjs';
 import { connectRawWs, connectRawWsExpectRejection, connectTicketWs, openSseStream } from '../lib/ws_client.mjs';
 import { startCloudReplica, verifyDeviceApproval } from './cloud_edge_fixtures.mjs';
@@ -78,7 +79,11 @@ test('T4-PJOURNEY-03: Decoupled plugin-carried Edge-Cloud hybrid, revocable devi
     kit: sharedKit,
     cleanup,
   });
-  await selectLocalEcho(cloudHost, cloudAdminAuth);
+  // Proxied turns carry an operation ID, so the runtime requires a model with execution support.
+  const cloudLlm = await startMockLlm();
+  cleanup.add(() => cloudLlm.close());
+  await allowLoopbackNetworkPolicy(cloudHost, cloudAdminAuth);
+  await cloudHost.configureMockLlm(cloudLlm, { auth: cloudAdminAuth });
   const edgeOrg = await provisionTenantActors(cloudHost, cloudAdminAuth, { tenantId: 't-j03-edge', tenantName: 'Edge Org' });
 
   const { host: deskHost } = await ensureHostWithPlugins(t, {
@@ -129,8 +134,10 @@ test('T4-PJOURNEY-03: Decoupled plugin-carried Edge-Cloud hybrid, revocable devi
 
   const { session_id: sid } = await deskHost.createSession({ title: 'J03 Cloud Proxy' });
   await deskHost.json('PUT', `/api/v1/p/agistack.cloud-edge/sessions/${sid}/target`, { json: { mode: 'cloud' } });
+  cloudLlm.enqueueTurn({ text: 'J03_PROXY_TURN_1' });
   const frames1 = await sendWsTurnAndWait(deskHost, { sessionId: sid, message: 'J03_PROXY_TURN_1' });
   assertCanonicalFrames(frames1);
+  assert.ok(cloudLlm.requests.some((r) => r.rawBody.includes('J03_PROXY_TURN_1')));
   const delta1 = frames1.filter((f) => f.wire === 'stream_frame' && f.frame?.frame === 'text_delta').map((f) => f.frame.text || '').join('');
   assert.ok(delta1.includes('J03_PROXY_TURN_1'), `Expected J03_PROXY_TURN_1 in text_delta: ${JSON.stringify(frames1)}`);
 
@@ -151,8 +158,10 @@ test('T4-PJOURNEY-03: Decoupled plugin-carried Edge-Cloud hybrid, revocable devi
   assert.equal(restoredDevice.device_id, connectedDeviceId);
   assert.deepEqual((await deskRestarted.json('GET', `/api/v1/p/agistack.cloud-edge/sessions/${sid}/target`)).target, { mode: 'cloud' });
 
+  cloudLlm.enqueueTurn({ text: 'J03_PROXY_TURN_2' });
   const frames2 = await sendWsTurnAndWait(deskRestarted, { sessionId: sid, message: 'J03_PROXY_TURN_2' });
   assertCanonicalFrames(frames2);
+  assert.ok(cloudLlm.requests.some((r) => r.rawBody.includes('J03_PROXY_TURN_2')));
   const delta2 = frames2.filter((f) => f.wire === 'stream_frame' && f.frame?.frame === 'text_delta').map((f) => f.frame.text || '').join('');
   assert.ok(delta2.includes('J03_PROXY_TURN_2'));
   const remoteEvs2 = JSON.stringify(await cloudHost.json('GET', `/api/v1/p/agistack.agent-runtime/sessions/${remoteSid}/events`, { auth: edgeOrg.member.auth, query: { limit: 100 } }));
@@ -440,7 +449,7 @@ test('T4-PJOURNEY-04: Mission Control Workbench UX, batched lease and SSE resili
 
   const batchOk = await cloudHost.request('POST', '/api/v1/ui/leases/renew-batch', {
     auth: org1.member.auth,
-    json: { leases: o1Leases.map((l) => ({ lease_id: l.lease_id, plugin_id: l.plugin_id, scope: l.scope, entry: l.entry })) },
+    json: { lease_ids: o1Leases.map((l) => l.lease_id) },
   });
   assert.equal(batchOk.status, 200);
   assert.match(batchOk.headers.get('cache-control') || '', /no-store/i);
@@ -453,12 +462,7 @@ test('T4-PJOURNEY-04: Mission Control Workbench UX, batched lease and SSE resili
 
   const batchCross = await cloudHost.request('POST', '/api/v1/ui/leases/renew-batch', {
     auth: org2.member.auth,
-    json: {
-      leases: [
-        { lease_id: o1Leases[0].lease_id, plugin_id: o1Leases[0].plugin_id, scope: o1Leases[0].scope, entry: o1Leases[0].entry },
-        { lease_id: o2Lease.lease_id, plugin_id: o2Lease.plugin_id, scope: o2Lease.scope, entry: o2Lease.entry },
-      ],
-    },
+    json: { lease_ids: [o1Leases[0].lease_id, o2Lease.lease_id] },
   });
   assert.equal(batchCross.status, 200);
   const crossItems = batchCross.json?.results ?? batchCross.json?.leases ?? batchCross.json;

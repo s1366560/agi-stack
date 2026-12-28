@@ -6,6 +6,8 @@
 //! `sandbox:duplex`, a plugin-scoped administrator registry and live identity checks.
 
 mod duplex;
+#[cfg(all(test, unix))]
+mod routing_tests;
 
 use agistack_runtime::{
     sandbox_duplex::{SandboxEndpoint, SandboxOpen, SandboxSession},
@@ -64,7 +66,7 @@ impl HostSandboxConfig {
 pub struct HostScopedSandboxAdapter {
     endpoints: duplex::Catalog,
     config: HostSandboxConfig,
-    kernel: Option<HostKernel>,
+    provider_kernel: Option<HostKernel>,
 }
 
 impl HostScopedSandboxAdapter {
@@ -84,15 +86,19 @@ impl HostScopedSandboxAdapter {
         Self {
             endpoints: duplex::Catalog::from_env(config.endpoint_sources),
             config,
-            kernel: None,
+            provider_kernel: None,
         }
     }
 
     pub fn with_config_and_kernel(config: HostSandboxConfig, kernel: HostKernel) -> Self {
+        // Cloud-Edge dispatches remote turns to their destination Host before tools run.
+        // A provider installed on Desktop must never intercept local commands or files,
+        // including when it is activated or replaced after this port is attached.
+        let desktop = kernel.context().label().eq_ignore_ascii_case("desktop");
         Self {
             endpoints: duplex::Catalog::from_env(config.endpoint_sources),
             config,
-            kernel: Some(kernel),
+            provider_kernel: (!desktop).then_some(kernel),
         }
     }
 
@@ -102,7 +108,7 @@ impl HostScopedSandboxAdapter {
         agistack_runtime::HostSandboxProviderMetadata,
         Arc<BoundCloudSandboxHandle>,
     )> {
-        self.kernel
+        self.provider_kernel
             .as_ref()
             .and_then(|k| k.active_sandbox_provider_handle::<BoundCloudSandboxHandle>())
     }
@@ -143,12 +149,17 @@ impl ScopedSandboxPort for HostScopedSandboxAdapter {
         plugin_id: &str,
         request: SandboxExecRequest,
     ) -> RuntimeResult<SandboxExecResult> {
-        let requested_local = request
+        let backend = match request
             .backend
             .as_deref()
             .map(str::trim)
-            .is_some_and(|raw| SandboxBackendMode::parse(raw) == Some(SandboxBackendMode::Local));
-        if requested_local && self.config.forbid_local_backend {
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => SandboxBackendMode::parse(raw)
+                .ok_or_else(|| RuntimeError::Other(format!("unknown sandbox backend '{raw}'")))?,
+            None => self.config.default_backend,
+        };
+        if backend == SandboxBackendMode::Local && self.config.forbid_local_backend {
             return Err(RuntimeError::PermissionDenied {
                 plugin: plugin_id.to_string(),
                 capability: "sandbox:local".into(),
@@ -157,8 +168,7 @@ impl ScopedSandboxPort for HostScopedSandboxAdapter {
             });
         }
 
-        // Route through the active pluggable cloud sandbox provider (e.g. CubeSandbox or Docker)
-        // whenever one is bound into HostKernel. Fail-closed: never fall back to local OS.
+        // Provider failures must never fall back to a local process.
         if let Some((_meta, handle)) = self.bound_cloud_sandbox() {
             let session_id = request.session_id.clone();
             return handle
@@ -178,6 +188,15 @@ impl ScopedSandboxPort for HostScopedSandboxAdapter {
                     }
                 });
         }
+        if self.provider_kernel.is_none()
+            && (request.provider.is_some()
+                || request.sandbox_id.is_some()
+                || request.template.is_some())
+        {
+            return Err(RuntimeError::Other(
+                "SANDBOX_REJECTED: remote sandbox targets are unavailable on this host".into(),
+            ));
+        }
 
         // A trailing space can distinguish two directories. Preserve the
         // authorized path verbatim when forwarding it to the sandbox.
@@ -196,26 +215,6 @@ impl ScopedSandboxPort for HostScopedSandboxAdapter {
             .as_deref()
             .and_then(SandboxMode::parse)
             .unwrap_or(SandboxMode::WorkspaceWrite);
-
-        let backend = match request
-            .backend
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => SandboxBackendMode::parse(raw)
-                .ok_or_else(|| RuntimeError::Other(format!("unknown sandbox backend '{raw}'")))?,
-            None => self.config.default_backend,
-        };
-
-        if backend == SandboxBackendMode::Local && self.config.forbid_local_backend {
-            return Err(RuntimeError::PermissionDenied {
-                plugin: plugin_id.to_string(),
-                capability: "sandbox:local".into(),
-                reason: "local OS sandbox backend is forbidden in cloud profile; hardened docker sandbox is required"
-                    .into(),
-            });
-        }
 
         let timeout_ms = request
             .timeout_ms

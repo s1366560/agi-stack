@@ -534,7 +534,8 @@ async fn expect_saved_workspace_status(kernel: &HostKernel) {
     assert_eq!(resp.status, 200);
     let status: serde_json::Value = serde_json::from_slice(resp.body_bytes()).unwrap();
     assert_eq!(status["sandbox_mode"], "read_only");
-    assert_eq!(status["sandbox_backend"], "docker");
+    assert_eq!(status["sandbox_backend"], "local");
+    assert_eq!(status["enforced_backend"], "local");
 }
 
 fn default_tools_factory(ws: &std::path::Path) -> WorkspaceToolsFactory {
@@ -660,10 +661,9 @@ async fn m3a_tools_workspace_hydrates_persisted_settings_across_reload_and_resta
         expect_saved_workspace_status(&kernel2).await;
         expect_saved_timeout(&harness2).await;
         let persisted = pm2.get_plugin_config(TOOLS_PLUGIN_ID).await.unwrap();
-        assert_eq!(
-            (&persisted["docker_image"], &persisted["allow_network"]),
-            (&json!("custom:1.0"), &json!(true))
-        );
+        assert_eq!(persisted["backend"], "docker");
+        assert_eq!(persisted["docker_image"], "custom:1.0");
+        assert_eq!(persisted["allow_network"], true);
         kernel2.dispose().await;
     }
 }

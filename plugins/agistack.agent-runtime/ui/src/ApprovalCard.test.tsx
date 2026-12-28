@@ -38,20 +38,25 @@ const sampleQuestion: PendingApprovalDto = {
 afterEach(cleanup);
 
 describe('ApprovalCard', () => {
-  it('passes optional deny reason to onResolve instead of hardcoded text', () => {
+  it.each([
+    { input: '  Use dry-run flag first  ', reason: ['Use dry-run flag first'] },
+    { input: '   ', reason: [] },
+  ])('passes the optional deny reason to onResolve for "$input"', async ({input, reason}) => {
     const onResolve = vi.fn();
     render(<ApprovalCard approval={sampleApproval} onResolve={onResolve} />);
 
     expect(screen.getByTestId('approval-card-call-42')).toHaveAttribute('role', 'alert');
 
     const reasonInput = screen.getByRole('textbox');
-    fireEvent.change(reasonInput, { target: { value: 'Use dry-run flag first' } });
-    fireEvent.click(screen.getByRole('button', { name: /hitl\.deny|Deny/ }));
+    fireEvent.change(reasonInput, { target: { value: input } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /hitl\.deny|Deny/ }));
+    });
 
-    expect(onResolve).toHaveBeenCalledWith('call-42', 'deny', 'Use dry-run flag first');
+    expect(onResolve).toHaveBeenCalledExactlyOnceWith('call-42', 'deny', ...reason);
   });
 
-  it('keeps unrelated keys and IME events out of all pending decisions', () => {
+  it('keeps unrelated keys and IME events out of all pending decisions', async () => {
     const onResolve = vi.fn();
     render(<><textarea aria-label="Draft" />
       <ApprovalCard approval={sampleApproval} onResolve={onResolve} />
@@ -65,7 +70,9 @@ describe('ApprovalCard', () => {
     }
     expect(editor).toHaveFocus();
     expect(onResolve).not.toHaveBeenCalled();
-    fireEvent.click(screen.getAllByRole('button', {name:/hitl\.approveOnce|Approve Once/i})[0]);
+    await act(async () => {
+      fireEvent.click(screen.getAllByRole('button', {name:/hitl\.approveOnce|Approve Once/i})[0]);
+    });
     expect(onResolve).toHaveBeenCalledExactlyOnceWith('call-42','approve_once');
   });
 

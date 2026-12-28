@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useI18n } from '@agistack/plugin-ui-sdk';
+import type { WorkflowsTranslator } from './locale';
 import type { WorkflowAgentStep } from '@agistack/workflows-contracts/generated/WorkflowAgentStep';
 import type { WorkflowIntervention } from '@agistack/workflows-contracts/generated/WorkflowIntervention';
 import type { AgentSupervisionRequest } from '@agistack/plugin-contracts/generated/AgentSupervisionRequest';
@@ -12,43 +12,43 @@ export function boundStep(output: string): WorkflowAgentStep | undefined {
   } catch { /* Older checkpoints do not carry a verifiable binding. */ }
 }
 
-export function AgentStep({data,session,busy,submit}: {
+export function AgentStep({data,session,busy,submit,tr}: {
+  tr:WorkflowsTranslator;
   data:WorkflowAgentStep;
   session:string;
   busy:boolean;
   submit:(request:WorkflowIntervention)=>void;
 }) {
-  const zh = useI18n().locale==='zh-CN';
   const [guide,setGuide] = useState('');
   const [confirmed,setConfirmed] = useState(false);
   const reserved=data.reserved_supervision_action;
   const target=reserved ? undefined : data.supervision_target;
   const restrictions: Record<string, string> = {
-    binding: zh ? '无法核实模型连接，请检查全局模型设置。' : 'Check the model connection in global settings.',
-    history: zh ? '无法核实暂停记录，请检查原会话。' : 'Check the pause in the original session.',
-    access: zh ? '当前账号缺少模型使用权限。' : 'Model access is required to continue.',
-    approval: zh ? '请先处理原会话中的审批。' : 'Resolve the approval in the original session first.',
-    effects: zh ? '工具执行结果未确认，请先核查。' : 'Verify the unconfirmed tool outcome first.',
-    budget: zh ? '本次任务的预算已用尽。' : 'This run has exhausted its budget.',
+    binding: tr('workflows.restriction.binding'),
+    history: tr('workflows.restriction.history'),
+    access: tr('workflows.restriction.access'),
+    approval: tr('workflows.restriction.approval'),
+    effects: tr('workflows.restriction.effects'),
+    budget: tr('workflows.restriction.budget'),
   };
   const reason = data.supervision_restriction;
   const labels:Record<AgentSupervisionRequest['action'],string>={
-    reassess:zh?'重新评估':'Reassess',
-    guide:zh?'提交指导':'Send guidance',
-    skip_once:zh?'跳过本次监督并重新规划':'Skip this check and replan',
-    end_task:zh?'结束本次工作流':'End workflow run',
+    reassess:tr('workflows.reassess'),
+    guide:tr('workflows.sendGuidance'),
+    skip_once:tr('workflows.skipOnce'),
+    end_task:tr('workflows.endRun'),
   };
   const actions=(Object.keys(labels) as AgentSupervisionRequest['action'][]).filter(
     action=>data.status==='awaiting_user' && data.revision!=null && data.actions.includes(action) &&
       (!reserved || action===reserved));
   return <>
-    <span role="status">{data.code || data.status} · {zh?'后续步骤尚未启动。':'Later steps are waiting.'}</span>
+    <span role="status">{data.code || data.status} · {tr('workflows.laterSteps')}</span>
     {reason && Object.hasOwn(restrictions, reason) && <span role="status">{restrictions[reason]}</span>}
     {target && <label>
       <input type="checkbox" disabled={busy} checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/>
-      {zh?'确认改用':'Confirm model change to'} {target.provider} / {target.model}
+      {tr('workflows.confirmModel')} {target.provider} / {target.model}
     </label>}
-    {!reserved && actions.includes('guide') && <input className="text-input" aria-label={zh?'步骤指导':'Step guidance'}
+    {!reserved && actions.includes('guide') && <input className="text-input" aria-label={tr('workflows.stepGuidance')}
       disabled={busy} value={guide} onChange={e=>setGuide(e.target.value)}/>}
     {actions.map(action=><button key={action} className="btn sm" type="button"
       disabled={busy || (!reserved && action==='guide' && !guide.trim()) ||
@@ -57,6 +57,6 @@ export function AgentStep({data,session,busy,submit}: {
         action,session_id:session,expected_revision:data.revision!,request_id:crypto.randomUUID(),
         ...(!reserved && action==='guide'?{guidance:guide.trim()}:{}),
         ...(action!=='end_task' && target?{confirmed_binding:target.binding}:{}),
-      } satisfies AgentSupervisionRequest})}>{reserved ? (zh?'恢复已受理的决定':'Resume saved decision') : labels[action]}</button>)}
+      } satisfies AgentSupervisionRequest})}>{reserved ? tr('workflows.resumeDecision') : labels[action]}</button>)}
   </>;
 }

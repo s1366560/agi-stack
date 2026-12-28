@@ -89,7 +89,6 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
   const { t, locale } = useI18n();
   const scopeLocale = usePluginScope(sdk).locale;
   const effectiveLocale = scopeLocale || locale;
-  const zh = effectiveLocale.startsWith('zh');
   const hostT = locale === effectiveLocale ? t : undefined;
   const tr = (key: CloudEdgeI18nKey, params?: Record<string, string | number>) =>
     translateCloudEdge(key, effectiveLocale, hostT, params);
@@ -179,7 +178,7 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
       if (request === generation.current) setBusy(false);
     }
   }, [sdk]);
-  const generation = useRefresh(load, busy || error ? null : 5000);
+  const generation = useRefresh(load, busy || error ? null : 5000, sdk.events);
 
   async function mutate(kind: Exclude<ErrorKind, 'read'>, operation: () => Promise<void>) {
     if (locked || processing.current) return;
@@ -335,7 +334,7 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
                 .join(' · ');
               return (
                 <option key={d.device_id} value={d.device_id}>
-                  {deviceLabel(d, status, zh)}
+                  {deviceLabel(d, status, tr('cloudEdge.thisDeviceViaCloud'))}
                   {details ? ` (${details})` : ''}
                 </option>
               );

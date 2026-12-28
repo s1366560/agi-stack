@@ -1,6 +1,6 @@
 //! Uninstall execution, local plugin source resolution, and RAII staging cleanup.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::json;
 
@@ -200,9 +200,20 @@ pub(crate) fn resolve_local_source(spec: &str) -> Result<Option<LocalPluginSourc
         .or_else(|| spec.strip_prefix("file://"))
         .or_else(|| spec.strip_prefix("file:"));
     let candidate = PathBuf::from(stripped.unwrap_or(spec));
-    // An explicit file URI must never fall through to market lookup.
+    // Explicit local paths stay local even when the file is missing. Leave
+    // bare IDs, scoped packages and remote URLs for the market resolver.
     let unresolved = || {
-        if stripped.is_some() {
+        if stripped.is_some()
+            || matches!(
+                candidate.components().next(),
+                Some(
+                    Component::RootDir
+                        | Component::Prefix(_)
+                        | Component::CurDir
+                        | Component::ParentDir
+                )
+            )
+        {
             Err("unable to resolve plugin spec: expected a local directory or archive".into())
         } else {
             Ok(None)
@@ -299,15 +310,28 @@ mod tests {
         let text = root.path().join("readme.txt");
         std::fs::write(&text, "not a package").unwrap();
         for spec in [
+            root.path().join("missing.agipkg").display().to_string(),
+            text.display().to_string(),
+            "./missing-local-package.agipkg".into(),
+            "../missing-local-directory".into(),
             format!("file://{}", text.display()),
             format!("file:{}", root.path().join("missing.agipkg").display()),
         ] {
-            assert!(matches!(
-                resolve_local_source(&spec),
-                Err(message) if message.contains("unable to resolve plugin spec")
-            ));
+            assert!(
+                matches!(
+                    resolve_local_source(&spec),
+                    Err(message) if message.contains("expected a local directory or archive")
+                ),
+                "{spec}"
+            );
         }
-        for spec in ["acme.sample", "https://example.org/sample.agipkg"] {
+        for spec in [
+            "acme.sample",
+            "acme.sample@1.2.3",
+            "@scope/sample@1.2.3",
+            "https://example.org/sample.agipkg",
+            "oci://example.org/acme/sample:latest",
+        ] {
             assert!(resolve_local_source(spec).unwrap().is_none());
         }
     }

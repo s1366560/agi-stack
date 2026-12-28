@@ -17,6 +17,7 @@ import { pgFixture } from '../lib/plan_pg.mjs';
 import { extractToolResultText, findToolResults, provisionTenantActors, registerCleanup, selectLocalEcho, waitForPendingApproval } from '../lib/scenario_helpers.mjs';
 import { connectRawWs, connectRawWsExpectRejection, connectTicketWs, openSseStream } from '../lib/ws_client.mjs';
 import { startCloudReplica, verifyDeviceApproval } from './cloud_edge_fixtures.mjs';
+import { configureCloudSandboxTurns } from './cloud_sandbox_fixtures.mjs';
 
 const sharedKit = createLazySignedKit();
 after(() => sharedKit.cleanup());
@@ -403,7 +404,8 @@ test('T3-PCOMB-05: Decision #4 F1.5a-F1.5d + F1.6b + F3.2e CubeSandbox->Docker f
 
   // 1. Cloud Strict NetworkPolicy + CORS + cloud-sandbox defaults, SSRF gate & /configure restart persistence
   const { host: cloudHost, adminAuth: cloudAdminAuth, adminEmail, adminPassword } = await ensureHostWithPlugins(t, {
-    profile: 'cloud', plugins: ['cloud-sandbox'], env: { AGISTACK_CORS_ORIGINS: 'https://sandbox.agistack.example' },
+    profile: 'cloud', plugins: ['llm-router', 'agent-runtime', 'tools-workspace', 'cloud-sandbox'],
+    env: { AGISTACK_CORS_ORIGINS: 'https://sandbox.agistack.example' },
     hostOpts: { secretKey: cloudSecretKey }, dataDir: cloudDirs.dataDir, workspaceDir: cloudDirs.workspaceDir, kit: sharedKit, cleanup,
   });
   assert.equal((await cloudHost.json('GET', '/api/v1/security/network-policy', { auth: cloudAdminAuth })).policy?.mode, 'strict');
@@ -413,19 +415,46 @@ test('T3-PCOMB-05: Decision #4 F1.5a-F1.5d + F1.6b + F3.2e CubeSandbox->Docker f
   assert.equal((await cloudHost.request('POST', `${SBX}/configure`, { auth: cloudAdminAuth, json: { fallback_provider: 'os_local' } })).status, 400);
   assert.equal((await cloudHost.request('POST', `${SBX}/configure`, { auth: cloudAdminAuth, json: { cubesandbox_api_url: 'http://169.254.169.254/latest/' } })).status, 400);
   assert.equal((await cloudHost.json('POST', `${SBX}/configure`, { auth: cloudAdminAuth, json: { active_provider: 'cubesandbox', cubesandbox_api_url: cubeMock.url, cubesandbox_proxy_node_ip: cubeMock.proxyNodeIp, cubesandbox_proxy_port: cubeMock.proxyPort, idle_timeout_secs: 450 } })).ok, true);
-  assert.equal((await cloudHost.json('POST', `${SBX}/test`, { auth: cloudAdminAuth, json: {} })).healthy, false);
+  assert.equal((await cloudHost.json('POST', `${SBX}/test`, { auth: cloudAdminAuth })).healthy, false);
   assert.equal(cubeMock.requests.length, 0);
   await allowLoopbackNetworkPolicy(cloudHost, cloudAdminAuth);
-  assert.equal((await cloudHost.json('POST', `${SBX}/test`, { auth: cloudAdminAuth, json: {} })).healthy, true);
+  assert.equal((await cloudHost.json('POST', `${SBX}/test`, { auth: cloudAdminAuth })).healthy, true);
   assert.equal(cubeMock.requests.some((r) => r.method === 'GET' && r.path === '/sandboxes'), true);
 
   await cloudHost.stop({ keepDirs: true });
   const cloud2 = await startHost({ profile: 'cloud', dataDir: cloudDirs.dataDir, workspaceDir: cloudDirs.workspaceDir, secretKey: cloudSecretKey, bootstrapAdminEmail: adminEmail, bootstrapAdminPassword: adminPassword });
   cleanup.add(() => cloud2.stop({ keepDirs: true }));
-  const afterSt = await cloud2.json('GET', `${SBX}/status`, { auth: { bearer: (await cloud2.login({ email: adminEmail, password: adminPassword })).json.token } });
+  const reLogin = await cloud2.login({ email: adminEmail, password: adminPassword });
+  assert.equal(reLogin.status, 200);
+  const reAuth = { bearer: reLogin.json.token };
+  const afterSt = await cloud2.json('GET', `${SBX}/status`, { auth: reAuth });
   assert.ok(afterSt.cubesandbox_api_url === cubeMock.url && afterSt.idle_timeout_secs === 450);
 
-  // 2. Desktop live Execution non-degradation -> 503 Docker fallback (+ SSE) -> toggle off -> sandbox-local isolation
+  // 2. Exercise execution errors and provider fallback on the restarted Cloud host.
+  const cloudLlm = await configureCloudSandboxTurns(cloud2, reAuth, cleanup);
+  cubeMock.setMode('execution_error');
+  const { session_id: sid1 } = await cloud2.createSession({ title: 'Comb05 Exec Err' }, reAuth);
+  cloudLlm.enqueueTurn({ toolCalls: [{ id: 'c05_exec', name: 'bash', arguments: { command: 'echo exec_err' } }] });
+  cloudLlm.enqueueTurn({ text: 'Exec error done.' });
+  await sendMsg(cloud2, sid1, 'Run exec error', {}, reAuth);
+  assert.equal(cubeMock.requests.some((r) => r.method === 'POST' && r.path.includes('process.Process/Start')), true);
+  const stExec = await cloud2.json('GET', `${SBX}/status`, { auth: reAuth });
+  assert.ok(stExec.degraded === false && stExec.effective_provider === 'cubesandbox');
+
+  cubeMock.setMode('unavailable_503');
+  const degSse = await openSseChecked(`${cloud2.url}/api/v1/events/stream?topics=sandbox.provider.degraded`, cloud2.authHeaders(reAuth), cleanup, 200);
+  const sentinel503 = path.join(cloudDirs.workspaceDir, 'comb05_no_local_503');
+  const { session_id: sid2 } = await cloud2.createSession({ title: 'Comb05 503 Fallback' }, reAuth);
+  cloudLlm.enqueueTurn({ toolCalls: [{ id: 'c05_503', name: 'bash', arguments: { command: `touch ${sentinel503} && echo fb` } }] });
+  cloudLlm.enqueueTurn({ text: '503 fallback done.' });
+  await sendMsg(cloud2, sid2, 'Run 503 fallback', {}, reAuth);
+  assert.equal(fs.existsSync(sentinel503), false, 'Decision #4: must NEVER fall back to os_local');
+  const st503 = await cloud2.json('GET', `${SBX}/status`, { auth: reAuth });
+  assert.ok(st503.active_provider === 'cubesandbox' && st503.effective_provider === 'docker' && st503.degraded === true && typeof st503.fallback_reason === 'string' && st503.fallback_reason.length > 0);
+  await degSse.waitForEvent((ev) => ev.json?.topic === 'sandbox.provider.degraded', 5_000);
+
+  // 3. The Desktop host keeps its local workspace even with a healthy provider bound.
+  cubeMock.setMode('healthy');
   const fakeHome = path.join(deskDirs.rootDir, 'home');
   for (const sub of ['.ssh', '.aws', '.gnupg']) await fsp.mkdir(path.join(fakeHome, sub), { recursive: true });
   await fsp.mkdir(path.join(deskDirs.dataDir, 'credential-vault'), { recursive: true });
@@ -445,28 +474,7 @@ test('T3-PCOMB-05: Decision #4 F1.5a-F1.5d + F1.6b + F3.2e CubeSandbox->Docker f
   await deskHost.json('PUT', `${AGENT}/permissions`, { json: { preset: 'full_access' } });
   await deskHost.json('POST', `${SBX}/configure`, { json: { active_provider: 'cubesandbox', cubesandbox_api_url: cubeMock.url, cubesandbox_proxy_node_ip: cubeMock.proxyNodeIp, cubesandbox_proxy_port: cubeMock.proxyPort } });
 
-  cubeMock.setMode('execution_error');
-  const { session_id: sid1 } = await deskHost.createSession({ title: 'Comb05 Exec Err' });
-  mockLlm.enqueueTurn({ toolCalls: [{ id: 'c05_exec', name: 'bash', arguments: { command: 'echo exec_err' } }] });
-  mockLlm.enqueueTurn({ text: 'Exec error done.' });
-  await sendMsg(deskHost, sid1, 'Run exec error');
-  assert.equal(cubeMock.requests.some((r) => r.method === 'POST' && r.path.includes('process.Process/Start')), true);
-  const stExec = await deskHost.json('GET', `${SBX}/status`);
-  assert.ok(stExec.degraded === false && stExec.effective_provider === 'cubesandbox');
-
-  cubeMock.setMode('unavailable_503');
-  const degSse = await openSseChecked(`${deskHost.url}/api/v1/events/stream?topics=sandbox.provider.degraded`, deskHost.authHeaders(), cleanup, 200);
-  const sentinel503 = path.join(deskDirs.workspaceDir, 'comb05_no_local_503');
-  const { session_id: sid2 } = await deskHost.createSession({ title: 'Comb05 503 Fallback' });
-  mockLlm.enqueueTurn({ toolCalls: [{ id: 'c05_503', name: 'bash', arguments: { command: `touch ${sentinel503} && echo fb` } }] });
-  mockLlm.enqueueTurn({ text: '503 fallback done.' });
-  await sendMsg(deskHost, sid2, 'Run 503 fallback');
-  assert.equal(fs.existsSync(sentinel503), false, 'Decision #4: must NEVER fall back to os_local');
-  const st503 = await deskHost.json('GET', `${SBX}/status`);
-  assert.ok(st503.active_provider === 'cubesandbox' && st503.effective_provider === 'docker' && st503.degraded === true && typeof st503.fallback_reason === 'string' && st503.fallback_reason.length > 0);
-  await degSse.waitForEvent((ev) => ev.json?.topic === 'sandbox.provider.degraded', 5_000);
-
-  await deskHost.json('POST', '/api/v1/plugins/agistack.cloud-sandbox/toggle', { json: { enabled: false } });
+  const beforeLocal = cubeMock.requests.length;
   const { session_id: sid3 } = await deskHost.createSession({ title: 'Comb05 Local Isolation' });
   const probeCmd = `cat allowed_comb05.txt; cat ${canaries.map(([p]) => `"${p}"`).join(' ')} 2>&1 || true; (curl -sS --max-time 2 "${canary.url}" || node -e "fetch('${canary.url}').catch(()=>{})") 2>&1 || true`;
   mockLlm.enqueueTurn({ toolCalls: [{ id: 'c05_local', name: 'bash', arguments: { command: probeCmd } }] });
@@ -474,6 +482,7 @@ test('T3-PCOMB-05: Decision #4 F1.5a-F1.5d + F1.6b + F3.2e CubeSandbox->Docker f
   await sendMsg(deskHost, sid3, 'Run sandbox-local probe');
   const localEvs = await getEvents(deskHost, sid3, 100);
   assert.ok(extractToolResultText(findToolResults(localEvs, 'c05_local')[0]).includes('WORKSPACE_COMB05_OK'));
+  assert.equal(cubeMock.requests.length, beforeLocal, 'Desktop execution must not contact the bound cloud provider');
   for (const [, tok] of canaries) assert.equal(JSON.stringify(localEvs).includes(tok), false, `F3.2e: leaked ${tok}`);
   assert.equal(canary.getHitCount(), 0);
   assert.deepEqual(auditCloudPgAndSandboxContracts(REPO_ROOT).failures.filter((f) => f.includes('F1.5c') || f.includes('F3.2e')), []);

@@ -1,3 +1,4 @@
+import { translateLocal } from '../locale';
 import { SessionOptions } from './SessionOptions';
 import { ContextMeter } from './ContextMeter';
 import { usePlusMenuPosition } from './usePlusMenuPosition';
@@ -151,7 +152,6 @@ export function ComposerDock({
   textareaRef,
 }: ComposerDockProps): React.JSX.Element {
   const { t, locale } = useI18n();
-  const zh = locale.startsWith('zh');
   const touched = useRef(false);
   useEffect(() => {
     const el = textareaRef.current;
@@ -588,12 +588,12 @@ export function ComposerDock({
         <div className="composer-pill">
           {unavailablePreset && <div role="alert" className="pill warn">{t('composer.missingPreset')}</div>}
           {editCopy && <div role="status" className="hitl-reason">
-            {zh ? '正在编辑历史消息副本，当前草稿已保留。' : 'Editing a copy. Your draft is saved.'}
-            <button type="button" disabled={sending} onClick={editCopy}>{zh ? '返回草稿' : 'Return to draft'}</button>
+            {translateLocal('composer.editingCopy', locale, t)}
+            <button type="button" disabled={sending} onClick={editCopy}>{translateLocal('composer.returnToDraft', locale, t)}</button>
           </div>}
           {fileState?.missing.map((id,i) => <div role="alert" className="hitl-reason" key={id}>
-            {zh ? '附件不可用，请重新选择或移除' : 'Attachment unavailable. Reattach or remove'} ({i+1})
-            <button type="button" onClick={()=>onRemoveAttachment(id)}>{zh ? '移除' : 'Remove'}</button>
+            {translateLocal('composer.attachmentUnavailable', locale, t)} ({i+1})
+            <button type="button" onClick={()=>onRemoveAttachment(id)}>{translateLocal('composer.remove', locale, t)}</button>
           </div>)}
           {uploadErr && <div className="pill err">{uploadErr}</div>}
 
@@ -606,11 +606,11 @@ export function ComposerDock({
                   {fileState?.failed.includes(att.id) && <span role="alert">
                     {t('composer.uploadFailed')}
                     <button type="button" onClick={()=>void fileState.retryAttachment(att.id)}>
-                      {zh ? '重试' : 'Retry'}
+                      {translateLocal('timeline.network.retry', locale, t)}
                     </button>
                   </span>}
                   {fileState?.pending.includes(att.id) && <span role="status">
-                    {fileState.pending[0]===att.id ? (zh?'上传中':'Uploading') : (zh?'等待上传':'Queued')}
+                    {fileState.pending[0]===att.id ? translateLocal('composer.uploading', locale, t) : translateLocal('composer.queued', locale, t)}
                   </span>}
                   {att.mime_type?.startsWith('image/') && <StagedImage file={att}/>}
                   <span title={att.filename}>{att.filename}</span>

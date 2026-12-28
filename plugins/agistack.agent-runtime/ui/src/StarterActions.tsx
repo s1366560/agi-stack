@@ -30,7 +30,6 @@ function Options({ sdk, workspace, preset, locale, session, onChoose }: Props) {
   const [asking, setAsking] = useState(false);
   const [notice, setNotice] = useState('');
   const pending = useRef(0);
-  const zh = locale.startsWith('zh');
   const query = async (recommend:boolean) => {
     const id = ++pending.current;
     setNotice('');
@@ -44,11 +43,11 @@ function Options({ sdk, workspace, preset, locale, session, onChoose }: Props) {
       if (id !== pending.current) return;
       if (!Array.isArray(next?.available)) throw Error();
       setResult(next);
-      if (recommend && !next.recommended) setNotice(zh ? '暂无明确推荐，可直接选择任务。' : 'No recommendation. Choose any available task.');
+      if (recommend && !next.recommended) setNotice(translateLocal('starter.none', locale));
     } catch {
       if (id !== pending.current) return;
       setResult(undefined);
-      if (recommend || notice) setNotice(zh ? '暂时无法核实可用任务。' : 'Could not verify available tasks.');
+      if (recommend || notice) setNotice(translateLocal('starter.unavailable', locale));
     } finally {
       if (id === pending.current) setAsking(false);
     }
@@ -64,17 +63,17 @@ function Options({ sdk, workspace, preset, locale, session, onChoose }: Props) {
   return <div className="starter-grid">
     {options.map(id => <button className="starter-chip" type="button" key={id}
       onClick={() => onChoose(translateLocal(`timeline.starter.${id}.prompt`, locale))}>
-      {result?.recommended === id && (zh ? '推荐 · ' : 'Recommended · ')}
+      {result?.recommended === id && translateLocal('starter.recommended', locale)}
       {translateLocal(`timeline.starter.${id}.label`, locale)}
     </button>)}
     {options.length > 1 && !result?.recommended &&
       <button className="btn sm ghost" type="button" disabled={asking} aria-busy={asking}
         onClick={() => void query(true)}>
-        {asking ? (zh ? '正在推荐…' : 'Choosing…') : (zh ? '请模型推荐' : 'Ask model to recommend')}
+        {asking ? translateLocal('starter.loading', locale) : translateLocal('starter.ask', locale)}
       </button>}
     {notice && <span role="status">{notice}</span>}
     {notice && !result && <button className="btn sm ghost" type="button" onClick={() => void query(false)}>
-      {zh ? '重新检查' : 'Check again'}
+      {translateLocal('chat.checkAgain', locale)}
     </button>}
   </div>;
 }

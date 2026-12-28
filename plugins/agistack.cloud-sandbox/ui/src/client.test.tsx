@@ -3,6 +3,28 @@ import { expect, it, vi } from 'vitest';
 import type { PluginSettingsViewProps } from '@agistack/plugin-ui-sdk';
 import { CloudSandboxSettingsView } from './client';
 
+it('keeps cloud sandbox failover distinct from the chat execution target', async () => {
+  const scope = { locale: 'zh-CN' };
+  const status = {
+    active_provider: 'cubesandbox', lifecycle: 'per_session', idle_timeout_secs: 600,
+    allow_internet_access: false, cubesandbox_api_url: 'https://cube.example',
+    cubesandbox_domain: 'old.example', cubesandbox_proxy_node_ip: '', cubesandbox_proxy_port: 80,
+    cubesandbox_template_id: 'base', docker_image: 'image',
+    fallback_enabled: true, fallback_provider: 'docker', effective_provider: 'cubesandbox', degraded: false,
+  };
+  const props = { sdk: {
+    scope: { getSnapshot: () => scope, subscribe: () => () => {} },
+    routes: { fetch: async (path: string) => path === '/status' ? { ...status } : { providers: [], sandboxes: [] } },
+  } } as unknown as PluginSettingsViewProps;
+  const view = render(<CloudSandboxSettingsView {...props}/>);
+  await screen.findByText('云沙箱使用主提供方');
+  status.degraded = true;
+  status.effective_provider = 'docker';
+  fireEvent.click(screen.getByRole('button', { name: '刷新' }));
+  expect((await screen.findByRole('status')).textContent).toContain('云沙箱已从 cubesandbox 切换到备用提供方 docker');
+  view.unmount();
+});
+
 it('keeps edits made while saving and restores only ordinary fields on restart', async () => {
   const scope = { locale: 'en' };
   let draft = '';

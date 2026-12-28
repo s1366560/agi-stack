@@ -4,7 +4,7 @@ import { ScheduleTitleSuggestion } from './ScheduleTitleSuggestion';
 import { useLocalDraft, type PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { PlanScheduleRequest } from '@agistack/orchestration-contracts/generated/PlanScheduleRequest';
 import type { SchedulePreviewDto } from '@agistack/orchestration-contracts/generated/SchedulePreviewDto';
-import type { OrchestrationI18nKey } from './locale';
+import type { OrchestrationTranslator } from './locale';
 import { defaultTime, kinds, ordinaryFields, plainInstruction, readSchedule, timeError, timing, weekdays, type Form } from './schedulePlan';
 
 const zones = [...new Set(['UTC', ...Intl.supportedValuesOf('timeZone')])];
@@ -15,27 +15,24 @@ type Props = {
   sdk:PluginUiSdk;
   visible:boolean;
   sessionId:string|null;
-  zh:boolean;
-  tr:(key:OrchestrationI18nKey)=>string;
+  locale:string;
+  tr:OrchestrationTranslator;
   locked:boolean;
   onCreate:(request:PlanScheduleRequest)=>Promise<boolean>;
 };
 
 type Result = {body:string; access:string; data?:SchedulePreviewDto; error?:number};
 
-function previewError(status:number,zh:boolean) {
+function previewError(status:number,tr:OrchestrationTranslator) {
   if (status===403 || status===404) {
-    return zh ? '请选择当前主机上有权限的会话，或使用独立调度会话。远端设备暂不支持定时执行。'
-      : 'Choose an accessible session on this host or a separate scheduled session. Remote devices cannot run schedules.';
+    return tr('orchestration.preview.target');
   }
-  if (status===400) return zh?'请检查时间、时区和规则，指定时间需晚于现在。'
-    :'Check the schedule, time zone and rule. Use a future date and time.';
-  if (status===409) return zh?'预览已过期或执行目标发生变化，请重新预览。'
-    :'The preview expired or the target changed. Preview again.';
-  return zh?'暂时无法确认运行时间和权限。':'Could not verify the time and permissions.';
+  if (status===400) return tr('orchestration.preview.time');
+  if (status===409) return tr('orchestration.preview.expired');
+  return tr('orchestration.preview.unavailable');
 }
 
-export function ScheduleEditor({scope,access,sdk,visible,sessionId,zh,tr,locked,onCreate}:Props) {
+export function ScheduleEditor({scope,access,sdk,visible,sessionId,locale,tr,locked,onCreate}:Props) {
   const draft=useLocalDraft(sdk,JSON.stringify(['new-schedule',scope]));
   const [entry,setEntry]=useState<{owner:typeof draft.isCurrent;value:Form}>();
   const form=entry?.owner===draft.isCurrent ? entry.value : readSchedule(draft.value);
@@ -117,99 +114,95 @@ export function ScheduleEditor({scope,access,sdk,visible,sessionId,zh,tr,locked,
   const composed=(kind==='weekly'&&days!==null || kind==='rrule'&&['daily','weekly','monthly'].includes(part.toLowerCase()))
     && clock!==undefined && !rest.length;
   const seconds=kind==='after'||kind==='every';
-  const daysOfWeek=zh?['周一','周二','周三','周四','周五','周六','周日']
-    :['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'];
-  const zoneMsg=zh?'请选择有效时区。':'Choose a valid time zone.';
+  const daysOfWeek = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'] as const;
+  const zoneMsg=tr('orchestration.invalidZone');
   return (
     <form className="schedule-editor" onSubmit={e=>{e.preventDefault();void submit();}}>
       <label className="span-all">
-        <span>{zh?'任务内容':'Task instructions'}</span>
+        <span>{tr('orchestration.instructions')}</span>
         <textarea className="text-input" rows={2} value={prompt} disabled={!draft.ready}
-          placeholder={zh?'例如，汇总本周提交':'For example, summarize this week’s commits'}
+          placeholder={tr('orchestration.instructionsPlaceholder')}
           onChange={e=>update({prompt:e.target.value})} required />
       </label>
       {visible && draft.ready && !title && prompt.trim() && plainInstruction(prompt) && [...prompt].length<=4096 &&
-        <ScheduleTitleSuggestion key={access} routes={routes} prompt={prompt} zh={zh} locked={locked}
+        <ScheduleTitleSuggestion key={access} routes={routes} prompt={prompt} locale={locale} tr={tr} locked={locked}
           onTitle={title=>{if (draft.isCurrent(draft.revision)) update({title});}}/>}
       <label>
-        <span>{zh?'调度名称':'Schedule title'}</span>
+        <span>{tr('orchestration.title')}</span>
         <input className="text-input" placeholder={tr('orchestration.titlePlaceholder')} value={title}
           disabled={!draft.ready} onChange={e=>update({title:e.target.value})} required/>
       </label>
       <label>
-        <span>{zh?'运行位置':'Run in'}</span>
-        <select className="select-input" aria-label={zh?'运行位置':'Run in'} value={session}
+        <span>{tr('orchestration.runIn')}</span>
+        <select className="select-input" aria-label={tr('orchestration.runIn')} value={session}
           disabled={!draft.ready} onChange={e=>update({session:e.target.value})}>
-          <option value="">{zh?'独立调度会话':'Separate scheduled session'}</option>
-          {sessionId && <option value={sessionId}>{zh?'当前会话':'Current session'} · {sessionId}</option>}
+          <option value="">{tr('orchestration.separateSession')}</option>
+          {sessionId && <option value={sessionId}>{tr('orchestration.currentSession')} · {sessionId}</option>}
           {unavailable && <option value={session} disabled>{session}</option>}
         </select>
       </label>
       {unavailable && <small className="span-all" role="alert">
-        {zh?'原会话已不可用，请重新选择运行位置。':'The original session is unavailable. Choose a new target.'}
+        {tr('orchestration.chooseTarget')}
       </small>}
       <label>
-        <span>{zh?'类型':'Frequency'}</span>
+        <span>{tr('orchestration.frequency')}</span>
         <select className="select-input" aria-label={tr('orchestration.kindLabel')} value={kind} disabled={!draft.ready}
           onChange={e=>{
             const next=e.target.value as Form['kind'];
             update({kind:next,specValue:defaultTime[next]});
           }}>
-          {kinds.map(k=><option key={k} value={k}>{tr(('orchestration.kind.'+k) as OrchestrationI18nKey)}</option>)}
+          {kinds.map(k=><option key={k} value={k}>{tr(`orchestration.kind.${k}`)}</option>)}
         </select>
       </label>
       {composed && kind==='rrule' && <label>
-        <span>{zh?'重复周期':'Repeat'}</span>
+        <span>{tr('orchestration.repeat')}</span>
         <select className="select-input" value={part.toLowerCase()} onChange={e=>update({specValue:e.target.value+'@'+clock})}>
-          <option value="daily">{zh?'每天':'Daily'}</option>
-          <option value="weekly">{zh?'每周':'Weekly'}</option>
-          <option value="monthly">{zh?'每月':'Monthly'}</option>
+          <option value="daily">{tr('orchestration.daily')}</option>
+          <option value="weekly">{tr('orchestration.weekly')}</option>
+          <option value="monthly">{tr('orchestration.monthly')}</option>
         </select>
       </label>}
       <label>
-        <span>{seconds ? (zh?'秒数':'Seconds') : kind==='at' ? (zh?'日期与时间':'Date and time') :
-          kind==='cron' ? 'Cron' : (zh?'时间':'Time')}</span>
-        <input className="text-input mono" aria-label={zh?'调度时间或间隔':'Schedule time or interval'}
+        <span>{seconds ? tr('orchestration.seconds') : kind==='at' ? tr('orchestration.dateTime') :
+          kind==='cron' ? tr('orchestration.cron') : tr('orchestration.time')}</span>
+        <input className="text-input mono" aria-label={tr('orchestration.timeOrInterval')}
           inputMode={seconds?'numeric':undefined}
           type={kind==='at' && (!specValue || /^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(specValue))?'datetime-local':'text'}
           value={composed?clock:specValue} disabled={!draft.ready} aria-invalid={!when}
           onChange={e=>update({specValue:(composed?part+'@':'')+e.target.value})}/>
       </label>
       <label>
-        <span>{zh?'时区':'Time zone'}</span>
-        <input className="text-input mono" aria-label={zh?'时区':'Time zone'} list={zoneId}
+        <span>{tr('orchestration.timeZone')}</span>
+        <input className="text-input mono" aria-label={tr('orchestration.timeZone')} list={zoneId}
           placeholder={tr('orchestration.timezonePlaceholder')} value={timeZone}
           disabled={!draft.ready} aria-invalid={!validZone} onChange={e=>update({timeZone:e.target.value})}/>
         <datalist id={zoneId}>{zones.filter(zone=>validZone||zone.toLowerCase().includes(timeZone.toLowerCase())).slice(0,25)
           .map(zone=><option key={zone} value={zone}/>)}</datalist>
       </label>
       {composed && days && <fieldset className="span-all">
-        <legend>{zh?'每周运行日':'Run on'}</legend>
+        <legend>{tr('orchestration.runOn')}</legend>
         {daysOfWeek.map((day,i)=><label key={i}><input type="checkbox" checked={days.includes(i+1)}
           onChange={e=>{
             const selected=e.target.checked?[...days,i+1].sort():days.filter(d=>d!==i+1);
             update({specValue:selected.join(',')+'@'+clock});
-          }}/>{day}</label>)}
+          }}/>{tr(`orchestration.weekday.${day}`)}</label>)}
       </fieldset>}
       {(!when||!validZone) && <small className="span-all" role="alert">
-        {!when?timeError(kind,zh):zoneMsg}
+        {!when?timeError(kind,tr):zoneMsg}
       </small>}
-      {localOnly && <small className="span-all">{zh?'部分内容仅保留在此页，离开前请妥善保存。'
-        :'Some details stay on this page only. Save them before leaving.'}</small>}
+      {localOnly && <small className="span-all">{tr('orchestration.localOnly')}</small>}
       {body && <div className="span-all">
         {current?.error ? <div role="alert">
-          {previewError(current.error,zh)}
+          {previewError(current.error,tr)}
           <button className="btn sm" type="button" onClick={()=>{setResult(undefined);setRetry(n=>n+1);}}>
-            {zh?'重新预览':'Preview again'}
+            {tr('orchestration.preview.retry')}
           </button>
         </div> : current?.data ? <div role="status" className="schedule-kv">
-          <strong>{zh?'下次运行':'Next run'} · {new Date(current.data.next_fire_at_ms).toLocaleString(
-            zh?'zh-CN':'en',{timeZone,hour12:false})} · {timeZone}</strong>
-          <span>{session || (zh?'独立调度会话':'Separate scheduled session')} · {zh
-            ? '在当前主机按租户调度权限运行，受会话工具授权限制。'
-            : 'Runs on this host with scheduler permissions in this tenant and the session’s tool restrictions.'}</span>
+          <strong>{tr('orchestration.nextRun')} · {new Date(current.data.next_fire_at_ms).toLocaleString(
+            locale,{timeZone,hour12:false})} · {timeZone}</strong>
+          <span>{session || tr('orchestration.separateSession')} · {tr('orchestration.permissions')}</span>
           <span style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{prompt}</span>
-        </div> : <small role="status">{zh?'正在核对时间和权限…':'Checking time and permissions…'}</small>}
+        </div> : <small role="status">{tr('orchestration.checking')}</small>}
       </div>}
       <button className="btn primary" type="submit" disabled={!current?.data||locked}>
         <Plus size={14}/>{tr('orchestration.create')}

@@ -38,7 +38,6 @@ export function TurnErrorNotice({
   uncertain, duration, lastReply, reviewPending, toolReview, progress,
 }: Props): React.JSX.Element {
   const { t, locale } = useI18n();
-  const zh = locale === 'zh-CN';
   const tr = (key: I18nKey) => translateLocal(key, locale, t);
   const focus = useReviewFocus();
   const failed = item?.kind === 'turn_error' ? item : undefined;
@@ -64,9 +63,9 @@ export function TurnErrorNotice({
     : failed ? tr('timeline.errorTitle')
     : item?.reason === 'max_steps' ? tr('timeline.maxStepsTitle')
     : item ? tr('timeline.maxTokensTitle') : undefined;
-  const reviewTitle = prevented ? (zh ? '已阻止重复执行，请核对原操作' : 'Repeat blocked. Check the original action.')
-    : pending ? (zh ? '工具执行结果未确认' : 'Tool outcome unconfirmed')
-    : uncertain && !item ? (zh ? '工具执行记录' : 'Tool execution record') : undefined;
+  const reviewTitle = prevented ? tr('toolReview.repeatBlocked')
+    : pending ? tr('toolReview.unknown')
+    : uncertain && !item ? tr('toolReview.executionRecord') : undefined;
 
   function executeRetry() {
     if (images.length) onRetry?.(prompt, images);
@@ -104,7 +103,7 @@ export function TurnErrorNotice({
       {uncertain && toolReview}
       {focus?.tools.filter(tool => !tool.reviewOperationId || !toolReview).map(tool =>
         <button key={tool.resultSeq} className="btn ghost sm" type="button" onClick={() => focus.reveal(tool)}>
-          {zh ? '查看执行记录' : 'View execution'} · {tool.name} #{tool.resultSeq}
+          {tr('toolReview.viewExecution')} · {tool.name} #{tool.resultSeq}
         </button>
       )}
       {!uncertain && progress}

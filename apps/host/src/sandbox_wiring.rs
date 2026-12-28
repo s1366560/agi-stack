@@ -12,7 +12,10 @@ use crate::cli::HostProfile;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedSandboxConfig {
+    /// Default for ordinary commands on this host.
     pub backend: SandboxBackendMode,
+    /// Client preference for consumers with independent approval policies (e.g. Bots).
+    pub configured_backend: SandboxBackendMode,
     pub forbid_local_backend: bool,
     pub sandbox_mode: SandboxMode,
     pub allow_network: bool,
@@ -60,7 +63,7 @@ pub fn resolve_sandbox_config(
         profile == HostProfile::Cloud && profile_backend == SandboxBackendMode::Docker;
 
     let legacy_sandbox = legacy.get("sandbox");
-    let backend = if is_cloud_docker {
+    let configured_backend = if is_cloud_docker {
         // Cloud profile enforces Docker strictly; ignore any legacy SQLite "local" setting!
         SandboxBackendMode::Docker
     } else {
@@ -121,7 +124,12 @@ pub fn resolve_sandbox_config(
         .unwrap_or(SandboxMode::WorkspaceWrite);
 
     Ok(ResolvedSandboxConfig {
-        backend,
+        backend: if profile == HostProfile::Desktop {
+            SandboxBackendMode::Local
+        } else {
+            configured_backend
+        },
+        configured_backend,
         forbid_local_backend: is_cloud_docker,
         sandbox_mode,
         allow_network,
@@ -167,7 +175,7 @@ mod tests {
     }
 
     #[test]
-    fn desktop_profile_parses_os_local_and_allows_backend_override() {
+    fn desktop_sessions_ignore_legacy_docker_without_changing_client_settings() {
         let desktop_cfg = load_runtime_profile(HostProfile::Desktop).unwrap();
         let empty = BTreeMap::new();
         let resolved = resolve_sandbox_config(
@@ -191,8 +199,21 @@ mod tests {
             Some("1"),
         )
         .unwrap();
-        assert_eq!(overridden.backend, SandboxBackendMode::Docker);
+        assert_eq!(overridden.backend, SandboxBackendMode::Local);
+        assert_eq!(overridden.configured_backend, SandboxBackendMode::Docker);
         assert_eq!(overridden.sandbox_mode, SandboxMode::ReadOnly);
         assert!(overridden.require_docker_on_boot);
+    }
+
+    #[test]
+    fn command_line_profiles_keep_their_configured_backend() {
+        let legacy = BTreeMap::from([("sandbox".into(), json!({ "backend": "docker" }))]);
+        for profile in [HostProfile::Headless, HostProfile::Acp] {
+            let cfg = load_runtime_profile(profile).unwrap();
+            let resolved =
+                resolve_sandbox_config(profile, &cfg.sandbox, &legacy, None, None).unwrap();
+            assert_eq!(resolved.backend, SandboxBackendMode::Docker);
+            assert_eq!(resolved.configured_backend, resolved.backend);
+        }
     }
 }

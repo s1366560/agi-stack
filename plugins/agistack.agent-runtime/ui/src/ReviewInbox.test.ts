@@ -16,7 +16,7 @@ const receipt = (revision = 2): OperationReceipt => ({
     ({turn,step,call_id,seq,tracking_stopped:false,evidence_chars:0})),
 });
 
-function setup(fetch = vi.fn()) {
+function setup(fetch = vi.fn(), locale = 'en') {
   const notices = new Map<string,PluginNotice>();
   const withdrawNotice = vi.fn((key:string) => { notices.delete(key); });
   const sdk = {
@@ -25,13 +25,23 @@ function setup(fetch = vi.fn()) {
     },
   } as unknown as PluginUiSdk;
   const jump = vi.fn(async () => true);
-  const inbox = new ReviewInbox(sdk, false, jump, vi.fn());
+  const inbox = new ReviewInbox(sdk, locale, jump, vi.fn());
   return {notices, withdrawNotice, jump, inbox, fetch};
 }
 
 afterEach(() => useSessionStore.getState().reset());
 
 describe('pending tool outcomes', () => {
+  it.each([
+    ['en', 'Tool outcome unconfirmed', 'Turn 1 · Step 2 · Record 12', 'View record'],
+    ['zh-CN', '工具执行结果未确认', '第 1 轮 · 步骤 2 · 记录 12', '查看记录'],
+  ])('localizes the record and formats its numbers in %s', async (locale, title, detail, label) => {
+    const { notices, inbox } = setup(vi.fn().mockResolvedValue({ items: [first] }), locale);
+    await inbox.scan();
+    expect([...notices.values()][0]).toMatchObject({ title, detail, action: { label } });
+    inbox.dispose();
+  });
+
   it('reads through empty pages without duplicate notices and suppresses only rendered items', async () => {
     const {notices, inbox, fetch} = setup();
     fetch.mockResolvedValueOnce({items:[first],next_cursor:'x+y'})
@@ -212,7 +222,7 @@ describe('host-managed pending review source', () => {
     const fetch = vi.fn();
     const sdk = {routes:{fetch},ui} as unknown as PluginUiSdk;
     const jump = vi.fn(async()=>true);
-    const inbox = new ReviewInbox(sdk,false,jump,vi.fn());
+    const inbox = new ReviewInbox(sdk,'en',jump,vi.fn());
     return {inbox,ui,fetch,jump,open,release};
   }
   const id = JSON.stringify(['s',43,'a/b',16]);

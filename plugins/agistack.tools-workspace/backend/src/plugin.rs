@@ -285,9 +285,22 @@ impl ZeroPrivilegePlugin for WorkspaceToolsPlugin {
         )?;
 
         let is_cloud = host.runtime_profile().eq_ignore_ascii_case("cloud");
+        // Bot terminals retain their own backend selection and approval bindings.
+        // Desktop sessions share the live access policy but always use the local OS.
+        let enforced_backend = if self.enforce_docker {
+            Some(SandboxBackendMode::Docker)
+        } else if host.runtime_profile().eq_ignore_ascii_case("desktop") {
+            Some(SandboxBackendMode::Local)
+        } else {
+            None
+        };
+        let session_tools = match enforced_backend {
+            Some(backend) => Arc::new(self.tools.clone_with_sandbox_backend(backend)),
+            None => Arc::clone(&self.tools),
+        };
         for def in defs {
             let tname = def.name.clone();
-            let bt = Arc::clone(&self.tools);
+            let bt = Arc::clone(&session_tools);
             let host_c = host.clone();
             host.events_handle(
                 tool_invoke_topic(&tname),
@@ -426,15 +439,13 @@ impl ZeroPrivilegePlugin for WorkspaceToolsPlugin {
             .await?;
 
         {
-            let bt = Arc::clone(&self.tools);
             let h = host.clone();
-            let enforce_docker = self.enforce_docker;
             let hardening = self.docker_hardening.clone();
             host.routes_register(
                 "GET",
                 "/status",
                 route_handler(move |req| {
-                    let tools_c = Arc::clone(&bt);
+                    let tools_c = Arc::clone(&session_tools);
                     let host_c = h.clone();
                     let hardening_c = hardening.clone();
                     async move {
@@ -447,7 +458,7 @@ impl ZeroPrivilegePlugin for WorkspaceToolsPlugin {
                             "sandbox_backend": tools_c.sandbox_backend().as_str(),
                             "sandbox_mode": tools_c.sandbox_mode().as_str(),
                             "docker_image": tools_c.docker_image(),
-                            "enforced_backend": enforce_docker.then_some("docker"),
+                            "enforced_backend": enforced_backend.map(SandboxBackendMode::as_str),
                             "docker_hardening": hardening_c,
                             "os_confinement_available": avail.os_confinement_available,
                             "docker_available": avail.docker_available,

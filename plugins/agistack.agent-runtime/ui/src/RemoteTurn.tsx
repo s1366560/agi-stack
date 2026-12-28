@@ -1,3 +1,4 @@
+import { translateLocal } from './locale';
 import { useEffect, useRef, useState } from 'react';
 import { useI18n, type PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { OperationReceipt } from '@agistack/plugin-contracts/generated/OperationReceipt';
@@ -8,25 +9,12 @@ import { receiptPath } from './ReviewInbox';
 import { UserAttachments } from './timeline/MessagePrimitives';
 
 const polling = new Set(['accepted','running','pending','cancelling','unknown']);
-const labels = {
-  accepted: ['远端已接收任务', 'Remote task accepted'],
-  running: ['远端正在执行任务', 'Running remotely'],
-  pending: ['远端任务已排队', 'Remote task queued'],
-  cancelling: ['远端正在取消任务', 'Cancelling remote task'],
-  awaiting_user: ['远端任务正在等待人工处理，请到原远端会话继续。', 'Open the original remote session to continue this task.'],
-  failed: ['远端任务失败', 'Remote task failed'],
-  cancelled: ['远端任务已取消', 'Remote task cancelled'],
-  rejected: ['远端任务被拒绝', 'Remote task rejected'],
-  completed: ['远端任务已完成', 'Remote task completed'],
-  unknown: ['尚未确认远端任务结果', 'Remote outcome unconfirmed'],
-  not_found: ['未找到远端任务回执', 'Remote task receipt not found'],
-};
 
 export function RemoteTurn({sid, input, initial, routes, forget, stopping, error, onReply}: {
   sid: string; input: PendingUserInput; initial: RemoteDelivery; onReply?: () => void;
   routes: Pick<PluginUiSdk['routes'],'fetch'>; forget: () => Promise<void>; stopping: boolean; error: string;
 }) {
-  const zh = useI18n().locale === 'zh-CN';
+  const { t, locale } = useI18n();
   const binding = useRef(initial);
   const [latest,setLatest] = useState(initial);
   const [answer,setAnswer] = useState<string>();
@@ -94,9 +82,9 @@ export function RemoteTurn({sid, input, initial, routes, forget, stopping, error
   if (!active) return null;
   const uncertain = stale || unconfirmed;
   const completed = !uncertain && latest.status === 'completed' && answer !== undefined;
-  const title = uncertain ? (zh ? '远端任务回执尚未确认。' : 'Remote task receipt unconfirmed.')
-    : latest.status === 'completed' && !completed ? (zh ? '正在核对远端回答' : 'Verifying the remote reply')
-    : labels[latest.status][zh ? 0 : 1];
+  const title = uncertain ? translateLocal('remote.unconfirmed', locale, t)
+    : latest.status === 'completed' && !completed ? translateLocal('remote.verifying', locale, t)
+    : translateLocal(`remote.status.${latest.status}`, locale, t);
   return <section className="remote-turn" data-testid="remote-turn">
     <div className="user-turn-row">
       {!!input.attachmentIds?.length && <UserAttachments imageIds={input.attachmentIds}
@@ -107,9 +95,9 @@ export function RemoteTurn({sid, input, initial, routes, forget, stopping, error
       <span role="status">{title}</span>
       {!completed && <div className="delivery-actions">
         <button type="button" className="btn sm" disabled={stopping || checking || stale}
-          onClick={() => setManual(n=>n+1)}>{zh ? '核对回执' : 'Check receipt'}</button>
+          onClick={() => setManual(n=>n+1)}>{translateLocal('delivery.checkReceipt', locale, t)}</button>
         <button type="button" className="btn ghost sm" disabled={stopping}
-          onClick={() => void forget()}>{zh ? '停止跟进' : 'Stop tracking'}</button>
+          onClick={() => void forget()}>{translateLocal('delivery.stopTracking', locale, t)}</button>
       </div>}
     </div>
     {error && <p role="alert">{error}</p>}

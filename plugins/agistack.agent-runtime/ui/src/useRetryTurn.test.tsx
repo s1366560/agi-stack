@@ -16,7 +16,7 @@ it('keeps an unknown write bound to the original session and only queries its op
   });
   const {sdk}=createTestUiSdk('agistack.agent-runtime',{fetch});
   function View({session}:{session:string}) {
-    const action=useRetryTurn(sdk,session,10,3,null,false,false);
+    const action=useRetryTurn(sdk,session,10,3,null,false,'en');
     return <>
       <button disabled={!action.retry} onClick={()=>action.retry?.('old prompt',['image'])}>Run</button>
       <button disabled={!action.rewrite} onClick={()=>action.rewrite?.('old answer')}>Rewrite</button>

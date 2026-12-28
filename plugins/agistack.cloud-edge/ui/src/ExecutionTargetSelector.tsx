@@ -65,7 +65,6 @@ function SessionTarget({
 }) {
   const { t, locale } = useI18n();
   const effectiveLocale = scopeLocale || locale;
-  const zh = effectiveLocale.startsWith('zh');
   const hostT = locale === effectiveLocale ? t : undefined;
   const tr = (key: CloudEdgeI18nKey, params?: Record<string, string | number>) =>
     translateCloudEdge(key, effectiveLocale, hostT, params);
@@ -166,7 +165,7 @@ function SessionTarget({
     if (raw.startsWith('device:')) {
       const devId = raw.slice(7);
       const dev = devices.find((d) => d.device_id === devId);
-      if (dev) return deviceLabel(dev, state?.status, zh);
+      if (dev) return deviceLabel(dev, state?.status, tr('cloudEdge.thisDeviceViaCloud'));
     }
     return raw;
   }
@@ -208,14 +207,14 @@ function SessionTarget({
 
   const mismatchTitle = value === 'cloud'
     ? hasLocalWorkspace
-      ? (zh ? '非本地' : 'Not local')
+      ? tr('cloudEdge.notLocal')
       : tr('cloudEdge.cloud')
-    : (zh ? '远程设备' : 'Remote');
+    : tr('cloudEdge.remoteShort');
   const mismatchDetail = value === 'cloud'
     ? hasLocalWorkspace
-      ? (zh ? '不同步' : 'No sync')
+      ? tr('cloudEdge.noSync')
       : tr('cloudEdge.mismatchCloudShort')
-    : (zh ? '不同步' : 'No sync');
+    : tr('cloudEdge.noSync');
 
   const compactSelect = showMismatchNotice || missing || !!error;
 
@@ -295,7 +294,7 @@ function SessionTarget({
             </option>
           )}
           {devices.map((d) => {
-            const name = deviceLabel(d, state?.status, zh);
+            const name = deviceLabel(d, state?.status, tr('cloudEdge.thisDeviceViaCloud'));
             return (
               <option key={d.device_id} value={'device:' + d.device_id}>
                 {d.platform
