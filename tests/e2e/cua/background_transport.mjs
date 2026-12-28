@@ -15,14 +15,18 @@ export function observation(message) {
       ? message.content
       : message.content.find((part) => part.type === 'text')?.text;
   if (!text?.trimStart().startsWith('{')) {
-    const code = text?.match(/\b[A-Z][A-Z_]{4,}\b/)?.[0];
+    const code =
+      text?.match(/cua_request_failed\(([a-z_]{2,48})\)/)?.[1] ??
+      text
+        ?.match(/\b(?:[A-Z]+_){1,5}[A-Z]{2,24}\b/g)
+        ?.slice(0, 3)
+        .join(' / ');
     throw Error('Desktop tool did not return a structured result: ' + (code ?? 'unknown'));
   }
   const result = JSON.parse(text);
   assert.equal(result.held_inputs?.length, 0);
   assert.equal(result.output_truncated, false);
   const state = result.output?.result;
-  if (state?.issued) return { issued: true };
   const caps = state?.caps;
   assert.ok(caps?.screenshot && caps.coordinateSpace === 'screenshot', 'window capture unavailable');
   assert.equal(typeof state.tree, 'string');
@@ -99,7 +103,7 @@ export async function startTransport(t, endpoint, id) {
         const msg = messages.slice(first + 1).findLast((m) => m.role === 'tool');
         assert.equal(msg?.tool_call_id, round.callId, 'the current CUA result is required');
         const state = observation(msg);
-        tree = state.tree ?? 'Input was issued. No result label has been read yet.';
+        tree = state.tree;
         if (phase === 'act') {
           assert.ok(state.tree?.includes('Task:'), 'task not visible in accessible window');
           round.caps = state.caps;

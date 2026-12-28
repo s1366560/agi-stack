@@ -115,6 +115,10 @@ test('every generated program inspects one receipt per operation, including rele
         timeline.push('capabilities');
         return { screenshot: true, coordinateSpace: 'screenshot' };
       },
+      async getSnapshot() {
+        timeline.push('readback');
+        return { elements: [{ title: 'OK-12345678' }] };
+      },
       async getScreenshot() {
         timeline.push('screenshot');
       },
@@ -132,7 +136,8 @@ test('every generated program inspects one receipt per operation, including rele
       { timeout: 500 },
     );
     assert.ok(output.issued);
-    assert.deepEqual(timeline, ['capabilities', 'screenshot', ...methodsFor(action)]);
+    assert.equal(output.tree, 'OK-12345678');
+    assert.deepEqual(timeline, ['capabilities', 'screenshot', ...methodsFor(action), 'readback']);
     assert.deepEqual(receipts, methodsFor(action));
   }
 });
@@ -158,4 +163,16 @@ test('observation passes native control text without opaque element IDs', async 
   const { code } = buildCall('windows.100.200', { action: 'observe' });
   const observation = await runInNewContext('(async()=>{' + code + '})()', { cua }, { timeout: 500 });
   assert.equal(observation.tree, 'Task: First\nSecond\nResult\nOK-deadbeef');
+});
+
+test('tool diagnostics expose the native code without returning raw messages', async () => {
+  const { observation } = await import('./background_transport.mjs');
+  assert.throws(
+    () =>
+      observation({
+        role: 'tool',
+        content: 'PTC_EXCEPTION: NATIVE_HELPER_ERROR: cua_request_failed(invalid_window): sensitive',
+      }),
+    (err) => err.message.includes('invalid_window') && !err.message.includes('sensitive'),
+  );
 });

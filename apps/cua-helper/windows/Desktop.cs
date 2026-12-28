@@ -47,6 +47,23 @@ namespace AgiStack.Cua
             return AutomationElement.RootElement.FindAll(TreeScope.Children, condition);
         }
 
+        // Resolve an existing grant without reading every unrelated window.
+        // Compare the complete instance ID before and after the UIA lookup.
+        public static Application FromSelector(string selector)
+        {
+            string[] fields = (selector ?? "").Split('.');
+            int pid;
+            if (fields.Length != 3 || fields[0] != "windows" ||
+                !Int32.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out pid) ||
+                pid <= 0) return null;
+            var app = Resolve(pid);
+            if (app == null || app.Id != selector) return null;
+            var condition = new PropertyCondition(AutomationElement.ProcessIdProperty, pid);
+            if (AutomationElement.RootElement.FindFirst(TreeScope.Children, condition) == null) return null;
+            var current = Resolve(pid);
+            return current != null && current.Id == selector ? current : null;
+        }
+
         public static IEnumerable<Application> Running()
         {
             var seen = new HashSet<int>();
@@ -214,7 +231,7 @@ namespace AgiStack.Cua
             }
             if (method == "getApp")
             {
-                var app = Application.Running().SingleOrDefault(a => a.Id == p.Text("selector"));
+                var app = Application.FromSelector(p.Text("selector"));
                 if (app == null) throw new Failure("app_unavailable", "use an exact running application id");
                 var retired = new List<string>();
                 if (handles.Count >= 128)

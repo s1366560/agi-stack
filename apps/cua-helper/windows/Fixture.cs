@@ -3,9 +3,12 @@ using System;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Threading;
 using System.Collections.Generic;
 using System.Drawing;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 using Win = System.Windows.Forms;
@@ -17,9 +20,13 @@ internal static class Fixture
     [STAThread]
     public static void Main(string[] args)
     {
-        Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+        // Both channels are redirected pipes. Make their encoding and
+        // flushing independent of the runner's attached console.
+        var utf8 = new UTF8Encoding(false);
+        Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), utf8) { AutoFlush = true });
         if (args.Length == 1 && args[0] == "messages")
         {
+            Console.SetIn(new StreamReader(Console.OpenStandardInput(), utf8));
             SetProcessDpiAwarenessContext(new IntPtr(-4));
             Win.Application.Run(new MessageWindow());
             return;
@@ -38,7 +45,13 @@ internal static class Fixture
         stack.Children.Add(password);
         stack.Children.Add(submit);
         window.Content = stack;
-        window.ContentRendered += delegate { Console.WriteLine("ready"); };
+        // UI Automation only needs a visible HWND with a loaded control
+        // tree. A remote session can defer the first compositor frame.
+        window.Loaded += delegate
+        {
+            window.Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle,
+                new Action(delegate { Console.WriteLine("ready"); }));
+        };
         new Application().Run(window);
     }
 }
@@ -75,7 +88,6 @@ internal sealed class MessageWindow : Win.Form
         Controls.Add(new Surface { Dock = Win.DockStyle.Fill, BackColor = Color.FromArgb(40, 170, 105) });
         Shown += delegate
         {
-            Console.WriteLine("ready");
             var worker = new Thread(new ThreadStart(Reports)) { IsBackground = true };
             worker.Start();
         };
@@ -106,6 +118,8 @@ internal sealed class MessageWindow : Win.Form
 
     private void Reports()
     {
+        // Use the same worker -> UI path as all subsequent reports.
+        Invoke(new Action(delegate { Console.WriteLine("ready"); }));
         string command;
         while ((command = Console.ReadLine()) != null)
         {

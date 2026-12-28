@@ -30,10 +30,16 @@ function Start-FixtureProcess([string]$Path, [string]$Arguments) {
     }
 }
 
-function Read-FixtureLine {
+function Read-FixtureLine([string]$Phase, [int]$TimeoutMs = 5000) {
     $line = $app.StandardOutput.ReadLineAsync()
-    if (-not $line.Wait(5000)) { throw 'No feedback from the test app.' }
-    return $line.Result
+    $done = $line.Wait($TimeoutMs)
+    if ($done -and $null -ne $line.Result) { return $line.Result }
+    $failure = if ($done) { 'closed stdout' } else { "timed out after $TimeoutMs ms" }
+    $app.Refresh()
+    $status = if ($app.WaitForExit(100)) { "exit $($app.ExitCode)" } else {
+        "running, window=$($app.MainWindowHandle -ne [IntPtr]::Zero)"
+    }
+    throw "Fixture $Phase $failure (process $($app.Id), $status, last helper request $script:next)"
 }
 
 function Send-CuaFixture([string]$Method, [hashtable]$Fields = @{}) {
@@ -89,9 +95,9 @@ function Get-FixtureElement([string]$Title, [string]$Role) {
     return @{ elementId = $rows[0].elementId; snapshotId = $state.snapshotId }
 }
 
-function Get-MessageReport {
+function Get-MessageReport([string]$Phase) {
     $app.StandardInput.WriteLine([string]$proc.Id)
-    return (Read-FixtureLine) | ConvertFrom-Json
+    return (Read-FixtureLine $Phase) | ConvertFrom-Json
 }
 
 function Get-WindowImage {
@@ -118,7 +124,9 @@ $session = @{}
 $script:next = 0
 $app = Start-FixtureProcess $fixture ''
 try {
-    if ((Read-FixtureLine) -ne 'ready') { throw 'Fixture unavailable.' }
+    # Allow for a cold CLR and WPF initialization on a fresh runner. Keep
+    # response and cancellation deadlines separate from process startup.
+    if ((Read-FixtureLine 'WPF startup' 30000) -ne 'ready') { throw 'Fixture unavailable.' }
     $proc = Start-FixtureProcess $helper '--stdio'
     $writer = [System.IO.BinaryWriter]::new($proc.StandardInput.BaseStream)
     $reader = [System.IO.BinaryReader]::new($proc.StandardOutput.BaseStream)
@@ -139,6 +147,8 @@ try {
     if ((Invoke-CuaFixture 'getCapabilities').systemInput) { throw 'System input is unavailable by design.' }
     $candidate = @(Invoke-CuaFixture 'listApps' | Where-Object { $_.pid -eq $app.Id })
     if ($candidate.Count -ne 1) { throw 'Expected one fixture process.' }
+    Invoke-CuaFixture 'getApp' @{selector = ("windows.{0}.0" -f $app.Id)} 'app_unavailable'
+    Invoke-CuaFixture 'getApp' @{selector = ($candidate[0].id + '.extra')} 'app_unavailable'
     $session.appHandle = (Invoke-CuaFixture 'getApp' @{selector = $candidate[0].id}).appHandle
     $window = @(Invoke-CuaFixture 'listWindows' | Where-Object { $_.title -eq 'CUA fixture' })
     if ($window.Count -ne 1) { throw 'Expected one fixture window.' }
@@ -155,10 +165,10 @@ try {
     Invoke-CuaFixture 'screenshot' @{} 'protected_window'
     $control = Get-FixtureElement 'Apply' 'ControlType.Button'
     if (-not (Invoke-CuaFixture 'invoke' $control).dispatched) { throw 'No press.' }
-    if ((Read-FixtureLine) -cne ('1|' + $field.value)) { throw 'Application feedback mismatch.' }
+    if ((Read-FixtureLine 'WPF Apply') -cne ('1|' + $field.value)) { throw 'Application feedback mismatch.' }
     $passwordApp = $app
     $app = Start-FixtureProcess $fixture 'messages'
-    if ((Read-FixtureLine) -ne 'ready') { throw 'Message window unavailable.' }
+    if ((Read-FixtureLine 'WinForms startup' 30000) -ne 'ready') { throw 'Message window unavailable.' }
     $candidate = @(Invoke-CuaFixture 'listApps' | Where-Object { $_.pid -eq $app.Id })
     if ($candidate.Count -ne 1) { throw 'Expected one message process.' }
     $selector = $candidate[0].id
@@ -171,7 +181,7 @@ try {
         throw 'Run the native fixture on a Windows desktop with WGC and a D3D11 device.'
     }
     Add-Type -AssemblyName System.Drawing
-    $before = Get-MessageReport
+    $before = Get-MessageReport 'initial report'
     Invoke-CuaFixture 'mouseMove' @{x = 10; y = 20} 'screenshot_required'
     Invoke-CuaFixture 'pressKey' @{key = 'a'; useSystemInput = $true} 'unsupported'
     [void](Invoke-CuaFixture 'typeText' @{text = [string][char]0x4e2d})
@@ -197,7 +207,7 @@ try {
     $session.appHandle = (Invoke-CuaFixture 'getApp' @{selector = $selector}).appHandle
     $cursor = Invoke-CuaFixture 'mouseMove' @{x = 500; y = 500; relative = $true}
     if ($cursor.systemPointerMoved -or -not $cursor.overlayVisible -or
-        $cursor.virtualCursor.width -ne $image.width -or -not (Get-MessageReport).overlay) {
+        $cursor.virtualCursor.width -ne $image.width -or -not (Get-MessageReport 'overlay report').overlay) {
         throw 'Missing transparent, non-activating helper HUD.'
     }
     [void](Invoke-CuaFixture 'toggleMouse' @{direction = 'down'; mouseButton = 'left'})
@@ -217,19 +227,20 @@ try {
     [void](Invoke-CuaFixture 'drag' @{fromX = 25; fromY = 75; toX = 155; toY = 75})
     [void](Get-WindowImage)
     $app.StandardInput.WriteLine('move')
-    if ((Read-FixtureLine) -ne 'moved') { throw 'Fixture failed to move.' }
+    if ((Read-FixtureLine 'window move') -ne 'moved') { throw 'Fixture failed to move.' }
     Invoke-CuaFixture 'click' @{x = 80; y = 80} 'stale_window'
     $image = Get-WindowImage
     Invoke-CuaFixture 'click' @{x = $image.width; y = 80} 'out_of_bounds'
     [void](Get-WindowImage)
     [void](Invoke-CuaFixture 'sendKeyEvent' @{key = 'Control'; direction = 'down'})
-    $downs = @((Get-MessageReport).messages | Where-Object { $_ -eq '201' }).Count
-    $ups = @((Get-MessageReport).messages | Where-Object { $_ -eq '202' }).Count
+    $baseline = Get-MessageReport 'pre-press report'
+    $downs = @($baseline.messages | Where-Object { $_ -eq '201' }).Count
+    $ups = @($baseline.messages | Where-Object { $_ -eq '202' }).Count
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $pending = Send-CuaFixture 'click' @{x = 40; y = 55; holdMs = 5000}
     do {
         Start-Sleep -Milliseconds 25
-        $seen = @((Get-MessageReport).messages | Where-Object { $_ -eq '201' }).Count
+        $seen = @((Get-MessageReport 'long press report').messages | Where-Object { $_ -eq '201' }).Count
         if ($watch.ElapsedMilliseconds -gt 2500) { throw 'Long press did not reach the child HWND.' }
     } while ($seen -le $downs)
     $stop = Send-CuaFixture 'stop_session'
@@ -237,7 +248,7 @@ try {
     [void](Read-CuaFixture $stop 'stop_session')
     if ($watch.ElapsedMilliseconds -ge 4500) { throw 'Stop failed to interrupt a long press.' }
     if ((Invoke-CuaFixture 'getHeldInputs').held.Count -ne 0) { throw 'Stop left held input.' }
-    $after = Get-MessageReport
+    $after = Get-MessageReport 'post-stop report'
     if (@($after.messages | Where-Object { $_ -eq '202' }).Count -ne ($ups + 1)) {
         throw 'Interrupted press did not release exactly once.'
     }

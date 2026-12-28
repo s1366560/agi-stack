@@ -116,16 +116,16 @@ export function buildCall(id, decision) {
       'if(!caps.screenshot || caps.coordinateSpace!=="screenshot") throw Error("Capture unavailable");',
       'await win.getScreenshot();',
       op,
-      'return {issued:true};',
-    );
-  } else {
-    program.push(
-      'const snapshot=await win.getSnapshot();',
-      'const fields=snapshot.elements.flatMap(e=>[e.title,e.description,e.value]);',
-      'const labels=new Set(fields.filter(v=>typeof v==="string" && v));',
-      'return {caps,tree:Array.from(labels).join("\\n")};',
     );
   }
+  // Read back immediately on the same verified window. For asynchronous apps
+  // the model may request a fresh observation, but cannot replay the input.
+  program.push(
+    'const snapshot=await win.getSnapshot();',
+    'const fields=snapshot.elements.flatMap(e=>[e.title,e.description,e.value]);',
+    'const labels=new Set(fields.filter(v=>typeof v==="string" && v));',
+    'return {caps,issued:' + Boolean(op) + ',tree:Array.from(labels).join("\\n")};',
+  );
   return { code: program.join('\n') };
 }
 
