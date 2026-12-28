@@ -73,3 +73,7 @@
 .cua-status-pill.status-granted, .cua-decision-pill.decision-always_allow {
   color: var(--success-text);
 }
+.cua-app-picker { display: grid; gap: 4px; margin-block: 8px; max-height: 240px; overflow-y: auto; }
+.cua-app-picker button { justify-content: flex-start; flex-wrap: wrap; text-align: start; }
+.cua-app-picker code, .cua-decision-editor code { overflow-wrap: anywhere; }
+.cua-decision-actions + .cua-decision-actions, .cua-decision-editor [role="group"] { margin-top: 10px; }

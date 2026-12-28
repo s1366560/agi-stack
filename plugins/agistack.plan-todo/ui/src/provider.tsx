@@ -7,9 +7,10 @@ import type { PlanDocumentDto } from '@agistack/plan-todo-contracts/generated/Pl
 import type { ExecutionModeDto } from '@agistack/plan-todo-contracts/generated/ExecutionModeDto';
 import type { TodoItemDto } from '@agistack/plan-todo-contracts/generated/TodoItemDto';
 
+import { usePlanDraft } from './planDraft';
 import { en, zhCN } from './locale';
 
-export type Snapshot = { mode: string; plan: PlanDocumentDto | null; todos: TodoItemDto[]; failed?: boolean; deciding?: boolean };
+export type Snapshot = { previousFeedback?:{version:number;text:string}; feedback?: string; feedbackReady?:boolean; mode: string; plan: PlanDocumentDto | null; todos: TodoItemDto[]; failed?: boolean; deciding?: boolean };
 const initial: Snapshot = { mode: 'unknown', plan: null, todos: [] };
 const noRefresh = async () => {};
 const inactive = {
@@ -24,10 +25,10 @@ type Actions = {
   changeMode: (mode: 'execute' | 'plan') => Promise<void>;
   verifyMode: () => Promise<void>;
   applyDraftMode: (sessionId: string, mode: 'execute' | 'plan') => Promise<void>;
-  approve: (approved: boolean, version: number, feedback?: string) => Promise<void>;
+  approve: (approved: boolean, version: number, feedback?: string, updated?: number) => Promise<void>;
   onResume: (fn: (id: string) => void) => () => void;
 };
-type Value = Snapshot & Actions & { sdk?: PluginUiSdk; modeUnconfirmed?: boolean };
+type Value = Snapshot & Actions & { editFeedback?:(version:number, text:string, updated?:number)=>void; sdk?: PluginUiSdk; modeUnconfirmed?: boolean };
 export const PlanContext = createContext<Value | null>(null);
 const session = createSessionContext<Value>();
 const empty: Value = { ...initial, ...inactive };
@@ -45,6 +46,18 @@ export function PlanProvider({ sdk, children }: { sdk: PluginUiSdk; children: Re
   const { sessionId, locale } = usePluginScope(sdk);
   const unconfirmed = useMemo(() => new Set<string>(), [sdk]);
   const [state, setState] = useState({ id: sessionId, ...initial });
+  const current = state.id === sessionId ? state : initial;
+  const { plan, deciding } = current;
+  const draft = usePlanDraft(sdk,sessionId,plan);
+  const live = useRef({draft,plan,sessionId});
+  live.current = {draft,plan,sessionId};
+  const editFeedback = useMemo(()=> (version:number,text:string,updated?:number) => {
+    const target = live.current;
+    if (!target.draft.ready || typeof text !== 'string' || target.plan?.version !== version ||
+        (updated !== undefined && updated !== target.plan.updated_at_ms) ||
+        target.plan.status !== 'pending_approval' || target.sessionId !== sdk.scope.getSnapshot().sessionId) return;
+    target.draft.setValue(text);
+  },[sdk]);
   const resume = useRef<((id: string) => void) | undefined>(undefined);
 
   const actions = useMemo<Actions>(() => {
@@ -151,16 +164,24 @@ export function PlanProvider({ sdk, children }: { sdk: PluginUiSdk; children: Re
           if (reading === modeGeneration) clearDenied(id, error);
         }
       },
-      async approve(approve, version, feedback) {
+      async approve(approve, version, feedback, updated) {
         const id = active();
-        if (!id || deciding.has(id)) return;
+        const target = live.current;
+        if (!id || deciding.has(id) || target.sessionId !== id || target.plan?.version !== version) return;
+        if (updated !== undefined && updated !== target.plan.updated_at_ms) return;
+        const submitted = target.draft;
+        if (target.plan.status === 'pending_approval' && (!submitted.ready ||
+            submitted.value.trim() !== (feedback?.trim() ?? ''))) return;
         deciding.add(id);
         update(id, { deciding:true, failed:false });
         try {
           const result = await sdk.routes.fetch<ApprovePlanResponse>(path(id) + '/plan/approve', {
             method: 'POST', body: JSON.stringify({ approve, version, feedback: feedback ?? null } satisfies ApprovePlanRequest),
           });
-          if (active() !== id) return;
+          if (result.plan?.version === version && result.plan.status === (approve ? 'approved' : 'rejected')) {
+            submitted.clear(submitted.revision);
+          }
+          if (active() !== id || live.current.plan?.version !== version) return;
           ++planGeneration;
           const next = needsApproval(result.plan);
           if (approve || next) {
@@ -170,7 +191,12 @@ export function PlanProvider({ sdk, children }: { sdk: PluginUiSdk; children: Re
           }
           update(id, { plan: result.plan, ...((approve || next) && { mode: next ? 'plan' : 'execute' }) });
           if (!result.receipt || result.receipt.status === 'dispatched') resume.current?.(id);
-        } catch {
+        } catch (error) {
+          const status = (error as {status?:number} | null)?.status;
+          if (status===401 || status===403) {
+            clearDenied(id,error);
+            return;
+          }
           if (active() === id) {
             update(id, {failed:true});
             // A lost response does not imply the write failed. Read first.
@@ -206,8 +232,6 @@ export function PlanProvider({ sdk, children }: { sdk: PluginUiSdk; children: Re
   }, [actions, sdk, sessionId]);
 
   const retried = useRef(new Set<string>());
-  const current = state.id === sessionId ? state : initial;
-  const { plan, deciding } = current;
   useEffect(() => {
     const receipt = plan?.receipt;
     if (!sessionId || deciding || !plan || plan.session_id !== sessionId || !receipt?.retryable ||
@@ -234,7 +258,9 @@ export function PlanProvider({ sdk, children }: { sdk: PluginUiSdk; children: Re
     });
     return () => { live = false; };
   }, [sdk, sessionId, locale, modeUnconfirmed, actions]);
-  const value = useMemo(() => ({ ...current, ...actions, sdk, modeUnconfirmed }), [current, actions, sdk, modeUnconfirmed]);
+  const value = useMemo(() => ({ ...current, ...actions, sdk, modeUnconfirmed, editFeedback,
+    previousFeedback:draft.previous, feedback:draft.value, feedbackReady:draft.ready }),
+    [current, actions, sdk, modeUnconfirmed, editFeedback, draft.value, draft.ready, draft.previous?.version, draft.previous?.text]);
   return <PlanContext.Provider value={value}>
     <session.Publish value={value} />
     {children}

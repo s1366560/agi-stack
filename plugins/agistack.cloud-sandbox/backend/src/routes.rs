@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+mod probe;
+
 use agistack_cloud_sandbox_contracts::{
     CloudSandboxInstanceDto, CloudSandboxStatusDto, ConfigureCloudSandboxRequest,
     SandboxProviderSummaryDto, TestCloudSandboxResponse,
@@ -260,10 +262,13 @@ pub(crate) fn register_routes(
                         &prev_cfg,
                         &st.docker_hardening,
                     );
-                    let effective_key = match body.cubesandbox_api_key.as_deref() {
-                        Some(raw) if raw.trim().is_empty() => None,
-                        Some(raw) => Some(raw.trim().to_string()),
-                        None => existing_key.clone(),
+                    let effective_key = match probe::candidate_key(
+                        st.cube_provider.config(),
+                        &next_cfg,
+                        body.cubesandbox_api_key.as_deref(),
+                    ) {
+                        Ok(key) => key,
+                        Err(response) => return response,
                     };
 
                     let next_cube_cfg =
@@ -320,7 +325,9 @@ pub(crate) fn register_routes(
                     // Persist secret only after all validation & transition preconditions pass.
                     if let Some(raw_key) = body.cubesandbox_api_key.as_deref() {
                         if raw_key.trim().is_empty() {
-                            let _ = h.secret_delete("default", SECRET_CUBESANDBOX_API_KEY).await;
+                            if h.secret_delete("default", SECRET_CUBESANDBOX_API_KEY).await.is_err() {
+                                return json_err(500, "failed to remove the old CubeAPI key");
+                            }
                         } else if let Err(e) = h
                             .secret_set("default", SECRET_CUBESANDBOX_API_KEY, raw_key.trim())
                             .await
@@ -421,22 +428,9 @@ pub(crate) fn register_routes(
         host.routes_register(
             "POST",
             "/test",
-            route_handler(move |_req| {
+            route_handler(move |req| {
                 let st = Arc::clone(&st);
-                async move {
-                    match st.manager.health_check().await {
-                        Ok(health) => {
-                            let resp = TestCloudSandboxResponse {
-                                provider_id: health.provider_id,
-                                healthy: health.healthy,
-                                latency_ms: health.latency_ms,
-                                message: health.message,
-                            };
-                            PluginHttpResponse::ok_json(&resp)
-                        }
-                        Err(e) => json_err(500, e.to_string()),
-                    }
-                }
+                async move { probe::check(&st, &req.body).await }
             }),
         )?;
     }

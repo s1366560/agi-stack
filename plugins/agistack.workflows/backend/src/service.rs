@@ -35,13 +35,26 @@ struct WorkflowState {
     persistence: Option<Arc<dyn WorkflowStore>>,
 }
 
+type FirstReceipt = tokio::sync::oneshot::Sender<WorkflowRunResult>;
+
 #[derive(Clone, Default)]
 pub struct WorkflowService {
+    first: Option<Arc<std::sync::Mutex<Option<FirstReceipt>>>>,
     inner: Arc<RwLock<WorkflowState>>,
     writer: Option<Arc<recovery::Writer>>,
 }
 
 impl WorkflowService {
+    // Attach the listener to this request only. Record first, then publish the
+    // durable ID that inspection, recovery and cancellation will all use.
+    pub(crate) fn watch_first(
+        mut self,
+    ) -> (Self, tokio::sync::oneshot::Receiver<WorkflowRunResult>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.first = Some(Arc::new(std::sync::Mutex::new(Some(tx))));
+        (self, rx)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

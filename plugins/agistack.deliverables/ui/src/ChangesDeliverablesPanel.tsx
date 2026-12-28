@@ -1,9 +1,10 @@
 import React, { useCallback, useState } from 'react';
-import { Copy, FileCode2, FileDiff, PackageCheck, RefreshCw, RotateCcw } from 'lucide-react';
+import { Copy, FileCode2, FileDiff, PackageCheck, RefreshCw, RotateCcw, Trash2 } from 'lucide-react';
 import { useI18n } from '@agistack/plugin-ui-sdk';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
-import { Button, ConfirmDialog, MarkdownBody, Panel } from '@agistack/ui-primitives';
+import { Button, MarkdownBody, Panel } from '@agistack/ui-primitives';
 import type { WorkspaceChangeDto } from '@agistack/dev-workspace-contracts/generated/WorkspaceChangeDto';
+import { RevertDialog } from './RevertDialog';
 import { lookupDeliverablesMessage } from './locale';
 import type { DeliverablesMessageKey } from './locale';
 import { copyPath } from './copyPath';
@@ -59,7 +60,7 @@ export function ChangesDeliverablesPanel({ sdk }: { sdk: PluginUiSdk }): React.J
       const res = await revert(file);
       setStatusMsg(
         res.reverted
-          ? tr('deliverables.reverted', { path })
+          ? tr(file.status === 'untracked' ? 'deliverables.deleted' : 'deliverables.reverted', { path })
           : tr('deliverables.noRevertNeeded', { path }),
       );
     } catch {
@@ -191,8 +192,8 @@ export function ChangesDeliverablesPanel({ sdk }: { sdk: PluginUiSdk }): React.J
                           disabled={busyPath !== null || failure === 'revert'}
                           onClick={() => setPendingRevert(item)}
                         >
-                          <RotateCcw size={11} />
-                          {tr('deliverables.revert')}
+                          {item.status === 'untracked' ? <Trash2 size={11} /> : <RotateCcw size={11} />}
+                          {tr(item.status === 'untracked' ? 'deliverables.deleteNew' : 'deliverables.revert')}
                         </Button>
                       </div>
                     </div>
@@ -293,21 +294,10 @@ export function ChangesDeliverablesPanel({ sdk }: { sdk: PluginUiSdk }): React.J
         )}
       </section>
 
-      <ConfirmDialog
-        open={pendingRevert !== null}
-        destructive
-        busy={busyPath !== null}
-        title={tr('deliverables.confirmRevertTitle')}
-        description={
-          pendingRevert
-            ? tr('deliverables.confirmRevertDescription', { path: displayName(pendingRevert) })
-            : undefined
-        }
-        confirmLabel={tr('deliverables.confirmRevertAction')}
-        cancelLabel={tr('deliverables.cancel')}
-        onConfirm={handleConfirmRevert}
-        onCancel={() => setPendingRevert(null)}
-      />
+      {pendingRevert && changes.includes(pendingRevert) && (
+        <RevertDialog file={pendingRevert} busy={busyPath !== null} tr={tr}
+          onConfirm={handleConfirmRevert} onCancel={() => setPendingRevert(null)} />
+      )}
     </Panel>
   );
 }

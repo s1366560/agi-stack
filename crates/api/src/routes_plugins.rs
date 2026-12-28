@@ -452,7 +452,18 @@ async fn update_plugin_permissions(
             req.expected_patch_revision,
         )
         .await
-        .map_err(lifecycle_error)?;
+        .map_err(|error| {
+            if let Some(index) = error
+                .strip_prefix("plugin_manager/undeclared_grant/")
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":"plugin_manager/undeclared_grant","grant_index":index})),
+                );
+            }
+            lifecycle_error(error)
+        })?;
     Ok(Json(res.into()))
 }
 

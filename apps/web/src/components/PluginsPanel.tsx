@@ -3,9 +3,10 @@ import { StatusBanner } from '@agistack/ui-primitives';
 
 import { FirstBootSetup, SetupDetails } from '@/components/FirstBootSetupOverlay';
 import { PluginInstallReview } from '@/components/PluginInstallReview';
-import { PluginInstalledTab, type PluginEditorOptions } from '@/components/PluginInstalledTab';
+import { PluginInstalledTab, type PluginEditorOptions, type InstalledLocation } from '@/components/PluginInstalledTab';
 import { matchesSelection, needsApproval, PluginBatchUpdateReview } from './PluginUpdateReview';
 import { PluginPanelHeader, type PluginSubTab } from './PluginPanelHeader';
+import { TaskReceipt, taskRenderer, usePluginListNavigation } from './PluginListNavigation';
 import { PluginMarketTab } from '@/components/PluginMarketTab';
 import { PluginCustomInstallTab, PluginTasksTab } from '@/components/PluginOpsTabs';
 import { PluginDiagnosticsTab } from '@/components/PluginDiagnosticsTab';
@@ -68,6 +69,8 @@ export function PluginsPanel({
   const selectedTab = manage ? subTab : 'installed';
   const [overview, setOverview] = useState<Awaited<ReturnType<typeof hostApiClient.getPluginsOverview>> | null>(null);
   const [tasks, setTasks] = useState<PluginTaskDto[]>([]);
+  const [receipt, setReceipt] = useState<{tab: PluginSubTab; tasks:PluginTaskDto[]}>();
+  const installedLocation = useRef<InstalledLocation>({filter:'all',expanded:null});
   const taskRevision = useRef(0);
   const [taskRequest, setTaskRequest] = useState(selectedTab === 'tasks' ? 1 : 0);
   const taskTabOpen = useRef(selectedTab === 'tasks');
@@ -103,6 +106,9 @@ export function PluginsPanel({
   const [sort, setSort] = useState('relevance');
   const [loading, setLoading] = useState(false);
   const [notice, setNotice] = useState<PanelMessage | null>(null);
+  const location = usePluginListNavigation(selectedTab, selectedTab === 'market' ? !!market : !!overview, setSubTab);
+  const openTasks = (id?: string) => location.choose('tasks', id);
+  const progress = manage ? taskRenderer(tasks, receipt?.tasks, openTasks) : undefined;
   const panel = usePanel(`plugins:${selectedTab}`);
   const tracking = usePluginTasks();
   const setError = (error: PanelMessage | null) => {
@@ -121,6 +127,7 @@ export function PluginsPanel({
   const activeTab = useRef<PluginSubTab | null>(selectedTab);
   useLayoutEffect(() => {
     activeTab.current = selectedTab;
+    setReceipt(current => current?.tab === selectedTab ? current : undefined);
     return () => { activeTab.current = null; };
   }, [selectedTab]);
 
@@ -278,11 +285,9 @@ export function PluginsPanel({
     // Enqueue returns FIFO order but the task feed displays newest first.
     const newestFirst = [...queued].reverse();
     setTasks(previous => [...newestFirst, ...previous.filter(task => !ids.has(task.id))]);
-    if (activeTab.current === selectedTab) {
-      // This transition already has a fresh queue response.
-      taskTabOpen.current = true;
+    if (queued.length && activeTab.current === selectedTab) {
       setNotice(null);
-      setSubTab('tasks');
+      setReceipt({tab:selectedTab, tasks:queued});
     }
     if (!queued.some(inProgress)) await onAssemblyChanged?.();
   };
@@ -591,7 +596,8 @@ export function PluginsPanel({
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }} data-testid="plugins-panel">
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }} data-testid="plugins-panel"
+      ref={location.root} onClickCapture={location.remember} onFocusCapture={location.remember}>
       <PluginPanelHeader
         selectedTab={selectedTab}
         feedback={notice ? t(notice.key, notice.params) : undefined}
@@ -600,10 +606,13 @@ export function PluginsPanel({
         installedCount={overview?.plugins.length ?? 0}
         activeTasksCount={activeTasksCount}
         taskCount={tasks.length}
-        onSelect={(id) => { setNotice(null); setSubTab(id); }}
+        onSelect={(id) => { setNotice(null); location.choose(id); }}
         onRefresh={() => selectedTab === 'tasks' ? refreshTasks() : void loadAll()}
       />
 
+      {manage && receipt?.tab === selectedTab && selectedTab !== 'tasks' && (
+        <TaskReceipt count={receipt.tasks.length} open={() => openTasks(receipt.tasks.length === 1 ? receipt.tasks[0].id : undefined)} />
+      )}
       {!!pageUpdates?.length && (
         <StatusBanner tone="warning" role="status">
           {t((profile ?? diagnostics?.profile) === 'desktop' ? 'plugin.ops.reloadWindow' : 'plugin.ops.reloadPage', { plugins: pageUpdates.join(', ') })}
@@ -622,6 +631,8 @@ export function PluginsPanel({
       {selectedTab === 'market' && marketReady && (
         <PluginMarketTab
           key={indexId}
+          progress={progress}
+          submitted={receipt?.tasks}
           installedPlugins={overview?.plugins}
           market={market}
           indexes={indexes}
@@ -692,6 +703,8 @@ export function PluginsPanel({
             </div>
           )}
           <PluginInstalledTab
+            location={installedLocation}
+            progress={progress}
             plugins={overview?.plugins ?? []}
             updates={updates}
             checkingUpdates={checkingUpdates}

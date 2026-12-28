@@ -181,6 +181,7 @@ export function useAgentDelivery(sdk: PluginUiSdk, client: AgentRuntimeClient,
   }, [owner,active,online,check]);
 
   const send = useCallback(async (sid: string, op: LocalOperation) => {
+    const epoch=getSessionStoreResetEpoch();
     const storage = owner(sid);
     if (op.kind === 'remote') return false;
     const ws = socket.current;
@@ -194,10 +195,11 @@ export function useAgentDelivery(sdk: PluginUiSdk, client: AgentRuntimeClient,
     }
     let saved = false;
     try { saved = await storage.remember(op, true); }
+    catch { saved = false; }
     finally {
-      if (stopKey && (!saved || !mounted.current)) stopping.current.delete(stopKey);
+      if (stopKey && (!saved || !mounted.current || epoch!==getSessionStoreResetEpoch())) stopping.current.delete(stopKey);
     }
-    if (!saved) return false;
+    if (epoch!==getSessionStoreResetEpoch() || (!saved && op.kind !== 'cancel')) return false;
     if (!mounted.current) return true;
     if (op.kind !== 'cancel') state().addPendingInput(sid, {
       id:op.id, operationId:op.id, text:op.text ?? '', placement:op.kind === 'steer' ? 'steering' : 'turn',
@@ -207,6 +209,19 @@ export function useAgentDelivery(sdk: PluginUiSdk, client: AgentRuntimeClient,
     const command: ClientWireCommand = op.kind === 'cancel' ? { ...base,type:'cancel',expected_turn:op.turn }
       : op.kind === 'steer' ? {...base,type:'steer',message:op.text ?? '',expected_turn:op.turn}
       : {...base,type:'send_message',message:op.text ?? '',preset_id:op.preset ?? null,attachment_ids:[...(op.attachmentIds ?? [])]};
+    const transmitOnce = async () => {
+      try {
+        if (ws && socket.current===ws && await ws.send(command)) return true;
+      } catch { /* The same operation ID also fences the HTTP fallback. */ }
+      if (op.kind!=='cancel' || !op.turn || !mounted.current || epoch!==getSessionStoreResetEpoch()) return false;
+      try {
+        const result = await sdk.routes.fetch<OperationReceipt>('/sessions/'+encodeURIComponent(sid)+'/cancel',
+          {method:'POST',body:JSON.stringify(command)});
+        return result.session_id===sid && result.operation_id===op.id &&
+          ['cancelling','cancelled','completed'].includes(result.status);
+      } catch { return false; }
+    };
+    if (!saved && op.kind==='cancel') return transmitOnce();
     let sent = false;
     let stopped = false;
     let timer:ReturnType<typeof setTimeout> | undefined;
@@ -226,8 +241,7 @@ export function useAgentDelivery(sdk: PluginUiSdk, client: AgentRuntimeClient,
     // close or cancellation can race the asynchronous transport response.
     const transmit = async (first:boolean) => {
       transmitting = true;
-      try { sent = !!ws && socket.current === ws && await ws.send(command); }
-      catch { sent = false; }
+      sent = await transmitOnce();
       transmitting = false;
       if (stopped) return;
       if (!sent) pending.delete(op.id);
@@ -273,7 +287,11 @@ export function useAgentDelivery(sdk: PluginUiSdk, client: AgentRuntimeClient,
       }});
     }
     await transmit(true);
-    return true;
-  }, [owner, socket, check, watch]);
-  return {send, ingest, owner};
+    return op.kind==='cancel' ? sent : true;
+  }, [owner, socket, check, watch, sdk]);
+  const preventRetry = useCallback((sid:string,id:string)=>{
+    const attempt=attempts.current.get(id);
+    if (attempt?.sid===sid) attempt.stop();
+  },[]);
+  return {send, ingest, owner, preventRetry};
 }

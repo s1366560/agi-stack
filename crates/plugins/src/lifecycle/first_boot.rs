@@ -35,6 +35,8 @@ pub enum BootstrapStatus {
 pub struct BootstrapState {
     pub completed: bool,
     pub status: BootstrapStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<String>,
     #[serde(default)]
     pub requested_plugins: Vec<String>,
     #[serde(default)]
@@ -156,7 +158,7 @@ impl PluginManager {
         &self,
         defaults: &[String],
         seed: Option<&Path>,
-        skip: bool,
+        skip_reason: Option<&str>,
     ) -> (BootstrapState, bool) {
         let mut current = self.bootstrap_state.write().expect("bootstrap state");
         let mut configured = self.default_plugins_spec.write().expect("default plugins");
@@ -165,8 +167,18 @@ impl PluginManager {
         }
         *self.seed_plugins_dir.write().expect("seed directory") = seed.map(Path::to_path_buf);
         configured.clear();
-        if skip || self.external_plugins_disabled() {
-            *current = BootstrapState::default();
+        let reason = if self.external_plugins_disabled() {
+            Some("disable_external_plugins")
+        } else {
+            skip_reason
+        };
+        if let Some(reason) = reason {
+            // Terminal for readiness only. Never persist a skipped bootstrap as an install.
+            *current = BootstrapState {
+                skip_reason: Some(reason.to_owned()),
+                updated_at_ms: Utc::now().timestamp_millis(),
+                ..Default::default()
+            };
             current.complete();
             return (current.clone(), false);
         }
@@ -255,13 +267,21 @@ impl PluginManager {
         state
     }
 
+    pub fn use_explicit_packages(&self) {
+        self.begin_bootstrap(&[], None, Some("explicit_packages"));
+    }
+
     pub fn start_default_plugins(
         self: &Arc<Self>,
         defaults: &[String],
         seed: Option<&Path>,
         skip: bool,
     ) -> BootstrapState {
-        self.start_claimed(self.begin_bootstrap(defaults, seed, skip))
+        self.start_claimed(self.begin_bootstrap(
+            defaults,
+            seed,
+            skip.then_some("skip_default_plugins"),
+        ))
     }
 
     pub fn start_bootstrap_retry(self: &Arc<Self>) -> BootstrapState {
@@ -274,7 +294,8 @@ impl PluginManager {
         seed: Option<&Path>,
         skip: bool,
     ) -> BootstrapState {
-        let (state, claimed) = self.begin_bootstrap(defaults, seed, skip);
+        let (state, claimed) =
+            self.begin_bootstrap(defaults, seed, skip.then_some("skip_default_plugins"));
         if claimed {
             self.run_bootstrap_install(state).await
         } else {

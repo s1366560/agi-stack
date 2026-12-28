@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, ExternalLink, Eye, Puzzle, RotateCcw, Star } from 'lucide-react';
 
+import type { PluginTaskDto } from '@/generated/PluginTaskDto';
+import type { RenderTask } from './PluginListNavigation';
 import { LocalBuildInfo, LocalMarketEmpty } from './LocalMarketInfo';
 import { MarketPluginIcon } from './MarketPluginIcon';
 import {
@@ -26,6 +28,8 @@ import type { InstalledPluginDto } from '@/generated/InstalledPluginDto';
 import './PluginMarket.css';
 
 export interface PluginMarketTabProps extends PluginMarketSearchProps {
+  progress?: RenderTask;
+  submitted?: PluginTaskDto[];
   market: MarketSearchResponseDto | null;
   packs?: MarketPackSummaryDto[];
   page?: number;
@@ -67,7 +71,7 @@ export function PluginMarketTab({
   packs = [],
   profile,
   canManageGrants,
-  installedPlugins,
+  installedPlugins, progress, submitted,
   page = 1,
   onPageChange,
   onListVersions,
@@ -81,6 +85,8 @@ export function PluginMarketTab({
   const { locale, t } = useI18n();
   const searchInput = useRef<HTMLInputElement>(null);
   const detailRef = useRef<HTMLElement>(null);
+  const detailTrigger = useRef<HTMLButtonElement | null>(null);
+  const versionRequest = useRef(0);
   const { loading, query, category, kind = 'all', indexId = '', updatesOnly, sort, indexes = [], onIndexIdChange } = search;
   const localIndex = indexes.find(i => i.kind === 'local_dir' && i.enabled);
   const local = indexId === localIndex?.id;
@@ -107,18 +113,33 @@ export function PluginMarketTab({
   } | null>(null);
 
   useEffect(() => {
+    if (submitted) setPending(current =>
+      current && submitted.some(task => task.plugin_id === current.report.id) ? null : current);
+  }, [submitted]);
+
+  const closeDetail = () => {
+    versionRequest.current++;
+    setDetail(null);
+    const previous = detailTrigger.current;
+    const target = previous?.isConnected && !previous.disabled ? previous : searchInput.current;
+    target?.focus({preventScroll:true});
+    target?.scrollIntoView?.({behavior:'instant', block:'nearest'});
+  };
+
+  useEffect(() => {
     if (!detail) return;
     const node = detailRef.current;
     if (node) {
       if (typeof node.scrollIntoView === 'function') {
-        node.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+        node.scrollIntoView({ behavior: reduceMotion ? 'instant' : 'smooth', block: 'nearest' });
       }
       node.focus?.({ preventScroll: true });
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing) {
         event.preventDefault();
-        setDetail(null);
+        closeDetail();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -130,6 +151,7 @@ export function PluginMarketTab({
     mode?: 'install' | 'update',
     item?: MarketPluginSummaryDto,
   ): Promise<void> => {
+    const request = ++versionRequest.current;
     setBusyId(spec);
     setPending(null);
     setDetail(null);
@@ -148,8 +170,10 @@ export function PluginMarketTab({
         if (local) {
           setDetailVersions(item?.versions ?? []);
         } else if (onListVersions) {
-          const versions = await onListVersions(item?.id ?? report.id).catch(() => []);
-          setDetailVersions(versions);
+          // Optional history must not lock the opener while details are visible.
+          void onListVersions(item?.id ?? report.id).then(versions => {
+            if (versionRequest.current === request) setDetailVersions(versions);
+          }).catch(() => {});
         }
       }
     } finally {
@@ -277,7 +301,7 @@ export function PluginMarketTab({
           const olderLocal = local && item.installed && !item.update_available && item.version !== item.installed_version;
           const { name, description } = catalogText(item, locale, t);
           return (
-            <div key={item.id} className="card" style={{ overflowWrap: 'anywhere' }} data-testid={`market-card-${item.id}`}>
+            <div key={item.id} data-plugin-item={item.id} className="card" style={{ overflowWrap: 'anywhere' }} data-testid={`market-card-${item.id}`}>
               <div className="card-title">
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                   <MarketPluginIcon
@@ -289,6 +313,7 @@ export function PluginMarketTab({
                   />
                   {name}
                 </span>
+                {progress?.(item.id)}
                 <span className="pill">{pluginKindLabel(t, item.kind)}</span>
               </div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 6 }}>
@@ -431,7 +456,11 @@ export function PluginMarketTab({
                   type="button"
                   className="btn ghost sm"
                   disabled={busyId !== null || refreshing}
-                  onClick={() => void handleInspect(item.install_spec, undefined, item)}
+                  data-list-control
+                  onClick={event => {
+                    detailTrigger.current = event.currentTarget;
+                    void handleInspect(item.install_spec, undefined, item);
+                  }}
                 >
                   <Eye size={12} />
                   {t('plugin.marketDetails')}
@@ -493,7 +522,7 @@ export function PluginMarketTab({
                 {detail.name} ({detail.id} v{detail.version})
               </span>
             </h3>
-            <button type="button" className="btn ghost sm" onClick={() => setDetail(null)}>
+            <button type="button" className="btn ghost sm" onClick={closeDetail}>
               {t('common.close')}
             </button>
           </div>

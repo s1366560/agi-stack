@@ -140,6 +140,23 @@ async fn repair_state<E: BridgeEndpoint>(
 }
 
 impl<E: BridgeEndpoint> BrowserToolHost<E> {
+    /// Called by the serial MCP barrier. Detached cleanup tasks hold their
+    /// tab locks. Retry releases and focus restoration only, never a press.
+    pub(crate) async fn drain_inputs(&self) -> bool {
+        let states = self.state.input_states.lock().unwrap().clone();
+        let mut confirmed = true;
+        for ((backend, tab), lock) in states {
+            let mut state = lock.lock().await;
+            if repair_state(&*self.endpoint, backend, tab, &mut state)
+                .await
+                .is_err()
+            {
+                confirmed = false;
+            }
+        }
+        confirmed
+    }
+
     fn input_scope_matches(&self, backend: Backend, tab: u64) -> bool {
         INPUT_SCOPE
             .try_with(|scope| {

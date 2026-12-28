@@ -261,6 +261,54 @@ async fn sequential_exclusive_multi_approval_and_cancel_delete_while_suspended()
         }
     };
 
+    // Unattended dispatch parks immediately even if interactive turns have no deadline.
+    let blocked_calls = Arc::new(AtomicUsize::new(0));
+    let background = HarnessRuntime::new(
+        HarnessConfig::default(),
+        Arc::new(InMemorySessionPersistence::new()),
+        Arc::new(TwoSeqCallsModel(AtomicUsize::new(0))),
+    )
+    .with_tool_provider(Arc::new(ExclHost(Arc::clone(&blocked_calls))))
+    .into_arc();
+    background
+        .create_session_header_if_absent_for_tenant("bg", "default", None, None, None)
+        .await
+        .unwrap();
+    let blocked = tokio::time::timeout(
+        Duration::from_secs(2),
+        crate::runtime::approval_broker::without_inline_approval(
+            background.send_message_with_attachments_for_tenant("bg", "default", "run", None, &[]),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(blocked.reason, TurnEndReason::AwaitingHuman);
+    assert_eq!(blocked_calls.load(Ordering::SeqCst), 0);
+    assert!(!background.list_pending_approvals("bg").is_empty());
+
+    // A managed child is spawned on a new Tokio task. It must still park
+    // immediately when its parent cannot take inline approvals.
+    let child_model = Arc::new(TwoSeqCallsModel(AtomicUsize::new(0)));
+    background.rebind_model("local", "test", child_model, true);
+    let mut child = crate::subagent_tools::SubagentSpawnRequest::simple("bg", "verify", None, 1);
+    child.mode = agistack_core::agent::subagent::SubagentMode::Spawn;
+    child.wait = true;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        crate::runtime::approval_broker::without_inline_approval(
+            background.spawn_subagent_managed(child, Some("default")),
+        ),
+    )
+    .await
+    .expect("background subagent must not wait inline for a human")
+    .unwrap();
+    assert_eq!(outcome.reason, "awaiting_human");
+    assert_eq!(blocked_calls.load(Ordering::SeqCst), 0);
+    assert!(!background
+        .list_pending_approvals(&outcome.child_session_id)
+        .is_empty());
+
     // (a) Sequential two-call approval in one turn.
     let count = Arc::new(AtomicUsize::new(0));
     let rt = HarnessRuntime::new(

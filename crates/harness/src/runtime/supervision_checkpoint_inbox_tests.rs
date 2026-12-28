@@ -91,6 +91,8 @@ async fn queued_steer_and_child_notice_cannot_wake_or_orphan_a_supervisor_pause(
         .unwrap()
         .created_at_ms;
     let fence = |message_id| InputFence {
+        answer_only: false,
+        follow_up: None,
         operation_attempt: None,
         admission: None,
         sender: None,
@@ -194,6 +196,8 @@ async fn paused_task_steering_does_not_follow_an_independent_prompt_after_restar
         .unwrap()
         .created_at_ms;
     let fence = |message_id| InputFence {
+        answer_only: false,
+        follow_up: None,
         operation_attempt: None,
         admission: None,
         sender: None,

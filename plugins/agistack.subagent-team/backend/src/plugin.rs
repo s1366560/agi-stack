@@ -104,6 +104,9 @@ impl AgiStackPlugin for SubagentTeamPlugin {
         req: PluginHttpRequest,
         host: &GuestHostApi,
     ) -> Result<PluginHttpResponse, PluginError> {
+        if req.relative_path == "/control" {
+            return Ok(crate::controls::handle(req, host).await);
+        }
         if req.method == "GET" && req.relative_path == "/status" {
             if req.query.get("view").is_some_and(|v| v == "failures") {
                 let Some(sid) = req.query.get("session_id").filter(|s| !s.trim().is_empty()) else {

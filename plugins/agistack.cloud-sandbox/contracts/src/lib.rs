@@ -74,6 +74,7 @@ pub struct ConfigureCloudSandboxRequest {
     #[serde(default)]
     pub persistence_mode: Option<String>,
     #[serde(default)]
+    #[ts(type = "number | null")]
     pub idle_timeout_secs: Option<u64>,
     #[serde(default)]
     pub allow_internet_access: Option<bool>,
@@ -97,6 +98,8 @@ pub struct ConfigureCloudSandboxRequest {
 #[ts(export, export_to = "../src/generated/")]
 pub struct TestCloudSandboxResponse {
     pub provider_id: String,
+    pub draft: bool,
+    pub target: String,
     pub healthy: bool,
     pub latency_ms: u64,
     pub message: String,

@@ -19,6 +19,9 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::Executor;
 use uuid::Uuid;
 
+#[path = "multi_replica_state/login.rs"]
+mod login;
+
 async fn setup_dual_replica_stores() -> Option<(PgStore, PgStore, String)> {
     let url = std::env::var("TEST_DATABASE_URL").ok()?;
     let schema = format!("agistack_m13_{}", Uuid::new_v4().simple());

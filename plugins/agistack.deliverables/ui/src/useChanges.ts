@@ -55,6 +55,7 @@ export function useChanges(sdk: PluginUiSdk, revision?: number, tab?:RightbarTab
   useLayoutEffect(() => {
     mounted.current = true;
     setIssue(undefined);
+    setChanges([]);
     setBusyKey(null);
     writing.current = undefined;
     return () => { mounted.current = false; };
@@ -97,8 +98,7 @@ export function useChanges(sdk: PluginUiSdk, revision?: number, tab?:RightbarTab
   async function revert(file: WorkspaceChangeDto) {
     const { path, folder_root, revision, file_version } = file;
     const active = sdk.scope.getSnapshot();
-    if (workspaceGeneration !== active.workspaceGeneration || workspaceRevision !== active.workspaceRevision ||
-        sessionId !== active.sessionId ||
+    if (reviewScope(active) !== scope ||
         (revision !== undefined && workspaceRevision !== undefined && revision !== workspaceRevision)) {
       if (scope === reviewScope(active)) {
         setChanges([]);

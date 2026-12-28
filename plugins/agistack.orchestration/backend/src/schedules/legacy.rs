@@ -120,6 +120,7 @@ async fn response(
     }
     let meta = ScheduleOwnerMeta {
         session_created_at_ms: None,
+        prompt_only: false,
         owner_tenant_id: p.tenant_id.clone(),
         owner_user_id: Some(p.user_id.clone()),
         scope_id: scope.into(),
@@ -127,7 +128,7 @@ async fn response(
         purged: false,
         legacy_id: Some(claim.id),
     };
-    let info = match insert_owned(&schedules, &owners, &host, meta, payload).await {
+    let info = match insert_owned(&schedules, &owners, &host, meta, payload.into()).await {
         Ok(info) => info,
         Err(_) => {
             return PluginHttpResponse::error(

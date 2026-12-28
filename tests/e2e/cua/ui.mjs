@@ -5,6 +5,7 @@ import { launchDesktop } from './electron.mjs';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 
+import { guest } from '../lib/plugin_frames.mjs';
 import { startHost } from '../lib/host_process.mjs';
 import { signedPackages } from '../lib/signed_packages.mjs';
 
@@ -26,29 +27,30 @@ async function launch(kit, run) {
     });
     page.on('request', (req) => {
       const path = new URL(req.url()).pathname;
-      if (path === api + 'request-permission' || path === api + 'open-settings') errors.push(path);
+      if (path === api + 'request-permission' || path === api + 'open-settings' || path === api + 'catalog') errors.push(path);
     });
     try {
+      const cua = guest(page, 'agistack.cua');
       const open = async () => {
         await page.getByTestId('nav-view-agistack.cua:computer-use').click();
         if (!helper || kit.options.env.AGISTACK_CUA_HELPER_BIN !== resolve(helper)) {
-          await page.getByTestId('cua-helper-warning').waitFor();
+          await cua.getByTestId('cua-helper-warning').waitFor();
         }
-        await page.getByPlaceholder('com.example.Editor').waitFor();
+        await cua.getByTestId('cua-settings-panel').getByRole('searchbox').waitFor();
       };
       await open();
       assert.equal(new URL(page.url()).hostname, '127.0.0.1');
       assert.match(await page.title(), /AGI Stack/i);
       assert.equal(await page.locator('vite-error-overlay').count(), 0);
-      const panel = page.getByTestId('cua-settings-panel');
+      const panel = cua.getByTestId('cua-settings-panel');
       const check = async (name) => {
         assert.ok(await panel.evaluate((el) => el.clientWidth > 0 && el.scrollWidth <= el.clientWidth));
         if (screenshots) await page.screenshot({ path: join(screenshots, name + '.png') });
       };
-      const toggle = page.getByTestId('cua-system-input-toggle');
+      const toggle = cua.getByTestId('cua-system-input-toggle');
       assert.equal(await toggle.isChecked(), false);
       assert.ok(await toggle.isDisabled());
-      await run({ page, panel, open, check });
+      await run({ page, cua, panel, open, check });
       assert.deepEqual(errors, []);
     } catch (error) {
       if (screenshots) await page.screenshot({ path: join(screenshots, 'error.png') });
@@ -83,16 +85,23 @@ test(
       await host.stop({ keepDirs: true });
     }
 
-    await launch(kit, async ({ page, panel, check }) => {
-      await page.getByTestId('cua-saved-empty').waitFor();
+    await launch(kit, async ({ page, cua, panel, check }) => {
+      await cua.getByTestId('cua-saved-empty').waitFor();
       if (process.platform === 'darwin') {
         for (const permission of ['accessibility', 'screen_recording']) {
-          assert.ok(await page.getByTestId('cua-request-' + permission).isDisabled());
-          assert.ok(await page.getByTestId('cua-open-settings-' + permission).isDisabled());
+          assert.ok(await cua.getByTestId('cua-request-' + permission).isDisabled());
+          assert.ok(await cua.getByTestId('cua-open-settings-' + permission).isDisabled());
+        }
+        for (const label of ['Accessibility', 'Screen Recording']) {
+          for (const action of ['Open settings', 'Request permission']) {
+            const button = panel.getByRole('button', { name: new RegExp(action + '.*' + label, 'i') });
+            assert.ok(await button.isDisabled());
+          }
         }
       }
       await check('empty');
-      const input = page.getByPlaceholder('com.example.Editor');
+      await panel.getByRole('button', { name: /^(Enter ID manually|手动输入 ID)$/ }).click();
+      const input = cua.getByPlaceholder('com.example.Editor');
       for (const [id, decision, name, list] of [
         [allowId, 'always_allow', /^(Always allow|始终允许)$/, 'grants'],
         [denyId, 'always_deny', /^(Always deny|始终拒绝)$/, 'refusals'],
@@ -100,9 +109,15 @@ test(
         const button = panel.getByRole('button', { name });
         assert.ok(await button.isDisabled());
         await input.fill(' ' + id + ' ');
-        const data = await submit(page, button, 'decision', { id, decision });
+        await button.click();
+        const confirm = panel.getByRole('group', { name: /^(Confirm decision|确认决定)$/ });
+        const summary = await confirm.innerText();
+        assert.ok(summary.includes(id));
+        assert.match(summary, /all sessions on this desktop|本机所有会话/);
+        const data = await submit(page, confirm.getByRole('button', { name: /^(Confirm decision|确认决定)$/ }),
+          'decision', { id, decision });
         assert.equal(data[list][0].id, id);
-        await page
+        await cua
           .getByTestId('cua-app-row-' + id)
           .getByText(name)
           .waitFor();
@@ -111,21 +126,21 @@ test(
     });
 
     if (helper) kit.options.env.AGISTACK_CUA_HELPER_BIN = resolve(helper);
-    await launch(kit, async ({ page, check, open }) => {
-      await page.getByTestId('cua-app-row-' + allowId).waitFor();
-      await page.getByTestId('cua-app-row-' + denyId).waitFor();
+    await launch(kit, async ({ page, cua, check, open }) => {
+      await cua.getByTestId('cua-app-row-' + allowId).waitFor();
+      await cua.getByTestId('cua-app-row-' + denyId).waitFor();
       if (helper) {
         const refreshed = page.waitForResponse((res) => new URL(res.url()).pathname === api + 'system');
-        await page.getByTestId('cua-refresh-btn').click();
+        await cua.getByTestId('cua-refresh-btn').click();
         const system = await (await refreshed).json();
         assert.equal(system.helper_available, true);
         assert.equal(system.supports_system_input, false);
         for (const permission of ['accessibility', 'screen_recording']) {
-          const row = page.getByTestId('cua-perm-' + permission);
+          const row = cua.getByTestId('cua-perm-' + permission);
           await row.locator('.status-' + system[permission]).waitFor();
-          assert.ok(await page.getByTestId('cua-open-settings-' + permission).isEnabled());
+          assert.ok(await cua.getByTestId('cua-open-settings-' + permission).isEnabled());
           assert.equal(
-            await page.getByTestId('cua-request-' + permission).count(),
+            await cua.getByTestId('cua-request-' + permission).count(),
             system[permission] === 'granted' ? 0 : 1,
           );
         }
@@ -136,14 +151,18 @@ test(
       await page.getByTestId('nav-host:settings').click();
       await page.getByTestId('settings-locale-select').selectOption('zh-CN');
       await page.keyboard.press('Escape');
-      await page
+      await cua
         .getByTestId('cua-app-row-' + allowId)
         .getByText('始终允许')
         .waitFor();
-      await page
+      await cua
         .getByTestId('cua-app-row-' + denyId)
         .getByText('始终拒绝')
         .waitFor();
+      if (process.platform === 'darwin') {
+        await cua.getByRole('button', { name: /打开系统设置.*辅助功能/ }).waitFor();
+        await cua.getByRole('button', { name: /打开系统设置.*屏幕录制/ }).waitFor();
+      }
       await check('localized');
       await page.setViewportSize({ width: 960, height: 620 });
       await check('restart');
@@ -151,13 +170,13 @@ test(
         [allowId, 'revoke', 'revoked'],
         [denyId, 'retry-approval', 'cleared'],
       ]) {
-        const result = await submit(page, page.getByTestId('cua-ask-again-' + id), path, { id });
+        const result = await submit(page, cua.getByTestId('cua-ask-again-' + id), path, { id });
         assert.equal(result[key], true);
-        await page.getByTestId('cua-app-row-' + id).waitFor({ state: 'detached' });
+        await cua.getByTestId('cua-app-row-' + id).waitFor({ state: 'detached' });
       }
       await page.reload();
       await open();
-      await page.getByTestId('cua-saved-empty').waitFor();
+      await cua.getByTestId('cua-saved-empty').waitFor();
       await check('cleared');
     });
   },

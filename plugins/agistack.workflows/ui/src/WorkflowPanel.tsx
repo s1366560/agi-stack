@@ -6,12 +6,13 @@ import type { RegisterWorkflowRequest } from '@agistack/workflows-contracts/gene
 import type { RunWorkflowRequest } from '@agistack/workflows-contracts/generated/RunWorkflowRequest';
 import type { WorkflowRunDto } from '@agistack/workflows-contracts/generated/WorkflowRunDto';
 import type { WorkflowSummaryDto } from '@agistack/workflows-contracts/generated/WorkflowSummaryDto';
+import { GateSummary, useWorkflowDraft } from './WorkflowDraft';
 import { AgentStep, boundStep } from './AgentStep';
 import { useWorkflowReport, useWorkflowSdk } from './WorkflowProvider';
 import { translateWorkflows } from './locale';
 import type { WorkflowsI18nKey } from './locale';
 
-const CANCELLABLE_RUN_STATUSES = new Set(['running', 'awaiting_approval', 'resumable']);
+import { useWorkflowRuns, withActiveRuns, cancellable as CANCELLABLE_RUN_STATUSES } from './useWorkflowRuns';
 
 export function WorkflowPanel() {
   const sdk = useWorkflowSdk();
@@ -140,31 +141,29 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
   const [registered, setRegistered] = useState(false);
   const [registering, setRegistering] = useState(false);
   const [workflows, setWorkflows] = useState<WorkflowSummaryDto[]>([]);
-  const [wfId, setWfId] = useState('');
-  const [wfName, setWfName] = useState('');
-  const [wfPrompt, setWfPrompt] = useState('');
-  const [wfGate, setWfGate] = useState(false);
+  const registration = useWorkflowDraft(sdk, activeSessionId);
+  const {id:wfId,name:wfName,prompt:wfPrompt,gate:wfGate} = registration.form;
   const [input, setInput] = useState('');
   const [runId, setRunId] = useState('');
   const [restoring, setRestoring] = useState(false);
-  const [loadingRuns, setLoadingRuns] = useState(false);
-  const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
-  const [lastRun, setLastRun] = useState<WorkflowRunDto | null>(null);
-  const [recentRuns, setRecentRuns] = useState<WorkflowRunDto[]>([]);
-  const [runningWfId, setRunningWfId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const busy = runningWfId !== null || restoring || registering || cancellingRunId !== null;
+  const runs = useWorkflowRuns(sdk, activeSessionId, generation, zh, setError, tr('workflows.cancelFailed'));
+  const {recent:recentRuns,selected:lastRun,setSelected:setLastRun,loading:loadingRuns,load:loadRunsHistory} = runs;
+  const busy = registering;
+  const deciding = lastRun ? runs.pending.has('run:'+lastRun.run_id) || runs.pending.has('stop:'+lastRun.run_id) : false;
+  const loadOrder = useRef(0);
 
   const load = useCallback(async () => {
-    const ticket = ++generation.current;
+    const ticket = generation.current;
+    const order = ++loadOrder.current;
     const query = activeSessionId
       ? '?' + new URLSearchParams({ session_id: activeSessionId })
       : '';
     try {
       setError(null);
       const wfs = await workflowRoutes.fetch<WorkflowSummaryDto[]>('/workflows' + query);
-      if (ticket !== generation.current) return;
+      if (ticket !== generation.current || order !== loadOrder.current) return;
       setWorkflows(wfs);
     } catch {
       if (ticket === generation.current) {
@@ -181,15 +180,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
     setInput('');
     setRunId('');
     setRestoring(false);
-    setLoadingRuns(false);
-    setCancellingRunId(null);
-    setWfId('');
-    setWfName('');
-    setWfPrompt('');
-    setWfGate(false);
-    setLastRun(null);
-    setRecentRuns([]);
-    setRunningWfId(null);
+    runs.reset();
     void load();
     return () => {
       generation.current++;
@@ -199,7 +190,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
   const handleRegisterWorkflow = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault();
     const ticket = generation.current;
-    if (busy || !workflowRoutes || !wfId.trim() || !wfName.trim() || !wfPrompt.trim()) return;
+    if (busy || !registration.ready || !workflowRoutes || !wfId.trim() || !wfName.trim() || !wfPrompt.trim()) return;
     try {
       setError(null);
       setRegistering(true);
@@ -211,14 +202,18 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
           prompt: wfPrompt.trim(),
         },
       ];
-      if (wfGate) {
-        steps.push({
+      if (wfGate !== 'none') {
+        const before = wfGate === 'before';
+        const gate = {
           kind: 'approval_gate',
           id: 'gate-1',
-          prompt: zh
-            ? `是否批准工作流“${wfName.trim()}”继续执行？`
-            : `Approve workflow "${wfName.trim()}" continuation?`,
-        });
+          prompt: before
+            ? (zh ? `批准执行“${wfName.trim()}”？` : `Approve running "${wfName.trim()}"?`)
+            : (zh ? '验收已执行的结果？拒绝不会撤销之前的操作。' :
+              'Accept the result? Rejection cannot undo earlier steps.'),
+        };
+        if (before) steps.unshift(gate);
+        else steps.push(gate);
       }
       const req: RegisterWorkflowRequest = {
         id: wfId.trim(),
@@ -231,10 +226,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
         body: JSON.stringify(req),
       });
       if (ticket !== generation.current) return;
-      setWfId('');
-      setWfName('');
-      setWfPrompt('');
-      setWfGate(false);
+      registration.clear();
       setRegistered(true);
       setRegistering(false);
       await load();
@@ -250,64 +242,20 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
     }
   };
 
-  const showRun = (result: WorkflowRunDto) => {
-    setRegistered(false);
-    setRunId(result.run_id);
-    setLastRun(result);
-    setRecentRuns((prev) =>
-      [result, ...prev.filter((r) => r.run_id !== result.run_id)].slice(0, 20),
-    );
-  };
-
-  const loadRunsHistory = async (): Promise<void> => {
-    if (loadingRuns) return;
-    const ticket = generation.current;
-    const params = new URLSearchParams({ limit: '20' });
-    if (activeSessionId) params.set('session_id', activeSessionId);
-    setLoadingRuns(true);
-    setError(null);
-    try {
-      const runs = await workflowRoutes.fetch<WorkflowRunDto[]>(`/runs?${params.toString()}`);
-      if (ticket !== generation.current) return;
-      setRecentRuns(Array.isArray(runs) ? runs : []);
-    } catch {
-      if (ticket === generation.current) {
-        setError(zh ? '无法加载工作流运行历史。' : 'Could not load workflow run history.');
-      }
-    } finally {
-      if (ticket === generation.current) setLoadingRuns(false);
+  const showRun = (result: WorkflowRunDto, order = runs.order.current) => {
+    const current = order===runs.order.current;
+    if (current) {
+      setRegistered(false);
+      setRunId(result.run_id);
     }
+    runs.observe(result,current);
   };
 
-  const cancelRun = async (targetRunId: string): Promise<void> => {
-    if (busy || !targetRunId.trim()) return;
-    const ticket = generation.current;
-    setCancellingRunId(targetRunId);
-    setError(null);
-    try {
-      const updated = await workflowRoutes.fetch<WorkflowRunDto>(
-        `/runs/${encodeURIComponent(targetRunId)}/cancel`,
-        { method: 'POST' },
-      );
-      if (ticket !== generation.current) return;
-      if (updated && updated.run_id) {
-        report?.observe(updated);
-        setLastRun((prev) => (prev?.run_id === updated.run_id ? { ...prev, ...updated } : prev));
-        setRecentRuns((prev) =>
-          prev.map((r) => (r.run_id === updated.run_id ? { ...r, ...updated } : r)),
-        );
-      }
-    } catch {
-      if (ticket === generation.current) setError(tr('workflows.cancelFailed'));
-    } finally {
-      if (ticket === generation.current) setCancellingRunId(null);
-    }
-  };
-
-  // Persist no inputs or approvals in browser storage. The authorized
+  // Execution input and approval payloads stay out of drafts. The authorized
   // session and run ID suffice even when the old definition no longer exists.
   const restore = async (id: string) => {
-    if (busy || !activeSessionId || !id.trim()) return;
+    if (restoring || !activeSessionId || !id.trim()) return;
+    const order = ++runs.order.current;
     const ticket = generation.current;
     const expected = id.trim();
     const query = new URLSearchParams({ session_id: activeSessionId, run_id: expected });
@@ -320,8 +268,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
       if (result.session_id !== activeSessionId || result.run_id !== expected) {
         throw new Error(tr('workflows.runUnavailable'));
       }
-      report?.observe(result);
-      showRun(result);
+      showRun(result, order);
     } catch {
       if (ticket === generation.current) {
         void report?.refresh();
@@ -333,17 +280,17 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
   };
 
   useEffect(() => {
-    if (!target || busy) return;
+    if (!target || restoring) return;
     report?.clearTarget();
     void restore(target);
-  }, [target, busy]);
+  }, [target, restoring]);
 
   useEffect(() => {
     if (lastRun) trace.current?.focus();
-  }, [lastRun]);
+  }, [lastRun?.run_id]);
 
   const handleRunWorkflow = async (id: string, request?: RunWorkflowRequest): Promise<void> => {
-    if (!workflowRoutes || busy) return;
+    if (!workflowRoutes) return;
     const ticket = generation.current;
     const sid = activeSessionId ?? undefined;
     let payload: RunWorkflowRequest;
@@ -353,12 +300,15 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
       setError(tr('workflows.inputInvalid'));
       return;
     }
-    setRunningWfId(id);
+    const continued = request?.decision?.run_id ?? request?.resume_run_id;
+    const key = continued ? 'run:'+continued : 'start:'+id;
+    if ((continued && runs.pending.has('stop:'+continued)) || !runs.claim(key)) return;
+    const order = ++runs.order.current;
     setRegistered(false);
     try {
       setError(null);
       const res = await workflowRoutes.fetch<WorkflowRunDto>(
-        `/workflows/${encodeURIComponent(id)}/run`,
+        `/workflows/${encodeURIComponent(id)}/run` + (continued ? '' : '?background=1'),
         {
           method: 'POST',
           body: JSON.stringify(payload),
@@ -372,13 +322,13 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
       ) {
         throw new Error(tr('workflows.runUnavailable'));
       }
-      report?.observe(res);
-      if (ticket === generation.current) showRun(res);
+      if (ticket === generation.current) showRun(res,order);
+      else report?.observe(res);
     } catch {
       void report?.refresh();
       if (ticket === generation.current) {
         if (request?.decision || request?.resume_run_id) {
-          setLastRun(null);
+          if (order === runs.order.current) setLastRun(prev=>prev?.status==='cancelled' ? prev : null);
           setError(
             request.resume_run_id
               ? tr('workflows.resumeUnconfirmed')
@@ -393,7 +343,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
         }
       }
     } finally {
-      if (ticket === generation.current) setRunningWfId(null);
+      if (ticket === generation.current) runs.release(key);
     }
   };
 
@@ -403,7 +353,8 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
     ) ?? [];
   const bound = steps.some(Boolean);
   const retry = steps.some((s) => s?.status === 'failed' && s.actions.includes('resume'));
-  const remaining = report?.snapshot?.rows.filter((row) => row.run_id !== lastRun?.run_id) ?? [];
+  const remaining = report?.snapshot?.rows.filter(row => row.run_id !== lastRun?.run_id &&
+    !recentRuns.some(run => run.run_id === row.run_id && CANCELLABLE_RUN_STATUSES.has(run.status))) ?? [];
   const history = recentRuns.filter(
     (row) => row.run_id !== lastRun?.run_id && !remaining.some((r) => r.run_id === row.run_id),
   );
@@ -478,7 +429,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
           className="text-input mono"
           placeholder={tr('workflows.idPlaceholder')}
           value={wfId}
-          onChange={(e) => setWfId(e.target.value)}
+          onChange={(e) => registration.change({id:e.target.value})}
           required
         />
         <input
@@ -486,7 +437,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
           className="text-input"
           placeholder={tr('workflows.namePlaceholder')}
           value={wfName}
-          onChange={(e) => setWfName(e.target.value)}
+          onChange={(e) => registration.change({name:e.target.value})}
           required
         />
         <input
@@ -494,7 +445,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
           className="text-input"
           placeholder={tr('workflows.promptPlaceholder')}
           value={wfPrompt}
-          onChange={(e) => setWfPrompt(e.target.value)}
+          onChange={(e) => registration.change({prompt:e.target.value})}
           required
         />
         <small className="card-subtitle">
@@ -507,15 +458,24 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
         >
           <input
             type="checkbox"
-            checked={wfGate}
-            onChange={(e) => setWfGate(e.target.checked)}
+            checked={wfGate !== 'none'}
+            onChange={(e) => registration.change({gate:e.target.checked ? 'before':'none'})}
           />
           <span className="toggle-track" aria-hidden="true">
             <span className="toggle-thumb" />
           </span>
           <span>{tr('workflows.addGate')}</span>
         </label>
-        <button type="submit" className="btn primary" disabled={busy}>
+        {wfGate !== 'none' && <label>
+          {zh ? '审批顺序' : 'Approval order'}
+          <select className="select-input" value={wfGate} onChange={e=>
+            registration.change({gate:e.target.value === 'after' ? 'after' : 'before'})}>
+            <option value="before">{zh ? '先批准，再执行' : 'Approve before running'}</option>
+            <option value="after">{zh ? '先执行，再验收结果' : 'Review results after running'}</option>
+          </select>
+          {wfGate==='after' && <small>{zh ? '拒绝不会撤销已执行操作' : 'Rejection cannot undo earlier steps.'}</small>}
+        </label>}
+        <button type="submit" className="btn primary" disabled={busy || !registration.ready}>
           <Plus size={14} />
           {tr('workflows.register')}
         </button>
@@ -533,11 +493,11 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
             className="text-input mono"
             aria-label={tr('workflows.runIdLabel')}
             placeholder={tr('workflows.runIdPlaceholder')}
-            disabled={busy}
+            disabled={restoring}
             value={runId}
             onChange={(event) => setRunId(event.target.value)}
           />
-          <button type="submit" className="btn sm" disabled={busy || !runId.trim()}>
+          <button type="submit" className="btn sm" disabled={restoring || !runId.trim()}>
             {restoring ? tr('workflows.loading') : tr('workflows.loadRun')}
           </button>
         </form>
@@ -574,6 +534,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                 <span className="pill">{tr('workflows.stepsCount', { count: wf.step_count })}</span>
               </div>
               <div className="card-subtitle">{wf.description}</div>
+              <GateSummary workflow={wf} zh={zh}/>
               <div
                 style={{
                   display: 'flex',
@@ -591,11 +552,11 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                 <button
                   type="button"
                   className="btn sm primary"
-                  disabled={busy}
+                  disabled={runs.pending.has('start:'+wf.id)}
                   onClick={() => void handleRunWorkflow(wf.id)}
                 >
                   <Play size={11} />
-                  {runningWfId === wf.id ? tr('workflows.running') : tr('workflows.run')}
+                  {runs.pending.has('start:'+wf.id) ? tr('workflows.running') : tr('workflows.run')}
                 </button>
               </div>
             </article>
@@ -626,11 +587,11 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                 <button
                   type="button"
                   className="btn sm danger"
-                  disabled={busy}
-                  onClick={() => void cancelRun(lastRun.run_id)}
+                  disabled={runs.pending.has('stop:'+lastRun.run_id)}
+                  onClick={() => void runs.cancel(lastRun)}
                 >
                   <Square size={11} />
-                  {cancellingRunId === lastRun.run_id
+                  {runs.pending.has('stop:'+lastRun.run_id)
                     ? tr('workflows.cancelling')
                     : tr('workflows.cancelRun')}
                 </button>
@@ -640,6 +601,10 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
               </span>
             </div>
           </div>
+          {lastRun.status === 'cancelled' && <p role="status">
+            {zh ? '后续步骤已停止。已发出的操作可能仍在执行，请核对原会话。'
+              : 'Further steps stopped. Check the original session for operations already dispatched.'}
+          </p>}
           {lastRun.status === 'resumable' && !bound && (
             <p role="status">
               {zh
@@ -651,7 +616,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
             <button
               type="button"
               className="btn sm"
-              disabled={busy}
+              disabled={deciding}
               onClick={() =>
                 void handleRunWorkflow(lastRun.workflow_id, {
                   session_id: lastRun.session_id,
@@ -685,7 +650,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                     key={JSON.stringify([lastRun.run_id, steps[idx]])}
                     data={steps[idx]}
                     session={lastRun.session_id}
-                    busy={busy}
+                    busy={deciding}
                     submit={(intervention) =>
                       void handleRunWorkflow(lastRun.workflow_id, {
                         session_id: lastRun.session_id,
@@ -697,7 +662,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                 ) : (
                   <GateOutput
                     step={st}
-                    busy={busy}
+                    busy={deciding}
                     zh={zh}
                     tr={tr}
                     decide={
@@ -725,26 +690,17 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
       {history.length > 0 && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
           <div className="form-label">{tr('workflows.recentRuns', { count: history.length })}</div>
-          {history.slice(0, 8).map((run) => (
+          {withActiveRuns(history,8).map((run) => (
             <div key={run.run_id} className="worktree-row">
               <span className="mono">
                 {run.workflow_id} · {run.run_id} · {run.session_id} ·{' '}
                 {tr('workflows.stepsCount', { count: run.steps.length })}
               </span>
-              {(run.status === 'awaiting_approval' ||
-                run.status === 'resumable' ||
-                (run.status === 'running' &&
-                  run.steps.some(
-                    (s) =>
-                      s.kind === 'agent_prompt' &&
-                      s.status === 'resumable' &&
-                      boundStep(s.output),
-                  ))) &&
-                run.run_id !== lastRun?.run_id && (
+              {run.run_id !== lastRun?.run_id && (
                   <button
                     type="button"
                     className="btn sm"
-                    disabled={busy}
+                    disabled={restoring}
                     onClick={() => (activeSessionId ? void restore(run.run_id) : showRun(run))}
                   >
                     {tr('workflows.review')}
@@ -754,10 +710,10 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                 <button
                   type="button"
                   className="btn sm danger"
-                  disabled={busy}
-                  onClick={() => void cancelRun(run.run_id)}
+                  disabled={runs.pending.has('stop:'+run.run_id)}
+                  onClick={() => void runs.cancel(run)}
                 >
-                  {cancellingRunId === run.run_id
+                  {runs.pending.has('stop:'+run.run_id)
                     ? tr('workflows.cancelling')
                     : tr('workflows.cancelRun')}
                 </button>

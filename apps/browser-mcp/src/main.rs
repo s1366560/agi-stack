@@ -59,7 +59,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        let response = handle_bound_rpc(&host, req_id, method, params, instance.as_deref()).await;
+        // Keep this barrier on the same serialized stream as tools/call.
+        // It is not part of tools/list and cannot be invoked by a model.
+        let response = if method == "agistack/browserDrain" {
+            json!({"jsonrpc":"2.0", "id":req_id, "result":{"drained":host.confirm_bridge().await}})
+        } else {
+            handle_bound_rpc(&host, req_id, method, params, instance.as_deref()).await
+        };
         let out = serde_json::to_string(&response)?;
         stdout.write_all(out.as_bytes()).await?;
         stdout.write_all(b"\n").await?;

@@ -1,3 +1,5 @@
+import { openSessionMenu } from './focus';
+import { sessionNames } from '@agistack/plugin-ui-sdk/session-names';
 import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import type { HostRuntimeBridgeApi, HostViewContext, PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { WorkspacePorts } from '@agistack/dev-workspace-ui/runtime';
@@ -82,15 +84,15 @@ export function workspaceGuest(env:GuestEnvironment):GuestExtension {
     } catch (error) { send('result',id,undefined,error instanceof Error && error.message || true); }
   }
 
-  function SessionMenu({id}:{id:string}) {
-    const name = state().navigation?.sessionSummaries[id]?.title || id;
-    const label = sdk.ui.translate('session.manage',{name});
-    return <button type="button" className="ws-icon" aria-label={label !== 'session.manage' ? label :
-      (sdk.scope.getSnapshot().locale.startsWith('zh') ? '管理会话 ' : 'Manage ')+name}
-      onClick={event=>{
-        const box = event.currentTarget.getBoundingClientRect();
-        send('menu',id,box.right,box.bottom);
-      }}>⋯</button>;
+  function SessionMenu({id,name:display}:{id:string;name?:string}) {
+    const nav = state().navigation;
+    const locale = sdk.scope.getSnapshot().locale;
+    const name = display ?? sessionNames(nav?.sessions ?? [id],nav?.sessionSummaries ?? {},locale)(id);
+    const translated = sdk.ui.translate('session.manage',{name});
+    const label = translated !== 'session.manage' ? translated :
+      (locale.startsWith('zh') ? '管理会话 ' : 'Manage ')+name;
+    return <button type="button" className="ws-icon" aria-label={label} title={label}
+      onClick={event=>void openSessionMenu(request,id,event.currentTarget)}>⋯</button>;
   }
   function Content(props:Record<string,unknown>) {
     const runtime = ports.useWorkspaceRuntime()!;

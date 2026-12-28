@@ -6,10 +6,14 @@ import type { CuaApplicationGrantDto } from '@agistack/cua-contracts/generated/C
 import { ComputerUseSettingsPanel } from './ComputerUseSettingsPanel';
 
 function makeMockSdk(overrides?: {
+  locale?: string;
+  bothDenied?: boolean;
   platform?: string;
   blocked?: boolean;
   persistence?: boolean;
   decisionError?: string;
+  catalogDenied?: boolean;
+  receiptLost?: boolean;
   supportsSystemInput?: boolean;
   helperAvailable?: boolean;
   recoveryGuidance?: string;
@@ -42,6 +46,12 @@ function makeMockSdk(overrides?: {
     const method = (init?.method ?? 'GET').toUpperCase();
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
     if (method === 'GET') {
+      if (path.startsWith('/access/catalog')) {
+        if (overrides?.catalogDenied) throw {status:403};
+        return ['com.one.Editor','com.two.Editor'].map(id => ({
+          id, app_name:'Editor', icon_data_url:'data:image/png;base64,AAAA',
+        }));
+      }
       switch (path) {
         case '/status':
           return {
@@ -57,7 +67,7 @@ function makeMockSdk(overrides?: {
         case '/access/system':
           return {
             platform,
-            accessibility: 'granted',
+            accessibility: overrides?.bothDenied ? 'denied' : 'granted',
             screen_recording: 'denied',
             desktop_locked: platform === 'windows' ? false : null,
             capture_available: platform === 'windows' ? true : null,
@@ -90,14 +100,15 @@ function makeMockSdk(overrides?: {
       return { blocked, writable: true, supported: true };
     }
     if (path === '/access/decision') {
-      if (overrides?.decisionError) throw new Error(overrides.decisionError);
+      if (overrides?.decisionError) throw {failure:{code:overrides.decisionError}};
       grants = grants.filter((g) => g.id !== body.id);
       refusals = refusals.filter((r) => r.id !== body.id);
       const next = body.decision === 'always_allow' ? grants : refusals;
       next.push({
-        id: body.id, app_name: body.id, decision: body.decision, executable_path: null,
+        id: body.id, app_name: body.from_catalog ? 'Editor' : body.id, decision: body.decision, executable_path: null,
         icon_target: null, updated_at_ms: 1700000000000,
       });
+      if (overrides?.receiptLost) throw Error('disconnected');
       return { grants, refusals, persistence_available: true };
     }
     if (path === '/access/revoke') {
@@ -117,7 +128,7 @@ function makeMockSdk(overrides?: {
   });
 
   const snapshot = {
-    locale: 'en',
+    locale: overrides?.locale ?? 'en',
     capabilityGeneration: 1,
     sessionId: null,
     theme: 'dark',
@@ -135,6 +146,26 @@ function makeMockSdk(overrides?: {
 }
 
 describe('ComputerUseSettingsPanel', () => {
+  it.each([
+    ['en', 'Open settings', 'Request permission', 'Accessibility', 'Screen Recording'],
+    ['zh-CN', '打开系统设置', '请求权限', '辅助功能', '屏幕录制'],
+  ])('identifies each OS permission and only opens its own pane in %s', async (locale, open, request, a11y, screenRec) => {
+    const { sdk, fetch } = makeMockSdk({locale, bothDenied: true});
+    render(<ComputerUseSettingsPanel sdk={sdk} />);
+    for (const [permission, name] of [['accessibility', a11y], ['screen_recording', screenRec]]) {
+      const action = await screen.findByRole('button', {name: new RegExp(open + '.*' + name)});
+      expect(screen.getByRole('button', {name:new RegExp(request + '.*' + name)})).toHaveProperty('disabled', false);
+      fireEvent.click(action);
+      await waitFor(() => expect(action).toHaveProperty('disabled', false));
+      expect(fetch).toHaveBeenCalledWith('/access/open-settings', expect.objectContaining({
+        method: 'POST', body: JSON.stringify({permission, locale}),
+      }));
+      fireEvent.focus(window);
+    }
+    expect(fetch.mock.calls.filter(([path]) => path === '/access/request-permission')).toHaveLength(0);
+    expect(fetch.mock.calls.filter(([path]) => path === '/access/open-settings')).toHaveLength(2);
+  });
+
   it('prevents enabling unsupported system input but lets the user turn off a saved permission', async () => {
     const { sdk, fetch } = makeMockSdk({ supportsSystemInput: false, blocked: false });
     render(<ComputerUseSettingsPanel sdk={sdk} />);
@@ -170,9 +201,43 @@ describe('ComputerUseSettingsPanel', () => {
     expect(await screen.findByText('Check OS permissions')).toBeTruthy();
   });
 
+  it('searches only on demand and confirms the selected application for all desktop sessions',async () => {
+    const {sdk,fetch} = makeMockSdk({receiptLost:true});
+    render(<ComputerUseSettingsPanel sdk={sdk}/>);
+    const search = await screen.findByRole('searchbox');
+    expect(fetch.mock.calls.some(([path])=>path.startsWith('/access/catalog'))).toBe(false);
+    fireEvent.change(search,{target:{value:'Editor'}});
+    const target = await screen.findByRole('button',{name:/Editor.*com.two/});
+    expect(target.querySelector('img')?.src).toMatch(/^data:image/);
+    expect(screen.getByRole('button',{name:/Editor.*com.one/})).toBeTruthy();
+    fireEvent.click(target);
+    fireEvent.click(screen.getByRole('button',{name:'Always allow'}));
+    expect(screen.getByRole('group',{name:'Confirm decision'}).textContent).toMatch(/com.two.Editor.*all sessions/i);
+    expect(fetch.mock.calls.some(([path])=>path==='/access/decision')).toBe(false);
+    fireEvent.click(screen.getByRole('button',{name:'Confirm decision'}));
+    expect((await screen.findByTestId('cua-app-row-com.two.Editor')).textContent).toContain('Editor');
+    expect(fetch.mock.calls.filter(([path])=>path==='/access/decision')).toHaveLength(1);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('explains unavailable search and keeps a malformed manual ID without a write',async () => {
+    const {sdk,fetch}=makeMockSdk({catalogDenied:true});
+    render(<ComputerUseSettingsPanel sdk={sdk}/>);
+    fireEvent.focus(await screen.findByRole('searchbox'));
+    await screen.findByText(/requires local desktop access/i);
+    fireEvent.click(screen.getByRole('button',{name:'Enter ID manually'}));
+    const input = screen.getByRole('textbox',{name:'Bundle ID'}) as HTMLInputElement;
+    fireEvent.change(input,{target:{value:'invalid'}});
+    expect(screen.getByRole('alert').textContent).toContain('Invalid application ID');
+    expect(input.value).toBe('invalid');
+    expect(screen.getByRole('button',{name:'Always allow'})).toHaveProperty('disabled',true);
+    expect(fetch.mock.calls.some(([path])=>path==='/access/decision')).toBe(false);
+  });
+
   it('saves only explicit decisions for the entered bundle ID and updates the displayed decision', async () => {
     const { sdk, fetch } = makeMockSdk();
     render(<ComputerUseSettingsPanel sdk={sdk} />);
+    fireEvent.click(await screen.findByRole('button',{name:'Enter ID manually'}));
     const field = await screen.findByRole('textbox', { name: 'Bundle ID' }) as HTMLInputElement;
     const allow = screen.getByRole('button', { name: 'Always allow' }) as HTMLButtonElement;
     expect(allow.disabled).toBe(true);
@@ -180,11 +245,13 @@ describe('ComputerUseSettingsPanel', () => {
     fireEvent.change(field, { target: { value: id } });
     expect(fetch).not.toHaveBeenCalledWith('/access/decision', expect.anything());
     fireEvent.click(allow);
+    fireEvent.click(screen.getByRole('button',{name:'Confirm decision'}));
     const row = await screen.findByTestId('cua-app-row-' + id);
     expect(row.textContent).toContain('Always allow');
     expect(field.value).toBe('');
     fireEvent.change(field, { target: { value: id } });
     fireEvent.click(screen.getByRole('button', { name: 'Always deny' }));
+    fireEvent.click(screen.getByRole('button',{name:'Confirm decision'}));
     await waitFor(() => expect(row.textContent).toContain('Always deny'));
     for (const decision of ['always_allow', 'always_deny']) {
       expect(fetch).toHaveBeenCalledWith('/access/decision', expect.objectContaining({
@@ -196,10 +263,12 @@ describe('ComputerUseSettingsPanel', () => {
   it('keeps the ID for correction and shows server refusal without a false grant', async () => {
     const { sdk } = makeMockSdk({ decisionError: 'APP_TARGET_FORBIDDEN' });
     render(<ComputerUseSettingsPanel sdk={sdk} />);
+    fireEvent.click(await screen.findByRole('button',{name:'Enter ID manually'}));
     const field = await screen.findByRole('textbox', { name: 'Bundle ID' }) as HTMLInputElement;
     fireEvent.change(field, { target: { value: 'com.apple.Passwords' } });
     fireEvent.click(screen.getByRole('button', { name: 'Always allow' }));
-    expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'Application permission unconfirmed. Refresh the list before deciding again.');
+    fireEvent.click(screen.getByRole('button',{name:'Confirm decision'}));
+    expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'Computer Use cannot control this app. Permission unchanged.');
     expect(screen.queryByText('APP_TARGET_FORBIDDEN')).toBeNull();
     expect(field.value).toBe('com.apple.Passwords');
     expect(screen.queryByTestId('cua-app-row-com.apple.Passwords')).toBeNull();
@@ -273,9 +342,11 @@ it('keeps CUA issues across navigation, routes to the permissions view and only 
     withdrawNotice:(id:string) => {active.delete(id);},
   }};
   const page = render(<ComputerUseSettingsPanel sdk={owner}/>);
+  fireEvent.click(await screen.findByRole('button',{name:'Enter ID manually'}));
   const field = await screen.findByRole('textbox',{name:'Bundle ID'});
   fireEvent.change(field,{target:{value:'com.example.Demo'}});
   fireEvent.click(screen.getByRole('button',{name:'Always allow'}));
+  fireEvent.click(screen.getByRole('button',{name:'Confirm decision'}));
   await waitFor(()=>expect(active.size).toBe(2));
   page.unmount();
   const issue = [...active.values()][0];

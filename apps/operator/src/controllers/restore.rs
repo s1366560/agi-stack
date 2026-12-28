@@ -8,7 +8,10 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use k8s_openapi::api::core::v1::ObjectReference;
+use k8s_openapi::api::{
+    batch::v1::Job,
+    core::v1::{Container, ObjectReference},
+};
 use kube::{Resource, ResourceExt};
 
 use crate::backup_exec::{
@@ -183,6 +186,26 @@ pub async fn reconcile_restore(
         now,
     };
 
+    // A backupRef may have been deleted and recreated between reconciliations.
+    // Once a restore Job exists, completion no longer depends on the source CR.
+    if needs_source
+        && matches!(
+            status.phase,
+            RestorePhase::QuiescingCluster | RestorePhase::Restoring
+        )
+    {
+        let validation = match status.validation_job_name.as_deref() {
+            Some(name) => ctx.api.get_job(&ctx.ns, name).await?,
+            None => None,
+        };
+        if !validation
+            .as_ref()
+            .is_some_and(|job| is_job_succeeded(job) && validation_matches(&ctx, job))
+        {
+            return stale_validation(&ctx, status).await;
+        }
+    }
+
     // 3. Drive the 8-phase restore state machine.
     match status.phase {
         RestorePhase::Pending => reconcile_pending(&ctx, status).await,
@@ -235,24 +258,11 @@ async fn resolve_and_validate_source(
             }
             BackupPhase::Succeeded => {}
         }
-        let resolved_dest = if let Some(dest) = backup.spec.destination.clone() {
-            Some(dest)
-        } else {
-            let source_cluster_name = backup.spec.cluster_ref.trim();
-            if source_cluster_name == cluster.name_any() {
-                cluster.spec.backup.as_ref().map(|b| b.destination.clone())
-            } else {
-                api.get_cluster(ns, source_cluster_name)
-                    .await?
-                    .and_then(|src| src.spec.backup.map(|b| b.destination))
-            }
-        };
-        let Some(dest) = resolved_dest else {
+        let Some(dest) = super::backup::recorded_destination(&backup).cloned() else {
             return Ok(SourceResolution::Failed {
                 reason: "BackupDestinationMissing",
                 message: format!(
-                    "Cannot resolve backup destination for AgiStackBackup '{backup_name}' (source cluster '{}')",
-                    backup.spec.cluster_ref
+                    "AgiStackBackup '{backup_name}' has no recorded destination. Verify the original bucket and prefix in the backup Job, then use spec.externalSource with the original manifestKey."
                 ),
             });
         };
@@ -466,6 +476,69 @@ async fn reconcile_pending(
     Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL))
 }
 
+// Compare actual Job inputs, including Secret references, without reading or
+// exposing their contents. Unrelated injected containers do not affect this check.
+fn validation_matches(ctx: &RestoreCtx<'_>, job: &Job) -> bool {
+    fn validator(job: &Job) -> Option<&Container> {
+        job.spec
+            .as_ref()?
+            .template
+            .spec
+            .as_ref()?
+            .containers
+            .iter()
+            .find(|c| c.name == "restore-validate")
+    }
+    let Some(source) = ctx.source else {
+        return false;
+    };
+    let expected = build_restore_job(
+        ctx.cluster,
+        ctx.restore,
+        &source.destination,
+        &source.manifest_key,
+        &source.tools_image,
+        true,
+        &job.name_any(),
+    );
+    if let Some(uid) = ctx.restore.metadata.uid.as_ref() {
+        if !job
+            .metadata
+            .owner_references
+            .iter()
+            .flatten()
+            .any(|o| o.controller == Some(true) && &o.uid == uid)
+        {
+            return false;
+        }
+    }
+    let (Some(actual), Some(wanted)) = (validator(job), validator(&expected)) else {
+        return false;
+    };
+    let (Some(input), Some(params)) = (&actual.env, &wanted.env) else {
+        return false;
+    };
+    // Match all restore arguments, plus the absence of optional S3 inputs.
+    params.iter().all(|p| {
+        input
+            .iter()
+            .filter(|e| e.name == p.name)
+            .eq(std::iter::once(p))
+    }) && input
+        .iter()
+        .filter(|e| e.name.starts_with("AGISTACK_BACKUP_S3_"))
+        .all(|e| params.contains(e))
+}
+
+async fn stale_validation(
+    ctx: &RestoreCtx<'_>,
+    status: AgiStackRestoreStatus,
+) -> Result<ReconcileDecision, ControllerError> {
+    fail_restore(ctx, status, "RestoreValidationChanged",
+        "The validated backup location or restore inputs changed, or the validation Job is unavailable. No new restore Job was started. Verify the intended backup and start a new restore.".into()
+    ).await
+}
+
 async fn reconcile_validating(
     ctx: &RestoreCtx<'_>,
     mut status: AgiStackRestoreStatus,
@@ -521,6 +594,10 @@ async fn reconcile_validating(
                 .unwrap_or_else(|| "Validation runner reported ok=false".to_string());
             return fail_restore(ctx, status, "RestoreValidationFailed", msg).await;
         }
+    }
+
+    if !validation_matches(ctx, &job) {
+        return stale_validation(ctx, status).await;
     }
 
     // Enforce mutual exclusion against active upgrades and active restores BEFORE either

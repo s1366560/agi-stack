@@ -21,6 +21,7 @@ pub(crate) mod runtime_types;
 pub mod session_actor;
 pub mod session_ops;
 pub mod session_workspace;
+mod starter;
 pub mod state_ports;
 pub mod subagent_tools;
 pub mod supervisor;

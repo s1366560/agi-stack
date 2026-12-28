@@ -12,9 +12,10 @@ afterEach(() => {
   useSessionStore.getState().reset();
 });
 
-async function setup() {
-  const fetch = vi.fn(async (path: string, init?: RequestInit) => {
-    if (path === '/sessions') return [{ session_id: 'saved' }];
+async function setup(list?: () => Promise<unknown>) {
+  const fetch = vi.fn(async (path: string, init?: RequestInit): Promise<unknown> => {
+    if (path === '/sessions') return list ? list() : [{ session_id: 'saved' }];
+    if (path === '/sessions/saved/title') return {updated:true};
     if (path === '/sessions/saved') return { session_id: 'saved', tool_cards: [], pending_hitl_calls: [] };
     if (path.endsWith('/attachments') && init?.method === 'POST') {
       const { session_id, filename } = JSON.parse(String(init.body));
@@ -24,6 +25,7 @@ async function setup() {
   });
   const { sdk } = createTestUiSdk('agistack.agent-runtime', { fetch });
   let command!: (name: string) => void;
+  let resume!: (id: string) => void;
   const host: HostRuntimeBridgeApi = {
     setConnectionStatus: vi.fn(), setRuntimeError: vi.fn(), setActiveScopeKey: vi.fn(),
     notify: vi.fn(), navigate: vi.fn(),
@@ -40,7 +42,7 @@ async function setup() {
     },
     createSocket: () => ({ connect, close, send: () => true }),
     restoreStage: (_, work) => work, defaultWorkspaceRoot: '/default',
-    listSkills: async () => [], refreshByTool: new Map(), onResume: () => () => {},
+    listSkills: async () => [], refreshByTool: new Map(), onResume: fn => { resume = fn; return () => {}; },
     mode: 'execute', pendingApproval: false, todoCount: 0,
     ModeToggle: () => null, TodoDock: () => null, ModelSelector: () => null, PlanReviewCard: () => null,
   };
@@ -64,7 +66,7 @@ async function setup() {
   expect(result.current.editor.staged).toEqual([]);
   act(() => result.current.editor.setDraft('saved session input'));
   return { result, draft, attachment, fetch, host, menu: () => command('new-session'),
-    ports, connect, close, rerender, unmount };
+    ports, connect, close, rerender, unmount, resume: () => resume('saved') };
 }
 
 it('reports the failed session action without copying a server diagnostic into the shell', async () => {
@@ -106,9 +108,32 @@ it('resumes unsent input, environment and staged files on global New after visit
 it.each(['workspace', 'copy'])('starts empty for an explicit %s action', async action => {
   const { result, draft } = await setup();
   if (action === 'workspace') await act(() => result.current.actions.handleNewSession('/project'));
-  else act(() => result.current.actions.copyEnvironment?.(draft.selection!));
+  else await act(async () => result.current.actions.copyEnvironment?.(draft.selection!));
   expect(result.current.actions.localSession?.id).not.toBe(draft.id);
   expect(result.current.actions.localSession).toMatchObject({ selection: draft.selection, mode: 'execute', preset: null });
   expect(result.current.editor.text).toBe('');
   expect(result.current.editor.staged).toEqual([]);
+});
+
+it('does not publish a declined rename to the sidebar or overwrite the composer', async () => {
+  const { result, host, fetch } = await setup();
+  fetch.mockResolvedValueOnce({updated:false});
+  await act(() => result.current.actions.handleRenameSession('saved', 'not saved'));
+  expect(useSessionStore.getState().sessionSummaries.saved?.title).not.toBe('not saved');
+  expect(host.notify).toHaveBeenCalledWith('Could not rename the session.');
+  expect(result.current.editor.text).toBe('saved session input');
+});
+
+it('ignores a stale session read that resolves after a confirmed rename', async () => {
+  const initial = [{session_id:'saved',title:'Before'}];
+  let finish!: (rows:typeof initial) => void;
+  const delayed = new Promise<typeof initial>(resolve => {finish=resolve;});
+  const list = vi.fn().mockResolvedValueOnce(initial).mockReturnValue(delayed);
+  const {result,resume} = await setup(list);
+  act(resume);
+  expect(list).toHaveBeenCalledTimes(2);
+  await act(() => result.current.actions.handleRenameSession('saved','After'));
+  await act(async () => {finish(initial); await delayed;});
+  expect(useSessionStore.getState().sessionSummaries.saved?.title).toBe('After');
+  expect(result.current.editor.text).toBe('saved session input');
 });

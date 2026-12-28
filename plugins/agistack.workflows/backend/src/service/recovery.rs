@@ -200,6 +200,7 @@ impl WorkflowService {
         Ok(Self {
             inner: Arc::new(RwLock::new(state)),
             writer: Some(Arc::new(writer)),
+            first: None,
         })
     }
 }

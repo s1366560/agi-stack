@@ -139,7 +139,11 @@ async fn run_ptc_script_scopes_spill_store_to_session_tenant_not_default() {
     let blobs = Arc::clone(&spill.blobs);
 
     let rt = HarnessRuntime::new(
-        HarnessConfig::default(),
+        HarnessConfig {
+            // The synthetic tool is explicitly authorised for this storage test.
+            default_permission_preset: crate::guards::PermissionPreset::FullAccess,
+            ..HarnessConfig::default()
+        },
         Arc::clone(&sessions) as Arc<dyn SessionPersistencePort>,
         Arc::new(DummyModel),
     )

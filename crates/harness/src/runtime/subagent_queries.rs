@@ -146,6 +146,7 @@ impl SubagentCoordinator {
         caller_session_id: &str,
         target: &str,
         expected_tenant: Option<&str>,
+        team_guard: Option<&agistack_contracts::automation::TeamActionRequest>,
     ) -> CoreResult<Vec<String>> {
         let (tree_tenant, cancelled_ids, slot_cancel_ids) = {
             let guard = self
@@ -171,6 +172,16 @@ impl SubagentCoordinator {
                 .unwrap_or("lead");
             let target_path = Self::resolve_target_path(tree, target)
                 .ok_or_else(|| CoreError::Plan(format!("unknown subagent target '{target}'")))?;
+            if let Some(command) = team_guard {
+                managed.confirm_cancellation(command)?;
+                if tree
+                    .resolve(&target_path)
+                    .map(|r| r.child_session_id.as_str())
+                    != command.expected_attempt.as_deref()
+                {
+                    return Err(CoreError::Plan("execution changed".into()));
+                }
+            }
             let cancelled_ids = tree.cancel_subtree(caller_path, &target_path)?;
             let slot_cancel_ids: Vec<String> = cancelled_ids
                 .iter()
@@ -475,7 +486,7 @@ impl HarnessRuntime {
             return Ok(vec![id]);
         }
         self.subagents
-            .cancel_subagent_for_tenant(self, caller_session_id, target, expected_tenant)
+            .cancel_subagent_for_tenant(self, caller_session_id, target, expected_tenant, None)
             .await
     }
 }

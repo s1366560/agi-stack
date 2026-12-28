@@ -57,6 +57,7 @@ struct FakeState {
     job_termination_messages: BTreeMap<Key, String>,
     events: Vec<RecordedEvent>,
     remote_cleanups: Vec<RecordedRemoteCleanup>,
+    prune_backup_destination: bool,
     remote_cleanup_error: Option<String>,
     remote_cleanup_deleted_count: u64,
 }
@@ -132,6 +133,10 @@ impl FakeK8sApiPort {
             .get(&key(ns, name))
             .cloned()
             .expect("cluster exists")
+    }
+
+    pub fn prune_backup_destination(&self, prune: bool) {
+        self.lock().prune_backup_destination = prune;
     }
 
     pub fn put_backup(&self, mut backup: AgiStackBackup) -> AgiStackBackup {
@@ -428,9 +433,12 @@ impl K8sApiPort for FakeK8sApiPort {
     async fn update_backup_status(
         &self,
         backup: &AgiStackBackup,
-        status: AgiStackBackupStatus,
+        mut status: AgiStackBackupStatus,
     ) -> Result<AgiStackBackup, ControllerError> {
         let mut st = self.lock();
+        if st.prune_backup_destination {
+            status.resolved_destination = None;
+        }
         let ns = backup.namespace().unwrap_or_else(|| "default".to_string());
         let name = backup.name_any();
         let k = (ns, name.clone());

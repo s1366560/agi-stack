@@ -98,7 +98,7 @@ for (const fail of [false,true]) {
     };
     const first = await mountBot();
     act(() => first.view.result.current.setDraft({text}));
-    expect(await first.store.load()).toEqual({draft:text,operations:[]});
+    expect(await first.store.load()).toEqual({draft:text,edit:{revision:expect.any(String)},operations:[]});
     injectFailure = fail;
     act(() => first.view.result.current.send([]));
     await waitFor(() => {

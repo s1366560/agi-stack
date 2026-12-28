@@ -4,8 +4,9 @@ import path from 'node:path';
 
 type Entry = { id: string; kind: string; text?: string; reply?: string;
   mentions?: string[]; attachmentIds?: string[]; preset?: string | null; turn?: number };
-type Contents = { draft: string; operations: Entry[] };
-type Change = { draft?: string; put?: Entry; clearMatchingDraft?: boolean; remove?: string };
+type Edit = { revision: string; selection?: [number,number]; focused?: boolean; attachmentIds?: string[] };
+type Contents = { conflict?:boolean; draft: string; edit?:Edit; operations: Entry[] };
+type Change = { expectedRevision?:string; draft?: string; edit?:Edit; clearDraft?:string; put?: Entry; clearMatchingDraft?: boolean | string; remove?: string };
 
 // Serialize read-modify-write across renderer lifetimes in this main process.
 // Atomic rename alone cannot protect two simultaneous readers from lost updates.
@@ -41,6 +42,21 @@ function bounded(input: unknown, max: number): string {
   if (typeof input !== 'string' || input.length > max) throw new Error('Invalid recovery field');
   return input;
 }
+function edit(raw: Edit): Edit {
+  const out:Edit = {revision:bounded(raw.revision,128)};
+  if (!out.revision) throw Error('Invalid revision');
+  if (raw.selection) {
+    if (!Array.isArray(raw.selection) || raw.selection.length !== 2 ||
+      !raw.selection.every(n => Number.isInteger(n) && n >= 0 && n <= 262144)) throw Error('Invalid selection');
+    out.selection = [raw.selection[0], raw.selection[1]];
+  }
+  if (typeof raw.focused === 'boolean') out.focused = raw.focused;
+  if (raw.attachmentIds) {
+    if (!Array.isArray(raw.attachmentIds) || raw.attachmentIds.length > 256) throw Error('Too many attachments');
+    out.attachmentIds = raw.attachmentIds.map(id => bounded(id,256));
+  }
+  return out;
+}
 function entry(raw: Entry): Entry {
   const result: Entry = {id: bounded(raw.id, 128), kind: bounded(raw.kind, 64)};
   if (raw.text !== undefined) result.text = bounded(raw.text, 262144);
@@ -65,9 +81,13 @@ export async function localRecovery(root: string, owner: string, rawKey: unknown
   const key = bounded(rawKey, 2048);
   const scope = JSON.parse(key);
   if (!Array.isArray(scope) || scope.length !== 3 || scope[0] !== owner || !owner ||
-      !['agistack.bot', 'agistack.agent-runtime'].includes(scope[1]) || !bounded(scope[2], 512)) {
+      typeof scope[1] !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,127}$/.test(scope[1]) ||
+      scope[1] === 'host' || scope[1].includes('..') || !bounded(scope[2], 512)) {
     throw new Error('Invalid recovery scope');
   }
+  const form = scope[2].startsWith('form:');
+  if (form ? (change?.put !== undefined || change?.remove !== undefined)
+    : !['agistack.bot','agistack.agent-runtime'].includes(scope[1])) throw Error('Invalid recovery access');
   const dir = path.join(root, 'local-drafts');
   return withLocalFile(dir, key, file => accessRecoveryFile(dir, file, change));
 }
@@ -78,24 +98,37 @@ async function accessRecoveryFile(dir: string, file: string, change?: Change): P
     const info = await fs.lstat(file);
     if (!info.isFile() || info.size > 8388608) throw new Error('Invalid recovery file');
     const saved = JSON.parse(await fs.readFile(file,'utf8'));
-    data = {draft:bounded(saved.draft,262144), operations: saved.operations.map(entry)};
+    data = {draft:bounded(saved.draft,262144), ...(saved.edit && {edit:edit(saved.edit)}), operations: saved.operations.map(entry)};
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
   }
   if (!change) return data;
-  if (change.draft !== undefined) data.draft = bounded(change.draft,262144);
-  else {
+  if (change.expectedRevision !== undefined && (data.edit?.revision ?? '') !== bounded(change.expectedRevision,128)) {
+    return {...data,conflict:true};
+  }
+  if (change.draft !== undefined) {
+    data.draft = bounded(change.draft,262144);
+    if (change.edit) data.edit = edit(change.edit);
+    else delete data.edit;
+  } else if (change.clearDraft !== undefined) {
+    if ((data.edit?.revision ?? '') !== bounded(change.clearDraft,128)) return data;
+    data.draft = '';
+    delete data.edit;
+  } else {
     const item = change.put && entry(change.put);
     const id = item ? item.id : bounded(change.remove,128);
     data.operations = data.operations.filter(op => op.id !== id);
     if (item) {
       data.operations.push(item);
-      if (change.clearMatchingDraft === true && item.text !== undefined && data.draft.trim() === item.text.trim()) {
+      if (typeof change.clearMatchingDraft === 'string'
+        ? data.edit?.revision === change.clearMatchingDraft
+        : !data.edit && change.clearMatchingDraft === true && item.text !== undefined && data.draft.trim() === item.text.trim()) {
+        delete data.edit;
         data.draft = '';
       }
     }
   }
-  if (!data.operations.length && !data.draft) await fs.rm(file, {force:true});
+  if (!data.operations.length && !data.draft && !data.edit?.attachmentIds?.length) await fs.rm(file, {force:true});
   else {
     const body = JSON.stringify(data);
     if (Buffer.byteLength(body) > 8388608) throw new Error('Local draft limit');
