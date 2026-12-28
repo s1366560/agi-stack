@@ -126,23 +126,25 @@ test('loadBaseline normalizes both release-state.json and DSH v1 market index.js
 
 test('CLI inventory and deps commands work read-only against the real repository with zero secrets', () => {
   const invOut = JSON.parse(runCli(['inventory', '--root', REPO_ROOT, '--json']));
-  assert.equal(invOut.official_count, 24);
+  assert.equal(invOut.official_count, 25);
   assert.equal(invOut.curated_count, 4);
   assert.equal(invOut.toolchain.rustChannel, '1.100.1');
 
   const depsSdkOut = JSON.parse(runCli([
     'deps', '--root', REPO_ROOT, '--changed-files', 'crates/plugin-sdk/src/lib.rs', '--json',
   ]));
-  assert.equal(depsSdkOut.affected_count, 22);
+  assert.equal(depsSdkOut.affected_count, 23);
   assert.ok(depsSdkOut.affected['agistack.agent-runtime']);
+  assert.ok(depsSdkOut.affected['agistack.opensky']);
   assert.equal(depsSdkOut.affected['agistack.browser'], undefined);
 
   const depsManifestOut = JSON.parse(runCli([
     'deps', '--root', REPO_ROOT, '--changed-files', 'crates/plugin-abi/src/manifest.rs', '--json',
   ]));
-  assert.equal(depsManifestOut.affected_count, 28);
+  assert.equal(depsManifestOut.affected_count, 29);
   assert.ok(depsManifestOut.affected['agistack.browser']);
   assert.ok(depsManifestOut.affected['agistack.lsp']);
+  assert.ok(depsManifestOut.affected['agistack.opensky']);
 });
 
 test('CLI precheck and plan succeed on clean dev PR and exit non-zero on real signer/corruption blockers', (t) => {
