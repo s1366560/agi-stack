@@ -9,7 +9,23 @@ permissions:
   contents: read
 
 jobs:
+  inference:
+    if: contains(github.event.head_commit.message, '[inference]')
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: node --test tests/e2e/cua/background_inference.mjs
+        env:
+          AGISTACK_CUA_MODEL_CHECK: '1'
   desktop:
+    if: "!contains(github.event.head_commit.message, '[inference]')"
     strategy:
       fail-fast: false
       matrix:

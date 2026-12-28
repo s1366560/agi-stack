@@ -30,20 +30,21 @@ export function observation(message) {
   return state;
 }
 
-async function infer(url, tree, phase) {
+export async function infer(url, tree, phase) {
+  const start = Date.now();
   const request = modelRequest(tree, phase);
   const result = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(request),
-    signal: AbortSignal.timeout(80000),
+    signal: AbortSignal.timeout(180000),
     redirect: 'error',
   });
   assert.ok(result.ok, 'local inference HTTP ' + result.status);
   const body = await result.json();
   assert.ok(body.usage?.completion_tokens > 0, 'missing generated tokens');
   const decision = JSON.parse(body.choices[0].message.content);
-  return { decision, tokens: body.usage.completion_tokens };
+  return { decision, tokens: body.usage.completion_tokens, durationMs: Date.now() - start };
 }
 
 export async function startTransport(t, endpoint, id) {
@@ -104,10 +105,20 @@ export async function startTransport(t, endpoint, id) {
           round.caps = state.caps;
         }
       }
-      const { decision, tokens } = await infer(endpoint, tree, phase);
-      const step = { phase, decision, tokens };
+      const step = { phase, ...(await infer(endpoint, tree, phase)) };
+      const { decision, tokens } = step;
       round.steps.push(step);
-      t.diagnostic('Model ' + phase + ' ' + JSON.stringify(decision) + ' output tokens ' + tokens);
+      t.diagnostic(
+        'Model ' +
+          phase +
+          ' ' +
+          JSON.stringify(decision) +
+          ' output tokens ' +
+          tokens +
+          ' in ' +
+          step.durationMs +
+          ' ms',
+      );
       if (decision.action === 'stop') throw Error('The model stopped');
       if (decision.action === 'report') {
         assert.ok(phase === 'verify' && /^OK-[a-f0-9]{8}$/.test(decision.receipt));

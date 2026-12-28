@@ -88,7 +88,7 @@ async function submit(page, id, round) {
 async function runTurn(page, sid, transport, round) {
   const path = sessions + '/' + sid;
   const approved = new Set();
-  const deadline = Date.now() + 240000;
+  const deadline = Date.now() + 420000;
   while (Date.now() < deadline) {
     transport.check();
     const pending = await api(page, path + '/approvals');

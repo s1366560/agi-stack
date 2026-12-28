@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readdir, rename, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -92,7 +92,9 @@ async function materialize(t, cache, asset) {
           break;
         } catch (cause) {
           const code = reason(cause);
-          const transient = /^(HTTP_(429|50[0234])|ECONNRESET|ETIMEDOUT|EAI_AGAIN|UND_ERR_SOCKET)$/.test(code);
+          const transient = /^(HTTP_(429|50[0234])|ECONNRESET|ETIMEDOUT|EAI_AGAIN|UND_ERR_SOCKET)$/.test(
+            code,
+          );
           if (!transient || signal.aborted || attempt > 0) {
             throw new Error(asset.name + ' download failed (' + code + ')');
           }
@@ -160,6 +162,9 @@ export async function startModel(t, root) {
   const gguf = await materialize(t, cache, model);
   const port = await freePort();
   const origin = 'http://' + host + ':' + port;
+  // Leave a vCPU for the helper and the app. Oversubscribing a VM stalls
+  // llama.cpp at thread barriers even for the small command grammar.
+  const threads = String(Math.min(4, Math.max(1, availableParallelism() - 1)));
   const args = [
     '--model',
     gguf,
@@ -174,12 +179,14 @@ export async function startModel(t, root) {
     '--parallel',
     '1',
     '--threads',
-    '4',
+    threads,
+    '--threads-batch',
+    threads,
     '--n-gpu-layers',
     '0',
     '--jinja',
   ];
-  t.diagnostic('Starting local llama.cpp b6076 CPU server');
+  t.diagnostic('Starting local llama.cpp b6076 CPU server with ' + threads + ' threads');
   const child = spawn(executable, args, {
     cwd: dirname(executable),
     env,
