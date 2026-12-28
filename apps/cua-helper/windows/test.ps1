@@ -77,11 +77,16 @@ function Invoke-CuaFixture([string]$Method, [hashtable]$Fields = @{}, [string]$E
     return Read-CuaFixture $id $Method $ExpectedError
 }
 
-function Get-FixtureElement([string]$Title) {
+function Get-FixtureElement([string]$Title, [string]$Role) {
     $state = Invoke-CuaFixture 'getState' @{ details = $true }
-    $matches = @($state.elements | Where-Object { $_.title -eq $Title })
-    if ($matches.Count -ne 1 -or $state.truncated) { throw "Expected unique fixture element $Title" }
-    return @{ elementId = $matches[0].elementId; snapshotId = $state.snapshotId }
+    # WPF can expose a Button and its text presenter with the same name.
+    # The pair of role and name must resolve to exactly one actionable row.
+    $named = @($state.elements | Where-Object { $_.title -ceq $Title })
+    $rows = @($named | Where-Object { $_.role -eq $Role })
+    if ($rows.Count -ne 1 -or $state.truncated) {
+        throw "Fixture $Role expected one row, got $($rows.Count), same name $($named.Count), elements $($state.elements.Count), truncated $($state.truncated)"
+    }
+    return @{ elementId = $rows[0].elementId; snapshotId = $state.snapshotId }
 }
 
 function Get-MessageReport {
@@ -140,15 +145,15 @@ try {
     $session.windowId = $window[0].windowId
     Invoke-CuaFixture 'getState' @{windowId = 'wrong'} 'invalid_window'
     if (-not (Invoke-CuaFixture 'getState' @{maxElements = 1}).truncated) { throw 'Missing truncation.' }
-    $old = Get-FixtureElement 'Apply'
-    $field = Get-FixtureElement 'Test field'
+    $old = Get-FixtureElement 'Apply' 'ControlType.Button'
+    $field = Get-FixtureElement 'Test field' 'ControlType.Edit'
     Invoke-CuaFixture 'invoke' $old 'stale_element'
     $field.value = 'Test ' + [char]0x4e2d + [char]0x6587
     if ((Invoke-CuaFixture 'setValue' $field).effect -ne 'matched') { throw 'No confirmed write.' }
     if ((Invoke-CuaFixture 'getInputCapabilities').screenshot) { throw 'Protected window allowed capture.' }
     Invoke-CuaFixture 'pressKey' @{key = 'a'} 'protected_window'
     Invoke-CuaFixture 'screenshot' @{} 'protected_window'
-    $control = Get-FixtureElement 'Apply'
+    $control = Get-FixtureElement 'Apply' 'ControlType.Button'
     if (-not (Invoke-CuaFixture 'invoke' $control).dispatched) { throw 'No press.' }
     if ((Read-FixtureLine) -cne ('1|' + $field.value)) { throw 'Application feedback mismatch.' }
     $passwordApp = $app

@@ -30,6 +30,7 @@ internal static class Fixture
         var password = new PasswordBox { Password = "synthetic-sentinel" };
         AutomationProperties.SetName(password, "synthetic-sentinel");
         var submit = new Button { Content = "Apply" };
+        AutomationProperties.SetName(submit, "Apply");
         int count = 0;
         submit.Click += delegate { Console.WriteLine(++count + "|" + input.Text); };
         var stack = new StackPanel();
