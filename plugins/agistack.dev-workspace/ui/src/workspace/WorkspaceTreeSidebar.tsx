@@ -26,6 +26,7 @@ import {
 } from './workspaceUtils';
 import type { HostViewContext } from '@agistack/plugin-ui-sdk';
 import { useI18n } from '@agistack/plugin-ui-sdk';
+import { sessionNames } from '@agistack/plugin-ui-sdk/session-names';
 import { useWorkspaceStore } from '../activeWorkspace';
 
 import type { SessionSearchHitDto } from '@agistack/plugin-contracts/generated/SessionSearchHitDto';
@@ -50,7 +51,7 @@ const DEFAULT_WATERMARK = 5;
 export function WorkspaceTreeSidebar({
   navigation: agentRuntime, host,
 }: WorkspaceTreeSidebarProps): React.JSX.Element {
-  const { t, formatRelativeTime } = useI18n();
+  const { t, locale, formatRelativeTime } = useI18n();
 
   const { files: workspaceClient, pickWorkspace, pickWorkspaceFolders, openFolder } = useWorkspacePorts();
   const health = useWorkspaceHealth();
@@ -111,6 +112,7 @@ export function WorkspaceTreeSidebar({
   }, [normalizedWs, searchQuery]);
 
   const defaultWorkspaceRoot = defaultSessionWorkspaceRoot(normalizedWs);
+  const sessionName = useMemo(() => sessionNames(sessions,sessionSummaries,locale),[sessions,sessionSummaries,locale]);
   const normalizedSessions = useMemo<SessionSummaryDto[]>(() => {
     const q = searchQuery.trim().toLowerCase();
     const list: SessionSummaryDto[] = sessions.map((id) => {
@@ -141,7 +143,7 @@ export function WorkspaceTreeSidebar({
         if (root && matches.has(root)) return true;
         return (
           s.session_id.toLowerCase().includes(q) ||
-          (s.title ?? '').toLowerCase().includes(q) ||
+          sessionName(s.session_id).toLowerCase().includes(q) ||
           (s.workspace_root ?? '').toLowerCase().includes(q) ||
           s.workspace_binding?.folders.some(f => (f.path + ' ' + (f.branch ?? '')).toLowerCase().includes(q)) ||
           hitBySession.has(s.session_id)
@@ -154,6 +156,7 @@ export function WorkspaceTreeSidebar({
   }, [
     sessions,
     sessionSummaries,
+    sessionName,
     defaultWorkspaceRoot,
     normalizedWs,
     matches,
@@ -266,7 +269,7 @@ export function WorkspaceTreeSidebar({
     showWorkspaceBadge: boolean,
   ): React.JSX.Element => {
     const isActive = s.session_id === activeSessionId;
-    const label = s.title?.trim() || s.session_id;
+    const label = sessionName(s.session_id);
     const hit = hitBySession.get(s.session_id);
 
     return (
@@ -278,6 +281,8 @@ export function WorkspaceTreeSidebar({
         <button
           type="button"
           className="ws-session-main"
+          aria-current={isActive ? 'page' : undefined}
+          title={label}
           onClick={() => {
             void agentRuntime.selectAndHydrate(s.session_id);
             host.onNavigateView('agistack.agent-runtime:chat');
@@ -301,7 +306,7 @@ export function WorkspaceTreeSidebar({
           {hit && <span className="ws-search-snippet">{hit.snippet}</span>}
         </button>
 
-        <SessionMenu id={s.session_id} />
+        <SessionMenu id={s.session_id} name={label} />
       </div>
     );
   };

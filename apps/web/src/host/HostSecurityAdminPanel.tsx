@@ -1,9 +1,11 @@
+import { TenantMemberEditor } from './TenantMemberEditor';
 import { InlineIssues } from './notifications/InlineIssues';
 import { usePanel } from './notifications/panels';
 import type { Access } from './settings/catalog';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Building2, KeyRound, Plus, RefreshCw, Shield, Trash2, Users } from 'lucide-react';
 
+import { ConfirmDialog } from '@agistack/ui-primitives';
 import { useI18n } from '@/i18n/localeRuntime';
 import { hostApiClient } from '@/services/hostApiClient';
 
@@ -20,7 +22,43 @@ type SecuritySubTab = 'tenants' | 'users' | 'keys' | 'permissions' | 'audit';
 /**
  * Pure Host Security, Tenant, User, RBAC, and API Key Admin Console (Responsibility #5).
  */
-export function HostSecurityAdminPanel({ access, principal }: { access: Access; principal: PrincipalDto | null }): React.JSX.Element {
+type AdminProps = { access: Access; principal: PrincipalDto | null };
+export function HostSecurityAdminPanel({access,principal}:AdminProps): React.JSX.Element {
+  // Never reuse a populated directory or a pending assignment for a new authorization scope.
+  const scope = [principal?.tenant_id, principal?.project_id, principal?.user_id,
+    principal?.auth_method, principal?.role, principal?.permissions,
+    access.can_admin_tenants, access.can_manage_users, access.can_inspect_events, access.can_create_tenants];
+  return <SecurityAdmin key={JSON.stringify(scope)} principal={principal} access={access}/>;
+}
+
+// Keep each form independent. A late receipt may clear only the submitted edit.
+function useCreation() {
+  const [busy, setBusy] = useState(false);
+  const posting = useRef(false);
+  const revision = useRef(0);
+  useEffect(() => () => { posting.current = false; }, []);
+  return {
+    busy,
+    edit() { revision.current++; },
+    async run<T>(send: () => Promise<T>, accept: (result: T, unchanged: boolean) => Promise<unknown>, fail: () => void) {
+      if (posting.current) return;
+      posting.current = true;
+      setBusy(true);
+      const submitted = revision.current;
+      try {
+        const response = await send();
+        if (posting.current) await accept(response, submitted === revision.current);
+      } catch {
+        if (posting.current) fail();
+      } finally {
+        posting.current = false;
+        setBusy(false);
+      }
+    },
+  };
+}
+
+function SecurityAdmin({ access, principal }: AdminProps): React.JSX.Element {
   const { t } = useI18n();
   const [subTab, setSubTab] = useState<SecuritySubTab>(access.can_admin_tenants ? 'tenants' : 'users');
   const request = useRef(0);
@@ -30,6 +68,10 @@ export function HostSecurityAdminPanel({ access, principal }: { access: Access; 
   const [members, setMembers] = useState<MembershipDto[]>([]);
   const [users, setUsers] = useState<UserDto[]>([]);
   const [apiKeys, setApiKeys] = useState<ApiKeySummaryDto[]>([]);
+  const [targetKey, setTargetKey] = useState<ApiKeySummaryDto>();
+  const pendingRevokes = useRef(new Set<string>());
+  const [revoking, setRevoking] = useState(new Set<string>());
+  const [keyStatus, setKeyStatus] = useState('');
   const [catalog, setCatalog] = useState<PermissionCatalogDto[]>([]);
   const [audit, setAudit] = useState<SecurityAuditDto[]>([]);
 
@@ -38,8 +80,6 @@ export function HostSecurityAdminPanel({ access, principal }: { access: Access; 
   const [newUserEmail, setNewUserEmail] = useState('');
   const [newUserName, setNewUserName] = useState('');
   const [newUserPass, setNewUserPass] = useState('');
-  const [memberUserId, setMemberUserId] = useState('');
-  const [memberRole, setMemberRole] = useState('member');
   const [newKeyLabel, setNewKeyLabel] = useState('');
   const [newKeyRole, setNewKeyRole] = useState('member');
   const [mintedSecret, setMintedSecret] = useState<string | null>(null);
@@ -63,6 +103,7 @@ export function HostSecurityAdminPanel({ access, principal }: { access: Access; 
     setCatalog(results[3].status === 'fulfilled' ? results[3].value : []);
     setAudit(results[4].status === 'fulfilled' ? results[4].value : []);
     setRefreshMembers(count => count + 1);
+    if (results[2].status === 'fulfilled') return results[2].value;
   }, [access, panel]);
 
   useEffect(() => {
@@ -87,77 +128,91 @@ export function HostSecurityAdminPanel({ access, principal }: { access: Access; 
   const switchTenant = (id: string) => {
     if (selectedTenant === id) return;
     panel.resolve('members','removed');
+    userForm.edit();
     setSelectedTenant(id);
     setMembers([]);
-    setMemberUserId('');
-    setMemberRole('member');
     setNewUserEmail('');
     setNewUserName('');
     setNewUserPass('');
   };
 
-  const handleCreateTenant = async (e: React.FormEvent): Promise<void> => {
-    e.preventDefault();
-    if (!newTenantId.trim() || !newTenantName.trim()) return;
+  const revokeKey = async () => {
+    const target = targetKey;
+    if (!access.can_admin_tenants || !target || !apiKeys.includes(target) ||
+        target.tenant_id !== principal?.tenant_id || pendingRevokes.current.has(target.id)) return;
+    const locks = pendingRevokes.current;
+    locks.add(target.id);
+    setRevoking(new Set(locks));
+    setTargetKey(undefined);
+    setKeyStatus('');
+    const info = { label: target.label, prefix: target.key_prefix };
     try {
-      await hostApiClient.createTenant({ id: newTenantId.trim(), name: newTenantName.trim() });
-      setNewTenantId('');
-      setNewTenantName('');
-      await loadAll();
-    } catch {
-      panel.report('tenant','notice.checkChange');
+      let confirmed = false;
+      try {
+        const response = await hostApiClient.revokeApiKey(target.id);
+        confirmed = response.key_id === target.id && response.revoked;
+      } catch {
+        // A lost response is not permission to send a second DELETE.
+      }
+      const latest = await loadAll();
+      if (confirmed) setKeyStatus(t('security.revoked', info));
+      else if (latest) setKeyStatus(t(latest.some(k => k.id === target.id)
+        ? 'security.keyStillActive' : 'security.keyInactive', info));
+      else panel.report('revoke', 'notice.checkChange');
+    } finally {
+      locks.delete(target.id);
+      setRevoking(new Set(locks));
     }
   };
 
-  const handleCreateUser = async (e: React.FormEvent): Promise<void> => {
+  const tenantForm = useCreation();
+  const userForm = useCreation();
+  const keyForm = useCreation();
+
+  const handleCreateTenant = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newTenantId.trim() || !newTenantName.trim()) return;
+    return tenantForm.run(
+      () => hostApiClient.createTenant({ id: newTenantId.trim(), name: newTenantName.trim() }),
+      (_, unchanged) => {
+        if (unchanged) { setNewTenantId(''); setNewTenantName(''); }
+        return loadAll();
+      },
+      () => panel.report('tenant','notice.checkChange'),
+    );
+  };
+
+  const handleCreateUser = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedTenant || !newUserEmail.trim() || !newUserPass.trim()) return;
-    try {
-      await hostApiClient.createUser({
+    return userForm.run(
+      () => hostApiClient.createUser({
         email: newUserEmail.trim(),
         display_name: newUserName.trim() || newUserEmail.trim(),
         password: newUserPass,
         tenant_id: selectedTenant,
         role: 'member',
-      });
-      setNewUserEmail('');
-      setNewUserName('');
-      setNewUserPass('');
-      await loadAll();
-    } catch {
-      panel.report('user','notice.checkChange');
-    }
+      }),
+      (_, unchanged) => {
+        if (unchanged) { setNewUserEmail(''); setNewUserName(''); setNewUserPass(''); }
+        return loadAll();
+      },
+      () => panel.report('user','notice.checkChange'),
+    );
   };
 
-  const handleAssignMember = async (e: React.FormEvent): Promise<void> => {
-    e.preventDefault();
-    if (!selectedTenant || !memberUserId.trim()) return;
-    try {
-      await hostApiClient.assignTenantMembership(selectedTenant, {
-        user_id: memberUserId.trim(),
-        role: memberRole,
-      });
-      setMemberUserId('');
-      await loadAll();
-    } catch {
-      panel.report('assignment','notice.checkChange');
-    }
-  };
-
-  const handleMintKey = async (e: React.FormEvent): Promise<void> => {
+  const handleMintKey = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newKeyLabel.trim()) return;
-    try {
-      const minted = await hostApiClient.mintApiKey({
-        label: newKeyLabel.trim(),
-        role: newKeyRole,
-      });
-      setMintedSecret(minted.plaintext_key);
-      setNewKeyLabel('');
-      await loadAll();
-    } catch {
-      panel.report('key','notice.checkChange');
-    }
+    return keyForm.run(
+      () => hostApiClient.mintApiKey({ label: newKeyLabel.trim(), role: newKeyRole }),
+      (minted, unchanged) => {
+        setMintedSecret(minted.plaintext_key);
+        if (unchanged) setNewKeyLabel('');
+        return loadAll();
+      },
+      () => panel.report('key','notice.checkChange'),
+    );
   };
 
   return (
@@ -215,7 +270,7 @@ export function HostSecurityAdminPanel({ access, principal }: { access: Access; 
 
       <InlineIssues panel={panel} reload={() => void loadAll()} />
 
-      {subTab === 'tenants' && (
+      {subTab === 'tenants' && access.can_admin_tenants && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           {access.can_create_tenants && <form
             className="card"
@@ -228,16 +283,16 @@ export function HostSecurityAdminPanel({ access, principal }: { access: Access; 
               className="text-input mono"
               placeholder="tenant-slug"
               value={newTenantId}
-              onChange={(e) => setNewTenantId(e.target.value)}
+              onChange={(e) => { tenantForm.edit(); setNewTenantId(e.target.value); }}
             />
             <input
               aria-label={t('security.newTenantName')}
               className="text-input"
               placeholder={t('security.orgPlaceholder')}
               value={newTenantName}
-              onChange={(e) => setNewTenantName(e.target.value)}
+              onChange={(e) => { tenantForm.edit(); setNewTenantName(e.target.value); }}
             />
-            <button type="submit" className="btn primary sm">
+            <button type="submit" className="btn primary sm" disabled={tenantForm.busy}>
               <Plus size={12} />
               {t('security.createTenant')}
             </button>
@@ -257,32 +312,11 @@ export function HostSecurityAdminPanel({ access, principal }: { access: Access; 
                 </button>
               ))}
             </div>
-            <form
-              onSubmit={(e) => void handleAssignMember(e)}
-              style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 6 }}
-            >
-              <input
-                aria-label={t('security.memberUserId')}
-                className="text-input mono"
-                placeholder="user_id"
-                value={memberUserId}
-                onChange={(e) => setMemberUserId(e.target.value)}
-              />
-              <select
-                aria-label={t('security.memberRole')}
-                className="select-input"
-                value={memberRole}
-                onChange={(e) => setMemberRole(e.target.value)}
-              >
-                {(access.can_create_tenants || principal?.role === 'owner') && <option value="owner">owner</option>}
-                <option value="admin">admin</option>
-                <option value="member">member</option>
-                <option value="viewer">viewer</option>
-              </select>
-              <button type="submit" className="btn sm">
-                {t('security.assignRole')}
-              </button>
-            </form>
+            {tenants.filter(tenant => tenant.id === selectedTenant).map(tenant => (
+              <TenantMemberEditor key={JSON.stringify([tenant.id,principal?.tenant_id,principal?.user_id,access.can_manage_users])}
+                tenant={tenant} principal={principal} members={members}
+                users={access.can_manage_users ? users : undefined} refresh={loadAll} />
+            ))}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               {members.map((m) => (
                 <div
@@ -313,14 +347,14 @@ export function HostSecurityAdminPanel({ access, principal }: { access: Access; 
               className="text-input"
               placeholder="alice@example.com"
               value={newUserEmail}
-              onChange={(e) => setNewUserEmail(e.target.value)}
+              onChange={(e) => { userForm.edit(); setNewUserEmail(e.target.value); }}
             />
             <input
               aria-label={t('security.userDisplayName')}
               className="text-input"
               placeholder={t('security.displayNamePlaceholder')}
               value={newUserName}
-              onChange={(e) => setNewUserName(e.target.value)}
+              onChange={(e) => { userForm.edit(); setNewUserName(e.target.value); }}
             />
             <input
               aria-label={t('security.userPassword')}
@@ -328,9 +362,9 @@ export function HostSecurityAdminPanel({ access, principal }: { access: Access; 
               className="text-input"
               placeholder={t('security.passwordPlaceholder')}
               value={newUserPass}
-              onChange={(e) => setNewUserPass(e.target.value)}
+              onChange={(e) => { userForm.edit(); setNewUserPass(e.target.value); }}
             />
-            <button type="submit" className="btn primary sm">
+            <button type="submit" className="btn primary sm" disabled={userForm.busy}>
               <Plus size={12} />
               {t('security.createUser')}
             </button>
@@ -368,20 +402,20 @@ export function HostSecurityAdminPanel({ access, principal }: { access: Access; 
               className="text-input"
               placeholder={t('security.apiKeyPlaceholder')}
               value={newKeyLabel}
-              onChange={(e) => setNewKeyLabel(e.target.value)}
+              onChange={(e) => { keyForm.edit(); setNewKeyLabel(e.target.value); }}
             />
             <select
               aria-label={t('security.apiKeyRole')}
               className="select-input"
               value={newKeyRole}
-              onChange={(e) => setNewKeyRole(e.target.value)}
+              onChange={(e) => { keyForm.edit(); setNewKeyRole(e.target.value); }}
             >
               {(access.can_create_tenants || principal?.role === 'owner') && <option value="owner">owner</option>}
               <option value="admin">admin</option>
               <option value="member">member</option>
               <option value="viewer">viewer</option>
             </select>
-            <button type="submit" className="btn primary sm">
+            <button type="submit" className="btn primary sm" disabled={keyForm.busy}>
               {t('security.mintKey')}
             </button>
           </form>
@@ -395,6 +429,14 @@ export function HostSecurityAdminPanel({ access, principal }: { access: Access; 
           )}
           <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             <div className="card-title">{t('security.activeKeys')}</div>
+            {keyStatus && <div role="status">{keyStatus}</div>}
+            {targetKey && apiKeys.includes(targetKey) && targetKey.tenant_id === principal?.tenant_id && (
+              <ConfirmDialog open destructive
+                title={t('security.revokeTitle')}
+                description={t('security.revokeDescription', { label: targetKey.label, prefix: targetKey.key_prefix })}
+                confirmLabel={t('security.revokeConfirm')} cancelLabel={t('common.cancel')}
+                onCancel={() => setTargetKey(undefined)} onConfirm={() => void revokeKey()} />
+            )}
             {apiKeys.map((k) => (
               <div
                 key={k.id}
@@ -414,11 +456,12 @@ export function HostSecurityAdminPanel({ access, principal }: { access: Access; 
                 <button
                   type="button"
                   className="btn ghost sm"
-                  onClick={() => void hostApiClient.revokeApiKey(k.id).then(loadAll)
-                    .catch(() => panel.report('revoke','notice.checkChange'))}
+                  disabled={revoking.has(k.id) || k.tenant_id !== principal?.tenant_id}
+                  aria-busy={revoking.has(k.id)}
+                  onClick={() => setTargetKey(k)}
                 >
                   <Trash2 size={12} />
-                  {t('security.revoke')}
+                  {t(revoking.has(k.id) ? 'security.revoking' : 'security.revoke')}
                 </button>
               </div>
             ))}

@@ -7,6 +7,7 @@ import type { PermissionPresetDto } from '@agistack/plugin-contracts/generated/P
 import type { PresetSummaryDto } from '@agistack/plugin-contracts/generated/PresetSummaryDto';
 import type { RenameSessionRequest } from '@agistack/plugin-contracts/generated/RenameSessionRequest';
 import type { ResolveApprovalRequest } from '@agistack/plugin-contracts/generated/ResolveApprovalRequest';
+import type { OperationReceipt } from '@agistack/plugin-contracts/generated/OperationReceipt';
 import type { SendMessageResponse } from '@agistack/plugin-contracts/generated/SendMessageResponse';
 import type { SessionEventDto } from '@agistack/plugin-contracts/generated/SessionEventDto';
 import type { SessionSnapshotDto } from '@agistack/plugin-contracts/generated/SessionSnapshotDto';
@@ -83,7 +84,7 @@ export interface AgentRuntimeClient {
     sessionId: string,
     callId: string,
     req: ResolveApprovalRequest,
-  ) => Promise<SendMessageResponse>;
+  ) => Promise<SendMessageResponse | OperationReceipt>;
   listSessionAttachments: (sessionId: string) => Promise<AttachmentMetaDto[]>;
 }
 
@@ -213,7 +214,7 @@ export function createAgentRuntimeClient(sdk: PluginUiSdk): AgentRuntimeClient {
       ),
 
     resolveApproval: (sessionId, callId, req) =>
-      sdk.routes.fetch<SendMessageResponse>(
+      sdk.routes.fetch<SendMessageResponse | OperationReceipt>(
         `/sessions/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(callId)}`,
         { method: 'POST', body: JSON.stringify(req) },
       ),

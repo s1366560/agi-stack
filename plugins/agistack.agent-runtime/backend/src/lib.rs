@@ -11,8 +11,8 @@ mod plugin;
 mod policy;
 #[cfg(feature = "in-host")]
 pub use plugin::{
-    collect_lagged_wire_projections, record_recent_wire_session, AgentRuntimeFactory,
-    AgentRuntimePlugin, RECENT_WIRE_SESSIONS_CAP,
+    collect_lagged_wire_projections, legacy_service_manifest, record_recent_wire_session,
+    AgentRuntimeFactory, AgentRuntimePlugin, RECENT_WIRE_SESSIONS_CAP,
 };
 
 #[cfg(all(target_arch = "wasm32", not(feature = "in-host")))]

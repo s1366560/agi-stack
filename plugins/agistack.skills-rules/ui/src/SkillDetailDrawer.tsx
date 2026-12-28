@@ -1,3 +1,4 @@
+import { useLocalDraft } from '@agistack/plugin-ui-sdk';
 import { useEffect, useState } from 'react';
 import { Code2, Edit3, FileText, Save, X } from 'lucide-react';
 import type { SkillDetailDto } from '@agistack/skills-rules-contracts/generated/SkillDetailDto';
@@ -14,13 +15,14 @@ function stripFrontmatter(raw: string): string {
 }
 
 export function SkillDetailDrawer({
-  skillName,
+  sdk, skillName,
   routes,
   Markdown,
   locale,
   onClose,
   onSaved,
 }: {
+  sdk?: PluginUiSdk;
   skillName: string;
   routes: PluginUiSdk['routes'];
   Markdown?: PluginUiSdk['ui']['Markdown'];
@@ -34,7 +36,24 @@ export function SkillDetailDrawer({
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
-  const [draft, setDraft] = useState('');
+  const local = useLocalDraft(sdk,detail?.editable ?
+    JSON.stringify(['skill',sdk?.scope.getSnapshot().sessionId,skillName]) : null);
+  const zh = locale.startsWith('zh');
+  const [confirm,setConfirm] = useState<'leave'|'discard'>();
+  const savedDraft = (() => {
+    if (!local.value) return;
+    try {
+      const value = JSON.parse(local.value);
+      if (Number.isSafeInteger(value?.base) && typeof value.content === 'string')
+        return {base:value.base as number,content:value.content as string};
+    } catch { /* Ignore malformed local state. */ }
+  })();
+  const conflict = !!savedDraft && savedDraft.base !== detail?.revision;
+  const draft = savedDraft?.content ?? detail?.content ?? '';
+  const setDraft = (content:string) => local.setValue(JSON.stringify({base:savedDraft?.base ?? detail?.revision,content}));
+  const changed = !!savedDraft && draft !== detail?.content;
+  const close = () => editing && changed ? setConfirm('leave') : onClose();
+  useEffect(()=>{ if (local.edited) setEditing(true); },[local.edited]);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -48,7 +67,6 @@ export function SkillDetailDrawer({
       .then((res) => {
         if (!cancelled) {
           setDetail(res);
-          setDraft(res.content);
         }
       })
       .catch((err) => {
@@ -64,14 +82,17 @@ export function SkillDetailDrawer({
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') onClose();
+      if (ev.key !== 'Escape' || ev.isComposing || ev.keyCode === 229 || ev.defaultPrevented) return;
+      ev.preventDefault();
+      if (confirm) setConfirm(undefined);
+      else close();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  });
 
   const handleSave = async () => {
-    if (!detail) return;
+    if (!detail || saving || conflict) return;
     setSaving(true);
     setError(null);
     try {
@@ -85,8 +106,12 @@ export function SkillDetailDrawer({
         body: JSON.stringify(payload),
       });
       setDetail(saved);
-      setDraft(saved.content);
-      setEditing(false);
+      if (local.isCurrent(local.revision)) {
+        local.clear(local.revision);
+        setEditing(false);
+      } else {
+        local.setValue(value => JSON.stringify({...JSON.parse(value),base:saved.revision}));
+      }
       onSaved(saved);
     } catch (err) {
       setError(tr('saveFailed', { err: String(err) }));
@@ -142,6 +167,7 @@ export function SkillDetailDrawer({
             <button
               type="button"
               className="btn sm"
+              disabled={!local.ready}
               onClick={() => setEditing(true)}
             >
               <Edit3 size={12} />
@@ -152,7 +178,7 @@ export function SkillDetailDrawer({
             type="button"
             className="btn sm"
             aria-label={tr('closeDrawer')}
-            onClick={onClose}
+            onClick={close}
           >
             <X size={12} />
             {tr('closeDrawer')}
@@ -213,6 +239,30 @@ export function SkillDetailDrawer({
 
           {editing ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {conflict && <div role="alert">
+                {zh ? '技能已有新版本，已保留原稿。请对照新版本后再编辑。' : 'The skill changed. Compare the saved version before editing.'}
+                <pre>{detail.content}</pre>
+                <button type="button" className="btn sm" onClick={()=>local.setValue(JSON.stringify({base:detail.revision,content:draft}))}>
+                  {zh ? '在新版本上继续编辑' : 'Continue editing against this version'}
+                </button>
+              </div>}
+              {confirm && <div role="alertdialog" aria-label={tr('closeDrawer')}>
+                <p>{zh ? '放弃将丢失本次对 ' + skillName + ' 正文的修改。' : 'Discarding removes your edits to ' + skillName + '.'}</p>
+                <button type="button" className="btn sm" autoFocus onClick={()=>setConfirm(undefined)}>{zh?'继续编辑':'Keep editing'}</button>
+                {confirm === 'leave' && sdk?.drafts && <>
+                  {!local.saved && <p role="status">
+                    {zh ? '尚未确认本机已保存。请继续编辑或先复制正文。'
+                      : 'Local save not confirmed. Keep editing or copy the text before closing.'}
+                  </p>}
+                  <button type="button" className="btn sm" disabled={!local.saved} onClick={onClose}>
+                    {zh ? '保留草稿并关闭' : 'Keep draft and close'}
+                  </button>
+                </>}
+                <button type="button" className="btn sm" disabled={saving} onClick={()=>{
+                  local.clear(local.revision); setConfirm(undefined); setEditing(false);
+                  if (confirm==='leave') onClose();
+                }}>{zh?'放弃修改':'Discard edits'}</button>
+              </div>}
               <textarea
                 aria-label={tr('skillContentLabel')}
                 className="mono"
@@ -234,8 +284,8 @@ export function SkillDetailDrawer({
                   type="button"
                   className="btn sm"
                   onClick={() => {
-                    setDraft(detail.content);
-                    setEditing(false);
+                    if (changed) setConfirm('discard');
+                    else { local.clear(local.revision); setEditing(false); }
                   }}
                 >
                   {tr('cancel')}
@@ -243,7 +293,7 @@ export function SkillDetailDrawer({
                 <button
                   type="button"
                   className="btn sm primary"
-                  disabled={saving}
+                  disabled={saving || conflict || !local.ready}
                   onClick={() => void handleSave()}
                 >
                   <Save size={12} />

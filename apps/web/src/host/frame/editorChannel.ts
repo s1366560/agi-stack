@@ -15,6 +15,19 @@ export function invalidateSelectors(sdk:PluginUiSdk) {
   selectors.get(sdk.scope)?.forEach(invalidate=>invalidate());
 }
 
+// The picker and settings live in sibling sandboxed documents. Neither
+// can supply a model, permission or endpoint to the chat. Only the signal
+// crosses documents. Each chat re-reads its own authorized runtime.
+type BindingChange = 'modelChanged' | 'permissionsChanged';
+const bindings = new Set<(change: BindingChange) => void>();
+export function watchChatBindings(signal: AbortSignal, refresh: (change: BindingChange) => void) {
+  bindings.add(refresh);
+  signal.addEventListener('abort', () => bindings.delete(refresh), {once:true});
+}
+export function invalidateChatBinding(change: BindingChange) {
+  bindings.forEach(refresh => refresh(change));
+}
+
 export function editorGuard(register:unknown, signal:AbortSignal, prompt:()=>string) {
   let state:'ready'|'busy'|'dirty' = 'ready';
   let deadline = 0;

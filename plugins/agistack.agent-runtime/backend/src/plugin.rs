@@ -36,6 +36,7 @@ mod plugin_event;
 mod policy;
 mod preset_routes;
 mod routes;
+mod starters;
 mod wire;
 mod workspace;
 
@@ -299,6 +300,61 @@ impl AgentRuntimeFactory {
     }
 }
 
+pub fn legacy_service_manifest(profile: &str, base_version: &str) -> Option<PluginManifestV2> {
+    let mut contract = crate::manifest();
+    contract.version = base_version.into();
+    contract
+        .events
+        .handles
+        .retain(|e| e.topic != "agent.command.suggest_schedule_title");
+    contract
+        .permissions
+        .required
+        .retain(|grant| grant != "event:handle:agent.command.suggest_schedule_title");
+    // Earlier guests never had the follow-up or starter routes or an explicit-default
+    // policy marker. Compare the original surface and grant only those rights.
+    contract.permissions.required.retain(|cap| {
+        cap != "route:register:/sessions/{id}/follow-up" && cap != "route:register:/starters"
+    });
+    contract
+        .routes
+        .retain(|route| route.path != "/sessions/{id}/follow-up" && route.path != "/starters");
+    if let Some(schema) = contract.settings.schema.as_mut() {
+        schema["properties"]["preset"]
+            .as_object_mut()?
+            .remove("x-preserve-explicit");
+    }
+    if matches!(
+        base_version,
+        "0.3.6"
+            | "0.3.7"
+            | "0.3.8"
+            | "0.3.9"
+            | "0.3.10"
+            | "0.3.11"
+            | "0.3.12"
+            | "0.3.13"
+            | "0.3.14"
+    ) {
+        return Some(contract);
+    }
+    contract.runtime.parallel = matches!(
+        base_version,
+        "0.3.0" | "0.3.1" | "0.3.2" | "0.3.3" | "0.3.4" | "0.3.5"
+    );
+    match (profile, base_version) {
+        ("desktop", "0.2.1" | "0.2.2" | "0.2.3" | "0.2.4" | "0.2.5") => {
+            contract
+                .permissions
+                .required
+                .retain(|cap| !execution_router::ROUTING_CAPABILITIES.contains(&cap.as_str()));
+        }
+        (_, "0.2.6" | "0.2.7" | "0.3.0" | "0.3.1" | "0.3.2" | "0.3.3" | "0.3.4" | "0.3.5") => {}
+        _ => return None,
+    }
+    Some(contract)
+}
+
 impl PluginFactory for AgentRuntimeFactory {
     fn guest_contract(&self) -> PluginManifestV2 {
         crate::manifest()
@@ -307,23 +363,7 @@ impl PluginFactory for AgentRuntimeFactory {
         self.0.manifest()
     }
     fn legacy_guest_contract(&self, profile: &str, base_version: &str) -> Option<PluginManifestV2> {
-        let mut contract = self.guest_contract();
-        contract.version = base_version.into();
-        contract.runtime.parallel = matches!(
-            base_version,
-            "0.3.0" | "0.3.1" | "0.3.2" | "0.3.3" | "0.3.4" | "0.3.5"
-        );
-        match (profile, base_version) {
-            ("desktop", "0.2.1" | "0.2.2" | "0.2.3" | "0.2.4" | "0.2.5") => {
-                contract
-                    .permissions
-                    .required
-                    .retain(|cap| !execution_router::ROUTING_CAPABILITIES.contains(&cap.as_str()));
-            }
-            (_, "0.2.6" | "0.2.7" | "0.3.0" | "0.3.1" | "0.3.2" | "0.3.3" | "0.3.4" | "0.3.5") => {}
-            _ => return None,
-        }
-        Some(contract)
+        legacy_service_manifest(profile, base_version)
     }
     fn build(&self) -> Arc<dyn ZeroPrivilegePlugin> {
         Arc::new(self.0.clone())

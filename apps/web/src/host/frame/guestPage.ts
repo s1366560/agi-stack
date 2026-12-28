@@ -6,7 +6,11 @@ export function guestPage(request:Request, send:Send) {
   function recovery(scope:string):RecoveryStore {
     return {
       load:()=>request('recovery','load',scope),
-      saveDraft:draft=>request<void>('recovery','draft',scope,draft).catch(()=>{}),
+      saveDraft:(draft,edit,expected)=> {
+        const write = request<void>('recovery','draft',scope,draft,edit,expected);
+        return expected === undefined ? write.catch(()=>{}) : write;
+      },
+      clearDraft:revision=>request<void>('recovery','clear',scope,revision).catch(()=>{}),
       remember:(operation,clear)=>request<boolean>('recovery','remember',scope,operation,clear).catch(()=>false),
       forget(id) {
         subscribers.get(scope)?.forEach(fn=>fn(id));

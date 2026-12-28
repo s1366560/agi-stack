@@ -558,7 +558,7 @@ async fn deleting_source_backup_cr_during_restoring_does_not_abort_running_resto
 }
 
 #[tokio::test]
-async fn cross_cluster_backup_ref_resolves_destination_from_source_cluster() {
+async fn cross_cluster_backup_ref_uses_the_recorded_source_destination() {
     let api = FakeK8sApiPort::new();
     let cfg = ControllerConfig::default();
     let now = t0();
@@ -571,6 +571,7 @@ async fn cross_cluster_backup_ref_resolves_destination_from_source_cluster() {
     let dest_a = &mut cluster_a.spec.backup.as_mut().unwrap().destination;
     dest_a.bucket = "bucket-cluster-a".to_string();
     dest_a.prefix = Some("from-a".to_string());
+    let recorded = dest_a.clone();
     api.put_cluster(cluster_a);
 
     // Target cluster B uses bucket "bucket-cluster-b", prefix "from-b"
@@ -588,6 +589,7 @@ async fn cross_cluster_backup_ref_resolves_destination_from_source_cluster() {
     bk_a.spec.destination = None;
     bk_a.status = Some(AgiStackBackupStatus {
         phase: BackupPhase::Succeeded,
+        resolved_destination: Some(recorded),
         manifest_key: Some("from-a/bk-from-a/manifest.json".to_string()),
         ..Default::default()
     });
@@ -639,4 +641,121 @@ async fn cross_cluster_backup_ref_resolves_destination_from_source_cluster() {
         .iter()
         .any(|c| c.reason == "BackupDestinationMissing"));
     assert_eq!(st.validation_job_name, None);
+}
+
+#[tokio::test]
+async fn manual_backup_pins_the_original_bucket_for_restore_and_cleanup() {
+    for delete_remote in [true, false] {
+        let api = FakeK8sApiPort::new();
+        let cfg = ControllerConfig::default();
+        boot_ready_cluster(&api, sample_cluster("v1.0.0"), t0()).await;
+        let original = sample_backup_dest();
+        let backup = api.put_backup(sample_backup_cr("manual", delete_remote));
+        reconcile_backup(&backup, &api, &cfg, &t0).await.unwrap();
+        let running = api.backup(TEST_NS, "manual").unwrap();
+        assert_eq!(
+            running
+                .status
+                .as_ref()
+                .unwrap()
+                .resolved_destination
+                .as_ref(),
+            Some(&original)
+        );
+        let job = running.status.as_ref().unwrap().job_name.as_ref().unwrap();
+        api.mark_job_succeeded(
+            TEST_NS,
+            job,
+            Some(super::tests::sample_backup_termination_json("manual")),
+        );
+        reconcile_backup(&running, &api, &cfg, &t0).await.unwrap();
+
+        // Same key, independent buckets. The current destination and credentials
+        // change after the backup was completed.
+        let mut cluster = api.cluster(TEST_NS, TEST_CLUSTER);
+        let current = &mut cluster.spec.backup.as_mut().unwrap().destination;
+        current.bucket = "new-bucket".to_string();
+        current.credentials_secret_ref.name = "new-credentials".to_string();
+        api.put_cluster(cluster);
+        let rs = api.put_restore(sample_restore_cr("read-original", "manual"));
+        reconcile_restore(&rs, &api, &cfg, &t0).await.unwrap();
+        let status = api
+            .restore(TEST_NS, "read-original")
+            .unwrap()
+            .status
+            .unwrap();
+        let job = api
+            .job(TEST_NS, &status.validation_job_name.unwrap())
+            .unwrap();
+        assert_eq!(
+            job_env_value(&job, ENV_BACKUP_S3_BUCKET).as_ref(),
+            Some(&original.bucket)
+        );
+
+        api.mark_backup_deleting(TEST_NS, "manual", t0());
+        let deleting = api.backup(TEST_NS, "manual").unwrap();
+        reconcile_backup(&deleting, &api, &cfg, &t0).await.unwrap();
+        let cleanups = api.remote_cleanups();
+        assert_eq!(cleanups.len(), usize::from(delete_remote));
+        if delete_remote {
+            assert_eq!(cleanups[0].destination, original);
+            assert_eq!(cleanups[0].prefix, "nightly/manual");
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_inherited_backup_never_uses_todays_cluster_default() {
+    let api = FakeK8sApiPort::new();
+    let cfg = ControllerConfig::default();
+    boot_ready_cluster(&api, sample_cluster("v1.0.0"), t0()).await;
+    let mut backup = sample_backup_cr("legacy", true);
+    backup.metadata.finalizers = Some(vec![BACKUP_CLEANUP_FINALIZER.to_string()]);
+    backup.status = Some(AgiStackBackupStatus {
+        phase: BackupPhase::Succeeded,
+        manifest_key: Some("nightly/legacy/manifest.json".to_string()),
+        ..Default::default()
+    });
+    api.put_backup(backup);
+    let rs = api.put_restore(sample_restore_cr("read-legacy", "legacy"));
+    reconcile_restore(&rs, &api, &cfg, &t0).await.unwrap();
+    let st = api.restore(TEST_NS, "read-legacy").unwrap().status.unwrap();
+    assert!(st.validation_job_name.is_none());
+    assert!(st.message.unwrap().contains("externalSource"));
+    api.mark_backup_deleting(TEST_NS, "legacy", t0());
+    let deleting = api.backup(TEST_NS, "legacy").unwrap();
+    reconcile_backup(&deleting, &api, &cfg, &t0).await.unwrap();
+    assert!(api.remote_cleanups().is_empty());
+    assert!(api
+        .events()
+        .iter()
+        .any(|e| e.event.reason == "RemoteCleanupSkipped"
+            && e.event.message.contains("original bucket")));
+}
+
+#[tokio::test]
+async fn outdated_crd_blocks_backup_jobs_until_the_destination_can_be_recorded() {
+    let api = FakeK8sApiPort::new();
+    let cfg = ControllerConfig::default();
+    boot_ready_cluster(&api, sample_cluster("v1.0.0"), t0()).await;
+    let backup = api.put_backup(sample_backup_cr("adhoc", false));
+    let count = api.all_jobs(TEST_NS).len();
+    api.prune_backup_destination(true);
+    let err = reconcile_backup(&backup, &api, &cfg, &t0)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("Update the AgiStackBackup CRD"));
+    assert_eq!(api.all_jobs(TEST_NS).len(), count);
+    assert!(api
+        .events()
+        .iter()
+        .any(|e| e.event.reason == "BackupDestinationNotRecorded"));
+
+    api.prune_backup_destination(false);
+    let pending = api.backup(TEST_NS, "adhoc").unwrap();
+    reconcile_backup(&pending, &api, &cfg, &t0).await.unwrap();
+    assert_eq!(api.all_jobs(TEST_NS).len(), count + 1);
+    let status = api.backup(TEST_NS, "adhoc").unwrap().status.unwrap();
+    assert_eq!(status.resolved_destination, Some(sample_backup_dest()));
+    assert_eq!(status.phase, BackupPhase::Running);
 }

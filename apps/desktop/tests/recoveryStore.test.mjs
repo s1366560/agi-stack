@@ -49,3 +49,18 @@ test('startup diagnostics accept only registered stages and bounded timing field
   assert.equal(stageSummary('service', 'user message', 12), undefined);
   assert.equal(stageSummary('service', 'ready', -1), undefined);
 });
+
+test('newer identical drafts survive old receipts and form storage is scoped', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'agistack-edit-'));
+  t.after(() => rm(root, {recursive:true,force:true}));
+  const key = JSON.stringify(['A','agistack.agent-runtime','session']);
+  await localRecovery(root,'A',key,{draft:'same',edit:{revision:'b',selection:[2,3],extra:'ignore'}});
+  await localRecovery(root,'A',key,{put:{id:'a',kind:'send',text:'same'},clearMatchingDraft:'a'});
+  assert.deepEqual((await localRecovery(root,'A',key)).edit,{revision:'b',selection:[2,3]});
+  const form = JSON.stringify(['A','agistack.skills-rules','form:new']);
+  await localRecovery(root,'A',form,{draft:'memo',edit:{revision:'a'}});
+  await assert.rejects(localRecovery(root,'B',form));
+  await assert.rejects(localRecovery(root,'A',form,{put:{id:'1',kind:'send'}}));
+  await localRecovery(root,'A',form,{clearDraft:'a'});
+  assert.equal((await localRecovery(root,'A',form)).draft,'');
+});

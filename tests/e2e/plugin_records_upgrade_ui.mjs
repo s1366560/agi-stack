@@ -167,6 +167,7 @@ test('six signed record panels keep their own leases across independent live upg
     assert.equal(await without.page.locator('iframe[data-plugin-frame="agistack.workflows"]').count(),0);
     const scheduling = guest(without.page,plugin('orchestration'));
     await scheduling.getByPlaceholder('Schedule title',{exact:false}).fill('independent schedule');
+    await scheduling.getByLabel('Task instructions').fill('Summarize progress');
     await scheduling.getByRole('button',{name:'Create',exact:true}).click();
     await scheduling.getByText('independent schedule',{exact:true}).waitFor();
     await without.called('orchestration','/schedules');

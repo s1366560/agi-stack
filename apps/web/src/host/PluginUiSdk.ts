@@ -1,3 +1,4 @@
+import { draftAccess } from './draftAccess';
 import type {
   ClientPluginProviderEntry, ClientPluginViewComponent, HeaderActionComponent, PluginSettingsActionComponent,
   PluginSettingsViewComponent, PluginUiSdk, SidebarWidgetEntry,
@@ -143,6 +144,7 @@ export function createPluginUiSdk(
   const generation = lease ? (policy ? opts.notificationGeneration : undefined) : opts.generation;
   const publication = opts.notices?.connectPlugin(pluginId, generation, lifetime.signal);
   const sdk: PluginUiSdk = {
+    drafts: draftAccess({pluginId,auth:{getPrincipal:()=>lifetime.signal.aborted ? null : opts.getPrincipal()}}),
     pluginId, scope, commands,
     execution: lease && Object.freeze({id: lease.lease_id, generation: lease.generation}),
     rightbar: opts.readNavigation && scopedNavigation(pluginId, () => scope.getSnapshot().sessionId,

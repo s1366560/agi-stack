@@ -749,3 +749,6 @@ async fn signed_agent_recovery_queries_the_reserved_operation_without_replaying_
     assert_eq!(done.status, "completed");
     assert_eq!(exec.sends.lock().unwrap().len(), 3);
 }
+
+#[path = "tests/active_runs.rs"]
+mod active_runs;

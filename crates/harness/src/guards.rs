@@ -30,8 +30,8 @@ pub const ASK_USER_TOOL: &str = "ask_user";
 #[serde(rename_all = "snake_case")]
 pub enum PermissionPreset {
     ReadOnly,
-    WorkspaceWrite,
     #[default]
+    WorkspaceWrite,
     FullAccess,
 }
 

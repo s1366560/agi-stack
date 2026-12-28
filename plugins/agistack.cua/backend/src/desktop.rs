@@ -4,7 +4,10 @@ use super::*;
 use agistack_adapters_cua::CuaSessionState;
 
 #[derive(Clone, Default)]
-pub(super) struct Desktop(Arc<tokio::sync::Mutex<Option<Mount>>>);
+pub(super) struct Desktop(
+    Arc<tokio::sync::Mutex<Option<Mount>>>,
+    pub(super) Arc<agistack_automation_control::Device>,
+);
 
 struct Mount {
     helper: String,
@@ -88,6 +91,7 @@ impl Desktop {
             Arc::clone(&active.permissions),
             active.helper.clone(),
         );
+        engine.device = Arc::clone(&self.1);
         engine.sessions = Arc::clone(&active.sessions);
         active.users += 1;
         let shared = self.clone();

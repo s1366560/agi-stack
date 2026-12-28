@@ -40,6 +40,8 @@ pub(super) struct ScheduleOwnerMeta {
     legacy_id: Option<String>,
     #[serde(default)]
     session_created_at_ms: Option<u64>,
+    #[serde(default)]
+    prompt_only: bool,
 }
 
 impl ScheduleOwnerMeta {
@@ -264,6 +266,7 @@ pub(super) async fn rollback_schedule(
                 tenant_wide: Some(false),
                 legacy_id: None,
                 session_created_at_ms: None,
+                prompt_only: false,
             },
         );
     }
@@ -278,7 +281,7 @@ async fn create_and_record_schedule(
     scope: &str,
     owner: (&str, Option<String>),
     tenant_wide: bool,
-    payload: Value,
+    payload: planning::Registration,
 ) -> Result<agistack_core::ports::ScheduledTriggerInfo, String> {
     insert_owned(
         schedules,
@@ -292,6 +295,7 @@ async fn create_and_record_schedule(
             tenant_wide: Some(tenant_wide),
             legacy_id: None,
             session_created_at_ms: None,
+            prompt_only: payload.review.is_some(),
         },
         payload,
     )
@@ -303,7 +307,7 @@ async fn insert_owned(
     owners: &ScheduleOwnersMap,
     host: &ScopedHostApi,
     mut meta: ScheduleOwnerMeta,
-    payload: Value,
+    payload: planning::Registration,
 ) -> Result<agistack_core::ports::ScheduledTriggerInfo, String> {
     let mut guard = owners.lock().await;
     if let Some(source) = &meta.legacy_id {
@@ -324,28 +328,43 @@ async fn insert_owned(
         }
     }
     let scope = meta.scope_id.clone();
-    if schedules.ledger.is_some() && !meta.is_tenant_wide() {
+    if (schedules.ledger.is_some() || payload.review.is_some()) && !meta.is_tenant_wide() {
         meta.session_created_at_ms = Some(
             worker::session_stamp(host, &worker::principal(&meta.owner_tenant_id), &scope)
                 .await
                 .map_err(|e| e.to_string())?,
         );
     }
-    let payload = crate::policy::evaluate(
+    if payload
+        .review
+        .as_ref()
+        .is_some_and(|r| r.session_created_at_ms != meta.session_created_at_ms)
+    {
+        return Err("schedule session changed".into());
+    }
+    let evaluated = crate::policy::evaluate(
         host,
         &worker::principal(&meta.owner_tenant_id),
         "schedule.create",
-        crate::policy::schedule_input(payload),
+        crate::policy::schedule_input(payload.args.clone()),
     )
     .await
     .map_err(|e| e.to_string())?;
-    if !payload["spec"].is_object() {
+    if !evaluated["spec"].is_object() || (payload.review.is_some() && evaluated != payload.args) {
         return Err("invalid schedule policy response".into());
     }
-    let info = schedules
-        .create_schedule(&scope, payload)
-        .await
-        .map_err(|e| e.to_string())?;
+    let record = planning::Registration {
+        args: evaluated,
+        ..payload
+    }
+    .persist(schedules, &scope)?;
+    let info = agistack_core::ports::ScheduledTriggerInfo {
+        id: record.id,
+        title: record.title,
+        kind: record.spec.kind_name().into(),
+        next_fire_at_ms: record.next_fire_at_ms,
+        active: record.active,
+    };
     let target = meta.owner_tenant_id.clone();
     guard.insert(info.id.clone(), meta);
     if let Err(error) = save_schedule_owners(schedules, host, &guard, &target).await {
@@ -466,7 +485,7 @@ pub(super) async fn handle_schedule_tool(
                 sid,
                 (&owner, actor),
                 false,
-                args,
+                args.into(),
             )
             .await
             .map_err(RuntimeError::Other)?;
@@ -578,109 +597,15 @@ fn superadmin_schedule_visible(
 pub(crate) mod authority;
 mod delivery;
 pub(super) mod shared;
+mod title;
 use agistack_plugin_sdk::native::journal::ScopedJournal;
 pub(crate) mod ledger;
 pub(super) mod legacy;
 mod list;
 pub(super) use list::handle_list_schedules;
 
-pub(super) async fn handle_create_schedule(
-    schedules: ScheduleService,
-    owners: ScheduleOwnersMap,
-    host: ScopedHostApi,
-    req: PluginHttpRequest,
-    journal: Option<ScopedJournal>,
-) -> PluginHttpResponse {
-    if let Some(action) = req.query_param("action") {
-        if action != "supervision" {
-            return PluginHttpResponse::error(400, "invalid schedule action");
-        }
-        return delivery::intervene(&schedules, &owners, &host, &req, journal.as_ref()).await;
-    }
-    #[derive(Deserialize)]
-    struct ScheduleCreatePayload {
-        #[serde(default)]
-        scope_id: Option<String>,
-        #[serde(flatten)]
-        spec: Value,
-    }
-    let parsed: ScheduleCreatePayload = match req.json_body() {
-        Ok(v) => v,
-        Err(e) => return PluginHttpResponse::error(400, e),
-    };
-    let (scope, owner_tenant, is_session_scoped) =
-        match resolve_create_scope(&host, &req.principal, parsed.scope_id.as_deref()).await {
-            Ok(tuple) => tuple,
-            Err(resp) => return resp,
-        };
-    if let Some(j) = journal {
-        if req.principal.tenant_id != owner_tenant {
-            return PluginHttpResponse::error(403, "invalid schedule owner");
-        }
-        return match shared::create(
-            &host,
-            &j,
-            &req.principal,
-            &scope,
-            !is_session_scoped,
-            parsed.spec,
-        )
-        .await
-        {
-            Ok(info) => PluginHttpResponse::ok_json(&info),
-            Err(_) => PluginHttpResponse::error(503, "schedule unavailable"),
-        };
-    }
-    let (schedules, owners) = match schedules
-        .http_view(&owners, &host, &req.principal.tenant_id)
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    if host
-        .require_capability(&owner_tenant, "storage:kv:self")
-        .is_err()
-    {
-        return PluginHttpResponse::error(403, "schedule access denied");
-    }
-    let created = match create_and_record_schedule(
-        &schedules,
-        &owners,
-        &host,
-        &scope,
-        (
-            &owner_tenant,
-            (owner_tenant == req.principal.tenant_id).then(|| req.principal.user_id.clone()),
-        ),
-        !is_session_scoped,
-        parsed.spec,
-    )
-    .await
-    {
-        Ok(c) => c,
-        Err(e) if e == authority::conflict().to_string() => {
-            return PluginHttpResponse::error(409, e)
-        }
-        Err(e) => return PluginHttpResponse::error(400, e),
-    };
-    if is_session_scoped {
-        if let Err(resp) = verify_session_schedule_or_rollback(
-            &schedules,
-            &owners,
-            &host,
-            &req.principal,
-            &scope,
-            &created.id,
-            &owner_tenant,
-        )
-        .await
-        {
-            return resp;
-        }
-    }
-    PluginHttpResponse::ok_json(&created)
-}
+mod planning;
+pub(super) use planning::handle_create_schedule;
 
 pub(super) async fn handle_delete_schedule(
     schedules: ScheduleService,

@@ -12,13 +12,35 @@ struct LocalAgent(PluginManifestV2);
 const DISPATCH: &str = "event:request:agent.execution.dispatch";
 const CONTROL: &str = "event:request:agent.execution.control";
 
-pub(super) fn local_agent_manifest() -> PluginManifestV2 {
+fn before_follow_up_and_starters() -> PluginManifestV2 {
     let mut agent = agistack_agent_runtime::manifest();
-    agent.routes.retain(|r| r.path != "/operations/{id}/resume");
+    agent
+        .routes
+        .retain(|r| !matches!(r.path.as_str(), "/sessions/{id}/follow-up" | "/starters"));
+    agent.permissions.required.retain(|c| {
+        !matches!(
+            c.as_str(),
+            "route:register:/sessions/{id}/follow-up" | "route:register:/starters"
+        )
+    });
+    agent
+        .events
+        .handles
+        .retain(|e| e.topic != "agent.command.suggest_schedule_title");
     agent
         .permissions
         .required
-        .retain(|c| c != "route:register:/operations/{id}/resume");
+        .retain(|c| c != "event:handle:agent.command.suggest_schedule_title");
+    let schema = agent.settings.schema.as_mut().unwrap();
+    schema["properties"]["preset"]
+        .as_object_mut()
+        .unwrap()
+        .remove("x-preserve-explicit");
+    agent
+}
+
+pub(super) fn local_agent_manifest() -> PluginManifestV2 {
+    let mut agent = before_follow_up_and_starters();
     agent.version = "0.2.5".into();
     agent.runtime.parallel = false;
     agent
@@ -59,19 +81,25 @@ async fn desktop_upgrade_keeps_local_chat_without_granting_execution_routing() {
     assert!(kernel.preflight_guest_service(&agent).is_err());
     let mut agent = local_agent_manifest();
     kernel.preflight_guest_service(&agent).unwrap();
-    let mut previous = agistack_agent_runtime::manifest();
-    let current = previous.clone();
+    let mut previous = before_follow_up_and_starters();
+    let current = agistack_agent_runtime::manifest();
+    assert_eq!(previous.routes.len() + 2, current.routes.len());
+    assert_eq!(
+        previous.permissions.required.len() + 3,
+        current.permissions.required.len()
+    );
+    previous.version = "0.3.14".into();
+    kernel.preflight_guest_service(&previous).unwrap();
+    for cap in [
+        "route:register:/sessions/{id}/follow-up",
+        "route:register:/starters",
+    ] {
+        let mut extra_grant = previous.clone();
+        extra_grant.permissions.required.push(cap.into());
+        assert!(kernel.preflight_guest_service(&extra_grant).is_err());
+    }
     previous.version = "0.2.6".into();
     previous.runtime.parallel = false;
-    previous
-        .routes
-        .retain(|r| r.path != "/operations/{id}/resume");
-    previous
-        .permissions
-        .required
-        .retain(|c| c != "route:register:/operations/{id}/resume");
-    assert_eq!(previous.permissions, current.permissions);
-    assert_eq!(previous.routes, current.routes);
     kernel.preflight_guest_service(&previous).unwrap();
     previous.runtime.parallel = true;
     for version in ["0.3.0", "0.3.1", "0.3.2", "0.3.3", "0.3.4", "0.3.5"] {
@@ -98,7 +126,12 @@ async fn desktop_upgrade_keeps_local_chat_without_granting_execution_routing() {
         .mount_plugin(Arc::new(LocalAgent(agent)), None, None)
         .await
         .unwrap();
-    for cap in [DISPATCH, CONTROL] {
+    for cap in [
+        DISPATCH,
+        CONTROL,
+        "route:register:/sessions/{id}/follow-up",
+        "route:register:/starters",
+    ] {
         assert!(kernel
             .permissions()
             .check_plugin_capability(AGENT_RUNTIME_PLUGIN_ID, "default", cap)
@@ -272,6 +305,13 @@ async fn pre_journal_workflow_and_orchestration_contracts_do_not_gain_new_grants
         agistack_workflows_plugin::manifest(),
         agistack_orchestration_plugin::manifest(),
     ] {
+        if manifest.id == "agistack.orchestration" {
+            manifest
+                .permissions
+                .optional
+                .retain(|c| c != "event:request:agent.command.suggest_schedule_title");
+            kernel.preflight_guest_service(&manifest).unwrap();
+        }
         // Removing a capability is compatible only with the exact old contract.
         manifest
             .permissions

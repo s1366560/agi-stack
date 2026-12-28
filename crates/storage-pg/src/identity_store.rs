@@ -526,6 +526,27 @@ impl PgIdentityStore {
         Ok(rows.iter().map(map_membership).collect())
     }
 
+    /// Return only active organizations for this account. Re-read membership,
+    /// role and account status on each login, including an explicit choice.
+    pub async fn login_memberships(
+        &self,
+        user_id: &str,
+        verified_hash: &str,
+    ) -> CoreResult<Vec<(String, String, String)>> {
+        sqlx::query_as(
+            "SELECT t.id, t.name, m.role FROM memberships m
+             JOIN tenants t ON t.id = m.tenant_id
+             JOIN users u ON u.id = m.user_id
+             WHERE m.user_id = $1 AND u.is_active AND u.password_hash = $2 AND t.status = 'active'
+             ORDER BY t.name, t.id",
+        )
+        .bind(user_id)
+        .bind(verified_hash)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| CoreError::Storage("login membership lookup failed".into()))
+    }
+
     pub async fn list_memberships_for_user(
         &self,
         user_id: &str,

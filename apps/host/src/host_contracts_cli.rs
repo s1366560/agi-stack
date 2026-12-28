@@ -242,7 +242,9 @@ fn build_in_memory_kernel(profile: HostProfile) -> Result<HostKernel, String> {
         default_provider: "local".to_owned(),
         default_model: "echo".to_owned(),
         default_base_url: String::new(),
-        default_permission_preset: "full_access".to_owned(),
+        default_permission_preset: agistack_harness::PermissionPreset::default()
+            .as_str()
+            .to_owned(),
         default_sandbox_backend: "local".to_owned(),
         default_sandbox_mode: SandboxMode::default(),
         default_allow_network: false,

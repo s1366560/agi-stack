@@ -29,7 +29,7 @@ use crate::composite_tools::CompositeToolHost;
 use crate::event_bridge::session_tool_principal;
 use crate::preset::AgentPreset;
 use crate::runtime::actor_registry::{ActiveSpawnPolicy, SessionSlot};
-use crate::runtime::dispatch::{is_hitl_resolution_source, TurnDispatchError};
+use crate::runtime::dispatch::TurnDispatchError;
 use crate::runtime::durable_inbox::{
     PendingDurableAcks, PendingLaneMarks, PendingRequeueItems, TurnInboxRequeueGuard,
 };
@@ -83,12 +83,13 @@ struct FirstSurfaceInit<'a> {
 }
 
 impl HarnessRuntime {
-    pub(crate) async fn run_locked_turn(
+    pub(super) async fn run_locked_turn(
         &self,
         req: TurnInput<'_>,
         slot: &SessionSlot,
         cancel: &LoopCancellation,
     ) -> Result<(CoreResult<LoopTurnResult>, bool), TurnDispatchError> {
+        let rejection = req.admission_failure_class();
         let TurnInput {
             session_id,
             expected_tenant,
@@ -103,24 +104,20 @@ impl HarnessRuntime {
             allowed_tools_override,
             max_steps_override,
         } = req;
-        let pre = TurnDispatchError::pre_execution;
-        let clear_pending_on_admit = resume.is_none() && !is_hitl_resolution_source(&source);
         let execution = match operation.as_mut().and_then(|f| f.admission.take()) {
             Some(ticket) => Some(ticket),
-            None => self.reserve_plugin_input().map_err(pre)?,
+            None => self
+                .reserve_plugin_input()
+                .map_err(|e| TurnDispatchError(e, rejection))?,
         };
         if let Some(token) = &execution {
             let stopped = cancel.clone();
             token.0.on_revoke(move || stopped.cancel());
         }
-        let header = async {
-            match expected_tenant {
-                Some(tenant) => Ok(Some(self.verify_session_tenant(session_id, tenant).await?)),
-                None => self.persistence.read_header(session_id).await,
-            }
-        }
-        .await
-        .map_err(pre)?;
+        let header = match expected_tenant {
+            Some(tenant) => Some(self.verify_session_tenant(session_id, tenant).await?),
+            None => self.persistence.read_header(session_id).await?,
+        };
         let verified_tenant = expected_tenant.map(normalize_tenant_id);
         let session_tenant_id = header
             .as_ref()
@@ -132,21 +129,22 @@ impl HarnessRuntime {
         let tool_principal = session_tool_principal(&session_tenant_id, session_id);
         let (turn_lease, turn_persistence) = self
             .acquire_turn_lease_and_persistence(session_id, verified_tenant.as_deref())
-            .await
-            .map_err(pre)?;
+            .await?;
         if let Some(guard) = &turn_lease {
             guard.cancel_on_loss(cancel);
         }
-        let outcome: Result<(CoreResult<LoopTurnResult>, bool), TurnDispatchError> = crate::event_bridge::with_turn_visibility(header.as_ref(), async {
-        // Phase 1: pure pre-execution admission (zero persistence, inbox, or approval mutations).
-        let selected = self.turn_model().map_err(pre)?;
+        let outcome: Result<_, TurnDispatchError> = crate::event_bridge::with_turn_visibility(header.as_ref(), async {
+        let same_session = header.as_ref().map(|h| h.created_at_ms) == operation.as_ref().map(|f| f.session_created_at_ms);
+        let selected = self.admitted_model(operation.is_some()).map_err(|e| {
+            if same_session { TurnDispatchError(e, rejection) } else { e.into() }
+        })?;
         let model_binding = operation.as_ref().and_then(|_|selected.supervision_target()).map(|t|t.binding);
         if let Some(i) = resume.as_ref().and_then(|cp| cp.intervention.as_ref()) {
             if selected.supervisor.is_none() || Some(&i.binding) != model_binding.as_ref() {
-                return Err(pre(CoreError::Storage("supervision target changed".into())));
+                return Err(CoreError::Storage("supervision target changed".into()).into());
             }
         }
-        let turn_spill = self.spill_for_tenant(&session_tenant_id).map_err(pre)?;
+        let turn_spill = self.spill_for_tenant(&session_tenant_id)?;
         let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
         let mut preset = preset_id
             .and_then(|id| self.presets().get(id))
@@ -155,20 +153,46 @@ impl HarnessRuntime {
             .unwrap_or_else(AgentPreset::fallback_default);
         preset.can_spawn &= !workspace_binding.is_some_and(|b| b.is_no_workspace());
         let effective_max_spawn_depth = preset.max_spawn_depth.min(self.config.max_subagent_depth);
-        let mut session = self.load_session(session_id).await.map_err(pre)?;
+        if let Ok(mut policy) = slot.active_spawn_policy.lock() {
+            *policy = Some(ActiveSpawnPolicy {
+                can_spawn: preset.can_spawn,
+                current_depth: depth,
+                max_spawn_depth: effective_max_spawn_depth,
+            });
+        }
+
+        let mut session = self.load_session(session_id).await?;
+        let answer_only = operation.as_ref().is_some_and(|f| f.answer_only);
+        let follow_up = operation.as_ref().and_then(|f| f.follow_up);
+        if let Some(rule) = follow_up {
+            if !rule.accepts(&session, now_ms)
+                || !self.approvals.list_pending(session_id).is_empty()
+                || !same_session
+            {
+                return Err(CoreError::Checkpoint("STALE_FOLLOW_UP".into()).into());
+            }
+            for id in attachment_ids {
+                let store = self.attachments.as_ref().ok_or(CoreError::NotFound)?;
+                if store.read_bytes(id)?.is_none_or(|(meta, _)| meta.session_id != session_id) {
+                    return Err(CoreError::Checkpoint("STALE_FOLLOW_UP".into()).into());
+                }
+            }
+        }
         // A different host may have committed a pause between the local
         // wakeup check and acquisition of this session's write lease.
         if !enqueue_user_prompt && resume.is_none() && super::SupervisionPause::blocks_idle_wakeup(&session) {
-            return Err(pre(CoreError::Checkpoint("SUPERVISOR_DECISION_REQUIRED".into())));
+            return Err(CoreError::Checkpoint("SUPERVISOR_DECISION_REQUIRED".into()).into());
         }
         let pinned = session.fold_workspace_root(header_workspace_root);
-        let roots = self.resolve_turn_workspace(&session_tenant_id, pinned, workspace_binding).await.map_err(pre)?;
+        let roots = self.resolve_turn_workspace(&session_tenant_id, pinned, workspace_binding).await?;
         let effective_workspace_root = roots.first().map(|p| p.to_string_lossy().into_owned());
         let workspace_snapshot = if workspace_binding.is_some() {
-            Some(format!("bound:{}", workspace_snapshot_digest(&roots).map_err(pre)?))
+            Some(format!("bound:{}", workspace_snapshot_digest(&roots)?))
         } else if pinned.is_none() && !roots.is_empty() {
-            Some(workspace_snapshot_digest(&roots).map_err(pre)?)
-        } else { None };
+            Some(workspace_snapshot_digest(&roots)?)
+        } else {
+            None
+        };
         let mut max_steps = max_steps_override.filter(|&m| m>0)
             .map_or(preset.max_iterations, |m| preset.max_iterations.min(m))
             .min(self.config.max_steps_per_turn);
@@ -176,21 +200,17 @@ impl HarnessRuntime {
         let operation_attempt = operation.as_ref().and_then(|f| f.operation_attempt);
         let policy_digest = if identity.is_some() {
             let data = serde_json::to_string(&(&roots, workspace_binding, &preset))
-                .map_err(|_| pre(CoreError::Storage("invalid checkpoint policy".into())))?;
-            agistack_core::tool_permission::permission_input_digest(&data).map_err(pre)?
-        } else { String::new() };
+                .map_err(|_| CoreError::Storage("invalid checkpoint policy".into()))?;
+            agistack_core::tool_permission::permission_input_digest(&data)?
+        } else {String::new()};
         if let Some(cp) = &resume {
-            let current = self.verify_session_tenant(session_id, &session_tenant_id).await.map_err(pre)?;
-            max_steps = max_steps.min(cp.remaining_steps(&session, &policy_digest, &current, operation.as_ref(), cancel).map_err(pre)?);
+            let current = self.verify_session_tenant(session_id, &session_tenant_id).await?;
+            max_steps = max_steps.min(cp.remaining_steps(&session, &policy_digest, &current, operation.as_ref(), cancel)?);
         }
-        let preloaded_user_blocks = enqueue_user_prompt
-            .then(|| self.build_user_content_blocks(session_id, prompt, attachment_ids))
-            .transpose().map_err(pre)?;
-        // Phase 2: side-effecting preparation and execution (any failure stays OutcomeUnknown).
-        async {
-        if let Ok(mut policy) = slot.active_spawn_policy.lock() {
-            *policy = Some(ActiveSpawnPolicy { can_spawn: preset.can_spawn, current_depth: depth, max_spawn_depth: effective_max_spawn_depth });
-        }
+        let user_blocks = enqueue_user_prompt
+            .then(|| self.build_user_content_blocks(session_id, prompt, attachment_ids)).transpose()?;
+        let clear_pending = resume.is_none() && !matches!(&source,
+            MessageSource::Injected { producer, .. } if producer.starts_with("hitl_resolution|"));
         self.fs_observations.set_session_tenant(session_id, &session_tenant_id);
         self.fs_observations.set_session_superadmin(session_id, tool_principal.is_platform_superadmin());
         self.fs_observations.set_session_workspaces(session_id, roots.clone());
@@ -198,13 +218,7 @@ impl HarnessRuntime {
             self.fs_observations.verify_checkpoint(&session,cp.turn).await?;
         }
 
-        self.close_stale_compaction_if_open(
-            &mut session,
-            turn_persistence.as_ref(),
-            session_id,
-            now_ms,
-        )
-        .await;
+        self.close_stale_compaction_if_open(&mut session, turn_persistence.as_ref(), session_id, now_ms).await;
 
         let mut persisted_len = session.event_count();
 
@@ -230,10 +244,7 @@ impl HarnessRuntime {
         let pending_requeue = Arc::new(PendingRequeueItems::new());
         let mut requeue_guard =
             TurnInboxRequeueGuard::new(Arc::clone(&slot.inbox), Arc::clone(&pending_requeue));
-        let mut pre_iter = slot
-            .inbox
-            .drain_all_for_tenant(broadcast_tenant.as_deref())
-            .into_iter();
+        let mut pre_iter = slot.inbox.drain_all_for_tenant(broadcast_tenant.as_deref()).into_iter();
         while let Some(item) = pre_iter.next() {
             let cloned = item.clone();
             if let Err(err) = enqueue_session_input(&mut session, item.target, item.input, now_ms) {
@@ -252,7 +263,7 @@ impl HarnessRuntime {
             }
         }
 
-        if let Some(user_blocks) = preloaded_user_blocks {
+        if let Some(user_blocks) = user_blocks {
             super::SupervisionPause::discard_paused_steering(&mut session, now_ms)?;
             slot.inbox.live.open(operation.as_ref(), cancel);
             enqueue_session_input(
@@ -309,13 +320,12 @@ impl HarnessRuntime {
             spawner,
         ));
 
-        let allowed_patterns = allowed_tools_override
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| preset.allowed_tools.clone());
+        let allowed_patterns = (!answer_only).then(|| allowed_tools_override
+            .filter(|v| !v.is_empty()).unwrap_or_else(|| preset.allowed_tools.clone()));
 
         let initial_composite = Arc::new(
             CompositeToolHost::new(session_id, session.clone(), Arc::clone(&self.pipeline))
-                .with_allowed_patterns(allowed_patterns.clone()),
+                .with_turn_tools(allowed_patterns.clone()),
         );
         let journal = SyncedSessionJournal::new(Arc::clone(&turn_persistence), persisted_len);
         requeue_guard.attach_journal(journal.clone());
@@ -482,7 +492,7 @@ impl HarnessRuntime {
                 .then_some(self.config.max_turn_cost_micro_usd),
             max_wall_ms: (wall_cap > 0).then_some(wall_cap),
         };
-        if clear_pending_on_admit {
+        if clear_pending {
             self.approvals.clear_pending(session_id);
         }
         let turn_res = driver
@@ -601,8 +611,7 @@ impl HarnessRuntime {
         }
 
         requeue_guard.disarm();
-        Ok::<_, CoreError>((turn_res, post_turn_next_step))
-        }.await.map_err(TurnDispatchError::unknown)
+        Ok((turn_res, post_turn_next_step))
         })
         .await;
         if let Some(guard) = turn_lease {

@@ -9,7 +9,7 @@ type Source = Agent['activeSession'];
 type Navigation = ReturnType<Agent['useSessionNavigation']>;
 export type SessionList = Pick<Navigation,'activeSessionId'|'sessions'|'sessionSummaries'|'sessionStatusById'>;
 export type Timeline = ReturnType<Agent['useTimelinePreferences']['getState']>;
-export type AgentState = Pick<AgentPorts,'workspaceRevision'|'skillsRevision'|'mode'|'todoCount'|'pendingApproval'> & {
+export type AgentState = Pick<AgentPorts,'workspaceRevision'|'skillsRevision'|'mode'|'todoCount'|'pendingApproval'|'planGate'> & {
   workspaceInfo?:WorkspaceInfoDto|null;
   session:string|null;headerWidth:number;
   turnTail?:string;

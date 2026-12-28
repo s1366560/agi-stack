@@ -36,8 +36,8 @@ describe('ChatWorkbench', () => {
     expect(input).toHaveFocus();
     const meter = screen.getByRole('button', { name: /Context usage/ });
     fireEvent.click(meter);
-    expect(screen.getByRole('progressbar', { name: 'Context usage (estimated)' })).toHaveAttribute('aria-valuenow', '25');
-    expect(screen.getByTestId('context-meter-count')).toHaveTextContent('32.0k / 128.0k');
+    expect(screen.queryByRole('progressbar')).toBeNull();
+    expect(screen.getByText('32000')).toBeVisible();
     expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled();
     expect(screen.getByTestId('context-meter-compact-btn')).toBeDisabled();
   });
@@ -114,7 +114,7 @@ describe('ChatWorkbench', () => {
     expect(screen.queryByRole('button', { name: 'Approve Once' })).toBeNull();
     expect(screen.queryByText(/Type your approval/)).toBeNull();
     expect(screen.getByText('Deploy release build')).toBeInTheDocument();
-    expect(screen.queryByPlaceholderText(/Ask AGI Stack/i)).toBeNull();
+    expect(screen.getByRole('textbox')).toBeVisible();
     expect(screen.queryByText('Cache write')).toBeNull();
 
     act(() => {
@@ -290,6 +290,12 @@ describe('ChatWorkbench', () => {
     const editor = screen.getByRole('textbox', { name: 'Message' });
     fireEvent.change(editor, { target: { value: 'Keep this draft' } });
     fireEvent.click(screen.getByTestId('composer-plus-btn'));
+    expect(screen.getByTestId('plus-command-popover')).toBeVisible();
+    fireEvent.pointerDown(editor);
+    expect(screen.queryByTestId('plus-command-popover')).toBeNull();
+    expect(editor).toHaveValue('Keep this draft');
+    expect(editor).toHaveFocus();
+    fireEvent.click(screen.getByTestId('composer-plus-btn'));
     fireEvent.click(screen.getByRole('button', { name: 'Execute' }));
     expect(screen.queryByTestId('plus-command-popover')).toBeNull();
     expect(onChangeExecutionMode).toHaveBeenCalledWith('execute');
@@ -302,7 +308,7 @@ describe('ChatWorkbench', () => {
     expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled();
   });
 
-  it('renders centered welcome starter prompts and collapsed sidebar toggle', async () => {
+  it('hides unavailable welcome actions and keeps the collapsed sidebar toggle', async () => {
     const onSend = vi.fn();
     const onToggleSidebar = vi.fn();
 
@@ -325,16 +331,10 @@ describe('ChatWorkbench', () => {
     fireEvent.click(screen.getByRole('button', { name: /Open sidebar/i }));
     expect(onToggleSidebar).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(screen.getByRole('button', { name: /Inspect workspace Git diff/i }));
-    const input = screen.getByPlaceholderText(/Ask AGI Stack/i);
-    expect(input).toHaveValue(
-      'Inspect the current workspace Git diff and summarize the key changes.',
-    );
-
-    await act(async () => fireEvent.click(screen.getByRole('button', { name: /Send/i })));
-    expect(onSend).toHaveBeenCalledWith(
-      'Inspect the current workspace Git diff and summarize the key changes.',
-    );
+    expect(screen.queryByRole('button', { name: /Inspect workspace Git diff/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /cargo test|Rust tests/i })).toBeNull();
+    expect(screen.getByPlaceholderText(/Ask AGI Stack/i)).toHaveValue('');
+    expect(onSend).not.toHaveBeenCalled();
   });
 
   it('immediately hides ApprovalCard without flashing fallback banner and transitions to RunningStatus when HITL is resolved', () => {

@@ -39,6 +39,7 @@ it('keeps the session target above the editor and permissions available next to 
   const editor = screen.getByRole('textbox', { name: 'Message' });
   fireEvent.change(editor, { target: { value: 'keep my draft' } });
   const permission = screen.getByRole('button', { name: 'Global tool permissions · Full Access' });
+  expect(permission).toHaveTextContent('All sessions · Full Access');
   expect(context.queryByRole('button', { name: /Global tool permissions/ })).toBeNull();
   expect(editor.compareDocumentPosition(permission) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   fireEvent.click(permission);

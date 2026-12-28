@@ -65,11 +65,33 @@ impl Scope<'_> {
         if run.checkpoint.is_some() {
             return self.verify(run, id).map(|_| ());
         }
-        if run.run_id != id || run.session_id != self.sid || !operations::tracked(run) {
+        if run.run_id != id || run.session_id != self.sid {
             return Err(stale());
         }
         let (def, binding) =
             service.bound_definition(&run.workflow_id, self.sid, self.roots, self.identity)?;
+        if let Some((nonce, proof)) = id.rsplit_once('-').filter(|(nonce, _)| nonce.len() == 35) {
+            if format!("{:x}", Sha256::digest(format!("{nonce}:{binding}"))) == proof {
+                return Ok(());
+            }
+            return Err(stale());
+        }
+        // A historical native gate already includes the validated binding.
+        if let Some(gate) = run.steps.iter().find(|s| s.kind == "approval_gate") {
+            let data: Value = serde_json::from_str(&gate.output).map_err(|_| stale())?;
+            let decision = WorkflowDecision {
+                run_id: id.to_owned(),
+                approval_call_id: data["approval_call_id"]
+                    .as_str()
+                    .ok_or_else(stale)?
+                    .to_owned(),
+                approve: false,
+            };
+            return validate(run, &def, self.sid, &binding, &decision).map(|_| ());
+        }
+        if !operations::tracked(run) {
+            return Err(stale());
+        }
         retry_index(run, &def, &binding).map(|_| ())
     }
 
@@ -163,7 +185,7 @@ impl WorkflowService {
         }))
     }
 
-    pub(super) fn read_run(
+    pub(crate) fn read_run(
         &self,
         id: &str,
         receipt: Option<&str>,
@@ -185,7 +207,7 @@ impl WorkflowService {
             session_identity: self.writer.as_ref().map(|w| w.session_identity.as_str()),
         };
         let mut issues = Vec::new();
-        let mut consider = |run: WorkflowRunResult| {
+        let consider = |run: WorkflowRunResult| {
             if matches!(run.status.as_str(), "failed" | "interrupted" | RESUME)
                 && scope.verify_read(self, &run, &run.run_id).is_ok()
             {
@@ -196,6 +218,15 @@ impl WorkflowService {
             }
             Ok(())
         };
+        self.visit_session(sid, consider).await?;
+        Ok(issues)
+    }
+
+    async fn visit_session(
+        &self,
+        sid: &str,
+        mut consider: impl FnMut(WorkflowRunResult) -> CoreResult<()> + Send,
+    ) -> CoreResult<()> {
         if let Some(writer) = &self.writer {
             writer.visit_latest(sid, &mut consider).await?;
         } else {
@@ -210,6 +241,13 @@ impl WorkflowService {
                         guard
                             .runs
                             .iter()
+                            // The in-memory display cache holds only 100 entries.
+                            // Include live checkpoints that aged out of it.
+                            .chain(guard.checkpoints.values().filter(|r| {
+                                r.session_id == sid
+                                    && matches!(r.status.as_str(), "running" | WAIT | RESUME)
+                                    && !guard.runs.iter().any(|recent| recent.run_id == r.run_id)
+                            }))
                             .filter(|r| r.session_id == sid)
                             .cloned()
                             .collect(),
@@ -222,7 +260,60 @@ impl WorkflowService {
                 runs.into_iter().try_for_each(&mut consider)?;
             }
         }
-        Ok(issues)
+        Ok(())
+    }
+
+    pub(crate) async fn visible_runs(
+        &self,
+        sid: &str,
+        roots: &[PathBuf],
+        identity: RunIdentity<'_>,
+        limit: usize,
+    ) -> CoreResult<Vec<WorkflowRunResult>> {
+        let scope = Scope {
+            sid,
+            roots,
+            identity,
+            session_identity: self.writer.as_ref().map(|w| w.session_identity.as_str()),
+        };
+        let mut active = Vec::new();
+        let mut history = Vec::new();
+        self.visit_session(sid, |run| {
+            let live = matches!(run.status.as_str(), "running" | WAIT | RESUME);
+            if active.len() < limit
+                && (live || active.len() + history.len() < limit)
+                && scope.verify_read(self, &run, &run.run_id).is_ok()
+            {
+                if live {
+                    active.push(run);
+                } else {
+                    history.push(run);
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        history.truncate(limit - active.len());
+        active.extend(history);
+        Ok(active)
+    }
+
+    // The request must inspect the exact scoped run first. The CAS prevents
+    // a concurrent completion or approval from being overwritten.
+    pub(crate) async fn stop_verified(
+        &self,
+        current: &WorkflowRunResult,
+    ) -> CoreResult<WorkflowRunResult> {
+        if !matches!(current.status.as_str(), "running" | WAIT | RESUME) {
+            return Err(stale());
+        }
+        let mut stopped = current.clone();
+        stopped.status = "cancelled".into();
+        if stopped.checkpoint.is_some() {
+            seal(&mut stopped)?;
+        }
+        self.advance_once(current, &stopped, None).await?;
+        Ok(stopped)
     }
 
     pub(crate) fn inspect(

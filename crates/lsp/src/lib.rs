@@ -1,6 +1,7 @@
 //! `agistack-lsp`: closed 4-operation stdio LSP client with workspace containment.
 
 pub mod client;
+pub mod discovery;
 pub mod framing;
 
 pub use client::{LspError, LspHost, LspOperation, LspServerConfig};

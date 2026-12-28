@@ -159,7 +159,9 @@ export function PluginTasksTab({
         </div>
       ) : (
         tasks.map((task) => (
-          <div key={task.id} className="card" data-testid={`plugin-task-${task.id}`}>
+          <div key={task.id} className="card" tabIndex={-1} data-plugin-task={task.id}
+            role="group" aria-label={`${taskLabel(task.kind)} · ${safeTaskPlugin(task.plugin_id) ?? t('notice.plugin')}`}
+            data-testid={`plugin-task-${task.id}`}>
             <div className="card-title" style={{ flexWrap: 'wrap' }}>
               <span className="mono" style={{ overflowWrap: 'anywhere' }}>
                 {taskLabel(task.kind)} · {safeTaskPlugin(task.plugin_id) ?? t('notice.plugin')}

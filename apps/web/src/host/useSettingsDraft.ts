@@ -1,3 +1,4 @@
+import { useLocalDraft, type DraftAccess } from '@agistack/plugin-ui-sdk';
 import { useEffect, useRef, useState } from 'react';
 
 import { useI18n } from '@/i18n/localeRuntime';
@@ -40,10 +41,20 @@ function failureKey(error: unknown): I18nKey {
   }
 }
 
-/** Local editor state, deliberately never persisted to browser storage. */
+// Revalidate before both writing and restoring. Never serialize the original
+// config, raw JSON, secrets, nested objects, or credential-bearing URLs.
+function ordinary(fields:Map<string,string>,key:string,value:unknown) {
+  const type=fields.get(key);
+  if (type==='integer') return Number.isSafeInteger(value);
+  if (type==='number') return Number.isFinite(value);
+  if (type==='boolean') return typeof value==='boolean';
+  return type==='string' && typeof value==='string' && value!=='[REDACTED]' &&
+    !(/url|endpoint|proxy/i.test(key) && /[@?#]/.test(value));
+}
 export function useSettingsDraft(
   pluginId: string, value: Config, revision: number | undefined, raw: boolean, save: SaveSettings,
   patchRevision?: number, reload?: () => Promise<ConfigSnapshot>,
+  drafts?:DraftAccess, fields=new Map<string,string>(),
 ) {
   const { t } = useI18n();
   const [base, setBase] = useState({ value, revision, patchRevision });
@@ -55,6 +66,34 @@ export function useSettingsDraft(
   const [verify, setVerify] = useState(false);
   const busy = useRef(false);
   const dirty = edits !== undefined || json !== undefined;
+  const local = useLocalDraft({drafts},!raw && fields.size && revision!=null ? 'settings' : null);
+  const restored = useRef(false);
+  const changes = (next:Config,original:Config)=>Object.entries(next).filter(([key,v])=>v!==original[key]);
+  const protectedDraft = !!drafts && !!edits && local.saved && local.edited &&
+    changes(edits,base.value).every(([key,v])=>ordinary(fields,key,v));
+  const persist = (next:Config,source:typeof base) => {
+    if (!drafts || raw || source.revision==null) return;
+    const patch = Object.fromEntries(changes(next,source.value).filter(([key,v])=>ordinary(fields,key,v)));
+    if (Object.keys(patch).length) local.setValue(JSON.stringify({
+      revision:source.revision,patchRevision:source.patchRevision,patch,
+    }));
+    else local.clear(local.revision);
+  };
+  useEffect(()=>{
+    if (!local.ready || restored.current || !local.value || dirty) return;
+    restored.current=true;
+    try {
+      const saved = JSON.parse(local.value);
+      if (!saved?.patch || !Number.isSafeInteger(saved.revision)) return;
+      const patch=Object.entries(saved.patch).filter(([key,v])=>ordinary(fields,key,v));
+      if (!patch.length) return;
+      setEdits({...value,...Object.fromEntries(patch)});
+      if (saved.revision!==revision || saved.patchRevision!==patchRevision) {
+        setVerify(true);
+        setError('settings.conflict');
+      } else setNotice('settings.review');
+    } catch { /* Leave malformed drafts unapplied. */ }
+  },[dirty,local.ready,local.value,value,revision,patchRevision,fields]);
 
   useEffect(() => {
     if (dirty || saving || verify || revision == null) return;
@@ -67,7 +106,9 @@ export function useSettingsDraft(
   };
   const setDraft = (next: SetStateAction<Config>) => {
     resetNotice();
-    setEdits((prev) => typeof next === 'function' ? next(prev ?? base.value) : next);
+    const updated=typeof next === 'function' ? next(edits ?? base.value) : next;
+    persist(updated,base);
+    setEdits(updated);
   };
   const setRawJson = (next: string) => { resetNotice(); setJson(next); };
   const parse = (): Config | undefined => {
@@ -92,6 +133,7 @@ export function useSettingsDraft(
       const result = await save(pluginId, payload, base.revision, base.patchRevision);
       // Never copy submitted (possibly secret) values into the saved snapshot.
       if (result) setBase({ value: result.config, revision: result.revision, patchRevision: result.patchRevision });
+      local.clear(local.revision);
       setEdits(undefined);
       setJson(undefined);
       setNotice(result?.applied === false ? 'settings.pending' : 'common.saved');
@@ -110,13 +152,15 @@ export function useSettingsDraft(
     busy.current = true;
     setSaving(true);
     try {
-      const local = merge ? parse() : undefined;
-      if (merge && !local) return setError('settings.invalidJson');
+      const currentEdits = merge ? parse() : undefined;
+      if (merge && !currentEdits) return setError('settings.invalidJson');
       const latest = await (reload ? reload() : hostApiClient.getPluginConfigVersioned(pluginId));
       if (latest.plugin_id !== pluginId || !Number.isSafeInteger(latest.revision) ||
           (base.patchRevision != null && latest.patchRevision == null)) throw new Error();
-      const changed = local ? rebase(base.value, local, latest.config) : undefined;
+      const changed = currentEdits ? rebase(base.value, currentEdits, latest.config) : undefined;
       setBase({ value: latest.config, revision: latest.revision, patchRevision: latest.patchRevision });
+      if (changed && !raw) persist(changed,{value:latest.config,revision:latest.revision,patchRevision:latest.patchRevision});
+      else local.clear(local.revision);
       setEdits(raw ? undefined : changed);
       setJson(raw && changed ? JSON.stringify(changed, null, 2) : undefined);
       setNotice(merge ? 'settings.review' : undefined);
@@ -134,7 +178,7 @@ export function useSettingsDraft(
     baseValue: base.value,
     draft: edits ?? (revision == null && base.revision == null ? value : base.value),
     rawJson: json ?? JSON.stringify(base.value, null, 2),
-    setDraft, setRawJson, dirty, saving, verify, submit, reconcile,
+    setDraft, setRawJson, dirty, saving, verify, submit, reconcile, protectedDraft,
     error: error ? t(error) : undefined,
     notice: notice ? t(notice) : undefined,
   };

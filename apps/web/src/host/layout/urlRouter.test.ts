@@ -58,6 +58,17 @@ describe('Host URL router', () => {
     expect(parseHostRoute('#/unknown/route')).toBeNull();
   });
 
+  it('round-trips only the selected settings instance through an encoded route', () => {
+    const route = formatHostRoute({
+      activeViewId:'host:plugins', pluginTab:'installed', settingsOpen:true,
+      settingsCategory:'workspace', settingsViewId:'one:workspace-config',
+    });
+    expect(route).toBe('/settings/workspace/one%3Aworkspace-config');
+    expect(parseHostRoute('#' + route)).toEqual({
+      kind:'settings', category:'workspace', viewId:'one:workspace-config',
+    });
+  });
+
   it('formats active shell states and resolves view routes back to full view IDs', () => {
     const views = [
       view('agistack.agent-runtime', 'chat', 'Chat'),

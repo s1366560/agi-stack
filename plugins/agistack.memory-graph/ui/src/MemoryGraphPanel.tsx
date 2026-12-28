@@ -1,12 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Brain, Network, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
-import { useI18n, usePluginScope } from '@agistack/plugin-ui-sdk';
+import { useI18n, useLocalDraft, usePluginScope } from '@agistack/plugin-ui-sdk';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import { ConfirmDialog } from '@agistack/ui-primitives';
 
 import type { CreateMemoryRequest } from '@agistack/memory-graph-contracts/generated/CreateMemoryRequest';
 import type { DistillSessionResponse } from '@agistack/plugin-contracts/generated/DistillSessionResponse';
-import type { GraphSliceDto } from '@agistack/memory-graph-contracts/generated/GraphSliceDto';
+import { useMemoryReads } from './useMemoryReads';
 import type { MemoryWriteDto } from '@agistack/memory-graph-contracts/generated/MemoryWriteDto';
 import type { MemoryItemDto } from '@agistack/memory-graph-contracts/generated/MemoryItemDto';
 import { lookupMemoryGraphMessage } from './locale';
@@ -14,9 +14,8 @@ import type { MemoryGraphMessageKey } from './locale';
 
 type Translator = (key: MemoryGraphMessageKey, params?: Record<string, string | number>) => string;
 
-const VIEW_ID = 'agistack.memory-graph:memory';
 type Mutation = 'save' | 'delete' | 'distill';
-type Outcome = { tone: 'ok' | 'warn' | 'err'; text: string; needsCheck?: boolean };
+type Outcome = { tone: 'ok' | 'warn' | 'err'; text: string; needsCheck?: Mutation | 'graph' };
 
 function agentUnavailable(error: unknown): boolean {
   if (
@@ -36,9 +35,22 @@ function agentUnavailable(error: unknown): boolean {
   return false;
 }
 
+const emptyNote = {title:'', content:'', tags:''};
+function readNote(value: string) {
+  if (value) {
+    try {
+      const {title, content, tags} = JSON.parse(value);
+      if (typeof title === 'string' && typeof content === 'string' && typeof tags === 'string') {
+        return {title, content, tags};
+      }
+    } catch { /* Ignore a damaged or unsupported local record. */ }
+  }
+  return emptyNote;
+}
+
 export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Element {
-  const { routes, auth, ui } = sdk;
-  const { sessionId: activeSessionId, locale: scopeLocale } = usePluginScope(sdk);
+  const { routes, auth } = sdk;
+  const { sessionId: activeSessionId, locale: scopeLocale, capabilityGeneration } = usePluginScope(sdk);
   const i18n = useI18n();
   const activeLocale = scopeLocale || i18n.locale;
   const zh = activeLocale.startsWith('zh');
@@ -50,111 +62,84 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
     },
     [i18n, activeLocale],
   );
-  const resolvedProjectId = auth.getPrincipal()?.tenant_id?.trim() || '';
-
-  const [memories, setMemories] = useState<MemoryItemDto[]>([]);
-  const [graph, setGraph] = useState<GraphSliceDto | null>(null);
+  const principal = auth.getPrincipal();
+  const resolvedProjectId = principal?.tenant_id?.trim() || '';
+  const owner = JSON.stringify([
+    resolvedProjectId, principal?.project_id, principal?.user_id, activeSessionId,
+  ]);
+  const access = JSON.stringify([owner, principal?.role, principal?.permissions, capabilityGeneration]);
   const [query, setQuery] = useState('');
-  const [title, setTitle] = useState('');
-  const [content, setContent] = useState('');
-  const [tags, setTags] = useState('');
+  const note = useLocalDraft(sdk, 'new-memory:' + owner);
   const [pendingDelete, setPendingDelete] = useState<MemoryItemDto | null>(null);
   const [busy, setBusy] = useState<Mutation | null>(null);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const writesDisabled = !!busy || !!outcome?.needsCheck;
-  const pending = useRef<AbortController | null>(null);
+  const [checking, setChecking] = useState(false);
   const generation = useRef(0);
+  const onDenied = useCallback(() => {
+    generation.current++;
+    setPendingDelete(null);
+    setChecking(false);
+    setBusy(null);
+    setOutcome(previous => previous?.needsCheck ? previous : null);
+  }, []);
+  const reads = useMemoryReads(sdk, resolvedProjectId, owner, access, activeLocale, onDenied);
+  const { denied } = reads;
+  // A previous session's local note must not appear before access is verified.
+  const editable = !denied && note.ready && (!sdk.drafts || reads.verified);
+  const {title, content, tags} = editable ? readNote(note.value) : emptyNote;
+  function edit(field: keyof typeof emptyNote, value: string) {
+    if (!editable) return;
+    note.setValue(previous => {
+      const updated = {...readNote(previous), [field]:value};
+      return Object.values(updated).some(Boolean) ? JSON.stringify(updated) : '';
+    });
+  }
+  const memories = reads.memories.status === 'ready' ? reads.memories.value : null;
+  const graph = reads.graph.status === 'ready' ? reads.graph.value : null;
+  const writesDisabled = !!busy || checking || !!outcome?.needsCheck || denied;
 
   const nodeById = useMemo(
     () => new Map((graph?.nodes ?? []).map((n) => [n.uuid, n])),
     [graph],
   );
 
-  const load = useCallback(
-    async (search = '', source: 'auto' | 'search' | 'check' = 'auto') => {
-      pending.current?.abort();
-      const request = new AbortController();
-      pending.current = request;
-      const { signal } = request;
-      try {
-        const memParams = new URLSearchParams();
-        if (resolvedProjectId) memParams.set('project_id', resolvedProjectId);
-        if (search.trim()) memParams.set('q', search.trim());
-        const memQuery = memParams.toString();
-
-        const graphParams = new URLSearchParams();
-        if (resolvedProjectId) graphParams.set('project_id', resolvedProjectId);
-        const graphQuery = graphParams.toString();
-
-        const [mems, g] = await Promise.all([
-          routes.fetch<MemoryItemDto[]>(memQuery ? `/memories?${memQuery}` : '/memories', {
-            signal,
-          }),
-          routes.fetch<GraphSliceDto>(graphQuery ? `/graph?${graphQuery}` : '/graph', { signal }),
-        ]);
-        if (signal.aborted) return;
-        setMemories(mems);
-        setGraph(g);
-        setLoadError(null);
-        if (source === 'check') setOutcome((previous) => (previous?.needsCheck ? null : previous));
-        ui.withdrawNotice?.('memory-load', 'resolved');
-      } catch (error) {
-        if (signal.aborted) return;
-        const denied =
-          error &&
-          typeof error === 'object' &&
-          'status' in error &&
-          (error.status === 401 || error.status === 403);
-        if (denied) {
-          setMemories([]);
-          setGraph(null);
-          ui.withdrawNotice?.('memory-load', 'removed');
-          setLoadError(
-            zh
-              ? '当前无法访问记忆和知识图谱。'
-              : 'Access to memories and the graph is unavailable.',
-          );
-          return;
-        }
-        const message = zh
-          ? '无法刷新记忆和知识图谱。'
-          : 'Memories and the graph could not be refreshed.';
-        setLoadError(message);
-        if (source === 'auto') {
-          ui.publishNotice?.({
-            id: 'memory-load',
-            title: message,
-            viewId: VIEW_ID,
-            suppressWhenVisible: true,
-            action: { id: 'open_record',  label: zh ? '查看记忆' : 'View memories', run: () => ui.navigate(VIEW_ID) },
-          });
-        }
-      }
-    },
-    [routes, resolvedProjectId, ui, zh],
-  );
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     setBusy(null);
-    setOutcome(null);
-    setMemories([]);
-    setGraph(null);
-    setLoadError(null);
+    setChecking(false);
     setPendingDelete(null);
-    setQuery('');
-    setTitle('');
-    setContent('');
-    setTags('');
-    return () => {
-      generation.current++;
-    };
-  }, [sdk, activeSessionId]);
+    return () => { generation.current++; };
+  }, [sdk, access]);
 
-  useEffect(() => {
-    void load();
-    return () => pending.current?.abort();
-  }, [load, activeSessionId, sdk]);
+  useLayoutEffect(() => {
+    setOutcome(null);
+    setQuery('');
+  }, [sdk, owner]);
+
+  async function check() {
+    if (checking || busy) return;
+    const started = generation.current;
+    const uncertain = outcome?.needsCheck;
+    if (!uncertain) {
+      void reads.reload(reads.submitted.current, denied, 'check');
+      return;
+    }
+    setChecking(true);
+    setQuery('');
+    const { listOk, graphOk } = await reads.reload('',
+      denied || uncertain === 'distill' || uncertain === 'graph', 'check');
+    if (generation.current !== started) return;
+    setChecking(false);
+    if (listOk && graphOk) setOutcome(null);
+    else if (listOk) setOutcome(previous => previous && { ...previous, needsCheck: 'graph' });
+  }
+
+  async function retryGraph() {
+    const started = generation.current;
+    const verified = await reads.retryGraph();
+    if (verified && generation.current === started && outcome?.needsCheck === 'graph') {
+      setOutcome(null);
+    }
+  }
 
   async function write(kind: Mutation, perform: () => Promise<Outcome>) {
     if (writesDisabled) return;
@@ -167,14 +152,17 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
       const result = await perform();
       if (!current()) return;
       setOutcome(result);
-      if (kind === 'save') {
-        setTitle('');
-        setContent('');
-        setTags('');
-      }
-      await load(query);
+      if (kind === 'save') note.clear(note.revision);
+      void reads.reload(reads.submitted.current, kind === 'distill', 'auto');
     } catch (error) {
       if (!current()) return;
+      if (error && typeof error === 'object' && 'status' in error) {
+        if (error.status === 401) { reads.revoke(); return; }
+        if (error.status === 403) {
+          setOutcome({ tone: 'err', text: tr('memory.writeDenied') });
+          return;
+        }
+      }
       const unavailable = kind === 'distill' && agentUnavailable(error);
       const messages = {
         save: zh
@@ -189,7 +177,7 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
             ? '未能确认提炼结果。请先刷新并核对记忆和图谱。'
             : 'Distillation could not be confirmed. Refresh and check memories and graph facts before trying again.',
       };
-      setOutcome({ tone: 'err', text: messages[kind], needsCheck: !unavailable });
+      setOutcome({ tone: 'err', text: messages[kind], needsCheck: unavailable ? undefined : kind });
     } finally {
       if (current()) setBusy(null);
     }
@@ -277,29 +265,17 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
   }
 
   return (
-    <div className="panel-stack">
-      {outcome && (
+    <div className="panel-stack memory-panel">
+      {outcome && !denied && (
         <div role={outcome.tone === 'err' ? 'alert' : 'status'} className={`pill ${outcome.tone}`}>
           {outcome.text}
         </div>
       )}
-      {(loadError || outcome?.needsCheck) && (
-        <div>
-          {loadError && (
-            <span role="status" className="pill warn">
-              {loadError}
-            </span>
-          )}
-          <button
-            type="button"
-            className="btn sm"
-            disabled={!!busy}
-            onClick={() => {
-              if (outcome?.needsCheck) setQuery('');
-              void load(outcome?.needsCheck ? '' : query, 'check');
-            }}
-          >
-            {zh ? '刷新' : 'Refresh'}
+      {(denied || outcome?.needsCheck) && (
+        <div className="memory-retry">
+          {denied && <span role="alert">{tr('memory.denied')}</span>}
+          <button type="button" className="btn sm" disabled={!!busy || checking} onClick={() => void check()}>
+            {tr('memory.refresh')}
           </button>
         </div>
       )}
@@ -322,7 +298,7 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
         </div>
         <form onSubmit={handleCreate}>
           <fieldset
-            disabled={writesDisabled}
+            disabled={writesDisabled || !editable}
             style={{
               minWidth: 0,
               display: 'flex',
@@ -335,24 +311,27 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
           >
             <input
               className="text-input"
+              aria-label={tr('memory.titlePlaceholder')}
               placeholder={tr('memory.titlePlaceholder')}
               value={title}
-              onChange={(e) => setTitle(e.target.value)}
+              onChange={(e) => edit('title', e.target.value)}
             />
             <textarea
               className="text-area"
               rows={2}
+              aria-label={tr('memory.contentPlaceholder')}
               placeholder={tr('memory.contentPlaceholder')}
               value={content}
-              onChange={(e) => setContent(e.target.value)}
+              onChange={(e) => edit('content', e.target.value)}
             />
             <div style={{ display: 'flex', gap: 8 }}>
               <input
                 className="text-input"
                 style={{ flex: 1, minWidth: 0 }}
+                aria-label={tr('memory.tagsPlaceholder')}
                 placeholder={tr('memory.tagsPlaceholder')}
                 value={tags}
-                onChange={(e) => setTags(e.target.value)}
+                onChange={(e) => edit('tags', e.target.value)}
               />
               <button
                 type="submit"
@@ -373,20 +352,22 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
           <input
             className="text-input"
             style={{ width: '100%', paddingLeft: 32 }}
-            disabled={!!busy}
+            type="search"
+            aria-label={tr('memory.searchPlaceholder')}
+            disabled={denied || checking}
             placeholder={tr('memory.searchPlaceholder')}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') void load(query, 'search');
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) void reads.search(query);
             }}
           />
         </div>
         <button
           type="button"
           className="btn"
-          disabled={!!busy}
-          onClick={() => void load(query, 'search')}
+          disabled={denied || checking}
+          onClick={() => void reads.search(query)}
         >
           <Search size={13} />
           {tr('memory.search')}
@@ -394,18 +375,30 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
       </div>
 
       <div className="panel-grid-2">
-        <section className="card">
+        <section className="card" aria-label={tr('memory.memoriesTitle')}>
           <div className="card-title">
             <span className="card-title-left">
               <Brain size={15} />
               {tr('memory.memoriesTitle')}
             </span>
-            <span className="count-badge">{memories.length}</span>
+            {memories && <span className="count-badge" role={memories.length ? 'status' : undefined} aria-label={tr('memory.results', { count: memories.length })}>
+              {memories.length}
+            </span>}
           </div>
-          {memories.length === 0 ? (
-            !loadError && <div className="empty-state">{tr('memory.noMemories')}</div>
+          {reads.memories.status === 'loading' && <div role="status">
+            {tr(reads.submitted.current ? 'memory.searching' : 'memory.loading')}
+          </div>}
+          {reads.memories.status === 'failed' && <div className="memory-retry">
+            <span role="alert">{tr('memory.listFailed')}</span>
+            {!outcome?.needsCheck && <button type="button" className="btn sm" disabled={checking}
+              onClick={() => void check()}>{tr('memory.refresh')}</button>}
+          </div>}
+          {memories?.length === 0 ? (
+            <div role="status" className="empty-state">
+              {tr(reads.submitted.current ? 'memory.noMatch' : 'memory.noMemories')}
+            </div>
           ) : (
-            memories.map((m) => (
+            memories?.map((m) => (
               <article key={m.id} className="sub-card">
                 <div
                   style={{
@@ -441,21 +434,24 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
           )}
         </section>
 
-        <section className="card">
+        <section className="card" aria-label={tr('memory.graphTitle')}>
           <div className="card-title">
             <span className="card-title-left">
               <Network size={15} />
               {tr('memory.graphTitle')}
             </span>
-            <span className="pill violet">
-              {tr('memory.graphCounts', {
-                nodes: graph?.nodes.length ?? 0,
-                edges: graph?.edges.length ?? 0,
-              })}
-            </span>
+            {graph && <span className="pill violet">
+              {tr('memory.graphCounts', { nodes: graph.nodes.length, edges: graph.edges.length })}
+            </span>}
           </div>
-          {!graph || graph.nodes.length === 0 ? (
-            !loadError && <div className="empty-state">{tr('memory.noGraphEntities')}</div>
+          {reads.graph.status === 'loading' && <div role="status">{tr('memory.loadingGraph')}</div>}
+          {reads.graph.status === 'failed' && <div className="memory-retry">
+            <span role="alert">{tr('memory.graphFailed')}</span>
+            <button type="button" className="btn sm" disabled={checking}
+              onClick={() => void retryGraph()}>{tr('memory.retryGraph')}</button>
+          </div>}
+          {graph && (graph.nodes.length === 0 ? (
+            <div role="status" className="empty-state">{tr('memory.noGraphEntities')}</div>
           ) : (
             <>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -474,9 +470,7 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
                         style={{
                           color: 'var(--text-secondary)',
                           fontSize: 12,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
+                          overflowWrap: 'anywhere',
                         }}
                       >
                         {n.summary}
@@ -509,7 +503,7 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
                 </div>
               )}
             </>
-          )}
+          ))}
         </section>
       </div>
 

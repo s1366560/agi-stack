@@ -12,6 +12,7 @@ rust-version.workspace = true
 # the existing `ToolHost` port. Observation tools are Read; every input-synth
 # tool is Mutate and consumes a permission grant like the other mutating hosts.
 [dependencies]
+agistack-automation-control = { path = "../automation-control" }
 agistack-core = { path = "../core" }
 agistack-cua-contracts = { path = "../../plugins/agistack.cua/contracts" }
 async-trait.workspace = true

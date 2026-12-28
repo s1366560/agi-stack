@@ -19,6 +19,9 @@ projections = []
 host_api = "^0.2.0"
 platforms = ["*"]
 
+[compatibility.service_contracts]
+cua = "^1.0.0"
+
 [runtime]
 parallel = true
 kind = "wasm_module"
@@ -48,12 +51,14 @@ required = [
     "event:request:skills.register_runtime",
     "event:request:skills.unregister_runtime",
     "route:register:/status",
+    "route:register:/automation",
     "route:register:/access/system",
     "route:register:/access/applications",
     "route:register:/access/icons",
     "route:register:/access/system-input",
     "route:register:/access/request-permission",
     "route:register:/access/open-settings",
+    "route:register:/access/catalog",
     "route:register:/access/decision",
     "route:register:/access/revoke",
     "route:register:/access/retry-approval",
@@ -167,6 +172,14 @@ description = "Open the OS privacy settings pane for a system permission"
 
 [[routes]]
 response_mode = "unary"
+method = "GET"
+path = "/access/catalog"
+auth = "required"
+permission = "agistack.cua:manage"
+description = "Search running applications as the local desktop owner without granting access"
+
+[[routes]]
+response_mode = "unary"
 method = "POST"
 path = "/access/decision"
 auth = "required"
@@ -196,6 +209,22 @@ path = "/reset"
 auth = "required"
 permission = "agistack.cua:manage"
 description = "Reset session handles and release held inputs"
+
+[[routes]]
+response_mode = "unary"
+method = "GET"
+path = "/automation"
+auth = "required"
+permission = "agistack.cua:manage"
+description = "Check current automation control without changing the target"
+
+[[routes]]
+response_mode = "unary"
+method = "POST"
+path = "/automation"
+auth = "required"
+permission = "agistack.cua:manage"
+description = "Pause or resume automation across sessions on this target"
 
 [settings]
 placement = "settings"

@@ -290,7 +290,18 @@ impl ScheduleService {
         scope_id: &str,
         title: String,
         prompt: String,
+        spec: ScheduleSpec,
+    ) -> CoreResult<ManagedSchedule> {
+        self.create_checked(scope_id, title, prompt, spec, None)
+    }
+
+    pub(crate) fn create_checked(
+        &self,
+        scope_id: &str,
+        title: String,
+        prompt: String,
         mut spec: ScheduleSpec,
+        reviewed_fire: Option<i64>,
     ) -> CoreResult<ManagedSchedule> {
         let now = Utc::now();
         if let ScheduleSpec::RRule {
@@ -307,6 +318,9 @@ impl ScheduleService {
             .next_fire_after(now)
             .map_err(|e| CoreError::Plan(format!("invalid schedule: {e}")))?
             .map(|dt| dt.timestamp_millis());
+        if reviewed_fire.is_some() && next != reviewed_fire {
+            return Err(CoreError::Plan("schedule preview expired".into()));
+        }
         let record = ManagedSchedule {
             id: format!("sched-{}", Uuid::new_v4()),
             scope_id: scope_id.to_string(),

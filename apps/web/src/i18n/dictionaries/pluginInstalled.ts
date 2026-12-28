@@ -1,6 +1,12 @@
 export const pluginInstalledEn = {
   'plugin.rollback.checking': 'Checking rollback permissions…',
-  'plugin.rollback.review': 'Review rollback permissions',
+  'plugin.rollback.review': 'Review rollback',
+  'plugin.rollback.builds': 'Current build → previous build',
+  'plugin.rollback.impact': 'This replaces the active plugin with the previous build. Features available only in the current build may stop working.',
+  'plugin.rollback.details': 'Build details',
+  'plugin.rollback.proceed': 'Confirm rollback',
+  'plugin.task.view': 'View tasks',
+  'plugin.task.received': 'Plugin tasks submitted ({count})',
   'plugin.rollback.revision': 'Current revision {revision}',
   'plugin.rollback.artifact': 'Previous build',
   'plugin.rollback.package': 'Package SHA-256',
@@ -50,7 +56,13 @@ export const pluginInstalledEn = {
 
 export const pluginInstalledZh: Record<keyof typeof pluginInstalledEn, string> = {
   'plugin.rollback.checking': '正在检查回退权限…',
-  'plugin.rollback.review': '确认回退权限',
+  'plugin.rollback.review': '确认回退版本',
+  'plugin.rollback.builds': '当前构建 → 上一构建',
+  'plugin.rollback.impact': '此操作将用上一构建替换当前插件，仅在当前构建中提供的功能可能无法继续使用。',
+  'plugin.rollback.details': '构建详情',
+  'plugin.rollback.proceed': '确认回退',
+  'plugin.task.view': '查看任务',
+  'plugin.task.received': '已提交 {count} 个插件任务。',
   'plugin.rollback.revision': '当前修订号 {revision}',
   'plugin.rollback.artifact': '上一个构建',
   'plugin.rollback.package': '安装包 SHA-256',

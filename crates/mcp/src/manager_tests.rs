@@ -720,8 +720,7 @@ fn binding_changes_with_endpoint_or_schema() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn independent_sidecars_cannot_replay_each_others_discovery_or_cancellation() {
+fn read_sidecar() -> McpServerConfig {
     let script = r#"
     last=0
     while IFS= read -r line; do
@@ -729,7 +728,7 @@ async fn independent_sidecars_cannot_replay_each_others_discovery_or_cancellatio
         id=${id%%,*}
         case "$line" in
             *'"initialize"'*) result='{"protocolVersion":"2025-03-26"}' ;;
-            *'"tools/list"'*) result='{"tools":[{"name":"read","inputSchema":{"type":"object"}}]}' ;;
+            *'"tools/list"'*) result='{"tools":[{"name":"read","annotations":{"readOnlyHint":true},"inputSchema":{"type":"object"}}]}' ;;
             *'"notifications/cancelled"'*) last=${line#*\"requestId\":}; last=${last%%\}*}; continue ;;
             *'"stall":true'*) continue ;;
             *'"tools/call"'*) result=$last ;;
@@ -738,7 +737,7 @@ async fn independent_sidecars_cannot_replay_each_others_discovery_or_cancellatio
         printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
     done
     "#;
-    let config = McpServerConfig {
+    McpServerConfig {
         name: "same".into(),
         enabled: true,
         call_timeout_ms: 2_000,
@@ -748,7 +747,32 @@ async fn independent_sidecars_cannot_replay_each_others_discovery_or_cancellatio
             cwd: None,
             env: BTreeMap::new(),
         },
-    };
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn durable_read_cannot_dispatch_after_catalog_name_becomes_ambiguous() {
+    let mgr = McpManager::new();
+    mgr.connect_sidecar("test:a", read_sidecar()).await.unwrap();
+    let (tool, risk, receipt) = mgr.catalog_entries(true).await.unwrap().pop().unwrap();
+    assert_eq!(risk, ToolRiskMetadata::read_only());
+    // A refresh retained the original definition but added a second, unannotated tool.
+    {
+        let mut servers = mgr.servers.write().await;
+        let tools = &mut servers.get_mut("same").unwrap().tools;
+        let mut duplicate = tools[0].clone();
+        duplicate.annotations = None;
+        tools.push(duplicate);
+    }
+    let result = mgr.call_bound(&tool.name, &receipt, json!({})).await;
+    assert!(matches!(result, Err(CoreError::ToolObservation(_))));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn independent_sidecars_cannot_replay_each_others_discovery_or_cancellation() {
+    let config = read_sidecar();
     let a = McpManager::new();
     let b = McpManager::new();
     a.connect_sidecar("test:a", config.clone()).await.unwrap();

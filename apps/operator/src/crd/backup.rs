@@ -82,6 +82,10 @@ pub enum BackupPhase {
 pub struct AgiStackBackupStatus {
     #[serde(default)]
     pub phase: BackupPhase,
+    /// Actual destination recorded before starting the backup. Includes only
+    /// the credential Secret reference, never credential values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_destination: Option<S3BackupDestination>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -362,7 +362,7 @@ pub(super) async fn rollback_review(
     State(state): State<ApiState>,
     Extension(principal): Extension<PrincipalContext>,
     Path((id, revision)): Path<(String, u64)>,
-) -> Result<Json<Option<PluginUpdateReviewDto>>, (StatusCode, Json<Value>)> {
+) -> Result<Json<PluginUpdateReviewDto>, (StatusCode, Json<Value>)> {
     require_plugin_admin(&state, &principal, HOST_PERM_PLUGINS_INSPECT)?;
     state
         .plugin_manager
@@ -402,8 +402,12 @@ pub(super) async fn rollback(
     let task = if plain_rollback(&body) {
         state.plugin_manager.enqueue_rollback(&id, revision)
     } else {
-        require_plugin_admin(&state, &principal, HOST_PERM_PERMISSIONS_MANAGE)?;
         let review = rollback_approval(&body)?;
+        if review.requires_consent() {
+            require_plugin_admin(&state, &principal, HOST_PERM_PERMISSIONS_MANAGE)?;
+        }
+        // enqueue_confirmed_rollback matches every field against the retained
+        // package and current grants, including a claim of no additional access.
         state
             .plugin_manager
             .enqueue_confirmed_rollback(&id, revision, review)

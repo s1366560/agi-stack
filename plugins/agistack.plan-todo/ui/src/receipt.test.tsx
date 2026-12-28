@@ -103,6 +103,7 @@ it('does not submit feedback for an earlier plan with the next revision', async 
     path.endsWith('/mode') ? {mode:'plan'} : {...plan,version,status:'pending_approval'}});
   render(<PlanProvider sdk={host.sdk}><PlanReviewCard/></PlanProvider>);
   await act(async()=>host.emit('plan.updated',{session_id:'A'}));
+  expect(screen.getByTestId('plan-review-card').textContent).not.toContain('plan_gate');
   fireEvent.change(screen.getByLabelText('Plan feedback'),{target:{value:'only for seven'}});
   version++;
   await act(async()=>host.emit('plan.updated',{session_id:'A'}));
@@ -134,4 +135,18 @@ it('keeps plan mode when the agent has already submitted a newer revision', asyn
   await act(async()=>host.emit('plan.updated',{session_id:'A'}));
   await act(async()=>fireEvent.click(screen.getByTestId('plan-approve')));
   expect(screen.getByRole('button',{name:'composer.mode.plan'}).getAttribute('aria-pressed')).toBe('true');
+});
+
+it.each([
+  ['awaiting_user', 'Waiting for your input'],
+  ['cancelled', 'Execution cancelled'],
+  ['future_state', 'Sent to the agent'],
+])('explains %s without showing an internal status', async (agent_status, message) => {
+  const status = agent_status === 'cancelled' ? 'failed' : 'dispatched';
+  const { refresh } = mount({...plan,receipt:{...receipt,agent_status,status,retryable:false}});
+  await refresh();
+  const text = screen.getByTestId('plan-dispatch').textContent;
+  expect(text).toContain(message);
+  expect(screen.getByTestId('plan-dispatch').querySelector('span')?.textContent).not.toBe(agent_status);
+  expect(text).not.toContain('Could not deliver');
 });

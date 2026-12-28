@@ -715,3 +715,28 @@ async fn cancelling_a_nested_read_removes_only_the_original_execution_callback()
     assert!(missing.to_string().contains("no active plugin handles"));
     fx.dispose().await;
 }
+
+#[tokio::test]
+async fn rewrite_disables_tool_advertisement_and_dispatch_without_changing_empty_presets() {
+    let host = |patterns| {
+        CompositeToolHost::new(
+            "s",
+            SessionLog::new("s"),
+            Arc::new(ToolExecutionPipeline::default()),
+        )
+        .with_turn_tools(patterns)
+        .with_provider(Arc::new(PingHost))
+        .with_provider(Arc::new(RunCodeAdvertiser))
+    };
+    let rewrite = host(None);
+    assert!(rewrite.list_tools().is_empty());
+    assert!(rewrite.call("ping", "{}").await.is_err());
+    assert!(rewrite.call(RUN_CODE_TOOL, "{}").await.is_err());
+    let preset = host(Some(vec![]));
+    assert!(preset.list_tools().contains(&"ping".to_string()));
+    assert!(preset.call("ping", "{}").await.is_ok());
+    assert!(!host(Some(vec!["ping".into()]))
+        .list_tools()
+        .iter()
+        .any(|t| t == RUN_CODE_TOOL));
+}

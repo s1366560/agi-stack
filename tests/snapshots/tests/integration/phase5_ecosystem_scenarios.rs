@@ -384,7 +384,11 @@ async fn snapshot_30_lsp_auto_detection_and_dynamic_tool_provider_hot_mount() {
 
     let sqlite = SqliteStore::open(&dir.path().join("dyn.db")).unwrap();
     let harness = HarnessRuntime::new(
-        HarnessConfig::default(),
+        HarnessConfig {
+            // This fixture explicitly trusts its synthetic dynamic tool.
+            default_permission_preset: agistack_harness::PermissionPreset::FullAccess,
+            ..HarnessConfig::default()
+        },
         Arc::new(sqlite.sessions()),
         Arc::new(DynamicToolCallerModel(AtomicUsize::new(0))),
     )
