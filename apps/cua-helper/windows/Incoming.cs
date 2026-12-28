@@ -81,6 +81,7 @@ namespace AgiStack.Cua
 
         private void Read()
         {
+            string stage = "stream";
             var utf8 = new UTF8Encoding(false, true);
             var json = new JavaScriptSerializer { MaxJsonLength = Program.Limit, RecursionLimit = 64 };
             try
@@ -89,18 +90,26 @@ namespace AgiStack.Cua
                 {
                     while (true)
                     {
+                        stage = "header";
                         byte[] header = reader.ReadBytes(4);
                         if (header.Length == 0) { Status = 0; return; }
                         if (header.Length != 4) return;
+                        stage = header[0] == 0xef && header[1] == 0xbb && header[2] == 0xbf
+                            ? "unexpected-utf8-preamble" : "length";
                         int length = BitConverter.ToInt32(header, 0);
                         if (length <= 0 || length > Program.Limit) return;
+                        stage = "payload";
                         byte[] bytes = reader.ReadBytes(length);
                         if (bytes.Length != length) return;
+                        stage = "json";
                         var input = json.DeserializeObject(utf8.GetString(bytes)) as Map;
-                        if (input == null || input.Text("jsonrpc") != "2.0" ||
-                            !input.ContainsKey("id") || !(input["id"] is int || input["id"] is long) ||
-                            !input.ContainsKey("params") || !(input["params"] is Map) ||
-                            input.Text("method") == null) return;
+                        stage = "envelope";
+                        if (input == null || input.Text("jsonrpc") != "2.0" || input.Text("method") == null) return;
+                        stage = "id";
+                        if (!input.ContainsKey("id") || !(input["id"] is int || input["id"] is long)) return;
+                        stage = "params";
+                        if (!input.ContainsKey("params") || !(input["params"] is Map)) return;
+                        stage = "enqueue";
                         Accept(input);
                     }
                 }
@@ -109,6 +118,8 @@ namespace AgiStack.Cua
             finally
             {
                 lock (pending) foreach (var work in pending) work.cancelled.Set();
+                // Static stage names only. Frames contain secrets and app data.
+                if (Status != 0) Console.Error.WriteLine("CUA IPC rejected frame at " + stage);
                 queue.CompleteAdding();
             }
         }

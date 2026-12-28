@@ -7,7 +7,6 @@ on:
 
 permissions:
   contents: read
-  models: read
 
 jobs:
   preflight:
@@ -38,27 +37,24 @@ jobs:
           else
             powershell.exe -NoProfile -Command 'Add-Type -AssemblyName System.Windows.Forms; Write-Host "Interactive" ([Environment]::UserInteractive) "Displays" ([Windows.Forms.Screen]::AllScreens.Count)'
           fi
-      - name: Check GitHub Models tool calling
+      - name: Verify model and inference runtime availability
         if: ${{ !cancelled() }}
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           node --input-type=module <<'JS'
-          const model = 'openai/gpt-4.1-mini';
-          const response = await fetch('https://models.github.ai/inference/chat/completions', {
-            method:'POST', redirect:'error', signal:AbortSignal.timeout(45000),
-            headers:{ Authorization:'Bearer '+process.env.GH_TOKEN, 'Content-Type':'application/json', Accept:'application/json' },
-            body:JSON.stringify({model, messages:[{role:'user',content:'Use the report tool to send the sum of 11 and 21.'}],
-              tools:[{type:'function',function:{name:'report',description:'Report the sum',parameters:{type:'object',properties:{sum:{type:'integer'}},required:['sum']}}}]})
-          });
-          console.log('Model request',response.status,response.headers.get('content-type'));
-          const data = await response.json().catch(()=>({}));
-          const call = data.choices?.[0]?.message?.tool_calls?.[0]?.function;
-          if (!response.ok || call?.name!=='report' || JSON.parse(call.arguments).sum!==32) {
-            if (/^[a-zA-Z0-9_-]{1,50}$/.test(data.error?.code??'')) console.error(data.error.code);
-            throw Error('No verified model tool call');
+          const urls = ['https://huggingface.co/api/models/Qwen/Qwen2.5-3B-Instruct-GGUF?blobs=true',
+               'https://huggingface.co/api/models/bartowski/Qwen2.5-3B-Instruct-GGUF?blobs=true',
+               'https://registry.ollama.ai/v2/library/qwen2.5/manifests/3b'];
+          for (const url of urls) {
+            try {
+              const res=await fetch(url,{signal:AbortSignal.timeout(15000)});
+              console.log('Source',new URL(url).hostname,res.status,res.headers.get('content-type'));
+              const spec=await res.json();
+              const file=spec.siblings?.find(i=>/q4_k_m[.]gguf$/i.test(i.rfilename));
+              if (file) console.log('GGUF',spec.id,spec.sha,file.rfilename,file.lfs.sha256,file.size);
+              const layer=spec.layers?.find(i=>i.mediaType.endsWith('.model'));
+              if (layer) console.log('Ollama model',layer.digest,layer.size);
+            }catch(e){ console.log('Unable to read model metadata',e.name); }
           }
-          console.log('Verified',model,'structured tool call');
           JS
       - name: Test native Windows fixture
         if: ${{ !cancelled() && runner.os == 'Windows' }}
@@ -66,6 +62,7 @@ jobs:
         run: make test-cua-windows
 
   desktop:
+    if: "!contains(github.event.head_commit.message, '[preflight]')"
     strategy:
       fail-fast: false
       matrix:

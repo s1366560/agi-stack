@@ -317,11 +317,13 @@ private final class BackgroundProbe: NSObject, NSTextViewDelegate {
   }
 }
 
-let app = NSApplication.shared
-app.setActivationPolicy(.regular)
-private let probe = BackgroundProbe(output: URL(fileURLWithPath: CommandLine.arguments[1]))
-probe.sample()
-let timer = Timer(timeInterval: 0.025, target: probe, selector: #selector(BackgroundProbe.tick(_:)),
-  userInfo: nil, repeats: true)
-RunLoop.main.add(timer, forMode: .common)
-app.run()
+MainActor.assumeIsolated {
+  let app = NSApplication.shared
+  app.setActivationPolicy(.regular)
+  let probe = BackgroundProbe(output: URL(fileURLWithPath: CommandLine.arguments[1]))
+  probe.sample()
+  let timer = Timer(timeInterval: 0.025, target: probe, selector: #selector(BackgroundProbe.tick(_:)),
+    userInfo: nil, repeats: true)
+  RunLoop.main.add(timer, forMode: .common)
+  app.run()
+}

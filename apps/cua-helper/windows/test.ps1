@@ -14,7 +14,20 @@ function Start-FixtureProcess([string]$Path, [string]$Arguments) {
     $config.RedirectStandardInput = $true
     $config.RedirectStandardOutput = $true
     $config.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    return [System.Diagnostics.Process]::Start($config)
+    # .NET Framework Process creates an auto-flushed StreamWriter before
+    # BaseStream is available. Keep its BOM out of the binary frame header.
+    $old = [Console]::InputEncoding
+    $utf8 = [System.Text.UTF8Encoding]::new($false)
+    if ($config.PSObject.Properties['StandardInputEncoding']) {
+        $config.StandardInputEncoding = $utf8
+        return [System.Diagnostics.Process]::Start($config)
+    }
+    try {
+        if ($old.GetPreamble().Length -gt 0) { [Console]::InputEncoding = $utf8 }
+        return [System.Diagnostics.Process]::Start($config)
+    } finally {
+        if ($old.GetPreamble().Length -gt 0) { [Console]::InputEncoding = $old }
+    }
 }
 
 function Read-FixtureLine {
@@ -30,20 +43,29 @@ function Send-CuaFixture([string]$Method, [hashtable]$Fields = @{}) {
     $req = @{ jsonrpc = '2.0'; id = $script:next; method = $Method; params = $params }
     $bytes = [System.Text.Encoding]::UTF8.GetBytes(($req | ConvertTo-Json -Depth 12 -Compress))
     $writer.Write([int]$bytes.Length)
-    $writer.Write($bytes)
+    $writer.Write([byte[]]$bytes, 0, [int]$bytes.Length)
     $writer.Flush()
     return $script:next
 }
 
 function Read-CuaFixture([int]$Id, [string]$Method, [string]$ExpectedError = '') {
-    $length = $reader.ReadInt32()
-    if ($length -lt 1 -or $length -gt 8388608) { throw 'Unexpected frame size.' }
-    $text = [System.Text.Encoding]::UTF8.GetString($reader.ReadBytes($length))
+    try {
+        $length = $reader.ReadInt32()
+        if ($length -lt 1 -or $length -gt 8388608) { throw 'Unexpected frame size.' }
+        $bytes = $reader.ReadBytes($length)
+        if ($bytes.Length -ne $length) { throw 'Incomplete frame.' }
+    } catch {
+        $exitCode = if ($proc.WaitForExit(1500)) { $proc.ExitCode } else { 'running' }
+        throw "CUA helper response interrupted at request $Id ($Method), process exit $exitCode"
+    }
+    $text = [System.Text.Encoding]::UTF8.GetString($bytes)
     if ($text.Contains('synthetic-sentinel')) { throw 'Password field was exposed.' }
     $reply = $text | ConvertFrom-Json
     if ($reply.id -ne $Id -or $reply.jsonrpc -ne '2.0') { throw 'Unexpected response.' }
     if ($ExpectedError) {
-        if ($reply.error.data.kind -ne $ExpectedError) { throw "Expected $ExpectedError from $Method" }
+        if ($reply.error.data.kind -ne $ExpectedError) {
+            throw "Expected $ExpectedError from $Method, received $($reply.error.data.kind)"
+        }
         return
     }
     if ($reply.error) { throw "Unexpected error from $Method ($($reply.error.data.kind))" }
