@@ -122,7 +122,8 @@ impl HostKernel {
             active_sandbox_provider: Default::default(),
             settings_default_overlays: Arc::new(RwLock::new(BTreeMap::new())),
             host_capabilities: Arc::new(RwLock::new(BTreeSet::from([
-                "execution:process".to_owned()
+                "activation:on_tool".to_owned(),
+                "execution:process".to_owned(),
             ]))),
             verified_package_contracts: Arc::new(RwLock::new(BTreeMap::new())),
         }

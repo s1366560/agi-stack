@@ -486,6 +486,9 @@ mod tests {
         assert!(exported
             .capabilities
             .contains(&CAP_EXECUTION_PROCESS.to_owned()));
+        assert!(exported
+            .capabilities
+            .contains(&"activation:on_tool".to_owned()));
         assert_eq!(exported.host_binary_sha256.len(), 64);
         assert_eq!(exported.host_binary_size, 28);
         assert_eq!(
