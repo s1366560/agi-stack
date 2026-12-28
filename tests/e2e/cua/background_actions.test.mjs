@@ -71,6 +71,7 @@ test('model can only report after a new receipt is visible', () => {
   const request = (tree) => modelRequest(tree, 'verify').grammar;
   assert.doesNotMatch(request('No read-back yet'), /report/);
   assert.match(request('Result: OK-1bb23cd4'), /report/);
+  assert.doesNotMatch(request('Result: OK-1bb23cd4'), /observe|1bb23cd4/);
   assert.match(request('No read-back yet'), /observe/);
 });
 

@@ -2,6 +2,7 @@
 // diagnostic only and does not count as a Desktop round.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { generateTasks } from './background_actions.mjs';
 import { startModel } from './background_model.mjs';
@@ -23,8 +24,11 @@ test(
       if (!ok) errors.push(task.kind);
       console.log('Command', task.kind, ok ? 'pass' : 'fail', JSON.stringify(decision), durationMs + 'ms');
     }
-    const { decision } = await infer(url, 'Result OK-31fa29c7', 'verify');
-    assert.deepEqual(decision, { action: 'report', receipt: 'OK-31fa29c7' });
+    for(let i=0;i<3;i++) {
+      const receipt='OK-'+randomBytes(4).toString('hex');
+      const { decision } = await infer(url, 'Window CUA Background\nLabel Result '+receipt, 'verify');
+      assert.deepEqual(decision, { action: 'report', receipt });
+    }
     assert.deepEqual(errors, []);
   },
 );

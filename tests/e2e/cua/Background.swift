@@ -42,6 +42,7 @@ private struct Report: Encodable, Equatable {
   let interference: Bool
   let foreground: pid_t
   let pointerX, pointerY: CGFloat
+  let eventTrace: [String]
 }
 
 @MainActor
@@ -104,6 +105,7 @@ private final class BackgroundProbe: NSObject, NSTextViewDelegate {
   private var dragged = false
   private var secondClick = false
   private var monitor: Any?
+  private var eventTrace: [String] = []
 
   init(output: URL) {
     self.output = output
@@ -139,10 +141,12 @@ private final class BackgroundProbe: NSObject, NSTextViewDelegate {
     _ = window.makeFirstResponder(editor)
 
     let tracked: NSEvent.EventTypeMask = [
-      .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .keyDown, .keyUp,
+      .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp, .otherMouseUp,
+      .scrollWheel, .keyDown, .keyUp,
     ]
     monitor = NSEvent.addLocalMonitorForEvents(matching: tracked) { [weak self] event in
       guard let self, let task = self.task else { return event }
+      self.trace("app", event)
       if event.type == .keyDown || event.type == .keyUp {
         // Printable input must reach the real editor before it counts.
         if task.kind == .text && ![96, 97, 98, 100].contains(event.keyCode) { return event }
@@ -160,6 +164,21 @@ private final class BackgroundProbe: NSObject, NSTextViewDelegate {
     }
   }
 
+  // Distinguish application delivery from native NSView hit testing. Keep
+  // only local event types and points, never characters or unrelated windows.
+  private func trace(_ recipient: String, _ event: NSEvent) {
+    if eventTrace.count >= 24 { return }
+    var entry = "\(recipient) \(event.type.rawValue)"
+    if event.window === window {
+      if event.type != .keyDown && event.type != .keyUp {
+        entry += " \(event.locationInWindow.x),\(event.locationInWindow.y)"
+      }
+    } else {
+      entry += " no target window"
+    }
+    eventTrace.append(entry)
+  }
+
   private func loadTask() {
     guard let data = try? Data(contentsOf: input), data != lastTask,
       let next = try? JSONDecoder().decode(Question.self, from: data),
@@ -167,6 +186,7 @@ private final class BackgroundProbe: NSObject, NSTextViewDelegate {
     else { return }
     lastTask = data
     task = nil
+    eventTrace.removeAll()
     actions = 0
     rejected = false
     completed = false
@@ -219,6 +239,7 @@ private final class BackgroundProbe: NSObject, NSTextViewDelegate {
 
   private func pointer(_ event: NSEvent) {
     guard let task else { return }
+    trace("canvas", event)
     if !event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty {
       reject()
     }
@@ -308,7 +329,7 @@ private final class BackgroundProbe: NSObject, NSTextViewDelegate {
     let report = Report(
       pid: getpid(), round: task?.round ?? 0, success: success,
       receipt: receipt.stringValue, actions: actions, interference: interference,
-      foreground: pid, pointerX: point.x, pointerY: point.y)
+      foreground: pid, pointerX: point.x, pointerY: point.y, eventTrace: eventTrace)
     guard lastReport != report else { return }
     do {
       try JSONEncoder().encode(report).write(to: output, options: .atomic)

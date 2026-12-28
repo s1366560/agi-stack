@@ -142,7 +142,7 @@ export function modelRequest(tree, phase) {
   };
   const visible = /\bOK-[a-f0-9]{8}\b/.test(tree);
   const allowed =
-    phase === 'act' ? kinds : phase === 'verify' && visible ? ['report', 'observe'] : ['observe'];
+    phase === 'act' ? kinds : phase === 'verify' && visible ? ['report'] : ['observe'];
   const grammar = [
     'root ::= ' + [...allowed, 'stop'].map(value).join(' | '),
     'coord ::= [1-9] digit digit | [1-9] digit | digit',
@@ -165,8 +165,9 @@ export function modelRequest(tree, phase) {
       'Type exact text 窗-0123 => {"action":"text","code":"窗-0123"}',
       'New task in the native window:',
     ].join('\n'),
-    verify:
-      'Report the exact OK- receipt from the accessibility tree. Observe again only if no receipt is visible.',
+    verify: visible
+      ? 'Copy the exact result code from the window below as {"action":"report","receipt":"OK-xxxxxxxx"}. Preserve every character.'
+      : 'Observe the authorized window to read the result after input.',
   }[phase];
   return {
     model: 'cua-local',
