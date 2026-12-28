@@ -322,16 +322,14 @@ export function reconcileDisplayTimelineTurns(
       }
       const candidateCard = cardsByKey.get(`${tool.turn}:${tool.step}:${tool.callId}`);
       const snapCard = candidateCard && candidateCard.name === tool.name ? candidateCard : undefined;
-      // 1. Explicit matching snapshot tool_card proof takes precedence over turn-level fallback.
-      if (snapCard?.status === 'succeeded') {
+      // 1. Explicit non-error snapshot tool_card proof takes precedence over turn-level fallback.
+      // Never treat `status === 'failed' || is_error` on a snapshot card as real failure proof here:
+      // `crates/core/src/agent/projections/builtin.rs` sets `Failed`/`is_error: true` for
+      // `AWAITING_HUMAN` and `APPROVAL_REQUIRED` pause results without an error code and retains
+      // those cards across turns.
+      if (snapCard?.status === 'succeeded' && !snapCard.is_error) {
         groupChanged = true;
         const updated: TimelineToolItem = { ...tool, status: 'succeeded', isError: false, card: snapCard };
-        updatedByOriginal.set(tool, updated);
-        return updated;
-      }
-      if (snapCard?.status === 'failed' || snapCard?.is_error) {
-        groupChanged = true;
-        const updated: TimelineToolItem = { ...tool, status: 'failed', isError: true, card: snapCard };
         updatedByOriginal.set(tool, updated);
         return updated;
       }

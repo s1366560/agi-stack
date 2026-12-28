@@ -705,5 +705,56 @@ describe('ask_user pure-display state convergence (PR-A isolated scope)', () => 
       result.current.dismissReceiptNotice(null as unknown as undefined);
     });
     expect(result.current.receiptNotices).toEqual([]);
+
+    // Codex P2 5070563623: builtin.rs projects AWAITING_HUMAN/APPROVAL_REQUIRED pause tool_result
+    // into snapshot.tool_cards as { status: 'failed', is_error: true } and retains it across turns.
+    // Receiving a completed Turn-2 snapshot (or aborted/completed Turn-1 snapshot) before continuation
+    // events MUST NOT mis-display the answered/paused Turn-1 question as failed.
+    const askPauseEvents: SessionEventDto[] = [
+      { seq: 0, timestamp_ms: 10, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+      { seq: 1, timestamp_ms: 11, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'ask-pause-1', name: 'ask_user', raw_arguments: '{}' } } },
+      {
+        seq: 2, timestamp_ms: 12, event_type: 'tool_result', text: null,
+        payload: { type: 'tool_result', data: { turn: 1, step: 1, call_id: 'ask-pause-1', is_error: true, content: [], error: { name: 'ask_user', code: 'AWAITING_HUMAN', reason: 'Awaiting human' } } },
+      },
+      { seq: 3, timestamp_ms: 13, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'awaiting_human' } } },
+    ];
+    const retainedPauseCard = {
+      call_id: 'ask-pause-1',
+      name: 'ask_user',
+      turn: 1,
+      step: 1,
+      status: 'failed',
+      is_error: true,
+      view: null,
+    };
+    const askPauseTurns = assembleTimeline(askPauseEvents);
+
+    // 1. Turn-2 completed snapshot arrives before Turn-2 events: Turn-1 ask_user settles neutrally to 'stopped', NOT 'failed'.
+    const turn2CompletedWithPauseCard = makeSnapshot({
+      event_count: 8,
+      current_turn: 2,
+      pending_hitl_calls: [],
+      last_turn_end_reason: 'completed',
+      tool_cards: [retainedPauseCard],
+    });
+    const turn2Reconciled = reconcileDisplayTimelineTurns(askPauseTurns, turn2CompletedWithPauseCard, askPauseEvents, false, false);
+    expect(turn2Reconciled[0].status).toBe('stopped');
+    const turn2Pg = turn2Reconciled[0].items.find((it) => it.kind === 'process_group');
+    expect(turn2Pg && turn2Pg.kind === 'process_group' ? turn2Pg.tools[0].status : '').toBe('stopped');
+    expect(turn2Pg && turn2Pg.kind === 'process_group' ? turn2Pg.tools[0].isError : true).toBe(false);
+
+    // 2. Same-turn completed snapshot with retained pause card MUST NOT display failed or forge succeeded.
+    const sameTurnCompletedWithPauseCard = makeSnapshot({
+      event_count: 6,
+      current_turn: 1,
+      pending_hitl_calls: [],
+      last_turn_end_reason: 'completed',
+      tool_cards: [retainedPauseCard],
+    });
+    const sameTurnReconciled = reconcileDisplayTimelineTurns(askPauseTurns, sameTurnCompletedWithPauseCard, askPauseEvents, false, false);
+    const sameTurnPg = sameTurnReconciled[0].items.find((it) => it.kind === 'process_group');
+    expect(sameTurnPg && sameTurnPg.kind === 'process_group' ? sameTurnPg.tools[0].status : '').toBe('awaiting_human');
+    expect(sameTurnPg && sameTurnPg.kind === 'process_group' ? sameTurnPg.tools[0].isError : true).toBe(false);
   });
 });

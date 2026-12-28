@@ -235,6 +235,49 @@ describe('ChatWorkbench pure-display convergence and UNKNOWN/sibling DOM zero-re
     expect(screen.queryByRole('textbox', { name: 'Message' })).not.toBeInTheDocument();
     unmountGap();
 
+    // Codex P2 5070563623: Turn-2 completed snapshot arriving before Turn-2 events while retaining Turn-1's
+    // AWAITING_HUMAN pause tool_card (status='failed', is_error=true from builtin.rs) MUST settle neutrally
+    // and unlock composer without displaying a failed error indicator.
+    const sidPauseCard = 'sess-dom-m13-hitl-pause-card';
+    act(() => {
+      const s = useSessionStore.getState();
+      s.setActiveSession(sidPauseCard);
+      s.hydrateSession(
+        sidPauseCard,
+        [
+          { seq: 0, timestamp_ms: 100, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
+          { seq: 1, timestamp_ms: 110, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'ask-dom-p2', name: 'ask_user', raw_arguments: '{}' } } },
+          {
+            seq: 2, timestamp_ms: 115, event_type: 'tool_result', text: null,
+            payload: { type: 'tool_result', data: { turn: 1, step: 1, call_id: 'ask-dom-p2', is_error: true, content: [], error: { name: 'ask_user', code: 'AWAITING_HUMAN', reason: 'Awaiting human' } } },
+          },
+          { seq: 3, timestamp_ms: 120, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'awaiting_human' } } },
+        ],
+        makeSnapshot(sidPauseCard, {
+          event_count: 8,
+          current_turn: 2,
+          pending_hitl_calls: [],
+          last_turn_end_reason: 'completed',
+          tool_cards: [
+            { call_id: 'ask-dom-p2', name: 'ask_user', turn: 1, step: 1, status: 'failed', is_error: true, view: null },
+          ],
+        }),
+      );
+      s.setApprovals(sidPauseCard, []);
+    });
+    const { unmount: unmountPause } = render(
+      <ChatWorkbench onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} onFork={vi.fn()} />,
+    );
+    expect(screen.getByRole('textbox', { name: 'Message' })).toBeInTheDocument();
+    const turnEl = screen.getByTestId('timeline-turn-1');
+    const processToggle = turnEl.querySelector('.disclosure-header[role="button"]');
+    expect(processToggle).not.toBeNull();
+    fireEvent.click(processToggle!);
+    const toolRow = screen.getByTestId('timeline-tool-ask-dom-p2');
+    expect(toolRow).not.toHaveClass('failed');
+    expect(toolRow).not.toHaveClass('awaiting');
+    unmountPause();
+
     // M14: Active Turn-2 stream frame over stale Turn-1 awaiting_human snapshot displays running status cleanly.
     const sidStream = 'sess-dom-m14-stream';
     act(() => {
