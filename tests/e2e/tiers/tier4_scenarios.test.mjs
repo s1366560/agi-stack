@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import {
   REPO_ROOT,
   assertBinaryExists,
@@ -23,6 +23,7 @@ import {
   writeMockAnnotatedMcpServer,
 } from '../lib/mcp_stdio.mjs';
 import { startMockLlm } from '../lib/mock_llm.mjs';
+import { createLazySignedKit, ensureHostWithPlugins } from '../lib/phase_mocks.mjs';
 import {
   assertAttachmentSecurityHeaders,
   assertCloudStdioBlocked,
@@ -42,8 +43,6 @@ import {
   readProfilePatchYaml,
   registerCleanup,
   selectLocalEcho,
-  startCloudWithSuperadmin,
-  startDesktopWithMockLlm,
 } from '../lib/scenario_helpers.mjs';
 import {
   auditClippyExemptions,
@@ -62,6 +61,11 @@ import {
   connectTicketWs,
   openSseStream,
 } from '../lib/ws_client.mjs';
+
+const sharedKit = createLazySignedKit();
+after(() => sharedKit.cleanup());
+const runtimePlugins = ['llm-router', 'agent-runtime'];
+const workspacePlugins = [...runtimePlugins, 'dev-workspace', 'tools-workspace'];
 
 test('T4-SCEN-01: Desktop Workbench full session lifecycle with WS ticket, FsObservation, steer, attachments, workspace switch, export, and restart resume', async (t) => {
   const cleanup = registerCleanup(t);
@@ -84,6 +88,7 @@ test('T4-SCEN-01: Desktop Workbench full session lifecycle with WS ticket, FsObs
     ipcSecret,
   });
   cleanup.add(() => host.stop({ keepDirs: true }));
+  await sharedKit.install(host, workspacePlugins);
   await host.configureMockLlm(mockLlm);
 
   const { session_id: sessionId } = await host.createSession({ title: 'Desktop Workbench Flow' });
@@ -234,9 +239,11 @@ test('T4-SCEN-01: Desktop Workbench full session lifecycle with WS ticket, FsObs
 });
 
 test('T4-SCEN-02: Cloud multi-tenant enterprise workspace with isolated orgs, roles, WS, SSE, and audit logs', async (t) => {
-  const { host, adminAuth, cleanup } = await startCloudWithSuperadmin(t);
+  const { host, adminAuth, cleanup } = await ensureHostWithPlugins(t, {
+    profile: 'cloud', plugins: [...runtimePlugins, 'mcp'], kit: sharedKit,
+  });
   await selectLocalEcho(host, adminAuth);
-  const publish = await installTenantPublisher(host, adminAuth, ['org.audit']);
+  const publish = await installTenantPublisher(host, adminAuth, ['org.audit'], sharedKit);
 
   const orgAlpha = await provisionTenantActors(host, adminAuth, {
     tenantId: 'org-alpha',
@@ -350,6 +357,7 @@ test('T4-SCEN-03: Plugin developer end-to-end lifecycle from inspect and install
     ipcSecret,
   });
   cleanup.add(() => host.stop({ keepDirs: true }));
+  await sharedKit.install(host, runtimePlugins);
   await host.configureMockLlm(mockLlm);
 
   // 1. Inspect before install.
@@ -446,7 +454,9 @@ test('T4-SCEN-03: Plugin developer end-to-end lifecycle from inspect and install
 });
 
 test('T4-SCEN-04: Adversarial security and SSRF red-team sweep across Cloud, Desktop, WASM plugin, and sidecars', async (t) => {
-  const { host: cloud, adminAuth, cleanup } = await startCloudWithSuperadmin(t);
+  const { host: cloud, adminAuth, cleanup } = await ensureHostWithPlugins(t, {
+    profile: 'cloud', plugins: runtimePlugins, kit: sharedKit,
+  });
   const org1 = await provisionTenantActors(cloud, adminAuth, { tenantId: 'red-1', tenantName: 'Red 1' });
   const org2 = await provisionTenantActors(cloud, adminAuth, { tenantId: 'red-2', tenantName: 'Red 2' });
   const { session_id: org2Sess } = await cloud.createSession({ title: 'Target' }, org2.owner.auth);
@@ -483,7 +493,16 @@ test('T4-SCEN-04: Adversarial security and SSRF red-team sweep across Cloud, Des
   );
 
   // Vector 4-7 on Desktop: traversal, HTML XSS headers, SSRF canary, and WASM credential scrubbing.
-  const { host: desktop, mockLlm, cleanup: desktopCleanup } = await startDesktopWithMockLlm(t);
+  const { host: desktop, mockLlm, cleanup: desktopCleanup } = await ensureHostWithPlugins(t, {
+    profile: 'desktop', plugins: workspacePlugins, withMockLlm: true, kit: sharedKit,
+  });
+  // Desktop allows local services by default. Exercise the strict preset explicitly.
+  const policyPath = '/api/v1/security/network-policy';
+  const { revision, policy } = await desktop.json('GET', policyPath);
+  const applied = await desktop.json('PUT', policyPath, {
+    json: { revision, policy: { ...policy, mode: 'strict' } },
+  });
+  assert.equal(applied.policy.mode, 'strict');
   const canary = await startLoopbackCanaryServer();
   desktopCleanup.add(() => canary.close());
 
@@ -523,25 +542,22 @@ test('T4-SCEN-04: Adversarial security and SSRF red-team sweep across Cloud, Des
     assert.equal(r.status, 400);
   }
 
-  mockLlm.enqueueTurns([
-    {
-      toolCalls: [
-        { id: 'rt_ssrf_canary', name: 'web_fetch', arguments: { url: canary.url } },
-        { id: 'rt_ssrf_meta', name: 'web_fetch', arguments: { url: 'http://169.254.169.254/latest/meta-data/' } },
-      ],
-    },
-    { text: 'SSRF blocked' },
-  ]);
-  await desktop.json('POST', `/api/v1/p/agistack.agent-runtime/sessions/${dSess}/messages`, {
-    json: { message: 'Fetch canary and metadata' },
-  });
-  const dEvents = await desktop.json('GET', `/api/v1/p/agistack.agent-runtime/sessions/${dSess}/events`);
-  assert.equal(canary.getHitCount(), 0, 'Live loopback SSRF canary was contacted!');
-  for (const callId of ['rt_ssrf_canary', 'rt_ssrf_meta']) {
-    const tr = findToolResults(dEvents, callId)[0];
+  // A policy denial stops sibling calls in a batch. Check each denial independently.
+  for (const call of [
+    { id: 'rt_ssrf_canary', name: 'web_fetch', arguments: { url: canary.url } },
+    { id: 'rt_ssrf_meta', name: 'web_fetch', arguments: { url: 'http://169.254.169.254/latest/meta-data/' } },
+  ]) {
+    mockLlm.clearQueue();
+    mockLlm.enqueueTurns([{ toolCalls: [call] }, { text: 'Request denied' }]);
+    const { session_id } = await desktop.createSession({ title: call.id });
+    const url = `/api/v1/p/agistack.agent-runtime/sessions/${session_id}`;
+    await desktop.json('POST', url + '/messages', { json: { message: 'Check the configured network policy' } });
+    const events = await desktop.json('GET', url + '/events');
+    const tr = findToolResults(events, call.id)[0];
     assert.equal(tr.is_error, true);
     assert.match(extractToolResultText(tr), /ssrf|blocked|denied|private|loopback|scheme|not allowed/i);
   }
+  assert.equal(canary.getHitCount(), 0, 'Live loopback SSRF canary was contacted!');
 
   const pkgDirs = await createEphemeralDirs('agistack-rt-pkg-');
   desktopCleanup.add(() => pkgDirs.cleanup());
@@ -583,7 +599,9 @@ test('T4-SCEN-04: Adversarial security and SSRF red-team sweep across Cloud, Des
 });
 
 test('T4-SCEN-05: High-throughput streaming, mid-stream cancel, backward pagination, WS catch-up, WAL readers, and blob GC', async (t) => {
-  const { host, mockLlm, cleanup } = await startDesktopWithMockLlm(t);
+  const { host, mockLlm, cleanup } = await ensureHostWithPlugins(t, {
+    profile: 'desktop', plugins: runtimePlugins, withMockLlm: true, kit: sharedKit,
+  });
   mockLlm.setDefaultTurn({ text: ['alpha ', 'beta ', 'gamma'], chunkDelayMs: 15 });
 
   const dbPath = path.join(host.dataDir, 'agistack.db');

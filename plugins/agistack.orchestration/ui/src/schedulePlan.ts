@@ -1,4 +1,5 @@
 import type { ScheduleTiming } from '@agistack/orchestration-contracts/generated/ScheduleTiming';
+import type { OrchestrationTranslator } from './locale';
 
 type Kind = ScheduleTiming['kind'];
 export type Form = {
@@ -78,14 +79,13 @@ export function timing({kind,specValue}:Form):ScheduleTiming | null {
   return ['daily','weekly','monthly'].includes(frequency) ? {kind,frequency,time} : null;
 }
 
-export function timeError(kind:Kind,zh:boolean) {
+export function timeError(kind:Kind,tr:OrchestrationTranslator) {
   if(kind==='after' || kind==='every') {
     const minimum=kind==='after'?1:60;
-    return zh ? '请输入 '+minimum+' 至 4294967295 之间的整数秒。'
-      : 'Enter a whole number of seconds from '+minimum+' to 4294967295.';
+    return tr('orchestration.invalidSeconds', { minimum });
   }
-  if(kind==='weekly') return zh?'请至少选择一个有效的星期，并填写时间。':'Select a valid weekday and enter a time.';
-  if(kind==='cron') return zh?'需要五段 Cron 表达式。':'Enter a five-field cron expression.';
-  if(kind==='at') return zh?'请选择未来的日期和时间。':'Choose a future date and time.';
-  return zh?'请输入有效时间，如 09:00。':'Enter a valid time such as 09:00.';
+  if(kind==='weekly') return tr('orchestration.invalidWeekday');
+  if(kind==='cron') return tr('orchestration.invalidCron');
+  if(kind==='at') return tr('orchestration.futureDate');
+  return tr('orchestration.invalidTime');
 }

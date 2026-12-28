@@ -291,19 +291,18 @@ export function TeamBoardView({ sdk }: { sdk: PluginUiSdk }) {
   const state = useTeamStatus(sessionId);
   const blocked = !!state?.blocked;
   const zh = locale.startsWith('zh');
+  const tr = (key: TeamI18nKey) => translateTeam(key, locale);
   return (
     <div className="panel-stack">
       {state && (state.failures > 0 || state.unavailable) && (
         <div className="dag-toolbar">
           <span role="status">
             {state.unavailable
-              ? zh
-                ? '暂时无法检查子代理状态。'
-                : 'Could not check subagent status.'
-              : failureMessage(state.failures, zh)}
+              ? tr('team.statusUnavailable')
+              : failureMessage(state.failures, locale)}
           </span>
           <button className="btn sm" type="button" onClick={state.refresh}>
-            {zh ? '重新检查' : 'Check again'}
+            {tr('team.checkAgain')}
           </button>
         </div>
       )}

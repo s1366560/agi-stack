@@ -15,6 +15,24 @@ const hostRuntime = {
   setActiveScopeKey: vi.fn(),
 };
 
+it('translates approval steps and an existing history error without reloading on a locale change', async () => {
+  const fetch = vi.fn(async (path: string) => {
+    if (path.startsWith('/runs?')) throw Error('Unavailable');
+    return [{ id: 'wf', name: 'Workflow', step_count: 2, steps: [{ kind: 'agent_prompt' }, { kind: 'approval_gate' }] }];
+  });
+  const scope = createTestUiSdk('agistack.workflows', { fetch, scope: { sessionId: 's', locale: 'en' } });
+  render(<WorkflowProvider sdk={scope.sdk} hostRuntime={hostRuntime}><WorkflowPanel /></WorkflowProvider>);
+  expect(await screen.findByText('Approval at step 2. Rejection cannot undo earlier steps.')).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Load history' }));
+  expect(await screen.findByText('Could not load workflow run history.')).toBeVisible();
+  const requests = fetch.mock.calls.length;
+
+  await act(async () => scope.setScope({ locale: 'zh-CN' }));
+  expect(screen.getByText('第 2 步审批，拒绝不会撤销之前的操作')).toBeVisible();
+  expect(screen.getByText('无法加载工作流运行历史。')).toBeVisible();
+  expect(fetch).toHaveBeenCalledTimes(requests);
+});
+
 it('drops slow responses from the previous session and hides the form when disabled', async () => {
   let resolve!: (rows: unknown[]) => void;
   const fetch = vi.fn(async (path: string) =>

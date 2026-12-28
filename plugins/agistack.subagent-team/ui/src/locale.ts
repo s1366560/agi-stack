@@ -1,4 +1,14 @@
 export const en = {
+  'team.statusUnavailable': 'Could not check subagent status.',
+  'team.checkAgain': 'Check again',
+  'team.failureTitle': 'Subagent failure',
+  'team.viewTeam': 'View team',
+  'team.blockedTitle': 'Team tasks blocked',
+  'team.viewBlocked': 'View blocked tasks',
+  'team.blockedNoticeSingle': 'Check dependencies for {count} blocked task',
+  'team.failedSingle': '{failures} subagent failed. Check the execution record in this session.',
+  'team.blockedNoticeCount': 'Check dependencies for {count} blocked tasks',
+  'team.failedCount': '{failures} subagents failed. Check the execution record in this session.',
   'team.empty':
     'No Team DAG tasks in this session yet. Spawn subagents or call team task tools to coordinate parallel work.',
   'team.tasksCount': '{count} tasks',
@@ -36,6 +46,16 @@ export const en = {
 export type TeamI18nKey = keyof typeof en;
 
 export const zhCN: Record<TeamI18nKey, string> = {
+  'team.statusUnavailable': '暂时无法检查子代理状态。',
+  'team.checkAgain': '重新检查',
+  'team.failureTitle': '子代理执行失败',
+  'team.viewTeam': '查看团队',
+  'team.blockedTitle': '团队任务受阻',
+  'team.viewBlocked': '查看受阻任务',
+  'team.blockedNoticeSingle': '{count} 项任务需要检查依赖关系',
+  'team.failedSingle': '{failures} 个子代理执行失败，请在当前会话中检查执行记录。',
+  'team.blockedNoticeCount': '{count} 项任务需要检查依赖关系',
+  'team.failedCount': '{failures} 个子代理执行失败，请在当前会话中检查执行记录。',
   'team.empty':
     '当前会话暂无团队 DAG 任务。请派发子智能体或调用团队任务工具协同并行工作。',
   'team.tasksCount': '{count} 个任务',

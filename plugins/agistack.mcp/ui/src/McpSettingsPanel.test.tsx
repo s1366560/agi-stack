@@ -4,6 +4,8 @@ import type { DraftEdit, LocalRecovery } from '@agistack/plugin-ui-sdk';
 import { createTestUiSdk } from '@agistack/plugin-testkit/ui';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { McpSettingsPanel } from './McpSettingsPanel';
+import { ArgumentEditor } from './ArgumentEditor';
+import { lookupMcpMessage } from './locale';
 
 afterEach(cleanup);
 
@@ -211,6 +213,23 @@ it('only recovers the name and transport and never reconnects on reopen', async 
   fireEvent.click(screen.getByRole('button',{name:'Connect MCP'}));
   await act(async()=>complete({name:'另一个服务',tool_count:1}));
   expect(local.saved.draft).toBe('');
+});
+
+it('localizes argument positions and counts without changing the draft', () => {
+  const change = vi.fn();
+  const editor = (locale: string, rows: string[]) => (
+    <ArgumentEditor value={{ rows }} disabled={false} label="argv" change={change}
+      tr={(key, params) => lookupMcpMessage(locale, key, params)} />
+  );
+  const rows = ['input', '', ''];
+  const view = render(editor('zh-CN', rows));
+  expect(screen.getByLabelText('参数预览')).toHaveTextContent('3 个参数，第 2、3 项为空');
+  expect(screen.getByLabelText('删除参数 3')).toBeEnabled();
+  view.rerender(editor('en', rows));
+  expect(screen.getByLabelText('Argument preview')).toHaveTextContent('3 arguments · #2, #3 empty');
+  view.rerender(editor('en', ['input']));
+  expect(screen.getByLabelText('Argument preview')).toHaveTextContent(/^1 argument$/);
+  expect(change).not.toHaveBeenCalled();
 });
 
 it('previews argv boundaries without values, rejects invalid JSON and preserves literal rows', async () => {

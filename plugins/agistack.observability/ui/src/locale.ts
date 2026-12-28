@@ -1,4 +1,9 @@
 export const en = {
+  'obs.distillSkippedShort': 'Distillation skipped.',
+  'obs.distillUnconfirmed': 'Distillation could not be confirmed. Refresh and check memories and audit records before trying again.',
+  'obs.indexFailure': '{count} index update failed. ',
+  'obs.indexFailures': '{count} index updates failed. ',
+  'obs.distillSummary': 'Saved {memories} memories, upserted {edges} graph facts ({ms}ms)',
   'obs.auditLoading': 'Loading audit records for {kind}…',
   'obs.auditCount': '{kind} · {count} records',
   'obs.auditFilters': 'Filter audit records',
@@ -58,6 +63,11 @@ export const en = {
 } as const;
 
 export const zhCN: Record<keyof typeof en, string> = {
+  'obs.distillSkippedShort': '已跳过本次提炼。',
+  'obs.distillUnconfirmed': '未能确认提炼结果。请先刷新并核对记忆和审计记录。',
+  'obs.indexFailure': '{count} 项索引更新失败。',
+  'obs.indexFailures': '{count} 项索引更新失败。',
+  'obs.distillSummary': '已保存 {memories} 条记忆，更新 {edges} 条图谱关系（{ms} 毫秒）。',
   'obs.auditLoading': '正在读取审计记录 · {kind}…',
   'obs.auditCount': '{kind} · {count} 条记录',
   'obs.auditFilters': '筛选审计记录',

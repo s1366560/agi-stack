@@ -30,7 +30,7 @@ type Owner = {
 };
 const Context = createContext<{
   owner: Owner;
-  zh: boolean;
+  locale: string;
   text: typeof messages.en;
   issue?: Issue;
   skillsRevision: number;
@@ -110,5 +110,5 @@ export function SkillsProvider({ sdk, children }: ClientPluginProviderProps) {
       } },
     });
   }, [sdk, owner, issue, text]);
-  return <Context.Provider value={{owner, zh, text, issue, skillsRevision, report}}>{children}</Context.Provider>;
+  return <Context.Provider value={{owner, locale, text, issue, skillsRevision, report}}>{children}</Context.Provider>;
 }

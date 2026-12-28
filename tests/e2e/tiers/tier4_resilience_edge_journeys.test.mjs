@@ -17,6 +17,7 @@ import {
   registerCleanup, selectLocalEcho, waitForPendingApproval,
 } from '../lib/scenario_helpers.mjs';
 import { connectRawWsExpectRejection, connectTicketWs, openSseStream } from '../lib/ws_client.mjs';
+import { configureCloudSandboxTurns } from './cloud_sandbox_fixtures.mjs';
 
 const sharedKit = createLazySignedKit();
 after(() => sharedKit.cleanup());
@@ -79,10 +80,10 @@ test('T4-PJOURNEY-01: Multi-tenant Cloud security, lease reclaim, CubeSandbox to
   const cloudSecretKey = randomSecret(32);
   const allowedOrigin = 'https://ops.agistack.example';
 
-  // Step 1: Boot hardened Cloud host (never withMockLlm on Cloud; use local/echo for Cloud turns)
+  // Step 1: Boot with strict Cloud egress and use local/echo until loopback is authorized.
   const { host, adminAuth, adminLogin, adminEmail, adminPassword } = await ensureHostWithPlugins(t, {
     profile: 'cloud',
-    plugins: ['llm-router', 'agent-runtime', 'tools-workspace', 'mcp', 'rightbar', 'memory-graph', 'cloud-sandbox'],
+    plugins: ['llm-router', 'agent-runtime', 'tools-workspace', 'memory-graph', 'cloud-sandbox'],
     withMockLlm: false, dataDir: cloudDirs.dataDir, workspaceDir: cloudDirs.workspaceDir,
     env: { AGISTACK_CORS_ORIGINS: allowedOrigin }, hostOpts: { secretKey: cloudSecretKey }, kit: sharedKit, cleanup,
   });
@@ -158,11 +159,11 @@ test('T4-PJOURNEY-01: Multi-tenant Cloud security, lease reclaim, CubeSandbox to
 
   // Step 3: UI lease reclaim RBAC, >100 task queue drain & zero-privilege plugin lifecycle
   const asm = await host.json('GET', '/api/v1/ui/assembly', { auth: orgA.member.auth });
-  const target = (asm.views || []).find((v) => v.module_url) || (asm.slots || []).find((s) => s.module_url);
-  assert.ok(target, 'Expected leasable UI target');
+  const target = asm.views.find((v) => v.full_view_id === 'agistack.agent-runtime:chat');
+  assert.ok(target?.module_url, 'Expected a leasable chat view');
   await host.json('POST', '/api/v1/ui/leases', {
     auth: orgA.member.auth,
-    json: { plugin_id: target.plugin_id, scope: target.full_view_id ? `view:${target.full_view_id}` : `slot:${target.slot}:${target.id}`, entry: target.module_url },
+    json: { plugin_id: target.plugin_id, scope: `view:${target.full_view_id}`, entry: target.module_url },
   });
   assert.equal((await host.request('POST', '/api/v1/ui/leases/reclaim', { auth: orgA.member.auth, json: { idle_ms: 0 } })).status, 403);
   assert.equal((await host.json('POST', '/api/v1/ui/leases/reclaim', { auth: adminAuth, json: { idle_ms: 0 } })).remaining, 0);
@@ -171,8 +172,12 @@ test('T4-PJOURNEY-01: Multi-tenant Cloud security, lease reclaim, CubeSandbox to
   for (let i = 0; i < 102; i += 1) {
     qTasks.push((await host.json('POST', '/api/v1/plugins/install', { auth: adminAuth, json: { spec: path.join(cloudDirs.rootDir, `missing-j01-${i}.agipkg`), accept_risk: false } })).id);
   }
-  assert.equal((await host.pollPluginTask(qTasks.at(-1), { auth: adminAuth, timeoutMs: 30_000 })).status, 'failed');
-  assert.ok((await host.json('GET', '/api/v1/plugins/tasks', { auth: adminAuth })).length <= 100);
+  const lastTask = await host.pollPluginTask(qTasks.at(-1), { auth: adminAuth, timeoutMs: 30_000 });
+  assert.equal(lastTask.status, 'failed');
+  assert.match(lastTask.error, /expected a local directory or archive/);
+  const history = await host.json('GET', '/api/v1/plugins/tasks', { auth: adminAuth });
+  assert.deepEqual(history.map(task => task.id), qTasks.slice(-100).reverse());
+  assert.ok(history.every(task => task.status === 'failed'));
 
   const p4 = auditPhase4ManifestAndRouting(REPO_ROOT);
   assert.equal(p4.ok, true, `Phase 4 audit failed:\n${p4.failures.join('\n')}`);
@@ -260,10 +265,10 @@ test('T4-PJOURNEY-01: Multi-tenant Cloud security, lease reclaim, CubeSandbox to
     auth: adminAuth,
     json: { active_provider: 'cubesandbox', cubesandbox_api_url: cubeMock.url, cubesandbox_proxy_node_ip: cubeMock.proxyNodeIp, cubesandbox_proxy_port: cubeMock.proxyPort, idle_timeout_secs: 360 },
   })).ok, true);
-  assert.equal((await host.json('POST', `${SBX}/test`, { auth: adminAuth, json: {} })).healthy, false);
+  assert.equal((await host.json('POST', `${SBX}/test`, { auth: adminAuth })).healthy, false);
   assert.equal(cubeMock.requests.length, 0);
   await allowLoopbackNetworkPolicy(host, adminAuth);
-  assert.equal((await host.json('POST', `${SBX}/test`, { auth: adminAuth, json: {} })).healthy, true);
+  assert.equal((await host.json('POST', `${SBX}/test`, { auth: adminAuth })).healthy, true);
 
   await host.stop({ keepDirs: true });
   const cloudRestarted = await startHost({
@@ -271,8 +276,12 @@ test('T4-PJOURNEY-01: Multi-tenant Cloud security, lease reclaim, CubeSandbox to
     secretKey: cloudSecretKey, bootstrapAdminEmail: adminEmail, bootstrapAdminPassword: adminPassword,
   });
   cleanup.add(() => cloudRestarted.stop({ keepDirs: true }));
-  const reLogin = await cloudRestarted.login({ email: adminEmail, password: adminPassword });
+  // The admin joined a second tenant above. Reopen the original tenant explicitly.
+  const reLogin = await cloudRestarted.login({
+    email: adminEmail, password: adminPassword, tenant_id: adminLogin.tenant_id,
+  });
   assert.equal(reLogin.status, 200);
+  assert.equal(reLogin.json.tenant_id, adminLogin.tenant_id);
   const reAuth = { bearer: reLogin.json.token };
   const sbxPersisted = await cloudRestarted.json('GET', `${SBX}/status`, { auth: reAuth });
   assert.equal(sbxPersisted.cubesandbox_api_url, cubeMock.url);
@@ -280,7 +289,35 @@ test('T4-PJOURNEY-01: Multi-tenant Cloud security, lease reclaim, CubeSandbox to
   const consPersisted = ((await cloudRestarted.json('GET', '/api/v1/plugins', { auth: reAuth })).plugins || []).find((p) => p.id === cons.id);
   assert.ok(consPersisted && consPersisted.enabled === false, 'F4.3a: e2e.j01-cons must stay disabled after Cloud restart');
 
-  // Step 5: Desktop host with mockLlm: CubeSandbox pause/resume -> 503 Docker fallback -> toggle OFF sandbox-local F3.2e -> F4.2c interceptors
+  // 5.1 Exercise the restored provider and its pause/resume lifecycle on Cloud.
+  const cloudLlm = await configureCloudSandboxTurns(cloudRestarted, reAuth, cleanup);
+  const { session_id: sbxSid } = await cloudRestarted.createSession({ title: 'J01 Cube Healthy' }, reAuth);
+  cloudLlm.enqueueTurn({ toolCalls: [{ id: 'j01_cube_ok', name: 'bash', arguments: { command: 'echo healthy_cube' } }] });
+  cloudLlm.enqueueTurn({ text: 'Healthy cube turn finished.' });
+  await sendMsg(cloudRestarted, sbxSid, 'Run healthy cube bash', {}, reAuth);
+  const sbxList = await cloudRestarted.json('GET', `${SBX}/sandboxes`, { auth: reAuth });
+  const sbxId = sbxList.sandboxes?.[0]?.sandbox_id;
+  assert.ok(sbxId, `Expected active CubeSandbox lease in GET /sandboxes, got: ${JSON.stringify(sbxList)}`);
+  assert.equal((await cloudRestarted.json('POST', `${SBX}/sandboxes/${sbxId}/pause`, { auth: reAuth, json: {} })).state, 'paused');
+  assert.equal((await cloudRestarted.request('POST', `${SBX}/sandboxes/${sbxId}/resume`, { auth: reAuth, json: {} })).status, 200);
+  assert.equal((await cloudRestarted.json('GET', `${SBX}/status`, { auth: reAuth })).degraded, false);
+
+  // 5.2 CubeSandbox 503 Unavailable -> hardened Docker fallback, NEVER os_local
+  cubeMock.setMode('unavailable_503');
+  const sentinel503 = path.join(cloudDirs.workspaceDir, 'j01_no_local_503');
+  const { session_id: fbSid } = await cloudRestarted.createSession({ title: 'J01 Cube 503 Fallback' }, reAuth);
+  cloudLlm.enqueueTurn({ toolCalls: [{ id: 'j01_cube_503', name: 'bash', arguments: { command: `touch ${sentinel503} && echo fb` } }] });
+  cloudLlm.enqueueTurn({ text: '503 fallback turn finished.' });
+  await sendMsg(cloudRestarted, fbSid, 'Trigger 503 Docker fallback', {}, reAuth);
+  assert.equal(fs.existsSync(sentinel503), false, 'Decision #4: must NEVER fall back to os_local');
+  const fbSt = await cloudRestarted.json('GET', `${SBX}/status`, { auth: reAuth });
+  assert.equal(fbSt.active_provider, 'cubesandbox');
+  assert.equal(fbSt.effective_provider, 'docker');
+  assert.equal(fbSt.degraded, true);
+  assert.ok(typeof fbSt.fallback_reason === 'string' && fbSt.fallback_reason.length > 0);
+
+  // 5.3 Probe Desktop confinement with cloud-sandbox still enabled before injecting tool failures.
+  cubeMock.setMode('healthy');
   const fakeHome = path.join(deskDirs.rootDir, 'home');
   for (const sub of ['.ssh', '.aws', '.gnupg']) await fsp.mkdir(path.join(fakeHome, sub), { recursive: true });
   await fsp.mkdir(path.join(deskDirs.dataDir, 'credential-vault'), { recursive: true });
@@ -303,35 +340,8 @@ test('T4-PJOURNEY-01: Multi-tenant Cloud security, lease reclaim, CubeSandbox to
     json: { active_provider: 'cubesandbox', cubesandbox_api_url: cubeMock.url, cubesandbox_proxy_node_ip: cubeMock.proxyNodeIp, cubesandbox_proxy_port: cubeMock.proxyPort },
   });
 
-  // 5.1 Healthy CubeSandbox bash turn + pause/resume lifecycle
-  const { session_id: sbxSid } = await deskHost.createSession({ title: 'J01 Cube Healthy' });
-  mockLlm.enqueueTurn({ toolCalls: [{ id: 'j01_cube_ok', name: 'bash', arguments: { command: 'echo healthy_cube' } }] });
-  mockLlm.enqueueTurn({ text: 'Healthy cube turn finished.' });
-  await sendMsg(deskHost, sbxSid, 'Run healthy cube bash');
-  const sbxList = await deskHost.json('GET', `${SBX}/sandboxes`);
-  const sbxId = sbxList.sandboxes?.[0]?.sandbox_id;
-  assert.ok(sbxId, `Expected active CubeSandbox lease in GET /sandboxes, got: ${JSON.stringify(sbxList)}`);
-  assert.equal((await deskHost.json('POST', `${SBX}/sandboxes/${sbxId}/pause`, { json: {} })).state, 'paused');
-  assert.equal((await deskHost.request('POST', `${SBX}/sandboxes/${sbxId}/resume`, { json: {} })).status, 200);
-  assert.equal((await deskHost.json('GET', `${SBX}/status`)).degraded, false);
-
-  // 5.2 CubeSandbox 503 Unavailable -> hardened Docker fallback, NEVER os_local
-  cubeMock.setMode('unavailable_503');
-  const sentinel503 = path.join(deskDirs.workspaceDir, 'j01_no_local_503');
-  const { session_id: fbSid } = await deskHost.createSession({ title: 'J01 Cube 503 Fallback' });
-  mockLlm.enqueueTurn({ toolCalls: [{ id: 'j01_cube_503', name: 'bash', arguments: { command: `touch ${sentinel503} && echo fb` } }] });
-  mockLlm.enqueueTurn({ text: '503 fallback turn finished.' });
-  await sendMsg(deskHost, fbSid, 'Trigger 503 Docker fallback');
-  assert.equal(fs.existsSync(sentinel503), false, 'Decision #4: must NEVER fall back to os_local');
-  const fbSt = await deskHost.json('GET', `${SBX}/status`);
-  assert.equal(fbSt.active_provider, 'cubesandbox');
-  assert.equal(fbSt.effective_provider, 'docker');
-  assert.equal(fbSt.degraded, true);
-  assert.ok(typeof fbSt.fallback_reason === 'string' && fbSt.fallback_reason.length > 0);
-
-  // 5.3 Toggle cloud-sandbox OFF -> sandbox-local F3.2e secret & egress confinement (BEFORE throwing tools.pipeline!)
   assert.equal(auditCloudPgAndSandboxContracts(REPO_ROOT).ok, true);
-  await deskHost.json('POST', '/api/v1/plugins/agistack.cloud-sandbox/toggle', { json: { enabled: false } });
+  const beforeLocal = cubeMock.requests.length;
   const { session_id: locSid } = await deskHost.createSession({ title: 'J01 Sandbox Local' });
   const probeCmd = `cat allowed_probe.txt; cat ${secretCanaries.map(([p]) => `"${p}"`).join(' ')} 2>&1 || true; (curl -sS --max-time 2 "${canary.url}" || node -e "fetch('${canary.url}').catch(()=>{})") 2>&1 || true`;
   mockLlm.enqueueTurn({ toolCalls: [{ id: 'j01_local_probe', name: 'bash', arguments: { command: probeCmd } }] });
@@ -340,6 +350,7 @@ test('T4-PJOURNEY-01: Multi-tenant Cloud security, lease reclaim, CubeSandbox to
   const locEvs = await getEvents(deskHost, locSid, 100);
   const locRes = findToolResults(locEvs, 'j01_local_probe')[0];
   assert.ok(locRes && extractToolResultText(locRes).includes('WORKSPACE_READABLE_OK'));
+  assert.equal(cubeMock.requests.length, beforeLocal, 'Desktop execution must not contact the bound cloud provider');
   for (const [, tok] of secretCanaries) assert.equal(JSON.stringify(locEvs).includes(tok), false, `F3.2e: leaked ${tok}`);
   assert.equal(canary.getHitCount(), 0);
 
@@ -350,6 +361,8 @@ test('T4-PJOURNEY-01: Multi-tenant Cloud security, lease reclaim, CubeSandbox to
   await sendMsg(deskHost, locSid, 'List under bad catalog');
   const catRes = findToolResults(await getEvents(deskHost, locSid, 150), 'j01_cat_ok')[0];
   assert.ok(catRes && !catRes.is_error, 'F4.2c: throwing tools.catalog must be fault-isolated');
+  assert.ok(extractToolResultText(catRes).includes('allowed_probe.txt'), 'Desktop list must see the same workspace as bash');
+  assert.equal(cubeMock.requests.length, beforeLocal, 'Desktop list must not contact the bound cloud provider');
 
   await installThrowingInterceptor(deskHost, deskDirs, 'e2e.j01-bad-pipe', 'tools.pipeline');
   mockLlm.enqueueTurn({ toolCalls: [{ id: 'j01_pipe_deny', name: 'list', arguments: { path: '.', max_depth: 1 } }] });
@@ -592,9 +605,9 @@ test('T4-PJOURNEY-02: Long-running autonomous session with retries, compaction, 
 
   assert.match(readRustNonTestFile(path.join(REPO_ROOT, 'plugins/agistack.agent-runtime/backend/src/plugin/wire.rs')), /SessionMetaCache/);
   assert.match(readRustNonTestDir(path.join(REPO_ROOT, 'apps/host/src')).combined, /evict_idle_slots/);
-  const coreSrc = readRustNonTestDir(path.join(REPO_ROOT, 'crates/core/src')).combined;
-  assert.match(coreSrc, /\bevents_since\b/);
-  assert.match(coreSrc, /\bevent_count\b/);
+  const sessionSrc = readRustNonTestFile(path.join(REPO_ROOT, 'crates/core/src/agent/session.rs'));
+  assert.match(sessionSrc, /\bfn\s+iter_events_from\b[^{]*\{\s*self\.events\.iter_from\(start_index\)/);
+  assert.match(sessionSrc, /\bfn\s+event_count\b/);
   assert.match(readRustNonTestDir(path.join(REPO_ROOT, 'crates/storage-pg/src')).combined, /\blease_pool\b/);
   assert.match(readRustNonTestFile(path.join(REPO_ROOT, 'crates/storage-pg/src/checkpoint_store.rs')), /\blease_epoch\b/);
 

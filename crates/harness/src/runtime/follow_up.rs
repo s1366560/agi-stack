@@ -1,3 +1,4 @@
+use agistack_agent_runtime_contracts::AGENT_RUNTIME_PLUGIN_ID;
 use agistack_core::agent::session::{SessionEventPayload as Event, SessionLog, TurnEndReason};
 
 /// Checked on the leased log before a queued follow-up or a protected rewrite
@@ -35,7 +36,7 @@ impl FollowUp {
             .take_while(|e| !matches!(e, Event::TurnEnd { .. }))
             .any(|e| {
                 matches!(e, Event::PluginCustom{plugin_id,event_type,payload}
-              if plugin_id == "agistack.agent-runtime" && event_type == "operation.bound.v1"
+              if plugin_id == AGENT_RUNTIME_PLUGIN_ID && event_type == "operation.bound.v1"
               && payload["turn"] == self.turn && payload["message"] == *parent
               && payload["operation_attempt"] == *attempt)
             })
@@ -63,7 +64,7 @@ mod tests {
         append(
             &mut log,
             Event::PluginCustom {
-                plugin_id: "agistack.agent-runtime".into(),
+                plugin_id: AGENT_RUNTIME_PLUGIN_ID.into(),
                 event_type: "operation.bound.v1".into(),
                 payload: serde_json::json!({"turn":1,"message":"op-parent","operation_attempt":"writer"}),
             },

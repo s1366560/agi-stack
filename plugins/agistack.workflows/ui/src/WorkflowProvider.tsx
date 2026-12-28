@@ -1,8 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { usePluginScope, type ClientPluginProviderProps, type PluginUiSdk } from '@agistack/plugin-ui-sdk';
+import { useI18n, usePluginScope, type ClientPluginProviderProps, type PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { WorkflowSummaryDto } from '@agistack/workflows-contracts/generated/WorkflowSummaryDto';
 import type { WorkflowIssueDto } from '@agistack/workflows-contracts/generated/WorkflowIssueDto';
 import type { WorkflowRunDto } from '@agistack/workflows-contracts/generated/WorkflowRunDto';
+import { translateWorkflows, type WorkflowsTranslator } from './locale';
 
 const Context = createContext<PluginUiSdk | null>(null);
 export const useWorkflowSdk = () => useContext(Context);
@@ -39,7 +40,7 @@ export const useWorkflowReport = () => useContext(Issues);
 export function WorkflowProvider({ sdk, hostRuntime, children }: ClientPluginProviderProps) {
   const { sessionId, locale, workspaceGeneration, workspaceRevision } = usePluginScope(sdk);
   const scope = JSON.stringify([sessionId, workspaceGeneration, workspaceRevision]);
-  const zh = locale.startsWith('zh');
+  const { t } = useI18n();
   const [state, setState] = useState<Status>();
   const onReconnect = hostRuntime.onReconnect;
   const available = hostRuntime.isViewAvailable?.(viewId) ?? true;
@@ -119,15 +120,15 @@ export function WorkflowProvider({ sdk, hostRuntime, children }: ClientPluginPro
       return;
     }
     let active = true;
+    const tr: WorkflowsTranslator = (key, params) => translateWorkflows(key, locale, t, params);
     sdk.ui.publishNotice?.({
       id: noticeId, sessionId, viewId: available ? viewId : undefined, suppressWhenVisible: available,
-      title: zh ? '工作流需要检查' : 'Workflow needs attention',
+      title: tr('workflows.needsAttention'),
       detail: !available
-        ? zh ? '工作流面板不可用，请在当前会话中检查执行记录。' : 'The workflow panel is unavailable. Check the execution record in this session.'
-        : zh ? `${count} 次运行失败或中断，请检查执行记录。` :
-          `${count} failed or interrupted ${count === 1 ? 'run' : 'runs'}. Check the execution record.`,
+        ? tr('workflows.panelUnavailable')
+        : tr(count === 1 ? 'workflows.failedRun.one' : 'workflows.failedRun.many', { count }),
       action: available ? { id: 'open_record',
-        label: zh ? '查看运行记录' : 'View run',
+        label: tr('workflows.viewRun'),
         run: async () => {
           if (!active) return;
           const rows = await check.refresh();
@@ -138,7 +139,7 @@ export function WorkflowProvider({ sdk, hostRuntime, children }: ClientPluginPro
       } : undefined,
     });
     return () => { active = false; };
-  }, [sdk, sessionId, check, count, first, zh, unavailable, available]);
+  }, [sdk, sessionId, check, count, first, locale, t, unavailable, available]);
   const report = useMemo(() => ({
     snapshot, refresh: check.refresh, observe: check.observe,
     clearTarget: () => setState(prev => prev && { ...prev, target: undefined }),

@@ -17,14 +17,19 @@ const task = { task_id: 'run', prompt: 'Test', status: 'running', target_device_
 
 function fixture(route: (url: string, init?: RequestInit) => unknown, permissions = ['*'], locale = 'en') {
   const fetch = vi.fn(async (url: string, init?: RequestInit) => route(url, init));
+  const listeners = new Map<string, () => void>();
   const scope = { sessionId: 'chat', locale, projections: {}, folderCount: 1 };
   const sdk = {
     pluginId: 'agistack.cloud-edge',
     auth: { getPrincipal: () => ({ permissions, user_id: 'user', tenant_id: 'tenant' }) },
     routes: { fetch },
+    events: { subscribe: (topic: string, notify: () => void) => {
+      listeners.set(topic, notify);
+      return () => listeners.delete(topic);
+    } },
     scope: { subscribe: () => () => {}, getSnapshot: () => scope },
   } as unknown as PluginUiSdk;
-  return { sdk, fetch, view: { sdk } as ClientPluginViewProps, settings: { sdk } as PluginSettingsViewProps };
+  return { sdk, fetch, listeners, view: { sdk } as ClientPluginViewProps, settings: { sdk } as PluginSettingsViewProps };
 }
 
 it('does not display local execution for an unknown target or change an inactive session', async () => {
@@ -105,6 +110,31 @@ it('limits dispatch to reachable devices, confirms cancellation only from the ta
   expect(await screen.findByText(/Cancellation requested/)).toBeInTheDocument();
   expect(screen.queryByText(/cancelled/i)).toBeNull();
   expect(fetch.mock.calls.filter(([path]) => path === '/tasks/run/cancel')).toHaveLength(1);
+});
+
+it('refreshes task and device lists from event notifications, coalesces bursts and unsubscribes', async () => {
+  vi.useFakeTimers();
+  let running = true;
+  const { view, listeners, fetch } = fixture(url => {
+    if (url === '/cloud/status') return bound;
+    if (url === '/devices') return { devices: running ? [desktop] : [] };
+    return { tasks: [running ? task : { ...task, status: 'completed', final_text: 'Finished remotely' }] };
+  });
+  const page = render(<DevicesAndTasksView {...view} />);
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  expect(screen.getByRole('option', { name: /Laptop/ })).toBeEnabled();
+  running = false;
+  listeners.get('cloud_edge.task.updated')!();
+  listeners.get('cloud_edge.device.changed')!();
+  await act(() => vi.advanceTimersByTimeAsync(250));
+  expect(screen.getByText('Finished remotely')).toBeVisible();
+  expect(screen.queryByRole('option', { name: /Laptop/ })).toBeNull();
+  expect(fetch.mock.calls.filter(([url]) => url === '/tasks')).toHaveLength(2);
+  listeners.get('cloud_edge.task.updated')!();
+  page.unmount();
+  expect(listeners.size).toBe(0);
+  await act(() => vi.advanceTimersByTimeAsync(6000));
+  expect(fetch.mock.calls.filter(([url]) => url === '/tasks')).toHaveLength(2);
 });
 
 it('prevents writes and presence for a viewer and localizes the panel', async () => {

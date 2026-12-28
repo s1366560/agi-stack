@@ -138,9 +138,7 @@ export function ApprovalCard({
     setUncontrolledFeedback(null);
     const report = (message?: string) => {
       if (generation !== generationRef.current || !mountedRef.current) return;
-      setUncontrolledFeedback({tone: 'error', text: message || (locale.startsWith('zh')
-        ? '尚未确认审批结果。请先查看当前任务的状态。'
-        : 'Approval is unconfirmed. Check the task status before retrying.')});
+      setUncontrolledFeedback({tone: 'error', text: message || translateLocal('hitl.outcomeUnconfirmed', locale, t)});
     };
     try {
       const reason = decision === 'deny' ? note.value.trim() || undefined : undefined;
@@ -259,9 +257,7 @@ export function ApprovalCard({
       {!isQuestion && uncontrolledFeedback &&
         <p role="status" className="hitl-feedback error">{uncontrolledFeedback.text}</p>}
       {approval.kind==='tool_approval' && workspaceWrite && <div className="hitl-reason">
-        {locale.startsWith('zh')
-          ? '工作区写入允许日常文件读写。此操作需要额外授权，文件隔离仍然生效。'
-          : 'Workspace Write permits everyday file edits. This action requires approval. File restrictions still apply.'}
+        {translateLocal('hitl.workspaceWriteHelp', locale, t)}
       </div>}
 
       {formattedArgs && <pre className="code-well">{formattedArgs}</pre>}

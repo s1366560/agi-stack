@@ -53,7 +53,6 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
   const { sessionId: activeSessionId, locale: scopeLocale, capabilityGeneration } = usePluginScope(sdk);
   const i18n = useI18n();
   const activeLocale = scopeLocale || i18n.locale;
-  const zh = activeLocale.startsWith('zh');
   const tr = useCallback<Translator>(
     (key, params) => {
       const hostVal = i18n.t(key, params);
@@ -165,17 +164,11 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
       }
       const unavailable = kind === 'distill' && agentUnavailable(error);
       const messages = {
-        save: zh
-          ? '未能确认是否已保存。请先刷新记忆列表。'
-          : 'Save could not be confirmed. Refresh the list before saving again.',
-        delete: zh
-          ? '未能确认是否已删除。请先刷新记忆列表。'
-          : 'Deletion could not be confirmed. Refresh the list before deleting again.',
+        save: tr('memory.saveUnconfirmed'),
+        delete: tr('memory.deleteUnconfirmed'),
         distill: unavailable
           ? tr('memory.distillAgentUnavailable')
-          : zh
-            ? '未能确认提炼结果。请先刷新并核对记忆和图谱。'
-            : 'Distillation could not be confirmed. Refresh and check memories and graph facts before trying again.',
+          : tr('memory.distillUnconfirmed'),
       };
       setOutcome({ tone: 'err', text: messages[kind], needsCheck: unavailable ? undefined : kind });
     } finally {
@@ -202,20 +195,16 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
       if (saved.index_status === 'embedding_failed' || saved.index_status === 'index_failed') {
         return {
           tone: 'warn',
-          text: zh
-            ? '记忆已保存，但向量索引更新失败。'
-            : 'Memory saved. The vector index could not be updated.',
+          text: tr('memory.savedIndexFailed'),
         };
       }
       if (saved.index_status === 'superseded') {
         return {
           tone: 'warn',
-          text: zh
-            ? '记忆已保存。新的更改已取代本次索引更新。'
-            : 'Memory saved. A newer change superseded this index update.',
+          text: tr('memory.savedNewerChange'),
         };
       }
-      return { tone: 'ok', text: zh ? '记忆已保存。' : 'Memory saved.' };
+      return { tone: 'ok', text: tr('memory.saved') };
     });
   }
 
@@ -228,9 +217,9 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
         },
       );
       if (!result.deleted) {
-        return { tone: 'warn', text: zh ? '未找到这条记忆。' : 'Memory not found.' };
+        return { tone: 'warn', text: tr('memory.notFound') };
       }
-      return { tone: 'ok', text: zh ? '记忆已删除。' : 'Memory deleted.' };
+      return { tone: 'ok', text: tr('memory.deleted') };
     });
   }
 
@@ -249,16 +238,10 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
       );
       if (res.session_id && res.session_id !== activeSessionId) throw new Error();
       const summary = res.skipped
-        ? zh
-          ? '已跳过本次提炼。'
-          : 'Distillation skipped.'
-        : zh
-          ? `已提炼 ${res.memories_saved} 条记忆和 ${res.graph_edges_upserted} 条图谱关系（${res.latency_ms} 毫秒）。`
-          : `Distilled ${res.memories_saved} memories & ${res.graph_edges_upserted} graph facts (${res.latency_ms}ms).`;
+        ? tr('memory.distillSkippedShort')
+        : tr('memory.distillSummary', { memories: res.memories_saved, edges: res.graph_edges_upserted, ms: res.latency_ms });
       const warning = res.index_failures
-        ? zh
-          ? `${res.index_failures} 项向量索引更新失败。`
-          : ` ${res.index_failures} vector index updates failed.`
+        ? tr('memory.indexFailures', { count: res.index_failures })
         : '';
       return { tone: warning ? 'warn' : 'ok', text: summary + warning };
     });

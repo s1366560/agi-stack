@@ -67,9 +67,7 @@ export function useComposerDraft(
   const available = useSessionStore(s => s.attachmentsBySession[key]);
   const port = (d:Draft) => d.original ? copies : local;
   function warnIfCurrent(revision:string) {
-    if (read().edit?.revision === revision) patch({error:locale.startsWith('zh')
-      ? '此草稿未保存。请先复制内容，再核对其他窗口。'
-      : 'Draft not saved. Copy your changes before checking other windows.'});
+    if (read().edit?.revision === revision) patch({error:translateLocal('composer.saveConflict', locale)});
   }
   function patch(changes:Partial<Draft>, save = false) {
     if (epoch !== getSessionStoreResetEpoch()) return;

@@ -1,3 +1,4 @@
+import { translateLocal } from '../locale';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { useAgentRuntime } from '../AgentRuntimeContext';
 import { useI18n } from '@agistack/plugin-ui-sdk';
@@ -12,10 +13,10 @@ export function ModelNotice({draft,configure}:{draft:string;configure?:()=>void}
     setPreview(undefined);
     setBusy(false);
   }, [draft, modelState]);
-  const zh=useI18n().locale.startsWith('zh');
+  const { t, locale } = useI18n();
   if (!modelState || modelState==='unknown') return null;
   if (modelState==='ready') return changedModel ? <div className="model-notice" role="status">
-    {zh ? '模型已切换，消息未发出。请确认后再发送。' : 'Model changed. Review the new model before sending again.'} {changedModel}
+    {translateLocal('modelNotice.changed', locale, t)} {changedModel}
   </div> : null;
 
   const echo=modelState==='echo';
@@ -31,20 +32,20 @@ export function ModelNotice({draft,configure}:{draft:string;configure?:()=>void}
   };
   return <div className="model-notice">
     <span role="status">{echo
-      ? zh ? '当前仅能测试连接，无法执行任务。' : 'Local echo can test the connection but cannot run tasks.'
-      : zh ? '无法确认可用的模型。请检查连接或模型设置。' : 'No model confirmed. Check the connection or model settings.'}</span>
+      ? translateLocal('modelNotice.echoOnly', locale, t)
+      : translateLocal('modelNotice.noModel', locale, t)}</span>
     {configure && <button className="btn sm" type="button" onClick={()=>configure()}>
-      {zh?'配置模型':'Configure model'}
+      {translateLocal('modelNotice.configure', locale, t)}
     </button>}
     {echo && <button className="btn sm" type="button" disabled={busy || !draft.trim()} onClick={()=>void check(true)}>
-      {zh?'试用回显':'Try echo'}
+      {translateLocal('modelNotice.tryEcho', locale, t)}
     </button>}
     {!echo && <button className="btn sm" type="button" disabled={busy} onClick={()=>void check(false)}>
-      {zh?'重新检查':'Check again'}
+      {translateLocal('chat.checkAgain', locale, t)}
     </button>}
     {echo && preview!==undefined && <section className="echo-test">
-      {zh?'连接测试 · 仅在本机显示原文，未发送任务或附件':'Connection test · Local preview only. No task or attachments sent.'}
-      <button type="button" className="btn sm" onClick={()=>setPreview(undefined)}>{zh?'收起':'Hide'}</button>
+      {translateLocal('modelNotice.preview', locale, t)}
+      <button type="button" className="btn sm" onClick={()=>setPreview(undefined)}>{translateLocal('modelNotice.hide', locale, t)}</button>
       <pre data-testid="echo-preview">{preview}</pre>
     </section>}
   </div>;

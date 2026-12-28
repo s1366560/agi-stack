@@ -1,4 +1,8 @@
 export const en = {
+  'cloudEdge.notLocal': 'Not local',
+  'cloudEdge.remoteShort': 'Remote',
+  'cloudEdge.noSync': 'No sync',
+  'cloudEdge.thisDeviceViaCloud': 'This device via Cloud',
   'cloudEdge.targetTitle': 'Execution target',
   'cloudEdge.targetAria': 'Execution target',
   'cloudEdge.startSession': 'Start a session',
@@ -107,6 +111,10 @@ export const en = {
 export type CloudEdgeI18nKey = keyof typeof en;
 
 export const zhCN: Record<CloudEdgeI18nKey, string> = {
+  'cloudEdge.notLocal': '非本地',
+  'cloudEdge.remoteShort': '远程设备',
+  'cloudEdge.noSync': '不同步',
+  'cloudEdge.thisDeviceViaCloud': '本机（经云端）',
   'cloudEdge.targetTitle': '执行位置',
   'cloudEdge.targetAria': '执行位置',
   'cloudEdge.startSession': '先创建会话',

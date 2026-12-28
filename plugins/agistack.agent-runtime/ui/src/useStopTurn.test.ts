@@ -27,7 +27,7 @@ it('responds before the first projection and stops the bound first round only on
   state.addPendingInput('s',{placement:'turn',operationId:'first',id:'first',createdAtMs:1,text:'hello',attachmentIds:[]});
   const send=vi.fn().mockResolvedValue(true),notify=vi.fn(),prevent=vi.fn();
   const hook=renderHook(()=>useStopTurn('s',{} as AgentRuntimeClient,send,
-    {notify} as unknown as HostRuntimeBridgeApi,false,prevent));
+    {notify} as unknown as HostRuntimeBridgeApi,'en',prevent));
   await act(async()=>{await hook.result.current();await hook.result.current();});
   expect(send).not.toHaveBeenCalled();
   expect(notify).toHaveBeenCalledWith('Stopping…');
@@ -45,7 +45,7 @@ it('coalesces repeated stops across the handoff from a pending operation to a bo
   let finish!:(result:boolean)=>void;
   const send=vi.fn(()=>new Promise<boolean>(resolve=>{finish=resolve;}));
   const hook=renderHook(()=>useStopTurn('s',{} as AgentRuntimeClient,send,
-    {notify:vi.fn()} as unknown as HostRuntimeBridgeApi,false,vi.fn()));
+    {notify:vi.fn()} as unknown as HostRuntimeBridgeApi,'en',vi.fn()));
   try {
     await act(async()=>hook.result.current());
     await act(async()=>state.ingestWireFrame({wire:'session_event',session_id:'s',event:event(1,'first')}));

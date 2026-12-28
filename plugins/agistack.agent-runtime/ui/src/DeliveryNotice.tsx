@@ -21,7 +21,6 @@ export function DeliveryNotice({sid, input, routes, restore, onReply}: {
 }) {
   const storage = useRecoveryStore(sid);
   const { t, locale } = useI18n();
-  const zh = locale === 'zh-CN';
   const tr = (key: Parameters<typeof translateLocal>[0]) => translateLocal(key, locale, t);
   const [busy,setBusy] = useState(false);
   const [found,setFound] = useState<RemoteDelivery | undefined>(() =>
@@ -69,7 +68,7 @@ export function DeliveryNotice({sid, input, routes, restore, onReply}: {
     const applied = events.some(e => e.payload.type === 'user_message' && e.payload.data.message_id === 'op-'+input.id);
     const discarded = input.placement === 'steering' && events.some(e => discardedSteerId(e) === input.id);
     if (input.placement === 'steering' && !applied && !discarded && receipt.status === 'completed') {
-      setMessage(zh ? '指导已送达，尚未确认生效。' : 'Guidance delivered. Application unconfirmed.');
+      setMessage(tr('delivery.guidanceDelivered'));
     } else if (applied || discarded || ['completed','failed','cancelled'].includes(receipt.status)) {
       await forget();
     }
@@ -109,7 +108,7 @@ export function DeliveryNotice({sid, input, routes, restore, onReply}: {
       if (state().activeSessionId !== sid) return;
       if (!matches(receipt)) throw new Error();
       if (receipt.status === 'not_found' && (op?.kind === 'steer' || input.placement === 'steering')) {
-        setMessage(zh ? '未查到指导回执，已保留原请求。' : 'Guidance receipt unavailable. Original request retained.');
+        setMessage(tr('delivery.guidanceMissing'));
         return;
       }
       if (receipt.status === 'not_found' && !receipt.task_id && op?.kind === 'send') {
@@ -132,8 +131,8 @@ export function DeliveryNotice({sid, input, routes, restore, onReply}: {
     sid={sid} input={input} initial={remote} routes={routes} onReply={onReply} forget={forget} stopping={busy} error={message} />;
   const rejected = status === 'rejected';
   const title = rejected ? tr('delivery.rejected')
-    : status === 'unknown' ? (zh ? '请求是否送达仍待确认' : 'Delivery unconfirmed')
-    : status === 'not_found' ? (zh ? '未找到请求回执' : 'No receipt found')
+    : status === 'unknown' ? tr('delivery.unknown')
+    : status === 'not_found' ? tr('delivery.notFound')
     : tr('delivery.waitingTitle');
   const Icon = rejected ? AlertCircle : Clock3;
   return <section className="turn-result delivery-notice" data-tone={rejected ? 'error' : 'warning'}>

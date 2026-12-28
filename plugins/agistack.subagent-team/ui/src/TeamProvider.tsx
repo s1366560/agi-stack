@@ -1,3 +1,4 @@
+import { translateTeam, type TeamI18nKey } from './locale';
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { createSessionContext, usePluginScope, type ClientPluginProviderProps } from '@agistack/plugin-ui-sdk';
 
@@ -29,7 +30,8 @@ export function TeamProvider({ sdk, children, hostRuntime }: ClientPluginProvide
   const [result, setResult] = useState<Pick<BoardState, 'sessionId' | 'failures' | 'unavailable'> | null>(null);
   const tasks = projections.team_tasks;
   const count = Array.isArray(tasks) ? boardTasks(tasks).filter(task => task?.status === 'blocked').length : null;
-  const zh = locale.startsWith('zh');
+  const tr = useMemo(() => (key: TeamI18nKey, params?: Record<string, number>) =>
+    translateTeam(key, locale, undefined, params), [locale]);
   const { onReconnect } = hostRuntime;
   const check = useMemo(() => {
     let pending: AbortController | undefined;
@@ -97,10 +99,10 @@ export function TeamProvider({ sdk, children, hostRuntime }: ClientPluginProvide
     let active = true;
     sdk.ui.publishNotice?.({
       id: failedId, sessionId, viewId, suppressWhenVisible: true,
-      title: zh ? '子代理执行失败' : 'Subagent failure',
-      detail: failureMessage(failures, zh),
+      title: tr('team.failureTitle'),
+      detail: failureMessage(failures, locale),
       action: { id: 'open_record',
-        label: zh ? '查看团队' : 'View team',
+        label: tr('team.viewTeam'),
         run: async () => {
           if (!active || !await check.refresh() || !active) return;
           setTarget(null);
@@ -109,7 +111,7 @@ export function TeamProvider({ sdk, children, hostRuntime }: ClientPluginProvide
       },
     });
     return () => { active = false; };
-  }, [sdk, sessionId, check, failures, unavailable, zh]);
+  }, [sdk, sessionId, check, failures, unavailable, tr, locale]);
 
   useEffect(() => {
     if (!sessionId || !count) {
@@ -120,10 +122,10 @@ export function TeamProvider({ sdk, children, hostRuntime }: ClientPluginProvide
     let active = true;
     sdk.ui.publishNotice?.({
       id: blockedId, sessionId, viewId, suppressWhenVisible: true,
-      title: zh ? '团队任务受阻' : 'Team tasks blocked',
-      detail: zh ? `${count} 项任务需要检查依赖关系` : `Check dependencies for ${count} blocked ${count === 1 ? 'task' : 'tasks'}`,
+      title: tr('team.blockedTitle'),
+      detail: tr(count === 1 ? 'team.blockedNoticeSingle' : 'team.blockedNoticeCount', { count }),
       action: { id: 'open_record',
-        label: zh ? '查看受阻任务' : 'View blocked tasks',
+        label: tr('team.viewBlocked'),
         run: () => {
           if (!active || sdk.scope.getSnapshot().sessionId !== sessionId) return;
           setTarget(sessionId);
@@ -132,7 +134,7 @@ export function TeamProvider({ sdk, children, hostRuntime }: ClientPluginProvide
       },
     });
     return () => { active = false; };
-  }, [sdk, sessionId, count, zh]);
+  }, [sdk, sessionId, count, tr, locale]);
 
   const value = useMemo(() => sessionId ? {
     sessionId, blocked: target === sessionId, failures: failures ?? 0, unavailable, refresh: check.refresh,
@@ -140,7 +142,6 @@ export function TeamProvider({ sdk, children, hostRuntime }: ClientPluginProvide
   return <Board.Provider value={value}><session.Publish value={value} />{children}</Board.Provider>;
 }
 
-export function failureMessage(failures: number, zh: boolean) {
-  return zh ? `${failures} 个子代理执行失败，请在当前会话中检查执行记录。`
-    : `${failures} ${failures === 1 ? 'subagent' : 'subagents'} failed. Check the execution record in this session.`;
+export function failureMessage(failures: number, locale: string) {
+  return translateTeam(failures === 1 ? 'team.failedSingle' : 'team.failedCount', locale, undefined, { failures });
 }

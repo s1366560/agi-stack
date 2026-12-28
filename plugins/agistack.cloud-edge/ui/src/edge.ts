@@ -33,9 +33,9 @@ export function available(devices: UserDeviceDto[], status: CloudConnectionStatu
   });
 }
 
-export function deviceLabel(device: UserDeviceDto, status: CloudConnectionStatusDto | undefined, zh: boolean) {
+export function deviceLabel(device: UserDeviceDto, status: CloudConnectionStatusDto | undefined, thisDevice: string) {
   return device.device_id === status?.device_id
-    ? zh ? '本机（经云端）' : 'This device via Cloud'
+    ? thisDevice
     : device.device_name;
 }
 
@@ -85,7 +85,7 @@ export function useWebPresence(sdk: PluginUiSdk, cloud: boolean) {
 
 // Refreshes must not interrupt each other, an in-flight write or reconciliation
 // after an unconfirmed write. Manual refresh remains available after an error.
-export function useRefresh(refresh: () => Promise<void>, interval: number | null) {
+export function useRefresh(refresh: () => Promise<void>, interval: number | null, events?: PluginUiSdk['events']) {
   const generation = useRef(0);
   const pending = useRef<Promise<void> | undefined>(undefined);
   const poll = useCallback(() => {
@@ -105,8 +105,25 @@ export function useRefresh(refresh: () => Promise<void>, interval: number | null
   }, [poll]);
   useEffect(() => {
     if (!interval) return;
-    const id = setInterval(() => { if (!document.hidden) poll(); }, interval);
-    return () => clearInterval(id);
-  }, [poll, interval]);
+    const visible = () => { if (!document.hidden) poll(); };
+    const id = setInterval(visible, interval);
+    // Events carry metadata only. Coalesce bursts and reread the authorized
+    // lists. Polling also covers missed events and disconnected desktops.
+    let queued: ReturnType<typeof setTimeout> | undefined;
+    const invalidate = () => {
+      queued ??= setTimeout(() => {
+        queued = undefined;
+        visible();
+      }, 100);
+    };
+    const offTask = events?.subscribe('cloud_edge.task.updated', invalidate);
+    const offDevice = events?.subscribe('cloud_edge.device.changed', invalidate);
+    return () => {
+      offTask?.();
+      offDevice?.();
+      clearTimeout(queued);
+      clearInterval(id);
+    };
+  }, [poll, interval, events]);
   return generation;
 }
