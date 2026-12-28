@@ -30,7 +30,7 @@ import {
   extractOpenskyErrorCode,
   fetchStatus,
   formatOpenskyError,
-  getSurfaceBarBridge,
+  resizeFloatingBar,
   submitCommand,
   triggerEmergencyStop,
   useOpenskyStream,
@@ -231,12 +231,13 @@ export function FloatingBarView({
       notice,
   );
 
+  const lastBarHeightRef = useRef<number | null>(null);
   useEffect(() => {
-    const bridge = getSurfaceBarBridge();
-    if (!bridge?.resize) return;
     const height = trouble || consent || voiceSetup ? 236 : hasExpandedSheet ? 168 : 76;
-    void Promise.resolve(bridge.resize(620, height)).catch(() => undefined);
-  }, [hasExpandedSheet, trouble, consent, voiceSetup]);
+    if (lastBarHeightRef.current === height) return;
+    lastBarHeightRef.current = height;
+    void resizeFloatingBar(sdk, 620, height).catch(() => undefined);
+  }, [sdk, hasExpandedSheet, trouble, consent, voiceSetup]);
 
   const sendCommandText = useCallback(
     async (rawText: string) => {
@@ -415,27 +416,19 @@ export function FloatingBarView({
   };
 
   const handleOpenWorkbench = (): void => {
-    const bridge = getSurfaceBarBridge();
-    void Promise.resolve(bridge?.focusMain?.()).catch(() => undefined);
     sdk.ui.navigate('agistack.opensky:opensky-workbench');
   };
 
   const handleOpenSettings = (): void => {
-    const bridge = getSurfaceBarBridge();
-    void Promise.resolve(bridge?.focusMain?.()).catch(() => undefined);
     if (host?.onOpenSettings) {
-      host.onOpenSettings();
+      host.onOpenSettings('models');
     } else {
       sdk.ui.navigate('agistack.llm-router:llm-settings');
     }
   };
 
   const handleHide = (): void => {
-    if (host?.onCloseView) {
-      host.onCloseView();
-      return;
-    }
-    void Promise.resolve(getSurfaceBarBridge()?.hide?.()).catch(() => undefined);
+    host?.onCloseView?.();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLElement>): void => {

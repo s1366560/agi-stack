@@ -16,10 +16,7 @@ pub use diagnostics::run_diagnostics;
 
 use crate::agent_turn::run_floating_bar_agent_turn;
 use crate::browser::execute_browser_command;
-use crate::guard::verify::{
-    display_point_to_normalized, query_active_controls, query_displays, query_foreground_identity,
-    DisplayGeometry,
-};
+use crate::guard::verify::{query_active_controls, query_foreground_identity};
 use crate::guard::{execute_batch, BatchExecutionRequest};
 use crate::learning;
 use crate::plugin::OpenskyState;
@@ -237,32 +234,10 @@ async fn execute_local_command(
             .await
         }
         LocalCommand::Label { text, x, y } => {
-            let displays = query_displays(host, principal).await.unwrap_or_default();
-            let display = displays
-                .iter()
-                .find(|d| d.primary)
-                .or_else(|| displays.first())
-                .cloned()
-                .unwrap_or_else(DisplayGeometry::default);
-            let controls = query_active_controls(host, principal, state.locked_window_id())
-                .await
-                .unwrap_or_default();
-            let needle = text.trim().to_ascii_lowercase();
-            let (nx, ny) = controls
-                .iter()
-                .find(|c| c.name.to_ascii_lowercase().contains(&needle))
-                .map(|c| {
-                    display_point_to_normalized(
-                        c.bounds.x + c.bounds.width / 2.0,
-                        c.bounds.y + c.bounds.height / 2.0,
-                        &display,
-                    )
-                })
-                .unwrap_or((x, y));
             let mut action = empty_action("label");
             action.text = Some(text);
-            action.x = Some(nx);
-            action.y = Some(ny);
+            action.x = Some(x);
+            action.y = Some(y);
             run_single_guard_action(state, principal, command_id, action, req, "Labeled control")
                 .await
         }

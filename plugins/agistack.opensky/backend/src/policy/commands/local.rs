@@ -337,31 +337,26 @@ pub fn parse_protocol_command(text: &str) -> Option<LocalCommand> {
             if trimmed_rest.is_empty() || trimmed_rest.chars().count() > MAX_LABEL_CHARS {
                 return None;
             }
-            if let Some((x_raw, after_x)) = trimmed_rest.split_once(char::is_whitespace) {
-                let after_x = after_x.trim_start();
-                if let Some((y_raw, label_raw)) = after_x.split_once(char::is_whitespace) {
-                    if let (Ok(x), Ok(y)) = (x_raw.parse::<f64>(), y_raw.parse::<f64>()) {
-                        let lbl = label_raw.trim();
-                        if x.is_finite()
-                            && y.is_finite()
-                            && (0.0..=1000.0).contains(&x)
-                            && (0.0..=1000.0).contains(&y)
-                            && !lbl.is_empty()
-                        {
-                            return Some(LocalCommand::Label {
-                                text: lbl.to_string(),
-                                x,
-                                y,
-                            });
-                        }
-                    }
-                }
+            let (x_raw, after_x) = trimmed_rest.split_once(char::is_whitespace)?;
+            let after_x = after_x.trim_start();
+            let (y_raw, label_raw) = after_x.split_once(char::is_whitespace)?;
+            let x = x_raw.parse::<f64>().ok()?;
+            let y = y_raw.parse::<f64>().ok()?;
+            let lbl = label_raw.trim();
+            if x.is_finite()
+                && y.is_finite()
+                && (0.0..=1000.0).contains(&x)
+                && (0.0..=1000.0).contains(&y)
+                && !lbl.is_empty()
+            {
+                Some(LocalCommand::Label {
+                    text: lbl.to_string(),
+                    x,
+                    y,
+                })
+            } else {
+                None
             }
-            Some(LocalCommand::Label {
-                text: trimmed_rest.to_string(),
-                x: 500.0,
-                y: 400.0,
-            })
         }
         "browser" => Some(LocalCommand::Browser(parse_browser_protocol(rest))),
         "learn" => Some(LocalCommand::Learning(parse_learn_protocol(rest))),

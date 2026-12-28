@@ -181,16 +181,25 @@ async fn persist_audit_record(
     state: &OpenskyState,
     principal: &PrincipalContext,
     record: &RiskAuditRecord,
-) {
+) -> Result<(), GuardError> {
     let key = format!(
         "{RISK_AUDIT_KEY_PREFIX}{:020}-{}",
         record.timestamp_ms,
         &uuid::Uuid::new_v4().simple().to_string()[..8]
     );
     let host = state.host();
-    if let Ok(val) = serde_json::to_value(record) {
-        let _ = host.storage_set(&principal.tenant_id, &key, val).await;
-    }
+    let val = serde_json::to_value(record).map_err(|err| {
+        GuardError::Execution(format!(
+            "audit_persistence_failed: failed to serialize risk audit record: {err}"
+        ))
+    })?;
+    host.storage_set(&principal.tenant_id, &key, val)
+        .await
+        .map_err(|err| {
+            GuardError::Execution(format!(
+                "audit_persistence_failed: failed to persist risk audit record: {err}"
+            ))
+        })?;
     if let Ok(mut keys) = host
         .storage_list(&principal.tenant_id, RISK_AUDIT_KEY_PREFIX)
         .await
@@ -203,6 +212,7 @@ async fn persist_audit_record(
             }
         }
     }
+    Ok(())
 }
 
 /// Evaluates semantic risk for a desktop or isolated-browser action through an
@@ -433,7 +443,7 @@ pub async fn review_desktop_action_risk(
         latency_ms: started.elapsed().as_millis() as u64,
         timestamp_ms: now_ms(),
     };
-    persist_audit_record(state, principal, &audit).await;
+    persist_audit_record(state, principal, &audit).await?;
 
     Ok(verdict)
 }

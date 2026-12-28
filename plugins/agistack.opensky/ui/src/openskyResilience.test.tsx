@@ -693,4 +693,67 @@ describe('agistack.opensky resilience and RBAC', () => {
     expect(errBox.textContent).toContain('FORBIDDEN');
     expect(errBox.textContent).not.toBe('Plugin request failed');
   });
+
+  it('floating_bar_forwards_resize_requests_through_sdk_route_without_preload_global', async () => {
+    expect((window as unknown as { agistackSurfaceBar?: unknown }).agistackSurfaceBar).toBeUndefined();
+    let pushSse: ((ev: OpenskyStreamEvent) => void) | null = null;
+    const eventSource = (_path: string, options?: { signal?: AbortSignal }) => ({
+      async *[Symbol.asyncIterator]() {
+        while (!options?.signal?.aborted) {
+          const next = await new Promise<OpenskyStreamEvent | null>((resolve) => {
+            pushSse = resolve;
+            options?.signal?.addEventListener('abort', () => resolve(null), { once: true });
+          });
+          if (!next) return;
+          yield next;
+        }
+      },
+    });
+    const resizeCalls: Array<{ width: number; height: number }> = [];
+    const fetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === '/status') return baseStatus();
+      if (path === '/bar/resize' && init?.method === 'POST') {
+        resizeCalls.push(JSON.parse(String(init.body)));
+        return { resized: true };
+      }
+      if (path === '/command' && init?.method === 'POST') {
+        return {
+          command_id: 'cmd-resize',
+          handled_locally: true,
+          status: 'completed',
+          message: 'Expanded reply text',
+          actions: [],
+        };
+      }
+      throw new Error(`Unexpected fetch: ${path}`);
+    });
+
+    const sdk = makeSdk({ fetch, eventSource });
+    render(<FloatingBarView sdk={sdk} />);
+
+    await waitFor(() => {
+      expect(resizeCalls).toContainEqual({ width: 620, height: 76 });
+    });
+
+    // Submitting a command expands the reply sheet -> resizes to 168px via Host route.
+    fireEvent.change(screen.getByTestId('opensky-bar-input'), {
+      target: { value: '/diagnostics' },
+    });
+    fireEvent.submit(screen.getByTestId('opensky-bar-form'));
+    await waitFor(() => {
+      expect(resizeCalls).toContainEqual({ width: 620, height: 168 });
+    });
+
+    // Consent or error SSE expands to 236px via Host route.
+    await act(async () => {
+      pushSse?.({
+        kind: 'error',
+        code: 'BRIDGE_ERR',
+        message: 'Surface bridge error',
+      });
+    });
+    await waitFor(() => {
+      expect(resizeCalls).toContainEqual({ width: 620, height: 236 });
+    });
+  });
 });

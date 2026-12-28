@@ -59,6 +59,7 @@ required = [
     "event:subscribe:desktop.surface.tray_ask",
     "event:subscribe:desktop.epoch.bumped",
     "route:register:/status",
+    "route:register:/bar/resize",
     "route:register:/command",
     "route:register:/stop",
     "route:register:/voice",
@@ -147,6 +148,14 @@ path = "/status"
 auth = "required"
 permission = "agistack.opensky:use"
 description = "Inspect Opensky runtime state, bindings, window lock, and active mode"
+
+[[routes]]
+response_mode = "unary"
+method = "POST"
+path = "/bar/resize"
+auth = "required"
+permission = "agistack.opensky:use"
+description = "Resize the Opensky floating command bar via the Host desktop surface bridge"
 
 [[routes]]
 response_mode = "unary"

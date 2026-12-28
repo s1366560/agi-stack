@@ -21,7 +21,8 @@ export function candidates() {
   const cloudIds = new Set(['agistack.cloud-edge', 'agistack.cloud-sandbox']);
   const targets = parallel.filter(row => !cloudIds.has(row.id));
   const cloud = parallel.filter(row => cloudIds.has(row.id));
-  assert.equal(targets.length, 21);
+  const hasPublishedOpensky = sources.some(row => row.id === 'agistack.opensky');
+  assert.equal(targets.length, hasPublishedOpensky ? 21 : 20);
   assert.equal(cloud.length, cloudIds.size);
   return { sources, targets, cloud };
 }

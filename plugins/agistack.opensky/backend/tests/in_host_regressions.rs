@@ -593,3 +593,161 @@ async fn emergency_stop_halts_active_recording_and_persists_managed_artifact() {
     let saved = list[0].output_path.as_deref().expect("saved output_path");
     assert_eq!(std::fs::read(saved).expect("read saved webm"), webm);
 }
+
+#[tokio::test]
+async fn risk_audit_persistence_failure_blocks_mutating_desktop_execution() {
+    use agistack_runtime::{InMemoryScopedStorage, RuntimeError, RuntimeResult, ScopedStoragePort};
+    use async_trait::async_trait;
+
+    struct FailingAuditStorage(InMemoryScopedStorage);
+
+    #[async_trait]
+    impl ScopedStoragePort for FailingAuditStorage {
+        async fn get_value(
+            &self,
+            tenant_id: &str,
+            plugin_id: &str,
+            key: &str,
+        ) -> RuntimeResult<Option<Value>> {
+            self.0.get_value(tenant_id, plugin_id, key).await
+        }
+        async fn set_value(
+            &self,
+            tenant_id: &str,
+            plugin_id: &str,
+            key: &str,
+            value: Value,
+        ) -> RuntimeResult<()> {
+            if key.starts_with(agistack_opensky_plugin::guard::risk_reviewer::RISK_AUDIT_KEY_PREFIX)
+            {
+                return Err(RuntimeError::Other("simulated kv write failure".into()));
+            }
+            self.0.set_value(tenant_id, plugin_id, key, value).await
+        }
+        async fn delete_value(
+            &self,
+            tenant_id: &str,
+            plugin_id: &str,
+            key: &str,
+        ) -> RuntimeResult<bool> {
+            self.0.delete_value(tenant_id, plugin_id, key).await
+        }
+        async fn list_keys(
+            &self,
+            tenant_id: &str,
+            plugin_id: &str,
+            prefix: &str,
+        ) -> RuntimeResult<Vec<String>> {
+            self.0.list_keys(tenant_id, plugin_id, prefix).await
+        }
+    }
+
+    let h = setup_opensky(None, &["llm:use"]).await;
+    h.kernel
+        .attach_storage_port(Arc::new(FailingAuditStorage(InMemoryScopedStorage::new())));
+    h.driver.set_capture_frame(solid_png_frame(12, 34, 56));
+    h.driver
+        .set_controls(vec![make_control("btn-ok", "button", "OK", 100.0, 100.0)]);
+    let _reviewer = bind_scripted_risk_model(
+        &h.kernel,
+        "openai",
+        "gpt-5-mini",
+        Arc::new(|_| verdict_output("none", false, "benign click")),
+    )
+    .await;
+
+    let mut click = make_action("click", "click benign button");
+    click.x = Some(83.3);
+    click.y = Some(109.3);
+    let err = invoke_desktop_tool(&h.kernel, vec![click])
+        .await
+        .expect_err("audit KV persistence failure must block mutating desktop action");
+    assert!(
+        err.to_string().contains("audit_persistence_failed"),
+        "expected audit_persistence_failed error, got: {err}"
+    );
+    assert!(
+        h.driver.recorded_actions().is_empty(),
+        "mutating desktop action must NOT execute when audit record failed to persist: {:?}",
+        h.driver.recorded_actions()
+    );
+}
+
+#[tokio::test]
+async fn explicit_label_command_preserves_coordinates_and_bar_resize_route_forwards_to_surface_bridge(
+) {
+    let h = setup_opensky(None, &[]).await;
+    h.driver.set_controls(vec![
+        make_control("btn-save-as", "button", "Save As", 60.0, 80.0),
+        make_control("btn-save", "button", "Save", 300.0, 320.0),
+    ]);
+
+    // 1. Explicit `/label 750 250 Save` must preserve (750, 250) normalized coordinates
+    // instead of replacing them with the first substring-matching control ("Save As").
+    let label_resp = call_route(
+        &h.kernel,
+        "POST",
+        "/command",
+        Some(json!({ "text": "/label 750 250 Save", "locale": "en" })),
+    )
+    .await;
+    assert_eq!(label_resp.status, 200);
+    let overlay_call = h
+        .bridge
+        .recorded_calls()
+        .into_iter()
+        .find(|c| c.method == "surface.overlay_mark")
+        .expect("expected surface.overlay_mark call");
+    let drawn_x = overlay_call.params["x"].as_f64().expect("drawn x");
+    let drawn_y = overlay_call.params["y"].as_f64().expect("drawn y");
+    // Primary FakeDesktopDriver display is 1920x1080 -> (750/1000 * 1920 = 1440, 250/1000 * 1080 = 270).
+    assert!(
+        (drawn_x - 1440.0).abs() < 2.0 && (drawn_y - 270.0).abs() < 2.0,
+        "explicit /label 750 250 Save must draw at (1440, 270), got ({drawn_x}, {drawn_y})"
+    );
+
+    // 2. Coordinate-less `/label Save` must NOT be handled deterministically as a local command.
+    assert!(
+        agistack_opensky_plugin::policy::parse_protocol_command("/label Save").is_none(),
+        "coordinate-less /label Save must route to the audited agent instead of deterministic guessing"
+    );
+
+    // 3. Host-mediated `POST /bar/resize` must enforce RBAC, reject bad bounds, and forward
+    // valid dimensions to `surface.resize_floating_bar`.
+    let denied_principal = tenant_principal("default", "guest", "viewer", &[]);
+    let denied = call_route_as(
+        &h.kernel,
+        &denied_principal,
+        "POST",
+        "/bar/resize",
+        Some(json!({ "width": 620, "height": 236 })),
+    )
+    .await;
+    assert_eq!(denied.status, 403);
+
+    let invalid = call_route(
+        &h.kernel,
+        "POST",
+        "/bar/resize",
+        Some(json!({ "width": 0, "height": 9999 })),
+    )
+    .await;
+    assert_eq!(invalid.status, 400);
+
+    let resized = call_route(
+        &h.kernel,
+        "POST",
+        "/bar/resize",
+        Some(json!({ "width": 620, "height": 236 })),
+    )
+    .await;
+    assert_eq!(resized.status, 200);
+    let resize_call = h
+        .bridge
+        .recorded_calls()
+        .into_iter()
+        .find(|c| c.method == "surface.resize_floating_bar")
+        .expect("expected surface.resize_floating_bar bridge RPC");
+    assert_eq!(resize_call.params["width"], 620);
+    assert_eq!(resize_call.params["height"], 236);
+}

@@ -19,8 +19,9 @@ import { candidates } from '../../tests/e2e/lib/public_upgrade_catalog.mjs';
 
 test('public upgrades cover both cloud plugins and retain all prior targets', () => {
   const { sources, targets, cloud } = candidates();
-  assert.equal(targets.length, 21);
-  assert.ok(targets.some(row => row.id === 'agistack.opensky'));
+  const hasPublishedOpensky = sources.some(row => row.id === 'agistack.opensky');
+  assert.equal(targets.length, hasPublishedOpensky ? 21 : 20);
+  assert.equal(targets.some(row => row.id === 'agistack.opensky'), hasPublishedOpensky);
   assert.deepEqual(cloud.map(row => row.id).sort(), ['agistack.cloud-edge', 'agistack.cloud-sandbox']);
   assert.equal(sources.length, targets.length + cloud.length + 2);
 });

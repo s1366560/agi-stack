@@ -13,9 +13,9 @@ import {
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '../..');
 
-test('loadWorkspaceInventory discovers all 24 official plugins and 4 curated packages on real repo', () => {
+test('loadWorkspaceInventory discovers all 25 official plugins and 4 curated packages on real repo', () => {
   const inv = loadWorkspaceInventory(REPO_ROOT);
-  assert.equal(inv.officialPlugins.length, 24);
+  assert.equal(inv.officialPlugins.length, 25);
   assert.equal(inv.curatedPlugins.length, 4);
   assert.equal(inv.toolchain.rustChannel, '1.100.1');
   assert.equal(inv.toolchain.nodeVersion, '26.15.1');
@@ -26,6 +26,11 @@ test('loadWorkspaceInventory discovers all 24 official plugins and 4 curated pac
   assert.equal(agent.kind, 'wasm_module');
   assert.equal(agent.hasUi, true);
   assert.deepEqual(agent.versionParityErrors, []);
+
+  const opensky = inv.byId.get('agistack.opensky');
+  assert.equal(opensky.kind, 'wasm_module');
+  assert.equal(opensky.hasUi, true);
+  assert.deepEqual(opensky.versionParityErrors, []);
 
   const browser = inv.byId.get('agistack.browser');
   assert.equal(browser.kind, 'mcp');
@@ -42,27 +47,30 @@ test('resolvePluginGraph matches exact real-repo wasm32 and native MCP workspace
   const graph = resolvePluginGraph(REPO_ROOT, inv);
 
   // Verify exact blast radius for shared crates measured during audit:
-  // 1) Guest SDK/transport code affects only the 22 wasm_module plugins (not native MCP browser/lsp)
+  // 1) Guest SDK/transport code affects only the 23 wasm_module plugins (not native MCP browser/lsp)
   const sdkImpact = affectedPluginsForFiles(graph, ['crates/plugin-sdk/src/lib.rs']);
-  assert.equal(sdkImpact.size, 22);
+  assert.equal(sdkImpact.size, 23);
   assert.equal(sdkImpact.has('agistack.browser'), false);
   assert.equal(sdkImpact.has('agistack.lsp'), false);
   assert.equal(sdkImpact.has('agistack.agent-runtime'), true);
+  assert.equal(sdkImpact.has('agistack.opensky'), true);
 
-  // 2) Manifest serialization (PluginManifestV2 -> agistack-plugin.json) affects ALL 28 packages including browser & lsp
+  // 2) Manifest serialization (PluginManifestV2 -> agistack-plugin.json) affects ALL 29 packages including browser & lsp
   const manifestImpact = affectedPluginsForFiles(graph, ['crates/plugin-abi/src/manifest.rs']);
-  assert.equal(manifestImpact.size, 28);
+  assert.equal(manifestImpact.size, 29);
   assert.equal(manifestImpact.has('agistack.browser'), true);
   assert.equal(manifestImpact.has('agistack.lsp'), true);
   assert.equal(manifestImpact.has('agistack.agent-runtime'), true);
+  assert.equal(manifestImpact.has('agistack.opensky'), true);
   const manifestSubImpact = affectedPluginsForFiles(graph, ['crates/plugin-abi/src/manifest/execution.rs']);
-  assert.equal(manifestSubImpact.size, 28);
+  assert.equal(manifestSubImpact.size, 29);
   assert.equal(manifestSubImpact.has('agistack.browser'), true);
   assert.equal(manifestSubImpact.has('agistack.lsp'), true);
 
   const bundlerImpact = affectedPluginsForFiles(graph, ['packages/plugin-bundler/src/index.mjs']);
-  assert.equal(bundlerImpact.size, 18);
+  assert.equal(bundlerImpact.size, 19);
   assert.equal(bundlerImpact.has('agistack.browser'), true);
+  assert.equal(bundlerImpact.has('agistack.opensky'), true);
   assert.equal(bundlerImpact.has('agistack.lsp'), false);
 
   const bundledNames = affectedPluginsForFiles(graph, ['packages/plugin-ui-sdk/src/sessionNames.ts']);
@@ -100,9 +108,10 @@ test('resolvePluginGraph matches exact real-repo wasm32 and native MCP workspace
 
   // Path-only Cargo.lock change conservatively flags plugins with Cargo lock subgraphs
   const lockImpact = affectedPluginsForFiles(graph, ['Cargo.lock']);
-  assert.equal(lockImpact.size, 24);
+  assert.equal(lockImpact.size, 25);
   assert.equal(lockImpact.has('agistack.agent-runtime'), true);
   assert.equal(lockImpact.has('agistack.browser'), true);
+  assert.equal(lockImpact.has('agistack.opensky'), true);
 
   // Multi-platform MCP plugins declare all 6 native platform targets
   assert.deepEqual(graph.nodes.get('agistack.browser').targetVariants, [...MULTI_PLATFORM_TARGETS]);

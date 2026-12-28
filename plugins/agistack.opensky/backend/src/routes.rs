@@ -71,6 +71,17 @@ struct SaveLearningBody {
     lines: Option<Vec<String>>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ResizeBarBody {
+    width: u32,
+    height: u32,
+}
+
+const MIN_BAR_WIDTH: u32 = 240;
+const MAX_BAR_WIDTH: u32 = 1600;
+const MIN_BAR_HEIGHT: u32 = 48;
+const MAX_BAR_HEIGHT: u32 = 900;
+
 /// Registers all routes declared in `plugins/agistack.opensky/agistack-plugin.toml`.
 pub(crate) fn register_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> RuntimeResult<()> {
     register_core_routes(host, Arc::clone(&state))?;
@@ -92,6 +103,55 @@ fn register_core_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> Runti
                     PluginHttpResponse::ok_json(
                         &st.status_snapshot_for_tenant(&req.principal.tenant_id),
                     )
+                }
+            }),
+        )?;
+    }
+
+    {
+        let st = Arc::clone(&state);
+        let api = host.clone();
+        host.routes_register(
+            "POST",
+            "/bar/resize",
+            route_handler(move |req: PluginHttpRequest| {
+                let st = Arc::clone(&st);
+                let api = api.clone();
+                async move {
+                    if let Some(denied) = require_perm(&api, &req.principal, PERM_USE) {
+                        return denied;
+                    }
+                    let body: ResizeBarBody = match req.json_body() {
+                        Ok(v) => v,
+                        Err(e) => return err_resp(400, "INVALID_BODY", &e),
+                    };
+                    if !(MIN_BAR_WIDTH..=MAX_BAR_WIDTH).contains(&body.width)
+                        || !(MIN_BAR_HEIGHT..=MAX_BAR_HEIGHT).contains(&body.height)
+                    {
+                        return err_resp(
+                            400,
+                            "INVALID_DIMENSIONS",
+                            "bar width must be 240..=1600 and height must be 48..=900",
+                        );
+                    }
+                    match st
+                        .resize_floating_bar(&req.principal, body.width, body.height)
+                        .await
+                    {
+                        Ok(resp) if resp.ok => PluginHttpResponse::ok_json(&json!({
+                            "resized": true,
+                            "width": body.width,
+                            "height": body.height,
+                        })),
+                        Ok(resp) => err_resp(
+                            503,
+                            "SURFACE_UNAVAILABLE",
+                            resp.error
+                                .as_deref()
+                                .unwrap_or("unable to resize floating bar"),
+                        ),
+                        Err(err) => err_resp(503, "SURFACE_UNAVAILABLE", &err.to_string()),
+                    }
                 }
             }),
         )?;

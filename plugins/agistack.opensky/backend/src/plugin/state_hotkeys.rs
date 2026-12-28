@@ -269,6 +269,21 @@ impl OpenskyState {
             .await
     }
 
+    /// Resizes the Opensky Floating Bar surface window via the Host surface bridge.
+    pub async fn resize_floating_bar(
+        &self,
+        principal: &PrincipalContext,
+        width: u32,
+        height: u32,
+    ) -> RuntimeResult<DesktopSurfaceResponse> {
+        self.host
+            .desktop_surface_call(
+                principal,
+                DesktopSurfaceRequest::ResizeFloatingBar { width, height },
+            )
+            .await
+    }
+
     /// Queries current Floating Bar visibility and toggles it open/closed cleanly.
     pub async fn toggle_floating_bar(
         &self,

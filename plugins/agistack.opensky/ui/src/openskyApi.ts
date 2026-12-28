@@ -14,15 +14,17 @@ import type { OpenskyVoiceStatusDto } from '@agistack/opensky-contracts/generate
 import type { OpenskyWorkflowDto } from '@agistack/opensky-contracts/generated/OpenskyWorkflowDto';
 import type { OpenskyWorkflowRunRequest } from '@agistack/opensky-contracts/generated/OpenskyWorkflowRunRequest';
 
-export interface SurfaceBarBridge {
-  resize?: (width: number, height: number) => Promise<boolean>;
-  hide?: () => Promise<boolean>;
-  focusMain?: () => Promise<boolean>;
-}
-
-export function getSurfaceBarBridge(): SurfaceBarBridge | undefined {
-  if (typeof window === 'undefined') return undefined;
-  return (window as unknown as { agistackSurfaceBar?: SurfaceBarBridge }).agistackSurfaceBar;
+export async function resizeFloatingBar(
+  sdk: PluginUiSdk,
+  width: number,
+  height: number,
+): Promise<boolean> {
+  const resp = await sdk.routes.fetch<{ resized?: boolean }>('/bar/resize', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ width, height }),
+  });
+  return Boolean(resp?.resized);
 }
 
 export interface DesktopRevealBridge {
