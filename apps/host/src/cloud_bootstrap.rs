@@ -3,6 +3,7 @@
 //! decoupled SIGTERM pre-drain (Decision 2A), and isolated `--metrics-bind` server.
 
 mod adapters;
+mod network_policy_sync;
 mod readiness;
 
 use std::future::Future;
@@ -21,6 +22,9 @@ use crate::cli::HostProfile;
 use crate::desktop_watchdog::{self, ParentDeathWatchdog};
 
 pub use adapters::{PgAssetTicketAdapter, PgDeviceTunnelRelayAdapter, PgUiLeaseAdapter};
+pub use network_policy_sync::{
+    init_cloud_network_policy, pg_listen_reconnect_backoff, spawn_network_policy_refresh_worker,
+};
 pub use readiness::{resolve_s3_readiness_ttl, CachedS3ReadinessProbe, CloudReadinessCheck};
 
 pub const CLOUD_SANDBOX_PLUGIN_ID: &str = "agistack.cloud-sandbox";

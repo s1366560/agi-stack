@@ -55,6 +55,7 @@ pub fn resolve_sandbox_config(
         no_new_privileges: section.no_new_privileges,
         pids_limit: section.pids_limit,
         bind_loopback_only: section.bind_loopback_only,
+        egress_network: agistack_sandbox_docker::resolve_docker_egress_network(),
     };
     docker_hardening
         .validate()

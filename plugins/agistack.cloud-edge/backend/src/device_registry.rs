@@ -1,6 +1,7 @@
 //! Tenant- and user-scoped logged-in device registry and live reverse-tunnel hub (Goal 3).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use agistack_cloud_edge_contracts::{
@@ -76,6 +77,7 @@ pub(crate) struct DeviceRegistry {
     devices: RwLock<BTreeMap<DeviceKey, Presence>>,
     writes: tokio::sync::Mutex<()>,
     relay: Option<Arc<dyn DeviceTunnelRelayPort>>,
+    dropped_frames: AtomicU64,
 }
 
 pub(crate) struct TunnelDeviceInfo {
@@ -108,7 +110,12 @@ impl DeviceRegistry {
             devices: RwLock::new(BTreeMap::new()),
             writes: tokio::sync::Mutex::new(()),
             relay: None,
+            dropped_frames: AtomicU64::new(0),
         }
+    }
+
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames.load(Ordering::Relaxed)
     }
 
     pub fn with_tunnel_relay(mut self, relay: Arc<dyn DeviceTunnelRelayPort>) -> Self {
@@ -584,7 +591,17 @@ impl DeviceRegistry {
         };
         match tunnel.tx.try_send(frame) {
             Ok(()) => Ok(LocalSend::Delivered),
-            Err(mpsc::error::TrySendError::Full(_)) => Ok(LocalSend::Full),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let total = self.dropped_frames.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::warn!(
+                    tenant_id = %key.tenant_id,
+                    device_id = %key.device_id,
+                    dropped_frames = total,
+                    reason = "channel_full",
+                    "dropped outbound device tunnel frame"
+                );
+                Ok(LocalSend::Full)
+            }
             Err(mpsc::error::TrySendError::Closed(frame)) => Ok(LocalSend::Closed(frame)),
         }
     }
@@ -670,10 +687,18 @@ impl DeviceRegistry {
         };
         match tunnel.tx.try_send(relayed.frame) {
             Ok(()) => true,
-            Err(_) => {
+            Err(err) => {
+                let reason = match err {
+                    mpsc::error::TrySendError::Full(_) => "channel_full",
+                    mpsc::error::TrySendError::Closed(_) => "channel_closed",
+                };
+                let total = self.dropped_frames.fetch_add(1, Ordering::Relaxed) + 1;
                 tracing::warn!(
                     tenant_id = %relayed.tenant_id,
                     device_id = %relayed.target_device_id,
+                    origin_replica_id = %relayed.origin_replica_id,
+                    reason,
+                    dropped_frames = total,
                     "dropped relayed device tunnel frame because local tunnel is unavailable"
                 );
                 false

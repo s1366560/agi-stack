@@ -8,6 +8,7 @@
 //! - [`MockCloudSandboxProvider`]: deterministic isolated tempdir provider for tests
 
 pub mod cubesandbox;
+mod cubesandbox_client;
 mod cubesandbox_config;
 mod cubesandbox_http;
 mod cubesandbox_parse;
@@ -24,6 +25,7 @@ mod session_transition;
 pub mod workspace_reconcile;
 
 pub use cubesandbox::{CubeSandboxConfig, CubeSandboxProvider};
+pub use cubesandbox_config::{default_envd_ready_timeout_ms, DEFAULT_ENVD_READY_TIMEOUT_MS};
 pub use docker_provider::{DockerCloudSandboxConfig, DockerCloudSandboxProvider};
 pub use mock_provider::MockCloudSandboxProvider;
 pub use provider::{

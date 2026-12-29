@@ -180,7 +180,9 @@ impl CloudEdgeClient {
             return;
         };
         if !pending(&frame) {
-            let _ = out_tx.try_send(frame);
+            if let Err(err) = out_tx.try_send(frame) {
+                tracing::warn!(task_id = %id, error = %err, "dropped non-pending cancel receipt frame");
+            }
             return;
         }
 
@@ -220,7 +222,9 @@ impl CloudEdgeClient {
             }
         }
         if let Ok(Some(result)) = self.saved_receipt(&key, id).await {
-            let _ = out_tx.try_send(result);
+            if let Err(err) = out_tx.try_send(result) {
+                tracing::warn!(task_id = %id, error = %err, "dropped post-cancel receipt frame");
+            }
         }
     }
 
@@ -230,6 +234,7 @@ impl CloudEdgeClient {
         task_id: String,
         out_tx: mpsc::Sender<DeviceTunnelFrame>,
     ) {
+        let tid = task_id.clone();
         let frame = DeviceTunnelFrame::TaskFailed {
             task_id,
             error: "remote task dispatch is disabled by local device policy".into(),
@@ -240,7 +245,9 @@ impl CloudEdgeClient {
             .await
             .is_ok()
         {
-            let _ = out_tx.try_send(frame);
+            if let Err(err) = out_tx.try_send(frame) {
+                tracing::warn!(task_id = %tid, error = %err, "dropped disabled-policy rejection frame");
+            }
         }
     }
 
@@ -286,7 +293,9 @@ impl CloudEdgeClient {
         let guard = self.receipt_lock.lock().await;
         match self.saved_receipt(&key, &task_id).await {
             Ok(Some(frame)) => {
-                let _ = out_tx.try_send(frame);
+                if let Err(err) = out_tx.try_send(frame) {
+                    tracing::warn!(task_id = %task_id, error = %err, "dropped cached receipt replay frame");
+                }
                 return;
             }
             Err(_) => return,
@@ -322,7 +331,9 @@ impl CloudEdgeClient {
             relays.insert(remote_session_id.clone(), (task_id.clone(), out_tx.clone()));
         }
         drop(guard);
-        let _ = out_tx.try_send(ack);
+        if let Err(err) = out_tx.try_send(ack) {
+            tracing::warn!(task_id = %task_id, error = %err, "dropped task ack frame");
+        }
         let exec_principal = self.inbound_execution_principal();
         let client = Arc::clone(self);
         tokio::spawn(async move {

@@ -160,6 +160,7 @@ async fn boot_packaged_profile_inner(
         schedule_persistence: Arc::new(SqliteScheduleAdapter(sqlite.schedules())),
         tunnel_relay: None,
         sandbox_quota: None,
+        mcp_kv_storage: None,
         default_provider: "local".to_string(),
         default_model: "echo".to_string(),
         default_base_url: String::new(),

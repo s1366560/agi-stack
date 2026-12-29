@@ -61,12 +61,15 @@ impl HostSandboxConfig {
     }
 }
 
+const DOCKER_AVAILABILITY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Unified Host sandbox port supporting pluggable cloud sandbox providers (CubeSandbox/Docker),
 /// hardened ephemeral Docker containers, and local OS confinement.
 pub struct HostScopedSandboxAdapter {
     endpoints: duplex::Catalog,
     config: HostSandboxConfig,
     provider_kernel: Option<HostKernel>,
+    docker_runtime: tokio::sync::Mutex<Option<Arc<DockerContainerRuntime>>>,
 }
 
 impl HostScopedSandboxAdapter {
@@ -87,6 +90,15 @@ impl HostScopedSandboxAdapter {
             endpoints: duplex::Catalog::from_env(config.endpoint_sources),
             config,
             provider_kernel: None,
+            docker_runtime: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_cached_docker_runtime(self, runtime: Arc<DockerContainerRuntime>) -> Self {
+        Self {
+            docker_runtime: tokio::sync::Mutex::new(Some(runtime)),
+            ..self
         }
     }
 
@@ -99,7 +111,29 @@ impl HostScopedSandboxAdapter {
             endpoints: duplex::Catalog::from_env(config.endpoint_sources),
             config,
             provider_kernel: (!desktop).then_some(kernel),
+            docker_runtime: tokio::sync::Mutex::new(None),
         }
+    }
+
+    async fn get_or_connect_docker(
+        &self,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Arc<DockerContainerRuntime>, agistack_core::CoreError> {
+        let cached = { self.docker_runtime.lock().await.clone() };
+        if let Some(rt) = cached {
+            return Ok(rt);
+        }
+        let connected = match timeout {
+            Some(limit) => DockerContainerRuntime::connect_with_timeout(limit).await?,
+            None => DockerContainerRuntime::connect().await?,
+        };
+        let rt = Arc::new(connected.with_hardening(self.config.docker_hardening.clone()));
+        *self.docker_runtime.lock().await = Some(Arc::clone(&rt));
+        Ok(rt)
+    }
+
+    async fn clear_cached_docker(&self) {
+        *self.docker_runtime.lock().await = None;
     }
 
     fn bound_cloud_sandbox(
@@ -245,15 +279,12 @@ impl ScopedSandboxPort for HostScopedSandboxAdapter {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(self.config.default_docker_image.as_str());
-                let runtime = DockerContainerRuntime::connect()
-                    .await
-                    .map_err(|e| {
-                        RuntimeError::Other(format!(
-                            "docker sandbox launch failed (fail-closed; no local fallback): {e}"
-                        ))
-                    })?
-                    .with_hardening(self.config.docker_hardening.clone());
-                DockerSubprocessAdapter::new(Arc::new(runtime), image)
+                let runtime = self.get_or_connect_docker(None).await.map_err(|e| {
+                    RuntimeError::Other(format!(
+                        "docker sandbox launch failed (fail-closed; no local fallback): {e}"
+                    ))
+                })?;
+                DockerSubprocessAdapter::new(runtime, image)
                     .with_hardening(self.config.docker_hardening.clone())
                     .run(subproc_req)
                     .await
@@ -314,17 +345,38 @@ impl ScopedSandboxPort for HostScopedSandboxAdapter {
             image => image,
         };
         let ready = async {
-            let runtime = DockerContainerRuntime::connect().await?;
+            let runtime = self
+                .get_or_connect_docker(Some(DOCKER_AVAILABILITY_TIMEOUT))
+                .await?;
             runtime.has_image(image).await
         };
-        Ok(matches!(
-            tokio::time::timeout(std::time::Duration::from_secs(1), ready).await,
-            Ok(Ok(true))
-        ))
+        match tokio::time::timeout(DOCKER_AVAILABILITY_TIMEOUT, ready).await {
+            Ok(Ok(found)) => Ok(found),
+            _ => {
+                self.clear_cached_docker().await;
+                Ok(false)
+            }
+        }
     }
 
     async fn availability(&self) -> RuntimeResult<SandboxAvailability> {
-        let docker_available = DockerContainerRuntime::connect().await.is_ok();
+        let cached = { self.docker_runtime.lock().await.clone() };
+        let docker_available = if let Some(rt) = cached {
+            if rt
+                .ping_with_timeout(DOCKER_AVAILABILITY_TIMEOUT)
+                .await
+                .is_ok()
+            {
+                true
+            } else {
+                self.clear_cached_docker().await;
+                false
+            }
+        } else {
+            self.get_or_connect_docker(Some(DOCKER_AVAILABILITY_TIMEOUT))
+                .await
+                .is_ok()
+        };
         let (active_provider, providers) = match self.bound_cloud_sandbox() {
             Some((meta, handle)) => (Some(meta.provider_id), handle.0.registry().ids()),
             None => (None, Vec::new()),
@@ -372,5 +424,75 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, RuntimeError::PermissionDenied { .. }));
         assert!(err.to_string().contains("forbidden in cloud profile"));
+    }
+
+    #[tokio::test]
+    async fn availability_bounds_hanging_docker_ping_within_one_second_and_evicts_client() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let mut hold = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                hold.push(stream);
+            }
+        });
+
+        let ws = tempfile::tempdir().unwrap();
+        let hanging_rt = Arc::new(
+            DockerContainerRuntime::from_http_endpoint(&format!("http://{addr}"), 30).unwrap(),
+        );
+        let adapter = HostScopedSandboxAdapter::new(ws.path().to_path_buf())
+            .with_cached_docker_runtime(hanging_rt);
+
+        let started = std::time::Instant::now();
+        let avail = adapter.availability().await.unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(!avail.docker_available);
+        assert!(
+            elapsed < std::time::Duration::from_millis(1_800),
+            "availability() must be bounded by 1s timeout, took {elapsed:?}"
+        );
+        assert!(
+            adapter.docker_runtime.lock().await.is_none(),
+            "stale/hanging docker client must be evicted after ping timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn availability_reuses_cached_healthy_docker_client() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ping_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&ping_hits);
+        let app = axum::Router::new().route(
+            "/_ping",
+            axum::routing::get(move || {
+                let hits = Arc::clone(&hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    "OK"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ws = tempfile::tempdir().unwrap();
+        let cached_rt = Arc::new(
+            DockerContainerRuntime::from_http_endpoint(&format!("http://{addr}"), 5).unwrap(),
+        );
+        let adapter = HostScopedSandboxAdapter::new(ws.path().to_path_buf())
+            .with_cached_docker_runtime(cached_rt);
+
+        let first = adapter.availability().await.unwrap();
+        let second = adapter.availability().await.unwrap();
+        assert!(first.docker_available);
+        assert!(second.docker_available);
+        assert_eq!(ping_hits.load(Ordering::SeqCst), 2);
+        assert!(adapter.docker_runtime.lock().await.is_some());
     }
 }

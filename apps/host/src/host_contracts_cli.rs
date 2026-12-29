@@ -242,6 +242,7 @@ fn build_in_memory_kernel(profile: HostProfile) -> Result<HostKernel, String> {
         schedule_persistence: Arc::new(SqliteScheduleAdapter(sqlite.schedules())),
         tunnel_relay: None,
         sandbox_quota: None,
+        mcp_kv_storage: None,
         default_provider: "local".to_owned(),
         default_model: "echo".to_owned(),
         default_base_url: String::new(),

@@ -139,6 +139,7 @@ impl CloudSandboxPlugin {
             default_workdir: "/workspace".into(),
             process_user: "root".into(),
             allow_internet_access: cfg.allow_internet_access,
+            ..Default::default()
         }
     }
 

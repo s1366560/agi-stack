@@ -47,11 +47,13 @@ pub(crate) fn register_routes(
 
     {
         let c = Arc::clone(client);
+        let d = Arc::clone(devices);
         host.routes_register(
             "GET",
             "/sync/status",
             route_handler(move |req| {
                 let c = Arc::clone(&c);
+                let d = Arc::clone(&d);
                 async move {
                     if !c.owns_binding(&req.principal) {
                         return json_err(403, "cloud binding denied");
@@ -64,6 +66,7 @@ pub(crate) fn register_routes(
                         "runtime_profile": st.runtime_profile,
                         "device_id": st.device_id,
                         "active_dispatched_tasks": c.active_dispatched_task_count(),
+                        "dropped_frames": d.dropped_frames(),
                         "last_error": st.last_error,
                     }))
                 }

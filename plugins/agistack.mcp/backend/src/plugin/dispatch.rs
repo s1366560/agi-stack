@@ -15,6 +15,10 @@ async fn catalog(
     env: &EventEnvelope,
     bot: bool,
 ) -> RuntimeResult<Vec<Value>> {
+    let allow_stdio = !host.runtime_profile().eq_ignore_ascii_case("cloud");
+    if let Err(err) = instance.managed.sync_from_config_store(allow_stdio).await {
+        tracing::warn!(error = %err, "failed to sync shared MCP servers before tool discovery");
+    }
     let mut sources = vec![instance.managed.clone()];
     sources.extend(
         instance

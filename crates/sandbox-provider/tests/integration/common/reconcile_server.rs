@@ -137,7 +137,10 @@ async fn h_delete_vol(
 async fn h_list_sbx(State(st): State<Arc<Mutex<ReconcileWireState>>>) -> (StatusCode, Json<Value>) {
     let mut g = st.lock().await;
     g.list_calls += 1;
-    if g.fail_list_503 || g.fail_list_on_call == Some(g.list_calls) {
+    if g.fail_list_503
+        || g.fail_list_on_call
+            .is_some_and(|from_call| g.list_calls >= from_call)
+    {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "message": "cubeapi list unavailable" })),

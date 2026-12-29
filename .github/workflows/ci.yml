@@ -31,6 +31,8 @@ jobs:
       export_ts_packages: ${{ steps.impact.outputs.export_ts_packages }}
       wasm_plan_json: ${{ steps.impact.outputs.wasm_plan_json }}
       run_k8s: ${{ steps.impact.outputs.run_k8s }}
+      run_pg_integration: ${{ steps.impact.outputs.run_pg_integration }}
+      run_containers: ${{ steps.impact.outputs.run_containers }}
       run_quickjs: ${{ steps.impact.outputs.run_quickjs }}
       run_bench: ${{ steps.impact.outputs.run_bench }}
       run_tools_rust: ${{ steps.impact.outputs.run_tools_rust }}
@@ -278,9 +280,18 @@ jobs:
             node scripts/ci-run-wasm.mjs --plan-json "$WASM_PLAN_JSON"
           fi
 
+      - name: Install Helm for strict chart verification
+        if: ${{ needs.plan.outputs.run_k8s == 'true' }}
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.17.3
+
       - name: Validate Kubernetes CRDs, Helm chart, and example manifests
         if: ${{ needs.plan.outputs.run_k8s == 'true' }}
-        run: make test-k8s
+        run: |
+          set -euo pipefail
+          make test-k8s
+          node scripts/check-k8s-chart.mjs --require-helm
 
       - uses: pnpm/action-setup@v6
         if: ${{ needs.plan.outputs.run_quickjs == 'true' }}
@@ -585,3 +596,68 @@ jobs:
       - name: Build web SPA and enforce <500 KB gzipped JS budget
         if: ${{ needs.plan.outputs.frontend_scope != 'desktop_only' }}
         run: make ci-web-bundle
+
+  pg-integration:
+    name: PostgreSQL 16 Governance & Storage Integration
+    needs: plan
+    if: ${{ needs.plan.outputs.run_pg_integration == 'true' }}
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: agistack
+          POSTGRES_PASSWORD: agistack
+          POSTGRES_DB: agistack_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U agistack -d agistack_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://agistack:agistack@127.0.0.1:5432/agistack_test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - *cargo-cache
+      - *cache-hit
+      - name: Install PostgreSQL 16 client tools for pg_restore integration tests
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+      - name: Run PostgreSQL 16 storage, governance, operator restore, and host integration suites
+        run: |
+          set -euo pipefail
+          cargo test --locked -p agistack-storage-pg --lib tunnel_broker::tests::pg16_tunnel_broker_journals_oversized_frames_delivers_hint_and_recovers_on_reconnect -- --ignored --nocapture
+          cargo test --locked -p agistack-storage-pg --test integration -- --ignored
+          cargo test --locked -p agistack-saas-governance --test pg_governance_parity --test pg_data_plane_revocation --test pg_p3_parity --test pg_pr2a_hardening --test pg_pr2b_parity -- --ignored
+          cargo test --locked -p agistack-operator --test pg_restore_docker -- --ignored
+          cargo test --locked -p agistack-host --bin agistack-host governance_wiring -- --ignored
+          cargo test --locked -p agistack-host --bin agistack-host sandbox_quota_wiring -- --ignored
+          cargo test --locked -p agistack-host --bin agistack-host c1_attachment_session_reuse_cannot_exfiltrate_or_inject_in_pg16 -- --ignored
+          cargo test --locked -p agistack-host --bin agistack-host pg16_network_policy_cas_contention_and_cross_replica_refresh_worker -- --ignored
+
+  containers:
+    name: Container & Compose Validation
+    needs: plan
+    if: ${{ needs.plan.outputs.run_containers == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Validate docker-compose.yml configuration
+        run: docker compose config --quiet
+      - name: Validate Dockerfile workspace parity and BuildKit syntax checks
+        run: |
+          set -euo pipefail
+          node scripts/check-k8s-chart.mjs
+          for df in Dockerfile Dockerfile.operator Dockerfile.backup; do
+            docker buildx build --check -f "$df" .
+          done

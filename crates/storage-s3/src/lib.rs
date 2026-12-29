@@ -240,7 +240,9 @@ impl S3ObjectStore {
         Ok(deleted)
     }
 
-    /// List and batch-delete all objects strictly under a non-empty `prefix` directory boundary.
+    /// List and batch-delete all objects strictly under a non-empty `prefix` directory boundary,
+    /// streaming `ListObjectsV2` pages and calling `DeleteObjects` (`<= 1000` keys per page)
+    /// as pages arrive so memory stays O(1 page).
     ///
     /// Rejects empty, slash-only, or path-traversal prefixes and enforces a trailing `'/'`
     /// segment boundary so `"nightly/bk-1"` never deletes sibling keys like `"nightly/bk-10/..."`.
@@ -263,17 +265,49 @@ impl S3ObjectStore {
             )));
         }
         let scope = format!("{}/", segments.join("/"));
-        let keys = match self.list(&scope).await {
-            Ok(keys) => keys,
-            Err(CoreError::Storage(ref msg)) if is_no_such_bucket_message(msg) => return Ok(0),
-            Err(err) => return Err(err),
-        };
-        if keys.iter().any(|k| !k.starts_with(&scope)) {
-            return Err(CoreError::Storage(format!(
-                "refusing S3 delete_prefix: listed key outside expected prefix '{scope}'"
-            )));
+        let mut total_deleted: u64 = 0;
+        let mut continuation: Option<String> = None;
+        loop {
+            let mut req = self
+                .client
+                .list_objects_v2()
+                .bucket(&self.bucket)
+                .prefix(&scope);
+            if let Some(token) = &continuation {
+                req = req.continuation_token(token);
+            }
+            let out = match req.send().await {
+                Ok(out) => out,
+                Err(e) if is_no_such_bucket(&e) => return Ok(total_deleted),
+                Err(e) => return Err(gerr(e)),
+            };
+            let mut page_keys = Vec::with_capacity(out.contents().len());
+            for obj in out.contents() {
+                if let Some(k) = obj.key() {
+                    if !k.starts_with(&scope) {
+                        return Err(CoreError::Storage(format!(
+                            "refusing S3 delete_prefix: listed key outside expected prefix '{scope}'"
+                        )));
+                    }
+                    page_keys.push(k.to_string());
+                }
+            }
+            if !page_keys.is_empty() {
+                total_deleted =
+                    total_deleted.saturating_add(self.delete_objects_batch(&page_keys).await?);
+            }
+            if out.is_truncated().unwrap_or(false) {
+                continuation = out.next_continuation_token().map(str::to_string);
+                if continuation.is_none() {
+                    return Err(CoreError::Storage(
+                        "S3 list response truncated without next_continuation_token".into(),
+                    ));
+                }
+            } else {
+                break;
+            }
         }
-        self.delete_objects_batch(&keys).await
+        Ok(total_deleted)
     }
 }
 

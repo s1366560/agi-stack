@@ -150,13 +150,25 @@ impl CloudEdgeClient {
             .ok()
             .and_then(|g| g.get(sid).cloned());
         if let Some((task_id, tx)) = relay {
-            let _ = tx.try_send(
+            let tid = task_id.clone();
+            if let Err(err) = tx.try_send(
                 agistack_cloud_edge_contracts::DeviceTunnelFrame::TaskWireFrame {
                     task_id,
                     topic: topic.to_string(),
                     payload: payload.clone(),
                 },
-            );
+            ) {
+                let reason = match err {
+                    tokio::sync::mpsc::error::TrySendError::Full(_) => "channel_full",
+                    tokio::sync::mpsc::error::TrySendError::Closed(_) => "channel_closed",
+                };
+                tracing::warn!(
+                    task_id = %tid,
+                    topic,
+                    reason,
+                    "dropped outbound cloud-edge task wire frame"
+                );
+            }
         }
     }
 

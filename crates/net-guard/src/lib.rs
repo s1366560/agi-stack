@@ -28,8 +28,9 @@ pub use http::{
 };
 pub use ip::{validate_hostname, validate_ip, validate_ipv4, validate_ipv6};
 pub use policy::{
-    global_policy_config, reset_global_policy, set_global_policy, with_global_policy_async,
-    GlobalNetworkPolicyConfig, NetworkPolicyMode, PolicyTestOutcome, ScopedGlobalPolicyGuard,
+    global_policy_config, global_policy_revision, reset_global_policy, set_global_policy,
+    with_global_policy_async, GlobalNetworkPolicyConfig, NetworkPolicyMode, PolicyTestOutcome,
+    ScopedGlobalPolicyGuard,
 };
 pub use reqwest;
 #[cfg(feature = "ws")]

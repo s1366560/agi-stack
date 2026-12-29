@@ -9,13 +9,17 @@ impl McpManager {
         &self,
         previous: &Self,
     ) -> Result<Vec<McpServerConfig>, McpError> {
-        let path = self
-            .current_config_path()
-            .ok_or_else(|| McpError::SecretStore("missing config path".into()))?;
-        let entries: Vec<DiskMcpServerConfig> = match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
-            Err(e) => return Err(e.into()),
+        let entries: Vec<DiskMcpServerConfig> = if let Some(kv) = self.current_config_store() {
+            kv.load_entries().await?.unwrap_or_default()
+        } else {
+            let path = self
+                .current_config_path()
+                .ok_or_else(|| McpError::SecretStore("missing config path".into()))?;
+            match std::fs::read(path) {
+                Ok(bytes) => serde_json::from_slice(&bytes)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+                Err(e) => return Err(e.into()),
+            }
         };
         let store = self.current_secret_store();
         let expected = previous.durable_settings().await;
@@ -55,6 +59,186 @@ impl McpManager {
         }
         *self.inactive_persisted.write().await = staged;
         Ok(configs)
+    }
+
+    /// Reconcile local non-sidecar MCP servers with the shared [`McpConfigStore`] (Cloud PG KV).
+    /// No-op when no shared config store is attached (Desktop/local SQLite mode).
+    pub async fn sync_from_config_store(&self, allow_stdio: bool) -> Result<(), McpError> {
+        let Some(cfg_store) = self.current_config_store() else {
+            return Ok(());
+        };
+        let disk_entries = cfg_store.load_entries().await?.unwrap_or_default();
+        let secret_store = self.current_secret_store();
+        let mut desired: BTreeMap<String, PersistedMcpServerConfig> = BTreeMap::new();
+        for item in disk_entries {
+            match migrate_disk_entry(item, secret_store.as_deref()).await {
+                Ok((persisted, _)) => {
+                    desired.insert(persisted.name.clone(), persisted);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "skipping unreadable shared MCP server entry");
+                }
+            }
+        }
+
+        let mut to_remove = Vec::new();
+        let mut to_connect = Vec::new();
+        let mut to_store_inactive = Vec::new();
+        {
+            let active = self.servers.read().await;
+            let inactive = self.inactive_persisted.read().await;
+            for (name, entry) in active.iter() {
+                if entry.sidecar_owners.is_empty() && !desired.contains_key(name) {
+                    to_remove.push(name.clone());
+                }
+            }
+            for name in inactive.keys() {
+                if !desired.contains_key(name) {
+                    to_remove.push(name.clone());
+                }
+            }
+            for (name, persisted) in &desired {
+                let active_entry = active.get(name);
+                if active_entry.is_some_and(|e| !e.sidecar_owners.is_empty()) {
+                    continue;
+                }
+                let desired_bytes = serde_json::to_vec(persisted)?;
+                if !persisted.enabled {
+                    let inactive_same = inactive
+                        .get(name)
+                        .and_then(|p| serde_json::to_vec(p).ok())
+                        .is_some_and(|b| b == desired_bytes);
+                    if active_entry.is_some() || !inactive_same {
+                        to_store_inactive.push(persisted.clone());
+                    }
+                    continue;
+                }
+                let active_same = active_entry
+                    .and_then(|e| serde_json::to_vec(&e.persisted).ok())
+                    .is_some_and(|b| b == desired_bytes);
+                if !active_same {
+                    to_connect.push(persisted.clone());
+                }
+            }
+        }
+
+        let mut changed = false;
+        if !to_remove.is_empty() {
+            let mut active = self.servers.write().await;
+            let mut inactive = self.inactive_persisted.write().await;
+            for name in &to_remove {
+                if active
+                    .get(name)
+                    .is_some_and(|e| e.sidecar_owners.is_empty())
+                {
+                    active.remove(name);
+                    changed = true;
+                }
+                if inactive.remove(name).is_some() {
+                    changed = true;
+                }
+            }
+        }
+
+        if !to_store_inactive.is_empty() {
+            let mut active = self.servers.write().await;
+            let mut inactive = self.inactive_persisted.write().await;
+            for persisted in to_store_inactive {
+                if active
+                    .get(&persisted.name)
+                    .is_some_and(|e| e.sidecar_owners.is_empty())
+                {
+                    active.remove(&persisted.name);
+                }
+                inactive.insert(persisted.name.clone(), persisted);
+                changed = true;
+            }
+        }
+
+        for persisted in to_connect {
+            let hydrated = match hydrate_persisted_config(&persisted, secret_store.as_deref()).await
+            {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    tracing::warn!(
+                        server = %persisted.name,
+                        error = %err,
+                        "failed to hydrate shared MCP server config during sync"
+                    );
+                    self.inactive_persisted
+                        .write()
+                        .await
+                        .insert(persisted.name.clone(), persisted);
+                    continue;
+                }
+            };
+            if !allow_stdio && matches!(hydrated.transport, McpTransportConfig::Stdio { .. }) {
+                self.inactive_persisted
+                    .write()
+                    .await
+                    .insert(persisted.name.clone(), persisted);
+                continue;
+            }
+            match self.connect_transport(&hydrated).await {
+                Ok(transport) => match transport.list_tools().await {
+                    Ok(tools) => {
+                        let gen = transport.tools_changed_generation();
+                        let digest = endpoint_digest(&hydrated)?;
+                        let name = persisted.name.clone();
+                        let mut active = self.servers.write().await;
+                        if active
+                            .get(&name)
+                            .is_some_and(|e| !e.sidecar_owners.is_empty())
+                        {
+                            continue;
+                        }
+                        active.insert(
+                            name.clone(),
+                            ServerEntry {
+                                registration: NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed),
+                                sidecar_owners: BTreeSet::new(),
+                                endpoint: digest,
+                                persisted,
+                                ephemeral_config: None,
+                                client: Arc::new(transport),
+                                last_synced_gen: gen,
+                                tools,
+                            },
+                        );
+                        drop(active);
+                        self.inactive_persisted.write().await.remove(&name);
+                        changed = true;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            server = %persisted.name,
+                            error = %err,
+                            "shared MCP server list_tools failed during sync"
+                        );
+                        self.inactive_persisted
+                            .write()
+                            .await
+                            .insert(persisted.name.clone(), persisted);
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(
+                        server = %persisted.name,
+                        error = %err,
+                        "shared MCP server connect failed during sync"
+                    );
+                    self.inactive_persisted
+                        .write()
+                        .await
+                        .insert(persisted.name.clone(), persisted);
+                }
+            }
+        }
+
+        if changed {
+            self.rebuild_cached_defs().await;
+        }
+        Ok(())
     }
 
     async fn durable_settings(&self) -> BTreeMap<String, PersistedMcpServerConfig> {
@@ -98,7 +282,35 @@ impl McpManager {
         secrets: &[(String, String)],
     ) -> Result<(), McpError> {
         let _persist_guard = self.persist_lock.lock().await;
-        let update = if let Some(path) = self.current_config_path() {
+        let cfg_store = self.current_config_store();
+        enum PersistTarget {
+            SharedKv(Arc<dyn McpConfigStore>, Vec<PersistedMcpServerConfig>),
+            Disk(PathBuf, Vec<u8>),
+        }
+
+        let target = if let Some(kv) = cfg_store {
+            if self.has_unmigrated_legacy.load(Ordering::SeqCst) {
+                return Err(McpError::SecretStore(
+                    "cannot replace unmigrated MCP settings".into(),
+                ));
+            }
+            // Start from the latest shared KV snapshot so peer replica additions aren't clobbered.
+            let mut settings = BTreeMap::new();
+            let secret_store = self.current_secret_store();
+            for item in kv.load_entries().await?.unwrap_or_default() {
+                if let Ok((persisted, _)) = migrate_disk_entry(item, secret_store.as_deref()).await
+                {
+                    settings.insert(persisted.name.clone(), persisted);
+                }
+            }
+            if let Some(selection) = selection {
+                settings.insert(name.into(), selection.clone());
+            } else {
+                settings.remove(name);
+            }
+            let values: Vec<_> = settings.into_values().collect();
+            Some(PersistTarget::SharedKv(kv, values))
+        } else if let Some(path) = self.current_config_path() {
             if self.has_unmigrated_legacy.load(Ordering::SeqCst) {
                 return Err(McpError::SecretStore(
                     "cannot replace unmigrated MCP settings".into(),
@@ -111,7 +323,10 @@ impl McpManager {
                 settings.remove(name);
             }
             let values: Vec<_> = settings.into_values().collect();
-            Some((path, serde_json::to_vec_pretty(&values)?))
+            Some(PersistTarget::Disk(
+                path,
+                serde_json::to_vec_pretty(&values)?,
+            ))
         } else {
             None
         };
@@ -130,8 +345,14 @@ impl McpManager {
                     applied += 1;
                 }
             }
-            if let Some((path, bytes)) = update {
-                write_private_atomic(&path, &bytes)?;
+            match target {
+                Some(PersistTarget::SharedKv(kv, values)) => {
+                    kv.save_entries(&values).await?;
+                }
+                Some(PersistTarget::Disk(path, bytes)) => {
+                    write_private_atomic(&path, &bytes)?;
+                }
+                None => {}
             }
             Ok(())
         }

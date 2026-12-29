@@ -15,20 +15,47 @@ pub(crate) fn system_proxy_applies(url: &Url) -> bool {
     system_proxy_applies_with_env(url, |key| std::env::var(key).ok())
 }
 
+fn is_valid_proxy_url(raw: &str) -> bool {
+    if raw.chars().any(char::is_control) {
+        return false;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
+        return false;
+    }
+    parsed.host_str().is_some_and(|h| !h.trim().is_empty())
+}
+
+fn first_valid_proxy(vars: &[&str], get_env: &impl Fn(&str) -> Option<String>) -> Option<String> {
+    for var in vars {
+        if let Some(val) = get_env(var) {
+            if is_valid_proxy_url(&val) {
+                return Some(val.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn system_proxy_applies_with_env(
     url: &Url,
     get_env: impl Fn(&str) -> Option<String>,
 ) -> bool {
-    let proxy_vars: &[&str] = match url.scheme() {
-        "http" | "ws" => &["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"],
-        "https" | "wss" => &["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"],
+    let scheme_vars: &[&str] = match url.scheme() {
+        "http" | "ws" => &["http_proxy", "HTTP_PROXY"],
+        "https" | "wss" => &["https_proxy", "HTTPS_PROXY"],
         _ => return false,
     };
 
-    let has_proxy = proxy_vars
-        .iter()
-        .any(|var| get_env(var).map(|v| !v.trim().is_empty()).unwrap_or(false));
-    if !has_proxy {
+    let matched_proxy = first_valid_proxy(scheme_vars, &get_env)
+        .or_else(|| first_valid_proxy(&["all_proxy", "ALL_PROXY"], &get_env));
+    if matched_proxy.is_none() {
         return false;
     }
 
@@ -242,6 +269,84 @@ mod tests {
                 ("HTTP_PROXY", "http://proxy:8080"),
                 ("NO_PROXY", "10.0.0.0/8,localhost")
             ])
+        ));
+    }
+
+    #[test]
+    fn malformed_proxy_urls_fail_closed_and_precedence_matches_hyper_util() {
+        let http = Url::parse("http://api.example.com/v1").unwrap();
+        let https = Url::parse("https://api.example.com/v1").unwrap();
+
+        // Malformed / disallowed proxy URLs MUST NOT cause direct DNS validation to be skipped.
+        for bad in [
+            "not-a-url",
+            "proxy.corp:8080",
+            "ftp://proxy.corp:21",
+            "http://",
+            "https://:8443",
+            "socks5:///no-host",
+            "javascript:alert(1)",
+            "http://proxy.corp:8080\nnewline",
+        ] {
+            assert!(
+                !system_proxy_applies_with_env(&http, env_from(&[("HTTP_PROXY", bad)])),
+                "malformed HTTP_PROXY '{bad}' must not match"
+            );
+            assert!(
+                !system_proxy_applies_with_env(&https, env_from(&[("HTTPS_PROXY", bad)])),
+                "malformed HTTPS_PROXY '{bad}' must not match"
+            );
+            assert!(
+                !system_proxy_applies_with_env(&https, env_from(&[("ALL_PROXY", bad)])),
+                "malformed ALL_PROXY '{bad}' must not match"
+            );
+        }
+
+        // Valid http/https/socks5/socks5h proxy URLs with non-empty host match.
+        for good in [
+            "http://proxy.corp:8080",
+            "https://proxy.corp:8443",
+            "socks5://proxy.corp:1080",
+            "socks5h://proxy.corp:1080",
+        ] {
+            assert!(
+                system_proxy_applies_with_env(&http, env_from(&[("HTTP_PROXY", good)])),
+                "valid proxy '{good}' must match"
+            );
+        }
+
+        // Empty or invalid lowercase var must not shadow valid uppercase var.
+        assert!(system_proxy_applies_with_env(
+            &http,
+            env_from(&[("http_proxy", ""), ("HTTP_PROXY", "http://proxy.corp:8080")])
+        ));
+        assert!(system_proxy_applies_with_env(
+            &http,
+            env_from(&[
+                ("http_proxy", "not-a-url"),
+                ("HTTP_PROXY", "http://proxy.corp:8080")
+            ])
+        ));
+        // Invalid scheme-specific var falls back to valid ALL_PROXY (matching hyper-util).
+        assert!(system_proxy_applies_with_env(
+            &http,
+            env_from(&[
+                ("HTTP_PROXY", "not-a-url"),
+                ("ALL_PROXY", "socks5h://all.corp:1080")
+            ])
+        ));
+        // Valid scheme-specific var takes precedence even when ALL_PROXY is malformed.
+        assert!(system_proxy_applies_with_env(
+            &https,
+            env_from(&[
+                ("https_proxy", "https://secure-proxy.corp:8443"),
+                ("ALL_PROXY", "not-a-url")
+            ])
+        ));
+        // Invalid scheme-specific var + invalid ALL_PROXY returns false (fail closed).
+        assert!(!system_proxy_applies_with_env(
+            &https,
+            env_from(&[("https_proxy", "not-a-url"), ("ALL_PROXY", "bad")])
         ));
     }
 }

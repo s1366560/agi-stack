@@ -2,12 +2,33 @@
 
 use std::sync::Arc;
 
+use agistack_core::ports::{CoreError, CoreResult};
 use agistack_runtime::{RuntimeError, RuntimeResult, ScopedStoragePort};
 use async_trait::async_trait;
 use serde_json::Value;
+use sqlx::postgres::PgListener;
 use sqlx::{PgPool, Row};
 
 use crate::sql_util::{advisory_lock_key, escape_like_pattern, now_epoch_ms};
+
+/// Result of a transactional revision compare-and-swap on `plugin_scoped_kv`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgKvCasOutcome {
+    Committed,
+    Conflict { current_revision: u32 },
+}
+
+/// Request parameters for [`PgScopedStorage::compare_and_swap_revision`].
+#[derive(Debug, Clone)]
+pub struct PgKvCasRequest<'a> {
+    pub tenant_id: &'a str,
+    pub plugin_id: &'a str,
+    pub key: &'a str,
+    pub expected_revision: u32,
+    pub value_json: Value,
+    pub notify_channel: Option<&'a str>,
+    pub notify_payload: Option<&'a str>,
+}
 
 /// PostgreSQL-backed tenant-and-plugin-isolated KV store shared across Cloud replicas.
 #[derive(Clone)]
@@ -18,6 +39,114 @@ pub struct PgScopedStorage {
 impl PgScopedStorage {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// Read a raw JSON value from `plugin_scoped_kv`.
+    pub async fn load_json(
+        &self,
+        tenant_id: &str,
+        plugin_id: &str,
+        key: &str,
+    ) -> CoreResult<Option<Value>> {
+        let row: Option<(Value,)> = sqlx::query_as(
+            "SELECT value_json FROM plugin_scoped_kv
+             WHERE tenant_id = $1 AND plugin_id = $2 AND key = $3",
+        )
+        .bind(tenant_id)
+        .bind(plugin_id)
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(format!("pg scoped kv load_json: {e}")))?;
+        Ok(row.map(|(v,)| v))
+    }
+
+    /// Atomically compare-and-swap a versioned JSON payload in `plugin_scoped_kv`
+    /// (`{ "revision": <u32>, ... }`) inside a transaction using `pg_advisory_xact_lock`
+    /// and `SELECT ... FOR UPDATE`, emitting an optional `pg_notify` before `COMMIT`.
+    pub async fn compare_and_swap_revision(
+        &self,
+        req: PgKvCasRequest<'_>,
+    ) -> CoreResult<PgKvCasOutcome> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::Storage(format!("pg scoped kv cas begin: {e}")))?;
+
+        // Serialize writers on (tenant_id, plugin_id, key) even when the row does not exist yet.
+        let lock_key =
+            advisory_lock_key(&format!("cas:{}:{}", req.tenant_id, req.plugin_id), req.key);
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(lock_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::Storage(format!("pg scoped kv cas lock: {e}")))?;
+
+        let existing: Option<(Value,)> = sqlx::query_as(
+            "SELECT value_json FROM plugin_scoped_kv
+             WHERE tenant_id = $1 AND plugin_id = $2 AND key = $3
+             FOR UPDATE",
+        )
+        .bind(req.tenant_id)
+        .bind(req.plugin_id)
+        .bind(req.key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(format!("pg scoped kv cas select: {e}")))?;
+
+        let current_revision = existing
+            .as_ref()
+            .and_then(|(val,)| val.get("revision"))
+            .and_then(Value::as_u64)
+            .and_then(|rev| u32::try_from(rev).ok())
+            .unwrap_or(0);
+
+        if current_revision != req.expected_revision {
+            return Ok(PgKvCasOutcome::Conflict { current_revision });
+        }
+
+        sqlx::query(
+            "INSERT INTO plugin_scoped_kv (tenant_id, plugin_id, key, value_json, updated_at_ms)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (tenant_id, plugin_id, key) DO UPDATE SET
+               value_json = EXCLUDED.value_json,
+               updated_at_ms = EXCLUDED.updated_at_ms",
+        )
+        .bind(req.tenant_id)
+        .bind(req.plugin_id)
+        .bind(req.key)
+        .bind(req.value_json)
+        .bind(now_epoch_ms())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CoreError::Storage(format!("pg scoped kv cas upsert: {e}")))?;
+
+        if let Some(channel) = req.notify_channel {
+            sqlx::query("SELECT pg_notify($1, $2)")
+                .bind(channel)
+                .bind(req.notify_payload.unwrap_or(""))
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| CoreError::Storage(format!("pg scoped kv cas notify: {e}")))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::Storage(format!("pg scoped kv cas commit: {e}")))?;
+        Ok(PgKvCasOutcome::Committed)
+    }
+
+    /// Open a dedicated PostgreSQL `LISTEN` connection subscribed to `channel`.
+    pub async fn subscribe_channel(&self, channel: &str) -> CoreResult<PgListener> {
+        let mut listener = PgListener::connect_with(&self.pool)
+            .await
+            .map_err(|e| CoreError::Storage(format!("pg LISTEN connect: {e}")))?;
+        listener
+            .listen(channel)
+            .await
+            .map_err(|e| CoreError::Storage(format!("pg LISTEN {channel}: {e}")))?;
+        Ok(listener)
     }
 
     /// Delete every KV entry owned by `plugin_id` across all tenants on uninstall.

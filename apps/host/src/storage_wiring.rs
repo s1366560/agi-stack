@@ -33,7 +33,26 @@ pub use crate::storage_plan::{
 
 const PG_CONNECT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 const PG_BOOT_HARD_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_AUTO_MIGRATE_TIMEOUT_SECS: u64 = 120;
 const NEO4J_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) fn resolve_auto_migrate_timeout(raw: Option<&str>) -> Duration {
+    let secs = raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_AUTO_MIGRATE_TIMEOUT_SECS)
+        .clamp(10, 1800);
+    Duration::from_secs(secs)
+}
+
+pub(crate) fn build_auto_migrate_pg_pool_config() -> PgPoolConfig {
+    PgPoolConfig {
+        max_connections: 4,
+        lease_max_connections: 2,
+        acquire_timeout: Duration::from_secs(15),
+        statement_timeout_ms: None,
+        ..PgPoolConfig::default()
+    }
+}
 
 fn resolve_pg_pool_config() -> PgPoolConfig {
     let max_connections = std::env::var("AGISTACK_PG_MAX_CONNECTIONS")
@@ -180,9 +199,30 @@ pub async fn prepare_cloud_storage(
                     "AGISTACK_SKIP_AUTO_MIGRATE=1: verified PostgreSQL schema migrations present"
                 );
             } else {
-                tokio::time::timeout(PG_BOOT_HARD_TIMEOUT, pg.migrate())
-                    .await
-                    .map_err(|_| "cloud PostgreSQL migration timed out after 10s".to_string())?
+                let migrate_timeout = resolve_auto_migrate_timeout(
+                    std::env::var("AGISTACK_AUTO_MIGRATE_TIMEOUT_SECS")
+                        .ok()
+                        .as_deref(),
+                );
+                let migrate_secs = migrate_timeout.as_secs();
+                let migrate_pool_cfg = build_auto_migrate_pg_pool_config();
+                let migrate_pg = tokio::time::timeout(
+                    migrate_timeout,
+                    PgStore::connect_with_pool_config(&database_url, &migrate_pool_cfg),
+                )
+                .await
+                .map_err(|_| {
+                    format!(
+                        "cloud PostgreSQL auto-migrate connection timed out after {migrate_secs}s"
+                    )
+                })?
+                .map_err(|err| format!("cloud PostgreSQL auto-migrate connection failed: {err}"))?;
+                let migrate_res = tokio::time::timeout(migrate_timeout, migrate_pg.migrate()).await;
+                migrate_pg.pool().close().await;
+                migrate_res
+                    .map_err(|_| {
+                        format!("cloud PostgreSQL migration timed out after {migrate_secs}s")
+                    })?
                     .map_err(|err| format!("cloud PostgreSQL migration failed: {err}"))?;
             }
 

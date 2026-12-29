@@ -7,11 +7,12 @@ use agistack_runtime::{SandboxExecRequest, SandboxExecResult};
 use serde_json::json;
 
 use super::CubeSandboxProvider;
+use crate::cubesandbox_client::validate_cube_path_id;
 use crate::cubesandbox_config::build_shell_command;
 use crate::cubesandbox_http::{
-    classify_cube_http_error, cube_exec_connect_timeout, prepare_cube_streaming_request,
-    read_bounded_err_text, send_envd_kill_signal, stream_and_parse_envd_process, CubeEndpointScope,
-    EnvdStreamOutcome, DEFAULT_CUBE_MAX_OUTPUT_BYTES,
+    classify_cube_http_error, cube_exec_connect_timeout, read_bounded_err_text,
+    send_envd_kill_signal, stream_and_parse_envd_process, CubeEndpointScope, EnvdStreamOutcome,
+    DEFAULT_CUBE_MAX_OUTPUT_BYTES,
 };
 use crate::provider::{now_ms, SandboxProviderError, SandboxProviderResult};
 
@@ -21,6 +22,7 @@ impl CubeSandboxProvider {
         sandbox_id: &str,
         req: SandboxExecRequest,
     ) -> SandboxProviderResult<SandboxExecResult> {
+        let sandbox_id = validate_cube_path_id("sandbox_id", sandbox_id)?;
         let cfg = self.config();
         let scope = CubeEndpointScope::from_config(&cfg);
         let inst = self
@@ -55,13 +57,12 @@ impl CubeSandboxProvider {
 
         let url = format!("{}/process.Process/Start", envd_base.trim_end_matches('/'));
         let connect_timeout = cube_exec_connect_timeout(timeout_ms);
-        let (client, validated_url) = prepare_cube_streaming_request(
+        let (client, validated_url) = self.prepare_streaming_request(
             &url,
             &scope,
             connect_timeout,
             max_output_bytes.saturating_mul(3),
-        )
-        .await?;
+        )?;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
 
         let send_res = tokio::time::timeout_at(
@@ -76,7 +77,15 @@ impl CubeSandboxProvider {
 
         let resp = match send_res {
             Err(_) => {
-                send_envd_kill_signal(&envd_base, &scope, &headers, None, &exec_tag).await;
+                send_envd_kill_signal(
+                    &self.http_pool,
+                    &envd_base,
+                    &scope,
+                    &headers,
+                    None,
+                    &exec_tag,
+                )
+                .await;
                 return Ok(SandboxExecResult {
                     exit_code: 124,
                     stdout: String::new(),
@@ -118,7 +127,15 @@ impl CubeSandboxProvider {
                 denial: None,
             }),
             EnvdStreamOutcome::TimedOut { observed_pid } => {
-                send_envd_kill_signal(&envd_base, &scope, &headers, observed_pid, &exec_tag).await;
+                send_envd_kill_signal(
+                    &self.http_pool,
+                    &envd_base,
+                    &scope,
+                    &headers,
+                    observed_pid,
+                    &exec_tag,
+                )
+                .await;
                 Ok(SandboxExecResult {
                     exit_code: 124,
                     stdout: String::new(),

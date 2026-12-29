@@ -9,9 +9,10 @@ use base64::Engine;
 use serde_json::{json, Value};
 
 use super::CubeSandboxProvider;
+use crate::cubesandbox_client::{send_idempotent_with_retry, validate_cube_path_id};
 use crate::cubesandbox_http::{
-    classify_cube_http_error, is_cube_outage_status, map_net_guard_err, prepare_cube_request,
-    read_bounded_err_text, CubeEndpointScope, MAX_CUBE_FILE_BYTES, MAX_CUBE_JSON_BYTES,
+    classify_cube_http_error, map_net_guard_err, read_bounded_err_text, CubeEndpointScope,
+    MAX_CUBE_FILE_BYTES, MAX_CUBE_JSON_BYTES,
 };
 use crate::provider::{SandboxProviderError, SandboxProviderResult};
 
@@ -23,6 +24,7 @@ impl CubeSandboxProvider {
         sandbox_id: &str,
         req: SandboxFsRequest,
     ) -> SandboxProviderResult<SandboxFsResult> {
+        let sandbox_id = validate_cube_path_id("sandbox_id", sandbox_id)?;
         let cfg = self.config();
         let scope = CubeEndpointScope::from_config(&cfg);
         let inst = self
@@ -36,17 +38,18 @@ impl CubeSandboxProvider {
             SandboxFsOp::ReadFile => {
                 let url = format!("{}/files", envd_base.trim_end_matches('/'));
                 let (client, validated_url) =
-                    prepare_cube_request(&url, &scope, FS_OP_TIMEOUT, MAX_CUBE_FILE_BYTES).await?;
-                let resp = client
-                    .get(validated_url)
-                    .headers(headers)
-                    .query(&[
-                        ("path", path.as_str()),
-                        ("username", cfg.process_user.as_str()),
-                    ])
-                    .send()
-                    .await
-                    .map_err(|e| SandboxProviderError::Transport(e.to_string()))?;
+                    self.prepare_request(&url, &scope, FS_OP_TIMEOUT, MAX_CUBE_FILE_BYTES)?;
+                let resp = send_idempotent_with_retry(|| {
+                    client
+                        .get(validated_url.clone())
+                        .headers(headers.clone())
+                        .query(&[
+                            ("path", path.as_str()),
+                            ("username", cfg.process_user.as_str()),
+                        ])
+                        .send()
+                })
+                .await?;
                 if resp.status().as_u16() == 404 {
                     return Ok(SandboxFsResult {
                         ok: false,
@@ -85,7 +88,7 @@ impl CubeSandboxProvider {
                     .map_err(|e| SandboxProviderError::Execution(e.to_string()))?;
                 let url = format!("{}/files", envd_base.trim_end_matches('/'));
                 let (client, validated_url) =
-                    prepare_cube_request(&url, &scope, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES).await?;
+                    self.prepare_request(&url, &scope, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES)?;
                 let resp = client
                     .post(validated_url)
                     .headers(headers)
@@ -121,7 +124,7 @@ impl CubeSandboxProvider {
                     envd_base.trim_end_matches('/')
                 );
                 let (client, validated_url) =
-                    prepare_cube_request(&url, &scope, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES).await?;
+                    self.prepare_request(&url, &scope, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES)?;
                 let resp = client
                     .post(validated_url)
                     .headers(headers)
@@ -130,7 +133,14 @@ impl CubeSandboxProvider {
                     .await
                     .map_err(|e| SandboxProviderError::Transport(e.to_string()))?;
                 let status = resp.status();
-                if is_cube_outage_status(status) {
+                if status.as_u16() == 404 {
+                    return Ok(SandboxFsResult {
+                        ok: true,
+                        exists: false,
+                        ..Default::default()
+                    });
+                }
+                if !status.is_success() {
                     let err_body = read_bounded_err_text(resp).await;
                     return Err(classify_cube_http_error(
                         &self.provider_id,
@@ -138,13 +148,6 @@ impl CubeSandboxProvider {
                         status,
                         Some(&err_body),
                     ));
-                }
-                if status.as_u16() == 404 || !status.is_success() {
-                    return Ok(SandboxFsResult {
-                        ok: true,
-                        exists: false,
-                        ..Default::default()
-                    });
                 }
                 let val: Value = read_response_json_strict(resp, MAX_CUBE_JSON_BYTES)
                     .await
@@ -168,7 +171,7 @@ impl CubeSandboxProvider {
                     envd_base.trim_end_matches('/')
                 );
                 let (client, validated_url) =
-                    prepare_cube_request(&url, &scope, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES).await?;
+                    self.prepare_request(&url, &scope, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES)?;
                 let resp = client
                     .post(validated_url)
                     .headers(headers)
@@ -234,7 +237,7 @@ impl CubeSandboxProvider {
                     envd_base.trim_end_matches('/')
                 );
                 let (client, validated_url) =
-                    prepare_cube_request(&url, &scope, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES).await?;
+                    self.prepare_request(&url, &scope, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES)?;
                 let resp = client
                     .post(validated_url)
                     .headers(headers)
@@ -265,7 +268,7 @@ impl CubeSandboxProvider {
                     envd_base.trim_end_matches('/')
                 );
                 let (client, validated_url) =
-                    prepare_cube_request(&url, &scope, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES).await?;
+                    self.prepare_request(&url, &scope, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES)?;
                 let resp = client
                     .post(validated_url)
                     .headers(headers)

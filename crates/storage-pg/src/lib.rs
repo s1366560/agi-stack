@@ -47,13 +47,15 @@ pub use plugin_registry::{
     PgPluginRegistryStore, PgPluginSyncBroker, PluginSyncHintEnvelope, PluginSyncHintKind,
     MIN_PLUGIN_REGISTRY_MIGRATION_VERSION, PLUGIN_SYNC_NOTIFY_CHANNEL,
 };
-pub use scoped_kv::PgScopedStorage;
+pub use scoped_kv::{PgKvCasOutcome, PgKvCasRequest, PgScopedStorage};
 pub use secret_store::PgSecretStore;
 pub use session_store::{PgSessionLease, PgSessionSearchHit, PgSessionStore};
 pub use spill_reservations::{PgSpillReservation, PgSpillReservationStore, PgSpillReserveOutcome};
 pub use tunnel_broker::{
-    PgDeviceTunnelBroker, TunnelBrokerEnvelope, DEVICE_TUNNEL_NOTIFY_CHANNEL,
-    MAX_PG_NOTIFY_PAYLOAD_BYTES,
+    is_critical_control_frame, should_journal_envelope, PgDeviceTunnelBroker, TunnelBrokerEnvelope,
+    TunnelBrokerHint, TunnelBrokerMessage, DEFAULT_TUNNEL_JOURNAL_TTL_MS,
+    DEVICE_TUNNEL_JOURNAL_NAMESPACE, DEVICE_TUNNEL_JOURNAL_TENANT, DEVICE_TUNNEL_NOTIFY_CHANNEL,
+    MAX_PG_NOTIFY_PAYLOAD_BYTES, MAX_TUNNEL_HINT_PAYLOAD_BYTES,
 };
 
 /// Default bounded connect / pool acquisition timeout for [`PgStore::connect`].

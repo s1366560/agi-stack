@@ -6,9 +6,10 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use agistack_net_guard::url;
+#[cfg(test)]
+use agistack_net_guard::ValidatedHttpClient;
 use agistack_net_guard::{
     read_response_bytes_truncated, validate_url_static, NetGuardError, NetGuardPolicy,
-    ValidatedHttpClient,
 };
 use reqwest::header::HeaderMap;
 use serde_json::json;
@@ -41,7 +42,7 @@ pub(crate) enum EnvdStreamOutcome {
 /// Operator-configured CubeSandbox endpoint scope permitting VPC/private-network
 /// traffic strictly to the configured control-plane API, proxy node, or `*.domain`
 /// `envd` virtual hosts without weakening process-wide `NetGuardPolicy::global()`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct CubeEndpointScope {
     pub api_host: Option<String>,
     pub proxy_host: Option<String>,
@@ -82,6 +83,11 @@ impl CubeEndpointScope {
             proxy_host,
             domain,
         }
+    }
+
+    pub(crate) fn matched_allow_loopback(&self, raw_url: &str) -> Option<bool> {
+        self.match_request_host(raw_url)
+            .map(|h| is_loopback_host(&h))
     }
 
     fn match_request_host(&self, raw_url: &str) -> Option<String> {
@@ -175,6 +181,7 @@ pub(crate) fn map_net_guard_err(err: NetGuardError) -> SandboxProviderError {
     SandboxProviderError::Transport(err.to_string())
 }
 
+#[cfg(test)]
 pub(crate) async fn prepare_cube_request(
     url: &str,
     scope: &CubeEndpointScope,
@@ -184,20 +191,6 @@ pub(crate) async fn prepare_cube_request(
     let policy = cube_net_guard_policy(url, scope, timeout, max_response_bytes);
     ValidatedHttpClient::new(policy)
         .prepare_url(url)
-        .await
-        .map_err(map_net_guard_err)
-}
-
-pub(crate) async fn prepare_cube_streaming_request(
-    url: &str,
-    scope: &CubeEndpointScope,
-    connect_timeout: Duration,
-    max_response_bytes: usize,
-) -> SandboxProviderResult<(reqwest::Client, url::Url)> {
-    let policy = cube_net_guard_policy(url, scope, Duration::from_secs(300), max_response_bytes)
-        .with_connect_timeout(connect_timeout);
-    ValidatedHttpClient::new(policy)
-        .prepare_streaming_url(url)
         .await
         .map_err(map_net_guard_err)
 }
@@ -351,6 +344,7 @@ pub(crate) async fn stream_and_parse_envd_process(
 /// Best-effort remote `SIGNAL_SIGKILL` to `envd` on exec timeout using either the observed PID
 /// or the per-execution `tag` sent in `process.Process/Start`.
 pub(crate) async fn send_envd_kill_signal(
+    pool: &crate::cubesandbox_client::CubeHttpClientPool,
     envd_base: &str,
     scope: &CubeEndpointScope,
     headers: &HeaderMap,
@@ -362,7 +356,7 @@ pub(crate) async fn send_envd_kill_signal(
         envd_base.trim_end_matches('/')
     );
     let Ok((client, validated_url)) =
-        prepare_cube_request(&url, scope, Duration::from_secs(2), MAX_CUBE_ERR_BYTES).await
+        pool.prepare_request(&url, scope, Duration::from_secs(2), MAX_CUBE_ERR_BYTES)
     else {
         return;
     };

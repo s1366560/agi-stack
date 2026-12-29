@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "id": "20261229-pr3b-multi-replica-sync",
+  "summary": "Persist MCP configs in Cloud KV, expose dropped tunnel frame diagnostics, and populate CubeSandbox envd readiness timeout defaults",
+  "changes": [
+    {
+      "plugin_id": "agistack.mcp",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Support Cloud PG plugin_scoped_kv persistence and cross-replica config sync via McpConfigStore while keeping local mcp_servers.json 0o600 persistence unchanged in Desktop and SQLite modes"
+    },
+    {
+      "plugin_id": "agistack.cloud-edge",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Replace silent device tunnel try_send frame drops with structured tracing warnings and an atomic dropped_frames counter"
+    },
+    {
+      "plugin_id": "agistack.cloud-sandbox",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Inherit configurable CubeSandbox envd_ready_timeout_ms default when constructing CubeSandboxConfig"
+    }
+  ]
+}

@@ -192,6 +192,37 @@ impl ValidatedHttpClient {
         self.prepare_inner(raw_url, false).await
     }
 
+    /// Build a reusable pooled `reqwest::Client` whose DNS lookups always run through
+    /// [`PolicyValidatingDnsResolver`] under `self.policy` (disabling system proxies and
+    /// enforcing redirect policy). Callers MUST still statically validate every request URL
+    /// via [`crate::validate_url_static`] before dispatching on the returned client.
+    pub fn build_pooled_client(
+        &self,
+        apply_total_timeout: bool,
+    ) -> Result<reqwest::Client, NetGuardError> {
+        if self.policy.is_unrestricted() {
+            return self.build_standard_client(apply_total_timeout);
+        }
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(self.policy.connect_timeout)
+            .redirect(self.build_redirect_policy(false))
+            .retry(reqwest::retry::never())
+            .no_proxy()
+            .dns_resolver(Arc::new(PolicyValidatingDnsResolver::new(
+                self.policy.clone(),
+                None,
+            )));
+        if apply_total_timeout {
+            builder = builder.timeout(self.policy.timeout);
+        }
+        if let Some(ua) = &self.policy.user_agent {
+            builder = builder.user_agent(ua.as_str());
+        }
+        builder
+            .build()
+            .map_err(|e| NetGuardError::ClientInit(e.to_string()))
+    }
+
     async fn prepare_inner(
         &self,
         raw_url: &str,

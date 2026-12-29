@@ -1,6 +1,7 @@
 //! `agistack-mcp`: unified concurrent Rust MCP client supporting stdio,
 //! Streamable HTTP, and WebSocket transports with live `tools/list_changed` resync.
 
+pub mod config_store;
 pub mod http_ws;
 pub mod manager;
 mod pending;
@@ -8,6 +9,7 @@ pub mod protocol;
 pub mod secret_store;
 pub mod stdio;
 
+pub use config_store::{decode_config_store_value, encode_config_store_value, McpConfigStore};
 pub use http_ws::{StreamableHttpMcpClient, WebSocketMcpClient};
 pub use manager::McpManager;
 pub use protocol::{
@@ -15,7 +17,9 @@ pub use protocol::{
     McpToolAnnotations, McpToolInfo, McpTransportConfig, MAX_MCP_INLINE_MEDIA_BASE64_BYTES,
     MCP_PROTOCOL_VERSION,
 };
-pub use secret_store::{InMemoryMcpSecretStore, McpSecretStore};
+pub use secret_store::{
+    DiskMcpServerConfig, InMemoryMcpSecretStore, McpSecretStore, PersistedMcpServerConfig,
+};
 pub use stdio::StdioMcpClient;
 
 /// Prefer the explicitly configured sidecar, then the packaged sibling or PATH.

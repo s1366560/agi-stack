@@ -705,3 +705,62 @@ test('editing apps/opensky-ui or crates/desktop-surface-protocol marks agistack.
   assert.equal(programsUnitTest.run_script_tests, true);
 });
 
+test('planCiImpact triggers run_pg_integration and run_containers incrementally and in full mode', () => {
+  const docs = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: ['docs/ci-performance.md'] });
+  assert.equal(docs.run_pg_integration, false);
+  assert.equal(docs.run_containers, false);
+
+  const web = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: ['apps/web/src/App.tsx'] });
+  assert.equal(web.run_pg_integration, false);
+  assert.equal(web.run_containers, false);
+
+  const mainPush = planCiImpact({
+    repoRoot: REPO_ROOT,
+    changedFiles: ['docs/ci-performance.md'],
+    eventName: 'push',
+    ref: 'refs/heads/main',
+  });
+  assert.equal(mainPush.run_pg_integration, true);
+  assert.equal(mainPush.run_containers, true);
+
+  for (const file of [
+    'crates/storage-pg/src/tunnel_broker.rs',
+    'crates/saas-governance/src/lib.rs',
+    'apps/host/src/governance_wiring.rs',
+    'apps/host/src/cloud_bootstrap/network_policy_sync.rs',
+    'apps/host/src/sandbox_quota_wiring.rs',
+    'apps/host/src/storage_wiring.rs',
+    'apps/operator/src/backup_exec/restore.rs',
+    'crates/api/src/network_policy.rs',
+  ]) {
+    const plan = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: [file] });
+    assert.equal(plan.mode, 'incremental', `Expected incremental mode for ${file}`);
+    assert.equal(plan.run_pg_integration, true, `Expected run_pg_integration=true for ${file}`);
+    assert.equal(plan.run_containers, false, `Expected run_containers=false for ${file}`);
+  }
+
+  for (const file of ['Dockerfile', 'Dockerfile.operator', 'Dockerfile.backup']) {
+    const plan = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: [file] });
+    assert.equal(plan.mode, 'incremental', `Expected incremental mode for ${file}`);
+    assert.equal(plan.run_containers, true, `Expected run_containers=true for ${file}`);
+    assert.equal(plan.run_k8s, true, `Expected run_k8s=true for ${file}`);
+    assert.equal(plan.run_pg_integration, false, `Expected run_pg_integration=false for ${file}`);
+  }
+
+  const compose = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: ['docker-compose.yml'] });
+  assert.equal(compose.mode, 'incremental');
+  assert.equal(compose.run_containers, true);
+  assert.equal(compose.run_rust, false);
+  assert.equal(compose.run_k8s, false);
+  assert.equal(compose.run_pg_integration, false);
+  assert.equal(compose.run_frontend, false);
+
+  const outputs = formatGithubOutputs(compose);
+  assert.match(outputs, /^run_containers=true$/m);
+  assert.match(outputs, /^run_pg_integration=false$/m);
+  const summary = formatStepSummary(compose);
+  assert.match(summary, /\| `containers` \| run \|/);
+  assert.match(summary, /\| `pg-integration` \| skip \|/);
+});
+
+

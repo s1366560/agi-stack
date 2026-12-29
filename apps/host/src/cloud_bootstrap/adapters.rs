@@ -2,7 +2,6 @@
 //! tickets, UI panel/session leases, and cross-replica device tunnel relaying.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use agistack_api::client_tickets::{AssetTicketBackend, StoredAssetTicket};
 use agistack_guest_adapters::{DeviceTunnelFrame, DeviceTunnelRelayPort, RelayedTunnelFrame};
@@ -270,6 +269,38 @@ impl UiLeaseBackend for PgUiLeaseAdapter {
     }
 }
 
+fn decode_relayed_envelope(env: TunnelBrokerEnvelope) -> Option<RelayedTunnelFrame> {
+    let Ok(frame) = serde_json::from_value::<DeviceTunnelFrame>(env.frame) else {
+        tracing::warn!(
+            origin_replica = %env.origin_replica_id,
+            "ignoring undecodable device tunnel frame"
+        );
+        return None;
+    };
+    Some(RelayedTunnelFrame {
+        origin_replica_id: env.origin_replica_id,
+        tenant_id: env.tenant_id,
+        user_id: env.user_id,
+        target_device_id: env.target_device_id,
+        frame,
+    })
+}
+
+async fn forward_envelopes(
+    envelopes: Vec<TunnelBrokerEnvelope>,
+    tx: &mpsc::Sender<RelayedTunnelFrame>,
+) -> bool {
+    for env in envelopes {
+        let Some(relayed) = decode_relayed_envelope(env) else {
+            continue;
+        };
+        if tx.send(relayed).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Bridges PostgreSQL `LISTEN`/`NOTIFY` [`PgDeviceTunnelBroker`] into [`DeviceTunnelRelayPort`].
 #[derive(Clone)]
 pub struct PgDeviceTunnelRelayAdapter {
@@ -304,7 +335,7 @@ impl DeviceTunnelRelayPort for PgDeviceTunnelRelayAdapter {
     }
 
     async fn subscribe(&self) -> RuntimeResult<mpsc::Receiver<RelayedTunnelFrame>> {
-        let mut listener = self
+        let initial_listener = self
             .broker
             .subscribe()
             .await
@@ -312,57 +343,85 @@ impl DeviceTunnelRelayPort for PgDeviceTunnelRelayAdapter {
         let broker = self.broker.clone();
         let (tx, rx) = mpsc::channel(256);
         tokio::spawn(async move {
+            let mut listener = Some(initial_listener);
+            let mut reconnect_attempt: u32 = 0;
+
             loop {
+                if tx.is_closed() {
+                    break;
+                }
+                if listener.is_none() {
+                    let delay =
+                        super::pg_listen_reconnect_backoff(reconnect_attempt, broker.replica_id());
+                    reconnect_attempt = reconnect_attempt.saturating_add(1);
+                    tokio::select! {
+                        biased;
+                        _ = tx.closed() => break,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    match broker.subscribe().await {
+                        Ok(next_listener) => {
+                            listener = Some(next_listener);
+                            reconnect_attempt = 0;
+                            match broker.recover_pending_journal(128).await {
+                                Ok(recovered) if !recovered.is_empty() => {
+                                    if !forward_envelopes(recovered, &tx).await {
+                                        break;
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "failed to recover durable device tunnel journal after reconnect"
+                                    );
+                                }
+                            }
+                        }
+                        Err(reconn_err) => {
+                            tracing::warn!(
+                                error = %reconn_err,
+                                attempt = reconnect_attempt,
+                                "failed to reconnect device tunnel PG LISTEN; retrying with backoff"
+                            );
+                        }
+                    }
+                    continue;
+                }
+
+                let active = listener.as_mut().expect("listener connected above");
                 tokio::select! {
                     biased;
                     _ = tx.closed() => break,
-                    notification = listener.recv() => {
+                    notification = active.recv() => {
                         match notification {
                             Ok(notif) => {
-                                let Ok(env) = TunnelBrokerEnvelope::decode(notif.payload()) else {
-                                    tracing::warn!("ignoring malformed device tunnel NOTIFY envelope");
-                                    continue;
-                                };
-                                if !broker.is_from_peer(&env) {
-                                    continue;
-                                }
-                                let Ok(frame) = serde_json::from_value::<DeviceTunnelFrame>(env.frame) else {
-                                    tracing::warn!(
-                                        origin_replica = %env.origin_replica_id,
-                                        "ignoring undecodable device tunnel frame"
-                                    );
-                                    continue;
-                                };
-                                let relayed = RelayedTunnelFrame {
-                                    origin_replica_id: env.origin_replica_id,
-                                    tenant_id: env.tenant_id,
-                                    user_id: env.user_id,
-                                    target_device_id: env.target_device_id,
-                                    frame,
-                                };
-                                if tx.send(relayed).await.is_err() {
-                                    break;
+                                reconnect_attempt = 0;
+                                match broker.resolve_notification(notif.payload()).await {
+                                    Ok(Some(env)) => {
+                                        if let Some(relayed) = decode_relayed_envelope(env) {
+                                            if tx.send(relayed).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            error = %err,
+                                            "ignoring undecodable or unresolved device tunnel NOTIFY payload"
+                                        );
+                                    }
                                 }
                             }
                             Err(err) => {
                                 tracing::warn!(
                                     error = %err,
-                                    "device tunnel PG LISTEN error; reconnecting"
+                                    "device tunnel PG LISTEN error; dropping listener and reconnecting"
                                 );
-                                tokio::select! {
-                                    biased;
-                                    _ = tx.closed() => break,
-                                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                                }
-                                match broker.subscribe().await {
-                                    Ok(next_listener) => listener = next_listener,
-                                    Err(reconn_err) => {
-                                        tracing::warn!(
-                                            error = %reconn_err,
-                                            "failed to reconnect device tunnel PG LISTEN"
-                                        );
-                                    }
-                                }
+                                // Never poll a broken PgListener again; drop it immediately so the
+                                // reconnect branch establishes a fresh LISTEN connection.
+                                listener = None;
                             }
                         }
                     }
@@ -370,5 +429,163 @@ impl DeviceTunnelRelayPort for PgDeviceTunnelRelayAdapter {
             }
         });
         Ok(rx)
+    }
+}
+
+#[cfg(test)]
+async fn drive_reconnect_loop<L, ConnectFn, ConnectFut, RecvFn, RecvFut, RecoverFn, RecoverFut>(
+    mut listener: Option<L>,
+    tx: mpsc::Sender<RelayedTunnelFrame>,
+    backoff_fn: impl Fn(u32) -> std::time::Duration,
+    mut connect: ConnectFn,
+    mut recv: RecvFn,
+    mut recover: RecoverFn,
+) where
+    ConnectFn: FnMut() -> ConnectFut,
+    ConnectFut: std::future::Future<Output = Result<L, String>>,
+    RecvFn: FnMut(&mut L) -> RecvFut,
+    RecvFut: std::future::Future<Output = Result<Option<TunnelBrokerEnvelope>, String>>,
+    RecoverFn: FnMut() -> RecoverFut,
+    RecoverFut: std::future::Future<Output = Result<Vec<TunnelBrokerEnvelope>, String>>,
+{
+    let mut attempt: u32 = 0;
+    loop {
+        if tx.is_closed() {
+            break;
+        }
+        if listener.is_none() {
+            let delay = backoff_fn(attempt);
+            attempt = attempt.saturating_add(1);
+            tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            if let Ok(next) = connect().await {
+                listener = Some(next);
+                attempt = 0;
+                if let Ok(recovered) = recover().await {
+                    if !forward_envelopes(recovered, &tx).await {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let active = listener.as_mut().expect("active listener");
+        tokio::select! {
+            biased;
+            _ = tx.closed() => break,
+            res = recv(active) => {
+                match res {
+                    Ok(Some(env)) => {
+                        attempt = 0;
+                        if let Some(relayed) = decode_relayed_envelope(env) {
+                            if tx.send(relayed).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        attempt = 0;
+                    }
+                    Err(_) => {
+                        listener = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tunnel_reconnect_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn tunnel_reconnect_loop_never_polls_dead_listener_recovers_journal_and_exits_on_close() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let dead_polls = Arc::new(AtomicUsize::new(0));
+        let connect_attempts = Arc::new(AtomicUsize::new(0));
+        let dead_polls_c = Arc::clone(&dead_polls);
+        let connect_attempts_c = Arc::clone(&connect_attempts);
+
+        // Listener state: (id, failed_once)
+        let handle = tokio::spawn(async move {
+            drive_reconnect_loop(
+                Some((0usize, false)),
+                tx,
+                |attempt| Duration::from_millis(5u64.saturating_mul(u64::from(attempt) + 1)),
+                move || {
+                    let n = connect_attempts_c.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if n < 2 {
+                            Err("transient pg disconnect".to_string())
+                        } else {
+                            Ok((n + 1, false))
+                        }
+                    }
+                },
+                move |state| {
+                    let dead_polls = Arc::clone(&dead_polls_c);
+                    let id = state.0;
+                    let already_failed = state.1;
+                    if id == 0 {
+                        state.1 = true;
+                    }
+                    async move {
+                        if id == 0 {
+                            if already_failed {
+                                dead_polls.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Err("connection reset".to_string())
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            Ok(None)
+                        }
+                    }
+                },
+                || async {
+                    Ok(vec![TunnelBrokerEnvelope {
+                        origin_replica_id: "replica-peer".into(),
+                        tenant_id: "t1".into(),
+                        user_id: "u1".into(),
+                        target_device_id: "dev-1".into(),
+                        frame: serde_json::json!({
+                            "type": "task_cancel",
+                            "task_id": "ctask-recovered-1"
+                        }),
+                    }])
+                },
+            )
+            .await;
+        });
+
+        let recovered = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("recovered frame must arrive after transient reconnect failures")
+            .expect("channel open");
+        assert_eq!(recovered.target_device_id, "dev-1");
+        assert!(matches!(
+            recovered.frame,
+            DeviceTunnelFrame::TaskCancel { ref task_id } if task_id == "ctask-recovered-1"
+        ));
+        assert_eq!(
+            dead_polls.load(Ordering::SeqCst),
+            0,
+            "broken listener must never be polled again after error"
+        );
+        assert_eq!(connect_attempts.load(Ordering::SeqCst), 3);
+
+        // Dropping receiver must immediately exit the reconnect loop.
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("loop exits promptly when receiver closes")
+            .expect("task join ok");
     }
 }

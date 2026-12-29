@@ -21,6 +21,10 @@ use agistack_memory_graph_contracts::storage::{TenantGraphResolver, TenantMemory
 
 #[cfg(feature = "dev-workspace")]
 mod dev_workspace;
+#[cfg(feature = "mcp")]
+mod mcp_kv;
+#[cfg(feature = "mcp")]
+use mcp_kv::ScopedStorageMcpConfigStore;
 #[cfg(any(
     feature = "dev-workspace",
     feature = "agent-runtime",
@@ -79,6 +83,7 @@ pub struct Resources {
     pub schedule_persistence: Arc<dyn SchedulePersistencePort>,
     pub tunnel_relay: Option<Arc<dyn DeviceTunnelRelayPort>>,
     pub sandbox_quota: Option<Arc<dyn agistack_sandbox_provider::SandboxQuotaPort>>,
+    pub mcp_kv_storage: Option<Arc<dyn agistack_runtime::ScopedStoragePort>>,
     pub default_provider: String,
     pub default_model: String,
     pub default_base_url: String,
@@ -301,23 +306,30 @@ impl Resources {
             ))
         })?;
         #[cfg(feature = "mcp")]
-        kernel.register_guest_adapter_with_contracts(
-            agistack_mcp_plugin::manifest(),
-            service_versions(
-                "mcp",
+        {
+            let mcp_kv_storage = self.mcp_kv_storage;
+            kernel.register_guest_adapter_with_contracts(
                 agistack_mcp_plugin::manifest(),
-                &self.runtime_profile,
-                &["0.3.5"],
-                agistack_mcp_plugin::legacy_service_manifest,
-            ),
-            move || {
-                let factory = agistack_mcp_plugin::McpClientFactory::new(
-                    self.data_dir.join("mcp_servers.json"),
-                );
-                let factory = factory.with_device(load_device());
-                Arc::new(factory)
-            },
-        )?;
+                service_versions(
+                    "mcp",
+                    agistack_mcp_plugin::manifest(),
+                    &self.runtime_profile,
+                    &["0.3.5"],
+                    agistack_mcp_plugin::legacy_service_manifest,
+                ),
+                move || {
+                    let mut factory = agistack_mcp_plugin::McpClientFactory::new(
+                        self.data_dir.join("mcp_servers.json"),
+                    )
+                    .with_device(load_device());
+                    if let Some(storage) = mcp_kv_storage {
+                        factory = factory
+                            .with_config_store(Arc::new(ScopedStorageMcpConfigStore { storage }));
+                    }
+                    Arc::new(factory)
+                },
+            )?;
+        }
         #[cfg(feature = "skills-rules")]
         {
             let root = self.workspace_root.clone();

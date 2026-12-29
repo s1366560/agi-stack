@@ -107,6 +107,7 @@ struct ManagedVolumeRecord {
 pub struct DockerCloudSandboxProvider {
     config: RwLock<DockerCloudSandboxConfig>,
     socket_override: Option<String>,
+    docker_runtime: tokio::sync::Mutex<Option<DockerContainerRuntime>>,
     instances: Arc<RwLock<BTreeMap<String, SandboxInstance>>>,
     volumes: Arc<RwLock<BTreeMap<String, ManagedVolumeRecord>>>,
 }
@@ -116,6 +117,7 @@ impl DockerCloudSandboxProvider {
         Self {
             config: RwLock::new(config),
             socket_override: None,
+            docker_runtime: tokio::sync::Mutex::new(None),
             instances: Arc::new(RwLock::new(BTreeMap::new())),
             volumes: Arc::new(RwLock::new(BTreeMap::new())),
         }
@@ -178,7 +180,12 @@ impl DockerCloudSandboxProvider {
         ];
 
         let network_mode = if spec.allow_internet_access || cfg.allow_network {
-            "bridge"
+            cfg.hardening
+                .egress_network
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("bridge")
         } else {
             "none"
         };
@@ -226,6 +233,10 @@ impl DockerCloudSandboxProvider {
 
     async fn connect_runtime(&self) -> SandboxProviderResult<DockerContainerRuntime> {
         let cfg = self.config();
+        let cached = { self.docker_runtime.lock().await.clone() };
+        if let Some(rt) = cached {
+            return Ok(rt.with_hardening(cfg.hardening));
+        }
         let connected = {
             #[cfg(unix)]
             if let Some(sock) = self.socket_override.as_deref() {
@@ -238,14 +249,11 @@ impl DockerCloudSandboxProvider {
                 DockerContainerRuntime::connect().await
             }
         };
-        connected
-            .map(|rt| rt.with_hardening(cfg.hardening))
-            .map_err(|e| {
-                SandboxProviderError::Unavailable(
-                    "docker".into(),
-                    format!("docker daemon error: {e}"),
-                )
-            })
+        let rt = connected.map_err(|e| {
+            SandboxProviderError::Unavailable("docker".into(), format!("docker daemon error: {e}"))
+        })?;
+        *self.docker_runtime.lock().await = Some(rt.clone());
+        Ok(rt.with_hardening(cfg.hardening))
     }
 
     /// Execute a command inside a running sandbox container via `bollard` with

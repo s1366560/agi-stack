@@ -5,10 +5,10 @@ use reqwest::StatusCode;
 use serde_json::json;
 
 use super::{CubeSandboxProvider, CONTROL_PLANE_TIMEOUT};
+use crate::cubesandbox_client::validate_cube_path_id;
 use crate::cubesandbox_config::CubeVolumeMountDto;
 use crate::cubesandbox_http::{
-    classify_cube_http_error, prepare_cube_request, read_bounded_err_text, CubeEndpointScope,
-    MAX_CUBE_JSON_BYTES,
+    classify_cube_http_error, read_bounded_err_text, CubeEndpointScope, MAX_CUBE_JSON_BYTES,
 };
 use crate::provider::{
     now_ms, CloudSandboxProvider, SandboxInstance, SandboxProviderError, SandboxProviderResult,
@@ -46,6 +46,7 @@ impl CubeSandboxProvider {
         &self,
         sandbox_id: &str,
     ) -> SandboxProviderResult<Option<SandboxInstance>> {
+        let sandbox_id = validate_cube_path_id("sandbox_id", sandbox_id)?;
         match self.fetch_remote_sandbox(sandbox_id).await? {
             Some(remote) => {
                 let merged = self.merge_remote_with_cache(sandbox_id, remote);
@@ -67,11 +68,7 @@ impl CubeSandboxProvider {
         &self,
         sandbox_id: &str,
     ) -> SandboxProviderResult<SandboxInstance> {
-        if sandbox_id.trim().is_empty() {
-            return Err(SandboxProviderError::InvalidConfig(
-                "sandbox_id must not be empty".into(),
-            ));
-        }
+        let sandbox_id = validate_cube_path_id("sandbox_id", sandbox_id)?;
         // Validate local registration, remote existence, tenant/session identity, and Paused
         // state BEFORE issuing `POST /sandboxes/{id}/resume` so failures never mutate remote state.
         let cached = self
@@ -102,13 +99,12 @@ impl CubeSandboxProvider {
         let headers = self.control_headers(&cfg)?;
         let (_, virtual_host) = self.envd_route(&cfg, sandbox_id, None);
         let _ = self.envd_headers(&cfg, &virtual_host, live.access_token.as_deref())?;
-        let (client, url) = prepare_cube_request(
+        let (client, url) = self.prepare_request(
             &self.api_url(&cfg, &format!("/sandboxes/{sandbox_id}/resume")),
             &CubeEndpointScope::from_config(&cfg),
             CONTROL_PLANE_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
-        )
-        .await?;
+        )?;
         let resp = client
             .post(url)
             .headers(headers)
@@ -243,5 +239,267 @@ impl CubeSandboxProvider {
                 ))
             }
         }
+    }
+
+    /// Poll `envd /health` using the pooled HTTP client until `cfg.envd_ready_timeout_ms` expires.
+    pub(super) async fn wait_envd_ready(
+        &self,
+        cfg: &crate::cubesandbox_config::CubeSandboxConfig,
+        base_url: &str,
+        scope: &CubeEndpointScope,
+        headers: &reqwest::header::HeaderMap,
+    ) -> SandboxProviderResult<()> {
+        let timeout_ms = if cfg.envd_ready_timeout_ms == 0 {
+            crate::cubesandbox_config::default_envd_ready_timeout_ms()
+        } else {
+            cfg.envd_ready_timeout_ms.clamp(50, 120_000)
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        let health_url = format!("{}/health", base_url.trim_end_matches('/'));
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let probe_timeout = std::time::Duration::from_secs(2)
+                .min(remaining)
+                .max(std::time::Duration::from_millis(50));
+            let (client, url) =
+                self.prepare_request(&health_url, scope, probe_timeout, MAX_CUBE_JSON_BYTES)?;
+            if let Ok(Ok(resp)) =
+                tokio::time::timeout(remaining, client.get(url).headers(headers.clone()).send())
+                    .await
+            {
+                if resp.status().as_u16() == 204 || resp.status().is_success() {
+                    return Ok(());
+                }
+            }
+            let after = tokio::time::Instant::now();
+            if after >= deadline {
+                break;
+            }
+            tokio::time::sleep(
+                std::time::Duration::from_millis(100)
+                    .min(deadline.saturating_duration_since(after)),
+            )
+            .await;
+        }
+        Err(SandboxProviderError::Unavailable(
+            self.provider_id.clone(),
+            format!("envd /health probe timed out after {timeout_ms}ms"),
+        ))
+    }
+
+    /// Best-effort bounded 3s `DELETE /sandboxes/{id}` cleanup when post-create readiness fails,
+    /// preventing orphan MicroVM leaks.
+    pub(super) async fn cleanup_orphan_sandbox_best_effort(&self, sandbox_id: &str) {
+        if let Ok(mut guard) = self.instances.write() {
+            guard.remove(sandbox_id);
+        }
+        let Ok(sandbox_id) = validate_cube_path_id("sandbox_id", sandbox_id) else {
+            return;
+        };
+        let cfg = self.config();
+        let Ok(headers) = self.control_headers(&cfg) else {
+            return;
+        };
+        let Ok((client, url)) = self.prepare_request(
+            &self.api_url(&cfg, &format!("/sandboxes/{sandbox_id}")),
+            &CubeEndpointScope::from_config(&cfg),
+            std::time::Duration::from_secs(3),
+            MAX_CUBE_JSON_BYTES,
+        ) else {
+            return;
+        };
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            client.delete(url).headers(headers).send(),
+        )
+        .await;
+        match res {
+            Ok(Ok(resp))
+                if resp.status().is_success() || resp.status() == StatusCode::NOT_FOUND => {}
+            Ok(Ok(resp)) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    status = %resp.status(),
+                    "best-effort orphan CubeSandbox DELETE returned non-success status"
+                );
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    error = %err,
+                    "best-effort orphan CubeSandbox DELETE failed"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    "best-effort orphan CubeSandbox DELETE timed out after 3s"
+                );
+            }
+        }
+    }
+
+    pub(super) async fn cube_create_sandbox(
+        &self,
+        spec: crate::provider::SandboxCreateSpec,
+    ) -> SandboxProviderResult<SandboxInstance> {
+        let validated_mounts =
+            crate::provider_workspace::validate_volume_mounts(&spec.volume_mounts)?;
+        let cfg = self.config();
+        let workdir = spec.workdir.unwrap_or_else(|| cfg.default_workdir.clone());
+        if spec.require_durable_volume {
+            crate::provider_workspace::ensure_durable_workdir_mount(&validated_mounts, &workdir)?;
+        }
+        let template_id = spec
+            .template_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| cfg.default_template_id.clone());
+        let timeout = spec.timeout_secs.unwrap_or(cfg.default_timeout_secs);
+        let mut metadata = spec.metadata.clone();
+        metadata.insert("agistack_tenant".into(), spec.tenant_id.clone());
+        metadata.insert("agistack_session".into(), spec.session_id.clone());
+
+        let mut payload = serde_json::Map::new();
+        payload.insert("templateID".into(), json!(template_id));
+        payload.insert("timeout".into(), json!(timeout));
+        payload.insert("metadata".into(), json!(metadata));
+        payload.insert("envVars".into(), json!(spec.env_vars));
+        payload.insert(
+            "allowInternetAccess".into(),
+            json!(spec.allow_internet_access || cfg.allow_internet_access),
+        );
+        if !validated_mounts.is_empty() {
+            let wire_mounts: Vec<CubeVolumeMountDto> = validated_mounts
+                .iter()
+                .map(|m| CubeVolumeMountDto {
+                    name: m.volume_id.clone(),
+                    path: m.mount_path.clone(),
+                    read_only: m.read_only,
+                })
+                .collect();
+            payload.insert("volumeMounts".into(), json!(wire_mounts));
+        }
+
+        let headers = self.control_headers(&cfg)?;
+        let scope = CubeEndpointScope::from_config(&cfg);
+        let (client, url) = self.prepare_request(
+            &self.api_url(&cfg, "/sandboxes"),
+            &scope,
+            CONTROL_PLANE_TIMEOUT,
+            MAX_CUBE_JSON_BYTES,
+        )?;
+        // Non-idempotent POST /sandboxes MUST NEVER be blindly retried.
+        let resp = client
+            .post(url)
+            .headers(headers)
+            .json(&serde_json::Value::Object(payload))
+            .send()
+            .await
+            .map_err(|e| SandboxProviderError::Transport(e.to_string()))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = read_bounded_err_text(resp).await;
+            if status == StatusCode::CONFLICT {
+                return Err(SandboxProviderError::Conflict(format!(
+                    "POST /sandboxes conflict ({status}): {text}"
+                )));
+            }
+            return Err(SandboxProviderError::Unavailable(
+                self.provider_id.clone(),
+                format!("POST /sandboxes failed ({status}): {text}"),
+            ));
+        }
+
+        let created: crate::cubesandbox_config::CubeCreateResponse =
+            agistack_net_guard::read_response_json_strict(resp, MAX_CUBE_JSON_BYTES)
+                .await
+                .map_err(crate::cubesandbox_http::map_net_guard_err)?;
+        if created.sandbox_id.trim().is_empty() {
+            return Err(SandboxProviderError::Transport(
+                "POST /sandboxes returned empty sandboxID".into(),
+            ));
+        }
+        validate_cube_path_id("sandbox_id", &created.sandbox_id)?;
+
+        let response_mounts = if spec.require_durable_volume {
+            self.cube_verify_and_finalize_created_mounts(
+                &created.sandbox_id,
+                &workdir,
+                &validated_mounts,
+                created.volume_mounts,
+            )
+            .await?
+        } else if created.volume_mounts.is_empty() {
+            validated_mounts
+        } else {
+            created
+                .volume_mounts
+                .into_iter()
+                .map(VolumeMountSpec::from)
+                .collect()
+        };
+
+        let (envd_base, virtual_host) =
+            self.envd_route(&cfg, &created.sandbox_id, created.domain.as_deref());
+        // In non-durable mode there is no pending-create reconciler, so immediately delete
+        // the newly provisioned MicroVM on header/readiness failure to prevent orphan leaks.
+        // In durable volume mode (`require_durable_volume == true`), SessionSandboxManager owns
+        // single-writer Condition A reconciliation (`GET /sandboxes` -> `DELETE` -> confirm absent)
+        // and relies on observing the failed create before clearing `pending_durable_create`.
+        let envd_headers =
+            match self.envd_headers(&cfg, &virtual_host, created.envd_access_token.as_deref()) {
+                Ok(h) => h,
+                Err(err) => {
+                    if !spec.require_durable_volume {
+                        self.cleanup_orphan_sandbox_best_effort(&created.sandbox_id)
+                            .await;
+                    }
+                    return Err(err);
+                }
+            };
+        if let Err(err) = self
+            .wait_envd_ready(&cfg, &envd_base, &scope, &envd_headers)
+            .await
+        {
+            if !spec.require_durable_volume {
+                self.cleanup_orphan_sandbox_best_effort(&created.sandbox_id)
+                    .await;
+            }
+            return Err(err);
+        }
+
+        let merged_meta = if created.metadata.is_empty() {
+            metadata
+        } else {
+            created.metadata
+        };
+        let now = now_ms();
+        let instance = SandboxInstance {
+            sandbox_id: created.sandbox_id.clone(),
+            provider_id: self.provider_id.clone(),
+            tenant_id: spec.tenant_id,
+            session_id: spec.session_id,
+            template_id: created.template_id.unwrap_or(template_id),
+            state: SandboxState::Running,
+            workdir,
+            access_token: created.envd_access_token,
+            endpoint: Some(envd_base),
+            created_at_ms: now,
+            last_used_at_ms: now,
+            volume_mounts: response_mounts,
+            backend: created.backend,
+            pause_snapshot_id: None,
+            pause_remote_status: None,
+            metadata: merged_meta,
+        };
+        if let Ok(mut guard) = self.instances.write() {
+            guard.insert(created.sandbox_id, instance.clone());
+        }
+        Ok(instance)
     }
 }

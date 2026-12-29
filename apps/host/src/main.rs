@@ -308,19 +308,25 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         identity: Arc::clone(&identity),
     });
     kernel.attach_identity_port(current_identity.clone());
+    let cloud_kv_storage = storage.scoped_storage.clone();
     kernel.attach_storage_port(
         storage
             .scoped_storage
             .unwrap_or_else(|| Arc::new(SqliteScopedStorageAdapter::new(state_store.clone()))),
     );
+    let replica_id = cloud_bootstrap::resolve_replica_id();
     // First-boot provisioning and plugin activation can reach the market before
     // the HTTP server starts. Use the same policy manager as the admin API.
     let cloud_network_policy = if cli.profile == HostProfile::Cloud {
-        let policy = agistack_api::HostNetworkPolicyManager::for_profile(cli.profile.as_str());
-        policy
-            .load_from_storage(&kernel, cli.profile.as_str())
-            .await;
-        Some(Arc::new(policy))
+        Some(
+            cloud_bootstrap::init_cloud_network_policy(
+                cli.profile.as_str(),
+                &kernel,
+                cloud_pg.as_ref(),
+                &replica_id,
+            )
+            .await,
+        )
     } else {
         None
     };
@@ -561,6 +567,7 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         schedule_persistence: Arc::new(SqliteScheduleAdapter(sqlite.schedules())),
         tunnel_relay: storage.tunnel_relay,
         sandbox_quota: storage.sandbox_quota,
+        mcp_kv_storage: cloud_kv_storage,
         default_provider: provider_name,
         default_model: model_name,
         default_base_url: initial_base_url,
@@ -689,6 +696,15 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     .load_from_storage(&kernel, cli.profile.as_str())
                     .await;
             }
+            let _network_policy_refresh_handle = cloud_pg.as_ref().map(|pg| {
+                cloud_bootstrap::spawn_network_policy_refresh_worker(
+                    pg.scoped_storage(),
+                    Arc::clone(&state.network_policy),
+                    cli.profile.as_str().to_string(),
+                    replica_id,
+                    shutdown_token.clone(),
+                )
+            });
 
             if let Some(secret) = desktop_ipc_secret {
                 state = state.with_ipc_secret(secret);

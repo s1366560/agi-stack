@@ -13,25 +13,23 @@ use agistack_runtime::{SandboxExecRequest, SandboxExecResult, SandboxFsRequest, 
 use async_trait::async_trait;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, HOST};
 use reqwest::StatusCode;
-use serde_json::{json, Map, Value};
 
-pub use crate::cubesandbox_config::CubeSandboxConfig;
-use crate::cubesandbox_config::{
-    cube_info_to_instance, validate_cube_config, CubeCreateResponse, CubeSandboxInfo,
-    CubeVolumeMountDto,
+use crate::cubesandbox_client::{
+    send_idempotent_with_retry, validate_cube_path_id, CubeHttpClientPool,
 };
+pub use crate::cubesandbox_config::CubeSandboxConfig;
+use crate::cubesandbox_config::{cube_info_to_instance, validate_cube_config, CubeSandboxInfo};
 use crate::cubesandbox_http::{
-    classify_cube_http_error, map_net_guard_err, prepare_cube_request, read_bounded_err_text,
-    CubeEndpointScope, MAX_CUBE_JSON_BYTES,
+    classify_cube_http_error, map_net_guard_err, read_bounded_err_text, CubeEndpointScope,
+    MAX_CUBE_JSON_BYTES,
 };
 use crate::provider::{
     now_ms, CloudSandboxProvider, ProviderHealth, SandboxCreateSpec, SandboxInstance,
     SandboxProviderCapabilities, SandboxProviderError, SandboxProviderResult, SandboxState,
 };
 use crate::provider_workspace::{
-    ensure_durable_workdir_mount, validate_volume_mounts, VmSnapshotCreateSpec, VmSnapshotInfo,
-    VolumeAttachSpec, VolumeContentUrl, VolumeContentUrlSpec, VolumeCreateSpec, VolumeInfo,
-    VolumeMountSpec,
+    VmSnapshotCreateSpec, VmSnapshotInfo, VolumeAttachSpec, VolumeContentUrl, VolumeContentUrlSpec,
+    VolumeCreateSpec, VolumeInfo,
 };
 
 const CONTROL_PLANE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -42,6 +40,7 @@ pub struct CubeSandboxProvider {
     display_name: String,
     config: RwLock<CubeSandboxConfig>,
     instances: Arc<RwLock<BTreeMap<String, SandboxInstance>>>,
+    pub(super) http_pool: CubeHttpClientPool,
 }
 
 impl CubeSandboxProvider {
@@ -64,6 +63,7 @@ impl CubeSandboxProvider {
             display_name: display_name.into(),
             config: RwLock::new(config),
             instances: Arc::new(RwLock::new(BTreeMap::new())),
+            http_pool: CubeHttpClientPool::new(),
         })
     }
 
@@ -74,22 +74,54 @@ impl CubeSandboxProvider {
             .unwrap_or_else(|e| e.into_inner().clone())
     }
 
+    pub(super) fn prepare_request(
+        &self,
+        url: &str,
+        scope: &CubeEndpointScope,
+        timeout: Duration,
+        max_response_bytes: usize,
+    ) -> SandboxProviderResult<(reqwest::Client, agistack_net_guard::url::Url)> {
+        self.http_pool
+            .prepare_request(url, scope, timeout, max_response_bytes)
+    }
+
+    pub(super) fn prepare_streaming_request(
+        &self,
+        url: &str,
+        scope: &CubeEndpointScope,
+        connect_timeout: Duration,
+        max_response_bytes: usize,
+    ) -> SandboxProviderResult<(reqwest::Client, agistack_net_guard::url::Url)> {
+        self.http_pool
+            .prepare_streaming_request(url, scope, connect_timeout, max_response_bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pooled_client_build_count(&self) -> usize {
+        self.http_pool.build_count()
+    }
+
     /// Atomically update configuration in-place while preserving live cached `instances`
     /// (and their `envdAccessToken`s) whenever the normalized control-plane `api_url`
     /// stays on the same endpoint. Clears `instances` only if `api_url` points to a
     /// different cluster so tokens are never sent to another cluster.
     pub fn reconfigure(&self, next: CubeSandboxConfig) -> SandboxProviderResult<()> {
         Self::validate_config(&next)?;
-        let endpoint_changed = {
+        let (endpoint_changed, scope_changed) = {
             let mut guard = self.config.write().map_err(|_| {
                 SandboxProviderError::Execution("cubesandbox config lock poisoned".into())
             })?;
             let old_url = guard.api_url.trim().trim_end_matches('/');
             let new_url = next.api_url.trim().trim_end_matches('/');
-            let changed = old_url != new_url;
+            let ep_changed = old_url != new_url;
+            let sc_changed =
+                CubeEndpointScope::from_config(&guard) != CubeEndpointScope::from_config(&next);
             *guard = next;
-            changed
+            (ep_changed, sc_changed)
         };
+        if scope_changed {
+            self.http_pool.invalidate();
+        }
         if endpoint_changed {
             if let Ok(mut instances) = self.instances.write() {
                 instances.clear();
@@ -198,53 +230,22 @@ impl CubeSandboxProvider {
             .and_then(|g| g.get(sandbox_id).cloned())
     }
 
-    async fn wait_envd_ready(
-        &self,
-        base_url: &str,
-        scope: &CubeEndpointScope,
-        headers: &HeaderMap,
-    ) -> SandboxProviderResult<()> {
-        let health_url = format!("{}/health", base_url.trim_end_matches('/'));
-        for _ in 0..20 {
-            let (client, url) = prepare_cube_request(
-                &health_url,
-                scope,
-                Duration::from_secs(2),
-                MAX_CUBE_JSON_BYTES,
-            )
-            .await?;
-            if let Ok(resp) = client.get(url).headers(headers.clone()).send().await {
-                if resp.status().as_u16() == 204 || resp.status().is_success() {
-                    return Ok(());
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        Err(SandboxProviderError::Unavailable(
-            self.provider_id.clone(),
-            "envd /health probe timed out".into(),
-        ))
-    }
-
     pub(super) async fn fetch_remote_sandbox(
         &self,
         sandbox_id: &str,
     ) -> SandboxProviderResult<Option<SandboxInstance>> {
+        let sandbox_id = validate_cube_path_id("sandbox_id", sandbox_id)?;
         let cfg = self.config();
         let headers = self.control_headers(&cfg)?;
-        let (client, url) = prepare_cube_request(
+        let (client, url) = self.prepare_request(
             &self.api_url(&cfg, &format!("/sandboxes/{sandbox_id}")),
             &CubeEndpointScope::from_config(&cfg),
             CONTROL_PLANE_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
-        )
-        .await?;
-        let resp = client
-            .get(url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| SandboxProviderError::Transport(e.to_string()))?;
+        )?;
+        let resp =
+            send_idempotent_with_retry(|| client.get(url.clone()).headers(headers.clone()).send())
+                .await?;
         let status = resp.status();
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -320,11 +321,15 @@ impl CloudSandboxProvider for CubeSandboxProvider {
         let url = self.api_url(&cfg, "/sandboxes");
         let scope = CubeEndpointScope::from_config(&cfg);
         let resp =
-            match prepare_cube_request(&url, &scope, Duration::from_secs(5), MAX_CUBE_JSON_BYTES)
-                .await
-            {
+            match self.prepare_request(&url, &scope, Duration::from_secs(5), MAX_CUBE_JSON_BYTES) {
                 Ok((client, validated_url)) => {
-                    client.get(validated_url).headers(headers).send().await
+                    send_idempotent_with_retry(|| {
+                        client
+                            .get(validated_url.clone())
+                            .headers(headers.clone())
+                            .send()
+                    })
+                    .await
                 }
                 Err(e) => {
                     return Ok(ProviderHealth {
@@ -362,138 +367,7 @@ impl CloudSandboxProvider for CubeSandboxProvider {
         &self,
         spec: SandboxCreateSpec,
     ) -> SandboxProviderResult<SandboxInstance> {
-        let validated_mounts = validate_volume_mounts(&spec.volume_mounts)?;
-        let cfg = self.config();
-        let workdir = spec.workdir.unwrap_or_else(|| cfg.default_workdir.clone());
-        if spec.require_durable_volume {
-            ensure_durable_workdir_mount(&validated_mounts, &workdir)?;
-        }
-        let template_id = spec
-            .template_id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| cfg.default_template_id.clone());
-        let timeout = spec.timeout_secs.unwrap_or(cfg.default_timeout_secs);
-        let mut metadata = spec.metadata.clone();
-        metadata.insert("agistack_tenant".into(), spec.tenant_id.clone());
-        metadata.insert("agistack_session".into(), spec.session_id.clone());
-
-        let mut payload = Map::new();
-        payload.insert("templateID".into(), json!(template_id));
-        payload.insert("timeout".into(), json!(timeout));
-        payload.insert("metadata".into(), json!(metadata));
-        payload.insert("envVars".into(), json!(spec.env_vars));
-        payload.insert(
-            "allowInternetAccess".into(),
-            json!(spec.allow_internet_access || cfg.allow_internet_access),
-        );
-        if !validated_mounts.is_empty() {
-            let wire_mounts: Vec<CubeVolumeMountDto> = validated_mounts
-                .iter()
-                .map(|m| CubeVolumeMountDto {
-                    name: m.volume_id.clone(),
-                    path: m.mount_path.clone(),
-                    read_only: m.read_only,
-                })
-                .collect();
-            payload.insert("volumeMounts".into(), json!(wire_mounts));
-        }
-
-        let headers = self.control_headers(&cfg)?;
-        let (client, url) = prepare_cube_request(
-            &self.api_url(&cfg, "/sandboxes"),
-            &CubeEndpointScope::from_config(&cfg),
-            CONTROL_PLANE_TIMEOUT,
-            MAX_CUBE_JSON_BYTES,
-        )
-        .await?;
-        let resp = client
-            .post(url)
-            .headers(headers)
-            .json(&Value::Object(payload))
-            .send()
-            .await
-            .map_err(|e| SandboxProviderError::Transport(e.to_string()))?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = read_bounded_err_text(resp).await;
-            if status == StatusCode::CONFLICT {
-                return Err(SandboxProviderError::Conflict(format!(
-                    "POST /sandboxes conflict ({status}): {text}"
-                )));
-            }
-            return Err(SandboxProviderError::Unavailable(
-                self.provider_id.clone(),
-                format!("POST /sandboxes failed ({status}): {text}"),
-            ));
-        }
-
-        let created: CubeCreateResponse = read_response_json_strict(resp, MAX_CUBE_JSON_BYTES)
-            .await
-            .map_err(map_net_guard_err)?;
-        if created.sandbox_id.trim().is_empty() {
-            return Err(SandboxProviderError::Transport(
-                "POST /sandboxes returned empty sandboxID".into(),
-            ));
-        }
-
-        let response_mounts = if spec.require_durable_volume {
-            self.cube_verify_and_finalize_created_mounts(
-                &created.sandbox_id,
-                &workdir,
-                &validated_mounts,
-                created.volume_mounts,
-            )
-            .await?
-        } else if created.volume_mounts.is_empty() {
-            validated_mounts
-        } else {
-            created
-                .volume_mounts
-                .into_iter()
-                .map(VolumeMountSpec::from)
-                .collect()
-        };
-
-        let (envd_base, virtual_host) =
-            self.envd_route(&cfg, &created.sandbox_id, created.domain.as_deref());
-        let envd_headers =
-            self.envd_headers(&cfg, &virtual_host, created.envd_access_token.as_deref())?;
-        self.wait_envd_ready(
-            &envd_base,
-            &CubeEndpointScope::from_config(&cfg),
-            &envd_headers,
-        )
-        .await?;
-
-        let merged_meta = if created.metadata.is_empty() {
-            metadata
-        } else {
-            created.metadata
-        };
-        let now = now_ms();
-        let instance = SandboxInstance {
-            sandbox_id: created.sandbox_id.clone(),
-            provider_id: self.provider_id.clone(),
-            tenant_id: spec.tenant_id,
-            session_id: spec.session_id,
-            template_id: created.template_id.unwrap_or(template_id),
-            state: SandboxState::Running,
-            workdir,
-            access_token: created.envd_access_token,
-            endpoint: Some(envd_base),
-            created_at_ms: now,
-            last_used_at_ms: now,
-            volume_mounts: response_mounts,
-            backend: created.backend,
-            pause_snapshot_id: None,
-            pause_remote_status: None,
-            metadata: merged_meta,
-        };
-        if let Ok(mut guard) = self.instances.write() {
-            guard.insert(created.sandbox_id, instance.clone());
-        }
-        Ok(instance)
+        self.cube_create_sandbox(spec).await
     }
 
     async fn get_sandbox(
@@ -504,15 +378,15 @@ impl CloudSandboxProvider for CubeSandboxProvider {
     }
 
     async fn pause_sandbox(&self, sandbox_id: &str) -> SandboxProviderResult<()> {
+        let sandbox_id = validate_cube_path_id("sandbox_id", sandbox_id)?;
         let cfg = self.config();
         let headers = self.control_headers(&cfg)?;
-        let (client, url) = prepare_cube_request(
+        let (client, url) = self.prepare_request(
             &self.api_url(&cfg, &format!("/sandboxes/{sandbox_id}/pause")),
             &CubeEndpointScope::from_config(&cfg),
             CONTROL_PLANE_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
-        )
-        .await?;
+        )?;
         let resp = client
             .post(url)
             .headers(headers)
@@ -547,21 +421,19 @@ impl CloudSandboxProvider for CubeSandboxProvider {
     }
 
     async fn destroy_sandbox(&self, sandbox_id: &str) -> SandboxProviderResult<()> {
+        let sandbox_id = validate_cube_path_id("sandbox_id", sandbox_id)?;
         let cfg = self.config();
         let headers = self.control_headers(&cfg)?;
-        let (client, url) = prepare_cube_request(
+        let (client, url) = self.prepare_request(
             &self.api_url(&cfg, &format!("/sandboxes/{sandbox_id}")),
             &CubeEndpointScope::from_config(&cfg),
             CONTROL_PLANE_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
-        )
+        )?;
+        let resp = send_idempotent_with_retry(|| {
+            client.delete(url.clone()).headers(headers.clone()).send()
+        })
         .await?;
-        let resp = client
-            .delete(url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| SandboxProviderError::Transport(e.to_string()))?;
         if !resp.status().is_success() && resp.status().as_u16() != 404 {
             let status = resp.status();
             let err_body = read_bounded_err_text(resp).await;
@@ -597,19 +469,15 @@ impl CloudSandboxProvider for CubeSandboxProvider {
         let cfg = self.config();
         let headers = self.control_headers(&cfg)?;
         // Strictly Cube-native `GET /sandboxes` (includes running, paused, and `unknown`).
-        let (client, url) = prepare_cube_request(
+        let (client, url) = self.prepare_request(
             &self.api_url(&cfg, "/sandboxes"),
             &CubeEndpointScope::from_config(&cfg),
             CONTROL_PLANE_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
-        )
-        .await?;
-        let resp = client
-            .get(url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| SandboxProviderError::Transport(e.to_string()))?;
+        )?;
+        let resp =
+            send_idempotent_with_retry(|| client.get(url.clone()).headers(headers.clone()).send())
+                .await?;
         let status = resp.status();
         if !status.is_success() {
             let body = read_bounded_err_text(resp).await;
@@ -636,11 +504,7 @@ impl CloudSandboxProvider for CubeSandboxProvider {
         &self,
         mut instance: SandboxInstance,
     ) -> SandboxProviderResult<()> {
-        if instance.sandbox_id.trim().is_empty() {
-            return Err(SandboxProviderError::InvalidConfig(
-                "external sandbox_id must not be empty".into(),
-            ));
-        }
+        validate_cube_path_id("sandbox_id", &instance.sandbox_id)?;
         if instance.provider_id != self.provider_id {
             return Err(SandboxProviderError::InvalidConfig(format!(
                 "external instance provider '{}' does not match '{}'",
@@ -786,3 +650,7 @@ mod tests;
 #[cfg(test)]
 #[path = "cubesandbox_remediation_tests.rs"]
 mod remediation_tests;
+
+#[cfg(test)]
+#[path = "cubesandbox_resilience_tests.rs"]
+mod resilience_tests;

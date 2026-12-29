@@ -10,19 +10,25 @@ set -euo pipefail
 #   4. Stateless round-robin verification across both pods (SPA, /ready, /metrics,
 #      cross-pod auth session & minted API key without sticky sessions)
 #   5. Controlled upgrade with pre-upgrade backup + migrate Job + rolling rollout
-#   6. Ad-hoc backup -> data mutation -> safe quiesced restore -> state & probe verification
+#   6. Failed upgrade (bad-image) -> mid-upgrade spec.image retarget recovery to e2e-v2
+#   7. Ad-hoc backup -> forward-migration FK table + data mutation -> safe quiesced cross-migration restore -> state & probe verification
+#   8. NGINX Ingress proxy-body-size (64m) & >1 MiB upload verification
+#   9. Backup & Namespace deletion with missing Secret / cleanup-exec verifying zero Finalizer deadlock
 #
 # Environment overrides:
-#   KIND_CLUSTER_NAME   Kind cluster name (default: agistack-e2e)
-#   KEEP_CLUSTER=1      Preserve the Kind cluster on exit for manual debugging
-#   SKIP_BUILD=1        Skip docker build and reuse existing local images
+#   KIND_CLUSTER_NAME    Kind cluster name (default: agistack-e2e)
+#   KEEP_CLUSTER=1       Preserve the Kind cluster on exit for manual debugging
+#   SKIP_BUILD=1         Skip docker build and reuse existing local images
+#   ENABLE_INGRESS_NGINX=1 Install ingress-nginx in Kind to send live >1 MiB traffic through NGINX
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CLUSTER_NAME="${KIND_CLUSTER_NAME:-agistack-e2e}"
 OPERATOR_NS="agistack-system"
 WORKLOAD_NS="agistack-dev"
+DELETION_NS="agistack-e2e-del"
 HOST_IMAGE_V1="agistack-host:e2e-v1"
 HOST_IMAGE_V2="agistack-host:e2e-v2"
+HOST_IMAGE_BAD_TAG="e2e-nonexistent-bad-image"
 OPERATOR_IMAGE="agistack-operator:e2e"
 BACKUP_IMAGE="agistack-backup:e2e"
 
@@ -274,7 +280,177 @@ spec:
 EOF
 wait_for_jsonpath "${WORKLOAD_NS}" agistackbackup/agistack-dev-e2e-backup '{.status.phase}' 'Succeeded' 300
 
-log "Mutating state after backup (revoking API key)"
+wait_for_resource_gone() {
+  local ns="$1"
+  local resource="$2"
+  local timeout_secs="${3:-120}"
+  local elapsed=0
+  while (( elapsed < timeout_secs )); do
+    if [[ -n "$ns" ]]; then
+      if ! kubectl -n "$ns" get "$resource" >/dev/null 2>&1; then
+        return 0
+      fi
+    else
+      if ! kubectl get "$resource" >/dev/null 2>&1; then
+        return 0
+      fi
+    fi
+    sleep 3
+    elapsed=$((elapsed + 3))
+  done
+  if [[ -n "$ns" ]]; then
+    kubectl -n "$ns" describe "$resource" >&2 || true
+  else
+    kubectl describe "$resource" >&2 || true
+  fi
+  die "timed out waiting for ${ns:+${ns}/}${resource} deletion (possible finalizer deadlock)"
+}
+
+apply_forward_migration_fk_table() {
+  local pg_pod
+  pg_pod="$(kubectl -n "${WORKLOAD_NS}" get pods -l app.kubernetes.io/name=agistack-dev-postgres -o jsonpath='{.items[0].metadata.name}')"
+  [[ -n "${pg_pod}" ]] || die "failed to locate postgres pod for cross-migration DDL"
+  log "Applying forward-migration table with FK referencing platform_users before restore"
+  kubectl -n "${WORKLOAD_NS}" exec "${pg_pod}" -- psql -v ON_ERROR_STOP=1 -U agistack -d agistack -c "
+    CREATE TABLE IF NOT EXISTS _e2e_vnext_forward_fk (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES platform_users(user_id) ON DELETE RESTRICT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    INSERT INTO _e2e_vnext_forward_fk (id, user_id)
+    SELECT 'vnext-row-1', user_id FROM platform_users LIMIT 1
+    ON CONFLICT (id) DO NOTHING;
+  "
+}
+
+verify_forward_migration_table_removed_by_restore() {
+  local pg_pod exists
+  pg_pod="$(kubectl -n "${WORKLOAD_NS}" get pods -l app.kubernetes.io/name=agistack-dev-postgres -o jsonpath='{.items[0].metadata.name}')"
+  [[ -n "${pg_pod}" ]] || die "failed to locate postgres pod after restore"
+  exists="$(kubectl -n "${WORKLOAD_NS}" exec "${pg_pod}" -- psql -tAc "SELECT to_regclass('public._e2e_vnext_forward_fk') IS NOT NULL;" -U agistack -d agistack | tr -d '[:space:]')"
+  [[ "${exists}" == "f" ]] || die "expected cross-migration restore to cleanly drop forward-only FK table _e2e_vnext_forward_fk (got '${exists}')"
+}
+
+verify_failed_upgrade_retarget_recovery() {
+  log "Verifying failed upgrade (bad-image) -> mid-upgrade spec.image retarget recovery to e2e-v2"
+  kubectl -n "${WORKLOAD_NS}" patch agistackcluster agistack-dev --type=merge \
+    -p "{\"spec\":{\"upgrade\":{\"backupBeforeUpgrade\":false,\"progressDeadlineSeconds\":60,\"migrationBackoffLimit\":1},\"image\":{\"tag\":\"${HOST_IMAGE_BAD_TAG}\"}}}"
+
+  local elapsed=0
+  local phase=""
+  while (( elapsed < 90 )); do
+    phase="$(kubectl -n "${WORKLOAD_NS}" get agistackcluster agistack-dev -o jsonpath='{.status.upgradePhase}' 2>/dev/null || true)"
+    if [[ "${phase}" == "Migrating" || "${phase}" == "RollingOut" || "${phase}" == "Failed" ]]; then
+      break
+    fi
+    sleep 2
+    elapsed=$((elapsed + 2))
+  done
+  [[ "${phase}" == "Migrating" || "${phase}" == "RollingOut" || "${phase}" == "Failed" ]] \
+    || die "expected upgradePhase to enter active/failed state for bad image, got '${phase}'"
+
+  log "Retargeting spec.image.tag back to e2e-v2 while upgradePhase='${phase}'"
+  kubectl -n "${WORKLOAD_NS}" patch agistackcluster agistack-dev --type=merge \
+    -p '{"spec":{"upgrade":{"progressDeadlineSeconds":300,"migrationBackoffLimit":2},"image":{"tag":"e2e-v2"}}}'
+  wait_for_jsonpath "${WORKLOAD_NS}" agistackcluster/agistack-dev '{.status.currentImage}' "${HOST_IMAGE_V2}" 300
+  wait_for_jsonpath "${WORKLOAD_NS}" agistackcluster/agistack-dev '{.status.upgradePhase}' 'Idle' 120
+  wait_for_jsonpath "${WORKLOAD_NS}" agistackcluster/agistack-dev '{.status.phase}' 'Ready' 120
+}
+
+verify_nginx_ingress_large_upload() {
+  local auth_token="$1"
+  log "Enabling NGINX Ingress on AgiStackCluster and verifying proxy-body-size: 64m annotation"
+  kubectl -n "${WORKLOAD_NS}" patch agistackcluster agistack-dev --type=merge \
+    -p '{"spec":{"ingress":{"enabled":true,"className":"nginx","host":"agistack.local"}}}'
+  wait_for_jsonpath "${WORKLOAD_NS}" ingress/agistack-dev '{.metadata.annotations.nginx\.ingress\.kubernetes\.io/proxy-body-size}' '64m' 60
+
+  if [[ "${ENABLE_INGRESS_NGINX:-0}" == "1" ]] && ! kubectl get namespace ingress-nginx >/dev/null 2>&1; then
+    log "Installing ingress-nginx controller for live >1 MiB Ingress upload verification"
+    kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/main/deploy/static/provider/kind/deploy.yaml
+    kubectl -n ingress-nginx wait --for=condition=ready pod -l app.kubernetes.io/component=controller --timeout=180s
+  fi
+
+  if kubectl -n ingress-nginx get svc ingress-nginx-controller >/dev/null 2>&1; then
+    log "Sending >1 MiB (2 MiB) HTTP upload through NGINX Ingress to verify proxy-body-size: 64m"
+    local payload_file status
+    payload_file="$(mktemp)"
+    dd if=/dev/zero bs=1024 count=2048 2>/dev/null | tr '\0' 'a' > "${payload_file}"
+    start_port_forward ingress-nginx svc/ingress-nginx-controller 18080:80
+    sleep 2
+    status="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:18080/api/v1/sessions" \
+      -H "Host: agistack.local" \
+      -H "Authorization: Bearer ${auth_token}" \
+      -H "Content-Type: application/octet-stream" \
+      --data-binary "@${payload_file}" || true)"
+    rm -f "${payload_file}"
+    stop_port_forwards
+    [[ "${status}" != "413" && "${status}" != "000" ]] \
+      || die "NGINX Ingress rejected >1 MiB upload (HTTP ${status}); proxy-body-size=64m failed"
+    log "NGINX Ingress accepted >1 MiB payload without 413 (HTTP ${status})"
+  else
+    log "ingress-nginx controller not installed (set ENABLE_INGRESS_NGINX=1 for live data-plane upload); Ingress 64m annotation verified"
+  fi
+}
+
+verify_backup_deletion_no_finalizer_deadlock() {
+  log "Verifying backup/namespace deletion with missing Secret and cleanup-exec (zero finalizer deadlock)"
+  kubectl create namespace "${DELETION_NS}" --dry-run=client -o yaml | kubectl apply -f -
+  kubectl -n "${WORKLOAD_NS}" get secret agistack-dev-s3 -o json \
+    | jq 'del(.metadata.namespace,.metadata.uid,.metadata.resourceVersion,.metadata.creationTimestamp) | .metadata.name = "agistack-del-s3"' \
+    | kubectl -n "${DELETION_NS}" apply -f -
+
+  # 1. Verify deleteRemoteOnDelete=true backup referencing a deleted Secret releases its finalizer cleanly.
+  kubectl -n "${WORKLOAD_NS}" get secret agistack-dev-s3 -o json \
+    | jq 'del(.metadata.namespace,.metadata.uid,.metadata.resourceVersion,.metadata.creationTimestamp) | .metadata.name = "agistack-e2e-ephemeral-s3"' \
+    | kubectl -n "${WORKLOAD_NS}" apply -f -
+  kubectl -n "${WORKLOAD_NS}" apply -f - <<'EOF'
+apiVersion: agistack.io/v1alpha1
+kind: AgiStackBackup
+metadata:
+  name: agistack-dev-e2e-missing-secret-backup
+spec:
+  clusterRef: agistack-dev
+  includeS3Artifacts: false
+  deleteRemoteOnDelete: true
+  destination:
+    bucket: agistack-dev-backups
+    endpoint: http://agistack-dev-minio:9000
+    region: us-east-1
+    prefix: dev-backups-missing-secret
+    forcePathStyle: true
+    ensureBucket: true
+    credentialsSecretRef:
+      name: agistack-e2e-ephemeral-s3
+      accessKeyIdKey: accessKeyId
+      secretAccessKeyKey: secretAccessKey
+  activeDeadlineSeconds: 300
+EOF
+  wait_for_jsonpath "${WORKLOAD_NS}" agistackbackup/agistack-dev-e2e-missing-secret-backup '{.status.phase}' 'Succeeded' 300
+
+  # Delete the S3 credential Secret BEFORE deleting the backup so cleanup-exec hits CreateContainerConfigError.
+  kubectl -n "${WORKLOAD_NS}" delete secret agistack-e2e-ephemeral-s3 --ignore-not-found
+  kubectl -n "${WORKLOAD_NS}" delete agistackbackup agistack-dev-e2e-missing-secret-backup --wait=false
+  wait_for_resource_gone "${WORKLOAD_NS}" agistackbackup/agistack-dev-e2e-missing-secret-backup 120
+
+  # 2. Verify namespace deletion with a backup CR + deleted Secret terminates cleanly with zero deadlock.
+  kubectl -n "${DELETION_NS}" apply -f - <<'EOF'
+apiVersion: agistack.io/v1alpha1
+kind: AgiStackBackup
+metadata:
+  name: agistack-del-ns-backup
+spec:
+  clusterRef: missing-cluster
+  includeS3Artifacts: false
+  deleteRemoteOnDelete: true
+  activeDeadlineSeconds: 60
+EOF
+  sleep 3
+  kubectl -n "${DELETION_NS}" delete secret agistack-del-s3 --ignore-not-found
+  kubectl delete namespace "${DELETION_NS}" --wait=false
+  wait_for_resource_gone "" "namespace/${DELETION_NS}" 120
+}
+
+log "Mutating state after backup (revoking API key + applying forward-migration FK table)"
 start_port_forward "${WORKLOAD_NS}" svc/agistack-dev 18000:8000
 wait_for_http_ok "http://127.0.0.1:18000/ready" 30
 curl -fsS -X DELETE "http://127.0.0.1:18000/api/v1/auth/api-keys/${API_KEY_ID}" \
@@ -283,6 +459,7 @@ POST_REVOKE_STATUS="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:1
   -H "x-api-key: ${API_KEY_PLAINTEXT}")"
 [[ "${POST_REVOKE_STATUS}" == "401" ]] || die "expected 401 after API key revocation, got ${POST_REVOKE_STATUS}"
 stop_port_forwards
+apply_forward_migration_fk_table
 
 log "Running quiesced AgiStackRestore from agistack-dev-e2e-backup"
 kubectl -n "${WORKLOAD_NS}" apply -f - <<'EOF'
@@ -303,6 +480,7 @@ EOF
 wait_for_jsonpath "${WORKLOAD_NS}" agistackrestore/agistack-dev-e2e-restore '{.status.phase}' 'Succeeded' 300
 wait_for_jsonpath "${WORKLOAD_NS}" agistackcluster/agistack-dev '{.status.phase}' 'Ready' 180
 wait_for_jsonpath "${WORKLOAD_NS}" agistackcluster/agistack-dev '{.status.readyReplicas}' '2' 180
+verify_forward_migration_table_removed_by_restore
 
 log "Verifying pre-mutation API key, /ready, and /metrics after restore"
 start_port_forward "${WORKLOAD_NS}" svc/agistack-dev 18000:8000
@@ -318,5 +496,10 @@ RESTORED_AUTH_METHOD="$(printf '%s' "${RESTORED_RESP}" | jq -r '.auth_method')"
   || die "expected pre-mutation API key to work after restore (got user_id='${RESTORED_USER_ID}' auth_method='${RESTORED_AUTH_METHOD}')"
 curl -fsS "http://127.0.0.1:19090/metrics" | grep -q "agistack_ready 1" \
   || die "host /metrics did not report agistack_ready 1 after restore"
+stop_port_forwards
+
+verify_nginx_ingress_large_upload "${TOKEN}"
+verify_failed_upgrade_retarget_recovery
+verify_backup_deletion_no_finalizer_deadlock
 
 log "Kind E2E verification PASSED"
