@@ -387,7 +387,7 @@ description = "Open OS privacy settings for the specified desktop permission"
 [settings]
 placement = "settings"
 scope = "tenant"
-category = "skills-mcp"
+category = "automation"
 secret_fields = []
 
 [settings.schema]

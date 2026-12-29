@@ -321,7 +321,9 @@ export function OpenskyWorkbench({
         setNotice(res.opened ? res.guidance : tr('opensky.share.notOpened'));
       } else {
         const res = await requestPermission(sdk, target);
-        setNotice(res.prompt_initiated === false ? tr('opensky.share.noPrompt') : null);
+        setNotice(
+          res.guidance ?? (res.prompt_initiated === false ? tr('opensky.share.noPrompt') : null),
+        );
       }
       setPermissionRequest((request) => request + 1);
       setPermissions(await fetchPermissions(sdk));

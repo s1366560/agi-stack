@@ -1,0 +1,157 @@
+{
+  "schema_version": 1,
+  "id": "20261229-ux-consolidation-post-pr350",
+  "summary": "Platform-wide UX simplification, progressive disclosure, reversible actions, and plugin surface consolidation on top of PR #350.",
+  "changes": [
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Format structured approval parameters, hide raw call IDs behind tooltips, and replace misleading help icon on ContextMeter with a gauge indicator."
+    },
+    {
+      "plugin_id": "agistack.bot",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Integrate Bot into standard Work navigation, guard destructive Goal/Team actions, restore one-click reversible memory undo, and fix zh* locale fallback."
+    },
+    {
+      "plugin_id": "agistack.bot-acp",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Hide internal bridge plumbing from default marketplace listings via listed_by_default."
+    },
+    {
+      "plugin_id": "agistack.bot-agent-bridge",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Hide internal bridge plumbing from default marketplace listings via listed_by_default."
+    },
+    {
+      "plugin_id": "agistack.browser",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Align settings category to automation, strip MCP Sidecar jargon, fix zh* locale fallback, and add silent 10s visible-tab status refresh."
+    },
+    {
+      "plugin_id": "agistack.cloud-edge",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Preserve secrets on same-origin URL edits, add inline recovery guidance, and stop idle 5s polling on unpaired desktop sessions."
+    },
+    {
+      "plugin_id": "agistack.cloud-sandbox",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Scope default visibility to cloud profile, keep idleTimeout editable across providers, and provide inline recovery actions."
+    },
+    {
+      "plugin_id": "agistack.cua",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Move settings to automation category, fold legacy expert fields behind legacy_only, and fix zh* locale fallback."
+    },
+    {
+      "plugin_id": "agistack.deliverables",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Localize status and kind labels and fix zh* locale fallback."
+    },
+    {
+      "plugin_id": "agistack.dev-workspace",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Guard worktree removal with ConfirmDialog and clarify WorkspaceSelector and terminal empty-state actions."
+    },
+    {
+      "plugin_id": "agistack.llm-router",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Support same-provider model switching with search filter, guard RealtimeModelCard slot clear with ConfirmDialog, and fold secondary provider settings."
+    },
+    {
+      "plugin_id": "agistack.lsp",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Scope default visibility to desktop profile and strip MCP Sidecar jargon."
+    },
+    {
+      "plugin_id": "agistack.mcp",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Preserve secrets on same-origin URL edits, add CLI paste auto-splitting, inline server editing, seconds-based timeouts, open-mcp command, and zh* locale fallback."
+    },
+    {
+      "plugin_id": "agistack.memory-graph",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Add PUT /memories/{id} backend endpoint and inline memory editing UI, 220ms debounced search, and plain-language search labels."
+    },
+    {
+      "plugin_id": "agistack.observability",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Localize audit event kinds and timestamps to match user locale."
+    },
+    {
+      "plugin_id": "agistack.opensky",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Align settings to automation, wire OS privacy settings launcher, support macOS 0-9/F1-F12 hotkeys, make header icon a true toggle, and refine native pill/input/approval UX."
+    },
+    {
+      "plugin_id": "agistack.orchestration",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Remove manual poll_interval_secs knob and collapse empty OccurrenceReview sections."
+    },
+    {
+      "plugin_id": "agistack.plan-todo",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Render plan markdown via MarkdownBody, neutralize Request Revision tone, keep composer plan pill accessible, and fix zh* locale fallback."
+    },
+    {
+      "plugin_id": "agistack.plugin-tools",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Hide developer-only plugin scaffolding helper from default marketplace listings via listed_by_default."
+    },
+    {
+      "plugin_id": "agistack.ptc-wasm",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Hide internal runtime plumbing from default marketplace listings via listed_by_default."
+    },
+    {
+      "plugin_id": "agistack.rightbar",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Compute responsive grid columns locally on resize, remove manual Rows input, and hide plumbing entry from default marketplace listings."
+    },
+    {
+      "plugin_id": "agistack.skills-rules",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Promote Skills & Project Rules to a first-class top-level navigation view with open-skills command while retaining legacy slot compatibility."
+    },
+    {
+      "plugin_id": "agistack.subagent-team",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Move Team view into Work navigation, stabilize card keys and inline task controls, remove internal Revision counters, and fix zh* locale fallback."
+    },
+    {
+      "plugin_id": "agistack.tools-workspace",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Hide core workspace tools plumbing from default marketplace listings via listed_by_default."
+    },
+    {
+      "plugin_id": "agistack.workflows",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Auto-load workflow runs on mount, generate structured forms for {{input.*}} placeholders, and guard Cancel Run with ConfirmDialog."
+    }
+  ]
+}

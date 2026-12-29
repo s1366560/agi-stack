@@ -206,7 +206,13 @@ export function setScreenSharing(sdk: PluginUiSdk, enabled: boolean): Promise<Op
 export function requestPermission(
   sdk: PluginUiSdk,
   permission: DesktopPermissionTarget,
-): Promise<PermissionsSnapshotResponse & { requested: string }> {
+): Promise<
+  PermissionsSnapshotResponse & {
+    requested: string;
+    opened_settings?: boolean;
+    guidance?: string;
+  }
+> {
   return postJson(sdk, '/permissions', { permission });
 }
 

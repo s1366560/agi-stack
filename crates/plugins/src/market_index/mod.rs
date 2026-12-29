@@ -20,6 +20,8 @@ mod tests;
 pub(crate) mod transport;
 pub(crate) mod v2;
 #[cfg(test)]
+mod v2_retirement_tests;
+#[cfg(test)]
 mod v2_tests;
 
 pub(crate) const MAX_PACKAGE: usize = 64 * 1024 * 1024;
@@ -170,6 +172,7 @@ impl Record {
             "kind":manifest.runtime.kind,"platforms":manifest.compatibility.platforms,
             "engine_range":manifest.compatibility.host_api,"homepage":manifest.homepage,
             "repository":manifest.repository,"locales":locales(files)?,
+            "listed_by_default":manifest.listed_by_default,
             "icon":icon.as_ref().map(|asset|&asset.url),
         });
         Ok((value, icon))

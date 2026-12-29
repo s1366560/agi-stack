@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   ChevronDown, ChevronRight, ChevronUp, Ellipsis, Eye, EyeOff, GripVertical, PanelBottom, PanelRight,
   RotateCcw, SlidersHorizontal,
 } from 'lucide-react';
 import type { RightbarEntry } from '@agistack/plugin-ui-sdk';
-import { clamp, guideId, offers, type Region } from './layout';
+import { guideId, offers, type Region } from './layout';
 import { defaults } from './storage';
 import { EntryIcon, suffix, Tool, useSize, useWorkspace } from './ui';
 
@@ -32,11 +32,6 @@ function Settings({ items, done }: { items: RightbarEntry[]; done: () => void })
       <button type="button" className="rb-link" disabled={issues.saving}
         onClick={issues.saveAgain}>{t.saveAgain}</button>
     </div>}
-    <label className="rb-line">
-      <span>{t.rows}</span>
-      <input type="number" min={1} max={12} value={prefs.rows}
-        onChange={event => setPrefs({ ...prefs, rows: clamp(Math.round(Number(event.target.value)), 1, 12) })} />
-    </label>
     {items.map((entry, index) => {
       const hidden = prefs.hidden.includes(entry.id);
       return <div key={entry.id} className="rb-line rb-pref" data-faded={hidden}
@@ -100,20 +95,9 @@ function Card({ entry, region }: { entry: RightbarEntry; region: Region }) {
   </button>;
 }
 
-function useColumns(width: number) {
-  const { sdk } = useWorkspace();
-  const [layout, setLayout] = useState<{ width: number; count: number }>();
-  useEffect(() => {
-    if (width <= 0) return;
-    let active = true;
-    const timer = setTimeout(() => {
-      void sdk.routes.fetch<number>('/layout?width=' + width).then(count => {
-        if (active && Number.isInteger(count) && count >= 1 && count <= 3) setLayout({ width, count });
-      }).catch(() => { /* Keep the local layout during a temporary outage. */ });
-    }, 100);
-    return () => { active = false; clearTimeout(timer); };
-  }, [sdk, width]);
-  return layout?.width === width ? layout.count : (width >= 552 ? 2 : 1);
+function computeColumns(width: number): number {
+  if (width <= 0) return 1;
+  return Math.max(1, Math.min(3, Math.floor(width / 256)));
 }
 
 export function Guide({ region }: { region: Region }) {
@@ -128,8 +112,8 @@ export function Guide({ region }: { region: Region }) {
     a.order - b.order || a.id.localeCompare(b.id));
   const available = sorted.filter(item => offers(item, region));
   const items = available.filter(item => !prefs.hidden.includes(item.id));
-  const columns = useColumns(width);
-  const capacity = columns * prefs.rows;
+  const columns = computeColumns(width);
+  const capacity = columns * Math.max(6, prefs.rows);
   const shown = items.slice(0, expanded ? undefined : capacity);
   const RegionIcon = region === 'right' ? PanelRight : PanelBottom;
   return <div ref={ref} className="rb-guide" data-testid="rightbar-guide" data-short={height > 0 && height < 190}>

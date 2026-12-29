@@ -7,7 +7,7 @@ import { WorkspaceProvider } from '@/integration/WorkspaceFixtures';
 import { ChatWorkbench } from '@/integration/views';
 import { CommandPalette } from '@/components/CommandPalette';
 import { MarkdownBody } from '@agistack/ui-primitives';
-import { McpSettingsPanel } from '@/integration/views';
+import { SkillsView } from '@/integration/views';
 import { ToolCard } from '@agistack/agent-runtime-ui/testing';
 import { useSessionStore } from '@agistack/agent-runtime-ui/testing';
 
@@ -201,19 +201,16 @@ describe('Stage 4 Local Developer Workbench', () => {
     expect(onSelectSession).toHaveBeenLastCalledWith('sess-grandchild');
   });
 
-  it('McpSettingsPanel links to project rules and a scoped rescan without loading global settings', async () => {
+  it('SkillsView shows project rules and performs scoped rescan without loading global settings', async () => {
     let reloadCount = 0;
-
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const method = (init?.method ?? 'GET').toUpperCase();
-      if (url === '/api/v1/p/agistack.mcp/servers') return jsonRes([]);
       if (url === '/api/v1/p/agistack.skills-rules/skills') return jsonRes([]);
       if (url === '/api/v1/p/agistack.skills-rules/rules') {
         return jsonRes([{ name: 'AGENTS.md', path: '/workspace/AGENTS.md', byte_len: 4200 }]);
       }
-      if (url === '/api/v1/p/agistack.workflows/workflows') return jsonRes([]);
       if (url === '/api/v1/p/agistack.skills-rules/reload' && method === 'POST') {
         reloadCount += 1;
         return jsonRes({ root: '/workspace', notified: 2 });
@@ -221,9 +218,7 @@ describe('Stage 4 Local Developer Workbench', () => {
       return jsonRes({}, 404);
     }) as unknown as typeof fetch;
 
-    render(<McpSettingsPanel />);
-    expect(screen.queryByRole('button', { name: /Rescan Workspace/i })).toBeNull();
-    fireEvent.click(await screen.findByRole('button',{name:'View skills and project rules'}));
+    render(<SkillsView />);
 
     await waitFor(() => expect(screen.getByText(/AGENTS\.md \(4200 B\)/)).toBeInTheDocument());
 

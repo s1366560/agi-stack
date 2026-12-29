@@ -13,6 +13,13 @@ enum {
     OPENSKY_IME_CANCEL = 4,
     OPENSKY_IME_DELETE = 5,
     OPENSKY_IME_ENTER = 6,
+    OPENSKY_IME_DELETE_FORWARD = 7,
+    OPENSKY_IME_CURSOR_LEFT = 8,
+    OPENSKY_IME_CURSOR_RIGHT = 9,
+    OPENSKY_IME_CURSOR_HOME = 10,
+    OPENSKY_IME_CURSOR_END = 11,
+    OPENSKY_IME_HISTORY_PREV = 12,
+    OPENSKY_IME_HISTORY_NEXT = 13,
 };
 
 typedef void (*OpenSkyInputCallback)(
@@ -174,8 +181,26 @@ static const NSRange kOpenSkyUnspecified = {NSNotFound, 0};
         [self cancelOperation:self];
     } else if (selector == @selector(deleteBackward:)) {
         [self emitKind:OPENSKY_IME_DELETE value:@""];
+    } else if (selector == @selector(deleteForward:)) {
+        [self emitKind:OPENSKY_IME_DELETE_FORWARD value:@""];
     } else if (selector == @selector(insertNewline:)) {
         [self emitKind:OPENSKY_IME_ENTER value:@""];
+    } else if (selector == @selector(moveLeft:)) {
+        [self emitKind:OPENSKY_IME_CURSOR_LEFT value:@""];
+    } else if (selector == @selector(moveRight:)) {
+        [self emitKind:OPENSKY_IME_CURSOR_RIGHT value:@""];
+    } else if (selector == @selector(moveToBeginningOfLine:) ||
+               selector == @selector(moveToLeftEndOfLine:) ||
+               selector == @selector(moveToBeginningOfDocument:)) {
+        [self emitKind:OPENSKY_IME_CURSOR_HOME value:@""];
+    } else if (selector == @selector(moveToEndOfLine:) ||
+               selector == @selector(moveToRightEndOfLine:) ||
+               selector == @selector(moveToEndOfDocument:)) {
+        [self emitKind:OPENSKY_IME_CURSOR_END value:@""];
+    } else if (selector == @selector(moveUp:)) {
+        [self emitKind:OPENSKY_IME_HISTORY_PREV value:@""];
+    } else if (selector == @selector(moveDown:)) {
+        [self emitKind:OPENSKY_IME_HISTORY_NEXT value:@""];
     } else {
         [super doCommandBySelector:selector];
     }

@@ -165,7 +165,7 @@ export default function WorkspaceSelector({value, onChange, session, disabled, o
         onClick={()=>{onCopy({...draft,revision:info!.revision!}); close();}}>
         <CopyPlus size={14}/>{t('workspace.copyEnvironment')}</button>}
       {!fixed && <div className="ws-env-footer">
-        <span>{t('workspace.foldersCount',{count:selected.length})}{pending ? ' · ' + pendingLabel : ''}</span>
+        <span>{selected.length > 1 ? t('workspace.foldersCount', { count: selected.length }) : ''}{selected.length > 1 && pending ? ' · ' : ''}{pending ? pendingLabel : ''}</span>
         <button type="button" className="btn primary sm" onClick={close}>{t('workspace.done')}</button>
       </div>}
     </div>}

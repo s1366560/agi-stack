@@ -515,9 +515,9 @@ id = "workspace"
 title = "Bot"
 description = "Independent personal Bots, conversations and delegated tasks"
 icon = "bot"
-nav_group = "standalone"
+nav_group = "work"
 order = 15
-chrome = "fullscreen"
+chrome = "standard"
 renderer = "client_module"
 entry = "ui/client.mjs"
 

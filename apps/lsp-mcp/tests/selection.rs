@@ -108,3 +108,49 @@ fn mixed_project_starts_only_the_selected_server_and_reports_missing_executable(
     assert!(!root.join("rust-started").exists());
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn auto_routes_polyglot_workspace_by_file_extension() {
+    let root = std::env::temp_dir().join(format!(
+        "agistack-lsp-polyglot-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    fs::write(root.join("Cargo.toml"), "[package]").unwrap();
+    fs::write(root.join("package.json"), "{}").unwrap();
+    fs::write(
+        root.join("demo.ts"),
+        "function answer() { return 42 }\nconst value = answer();\n",
+    )
+    .unwrap();
+    let python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("python3"))
+        .find(|file| file.is_file())
+        .unwrap();
+    std::os::unix::fs::symlink(python, root.join("python3")).unwrap();
+    let ts = root.join("typescript-language-server");
+    let rust = root.join("rust-analyzer");
+    fs::write(&ts, include_str!("definition.py")).unwrap();
+    fs::write(&rust, "#!/bin/sh\n: > rust-started\nexit 1\n").unwrap();
+    for exe in [&ts, &rust] {
+        fs::set_permissions(exe, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    // No --language or --command: workspace discovery defaults to rust-analyzer,
+    // but calling goToDefinition on demo.ts must auto-route to typescript-language-server.
+    let result = query(&root, &[]);
+    assert_eq!(result[2]["isError"], false, "{:?}", result[2]);
+    let positions: Value =
+        serde_json::from_str(result[2]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        positions[0]["range"]["start"],
+        json!({"line":0,"character":9})
+    );
+    assert!(!root.join("rust-started").exists());
+    fs::remove_dir_all(root).unwrap();
+}

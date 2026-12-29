@@ -138,3 +138,41 @@ it('warns about running terminals only for the affected providers, including cas
   expect(actions.onUninstall).not.toHaveBeenCalled();
   expect(actions.onToggle).not.toHaveBeenCalled();
 });
+
+it('hides unlisted system plugins by default unless failed or updatable, with a one-click reveal toggle', () => {
+  const plumbing: InstalledPluginDto = {
+    ...plugin,
+    id: 'agistack.rightbar',
+    name: 'Rightbar Plumbing',
+    listed_by_default: false,
+  };
+  const failedPlumbing: InstalledPluginDto = {
+    ...plugin,
+    id: 'agistack.ptc-wasm',
+    name: 'PTC Engine',
+    listed_by_default: false,
+    state: 'failed',
+    last_error: 'boot failed',
+  };
+  const props = {
+    access: { can_manage_plugins: true, can_manage_grants: true },
+    onToggle: vi.fn(),
+    onUpdatePermissions: vi.fn(),
+    onUpdate: vi.fn(),
+    onUninstall: vi.fn(),
+  };
+
+  render(<PluginInstalledTab {...props} plugins={[plugin, plumbing, failedPlumbing]} />);
+
+  expect(screen.getByTestId('installed-plugin-demo.metrics')).toBeVisible();
+  expect(screen.queryByTestId('installed-plugin-agistack.rightbar')).toBeNull();
+  // Failed system plugins remain visible automatically so users can diagnose issues.
+  expect(screen.getByTestId('installed-plugin-agistack.ptc-wasm')).toBeVisible();
+
+  const toggle = screen.getByTestId('installed-show-system');
+  expect(toggle).toHaveTextContent('Show system components (1)');
+  fireEvent.click(toggle);
+
+  expect(screen.getByTestId('installed-plugin-agistack.rightbar')).toBeVisible();
+  expect(screen.getByTestId('installed-show-system')).toHaveTextContent('Hide system components');
+});

@@ -5,6 +5,7 @@ version = "0.3.7"
 description = "Move plugin tabs between the sidebar, bottom panel and floating windows while keeping session layouts separate."
 category = "developer-tools"
 keywords = ["sidebar", "tabs", "panels", "workspace"]
+listed_by_default = false
 provides = ["capability:rightbar"]
 
 [compatibility]

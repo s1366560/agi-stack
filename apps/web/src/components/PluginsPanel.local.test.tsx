@@ -209,15 +209,23 @@ describe('host-configured local market', () => {
   });
 
   it('keeps the local index read-only and out of the remote configuration payload', async () => {
-    const save = vi.spyOn(hostApiClient, 'replaceMarketIndexes').mockResolvedValue([local]);
-    render(<PluginsPanel access={admin} />);
-    fireEvent.click(screen.getByText('Indexes, Logs & Diagnostics'));
-    const remove = await screen.findByLabelText('Remove index Online test');
-    expect(screen.queryByLabelText('Remove index Development')).toBeNull();
-    expect(screen.getAllByRole('checkbox')).toHaveLength(1);
-    expect(screen.queryByText(local.url)).toBeNull();
-    fireEvent.click(remove);
-    await waitFor(() => expect(save).toHaveBeenCalledWith([]));
+    const { developerModeRuntime } = await import('@/host/developerMode');
+    developerModeRuntime.setEnabled(true);
+    try {
+      const save = vi.spyOn(hostApiClient, 'replaceMarketIndexes').mockResolvedValue([local]);
+      render(<PluginsPanel access={admin} />);
+      fireEvent.click(screen.getByText('Indexes, Logs & Diagnostics'));
+      const remove = await screen.findByLabelText('Remove index Online test');
+      expect(screen.queryByLabelText('Remove index Development')).toBeNull();
+      expect(screen.getAllByRole('checkbox')).toHaveLength(1);
+      expect(screen.queryByText(local.url)).toBeNull();
+      fireEvent.click(remove);
+      const dialog = await screen.findByRole('dialog');
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Remove index Online test' }));
+      await waitFor(() => expect(save).toHaveBeenCalledWith([]));
+    } finally {
+      developerModeRuntime.resetDefaults();
+    }
   });
 });
 

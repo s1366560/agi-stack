@@ -138,6 +138,7 @@ fn merge_market_summary_combines_versions_and_promotes_newer_semver() {
         installed: false,
         installed_version: None,
         update_available: false,
+        listed_by_default: true,
         compatibility: None,
         resolution: None,
     };
@@ -354,4 +355,61 @@ fn curated_manifests_round_trip_without_native_companion_key() {
             entry.id
         );
     }
+}
+
+#[tokio::test]
+async fn dsh_index_parses_listed_by_default_and_builtin_demos_default_unlisted() {
+    let payload = serde_json::json!({
+        "version": 1,
+        "packages": [
+            {
+                "id": "acme.hidden",
+                "name": "Internal Plumbing",
+                "version": "1.0.0",
+                "kind": "wasm_module",
+                "listed_by_default": false,
+                "versions": [{ "version": "1.0.0", "download_url": "https://example.com/a.agipkg" }]
+            },
+            {
+                "id": "acme.visible",
+                "name": "User Plugin",
+                "version": "1.0.0",
+                "kind": "wasm_module",
+                "versions": [{ "version": "1.0.0", "download_url": "https://example.com/b.agipkg" }]
+            }
+        ]
+    });
+    let items = crate::market_parsers::parse_dsh_v1_index(
+        &payload,
+        "test-index",
+        "https://example.com/index.json",
+    )
+    .expect("parse dsh v1");
+    assert_eq!(items.len(), 2);
+    assert!(
+        !items
+            .iter()
+            .find(|i| i.id == "acme.hidden")
+            .unwrap()
+            .listed_by_default
+    );
+    assert!(
+        items
+            .iter()
+            .find(|i| i.id == "acme.visible")
+            .unwrap()
+            .listed_by_default
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let market = PluginMarketService::open(dir.path());
+    let (builtin_items, _, _) = market
+        .load_index_items_with_refresh(&default_builtin_index(), false)
+        .await
+        .expect("load builtin index");
+    assert!(!builtin_items.is_empty());
+    assert!(
+        builtin_items.iter().all(|i| !i.listed_by_default),
+        "bundled dev/test demo catalog entries must default to listed_by_default = false"
+    );
 }

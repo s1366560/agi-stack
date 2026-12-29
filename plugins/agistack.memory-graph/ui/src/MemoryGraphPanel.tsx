@@ -1,5 +1,5 @@
-import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Brain, Network, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Brain, Network, Pencil, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
 import { useI18n, useLocalDraft, usePluginScope } from '@agistack/plugin-ui-sdk';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import { DistillationReview, type SelectedModel } from './DistillationReview';
@@ -15,7 +15,7 @@ import type { MemoryGraphMessageKey } from './locale';
 
 type Translator = (key: MemoryGraphMessageKey, params?: Record<string, string | number>) => string;
 
-type Mutation = 'save' | 'delete' | 'distill';
+type Mutation = 'save' | 'edit' | 'delete' | 'distill';
 type Outcome = { tone: 'ok' | 'warn' | 'err'; text: string; needsCheck?: Mutation | 'graph' };
 
 function agentUnavailable(error: unknown): boolean {
@@ -75,8 +75,16 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
   const [showGraph,setShowGraph]=useState(false);
   const [reviewOpen,setReviewOpen]=useState<boolean>();
   const [query, setQuery] = useState('');
+  const composingRef = useRef(false);
+  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const note = useLocalDraft(sdk, 'new-memory:' + owner);
   const [pendingDelete, setPendingDelete] = useState<MemoryItemDto | null>(null);
+  const [editingMemory, setEditingMemory] = useState<{
+    id: string;
+    title: string;
+    content: string;
+    tags: string;
+  } | null>(null);
   const [busy, setBusy] = useState<Mutation | null>(null);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [checking, setChecking] = useState(false);
@@ -84,6 +92,7 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
   const onDenied = useCallback(() => {
     generation.current++;
     setPendingDelete(null);
+    setEditingMemory(null);
     setChecking(false);
     setBusy(null);
     setOutcome(previous => previous?.needsCheck ? previous : null);
@@ -117,6 +126,7 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
     setBusy(null);
     setChecking(false);
     setPendingDelete(null);
+    setEditingMemory(null);
     return () => { generation.current++; };
   }, [sdk, access]);
 
@@ -125,8 +135,35 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
     setQuery('');
     setReviewOpen(undefined);
     setCreating(undefined);
+    setEditingMemory(null);
     setShowGraph(false);
   }, [sdk, owner]);
+
+  const submitSearchNow = useCallback(
+    (term: string) => {
+      if (searchTimerRef.current !== null) {
+        clearTimeout(searchTimerRef.current);
+        searchTimerRef.current = null;
+      }
+      void reads.search(term);
+    },
+    [reads.search],
+  );
+
+  useEffect(() => {
+    if (denied || checking || composingRef.current) return;
+    if (query === reads.submitted.current) return;
+    searchTimerRef.current = setTimeout(() => {
+      searchTimerRef.current = null;
+      void reads.search(query);
+    }, 220);
+    return () => {
+      if (searchTimerRef.current !== null) {
+        clearTimeout(searchTimerRef.current);
+        searchTimerRef.current = null;
+      }
+    };
+  }, [query, denied, checking, reads.search, reads.submitted]);
 
   async function check() {
     if (checking || busy) return;
@@ -185,6 +222,7 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
       const unavailable = kind === 'distill' && agentUnavailable(error);
       const messages = {
         save: tr('memory.saveUnconfirmed'),
+        edit: tr('memory.saveUnconfirmed'),
         delete: tr('memory.deleteUnconfirmed'),
         distill: unavailable
           ? tr('memory.distillAgentUnavailable')
@@ -223,6 +261,34 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
           tone: 'warn',
           text: tr('memory.savedNewerChange'),
         };
+      }
+      return { tone: 'ok', text: tr('memory.saved') };
+    });
+  }
+
+  function handleUpdate(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingMemory || !editingMemory.title.trim() || !editingMemory.content.trim()) return;
+    const target = editingMemory;
+    void write('edit', async () => {
+      const saved = await routes.fetch<MemoryWriteDto>(`/memories/${encodeURIComponent(target.id)}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          project_id: '',
+          title: target.title.trim(),
+          content: target.content.trim(),
+          tags: target.tags
+            .split(',')
+            .map((t) => t.trim())
+            .filter(Boolean),
+        } satisfies CreateMemoryRequest),
+      });
+      setEditingMemory(null);
+      if (saved.index_status === 'embedding_failed' || saved.index_status === 'index_failed') {
+        return { tone: 'warn', text: tr('memory.savedIndexFailed') };
+      }
+      if (saved.index_status === 'superseded') {
+        return { tone: 'warn', text: tr('memory.savedNewerChange') };
       }
       return { tone: 'ok', text: tr('memory.saved') };
     });
@@ -296,9 +362,16 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
             disabled={denied || checking}
             placeholder={tr('memory.searchPlaceholder')}
             value={query}
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={(e) => {
+              composingRef.current = false;
+              setQuery(e.currentTarget.value);
+            }}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.nativeEvent.isComposing) void reads.search(query);
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) submitSearchNow(query);
             }}
           />
         </div>
@@ -306,7 +379,7 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
           type="button"
           className="btn"
           disabled={denied || checking}
-          onClick={() => void reads.search(query)}
+          onClick={() => submitSearchNow(query)}
         >
           <Search size={13} />
           {tr('memory.search')}
@@ -411,34 +484,101 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
           ) : (
             memories?.map((m) => (
               <article key={m.id} className="sub-card">
-                <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    gap: 8,
-                  }}
-                >
-                  <strong>{m.title}</strong>
-                  {canWrite && <button
-                    type="button"
-                    className="btn sm danger"
-                    disabled={writesDisabled}
-                    onClick={() => setPendingDelete(m)}
-                    aria-label={tr('memory.deleteAriaLabel', { title: m.title })}
-                  >
-                    <Trash2 size={12} />
-                  </button>}
-                </div>
-                <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>{m.content}</div>
-                {m.tags.length > 0 && (
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    {m.tags.map((tag) => (
-                      <span key={tag} className="pill">
-                        {tag}
-                      </span>
-                    ))}
-                  </div>
+                {editingMemory?.id === m.id ? (
+                  <form onSubmit={handleUpdate} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <input
+                      className="text-input"
+                      aria-label={tr('memory.titlePlaceholder')}
+                      value={editingMemory.title}
+                      disabled={writesDisabled}
+                      onChange={(e) => setEditingMemory({ ...editingMemory, title: e.target.value })}
+                    />
+                    <textarea
+                      className="text-area"
+                      rows={2}
+                      aria-label={tr('memory.contentPlaceholder')}
+                      value={editingMemory.content}
+                      disabled={writesDisabled}
+                      onChange={(e) => setEditingMemory({ ...editingMemory, content: e.target.value })}
+                    />
+                    <input
+                      className="text-input"
+                      aria-label={tr('memory.tagsPlaceholder')}
+                      value={editingMemory.tags}
+                      disabled={writesDisabled}
+                      onChange={(e) => setEditingMemory({ ...editingMemory, tags: e.target.value })}
+                    />
+                    <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        disabled={busy !== null}
+                        onClick={() => setEditingMemory(null)}
+                      >
+                        {tr('memory.cancel')}
+                      </button>
+                      <button
+                        type="submit"
+                        className="btn primary sm"
+                        disabled={writesDisabled || !editingMemory.title.trim() || !editingMemory.content.trim()}
+                      >
+                        {tr('memory.save')}
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <>
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 8,
+                      }}
+                    >
+                      <strong>{m.title}</strong>
+                      {canWrite && (
+                        <div style={{ display: 'inline-flex', gap: 4 }}>
+                          <button
+                            type="button"
+                            className="btn ghost sm"
+                            data-testid={`memory-edit-${m.id}`}
+                            disabled={writesDisabled}
+                            onClick={() =>
+                              setEditingMemory({
+                                id: m.id,
+                                title: m.title,
+                                content: m.content,
+                                tags: m.tags.join(', '),
+                              })
+                            }
+                            aria-label={activeLocale.toLowerCase().startsWith('zh') ? `编辑 ${m.title}` : `Edit ${m.title}`}
+                          >
+                            <Pencil size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn sm danger"
+                            disabled={writesDisabled}
+                            onClick={() => setPendingDelete(m)}
+                            aria-label={tr('memory.deleteAriaLabel', { title: m.title })}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>{m.content}</div>
+                    {m.tags.length > 0 && (
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        {m.tags.map((tag) => (
+                          <span key={tag} className="pill">
+                            {tag}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </>
                 )}
               </article>
             ))

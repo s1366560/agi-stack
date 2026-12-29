@@ -5,7 +5,7 @@ version = "0.3.7"
 description = "Search, read and edit files, run commands and manage Git worktrees within the authorized workspace."
 category = "developer-tools"
 keywords = ["workspace", "sandbox", "tools", "bash", "files"]
-listed_by_default = true
+listed_by_default = false
 provides = ["capability:workspace-tools"]
 projections = []
 

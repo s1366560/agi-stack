@@ -7,8 +7,9 @@ use tiny_skia::Pixmap;
 
 use crate::i18n::UiStrings;
 use crate::render::{
-    draw_text_single_line, fill_circle, fill_rounded_rect, sanitize_scale, status_dot_color,
-    stroke_circle, stroke_rounded_rect, ColorRgba, Palette, Rect, RenderContext, TextStyle,
+    draw_chevron, draw_text_single_line, fill_circle, fill_rounded_rect, sanitize_scale,
+    status_dot_color, stroke_circle, stroke_rounded_rect, ColorRgba, Palette, Rect, RenderContext,
+    TextStyle,
 };
 use crate::state::{truncate_graphemes, UiState, MAX_PILL_TRANSCRIPT_GRAPHEMES};
 
@@ -195,6 +196,7 @@ pub fn render_pill(
     let stop_w = 50.0 * s;
     let mic_w = 46.0 * s;
 
+    let stop_hot = state.snapshot.voice_active || state.snapshot.mode == HudMode::Acting;
     let expand_rect = Rect::new(pw as f32 - pad_right - expand_w, btn_y, expand_w, btn_h);
     let stop_rect = Rect::new(expand_rect.x - gap - stop_w, btn_y, stop_w, btn_h);
     let mic_rect = Rect::new(stop_rect.x - gap - mic_w, btn_y, mic_w, btn_h);
@@ -223,7 +225,15 @@ pub fn render_pill(
         };
         let width = 137.0 * s;
         let rect = Rect::new(mic_rect.x - gap - width, btn_y, width, btn_h);
-        draw_pill_button(ctx, &mut pixmap, rect, caption, color, s);
+        draw_pill_button(
+            ctx,
+            &mut pixmap,
+            rect,
+            caption,
+            color,
+            Palette::INK_PRIMARY,
+            s,
+        );
         (rect, hit)
     });
     let text_right = share_button.map_or(mic_rect.x, |(rect, _)| rect.x);
@@ -254,24 +264,38 @@ pub fn render_pill(
     } else {
         Palette::BUTTON_IDLE
     };
-    draw_pill_button(ctx, &mut pixmap, mic_rect, strings.mic_short, mic_bg, s);
-
-    let stop_hot = state.snapshot.voice_active || state.snapshot.mode == HudMode::Acting;
-    let stop_bg = if stop_hot {
-        Palette::ACCENT_RED
-    } else {
-        Palette::ACCENT_RED_DIM
-    };
-    draw_pill_button(ctx, &mut pixmap, stop_rect, strings.stop_short, stop_bg, s);
-
-    let expand_glyph = if state.panel_expanded { "^" } else { "v" };
     draw_pill_button(
         ctx,
         &mut pixmap,
-        expand_rect,
-        expand_glyph,
-        Palette::BUTTON_IDLE,
+        mic_rect,
+        strings.mic_short,
+        mic_bg,
+        Palette::INK_PRIMARY,
         s,
+    );
+
+    let (stop_bg, stop_fg) = if stop_hot {
+        (Palette::ACCENT_RED, Palette::INK_PRIMARY)
+    } else {
+        (Palette::BUTTON_IDLE, Palette::INK_SECONDARY)
+    };
+    draw_pill_button(
+        ctx,
+        &mut pixmap,
+        stop_rect,
+        strings.stop_short,
+        stop_bg,
+        stop_fg,
+        s,
+    );
+
+    fill_rounded_rect(&mut pixmap, expand_rect, 10.0 * s, Palette::BUTTON_IDLE);
+    draw_chevron(
+        &mut pixmap,
+        expand_rect.inset(7.0 * s, 9.0 * s),
+        state.panel_expanded,
+        2.0 * s,
+        Palette::INK_PRIMARY,
     );
 
     RenderedPill {
@@ -373,6 +397,7 @@ fn render_standby_card(
         enable_rect,
         strings.standby_enable_now,
         Palette::ACCENT_GREEN,
+        Palette::INK_PRIMARY,
         s,
     );
     draw_pill_button(
@@ -381,6 +406,7 @@ fn render_standby_card(
         open_rect,
         strings.open_main,
         Palette::BUTTON_IDLE,
+        Palette::INK_PRIMARY,
         s,
     );
 
@@ -407,6 +433,7 @@ fn draw_pill_button(
     rect: Rect,
     label: &str,
     bg: ColorRgba,
+    fg: ColorRgba,
     scale: f32,
 ) {
     fill_rounded_rect(pixmap, rect, 10.0 * scale, bg);
@@ -415,11 +442,6 @@ fn draw_pill_button(
         pixmap,
         rect.inset(4.0 * scale, 5.0 * scale),
         label,
-        TextStyle::single(
-            11.5 * scale,
-            Weight::SEMIBOLD,
-            Palette::INK_PRIMARY,
-            Align::Center,
-        ),
+        TextStyle::single(11.5 * scale, Weight::SEMIBOLD, fg, Align::Center),
     );
 }

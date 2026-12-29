@@ -268,11 +268,43 @@ pub fn handle_surface_event(
             state.dirty.panel = true;
         }
         SurfaceEvent::ImeCommit(text) => {
-            state.input.commit_text(&text);
+            if text.contains('\n') || text.contains('\r') {
+                state.input.paste_text(&text);
+            } else {
+                state.input.commit_text(&text);
+            }
             state.dirty.panel = true;
         }
         SurfaceEvent::ImeBackspace => {
             state.input.backspace();
+            state.dirty.panel = true;
+        }
+        SurfaceEvent::ImeDeleteForward => {
+            state.input.delete_forward();
+            state.dirty.panel = true;
+        }
+        SurfaceEvent::ImeCursorLeft => {
+            state.input.move_left();
+            state.dirty.panel = true;
+        }
+        SurfaceEvent::ImeCursorRight => {
+            state.input.move_right();
+            state.dirty.panel = true;
+        }
+        SurfaceEvent::ImeCursorHome => {
+            state.input.move_home();
+            state.dirty.panel = true;
+        }
+        SurfaceEvent::ImeCursorEnd => {
+            state.input.move_end();
+            state.dirty.panel = true;
+        }
+        SurfaceEvent::ImeHistoryPrev => {
+            state.input.history_prev();
+            state.dirty.panel = true;
+        }
+        SurfaceEvent::ImeHistoryNext => {
+            state.input.history_next();
             state.dirty.panel = true;
         }
         SurfaceEvent::ImeSubmit { reset_session } => {

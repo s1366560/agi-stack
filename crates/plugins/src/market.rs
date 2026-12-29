@@ -532,6 +532,7 @@ impl PluginMarketService {
                     installed: false,
                     installed_version: None,
                     update_available: false,
+                    listed_by_default: false,
                     compatibility: None,
                     resolution: None,
                 })
@@ -586,6 +587,7 @@ fn merge_market_summary(
     if incoming_newer {
         existing.version = incoming.version;
         existing.index_id = incoming.index_id;
+        existing.listed_by_default = incoming.listed_by_default;
         existing.engine_range = incoming.engine_range.or(existing.engine_range.take());
         existing.updated_at = incoming.updated_at.or(existing.updated_at.take());
         if !incoming.description.is_empty() {

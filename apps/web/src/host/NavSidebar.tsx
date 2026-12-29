@@ -1,9 +1,10 @@
-import React, { Suspense, useLayoutEffect, useMemo, useRef } from 'react';
+import React, { Suspense, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Boxes, LogOut, PanelLeft, Settings, Workflow } from 'lucide-react';
 import { PluginSdkProvider } from '@agistack/plugin-ui-sdk';
-import { ResizeHandle } from '@agistack/ui-primitives';
+import { ConfirmDialog, ResizeHandle } from '@agistack/ui-primitives';
 
 import { BackgroundFailure } from './notifications/NotificationCenter';
+import { useDeveloperMode } from './developerMode';
 import { groupCanvasViews } from '@/host/layout/navGroups';
 import { ViewIcon } from '@/host/layout/ViewIcon';
 import { localizeViewTitle } from '@/host/layout/viewLabels';
@@ -58,11 +59,27 @@ export function NavSidebar({
   onDragLeft,
 }: NavSidebarProps): React.JSX.Element {
   const { t } = useI18n();
+  const developerMode = useDeveloperMode();
+  const [confirmSignOut, setConfirmSignOut] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
   const asideRef = useRef<HTMLElement>(null);
   const collapseBtnRef = useRef<HTMLButtonElement>(null);
   const restoreRef = useRef(onRestoreFocus);
   restoreRef.current = onRestoreFocus;
   const navSections = useMemo(() => groupCanvasViews(canvasViews, workflows), [canvasViews, workflows]);
+
+  const handleConfirmSignOut = async (): Promise<void> => {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await signOut();
+      setConfirmSignOut(false);
+    } catch {
+      setConfirmSignOut(false);
+    } finally {
+      setSigningOut(false);
+    }
+  };
 
   useLayoutEffect(() => {
     if (!showLeftDrawer) return;
@@ -227,33 +244,50 @@ export function NavSidebar({
             <span>{t('shell.settings')}</span>
           </button>
         </div>
-        <div className="sidebar-footer-meta">
-          {profile === 'cloud' && (
-            <button
-              className="btn ghost icon-only"
-              type="button"
-              data-testid="host-sign-out"
-              aria-label={t('auth.signOut')}
-              title={t('auth.signOut')}
-              onClick={() => void signOut().catch(() => {})}
-            >
-              <LogOut size={14} />
-            </button>
-          )}
-          <span className="sidebar-status-inline">
-            <span className={`status-dot ${isOnline ? 'ok' : 'warn'}`} />
-            <span>
-              {isOnline ? t('shell.online') : t('shell.offline')} ·{' '}
-              {t('shell.activePlugins', { count: assembly.active_plugins.length })}
-            </span>
-          </span>
-          <span className="mono">{profile}</span>
-        </div>
+        {(profile === 'cloud' || !isOnline || developerMode) && (
+          <div className="sidebar-footer-meta">
+            {profile === 'cloud' && (
+              <button
+                className="btn ghost icon-only"
+                type="button"
+                data-testid="host-sign-out"
+                aria-label={t('auth.signOut')}
+                title={t('auth.signOut')}
+                disabled={signingOut}
+                onClick={() => setConfirmSignOut(true)}
+              >
+                <LogOut size={14} />
+              </button>
+            )}
+            {(!isOnline || developerMode) && (
+              <span className="sidebar-status-inline">
+                <span className={`status-dot ${isOnline ? 'ok' : 'warn'}`} />
+                <span>
+                  {isOnline ? t('shell.online') : t('shell.offline')}
+                  {developerMode && ` · ${t('shell.activePlugins', { count: assembly.active_plugins.length })}`}
+                </span>
+              </span>
+            )}
+            {developerMode && <span className="mono">{profile}</span>}
+          </div>
+        )}
       </div>
 
       {!showLeftDrawer && (
         <ResizeHandle side="left" label={t('shell.resizeSidebar')} onDragDelta={onDragLeft} />
       )}
+
+      <ConfirmDialog
+        open={confirmSignOut}
+        destructive
+        busy={signingOut}
+        title={t('auth.signOutConfirmTitle')}
+        description={t('auth.signOutConfirmDesc')}
+        confirmLabel={signingOut ? t('auth.signingOut') : t('auth.signOut')}
+        cancelLabel={t('common.cancel')}
+        onCancel={() => { if (!signingOut) setConfirmSignOut(false); }}
+        onConfirm={() => void handleConfirmSignOut()}
+      />
     </aside>
   );
 }

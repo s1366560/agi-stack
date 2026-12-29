@@ -103,6 +103,15 @@ export const pluginHubEn = {
   'plugin.diag.clear': 'Clear',
   'plugin.diag.original': 'Show original',
   'plugin.diag.translated': 'Show translation',
+  'plugin.diag.cancel': 'Cancel',
+  'plugin.diag.confirmRemoveIndexTitle': 'Remove market index?',
+  'plugin.diag.confirmRemoveIndexDesc': 'Remove custom index "{name}" from this profile. You can add it again later.',
+  'plugin.diag.confirmRemovePublisherTitle': 'Remove trusted publisher?',
+  'plugin.diag.confirmRemovePublisherDesc': 'Stop trusting publisher key "{id}". Packages signed only by this key will no longer verify.',
+  'plugin.diag.confirmRevokeTitle': 'Revoke compatibility exemption?',
+  'plugin.diag.confirmRevokeDesc': 'Remove the compatibility exemption for "{id}". Future checks will enforce standard host version compatibility.',
+  'plugin.diag.confirmClearLogsTitle': 'Clear operation audit logs?',
+  'plugin.diag.confirmClearLogsDesc': 'Permanently clear {count} recorded plugin audit entries in this profile.',
 } as const;
 
 export const pluginHubZh = {
@@ -210,4 +219,13 @@ export const pluginHubZh = {
   'plugin.diag.clear': '清空',
   'plugin.diag.original': '查看原文',
   'plugin.diag.translated': '查看译文',
+  'plugin.diag.cancel': '取消',
+  'plugin.diag.confirmRemoveIndexTitle': '确认移除市场索引？',
+  'plugin.diag.confirmRemoveIndexDesc': '将从当前配置中移除自定义索引“{name}”。稍后可重新添加。',
+  'plugin.diag.confirmRemovePublisherTitle': '确认移除受信任发布者？',
+  'plugin.diag.confirmRemovePublisherDesc': '停止信任发布者公钥“{id}”。仅由该密钥签名的插件包将无法通过校验。',
+  'plugin.diag.confirmRevokeTitle': '确认撤销兼容性豁免？',
+  'plugin.diag.confirmRevokeDesc': '移除“{id}”的兼容性豁免后，后续检查将按标准宿主版本要求执行。',
+  'plugin.diag.confirmClearLogsTitle': '确认清空操作审计日志？',
+  'plugin.diag.confirmClearLogsDesc': '将永久清除当前配置中已记录的 {count} 条插件审计日志。',
 } satisfies Record<keyof typeof pluginHubEn, string>;

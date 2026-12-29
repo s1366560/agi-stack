@@ -353,6 +353,7 @@ impl UiState {
                     scroll_reached_bottom: !requires_scroll,
                     min_settle_ms: MIN_APPROVAL_SETTLE_MS,
                     settle_completed_rendered: false,
+                    last_rendered_remaining_secs: None,
                 };
                 self.waiting_prompts.push_back((prompt, preview_png_base64));
                 self.show_next_prompt(now);
@@ -427,6 +428,7 @@ impl UiState {
             self.waiting_prompts.clear();
             self.rms.reset();
             self.input.clear();
+            self.input.clear_history();
             self.panel_expanded = false;
             self.pill_visible = false;
             self.escape_stop_armed = false;

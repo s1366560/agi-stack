@@ -51,10 +51,12 @@ export const hostAdminEn = {
   'shell.view.agistack.memory-graph:memory': 'Memory & Graph',
   'shell.view.agistack.observability:observability': 'Observability',
   'shell.view.agistack.orchestration:schedules': 'Schedules',
+  'shell.view.agistack.skills-rules:skills': 'Skills',
   'shell.view.agistack.subagent-team:team': 'Team',
 
   // Official plugin settings section names (exact-English-match fallback)
   'settings.plugin.agistack.agent-runtime': 'Agent Loop & Sessions',
+  'settings.plugin.agistack.browser': 'Browser Bridge Automation',
   'settings.plugin.agistack.cloud-edge': 'Cloud-Edge Fusion & Device Hub',
   'settings.plugin.agistack.cloud-sandbox': 'Cloud Sandbox Infrastructure',
   'settings.plugin.agistack.cua': 'Desktop Computer Use',
@@ -63,6 +65,7 @@ export const hostAdminEn = {
   'settings.plugin.agistack.mcp': 'MCP Client Manager',
   'settings.plugin.agistack.memory-graph': 'Memory & Knowledge Graph',
   'settings.plugin.agistack.observability': 'Observability & Audit',
+  'settings.plugin.agistack.opensky': 'Opensky Desktop Assistant',
   'settings.plugin.agistack.orchestration': 'Goals, Jobs & Schedules',
   'settings.plugin.agistack.skills-rules': 'Skills & Project Rules',
   'settings.plugin.agistack.subagent-team': 'Subagent & Team Task Board',
@@ -222,10 +225,12 @@ export const hostAdminZh = {
   'shell.view.agistack.memory-graph:memory': '记忆与图谱',
   'shell.view.agistack.observability:observability': '可观测性',
   'shell.view.agistack.orchestration:schedules': '定时与任务',
+  'shell.view.agistack.skills-rules:skills': '技能与规则',
   'shell.view.agistack.subagent-team:team': '团队协作',
 
   // Official plugin settings section names
   'settings.plugin.agistack.agent-runtime': '智能体循环与会话',
+  'settings.plugin.agistack.browser': '浏览器桥接自动化',
   'settings.plugin.agistack.cloud-edge': '云边融合与设备中心',
   'settings.plugin.agistack.cloud-sandbox': '云端沙箱基础设施',
   'settings.plugin.agistack.cua': '桌面操控',
@@ -234,6 +239,7 @@ export const hostAdminZh = {
   'settings.plugin.agistack.mcp': 'MCP 客户端管理',
   'settings.plugin.agistack.memory-graph': '记忆与知识图谱',
   'settings.plugin.agistack.observability': '可观测性与审计',
+  'settings.plugin.agistack.opensky': 'Opensky 桌面助手',
   'settings.plugin.agistack.orchestration': '目标、任务与调度',
   'settings.plugin.agistack.skills-rules': '技能与项目规则',
   'settings.plugin.agistack.subagent-team': '子智能体与团队看板',

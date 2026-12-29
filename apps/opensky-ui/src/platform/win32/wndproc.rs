@@ -16,10 +16,9 @@ use windows_sys::Win32::UI::Input::Ime::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_SHIFT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, PostQuitMessage, SetForegroundWindow, HTCLIENT, HTTRANSPARENT, MA_ACTIVATE,
-    MA_NOACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEWHEEL,
-    WM_NCHITTEST,
+    DefWindowProcW, PostQuitMessage, SetForegroundWindow, HTCLIENT, HTTRANSPARENT, MA_NOACTIVATE,
+    WM_APP, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_NCHITTEST,
 };
 
 use crate::platform::SurfaceEvent;
@@ -77,6 +76,7 @@ pub struct WndProcState {
     pub pill_mask: RoundedHitMask,
     pub panel_mask: RoundedHitMask,
     pub approval_mask: RoundedHitMask,
+    pub panel_input_rect: crate::render::Rect,
     pub main_hotkey_id: String,
     pub approval_open: bool,
     pub high_surrogate: Option<u16>,
@@ -185,19 +185,7 @@ pub unsafe extern "system" fn opensky_wndproc(
 ) -> LRESULT {
     match msg {
         WM_OPENSKY_WAKE => 0,
-        WM_MOUSEACTIVATE => {
-            let is_panel = WNDPROC_STATE.with(|cell| {
-                cell.try_borrow()
-                    .ok()
-                    .and_then(|guard| guard.as_ref().map(|s| hwnd == s.panel))
-                    .unwrap_or(false)
-            });
-            if is_panel {
-                MA_ACTIVATE as LRESULT
-            } else {
-                MA_NOACTIVATE as LRESULT
-            }
-        }
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_NCHITTEST => {
             let mut pt = POINT {
                 x: i32::from(lp as i16),
@@ -226,7 +214,7 @@ pub unsafe extern "system" fn opensky_wndproc(
                             state.emit(SurfaceEvent::PillClick { x, y });
                         } else if hwnd == state.panel {
                             state.emit(SurfaceEvent::PanelClick { x, y });
-                            return true;
+                            return state.panel_input_rect.contains(x, y);
                         } else if hwnd == state.approval {
                             state.emit(SurfaceEvent::ApprovalClick { x, y });
                         }
@@ -306,6 +294,41 @@ pub unsafe extern "system" fn opensky_wndproc(
                 }
             });
             DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        0x0100 => {
+            // WM_KEYDOWN for non-character navigation & command history keys.
+            let handled = WNDPROC_STATE.with(|cell| {
+                let Ok(guard) = cell.try_borrow() else {
+                    return false;
+                };
+                let Some(state) = guard.as_ref() else {
+                    return false;
+                };
+                if hwnd != state.panel {
+                    return false;
+                }
+                let ev = match wp as u32 {
+                    0x25 => Some(SurfaceEvent::ImeCursorLeft),
+                    0x27 => Some(SurfaceEvent::ImeCursorRight),
+                    0x24 => Some(SurfaceEvent::ImeCursorHome),
+                    0x23 => Some(SurfaceEvent::ImeCursorEnd),
+                    0x2e => Some(SurfaceEvent::ImeDeleteForward),
+                    0x26 => Some(SurfaceEvent::ImeHistoryPrev),
+                    0x28 => Some(SurfaceEvent::ImeHistoryNext),
+                    _ => None,
+                };
+                if let Some(ev) = ev {
+                    state.emit(ev);
+                    true
+                } else {
+                    false
+                }
+            });
+            if handled {
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
         }
         WM_CHAR => {
             WNDPROC_STATE.with(|cell| {

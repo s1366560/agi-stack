@@ -355,3 +355,77 @@ fn only_an_explicit_older_parallel_contract_can_drop_a_route_grant() {
     contract.permissions.required.push("sandbox:exec".into());
     assert!(host.preflight_guest_service(&contract).is_err());
 }
+
+#[test]
+fn first_ui_transition_allows_matching_client_module_view_and_command() {
+    use crate::scoped_api::service::first_ui_transition;
+    use serde_json::json;
+
+    let mut before = PluginManifestV2::new(
+        "agistack.skills-rules",
+        "Skills",
+        "0.2.3",
+        PluginRuntimeKind::WasmModule,
+    );
+    before
+        .permissions
+        .required
+        .push("event:request:host.service.skills-rules".into());
+
+    let mut after = before.clone();
+    after.version = "0.4.0".into();
+    after.runtime.parallel = true;
+    after.assets.ui_dir = Some("ui".into());
+    after.permissions.required.extend([
+        "ui:client_module".into(),
+        "ui:view".into(),
+        "ui:slot:workspace.resources".into(),
+    ]);
+    after.ui = serde_json::from_value(json!({
+        "slots": [{
+            "slot": "workspace.resources",
+            "id": "skills",
+            "title": "Skills",
+            "renderer": "client_module",
+            "entry": "ui/client.mjs",
+            "export_name": "SkillsPanel"
+        }],
+        "views": [{
+            "id": "skills",
+            "title": "Skills",
+            "renderer": "client_module",
+            "entry": "ui/client.mjs"
+        }],
+        "commands": [{
+            "id": "open-skills",
+            "title": "Open Skills",
+            "keywords": ["skills"],
+            "view_id": "agistack.skills-rules:skills"
+        }]
+    }))
+    .expect("valid ui spec");
+
+    assert!(first_ui_transition(&before, &after));
+
+    // Reject a view pointing to a different client module bundle.
+    let mut wrong_entry = after.clone();
+    wrong_entry.ui.views[0].entry = Some("ui/other.mjs".into());
+    assert!(!first_ui_transition(&before, &wrong_entry));
+
+    // Reject a command targeting an undeclared view or arbitrary event.
+    let mut bad_cmd = after.clone();
+    bad_cmd.ui.commands[0].view_id = Some("agistack.other:view".into());
+    assert!(!first_ui_transition(&before, &bad_cmd));
+
+    let mut event_cmd = after.clone();
+    event_cmd.ui.commands[0].event_topic = Some("skills.changed".into());
+    assert!(!first_ui_transition(&before, &event_cmd));
+
+    // Reject an unapproved backend permission.
+    let mut extra_backend = after.clone();
+    extra_backend
+        .permissions
+        .required
+        .push("sandbox:exec".into());
+    assert!(!first_ui_transition(&before, &extra_backend));
+}

@@ -33,6 +33,33 @@ describe('ThemeRuntime & Dual-Theme CSS Token Hygiene', () => {
     expect(themeRuntime.getSnapshot().fontSizes.text).toBe(18);
     themeRuntime.setFontSize('code', 4);
     expect(themeRuntime.getSnapshot().fontSizes.code).toBe(11);
+
+    themeRuntime.resetDefaults();
+    expect(themeRuntime.getSnapshot().preference).toBe('system');
+  });
+
+  it('defaults to following the OS color scheme when no explicit theme is saved', async () => {
+    localStorage.clear();
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query === '(prefers-color-scheme: dark)' ? false : false,
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+    try {
+      const { ThemeRuntime } = await import('@/theme/themeRuntime');
+      const fresh = new ThemeRuntime();
+      expect(fresh.getSnapshot().preference).toBe('system');
+      expect(fresh.getSnapshot().resolved).toBe('light');
+      fresh.dispose();
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
   });
 
   it('enforces zero hardcoded hex/rgba color literals in feature CSS outside tokens.css', () => {

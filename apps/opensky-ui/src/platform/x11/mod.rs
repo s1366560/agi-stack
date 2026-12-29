@@ -35,6 +35,7 @@ use crate::platform::{SurfaceBackend, SurfaceEvent};
 use crate::render::approval::RenderedApproval;
 use crate::render::panel::RenderedPanel;
 use crate::render::pill::RenderedPill;
+use crate::render::Rect;
 use crate::state::UiState;
 
 use self::hotkeys::X11HotkeyManager;
@@ -48,10 +49,16 @@ struct SharedEventState {
     events: Mutex<VecDeque<SurfaceEvent>>,
     expose_windows: Mutex<Vec<u32>>,
     panel_focus_lost: AtomicBool,
+    panel_focus_requested: AtomicBool,
+    panel_input_rect: Mutex<Rect>,
     waker: Mutex<Option<Arc<Notify>>>,
     bound_match: Mutex<Option<(String, u8, x11rb::protocol::xproto::KeyButMask)>>,
     approval_open: AtomicBool,
     stop: AtomicBool,
+}
+
+fn should_focus_panel_on_render(was_mapped: bool, focus_requested: bool) -> bool {
+    !was_mapped || focus_requested
 }
 
 impl SharedEventState {
@@ -213,6 +220,8 @@ impl X11Backend {
             events: Mutex::new(VecDeque::new()),
             expose_windows: Mutex::new(Vec::new()),
             panel_focus_lost: AtomicBool::new(false),
+            panel_focus_requested: AtomicBool::new(false),
+            panel_input_rect: Mutex::new(Rect::default()),
             waker: Mutex::new(None),
             bound_match: Mutex::new(None),
             approval_open: AtomicBool::new(false),
@@ -403,6 +412,12 @@ impl SurfaceBackend for X11Backend {
         let w = rendered.pixmap.width();
         let x = primary.x + ((primary.width.saturating_sub(w)) / 2) as i32;
         let y = primary.y + 74;
+        let was_mapped = self.panel.mapped;
+        *self
+            .shared
+            .panel_input_rect
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = rendered.hits.input_box;
         let _ = self.panel.present(
             &self.conn,
             self.gc,
@@ -411,7 +426,11 @@ impl SurfaceBackend for X11Backend {
             y,
             rendered.corner_radius_px,
         );
-        if !self.panel_focused {
+        let focus_requested = self
+            .shared
+            .panel_focus_requested
+            .swap(false, Ordering::AcqRel);
+        if should_focus_panel_on_render(was_mapped, focus_requested) {
             let _ = self.conn.set_input_focus(
                 InputFocus::POINTER_ROOT,
                 self.panel.window,
@@ -612,6 +631,16 @@ fn handle_raw_x11_event(
     match event {
         Event::ButtonPress(ev) => {
             if let Some(se) = mapper.map_button_press(ev, targets) {
+                if let SurfaceEvent::PanelClick { x, y } = &se {
+                    let in_input = shared
+                        .panel_input_rect
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(*x, *y);
+                    if in_input {
+                        shared.panel_focus_requested.store(true, Ordering::Release);
+                    }
+                }
                 shared.push_event(se);
             }
         }
@@ -656,6 +685,8 @@ mod tests {
             events: Mutex::new(VecDeque::new()),
             expose_windows: Mutex::new(Vec::new()),
             panel_focus_lost: AtomicBool::new(false),
+            panel_focus_requested: AtomicBool::new(false),
+            panel_input_rect: Mutex::new(Rect::default()),
             waker: Mutex::new(None),
             bound_match: Mutex::new(None),
             approval_open: AtomicBool::new(false),
@@ -707,7 +738,7 @@ mod tests {
             vec![targets.approval]
         );
 
-        // FocusOut on panel marks panel_focus_lost so next render_panel re-focuses.
+        // FocusOut records lost focus without forcing background repaints to steal focus back.
         handle_raw_x11_event(
             &Event::FocusOut(FocusOutEvent {
                 response_type: 10,
@@ -721,6 +752,9 @@ mod tests {
             &shared,
         );
         assert!(shared.panel_focus_lost.load(Ordering::Acquire));
+        assert!(!should_focus_panel_on_render(true, false));
+        assert!(should_focus_panel_on_render(false, false));
+        assert!(should_focus_panel_on_render(true, true));
     }
 
     #[test]

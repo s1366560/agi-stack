@@ -9,6 +9,7 @@ type Item = { category: Category; field:string; title:I18nKey; aliases:string; p
 const items: Item[] = [
   {category:'general',field:'language',title:'settings.language.label',aliases:'language locale 语言'},
   {category:'general',field:'theme',title:'settings.appearance.label',aliases:'appearance theme dark light 外观 主题 亮色 暗色'},
+  {category:'general',field:'developerMode',title:'settings.developerMode.label',aliases:'developer mode inspector diagnostics debug 开发者模式 诊断 检查器 调试'},
   {category:'network',field:'general',title:'settings.network.test.group',aliases:'test url policy tester 网址测试 策略测试'},
   {category:'network',field:'market',title:'settings.find.market',aliases:'marketplace plugin market connection 插件市场连接 市场连接'},
   {category:'network',field:'web_fetch',title:'settings.find.web',aliases:'web_fetch web fetch 网页抓取 网络抓取'},

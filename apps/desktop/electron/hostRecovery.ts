@@ -38,6 +38,8 @@ export interface HostRecoveryDeps {
   readonly quitApp: (exitCode: number) => void;
   readonly getRecentLogs?: () => readonly string[];
   readonly now?: () => Date;
+  readonly locale?: () => string;
+  readonly autoRetryRuntimeOnce?: boolean;
 }
 
 export function redactSecrets(input: string, extraSecrets: readonly string[] = []): string {
@@ -247,9 +249,71 @@ export async function writeHostCrashReport(
   }
 }
 
+const AUTO_RETRY_COOLDOWN_MS = 60_000;
+
+interface RecoveryCopy {
+  readonly startupTitle: string;
+  readonly runtimeTitle: string;
+  readonly startupMessage: string;
+  readonly runtimeMessage: string;
+  readonly summaryLabel: string;
+  readonly logSavedAt: (reportPath: string) => string;
+  readonly logHint: string;
+  readonly buttons: [string, string, string, string];
+  readonly revealedNote: (reportPath: string) => string;
+  readonly writeFailedNote: string;
+  readonly safeModeFailedNote: string;
+  readonly retryFailedNote: string;
+}
+
+function isChineseLocale(locale?: string): boolean {
+  return Boolean(locale && /^zh\b/i.test(locale.trim()));
+}
+
+function recoveryCopy(locale?: string): RecoveryCopy {
+  if (isChineseLocale(locale)) {
+    return {
+      startupTitle: 'AGI Stack 启动失败',
+      runtimeTitle: 'AGI Stack 本地服务意外停止',
+      startupMessage: '本地运行环境未能正常启动。你可以重试，或在安全模式下启动以禁用外部插件。',
+      runtimeMessage: '本地运行环境已停止。你可以重新启动，或打开安全模式排查外部插件问题。',
+      summaryLabel: '原因',
+      logSavedAt: (reportPath) => `详细诊断报告已保存至：${reportPath}`,
+      logHint: '完整脱敏日志可通过“导出 / 查看日志”打开。',
+      buttons: ['重试', '安全模式重启（禁用外部插件）', '导出 / 查看日志', '退出'],
+      revealedNote: (reportPath) => `已在文件夹中显示日志：${reportPath}`,
+      writeFailedNote: '无法将崩溃诊断报告写入磁盘。',
+      safeModeFailedNote: '安全模式重启失败。你可以重试、导出日志或退出。',
+      retryFailedNote: '重试失败。建议尝试“安全模式重启”以禁用外部插件。',
+    };
+  }
+  return {
+    startupTitle: 'AGI Stack Failed to Start',
+    runtimeTitle: 'AGI Stack Stopped Unexpectedly',
+    startupMessage:
+      'The local AGI Stack runtime could not start. You can retry or restart in Safe Mode.',
+    runtimeMessage:
+      'The local AGI Stack runtime stopped unexpectedly. You can restart now or use Safe Mode.',
+    summaryLabel: 'Reason',
+    logSavedAt: (reportPath) => `Diagnostic report saved to: ${reportPath}`,
+    logHint: 'Full redacted logs are available via "Export / Reveal Logs".',
+    buttons: [
+      'Retry',
+      'Restart in Safe Mode (Disable External Plugins)',
+      'Export / Reveal Logs',
+      'Quit',
+    ],
+    revealedNote: (reportPath) => `Crash logs revealed at: ${reportPath}`,
+    writeFailedNote: 'Unable to write crash report to disk.',
+    safeModeFailedNote: 'Restart in Safe Mode failed. You can retry, export logs, or quit.',
+    retryFailedNote: 'Retry failed. Try restarting in Safe Mode to disable external plugins.',
+  };
+}
+
 function formatDialogDetail(
   ctx: HostFailureContext,
   reportPath: string | null,
+  copy: RecoveryCopy,
   statusNote?: string,
 ): string {
   const secrets = ctx.secretsToRedact ?? [];
@@ -257,24 +321,21 @@ function formatDialogDetail(
   if (statusNote) {
     parts.push(statusNote);
   }
-  parts.push(`Error: ${redactSecrets(ctx.errorMessage, secrets)}`);
-  if (ctx.exitCode !== undefined || ctx.signal !== undefined) {
-    parts.push(`Exit code: ${ctx.exitCode ?? 'none'}, Signal: ${ctx.signal ?? 'none'}`);
-  }
+  parts.push(`${copy.summaryLabel}: ${redactSecrets(ctx.errorMessage, secrets)}`);
   if (reportPath) {
-    parts.push(`Crash report: ${reportPath}`);
+    parts.push(copy.logSavedAt(reportPath));
   }
-  const tail = ctx.recentLogs.slice(-8).map((l) => redactSecrets(l, secrets));
-  if (tail.length > 0) {
-    parts.push('', 'Recent logs:', ...tail);
+  if (ctx.recentLogs.length > 0) {
+    parts.push(copy.logHint);
   }
   const joined = parts.join('\n');
-  return joined.length > 1200 ? `${joined.slice(0, 1197)}...` : joined;
+  return joined.length > 1000 ? `${joined.slice(0, 997)}...` : joined;
 }
 
 export class HostRecoveryController {
   private readonly deps: HostRecoveryDeps;
   private active = false;
+  private lastAutoRetryAtMs: number | null = null;
 
   constructor(deps: HostRecoveryDeps) {
     this.deps = deps;
@@ -292,31 +353,44 @@ export class HostRecoveryController {
 
     const getNow = this.deps.now ?? (() => new Date());
     let currentCtx = ctx;
-    let reportPath = await writeHostCrashReport(this.deps.dataDir, currentCtx, getNow());
+    const nowDate = getNow();
+    let reportPath = await writeHostCrashReport(this.deps.dataDir, currentCtx, nowDate);
     let statusNote: string | undefined;
 
     try {
+      const canSilentRetry =
+        this.deps.autoRetryRuntimeOnce === true &&
+        currentCtx.phase === 'runtime' &&
+        (this.lastAutoRetryAtMs === null ||
+          nowDate.getTime() - this.lastAutoRetryAtMs >= AUTO_RETRY_COOLDOWN_MS);
+      if (canSilentRetry) {
+        this.lastAutoRetryAtMs = nowDate.getTime();
+        try {
+          await this.deps.stopHost().catch(() => undefined);
+          await this.deps.restartHost({ disableExternalPlugins: currentCtx.safeMode });
+          return 'retry';
+        } catch (autoRetryErr) {
+          currentCtx = {
+            ...currentCtx,
+            phase: 'startup',
+            errorMessage: String(autoRetryErr),
+            recentLogs: this.deps.getRecentLogs ? this.deps.getRecentLogs() : currentCtx.recentLogs,
+          };
+          reportPath = await writeHostCrashReport(this.deps.dataDir, currentCtx, getNow());
+        }
+      }
+
       while (true) {
-        const title =
-          currentCtx.phase === 'startup'
-            ? 'AGI Stack Failed to Start'
-            : 'AGI Stack Host Stopped Unexpectedly';
-        const message =
-          currentCtx.phase === 'startup'
-            ? 'The local AGI Stack runtime could not start.'
-            : 'The local AGI Stack runtime exited unexpectedly.';
+        const copy = recoveryCopy(this.deps.locale?.());
+        const title = currentCtx.phase === 'startup' ? copy.startupTitle : copy.runtimeTitle;
+        const message = currentCtx.phase === 'startup' ? copy.startupMessage : copy.runtimeMessage;
 
         const result = await this.deps.showMessageBox({
           type: 'error',
           title,
           message,
-          detail: formatDialogDetail(currentCtx, reportPath, statusNote),
-          buttons: [
-            'Retry',
-            'Restart in Safe Mode (Disable External Plugins)',
-            'Export / Reveal Logs',
-            'Quit',
-          ],
+          detail: formatDialogDetail(currentCtx, reportPath, copy, statusNote),
+          buttons: copy.buttons,
           defaultId: RECOVERY_BUTTON_INDEX.RETRY,
           cancelId: RECOVERY_BUTTON_INDEX.QUIT,
           noLink: true,
@@ -328,9 +402,9 @@ export class HostRecoveryController {
           }
           if (reportPath) {
             await this.deps.revealPath(reportPath);
-            statusNote = `Crash logs revealed at: ${reportPath}`;
+            statusNote = copy.revealedNote(reportPath);
           } else {
-            statusNote = 'Unable to write crash report to disk.';
+            statusNote = copy.writeFailedNote;
           }
           continue;
         }
@@ -355,9 +429,7 @@ export class HostRecoveryController {
             recentLogs: this.deps.getRecentLogs ? this.deps.getRecentLogs() : currentCtx.recentLogs,
           };
           reportPath = await writeHostCrashReport(this.deps.dataDir, currentCtx, getNow());
-          statusNote = disableExternalPlugins
-            ? 'Restart in Safe Mode failed. You can retry, export logs, or quit.'
-            : 'Retry failed. Try restarting in Safe Mode to disable external plugins.';
+          statusNote = disableExternalPlugins ? copy.safeModeFailedNote : copy.retryFailedNote;
         }
       }
     } finally {

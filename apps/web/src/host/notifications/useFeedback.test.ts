@@ -8,10 +8,13 @@ it('limits legacy feedback to short display text and never echoes diagnostics or
   try {
     const show = result.current[1];
     for (const raw of ['Failed to save /Users/example/private.txt', 'C:\\workspace\\file.txt',
-      'settings.network.missingKey', 'service: {"reason":"internal"}', 'file:///tmp/draft']) {
+      'settings.network.missingKey', 'service: {"reason":"internal"}', 'file:///tmp/draft',
+      'TypeError: Cannot read properties of undefined']) {
       act(()=>show(raw));
       expect(result.current[0]).not.toContain(raw);
     }
+    act(()=>show('Error log cleared'));
+    expect(result.current[0]).toBe('Error log cleared');
     act(()=>show('Settings saved'));
     expect(result.current[0]).toBe('Settings saved');
     act(()=>vi.advanceTimersByTime(3300));

@@ -3,6 +3,7 @@ import type { CommandAction } from '@/components/CommandPalette';
 import { canOpen, categoryOf } from '@/host/settings/catalog';
 import { localizeSectionName, localizeViewTitle, viewSearchAliases } from './layout/viewLabels';
 import { useI18n } from '@/i18n/localeRuntime';
+import { themeRuntime } from '@/theme/themeRuntime';
 import type { PluginUiSdk } from '@/host/PluginUiSdk';
 import type { UiAssemblyDto } from '@/generated/UiAssemblyDto';
 import type { UiAssemblyViewDto } from '@/generated/UiAssemblyViewDto';
@@ -24,6 +25,7 @@ export interface UsePaletteActionsOptions {
   onSelectSession: (sessionId: string) => void;
   onSelectView: (viewId: string) => void;
   onOpenSettings: (category: string) => void;
+  onToggleSidebar?: () => void;
   onToggleRightbar: () => void;
   onToggleBottom?: () => void;
   onNotify: (message: string) => void;
@@ -42,6 +44,7 @@ export function usePaletteActions({
   onSelectSession,
   onSelectView,
   onOpenSettings,
+  onToggleSidebar,
   onToggleRightbar,
   onToggleBottom,
   onNotify,
@@ -110,6 +113,16 @@ export function usePaletteActions({
       });
     }
 
+    if (onToggleSidebar) {
+      items.push({
+        id: 'host:sidebar',
+        group: t('shell.hostPlatform'),
+        label: t('palette.toggleSidebar'),
+        keywords: 'sidebar nav navigation 侧栏 导航',
+        run: onToggleSidebar,
+      });
+    }
+
     if (availableRightbar) {
       items.push({
         id: 'host:rightbar',
@@ -129,6 +142,30 @@ export function usePaletteActions({
         run: onToggleBottom,
       });
     }
+
+    items.push(
+      {
+        id: 'host:theme:system',
+        group: t('palette.group.commands'),
+        label: t('palette.themeSystem'),
+        keywords: 'theme appearance system auto 主题 跟随系统 外观',
+        run: () => themeRuntime.setPreference('system'),
+      },
+      {
+        id: 'host:theme:light',
+        group: t('palette.group.commands'),
+        label: t('palette.themeLight'),
+        keywords: 'theme appearance light 主题 浅色 外观',
+        run: () => themeRuntime.setPreference('light'),
+      },
+      {
+        id: 'host:theme:dark',
+        group: t('palette.group.commands'),
+        label: t('palette.themeDark'),
+        keywords: 'theme appearance dark 主题 深色 外观',
+        run: () => themeRuntime.setPreference('dark'),
+      },
+    );
 
     const settingsEntries: Array<[string, string, string, string]> = [
       [
@@ -217,6 +254,7 @@ export function usePaletteActions({
     onOpenSettings,
     onSelectSession,
     onSelectView,
+    onToggleSidebar,
     onToggleRightbar,
     onToggleBottom,
     recentSessions,

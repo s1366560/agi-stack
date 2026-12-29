@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "LSP 代码智能 (MCP Sidecar)",
+    "title": "LSP 代码智能",
     "description": "跳转到定义、查找引用与实现，或查看符号信息。需要 MCP、桌面工作区和语言服务器。"
   },
   "ui": {}

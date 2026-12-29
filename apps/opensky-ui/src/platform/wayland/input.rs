@@ -175,6 +175,27 @@ impl WaylandInputState {
             14 if self.panel_editing && !self.preedit_active => {
                 emit(SurfaceEvent::ImeBackspace);
             }
+            111 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeDeleteForward);
+            }
+            105 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeCursorLeft);
+            }
+            106 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeCursorRight);
+            }
+            102 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeCursorHome);
+            }
+            107 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeCursorEnd);
+            }
+            103 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeHistoryPrev);
+            }
+            108 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeHistoryNext);
+            }
             28 | 96 => {
                 if card_focused && self.ctrl_down && self.shift_down {
                     emit(SurfaceEvent::ApprovalHotkeyApprove);
@@ -346,12 +367,40 @@ fn evdev_us_ascii(code: u32, shift: bool) -> Option<char> {
             let shifted = b"!@#$%^&*()"[(code - 2) as usize];
             (if shift { shifted } else { unshifted }) as char
         }
+        12 => {
+            if shift {
+                '_'
+            } else {
+                '-'
+            }
+        }
+        13 => {
+            if shift {
+                '+'
+            } else {
+                '='
+            }
+        }
         16..=25 => {
             let base = b"qwertyuiop"[(code - 16) as usize] as char;
             if shift {
                 base.to_ascii_uppercase()
             } else {
                 base
+            }
+        }
+        26 => {
+            if shift {
+                '{'
+            } else {
+                '['
+            }
+        }
+        27 => {
+            if shift {
+                '}'
+            } else {
+                ']'
             }
         }
         30..=38 => {
@@ -362,12 +411,61 @@ fn evdev_us_ascii(code: u32, shift: bool) -> Option<char> {
                 base
             }
         }
+        39 => {
+            if shift {
+                ':'
+            } else {
+                ';'
+            }
+        }
+        40 => {
+            if shift {
+                '"'
+            } else {
+                '\''
+            }
+        }
+        41 => {
+            if shift {
+                '~'
+            } else {
+                '`'
+            }
+        }
+        43 => {
+            if shift {
+                '|'
+            } else {
+                '\\'
+            }
+        }
         44..=50 => {
             let base = b"zxcvbnm"[(code - 44) as usize] as char;
             if shift {
                 base.to_ascii_uppercase()
             } else {
                 base
+            }
+        }
+        51 => {
+            if shift {
+                '<'
+            } else {
+                ','
+            }
+        }
+        52 => {
+            if shift {
+                '>'
+            } else {
+                '.'
+            }
+        }
+        53 => {
+            if shift {
+                '?'
+            } else {
+                '/'
             }
         }
         57 => ' ',
@@ -417,6 +515,48 @@ mod tests {
         events.clear();
         input.handle_key(31, &mut |ev| events.push(ev)); // KEY_S
         assert_eq!(events, vec![SurfaceEvent::ImeCommit("s".into())]);
+    }
+
+    #[test]
+    fn wayland_keyboard_maps_slash_commands_and_url_punctuation() {
+        let mut input = WaylandInputState {
+            panel_editing: true,
+            ..Default::default()
+        };
+        let mut out = String::new();
+        let press = |input: &mut WaylandInputState, code: u32, shift: bool, out: &mut String| {
+            input.shift_down = shift;
+            input.handle_key(code, &mut |ev| {
+                if let SurfaceEvent::ImeCommit(s) = ev {
+                    out.push_str(&s);
+                }
+            });
+        };
+        // Type: /a-b_c=1:2.3?k,v[0]
+        for (code, shift) in [
+            (53, false), // /
+            (30, false), // a
+            (12, false), // -
+            (48, false), // b
+            (12, true),  // _
+            (46, false), // c
+            (13, false), // =
+            (2, false),  // 1
+            (39, true),  // :
+            (3, false),  // 2
+            (52, false), // .
+            (4, false),  // 3
+            (53, true),  // ?
+            (37, false), // k
+            (51, false), // ,
+            (47, false), // v
+            (26, false), // [
+            (11, false), // 0
+            (27, false), // ]
+        ] {
+            press(&mut input, code, shift, &mut out);
+        }
+        assert_eq!(out, "/a-b_c=1:2.3?k,v[0]");
     }
 
     #[test]

@@ -11,6 +11,7 @@ import { PluginMarketTab } from '@/components/PluginMarketTab';
 import { PluginCustomInstallTab, PluginTasksTab } from '@/components/PluginOpsTabs';
 import { PluginDiagnosticsTab } from '@/components/PluginDiagnosticsTab';
 import { syncPluginUiSlots } from '@/host/syncPluginUiSlots';
+import { useDeveloperMode } from '@/host/developerMode';
 import { useI18n, type I18nKey, type TranslationParams } from '@/i18n/localeRuntime';
 import { InlineIssues } from '@/host/notifications/InlineIssues';
 import { declaresNotifications } from './NotificationGrant';
@@ -589,17 +590,18 @@ export function PluginsPanel({
     }
   };
 
+  const developerMode = useDeveloperMode();
+  const hasPluginIssues =
+    Boolean(overview?.plugins.some((p) => p.state === 'failed' || Boolean(p.last_error))) ||
+    Boolean(market?.warnings?.length) ||
+    Boolean(overview?.pending_restarts?.length);
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }} data-testid="plugins-panel"
       ref={location.root} onClickCapture={location.remember} onFocusCapture={location.remember}>
       <PluginPanelHeader
-        selectedTab={selectedTab}
-        feedback={notice ? t(notice.key, notice.params) : undefined}
-        manage={manage}
-        loading={loading}
-        installedCount={overview?.plugins.length ?? 0}
-        activeTasksCount={activeTasksCount}
-        taskCount={tasks.length}
+        selectedTab={selectedTab} feedback={notice ? t(notice.key, notice.params) : undefined}
+        manage={manage} showDiagnostics={developerMode || hasPluginIssues} loading={loading}
+        installedCount={overview?.plugins.length ?? 0} activeTasksCount={activeTasksCount} taskCount={tasks.length}
         onSelect={(id) => { setNotice(null); location.choose(id); }}
         onRefresh={() => selectedTab === 'tasks' ? refreshTasks() : void loadAll()}
       />
@@ -608,7 +610,9 @@ export function PluginsPanel({
         <TaskReceipt count={receipt.tasks.length} open={() => openTasks(receipt.tasks.length === 1 ? receipt.tasks[0].id : undefined)} />
       )}
       {!!pageUpdates?.length && (
-        <StatusBanner tone="warning" role="status">
+        <StatusBanner tone="warning" role="status" action={
+          <button type="button" className="btn sm primary" data-testid="plugins-reload-now" onClick={() => window.location.reload()}>{t('plugin.ops.reloadNow')}</button>
+        }>
           {t((profile ?? diagnostics?.profile) === 'desktop' ? 'plugin.ops.reloadWindow' : 'plugin.ops.reloadPage', { plugins: pageUpdates.join(', ') })}
         </StatusBanner>
       )}

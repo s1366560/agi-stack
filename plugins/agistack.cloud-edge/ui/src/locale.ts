@@ -113,6 +113,7 @@ export const en = {
   'cloudEdge.human': 'Your input is needed. Reply in the session on the target device.',
   'cloudEdge.approval': 'Review the action and approve or deny it on the target device.',
   'cloudEdge.remoteSession': 'Remote session',
+  'cloudEdge.checkStatus': 'Check status',
   'cloudEdge.confirm': 'Confirm',
   'cloudEdge.cancel': 'Cancel',
 } as const;
@@ -232,6 +233,7 @@ export const zhCN: Record<CloudEdgeI18nKey, string> = {
   'cloudEdge.human': '需要你补充信息。请在目标设备的会话中回复。',
   'cloudEdge.approval': '请在目标设备核对这项操作，选择允许或拒绝。',
   'cloudEdge.remoteSession': '远程会话',
+  'cloudEdge.checkStatus': '检查状态',
   'cloudEdge.confirm': '确认',
   'cloudEdge.cancel': '取消',
 };

@@ -105,11 +105,12 @@ interface Props {
   status: ModelsDevCatalogStatusDto;
   busy: boolean;
   canConfigure: boolean;
+  defaultExpandCatalog?: boolean;
   sync: () => void;
   configure: (req: ConfigureLlmProviderRequest) => void;
 }
 
-export function RuntimeModesTab({catalog, status, busy, canConfigure, sync, configure}:Props) {
+export function RuntimeModesTab({catalog, status, busy, canConfigure, defaultExpandCatalog = false, sync, configure}:Props) {
   const { t } = useI18n();
   const {draft,latest,verifying,writable} = catalog;
   const label = status.source === 'live' ? 'models.source.live' : status.source === 'cache' ? 'models.source.cache' : 'models.source.builtin';
@@ -119,22 +120,27 @@ export function RuntimeModesTab({catalog, status, busy, canConfigure, sync, conf
       <span className="llm-source-meta" data-testid="models-dev-source-badge">
         {t('models.sourceBadge', {source:t(label), providers:status.provider_count, models:status.model_count})}
       </span>
-      {writable && <>
-        <input type="url" className="text-input mono" disabled={busy || verifying} value={draft.catalog_url}
-          data-testid="models-dev-url-input" aria-label={t('models.catalogSourceTitle')}
-          onChange={e => catalog.update({catalog_url:e.target.value})}/>
-        <label className="llm-field-label">
-          <input type="checkbox" disabled={busy || verifying} checked={draft.auto_sync_catalog} data-testid="llm-auto-sync"
-            onChange={e => catalog.update({auto_sync_catalog:e.target.checked})}/>{t('models.autoSync')}
-        </label>
-      </>}
       <div className="llm-key-actions">
-        {writable && <button className="btn primary sm" data-testid="llm-catalog-save" onClick={() => void catalog.save()}
-          disabled={busy || verifying || !draft.catalog_url.trim() || !catalog.dirty}>{t('common.save')}</button>}
         {canConfigure && <button className="btn sm" disabled={busy || catalog.dirty || verifying}
           data-testid="models-dev-sync-btn" onClick={sync}>
           <RefreshCw size={13}/>{t('models.syncNow')}</button>}
       </div>
+      {writable && <details open={defaultExpandCatalog || catalog.dirty || verifying || undefined} data-testid="llm-catalog-advanced">
+        <summary className="llm-disclosure-summary">{t('models.catalogAdvancedTitle')}</summary>
+        <div style={{ display: 'grid', gap: 8, marginTop: 8 }}>
+          <input type="url" className="text-input mono" disabled={busy || verifying} value={draft.catalog_url}
+            data-testid="models-dev-url-input" aria-label={t('models.catalogSourceTitle')}
+            onChange={e => catalog.update({catalog_url:e.target.value})}/>
+          <label className="llm-field-label">
+            <input type="checkbox" disabled={busy || verifying} checked={draft.auto_sync_catalog} data-testid="llm-auto-sync"
+              onChange={e => catalog.update({auto_sync_catalog:e.target.checked})}/>{t('models.autoSync')}
+          </label>
+          <div className="llm-key-actions">
+            <button className="btn primary sm" data-testid="llm-catalog-save" onClick={() => void catalog.save()}
+              disabled={busy || verifying || !draft.catalog_url.trim() || !catalog.dirty}>{t('common.save')}</button>
+          </div>
+        </div>
+      </details>}
       {catalog.notice && <div role="status" className="llm-sub-field">
         {t(`models.write.${catalog.notice}`)}
         {verifying && (latest ? <>
@@ -151,13 +157,22 @@ export function RuntimeModesTab({catalog, status, busy, canConfigure, sync, conf
     {canConfigure && <div className="llm-detail-card">
       <strong>{t('models.runtimeModesTitle')}</strong>
       <div className="llm-runtime-grid">
-        {['auto','local'].map(id => <div key={id} className="llm-runtime-item">
-          <div className="llm-runtime-item-title">{t(id === 'auto' ? 'models.autoBrokerTitle' : 'models.localEchoTitle')}</div>
+        <div className="llm-runtime-item">
+          <div className="llm-runtime-item-title">{t('models.autoBrokerTitle')}</div>
           <button className="btn sm" disabled={busy} onClick={() => configure({
-            provider_id:id, model:id === 'local' ? 'echo' : null, api_key:null, base_url:null, activate:true,
+            provider_id: 'auto', model: null, api_key: null, base_url: null, activate: true,
           })}>{t('models.activateMode')}</button>
-        </div>)}
+        </div>
       </div>
+      <details data-testid="llm-local-echo-disclosure">
+        <summary className="llm-disclosure-summary">{t('models.devModesTitle')}</summary>
+        <div className="llm-runtime-item" style={{ marginTop: 8 }}>
+          <div className="llm-runtime-item-title">{t('models.localEchoTitle')}</div>
+          <button className="btn sm" disabled={busy} onClick={() => configure({
+            provider_id: 'local', model: 'echo', api_key: null, base_url: null, activate: true,
+          })}>{t('models.activateMode')}</button>
+        </div>
+      </details>
     </div>}
   </div>;
 }

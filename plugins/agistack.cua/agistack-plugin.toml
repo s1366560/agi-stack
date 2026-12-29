@@ -237,7 +237,7 @@ description = "Pause or resume automation across sessions on this target"
 [settings]
 placement = "settings"
 scope = "tenant"
-category = "skills-mcp"
+category = "automation"
 secret_fields = []
 
 [settings.schema]
@@ -262,6 +262,15 @@ max_click_hold_ms = 5000
 
 [settings.ui_schema]
 search_keywords = "电脑操作 辅助程序 computer use"
+
+[settings.ui_schema.helper_bin]
+legacy_only = true
+
+[settings.ui_schema.system_input_blocked]
+legacy_only = true
+
+[settings.ui_schema.max_click_hold_ms]
+legacy_only = true
 
 [ui]
 isolation = "sandbox"

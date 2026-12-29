@@ -60,7 +60,7 @@ function SlotModule({ item, context, props, next, children, load, lease, shared,
   const skills = item.slot === 'workspace.resources' && item.plugin_id === 'agistack.skills-rules' && item.id === 'skills';
   const page = shared && header ? lease : undefined;
   const indicator = usePageIndicator(sdk,!!page && header && page.assembly.views.some(v=>
-    v.full_view_id === item.action_view && v.view.nav_group === 'standalone'));
+    v.full_view_id === item.action_view));
   const state = useClientModule(item.plugin_id, item.module_url ?? undefined, item.export_name ?? 'default',
     load, undefined, lease?.generation, lease, item.slot,
     skills ? 'SkillsProvider' :

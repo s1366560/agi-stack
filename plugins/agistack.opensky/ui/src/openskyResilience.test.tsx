@@ -450,7 +450,7 @@ describe('agistack.opensky resilience and RBAC', () => {
     ).toBe(false);
   });
 
-  it('exports_agistack_ui_contract_without_opensky_bar_and_renders_header_action', () => {
+  it('exports_agistack_ui_contract_without_opensky_bar_and_renders_header_action', async () => {
     expect(agistackUi.sdkVersion).toBe(1);
     expect('opensky-bar' in agistackUi.views).toBe(false);
     expect(agistackUi.views['opensky-workbench']).toBe(OpenskyWorkbench);
@@ -459,14 +459,11 @@ describe('agistack.opensky resilience and RBAC', () => {
     expect(Object.keys(agistackUi.translations).sort()).toEqual(['en', 'ko', 'zh-CN', 'zh-TW']);
 
     const open = vi.fn();
-    const sdk = makeSdk({ fetch: vi.fn(async () => ({})) });
-    const { rerender } = render(<OpenskyHeaderAction sdk={sdk} open={open} />);
+    const toggleFetch = vi.fn(async () => ({ handled_locally: true, status: 'completed' }));
+    render(<OpenskyHeaderAction sdk={makeSdk({ fetch: toggleFetch })} open={open} />);
     fireEvent.click(screen.getByTestId('opensky-header-action'));
-    expect(open).toHaveBeenCalledTimes(1);
-
-    rerender(<OpenskyHeaderAction sdk={sdk} />);
-    fireEvent.click(screen.getByTestId('opensky-header-action'));
-    expect(sdk.ui.navigate).toHaveBeenCalledWith('agistack.opensky:opensky-workbench');
+    await waitFor(() => expect(toggleFetch).toHaveBeenCalledWith('/command', expect.objectContaining({ method: 'POST' })));
+    expect(open).not.toHaveBeenCalled();
   });
 
   it('workbench_recording_reveal_reports_denied_reveal_and_falls_back_when_desktop_unavailable', async () => {

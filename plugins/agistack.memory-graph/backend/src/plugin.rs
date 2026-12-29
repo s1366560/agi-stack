@@ -350,6 +350,73 @@ impl ZeroPrivilegePlugin for MemoryGraphPlugin {
             )?;
         }
         {
+            let resolver = Arc::clone(&self.memory_resolver);
+            let emb = self.embedder.clone();
+            let api = host.clone();
+            host.routes_register(
+                "PUT",
+                "/memories/{id}",
+                route_handler(move |req| {
+                    let res = Arc::clone(&resolver);
+                    let embedder = emb.clone();
+                    let api = api.clone();
+                    async move {
+                        let id = req.param("id").unwrap_or("").trim();
+                        if id.is_empty() {
+                            return PluginHttpResponse::error(400, "memory id is required");
+                        }
+                        let body: CreateMemoryRequest = match req.json_body() {
+                            Ok(v) => v,
+                            Err(e) => return PluginHttpResponse::error(400, e),
+                        };
+                        let title = body.title.trim();
+                        let content = body.content.trim();
+                        if title.is_empty() || content.is_empty() {
+                            return PluginHttpResponse::error(
+                                400,
+                                "title and content are required",
+                            );
+                        }
+                        let lookup_repo = if req.principal.is_platform_superadmin() {
+                            res.superadmin_memories()
+                        } else {
+                            let caller_tenant = normalize_tenant_id(&req.principal.tenant_id);
+                            res.memories_for_tenant(&caller_tenant)
+                        };
+                        let existing = match lookup_repo.find_by_id(id).await {
+                            Ok(Some(m)) => m,
+                            Ok(None) => {
+                                return PluginHttpResponse::error(
+                                    404,
+                                    format!("memory '{id}' not found"),
+                                )
+                            }
+                            Err(e) => return PluginHttpResponse::error(500, e.to_string()),
+                        };
+                        if !is_project_authorized(&req.principal, &existing.project_id) {
+                            return PluginHttpResponse::error(
+                                403,
+                                format!("cross-tenant update denied for memory '{id}'"),
+                            );
+                        }
+                        let target_tenant =
+                            resolve_memory_tenant_id(&req.principal, &existing.project_id);
+                        let writer = adapter::Writer {
+                            project: existing.project_id.clone(),
+                            repo: res.memories_for_tenant(&target_tenant),
+                            vectors: res.vectors_for_tenant(&target_tenant),
+                            embedder,
+                        };
+                        let input = json!({"title":title,"content":content,"tags":body.tags});
+                        match writer.update(&api, &req.principal, existing, input).await {
+                            Ok(saved) => PluginHttpResponse::ok_json(&saved),
+                            Err(_) => PluginHttpResponse::error(503, "memory write unavailable"),
+                        }
+                    }
+                }),
+            )?;
+        }
+        {
             let graph = Arc::clone(&self.graph);
             host.routes_register(
                 "GET",
