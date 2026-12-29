@@ -35,3 +35,17 @@ it('does not mistake a lost receipt or an unrelated update for success',()=>{
   expect(feed.lookup('demo')?.id).toBe('b');
   expect(feed.reserve('demo','demo')).toBeUndefined();
 });
+
+it('applyEvent accepts monotonic SSE progress and ignores out-of-order regressions', () => {
+  const feed = new PluginProgress();
+  expect(feed.applyEvent({ ...running, plugin_id: 'demo', status: 'pending', progress: 0 })).toBe(true);
+  expect(feed.applyEvent({ ...running, plugin_id: 'demo', status: 'running', progress: 40, lines: ['a', 'b'] })).toBe(true);
+  // Out-of-order older progress or pending regression must be ignored.
+  expect(feed.applyEvent({ ...running, plugin_id: 'demo', status: 'pending', progress: 0 })).toBe(false);
+  expect(feed.applyEvent({ ...running, plugin_id: 'demo', status: 'running', progress: 20, lines: ['a'] })).toBe(false);
+  expect(feed.receipt('task-a')?.progress).toBe(40);
+  // Terminal state wins and blocks subsequent late running events.
+  expect(feed.applyEvent({ ...running, plugin_id: 'demo', status: 'done', progress: 100 })).toBe(true);
+  expect(feed.applyEvent({ ...running, plugin_id: 'demo', status: 'running', progress: 99 })).toBe(false);
+  expect(feed.receipt('task-a')?.status).toBe('done');
+});

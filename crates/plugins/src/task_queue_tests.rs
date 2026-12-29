@@ -360,3 +360,119 @@ async fn linked_group_tasks_transition_and_cancel_atomically() {
     assert_eq!(d1.status, PluginTaskStatus::Done);
 }
 
+#[tokio::test]
+async fn observer_receives_all_state_transitions_without_holding_lock() {
+    let seen = Arc::new(Mutex::new(Vec::<(PluginTaskStatus, u8)>::new()));
+    let seen_c = Arc::clone(&seen);
+    let q_slot: Arc<Mutex<Option<PluginTaskQueue>>> = Arc::new(Mutex::new(None));
+    let q_slot_c = Arc::clone(&q_slot);
+
+    let q = PluginTaskQueue::with_observer(Arc::new(move |snap| {
+        // Calling q.list() inside the observer proves `self.state` mutex is NOT held!
+        if let Some(queue) = q_slot_c.lock().unwrap().as_ref() {
+            let _ = queue.list();
+        }
+        seen_c.lock().unwrap().push((snap.status, snap.progress));
+    }));
+    *q_slot.lock().unwrap() = Some(q.clone());
+
+    let snap = q
+        .enqueue(
+            PluginTaskKind::Update,
+            "demo.sse",
+            "demo.sse@2.0.0",
+            |ctx| async move {
+                ctx.report(42, "staging", Some("halfway".into()));
+                Ok(TaskCompletion::default())
+            },
+        )
+        .unwrap();
+    let done = q.wait_for(&snap.id, 3_000).await.unwrap();
+    assert_eq!(done.status, PluginTaskStatus::Done);
+
+    let events = seen.lock().unwrap().clone();
+    assert!(events.contains(&(PluginTaskStatus::Pending, 0)), "{events:?}");
+    assert!(events.contains(&(PluginTaskStatus::Running, 0)), "{events:?}");
+    assert!(events.contains(&(PluginTaskStatus::Running, 42)), "{events:?}");
+    assert!(events.contains(&(PluginTaskStatus::Done, 100)), "{events:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn synchronous_install_step_keeps_progress_and_cancellation_schedulable() {
+    let queue = PluginTaskQueue::new();
+    let (started, verifying) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let first = PreparedTask::new(
+        PluginTaskKind::Update,
+        "first",
+        "v2",
+        move |ctx| async move {
+            tokio::task::yield_now().await;
+            ctx.report(60, "verifying", None);
+            started.send(()).unwrap();
+            // Model synchronous verification. Bound the wait so a starved
+            // request fails the test instead of hanging the test runtime.
+            resume
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .map_err(|_| "worker did not service the cancellation request")?;
+            ctx.check_cancelled()?;
+            Ok(TaskCompletion::default())
+        },
+    );
+    let second = PreparedTask::new(PluginTaskKind::Update, "second", "v2", |_| async {
+        Ok(TaskCompletion::default())
+    });
+    let jobs = queue.enqueue_batch(vec![first, second]).unwrap();
+
+    // Like an HTTP handler, this must run on the runtime worker, not
+    // the test's block_on thread.
+    let client = queue.clone();
+    tokio::spawn(async move {
+        verifying.await.unwrap();
+        let tasks = client.list();
+        let active = tasks.iter().find(|task| task.plugin_id == "first").unwrap();
+        let next = tasks
+            .iter()
+            .find(|task| task.plugin_id == "second")
+            .unwrap();
+        assert_eq!(active.status, PluginTaskStatus::Running);
+        assert_eq!(active.progress, 60);
+        assert_eq!(next.status, PluginTaskStatus::Pending);
+        client.cancel(&active.id).unwrap();
+        release.send(()).unwrap();
+    })
+    .await
+    .unwrap();
+
+    let done = queue.wait_for(&jobs[1].id, 2_000).await.unwrap();
+    assert_eq!(done.status, PluginTaskStatus::Done);
+    let cancelled = queue.get(&jobs[0].id).unwrap();
+    assert_eq!(cancelled.status, PluginTaskStatus::Cancelled);
+    assert_eq!(cancelled.error.as_deref(), Some("task cancelled by user"));
+}
+
+#[tokio::test]
+async fn batch_conflicts_reject_every_task_before_the_worker_can_start() {
+    let q = PluginTaskQueue::new();
+    let job = |id| {
+        PreparedTask::new(PluginTaskKind::Update, id, "release", |_| async {
+            Ok(TaskCompletion::default())
+        })
+    };
+    let existing = q.enqueue_prepared(job("busy")).unwrap();
+    assert!(q.enqueue_batch(vec![job("first"), job("busy")]).is_err());
+    assert!(q.enqueue_batch(vec![job("first"), job("first")]).is_err());
+    assert_eq!(q.list(), vec![existing]);
+    let accepted = q.enqueue_batch(vec![job("first"), job("second")]).unwrap();
+    assert_eq!(
+        q.wait_for(&accepted[1].id, 2_000).await.unwrap().status,
+        PluginTaskStatus::Done
+    );
+    assert_eq!(
+        q.get(&accepted[0].id).unwrap().status,
+        PluginTaskStatus::Done
+    );
+}
+
+
+

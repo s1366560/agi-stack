@@ -188,7 +188,33 @@ impl PluginManager {
         let compatibility = CompatibilityStore::load(&compat_path);
         let ledger = InstalledVersionsLedger::load(&ledger_path);
         let market = Arc::new(PluginMarketService::open(&profile_dir));
-        let tasks = Arc::new(PluginTaskQueue::new());
+        let task_kernel = kernel.clone();
+        let tasks = Arc::new(PluginTaskQueue::with_observer(Arc::new(move |snap| {
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            let kernel = task_kernel.clone();
+            let payload = serde_json::json!({
+                "id": snap.id,
+                "group_id": snap.group_id,
+                "kind": snap.kind,
+                "plugin_id": snap.plugin_id,
+                "spec": snap.spec,
+                "status": snap.status,
+                "progress": snap.progress,
+                "stage": snap.stage,
+                "lines": snap.lines,
+                "error": snap.error,
+                "needs_restart": snap.needs_restart,
+                "needs_reload": snap.needs_reload,
+                "created_at_ms": snap.created_at_ms,
+                "started_at_ms": snap.started_at_ms,
+                "finished_at_ms": snap.finished_at_ms,
+            });
+            handle.spawn(async move {
+                kernel.notify_plugin_task(payload).await;
+            });
+        })));
         let logs = Arc::new(PluginLogStore::open(log_path));
         let ui_leases = crate::ui::UiLeases::load(&profile_dir);
         let client_slots = Arc::new(crate::client_slots::ClientSlotsBroker::new());

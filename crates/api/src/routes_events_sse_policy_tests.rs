@@ -477,3 +477,148 @@ async fn sse_enforces_camel_case_and_plural_session_id_authorization_fail_closed
     fx.dispose().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn sse_gates_host_plugin_task_to_superadmin_and_excludes_ui_stream() {
+    let (state, dir) = make_cloud_sse_state();
+    let default_tenant = state
+        .identity
+        .ensure_tenant("default", "Default Platform")
+        .unwrap();
+    let (super_user, _) = state
+        .identity
+        .create_user(
+            "super@default.test",
+            "Super Admin",
+            "Passw0rd!123",
+            &default_tenant.id,
+            TenantRole::Superadmin,
+        )
+        .unwrap();
+    let super_jwt = mint_jwt_for_role(
+        &state,
+        &default_tenant.id,
+        &super_user.id,
+        &super_user.email,
+        TenantRole::Superadmin,
+    );
+
+    let acme = state.identity.ensure_tenant("acme", "Acme Corp").unwrap();
+    let (owner_user, _) = state
+        .identity
+        .create_user(
+            "owner-task@acme.test",
+            "Tenant Owner",
+            "Passw0rd!123",
+            &acme.id,
+            TenantRole::Owner,
+        )
+        .unwrap();
+    let owner_jwt = mint_jwt_for_role(
+        &state,
+        &acme.id,
+        &owner_user.id,
+        &owner_user.email,
+        TenantRole::Owner,
+    );
+    let app = build_router(state.clone(), None);
+
+    // 1. Superadmin on /api/v1/events/stream?topics=host.plugin.task
+    let super_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/events/stream?topics=host.plugin.task")
+                .header("authorization", format!("Bearer {super_jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(super_resp.status(), StatusCode::OK);
+    let mut super_body = super_resp.into_body().into_data_stream();
+    assert!(next_sse_text(&mut super_body)
+        .await
+        .unwrap()
+        .contains("connected"));
+
+    // 2. Non-superadmin tenant owner on /api/v1/events/stream?topics=*
+    let owner_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/events/stream?topics=*")
+                .header("authorization", format!("Bearer {owner_jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(owner_resp.status(), StatusCode::OK);
+    let mut owner_body = owner_resp.into_body().into_data_stream();
+    assert!(next_sse_text(&mut owner_body)
+        .await
+        .unwrap()
+        .contains("connected"));
+
+    // 3. /api/v1/ui/stream?topics=host.ui.changed must NEVER deliver host.plugin.task
+    let ui_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/ui/stream?topics=host.ui.changed")
+                .header("authorization", format!("Bearer {super_jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ui_resp.status(), StatusCode::OK);
+    let mut ui_body = ui_resp.into_body().into_data_stream();
+    assert!(next_sse_text(&mut ui_body)
+        .await
+        .unwrap()
+        .contains("connected"));
+
+    // Publish a host.plugin.task event, followed by a normal host.ui.changed sentinel.
+    state
+        .kernel
+        .notify_plugin_task(json!({
+            "id": "task-sse-1",
+            "plugin_id": "demo.plugin",
+            "kind": "install",
+            "status": "running",
+            "progress": 42,
+            "stage": "installing",
+            "lines": ["step 1"],
+            "spec": "/internal/secret.agipkg",
+            "created_at_ms": 1,
+        }))
+        .await;
+    state.kernel.notify_ui_changed().await;
+
+    // Superadmin receives host.plugin.task frame.
+    let super_raw = next_sse_text(&mut super_body).await.unwrap();
+    let super_frame = parse_sse_frame(&super_raw);
+    assert_eq!(super_frame["topic"], "host.plugin.task");
+    assert_eq!(super_frame["payload"]["id"], "task-sse-1");
+
+    // Non-superadmin tenant owner skips host.plugin.task and receives only host.ui.changed.
+    let owner_raw = next_sse_text(&mut owner_body).await.unwrap();
+    let owner_frame = parse_sse_frame(&owner_raw);
+    assert_eq!(owner_frame["topic"], "host.ui.changed");
+    assert!(!owner_raw.contains("task-sse-1"));
+    assert!(!owner_raw.contains("/internal/secret.agipkg"));
+
+    // /api/v1/ui/stream skips host.plugin.task and receives only coalesced host.ui.changed.
+    let ui_raw = next_sse_text(&mut ui_body).await.unwrap();
+    let ui_frame = parse_sse_frame(&ui_raw);
+    assert_eq!(ui_frame["topic"], "host.ui.changed");
+    assert!(!ui_raw.contains("task-sse-1"));
+
+    drop(super_body);
+    drop(owner_body);
+    drop(ui_body);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

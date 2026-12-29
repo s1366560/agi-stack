@@ -650,6 +650,19 @@ impl HostKernel {
         self.events.publish_lifecycle(&self.scope, event).await;
     }
 
+    /// Broadcast a plugin task queue state transition over the Host lifecycle bus.
+    /// Gated on SSE by `is_superadmin && HOST_PERM_PLUGINS_INSPECT` and excluded
+    /// from `/api/v1/ui/stream`.
+    pub async fn notify_plugin_task(&self, payload: Value) {
+        let event = EventEnvelope::new(
+            "host.plugin.task",
+            "host",
+            &self.lifecycle_principal(),
+            payload,
+        );
+        self.events.publish_lifecycle(&self.scope, event).await;
+    }
+
     /// Unload a plugin honoring pure dependency-graph integrity (zero privileged plugins).
     pub async fn unload_plugin(
         &self,
