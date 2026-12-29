@@ -82,12 +82,14 @@ test('all signed suites restore staged upgrades and bound workers without sharin
   assert.match(catalog, /if: vars\.CI_SHARE_PLUGIN_HOST != 'false'\s+id: staged-cargo-cache/);
   assert.match(catalog, /shared-key: signed-guests-staged[\s\S]+save-if: \$\{\{ github\.ref == 'refs\/heads\/main' && env\.SUITE == 'sessions' \}\}/);
   assert.match(catalog, /AGISTACK_E2E_UNSIGNED_CACHE=\$\(mktemp -d/);
-  assert.ok(catalog.includes('if [[ "$SUITE" == catalog || "$SUITE" == tools-e2e ]] && (( $(nproc) >= 4 )); then'));
-  assert.match(catalog, /then\s+export SIGNED_TEST_WORKERS=3\s+fi/);
+  assert.match(catalog, /if \(\( \$\(nproc\) >= 4 \)\); then\s+export SIGNED_TEST_WORKERS=3\s+fi/);
   const makefile = readFileSync(new URL('../Makefile', import.meta.url), 'utf8');
   assert.match(makefile, /^SIGNED_TEST_WORKERS \?= 2$/m);
-  for (const suite of ['catalog', 'sessions', 'automation', 'tools-e2e']) {
-    assert.ok(makefile.includes('test-plugin-' + suite + ': plugin-test-host\n\tnode --test --test-concurrency=$(SIGNED_TEST_WORKERS) '));
+  for (const [suite, workers] of Object.entries({
+    catalog: '$(SIGNED_TEST_WORKERS)', 'tools-e2e': '$(SIGNED_TEST_WORKERS)', sessions: 2, automation: 2,
+  })) {
+    const target = 'test-plugin-' + suite + ': plugin-test-host\n\t';
+    assert.ok(makefile.includes(target + 'node --test --test-concurrency=' + workers + ' '), suite);
   }
 });
 

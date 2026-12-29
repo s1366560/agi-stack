@@ -505,8 +505,8 @@ jobs:
         run: |
           AGISTACK_E2E_UNSIGNED_CACHE=$(mktemp -d "$RUNNER_TEMP/unsigned.XXXXXXXX")
           export AGISTACK_E2E_UNSIGNED_CACHE
-          # Sessions and Automation slowed down with a third test process.
-          if [[ "$SUITE" == catalog || "$SUITE" == tools-e2e ]] && (( $(nproc) >= 4 )); then
+          # Only Catalog and Tools E2E use this override.
+          if (( $(nproc) >= 4 )); then
             export SIGNED_TEST_WORKERS=3
           fi
           if [[ "${{ needs.plugin-host.result }}" == success ]]; then
