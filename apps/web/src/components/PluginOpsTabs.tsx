@@ -122,6 +122,7 @@ export function PluginCustomInstallTab({
             installedPlugins={installedPlugins}
             profile={profile}
             canManageGrants={canManageGrants}
+            writesPaused={writesPaused}
             onInstall={onInstall}
           />
         </div>

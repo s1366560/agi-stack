@@ -412,6 +412,19 @@ async fn run_backup_inner(
             .await?;
         }
 
+        let referenced_before = if env.include_s3_artifacts && barrier_acquired {
+            pg_runner
+                .list_referenced_plugin_artifacts(
+                    &pg_conn,
+                    scratch.path(),
+                    &env.pg_project_id,
+                    cancel,
+                )
+                .await?
+        } else {
+            Vec::new()
+        };
+
         pg_runner
             .dump_cancellable(&pg_conn, &dump_path, scratch.path(), cancel)
             .await?;
@@ -435,6 +448,31 @@ async fn run_backup_inner(
                 cancel,
             )
             .await?;
+
+        let referenced_union = if env.include_s3_artifacts && barrier_acquired {
+            let referenced_after = pg_runner
+                .list_referenced_plugin_artifacts(
+                    &pg_conn,
+                    scratch.path(),
+                    &env.pg_project_id,
+                    cancel,
+                )
+                .await?;
+            let mut merged: std::collections::BTreeSet<(String, String)> =
+                std::collections::BTreeSet::new();
+            for art in referenced_before.into_iter().chain(referenced_after) {
+                merged.insert((art.s3_object_key, art.archive_sha256));
+            }
+            merged
+                .into_iter()
+                .map(|(s3_object_key, archive_sha256)| ReferencedPluginArtifact {
+                    s3_object_key,
+                    archive_sha256,
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
 
         let s3_source_prefix = match env.source_s3.as_ref() {
             Some(src) => normalize_s3_prefix(src.key_prefix.as_deref())?,
@@ -460,16 +498,8 @@ async fn run_backup_inner(
         };
 
         if env.include_s3_artifacts && barrier_acquired {
-            let referenced = pg_runner
-                .list_referenced_plugin_artifacts(
-                    &pg_conn,
-                    scratch.path(),
-                    &env.pg_project_id,
-                    cancel,
-                )
-                .await?;
             verify_referenced_plugin_artifacts_in_backup(
-                &referenced,
+                &referenced_union,
                 &s3_objects,
                 s3_source_prefix.as_deref(),
             )?;

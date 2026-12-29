@@ -112,3 +112,39 @@ pub(crate) async fn resolve_cluster_sync(pm: &PluginManager) -> Option<PluginClu
         }
     }
 }
+
+/// Resolve `cluster_sync` and `tasks` for `GET /api/v1/plugins`.
+/// On a full PostgreSQL outage in cluster mode where `list_tasks_cluster` also fails,
+/// degrades cleanly to `tasks = []` and `cluster_sync.status = "unknown"` so the endpoint
+/// still returns HTTP 200 and the Web UI pauses write actions fail-closed (RFC 0001 §6.4).
+pub(crate) async fn resolve_overview_cluster_sync_and_tasks(
+    pm: &PluginManager,
+    fallback_revision: u64,
+) -> Result<(Option<PluginClusterSyncDto>, Vec<super::PluginTaskDto>), String> {
+    let mut cluster_sync = resolve_cluster_sync(pm).await;
+    match pm.list_tasks_cluster().await {
+        Ok(raw_tasks) => {
+            let tasks = raw_tasks
+                .into_iter()
+                .map(|t| super::PluginTaskDto::from(t).with_cluster_sync(cluster_sync.clone()))
+                .collect();
+            Ok((cluster_sync, tasks))
+        }
+        Err(err) if pm.is_cluster_mode() => {
+            tracing::warn!(
+                error = %err,
+                "failed to list cluster plugin tasks during overview; degrading cluster_sync to unknown"
+            );
+            let desired_revision = pm
+                .cluster_readiness()
+                .map(|r| r.desired_revision.max(0) as u64)
+                .unwrap_or(fallback_revision);
+            cluster_sync = Some(PluginClusterSyncDto::unknown(
+                desired_revision,
+                pm.management_mode(),
+            ));
+            Ok((cluster_sync, Vec::new()))
+        }
+        Err(err) => Err(err),
+    }
+}

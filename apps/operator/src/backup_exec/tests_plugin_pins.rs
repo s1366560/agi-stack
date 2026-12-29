@@ -69,6 +69,7 @@ struct ScriptedPinPgRunner {
     drain_timeout: Option<Duration>,
     fail_dump: bool,
     referenced_artifacts: Vec<ReferencedPluginArtifact>,
+    referenced_sequence: Mutex<Vec<Vec<ReferencedPluginArtifact>>>,
     release_calls: AtomicUsize,
     cleanup_calls: AtomicUsize,
 }
@@ -76,6 +77,34 @@ struct ScriptedPinPgRunner {
 impl ScriptedPinPgRunner {
     fn events_snapshot(&self) -> Vec<String> {
         self.events.lock().unwrap().clone()
+    }
+}
+
+struct RecordingSourceStore {
+    inner: MemoryObjectTransferStore,
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl ObjectTransferStore for RecordingSourceStore {
+    async fn list_keys(&self, prefix: &str) -> Result<Vec<String>, String> {
+        self.events.lock().unwrap().push("s3_list".into());
+        self.inner.list_keys(prefix).await
+    }
+    async fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.inner.get_bytes(key).await
+    }
+    async fn put_bytes(&self, key: &str, bytes: Vec<u8>, ct: Option<&str>) -> Result<(), String> {
+        self.inner.put_bytes(key, bytes, ct).await
+    }
+    async fn delete_key(&self, key: &str) -> Result<(), String> {
+        self.inner.delete_key(key).await
+    }
+    async fn put_file(&self, key: &str, path: &Path, ct: Option<&str>) -> Result<u64, String> {
+        self.inner.put_file(key, path, ct).await
+    }
+    async fn get_file(&self, key: &str, dest: &Path) -> Result<Option<u64>, String> {
+        self.inner.get_file(key, dest).await
     }
 }
 
@@ -172,6 +201,10 @@ impl PgToolRunner for ScriptedPinPgRunner {
             .lock()
             .unwrap()
             .push(format!("list_refs:{project_id}"));
+        let mut seq = self.referenced_sequence.lock().unwrap();
+        if !seq.is_empty() {
+            return Ok(seq.remove(0));
+        }
         Ok(self.referenced_artifacts.clone())
     }
 
@@ -199,6 +232,11 @@ impl PgToolRunner for ScriptedPinPgRunner {
 
 #[test]
 fn gc_barrier_lock_key_matches_storage_pg_fnv1a_byte_for_byte() {
+    assert_eq!(gc_barrier_lock_key("default"), -2_192_523_865_574_855_641);
+    assert_eq!(
+        gc_barrier_lock_key("proj-alpha"),
+        -9_212_802_119_745_121_768
+    );
     for project in ["default", "proj-alpha", "tenant_42", "A-Z_0-9"] {
         assert_eq!(
             gc_barrier_lock_key(project),
@@ -228,6 +266,7 @@ fn project_id_validation_and_sql_builders_enforce_strict_escaping() {
     assert!(acquire_sql.contains("'backup_snapshot'"));
 
     assert!(build_acquire_backup_barrier_sql("proj-1", "bk\n1", 60_000).is_err());
+    assert!(build_acquire_backup_barrier_sql("proj-1", r"bk\escape", 60_000).is_err());
     assert!(build_acquire_backup_barrier_sql("proj-1", "bk-1", 0).is_err());
 
     let count_sql = build_count_in_flight_gc_sql("proj-1").expect("build count sql");
@@ -250,6 +289,7 @@ fn project_id_validation_and_sql_builders_enforce_strict_escaping() {
     assert!(cleanup_sql.contains("UPDATE plugin_s3_gc_queue"));
     assert!(cleanup_sql.contains("UPDATE plugin_tasks"));
     assert!(cleanup_sql.contains("'interrupted by ''restore'''"));
+    assert!(build_restore_cleanup_sql("proj-1", r"bad\backslash").is_err());
 }
 
 #[test]
@@ -375,8 +415,8 @@ async fn backup_acquires_barrier_drains_gc_verifies_artifacts_and_always_release
     let sha = sha256_bytes_hex(&payload);
     let art_key = format!("prod-data/plugins/v1/projects/proj-7/artifacts/{sha}.g1.agipkg");
 
-    let source = MemoryObjectTransferStore::default();
-    source.seed(&art_key, payload);
+    let source_inner = MemoryObjectTransferStore::default();
+    source_inner.seed(&art_key, payload);
     let backup = MemoryObjectTransferStore::default();
 
     let pg = ScriptedPinPgRunner {
@@ -387,6 +427,10 @@ async fn backup_acquires_barrier_drains_gc_verifies_artifacts_and_always_release
             archive_sha256: sha.clone(),
         }],
         ..Default::default()
+    };
+    let source = RecordingSourceStore {
+        inner: source_inner,
+        events: pg.events.clone(),
     };
 
     let env = BackupExecEnv {
@@ -416,8 +460,10 @@ async fn backup_acquires_barrier_drains_gc_verifies_artifacts_and_always_release
             "acquire:proj-7:bk-pin-ok",
             "poll_gc:proj-7:1",
             "poll_gc:proj-7:0",
+            "list_refs:proj-7",
             "dump",
             "list_refs:proj-7",
+            "s3_list",
             "release:proj-7:bk-pin-ok",
         ]
     );
@@ -427,19 +473,23 @@ async fn backup_acquires_barrier_drains_gc_verifies_artifacts_and_always_release
         .unwrap()
         .is_some());
 
-    // Missing referenced artifact MUST abort BEFORE writing manifest.json AND still release barrier.
+    // TOCTOU union guard: artifact referenced before pg_dump and uninstalled after pg_dump
+    // MUST still be verified against S3 and fail closed BEFORE manifest.json while releasing barrier.
     let empty_source = MemoryObjectTransferStore::default();
     let backup_missing = MemoryObjectTransferStore::default();
     let pg_missing = ScriptedPinPgRunner {
-        referenced_artifacts: vec![ReferencedPluginArtifact {
-            s3_object_key: art_key,
-            archive_sha256: sha,
-        }],
+        referenced_sequence: Mutex::new(vec![
+            vec![ReferencedPluginArtifact {
+                s3_object_key: art_key,
+                archive_sha256: sha,
+            }],
+            Vec::new(),
+        ]),
         ..Default::default()
     };
     let err = run_backup_with_deps(&env, &pg_missing, Some(&empty_source), &backup_missing)
         .await
-        .expect_err("missing referenced plugin artifact must fail backup");
+        .expect_err("missing pre-dump referenced plugin artifact must fail backup");
     assert!(err.contains("missing referenced plugin artifact"));
     assert_eq!(pg_missing.release_calls.load(Ordering::SeqCst), 1);
     assert!(
@@ -722,32 +772,20 @@ async fn pg16_real_psql_backup_barrier_pin_verify_and_restore_cleanup() {
         .await
         .expect("post-restore cleanup via real psql");
     assert!(cleanup.installed);
-    assert_eq!(cleanup.cleared_replicas, 1);
-    assert_eq!(cleanup.cleared_backup_pins, 1);
-    assert_eq!(cleanup.failed_interrupted_tasks, 1);
-
     assert_eq!(
-        run_seed_sql(&format!(
-            "SELECT COUNT(*) FROM plugin_replica_state WHERE project_id = '{project_id}'"
-        )),
-        "0"
-    );
-    assert_eq!(
-        run_seed_sql(&format!(
-            "SELECT COUNT(*) FROM plugin_artifact_pins WHERE project_id = '{project_id}' AND pin_kind = 'backup_snapshot'"
-        )),
-        "0"
-    );
-    assert_eq!(
-        run_seed_sql(&format!(
-            "SELECT COUNT(*) FROM plugin_s3_gc_queue WHERE project_id = '{project_id}' AND lease_owner IS NOT NULL"
-        )),
-        "0"
-    );
-    assert_eq!(
-        run_seed_sql(
-            "SELECT status || '|' || COALESCE(error_message, '') FROM plugin_tasks WHERE task_id = 'task-interrupted-1'"
+        (
+            cleanup.cleared_replicas,
+            cleanup.cleared_backup_pins,
+            cleanup.failed_interrupted_tasks
         ),
-        "failed|interrupted by AgiStackRestore pg16-test"
+        (1, 1, 1)
     );
+    for (sql, want) in [
+        (format!("SELECT COUNT(*) FROM plugin_replica_state WHERE project_id = '{project_id}'"), "0"),
+        (format!("SELECT COUNT(*) FROM plugin_artifact_pins WHERE project_id = '{project_id}' AND pin_kind = 'backup_snapshot'"), "0"),
+        (format!("SELECT COUNT(*) FROM plugin_s3_gc_queue WHERE project_id = '{project_id}' AND lease_owner IS NOT NULL"), "0"),
+        ("SELECT status || '|' || COALESCE(error_message, '') FROM plugin_tasks WHERE task_id = 'task-interrupted-1'".into(), "failed|interrupted by AgiStackRestore pg16-test"),
+    ] {
+        assert_eq!(run_seed_sql(&sql), want, "sql={sql}");
+    }
 }

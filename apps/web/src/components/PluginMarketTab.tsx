@@ -227,6 +227,7 @@ export function PluginMarketTab({
       {!local && packs.length > 0 && onPlanInstall && onBatchInstall && !filtered && (
         <PluginMarketPacks
           canManageGrants={canManageGrants}
+          writesPaused={writesPaused}
           packs={packs}
           onPlanInstall={onPlanInstall}
           onBatchInstall={onBatchInstall}
@@ -245,7 +246,7 @@ export function PluginMarketTab({
 
       {local && market?.total === 0 && !filtered && !refreshing && <LocalMarketEmpty />}
 
-      {pending && (
+      {pending && !writesPaused && (
         <div className="card" data-testid="plugin-install-review-card">
           <div className="card-title">
             {t(`plugin.action.${pending.mode}`)} {pending.report.name} (
@@ -259,6 +260,7 @@ export function PluginMarketTab({
             installedPlugins={installedPlugins}
             profile={profile}
             canManageGrants={canManageGrants}
+            writesPaused={writesPaused}
             mode={pending.mode}
             onInstall={onInstall}
             onUpdate={onUpdate}
@@ -660,6 +662,7 @@ export function PluginMarketTab({
                       className="btn sm"
                       data-testid={`market-version-action-${ver.version}`}
                       disabled={
+                        writesPaused ||
                         busyId !== null ||
                         (local && !ver.install_spec) ||
                         (!local && detail.installed && detail.installed_version === ver.version) ||

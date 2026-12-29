@@ -35,7 +35,10 @@ export class PluginTaskWatch {
   private first = true;
   private clusterMode = false;
   private clusterMisses = new Map<string, number>();
-  private pendingConvergence = new Map<string, { plugin_id: string; target_rev?: number }>();
+  private pendingConvergence = new Map<
+    string,
+    { plugin_id: string; target_rev?: number; degradedReported?: boolean }
+  >();
   private schedule?: (delay: number) => void;
   constructor(private panel: Panel) {}
 
@@ -55,7 +58,7 @@ export class PluginTaskWatch {
   };
 
   readFailed = () => {
-    if (this.active.size) this.panel.report('task-read', 'notice.tasksRead');
+    if (this.active.size || this.pendingConvergence.size) this.panel.report('task-read', 'notice.tasksRead');
   };
 
   reportSubmissionFailure = () => this.panel.report('submission', 'notice.checkTask');
@@ -105,9 +108,16 @@ export class PluginTaskWatch {
   }
 
   private settleClusterDone(taskId: string, pluginId: string, targetRev: number | undefined, sync?: PluginClusterSyncDto) {
+    const existing = this.pendingConvergence.get(taskId);
     if (sync && (sync.status === 'degraded' || sync.degraded_replicas > 0)) {
-      this.pendingConvergence.delete(taskId);
-      this.panel.report('cluster-degraded:' + taskId, 'notice.pluginClusterDegraded', pluginLabel(pluginId));
+      if (!existing?.degradedReported) {
+        this.panel.report('cluster-degraded:' + taskId, 'notice.pluginClusterDegraded', pluginLabel(pluginId));
+      }
+      this.pendingConvergence.set(taskId, {
+        plugin_id: pluginId,
+        target_rev: targetRev,
+        degradedReported: true,
+      });
       return;
     }
     if (isClusterGloballySynced(sync, targetRev)) {
@@ -116,7 +126,11 @@ export class PluginTaskWatch {
       this.panel.remember('notice.pluginDone', pluginLabel(pluginId));
       return;
     }
-    this.pendingConvergence.set(taskId, { plugin_id: pluginId, target_rev: targetRev });
+    this.pendingConvergence.set(taskId, {
+      plugin_id: pluginId,
+      target_rev: targetRev,
+      degradedReported: existing?.degradedReported,
+    });
   }
 
   observe = (
@@ -243,13 +257,15 @@ export class PluginTaskWatch {
         const tasks = await hostApiClient.listPluginTasks();
         if (alive && revision === this.revision && Array.isArray(tasks)) this.observe(tasks);
       } catch {
-        if (alive && this.active.size && revision === this.revision) {
+        if (alive && (this.active.size || this.pendingConvergence.size) && revision === this.revision) {
           this.readFailed();
           schedule(8000);
         }
       } finally {
         busy = false;
-        if (alive && revision !== this.revision && this.active.size) schedule(1500);
+        if (alive && revision !== this.revision && (this.active.size || this.pendingConvergence.size)) {
+          schedule(1500);
+        }
       }
     };
     const refresh = () => schedule(150);

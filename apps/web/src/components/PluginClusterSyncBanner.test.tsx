@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 
 import {
   isClusterGloballySynced,
@@ -8,13 +8,21 @@ import {
   PluginTaskClusterSyncPill,
 } from './PluginClusterSyncBanner';
 import { PluginTasksTab } from './PluginOpsTabs';
+import { PluginMarketPacks } from './PluginMarketPacks';
+import { PluginMarketTab } from './PluginMarketTab';
+import { PluginInstallReview } from './PluginInstallReview';
+import { PluginBatchUpdateReview } from './PluginUpdateReview';
 import { PluginsPanel } from './PluginsPanel';
-import { admin, mockPluginPanel, sampleOverview } from './PluginsPanel.fixtures';
+import { admin, mockPluginPanel, sampleInspection, sampleOverview } from './PluginsPanel.fixtures';
 import { marketIssue } from './marketIssues';
 import { HttpError } from '@/services/httpBase';
 import { hostApiClient } from '@/services/hostApiClient';
+import type { MarketPackSummaryDto } from '@/generated/MarketPackSummaryDto';
+import type { MarketSearchResponseDto } from '@/generated/MarketSearchResponseDto';
 import type { PluginClusterSyncDto } from '@/generated/PluginClusterSyncDto';
+import type { PluginInspectDto } from '@/generated/PluginInspectDto';
 import type { PluginTaskDto } from '@/generated/PluginTaskDto';
+import type { PluginUpdateReviewDto } from '@/generated/PluginUpdateReviewDto';
 
 afterEach(() => {
   cleanup();
@@ -256,4 +264,219 @@ describe('PluginClusterSyncBanner & helpers', () => {
     );
     expect(screen.getByTestId('task-cluster-sync-pill').textContent).toContain('Degraded');
   });
+
+  it('keeps partially_ready task pill neutral within 60s window and escalates to yellow warning past 60s', () => {
+    const now = 1_700_000_100_000;
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    const partiallyReadyCluster: PluginClusterSyncDto = {
+      ...syncingCluster,
+      status: 'partially_ready',
+    };
+    const recentTask: PluginTaskDto = {
+      id: 'ptask-pr',
+      kind: 'install',
+      plugin_id: 'demo.echo',
+      spec: 'demo.echo@1.0.0',
+      status: 'done',
+      progress: 100,
+      stage: 'done',
+      lines: [],
+      error: null,
+      needs_restart: false,
+      needs_reload: false,
+      created_at_ms: now - 10_000,
+      started_at_ms: now - 9_000,
+      finished_at_ms: now - 5_000,
+      target_desired_revision: 6,
+      cluster_sync: partiallyReadyCluster,
+    };
+
+    const { rerender } = render(wrap(<PluginTaskClusterSyncPill task={recentTask} />));
+    const withinWindow = screen.getByTestId('task-cluster-sync-pill');
+    expect(withinWindow.className).toBe('pill');
+    expect(withinWindow.textContent).toContain('Committed · syncing (1/2)');
+
+    rerender(
+      wrap(
+        <PluginTaskClusterSyncPill
+          task={{ ...recentTask, finished_at_ms: now - 65_000 }}
+        />,
+      ),
+    );
+    const pastWindow = screen.getByTestId('task-cluster-sync-pill');
+    expect(pastWindow.className).toBe('pill warn');
+    expect(pastWindow.textContent).toContain('Partially ready (1/2)');
+
+    rerender(
+      wrap(<PluginTaskClusterSyncPill task={recentTask} convergenceTimedOut />),
+    );
+    const explicitTimeout = screen.getByTestId('task-cluster-sync-pill');
+    expect(explicitTimeout.className).toBe('pill warn');
+    expect(explicitTimeout.textContent).toContain('Partially ready (1/2)');
+  });
+
+  it('disables pack install, version switch, install review, and batch update confirmations when writesPaused is true', async () => {
+    const pack: MarketPackSummaryDto = {
+      id: 'starter-pack',
+      name: 'Starter Pack',
+      description: 'Core starter bundle',
+      category: 'tools',
+      plugin_ids: ['agistack-plugin-text-metrics'],
+      installed_count: 0,
+      total_count: 1,
+    };
+    const onPlanInstall = vi.fn().mockResolvedValue(null);
+    const onBatchInstall = vi.fn().mockResolvedValue(undefined);
+    const onConfirmBatch = vi.fn();
+    const onInstall = vi.fn().mockResolvedValue(undefined);
+    const review: PluginUpdateReviewDto = {
+      plugin_id: 'agistack-plugin-json-tools',
+      current_version: '1.0.0',
+      target_version: '1.1.0',
+      previous_signer_key_id: 'pub-a',
+      signer_key_id: 'pub-a',
+      expected_sha256: 'a'.repeat(64),
+      missing_permissions: [],
+      review_token: 'b'.repeat(64),
+    };
+    const report: PluginInspectDto = {
+      ...sampleInspection,
+      id: 'demo.echo',
+      signer_key_id: 'pub-a',
+      trusted: true,
+      requires_publisher_trust: false,
+      name: 'Demo Echo',
+      version: '1.0.0',
+      description: 'Echo plugin',
+      kind: 'wasm_js',
+      entries_valid: true,
+      entry_error: null,
+      declared_tools: [],
+      declared_routes: [],
+      permissions_required: [],
+      permissions_optional: [],
+      installed: false,
+      installed_version: null,
+      compatibility: {
+        state: 'compatible',
+        host_api_version: '0.2.0',
+        required_engine: '^0.2.0',
+        current_platform: 'linux',
+        reason: null,
+      },
+    };
+    const market: MarketSearchResponseDto = {
+      items: [
+        {
+          id: 'demo.echo',
+          name: 'Demo Echo',
+          version: '2.0.0',
+          description: 'Echo plugin',
+          author: 'Test',
+          category: 'tools',
+          kind: 'wasm_js',
+          keywords: [],
+          index_id: 'agistack-official',
+          engine_range: '^0.2.0',
+          platforms: ['linux'],
+          stars: 1,
+          forks: 0,
+          homepage: null,
+          repository: null,
+          icon_url: null,
+          updated_at: '2026-04-02T00:00:00Z',
+          versions: [],
+          install_spec: 'demo.echo',
+          installed: false,
+          installed_version: null,
+          update_available: false,
+          compatibility: report.compatibility,
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 24,
+      categories: ['tools'],
+      warnings: [],
+    };
+
+    render(
+      wrap(
+        <>
+          <PluginMarketPacks
+            canManageGrants
+            writesPaused
+            packs={[pack]}
+            onPlanInstall={onPlanInstall}
+            onBatchInstall={onBatchInstall}
+          />
+          <PluginBatchUpdateReview
+            reviews={[review]}
+            canManageGrants
+            writesPaused
+            onConfirm={onConfirmBatch}
+            onCancel={vi.fn()}
+          />
+          <PluginInstallReview
+            spec="demo.echo@1.0.0"
+            report={report}
+            profile="cloud"
+            canManageGrants
+            writesPaused
+            onInstall={onInstall}
+          />
+          <PluginMarketTab
+            market={market}
+            loading={false}
+            query=""
+            category="all"
+            sort="relevance"
+            writesPaused
+            canManageGrants
+            onQueryChange={vi.fn()}
+            onCategoryChange={vi.fn()}
+            onSortChange={vi.fn()}
+            onSearch={vi.fn()}
+            onInspect={vi.fn().mockResolvedValue(report)}
+            onListVersions={vi.fn().mockResolvedValue([
+              {
+                version: '2.0.0',
+                prerelease: false,
+                engine_range: '^0.2.0',
+                published_at: '2026-04-02T00:00:00Z',
+                signer_key_id: 'pub-a',
+                download_url: 'https://example.invalid/demo.echo-2.0.0.agipkg',
+                sha256: 'a'.repeat(64),
+                install_spec: 'demo.echo@2.0.0',
+              },
+            ])}
+            onInstall={onInstall}
+            onUpdate={vi.fn().mockResolvedValue(undefined)}
+          />
+        </>,
+      ),
+    );
+
+    const packBtn = within(screen.getByTestId('market-pack-starter-pack')).getByRole('button') as HTMLButtonElement;
+    expect(packBtn.disabled).toBe(true);
+    fireEvent.click(packBtn);
+    expect(onPlanInstall).not.toHaveBeenCalled();
+
+    const batchConfirm = screen.getByTestId('plugin-batch-update-confirm') as HTMLButtonElement;
+    expect(batchConfirm.disabled).toBe(true);
+    fireEvent.click(batchConfirm);
+    expect(onConfirmBatch).not.toHaveBeenCalled();
+
+    const installConfirm = screen.getByTestId('plugin-confirm-install') as HTMLButtonElement;
+    expect(installConfirm.disabled).toBe(true);
+    fireEvent.click(installConfirm);
+    expect(onInstall).not.toHaveBeenCalled();
+
+    fireEvent.click(
+      within(screen.getByTestId('market-card-demo.echo')).getByRole('button', { name: /details/i }),
+    );
+    const versionBtn = (await screen.findByTestId('market-version-action-2.0.0')) as HTMLButtonElement;
+    expect(versionBtn.disabled).toBe(true);
+  });
 });
+

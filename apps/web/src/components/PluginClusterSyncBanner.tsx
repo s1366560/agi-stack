@@ -247,7 +247,13 @@ export function PluginClusterSyncBanner({
   );
 }
 
-export function PluginTaskClusterSyncPill({ task }: { task: PluginTaskDto }): React.JSX.Element | null {
+export function PluginTaskClusterSyncPill({
+  task,
+  convergenceTimedOut = false,
+}: {
+  task: PluginTaskDto;
+  convergenceTimedOut?: boolean;
+}): React.JSX.Element | null {
   const { t } = useI18n();
   const sync = task.cluster_sync;
   if (!sync || task.status !== 'done') return null;
@@ -288,7 +294,11 @@ export function PluginTaskClusterSyncPill({ task }: { task: PluginTaskDto }): Re
       </span>
     );
   }
-  if (sync.status === 'partially_ready') {
+  const taskTimedOut =
+    convergenceTimedOut ||
+    (task.finished_at_ms != null &&
+      Date.now() - task.finished_at_ms >= CLUSTER_SYNC_CONVERGENCE_TIMEOUT_MS);
+  if (sync.status === 'partially_ready' && taskTimedOut) {
     return (
       <span className="pill warn" data-testid="task-cluster-sync-pill">
         {t('plugin.cluster.taskPartiallyReady', {

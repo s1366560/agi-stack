@@ -479,3 +479,55 @@ async fn non_suspended_restore_failure_stays_fail_locked_until_preempted_or_forc
         "clearing fail-locked active_restore_owner unblocks pending upgrade"
     );
 }
+
+#[tokio::test]
+async fn clearing_pg_project_id_invalidates_prior_restore_validation_job() {
+    let api = FakeK8sApiPort::new();
+    let cfg = ControllerConfig::default();
+    let now = t0();
+    let clock = || now;
+
+    let mut cluster = sample_cluster("v1.0.0");
+    cluster.spec.storage.postgres.project_id = Some("tenant-a".into());
+    boot_ready_cluster(&api, cluster, now).await;
+    seed_backup(&api, "bk-proj-val");
+    api.put_restore(sample_restore_cr("rs-proj-val", "bk-proj-val"));
+
+    let r = api.restore(TEST_NS, "rs-proj-val").unwrap();
+    reconcile_restore(&r, &api, &cfg, &clock).await.unwrap();
+    let r = api.restore(TEST_NS, "rs-proj-val").unwrap();
+    assert_eq!(r.status.as_ref().unwrap().phase, RestorePhase::Validating);
+    let val_job = r
+        .status
+        .as_ref()
+        .unwrap()
+        .validation_job_name
+        .clone()
+        .expect("validation job");
+    api.mark_job_succeeded(
+        TEST_NS,
+        &val_job,
+        Some(term_json("restore-validate", true, true, "ok")),
+    );
+
+    // Clearing projectId (Some("tenant-a") -> None) removes AGISTACK_PG_PROJECT_ID from the
+    // expected Job env; validation_matches must detect the leftover env var and reject the stale Job.
+    api.update_cluster_spec(TEST_NS, TEST_CLUSTER, |c| {
+        c.spec.storage.postgres.project_id = None;
+    });
+    let r = api.restore(TEST_NS, "rs-proj-val").unwrap();
+    reconcile_restore(&r, &api, &cfg, &clock).await.unwrap();
+    let r = api.restore(TEST_NS, "rs-proj-val").unwrap();
+    assert_eq!(
+        r.status.as_ref().unwrap().phase,
+        RestorePhase::Failed,
+        "clearing spec.storage.postgres.projectId must invalidate the prior validation Job"
+    );
+    assert!(r
+        .status
+        .as_ref()
+        .unwrap()
+        .conditions
+        .iter()
+        .any(|c| c.reason == "RestoreValidationChanged"));
+}

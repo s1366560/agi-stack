@@ -18,12 +18,12 @@ use crate::contracts_host::{
     format_ui_slot, UpdatePluginPermissionsRequest, UpdatePluginPermissionsResponse,
 };
 use crate::contracts_plugins::{
-    resolve_cluster_sync, CompatibilityExemptionDto, PluginBatchToggleRequest,
-    PluginConfigPatchRequest, PluginConfigUpdateRequest, PluginConfigUpdateResponse,
-    PluginDiagnosticsDto, PluginInspectDto, PluginInspectRequest, PluginInstallRequestDto,
-    PluginLogEntryDto, PluginOverviewDto, PluginPatchRevision, PluginRowInsertRequest,
-    PluginRowRemoveQuery, PluginTaskDto, PluginToggleRequest, PluginToggleResponse,
-    SetExemptionRequest,
+    resolve_cluster_sync, resolve_overview_cluster_sync_and_tasks, CompatibilityExemptionDto,
+    PluginBatchToggleRequest, PluginConfigPatchRequest, PluginConfigUpdateRequest,
+    PluginConfigUpdateResponse, PluginDiagnosticsDto, PluginInspectDto, PluginInspectRequest,
+    PluginInstallRequestDto, PluginLogEntryDto, PluginOverviewDto, PluginPatchRevision,
+    PluginRowInsertRequest, PluginRowRemoveQuery, PluginTaskDto, PluginToggleRequest,
+    PluginToggleResponse, SetExemptionRequest,
 };
 use crate::contracts_profile::PluginProfilePatchRequest;
 use crate::platform_audit::AuditedPrincipal;
@@ -183,14 +183,9 @@ async fn list_plugins_overview(
     require_plugin_admin(&state, &principal, HOST_PERM_PLUGINS_INSPECT)?;
     let pm = &state.plugin_manager;
     let (plugins, revision) = pm.list_plugins_versioned().await.map_err(config_error)?;
-    let cluster_sync = resolve_cluster_sync(pm).await;
-    let tasks = pm
-        .list_tasks_cluster()
+    let (cluster_sync, tasks) = resolve_overview_cluster_sync_and_tasks(pm, revision)
         .await
-        .map_err(bad_request)?
-        .into_iter()
-        .map(|t| PluginTaskDto::from(t).with_cluster_sync(cluster_sync.clone()))
-        .collect();
+        .map_err(bad_request)?;
     let pending_restarts = pm.pending_restarts().into_iter().map(Into::into).collect();
     let assembly = pm.ui_assembly().await;
     let active_ui_slots = assembly

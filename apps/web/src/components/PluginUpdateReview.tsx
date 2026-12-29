@@ -51,10 +51,11 @@ export function PluginUpdateChanges({ review }: { review: PluginUpdateReviewDto 
 }
 
 export function PluginBatchUpdateReview({
-  reviews, canManageGrants, onConfirm, onCancel,
+  reviews, canManageGrants, writesPaused = false, onConfirm, onCancel,
 }: {
   reviews: PluginUpdateReviewDto[];
   canManageGrants: boolean;
+  writesPaused?: boolean;
   onConfirm: (reviews: PluginUpdateReviewDto[]) => void;
   onCancel: () => void;
 }) {
@@ -62,9 +63,13 @@ export function PluginBatchUpdateReview({
   const [choices, setChoices] = useState<Record<string, boolean>>({});
   const changes = reviews.filter(row => needsApproval(row) || declaresNotifications(row));
   const blocked = !canManageGrants && reviews.some(needsApproval);
-  const confirm = () => onConfirm(reviews.map(row =>
-    canManageGrants && declaresNotifications(row) && Object.hasOwn(choices, row.review_token)
-      ? { ...row, allow_notifications: choices[row.review_token] } : row));
+  const confirmDisabled = blocked || writesPaused;
+  const confirm = () => {
+    if (confirmDisabled) return;
+    onConfirm(reviews.map(row =>
+      canManageGrants && declaresNotifications(row) && Object.hasOwn(choices, row.review_token)
+        ? { ...row, allow_notifications: choices[row.review_token] } : row));
+  };
   return (
     <section className="card" data-testid="plugin-batch-update-review" style={{ display: 'grid', gap: 10 }}>
       <strong>{t('plugin.update.review')}</strong>
@@ -79,7 +84,7 @@ export function PluginBatchUpdateReview({
               <span className="mono">v{review.current_version} → v{review.target_version}</span>
             </div>
             <PluginUpdateChanges review={review} />
-            {declaresNotifications(review) && <NotificationGrant disabled={!canManageGrants}
+            {declaresNotifications(review) && <NotificationGrant disabled={!canManageGrants || writesPaused}
               checked={choices[review.review_token] ?? review.notification_granted ?? false}
               onChange={value => setChoices(previous => ({ ...previous, [review.review_token]:value }))} />}
           </div>
@@ -88,7 +93,7 @@ export function PluginBatchUpdateReview({
       {blocked && <div role="alert">{t('plugin.update.noGrantAccess')}</div>}
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
         <button type="button" className="btn primary" data-testid="plugin-batch-update-confirm"
-          disabled={blocked} onClick={confirm}>
+          disabled={confirmDisabled} onClick={confirm}>
           <ShieldCheck size={14} /> {t('plugin.update.confirm', { count: reviews.length })}
         </button>
         <button type="button" className="btn ghost" data-testid="plugin-batch-update-cancel" onClick={onCancel}>

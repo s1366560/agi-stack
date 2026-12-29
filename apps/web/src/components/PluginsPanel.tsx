@@ -650,9 +650,10 @@ export function PluginsPanel({
 
       {selectedTab === 'installed' && (
         <>
-          {batch && (batch.phase === 'review' ? (
+          {batch && !writesPaused && (batch.phase === 'review' ? (
             <PluginBatchUpdateReview
               reviews={batch.rows} canManageGrants={!!writeAccess.can_manage_grants}
+              writesPaused={writesPaused}
               onConfirm={rows => void applyReviewedUpdates(rows)} onCancel={cancelPreview}
             />
           ) : (
@@ -663,7 +664,7 @@ export function PluginsPanel({
               )}
             </div>
           ))}
-          {pendingUpdate && (
+          {pendingUpdate && !writesPaused && (
             <div className="card" data-testid="installed-update-review-card">
               <div className="card-title">
                 {t('plugin.hub.update', {
@@ -673,6 +674,7 @@ export function PluginsPanel({
               <PluginInstallReview
                 spec={pendingUpdate.spec} installedPlugins={overview?.plugins} report={pendingUpdate.report}
                 profile={profile ?? diagnostics?.profile} mode="update" canManageGrants={writeAccess.can_manage_grants}
+                writesPaused={writesPaused}
                 onInstall={handleInstall} onUpdate={handleUpdate} onCancel={() => setPendingUpdate(null)}
               />
             </div>

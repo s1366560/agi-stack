@@ -99,10 +99,10 @@ fn quote_sql_ascii(raw: &str, field: &str, max_len: usize) -> Result<String, Str
     }
     if !trimmed
         .bytes()
-        .all(|b| b.is_ascii() && !b.is_ascii_control())
+        .all(|b| b.is_ascii() && !b.is_ascii_control() && b != b'\\')
     {
         return Err(format!(
-            "invalid {field}: must contain only printable ASCII characters"
+            "invalid {field}: must contain only printable ASCII characters without backslashes"
         ));
     }
     Ok(format!("'{}'", trimmed.replace('\'', "''")))
@@ -532,8 +532,10 @@ impl SystemPgTools {
         ]);
         apply_pg_env(&mut cmd, conn, pgpass.as_ref().map(PgPassGuard::path));
 
+        let hardened_sql = format!("SET standard_conforming_strings = on;\n{sql}");
         let output =
-            run_command_with_stdin_cancellable(&mut cmd, sql.as_bytes(), cancel, label).await?;
+            run_command_with_stdin_cancellable(&mut cmd, hardened_sql.as_bytes(), cancel, label)
+                .await?;
         drop(pgpass);
 
         if !output.status.success() {

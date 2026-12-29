@@ -265,5 +265,17 @@ async fn cluster_mode_populates_all_sync_states_management_mode_and_target_revis
         .unwrap()
         .is_empty());
 
+    // 4. Full PG outage (both aggregate_cluster_sync AND list_tasks fail) MUST still return
+    //    HTTP 200 with cluster_sync.status="unknown" and tasks=[] so UI pauses writes fail-closed.
+    cluster_state.set_list_tasks_error(Some("pg pool exhausted".into()));
+    let outage_ov = get_json(&app, "/api/v1/plugins", &sa_token).await;
+    assert_eq!(outage_ov["cluster_sync"]["status"], "unknown");
+    assert_eq!(outage_ov["cluster_sync"]["active_replicas"], 0);
+    assert_eq!(
+        outage_ov["cluster_sync"]["management_mode"],
+        "declarative_only"
+    );
+    assert!(outage_ov["tasks"].as_array().unwrap().is_empty());
+
     let _ = std::fs::remove_dir_all(&root);
 }

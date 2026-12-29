@@ -5,7 +5,7 @@ mod cluster_sync;
 mod market;
 mod ops;
 
-pub(crate) use cluster_sync::resolve_cluster_sync;
+pub(crate) use cluster_sync::{resolve_cluster_sync, resolve_overview_cluster_sync_and_tasks};
 pub use cluster_sync::{PluginClusterSyncDto, PluginReplicaSyncDto};
 pub use market::{
     AddTrustedPublisherRequest, BootstrapStateDto, InstallPlanDto, InstallPlanStepDto,

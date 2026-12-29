@@ -25,6 +25,7 @@ pub(super) struct MockStateInner {
     pub(super) publishers: BTreeMap<String, ClusterTrustedPublisherRecord>,
     pub(super) tasks: Vec<ClusterTaskRecord>,
     pub(super) cluster_sync_result: Option<Result<ClusterSyncSummary, String>>,
+    pub(super) list_tasks_error: Option<String>,
 }
 
 pub(super) struct ApiMockState {
@@ -56,6 +57,7 @@ impl ApiMockState {
                 publishers: BTreeMap::new(),
                 tasks: Vec::new(),
                 cluster_sync_result: None,
+                list_tasks_error: None,
             }),
             get_head_calls: AtomicUsize::new(0),
             aggregate_calls: AtomicUsize::new(0),
@@ -72,6 +74,10 @@ impl ApiMockState {
 
     pub(super) fn set_cluster_sync_result(&self, res: Result<ClusterSyncSummary, String>) {
         self.inner.lock().unwrap().cluster_sync_result = Some(res);
+    }
+
+    pub(super) fn set_list_tasks_error(&self, err: Option<String>) {
+        self.inner.lock().unwrap().list_tasks_error = err;
     }
 
     pub(super) fn seed_package(&self, p: SeedPackage<'_>) {
@@ -285,15 +291,11 @@ impl PluginClusterStateStore for ApiMockState {
             .cloned())
     }
     async fn list_tasks(&self, limit: i64) -> Result<Vec<ClusterTaskRecord>, String> {
-        Ok(self
-            .inner
-            .lock()
-            .unwrap()
-            .tasks
-            .iter()
-            .take(limit as usize)
-            .cloned()
-            .collect())
+        let g = self.inner.lock().unwrap();
+        if let Some(err) = g.list_tasks_error.as_ref() {
+            return Err(err.clone());
+        }
+        Ok(g.tasks.iter().take(limit as usize).cloned().collect())
     }
     async fn append_hub_log(&self, e: &ClusterNewHubLog) -> Result<ClusterHubLogRecord, String> {
         Ok(ClusterHubLogRecord {

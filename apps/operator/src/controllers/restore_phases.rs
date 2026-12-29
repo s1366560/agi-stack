@@ -99,6 +99,7 @@ pub(crate) fn validation_matches(ctx: &RestoreCtx<'_>, job: &Job) -> bool {
             e.name.starts_with("AGISTACK_BACKUP_S3_")
                 || e.name.starts_with("AGISTACK_S3_")
                 || e.name == "SSL_CERT_FILE"
+                || e.name == crate::builders::ENV_PG_PROJECT_ID
         })
         .all(|e| params.contains(e))
 }
