@@ -304,6 +304,14 @@ async fn recordings_enforce_tenant_isolation_and_use_permission() {
 
     // 1. Missing `agistack.opensky:use` gets 403 on GET /recordings, POST /recordings, and `record 2s`.
     let starts_before_denied = h.recorder.start_count();
+    for (method, path, body) in [
+        ("POST", "/stop", None),
+        ("GET", "/status", None),
+        ("POST", "/command", Some(json!({"text": "/stop"}))),
+    ] {
+        let denied = call_route_as(&h.kernel, &unprivileged, method, path, body).await;
+        assert_eq!(denied.status, 403);
+    }
     let denied_get = call_route_as(&h.kernel, &unprivileged, "GET", "/recordings", None).await;
     assert_eq!(denied_get.status, 403);
     let denied_post = call_route_as(
@@ -559,4 +567,54 @@ async fn failed_record_stop_clears_recording_active_so_state_never_wedges() {
     assert!(saved.ends_with(".mp4"));
     assert_eq!(std::fs::read(saved).expect("read second mp4"), mp4);
     assert_no_electron_record_rpcs(&h.bridge);
+}
+
+#[tokio::test]
+async fn emergency_stop_reports_partial_failure_and_scopes_receipts_to_the_tenant() {
+    let h = setup_recording_harness().await;
+    let tenant = principal_for("tenant-a", "alice", "member", &["agistack.opensky:use"]);
+    let other = principal_for("tenant-b", "bob", "member", &["agistack.opensky:use"]);
+    for (path, body) in [
+        (
+            "/stop",
+            json!({"request_id": "965ad6bc-009d-4515-bfd5-0bd34e4d149a"}),
+        ),
+        ("/command", json!({"text": "/stop"})),
+    ] {
+        h.recorder
+            .set_next_output("video/mp4", sample_valid_mp4_bytes(), 2000);
+        h.recorder
+            .fail_next_stop("native encoder exited unexpectedly");
+        let start = call_route_as(
+            &h.kernel,
+            &tenant,
+            "POST",
+            "/command",
+            Some(json!({"text": "/record 5"})),
+        )
+        .await;
+        assert_eq!(start.status, 200);
+        let result = call_route_as(&h.kernel, &tenant, "POST", path, Some(body.clone())).await;
+        assert_eq!(result.status, 503, "legacy clients must see a failed stop");
+        let current: Value =
+            parse_json(&call_route_as(&h.kernel, &tenant, "GET", "/status", None).await);
+        let receipt = &current["last_stop"];
+        assert_eq!(receipt["scope"], "tenant");
+        assert_eq!(receipt["modifiers"], "confirmed");
+        assert_eq!(receipt["recording"], "failed");
+        assert_eq!(receipt["browser"], "not_active");
+        assert_eq!(current["recording_active"], false);
+        if path == "/stop" {
+            let failure: Value = parse_json(&result);
+            assert_eq!(failure["stopped"], false);
+            assert_eq!(receipt["request_id"], body["request_id"]);
+            assert_eq!(&failure["receipt"], receipt);
+        }
+        let list: Vec<OpenskyRecordingDto> =
+            parse_json(&call_route_as(&h.kernel, &tenant, "GET", "/recordings", None).await);
+        assert_eq!(list[0].status, "failed");
+        let other_status: Value =
+            parse_json(&call_route_as(&h.kernel, &other, "GET", "/status", None).await);
+        assert!(other_status.get("last_stop").is_none());
+    }
 }

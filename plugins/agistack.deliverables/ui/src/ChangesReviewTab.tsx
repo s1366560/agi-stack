@@ -1,5 +1,5 @@
 import React, { useLayoutEffect, useMemo, useState } from 'react';
-import { FileCode2, FileDiff, PackageCheck, RefreshCw, RotateCcw, Trash2 } from 'lucide-react';
+import { Copy, FileCode2, FileDiff, PackageCheck, RefreshCw, RotateCcw, Trash2 } from 'lucide-react';
 import type {
   HostViewContext,
   PluginSlotProps,
@@ -83,8 +83,8 @@ export function ChangesReviewTab({
   const t = sdk.ui.translate;
   const canOpen = sdk.commands.available('workspace.openFile');
   const {
-    failure,
-    copy,
+    failure, canRevert, failedArtifacts, retryArtifacts,
+    scope, copy, copyFile, clipboard, resultMsg, writable,
     changes,
     selectedKey,
     setSelectedKey,
@@ -105,22 +105,30 @@ export function ChangesReviewTab({
     return val !== key ? val : lookupDeliverablesMessage(locale, key, vars);
   };
 
+  const requested = React.useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    setPendingRevert(null);
+    setOpenError(false);
+  }, [sdk,scope,selectedKey,busyKey !== null]);
+
   // Select the requested root before painting. A same-named file in the first
   // folder must never be the temporary action target.
   useLayoutEffect(() => {
     const paramPath = typeof params?.path === 'string' ? params.path : null;
-    if (paramPath) {
+    const request = JSON.stringify([scope,revision,paramPath,params?.folderRoot]);
+    if (paramPath && requested.current !== request && changes.length) {
+      requested.current = request;
       const folderRoot = params?.folderRoot;
-      const match = changes.find(
+      const matches = changes.filter(
         (c) =>
           (!folderRoot || c.folder_root === folderRoot) &&
           (c.path === paramPath || changeKey(c) === paramPath),
       );
-      if (match) {
-        setSelectedKey(changeKey(match));
+      if (matches.length === 1) {
+        setSelectedKey(changeKey(matches[0]));
       }
     }
-  }, [params?.path, params?.folderRoot, revision, changes]);
+  }, [scope,params?.path, params?.folderRoot, revision, changes]);
 
   const activeChange = changes.find((c) => changeKey(c) === selectedKey) ?? changes[0] ?? null;
   const splitRows = useMemo(
@@ -157,6 +165,8 @@ export function ChangesReviewTab({
           {copy[failure]}
         </div>
       )}
+      {!failure && clipboard && <span role={clipboard === 'copy' ? 'alert' : 'status'}>{copy[clipboard]}</span>}
+      {!failure && !clipboard && resultMsg && <span role="status">{resultMsg}</span>}
       {openError && (
         <div role="alert" className="pill err">
           {copy.file}
@@ -211,6 +221,9 @@ export function ChangesReviewTab({
                 {t('rightbar.changes.split')}
               </Button>
             </div>
+            <Button type="button" className="btn ghost sm icon-only"
+              title={tr('deliverables.copyPath')} aria-label={tr('deliverables.copyPath')}
+              onClick={() => void copyFile(activeChange)}><Copy size={13}/></Button>
             {canOpen && (
               <Button
                 type="button"
@@ -221,7 +234,7 @@ export function ChangesReviewTab({
                 <FileCode2 size={13} />
               </Button>
             )}
-            <Button
+            {writable && (canRevert(activeChange) ? <Button
               type="button"
               className="btn ghost sm"
               disabled={busyKey !== null || inspection === 'loading' || failure === 'revert'}
@@ -229,7 +242,7 @@ export function ChangesReviewTab({
             >
               {activeChange.status === 'untracked' ? <Trash2 size={12} /> : <RotateCcw size={12} />}
               {activeChange.status === 'untracked' ? tr('deliverables.deleteNew') : t('rightbar.changes.revert')}
-            </Button>
+            </Button> : <span>{tr('deliverables.versionMissing')}</span>)}
             <Button
               type="button"
               className="btn ghost sm icon-only"
@@ -243,6 +256,9 @@ export function ChangesReviewTab({
         </div>
       )}
 
+      {failedArtifacts && (
+        <Button className="btn sm" onClick={() => void retryArtifacts()}>{tr('deliverables.retryArtifacts')}</Button>
+      )}
       {deliverables.length > 0 && (
         <div className="deliverables-strip">
           <Button
@@ -302,14 +318,14 @@ export function ChangesReviewTab({
                 {inspection === 'ready' ? (
                   <span>{t('rightbar.changes.clean')}</span>
                 ) : inspection === 'unavailable' ? (
-                  <span>{t('rightbar.changes.workspaceRequired')}</span>
+                  <span>{tr('deliverables.localUnavailable')}</span>
                 ) : (
                   <span role="alert">{t('rightbar.changes.failed')}</span>
                 )}
-                <Button className="btn ghost sm" onClick={() => void load()}>
+                {inspection !== 'unavailable' && <Button className="btn ghost sm" onClick={() => void load()}>
                   <RefreshCw size={13} />
                   {t(inspection === 'ready' ? 'common.refresh' : 'rightbar.changes.retry')}
-                </Button>
+                </Button>}
               </>
             )}
           </div>
@@ -333,7 +349,7 @@ export function ChangesReviewTab({
         )}
       </div>
 
-      {pendingRevert && changes.includes(pendingRevert) && (
+      {writable && busyKey === null && inspection === 'ready' && pendingRevert && canRevert(pendingRevert) && changes.includes(pendingRevert) && (
         <RevertDialog file={pendingRevert} busy={busyKey !== null} tr={tr}
           onConfirm={handleConfirmRevert} onCancel={() => setPendingRevert(null)} />
       )}

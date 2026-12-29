@@ -184,3 +184,59 @@ it('only bridges revealPluginFile for views with an active user gesture and boun
   viewFrame.close();
   slotFrame.close();
 });
+
+it('routes current and legacy workflow notices through the authenticated workflow slot only', () => {
+  const allowed = {surface:'slot',pluginId:'agistack.workflows',slot:'orchestration.workflows',name:'WorkflowPanel'} as const;
+  for (const candidate of [
+    allowed,
+    {...allowed,surface:'views' as const},
+    {...allowed,name:'OtherPanel'},
+    {...allowed,slot:'header.actions'},
+    {...allowed,pluginId:'unrelated'},
+  ]) {
+    const {pluginId,...binding} = candidate;
+    const owner = candidate === allowed;
+    const open = vi.fn(), navigate = vi.fn(), publishNotice = vi.fn();
+    const port = { close:vi.fn() } as unknown as MessagePort;
+    const lifecycle = new AbortController();
+    const sdk = {pluginId,ui:{navigate,publishNotice}} as unknown as PluginUiSdk;
+    connectFrame({...binding,sdk,props:()=>({open}),send:vi.fn(),width:vi.fn(),fail:vi.fn()},port,lifecycle.signal);
+    const send = (method:string, value:unknown) =>
+      port.onmessage!(new MessageEvent('message',{data:{method,args:[value]}}));
+    const legacy = 'agistack.orchestration:schedules';
+    send('publish',{id:'alert',title:'Check run',viewId:legacy});
+    expect(publishNotice).toHaveBeenCalledWith(expect.objectContaining({viewId:owner ? 'host:workflows' : legacy}));
+    send('navigate',legacy);
+    send('navigate','host:workflows');
+    send('navigate','host:plugins');
+    send('navigate','agistack.orchestration:other');
+    expect(open).toHaveBeenCalledTimes(owner ? 2 : 0);
+    expect(navigate).not.toHaveBeenCalled();
+    lifecycle.abort();
+  }
+});
+
+it.each([
+  ['agistack.skills-rules','workspace.resources'],
+  ['agistack.browser','rightbar.tab.body'],
+])('requires a gesture and the current settings callback for %s', (pluginId,slot)=>{
+  const lifecycle = new AbortController();
+  const port = {close:vi.fn()} as unknown as MessagePort;
+  let active = false;
+  const open = vi.fn();
+  let props: {open?: () => void} = {open};
+  connectFrame({
+    surface:'slot',slot,name:'status',props:()=>props,gesture:()=>active,
+    send:vi.fn(),width:vi.fn(),fail:vi.fn(),sdk:{pluginId,ui:{}} as PluginUiSdk,
+  },port,lifecycle.signal);
+  const request=()=>port.onmessage!(new MessageEvent('message',{data:{method:'open',args:[]}}));
+  request();
+  expect(open).not.toHaveBeenCalled();
+  active=true;
+  request();
+  expect(open).toHaveBeenCalledTimes(1);
+  props={};
+  request();
+  expect(open).toHaveBeenCalledTimes(1);
+  lifecycle.abort();
+});

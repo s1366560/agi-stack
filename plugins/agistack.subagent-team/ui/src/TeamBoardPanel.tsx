@@ -5,6 +5,8 @@ import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { TeamTaskDto } from '@agistack/plugin-contracts/generated/TeamTaskDto';
 import { translateTeam } from './locale';
 import type { TeamI18nKey } from './locale';
+import { AssignmentDraft } from './AssignmentDraft';
+import { teamAccess } from './access';
 import { TeamControls } from './TeamControls';
 import { boardTasks } from './taskState';
 import { failureMessage, useTeamStatus } from './TeamProvider';
@@ -41,6 +43,18 @@ export function TeamBoardPanel({
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const tasks = useMemo(() => boardTasks(rawTasks), [rawTasks]);
 
+  const byId = useMemo(() => new Map(tasks.map(task => [task.id, task])), [tasks]);
+  function dependency(id: string) {
+    const task = byId.get(id);
+    if (!task) return '#' + id;
+    const owner = task.owner_name || task.owner_id || tr('team.unassigned');
+    return task.subject + ' (' + owner + ')';
+  }
+  function related(id: string, label: string) {
+    return byId.has(id)
+      ? <button type="button" className="btn sm ghost" key={id} onClick={() => setSelectedTaskId(id)}>{label}</button>
+      : <span key={id}>{label}</span>;
+  }
   const selectedTask = useMemo(
     () => (selectedTaskId ? (tasks.find((item) => item.id === selectedTaskId) ?? null) : null),
     [selectedTaskId, tasks],
@@ -165,16 +179,17 @@ export function TeamBoardPanel({
               <span style={{ color: 'var(--text-secondary)' }}>
                 {tr('team.upstream')}:{' '}
                 {selectedTask.blocked_by.length > 0
-                  ? selectedTask.blocked_by.join(', ')
+                  ? selectedTask.blocked_by.map(id => related(id, dependency(id)))
                   : tr('team.noDependencies')}
               </span>
               <span style={{ color: 'var(--text-secondary)' }}>
                 {tr('team.downstream')}:{' '}
                 {downstreamDependents.length > 0
-                  ? downstreamDependents.map((d) => `#${d.id} ${d.subject}`).join(', ')
+                  ? downstreamDependents.map(d => related(d.id, '#' + d.id + ' ' + d.subject))
                   : tr('team.noDependencies')}
               </span>
             </div>
+            {controls?.sdk.ui?.SessionRecords && <controls.sdk.ui.SessionRecords sessionId={controls.sid} />}
             {controls && <TeamControls
               key={JSON.stringify([selectedTask.id, selectedTask.revision, selectedTask.owner_id])}
               sdk={controls.sdk} sid={controls.sid} task={selectedTask} zh={isZh} />}
@@ -223,6 +238,11 @@ export function TeamBoardPanel({
                       {col.key === 'in_progress' && <span className="status-dot warn" />}
                     </div>
 
+                    <span style={{ color:'var(--text-secondary)',fontSize:12 }}>
+                      {task.owner_name || task.owner_id
+                        ? tr('team.assigned', {name:task.owner_name || task.owner_id!})
+                        : tr('team.unassigned')}
+                    </span>
                     {task.description && (
                       <div style={{ color: 'var(--text-secondary)', fontSize: 12 }}>
                         {task.description}
@@ -232,7 +252,7 @@ export function TeamBoardPanel({
                     {task.status === 'blocked' && task.blocked_by.length > 0 && (
                       <div className="dag-blocked-callout">
                         <GitBranch size={12} style={{ flexShrink: 0 }} />
-                        <span>{tr('team.blockedBy', { deps: task.blocked_by.join(', ') })}</span>
+                        <span>{tr('team.blockedBy', { deps: task.blocked_by.map(dependency).join(isZh ? '、' : ', ') })}</span>
                       </div>
                     )}
 
@@ -243,37 +263,11 @@ export function TeamBoardPanel({
                       </div>
                     )}
 
-                    <div
-                      className="mono"
-                      style={{
-                        color: 'var(--text-muted)',
-                        fontSize: 11,
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: 6,
-                        paddingTop: 4,
-                        borderTop: '1px solid var(--border-subtle)',
-                      }}
-                    >
-                      <span>
-                        #{task.id} · rev {task.revision}
-                      </span>
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                        {task.owner_name && (
-                          <span style={{ color: 'var(--text-secondary)' }}>{task.owner_name}</span>
-                        )}
-                        <button
-                          type="button"
-                          className="btn sm ghost"
-                          onClick={() =>
-                            setSelectedTaskId((prev) => (prev === task.id ? null : task.id))
-                          }
-                        >
-                          {tr('team.inspect')}
-                        </button>
-                      </span>
-                    </div>
+                    <button type="button" className="btn sm ghost" style={{alignSelf:'flex-start'}}
+                      aria-expanded={selectedTaskId === task.id}
+                      onClick={() => setSelectedTaskId(prev => prev === task.id ? null : task.id)}>
+                      {tr(selectedTaskId === task.id ? 'team.closeDetail' : 'team.inspect')}
+                    </button>
                   </article>
                 ))
               )}
@@ -287,13 +281,17 @@ export function TeamBoardPanel({
 
 export function TeamBoardView({ sdk }: { sdk: PluginUiSdk }) {
   const { projections, sessionId, locale } = usePluginScope(sdk);
-  const tasks = projections.team_tasks;
+  const tasks = sessionId ? projections.team_tasks : undefined;
   const state = useTeamStatus(sessionId);
   const blocked = !!state?.blocked;
   const zh = locale.startsWith('zh');
   const tr = (key: TeamI18nKey) => translateTeam(key, locale);
+  if (!teamAccess(sdk,'read')) return <p role="status">{tr('team.denied')}</p>;
   return (
     <div className="panel-stack">
+      {!sessionId && <p role="status">{tr('team.noSession')}</p>}
+      {sessionId && teamAccess(sdk,'write') &&
+        <AssignmentDraft key={sessionId} sdk={sdk} sid={sessionId} locale={locale} />}
       {state && (state.failures > 0 || state.unavailable) && (
         <div className="dag-toolbar">
           <span role="status">

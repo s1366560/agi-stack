@@ -205,6 +205,7 @@ impl Providers {
             .ok()
             .and_then(|v| serde_json::from_value(v).ok());
         BotCapabilities {
+            batch_model_patch: Some(true),
             system_folders: catalog["system_folders"].as_bool(),
             endpoints,
             models,

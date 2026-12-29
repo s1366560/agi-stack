@@ -258,6 +258,20 @@ button.ws-folder-count-pill:hover {
   color: var(--danger-text);
 }
 
+.file-tree-unmount {
+  display: flex;
+  flex-wrap: wrap;
+  padding: 6px;
+  font-size: 12px;
+  gap: 6px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.file-tree-unmount > div {
+  flex-basis: 100%;
+}
+
 .terminal-folder-select {
   max-width: 136px;
 }

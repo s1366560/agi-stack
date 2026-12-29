@@ -169,6 +169,91 @@ fn independent_project_reproducible_pack_and_public_key_verification() {
 }
 
 #[test]
+fn publish_preflight_rejects_unsafe_targets_and_keeps_existing_artifacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    run(root, &["init", "acme.probe", "--template", "declarative"]);
+    run(root, &["keygen", "--out", "pub.key"]);
+    let check = |opts: &[&str]| {
+        let mut args = vec!["publish", "acme.probe", "--key", "pub.key", "--dry-run"];
+        args.extend(opts);
+        let result = invoke(root, &args);
+        let diagnostic = String::from_utf8_lossy(&result.stderr).into_owned();
+        assert!(!result.status.success());
+        assert!(!diagnostic.contains("private-fixture"));
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("private-fixture"));
+        diagnostic
+    };
+    assert!(check(&[])
+        .lines()
+        .any(|line| line.starts_with("Example: agistack-host plugin publish")));
+    check(&[
+        "--target",
+        "oci://user:private-fixture@registry.example/acme",
+    ]);
+    check(&["--target", "dir://"]);
+    check(&["--target", "dir://site?token=private-fixture"]);
+    check(&[
+        "--target",
+        "dir://site",
+        "--index-out",
+        "index.json",
+        "--base-url",
+        "https://market.example/?token=private-fixture",
+    ]);
+    check(&[
+        "--target",
+        "dir://site",
+        "--index-out",
+        "./pub.key",
+        "--base-url",
+        "https://market.example/",
+    ]);
+    check(&[
+        "--target",
+        "oci://registry.example/acme",
+        "--index-out",
+        "index.json",
+    ]);
+    assert!(check(&["--target", "dir://site", "--index-out", "index.json"]).contains("--base-url"));
+    assert!(!root.join("site").exists() && !root.join("index.json").exists());
+    let args = [
+        "publish",
+        "acme.probe",
+        "--key",
+        "pub.key",
+        "--target",
+        "dir://site",
+        "--dry-run",
+    ];
+    let dry = invoke(root, &args);
+    assert!(dry.status.success());
+    assert!(String::from_utf8_lossy(&dry.stdout).contains("Dry-run publish acme.probe@"));
+    assert!(String::from_utf8_lossy(&dry.stderr).contains("Nothing was published"));
+    let mut with_index = args.to_vec();
+    with_index.extend([
+        "--index-out",
+        "index.json",
+        "--base-url",
+        "https://market.example/",
+        "--sign-index",
+    ]);
+    assert!(invoke(root, &with_index).status.success());
+    assert!(!root.join("index.json").exists() && !root.join("index.json.sig").exists());
+    assert!(!root.join("site").exists());
+    run(root, &["pack", "acme.probe", "--out-dir", "site"]);
+    let file = fs::read_dir(root.join("site"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let before = fs::read(&file).unwrap();
+    assert!(check(&["--target", "dir://site"]).contains("existing"));
+    assert_eq!(fs::read(&file).unwrap(), before);
+}
+
+#[test]
 fn publish_to_directory_and_verify_signed_index() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

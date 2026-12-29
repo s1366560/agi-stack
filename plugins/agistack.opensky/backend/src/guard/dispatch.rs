@@ -111,6 +111,27 @@ fn save_media_frame(
     }))
 }
 
+async fn verify_dispatch_target(
+    state: &OpenskyState,
+    principal: &PrincipalContext,
+    target: &DispatchTarget<'_>,
+) -> Result<(), GuardError> {
+    let current =
+        super::display::current_display(state.host(), principal, target.effective_display_id)
+            .await?;
+    if state.cancel_epoch() != target.start_cancel_epoch {
+        return Err(GuardError::Aborted(
+            "aborted_by_stop: execution halted before dispatch".into(),
+        ));
+    }
+    if &current != target.display {
+        return Err(GuardError::Drift(
+            "display_changed: target screen changed during approval".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn dispatch_single_action(
     state: &OpenskyState,
     principal: &PrincipalContext,
@@ -120,6 +141,13 @@ pub(super) async fn dispatch_single_action(
     exposed_controls: &mut Option<Vec<SanitizedControlView>>,
 ) -> Result<Value, GuardError> {
     let host = state.host();
+    // Clicks also wait for an optional overlay. Recheck immediately afterwards.
+    if !matches!(
+        step.action.as_str(),
+        "click" | "double_click" | "right_click" | "middle_click" | "scroll" | "wait"
+    ) {
+        verify_dispatch_target(state, principal, target).await?;
+    }
     match step.action.as_str() {
         "click" | "double_click" | "right_click" | "middle_click" => {
             if target.show_overlay_marks {
@@ -138,6 +166,7 @@ pub(super) async fn dispatch_single_action(
                     )
                     .await;
             }
+            verify_dispatch_target(state, principal, target).await?;
             let (button, clicks) = match step.action.as_str() {
                 "double_click" => (DesktopMouseButton::Left, 2),
                 "right_click" => (DesktopMouseButton::Right, 1),
@@ -362,6 +391,7 @@ async fn dispatch_scroll(
     )
     .await
     .ok();
+    verify_dispatch_target(state, principal, target).await?;
     let resp = host
         .desktop_input_call(
             principal,

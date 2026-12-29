@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { usePluginScope } from './context';
 import type { AutomationReceipt } from '@agistack/plugin-contracts/generated/AutomationReceipt';
 import type { AutomationRequest } from '@agistack/plugin-contracts/generated/AutomationRequest';
 import type { PluginUiSdk } from './types';
@@ -19,6 +20,7 @@ export function AutomationControls({ sdk, target, zh, onChange }: {
   zh: boolean;
   onChange?: () => void;
 }) {
+  const { capabilityGeneration } = usePluginScope(sdk);
   const [current, setCurrent] = useState<AutomationReceipt>();
   const [writing, setWriting] = useState<'pause' | 'resume'>();
   const [issue, setIssue] = useState<'denied' | 'unknown' | 'changed'>();
@@ -69,7 +71,8 @@ export function AutomationControls({ sdk, target, zh, onChange }: {
     }
   }, [sdk]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    observed.current = null;
     latest.current = undefined;
     expected.current = undefined;
     busy.current = false;
@@ -91,10 +94,11 @@ export function AutomationControls({ sdk, target, zh, onChange }: {
       window.removeEventListener('focus', visible);
       document.removeEventListener('visibilitychange', visible);
     };
-  }, [read]);
+  }, [read, capabilityGeneration]);
 
   async function change() {
-    if (!current?.can_control || busy.current || current.status === 'pausing') return;
+    if (!current?.can_control || busy.current || current.status === 'pausing' || issue ||
+        current !== latest.current || sdk.scope.getSnapshot().capabilityGeneration !== capabilityGeneration) return;
     const token = ++serial.current;
     const request: AutomationRequest = {
       target_id: current.target_id, expected_revision: current.revision,
@@ -149,8 +153,10 @@ export function AutomationControls({ sdk, target, zh, onChange }: {
   const paused = current?.status === 'paused';
   const pausing = writing === 'pause' || current?.status === 'pausing';
   const retry = current?.status === 'unconfirmed';
-  const label = paused ? t('恢复自动控制', 'Resume automation') :
-    retry ? t('重新核实暂停', 'Check pause again') :
+  const label = paused && current.blocked_by_other
+    ? computer ? t('仅解除整机暂停', 'Release the whole-computer pause') : t('仅解除此浏览器暂停', 'Release this browser pause')
+    : paused ? t('恢复自动控制', 'Resume automation') :
+    retry ? t('重试暂停', 'Retry pause') :
     current?.manual ? t('立即接管', 'Take over now') : t('暂停自动操作', 'Pause automation');
   const other = current?.blocked_by_other && (computer
     ? t('电脑自动输入仍受浏览器接管限制，请在浏览器面板核对状态。', 'Browser takeover still restricts computer input. Check the browser panel.')
@@ -159,11 +165,18 @@ export function AutomationControls({ sdk, target, zh, onChange }: {
     issue === 'changed' ? t('控制目标已变更，请核对当前状态。', 'The target changed. Check its current status.') :
     paused && !current.can_control ? t('已由另一位用户暂停，只有发起人可以恢复。', 'Another user paused automation. Only they can resume it.') :
     retry && !current?.can_control ? t('暂停状态未确认，请设备管理者检查控制记录。', 'Pause unconfirmed. Ask the device owner to check the control record.') :
+    current && !current.can_control ? t('只读。你无权更改这台设备的自动控制。','Read only. You cannot change automation on this device.') :
     issue || retry ? t('尚未确认自动操作已停止，暂勿手动输入。', 'Pause unconfirmed. Wait before entering anything manually.') : null;
   const progress = writing === 'resume' ? t('正在恢复自动控制…','Resuming automation…') :
     pausing ? t('正在停止自动操作…','Stopping automation…') : null;
-  if (!current && !warning && !progress) return null;
+  if (!current && !warning && !progress) return <small role="status">{t('正在核对控制状态…','Checking automation…')}</small>;
+  const name = computer ? t('整台电脑', 'Whole computer') : t('浏览器', 'Browser');
+  // The target is an opaque device identifier, independent of the selected conversation.
+  const id = current?.target_id;
+  const suffix = id && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)
+    ? id.slice(-8) : id?.match(/^(?:browser|device)-([a-z0-9]{1,12})$/i)?.[1];
   return <section style={{display:'grid', gap:8, fontSize:13}}>
+    <strong data-testid={target+'-automation-target'}>{suffix ? name + ' · ' + suffix : name}</strong>
     <div>{computer
       ? t('暂停本机所有会话的电脑和浏览器操作，释放键鼠。', 'Pause computer and browser automation across sessions on this device and release held inputs.')
       : t('暂停此浏览器所有窗口和标签页的自动操作。', 'Pause automation in every window and tab of this browser.')}</div>
@@ -176,7 +189,7 @@ export function AutomationControls({ sdk, target, zh, onChange }: {
       current && !other && <div role="status">{t('已启用自动控制。','Automation enabled.')}</div>}
     {other && <div role="status">{other}</div>}
     <div style={{display:'flex',gap:8}}>
-      {current?.can_control && (computer || !other || paused || retry) && <button type="button" className={'btn sm ' + (paused ? 'primary' : 'danger')}
+      {current?.can_control && !issue && (computer || !other || paused || retry) && <button type="button" className={'btn sm ' + (paused ? 'primary' : 'danger')}
         data-testid={target + (paused ? '-resume-btn' : '-stop-takeover-btn')}
         disabled={!!writing || pausing} onClick={() => void change()}>{label}</button>}
       {issue && issue !== 'denied' && <button type="button" className="btn sm" disabled={!!writing}

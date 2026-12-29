@@ -6,7 +6,10 @@ import type { BotMaterial } from '@agistack/bot-contracts/generated/BotMaterial'
 import type { BotRun } from '@agistack/bot-contracts/generated/BotRun';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 
-export function useBotPage<T extends BotMaterial | BotEnvelope | BotRun>(sdk: PluginUiSdk, path: string, generation = 0) {
+export function useBotPage<T extends BotMaterial | BotEnvelope | BotRun>(sdk: PluginUiSdk, path: string, generation = 0,
+  fetchPage?: (before: number | undefined, signal: AbortSignal) => Promise<T[]>) {
+  const loader = useRef(fetchPage);
+  loader.current = fetchPage;
   const [entries, setEntries] = useState<T[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -23,7 +26,8 @@ export function useBotPage<T extends BotMaterial | BotEnvelope | BotRun>(sdk: Pl
     setBusy(true);
     try {
       const url = cursor == null ? path : path + '&before=' + cursor;
-      const page = await http.current.fetch<T[]>(url, { signal: controller.signal, cache:'no-store' });
+      const page = await (loader.current?.(cursor, controller.signal)
+        ?? http.current.fetch<T[]>(url, { signal: controller.signal, cache: 'no-store' }));
       if (controller.signal.aborted) return;
       setEntries(prev => [...prev, ...page]);
       setBefore(page.length === 20 ? page.at(-1)?.seq : undefined);

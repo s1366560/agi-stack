@@ -1,6 +1,7 @@
 // Signed plugins running against the built Web and Electron clients.
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -145,20 +146,42 @@ async function installPanels(page, api, packages) {
   await page.getByTestId('nav-view-agistack.agent-runtime:chat').click();
   await chat(page).getByTestId('composer-plus-btn').waitFor();
   assert.equal(await panels.count(), 0);
+  const launcher = chat(page).locator('button[title*="Ctrl+K"]');
+  await launcher.focus();
+  await launcher.press('Enter');
+  const palette = page.getByTestId('command-palette');
+  const search = palette.getByRole('combobox');
+  await search.waitFor();
+  assert.equal(await palette.getByText(/right sidebar|bottom panel/i).count(), 0);
+  for (const alias of ['智能体对话', 'Open Agent Chat']) {
+    await search.fill(alias);
+    const option = palette.getByRole('option');
+    await option.waitFor();
+    assert.equal(await option.count(), 1);
+    assert.match(await option.innerText(), /Agent Chat/);
+  }
+  await search.press('Escape');
+  await palette.waitFor({ state: 'detached' });
+  await waitUntil(() => launcher.evaluate(el => el.ownerDocument.activeElement === el),
+    { label: 'return keyboard focus to the original guest' });
   await nav.getByRole('searchbox', { name: /search sessions/i }).waitFor();
   await checkMenu();
   await install(api, packages.layout);
-  await panels.click();
-  await guide.waitFor();
-  assert.equal(await guide.locator('button[data-testid^="rightbar-guide-"]').count(), 0);
+  await page.locator(guestSelector(layout)).first().waitFor({ state: 'attached' });
+  assert.equal(await panels.count(), 0);
+  assert.equal(await bottom.count(), 0);
   await install(api, packages.plan);
+  await panels.waitFor();
+  assert.equal(await sidebar.count(), 0);
+  await panels.click();
   await guide.getByTestId('rightbar-guide-plan').waitFor();
   assert.equal(await bottom.count(), 0);
   await install(api, packages.changes);
   await guide.getByTestId('rightbar-guide-changes').click();
   const changes = guest(page,'agistack.deliverables','rightbar.tab.body').getByTestId('rightbar-changes-tab');
   await changes.waitFor();
-  await changes.getByText(/workspace plugin/i).waitFor();
+  await changes.getByText(/environment cannot show local file changes/i).waitFor();
+  assert.equal(await changes.getByRole('button', { name: /^retry$/i }).count(), 0);
   assert.equal(await guide.getByTestId('rightbar-guide-files').count(), 0);
   await install(api, packages.workspace);
   await bottom.waitFor();
@@ -399,8 +422,20 @@ async function exercise(page, api, archives, app) {
     await floating.getByTestId('rightbar-dock-bottom').click();
     await checkShell(page, workspacePanel(page,'terminal'), 'echo result=$((a * 33))', 'result=957');
     await screenshot('terminal');
+    const tty = workspacePanel(page,'terminal');
+    await tty.getByTestId('terminal-actions').click();
+    await tty.getByTestId('terminal-terminate').click();
+    const keep = tty.getByTestId('terminal-cancel-end');
+    await keep.waitFor();
+    assert.ok(await keep.evaluate(el => el === el.ownerDocument.activeElement));
+    await keep.click();
+    await tty.getByTestId('terminal-confirm-end').waitFor({state:'detached'});
+    // Cancellation must leave this same live process with its shell variables.
+    await checkShell(page, tty, 'echo result=$((a * 34))', 'result=986');
+    await workspacePanel(page,'terminal').getByTestId('terminal-actions').click();
     await workspacePanel(page,'terminal').getByTestId('terminal-terminate').click();
-    await workspacePanel(page,'terminal').getByTestId('terminal-terminate').waitFor({ state: 'detached' });
+    await workspacePanel(page,'terminal').getByTestId('terminal-confirm-end').click();
+    await workspacePanel(page,'terminal').getByTestId('terminal-actions').waitFor({ state: 'detached' });
   } else {
     const viewport = page.viewportSize();
     await page.setViewportSize({ width: 390, height: 780 });
@@ -541,4 +576,62 @@ test('signed workspace panels accept live contributions and release them on disa
       await panel.getByRole('button', { name: 'Show Plan' }).waitFor();
     } finally { await restarted.close(); }
   });
+});
+
+test('signed changes page and panel keep selection and reject a stale delete', { timeout: 240000 }, async t => {
+  const kit = signedPackages();
+  t.after(kit.cleanup);
+  const cwd = kit.options.workspaceDir;
+  execFileSync('git', ['init','--quiet'], {cwd});
+  writeFileSync(join(cwd,'a.txt'), 'first\n');
+  writeFileSync(join(cwd,'b.txt'), 'second\n');
+  const host = await startHost({...kit.options,extraArgs:['--web-dist',webDist]});
+  try {
+    await kit.install(host,['llm-router','agent-runtime','dev-workspace','deliverables','rightbar']);
+    await host.createSession({session_id:session,title:'Review'});
+    const browser = await chromium.launch({headless:true,...(process.env.CHROME_BIN ?
+      {executablePath:process.env.CHROME_BIN} : {channel:'chrome'})});
+    try {
+      const page = await browser.newPage({locale:'en-US',viewport:{width:1660,height:1080}});
+      page.setDefaultTimeout(15000);
+      const origin = new URL(host.url).origin;
+      let writes = 0;
+      await page.route('**/*',route=>{
+        const request = route.request();
+        const url = new URL(request.url());
+        if (url.origin !== origin) return route.abort();
+        if (url.pathname.endsWith('/agistack.deliverables/revert') && request.method() === 'POST') writes++;
+        return route.continue({headers:{...request.headers(),...host.authHeaders()}});
+      });
+      await page.goto(host.url);
+      const chatNav = page.getByTestId('nav-view-agistack.agent-runtime:chat');
+      const reviewNav = page.getByTestId('nav-view-agistack.deliverables:changes');
+      await chatNav.click();
+      await sessionList(page).getByTestId('session-item-'+session).locator('.ws-session-main').click();
+      await chat(page).locator('[data-session-id="'+session+'"]').first().waitFor();
+      const sidebar = layoutFrame(page).getByTestId('right-sidebar-host');
+      if (!await sidebar.isVisible()) await chat(page).getByTestId('toggle-rightbar-btn').click();
+      await sidebar.getByTestId('rightbar-guide-changes').click();
+      const panel = guest(page,'agistack.deliverables','rightbar.tab.body').getByTestId('rightbar-changes-tab');
+      const view = page.frameLocator('iframe[data-plugin-frame="agistack.deliverables"]:not([data-slot])');
+      await panel.getByRole('combobox').selectOption({index:1});
+      await panel.locator('select[title="b.txt"]').waitFor();
+      await reviewNav.click();
+      await view.locator('.diff-file-item.selected').getByText('b.txt',{exact:false}).waitFor();
+      await view.locator('.diff-file-select').filter({hasText:'a.txt'}).click();
+      await chatNav.click();
+      await panel.locator('select[title="a.txt"]').waitFor();
+      await panel.getByRole('button',{name:'Delete new file'}).click();
+      const confirm = panel.getByRole('button',{name:'Permanently delete new file'});
+      await confirm.waitFor();
+      writeFileSync(join(cwd,'a.txt'),'independent change\n');
+      await confirm.click();
+      await panel.getByText(/workspace or file changed/i).waitFor();
+      assert.equal(writes,1);
+      assert.equal(readFileSync(join(cwd,'a.txt'),'utf8'),'independent change\n');
+      await reviewNav.click();
+      await view.getByText(/workspace or file changed/i).waitFor();
+      assert.equal(writes,1);
+    } finally { await browser.close(); }
+  } finally { await host.stop(); }
 });

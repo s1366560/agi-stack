@@ -146,6 +146,10 @@ export function PluginInstalledTab({
   const action = pendingAction?.kind ?? 'disable';
   const target = pending ? targetName(pending) : '';
   const count = pending?.dependents.length ?? 0;
+  const affectsTerminals = pending && plugins.some(plugin =>
+    plugin.enabled && plugin.provides.includes('capability:terminals') &&
+    (plugin.id === pending.id || (action === 'cascade' && pending.dependents.includes(plugin.id)))
+  );
   const confirmLabel = action === 'cascade' ? t('plugin.installedTab.cascadeDisable', {count})
     : t(action === 'disable' ? 'plugin.disable' : 'plugin.installedTab.uninstall');
   const runConfirmed = () => {
@@ -469,7 +473,10 @@ export function PluginInstalledTab({
         open={!!pending}
         tone="danger"
         title={t(`plugin.confirm.${action}Title`, { name: target })}
-        description={pending && t(`plugin.confirm.${action}Desc`, {id: pending.id, count, deps: pending.dependents.join(', ')})}
+        description={pending && [
+          t(`plugin.confirm.${action}Desc`, {id: pending.id, count, deps: pending.dependents.join(', ')}),
+          affectsTerminals && t('plugin.confirm.terminalImpact'),
+        ].filter(Boolean).join(' ')}
         confirmLabel={confirmLabel}
         confirmAriaLabel={confirmLabel + ' · ' + target}
         cancelLabel={t('common.cancel')}

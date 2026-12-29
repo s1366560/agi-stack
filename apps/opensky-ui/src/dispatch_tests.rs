@@ -348,3 +348,115 @@ async fn event_waker_notifies_immediately_on_surface_and_tray_events() {
         .await
         .expect("tray action must wake Notify immediately");
 }
+
+#[test]
+fn consent_review_uses_the_rendered_summary_and_real_scroll_deltas() {
+    let start = Instant::now();
+    let ready = start + Duration::from_millis(450);
+    let mut state = UiState::from_bootstrap(&bootstrap_enabled(true));
+    let mut ctx = RenderContext::new();
+    let mut surface = FakeBackend::new();
+    let mut tray = FakeTrayBackend::new();
+    let mut hits = ActiveHitMaps::default();
+    let mut outbound = Vec::new();
+    for (id, summary) in [
+        ("short", "Open a new tab".to_owned()),
+        (
+            "wrapped",
+            "A detailed description of the action. ".repeat(24),
+        ),
+        ("lines", "检查当前窗口\n".repeat(16)),
+    ] {
+        state.apply_host_message(
+            HostToUiMessage::ConsentPromptOpen {
+                request_id: id.into(),
+                generation: 1,
+                title: "Review".into(),
+                summary,
+                action_kind: "click".into(),
+                preview_png_base64: None,
+                // A sender cannot predict how this screen wraps the text.
+                requires_scroll: id != "lines",
+                timeout_ms: 15_000,
+            },
+            start,
+        );
+        sync_dirty_surfaces(
+            &mut state,
+            &mut ctx,
+            &mut surface,
+            &mut tray,
+            &mut hits,
+            start,
+        );
+        assert!(!state.approval.as_ref().unwrap().can_approve(start));
+        // An event arriving before the first enabled frame must never approve
+        // the next request using a hit map from the previous frame.
+        handle_surface_event(
+            SurfaceEvent::ApprovalHotkeyApprove,
+            &mut state,
+            &hits,
+            ready,
+            &mut outbound,
+        );
+        assert!(outbound.is_empty());
+        if id != "short" {
+            handle_surface_event(
+                SurfaceEvent::ApprovalScroll { delta_y: 12.0 },
+                &mut state,
+                &hits,
+                ready,
+                &mut outbound,
+            );
+            sync_dirty_surfaces(
+                &mut state,
+                &mut ctx,
+                &mut surface,
+                &mut tray,
+                &mut hits,
+                ready,
+            );
+            handle_surface_event(
+                SurfaceEvent::ApprovalHotkeyApprove,
+                &mut state,
+                &hits,
+                ready,
+                &mut outbound,
+            );
+            assert!(outbound.is_empty());
+            handle_surface_event(
+                SurfaceEvent::ApprovalScroll { delta_y: 10000.0 },
+                &mut state,
+                &hits,
+                ready,
+                &mut outbound,
+            );
+            // Wheel input alone cannot attest that the final line was shown.
+            assert!(!state.approval.as_ref().unwrap().can_approve(ready));
+        }
+        state.advance_timers(ready);
+        sync_dirty_surfaces(
+            &mut state,
+            &mut ctx,
+            &mut surface,
+            &mut tray,
+            &mut hits,
+            ready,
+        );
+        assert!(surface.last_approval.unwrap().1, "{id}");
+        assert!(state.approval.as_ref().unwrap().scroll_offset < 10000.0);
+        assert!(outbound.is_empty());
+        handle_surface_event(
+            SurfaceEvent::ApprovalHotkeyApprove,
+            &mut state,
+            &hits,
+            ready,
+            &mut outbound,
+        );
+        assert!(
+            matches!(outbound.pop(), Some(UiToHostMessage::ConsentVerdict {
+            request_id, approved: true, scroll_reached_bottom: true, ..
+        }) if request_id == id)
+        );
+    }
+}

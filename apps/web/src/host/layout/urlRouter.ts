@@ -4,8 +4,17 @@ import { NAV_GROUP_META, resolveNavGroup, type NavGroupId } from '@/host/layout/
 import type { PluginNavigation } from '@/components/PluginsPanel';
 import type { UiAssemblyViewDto } from '@/generated/UiAssemblyViewDto';
 
+const schedulesView = 'agistack.orchestration:schedules';
+export type ScheduleTab = 'jobs' | 'goals';
+
+export function splitScheduleTarget(target?: string): {canvas?: string; scheduleTab?: ScheduleTab} {
+  if (target === schedulesView + '/goals') return {canvas:schedulesView,scheduleTab:'goals'};
+  if (target === schedulesView + '/jobs') return {canvas:schedulesView,scheduleTab:'jobs'};
+  return {canvas:target};
+}
+
 export type HostParsedRoute =
-  | { kind: 'view'; group: NavGroupId; tab?: string; sessionId?: string }
+  | { kind: 'view'; group: NavGroupId; tab?: string; sessionId?: string; scheduleTab?: ScheduleTab }
   | { kind: 'plugins'; tab?: PluginNavigation['tab'] }
   | { kind: 'settings'; category: string; viewId?: string };
 
@@ -37,6 +46,11 @@ export function parseHostRoute(raw: string): HostParsedRoute | null {
   if (head === 'chat') {
     return { kind: 'view', group: 'work', tab: 'chat', sessionId: second || undefined };
   }
+  if (head === 'automations' && second === 'schedules' && segments.length > 2) {
+    const scheduleTab = segments[2];
+    if (segments.length !== 3 || (scheduleTab !== 'goals' && scheduleTab !== 'jobs')) return null;
+    return { kind:'view', group:head, tab:second, scheduleTab };
+  }
   if (head === 'automations' || head === 'environment' || head === 'insights') {
     return { kind: 'view', group: head, tab: second || undefined };
   }
@@ -63,22 +77,32 @@ export function readCurrentLocationRoute(): HostParsedRoute | null {
 export function resolveRouteToViewId(
   route: Extract<HostParsedRoute, { kind: 'view' }>,
   canvasViews: readonly UiAssemblyViewDto[],
+  workflows = false,
 ): string | undefined {
   const groupViews = canvasViews.filter((view) => resolveNavGroup(view) === route.group);
+  if (route.scheduleTab) {
+    return groupViews.some(view=>view.full_view_id === schedulesView)
+      ? schedulesView + '/' + route.scheduleTab : undefined;
+  }
+  if (route.group === 'automations' && route.tab &&
+      ['workflows', 'agistack.workflows', 'agistack.workflows:workflows', 'host:workflows'].includes(route.tab)) {
+    return workflows ? 'host:workflows' : undefined;
+  }
   if (route.tab) {
-    const exact = canvasViews.find(
+    const exact = groupViews.find(
       (view) =>
         view.full_view_id === route.tab ||
         view.view.id === route.tab ||
         view.plugin_id === route.tab,
     );
-    if (exact) return exact.full_view_id;
+    return exact?.full_view_id;
   }
-  return groupViews[0]?.full_view_id;
+  return groupViews[0]?.full_view_id ?? (route.group === 'automations' && workflows ? 'host:workflows' : undefined);
 }
 
 export interface HostRouteFormatInput {
   activeViewId: string;
+  scheduleTab?: ScheduleTab;
   activePluginView?: UiAssemblyViewDto;
   activeSessionId?: string | null;
   pluginTab: PluginNavigation['tab'];
@@ -89,6 +113,7 @@ export interface HostRouteFormatInput {
 
 export function formatHostRoute({
   activeViewId,
+  scheduleTab,
   activePluginView,
   activeSessionId,
   pluginTab,
@@ -102,6 +127,8 @@ export function formatHostRoute({
     const suffix = settingsViewId ? '/' + encodeURIComponent(settingsViewId) : '';
     return `/settings/${encodeURIComponent(settingsCategory || 'general')}${suffix}`;
   }
+  if (activeViewId === schedulesView && scheduleTab) return '/automations/schedules/' + scheduleTab;
+  if (activeViewId === 'host:workflows') return '/automations/workflows';
   if (activeViewId === 'host:plugins') {
     return `/plugins/${encodeURIComponent(pluginTab)}`;
   }

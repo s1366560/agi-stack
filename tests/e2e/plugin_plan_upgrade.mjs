@@ -3,11 +3,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {once} from 'node:events';
-import {randomSecret,waitUntil} from './lib/env.mjs';
+import {waitUntil} from './lib/env.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
 import {signedPackages} from './lib/signed_packages.mjs';
 import {planPackages,newPrompt} from './lib/plan_upgrade.mjs';
-import {pgFixture} from './lib/plan_pg.mjs';
+import {fixtureAdminPassword,pgFixture} from './lib/plan_pg.mjs';
 import {
   findEventsByType, findToolResults, installLocalPluginAndWait, startCloudWithSuperadmin,
 } from './lib/scenario_helpers.mjs';
@@ -25,7 +25,7 @@ async function run(t,storage) {
   const kit=signedPackages();
   const mock=await startMockLlm();
   const options={...kit.options,profile:'cloud',skipDefaultPlugins:true,env:{...kit.options.env,...storage}};
-  const password='Aa!'+randomSecret();
+  const password=fixtureAdminPassword(storage);
   let host, auth;
   t.after(async()=>{await host?.stop();await mock.close();kit.cleanup();});
   async function boot() {

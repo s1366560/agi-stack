@@ -18,7 +18,7 @@ it('keeps session deliverables available without a workspace, then follows works
   const host = { onNotify: vi.fn(), onOpenFile: vi.fn() };
   render(<DeliverablesProvider sdk={sdk}><ChangesReviewTab sdk={sdk} host={host} revision={1}/></DeliverablesProvider>);
   fireEvent.click(await screen.findByText('rightbar.changes.deliverables'));
-  expect(screen.getByText('rightbar.changes.workspaceRequired')).toBeInTheDocument();
+  expect(screen.getByText(/environment cannot show local file changes/i)).toBeInTheDocument();
   expect(screen.queryByText('rightbar.changes.clean')).toBeNull();
   expect(fetch.mock.calls.some(([url]) => url.startsWith('/changes'))).toBe(false);
   expect(screen.getAllByTitle(/Draft|Findings/).map(el => el.textContent)).toEqual(['Findings', 'Draft']);
@@ -32,7 +32,7 @@ it('keeps session deliverables available without a workspace, then follows works
   await act(async () => setScope({ folderCount: 0, workspaceRevision: undefined }));
   expect(screen.queryByText('+line')).toBeNull();
   expect(screen.getByTitle('Findings')).toBeInTheDocument();
-  expect(screen.getByText('rightbar.changes.workspaceRequired')).toBeInTheDocument();
+  expect(screen.getByText(/environment cannot show local file changes/i)).toBeInTheDocument();
 });
 
 it('only reports a clean working tree after a successful inspection and offers retry after failures', async () => {
@@ -55,7 +55,7 @@ it('requires ConfirmDialog approval before reverting a file and renders markdown
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
     if (path.startsWith('/revert') && init?.method === 'POST') return { path: 'src/app.ts', reverted: true };
     if (path.startsWith('/changes')) {
-      return [{ path: 'src/app.ts', status: 'modified', added_lines: 2, removed_lines: 1, diff: '+ok' }];
+      return [{ path: 'src/app.ts', revision: 1, file_version:'v1', status: 'modified', added_lines: 2, removed_lines: 1, diff: '+ok' }];
     }
     return [{ id: 'd1', title: 'Summary', content: '## Report Heading\n\n**All checks passed**', kind: 'markdown', path: null }];
   });
@@ -115,4 +115,73 @@ it('drops the delete confirmation before a capability change can be acknowledged
   await act(async()=>setScope({capabilityGeneration:2}));
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(fetch.mock.calls.some(([p])=>p.startsWith('/revert'))).toBe(false);
+});
+
+it('shows local inspection limits without false file counts or empty report prompts on a failed artifact read', async () => {
+  const fetch = vi.fn()
+    .mockRejectedValueOnce(new Error('session unavailable'))
+    .mockResolvedValueOnce([{ id: 'a', title: 'Report', content: 'Complete', kind: 'text' }]);
+  const {sdk} = createTestUiSdk('agistack.deliverables', {scope: {sessionId:'a'},fetch});
+  render(<DeliverablesProvider sdk={sdk}><ChangesDeliverablesPanel sdk={sdk} /></DeliverablesProvider>);
+  await screen.findByRole('alert');
+  expect(screen.queryByText('0 files')).toBeNull();
+  expect(screen.getByText(/environment cannot show local file changes/i)).toBeInTheDocument();
+  expect(screen.queryByRole('button',{name:'Refresh'})).toBeNull();
+  expect(screen.queryByText(/present_deliverable|Reports and files/)).toBeNull();
+  fireEvent.click(screen.getByRole('button',{name:'Retry deliverables'}));
+  expect(await screen.findByText('Complete')).toBeVisible();
+  expect(fetch.mock.calls.every(([url]) => url.startsWith('/sessions/a/deliverables'))).toBe(true);
+});
+
+it.each(['main', 'sidebar'])('keeps a legacy unversioned diff read-only in %s', async (view) => {
+  const fetch = vi.fn(async () => [{path:'sample', status:'modified', diff:'+before', added_lines:1, removed_lines:0}]);
+  const {sdk} = createTestUiSdk('agistack.deliverables',{scope:{folderCount:1},fetch});
+  render(view === 'main' ? <ChangesDeliverablesPanel sdk={sdk}/> : <ChangesReviewTab sdk={sdk} revision={1}/>);
+  await screen.findByText('+before');
+  expect(screen.queryByRole('button', {name:/revert/i})).toBeNull();
+  expect(screen.getByText(/version unavailable/i)).toBeVisible();
+});
+
+it('hides previous reports while access is being checked for the same session', async () => {
+  let finish!: (value: unknown) => void;
+  const fetch = vi.fn()
+    .mockResolvedValueOnce([{ id:'first', title:'Private report', content:'Earlier detail', kind:'text' }])
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const {sdk,setScope} = createTestUiSdk('agistack.deliverables',{scope:{sessionId:'a', capabilityGeneration:1},fetch});
+  render(<DeliverablesProvider sdk={sdk}><ChangesDeliverablesPanel sdk={sdk} /></DeliverablesProvider>);
+  await screen.findByText('Earlier detail');
+  await act(async () => setScope({capabilityGeneration:2}));
+  expect(screen.queryByText('Earlier detail')).toBeNull();
+  expect(screen.queryByText(/Reports and files/)).toBeNull();
+  await act(async () => finish([]));
+  expect(await screen.findByText(/Reports and files/)).toBeVisible();
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it('keeps selection and path copy synchronized without copying from a different root',async()=>{
+  const files=['a','b'].map(name=>({path:'same.txt',folder_root:'/'+name,folder_name:name,status:'modified',diff:'+'+name,
+    added_lines:1,removed_lines:0,file_version:name.repeat(64),revision:5}));
+  const fetch=vi.fn(async()=>files);
+  const execute=vi.fn().mockResolvedValue(true);
+  const {sdk,setScope}=createTestUiSdk('agistack.deliverables',{scope:{folderCount:2,workspaceRevision:5,
+    fileReview:{epoch:'one',version:files[1].file_version,action:'select'}},fetch,commands:{available:name=>name==='file.review',execute}});
+  const writeText=vi.fn();
+  const original=Object.getOwnPropertyDescriptor(navigator,'clipboard');
+  Object.defineProperty(navigator,'clipboard',{value:{writeText},configurable:true});
+  try {
+    render(<ChangesReviewTab sdk={sdk} revision={1}/>);
+    expect(await screen.findByText('+b')).toBeVisible();
+    await act(async()=>fireEvent.click(screen.getByRole('button',{name:'Copy Path'})));
+    expect(writeText).toHaveBeenCalledExactlyOnceWith('/b/same.txt');
+    fireEvent.change(screen.getByRole('combobox'),{target:{value:JSON.stringify(['/a','same.txt'])}});
+    expect(execute).toHaveBeenCalledWith('file.review',{epoch:'one',version:files[0].file_version,action:'select'});
+    await act(async()=>setScope({fileReview:{epoch:'one',version:files[0].file_version,action:'select'}}));
+    expect(screen.getByText('+a')).toBeVisible();
+    await act(async()=>setScope({fileReview:{epoch:'two',version:files[0].file_version,action:'deleted'}}));
+    expect(screen.getByText('New file deleted.')).toBeVisible();
+    expect(fetch.mock.calls.length).toBeGreaterThan(1);
+  } finally {
+    if (original) Object.defineProperty(navigator,'clipboard',original);
+    else Reflect.deleteProperty(navigator,'clipboard');
+  }
 });

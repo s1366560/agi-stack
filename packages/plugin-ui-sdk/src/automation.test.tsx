@@ -10,7 +10,8 @@ const initial: AutomationReceipt = {
   revision: 1, manual: true, can_control: true, blocked_by_other: false,
 };
 function setup(fetch: ReturnType<typeof vi.fn>) {
-  const sdk = { routes: { fetch } } as unknown as PluginUiSdk;
+  const snapshot = {locale:'en',sessionId:null};
+  const sdk = { routes: { fetch }, scope:{getSnapshot:()=>snapshot,subscribe:()=>()=>{}} } as unknown as PluginUiSdk;
   return render(<AutomationControls sdk={sdk} target="browser" zh={false} />);
 }
 afterEach(cleanup);
@@ -87,4 +88,34 @@ describe('AutomationControls', () => {
     expect(await screen.findByText(/authorized device manager/)).toBeTruthy();
     expect(screen.queryByRole('button')).toBeNull();
   });
+});
+
+it('names the target and requires a fresh check after replacement or a permission change', async()=>{
+  const fetch = vi.fn().mockResolvedValueOnce(initial).mockResolvedValueOnce({...initial,target_id:'browser-B'})
+    .mockResolvedValue({...initial,target_id:'browser-B',can_control:false});
+  setup(fetch);
+  expect(await screen.findByText('Browser · A')).toBeTruthy();
+  fireEvent(window,new Event('focus'));
+  expect(await screen.findByText('Browser · B')).toBeTruthy();
+  expect(screen.queryByText('Take over now')).toBeNull();
+  fireEvent.click(screen.getByText('Check again'));
+  expect(await screen.findByText('Read only. You cannot change automation on this device.')).toBeTruthy();
+  expect(screen.queryByText('Take over now')).toBeNull();
+  expect(fetch.mock.calls.some(([,init])=>init?.method==='POST')).toBe(false);
+});
+
+it('keeps the other source visible when releasing only the browser takeover', async()=>{
+  let state: AutomationReceipt = {...initial,blocked_by_other:true,status:'paused'};
+  const fetch=vi.fn(async (_path:string,init?:RequestInit)=>{
+    if(init?.method==='POST'){
+      const command: AutomationRequest=JSON.parse(String(init.body));
+      state={...state,operation_id:command.operation_id,status:'running',revision:2};
+    }
+    return state;
+  });
+  setup(fetch);
+  fireEvent.click(await screen.findByRole('button',{name:'Release this browser pause'}));
+  await waitFor(()=>expect(screen.queryByRole('button')).toBeNull());
+  expect(screen.getByText(/Whole-computer takeover/)).toBeTruthy();
+  expect(screen.queryByText('Automation enabled.')).toBeNull();
 });

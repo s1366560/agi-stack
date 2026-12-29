@@ -17,6 +17,7 @@ function setup(fetch?: (path: string, init?: RequestInit) => Promise<unknown>) {
   const withdrawNotice = vi.fn();
   const navigate = vi.fn();
   const { sdk } = createTestUiSdk('agistack.bot', {fetch, ui: {publishNotice,withdrawNotice,navigate}});
+  sdk.auth.getPrincipal = () => ({tenant_id:'tenant',project_id:'default',user_id:'user',role:'member',email:'',permissions:['agistack.bot:use'],auth_method:'cloud'});
   return {sdk, publishNotice, withdrawNotice, navigate};
 }
 const bot = {...draftBot(), id:'host', name:'private-bot'};
@@ -25,6 +26,54 @@ const data: BotSnapshot = {revision:1, bots:[bot], rooms:[], messages:[], tasks:
 
 describe('Bot notice lifecycle', () => {
   afterEach(() => { vi.useRealTimers(); });
+  it('does not poll or offer a workspace without a Bot grant', () => {
+    const fetch = vi.fn();
+    const {sdk} = setup(fetch);
+    const user = sdk.auth.getPrincipal()!;
+    sdk.auth.getPrincipal = () => ({...user, permissions:['agistack.bot:admin']});
+    const open = vi.fn();
+    const view = render(<BotHeaderAction sdk={sdk} open={open} />);
+    expect(screen.queryByRole('button')).toBeNull();
+    sdk.auth.getPrincipal = () => null;
+    view.rerender(<BotHeaderAction sdk={sdk} indicator={{unread:3,pending:2}} open={open} />);
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+    sdk.auth.getPrincipal = () => ({...user, permissions:[], auth_method:'local_ipc'});
+    view.rerender(<BotHeaderAction sdk={sdk} indicator={{unread:3,pending:2}} open={open} />);
+    expect(screen.getByRole('button')).toHaveAccessibleName(/3 unread/);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([401,403])('retires stale actions and stops polling after access denial %s', async status => {
+    vi.useFakeTimers();
+    const fetch = vi.fn().mockRejectedValueOnce({status:503}).mockRejectedValue({status});
+    const {sdk,publishNotice,withdrawNotice,navigate} = setup(fetch);
+    const open = vi.fn();
+    const view = render(<BotHeaderAction sdk={sdk} open={open} />);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    const button = screen.getByRole('button',{name:/check connection/i});
+    button.click();
+    expect(open).toHaveBeenCalledOnce();
+    const notice = publishNotice.mock.calls[0][0];
+    await act(() => vi.advanceTimersByTimeAsync(15000));
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(withdrawNotice).toHaveBeenCalledWith(notice.id,'removed');
+    notice.action!.run();
+    expect(navigate).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
+  it('honors denial and transient states from a separate workspace document', () => {
+    const fetch = vi.fn();
+    const {sdk} = setup(fetch);
+    const view = render(<BotHeaderAction sdk={sdk} indicator={{unread:0,pending:0,state:'denied'}} open={vi.fn()} />);
+    expect(screen.queryByRole('button')).toBeNull();
+    view.rerender(<BotHeaderAction sdk={sdk} indicator={{unread:5,pending:1,state:'offline'}} open={vi.fn()} />);
+    expect(screen.getByRole('button',{name:/5 unread.*check connection/i})).toBeEnabled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it('preserves unread and approval counts through transient failures, then clears one badge', async () => {
     vi.useFakeTimers();
     let offline = false;

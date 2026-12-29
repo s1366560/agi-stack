@@ -101,7 +101,7 @@ const surface=(root,role)=>root.frameLocator('iframe[data-plugin-frame="agistack
 
 async function review(page,api,id,revision=1) {
   await select(page,id);
-  // Review replaces the mode picker and composer while approval is pending.
+  // A draft remains editable during review, but cannot be sent or change modes.
   // Verify both the selected session's mode and its interactive approval gate.
   const gate=chat(page).getByTestId('hitl-takeover-gate');
   await gate.waitFor();
@@ -109,12 +109,18 @@ async function review(page,api,id,revision=1) {
   await card.waitFor();
   assert.equal((await api('GET',plans+id+'/mode')).mode,'plan');
   assert.equal(await page.locator('iframe[data-plan-role="mode"]').count(),0);
-  assert.equal(await chat(page).locator('.composer-textarea').count(),0);
-  assert.equal(await chat(page).getByTestId('composer-plus-btn').count(),0);
+  assert.equal(await chat(page).locator('.composer-textarea').isEditable(),true);
+  assert.equal(await chat(page).locator('.composer-send-btn').count(),0);
+  const plus=chat(page).getByTestId('composer-plus-btn');
+  await plus.click();
+  await chat(page).getByTestId('plus-command-popover').waitFor();
+  assert.equal(await page.locator('iframe[data-plan-role="mode"]').count(),0);
+  await chat(page).locator('.composer-textarea').click();
+  await chat(page).getByTestId('plus-command-popover').waitFor({state:'detached'});
   const actions=card.locator('.hitl-actions');
   assert.equal(await actions.evaluate(el=>getComputedStyle(el).flexDirection),id===B?'column':'row');
   await waitUntil(()=>actions.evaluate((el,column)=>{
-    const field=el.querySelector('input').getBoundingClientRect();
+    const field=el.querySelector('textarea').getBoundingClientRect();
     const button=el.querySelector('[data-testid="plan-approve"]').getBoundingClientRect();
     return field.width>0 && button.width>0 && (column ? button.y>=field.bottom-1 : button.x>=field.right-1);
   },id===B),{label:'approval buttons follow the published layout for '+id});
@@ -130,6 +136,12 @@ async function sidebar(page,card,id) {
   const tab=surface(page,'tab').getByTestId('rightbar-plan-tab');
   await tab.getByText('Review task '+id).waitFor();
   await tab.getByText('Confirm requirements '+id).waitFor();
+  const locate=tab.getByRole('button',{name:'Review in chat'});
+  await locate.waitFor();
+  assert.equal(await tab.getByRole('textbox').count(),0);
+  await locate.click();
+  await waitUntil(()=>card.getByRole('textbox').evaluate(el=>el.ownerDocument.activeElement===el),
+    {label:'sidebar focuses the current reviewer'});
   await chat(page).getByTestId('toggle-rightbar-btn').click();
 }
 
@@ -174,7 +186,7 @@ test('Chrome keeps two signed plan versions in separate sessions, restores and r
   const browser=await chromium.launch({headless:true,...(process.env.CHROME_BIN
     ? {executablePath:process.env.CHROME_BIN} : {channel:'chrome'})});
   try {
-    const context=await browser.newContext({viewport:{width:1540,height:1000}});
+    const context=await browser.newContext({locale:'en-US',viewport:{width:1540,height:1000}});
     const a=await context.newPage(), b=await context.newPage();
     async function login(page) {
       await page.goto(host.url);

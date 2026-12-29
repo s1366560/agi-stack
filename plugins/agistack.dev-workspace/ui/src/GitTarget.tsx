@@ -57,6 +57,10 @@ export function GitTarget({ draft, folder, onChange, search }: {
       onChange(chooseBranch(folder,choice.slice(11),options));
     }
   };
+  const desired = branch?.trim() ?? '';
+  const remoteConflict = mode === 'remote' && options.branches.includes(desired) &&
+    options.upstreams?.[desired] !== base_ref;
+  const conflict = (mode === 'new' && options.branches.includes(desired)) || remoteConflict;
   const tree = trees.find(w => w.path === folder.path);
   if (search && ![root,branch,folder.path,...options.branches,...options.remotes]
     .some(label=>label?.toLowerCase().includes(search))) return <span className="ws-env-unmatched" hidden/>;
@@ -93,9 +97,19 @@ export function GitTarget({ draft, folder, onChange, search }: {
         {!!remote.length && <optgroup label={t('workspace.remoteBranches')}>{remote.map(item)}</optgroup>}
       </select>
     </div>}
-    {mode === 'new' && options.branches.includes(branch?.trim() ?? '') &&
-      <small role="alert">{t('workspace.branchConflict')}</small>}
-    {mode !== 'new' && <small title={folder.path}>
+    {conflict && <>
+      <small role="alert">{remoteConflict ? copy.branchTaken : t('workspace.branchConflict')}</small>
+      <button type="button" className="btn sm" onClick={() => onChange(chooseBranch(folder, desired, options))}>
+        {copy.useBranch} · {desired}
+      </button>
+      {remoteConflict && (
+        <button type="button" className="btn ghost sm"
+          onClick={() => onChange({...folder, mode:'new', branch:''})}>
+          {t('workspace.newBranch')}
+        </button>
+      )}
+    </>}
+    {mode !== 'new' && !remoteConflict && <small title={folder.path}>
       {mode ? t('workspace.createOnSend', {branch:branch ?? ''}) :
         (folder.path !== root ? t('workspace.sharedTree') + ' · ' : '') + folder.path}
     </small>}

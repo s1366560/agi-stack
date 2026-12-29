@@ -3,6 +3,7 @@ import { useI18n, usePluginScope, type ClientPluginProviderProps, type PluginUiS
 import type { WorkflowSummaryDto } from '@agistack/workflows-contracts/generated/WorkflowSummaryDto';
 import type { WorkflowIssueDto } from '@agistack/workflows-contracts/generated/WorkflowIssueDto';
 import type { WorkflowRunDto } from '@agistack/workflows-contracts/generated/WorkflowRunDto';
+import { workflowAccess } from './workflowAccess';
 import { translateWorkflows, type WorkflowsTranslator } from './locale';
 
 const Context = createContext<PluginUiSdk | null>(null);
@@ -18,7 +19,7 @@ export function useWorkflowCount() {
 }
 
 const noticeId = 'workflow-attention';
-const viewId = 'agistack.orchestration:schedules';
+
 const needsAttention = (run: WorkflowIssueDto) => !!run.run_id &&
   ['failed', 'interrupted', 'resumable'].includes(run.status);
 interface Status {
@@ -33,6 +34,8 @@ interface Report {
   refresh: () => void;
   observe: (run: WorkflowRunDto) => void;
   clearTarget: () => void;
+  remember: (runId: string) => void;
+  takeReturn: () => string | undefined;
 }
 const Issues = createContext<Report | null>(null);
 export const useWorkflowReport = () => useContext(Issues);
@@ -43,6 +46,10 @@ export function WorkflowProvider({ sdk, hostRuntime, children }: ClientPluginPro
   const { t } = useI18n();
   const [state, setState] = useState<Status>();
   const onReconnect = hostRuntime.onReconnect;
+  const canRead = workflowAccess(sdk) !== 'none';
+  // Older hosts expose only the embedded slot on the schedules page.
+  const viewId = hostRuntime.isViewAvailable?.('host:workflows') === false
+    ? 'agistack.orchestration:schedules' : 'host:workflows';
   const available = hostRuntime.isViewAvailable?.(viewId) ?? true;
   const check = useMemo(() => {
     let pending: AbortController | undefined;
@@ -53,8 +60,7 @@ export function WorkflowProvider({ sdk, hostRuntime, children }: ClientPluginPro
     };
     async function refresh() {
       if (!sessionId || !current() || !sdk.ui.publishNotice) return;
-      const principal = sdk.auth.getPrincipal();
-      if (principal && !principal.permissions.some(p => p === '*' || p === 'agistack.workflows:*' || p === 'agistack.workflows:read')) {
+      if (!canRead || workflowAccess(sdk) === 'none') {
         denied = true;
         pending?.abort();
         setState({ scope, rows: [], unavailable: false, revoked: true });
@@ -95,10 +101,11 @@ export function WorkflowProvider({ sdk, hostRuntime, children }: ClientPluginPro
       });
     }
     return { refresh, observe, poll: () => { if (!pending && !denied) void refresh(); }, cancel: () => pending?.abort() };
-  }, [sdk, scope, sessionId]);
+  }, [sdk, scope, sessionId, canRead]);
 
   useEffect(() => {
     setState(undefined);
+    if (!canRead) return;
     void check.refresh();
     const off = onReconnect?.(check.refresh);
     const timer = sessionId ? setInterval(check.poll, 30000) : undefined;
@@ -108,9 +115,9 @@ export function WorkflowProvider({ sdk, hostRuntime, children }: ClientPluginPro
       check.cancel();
       sdk.ui.withdrawNotice?.(noticeId, 'removed');
     };
-  }, [check, sdk, sessionId, onReconnect]);
+  }, [check, sdk, sessionId, onReconnect, canRead]);
 
-  const snapshot = state?.scope === scope ? state : undefined;
+  const snapshot = canRead && state?.scope === scope ? state : undefined;
   const count = snapshot?.revoked ? undefined : snapshot?.rows.length;
   const first = snapshot?.rows[0]?.run_id;
   const unavailable = !!snapshot?.unavailable;
@@ -139,10 +146,20 @@ export function WorkflowProvider({ sdk, hostRuntime, children }: ClientPluginPro
       } : undefined,
     });
     return () => { active = false; };
-  }, [sdk, sessionId, check, count, first, locale, t, unavailable, available]);
+  }, [sdk, sessionId, check, count, first, locale, t, unavailable, available, viewId]);
+  // Retain only the locator while the user reads a related record. A new
+  // session, workspace, authority or SDK discards it with the provider.
+  const history = useMemo(() => {
+    let run: string | undefined;
+    return {
+      remember: (id: string) => { run = id; },
+      takeReturn: () => { const id = run; run = undefined; return id; },
+    };
+  }, [check, snapshot?.revoked]);
   const report = useMemo(() => ({
+    ...history,
     snapshot, refresh: check.refresh, observe: check.observe,
     clearTarget: () => setState(prev => prev && { ...prev, target: undefined }),
-  }), [check, snapshot]);
+  }), [check, snapshot, history]);
   return <Context.Provider value={sdk}><Issues.Provider value={report}>{children}</Issues.Provider></Context.Provider>;
 }

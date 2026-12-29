@@ -4,7 +4,7 @@ import { PlanContext, PlanProvider, usePlan, type Snapshot } from './provider';
 import { PlanReviewCard, ModeToggle, TodoDock } from './composer';
 import { PlanPreviewTab } from './PlanPreviewTab';
 
-export type PlanSnapshot = Snapshot & { sessionId:string|null; modeUnconfirmed?:boolean };
+export type PlanSnapshot = Snapshot & { sessionId:string|null; modeUnconfirmed?:boolean; singleDecision?:boolean; inChat?:boolean };
 type Mode = 'execute'|'plan';
 type Port = {
   publish:(event:string,value:unknown)=>void;
@@ -22,7 +22,7 @@ function Controller({port}:{port:Port}) {
   useLayoutEffect(()=>port.bind({applyDraftMode,changeMode,approve,refreshPlanAndMode,refreshTodos,verifyMode,editFeedback}),
     [port,applyDraftMode,changeMode,approve,refreshPlanAndMode,refreshTodos,verifyMode,editFeedback]);
   useLayoutEffect(()=>{
-    port.publish('snapshot',{sessionId,mode,plan,todos,failed,deciding,modeUnconfirmed,previousFeedback,feedback,feedbackReady} satisfies PlanSnapshot);
+    port.publish('snapshot',{singleDecision:true,sessionId,mode,plan,todos,failed,deciding,modeUnconfirmed,previousFeedback,feedback,feedbackReady} satisfies PlanSnapshot);
   },[port,sessionId,mode,plan,todos,failed,deciding,modeUnconfirmed,previousFeedback,feedback,feedbackReady]);
   useEffect(()=>onResume(id=>port.publish('resume',id)),[port,onResume]);
   return null;
@@ -34,7 +34,10 @@ export function PlanSurface({sdk,planRole,planSnapshot,planPort:port,draftMode}:
   if (planRole === 'controller') return <PlanProvider sdk={sdk}><Controller port={port}/></PlanProvider>;
   if (!planSnapshot || planSnapshot.sessionId !== sdk.scope.getSnapshot().sessionId) return null;
   const {invoke} = port;
-  return <PlanContext.Provider value={{...planSnapshot,sdk,
+  const plan = planSnapshot.plan;
+  const locateDecision = planRole === 'tab' && planSnapshot.inChat && plan ?
+    ()=>void invoke('locate',plan.session_id,plan.version,plan.updated_at_ms).catch(()=>{}) : undefined;
+  return <PlanContext.Provider value={{...planSnapshot,sdk,locateDecision,
     refreshPlanAndMode:id=>invoke('refreshPlanAndMode',id),
     refreshTodos:id=>invoke('refreshTodos',id),
     changeMode:mode=>invoke('changeMode',mode),

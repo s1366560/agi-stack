@@ -1,5 +1,5 @@
 import React, { Suspense, useLayoutEffect, useMemo, useRef } from 'react';
-import { Boxes, LogOut, PanelLeft, Settings } from 'lucide-react';
+import { Boxes, LogOut, PanelLeft, Settings, Workflow } from 'lucide-react';
 import { PluginSdkProvider } from '@agistack/plugin-ui-sdk';
 import { ResizeHandle } from '@agistack/ui-primitives';
 
@@ -21,6 +21,7 @@ const FOCUSABLE_SELECTOR =
 export interface NavSidebarProps {
   assembly: UiAssemblyDto;
   canvasViews: readonly UiAssemblyViewDto[];
+  workflows?: boolean;
   activeViewId: string;
   settingsOpen: boolean;
   rightIsFullscreen: boolean;
@@ -40,6 +41,7 @@ export interface NavSidebarProps {
 export function NavSidebar({
   assembly,
   canvasViews,
+  workflows = false,
   activeViewId,
   settingsOpen,
   rightIsFullscreen,
@@ -60,7 +62,7 @@ export function NavSidebar({
   const collapseBtnRef = useRef<HTMLButtonElement>(null);
   const restoreRef = useRef(onRestoreFocus);
   restoreRef.current = onRestoreFocus;
-  const navSections = useMemo(() => groupCanvasViews(canvasViews), [canvasViews]);
+  const navSections = useMemo(() => groupCanvasViews(canvasViews, workflows), [canvasViews, workflows]);
 
   useLayoutEffect(() => {
     if (!showLeftDrawer) return;
@@ -159,6 +161,15 @@ export function NavSidebar({
                 </span>
               </button>
             ))}
+            {workflows && section.id === 'automations' && (
+              <button type="button" data-testid="nav-view-host:workflows"
+                className={activeViewId === 'host:workflows' ? 'nav-btn active' : 'nav-btn'}
+                aria-current={activeViewId === 'host:workflows' ? 'page' : undefined}
+                onClick={() => handleSelectView('host:workflows')}>
+                <Workflow size={16} aria-hidden="true" />
+                <span className="nav-btn-label">{t('shell.workflows')}</span>
+              </button>
+            )}
           </div>
         ))}
       </nav>

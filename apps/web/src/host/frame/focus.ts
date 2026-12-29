@@ -20,7 +20,12 @@ export async function openSessionMenu(
   const origin = doc.activeElement;
   const {right, bottom} = button.getBoundingClientRect();
   const restore = await request<boolean>('menu', id, right, bottom).catch(() => false);
-  if (!restore || !button.isConnected) return;
+  if (restore) restoreGuestFocus(button, origin);
+}
+
+export function restoreGuestFocus(button: HTMLElement, origin: Element | null = button) {
+  if (!button.isConnected) return;
+  const doc = button.ownerDocument;
   const frame = doc.defaultView;
   if (!frame) return;
   if (doc.hasFocus()) {

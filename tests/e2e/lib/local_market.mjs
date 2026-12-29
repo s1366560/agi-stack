@@ -50,7 +50,7 @@ type = "string"
         return <div data-testid="local-market-active">Revision ${revision}</div>;
       }
     `);
-    kit.cli('publish', src, '--key', join(kit.stage, 'publisher.key'), '--target', 'dir://' + archives);
+    kit.cli('publish', src, '--key', join(kit.stage, 'publisher.key'), '--target', 'dir://' + archives, '--overwrite');
   };
   return { kit, archives, publish, webDist: process.env.AGISTACK_WEB_DIST ?? join(REPO_ROOT, 'apps/web/dist') };
 }

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { SessionSummaryDto } from '@agistack/plugin-contracts/generated/SessionSummaryDto';
 import { CopySessionId } from './CopySessionId';
 import { Archive, ArchiveRestore, Pencil, Pin, PinOff, Trash2 } from 'lucide-react';
@@ -7,18 +7,26 @@ import { sessionNames, sessionTitle } from '@agistack/plugin-ui-sdk/session-name
 import { useSessionStore } from './sessionStore';
 import { useAgentRuntime } from './AgentRuntimeContext';
 import { ActionPopover } from './ActionPopover';
+import { translateLocal } from './locale';
 
 type MenuActions = Pick<ReturnType<typeof useAgentRuntime>,
   'handleUpdateSessionMeta'|'handleDeleteSession'|'handleRenameSession'>;
 type SessionReference = { id:string; name?:string; snapshot?:SessionSummaryDto };
 
-export function SessionActions({ id, name, close, actions, snapshot, copyId }: SessionReference & {
+type SessionActionsProps = SessionReference & {
   close:()=>void; actions?:MenuActions; copyId?:()=>Promise<void>;
-}) {
+};
+
+export function SessionActions(props: SessionActionsProps) {
+  const summary = useSessionStore(s => props.snapshot ?? s.sessionSummaries[props.id]);
+  return <SessionActionItems key={JSON.stringify([props.id,summary?.created_at_ms])} {...props} snapshot={summary} />;
+}
+
+function SessionActionItems({ id, name, close, actions, snapshot: summary, copyId }: SessionActionsProps) {
   const { t, locale } = useI18n();
   const runtime = useAgentRuntime();
   const { handleUpdateSessionMeta, handleDeleteSession, handleRenameSession } = actions ?? runtime;
-  const summary = useSessionStore(s => snapshot ?? s.sessionSummaries[id]);
+  const submitted = useRef(false);
   const label = name ?? sessionNames([id],summary ? {[id]:summary} : {},locale)(id);
   const [action, setAction] = useState<'rename' | 'delete'>();
   const [title, setTitle] = useState('');
@@ -41,8 +49,17 @@ export function SessionActions({ id, name, close, actions, snapshot, copyId }: S
   if (action === 'delete') {
     return <>
       <p>{t('session.confirmDelete', { name: label })}</p>
+      <p>{translateLocal('session.deleteImpact',locale)}</p>
+      {!archived && <button type="button" onClick={() => {
+        if (submitted.current) return;
+        submitted.current = true;
+        close();
+        void handleUpdateSessionMeta(id, { archived: true });
+      }}><Archive size={14} />{t('session.archive')}</button>}
       <button type="button" key="cancel" autoFocus onClick={close}>{t('common.cancel')}</button>
       <button type="button" className="destructive" onClick={() => {
+        if (submitted.current) return;
+        submitted.current = true;
         close();
         void handleDeleteSession(id);
       }}><Trash2 size={14} />{t('common.delete')}</button>

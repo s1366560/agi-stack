@@ -36,6 +36,8 @@ export function WorkspaceEditor({ profile, revision, onClose }: WorkspaceEditorP
   const changed = name.trim() !== profile.name || folders.length !== profile.folders.length ||
     folders.some((folder, i) => folder.path !== profile.folders[i].path);
   const canSave = !busy && !browsing && !stale && folders.length > 0 && changed;
+  const removesMount = workspace?.current_root === profile.primary_root &&
+    profile.folders.some(previous => !folders.some(next => next.path === previous.path));
 
   useLayoutEffect(() => {
     const element = dialog.current!;
@@ -177,7 +179,9 @@ export function WorkspaceEditor({ profile, revision, onClose }: WorkspaceEditorP
             </li>
           ))}
         </ol>
-        <p className="ws-editor-hint">{t('workspace.editHint')}</p>
+        <p className="ws-editor-hint" role={removesMount ? 'status' : undefined}>
+          {t('workspace.editHint')}{removesMount && ' ' + copy.removeImpact}
+        </p>
         {(error || stale) && <p role="alert">{stale ? t('workspace.changed') : error}</p>}
         <footer>
           <button type="button" className="btn ghost" disabled={busy} onClick={cancel}>{t('common.cancel')}</button>

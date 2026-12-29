@@ -141,7 +141,9 @@ const mcp = {
       assert.ok(sum >= 2);
       assert.equal(await total.innerText(), sum + ' tools');
     }
-    return section.locator('select[aria-label="MCP transport"]');
+    const transport = section.getByLabel('MCP transport');
+    if (!await transport.isVisible()) await section.getByRole('button',{name:'Add connection'}).click();
+    return transport;
   },
 };
 

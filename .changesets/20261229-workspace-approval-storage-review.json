@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "id": "20261229-workspace-approval-storage-review",
+  "summary": "Clarify workspace bindings and approval rules, protect persistent storage, and verify file changes without hiding session reports",
+  "changes": [
+    {
+      "plugin_id": "agistack.dev-workspace",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Combine repository and branch selection, keep bound sessions read-only, and offer explicit reuse when branch names conflict"
+    },
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Explain verified global tool approval separately from command file access and preserve per-scope confirmation"
+    },
+    {
+      "plugin_id": "agistack.cloud-sandbox",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Limit durable volumes to verified provider capabilities and require confirmation to change to temporary storage"
+    },
+    {
+      "plugin_id": "agistack.deliverables",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Keep session reports available without a workspace and reject unversioned file writes, stale reviews and mismatched receipts"
+    }
+  ]
+}

@@ -65,9 +65,9 @@ class BotNotices {
     return false;
   }
 
-  private clear(keepSync = false) {
+  private clear() {
     for (const key of this.entries.keys()) {
-      if (key !== 'sync' || !keepSync) this.remove(key,'removed');
+      this.remove(key,'removed');
     }
     this.controlIds.clear();
     this.deliveries.clear();
@@ -144,7 +144,7 @@ class BotNotices {
 
   sync(failed: boolean, denied = false) {
     if (!this.valid()) return;
-    if (denied) this.clear(true);
+    if (denied) return this.clear();
     if (failed) this.show('sync',{kind:'sync'});
     else this.remove('sync');
   }

@@ -17,7 +17,7 @@ export function AgentStep({data,session,busy,submit,tr}: {
   data:WorkflowAgentStep;
   session:string;
   busy:boolean;
-  submit:(request:WorkflowIntervention)=>void;
+  submit?:(request:WorkflowIntervention)=>void;
 }) {
   const [guide,setGuide] = useState('');
   const [confirmed,setConfirmed] = useState(false);
@@ -39,12 +39,12 @@ export function AgentStep({data,session,busy,submit,tr}: {
     end_task:tr('workflows.endRun'),
   };
   const actions=(Object.keys(labels) as AgentSupervisionRequest['action'][]).filter(
-    action=>data.status==='awaiting_user' && data.revision!=null && data.actions.includes(action) &&
+    action=>!!submit && data.status==='awaiting_user' && data.revision!=null && data.actions.includes(action) &&
       (!reserved || action===reserved));
   return <>
     <span role="status">{data.code || data.status} · {tr('workflows.laterSteps')}</span>
     {reason && Object.hasOwn(restrictions, reason) && <span role="status">{restrictions[reason]}</span>}
-    {target && <label>
+    {submit && target && <label>
       <input type="checkbox" disabled={busy} checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/>
       {tr('workflows.confirmModel')} {target.provider} / {target.model}
     </label>}
@@ -53,7 +53,7 @@ export function AgentStep({data,session,busy,submit,tr}: {
     {actions.map(action=><button key={action} className="btn sm" type="button"
       disabled={busy || (!reserved && action==='guide' && !guide.trim()) ||
         (action!=='end_task' && !!target && (!confirmed || !target.binding))}
-      onClick={()=>submit({operation_id:data.current_operation_id ?? data.operation_id,supervision:{
+      onClick={()=>submit?.({operation_id:data.current_operation_id ?? data.operation_id,supervision:{
         action,session_id:session,expected_revision:data.revision!,request_id:crypto.randomUUID(),
         ...(!reserved && action==='guide'?{guidance:guide.trim()}:{}),
         ...(action!=='end_task' && target?{confirmed_binding:target.binding}:{}),

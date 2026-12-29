@@ -29,7 +29,7 @@ export function guestPage(request:Request, send:Send) {
   }
   return {
     recovery,
-    indicator:(unread:number|null,pending:number|null)=>send('indicator',unread,pending),
+    indicator:(unread:number|null,pending:number|null,state?:'denied'|'offline')=>send('indicator',unread,pending,state),
     modal:(visible:boolean)=>send('modal',visible),
     changes:(dirty:boolean)=>send('changes',dirty),
     copyDiagnostic:(value:string)=>request<void>('copyDiagnostic',value),

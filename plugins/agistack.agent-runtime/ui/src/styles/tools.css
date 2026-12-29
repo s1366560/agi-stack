@@ -121,12 +121,12 @@
 }
 
 .disclosure-header:hover .tool-diff-stat .stat-add,
-.disclosure-row.open > .disclosure-header .tool-diff-stat .stat-add {
+.disclosure-row.open > :is(.disclosure-head, .disclosure-with-action) > .disclosure-header .tool-diff-stat .stat-add {
   color: var(--success-text);
 }
 
 .disclosure-header:hover .tool-diff-stat .stat-del,
-.disclosure-row.open > .disclosure-header .tool-diff-stat .stat-del {
+.disclosure-row.open > :is(.disclosure-head, .disclosure-with-action) > .disclosure-header .tool-diff-stat .stat-del {
   color: var(--danger-text);
 }
 
@@ -395,20 +395,98 @@
   border-left: 0.5px solid var(--border-subtle);
 }
 
-.current-subcall-row {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 1px 0 2px 24px;
-  font-size: 12px;
-  color: var(--text-muted);
-  pointer-events: none;
+.execution-steps {
+  padding-inline-start: 2em;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
 }
 
-.current-subcall-dot {
-  width: 4px;
-  height: 4px;
-  border-radius: var(--radius-pill);
-  background: var(--running-accent);
-  flex-shrink: 0;
+.execution-steps > li::marker {
+  color: var(--text-secondary);
+}
+
+.disclosure-detail, .disclosure-with-action {
+  min-width: 0;
+}
+
+.disclosure-head {
+  display: contents;
+}
+
+.disclosure-with-action {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.disclosure-with-action .disclosure-header {
+  flex: 0 1 auto;
+  width: auto;
+}
+
+.disclosure-with-action .disclosure-file-link {
+  min-width: 0;
+  min-height: 26px;
+  line-height: 26px;
+  text-align: start;
+}
+
+.disclosure-header:focus-visible,
+.disclosure-file-link:focus-visible,
+.tool-fold-more-btn:focus-visible,
+.tool-mini-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.disclosure-header[aria-describedby] .disclosure-summary,
+.disclosure-header.execution-summary .disclosure-summary {
+  color: var(--text-secondary);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.disclosure-header.execution-summary, .disclosure-trailing {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+.execution-state {
+  font-size: 12px;
+}
+
+@media (max-width: 560px) {
+  .disclosure-header, .disclosure-with-action {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+  .disclosure-header {
+    min-height: 34px;
+  }
+  .disclosure-trailing {
+    flex-shrink: 1;
+  }
+  .disclosure-header.execution-summary .disclosure-dot {
+    display: none;
+  }
+  .disclosure-header.execution-summary .disclosure-summary {
+    flex-basis: 100%;
+    padding-inline-start: 22px;
+  }
+  .disclosure-indent-body, .program-call-branch {
+    padding-inline-start: 8px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .disclosure-header, .disclosure-chevron, .disclosure-icon {
+    transition: none;
+  }
+  .disclosure-header .text-shimmer {
+    animation: none;
+    color: inherit;
+    -webkit-text-fill-color: currentColor;
+  }
 }

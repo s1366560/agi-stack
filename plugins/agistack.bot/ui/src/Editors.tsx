@@ -4,6 +4,7 @@ import { Archive, Check, Copy, TriangleAlert } from 'lucide-react';
 import { ModelSettings, useModelSummary } from './ModelSettings';
 import { PrivateMemory } from './PrivateMemory';
 import { Purpose } from './Purpose';
+import { addedDelegations, canDelegate } from './delegation';
 import { changedEndpoints, updateAccess } from './AcpAccess';
 import { Autonomy, Permissions, moveWorkspace } from './Permissions';
 import { Connections } from './Connections';
@@ -358,14 +359,17 @@ export function BotEditor({ initial, bots, client, close, select, recommendation
     setError('');
     let submitted = false;
     try {
-      if (value.acp_grants?.length && !value.disabled && !value.archived) {
+      const added = addedDelegations(base, value);
+      if (added.length || (value.acp_grants?.length && !value.disabled && !value.archived)) {
         // The opening read may still be pending when the operator binding is rechecked.
         catalogRequest.current++;
         const current = await capabilities();
         if (!active.current) return;
         setCatalog(current);
         setCatalogError('');
-        if (changedEndpoints(value, current).length) {
+        const unavailable = added.find(target => !canDelegate(value, target, current));
+        if (unavailable || changedEndpoints(value, current).length) {
+          if (unavailable) setError(bt('bot.connections.changed', { target: unavailable }));
           prompt(undefined);
           show('connections');
           setSaving(false);

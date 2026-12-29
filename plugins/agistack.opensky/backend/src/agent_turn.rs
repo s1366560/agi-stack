@@ -7,7 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agistack_agent_runtime_contracts::{validate_session_id, TOPIC_AGENT_CMD_SEND};
 use agistack_opensky_contracts::{
-    OpenskyCommandRequest, OpenskyCommandResponse, OpenskyStreamEvent, TOOL_DESKTOP,
+    OpenskyCommandRequest, OpenskyCommandResponse, OpenskyStopOutcome, OpenskyStreamEvent,
+    TOOL_DESKTOP,
 };
 use agistack_runtime::{PrincipalContext, RuntimeError};
 use serde_json::{json, Value};
@@ -69,12 +70,8 @@ fn resolve_desktop_session_id(
     principal: &PrincipalContext,
     requested: Option<&str>,
 ) -> String {
-    let user_key = format!(
-        "{}:{}",
-        principal.tenant_id,
-        sanitize_session_segment(&principal.user_id)
-    );
     let user_slug = sanitize_session_segment(&principal.user_id);
+    let user_key = format!("{}:{user_slug}", principal.tenant_id);
 
     if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
         if raw.eq_ignore_ascii_case("new") || raw.eq_ignore_ascii_case("reset") {
@@ -208,6 +205,7 @@ pub async fn run_floating_bar_agent_turn(
         .await);
     }
 
+    let epoch = state.cancel_epoch();
     let session_id = resolve_desktop_session_id(state, principal, req.session_id.as_deref());
     // Reset per-turn zoom crop budget for this desktop session when a new turn begins.
     state.clear_session_zoom_budget(&principal.tenant_id, &session_id);
@@ -220,6 +218,9 @@ pub async fn run_floating_bar_agent_turn(
         .map(str::to_owned)
         .or_else(|| state.selected_display_id());
 
+    crate::guard::display::current_display(host, principal, display_id.as_deref())
+        .await
+        .map_err(|err| (409, err.to_string()))?;
     let fg = query_foreground_identity(host, principal).await.ok();
     let fg_title = fg
         .as_ref()
@@ -257,15 +258,14 @@ pub async fn run_floating_bar_agent_turn(
     let locale = req.locale.clone().unwrap_or_else(|| state.locale());
     let system_prompt = build_desktop_system_prompt(&locale, fg_title, fg_app, shared_controls);
 
+    if state.cancel_epoch() != epoch {
+        return Err((409, "aborted_by_stop".into()));
+    }
     state.set_activity(true, "acting");
     state.broadcast_status_for_tenant(&principal.tenant_id);
     crate::hud::publish_hud_state(state, principal).await;
-    let _turn_scope_guard = state.enter_session_turn_scope(
-        &principal.tenant_id,
-        &session_id,
-        display_id,
-        req.window_only,
-    );
+    let _turn_scope_guard =
+        state.enter_session_turn_scope(principal, &session_id, display_id, req.window_only);
     let escape_guard = state.enter_active_escape_scope().await;
 
     let payload = json!({
@@ -277,11 +277,18 @@ pub async fn run_floating_bar_agent_turn(
         "inline_attachments": inline_attachments,
     });
 
+    if state.cancel_epoch() != epoch {
+        escape_guard.release().await;
+        return Err((409, "aborted_by_stop".into()));
+    }
     let reply = host
         .events_request(principal, TOPIC_AGENT_CMD_SEND, payload)
         .await;
     escape_guard.release().await;
 
+    if state.cancel_epoch() != epoch {
+        return Err((409, "aborted_by_stop".into()));
+    }
     match reply {
         Ok(val) => {
             let reason = val
@@ -328,43 +335,24 @@ pub async fn run_floating_bar_agent_turn(
     }
 }
 
-/// Best-effort cancellation of any active Opensky desktop agent session on Emergency Stop.
-pub async fn cancel_active_desktop_session(state: &OpenskyState, principal: &PrincipalContext) {
-    let user_key = format!(
-        "{}:{}",
-        principal.tenant_id,
-        sanitize_session_segment(&principal.user_id)
-    );
-    let Some(session_id) = state.desktop_session_id(&user_key) else {
-        return;
-    };
-    let _ = state
+pub(crate) async fn cancel_desktop_session(
+    state: &OpenskyState,
+    principal: &PrincipalContext,
+    session_id: &str,
+) -> OpenskyStopOutcome {
+    match state
         .host()
         .events_request(
             principal,
             TOPIC_AGENT_CMD_CANCEL,
-            json!({
-                "session_id": session_id,
-                "bypass_execution_router": true,
-            }),
+            json!({ "session_id": session_id, "bypass_execution_router": true }),
         )
-        .await;
-}
-
-/// Best-effort cancellation of all tracked Opensky desktop agent sessions across tenants
-/// when an OS-wide Escape or Tray Stop epoch bump arrives.
-pub async fn cancel_all_desktop_sessions(state: &OpenskyState, principal: &PrincipalContext) {
-    for session_id in state.all_desktop_session_ids() {
-        let _ = state
-            .host()
-            .events_request(
-                principal,
-                TOPIC_AGENT_CMD_CANCEL,
-                json!({
-                    "session_id": session_id,
-                    "bypass_execution_router": true,
-                }),
-            )
-            .await;
+        .await
+    {
+        Ok(response) if response.get("cancelled").and_then(Value::as_bool) == Some(true) => {
+            OpenskyStopOutcome::Confirmed
+        }
+        Ok(_) => OpenskyStopOutcome::Unconfirmed,
+        Err(_) => OpenskyStopOutcome::Failed,
     }
 }

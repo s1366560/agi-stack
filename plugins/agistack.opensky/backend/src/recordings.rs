@@ -13,7 +13,7 @@ use agistack_opensky_contracts::OpenskyRecordingDto;
 use agistack_runtime::{DesktopInspectRequest, PrincipalContext};
 use serde_json::{json, Value};
 
-use crate::plugin::{OpenskyState, RecordingStopClaim};
+use crate::plugin::{OpenskyState, RecordingStopClaim, Resource};
 
 const AUTO_FINALIZE_FLUSH_MARGIN_MS: u64 = 250;
 const RECORDING_KV_PREFIX: &str = "opensky:recording:";
@@ -53,33 +53,38 @@ pub(crate) async fn persist_recording_dto(
     state: &OpenskyState,
     tenant_id: &str,
     dto: &OpenskyRecordingDto,
-) {
-    if dto.status != "completed" {
-        return;
+) -> bool {
+    if dto.status != "completed"
+        || !dto
+            .output_path
+            .as_deref()
+            .is_some_and(is_supported_recording_path)
+    {
+        return false;
     }
-    if let Some(path) = dto.output_path.as_deref() {
-        if !is_supported_recording_path(path) {
-            return;
-        }
-    } else {
-        return;
-    }
-    if let Ok(value) = serde_json::to_value(dto) {
-        let _ = state
-            .host()
-            .storage_set(tenant_id, &recording_kv_key(&dto.id), value)
-            .await;
-    }
+    let Ok(value) = serde_json::to_value(dto) else {
+        return false;
+    };
+    state
+        .host()
+        .storage_set(tenant_id, &recording_kv_key(&dto.id), value)
+        .await
+        .is_ok()
 }
 
-pub(crate) async fn persist_recording_by_id(state: &OpenskyState, tenant_id: &str, rec_id: &str) {
-    if let Some(dto) = state
+pub(crate) async fn persist_recording_by_id(
+    state: &OpenskyState,
+    tenant_id: &str,
+    rec_id: &str,
+) -> bool {
+    let Some(dto) = state
         .list_recordings(tenant_id)
         .into_iter()
         .find(|r| r.id == rec_id)
-    {
-        persist_recording_dto(state, tenant_id, &dto).await;
-    }
+    else {
+        return false;
+    };
+    persist_recording_dto(state, tenant_id, &dto).await
 }
 
 /// Lists recent recordings for `principal.tenant_id`, merging active/in-memory
@@ -151,11 +156,18 @@ pub(crate) async fn start_managed_recording(
     display_id: Option<String>,
     window_id: Option<String>,
 ) -> Result<OpenskyRecordingDto, (u16, String)> {
+    let (epoch, _opening) = state.begin_transition(&principal.tenant_id, Resource::Recording);
     let max_s = state.max_recording_seconds().clamp(1, 15);
     let secs = requested_seconds.clamp(1, max_s);
     let rec_id = format!("rec-{}", uuid::Uuid::new_v4().simple());
     let resolved_display = display_id.or_else(|| state.selected_display_id());
     let resolved_window = window_id.or_else(|| state.locked_window_id());
+    crate::guard::display::current_display(state.host(), principal, resolved_display.as_deref())
+        .await
+        .map_err(|err| (409, err.to_string()))?;
+    if epoch != state.cancel_epoch() {
+        return Err((409, "aborted_by_stop".into()));
+    }
 
     let resp = state
         .host()
@@ -222,7 +234,17 @@ pub(crate) async fn start_managed_recording(
         completed_at_ms: if completed { Some(now_ms()) } else { None },
     };
 
-    state.push_recording(&principal.tenant_id, dto.clone());
+    let current = state.push_recording(&principal.tenant_id, dto.clone(), epoch);
+    if !current {
+        if completed {
+            persist_recording_dto(state, &principal.tenant_id, &dto).await;
+        } else {
+            state
+                .finalize_stop_recording(principal, &principal.tenant_id, &dto.id)
+                .await;
+        }
+        return Err((409, "aborted_by_stop".into()));
+    }
     if completed {
         persist_recording_dto(state, &principal.tenant_id, &dto).await;
     } else {
@@ -278,6 +300,7 @@ async fn stop_managed_recording_inner(
         return Err((404, "no active recording".into()));
     };
 
+    let _closing = state.begin_transition(tenant_id, Resource::Recording);
     match state.claim_recording_stop(tenant_id, &rec_id, from_auto_timer) {
         RecordingStopClaim::Claimed => {}
         RecordingStopClaim::AlreadyCompleted(existing) => {

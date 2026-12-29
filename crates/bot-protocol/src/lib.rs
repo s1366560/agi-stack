@@ -478,6 +478,8 @@ dto!(BotFolder {
 });
 
 dto!(BotCapabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)] pub batch_model_patch: Option<bool>,
     #[ts(optional)] pub system_folders: Option<bool>,
     #[ts(optional)] pub endpoints: Option<Vec<BotEndpoint>>,
     #[ts(optional)] pub models: Option<Vec<BotModelOption>>,

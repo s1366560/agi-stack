@@ -107,6 +107,8 @@ export function OpenskySettingsPanel({
   const [form, setForm] = useState<OpenskySettingsForm>(() => hydrateSettings(initialRecord));
   const [displays, setDisplays] = useState<OpenskyDisplayDto[]>([]);
   const [saving, setSaving] = useState(false);
+  const [unconfirmed, setUnconfirmed] = useState(false);
+  const [loadedDisplays, setLoadedDisplays] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -141,7 +143,8 @@ export function OpenskySettingsPanel({
       .then((items) => {
         if (active) setDisplays(items);
       })
-      .catch(() => undefined);
+      .catch(() => { if (active) setDisplays([]); })
+      .finally(() => { if (active) setLoadedDisplays(true); });
     return () => {
       active = false;
     };
@@ -153,6 +156,29 @@ export function OpenskySettingsPanel({
       sensitivity: next,
       require_hand_for_risky: next === 'strict' ? true : prev.require_hand_for_risky,
     }));
+  };
+
+  const applyDisplay = async (): Promise<boolean> => {
+    const { displays: current, confirmed } = await selectDisplay(sdk, form.selected_display_id);
+    setDisplays(current);
+    setLoadedDisplays(true);
+    setUnconfirmed(!confirmed);
+    reportIssue?.('write', !confirmed);
+    if (!confirmed) setError(tr('opensky.settings.displayUnconfirmed'));
+    return confirmed;
+  };
+
+  const retryDisplay = async () => {
+    if (!canManageConfig || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      if (await applyDisplay()) setNotice(tr('opensky.settings.displayApplied'));
+    } catch (err) {
+      setError(formatOpenskyError(err, tr));
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleSave = async (e: React.FormEvent<HTMLFormElement>): Promise<void> => {
@@ -183,12 +209,12 @@ export function OpenskySettingsPanel({
       } else {
         await sdk.settings.update(payload);
       }
-      if (displays.length > 0 || form.selected_display_id !== null) {
-        await selectDisplay(sdk, form.selected_display_id).catch(() => undefined);
-      }
-      await onRefreshAssembly?.();
+      const shouldApply = displays.length > 0 || form.selected_display_id !== null ||
+        initialRecord?.selected_display_id != null || unconfirmed;
+      if (shouldApply && !(await applyDisplay())) return;
       reportIssue?.('write', false);
       setNotice(tr('opensky.settings.saved'));
+      await onRefreshAssembly?.();
     } catch (err) {
       reportIssue?.('write', true);
       setError(formatOpenskyError(err, tr));
@@ -231,6 +257,11 @@ export function OpenskySettingsPanel({
         <div className="opensky-error" role="alert" data-testid="opensky-settings-error">
           <AlertTriangle size={14} />
           <span>{error}</span>
+          {unconfirmed && canManageConfig && (
+            <button type="button" className="btn sm" disabled={saving} onClick={() => void retryDisplay()}>
+              {tr('opensky.settings.retryDisplay')}
+            </button>
+          )}
         </div>
       )}
 
@@ -248,7 +279,7 @@ export function OpenskySettingsPanel({
             <select
               className="select-input"
               data-testid="opensky-setting-review-mode"
-              disabled={!canManageConfig}
+              disabled={!canManageConfig || saving}
               value={form.review_mode}
               onChange={(e) =>
                 setForm((prev) => ({ ...prev, review_mode: parseReviewMode(e.target.value) }))
@@ -266,7 +297,7 @@ export function OpenskySettingsPanel({
             <select
               className="select-input"
               data-testid="opensky-setting-sensitivity"
-              disabled={!canManageConfig}
+              disabled={!canManageConfig || saving}
               value={form.sensitivity}
               onChange={(e) => handleSensitivityChange(parseSensitivity(e.target.value))}
             >
@@ -281,7 +312,7 @@ export function OpenskySettingsPanel({
             <input
               type="checkbox"
               data-testid="opensky-setting-require-hand"
-              disabled={!canManageConfig}
+              disabled={!canManageConfig || saving}
               checked={form.require_hand_for_risky}
               onChange={(e) =>
                 setForm((prev) => ({ ...prev, require_hand_for_risky: e.target.checked }))
@@ -297,7 +328,7 @@ export function OpenskySettingsPanel({
             <input
               type="checkbox"
               data-testid="opensky-setting-share-controls"
-              disabled={!canManageConfig}
+              disabled={!canManageConfig || saving}
               checked={form.share_controls}
               onChange={(e) =>
                 setForm((prev) => ({ ...prev, share_controls: e.target.checked }))
@@ -321,22 +352,35 @@ export function OpenskySettingsPanel({
             <select
               className="select-input"
               data-testid="opensky-setting-display"
-              disabled={!canManageConfig}
+              disabled={!canManageConfig || saving}
               value={form.selected_display_id ?? ''}
-              onChange={(e) =>
-                setForm((prev) => ({
-                  ...prev,
-                  selected_display_id: e.target.value ? e.target.value : null,
-                }))
-              }
+              onChange={(e) => {
+                const next = e.target.value || null;
+                setForm((prev) => ({ ...prev, selected_display_id: next }));
+                setUnconfirmed(false);
+                setNotice(null);
+                setError(null);
+              }}
             >
               <option value="">{tr('opensky.settings.displayAuto')}</option>
+              {form.selected_display_id && !displays.some((d) => d.id === form.selected_display_id) && (
+                <option value={form.selected_display_id} disabled>
+                  {tr('opensky.settings.displayUnavailable', { id: form.selected_display_id })}
+                </option>
+              )}
               {displays.map((disp) => (
                 <option key={disp.id} value={disp.id}>
                   {disp.name} ({disp.width}x{disp.height})
                 </option>
               ))}
             </select>
+            {loadedDisplays && (
+              <span className="opensky-muted">
+                {tr('opensky.settings.currentDisplay', {
+                  name: displays.find((d) => d.is_selected)?.name ?? tr('opensky.settings.displayUnknown'),
+                })}
+              </span>
+            )}
           </label>
 
           <label className="form-row">
@@ -344,7 +388,7 @@ export function OpenskySettingsPanel({
             <select
               className="select-input"
               data-testid="opensky-setting-locale"
-              disabled={!canManageConfig}
+              disabled={!canManageConfig || saving}
               value={form.locale}
               onChange={(e) => setForm((prev) => ({ ...prev, locale: e.target.value }))}
             >
@@ -362,7 +406,7 @@ export function OpenskySettingsPanel({
               type="text"
               className="text-input mono"
               data-testid="opensky-setting-hotkey"
-              disabled={!canManageConfig}
+              disabled={!canManageConfig || saving}
               value={form.hotkey}
               onChange={(e) => setForm((prev) => ({ ...prev, hotkey: e.target.value }))}
             />
@@ -376,7 +420,7 @@ export function OpenskySettingsPanel({
               max={15}
               className="text-input mono"
               data-testid="opensky-setting-max-recording"
-              disabled={!canManageConfig}
+              disabled={!canManageConfig || saving}
               value={form.max_recording_seconds}
               onChange={(e) =>
                 setForm((prev) => ({
@@ -392,7 +436,7 @@ export function OpenskySettingsPanel({
             <input
               type="checkbox"
               data-testid="opensky-setting-window-only"
-              disabled={!canManageConfig}
+              disabled={!canManageConfig || saving}
               checked={form.window_only}
               onChange={(e) => setForm((prev) => ({ ...prev, window_only: e.target.checked }))}
             />
@@ -403,7 +447,7 @@ export function OpenskySettingsPanel({
             <input
               type="checkbox"
               data-testid="opensky-setting-voice-enabled"
-              disabled={!canManageConfig}
+              disabled={!canManageConfig || saving}
               checked={form.voice_enabled}
               onChange={(e) => setForm((prev) => ({ ...prev, voice_enabled: e.target.checked }))}
             />
@@ -414,7 +458,7 @@ export function OpenskySettingsPanel({
             <input
               type="checkbox"
               data-testid="opensky-setting-show-overlays"
-              disabled={!canManageConfig}
+              disabled={!canManageConfig || saving}
               checked={form.show_overlay_marks}
               onChange={(e) =>
                 setForm((prev) => ({ ...prev, show_overlay_marks: e.target.checked }))

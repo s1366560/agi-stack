@@ -1,15 +1,10 @@
-//! Recording history, model/session lifecycle reactions, and emergency stop
-//! operations for [`OpenskyState`].
+//! Recording history and model/session lifecycle operations for [`OpenskyState`].
 
-use agistack_opensky_contracts::{OpenskyRecordingDto, OpenskyStreamEvent};
-use agistack_plugin_sdk::native::PrincipalContext;
-use agistack_runtime::{
-    DesktopBrowserRequest, DesktopInputRequest, DesktopInspectRequest, DesktopSurfaceRequest,
-};
+use agistack_opensky_contracts::OpenskyRecordingDto;
+use agistack_runtime::DesktopSurfaceRequest;
 use serde_json::{json, Value};
 use tokio::task::AbortHandle;
 
-use crate::agent_turn::cancel_active_desktop_session;
 use crate::guard::ReviewMode;
 
 use super::{now_ms, BrowserSessionRecord, OpenskyState, MAX_RECORDING_HISTORY};
@@ -46,9 +41,17 @@ impl OpenskyState {
             .cloned()
     }
 
-    pub fn push_recording(&self, tenant_id: &str, dto: OpenskyRecordingDto) {
+    pub(crate) fn push_recording(
+        &self,
+        tenant_id: &str,
+        mut dto: OpenskyRecordingDto,
+        epoch: u64,
+    ) -> bool {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if dto.status == "recording" {
+        let current = epoch == st.cancel_epoch;
+        if dto.status == "recording" && !current {
+            dto.status = "stopping".into();
+        } else if dto.status == "recording" {
             if let Some((_, prev_timer)) = st.recording_timers.remove(tenant_id) {
                 prev_timer.abort();
             }
@@ -59,6 +62,7 @@ impl OpenskyState {
         history.insert(0, dto);
         history.truncate(MAX_RECORDING_HISTORY);
         st.updated_at_ms = now_ms();
+        current
     }
 
     pub fn set_recording_timer(&self, tenant_id: &str, rec_id: &str, handle: AbortHandle) {
@@ -243,19 +247,18 @@ impl OpenskyState {
             .cloned()
     }
 
-    pub fn set_active_browser_session(
+    pub(crate) fn set_active_browser_session(
         &self,
         tenant_id: &str,
-        record: Option<BrowserSessionRecord>,
-    ) -> Option<BrowserSessionRecord> {
+        record: BrowserSessionRecord,
+        epoch: u64,
+    ) -> Result<Option<BrowserSessionRecord>, BrowserSessionRecord> {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = if let Some(rec) = record {
-            st.browser_sessions.insert(tenant_id.to_string(), rec)
-        } else {
-            st.browser_sessions.remove(tenant_id)
-        };
+        if st.cancel_epoch != epoch {
+            return Err(record);
+        }
         st.updated_at_ms = now_ms();
-        prev
+        Ok(st.browser_sessions.insert(tenant_id.to_string(), record))
     }
 
     pub fn take_active_browser_session(&self, tenant_id: &str) -> Option<BrowserSessionRecord> {
@@ -263,253 +266,6 @@ impl OpenskyState {
         let removed = st.browser_sessions.remove(tenant_id);
         st.updated_at_ms = now_ms();
         removed
-    }
-
-    /// Immediately halts in-flight actions, live voice sessions, active recordings
-    /// for this tenant, releases held inputs, clears overlays, clears tenant zoom
-    /// budgets, closes active isolated browser sessions, and cancels any active
-    /// Opensky desktop agent session.
-    pub async fn emergency_stop(&self, principal: &PrincipalContext) {
-        let (new_epoch, closed_browser, stopped_recording) = {
-            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            st.cancel_epoch = st.cancel_epoch.saturating_add(1);
-            let new_epoch = st.cancel_epoch;
-            st.active = false;
-            if let Some((_, timer)) = st.recording_timers.remove(&principal.tenant_id) {
-                timer.abort();
-            }
-            let active_rec = st
-                .active_recordings
-                .remove(&principal.tenant_id)
-                .filter(|id| st.stopping_recordings.insert(id.clone()));
-            st.active_workflows.remove(&principal.tenant_id);
-            st.lessons.remove(&principal.tenant_id);
-            let browser = st.browser_sessions.remove(&principal.tenant_id);
-            st.mode = "idle".into();
-            st.badges = None;
-            st.control_refs.clear();
-            let sess_prefix = format!("session:{}:", principal.tenant_id);
-            let local_prefix = format!("local:{}:", principal.tenant_id);
-            let wf_prefix = format!("workflow:{}:", principal.tenant_id);
-            st.zoom_crops.retain(|k, _| {
-                !k.starts_with(&sess_prefix)
-                    && !k.starts_with(&local_prefix)
-                    && !k.starts_with(&wf_prefix)
-            });
-            st.updated_at_ms = now_ms();
-            (new_epoch, browser, active_rec)
-        };
-        self.cancel_epoch_tx.send_if_modified(|v| {
-            if new_epoch > *v {
-                *v = new_epoch;
-                true
-            } else {
-                false
-            }
-        });
-
-        let _ = self.voice.stop_for_tenant(self, &principal.tenant_id).await;
-
-        if let Some(rec_id) = stopped_recording {
-            match self
-                .host
-                .desktop_inspect_call(
-                    principal,
-                    DesktopInspectRequest::RecordStop {
-                        recording_id: rec_id.clone(),
-                    },
-                )
-                .await
-            {
-                Ok(resp) if resp.ok => {
-                    let output_path = resp
-                        .data
-                        .get("output_path")
-                        .and_then(Value::as_str)
-                        .filter(|p| crate::recordings::is_supported_recording_path(p))
-                        .map(str::to_owned);
-                    self.complete_recording(
-                        &principal.tenant_id,
-                        &rec_id,
-                        now_ms(),
-                        output_path,
-                        Some("completed"),
-                        true,
-                    );
-                    crate::recordings::persist_recording_by_id(self, &principal.tenant_id, &rec_id)
-                        .await;
-                }
-                _ => {
-                    self.complete_recording(
-                        &principal.tenant_id,
-                        &rec_id,
-                        now_ms(),
-                        None,
-                        Some("stopped"),
-                        true,
-                    );
-                }
-            }
-        }
-
-        if let Some(browser) = closed_browser {
-            let _ = self
-                .host
-                .desktop_browser_call(
-                    principal,
-                    DesktopBrowserRequest::Close {
-                        session_id: browser.session_id,
-                    },
-                )
-                .await;
-        }
-        let _ = self
-            .host
-            .desktop_input_call(principal, DesktopInputRequest::ReleaseAll)
-            .await;
-        let _ = self
-            .host
-            .desktop_surface_call(
-                principal,
-                DesktopSurfaceRequest::OverlayClear { mark_id: None },
-            )
-            .await;
-        let _ = self
-            .host
-            .desktop_surface_call(
-                principal,
-                DesktopSurfaceRequest::SetTrayStatus {
-                    status: "idle".into(),
-                    tooltip: Some("Opensky Desktop Assistant (Idle)".into()),
-                },
-            )
-            .await;
-        crate::hud::publish_hud_state(self, principal).await;
-        crate::hud::publish_hud_transcript(self, principal, "assistant", "", true, true).await;
-        cancel_active_desktop_session(self, principal).await;
-        self.sync_hotkeys_now().await;
-
-        self.emit_sse_for_tenant(
-            &principal.tenant_id,
-            OpenskyStreamEvent::BadgesUpdated { badges: Vec::new() },
-        );
-        self.broadcast_status_for_tenant(&principal.tenant_id);
-    }
-
-    /// Global emergency stop invoked by OS-level `escape_hotkey` or `tray_stop`
-    /// epoch bumps: halts all active turns, voice, workflows, learning lessons,
-    /// overlays, isolated browser sessions, and recordings across every tenant.
-    pub async fn emergency_stop_all(&self, principal: &PrincipalContext) {
-        let (new_epoch, closed_browsers, stopped_recordings) = {
-            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            st.cancel_epoch = st.cancel_epoch.saturating_add(1);
-            let new_epoch = st.cancel_epoch;
-            st.active = false;
-            for (_, (_, timer)) in st.recording_timers.drain() {
-                timer.abort();
-            }
-            let drained_recs: Vec<(String, String)> = st.active_recordings.drain().collect();
-            let mut active_recs = Vec::with_capacity(drained_recs.len());
-            for (tid, rec_id) in drained_recs {
-                if st.stopping_recordings.insert(rec_id.clone()) {
-                    active_recs.push((tid, rec_id));
-                }
-            }
-            st.active_workflows.clear();
-            st.lessons.clear();
-            let browsers: Vec<BrowserSessionRecord> =
-                st.browser_sessions.drain().map(|(_, b)| b).collect();
-            st.mode = "idle".into();
-            st.badges = None;
-            st.control_refs.clear();
-            st.zoom_crops.clear();
-            st.updated_at_ms = now_ms();
-            (new_epoch, browsers, active_recs)
-        };
-        self.cancel_epoch_tx.send_if_modified(|v| {
-            if new_epoch > *v {
-                *v = new_epoch;
-                true
-            } else {
-                false
-            }
-        });
-
-        self.voice.stop_all(self).await;
-
-        for (tid, rec_id) in stopped_recordings {
-            match self
-                .host
-                .desktop_inspect_call(
-                    principal,
-                    DesktopInspectRequest::RecordStop {
-                        recording_id: rec_id.clone(),
-                    },
-                )
-                .await
-            {
-                Ok(resp) if resp.ok => {
-                    let output_path = resp
-                        .data
-                        .get("output_path")
-                        .and_then(Value::as_str)
-                        .filter(|p| crate::recordings::is_supported_recording_path(p))
-                        .map(str::to_owned);
-                    self.complete_recording(
-                        &tid,
-                        &rec_id,
-                        now_ms(),
-                        output_path,
-                        Some("completed"),
-                        true,
-                    );
-                    crate::recordings::persist_recording_by_id(self, &tid, &rec_id).await;
-                }
-                _ => {
-                    self.complete_recording(&tid, &rec_id, now_ms(), None, Some("stopped"), true);
-                }
-            }
-        }
-
-        for browser in closed_browsers {
-            let _ = self
-                .host
-                .desktop_browser_call(
-                    principal,
-                    DesktopBrowserRequest::Close {
-                        session_id: browser.session_id,
-                    },
-                )
-                .await;
-        }
-        let _ = self
-            .host
-            .desktop_input_call(principal, DesktopInputRequest::ReleaseAll)
-            .await;
-        let _ = self
-            .host
-            .desktop_surface_call(
-                principal,
-                DesktopSurfaceRequest::OverlayClear { mark_id: None },
-            )
-            .await;
-        let _ = self
-            .host
-            .desktop_surface_call(
-                principal,
-                DesktopSurfaceRequest::SetTrayStatus {
-                    status: "idle".into(),
-                    tooltip: Some("Opensky Desktop Assistant (Idle)".into()),
-                },
-            )
-            .await;
-        crate::hud::publish_hud_state(self, principal).await;
-        crate::hud::publish_hud_transcript(self, principal, "assistant", "", true, true).await;
-        crate::agent_turn::cancel_all_desktop_sessions(self, principal).await;
-        self.sync_hotkeys_now().await;
-
-        self.emit_sse_global(OpenskyStreamEvent::BadgesUpdated { badges: Vec::new() });
-        self.broadcast_global_status();
     }
 
     /// Builds a generic [`DesktopSurfaceRequest::PublishHudState`] snapshot from

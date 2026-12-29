@@ -515,18 +515,13 @@ async fn rbac_enforced_on_command_learn_and_multi_tenant_isolation_holds() {
 
     let review_b = call_route_as(&h.kernel, &admin_b, "POST", "/learning/review", None).await;
     assert_eq!(review_b.status, 404);
-    let _ = call_route_as(&h.kernel, &admin_b, "POST", "/learning/cancel", None).await;
-    let cancel_frame_b = tokio::time::timeout(Duration::from_secs(1), stream_b.next())
-        .await
-        .expect("tenant-b receives its own cancel status")
-        .unwrap()
-        .unwrap();
-    assert!(!String::from_utf8_lossy(&cancel_frame_b).contains("alpha-flow"));
+    let unbound = call_route_as(&h.kernel, &admin_b, "POST", "/learning/cancel", None).await;
+    assert_eq!(unbound.status, 409);
     let review_a = call_route_as(&h.kernel, &admin_a, "POST", "/learning/review", None).await;
     assert_eq!(review_a.status, 200);
 
     // Tenant B receives its own events when Tenant B acts, and Tenant A receives NOTHING from B.
-    let _ = call_route_as(
+    let started_b = call_route_as(
         &h.kernel,
         &admin_b,
         "POST",
@@ -542,6 +537,22 @@ async fn rbac_enforced_on_command_learn_and_multi_tenant_isolation_holds() {
     let text_b = String::from_utf8_lossy(&chunk_b);
     assert!(text_b.contains("beta-flow"));
     assert!(!text_b.contains("alpha-flow"));
+
+    let cancelled_b = call_route_as(
+        &h.kernel,
+        &admin_b,
+        "POST",
+        "/learning/cancel",
+        Some(json!({"expected_revision":parse_json::<Value>(&started_b)["revision"]})),
+    )
+    .await;
+    assert_eq!(cancelled_b.status, 200);
+    let cancel_frame_b = tokio::time::timeout(Duration::from_secs(1), stream_b.next())
+        .await
+        .expect("tenant-b receives its own cancel status")
+        .unwrap()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&cancel_frame_b).contains("alpha-flow"));
 
     let leaked_to_a = tokio::time::timeout(Duration::from_millis(120), stream_a.next()).await;
     assert!(

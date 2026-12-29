@@ -367,6 +367,7 @@ pub struct ApprovalState {
     pub timeout_ms: u64,
     pub opened_at: Instant,
     pub scroll_offset: f32,
+    pub scroll_layout: Option<(f32, f32)>,
     pub scroll_reached_bottom: bool,
     pub min_settle_ms: u64,
     pub settle_completed_rendered: bool,
@@ -395,16 +396,34 @@ impl ApprovalState {
     }
 
     pub fn can_approve(&self, now: Instant) -> bool {
-        self.elapsed_ms(now) >= self.min_settle_ms
+        let elapsed = self.elapsed_ms(now);
+        elapsed < self.timeout_ms
+            && elapsed >= self.min_settle_ms
             && (!self.requires_scroll || self.scroll_reached_bottom)
     }
 
-    pub fn apply_scroll(&mut self, delta_y: f32, reached_bottom: bool) {
-        if delta_y.is_finite() {
-            self.scroll_offset = (self.scroll_offset + delta_y).max(0.0);
+    pub fn apply_scroll(&mut self, delta_y: f32) {
+        if let Some((scale, max_px)) = self.scroll_layout {
+            if delta_y.is_finite() {
+                self.scroll_offset = (self.scroll_offset + delta_y).clamp(0.0, max_px / scale);
+            }
         }
-        if reached_bottom {
-            self.scroll_reached_bottom = true;
+    }
+
+    // Only a rendered viewport can attest that the end was visible. Preserve review
+    // while scrolling back up, but recheck if scaling or wrapping changed.
+    pub fn record_summary_layout(&mut self, scale: f32, scroll: Option<(f32, f32)>) {
+        let layout = scroll.map(|(_, max_px)| (scale, max_px));
+        if self.scroll_layout != layout {
+            // Font fallback and explicit line breaks can overflow even when
+            // the caller expected a short summary.
+            self.requires_scroll |= layout.is_some_and(|(_, max_px)| max_px > 0.0);
+            self.scroll_reached_bottom = !self.requires_scroll;
+            self.scroll_layout = layout;
+        }
+        if let Some((offset_px, max_px)) = scroll {
+            self.scroll_offset = offset_px / scale;
+            self.scroll_reached_bottom |= offset_px.round() >= max_px;
         }
     }
 
@@ -415,7 +434,8 @@ impl ApprovalState {
         input_provenance: ConsentInputProvenance,
         now: Instant,
     ) -> Option<UiToHostMessage> {
-        if approved && !self.can_approve(now) {
+        // A stale key event or hit map cannot approve a newly opened card.
+        if approved && (!self.settle_completed_rendered || !self.can_approve(now)) {
             return None;
         }
         Some(UiToHostMessage::ConsentVerdict {

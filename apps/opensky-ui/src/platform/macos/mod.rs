@@ -275,9 +275,7 @@ impl SurfaceBackend for MacosBackend {
                     }
                 }
                 surfaces.hotkeys.sync_hotkey(bound_hotkey.as_ref());
-                surfaces
-                    .hotkeys
-                    .sync_escape_stop(escape_armed || approval_open);
+                surfaces.hotkeys.sync_escape_stop(escape_armed);
                 surfaces.hotkeys.sync_approval_hotkey(approval_open);
             });
         });
@@ -475,7 +473,6 @@ fn handle_macos_panel_event(
                 return Some((
                     SurfaceEvent::ApprovalScroll {
                         delta_y: (-dy) as f32,
-                        reached_bottom: false,
                     },
                     true,
                     false,

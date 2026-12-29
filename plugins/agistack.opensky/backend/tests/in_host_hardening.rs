@@ -37,9 +37,15 @@ struct FaultyDesktopPort {
     inner: Arc<DesktopControlPort>,
     omit_consent_token: AtomicBool,
     fail_capture: AtomicBool,
+    release_mode: AtomicUsize,
+    release_started: tokio::sync::Notify,
+    release_continue: tokio::sync::Notify,
     drop_epoch: AtomicBool,
     drop_epoch_on_consent: AtomicBool,
     inject_password_control: AtomicBool,
+    recording_started: tokio::sync::Notify,
+    recording_continue: tokio::sync::Notify,
+    recording_stops: AtomicUsize,
     capture_calls: AtomicUsize,
     controls_calls: AtomicUsize,
     foreground_calls: AtomicUsize,
@@ -51,9 +57,15 @@ impl FaultyDesktopPort {
             inner,
             omit_consent_token: AtomicBool::new(false),
             fail_capture: AtomicBool::new(false),
+            release_mode: AtomicUsize::new(0),
+            release_started: tokio::sync::Notify::new(),
+            release_continue: tokio::sync::Notify::new(),
             drop_epoch: AtomicBool::new(false),
             drop_epoch_on_consent: AtomicBool::new(false),
             inject_password_control: AtomicBool::new(false),
+            recording_started: tokio::sync::Notify::new(),
+            recording_continue: tokio::sync::Notify::new(),
+            recording_stops: AtomicUsize::new(0),
             capture_calls: AtomicUsize::new(0),
             controls_calls: AtomicUsize::new(0),
             foreground_calls: AtomicUsize::new(0),
@@ -97,6 +109,17 @@ impl ScopedDesktopPort for FaultyDesktopPort {
         scope: DesktopLeaseScope,
         request: DesktopInputRequest,
     ) -> RuntimeResult<DesktopInputResponse> {
+        if matches!(request, DesktopInputRequest::ReleaseAll) {
+            match self.release_mode.load(Ordering::SeqCst) {
+                1 => return Ok(DesktopInputResponse::err("driver refused release")),
+                2 => return Ok(DesktopInputResponse::ok(json!({"released": false}))),
+                3 => {
+                    self.release_started.notify_one();
+                    self.release_continue.notified().await;
+                }
+                _ => {}
+            }
+        }
         self.inner.input_call(principal, scope, request).await
     }
 
@@ -107,6 +130,19 @@ impl ScopedDesktopPort for FaultyDesktopPort {
         request: DesktopInspectRequest,
     ) -> RuntimeResult<DesktopInspectResponse> {
         match &request {
+            DesktopInspectRequest::RecordStart { recording_id, .. } => {
+                self.recording_started.notify_one();
+                self.recording_continue.notified().await;
+                return Ok(DesktopInspectResponse::ok(
+                    json!({"recording_id": recording_id}),
+                ));
+            }
+            DesktopInspectRequest::RecordStop { .. } => {
+                self.recording_stops.fetch_add(1, Ordering::SeqCst);
+                return Ok(DesktopInspectResponse::ok(
+                    json!({"output_path": "saved.mp4"}),
+                ));
+            }
             DesktopInspectRequest::CaptureFrame { .. } => {
                 self.capture_calls.fetch_add(1, Ordering::SeqCst);
             }
@@ -554,42 +590,45 @@ async fn clean_name_and_system_prompt_prevent_pii_leak_and_multiline_injection()
     assert!(!prompt.contains("[button]"));
 }
 
+// Helper that mounts Opensky behind FaultyDesktopPort so every inspect call is counted.
+async fn mount_spy_opensky(
+    initial_config: Option<Value>,
+    extra_grants: &[&str],
+) -> (HostKernel, Arc<FaultyDesktopPort>) {
+    let kernel = HostKernel::new("desktop");
+    kernel.attach_storage_port(Arc::new(InMemoryScopedStorage::new()));
+    let driver = Arc::new(FakeDesktopDriver::new());
+    driver.set_capture_frame(solid_png_frame(30, 60, 90));
+    driver.set_controls(vec![make_control("btn-1", "button", "Run", 50.0, 50.0)]);
+    let bridge = Arc::new(FakeSurfaceBridge::new());
+    let raw_port = Arc::new(DesktopControlPort::new(
+        Arc::new(DesktopHardwareArbiter::new()),
+        Arc::new(ConsentTokenRegistry::new()),
+        driver as Arc<dyn DesktopNativeDriver>,
+        bridge as Arc<dyn SurfaceBridgeTransport>,
+    ));
+    let spy = Arc::new(FaultyDesktopPort::new(raw_port));
+    kernel.attach_desktop_port(Arc::clone(&spy) as Arc<dyn ScopedDesktopPort>);
+
+    let factory = OpenskyFactory::new().with_image_store(Some(memory_image_store()));
+    let plugin = factory.build();
+    let mut grants = plugin.manifest().permissions.required.clone();
+    for g in extra_grants {
+        grants.push((*g).to_string());
+    }
+    kernel
+        .mount_plugin(plugin, initial_config, Some(grants))
+        .await
+        .expect("mount agistack.opensky");
+    (kernel, spy)
+}
+
+#[path = "support/stop_scenarios.rs"]
+mod stop_scenarios;
+
 #[tokio::test]
 async fn agent_turn_does_not_capture_before_authorization_or_provider_check_and_respects_share_controls(
 ) {
-    // Helper that mounts Opensky behind FaultyDesktopPort so every inspect call is counted.
-    async fn mount_spy_opensky(
-        initial_config: Option<Value>,
-        extra_grants: &[&str],
-    ) -> (HostKernel, Arc<FaultyDesktopPort>) {
-        let kernel = HostKernel::new("desktop");
-        kernel.attach_storage_port(Arc::new(InMemoryScopedStorage::new()));
-        let driver = Arc::new(FakeDesktopDriver::new());
-        driver.set_capture_frame(solid_png_frame(30, 60, 90));
-        driver.set_controls(vec![make_control("btn-1", "button", "Run", 50.0, 50.0)]);
-        let bridge = Arc::new(FakeSurfaceBridge::new());
-        let raw_port = Arc::new(DesktopControlPort::new(
-            Arc::new(DesktopHardwareArbiter::new()),
-            Arc::new(ConsentTokenRegistry::new()),
-            driver as Arc<dyn DesktopNativeDriver>,
-            bridge as Arc<dyn SurfaceBridgeTransport>,
-        ));
-        let spy = Arc::new(FaultyDesktopPort::new(raw_port));
-        kernel.attach_desktop_port(Arc::clone(&spy) as Arc<dyn ScopedDesktopPort>);
-
-        let factory = OpenskyFactory::new().with_image_store(Some(memory_image_store()));
-        let plugin = factory.build();
-        let mut grants = plugin.manifest().permissions.required.clone();
-        for g in extra_grants {
-            grants.push((*g).to_string());
-        }
-        kernel
-            .mount_plugin(plugin, initial_config, Some(grants))
-            .await
-            .expect("mount agistack.opensky");
-        (kernel, spy)
-    }
-
     let nl_body = json!(OpenskyCommandRequest {
         text: "Summarize this screen".into(),
         locale: Some("en".into()),

@@ -15,7 +15,8 @@ import { useI18n, type I18nKey, type TranslationParams } from '@/i18n/localeRunt
 import { InlineIssues } from '@/host/notifications/InlineIssues';
 import { declaresNotifications } from './NotificationGrant';
 import { usePanel } from '@/host/notifications/panels';
-import { inProgress, pluginLabel, usePluginTaskPolling, usePluginTasks } from '@/host/notifications/pluginTasks';
+import { inProgress, pluginLabel, usePluginTaskPolling, usePluginTasks, useVisibleTasks } from '@/host/notifications/pluginTasks';
+import { MarketConnection } from './MarketConnection';
 import { marketIssue, marketIssueArgs } from './marketIssues';
 import { HttpError } from '@/services/httpBase';
 import { hostApiClient } from '@/services/hostApiClient';
@@ -53,11 +54,12 @@ export function PluginsPanel({
   pageUpdates,
   onOpenPlugins,
   onAssemblyChanged,
-  access, onConfigure, sections,
+  access, onConfigure, sections, onCheckMarket,
 }: PluginEditorOptions & {
   navigation?: PluginNavigation;
   profile?: string;
   pageUpdates?: readonly string[];
+  onCheckMarket?: (host?: string) => void;
   onOpenPlugins?: (targetView?: string) => void;
   onAssemblyChanged?: () => Promise<void>;
 }): React.JSX.Element {
@@ -68,7 +70,8 @@ export function PluginsPanel({
   const manage = !!access.can_manage_plugins;
   const selectedTab = manage ? subTab : 'installed';
   const [overview, setOverview] = useState<Awaited<ReturnType<typeof hostApiClient.getPluginsOverview>> | null>(null);
-  const [tasks, setTasks] = useState<PluginTaskDto[]>([]);
+  const [localTasks, setTasks] = useState<PluginTaskDto[]>([]);
+  const tasks = useVisibleTasks(localTasks,manage);
   const [receipt, setReceipt] = useState<{tab: PluginSubTab; tasks:PluginTaskDto[]}>();
   const installedLocation = useRef<InstalledLocation>({filter:'all',expanded:null});
   const taskRevision = useRef(0);
@@ -297,7 +300,6 @@ export function PluginsPanel({
     running: hasRunningTask, request: taskRequest, setRequest: setTaskRequest,
     taskRevision, setTasks, loadAll, onAssemblyChanged, panel,
   });
-
   const handlePlanInstall = async (specs: string[]): Promise<InstallPlanDto | null> => {
     try {
       setError(null);
@@ -307,7 +309,6 @@ export function PluginsPanel({
       return null;
     }
   };
-
   const handleBatchInstall = async (specs: string[], planSha256: string, grants?: string[]): Promise<void> => {
     try {
       setError(null);
@@ -332,7 +333,6 @@ export function PluginsPanel({
       panel.report('batch', ...marketIssueArgs(err, 'notice.checkTask'));
     }
   };
-
   const handleInstall = async (request: PluginInstallRequestDto): Promise<void> => {
     try {
       setError(null);
@@ -351,7 +351,6 @@ export function PluginsPanel({
       panel.report('install', ...marketIssueArgs(err, 'notice.checkTask'));
     }
   };
-
   const handleToggle = async (
     pluginId: string,
     enabled: boolean,
@@ -376,7 +375,6 @@ export function PluginsPanel({
       panel.report('toggle','notice.checkTask');
     }
   };
-
   const handleUpdatePermissions = async (pluginId: string, permissions: string[], revision: number) => {
     setError(null);
     await hostApiClient.updatePluginPermissions(pluginId, {
@@ -385,7 +383,6 @@ export function PluginsPanel({
     panel.remember('common.saved', pluginLabel(pluginId));
     await Promise.allSettled([loadAll(), onAssemblyChanged?.()]);
   };
-
   const handleUpdate = async (
     pluginId: string, req?: PluginUpdateRequestDto,
     rollback?: [revision: string, review?: PluginUpdateReviewDto],
@@ -407,7 +404,6 @@ export function PluginsPanel({
       panel.report('update:' + pluginId, ...marketIssueArgs(err, key));
     }
   };
-
   const handleCheckUpdates = async (): Promise<void> => {
     setCheckingUpdates(true);
     setError(null);
@@ -443,6 +439,8 @@ export function PluginsPanel({
 
   const applyReviewedUpdates = async (rows: PluginUpdateReviewDto[]) => {
     if (!manage || (rows.some(needsApproval) && !access.can_manage_grants)) return;
+    const release=tracking?.progress.reserveBatch(rows.map(row=>row.plugin_id));
+    if (tracking && !release) { setError({key:'plugin.review.busy'}); setBatch(null); return; }
     setBatch({ phase: 'applying' });
     try {
       setError(null);
@@ -453,10 +451,10 @@ export function PluginsPanel({
       if (err instanceof HttpError && [400,409].includes(err.status)) setError(reviewError(err));
       else panel.report('batch', ...marketIssueArgs(err, 'notice.checkTask'));
     } finally {
+      release?.();
       setBatch(null);
     }
   };
-
   const handleUpdateAll = async (selected: PluginUpdateCandidateDto[]) => {
     if (batch || !manage || !selected.length) return;
     const controller = new AbortController();
@@ -485,7 +483,6 @@ export function PluginsPanel({
       }
     }
   };
-
   const handleReviewUpdate = async (pluginId: string, targetVersion?: string): Promise<void> => {
     if (batch || !manage) return;
     const controller = new AbortController();
@@ -533,7 +530,6 @@ export function PluginsPanel({
 
   // Editing a query does not cancel the index refresh. Switching sources does.
   useEffect(() => () => { syncRequest.current++; }, [selectedTab, indexId]);
-
   const handleRefreshIndexes = async (targetIndexId?: string): Promise<void> => {
     const request = ++syncRequest.current;
     const refreshingLocal = targetIndexId !== undefined && targetIndexId === localIndex?.id;
@@ -573,7 +569,6 @@ export function PluginsPanel({
       }
     }
   };
-
   const handleUninstall = async (pluginId: string): Promise<void> => {
     try {
       setError(null);
@@ -584,7 +579,6 @@ export function PluginsPanel({
       panel.report('uninstall','notice.checkTask');
     }
   };
-
   const handleInspect = async (spec: string): Promise<PluginInspectDto | null> => {
     try {
       setError(null);
@@ -618,7 +612,8 @@ export function PluginsPanel({
           {t((profile ?? diagnostics?.profile) === 'desktop' ? 'plugin.ops.reloadWindow' : 'plugin.ops.reloadPage', { plugins: pageUpdates.join(', ') })}
         </StatusBanner>
       )}
-      <InlineIssues panel={panel} busy={loading || searching} reload={() => {
+      <InlineIssues panel={panel} action={issue => <MarketConnection issue={issue} check={onCheckMarket}/>}
+        busy={loading || searching} reload={() => {
         void loadAll();
         if (selectedTab === 'market' && marketReady) setMarketRevision(n=>n+1);
       }} />
@@ -630,7 +625,7 @@ export function PluginsPanel({
 
       {selectedTab === 'market' && marketReady && (
         <PluginMarketTab
-          key={indexId}
+          key={indexId} onCheckMarket={onCheckMarket}
           progress={progress}
           submitted={receipt?.tasks}
           installedPlugins={overview?.plugins}

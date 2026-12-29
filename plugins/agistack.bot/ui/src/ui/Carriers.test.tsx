@@ -486,3 +486,12 @@ describe('Canonical UI carriers', () => {
     expect(screen.queryByRole('listbox', { name: 'Mode' })).toBeNull();
   });
 });
+
+it('only exposes the current memory notice to assistive technology', () => {
+  const view = render(<IslandNotice shown={false} label="Memory updated" />);
+  expect(screen.queryByRole('status')).toBeNull();
+  view.rerender(<IslandNotice shown label="Memory updated" />);
+  expect(screen.getByRole('status')).toHaveTextContent('Memory updated');
+  view.rerender(<IslandNotice shown={false} label="Memory updated" />);
+  expect(screen.queryByRole('status')).toBeNull();
+});

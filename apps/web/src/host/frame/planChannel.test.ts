@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { planChannel } from './planChannel';
+import { planChannel,decisionTargets } from './planChannel';
 
 it('keeps a single operation owner for the lifetime of a session document', async () => {
   const resume = vi.fn();
@@ -26,4 +26,25 @@ it('keeps a single operation owner for the lifetime of a session document', asyn
   await expect(outstanding).rejects.toThrow();
   await expect(channel.call('approve',true,3)).rejects.toThrow();
   expect(send).toHaveBeenCalledTimes(2);
+});
+
+it('locates only the mounted editor matching the current session and document',()=>{
+  const focus=vi.fn();
+  const mounted=new AbortController();
+  const targets=decisionTargets();
+  targets.bind('review',focus,mounted.signal);
+  const snapshot={singleDecision:true,sessionId:'A',mode:'plan',todos:[],plan:{
+    session_id:'A',title:'T',content_markdown:'Review',version:1,updated_at_ms:100,status:'pending_approval' as const,
+  }};
+  expect(targets.find({...snapshot,singleDecision:undefined})).toBeUndefined();
+  const locate=targets.find(snapshot)!;
+  locate('A',1,99);
+  locate('B',1,100);
+  expect(focus).not.toHaveBeenCalled();
+  locate('A',1,100);
+  expect(focus).toHaveBeenCalledOnce();
+  mounted.abort();
+  locate('A',1,100);
+  expect(focus).toHaveBeenCalledOnce();
+  expect(targets.find(snapshot)).toBeUndefined();
 });

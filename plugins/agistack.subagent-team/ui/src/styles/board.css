@@ -96,3 +96,13 @@
 
 .dag-summary { flex-wrap: wrap; }
 .dag-task-card { overflow-wrap: anywhere; }
+
+.team-assignment,
+.team-assignment label {
+  display: grid;
+  gap: 8px;
+  font-size: 13px;
+}
+.team-assignment > button { justify-self: start; }
+.team-assignment textarea { width: 100%; resize: vertical; }
+.team-assignment [role=status] { color: var(--text-secondary); }

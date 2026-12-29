@@ -58,7 +58,7 @@ export interface GroupedNavSection {
   readonly views: readonly UiAssemblyViewDto[];
 }
 
-export function groupCanvasViews(views: readonly UiAssemblyViewDto[]): GroupedNavSection[] {
+export function groupCanvasViews(views: readonly UiAssemblyViewDto[], workflows = false): GroupedNavSection[] {
   const buckets: Record<NavGroupId, UiAssemblyViewDto[]> = {
     work: [],
     automations: [],
@@ -68,7 +68,7 @@ export function groupCanvasViews(views: readonly UiAssemblyViewDto[]): GroupedNa
   for (const view of views) {
     buckets[resolveNavGroup(view)].push(view);
   }
-  return NAV_GROUPS.filter((id) => buckets[id].length > 0).map((id) => ({
+  return NAV_GROUPS.filter((id) => buckets[id].length > 0 || (id === 'automations' && workflows)).map((id) => ({
     id,
     labelKey: NAV_GROUP_META[id].labelKey,
     views: buckets[id],

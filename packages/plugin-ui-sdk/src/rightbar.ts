@@ -46,6 +46,9 @@ export interface RightbarPresentation {
   fullscreen: boolean;
   width: number;
   bottomHeight: number;
+  /** Retain access to a saved tab or a repair action when its provider disappears. */
+  recoverRight?: boolean;
+  recoverBottom?: boolean;
 }
 
 /** Only the selected layout gets this port. Each child renders with its own SDK. */

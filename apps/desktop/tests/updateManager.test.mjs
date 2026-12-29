@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import { FakeAutoUpdater } from './fakeAutoUpdater.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -27,58 +27,6 @@ function makeTempDir(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
-}
-
-class FakeAutoUpdater extends EventEmitter {
-  constructor() {
-    super();
-    this.autoDownload = true;
-    this.autoInstallOnAppQuit = true;
-    this.allowDowngrade = false;
-    this.allowPrerelease = false;
-    this.forceDevUpdateConfig = false;
-    this._channel = null;
-    this.channelSets = [];
-    this.feedCalls = [];
-    this.checkCalls = 0;
-    this.downloadCalls = 0;
-    this.quitCalls = [];
-    this.onCheck = async () => null;
-    this.onDownload = async () => [];
-    this.onQuitAndInstall = null;
-  }
-
-  get channel() {
-    return this._channel;
-  }
-
-  set channel(value) {
-    this.channelSets.push(value);
-    this._channel = value;
-    // Mimic electron-updater's real setter side effect (flips allowDowngrade = true).
-    this.allowDowngrade = true;
-  }
-
-  setFeedURL(options) {
-    this.feedCalls.push(options);
-  }
-
-  async checkForUpdates() {
-    this.checkCalls += 1;
-    return this.onCheck(this.checkCalls);
-  }
-
-  async downloadUpdate() {
-    this.downloadCalls += 1;
-    return this.onDownload(this.downloadCalls);
-  }
-
-  quitAndInstall(isSilent, isForceRunAfter) {
-    this.quitCalls.push([isSilent, isForceRunAfter]);
-    if (this.onQuitAndInstall) {
-      this.onQuitAndInstall(isSilent, isForceRunAfter);
-    }
-  }
 }
 
 class FakeIpcMain {
@@ -137,6 +85,7 @@ function createHarness(t, overrides = {}) {
     env: { APPIMAGE: '/opt/AGI-Stack.AppImage' },
     argv: [],
     logBuffer,
+    reviewRestart: async () => true,
     stopHost: async () => {
       events.push('stopHost:start');
       await new Promise((r) => setTimeout(r, 5));
@@ -780,4 +729,34 @@ test('Finding #4: rejects out-of-phase/malformed update-downloaded events and ne
   assert.equal(stSilent.phase, 'error');
   assert.equal(stSilent.errorCode, 'download_failed');
   assert.equal(stSilent.progress, null);
+});
+
+test('a deferred or interrupted restart never stops the host or hands off an installer',async t=>{
+  let release;
+  let checks=0;
+  const {manager,adapter,events}=createHarness(t,{deps:{reviewRestart:()=>{
+    checks++;
+    return new Promise(resolve=>{release=resolve;});
+  }}});
+  const info=makeUpdateInfo();
+  adapter.onCheck=async()=>({isUpdateAvailable:true,updateInfo:info});
+  adapter.onDownload=async()=>{adapter.emit('update-downloaded',info);return ['/tmp/mock'];};
+  await manager.checkForUpdates();
+  await manager.downloadUpdate();
+  assert.equal(await manager.installAndRestart('wrong-version'),false);
+  assert.deepEqual(events,[]);
+  const first=manager.installAndRestart(info.version);
+  assert.equal(await manager.installAndRestart(info.version),false);
+  assert.equal(checks,1);
+  assert.deepEqual(events,[]);
+  assert.equal(manager.isInstalling,false);
+  release(false);
+  assert.equal(await first,false);
+  assert.equal(manager.getState().phase,'downloaded');
+  const second=manager.installAndRestart(info.version);
+  manager.notifyOsShutdown();
+  release(true);
+  assert.equal(await second,false);
+  assert.deepEqual(events,[]);
+  assert.deepEqual(adapter.quitCalls,[]);
 });

@@ -29,6 +29,7 @@ describe('private memory', () => {
     expect(controlMemory).toHaveBeenCalledWith({bot_id:'one',id:'proposal',version:3,action:'confirm'});
     fireEvent.click(await screen.findByRole('button',{name:'Remove'}));
     expect(controlMemory).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/Removing this memory may stop/i)).toBeVisible();
     fireEvent.click(screen.getByText('Confirm removal'));
     expect(controlMemory).toHaveBeenLastCalledWith({bot_id:'one',id:'proposal',version:4,action:'delete'});
     // The previous rows are hidden before the refresh effect runs.

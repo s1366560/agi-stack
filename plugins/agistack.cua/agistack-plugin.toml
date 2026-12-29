@@ -263,8 +263,8 @@ external_imports = []
 [[ui.slots]]
 slot = "rightbar.tab.body"
 id = "cua-live"
-title = "Computer Use Live"
-description = "Live desktop automation preview with emergency Stop and Take Over controls"
+title = "Computer control status"
+description = "Check system permissions and pause or resume automation across this computer"
 order = 55
 renderer = "client_module"
 scope = "session_maybe"

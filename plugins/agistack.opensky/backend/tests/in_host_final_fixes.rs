@@ -285,7 +285,8 @@ async fn idle_binds_only_toggle_bar_and_active_scopes_bind_and_unbind_escape() {
 
     // Cancelling the learning session returns to idle -> unbinds opensky.emergency_stop!
     let before_cancel = h.bridge.recorded_calls().len();
-    let cancel_resp = call_route(&h.kernel, "POST", "/learning/cancel", None).await;
+    let reviewed = json!({"expected_revision": parse_json::<Value>(&learn_resp)["revision"]});
+    let cancel_resp = call_route(&h.kernel, "POST", "/learning/cancel", Some(reviewed)).await;
     assert_eq!(cancel_resp.status, 200);
 
     let unbind_calls: Vec<_> = h.bridge.recorded_calls()[before_cancel..]

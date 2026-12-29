@@ -187,11 +187,14 @@ it('toggles skills safely, filters by policy, and inspects lazy skill details', 
   fireEvent.click(screen.getByLabelText('Enable skill rust-perf'));
   await waitFor(() => expect(screen.getByText('1 enabled / 2')).toBeInTheDocument());
 
-  fireEvent.click(screen.getAllByRole('button', { name: 'Inspect' })[0]);
-  expect(await screen.findByTestId('skill-detail-drawer')).toBeInTheDocument();
+  const inspect = screen.getAllByRole('button', { name: 'Inspect' })[0];
+  inspect.focus();
+  fireEvent.click(inspect);
+  expect(await screen.findByTestId('skill-detail-drawer')).toHaveFocus();
   expect(await screen.findByText('references/checklist.md')).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: 'Close' }));
   expect(screen.queryByTestId('skill-detail-drawer')).toBeNull();
+  expect(inspect).toHaveFocus();
 
   fireEvent.click(screen.getByRole('button', { name: 'User only' }));
   expect(screen.queryByText('rust-perf')).toBeNull();
@@ -305,8 +308,46 @@ it('queries /skills?workspace=none for no-workspace drafts in useListSkills', as
   ]);
 });
 
+const writableScan = (token = 'root-a') => async () => ({
+  data: [],
+  headers: new Headers({ 'x-agistack-skills-scan': JSON.stringify({ workspace_token: token }) }),
+});
+
+it('never sends creates to older hosts that cannot verify the destination', async () => {
+  const fetch = vi.fn(async (_path:string, _init?:RequestInit) => []);
+  const {sdk} = createTestUiSdk('agistack.skills-rules',{fetch});
+  render(<SkillsProvider sdk={sdk} hostRuntime={hostRuntime}><SkillsPanel /></SkillsProvider>);
+  await screen.findByText('0 enabled / 0');
+  expect(screen.queryByRole('button',{name:'New skill'})).toBeNull();
+  expect(fetch.mock.calls.some(([,init])=>init?.method === 'POST')).toBe(false);
+});
+
+it('keeps the original draft after a workspace change without re-posting it to the next workspace', async () => {
+  let root = 'root-a';
+  const fetch = vi.fn(async (_path:string, init?:RequestInit) => {
+    if (init?.method === 'POST') {
+      root = 'root-b';
+      throw Object.assign(Error('private path'), {status:409});
+    }
+    return [];
+  });
+  const {sdk} = createTestUiSdk('agistack.skills-rules',{fetch,fetchWithHeaders:()=>writableScan(root)()});
+  render(<SkillsProvider sdk={sdk} hostRuntime={hostRuntime}><SkillsPanel /></SkillsProvider>);
+  fireEvent.click(await screen.findByRole('button',{name:'New skill'}));
+  fireEvent.change(screen.getByLabelText('Create workspace skill'),{target:{value:'private-skill'}});
+  const editor = screen.getByLabelText('SKILL.md content') as HTMLTextAreaElement;
+  const original = editor.value;
+  fireEvent.click(screen.getByRole('button',{name:'Save skill'}));
+  expect(await screen.findByRole('alert')).toHaveTextContent(/workspace changed/i);
+  expect(editor).toHaveValue(original);
+  const submitted = fetch.mock.calls.filter(([,init])=>init?.method==='POST');
+  expect(submitted).toHaveLength(1);
+  expect(JSON.parse(String(submitted[0][1]?.body))).toMatchObject({workspace_token:'root-a'});
+  expect(screen.getByRole('button',{name:'Save skill'})).toBeDisabled();
+});
+
 it('renaming a new skill edits only its automatic name, preserving a partially edited body',async () => {
-  const {sdk}=createTestUiSdk('agistack.skills-rules',{fetch:async()=>[]});
+  const {sdk}=createTestUiSdk('agistack.skills-rules',{fetch:async()=>[],fetchWithHeaders:writableScan()});
   render(<SkillsProvider sdk={sdk} hostRuntime={hostRuntime}><SkillsPanel /></SkillsProvider>);
   await screen.findByText('0 enabled / 0');
   fireEvent.click(screen.getByRole('button',{name:'New skill'}));
@@ -333,7 +374,7 @@ it('renaming a new skill edits only its automatic name, preserving a partially e
 it('only promises to keep a skill on close once this exact edit is stored', async () => {
   let stored!: () => void;
   const {sdk} = createTestUiSdk('agistack.skills-rules',{fetch:async()=>({
-    summary:{name:'example',source_scope:'workspace',resources:[],allowed_tools:[]},content:'old',revision:1,editable:true,
+    summary:{name:'example',source_scope:'workspace',resources:[],allowed_tools:[]},content:'old',revision:1,editable:true,file_version:'original',
   })});
   const port = {
     load:async()=>({draft:'',operations:[]}),
@@ -355,4 +396,169 @@ it('only promises to keep a skill on close once this exact edit is stored', asyn
   expect(keep).toBeEnabled();
   fireEvent.click(keep);
   expect(close).toHaveBeenCalledOnce();
+});
+
+it('keeps new content on a duplicate name and never sends an upsert to older hosts', async () => {
+  const fetch = vi.fn(async (_path:string, init?:RequestInit) => {
+    if (init?.method === 'POST') throw Object.assign(Error('private path'), {status:409});
+    return [];
+  });
+  const {sdk}=createTestUiSdk('agistack.skills-rules',{fetch,fetchWithHeaders:writableScan()});
+  render(<SkillsProvider sdk={sdk} hostRuntime={hostRuntime}><SkillsPanel /></SkillsProvider>);
+  fireEvent.click(await screen.findByRole('button',{name:'New skill'}));
+  fireEvent.change(screen.getByLabelText('Create workspace skill'),{target:{value:'review'}});
+  const editor = screen.getByLabelText('SKILL.md content') as HTMLTextAreaElement;
+  const original = editor.value;
+  fireEvent.click(screen.getByRole('button',{name:'Save skill'}));
+  expect(await screen.findByRole('alert')).toHaveTextContent(/already exists/);
+  expect(screen.queryByText(/private path/)).toBeNull();
+  expect(editor).toHaveValue(original);
+  expect(JSON.parse(String(fetch.mock.calls.at(-1)?.[1]?.body))).toEqual({
+    operation:'create', name:'review', markdown:original, workspace_token:'root-a',
+  });
+});
+
+it('compares a stale edit with the new file without overwriting the draft or replaying it', async () => {
+  let version='first';
+  const fetch=vi.fn(async (_path:string, init?:RequestInit)=>{
+    if(init?.method==='POST'){
+      version='external';
+      throw Object.assign(Error('/private'),{status:409});
+    }
+    return {summary:{name:'review',source_scope:'workspace',resources:[],allowed_tools:[]},
+      content:version,revision:1,file_version:version,editable:true};
+  });
+  const {sdk}=createTestUiSdk('agistack.skills-rules',{fetch});
+  render(<SkillDetailDrawer sdk={sdk} routes={sdk.routes} skillName="review" locale="en"
+    onSaved={vi.fn()} onClose={vi.fn()}/>);
+  fireEvent.click(await screen.findByRole('button',{name:'Edit SKILL.md'}));
+  const editor=screen.getByLabelText('SKILL.md content');
+  fireEvent.change(editor,{target:{value:'draft'}});
+  const save=screen.getByRole('button',{name:'Save skill'});
+  fireEvent.click(save);
+  expect(await screen.findByText('external')).toBeInTheDocument();
+  expect(save).toBeDisabled();
+  expect(editor).toHaveValue('draft');
+  expect(fetch.mock.calls.filter(([,init])=>init?.method==='POST')).toHaveLength(1);
+  expect(JSON.parse(String(fetch.mock.calls[1][1]?.body))).toEqual({
+    operation:'edit', name:'review', markdown:'draft', expected_file_version:'first',
+  });
+});
+
+it('never adopts a file version for an old draft without first comparing the original', async () => {
+  const {sdk}=createTestUiSdk('agistack.skills-rules',{fetch:async()=>({
+    summary:{name:'review',source_scope:'workspace',resources:[],allowed_tools:[]},
+    content:'current file',revision:1,file_version:'current',editable:true,
+  })});
+  const port={
+    load:async()=>({draft:JSON.stringify({base:1,content:'old draft'}),operations:[]}),
+    saveDraft:async()=>{},
+  };
+  render(<SkillDetailDrawer sdk={{...sdk,drafts:{open:()=>port}}} routes={sdk.routes}
+    skillName="review" locale="en" onSaved={vi.fn()} onClose={vi.fn()}/>);
+  expect(await screen.findByLabelText('SKILL.md content')).toHaveValue('old draft');
+  expect(screen.getByText('current file')).toBeInTheDocument();
+  const save=screen.getByRole('button',{name:'Save skill'});
+  expect(save).toBeDisabled();
+  await act(async()=>{fireEvent.click(screen.getByRole('button',{name:'Continue editing against this version'}));});
+  expect(save).toBeEnabled();
+});
+
+it('keeps older hosts without file versions read-only',async()=>{
+  const {sdk}=createTestUiSdk('agistack.skills-rules',{fetch:async()=>({
+    summary:{name:'review',source_scope:'workspace',resources:[],allowed_tools:[]},
+    content:'legacy file',revision:1,editable:true,
+  })});
+  render(<SkillDetailDrawer sdk={sdk} routes={sdk.routes} skillName="review"
+    locale="en" onSaved={vi.fn()} onClose={vi.fn()}/>);
+  expect(await screen.findByText('legacy file')).toBeInTheDocument();
+  expect(screen.queryByRole('button',{name:'Edit SKILL.md'})).toBeNull();
+});
+
+it('isolates create drafts by primary root, including when the session is unchanged',async()=>{
+  let token='root-a';
+  const {sdk}=createTestUiSdk('agistack.skills-rules',{
+    fetch:async()=>[], fetchWithHeaders:()=>writableScan(token)(),
+  });
+  const records = new Map<string,string>();
+  const drafts={open:(key:string)=>({
+    load:async()=>({draft:records.get(key) ?? '',operations:[]}),
+    saveDraft:async(text:string)=>{records.set(key,text);},
+  })};
+  const open = () => render(<SkillsProvider sdk={{...sdk,drafts}} hostRuntime={hostRuntime}>
+    <SkillsPanel />
+  </SkillsProvider>);
+  const first = open();
+  const newButton = await screen.findByRole('button',{name:'New skill'});
+  await waitFor(()=>expect(newButton).toBeEnabled());
+  fireEvent.click(newButton);
+  fireEvent.change(screen.getByLabelText('Create workspace skill'),{target:{value:'private-skill'}});
+  await waitFor(()=>expect(records.size).toBe(1));
+  first.unmount();
+  token='root-b';
+  const second = open();
+  const secondButton = await screen.findByRole('button',{name:'New skill'});
+  await waitFor(()=>expect(secondButton).toBeEnabled());
+  fireEvent.click(secondButton);
+  expect(screen.getByLabelText('Create workspace skill')).toHaveValue('');
+  second.unmount();
+  token='root-a';
+  open();
+  fireEvent.click(await screen.findByRole('button',{name:'Resume new skill'}));
+  expect(screen.getByLabelText('Create workspace skill')).toHaveValue('private-skill');
+});
+
+it('offers old unbound drafts for review without silently assigning them to the open workspace', async () => {
+  const fetch = vi.fn(async (_path:string, _init?:RequestInit) => []);
+  const {sdk}=createTestUiSdk('agistack.skills-rules',{fetch,fetchWithHeaders:writableScan()});
+  const original = JSON.stringify({name:'prior',content:'previous draft'});
+  const clearDraft = vi.fn(async () => {});
+  let confirm!:()=>void;
+  const saveDraft = vi.fn(()=>new Promise<void>(resolve=>{confirm=resolve;}));
+  const drafts = {open:(scope:string) => JSON.parse(scope).length === 2 ? {
+    load:async()=>({draft:original,operations:[],edit:{revision:'older'}}),
+    clearDraft, saveDraft:vi.fn(async()=>{}),
+  } : {load:async()=>({draft:'',operations:[]}),saveDraft}};
+  render(<SkillsProvider sdk={{...sdk,drafts}} hostRuntime={hostRuntime}><SkillsPanel /></SkillsProvider>);
+  const newButton = await screen.findByRole('button',{name:'New skill'});
+  await waitFor(()=>expect(newButton).toBeEnabled());
+  fireEvent.click(newButton);
+  const review = await screen.findByRole('button',{name:'Review earlier draft here'});
+  expect(screen.getByLabelText('Create workspace skill')).toHaveValue('');
+  expect(screen.queryByDisplayValue('previous draft')).toBeNull();
+  expect(saveDraft).not.toHaveBeenCalled();
+  fireEvent.click(review);
+  expect(screen.getByLabelText('Create workspace skill')).toHaveValue('prior');
+  expect(screen.getByLabelText('SKILL.md content')).toHaveValue('previous draft');
+  expect(clearDraft).not.toHaveBeenCalled();
+  await act(async()=>confirm());
+  expect(clearDraft).toHaveBeenCalledWith('older');
+  expect(fetch.mock.calls.some(([,init])=>init?.method === 'POST')).toBe(false);
+});
+
+it('summarizes skills under its own scope without loading rules or mounting editors', async () => {
+  const fetch = vi.fn(async (_path:string) => [{name:'demo',enabled:true}, {name:'second',enabled:false}]);
+  const open = vi.fn();
+  const {sdk} = createTestUiSdk('agistack.skills-rules',{fetch});
+  render(<SkillsProvider sdk={sdk} hostRuntime={hostRuntime}><SkillsPanel open={open}/></SkillsProvider>);
+  expect(await screen.findByText('1 enabled / 2')).toBeInTheDocument();
+  expect(fetch.mock.calls.map(([path]) => path)).toEqual(['/skills']);
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  fireEvent.click(screen.getByRole('button',{name:'View skills and project rules'}));
+  expect(open).toHaveBeenCalledOnce();
+});
+
+it('uses the scan permission before offering a write, including with an older workspace token', async () => {
+  const {sdk} = createTestUiSdk('agistack.skills-rules',{
+    fetch:async()=>[],
+    fetchWithHeaders:async()=>({
+      data:[{name:'internal',source_scope:'user',enabled:true,resources:[]}],
+      headers:new Headers({'x-agistack-skills-scan':JSON.stringify({can_manage:false, workspace_token:'old'})}),
+    }),
+  });
+  render(<SkillsProvider sdk={sdk} hostRuntime={hostRuntime}><SkillsPanel rescan={vi.fn()}/></SkillsProvider>);
+  await screen.findByText('1 enabled / 1');
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  expect(screen.queryByRole('button',{name:'Rescan Workspace'})).toBeNull();
+  expect(screen.queryByRole('button',{name:'Create skill'})).toBeNull();
 });

@@ -24,6 +24,7 @@ export function useMemoryReads(
   const [graph, setGraph] = useState<Read<GraphSliceDto>>({ status: 'loading' });
   const requests = useRef<Partial<Record<Resource, AbortController>>>({});
   const submitted = useRef('');
+  const graphRequested = useRef(false);
   const previous = useRef({ sdk, owner });
   const language = useRef(locale);
   useLayoutEffect(() => { language.current = locale; }, [locale]);
@@ -105,7 +106,8 @@ export function useMemoryReads(
     const sameOwner = previous.current.sdk === sdk && previous.current.owner === owner;
     previous.current = { sdk, owner };
     void read('memories', 'auto', sameOwner ? submitted.current : '');
-    void read('graph', 'auto');
+    if (!sameOwner) graphRequested.current = false;
+    if (graphRequested.current) void read('graph', 'auto');
     return abort;
   }, [sdk, owner, scope, read, abort]);
 
@@ -114,7 +116,7 @@ export function useMemoryReads(
     verified: verified?.sdk === sdk && verified.scope === scope,
     denied: memories.status === 'denied' || graph.status === 'denied',
     search: (query: string) => read('memories', 'search', query),
-    retryGraph: () => read('graph', 'check'),
+    retryGraph: () => { graphRequested.current=true; return read('graph', 'check'); },
     async reload(query: string, includeGraph: boolean, source: 'auto' | 'check') {
       // Start independent reads immediately. Only the explicit check for a
       // distillation has to confirm both sides before enabling another write.

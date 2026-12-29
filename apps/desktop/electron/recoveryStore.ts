@@ -59,10 +59,12 @@ function edit(raw: Edit): Edit {
 }
 function entry(raw: Entry): Entry {
   const result: Entry = {id: bounded(raw.id, 128), kind: bounded(raw.kind, 64)};
+  if (typeof raw.turn === 'number' && Number.isSafeInteger(raw.turn)) result.turn = raw.turn;
+  // Only a receipt can be reconciled after restart. Never save an approval decision.
+  if (result.kind === 'approval') return result;
   if (raw.text !== undefined) result.text = bounded(raw.text, 262144);
   if (raw.reply !== undefined) result.reply = bounded(raw.reply, 256);
   if (raw.preset !== undefined) result.preset = raw.preset === null ? null : bounded(raw.preset, 256);
-  if (typeof raw.turn === 'number' && Number.isSafeInteger(raw.turn)) result.turn = raw.turn;
   if (raw.mentions !== undefined) {
     if (!Array.isArray(raw.mentions) || raw.mentions.length > 256) throw new Error('Too many mentions');
     result.mentions = raw.mentions.map(id => bounded(id, 256));
@@ -120,9 +122,9 @@ async function accessRecoveryFile(dir: string, file: string, change?: Change): P
     data.operations = data.operations.filter(op => op.id !== id);
     if (item) {
       data.operations.push(item);
-      if (typeof change.clearMatchingDraft === 'string'
+      if (item.kind !== 'approval' && (typeof change.clearMatchingDraft === 'string'
         ? data.edit?.revision === change.clearMatchingDraft
-        : !data.edit && change.clearMatchingDraft === true && item.text !== undefined && data.draft.trim() === item.text.trim()) {
+        : !data.edit && change.clearMatchingDraft === true && item.text !== undefined && data.draft.trim() === item.text.trim())) {
         delete data.edit;
         data.draft = '';
       }

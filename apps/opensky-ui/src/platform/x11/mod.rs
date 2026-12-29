@@ -364,7 +364,7 @@ impl SurfaceBackend for X11Backend {
             &self.conn,
             self.screen_ctx.root,
             &self.mapper,
-            state.escape_stop_armed || has_approval,
+            state.escape_stop_armed,
         );
         self.hotkeys.sync_approval_hotkey(
             &self.conn,

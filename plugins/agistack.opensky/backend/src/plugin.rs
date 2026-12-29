@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 mod state;
+pub(crate) use state::Resource;
 
 pub use agistack_opensky_contracts::OPENSKY_PLUGIN_ID as PLUGIN_ID;
 pub use state::{

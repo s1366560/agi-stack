@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 
+import { MemoryRemoval } from './MemoryActions';
 import { errorText, type BotClient } from './client';
 import { useBotI18n } from './i18n';
 
@@ -94,7 +95,7 @@ function MemoryRow({ row, control, disabled }: {
   disabled: boolean;
 }) {
   const { bt } = useBotI18n();
-  const [mode, setMode] = useState<'view' | 'edit' | 'delete'>('view');
+  const [mode, setMode] = useState<'view' | 'edit'>('view');
   const [draft, setDraft] = useState(row.text);
   const pending = row.state === 'pending';
   const origin = row.source === 'message' ? bt('bot.memory.originSelected')
@@ -110,12 +111,12 @@ function MemoryRow({ row, control, disabled }: {
         {pending ? <button type="button" className="btn sm primary" disabled={disabled} onClick={() => void control(row, 'confirm')}>
           {bt('bot.memory.remember')}</button> :
           <button type="button" className="btn sm" disabled={disabled} onClick={() => setMode('edit')}>{bt('bot.common.edit')}</button>}
-        <button type="button" className="btn sm ghost" disabled={disabled} onClick={() => setMode('delete')}>
-          {pending ? bt('bot.common.dismiss') : bt('bot.common.remove')}</button>
+        <MemoryRemoval scope="bot" pending={pending} disabled={disabled}
+          label={pending ? bt('bot.common.dismiss') : bt('bot.common.remove')} onConfirm={()=>void control(row,'delete')} />
       </> : <>
-        <button type="button" className="btn sm" disabled={disabled || (mode === 'edit' && (!draft.trim() || draft === row.text))}
-          onClick={() => void control(row, mode, mode === 'edit' ? draft : undefined)}>
-          {mode === 'edit' ? bt('bot.memory.saveMemory') : bt('bot.common.confirmRemoval')}</button>
+        <button type="button" className="btn sm" disabled={disabled || !draft.trim() || draft === row.text}
+          onClick={() => void control(row, 'edit', draft)}>
+          {bt('bot.memory.saveMemory')}</button>
         <button type="button" className="btn sm ghost" disabled={disabled} onClick={() => { setDraft(row.text); setMode('view'); }}>
           {bt('bot.common.cancel')}</button>
       </>}

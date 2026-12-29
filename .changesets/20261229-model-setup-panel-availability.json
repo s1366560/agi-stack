@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "20261229-model-setup-panel-availability",
+  "summary": "Keep drafts editable during model setup and show workspace panels only when useful.",
+  "changes": [
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Use verified model configuration access, offer a private-data-free administrator request and let users test the connection before typing."
+    },
+    {
+      "plugin_id": "agistack.rightbar",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Collapse empty guides independently and keep access to restorable tabs and failed layout saves."
+    }
+  ]
+}

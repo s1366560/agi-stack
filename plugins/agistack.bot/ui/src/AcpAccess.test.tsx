@@ -76,6 +76,21 @@ describe('Docker ACP workspace permissions', () => {
     }));
   });
 
+  it('blocks a new delegation if its transport was revoked before confirmation', async () => {
+    const { saved, catalog } = edit({ ...initial, targets: [], acp_grants: [] });
+    fireEvent.click(await collaborator());
+    await workspace();
+    catalog.targets = [];
+    catalog.endpoints = [];
+    save();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/unavailable/);
+    expect(saved).toHaveLength(0);
+    expect(await collaborator()).toBeChecked();
+    fireEvent.click(await collaborator());
+    save();
+    await waitFor(() => expect(saved[0]).toMatchObject({ targets: [], acp_grants: [] }));
+  });
+
   it('removes a grant with the target and allows revocation when offline', async () => {
     const {saved} = edit(initial, {...endpoint,available:false});
     fireEvent.click(await collaborator());

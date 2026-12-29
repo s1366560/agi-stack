@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261229-cloud-edge-device-status",
+  "summary": "Show verified device counts and block unavailable execution targets at confirmation",
+  "changes": [
+    {
+      "plugin_id": "agistack.cloud-edge",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Keep typed tasks on refresh errors, identify stale lists, and explain lost reachability or permission before switching targets"
+    }
+  ]
+}

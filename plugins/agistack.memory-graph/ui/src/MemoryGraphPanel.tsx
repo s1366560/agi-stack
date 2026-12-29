@@ -2,6 +2,7 @@ import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from '
 import { Brain, Network, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
 import { useI18n, useLocalDraft, usePluginScope } from '@agistack/plugin-ui-sdk';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
+import { DistillationReview, type SelectedModel } from './DistillationReview';
 import { ConfirmDialog } from '@agistack/ui-primitives';
 
 import type { CreateMemoryRequest } from '@agistack/memory-graph-contracts/generated/CreateMemoryRequest';
@@ -50,7 +51,7 @@ function readNote(value: string) {
 
 export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Element {
   const { routes, auth } = sdk;
-  const { sessionId: activeSessionId, locale: scopeLocale, capabilityGeneration } = usePluginScope(sdk);
+  const { sessionId: activeSessionId, memoryReview:review, locale: scopeLocale, capabilityGeneration } = usePluginScope(sdk);
   const i18n = useI18n();
   const activeLocale = scopeLocale || i18n.locale;
   const tr = useCallback<Translator>(
@@ -67,6 +68,12 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
     resolvedProjectId, principal?.project_id, principal?.user_id, activeSessionId,
   ]);
   const access = JSON.stringify([owner, principal?.role, principal?.permissions, capabilityGeneration]);
+  const writePermission = sdk.pluginId + ':write';
+  const canWrite = !!principal && (principal.role === 'superadmin' || ['local_ipc','system'].includes(principal.auth_method) ||
+    principal.permissions.some(p=>p===writePermission || (p.endsWith('*') && writePermission.startsWith(p.slice(0,-1)))));
+  const [creating,setCreating]=useState<boolean>();
+  const [showGraph,setShowGraph]=useState(false);
+  const [reviewOpen,setReviewOpen]=useState<boolean>();
   const [query, setQuery] = useState('');
   const note = useLocalDraft(sdk, 'new-memory:' + owner);
   const [pendingDelete, setPendingDelete] = useState<MemoryItemDto | null>(null);
@@ -84,7 +91,7 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
   const reads = useMemoryReads(sdk, resolvedProjectId, owner, access, activeLocale, onDenied);
   const { denied } = reads;
   // A previous session's local note must not appear before access is verified.
-  const editable = !denied && note.ready && (!sdk.drafts || reads.verified);
+  const editable = canWrite && !denied && note.ready && (!sdk.drafts || reads.verified);
   const {title, content, tags} = editable ? readNote(note.value) : emptyNote;
   function edit(field: keyof typeof emptyNote, value: string) {
     if (!editable) return;
@@ -95,7 +102,11 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
   }
   const memories = reads.memories.status === 'ready' ? reads.memories.value : null;
   const graph = reads.graph.status === 'ready' ? reads.graph.value : null;
-  const writesDisabled = !!busy || checking || !!outcome?.needsCheck || denied;
+  const project = resolvedProjectId || graph?.project_id || tr('memory.defaultProject');
+  const creatingNote = canWrite && !denied && (creating ?? (editable && !!note.value));
+  const canReview = !!activeSessionId && canWrite && !denied && (!review || review.canReview);
+  const reviewing = canReview && (reviewOpen ?? (review?.reviewing || review?.phase==='uncertain'));
+  const writesDisabled = !canWrite || review?.phase==='pending' || !!busy || checking || !!outcome?.needsCheck || denied;
 
   const nodeById = useMemo(
     () => new Map((graph?.nodes ?? []).map((n) => [n.uuid, n])),
@@ -112,6 +123,9 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
   useLayoutEffect(() => {
     setOutcome(null);
     setQuery('');
+    setReviewOpen(undefined);
+    setCreating(undefined);
+    setShowGraph(false);
   }, [sdk, owner]);
 
   async function check() {
@@ -123,8 +137,8 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
       return;
     }
     setChecking(true);
-    setQuery('');
-    const { listOk, graphOk } = await reads.reload('',
+    if (uncertain==='distill' || uncertain==='graph') setShowGraph(true);
+    const { listOk, graphOk } = await reads.reload(reads.submitted.current,
       denied || uncertain === 'distill' || uncertain === 'graph', 'check');
     if (generation.current !== started) return;
     setChecking(false);
@@ -152,7 +166,7 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
       if (!current()) return;
       setOutcome(result);
       if (kind === 'save') note.clear(note.revision);
-      void reads.reload(reads.submitted.current, kind === 'distill', 'auto');
+      void reads.reload(reads.submitted.current, kind === 'distill' && showGraph, 'auto');
     } catch (error) {
       if (!current()) return;
       if (error && typeof error === 'object' && 'status' in error) {
@@ -161,6 +175,12 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
           setOutcome({ tone: 'err', text: tr('memory.writeDenied') });
           return;
         }
+      }
+      if (kind==='distill' && review) {
+        if (sdk.scope.getSnapshot().memoryReview?.phase !== 'uncertain') {
+          setOutcome({tone:'err',text:tr('memory.unavailable')});
+        }
+        return;
       }
       const unavailable = kind === 'distill' && agentUnavailable(error);
       const messages = {
@@ -229,10 +249,12 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
     if (target) handleDelete(target.id);
   }
 
-  function handleDistill() {
-    if (!activeSessionId) return;
+  function handleDistill(model?:SelectedModel) {
+    if (!activeSessionId || !canReview || (review && !model)) return;
     void write('distill', async () => {
-      const res = await routes.fetch<DistillSessionResponse>(
+      const res = review
+        ? await sdk.commands.execute<DistillSessionResponse>('memory.submit',{sessionId:activeSessionId,model,project:review.project})
+        : await routes.fetch<DistillSessionResponse>(
         `/distill/${encodeURIComponent(activeSessionId)}`,
         { method: 'POST' },
       );
@@ -263,22 +285,56 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
         </div>
       )}
 
-      <section className="card">
-        <div className="card-title">
-          <span className="card-title-left">
-            <Brain size={15} />
-            {tr('memory.saveCardTitle')}
-          </span>
-          <button
-            type="button"
-            className="btn sm"
-            disabled={!activeSessionId || writesDisabled}
-            onClick={handleDistill}
-          >
-            <Sparkles size={12} />
-            {busy === 'distill' ? tr('memory.distilling') : tr('memory.distillActiveSession')}
-          </button>
+      <div style={{ display: 'flex', gap: 8, flexWrap:'wrap' }}>
+        <div className="sidebar-search" style={{ flex: "1 1 190px" }}>
+          <Search size={13} className="sidebar-search-icon" />
+          <input
+            className="text-input"
+            style={{ width: '100%', paddingLeft: 32 }}
+            type="search"
+            aria-label={tr('memory.searchPlaceholder')}
+            disabled={denied || checking}
+            placeholder={tr('memory.searchPlaceholder')}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) void reads.search(query);
+            }}
+          />
         </div>
+        <button
+          type="button"
+          className="btn"
+          disabled={denied || checking}
+          onClick={() => void reads.search(query)}
+        >
+          <Search size={13} />
+          {tr('memory.search')}
+        </button>
+        {canWrite && !denied && <button className="btn" type="button" aria-expanded={creatingNote}
+          onClick={()=>setCreating(!creatingNote)}><Plus size={14}/>{tr('memory.saveCardTitle')}</button>}
+        {canReview && <button className="btn" type="button" aria-expanded={!!reviewing}
+          onClick={()=>setReviewOpen(!reviewing)}><Sparkles size={13}/>{tr('memory.review')}</button>}
+        {!denied && <button className="btn" type="button" aria-expanded={showGraph}
+          onClick={()=>{
+            if (!showGraph) void reads.retryGraph();
+            setShowGraph(!showGraph);
+          }}><Network size={14}/>{tr('memory.graphTitle')}</button>}
+      </div>
+      {canReview && !reviewing && review?.phase==='pending' && <span role="status">{tr('memory.distilling')}</span>}
+      {canReview && review?.phase==='done' && !outcome && <span role="status">
+        {review.skipped ? tr('memory.distillSkippedShort') : tr('memory.previous',{memories:review.memories ?? 0,edges:review.edges ?? 0})}
+        {!!review.indexFailures && tr('memory.indexFailures',{count:review.indexFailures})}
+      </span>}
+      {reviewing && activeSessionId && <DistillationReview key={access} sdk={sdk} tr={tr} review={review}
+        sessionId={activeSessionId} project={review?.project ?? project} disabled={writesDisabled || !reads.verified && !!review}
+        busy={busy==='distill'} submit={handleDistill} check={async()=>{
+          setShowGraph(true);
+          const {listOk,graphOk}=await reads.reload(reads.submitted.current,true,'check');
+          return listOk && graphOk;
+        }}/>}
+      {creatingNote && <section className="card">
+        <div className="card-title">{tr('memory.target',{project})}</div>
         <form onSubmit={handleCreate}>
           <fieldset
             disabled={writesDisabled || !editable}
@@ -327,37 +383,9 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
             </div>
           </fieldset>
         </form>
-      </section>
+      </section>}
 
-      <div style={{ display: 'flex', gap: 8 }}>
-        <div className="sidebar-search" style={{ flex: 1 }}>
-          <Search size={13} className="sidebar-search-icon" />
-          <input
-            className="text-input"
-            style={{ width: '100%', paddingLeft: 32 }}
-            type="search"
-            aria-label={tr('memory.searchPlaceholder')}
-            disabled={denied || checking}
-            placeholder={tr('memory.searchPlaceholder')}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.nativeEvent.isComposing) void reads.search(query);
-            }}
-          />
-        </div>
-        <button
-          type="button"
-          className="btn"
-          disabled={denied || checking}
-          onClick={() => void reads.search(query)}
-        >
-          <Search size={13} />
-          {tr('memory.search')}
-        </button>
-      </div>
-
-      <div className="panel-grid-2">
+      <div className={showGraph ? 'panel-grid-2' : 'panel-stack'}>
         <section className="card" aria-label={tr('memory.memoriesTitle')}>
           <div className="card-title">
             <span className="card-title-left">
@@ -392,7 +420,7 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
                   }}
                 >
                   <strong>{m.title}</strong>
-                  <button
+                  {canWrite && <button
                     type="button"
                     className="btn sm danger"
                     disabled={writesDisabled}
@@ -400,7 +428,7 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
                     aria-label={tr('memory.deleteAriaLabel', { title: m.title })}
                   >
                     <Trash2 size={12} />
-                  </button>
+                  </button>}
                 </div>
                 <div style={{ color: 'var(--text-secondary)', fontSize: 13 }}>{m.content}</div>
                 {m.tags.length > 0 && (
@@ -417,7 +445,7 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
           )}
         </section>
 
-        <section className="card" aria-label={tr('memory.graphTitle')}>
+        {showGraph && !denied && <section className="card" aria-label={tr('memory.graphTitle')}>
           <div className="card-title">
             <span className="card-title-left">
               <Network size={15} />
@@ -487,7 +515,7 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
               )}
             </>
           ))}
-        </section>
+        </section>}
       </div>
 
       <ConfirmDialog

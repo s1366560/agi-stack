@@ -302,3 +302,86 @@ it('tracks independent view outages for one plugin without false restore spam or
   rerender(<Shell store={store} status={[alpha, { ...beta, bound: true, loaded: undefined }]} localIssue="one:beta" />);
   expect(store.read().recent).toHaveLength(1);
 });
+
+it('keeps a recheck local, suppresses repeated attempts and never mislabels a check as a record', async () => {
+  const store = new NotificationStore();
+  const closeOverlay = vi.fn();
+  const lifetime = new AbortController();
+  render(<Shell store={store} overlaySource="two" closeOverlay={closeOverlay} />);
+  const draft = screen.getByLabelText('Draft');
+  draft.focus();
+  const update = store.trackCheck('one', lifetime.signal);
+  const retry = vi.fn(async () => { update('checking'); });
+  act(() => update('checking'));
+  expect(draft).toHaveFocus();
+  expect(document.querySelector('.host-bell-dot')).toBeNull();
+  const bell = screen.getByRole('button', {name:/checking/i});
+  fireEvent.click(bell);
+  expect(screen.queryByText('No current issues')).toBeNull();
+  expect(screen.getByText('Checking pending records…')).toBeVisible();
+  act(() => update('failed', retry));
+  expect(bell).toHaveAccessibleName(/check failed/i);
+  expect(screen.getByText('Could not finish checking pending records.')).toBeVisible();
+  const button = screen.getByRole('button', {name:'Check again'});
+  button.focus();
+  const previous = store.read().checks[0].retry!;
+  fireEvent.click(button);
+  await previous();
+  expect(retry).toHaveBeenCalledOnce();
+  expect(screen.getByRole('dialog')).toBeVisible();
+  expect(closeOverlay).not.toHaveBeenCalled();
+  expect(screen.getByText('Checking pending records…')).toBeVisible();
+  act(() => update('complete'));
+  expect(screen.getByText('No current issues')).toBeVisible();
+  expect(screen.getByRole('button', {name:'Close'})).toHaveFocus();
+  expect(store.read().recent).toEqual([]);
+  act(() => update('failed', retry));
+  const revoked = store.read().checks[0].retry!;
+  act(() => lifetime.abort());
+  await revoked();
+  expect(retry).toHaveBeenCalledOnce();
+  expect(bell).toHaveAccessibleName('Notifications');
+  expect(screen.queryByText('Check again')).toBeNull();
+});
+
+it('distinguishes resolved items from other activity and incomplete checks in both languages', () => {
+  const store = new NotificationStore();
+  const signal = new AbortController().signal;
+  const channel = store.connect('one', signal);
+  store.trackCheck('two', signal)('failed', vi.fn());
+  channel.publishNotice({id:'record', title:'Review receipt'});
+  render(<Shell store={store}/>);
+  fireEvent.click(screen.getByRole('button', {name:/items need attention/}));
+  expect(screen.getByText('Review receipt')).toBeVisible();
+  act(() => channel.withdrawNotice('record', 'resolved'));
+  expect(screen.getByRole('heading', {name:'Resolved'})).toBeVisible();
+  act(() => localeRuntime.setLocale('zh-CN'));
+  expect(screen.getByRole('heading', {name:'已解决'})).toBeVisible();
+  expect(screen.getByText('检查未完成')).toBeVisible();
+  expect(screen.getByText('重新检查')).toBeVisible();
+});
+
+it('ignores an old rejected action after a newer revision or a successful retry', async () => {
+  const store = new NotificationStore();
+  const channel = store.connect('one', new AbortController().signal);
+  const show = (run: () => Promise<void>) =>
+    channel.publishNotice({id:'entry', title:'Receipt', action:{label:'Review',run}});
+  let reject!: () => void;
+  const wait = () => new Promise<void>((_, fail) => { reject = () => fail(Error('unavailable')); });
+  const run = vi.fn().mockImplementationOnce(wait).mockImplementationOnce(wait).mockResolvedValue(undefined);
+  show(run);
+  render(<Shell store={store}/>);
+  const open = () => {
+    fireEvent.click(screen.getByRole('button', {name:/items need attention/}));
+    fireEvent.click(screen.getByText('Review'));
+  };
+  open();
+  await act(async () => { show(run); reject(); });
+  expect(screen.queryByText(/Could not complete/)).toBeNull();
+  open();
+  open();
+  await act(async () => {});
+  await act(async () => reject());
+  expect(run).toHaveBeenCalledTimes(3);
+  expect(screen.queryByText(/Could not complete/)).toBeNull();
+});
