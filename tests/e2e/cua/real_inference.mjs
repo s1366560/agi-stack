@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
-import { editorRequest, editorTasks } from './real_editor.mjs';
+import { appendPrompt, editorRequest, editorTasks } from './real_editor.mjs';
 import { startModel } from './background_model.mjs';
 import { infer } from './background_transport.mjs';
 
@@ -21,6 +21,9 @@ test(
       const { decision: result } = await infer(url, seed, 'verify', editorRequest(seed, 'verify'));
       if (result.receipt !== seed) failures.push({ seed, result });
     }
+    const doc = 'Blue Bay Order 5676';
+    const { decision: appended } = await infer(url, doc, 'act', editorRequest(doc, 'act', appendPrompt('90')));
+    if (appended.action !== 'type' || appended.code !== '90') failures.push({ doc, appended });
     // Regression for extra whitespace in an unbounded Qwen transcription.
     for (const sample of [
       'Blue Bay Order 8105',

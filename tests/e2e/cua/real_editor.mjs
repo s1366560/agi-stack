@@ -17,6 +17,10 @@ const usesWord = (kind) => methods[kind].includes('click');
 const types = (kind) => methods[kind].includes('typeText');
 const line = /^[A-Za-z0-9]{1,12}( [A-Za-z0-9]{1,12}){3}$/;
 
+export function appendPrompt(code) {
+  return 'The caret is at the end. Type these digits at the current caret: ' + code;
+}
+
 export function editorTasks() {
   const cases = [
     ['type', 'Blue Bay Order'],
@@ -36,7 +40,7 @@ export function editorTasks() {
     const word = seed.split(' ')[index];
     const code = String(randomInt(10, 100));
     const prompt = {
-      type: 'Append these digits at the end: ' + code,
+      type: appendPrompt(code),
       backspace: 'Delete the final character with Backspace.',
       left: 'Move the caret left once with the left arrow.',
       hold: 'Send separate key down and key up events for the left arrow.',
@@ -72,7 +76,7 @@ export function editorRequest(tree, phase, prompt) {
   const instruction = act
     ? [
         'Select one editing command. Copy digits from the request and word values from the current document. Each space separates two words. Numbers count as words.',
-        'Append digits 31 => {"action":"type","code":"31"}',
+        'Type these digits at the current caret: 31 => {"action":"type","code":"31"}',
         'Delete the final character with Backspace => {"action":"backspace"}',
         'Move the caret left once => {"action":"left"}',
         'Send separate key down and key up events for the left arrow => {"action":"hold"}',
