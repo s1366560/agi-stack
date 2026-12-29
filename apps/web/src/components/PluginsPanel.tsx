@@ -720,7 +720,23 @@ export function PluginsPanel({
         <PluginTasksTab
           tasks={tasks} profile={profile ?? diagnostics?.profile} panel={panel} canManage={manage}
           pageUpdates={pageUpdates} onReloadPage={onReloadPage} pendingRestarts={overview?.pending_restarts ?? []}
-          onRetryTask={(task) => task.kind === 'update' ? handleUpdate(task.plugin_id) : handleInstall({ spec: task.spec, allow_incompatible: false, accept_risk: false, risk_reason: null })}
+          onRetryTask={async (task) => {
+            if (task.spec.startsWith('rollback:')) {
+              const targetRev = task.spec.slice('rollback:'.length);
+              if (targetRev) await handleUpdate(task.plugin_id, undefined, [targetRev]);
+              return;
+            }
+            if (task.kind === 'update') {
+              const ver = task.spec.startsWith(`${task.plugin_id}@`) ? task.spec.slice(task.plugin_id.length + 1) : undefined;
+              location.choose('installed');
+              activeTab.current = 'installed';
+              await handleReviewUpdate(task.plugin_id, ver);
+              return;
+            }
+            if (task.kind === 'install') {
+              await handleInstall({ spec: task.spec, allow_incompatible: false, accept_risk: false, risk_reason: null });
+            }
+          }}
           onCancelTask={async (taskId) => {
             try {
               await hostApiClient.cancelPluginTask(taskId);

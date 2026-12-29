@@ -461,3 +461,71 @@ async fn wall_budget_pauses_during_async_host_rpc_but_still_traps_cpu_loops() {
     );
     kernel2.dispose().await;
 }
+
+#[tokio::test]
+async fn map_host_err_preserves_permission_denied_and_unwraps_other_message() {
+    let denied = super::instance::map_host_err(
+        "event_request_to",
+        RuntimeError::PermissionDenied {
+            plugin: "agistack.memory-graph".into(),
+            capability: "agistack.memory-graph:write".into(),
+            reason: "role lacks write permission".into(),
+        },
+    );
+    assert_eq!(denied.code, "permission_denied");
+    assert!(denied.message.contains("role lacks write permission"));
+
+    let missing = super::instance::map_host_err(
+        "event_request_to",
+        RuntimeError::Other("no active plugin handles event topic 'agent.session.distill'".into()),
+    );
+    assert_eq!(missing.code, "event_request_to");
+    assert_eq!(
+        missing.message,
+        "no active plugin handles event topic 'agent.session.distill'"
+    );
+
+    // End-to-end: Wasm guest propagating a PermissionDenied host RPC retains RuntimeError::PermissionDenied.
+    let m = base_manifest();
+    let bytes = custom_wat(
+        &m,
+        "events_request",
+        json!({"topic": "service.read", "payload": {}}),
+        None,
+        "call $call_host",
+    );
+    let kernel = HostKernel::new("cloud");
+    let code = WasmModuleHost::compile(&bytes, m).unwrap();
+    kernel
+        .mount_plugin(Arc::new(code), None, None)
+        .await
+        .unwrap();
+    kernel
+        .events()
+        .handle(
+            "host",
+            "service.read",
+            Arc::new(|_| {
+                Box::pin(async move {
+                    Err(RuntimeError::PermissionDenied {
+                        plugin: "host".into(),
+                        capability: "service.read".into(),
+                        reason: "denied by policy".into(),
+                    })
+                })
+            }),
+            kernel.context().effects(),
+        )
+        .unwrap();
+    let caller = test_user("t1", "u1", "member");
+    let err = kernel
+        .events()
+        .request(EventEnvelope::new("test.run", "host", &caller, json!({})))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RuntimeError::PermissionDenied { .. }),
+        "expected RuntimeError::PermissionDenied from guest propagation, got: {err:?}"
+    );
+    kernel.dispose().await;
+}

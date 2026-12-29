@@ -417,7 +417,8 @@ impl PluginManager {
                 .resolve_remote_download_preferring_index(&spec, Some(&candidate.index_id))
                 .await?
                 .ok_or(STALE)?;
-            pending.push((review.clone(), remote));
+            let peeked = self.peek_candidate_manifest(&remote);
+            pending.push((review.clone(), remote, peeked));
         }
         let _serial = self.lock_profile().await?;
         let revision = self.patch_revision()?;
@@ -425,18 +426,17 @@ impl PluginManager {
         crate::task_queue::package_step(|| {
             pending
                 .iter()
-                .try_for_each(|(review, _)| self.validate_review(review, revision))
+                .try_for_each(|(review, _, _)| self.validate_review(review, revision))
         })?;
 
         // Build dependency-aware batch plan using cached candidate manifests
         // (providers first; lockstep breaking edges merged into atomic groups).
         let mut by_id = std::collections::BTreeMap::new();
         let mut nodes = Vec::with_capacity(pending.len());
-        for (order, (review, remote)) in pending.into_iter().enumerate() {
+        for (order, (review, remote, candidate)) in pending.into_iter().enumerate() {
             let current = self
                 .manifest_for(&review.plugin_id)
                 .or_else(|| self.skipped_guest(&review.plugin_id).map(|(m, _)| m));
-            let candidate = self.peek_candidate_manifest(&remote);
             if let Some(current) = current {
                 nodes.push(super::batch_group::BatchNode {
                     id: review.plugin_id.clone(),

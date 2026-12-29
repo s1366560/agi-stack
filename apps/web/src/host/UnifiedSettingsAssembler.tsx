@@ -126,7 +126,9 @@ function Editor(props: UnifiedSettingsAssemblerProps) {
   };
 
   const moduleUrl = pinned.moduleUrl;
-  const loaded = useClientModule(id, moduleUrl, view?.id, undefined, 'settings', pinned.generation, pinned.lease);
+  const loaded = useClientModule(
+    id, moduleUrl, view?.id, undefined, 'settings', pinned.generation, pinned.lease, undefined, undefined, updatePending,
+  );
   const latest = useRef(props);
   latest.current = props;
   const refresh = () => {

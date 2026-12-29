@@ -21,6 +21,7 @@ use super::{
 };
 use crate::log_store::ParallelRelease;
 use crate::manifest::CompatibilityState;
+use crate::market_packs::provides;
 use crate::task_queue::PreparedTask;
 use crate::{PluginUpdateReviewDto, ResolvedRemotePackage};
 
@@ -208,6 +209,8 @@ impl PluginManager {
         let mut prepared = Vec::with_capacity(staged.len());
         let group_ids: BTreeSet<String> = staged.iter().map(|s| s.manifest.id.clone()).collect();
 
+        let mut admissions = Vec::new();
+
         for item in &staged {
             let id = &item.manifest.id;
             self.prevent_downgrade(id, &item.trust)?;
@@ -302,6 +305,10 @@ impl PluginManager {
             } else {
                 false
             };
+            let legacy_busy = !same
+                && prior.is_some()
+                && previous.is_none()
+                && self.kernel.has_retired_executions(id);
             let pinned = match evicted {
                 Some(old) => self
                     .kernel
@@ -311,7 +318,7 @@ impl PluginManager {
                 None => false,
             };
             let panel_busy = evicted.is_some_and(|r| self.has_ui_references(id, &r.sha256));
-            if session_busy || pinned || panel_busy {
+            if session_busy || pinned || legacy_busy || panel_busy {
                 self.collect_unselected(id, Some(&item.sha256));
                 return Err(GROUP_BUSY.into());
             }
@@ -348,7 +355,31 @@ impl PluginManager {
                 unavailable_optional: Vec::new(),
             };
             let retain = release.previous.is_some() || prior.is_some();
-            let retiring: Vec<String> = evicted.map(|r| r.sha256.clone()).into_iter().collect();
+            let mut retiring: Vec<String> = evicted.map(|r| r.sha256.clone()).into_iter().collect();
+            if let Some(old) = release.previous.as_ref() {
+                let retained = self
+                    .kernel
+                    .retains_policy(&item.manifest)
+                    .map_err(|e| e.to_string())?;
+                let check = retained
+                    || (agistack_runtime::session_module(&item.manifest) && !intent.enabled);
+                if check
+                    && self
+                        .open_session_predecessor(&item.manifest, old)?
+                        .is_none()
+                {
+                    admissions.push(self.kernel.freeze_policy_runs(id).map_err(|_| GROUP_BUSY)?);
+                    if self
+                        .kernel
+                        .policy_in_use(&item.manifest, &old.sha256)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        return Err(GROUP_BUSY.into());
+                    }
+                    retiring.push(old.sha256.clone());
+                }
+            }
             let was_active = self.runtime().plugin_registry().is_active(id);
             let companion_dir = item
                 .manifest
@@ -370,6 +401,23 @@ impl PluginManager {
                 companion_dir,
             });
         }
+        let _admissions = admissions;
+
+        let mut policy_retainers = 0usize;
+        for member in &prepared {
+            if self
+                .kernel
+                .retains_policy(&member.manifest)
+                .map_err(|e| e.to_string())?
+            {
+                policy_retainers += 1;
+            }
+        }
+        if policy_retainers > 1 {
+            return Err(
+                "atomic dependency group supports at most one policy-retaining plugin".into(),
+            );
+        }
 
         // Validate the combined post-group dependency graph atomically.
         let mut combined_active = self.kernel.active_manifests();
@@ -381,6 +429,14 @@ impl PluginManager {
         }
         for member in &prepared {
             if member.intent.enabled {
+                for provided in &member.manifest.provides {
+                    if combined_active
+                        .iter()
+                        .any(|other| other.id != member.id && provides(other, provided))
+                    {
+                        return Err(format!("conflicting provider for {provided}"));
+                    }
+                }
                 let mut visiting = BTreeSet::new();
                 let mut done = BTreeSet::new();
                 let mut missing = BTreeSet::new();
@@ -412,21 +468,46 @@ impl PluginManager {
             }
         }
 
+        // Unload active in-group members in current-graph consumers-first order
+        // so inverted dependency edges never hit `ActiveDependents`.
+        let teardown_order = {
+            let mut remaining: Vec<usize> = prepared
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.was_active)
+                .map(|(idx, _)| idx)
+                .rev()
+                .collect();
+            let mut ordered = Vec::with_capacity(remaining.len());
+            while !remaining.is_empty() {
+                let remaining_ids: BTreeSet<&str> = remaining
+                    .iter()
+                    .map(|&idx| prepared[idx].id.as_str())
+                    .collect();
+                let pos = remaining.iter().position(|&idx| {
+                    self.runtime()
+                        .plugin_registry()
+                        .direct_dependents(&prepared[idx].id)
+                        .iter()
+                        .all(|dep| !remaining_ids.contains(dep.as_str()))
+                });
+                let picked = remaining.remove(pos.unwrap_or(0));
+                ordered.push(picked);
+            }
+            ordered
+        };
+
         let mount_result: Result<(), String> = change
             .view()
             .run(async {
-                // Unload/retire consumers before providers (reverse of providers-first order).
-                for member in prepared.iter().rev() {
-                    if !member.was_active {
-                        continue;
-                    }
-                    let has_external_dependents = self
+                for idx in teardown_order {
+                    let member = &prepared[idx];
+                    let has_remaining_dependents = !self
                         .runtime()
                         .plugin_registry()
                         .direct_dependents(&member.id)
-                        .iter()
-                        .any(|dep| !group_ids.contains(dep));
-                    if member.retain && member.intent.enabled && has_external_dependents {
+                        .is_empty();
+                    if member.retain && member.intent.enabled && has_remaining_dependents {
                         change.retire_provider(&member.manifest)?;
                     } else {
                         self.kernel
@@ -489,6 +570,7 @@ impl PluginManager {
                 if let Some(change) = staged_change {
                     change.rollback().await;
                 }
+                let _ = self.recover_policy_change().await;
                 for item in &mut staged {
                     if error.starts_with("plugin_manager/parallel_slots_busy") {
                         item.pre_staged.disarm();

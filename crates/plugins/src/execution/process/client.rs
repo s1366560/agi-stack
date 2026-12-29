@@ -335,11 +335,12 @@ fn truncate_utf8(mut msg: String, limit: usize) -> String {
 }
 
 fn map_host_err(code: &str, err: RuntimeError) -> abi::PluginError {
-    let err_code = match &err {
-        RuntimeError::PermissionDenied { .. } => "permission_denied",
-        _ => code,
+    let (err_code, msg) = match err {
+        RuntimeError::PermissionDenied { .. } => ("permission_denied", err.to_string()),
+        RuntimeError::Other(inner) => (code, inner),
+        other => (code, other.to_string()),
     };
-    abi::PluginError::new(err_code, truncate_utf8(err.to_string(), 512))
+    abi::PluginError::new(err_code, truncate_utf8(msg, 512))
 }
 
 async fn callback(

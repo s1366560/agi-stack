@@ -87,8 +87,15 @@ pub(super) fn truncate_utf8(mut msg: String, limit: usize) -> String {
     msg
 }
 
-pub(super) fn map_host_err(code: &str, err: impl std::fmt::Display) -> abi::PluginError {
-    abi::PluginError::new(code, truncate_utf8(err.to_string(), 512))
+pub(super) fn map_host_err(code: &str, err: agistack_runtime::RuntimeError) -> abi::PluginError {
+    let (err_code, msg) = match err {
+        agistack_runtime::RuntimeError::PermissionDenied { .. } => {
+            ("permission_denied", err.to_string())
+        }
+        agistack_runtime::RuntimeError::Other(inner) => (code, inner),
+        other => (code, other.to_string()),
+    };
+    abi::PluginError::new(err_code, truncate_utf8(msg, 512))
 }
 
 async fn host_call(

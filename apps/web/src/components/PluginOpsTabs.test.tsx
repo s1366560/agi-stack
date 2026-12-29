@@ -133,7 +133,7 @@ it('displays blocking UI leases and invokes reclaim-and-retry for parallel_slots
   await act(async () => {
     fireEvent.click(screen.getByTestId('plugin-task-reclaim-ptask-busy'));
   });
-  expect(reclaimSpy).toHaveBeenCalledWith({ plugin_id: 'example.panel', idle_ms: 0 });
+  expect(reclaimSpy).toHaveBeenCalledWith({ plugin_id: 'example.panel', idle_ms: 60_000 });
   expect(onRetry).toHaveBeenCalledWith(task);
   getSpy.mockRestore();
   reclaimSpy.mockRestore();

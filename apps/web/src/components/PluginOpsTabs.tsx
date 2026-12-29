@@ -139,6 +139,8 @@ function formatIdleDuration(ms: number | undefined): string {
   return `${hours}h ${mins % 60}m`;
 }
 
+const DEFAULT_IDLE_RECLAIM_MS = 60_000;
+
 function ParallelSlotsBusyHelp({
   task,
   canManage,
@@ -177,7 +179,10 @@ function ParallelSlotsBusyHelp({
     setReclaiming(true);
     setReclaimNotice(null);
     try {
-      const report = await hostApiClient.reclaimUiLeases({ plugin_id: pluginId, idle_ms: 0 });
+      const report = await hostApiClient.reclaimUiLeases({
+        plugin_id: pluginId,
+        idle_ms: DEFAULT_IDLE_RECLAIM_MS,
+      });
       const reclaimed = report.reclaimed_expired + report.reclaimed_idle;
       if (reclaimed > 0) {
         setReclaimNotice(t('plugin.ops.reclaimedSummary', { count: reclaimed }));

@@ -1,8 +1,10 @@
 import { packageTranslations, type Messages } from '@/plugins/packages/translations';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { UiLeaseDto } from '@/generated/UiLeaseDto';
 import { frameComponent } from './frame/ModuleFrame';
-import { authorizedEntry, IncompatibleUi, loadClientEntry, planCacheKey, type ModuleLoader } from './clientBootGraph';
+import {
+  authorizedEntry, IncompatibleUi, loadClientEntry, planCacheKey, verifyPluginAuthorized, type ModuleLoader,
+} from './clientBootGraph';
 import { onHostAuthTokenChange } from '@/services/httpBase';
 
 interface Loaded {
@@ -30,9 +32,11 @@ function selectComponent(module: Record<string, unknown>, name?: string, surface
 
 export function useClientModule(
   id: string, url: string | undefined, name?: string, load?: ModuleLoader, surface?: Surface, activation?: string,
-  lease?: UiLeaseDto, slot?: string, providerPort?: string,
+  lease?: UiLeaseDto, slot?: string, providerPort?: string, allowPinnedRevision = false,
 ) {
   const [attempt, retry] = useState(0);
+  const allowPinnedRef = useRef(allowPinnedRevision);
+  allowPinnedRef.current = allowPinnedRevision;
   const key = JSON.stringify([id, url, name, surface, activation, attempt, slot, providerPort]);
   const [state, set] = useState<Loaded>();
   const current = state?.key === key ? state : undefined;
@@ -58,6 +62,10 @@ export function useClientModule(
         // unleased module, refresh the 120s ticket cookie & verify live grants
         // without re-fetching unchanged chunks unless the authorized plan changed.
         if (loadedPlanKey !== undefined && !lease) {
+          if (allowPinnedRef.current) {
+            await verifyPluginAuthorized(id, controller.signal);
+            return;
+          }
           const { plan, check } = await authorizedEntry(id, url, controller.signal, lease);
           check();
           if (planCacheKey(plan) === loadedPlanKey) {

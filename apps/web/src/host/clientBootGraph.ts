@@ -193,6 +193,15 @@ export async function authorizedEntry(id: string, url: string, signal?: AbortSig
   return { plan, check, account };
 }
 
+export async function verifyPluginAuthorized(id: string, signal?: AbortSignal): Promise<void> {
+  const account = identity;
+  const graph = await issueTicket();
+  signal?.throwIfAborted();
+  if (identity !== account) throw new DOMException('Account changed', 'AbortError');
+  const plugin = graph.plugins.find(row => row.plugin_id === id);
+  if (!plugin || plugin.sandbox !== true) throw Error('Plugin entry is stale or unauthorized');
+}
+
 export async function loadClientEntry(id: string, url: string, load?: ModuleLoader, signal?: AbortSignal,
   lease?: UiLeaseDto, runtime: 'frame' | 'provider' = 'frame') {
   const { plan, check, account } = await authorizedEntry(id, url, signal, lease);

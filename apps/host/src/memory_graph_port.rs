@@ -393,7 +393,7 @@ impl MemoryGraphAuthority {
                     project_id: project,
                     title: title_trim.to_owned(),
                     content: content_trim.to_owned(),
-                    author_id: if tool {
+                    author_id: if tool && principal.auth_method == "session_tool" {
                         "agent".into()
                     } else {
                         principal.user_id.clone()
@@ -428,7 +428,7 @@ impl MemoryGraphAuthority {
                     {
                         return false;
                     }
-                    if !tool
+                    if principal_recheck.auth_method != "session_tool"
                         && perm_recheck
                             .check_principal_permission(&principal_recheck, &write_perm)
                             .is_err()
