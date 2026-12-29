@@ -51,8 +51,11 @@ function timing(api, run) {
     const start = Date.parse(job.started_at);
     const end = Date.parse(job.completed_at);
     if (!(end >= start)) throw new Error('Invalid job timestamps in run ' + run.id);
+    // A partial rerun can include jobs inherited from an earlier attempt.
+    const created = Date.parse(job.created_at);
+    const queueSeconds = run.run_attempt === 1 && created <= start ? (start - created) / 1000 : null;
     const hit = job.steps?.find(step => step.name === 'Exact Cargo cache hit');
-    return { name: job.name, start, end, steps: job.steps ?? [], cargoCacheHit: hit ? hit.conclusion === 'success' : null };
+    return { name: job.name, start, end, queueSeconds, steps: job.steps ?? [], cargoCacheHit: hit ? hit.conclusion === 'success' : null };
   });
 }
 
@@ -183,8 +186,8 @@ export function report(options, api = github) {
       rustTiming: stepSeconds(ciJobs, rustSteps),
       marketTiming: marketTiming(ciJobs, marketJobs),
       wallSeconds: span / 1000, runnerMinutes: Number((total / 60000).toFixed(2)),
-      jobs: jobs.map(({ name, start, end, cargoCacheHit }) => ({
-        name, seconds: (end - start) / 1000, cargoCacheHit,
+      jobs: jobs.map(({ name, start, end, cargoCacheHit, queueSeconds }) => ({
+        name, seconds: (end - start) / 1000, cargoCacheHit, queueSeconds,
       })),
     });
     if (samples.length === limit) break;

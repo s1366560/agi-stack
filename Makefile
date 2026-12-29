@@ -162,12 +162,13 @@ test-plugin-process-native: plugin-test-host
 	cargo build --locked --release -p agistack-browser-mcp -p agistack-lsp-mcp
 	AGISTACK_TEST_NATIVE_PROGRAM_DIR="$${CARGO_TARGET_DIR:-target}/release" node --test tests/e2e/plugin_process_upgrade.mjs
 
+SIGNED_TEST_WORKERS ?= 2
 .PHONY: test-plugin-catalog test-plugin-tools test-plugin-sessions test-plugin-automation
 .PHONY: test-plugin-tools-rust test-plugin-tools-e2e
 test-plugin-packages: test-plugin-catalog test-plugin-tools test-plugin-sessions test-plugin-automation
 
 test-plugin-catalog: plugin-test-host
-	node --test --test-concurrency=2 tests/e2e/plugin_market.mjs tests/e2e/plugin_local_market.mjs tests/e2e/plugin_first_boot.mjs tests/e2e/plugin_profiles.mjs tests/e2e/plugin_opensky_upgrade.mjs
+	node --test --test-concurrency=$(SIGNED_TEST_WORKERS) tests/e2e/plugin_market.mjs tests/e2e/plugin_local_market.mjs tests/e2e/plugin_first_boot.mjs tests/e2e/plugin_profiles.mjs tests/e2e/plugin_opensky_upgrade.mjs
 	node --test --test-name-pattern=T2-CORE-07 tests/e2e/tiers/tier2_core_store.test.mjs
 	node --test scripts/plugin-governance/policy-parity.test.mjs
 
@@ -180,7 +181,7 @@ test-plugin-tools-rust:
 	cargo test --locked -p agistack-host --bin agistack-host guest_idle_timeout_does_not_stall_a_second_call_or_fall_back -- --ignored
 
 test-plugin-tools-e2e: plugin-test-host
-	node --test --test-concurrency=2 tests/e2e/plugin_workspace.mjs tests/e2e/plugin_process_upgrade.mjs tests/e2e/plugin_mcp_upgrade.mjs tests/e2e/plugin_workspace_upgrade.mjs tests/e2e/plugin_bot_workspace.mjs
+	node --test --test-concurrency=$(SIGNED_TEST_WORKERS) tests/e2e/plugin_workspace.mjs tests/e2e/plugin_process_upgrade.mjs tests/e2e/plugin_mcp_upgrade.mjs tests/e2e/plugin_workspace_upgrade.mjs tests/e2e/plugin_bot_workspace.mjs
 
 test-plugin-sessions: plugin-test-host
 	node --test --test-concurrency=2 tests/e2e/plugin_stream_upgrade.mjs tests/e2e/plugin_plan_upgrade.mjs tests/e2e/plugin_workflow_upgrade.mjs tests/e2e/plugin_cloud_state.mjs tests/e2e/plugin_cloud_edge.mjs tests/e2e/plugin_memory_upgrade.mjs tests/e2e/plugin_deliverables.mjs
