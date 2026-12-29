@@ -235,3 +235,128 @@ test('publisher-gate accepts brand-new Legacy-v1-incompatible plugin via legacy_
   assert.equal(existingBlocked.status, 'BLOCKED');
   assert.ok(existingBlocked.blockers.some((b) => b.code === 'BLOCK_LEGACY_V1_EXCLUDED_EXISTING' && b.plugin_id === 'agistack.agent-runtime'));
 });
+
+test('publisher-gate keeps legacy_v1_excluded valid after publishing a service-bound plugin (opensky shape) unless verified on desktop-0.2.0', (t) => {
+  const ws = createSyntheticWorkspace(t, { includeCurated: false });
+  const openskyDir = path.join(ws.root, 'plugins/agistack.opensky');
+  fs.mkdirSync(path.join(openskyDir, 'backend/src'), { recursive: true });
+  fs.writeFileSync(
+    path.join(openskyDir, 'agistack-plugin.toml'),
+    [
+      'schema_version = "2.1"',
+      'id = "agistack.opensky"',
+      'name = "Opensky"',
+      'version = "0.1.0"',
+      'description = "Desktop assistant requiring host.service.opensky"',
+      'author = "AGI Stack Official"',
+      '',
+      '[compatibility]',
+      'host_api = "^0.2.0"',
+      '',
+      '[runtime]',
+      'kind = "wasm_module"',
+      'entry = "backend/plugin.wasm"',
+      '',
+      '[permissions]',
+      'required = ["event:request:host.service.opensky"]',
+    ].join('\n'),
+  );
+  fs.writeFileSync(
+    path.join(openskyDir, 'backend/Cargo.toml'),
+    '[package]\nname = "agistack-opensky"\nversion = "0.1.0"\nedition = "2021"\n',
+  );
+  fs.writeFileSync(path.join(openskyDir, 'backend/src/lib.rs'), 'pub fn init() {}\n');
+
+  const inv = loadWorkspaceInventory(ws.root);
+  const openskyPlugin = inv.byId.get('agistack.opensky');
+  const openskyFp = openskyPlugin.serviceFingerprints.opensky;
+  assert.ok(openskyFp, 'opensky plugin must produce an opensky service fingerprint');
+
+  const openskySha = 'b'.repeat(64);
+  const v2IndexAfterPublish = {
+    schema_version: 2,
+    packages: inv.officialPlugins.map((p) => ({
+      id: p.id,
+      version: p.version,
+      versions: [{
+        version: p.version,
+        signer_key_id: TRUSTED_KEY_ID,
+        sha256: p.id === 'agistack.opensky' ? openskySha : 'a'.repeat(64),
+        download_url: `https://example.test/${p.id}-${p.version}.agipkg`,
+        contracts: {
+          schema_version: p.schemaVersion,
+          host_api: p.hostApiRange,
+          required_capabilities: p.requiredCapabilities,
+          service_contracts: p.serviceContracts,
+          ...(Object.keys(p.serviceFingerprints ?? {}).length > 0
+            ? { service_fingerprints: p.serviceFingerprints }
+            : {}),
+        },
+      }],
+    })),
+  };
+
+  const client041 = makeSignedDesktopRelease({
+    version: '0.4.1',
+    channel: 'stable',
+    prerelease: false,
+    capabilities: ['execution:process', 'activation:on_tool'],
+    serviceContracts: { opensky: ['0.1.0'] },
+  });
+
+  const policy = {
+    schema_version: 1,
+    host_releases: [
+      DESKTOP_020_BASELINE,
+      {
+        id: 'desktop-0.4.1',
+        host_version: '0.4.1',
+        client_version: '0.4.1',
+        host_api: '0.2.0',
+        max_schema_version: '2.2',
+        channel: 'stable',
+        capabilities: ['execution:process', 'activation:on_tool'],
+        service_contracts: { opensky: ['0.1.0'] },
+      },
+    ],
+    legacy_v1_caps: {},
+    legacy_v1_excluded: ['agistack.opensky'],
+    legacy_v1_allowed_versions: {},
+    legacy_v1_upgrade_notes: {},
+    package_overrides: {},
+  };
+
+  // Post-publish: agistack.opensky@0.1.0 is now in v2/index.json with schema 2.1, host_api ^0.2.0,
+  // empty service_contracts, and service_fingerprints.opensky -> NOT desktop-0.2.0 compatible, so READY!
+  const afterPublish = evaluatePublisherGate({
+    inventory: inv,
+    v2Index: v2IndexAfterPublish,
+    policy,
+    clientReleases: [client041.release],
+    trustedClientKeys: client041.trustedKeys,
+  });
+  assert.equal(afterPublish.status, 'READY', JSON.stringify(afterPublish.blockers));
+
+  // If a sha-pinned verified_baselines receipt proves desktop-0.2.0 compatibility, exclusion must block.
+  const verifiedOnLegacy = evaluatePublisherGate({
+    inventory: inv,
+    v2Index: v2IndexAfterPublish,
+    policy: {
+      ...policy,
+      package_overrides: {
+        'agistack.opensky@0.1.0': {
+          expected_sha256: openskySha,
+          verified_baselines: ['desktop-0.2.0'],
+        },
+      },
+    },
+    clientReleases: [client041.release],
+    trustedClientKeys: client041.trustedKeys,
+  });
+  assert.equal(verifiedOnLegacy.status, 'BLOCKED');
+  assert.ok(
+    verifiedOnLegacy.blockers.some((b) => b.code === 'BLOCK_LEGACY_V1_EXCLUDED_EXISTING' && b.plugin_id === 'agistack.opensky'),
+    JSON.stringify(verifiedOnLegacy.blockers),
+  );
+});
+

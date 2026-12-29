@@ -331,6 +331,22 @@ export function evaluatePublisherGate({
     if (legacyBaseline && existingV2 && Array.isArray(existingV2.versions)) {
       const hasLegacyCompatible = existingV2.versions.some((verEntry) => {
         const c = verEntry?.contracts ?? {};
+        const serviceNames = c.service_fingerprints && typeof c.service_fingerprints === 'object'
+          ? Object.keys(c.service_fingerprints)
+          : [];
+        const verifiedBaselines = new Set(Array.isArray(c.verified_baselines) ? c.verified_baselines : []);
+        const exactOv = policy?.package_overrides?.[`${excludedId}@${verEntry?.version}`];
+        if (
+          exactOv
+          && Array.isArray(exactOv.verified_baselines)
+          && typeof exactOv.expected_sha256 === 'string'
+          && typeof verEntry?.sha256 === 'string'
+          && exactOv.expected_sha256.trim().toLowerCase() === verEntry.sha256.trim().toLowerCase()
+        ) {
+          for (const bid of exactOv.verified_baselines) {
+            if (typeof bid === 'string' && bid.trim()) verifiedBaselines.add(bid.trim());
+          }
+        }
         return baselineSupportsRequirements(legacyBaseline, {
           hostApi: c.host_api ?? verEntry?.engine_range ?? null,
           schemaVersion: c.schema_version ?? null,
@@ -338,6 +354,8 @@ export function evaluatePublisherGate({
           serviceContracts: c.service_contracts ?? {},
           minHostVersion: c.min_host_version ?? null,
           minClientVersion: c.min_client_version ?? null,
+          serviceNames,
+          verifiedBaselines,
         });
       });
       if (hasLegacyCompatible) {
