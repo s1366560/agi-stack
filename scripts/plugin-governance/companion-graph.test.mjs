@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -68,7 +68,12 @@ test('Pre-Flight Ruling 1: real agistack.opensky resolves uiCompanionProgram, 6 
   const opensky = inv.byId.get('agistack.opensky');
   assert.ok(opensky, 'agistack.opensky must exist in workspace inventory');
   assert.equal(opensky.uiCompanionProgram, 'agistack-opensky-ui');
-  assert.equal(opensky.version, '0.1.0');
+  const planPath = path.join(REPO_ROOT, 'market/release-plan.json');
+  const planned = existsSync(planPath)
+    ? JSON.parse(readFileSync(planPath, 'utf8')).items.find((item) => item.plugin_id === opensky.id)
+    : null;
+  const published = JSON.parse(readFileSync(path.join(REPO_ROOT, 'market/release-state.json'), 'utf8'));
+  assert.equal(opensky.version, planned?.to_version ?? published.packages[opensky.id].latest_stable_version);
   assert.deepEqual(opensky.versionParityErrors, []);
 
   const graph = resolvePluginGraph(REPO_ROOT, inv);
