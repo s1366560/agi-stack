@@ -2,7 +2,6 @@
 //! checks as ordinary installs. Only the pointer changes at commit.
 use std::{collections::BTreeSet, future::Future};
 
-use agistack_runtime::scoped_api::service::stream_service;
 use agistack_runtime::{permission_matches, PluginManifestV2};
 
 #[path = "parallel_checks.rs"]
@@ -235,7 +234,13 @@ impl PluginManager {
         let evicted = previous.filter(|r| !same && r.sha256 != sha256);
         // A retiring request can write its first durable checkpoint just
         // before it exits. Observe the drain before reading persistent pins.
-        if evicted.is_some() && self.kernel.has_retired_executions(id) {
+        // Rejecting `!same` upgrades whenever a retired generation is already
+        // draining also bounds rapid V1 <-> V2 ping-pong to at most 1 retired
+        // generation in memory.
+        if !same
+            && ((evicted.is_some() && self.kernel.has_retired_executions(id))
+                || self.kernel.retired_generations(id) >= 1)
+        {
             self.collect_unselected(id, Some(&sha256));
             return Err(BUSY.into());
         }
@@ -250,12 +255,11 @@ impl PluginManager {
             } else {
                 false
             };
-        // On the first upgrade a compatible, non-parallel stream can drain
+        // On the first upgrade a compatible, non-parallel release can drain
         // from memory. There is no signed rollback slot for this predecessor.
         let legacy_busy = !same
             && prior.is_some()
             && previous.is_none()
-            && stream_service(&manifest)
             && self.kernel.has_retired_executions(id);
         let pinned = match evicted {
             Some(old) => self

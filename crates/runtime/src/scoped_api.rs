@@ -120,6 +120,22 @@ impl ScopedHostApi {
         }))
     }
 
+    /// Register a synchronous hook that runs inside `LifecycleBatch::seal()`
+    /// under `host.lifecycle` lock on commit (and is dropped without running on
+    /// rollback). Use for in-memory pointer swaps that must never invert across
+    /// adjacent commits.
+    pub fn on_committed<F>(&self, work: F) -> RuntimeResult<()>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let live = self.clone();
+        self.kernel.on_committed(Box::new(move || {
+            if live.is_current() {
+                work();
+            }
+        }))
+    }
+
     pub(crate) fn private_candidate(&self) -> bool {
         self.manifest.runtime.parallel
             && crate::registry::in_lifecycle_view()

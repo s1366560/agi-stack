@@ -103,6 +103,7 @@ pub struct PluginManager {
     pub(crate) seed_plugins_dir: RwLock<Option<PathBuf>>,
     pub(crate) native_companion_hook:
         RwLock<Option<Arc<dyn crate::lifecycle::companion::NativeCompanionHostHook>>>,
+    pub(crate) post_commit: crate::lifecycle::staged::PostCommitQueue,
 }
 
 impl PluginManager {
@@ -237,6 +238,7 @@ impl PluginManager {
             default_plugins_spec: RwLock::new(Vec::new()),
             seed_plugins_dir: RwLock::new(None),
             native_companion_hook: RwLock::new(None),
+            post_commit: Default::default(),
         });
         mgr.register_host_event_handlers();
         mgr
