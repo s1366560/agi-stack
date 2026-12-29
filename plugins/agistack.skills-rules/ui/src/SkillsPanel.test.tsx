@@ -383,7 +383,9 @@ it('only promises to keep a skill on close once this exact edit is stored', asyn
   const close=vi.fn();
   render(<SkillDetailDrawer sdk={{...sdk,drafts:{open:()=>port}}} routes={sdk.routes}
     skillName="example" locale="en" onSaved={vi.fn()} onClose={close}/>);
-  fireEvent.click(await screen.findByRole('button',{name:'Edit SKILL.md'}));
+  const edit = await screen.findByRole('button', { name: 'Edit SKILL.md' });
+  await waitFor(() => expect(edit).toBeEnabled());
+  fireEvent.click(edit);
   const editor=screen.getByLabelText('SKILL.md content');
   fireEvent.change(editor,{target:{value:'unsynced'}});
   fireEvent.click(screen.getByRole('button',{name:'Close'}));
