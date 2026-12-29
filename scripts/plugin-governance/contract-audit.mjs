@@ -259,8 +259,7 @@ export function extractManifestContractSummary(manifest) {
   if (runtimeExecution === 'process' && runtimeActivation === 'on_request') {
     const routes = Array.isArray(manifest?.routes) ? manifest.routes : [];
     const routePaths = new Set(routes.map((r) => r?.path).filter(Boolean));
-    const hasNonV1Route = routes.length === 0
-      || routePaths.size !== routes.length
+    const hasNonV1Route = routePaths.size !== routes.length
       || routes.some((r) => r?.method !== 'GET');
     const tools = Array.isArray(manifest?.runtime?.tools) ? manifest.runtime.tools : [];
     const ev = manifest?.events ?? {};

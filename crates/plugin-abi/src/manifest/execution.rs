@@ -111,11 +111,10 @@ impl PluginManifestV2 {
             return false;
         }
         let mut route_paths = BTreeSet::new();
-        let non_v1_routes = self.routes.is_empty()
-            || self
-                .routes
-                .iter()
-                .any(|route| route.method != "GET" || !route_paths.insert(route.path.as_str()));
+        let non_v1_routes = self
+            .routes
+            .iter()
+            .any(|route| route.method != "GET" || !route_paths.insert(route.path.as_str()));
         if non_v1_routes
             || !self.runtime.tools.is_empty()
             || self.events != PluginEventsSpec::default()
