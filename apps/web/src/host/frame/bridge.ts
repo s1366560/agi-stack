@@ -341,6 +341,13 @@ export function connectFrame({sdk, surface, name, channel, endpoint, props, fail
             return response.finally(release);
           }
           if (popup && c==='POST') return response.finally(()=>invalidateChatBinding('modelChanged'));
+          // The write can commit even if its reply is lost. Only signal invalidation;
+          // the chat frame obtains the confirmed destination from its own route.
+          if (sdk.pluginId==='agistack.cloud-edge' && typeof b==='string' &&
+              ((c==='PUT' && /^\/sessions\/[^/]+\/target$/.test(b)) ||
+               (c==='POST' && (b==='/cloud/connect' || b==='/cloud/disconnect')))) {
+            return response.finally(()=>invalidateChatBinding('executionChanged'));
+          }
           if (permissionEditor && b==='/permissions' && c==='PUT') {
             return response.finally(()=>invalidateChatBinding('permissionsChanged'));
           }

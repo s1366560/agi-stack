@@ -74,8 +74,21 @@ function draft(value:unknown):value is WorkspaceDraft {
     d.folders.length>0 && d.folders.every(f=>typeof f?.path==='string' && typeof f.source_root==='string');
 }
 
+// An older agent route returns its own model even for remote sessions. Only
+// confirm locality for the active session. No Cloud Edge response, authority
+// or device identity is forwarded to the agent document.
+export async function confirmLocalTarget(sdk:ClientPluginViewProps['sdk']|undefined,active:string|null,id:unknown) {
+  if (typeof id!=='string' || !id || id!==active) return false;
+  if (!sdk) return true;
+  const value=await sdk.routes.fetch<unknown>('/sessions/'+encodeURIComponent(id)+'/target',{cache:'no-store'});
+  if (!value || typeof value!=='object' || !('session_id' in value) || value.session_id!==id ||
+      !('target' in value)) return false;
+  const target=value.target;
+  return !!target && typeof target==='object' && 'mode' in target && target.mode==='local';
+}
+
 export function ChatSurface({chat,session,sdk,host,active,covered,modelSettingsView}:Props) {
-  const {plan,workspace,deliverables,runtimes,pages,skillsSdk,embedded}=usePackageBindings();
+  const {plan,workspace,deliverables,runtimes,pages,skillsSdk,cloudEdgeSdk,embedded}=usePackageBindings();
   const [current,publish]=useState<PlanPorts>();
   const [boxes,place]=useState<Partial<Record<Anchor,Placement>>>({});
   const runtime=runtimes?.get(sdk.pluginId);
@@ -148,6 +161,7 @@ export function ChatSurface({chat,session,sdk,host,active,covered,modelSettingsV
           case 'error':return runtime?.setRuntimeError(a===true?'agent':null);
           case 'navigate':if(a===sdk.pluginId+':chat') return runtime?.navigate(a);break;
           case 'recovery':return agentRecovery(sdk,args,active && !covered);
+          case 'confirmLocalTarget':return confirmLocalTarget(cloudEdgeSdk,chat.activeSession.getSnapshot().sessionId,a);
           case 'tail':
             if (tails && chat.activeSession.getSnapshot().sessionId===tails.session) tails.place(a,b,c);
             return;

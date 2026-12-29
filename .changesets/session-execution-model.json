@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "session-execution-model",
+  "summary": "Show the active model of the confirmed execution destination in Web and Desktop sessions",
+  "changes": [
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Read the session destination before displaying a model or submitting a draft and keep remote models read-only"
+    },
+    {
+      "plugin_id": "agistack.cloud-edge",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Resolve session model probes through the current cloud connection or a live owner-scoped device lease without dispatching a task"
+    }
+  ]
+}

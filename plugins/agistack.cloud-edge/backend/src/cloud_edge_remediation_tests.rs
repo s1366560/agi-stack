@@ -366,6 +366,7 @@ async fn reap_stale_publishes_device_changed_strictly_to_owning_tenant_and_user(
                 app_version: "0.2.0".into(),
                 capabilities: vec![],
                 workspaces: vec![],
+                execution_model: None,
             },
             "conn-bob-1".into(),
             tx,
@@ -441,6 +442,7 @@ async fn tunnel_server_closes_when_disconnect_tunnel_cancels_token_and_drops_sol
         app_version: "0.2.0".into(),
         capabilities: vec![],
         workspaces: vec![],
+        execution_model: None,
     };
     c_sink
         .send_frame(WsFrame::Text(serde_json::to_string(&hello).unwrap()))

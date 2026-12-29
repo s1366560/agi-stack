@@ -18,7 +18,7 @@ export function invalidateSelectors(sdk:PluginUiSdk) {
 // The picker and settings live in sibling sandboxed documents. Neither
 // can supply a model, permission or endpoint to the chat. Only the signal
 // crosses documents. Each chat re-reads its own authorized runtime.
-type BindingChange = 'modelChanged' | 'permissionsChanged';
+type BindingChange = 'modelChanged' | 'executionChanged' | 'permissionsChanged';
 const bindings = new Set<(change: BindingChange) => void>();
 export function watchChatBindings(signal: AbortSignal, refresh: (change: BindingChange) => void) {
   bindings.add(refresh);
