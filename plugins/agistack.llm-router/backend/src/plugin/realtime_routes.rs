@@ -123,6 +123,9 @@ pub fn register_realtime_routes(
     deps: LlmRouteDeps,
     is_cloud: bool,
 ) -> RuntimeResult<()> {
+    if !super::declares_realtime(host) {
+        return Ok(());
+    }
     // GET /realtime
     {
         let d = deps.clone();
