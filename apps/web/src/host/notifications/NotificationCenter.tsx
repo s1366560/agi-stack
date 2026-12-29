@@ -48,6 +48,7 @@ type Props = {
 
 const Context = createContext<{
   pending: boolean;
+  pendingCount: number;
   check?: 'checking' | 'failed';
   open: boolean;
   show: Props['onOpen'];
@@ -106,6 +107,7 @@ export function NotificationButton({ legacy = false }: { legacy?: boolean }) {
           : 'notice.title',
   );
   const Icon = state.check === 'failed' && !state.pending ? BellRing : Bell;
+  const countLabel = state.pendingCount > 99 ? '99+' : state.pendingCount > 0 ? String(state.pendingCount) : '';
   return (
     <button
       type="button"
@@ -114,10 +116,14 @@ export function NotificationButton({ legacy = false }: { legacy?: boolean }) {
       aria-expanded={state.open}
       title={label}
       aria-haspopup="dialog"
-      onClick={(e) => state.show(e.currentTarget)}
+      onClick={(e) => state.show(state.open ? null : e.currentTarget)}
     >
       <Icon size={15} aria-hidden />
-      {state.pending && <span className="host-bell-dot" aria-hidden />}
+      {state.pending && (
+        <span className={countLabel ? 'host-bell-dot host-bell-count' : 'host-bell-dot'} aria-hidden>
+          {countLabel}
+        </span>
+      )}
     </button>
   );
 }
@@ -196,9 +202,11 @@ function Panel({
   children: ReactNode;
 }) {
   const restore = useRef(onRestoreFocus);
+  const closeRef = useRef(close);
   useLayoutEffect(() => {
     restore.current = onRestoreFocus;
-  }, [onRestoreFocus]);
+    closeRef.current = close;
+  }, [onRestoreFocus, close]);
   const { t } = useI18n();
   const dialog = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => {
@@ -215,13 +223,28 @@ function Panel({
         ) + 'px';
       node.style.top = Math.max(8, Math.min((box?.bottom || 38) + 6, window.innerHeight * 0.32)) + 'px';
     };
-    if (node.showModal) node.showModal();
-    else node.open = true;
+    if (typeof node.show === 'function') {
+      try {
+        if (!node.open) node.show();
+      } catch {
+        node.open = true;
+      }
+    } else {
+      node.open = true;
+    }
     place();
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (node.contains(target) || (origin.isConnected && origin.contains(target))) return;
+      closeRef.current();
+    };
     window.addEventListener('resize', place);
+    document.addEventListener('pointerdown', onPointerDown, true);
     node.querySelector('button')?.focus({ preventScroll: true });
     return () => {
       window.removeEventListener('resize', place);
+      document.removeEventListener('pointerdown', onPointerDown, true);
       node.close?.();
       if (restore.current) restore.current(origin);
       else if (origin.isConnected) origin.focus({ preventScroll: true });
@@ -232,7 +255,7 @@ function Panel({
       ref={dialog}
       className="host-notifications"
       aria-label={t('notice.title')}
-      aria-modal="true"
+      aria-modal="false"
       onCancel={(e) => {
         e.preventDefault();
         close();
@@ -243,9 +266,6 @@ function Panel({
           e.preventDefault();
           close();
         }
-      }}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) close();
       }}
     >
       <div>
@@ -436,14 +456,15 @@ export function NotificationCenter(props: Props) {
     runtime !== localIssue &&
     !localIssue?.startsWith(runtime + ':') &&
     !broken.some((row) => row.id === runtime);
-  const pending = !!(
-    recovering ||
-    broken.some((row) => outageKey(row) !== localIssue) ||
-    issues.some(outside) ||
-    stale ||
-    runtimeIssue ||
-    backgroundStorage.length
-  );
+  const outsideOutageCount = broken.filter((row) => outageKey(row) !== localIssue).length;
+  const outsideIssueCount = issues.filter(outside).length;
+  const pendingCount =
+    outsideOutageCount +
+    outsideIssueCount +
+    backgroundStorage.length +
+    (stale ? 1 : 0) +
+    (runtimeIssue ? 1 : 0);
+  const pending = !!(recovering || pendingCount > 0);
   const name = (id: string) => {
     if (!id) return t('shell.brand');
     const key = 'notice.source.' + id;
@@ -473,6 +494,7 @@ export function NotificationCenter(props: Props) {
       value={{
         store,
         pending,
+        pendingCount,
         check: incomplete ? 'failed' : checks.length ? 'checking' : undefined,
         open: !!origin,
         show: onOpen,

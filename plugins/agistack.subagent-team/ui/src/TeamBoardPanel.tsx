@@ -174,9 +174,6 @@ export function TeamBoardPanel({
                 {tr('team.status')}: {tr(COLUMNS.find(col => col.key === selectedTask.status)?.labelKey ?? 'team.none')}
               </span>
               <span>
-                {tr('team.revision')}: {selectedTask.revision}
-              </span>
-              <span>
                 {tr('team.owner')}:{' '}
                 {selectedTask.owner_name ?? selectedTask.owner_id ?? tr('team.unassigned')}
               </span>

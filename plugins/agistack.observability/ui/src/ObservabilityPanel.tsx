@@ -364,14 +364,19 @@ export function ObservabilityPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Ele
                   }}
                 >
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
-                    <span className="pill">{entry.kind}</span>
+                    <span className="pill">
+                      {(() => {
+                        const matched = AUDIT_KINDS.find((k) => k.id === entry.kind);
+                        return matched ? tr(matched.key) : entry.kind.replace(/_/g, ' ');
+                      })()}
+                    </span>
                     <span className="pill ok">{entry.verdict}</span>
                     <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                       {entry.agent_id} · {entry.tool_name}
                     </span>
                   </div>
                   <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                    {entry.latency_ms}ms · {new Date(entry.created_at_ms).toLocaleTimeString()}
+                    {entry.latency_ms}ms · {new Date(entry.created_at_ms).toLocaleTimeString(activeLocale)}
                   </span>
                 </div>
                 {entry.rationale && (

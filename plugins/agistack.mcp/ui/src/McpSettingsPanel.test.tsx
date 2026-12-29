@@ -369,3 +369,25 @@ it('preserves bearer token on same-origin URL path edits while clearing on origi
   expect(token).toHaveValue('');
 });
 
+it('auto-splits pasted stdio command lines into executable and args and formats timeouts in seconds', async () => {
+  const fetch = vi.fn(async (path: string) => {
+    if (path === '/capabilities') {
+      return { can_manage: true, transports: ['stdio', 'http', 'ws'], execd_modes: [] };
+    }
+    return [
+      { name: 'docs', transport: 'stdio', enabled: true, tool_count: 3, call_timeout_ms: 30000, sidecar: false },
+    ];
+  });
+  const { sdk } = createTestUiSdk('agistack.mcp', { fetch });
+  render(<McpSettingsPanel sdk={sdk} />);
+  expect(await screen.findByText('Timeout: 30s')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+  expect(screen.getByLabelText('MCP server name')).toHaveValue('docs');
+  const commandInput = screen.getByLabelText('MCP command');
+  fireEvent.change(commandInput, { target: { value: 'npx -y @modelcontextprotocol/server-filesystem /tmp' } });
+  expect(commandInput).toHaveValue('npx');
+  expect(screen.getByDisplayValue('-y')).toBeInTheDocument();
+  expect(screen.getByDisplayValue('@modelcontextprotocol/server-filesystem')).toBeInTheDocument();
+});
+
+

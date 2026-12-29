@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CircleHelp, Minimize2 } from 'lucide-react';
+import { Gauge, Minimize2 } from 'lucide-react';
 import { useI18n } from '@agistack/plugin-ui-sdk';
 import { ActionPopover } from '../ActionPopover';
 import { translateLocal } from '../locale';
@@ -64,7 +64,7 @@ export function ContextMeter({
   return (
     <ActionPopover
       label={`${meterLabel} · ${ratioLabel} · ${totalLabel} ${totalTokens}`}
-      trigger={contextRatio===undefined ? <CircleHelp aria-hidden="true" size={14}/> :
+      trigger={contextRatio===undefined ? <Gauge aria-hidden="true" size={14}/> :
         <span
           className="composer-context-ring"
           aria-hidden="true"

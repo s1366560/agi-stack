@@ -1,4 +1,4 @@
-import { useId, type ComponentProps, type KeyboardEvent, type ReactNode } from 'react';
+import { useId, useRef, type ComponentProps, type KeyboardEvent, type ReactNode } from 'react';
 
 export interface ButtonProps extends ComponentProps<'button'> {
   variant?: 'default' | 'primary' | 'ghost' | 'danger';
@@ -92,24 +92,32 @@ export interface TabsProps {
 }
 
 export function Tabs({ items, activeId, onChange, ariaLabel, className }: TabsProps) {
+  const tabRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
+
+  const selectAndFocus = (id: string) => {
+    onChange(id);
+    tabRefs.current.get(id)?.focus();
+  };
+
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const enabled = items.filter((item) => !item.disabled);
     if (enabled.length === 0) return;
     const currentIdx = enabled.findIndex((item) => item.id === activeId);
+    const safeIdx = currentIdx >= 0 ? currentIdx : 0;
     if (event.key === 'ArrowRight') {
       event.preventDefault();
-      const next = enabled[(currentIdx + 1) % enabled.length];
-      onChange(next.id);
+      const next = enabled[(safeIdx + 1) % enabled.length];
+      selectAndFocus(next.id);
     } else if (event.key === 'ArrowLeft') {
       event.preventDefault();
-      const prev = enabled[(currentIdx - 1 + enabled.length) % enabled.length];
-      onChange(prev.id);
+      const prev = enabled[(safeIdx - 1 + enabled.length) % enabled.length];
+      selectAndFocus(prev.id);
     } else if (event.key === 'Home') {
       event.preventDefault();
-      onChange(enabled[0].id);
+      selectAndFocus(enabled[0].id);
     } else if (event.key === 'End') {
       event.preventDefault();
-      onChange(enabled[enabled.length - 1].id);
+      selectAndFocus(enabled[enabled.length - 1].id);
     }
   };
 
@@ -125,6 +133,10 @@ export function Tabs({ items, activeId, onChange, ariaLabel, className }: TabsPr
         return (
           <button
             key={item.id}
+            ref={(el) => {
+              if (el) tabRefs.current.set(item.id, el);
+              else tabRefs.current.delete(item.id);
+            }}
             type="button"
             role="tab"
             aria-selected={active}

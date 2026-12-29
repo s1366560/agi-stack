@@ -1,11 +1,13 @@
 import { incompatibleProfile } from './pluginRequirements';
 import React, { useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, ExternalLink, Eye, Puzzle, RotateCcw, Star } from 'lucide-react';
+import { MarkdownBody } from '@agistack/ui-primitives';
 
 import type { PluginTaskDto } from '@/generated/PluginTaskDto';
 import type { RenderTask } from './PluginListNavigation';
 import { LocalBuildInfo, LocalMarketEmpty } from './LocalMarketInfo';
 import { MarketPluginIcon } from './MarketPluginIcon';
+import { formatPluginGrant } from './pluginGrantLabels';
 import {
   PluginInstallReview,
   PluginPublisher,
@@ -602,7 +604,7 @@ export function PluginMarketTab({
                     {detail.permissions_required.map((perm) => (
                       <li key={`detail-req-${perm}`}>
                         <code className="pill mono" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
-                          {perm}
+                          {formatPluginGrant(perm, t)}
                         </code>
                       </li>
                     ))}
@@ -629,7 +631,7 @@ export function PluginMarketTab({
                       {(detail.permissions_optional ?? []).map((perm) => (
                         <li key={`detail-opt-${perm}`}>
                           <code className="pill mono" style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>
-                            {perm}
+                            {formatPluginGrant(perm, t)}
                           </code>
                         </li>
                       ))}
@@ -721,9 +723,9 @@ export function PluginMarketTab({
             </div>
           )}
           {detail.readme_markdown && (
-            <pre className="mono plugin-detail-readme">
-              {detail.readme_markdown}
-            </pre>
+            <div className="plugin-detail-readme">
+              <MarkdownBody text={detail.readme_markdown} />
+            </div>
           )}
         </section>
       )}

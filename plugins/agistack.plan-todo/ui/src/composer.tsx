@@ -1,10 +1,25 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, ChevronDown, ChevronRight, ClipboardList, FileText, RefreshCw } from 'lucide-react';
-import { Button } from '@agistack/ui-primitives';
+import { Button, MarkdownBody } from '@agistack/ui-primitives';
 import { ModeIssue, PlanDecision } from './Decision';
 import { en, zhCN } from './locale';
 import { usePlan } from './provider';
 import { useFeedback } from './Feedback';
+
+function todoStatusLabel(status: string, isZh: boolean): string {
+  switch (status) {
+    case 'completed':
+      return isZh ? '已完成' : 'Done';
+    case 'in_progress':
+      return isZh ? '进行中' : 'In progress';
+    case 'pending':
+      return isZh ? '待开始' : 'Pending';
+    case 'cancelled':
+      return isZh ? '已取消' : 'Cancelled';
+    default:
+      return status.replace(/_/g, ' ');
+  }
+}
 
 function checklistProgress(markdown: string) {
   let fence = '';
@@ -73,9 +88,9 @@ export function PlanReviewCard({ onApprovePlan }: {
             {t('plan.checklistProgress')} {checklist.done}/{checklist.total}
           </output>}
         </div>
-        <pre className="code-well" style={{ maxHeight: 240, overflowY: 'auto' }}>
-          {plan.content_markdown}
-        </pre>
+        <div className="plan-review-markdown" style={{ maxHeight: 260, overflowY: 'auto' }}>
+          <MarkdownBody text={plan.content_markdown} />
+        </div>
         {comparison}
         <div className="hitl-actions">
           {field(planBusy)}
@@ -93,7 +108,7 @@ export function PlanReviewCard({ onApprovePlan }: {
           </Button>
           <Button
             type="button"
-            className="btn danger"
+            className="btn"
             disabled={planBusy}
             onClick={() => {
               submit(false);
@@ -128,6 +143,7 @@ export function TodoDock() {
   const [todoExpanded, setTodoExpanded] = useState(false);
   if (!sdk) return null;
   const t = sdk.ui.translate;
+  const isZh = sdk.scope.getSnapshot().locale.toLowerCase().startsWith('zh');
   const completedTodos = todos.filter(item => item.status === 'completed').length;
   const todoPct = todos.length > 0 ? Math.round((completedTodos / todos.length) * 100) : 0;
   return <div data-plugin={sdk.pluginId} style={{display:'contents'}}>
@@ -171,7 +187,7 @@ export function TodoDock() {
                         : 'pill'
                   }
                 >
-                  {item.status}
+                  {todoStatusLabel(item.status, isZh)}
                 </span>
               </div>
             ))}
@@ -223,6 +239,11 @@ export function ModeToggle({ draftMode, onChangeExecutionMode }: ModeProps) {
         {t('composer.mode.plan')}
       </Button>
     </div>
+    {executionMode === 'plan' && (
+      <span className="pill warn" data-testid="composer-plan-pill">
+        {t('composer.mode.plan')}
+      </span>
+    )}
     </div>
   );
 }

@@ -261,3 +261,35 @@ it('requires a successful explicit refresh before another unconfirmed save', asy
   expect(screen.queryByRole('alert')).toBeNull();
   expect(writes).toBe(1);
 });
+
+it('edits an existing memory inline via PUT /memories/{id} and refreshes the list', async () => {
+  let rows = [{ id: 'mem-1', title: 'Alpha', content: 'Old detail', tags: ['ops'] }];
+  const updates: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const host = createTestUiSdk('agistack.memory-graph', {
+    fetch: async (path, init) => {
+      if (init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body)) as { title: string; content: string; tags: string[] };
+        updates.push({ path, body });
+        rows = [{ id: 'mem-1', title: body.title, content: body.content, tags: body.tags }];
+        return rows[0];
+      }
+      if (path.startsWith('/graph')) return { nodes: [], edges: [] };
+      return rows;
+    },
+  });
+  render(<MemoryGraphPanel sdk={host.sdk} />);
+  fireEvent.click(await screen.findByTestId('memory-edit-mem-1'));
+  fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Alpha updated' } });
+  fireEvent.change(screen.getByLabelText('Memory content...'), { target: { value: 'Fresh detail' } });
+  fireEvent.change(screen.getByLabelText('Tags (comma-separated)'), { target: { value: 'ops, release' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  await screen.findByText('Alpha updated');
+  expect(screen.getByText('Fresh detail')).toBeInTheDocument();
+  expect(updates).toEqual([
+    {
+      path: '/memories/mem-1',
+      body: { project_id: '', title: 'Alpha updated', content: 'Fresh detail', tags: ['ops', 'release'] },
+    },
+  ]);
+});
+

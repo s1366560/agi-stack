@@ -4,6 +4,7 @@ import { declaresNotifications, NotificationGrant } from './NotificationGrant';
 import React, { useId, useState } from 'react';
 import { ShieldAlert, ShieldCheck } from 'lucide-react';
 
+import { formatPluginGrant } from './pluginGrantLabels';
 import { needsApproval, PluginUpdateChanges, validReview } from './PluginUpdateReview';
 import { useI18n } from '@/i18n/localeRuntime';
 import type { PluginInspectDto } from '@/generated/PluginInspectDto';
@@ -270,7 +271,7 @@ export function PluginInstallReview({
                             className="pill mono"
                             style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}
                           >
-                            {p}
+                            {formatPluginGrant(p, t)}
                           </code>
                         </li>
                       ))}
@@ -298,7 +299,7 @@ export function PluginInstallReview({
                           className="pill mono"
                           style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}
                         >
-                          {p}
+                          {formatPluginGrant(p, t)}
                         </code>
                       </li>
                     ))}

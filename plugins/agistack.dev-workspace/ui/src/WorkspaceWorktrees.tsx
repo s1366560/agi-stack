@@ -1,6 +1,7 @@
 import { useFeedbackCopy } from './feedback';
 import { useEffect, useRef, useState } from 'react';
-import { FolderGit2, Plus, RefreshCw } from 'lucide-react';
+import { FolderGit2, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { ConfirmDialog } from '@agistack/ui-primitives';
 import type { CreateWorktreeRequest } from '@agistack/dev-workspace-contracts/generated/CreateWorktreeRequest';
 import type { GitOptionsDto } from '@agistack/dev-workspace-contracts/generated/GitOptionsDto';
 import type { WorktreeDto } from '@agistack/dev-workspace-contracts/generated/WorktreeDto';
@@ -55,7 +56,8 @@ function RepositoryWorktrees({
   workspaceId, revision, root, onOpen, mounted, busy, existingOnly,
 }: WorktreeProps & {workspaceId?: string; revision: number; root: string}) {
   const { files: { routes } } = useWorkspacePorts();
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const isZh = locale.toLowerCase().startsWith('zh');
   const copy = useFeedbackCopy();
   const [branch, setBranch] = useState('');
   const [directory, setDirectory] = useState('');
@@ -64,6 +66,7 @@ function RepositoryWorktrees({
   const [refresh, setRefresh] = useState(0);
   const [error, setError] = useState<'git' | 'tree'>();
   const [saving, setSaving] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<WorktreeDto | null>(null);
   const version = useRef(0);
   useEffect(() => {
     const current = ++version.current;
@@ -111,6 +114,28 @@ function RepositoryWorktrees({
     }
   };
 
+  const removeWorktree = async (tree: WorktreeDto) => {
+    if (busy || saving) return;
+    const current = version.current;
+    setPendingDelete(null);
+    setSaving(true);
+    setError(undefined);
+    try {
+      const params = new URLSearchParams({
+        path: tree.path,
+        folder_root: root,
+        revision: String(revision),
+      });
+      if (workspaceId) params.set('workspace_id', workspaceId);
+      await routes.fetch('/worktrees?' + params, { method: 'DELETE' });
+      if (current === version.current) setRefresh(n => n + 1);
+    } catch {
+      if (current === version.current) setError('tree');
+    } finally {
+      if (current === version.current) setSaving(false);
+    }
+  };
+
   return <>
     <div className="card-title">
       <span className="card-title-left">
@@ -149,21 +174,45 @@ function RepositoryWorktrees({
         </button>
       </form>}
       <div className="miller-alt-list">
-        {options.worktrees.map(tree => (
-          <div key={tree.path} className="miller-alt-row">
-            <div style={{minWidth:0, overflowWrap:'anywhere'}}>
-              <strong className="mono">{tree.branch ?? 'HEAD · ' + tree.head.slice(0, 7)}</strong>
-              <div className="mono muted-sm">{tree.path}</div>
+        {options.worktrees.map(tree => {
+          const isMounted = Boolean(mounted?.has(tree.path));
+          const removable = !existingOnly && !tree.bare && tree.path !== root && !isMounted;
+          return (
+            <div key={tree.path} className="miller-alt-row">
+              <div style={{minWidth:0, overflowWrap:'anywhere'}}>
+                <strong className="mono">{tree.branch ?? 'HEAD · ' + tree.head.slice(0, 7)}</strong>
+                <div className="mono muted-sm">{tree.path}</div>
+              </div>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                {onOpen && <button type="button" className="btn ghost sm"
+                  disabled={busy || saving || tree.bare || isMounted}
+                  onClick={() => void onOpen(tree.path)}>
+                  {isMounted ? t('workspace.mountedBadge')
+                    : mounted ? t('workspace.addFolderConfirm') : t('common.open')}
+                </button>}
+                {removable && <button type="button" className="btn ghost sm"
+                  data-testid={`worktree-remove-${tree.branch ?? tree.path}`}
+                  aria-label={isZh ? `移除工作树 ${tree.branch ?? tree.path}` : `Remove worktree ${tree.branch ?? tree.path}`}
+                  disabled={busy || saving}
+                  onClick={() => setPendingDelete(tree)}>
+                  <Trash2 size={12} />
+                </button>}
+              </div>
             </div>
-            {onOpen && <button type="button" className="btn ghost sm"
-              disabled={busy || saving || tree.bare || mounted?.has(tree.path)}
-              onClick={() => void onOpen(tree.path)}>
-              {mounted?.has(tree.path) ? t('workspace.mountedBadge')
-                : mounted ? t('workspace.addFolderConfirm') : t('common.open')}
-            </button>}
-          </div>
-        ))}
+          );
+        })}
       </div>
     </>)}
+    <ConfirmDialog
+      open={pendingDelete !== null}
+      destructive
+      busy={saving}
+      title={isZh ? '移除 Git 工作树？' : 'Remove Git worktree?'}
+      description={pendingDelete ? (isZh ? `将移除工作树目录 ${pendingDelete.path}。未提交的改动可能丢失。` : `This removes the worktree at ${pendingDelete.path}. Uncommitted changes inside it may be lost.`) : undefined}
+      confirmLabel={isZh ? '移除工作树' : 'Remove worktree'}
+      cancelLabel={t('common.cancel')}
+      onCancel={() => setPendingDelete(null)}
+      onConfirm={() => { if (pendingDelete) void removeWorktree(pendingDelete); }}
+    />
   </>;
 }

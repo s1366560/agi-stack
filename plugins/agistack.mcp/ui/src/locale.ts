@@ -67,6 +67,8 @@ export const en = {
   'mcp.deleted': 'Deleted the configuration for "{name}".',
   'mcp.alreadyRemoved': 'Server "{name}" no longer exists.',
   'mcp.timeout': 'timeout: {ms}ms',
+  'mcp.timeoutSeconds': 'Timeout: {seconds}s',
+  'mcp.edit': 'Edit',
   'mcp.capabilitiesTitle': 'Runtime Capabilities & Sandbox Status',
   'mcp.sandboxBadge': '{backend} sandbox',
   'mcp.lspStatus': 'LSP: {state}',
@@ -157,6 +159,8 @@ export const zhCN: Record<keyof typeof en, string> = {
   'mcp.deleted': '已删除 “{name}” 的配置。',
   'mcp.alreadyRemoved': '服务器 “{name}” 已不存在。',
   'mcp.timeout': '超时：{ms}ms',
+  'mcp.timeoutSeconds': '超时：{seconds} 秒',
+  'mcp.edit': '编辑',
   'mcp.capabilitiesTitle': '运行时能力与沙箱状态',
   'mcp.sandboxBadge': '{backend} 沙箱',
   'mcp.lspStatus': 'LSP：{state}',
@@ -185,14 +189,27 @@ const DICTIONARIES: Readonly<Record<string, Readonly<Record<string, string>>>> =
   'zh-CN': zhCN,
 };
 
+const translateMcp = (
+  locale: string,
+  key: McpMessageKey,
+  params?: Record<string, string | number>,
+) => {
+  const normalized = locale.trim().toLowerCase();
+  const dict =
+    normalized === 'zh' || normalized.startsWith('zh-') || normalized.startsWith('zh_')
+      ? zhCN
+      : (DICTIONARIES[locale] ?? en);
+  const template = dict[key] ?? en[key] ?? key;
+  if (!params) return template;
+  return template.replace(/\{(\w+)\}/g, (match, token) =>
+    Object.hasOwn(params, token) ? String(params[token]) : match,
+  );
+};
+
 export function lookupMcpMessage(
   locale: string,
   key: McpMessageKey,
   params?: Record<string, string | number>,
 ): string {
-  const template = DICTIONARIES[locale]?.[key] ?? en[key] ?? key;
-  if (!params) return template;
-  return template.replace(/\{(\w+)\}/g, (match, token) =>
-    Object.hasOwn(params, token) ? String(params[token]) : match,
-  );
+  return translateMcp(locale, key, params);
 }

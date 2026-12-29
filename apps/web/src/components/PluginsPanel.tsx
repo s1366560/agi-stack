@@ -610,7 +610,9 @@ export function PluginsPanel({
         <TaskReceipt count={receipt.tasks.length} open={() => openTasks(receipt.tasks.length === 1 ? receipt.tasks[0].id : undefined)} />
       )}
       {!!pageUpdates?.length && (
-        <StatusBanner tone="warning" role="status">
+        <StatusBanner tone="warning" role="status" action={
+          <button type="button" className="btn sm primary" data-testid="plugins-reload-now" onClick={() => window.location.reload()}>{t('plugin.ops.reloadNow')}</button>
+        }>
           {t((profile ?? diagnostics?.profile) === 'desktop' ? 'plugin.ops.reloadWindow' : 'plugin.ops.reloadPage', { plugins: pageUpdates.join(', ') })}
         </StatusBanner>
       )}

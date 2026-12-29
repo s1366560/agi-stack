@@ -10,7 +10,10 @@ export function useFeedback(scope: string) {
   const show = useCallback((message: string) => {
     const text = typeof message === 'string' ? message.trim() : '';
     if (!text) return;
-    const diagnostic = !displayText(text, 200) || /\b\w*(?:error|exception)\b/i.test(text);
+    const diagnostic =
+      !displayText(text, 200) ||
+      /\b(?:[A-Z][A-Za-z]*Error|[A-Z][A-Za-z]*Exception)\s*:/.test(text) ||
+      /\bat\s+\S+:\d+/.test(text);
     setItem({ text: diagnostic ? t('notice.failed') : text, scope });
   }, [scope, t]);
   useEffect(() => {

@@ -20,7 +20,6 @@ export const MEMORY_BUDGETS: Readonly<Record<BotMemoryScope, { soft: number; har
   team: { soft: 4000, hard: 4000, maxEntries: 128 },
 };
 
-const UNDO_CONFIRM_WINDOW_MS = 4000;
 const JOURNAL_PAGE_SIZE = 50;
 
 type ModalTab = BotMemoryScope | 'history';
@@ -72,19 +71,10 @@ export function MemoryModal({
   const editText = edit?.text ?? '';
   const editTopic = edit?.topic ?? '';
 
-  const [armedUndoId, setArmedUndoId] = useState<string | null>(null);
-  const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const olderJournalAbortRef = useRef<AbortController | null>(null);
   const loadedEntriesScopeRef = useRef<string | null>(null);
   const loadedJournalScopeRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
-
-  const clearUndoTimer = useCallback(() => {
-    if (undoTimerRef.current !== null) {
-      clearTimeout(undoTimerRef.current);
-      undoTimerRef.current = null;
-    }
-  }, []);
 
   const abortOlderJournal = useCallback(() => {
     olderJournalAbortRef.current?.abort();
@@ -95,10 +85,9 @@ export function MemoryModal({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      clearUndoTimer();
       abortOlderJournal();
     };
-  }, [clearUndoTimer, abortOlderJournal]);
+  }, [abortOlderJournal]);
 
   useLayoutEffect(() => {
     const nextDefault: BotMemoryScope = isGroup ? 'group' : 'bot';
@@ -112,9 +101,7 @@ export function MemoryModal({
     setJournal(null);
     setJournalHasMore(false);
     setLoadingOlder(false);
-    setArmedUndoId(null);
-    clearUndoTimer();
-  }, [bot?.id, room?.id, isGroup, clearUndoTimer, abortOlderJournal]);
+  }, [bot?.id, room?.id, isGroup, abortOlderJournal]);
 
   useEffect(() => {
     if (!open) {
@@ -123,10 +110,8 @@ export function MemoryModal({
       setJournal(null);
       setJournalHasMore(false);
       setLoadingOlder(false);
-      setArmedUndoId(null);
-      clearUndoTimer();
     }
-  }, [open, clearUndoTimer, abortOlderJournal]);
+  }, [open, abortOlderJournal]);
 
   const { memoriesByScope, memoryJournal, getLocale } = client;
 
@@ -139,8 +124,6 @@ export function MemoryModal({
       setJournal([]);
       setJournalHasMore(false);
       setLoadingOlder(false);
-      setArmedUndoId(null);
-      clearUndoTimer();
     } else if (refresh) {
       drafts.refresh();
     }
@@ -187,8 +170,6 @@ export function MemoryModal({
       setJournal(null);
       setJournalHasMore(false);
     }
-    setArmedUndoId(null);
-    clearUndoTimer();
     memoryJournal(journalScope, scopeId, undefined, controller.signal)
       .then((rows) => {
         if (!controller.signal.aborted && mountedRef.current) {
@@ -206,7 +187,7 @@ export function MemoryModal({
       controller.abort();
       abortOlderJournal();
     };
-  }, [open, tab, journalScope, revision, scopeIdFor, memoryJournal, getLocale, clearUndoTimer, abortOlderJournal]);
+  }, [open, tab, journalScope, revision, scopeIdFor, memoryJournal, getLocale, abortOlderJournal]);
 
   const tabOptions = useMemo<ReadonlyArray<SegmentedOption<ModalTab>>>(() => {
     if (isGroup) {
@@ -247,8 +228,6 @@ export function MemoryModal({
     setLoadingOlder(false);
     setEntries(null);
     setJournal(null);
-    setArmedUndoId(null);
-    clearUndoTimer();
     if (next === 'history') {
       setJournalScope(isGroup ? 'group' : lastScope);
     } else {
@@ -264,8 +243,6 @@ export function MemoryModal({
     setJournal(null);
     setJournalHasMore(false);
     setJournalScope(next);
-    setArmedUndoId(null);
-    clearUndoTimer();
   }
 
   async function handleAdd() {
@@ -363,18 +340,7 @@ export function MemoryModal({
 
   async function handleUndoClick(entry: BotMemoryJournalEntry) {
     if (busy || entry.undone) return;
-    if (armedUndoId !== entry.id) {
-      clearUndoTimer();
-      setArmedUndoId(entry.id);
-      undoTimerRef.current = setTimeout(() => {
-        undoTimerRef.current = null;
-        if (mountedRef.current) setArmedUndoId(null);
-      }, UNDO_CONFIRM_WINDOW_MS);
-      return;
-    }
 
-    clearUndoTimer();
-    setArmedUndoId(null);
     setBusy(true);
     setError('');
     try {
@@ -702,7 +668,6 @@ export function MemoryModal({
                         : bt('bot.memoryModal.opDelete');
                   const actorLabel =
                     entry.actor === 'user' ? bt('bot.memoryModal.actorUser') : entry.actor;
-                  const isArmed = armedUndoId === entry.id;
                   return (
                     <article key={entry.id} className="bt-mem-item">
                       <div className="bt-mem-item-head">
@@ -720,20 +685,15 @@ export function MemoryModal({
                           entry.scope_id === scopeIdFor(journalScope) && (
                           <button
                             type="button"
-                            className={isArmed ? 'btn sm bt-mem-undo-armed' : 'btn ghost sm'}
+                            className="btn ghost sm"
                             disabled={busy}
                             onClick={() => void handleUndoClick(entry)}
                           >
                             <RotateCcw size={12} aria-hidden="true" />
-                            <span>
-                              {isArmed ? bt('bot.memoryModal.confirmUndo') : bt('bot.memoryModal.undo')}
-                            </span>
+                            <span>{bt('bot.memoryModal.undo')}</span>
                           </button>
                         )}
                       </div>
-                      {isArmed && entry.scope === 'bot' && (
-                        <small role="status">{bt('bot.memoryModal.undoImpact')}</small>
-                      )}
                       <div className="bt-mem-diff">
                         {entry.before && (
                           <div className="bt-mem-diff-line" data-kind="before">
