@@ -270,7 +270,12 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         None if cli.profile != HostProfile::Cloud => Arc::new(sqlite.journal()),
         None => return Err("missing preflighted Cloud storage plan".into()),
     };
-    let storage = open_storage(&cli, preconnected_cloud, &sqlite)?;
+    let storage = open_storage(
+        &cli,
+        preconnected_cloud,
+        &sqlite,
+        shared_vault_cipher.is_some(),
+    )?;
     let project_id = storage.sessions.session_project_id().to_owned();
 
     // 3. Construct Pure Zero-Privilege HostKernel and attach scoped Host Ports.

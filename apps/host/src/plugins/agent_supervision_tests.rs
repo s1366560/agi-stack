@@ -348,14 +348,10 @@ async fn device_query_follows_the_owners_decision_without_another_dispatch() {
         }
     }
     let dir = tempfile::tempdir().unwrap();
-    let (kernel, _pm, rt, sqlite, _) = boot_stack(
-        dir.path(),
-        &dir.path().join("device.db"),
-        Arc::new(LocalEchoModel),
-        false,
-        "desktop",
-    )
-    .await;
+    let db = dir.path().join("device.db");
+    let echo = Arc::new(LocalEchoModel);
+    let (kernel, _pm, rt, sqlite, _) =
+        boot_stack(dir.path(), &db, echo, false, "desktop", None).await;
     kernel.attach_journal_port(Arc::new(sqlite.journal()));
     kernel.attach_identity_port(Arc::new(Desktop));
     let model = Arc::new(Review::default());

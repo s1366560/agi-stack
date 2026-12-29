@@ -308,6 +308,13 @@ impl TurnQuotaHandle {
                     }
                     return Ok(lease);
                 }
+                // Child waits and re-acquisition after yielding may follow tool
+                // effects. Only a top-level first reservation proves no dispatch.
+                Err(TurnQuotaRejection::QuotaExceeded { message, .. })
+                    if segment == 0 && !wait_if_full =>
+                {
+                    return Err(CoreError::TurnQuotaExceeded(message));
+                }
                 Err(TurnQuotaRejection::QuotaExceeded { message, limit })
                     if wait_if_full && limit > 0 =>
                 {

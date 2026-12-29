@@ -189,6 +189,50 @@ fn current_epoch_ms_i64() -> i64 {
 }
 
 impl UiLeaseBackend for PgUiLeaseAdapter {
+    fn uses_local_seed_vault(&self) -> bool {
+        !self.store.uses_shared_vault()
+    }
+
+    fn claim_seed_installation(&self, id: &str, artifact: &str) -> Result<String, String> {
+        let store = self.store.clone();
+        let (id, artifact) = (id.to_owned(), artifact.to_owned());
+        block_on_cloud_io(async move {
+            store
+                .claim_seed_installation(&id, &artifact)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn retire_seed_installation(
+        &self,
+        id: &str,
+        installation: &str,
+        publish: Box<dyn FnOnce() -> Result<(), String> + Send + '_>,
+    ) -> Result<(), String> {
+        block_on_cloud_io(async {
+            let mut published = false;
+            let result = self
+                .store
+                .retire_seed_installation_with(id, installation, || {
+                    publish().map_err(agistack_core::ports::CoreError::Storage)?;
+                    published = true;
+                    Ok(())
+                })
+                .await;
+            if published && result.is_err() {
+                // Lost COMMIT acknowledgement: the local ledger has already
+                // changed. Retry only the idempotent, exact-generation delete.
+                return self
+                    .store
+                    .retire_seed_installation(id, installation)
+                    .await
+                    .map_err(|e| e.to_string());
+            }
+            result.map_err(|e| e.to_string())
+        })
+    }
+
     fn load_all(&self) -> Result<BTreeMap<String, Value>, String> {
         let store = self.store.clone();
         let rows =

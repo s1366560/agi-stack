@@ -113,6 +113,7 @@ pub(super) async fn boot_cloud_agent_factory(
         Arc::new(LocalEchoModel),
         missing_model,
         "cloud",
+        None,
     )
     .await
 }
@@ -127,7 +128,7 @@ pub(super) async fn boot_agent_with_model(
     Arc<HarnessRuntime>,
     SqliteStore,
 ) {
-    let (kernel, pm, rt, store, _) = boot_stack(dir, db_path, model, false, "cloud").await;
+    let (kernel, pm, rt, store, _) = boot_stack(dir, db_path, model, false, "cloud", None).await;
     (kernel, pm, rt, store)
 }
 
@@ -137,6 +138,7 @@ async fn boot_stack(
     model: Arc<dyn SurfaceModelPort>,
     missing_model: bool,
     profile: &str,
+    quota: Option<Arc<dyn agistack_harness::runtime::TurnQuotaPort>>,
 ) -> (
     HostKernel,
     Arc<PluginManager>,
@@ -148,7 +150,7 @@ async fn boot_stack(
     let sessions: Arc<dyn SessionPersistencePort> = Arc::new(sqlite.sessions());
 
     let kernel = HostKernel::new(profile);
-    let harness = HarnessRuntime::new(
+    let mut harness = HarnessRuntime::new(
         HarnessConfig {
             default_permission_preset: PermissionPreset::FullAccess,
             ..HarnessConfig::default()
@@ -158,12 +160,13 @@ async fn boot_stack(
     )
     .with_event_bus(kernel.events().clone())
     .with_attachments(Arc::new(SqliteAttachmentAdapter(sqlite.attachments())));
-    let harness = if missing_model {
-        harness.with_model_stream(|| None)
-    } else {
-        harness
+    if missing_model {
+        harness = harness.with_model_stream(|| None);
     }
-    .into_arc();
+    if let Some(quota) = quota {
+        harness = harness.with_turn_quota(quota);
+    }
+    let harness = harness.into_arc();
 
     let pm = PluginManager::new(
         profile,

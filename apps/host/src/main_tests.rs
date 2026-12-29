@@ -186,7 +186,7 @@ async fn desktop_storage_bundle_wires_sqlite_checkpoints_vectors_and_durable_inb
         prepare_cloud_storage(&cli, &profile_cfg, Some("127.0.0.1:0".parse().unwrap()))
             .await
             .unwrap();
-    let bundle = open_storage(&cli, preconnected, &sqlite).unwrap();
+    let bundle = open_storage(&cli, preconnected, &sqlite, false).unwrap();
     assert!(bundle.projection_checkpoints.is_some());
     assert!(bundle.durable_inbox.is_some());
     assert!(bundle.vectors.is_some());
