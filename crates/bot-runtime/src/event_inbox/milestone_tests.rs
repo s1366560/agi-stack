@@ -154,3 +154,46 @@ fn milestone_does_not_wake_a_reviewing_coordinator() {
     assert_eq!(owner.phase, Phase::Review);
     assert!(!owner.observe_requested);
 }
+
+#[test]
+fn late_acceptance_and_progress_preserve_the_displayed_approval() {
+    let (mut acc, parent, child) = waiting_parent(Phase::Idle);
+    let approval = BotEventPayload::TaskApprovalRequired {
+        approval_id: "first".into(),
+        text: "Confirm?".into(),
+        approval: Some(BotApproval {
+            kind: BotApprovalKind::Question,
+            target: "agent:default".into(),
+            ..Default::default()
+        }),
+        changes: None,
+    };
+    // Independent bridge event deliveries can commit after a later approval.
+    let accepted = BotEventPayload::TaskAccepted {
+        delegation_key: child.clone(),
+        worker_owner: None,
+    };
+    let milestone = progress("Finished read", Some(PROGRESS_PEER_TOOL_FINISHED));
+    let mut question = event(&child, &parent, "question", approval);
+    question.seq = 3;
+    assert!(acc.ingest_bridge_event(question));
+    let card = acc.jobs[&child].task.clone();
+    acc.jobs.get_mut(&parent).unwrap().due = now() + NORMAL_COALESCE_MS;
+    acc.jobs.get_mut(&child).unwrap().due = 0;
+    let poll = acc.claim().unwrap().unwrap();
+    for (seq, key, payload) in [(1, "accepted", accepted), (2, "progress", milestone)] {
+        let cursor = acc.seq;
+        let mut push = event(&child, &parent, key, payload);
+        push.seq = seq;
+        assert!(acc.ingest_bridge_event(push.clone()));
+        assert!(!acc.ingest_bridge_event(push));
+        let job = &acc.jobs[&child];
+        assert!(job.seq > cursor);
+        assert_eq!(job.task.approval_id, card.approval_id);
+        assert_eq!(job.task.revision, card.revision, "{key}");
+        assert!(job.holds(&poll));
+    }
+    assert!(acc.jobs[&parent].due <= now());
+    assert!(acc.jobs[&child].peer_accepted);
+    assert_eq!(acc.jobs[&child].task.progress, "Finished read");
+}
