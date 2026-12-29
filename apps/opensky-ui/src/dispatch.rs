@@ -126,6 +126,12 @@ pub fn handle_surface_event(
                 return;
             }
             match hit_maps.pill.hit_test(x, y) {
+                Some(PillHitTarget::StopSharing) => outbound.push(UiToHostMessage::VoiceControl {
+                    action: VoiceControlAction::StopSharing,
+                }),
+                Some(PillHitTarget::StartSharing) => outbound.push(UiToHostMessage::VoiceControl {
+                    action: VoiceControlAction::StartSharing,
+                }),
                 Some(PillHitTarget::Stop) => outbound.push(UiToHostMessage::EmergencyStop {
                     reason: EmergencyStopReason::PillStop,
                 }),
@@ -140,6 +146,11 @@ pub fn handle_surface_event(
                         enabled: true,
                         expected_patch_revision: state.snapshot.patch_revision,
                     });
+                }
+                Some(PillHitTarget::OpenWorkbench) => {
+                    outbound.push(UiToHostMessage::OpenHostSurface {
+                        target: HostSurfaceTarget::Workbench,
+                    })
                 }
                 Some(PillHitTarget::OpenMain) => outbound.push(UiToHostMessage::OpenHostSurface {
                     target: HostSurfaceTarget::Main,

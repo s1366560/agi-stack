@@ -45,7 +45,8 @@ const MAX_RECORDING_HISTORY: usize = 32;
 const SSE_BUFFER_CAPACITY: usize = 128;
 
 /// Save-only host port for a screenshot captured in the bound desktop session.
-pub type OpenskyImageStore = Arc<dyn Fn(&str, &str, &[u8]) -> CoreResult<String> + Send + Sync>;
+pub type OpenskyImageStore =
+    Arc<dyn Fn(&str, &str, &[u8], &str) -> CoreResult<String> + Send + Sync>;
 
 /// Active isolated single-origin browser session bound to one tenant.
 #[derive(Debug, Clone)]
@@ -204,6 +205,8 @@ pub struct TenantSseEnvelope {
 /// Shared state owned by one activated `agistack.opensky` plugin instance.
 pub struct OpenskyState {
     host: ScopedHostApi,
+    pub(crate) sharing: crate::sharing::ScreenSharing,
+    pub(crate) workflow_lock: tokio::sync::Mutex<()>,
     image_store: Option<OpenskyImageStore>,
     voice: Arc<LiveVoiceController>,
     sse_tx: broadcast::Sender<TenantSseEnvelope>,
@@ -228,6 +231,8 @@ impl OpenskyState {
         let (cancel_epoch_tx, _) = tokio::sync::watch::channel(1u64);
         let state = Self {
             host: host.clone(),
+            sharing: crate::sharing::ScreenSharing::default(),
+            workflow_lock: tokio::sync::Mutex::new(()),
             image_store,
             voice: Arc::new(LiveVoiceController::new()),
             sse_tx,
@@ -317,6 +322,7 @@ impl OpenskyState {
     pub fn apply_settings(&self, settings: &Value) -> bool {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let prev_hotkey = st.hotkey.clone();
+        let previous_scope = (st.window_only, st.selected_display_id.clone());
         if let Some(locale) = settings.get("locale").and_then(Value::as_str) {
             if !locale.trim().is_empty() {
                 st.locale = locale.trim().to_string();
@@ -373,10 +379,14 @@ impl OpenskyState {
             st.selected_display_id = did.as_str().map(str::to_owned);
         }
         st.updated_at_ms = now_ms();
+        if previous_scope != (st.window_only, st.selected_display_id.clone()) {
+            self.sharing.invalidate();
+        }
         st.hotkey != prev_hotkey
     }
 
     fn build_status_dto(
+        &self,
         st: &OpenskyInner,
         active_workflow_id: Option<String>,
         learning_workflow_name: Option<String>,
@@ -406,8 +416,13 @@ impl OpenskyState {
             locked_window_title: st.locked_window_title.clone(),
             selected_display_id: st.selected_display_id.clone(),
             voice_active,
+            sharing: self
+                .sharing
+                .label(active, st.window_only && !st.window_locked)
+                .into(),
             recording_active,
             active_workflow_id,
+            pending_workflow: None,
             learning_workflow_name,
             guarded_workflow_writes: Some(true),
             last_stop: None,
@@ -417,7 +432,7 @@ impl OpenskyState {
 
     pub fn status_snapshot_global(&self) -> OpenskyStatusDto {
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::build_status_dto(&st, None, None, false, false)
+        self.build_status_dto(&st, None, None, false, false)
     }
 
     pub fn status_snapshot_for_tenant(&self, tenant_id: &str) -> OpenskyStatusDto {
@@ -450,7 +465,7 @@ impl OpenskyState {
                 .map(|(_, id)| id.clone());
             let learning_workflow_name = st.lessons.get(tenant_id).map(|l| l.name.clone());
             let recording_active = st.active_recordings.contains_key(tenant_id);
-            let mut dto = Self::build_status_dto(
+            let mut dto = self.build_status_dto(
                 &st,
                 active_workflow_id,
                 learning_workflow_name,
@@ -526,6 +541,9 @@ impl OpenskyState {
 
     pub fn set_selected_display_id(&self, display_id: Option<String>) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.selected_display_id != display_id {
+            self.sharing.invalidate();
+        }
         st.selected_display_id = display_id;
         st.updated_at_ms = now_ms();
     }
@@ -540,6 +558,9 @@ impl OpenskyState {
 
     pub fn set_window_lock(&self, window_id: Option<String>, title: Option<String>) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.locked_window_id != window_id {
+            self.sharing.invalidate();
+        }
         st.window_locked = window_id.is_some();
         st.locked_window_id = window_id;
         st.locked_window_title = title;

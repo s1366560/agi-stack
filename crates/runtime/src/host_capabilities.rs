@@ -372,6 +372,8 @@ pub(crate) fn canonical_non_permission_surface_eq(
         && canonical_tools(manifest) == canonical_tools(expected)
         && manifest.runtime.allowed_host_tools == expected.runtime.allowed_host_tools
         && manifest.runtime.mcp_servers == expected.runtime.mcp_servers
+        && manifest.runtime.desktop_helper.as_ref().map(|p| &p.program)
+            == expected.runtime.desktop_helper.as_ref().map(|p| &p.program)
         && manifest.dependencies == expected.dependencies
         && manifest.provides == expected.provides
         && manifest.multi_instance == expected.multi_instance
@@ -412,7 +414,7 @@ pub fn authorization_contract_fingerprint(manifest: &PluginManifestV2) -> String
         })
         .collect();
 
-    let envelope = json!({
+    let mut envelope = json!({
         "allowed_host_tools": manifest.runtime.allowed_host_tools,
         "dependencies": manifest.dependencies,
         "events": canonical_events(manifest),
@@ -441,6 +443,10 @@ pub fn authorization_contract_fingerprint(manifest: &PluginManifestV2) -> String
         },
         "tools": canonical_tools(manifest),
     });
+    // Variant hashes are package inputs, not part of the service interface.
+    if let Some(helper) = &manifest.runtime.desktop_helper {
+        envelope["runtime"]["desktop_helper"] = json!(helper.program);
+    }
 
     let canonical = canonical_json(&envelope);
     let mut hasher = Sha256::new();

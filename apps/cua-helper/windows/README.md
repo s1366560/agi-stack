@@ -10,7 +10,20 @@ Use `make cua-helper` from the repository root or invoke the compiler wrapper di
 powershell.exe -NoProfile -File apps/cua-helper/windows/build.ps1 -Output target/debug/agistack-cua-helper.exe
 ```
 
-Run `make dev-desktop CUA=1` or set the plugin's `helper_bin` to the absolute path of the executable. The Rust client supplies the IPC-4 handshake and session over `--stdio`. Automation runs without PowerShell, additional DLL deployment or a public listener.
+Installing the signed Computer Use package supplies the helper automatically. For a local build, run `make dev-desktop LOCAL_MARKET=1` and install the local package. The legacy development setting `helper_bin` only applies when the plugin has no packaged helper. The Rust client supplies the IPC-4 handshake and session over `--stdio`.
+
+Release builds use Visual Studio Build Tools and `-Architecture x64` or `-Architecture arm64`. The native ARM64 package requires .NET Framework 4.8.1 and Windows on ARM. Runtime automation uses the packaged executable directly.
+
+## Check desktop access
+
+`capabilities` and `requestPermission` read the connection and lock state, the input desktop, the helper's elevation and capture support. Neither reads screen pixels, changes focus, requests elevation or opens settings. `openSettings` reports `opened: false`. The helper checks again before accessing an app or sending input.
+
+- For `desktop_locked`, unlock the current session.
+- For `desktop_unavailable`, reconnect to the same interactive session, finish any secure desktop prompt yourself and return to the default desktop. An unknown session state also blocks access.
+- For `target_access_denied`, choose an ordinary window under the same Windows account. The helper rejects higher-integrity targets and targets whose identity it cannot verify.
+- If `captureAvailable` is false on an unlocked desktop, check the reported guidance and use available UIA controls. Capture depends on both Windows Graphics Capture and a usable graphics device.
+
+After fixing the issue, check the desktop and target again before confirming continuation. An interrupted gesture can return `native_failure` after sending some input. Verify the result before retrying. Session cleanup can still release keys and buttons on their original windows while access is blocked.
 
 ## Select a window
 
@@ -45,4 +58,4 @@ Run on an idle, interactive Windows desktop with WGC available. Keep the physica
 powershell.exe -NoProfile -File apps/cua-helper/windows/test.ps1
 ```
 
-The script compiles the helper and a separate fixture executable in `target\cua-windows-test`. A WPF window verifies UIA writes, stale IDs, button effects, password redaction and capture refusal. A second WinForms window reports messages received by the application and its child HWND. The test checks decoded WGC pixels, keyboard and pointer messages, held-input isolation, overlay styles, stale geometry, cancellation during a long press, foreground identity and physical cursor position. It targets the fixture processes only and makes no model requests.
+The script compiles the helper, access policy tests and a separate fixture executable in `target\cua-windows-test`. It exercises locked, disconnected, protected and elevated cases without changing the user's desktop state, then probes the real interactive session through IPC. A WPF window verifies UIA writes, stale IDs, button effects, password redaction and capture refusal. A second WinForms window reports messages received by the application and its child HWND. The test checks decoded WGC pixels, keyboard and pointer messages, held-input isolation, overlay styles, stale geometry, cancellation during a long press, foreground identity and physical cursor position. It targets the fixture processes only and makes no model requests.

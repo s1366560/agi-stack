@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "desktop-permission-recovery",
+  "summary": "Deliver the packaged Computer Use helper and confirmed desktop permission recovery",
+  "changes": [
+    {
+      "plugin_id": "agistack.cua",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Ship a verified desktop helper for each platform, check permissions on activation and revalidate the original target before continuing"
+    },
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Persist desktop permission interruptions, require explicit continuation and filter OpenSky captures before model requests"
+    }
+  ]
+}

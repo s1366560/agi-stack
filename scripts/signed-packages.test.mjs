@@ -176,3 +176,21 @@ test('packAll packs distinct plugins with bounded concurrency and preserves orde
   }
   assert.equal(readdirSync(cache).length, ids.length);
 });
+
+test('a CUA fixture binary is isolated from the unsigned checkout cache and other publishers', async t => {
+  const {kit, cache} = fixture(t);
+  for (const method of ['packAsync', 'pack']) {
+    const publisher = kit();
+    const helper = join(publisher.stage, 'fixture');
+    publisher.options.env.AGISTACK_CUA_HELPER_BIN = helper;
+    writeFileSync(helper, method);
+    const pkg = await publisher[method]('cua');
+    const dir = readFileSync(pkg, 'utf8').split(' signed by ')[0];
+    const programs = join(dir, 'programs');
+    const [target] = readdirSync(programs);
+    const [binary] = readdirSync(join(programs, target));
+    assert.match(binary, /^agistack-cua-helper(?:\.exe)?$/);
+    assert.equal(readFileSync(join(programs, target, binary), 'utf8'), method);
+    assert.deepEqual(readdirSync(cache), []);
+  }
+});

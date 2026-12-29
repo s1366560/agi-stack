@@ -135,7 +135,7 @@ export function ChatSurface({chat,session,sdk,host,active,covered,modelSettingsV
     {plan && <PlanBridge module={plan} publish={publish}/>}
     <div data-chat-surface="" style={{display:active?'flex':'none',flex:'1 1 auto',minWidth:0,minHeight:0,
       position:'relative',overflow:'clip',isolation:'isolate'}}>
-      <chat.Frame sdk={sdk} channel={{kind:'agent',state,connect(post,signal) {
+      <chat.Frame sdk={sdk} visible={active && !covered} channel={{kind:'agent',state,connect(post,signal) {
         chat.connect(post,signal);
         signal.addEventListener('abort',()=>{place({});connectedTails.current?.clear();runtime?.setRuntimeError(null);runtime?.setActiveScopeKey(null);},{once:true});
       },request(method,args,gesture) {

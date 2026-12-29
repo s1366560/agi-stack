@@ -9,6 +9,7 @@ pub(crate) fn sample_snapshot() -> LifecycleSnapshot {
         mode: HudMode::Listening,
         voice_active: true,
         voice_muted: false,
+        sharing: None,
         realtime_available: true,
         model_available: true,
         window_locked: true,

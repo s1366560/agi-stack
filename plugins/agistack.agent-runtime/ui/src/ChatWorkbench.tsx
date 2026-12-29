@@ -703,7 +703,7 @@ export function ChatWorkbench({
                           : undefined}
                         progress={activeSessionId && turn === lastTurn && !turn.uncertainTool
                           ? <TurnProgress events={events} turn={turn.turn} status={turn.status}
-                              sessionId={activeSessionId} operationId={boundId} routes={routes} />
+                              sessionId={activeSessionId} operationId={boundId} routes={routes} navigate={view => sdk.ui.navigate(view)} />
                           : undefined}
                         isLatestTurn={idx === timelineTurns.length - 1}
                         attachmentMetaById={attachmentMetaById}

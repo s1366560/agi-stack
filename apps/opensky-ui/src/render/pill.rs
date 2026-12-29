@@ -20,6 +20,9 @@ pub const PILL_STANDBY_LOGICAL_HEIGHT: u32 = 52;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PillHitTarget {
     DragHandle,
+    StopSharing,
+    StartSharing,
+    OpenWorkbench,
     Mic,
     Stop,
     Expand,
@@ -32,6 +35,7 @@ pub enum PillHitTarget {
 pub struct PillHitRegions {
     pub drag_handle: Rect,
     pub mic_button: Option<Rect>,
+    pub share_button: Option<(Rect, PillHitTarget)>,
     pub stop_button: Option<Rect>,
     pub expand_button: Option<Rect>,
     pub power_enable_button: Option<Rect>,
@@ -40,6 +44,11 @@ pub struct PillHitRegions {
 
 impl PillHitRegions {
     pub fn hit_test(&self, x: f32, y: f32) -> Option<PillHitTarget> {
+        if let Some((rect, target)) = self.share_button {
+            if rect.contains(x, y) {
+                return Some(target);
+            }
+        }
         if self.stop_button.is_some_and(|r| r.contains(x, y)) {
             return Some(PillHitTarget::Stop);
         }
@@ -189,17 +198,46 @@ pub fn render_pill(
     let expand_rect = Rect::new(pw as f32 - pad_right - expand_w, btn_y, expand_w, btn_h);
     let stop_rect = Rect::new(expand_rect.x - gap - stop_w, btn_y, stop_w, btn_h);
     let mic_rect = Rect::new(stop_rect.x - gap - mic_w, btn_y, mic_w, btn_h);
+    let share_button = state.snapshot.sharing.as_deref().map(|sharing| {
+        let (caption, color, hit) = match sharing {
+            "sharing" => (
+                strings.share_stop,
+                Palette::ACCENT_GREEN,
+                PillHitTarget::StopSharing,
+            ),
+            "ready" => (
+                strings.share_ready,
+                Palette::BUTTON_IDLE,
+                PillHitTarget::StopSharing,
+            ),
+            "stopped" => (
+                strings.share_resume,
+                Palette::BUTTON_IDLE,
+                PillHitTarget::StartSharing,
+            ),
+            _ => (
+                strings.share_pending,
+                Palette::ACCENT_AMBER,
+                PillHitTarget::OpenWorkbench,
+            ),
+        };
+        let width = 137.0 * s;
+        let rect = Rect::new(mic_rect.x - gap - width, btn_y, width, btn_h);
+        draw_pill_button(ctx, &mut pixmap, rect, caption, color, s);
+        (rect, hit)
+    });
+    let text_right = share_button.map_or(mic_rect.x, |(rect, _)| rect.x);
     let drag_handle = Rect::new(
         4.0 * s,
         4.0 * s,
-        (mic_rect.x - 8.0 * s).max(16.0 * s),
+        (text_right - 8.0 * s).max(16.0 * s),
         ph as f32 - 8.0 * s,
     );
 
     let transcript_rect = Rect::new(
         text_left,
         10.0 * s,
-        (mic_rect.x - text_left - 8.0 * s).max(20.0 * s),
+        (text_right - text_left - 8.0 * s).max(20.0 * s),
         ph as f32 - 20.0 * s,
     );
     let (caption, caption_color) = pill_caption(state, strings);
@@ -241,6 +279,7 @@ pub fn render_pill(
         hits: PillHitRegions {
             drag_handle,
             mic_button: Some(mic_rect),
+            share_button,
             stop_button: Some(stop_rect),
             expand_button: Some(expand_rect),
             power_enable_button: None,
@@ -350,6 +389,7 @@ fn render_standby_card(
         hits: PillHitRegions {
             drag_handle,
             mic_button: None,
+            share_button: None,
             stop_button: None,
             expand_button: None,
             power_enable_button: Some(enable_rect),

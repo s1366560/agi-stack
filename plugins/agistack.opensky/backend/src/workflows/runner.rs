@@ -15,7 +15,7 @@ use crate::guard::{execute_batch, BatchExecutionRequest};
 use crate::plugin::OpenskyState;
 use crate::policy::bind_workflow_placeholders;
 
-use super::{get_workflow, WorkflowError};
+use super::{checkpoint, get_workflow, WorkflowError};
 
 const DEFAULT_WAIT_FOR_TIMEOUT_MS: u64 = 5_000;
 const WAIT_FOR_POLL_INTERVAL_MS: u64 = 40;
@@ -148,6 +148,23 @@ pub async fn run_workflow(
     }
 
     let start_cancel_epoch = state.cancel_epoch();
+    let _claim = state
+        .workflow_lock
+        .try_lock()
+        .map_err(|_| checkpoint::conflict("Another workflow is active"))?;
+    let waiting = checkpoint::load(state, principal).await?;
+    if let Some(discard) = &req.discard_run_id {
+        let saved = waiting
+            .filter(|c| c.pending.workflow_id == id && &c.pending.run_id == discard)
+            .ok_or_else(|| checkpoint::conflict("This workflow is no longer waiting"))?;
+        checkpoint::clear(state, principal).await?;
+        return Ok(WorkflowRunResult {
+            workflow_id: id.into(),
+            run_id: discard.clone(),
+            steps_executed: saved.pending.step_index,
+            status: "discarded".into(),
+        });
+    }
     let write = state.workflow_write(&principal.tenant_id).await;
     let wf = get_workflow(host, &principal.tenant_id, id)
         .await?
@@ -156,7 +173,19 @@ pub async fn run_workflow(
     let bound_steps = bind_workflow_placeholders(&wf.steps, &req.variables)
         .map_err(|e| WorkflowError::Invalid(e.to_string()))?;
 
-    let run_id = format!("run-{}", uuid::Uuid::new_v4());
+    let mut cursor = match (waiting, &req.resume_run_id) {
+        (Some(saved), Some(run)) if &saved.pending.run_id == run => {
+            saved.validate(state, principal, &wf, &req).await?;
+            saved
+        }
+        (None, None) => checkpoint::Checkpoint::new(state, &wf, &req),
+        _ => {
+            return Err(checkpoint::conflict(
+                "Continue or discard the waiting workflow before starting a new one",
+            ))
+        }
+    };
+    let run_id = cursor.pending.run_id.clone();
     let total_steps = bound_steps.len();
     let registration = state
         .register_workflow(&principal.tenant_id, &run_id, &wf.id, start_cancel_epoch)
@@ -168,8 +197,7 @@ pub async fn run_workflow(
     let result = execute_bound_steps(
         state,
         principal,
-        &wf.id,
-        &run_id,
+        &mut cursor,
         &bound_steps,
         &req,
         start_cancel_epoch,
@@ -180,6 +208,9 @@ pub async fn run_workflow(
     drop(registration);
     state.broadcast_status_for_tenant(&principal.tenant_id);
 
+    if req.resume_run_id.is_some() && matches!(result, Ok(n) if n == total_steps) {
+        checkpoint::clear(state, principal).await?;
+    }
     match result {
         Ok(steps_executed) => Ok(WorkflowRunResult {
             workflow_id: wf.id,
@@ -188,7 +219,7 @@ pub async fn run_workflow(
             status: if steps_executed == total_steps {
                 "completed".into()
             } else {
-                "partial".into()
+                "permission_required".into()
             },
         }),
         Err(err) => Err(err),
@@ -198,8 +229,7 @@ pub async fn run_workflow(
 async fn execute_bound_steps(
     state: &OpenskyState,
     principal: &PrincipalContext,
-    workflow_id: &str,
-    run_id: &str,
+    cursor: &mut checkpoint::Checkpoint,
     steps: &[OpenskyWorkflowStepDto],
     req: &OpenskyWorkflowRunRequest,
     start_cancel_epoch: u64,
@@ -208,11 +238,45 @@ async fn execute_bound_steps(
     let total_steps = steps.len();
     let locked_window_id = state.locked_window_id();
 
-    for (idx, step) in steps.iter().enumerate() {
+    let workflow = cursor.pending.workflow_id.clone();
+    let workflow_id = workflow.as_str();
+    let run = cursor.pending.run_id.clone();
+    let run_id = run.as_str();
+    let check_stop = || {
         if state.cancel_epoch() != start_cancel_epoch {
             return Err(WorkflowError::Execution(
                 "workflow halted by emergency stop".into(),
             ));
+        }
+        Ok(())
+    };
+    for (idx, step) in steps.iter().enumerate().skip(cursor.pending.step_index) {
+        check_stop()?;
+
+        let input = matches!(
+            step.action.as_str(),
+            "click" | "press" | "type" | "scroll" | "expect" | "wait_for"
+        );
+        let screen = matches!(step.action.as_str(), "click" | "scroll");
+        let missing = state.missing_permission(principal, input, screen).await;
+        check_stop()?;
+        if let Some(permission) = missing {
+            cursor.pause(state, principal, idx, permission).await?;
+            state.emit_sse_for_tenant(
+                &principal.tenant_id,
+                OpenskyStreamEvent::WorkflowProgress {
+                    workflow_id: workflow_id.into(),
+                    run_id: run_id.into(),
+                    step_index: idx,
+                    total_steps,
+                    status: "permission_required".into(),
+                },
+            );
+            return Ok(idx);
+        }
+        if req.resume_run_id.is_some() {
+            cursor.claim(state, principal, idx).await?;
+            check_stop()?;
         }
 
         state.emit_sse_for_tenant(
@@ -285,6 +349,7 @@ async fn execute_bound_steps(
                 let controls = query_active_controls(host, principal, locked_window_id.clone())
                     .await
                     .map_err(|e| WorkflowError::Execution(e.to_string()))?;
+                check_stop()?;
                 let matched_idx = resolve_unique_click_target(&controls, target)?;
                 let issued = state.issue_control_refs(controls, locked_window_id.clone());
                 let ctrl_ref = issued

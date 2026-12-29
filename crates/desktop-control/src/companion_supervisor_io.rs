@@ -81,6 +81,8 @@ fn voice_action_str(action: VoiceControlAction) -> &'static str {
         VoiceControlAction::Interrupt => "interrupt",
         VoiceControlAction::Mute => "mute",
         VoiceControlAction::Unmute => "unmute",
+        VoiceControlAction::StopSharing => "stop_sharing",
+        VoiceControlAction::StartSharing => "start_sharing",
     }
 }
 

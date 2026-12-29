@@ -165,6 +165,8 @@ namespace AgiStack.Cua
         {
             string effect = "unverified";
             if (!SameControl() || !Element.Current.IsEnabled) throw Snapshot.Stale();
+            DesktopAccess.RequireDesktop();
+            DesktopAccess.RequireTarget(Element.Current.ProcessId);
             if (method == "setValue")
             {
                 string value = p.Text("value");

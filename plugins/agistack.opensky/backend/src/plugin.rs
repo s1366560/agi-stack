@@ -166,11 +166,22 @@ impl ZeroPrivilegePlugin for OpenskyPlugin {
             });
         }
 
-        // 1. Register all 24 HTTP & SSE routes declared in agistack-plugin.toml.
+        // 1. Register HTTP & SSE routes declared in agistack-plugin.toml.
         routes::register_routes(host, Arc::clone(&state))?;
 
         if host.runtime_profile() != "desktop" {
             return Ok(());
+        }
+
+        if state.has_sharing_controls() {
+            let st = Arc::clone(&state);
+            host.events_handle(
+                "opensky.sharing.check",
+                Arc::new(move |env| {
+                    let st = Arc::clone(&st);
+                    Box::pin(async move { Ok(crate::permission_wait::check(&st, &env).await) })
+                }),
+            )?;
         }
 
         // 2. Intercept tools.catalog (priority 27) to advertise `desktop` tool
@@ -220,6 +231,7 @@ impl ZeroPrivilegePlugin for OpenskyPlugin {
                 Arc::new(move |env| {
                     let st = Arc::clone(&st);
                     Box::pin(async move {
+                        st.sharing.invalidate();
                         st.handle_model_rebind(false, &env.payload);
                         crate::hud::publish_hud_state(&st, &PrincipalContext::local_desktop())
                             .await;
@@ -237,6 +249,7 @@ impl ZeroPrivilegePlugin for OpenskyPlugin {
                     Box::pin(async move {
                         st.voice().bump_rebind_epoch();
                         st.voice().stop_all(&st).await;
+                        st.sharing.invalidate();
                         st.handle_model_rebind(true, &env.payload);
                         crate::hud::publish_hud_state(&st, &PrincipalContext::local_desktop())
                             .await;
@@ -250,6 +263,7 @@ impl ZeroPrivilegePlugin for OpenskyPlugin {
         {
             let st = Arc::clone(&state);
             host.on_dispose_async(move || async move {
+                st.sharing.invalidate();
                 st.voice().bump_rebind_epoch();
                 st.voice().stop_all(&st).await;
             });
@@ -273,6 +287,12 @@ impl ZeroPrivilegePlugin for OpenskyPlugin {
                             if let Some(sid) = env.payload.get("session_id").and_then(Value::as_str)
                             {
                                 st.handle_session_deleted(&env.tenant_id, sid);
+                                if env.source_plugin
+                                    == agistack_agent_runtime_contracts::AGENT_RUNTIME_PLUGIN_ID
+                                {
+                                    crate::permission_wait::clear_session(&st, &env.tenant_id, sid)
+                                        .await;
+                                }
                             }
                         }
                     })
@@ -358,6 +378,19 @@ impl ZeroPrivilegePlugin for OpenskyPlugin {
                         if !matches_current_instance(&api, &env.payload) {
                             return;
                         }
+                        if env.source_plugin != "host" {
+                            return;
+                        }
+                        // Only a current, host-authenticated companion click may
+                        // re-enable a persisted opt-out.
+                        if matches!(
+                            env.payload["action"].as_str(),
+                            Some("start" | "toggle" | "start_sharing" | "stop_sharing")
+                        ) && (env.payload["plugin_id"] != OPENSKY_PLUGIN_ID
+                            || env.payload["generation"].as_u64() != Some(api.generation()))
+                        {
+                            return;
+                        }
                         crate::hud::handle_voice_control_event(&st, &env.payload).await;
                     })
                 }),
@@ -422,6 +455,9 @@ impl ZeroPrivilegePlugin for OpenskyPlugin {
             let published_state = Arc::clone(&state);
             host.on_published(move || async move {
                 let principal = PrincipalContext::local_desktop();
+                // Load the opt-out before an activation can initiate any screen work.
+                published_state.restore_sharing().await;
+                let _ = published_state.refresh_permissions(&principal).await;
                 let _ = published_state.status_snapshot_for_tenant(&principal.tenant_id);
                 published_state.sync_hotkeys_now().await;
                 let _ = published_host
@@ -449,6 +485,30 @@ pub struct OpenskyFactory {
 }
 
 impl OpenskyFactory {
+    /// A pre-contract guest cannot display sharing controls. Keep its
+    /// original authorization surface for upgrades and rollback.
+    pub fn service_contracts() -> Vec<agistack_runtime::ServiceContractSpec> {
+        use agistack_runtime::ServiceContractSpec;
+        let current = crate::manifest();
+        let mut old = current.clone();
+        old.version = "0.1.0".into();
+        old.permissions.required.retain(|grant| {
+            !matches!(
+                grant.as_str(),
+                "route:register:/sharing" | "event:handle:opensky.sharing.check"
+            )
+        });
+        old.routes.retain(|route| route.path != "/sharing");
+        old.events
+            .handles
+            .retain(|e| e.topic != "opensky.sharing.check");
+        vec![
+            ServiceContractSpec::from_manifest("opensky", "1.0.0", current),
+            ServiceContractSpec::from_manifest("opensky", "0.1.0", old)
+                .with_legacy_versions(["0.1.0"]),
+        ]
+    }
+
     pub fn new() -> Self {
         Self { image_store: None }
     }

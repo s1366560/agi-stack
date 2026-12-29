@@ -249,6 +249,10 @@ export function connectFrame({sdk, surface, name, channel, endpoint, props, fail
       }
       case 'navigate':
         if (typeof a === 'string' && a.startsWith(sdk.pluginId+':')) sdk.ui.navigate(a);
+        // Only the visible chat's review action may open a desktop
+        // permission page. This does not invoke a permission API.
+        else if (transport && props().visible === true && gesture?.() &&
+          (a === 'agistack.cua:computer-use' || a === 'agistack.opensky:opensky-workbench')) sdk.ui.navigate(a);
         else if (workflowSlot && (a === 'host:workflows' || a === 'agistack.orchestration:schedules') &&
                  typeof props().open === 'function') invoke('open');
         return;

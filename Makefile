@@ -55,7 +55,7 @@ help:
 init:
 	pnpm install
 
-build: check-workspace
+build: check-workspace cua-helper
 	cargo build $(HOST_PACKAGES) -p agistack-execd $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	pnpm --filter @agistack/web build
 	pnpm --filter @agistack/desktop build
@@ -67,6 +67,9 @@ generate-crds:
 	cargo run -p agistack-operator -- crds --out-dir charts/agistack-operator/crds
 
 # Keep this launcher opt-in out of MAKEFLAGS inherited by the Host's children.
+ifeq ($(LOCAL_MARKET),1)
+dev dev-desktop: cua-helper
+endif
 dev: MAKEOVERRIDES := $(filter-out DEV_MARKET_FAKE_DNS=%,$(MAKEOVERRIDES))
 dev:
 ifeq ($(LOCAL_MARKET),1)
@@ -97,11 +100,11 @@ else
 	pnpm --filter @agistack/desktop start $(DEV_DESKTOP_ARGS)
 endif
 
-plugin-local:
+plugin-local: cua-helper
 	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	node scripts/plugin-local.mjs publish
 
-plugin-seeds:
+plugin-seeds: cua-helper
 	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	node scripts/plugin-seeds.mjs
 
@@ -148,7 +151,7 @@ test-desktop:
 	pnpm --filter @agistack/desktop test && node --test scripts/desktop-update-manifest.test.mjs scripts/desktop-host-contracts.test.mjs scripts/desktop-stage-resources.test.mjs scripts/desktop-stage-resources-cli.test.mjs scripts/desktop-verify-os-signature.test.mjs scripts/desktop-mac-notarize-dmg.test.mjs
 
 .PHONY: plugin-test-host plugin-test-web
-plugin-test-host:
+plugin-test-host: cua-helper
 	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 
 plugin-test-web:
@@ -181,7 +184,7 @@ test-plugin-tools-rust:
 	cargo test --locked -p agistack-host --bin agistack-host guest_idle_timeout_does_not_stall_a_second_call_or_fall_back -- --ignored
 
 test-plugin-tools-e2e: plugin-test-host
-	node --test --test-concurrency=$(SIGNED_TEST_WORKERS) tests/e2e/plugin_workspace.mjs tests/e2e/plugin_process_upgrade.mjs tests/e2e/plugin_mcp_upgrade.mjs tests/e2e/plugin_workspace_upgrade.mjs tests/e2e/plugin_bot_workspace.mjs tests/e2e/plugin_ux_rollback.mjs
+	node --test --test-concurrency=$(SIGNED_TEST_WORKERS) tests/e2e/cua/packaged_helper.mjs tests/e2e/plugin_workspace.mjs tests/e2e/plugin_process_upgrade.mjs tests/e2e/plugin_mcp_upgrade.mjs tests/e2e/plugin_workspace_upgrade.mjs tests/e2e/plugin_bot_workspace.mjs tests/e2e/plugin_ux_rollback.mjs
 
 test-plugin-sessions: plugin-test-host
 	AGISTACK_E2E_PG_BOOTSTRAP=$$(node -p 'require("node:crypto").randomBytes(32).toString("hex")') \
@@ -279,16 +282,16 @@ disk-usage:
 clean:
 	rm -rf apps/web/dist apps/desktop/dist .agistack-data
 
-.PHONY: cua-helper test-cua-linux test-cua-windows test-cua-macos test-cua-vision test-cua-apps test-cua-deepseek
+.PHONY: cua-helper test-cua-linux test-cua-linux-fixtures test-cua-windows test-cua-macos test-cua-vision test-cua-apps test-cua-deepseek
 cua-helper:
 	@mkdir -p "$(dir $(CUA_HELPER))"
 ifeq ($(OS),Windows_NT)
 	powershell.exe -NoProfile -File apps/cua-helper/windows/build.ps1 -Output "$(CUA_HELPER)"
 else ifeq ($(shell uname -s),Darwin)
-	xcrun swiftc -target "$$(uname -m)-apple-macos14.0" -O -warnings-as-errors apps/cua-helper/macos/*.swift -o "$(CUA_HELPER)"
+	bash apps/cua-helper/macos/build.sh "$(CUA_HELPER)"
 else ifeq ($(shell uname -s),Linux)
-	/usr/bin/python3 -I -c 'from gi.repository import Gio, GLib'
-	/usr/bin/python3 -I -c 'from zipapp import create_archive; create_archive("apps/cua-helper/linux", "$(CUA_HELPER)", interpreter="/usr/bin/python3 -I", main="cua_session:main", filter=lambda path: str(path) in ("atspi_backend.py", "cua_session.py", "window_input.py", "x11.py"))'
+	cargo build --locked -p agistack-cua-helper
+	cp "$(CUA_HELPER)-linux" "$(CUA_HELPER)"
 else
 	@echo "No native Computer Use helper on this platform" >&2; exit 1
 endif
@@ -297,9 +300,16 @@ test-cua-windows:
 	powershell.exe -NoProfile -File apps/cua-helper/windows/test.ps1
 
 test-cua-linux: cua-helper
+	cargo test --locked -p agistack-cua-helper
 	cargo build --locked -p agistack-cua-mcp
-	/usr/bin/python3 -B -m unittest discover -s apps/cua-helper/linux
+	$(MAKE) test-cua-linux-fixtures
+
+test-cua-linux-fixtures:
+	AGISTACK_LINUX_TEST_HELPER="$(abspath $(CUA_HELPER))" /usr/bin/python3 -B -m unittest discover -s apps/cua-helper/linux
 	/usr/bin/python3 -B tests/e2e/cua/linux.py "$(abspath $(CUA_HELPER))"
+ifeq ($(AGISTACK_CUA_TEST_WAYLAND),1)
+	/usr/bin/python3 -B tests/e2e/cua/linux_wayland.py "$(abspath $(CUA_HELPER))"
+endif
 
 test-cua-macos test-cua-vision test-cua-apps test-cua-deepseek: export AGISTACK_CUA_TEST_HELPER := $(abspath $(CUA_HELPER))
 test-cua-macos test-cua-vision test-cua-apps test-cua-deepseek: export AGISTACK_HOST_BIN := $(abspath $(or $(CARGO_TARGET_DIR),target)/debug/agistack-host)
@@ -311,7 +321,8 @@ test-cua-macos: cua-helper check-workspace
 	pnpm --filter @agistack/cua-ui test
 	pnpm --filter @agistack/web build
 	pnpm --filter @agistack/desktop build
-	node --test --test-concurrency=1 tests/e2e/cua/native.mjs tests/e2e/cua/vision_fixture.mjs tests/e2e/cua/ui.mjs
+	node --test --test-concurrency=1 tests/e2e/cua/packaged_helper.mjs tests/e2e/cua/native.mjs tests/e2e/cua/vision_fixture.mjs tests/e2e/cua/ui.mjs
+	AGISTACK_CUA_ELECTRON_RESTART=1 node --test --test-name-pattern='signed desktop permission' tests/e2e/plugin_process_upgrade.mjs
 
 test-cua-vision: cua-helper check-workspace
 	@test -n "$$ARK_API_KEY" || { echo "Set ARK_API_KEY to enable billed vision calls"; exit 1; }

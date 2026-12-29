@@ -4,17 +4,13 @@ The helper uses AT-SPI2 in the signed-in user's graphical session to identify ru
 
 ## Dependencies and startup
 
-The baseline requires Python 3.9 or later at `/usr/bin/python3`, PyGObject with Gio and GLib, and the AT-SPI2 registry. Enable accessibility for the target application and desktop. Debian package names are listed below.
+The signed CUA plugin contains a Rust executable for Linux x64 and ARM64. No Python, PyGObject, Pillow, Xlib or additional helper configuration is required on the user's desktop. The executable uses the local session bus, AT-SPI2 and the X11 protocol directly.
 
-| Feature | Packages |
-| --- | --- |
-| Control actions on X11 and Wayland | `python3-gi gir1.2-glib-2.0 at-spi2-core dbus-daemon` |
-| Optional X11 window capture, input and cursor | `libx11-6 libxres1 libxcomposite1 libxext6 python3-pil` |
-| Additional packages for private GTK integration tests | `gir1.2-gtk-3.0 xvfb xauth` |
+Use the client in the same graphical session as the target. The client forwards `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`, `DISPLAY` and `XAUTHORITY`. If AT-SPI is unavailable, enable accessibility in the desktop and target app, check the user's D-Bus session and the AT-SPI2 registry, then recheck. The desktop preflight reads service status and X extension versions without capturing pixels or sending input. There is no Linux system permission prompt for these checks.
 
-Run `make cua-helper` from the repository root. The resulting Python zipapp is `target/debug/agistack-cua-helper` unless `CARGO_TARGET_DIR` overrides the target directory. Use `make dev-desktop CUA=1` or set the plugin's `helper_bin` to its absolute path. The helper accepts only `--stdio` and communicates privately with the Rust client.
+If the X server lacks X-Resource 1.2, Composite 0.2 or Shape 1.1, control actions remain available. Native Wayland windows retain AT-SPI support even when XWayland is running. Unsupported window operations do not trigger another permission request.
 
-Run the host and target in the same desktop session. The client forwards `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`, `DISPLAY` and `XAUTHORITY`. A missing accessibility bus disables desktop actions. If the X server lacks X-Resource 1.2, Composite 0.2 or Shape 1.1, or a required X11 library is missing, control actions remain available. Native Wayland windows retain AT-SPI support even when XWayland is running.
+For local development, `make cua-helper` produces `target/debug/agistack-cua-helper` unless `CARGO_TARGET_DIR` overrides the target directory. The helper accepts only `--stdio` and communicates privately with the Rust client.
 
 ## Selecting a target
 
@@ -50,6 +46,6 @@ Password controls and their descendants are omitted from snapshots. The helper m
 
 ## Verification
 
-Run `make test-cua-linux` to test the packaged helper, synthetic AT-SPI fixture and QuickJS/MCP integration. It also runs a real GTK application on a private Xvfb with an independent Xauthority and accessibility bus when Xvfb is available. Supply `AGISTACK_XVFB=/absolute/path/to/Xvfb` to use a custom binary. The default private display is `:89`. Set `AGISTACK_XVFB_DISPLAY` to another unused number such as `:91` if occupied. The test checks window events, hold cleanup, Chinese text insertion, protected pixels, physical pointer position and system focus. No model account is needed.
+Run `make test-cua-linux` to build the native helper, run its Rust unit tests and exercise AT-SPI plus QuickJS/MCP in isolated processes. The test fixtures use Python to run an independent GTK target, inspect screenshots and query XShape. On Debian, install these test-only packages with `apt-get install at-spi2-core dbus-daemon python3-gi python3-pil gir1.2-gtk-3.0 xvfb xauth`.
 
-Run `/usr/bin/python3 -B -m unittest discover -s apps/cua-helper/linux` for the helper unit tests and isolated AT-SPI fixture alone.
+Set `AGISTACK_XVFB=/usr/bin/Xvfb` to require the graphical test, as CI does. Without this setting the test reports a skip when Xvfb is missing. The private display defaults to `:89`. Set `AGISTACK_XVFB_DISPLAY` to another unused number if occupied. The tests check window events, hold cleanup, Chinese text insertion, protected pixels, physical pointer position and system focus. No model account is needed. To include Wayland, install `weston xwayland` and run `AGISTACK_CUA_TEST_WAYLAND=1 make test-cua-linux`. CI uses Weston in headless mode to verify native Wayland and XWayland applications in the same compositor. Run this test in an isolated environment. A real user desktop remains a separate check.

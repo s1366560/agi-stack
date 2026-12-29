@@ -188,6 +188,7 @@ export function computeAuthorizationContractFingerprint(manifest) {
     runtime: {
       activation: manifest?.runtime?.activation ?? null,
       execution: manifest?.runtime?.execution ?? null,
+      ...(manifest?.runtime?.desktop_helper ? { desktop_helper: manifest.runtime.desktop_helper.program } : {}),
       kind: manifest?.runtime?.kind ?? 'declarative',
       parallel: manifest?.runtime?.parallel === true,
     },

@@ -17,6 +17,7 @@ namespace AgiStack.Cua
         private readonly List<Incoming> pending;
         private readonly ManualResetEventSlim cancelled;
         [ThreadStatic] private static Incoming active;
+        private bool dispatched;
         private readonly Map request;
         public int Status { get; private set; }
 
@@ -40,6 +41,13 @@ namespace AgiStack.Cua
             if (active != null && active.cancelled.Wait(milliseconds))
                 throw new Failure("cancelled", "input interrupted, check the target before continuing");
         }
+
+        public static void RecordDispatch()
+        {
+            if (active != null) active.dispatched = true;
+        }
+
+        public static bool WasDispatched { get { return active != null && active.dispatched; } }
 
         public IEnumerable<Map> Requests()
         {

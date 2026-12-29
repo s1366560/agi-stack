@@ -242,8 +242,23 @@ async fn parallel_v1_to_v2_upgrade_drains_open_approval_and_hands_off_singletons
         "V2 must touch ZERO Tray state during candidate preparation"
     );
 
+    // A stop after V2 is staged must survive publication, even when an
+    // existing V1 approval is still outstanding.
+    let stop = dispatch_opensky_route(
+        &kernel,
+        &principal,
+        "POST",
+        "/sharing",
+        Some(json!({"enabled":false})),
+    )
+    .await;
+    assert_eq!(stop.status, 200);
+
     // 4. Publish V2: V2 claims singletons under G2 while V1 stays draining on G1.
     batch.commit().await;
+    let current = dispatch_opensky_route(&kernel, &principal, "GET", "/status", None).await;
+    let current: Value = serde_json::from_slice(current.body_bytes()).unwrap();
+    assert_eq!(current["sharing"], "stopped");
 
     let hotkey_calls = bridge.calls_matching("surface.bind_hotkeys");
     assert_eq!(hotkey_calls.len(), hotkeys_before + 1);

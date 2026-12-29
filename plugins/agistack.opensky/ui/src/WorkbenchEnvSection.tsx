@@ -26,14 +26,18 @@ export function canManageOpensky(principal: PrincipalDto | null | undefined): bo
   return perms.includes('*') || perms.includes('agistack.opensky:manage');
 }
 
-/** Resolves an OS permission status preferring `bridge_permissions` and normalizing booleans. */
+/** Resolves an OS permission status from the executing driver and normalizing booleans. */
 export function resolvePermissionStatus(
   snapshot: PermissionsSnapshotResponse | null,
   target: DesktopPermissionTarget,
 ): string {
   const bridgeVal = snapshot?.bridge_permissions?.[target];
   const driverVal = snapshot?.permissions?.[target];
-  const raw = bridgeVal !== undefined && bridgeVal !== null ? bridgeVal : driverVal;
+  // Older hosts report only bridge grants. A native status, including an
+  // explicit denial or an unknown value from the current owner, takes priority.
+  const raw = !snapshot?.permission_owner && (driverVal === 'unknown' || driverVal == null)
+    ? bridgeVal ?? driverVal
+    : driverVal;
   if (raw === true) return 'granted';
   if (raw === false) return 'denied';
   if (typeof raw === 'string' && raw.trim()) {
@@ -229,6 +233,7 @@ export function WorkbenchEnvSection({
             {permissions?.platform && <span className="pill mono">{permissions.platform}</span>}
           </div>
         </div>
+        <p className="opensky-muted">{tr('opensky.share.owner')}</p>
         {permissions?.surface_bridge_connected === false && (
           <div
             className="opensky-error"
@@ -263,7 +268,9 @@ export function WorkbenchEnvSection({
                     disabled={
                       !canManage ||
                       busy !== null ||
-                      permissions?.surface_bridge_connected === false
+                      ['granted', 'available', 'restricted', 'unavailable'].includes(permText) ||
+                      (permissions?.permission_owner != null && !['macos', 'darwin'].includes(permissions.platform)
+                        && permissions.driver_kind !== 'gnome-wayland')
                     }
                     onClick={() => void onPermissionAction(target, false)}
                   >

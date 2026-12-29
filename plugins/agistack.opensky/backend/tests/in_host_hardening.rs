@@ -37,6 +37,9 @@ struct FaultyDesktopPort {
     inner: Arc<DesktopControlPort>,
     omit_consent_token: AtomicBool,
     fail_capture: AtomicBool,
+    pause_preflight: AtomicBool,
+    preflight_started: tokio::sync::Notify,
+    preflight_continue: tokio::sync::Notify,
     release_mode: AtomicUsize,
     release_started: tokio::sync::Notify,
     release_continue: tokio::sync::Notify,
@@ -57,6 +60,9 @@ impl FaultyDesktopPort {
             inner,
             omit_consent_token: AtomicBool::new(false),
             fail_capture: AtomicBool::new(false),
+            pause_preflight: AtomicBool::new(false),
+            preflight_started: tokio::sync::Notify::new(),
+            preflight_continue: tokio::sync::Notify::new(),
             release_mode: AtomicUsize::new(0),
             release_started: tokio::sync::Notify::new(),
             release_continue: tokio::sync::Notify::new(),
@@ -130,6 +136,12 @@ impl ScopedDesktopPort for FaultyDesktopPort {
         request: DesktopInspectRequest,
     ) -> RuntimeResult<DesktopInspectResponse> {
         match &request {
+            DesktopInspectRequest::PermissionStatus
+                if self.pause_preflight.swap(false, Ordering::SeqCst) =>
+            {
+                self.preflight_started.notify_one();
+                self.preflight_continue.notified().await;
+            }
             DesktopInspectRequest::RecordStart { recording_id, .. } => {
                 self.recording_started.notify_one();
                 self.recording_continue.notified().await;

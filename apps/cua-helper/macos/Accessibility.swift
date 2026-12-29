@@ -121,6 +121,9 @@ final class Target {
     }
     var fresh = [String: AXUIElement]()
     var rows = [Object]()
+    // A recreated window can have the same title and bounds. The host keeps
+    // only a digest of this observation for a future permission recheck.
+    let visible = VisibleWindow.ordered()?.filter { $0.pid == app.processIdentifier && $0.layer == 0 }
     for w in list.prefix(128) where belongs(w, app.processIdentifier) {
       let key = directory.windows.first { CFEqual($0.value, w) }?.key ?? UUID().uuidString
       fresh[key] = w
@@ -129,6 +132,9 @@ final class Target {
         "isMinimized": attribute(w, kAXMinimizedAttribute) as? Bool ?? false,
       ]
       if let r = bounds(w) {
+        if let matches = visible?.filter({ $0.frame == r }), matches.count == 1 {
+          row["observedNumber"] = matches[0].number
+        }
         row["bounds"] = ["x": r.minX, "y": r.minY, "width": r.width, "height": r.height]
       }
       rows.append(row)

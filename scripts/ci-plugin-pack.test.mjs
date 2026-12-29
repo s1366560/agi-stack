@@ -144,25 +144,35 @@ test('missing, empty, extra, symlinked and wrong-version archives never produce 
 test('native assembly requires all six variants independently for each plugin', t => {
   const { root, plugin, run, write } = fixture(t);
   const id = plugin('opensky', '[ui.native_companion]\nprogram = "agistack-opensky-ui"');
-  // Supply only OpenSky to exercise the real assembler after an LSP failure.
+  const cua = plugin('cua', '[runtime.desktop_helper]\nprogram = "agistack-cua-helper"');
+  const ids = ['agistack.lsp', id, cua];
+  const tools = run('--tools', ids, 'true');
+  assert.equal(tools.status, 0, tools.log);
+  // The absent LSP binaries must not block the companion or helper.
   for (const [arch, arm] of [['x86_64', false], ['aarch64', true]]) {
+    function writePrograms(platform, binary, extension = '') {
+      for (const program of ['agistack-opensky-ui', 'agistack-cua-helper']) {
+        write(`mcp-artifacts/mcp-${platform}-${arch}/${program}${extension}`, binary);
+      }
+    }
     const binary = Buffer.alloc(128);
     binary.set([0x7f, 0x45, 0x4c, 0x46, 2, 1]);
     binary.writeUInt16LE(arm ? 183 : 62, 18);
-    write(`mcp-artifacts/mcp-linux-${arch}/agistack-opensky-ui`, binary);
+    writePrograms('linux', binary);
     binary.writeUInt32LE(0xfeedfacf);
     binary.writeUInt32LE(arm ? 0x100000c : 0x1000007, 4);
-    write(`mcp-artifacts/mcp-macos-${arch}/agistack-opensky-ui`, binary);
+    writePrograms('macos', binary);
     binary.write('MZ');
     binary.writeUInt32LE(80, 60);
     binary.write('PE', 80);
     binary.writeUInt16LE(arm ? 0xaa64 : 0x8664, 84);
-    write(`mcp-artifacts/mcp-windows-${arch}/agistack-opensky-ui.exe`, binary);
+    writePrograms('windows', binary, '.exe');
   }
-  const result = run('--pack', ['agistack.lsp', id], 'true');
+  const result = run('--pack', ids, 'true');
   assert.equal(result.status, 1);
   assert.match(result.log, /::error.*agistack\.lsp/);
-  assert.deepEqual(result.calls, [id], result.log);
-  assert.equal(result.output, 'package_1=agistack.opensky\n');
+  assert.deepEqual(result.calls, [id, cua], result.log);
+  assert.equal(result.output, 'package_1=agistack.opensky\npackage_2=agistack.cua\n');
   assert.ok(existsSync(join(root, 'plugins', id, 'programs/windows-aarch64/agistack-opensky-ui.exe')));
+  assert.ok(existsSync(join(root, 'plugins', cua, 'programs/windows-aarch64/agistack-cua-helper.exe')));
 });

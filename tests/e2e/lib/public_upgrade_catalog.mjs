@@ -85,7 +85,8 @@ export async function signedCatalog({ cloudOnly = false } = {}) {
       assert.equal(manifest.version, version);
       assert.equal(manifest.runtime.parallel, true);
       const client = unpack('CHECKSUMS.sha256').match(/^([a-f0-9]{64})  ui\/client\.mjs$/m)?.[1];
-      return { id, version, signer, client, spec: id + '@' + version };
+      return { id, version, signer, client, spec: id + '@' + version,
+        desktopHelper: manifest.runtime.desktop_helper?.program };
     }
     const catalog = new Map();
     for (const id of [router, agent]) {

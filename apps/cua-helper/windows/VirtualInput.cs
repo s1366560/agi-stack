@@ -60,14 +60,17 @@ namespace AgiStack.Cua
         public int Release(bool transientOnly = false)
         {
             int count = 0;
+            bool failed = false;
             foreach (var h in held.ToArray().Reverse())
             {
                 if (transientOnly && h.Persistent) continue;
                 try { Up(h); count++; }
-                catch (Exception) { held.Remove(h); } // Never redirect a release to a different HWND.
+                catch (Exception) { failed = true; } // Retain the original HWND for a safe retry.
             }
             if (!held.Any(h => h.Kind == "mouse")) ClearMap();
             AgentCursor.Hide(this);
+            if (failed) throw new Failure("native_failure",
+                "Could not confirm input release at the original window. Verify held keys or buttons before continuing.");
             return count;
         }
 
@@ -96,8 +99,9 @@ namespace AgiStack.Cua
                     notes.Add("No unambiguous keyboard target. Close any popup and refresh this window.");
                 }
             }
-            bool capture = allowed && WindowCapture.Supported;
-            if (!WindowCapture.Supported) notes.Add("Windows Graphics Capture is unavailable.");
+            bool supported = WindowCapture.Supported;
+            bool capture = allowed && supported;
+            if (!supported) notes.Add("Windows Graphics Capture is unavailable.");
             return new {
                 pointer = new { move = allowed, click = allowed, drag = capture, scroll = capture,
                     toggle = allowed, buttons = allowed ? Buttons : new string[0], doubleClick = allowed },

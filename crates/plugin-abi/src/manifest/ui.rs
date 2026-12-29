@@ -210,7 +210,7 @@ pub struct PluginNativeCompanionSpec {
     pub program_variants: BTreeMap<String, ProgramVariantSpec>,
 }
 
-fn deserialize_native_companion<'de, D: serde::Deserializer<'de>>(
+pub(super) fn deserialize_native_companion<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<PluginNativeCompanionSpec>, D::Error> {
     let fields = BTreeMap::<String, Value>::deserialize(deserializer)?;
@@ -330,15 +330,47 @@ impl super::PluginManifestV2 {
                     .into(),
             );
         }
-        if !is_valid_companion_program_name(&companion.program) {
-            return Err("invalid ui.native_companion.program name".into());
+        companion.validate("ui.native_companion")
+    }
+
+    pub(super) fn validate_desktop_helper(&self) -> Result<(), String> {
+        let Some(helper) = &self.runtime.desktop_helper else {
+            return Ok(());
+        };
+        let mut services = self
+            .permissions
+            .required
+            .iter()
+            .filter_map(|cap| cap.strip_prefix("event:request:host.service."));
+        if !self.supports_portable_runtime()
+            || !self.runtime.parallel
+            || self.runtime.kind != super::PluginRuntimeKind::WasmModule
+            || self.runtime.activation.is_some()
+            || self.runtime.execution.is_some()
+            || !self.runtime.mcp_servers.is_empty()
+            || self.ui.native_companion.is_some()
+            || services
+                .next()
+                .is_none_or(|s| s.is_empty() || s.contains('*'))
+            || services.next().is_some()
+        {
+            return Err("runtime.desktop_helper requires one parallel Wasm service without other native programs".into());
         }
-        for (platform, variant) in &companion.program_variants {
+        helper.validate("runtime.desktop_helper")
+    }
+}
+
+impl PluginNativeCompanionSpec {
+    fn validate(&self, field: &str) -> Result<(), String> {
+        if !is_valid_companion_program_name(&self.program) {
+            return Err(format!("invalid {field}.program name"));
+        }
+        for (platform, variant) in &self.program_variants {
             if !is_valid_program_target(platform) {
-                return Err("invalid ui.native_companion program target".into());
+                return Err(format!("invalid {field} program target"));
             }
             if !(1..=NATIVE_COMPANION_MAX_BYTES).contains(&variant.size) {
-                return Err("invalid ui.native_companion variant size".into());
+                return Err(format!("invalid {field} variant size"));
             }
             if variant.sha256.len() != 64
                 || !variant
@@ -346,11 +378,11 @@ impl super::PluginManifestV2 {
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             {
-                return Err("invalid ui.native_companion variant digest".into());
+                return Err(format!("invalid {field} variant digest"));
             }
             let expected_chunks = variant.size.div_ceil(NATIVE_COMPANION_CHUNK_BYTES) as u32;
             if variant.chunks != expected_chunks {
-                return Err("invalid ui.native_companion chunk count".into());
+                return Err(format!("invalid {field} chunk count"));
             }
         }
         Ok(())

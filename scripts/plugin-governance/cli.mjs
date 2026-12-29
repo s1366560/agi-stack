@@ -83,6 +83,7 @@ function runInventory(root, opts) {
       has_ui: p.hasUi,
       mcp_programs: p.mcpPrograms,
       ui_companion_program: p.uiCompanionProgram,
+      desktop_helper_program: p.desktopHelperProgram,
       version_parity_errors: p.versionParityErrors,
     })),
   };

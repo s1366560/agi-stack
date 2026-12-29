@@ -398,6 +398,27 @@ async fn upstream_voice_control_event_starts_stops_and_reports_unconfigured_real
         "soft-muted voice session must not forward mic frames to RealtimeSession"
     );
 
+    // A separate, generation-bound click changes visual sharing without
+    // changing either the voice connection or the microphone mute state.
+    for (action, expected) in [("stop_sharing", "stopped"), ("start_sharing", "sharing")] {
+        h.bridge.emit_notification(
+            "surface.voice_control",
+            json!({
+                "plugin_id": OPENSKY_PLUGIN_ID, "generation": h.generation, "action": action
+            }),
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let status: Value = parse_json(&call_route(&h.kernel, "GET", "/status", None).await);
+            if status["sharing"] == expected {
+                assert_eq!(status["voice_active"], true);
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "missing {action}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     // Unmute -> clears soft mute and publishes voice_muted=false.
     h.bridge.emit_notification(
         "surface.voice_control",

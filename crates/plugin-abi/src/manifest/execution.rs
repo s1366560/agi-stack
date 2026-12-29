@@ -50,6 +50,14 @@ pub enum PluginActivation {
 )]
 pub struct PluginRuntimeSpec {
     pub kind: PluginRuntimeKind,
+    // A verified executable available only to this guest's bound desktop service.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::ui::deserialize_native_companion"
+    )]
+    #[cfg_attr(test, ts(optional))]
+    pub desktop_helper: Option<PluginNativeCompanionSpec>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

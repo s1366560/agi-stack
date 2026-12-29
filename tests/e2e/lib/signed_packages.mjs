@@ -10,6 +10,7 @@ import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {promisify} from 'node:util';
 import {assertBinaryExists, REPO_ROOT} from './env.mjs';
+import {fixtureSource, stageCuaFixture} from './packaged_fixture.mjs';
 import {installLocalPluginAndWait} from './scenario_helpers.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -204,6 +205,14 @@ export function signedPackages({
     return file;
   }
 
+  // Never populate the shared checkout cache with a per-test binary.
+  function sourceForFixture(id, source, argCount) {
+    if (argCount !== 1 || id !== 'cua' || !options.env.AGISTACK_CUA_HELPER_BIN) return source;
+    const {dir} = fixtureSource(stage, id);
+    stageCuaFixture(dir, options.env.AGISTACK_CUA_HELPER_BIN);
+    return dir;
+  }
+
   function isCacheableCheckout(id, source, argCount) {
     return Boolean(
       unsignedCache
@@ -218,6 +227,7 @@ export function signedPackages({
     prebuilt = false, cacheKey = prebuilt ? 'prebuilt:' + source : source,
   } = {}) {
     if (packs.has(cacheKey)) return packs.get(cacheKey);
+    source = sourceForFixture(id, source, arguments.length);
     const out = mkdtempSync(join(stage,'build-'));
     // Source packing already performs strict validation. Only pack(id)
     // uses the immutable checkout. Upgrade fixtures pass a path or options.
@@ -239,6 +249,7 @@ export function signedPackages({
   } = {}) {
     if (packs.has(cacheKey)) return packs.get(cacheKey);
     if (pendingPacks.has(cacheKey)) return pendingPacks.get(cacheKey);
+    source = sourceForFixture(id, source, arguments.length);
     const cacheable = isCacheableCheckout(id, source, arguments.length);
     const promise = (async () => {
       const out = mkdtempSync(join(stage, 'build-'));

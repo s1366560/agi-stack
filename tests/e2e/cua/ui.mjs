@@ -8,6 +8,9 @@ import test from 'node:test';
 import { guest } from '../lib/plugin_frames.mjs';
 import { startHost } from '../lib/host_process.mjs';
 import { signedPackages } from '../lib/signed_packages.mjs';
+import { writeFileSync } from 'node:fs';
+import { release } from '../lib/stream_upgrade.mjs';
+import { installLocalPluginAndWait } from '../lib/scenario_helpers.mjs';
 
 const api = '/api/v1/p/agistack.cua/access/';
 const allowId = 'com.example.CuaUiProbe';
@@ -78,12 +81,21 @@ test(
     const kit = signedPackages();
     t.after(kit.cleanup);
     kit.options.env.AGISTACK_CUA_HELPER_BIN = join(kit.stage, 'missing-helper');
-    const host = await startHost(kit.options);
-    try {
-      await kit.install(host, ['cua']);
-    } finally {
-      await host.stop({ keepDirs: true });
-    }
+    writeFileSync(kit.options.env.AGISTACK_CUA_HELPER_BIN, 'unavailable');
+    const [first, second] = helper
+      ? release(kit, 'cua', [], false, {desktopHelper: n => n === 1 ? kit.options.env.AGISTACK_CUA_HELPER_BIN : resolve(helper)})
+      : [kit.pack('cua')];
+    const install = async spec => {
+      kit.trust(kit.options.dataDir, 'desktop');
+      const host = await startHost(kit.options);
+      try {
+        const task = await installLocalPluginAndWait(host, spec, {acceptRisk:false});
+        assert.equal(task.status, 'done', task.error);
+      } finally {
+        await host.stop({keepDirs:true});
+      }
+    };
+    await install(first);
 
     await launch(kit, async ({ page, cua, panel, check }) => {
       await cua.getByTestId('cua-saved-empty').waitFor();
@@ -125,7 +137,10 @@ test(
       await check('saved');
     });
 
-    if (helper) kit.options.env.AGISTACK_CUA_HELPER_BIN = resolve(helper);
+    if (helper) {
+      await install(second);
+      kit.options.env.AGISTACK_CUA_HELPER_BIN = resolve(helper);
+    }
     await launch(kit, async ({ page, cua, check, open }) => {
       await cua.getByTestId('cua-app-row-' + allowId).waitFor();
       await cua.getByTestId('cua-app-row-' + denyId).waitFor();

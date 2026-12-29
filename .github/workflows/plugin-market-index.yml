@@ -9,6 +9,7 @@ on:
       - market/host-compatibility.json
       - market/release-state.json
       - market/release-plan.json
+      - apps/cua-helper/**
       - apps/host/src/plugin_cli/**
       - crates/plugins/src/program.rs
       - crates/plugins/src/market_index/**
@@ -27,6 +28,7 @@ on:
     paths:
       - apps/*-mcp/**
       - apps/opensky-ui/**
+      - apps/cua-helper/**
       - apps/host/src/plugin_cli/**
       - crates/adapters-browser/**
       - crates/adapters-cua/**
@@ -124,6 +126,16 @@ jobs:
       contents: read
     with:
       reuse_published: true
+      publish_helpers: ${{ github.ref == 'refs/heads/main' && !inputs.read_only }}
+    secrets:
+      APPLE_CERT_B64: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.APPLE_CERT_B64 || '' }}
+      APPLE_CERT_PASSWORD: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.APPLE_CERT_PASSWORD || '' }}
+      APPLE_API_KEY_B64: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.APPLE_API_KEY_B64 || '' }}
+      APPLE_API_KEY: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.APPLE_API_KEY || '' }}
+      APPLE_API_KEY_ID: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.APPLE_API_KEY_ID || '' }}
+      APPLE_API_ISSUER: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.APPLE_API_ISSUER || '' }}
+      WINDOWS_CERT_B64: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.WINDOWS_CERT_B64 || '' }}
+      WINDOWS_CERT_PASSWORD: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.WINDOWS_CERT_PASSWORD || '' }}
 
   build-and-verify:
     needs: [schedule-preflight, programs]
@@ -212,7 +224,7 @@ jobs:
         run: |
           set -euo pipefail
           # Must run on the clean source checkout BEFORE assembling generated native binaries
-          # into plugins/agistack.{browser,lsp,opensky}/programs so content_digest matches the plan.
+          # into plugins/agistack.{browser,cua,lsp,opensky}/programs so content_digest matches the plan.
           if [ "$PUBLISH" = true ]; then
             GH_RELEASES="$RUNNER_TEMP/gh-releases.json"
             rm -f "$GH_RELEASES" "$RUNNER_TEMP/dispatch.json"

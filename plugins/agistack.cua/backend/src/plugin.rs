@@ -93,6 +93,17 @@ struct EnginePtcInvoker {
     effects: CuaEffects,
 }
 
+// A program can pause after a confirmed write. Do not return a no-effect
+// rejection for the whole program or let the caller replay the program.
+fn permission_pause(effects: &CuaEffects) -> Option<Value> {
+    let code = effects
+        .permission_required()
+        .filter(|_| !effects.unconfirmed())?;
+    Some(json!({"desktop_permission": {
+        "code": code, "target": effects.permission_target(), "progress": effects.may_have_written()
+    }, "output": {"paused":true,"reason":code}}))
+}
+
 fn operation_error(env: &EventEnvelope, effects: &CuaEffects, message: String) -> RuntimeError {
     if effects.may_have_written() {
         RuntimeError::Other(message)
@@ -199,6 +210,9 @@ impl CuaPlugin {
     pub fn build_manifest() -> PluginManifestV2 {
         let mut manifest = crate::manifest();
         manifest.runtime.parallel = false;
+        // Native factories have no signed package. Only a mounted guest may
+        // select the program declared in its own verified manifest.
+        manifest.runtime.desktop_helper = None;
         manifest
     }
 }
@@ -267,22 +281,15 @@ impl ZeroPrivilegePlugin for CuaPlugin {
             return routes::register_routes(host, Arc::new(engine));
         }
         let settings = host.settings_get();
-        let helper_bin = helper_path(
-            &settings,
-            std::env::var("AGISTACK_CUA_HELPER_BIN").ok().as_deref(),
-        )?;
         let max_click_hold_ms = settings
             .get("max_click_hold_ms")
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_MAX_CLICK_HOLD_MS);
 
-        let engine = Arc::new(
-            self.desktop
-                .acquire(self, host, helper_bin, &settings)
-                .await?
-                .with_max_click_hold_ms(max_click_hold_ms)
-                .with_observer(Arc::new(HostBusObserver { host: host.clone() })),
-        );
+        let engine = self
+            .desktop
+            .acquire(self, host, &settings, max_click_hold_ms)
+            .await?;
 
         engine.device.register_native(engine.clone());
 
@@ -416,10 +423,17 @@ impl ZeroPrivilegePlugin for CuaPlugin {
                         } else {
                             Listing::Provider
                         };
-                        let result = eng
-                            .execute_tracked(&session_id, &req, &effects)
-                            .await
-                            .map_err(|e| operation_error(&env, &effects, e.to_string()))?;
+                        let result = eng.execute_tracked(&session_id, &req, &effects).await;
+                        if let Some(pause) = permission_pause(&effects) {
+                            if eng.sessions.needs_input_cleanup(&session_id) {
+                                eng.reset_session(&session_id)
+                                    .await
+                                    .map_err(|e| RuntimeError::Other(e.to_string()))?;
+                            }
+                            return Ok(pause);
+                        }
+                        let result =
+                            result.map_err(|e| operation_error(&env, &effects, e.to_string()))?;
                         let mut response = json!({});
                         response["output"] = listing.apply(&req.method, result);
                         if req.method == "screenshot" {
@@ -479,6 +493,17 @@ impl ZeroPrivilegePlugin for CuaPlugin {
                                 "CUA_OUTCOME_UNKNOWN: recheck application state before continuing"
                                     .into(),
                             )),
+                            _ if invoker.effects.permission_required().is_some() => {
+                                if let Some(pause) = permission_pause(&invoker.effects) {
+                                    if eng.sessions.needs_input_cleanup(&session_id) {
+                                        eng.reset_session(&session_id)
+                                            .await
+                                            .map_err(|e| RuntimeError::Other(e.to_string()))?;
+                                    }
+                                    return Ok(pause);
+                                }
+                                Err(CoreError::Tool("CUA_OUTCOME_UNKNOWN".into()))
+                            }
                             result => result,
                         };
                         match result {
@@ -595,13 +620,27 @@ impl CuaFactory {
 }
 
 pub fn legacy_service_manifest(_profile: &str, version: &str) -> Option<PluginManifestV2> {
-    // These parallel releases predate runtime skills. The kernel compares
-    // the entire authorization surface and mounts the original grants.
-    if !matches!(version, "0.3.2" | "0.3.3" | "0.3.4" | "0.3.9") {
+    // Both 0.4 releases predate the packaged helper and permission checks.
+    if !matches!(
+        version,
+        "0.3.2" | "0.3.3" | "0.3.4" | "0.3.9" | "0.4.0" | "0.4.1"
+    ) {
         return None;
     }
     let mut previous = crate::manifest();
     previous.version = version.into();
+    previous.runtime.desktop_helper = None;
+    previous
+        .events
+        .handles
+        .retain(|e| e.topic != "cua.permission.check");
+    previous
+        .permissions
+        .required
+        .retain(|s| s != "event:handle:cua.permission.check");
+    if matches!(version, "0.4.0" | "0.4.1") {
+        return Some(previous);
+    }
     previous
         .routes
         .retain(|route| !matches!(route.path.as_str(), "/automation" | "/access/catalog"));

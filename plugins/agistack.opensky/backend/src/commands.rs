@@ -502,6 +502,7 @@ async fn execute_local_command(
                     variables,
                     display_id: req.display_id.clone(),
                     window_only: req.window_only,
+                    ..Default::default()
                 },
             )
             .await
@@ -509,10 +510,14 @@ async fn execute_local_command(
             Ok(local_ok(
                 command_id,
                 &run.status,
-                format!(
-                    "Workflow '{}' executed ({} steps)",
-                    wf.name, run.steps_executed
-                ),
+                if run.status == "permission_required" {
+                    format!("Workflow '{}' paused after {} steps. Check permissions and continue in the workbench.", wf.name, run.steps_executed)
+                } else {
+                    format!(
+                        "Workflow '{}' executed ({} steps)",
+                        wf.name, run.steps_executed
+                    )
+                },
                 Vec::new(),
             ))
         }

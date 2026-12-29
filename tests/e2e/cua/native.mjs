@@ -421,7 +421,7 @@ test(
     const { signedPackages } = await import('../lib/signed_packages.mjs');
     const { startHost } = await import('../lib/host_process.mjs');
     const { startMockLlm } = await import('../lib/mock_llm.mjs');
-    const { extractToolResultText, findToolResults } = await import('../lib/scenario_helpers.mjs');
+    const { approveFixtureTools, extractToolResultText, findToolResults } = await import('../lib/scenario_helpers.mjs');
     const kit = signedPackages();
     const mock = await startMockLlm();
     let host;
@@ -430,7 +430,7 @@ test(
       await mock.close();
       kit.cleanup();
     });
-    kit.options.env.AGISTACK_CUA_HELPER_BIN = helper;
+    delete kit.options.env.AGISTACK_CUA_HELPER_BIN;
     host = await startHost(kit.options);
     await kit.install(host, ['cua', 'llm-router', 'agent-runtime']);
     const base = '/api/v1/p/agistack.cua';
@@ -454,6 +454,17 @@ test(
     );
     assert.equal((await host.configureMockLlm(mock)).ok, true);
     const { id, state, select } = await fixture(t);
+    // Keep real approval enforcement. The fixture confirms only the exact
+    // tool calls it queued for this isolated session.
+    const send = async (sessionId, message, calls) => {
+      const [turn] = await Promise.all([
+        host.json('POST','/api/v1/p/agistack.agent-runtime/sessions/'+sessionId+'/messages',{
+          json:{message}, timeoutMs:60000,
+        }),
+        approveFixtureTools(host,sessionId,calls),
+      ]);
+      return turn;
+    };
     let index = 0;
     const run = async (code, error, check, existingSession) => {
       const callId = 'cua-call-' + ++index;
@@ -464,9 +475,7 @@ test(
         { toolCalls: [{ id: callId, name: 'cua_run_code', arguments: { code } }] },
         { text: 'done' },
       ]);
-      await host.json('POST', session + '/messages', {
-        json: { message: 'Test isolated Computer Use fixture.' },
-      });
+      await send(session_id,'Test isolated Computer Use fixture.',[[callId,'cua_run_code']]);
       const events = await host.json('GET', session + '/events');
       const result = findToolResults(events, callId)[0];
       const text = extractToolResultText(result);
@@ -506,9 +515,9 @@ test(
       { toolCalls: [{ id: 'fixed', name: 'cua_run_code', arguments: { code: write } }] },
       { text: 'recovered' },
     ]);
-    const turn = await host.json('POST', path + '/messages', {
-      json: { message: 'Repair the rejected actions.' },
-    });
+    const turn = await send(recovery.session_id,'Repair the rejected actions.',[
+      ['bad-handle','cua'],['not-pressable','cua_run_code'],['fixed','cua_run_code'],
+    ]);
     assert.equal(turn.reason, 'completed');
     const resultLog = findToolResults(await host.json('GET', path + '/events'));
     assert.deepEqual(
@@ -525,9 +534,9 @@ test(
       { toolCalls: [{ id: 'partial-write', name: 'cua_run_code', arguments: { code: interrupted } }] },
       { text: 'unexpected' },
     ]);
-    const unknown = await host.json('POST', path + '/messages', {
-      json: { message: 'Simulate failure after write.' },
-    });
+    const unknown = await send(recovery.session_id,'Simulate failure after write.',[
+      ['partial-write','cua_run_code'],
+    ]);
     assert.equal(unknown.reason, 'error');
     assert.match(await run(press), /fixture-invoked/);
     await waitUntil(() => state().presses === 1, { label: 'native feedback from installed plugin' });

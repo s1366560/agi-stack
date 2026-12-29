@@ -541,6 +541,7 @@ impl SurfaceModelPort for AutoBroker {
             turn: request.turn,
             step: request.step,
         };
+        crate::media_permission::check().await?;
         let mut out = target
             .port
             .stream_step(&routed_req, on_frame, cancel)

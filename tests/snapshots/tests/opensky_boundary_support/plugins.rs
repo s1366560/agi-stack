@@ -607,6 +607,20 @@ pub async fn run_floating_bar_agent_runtime_scenario() {
         "approved desktop call must record is_error=false"
     );
 
+    // Stop in the same session. Subsequent messages must still reach the
+    // scripted model, without new captures or images from the prior turn.
+    let stop = dispatch_opensky_route(
+        &kernel,
+        &principal,
+        "POST",
+        "/sharing",
+        Some(json!({"enabled":false})),
+    )
+    .await;
+    assert_eq!(stop.status, 200);
+    let captures_before_stop = attachments.count();
+    let calls_before_stop = model.messages.lock().unwrap().len();
+
     // Turn 2: Switch to ReadOnly -> mutating `desktop` call MUST be denied fail-closed.
     harness.set_permission_preset(PermissionPreset::ReadOnly);
     driver.clear_actions();
@@ -657,6 +671,23 @@ pub async fn run_floating_bar_agent_runtime_scenario() {
     )
     .await;
     assert_eq!(turn2_resp.status, 200);
+    assert_eq!(attachments.count(), captures_before_stop);
+    {
+        let messages = model.messages.lock().unwrap();
+        let after_stop = &messages[calls_before_stop..];
+        assert!(
+            !after_stop.is_empty(),
+            "text-only turns must still reach the model"
+        );
+        assert!(
+            after_stop
+                .iter()
+                .flatten()
+                .flat_map(|m| &m.content)
+                .all(|b| !matches!(b, ContentBlock::ImageRef { .. })),
+            "a previous screen attachment reached the model after stop"
+        );
+    }
     assert_eq!(
         bridge.calls_matching("consent.request").len(),
         consents_before_ro,

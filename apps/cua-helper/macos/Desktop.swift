@@ -32,7 +32,7 @@ func capabilities() -> Object {
   ]
   if !ax || !screen {
     result["recoveryGuidance"] =
-      "Check Accessibility and Screen Recording for the launching app in Privacy & Security, then restart the helper."
+      "In System Settings > Privacy & Security, enable the requested permission for the listed app. Return here to check again."
   }
   return result
 }
@@ -153,6 +153,8 @@ final class Session {
       targets[handle] = Target(app, directory: directory)
       return [
         "appHandle": handle, "appId": selector, "appName": app.localizedName ?? selector,
+        "pid": app.processIdentifier,
+        "processStart": app.launchDate.map { String($0.timeIntervalSince1970.bitPattern) } ?? "",
         "retiredAppHandles": retired,
       ] as Object
     default:
@@ -160,7 +162,7 @@ final class Session {
         !target.app.isTerminated
       else { throw Failure("invalid_app_handle", "select the application again") }
       guard AXIsProcessTrusted() else {
-        throw Failure("permission_required", "Accessibility permission required")
+        throw Failure("accessibility_required", "Accessibility permission required")
       }
       return try await target.dispatch(method, p, inputs: inputs)
     }
@@ -175,7 +177,7 @@ func capture(
   region: Any?, ocr: Bool
 ) async throws -> (Object, PressMap?) {
   guard CGPreflightScreenCaptureAccess() else {
-    throw Failure("permission_required", "Screen Recording permission required")
+    throw Failure("screen_recording_required", "Screen Recording permission required")
   }
   guard frame.width >= 1, frame.height >= 1 else {
     throw Failure("invalid_window", "window bounds unavailable")

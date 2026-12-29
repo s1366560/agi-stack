@@ -195,17 +195,20 @@ test('real inventory maps native dependencies and distinguishes the CUA guest fr
   const inventory = loadWorkspaceInventory(root);
   const manual = planPluginBuild({ repoRoot: root, plugins: 'all' });
   assert.deepEqual(manual.plugin_ids, inventory.officialPlugins.map(p => p.id).sort());
-  assert.deepEqual(manual.native_ids, ['agistack.browser', 'agistack.lsp', 'agistack.opensky']);
+  assert.deepEqual(manual.native_ids, ['agistack.browser', 'agistack.cua', 'agistack.lsp', 'agistack.opensky']);
   const cua = plan('plugins/agistack.cua/agistack-plugin.toml', 'apps/cua-mcp/src/main.rs');
   assert.deepEqual(cua.plugin_ids, ['agistack.cua']);
-  assert.deepEqual(cua.native_ids, []);
+  assert.deepEqual(cua.native_ids, ['agistack.cua']);
+  for (const file of ['macos/main.swift', 'windows/build.ps1', 'linux/src/main.rs']) {
+    assert.deepEqual(plan('apps/cua-helper/' + file).native_ids, ['agistack.cua']);
+  }
   assert.deepEqual(plan('crates/desktop-surface-protocol/src/lib.rs').plugin_ids, ['agistack.opensky']);
   assert.deepEqual(plan('crates/adapters-browser/assets/snapshot.js', 'apps/lsp-mcp/src/main.rs').native_ids,
     ['agistack.browser', 'agistack.lsp']);
   const sdk = plan('crates/plugin-sdk/src/lib.rs');
   assert.ok(sdk.plugin_ids.includes('agistack.agent-runtime'));
   assert.ok(sdk.plugin_ids.includes('agistack.bot'));
-  assert.deepEqual(sdk.native_ids, ['agistack.opensky']);
+  assert.deepEqual(sdk.native_ids, ['agistack.cua', 'agistack.opensky']);
   assert.deepEqual(plan('packages/plugin-ui-sdk/src/sessionNames.ts').plugin_ids,
     ['agistack.agent-runtime', 'agistack.dev-workspace']);
 });

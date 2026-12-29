@@ -285,6 +285,7 @@ test('signed workspace tools, PTY, MCP sidecars, nested PTC and memory', async t
     AGISTACK_LSP_COMMAND: existsSync(clangd) ? clangd : undefined,
     AGISTACK_LSP_LANGUAGE: 'c', AGISTACK_LSP_ARGS: undefined,
   });
+  writeFileSync(env.AGISTACK_CUA_HELPER_BIN, 'unavailable');
   // The first attempt is intentionally unavailable. Use a private, missing
   // binary so a developer's running browser bridge is never contacted.
   kit.trust(kit.options.dataDir,'desktop');

@@ -333,7 +333,9 @@ impl AgentRuntimePlugin {
                             }
                             Err(e) => return PluginHttpResponse::error(500, e.to_string()),
                         }
-                        match store.save_bytes(sid, &body.filename, &body.mime_type, &bytes) {
+                        let filename =
+                            agistack_harness::runtime::user_upload_filename(&body.filename);
+                        match store.save_bytes(sid, &filename, &body.mime_type, &bytes) {
                             Ok(meta) => PluginHttpResponse::ok_json(&meta),
                             Err(e) => PluginHttpResponse::error(400, e.to_string()),
                         }

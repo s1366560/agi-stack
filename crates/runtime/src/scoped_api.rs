@@ -3,10 +3,12 @@
 use std::sync::Arc;
 
 mod desktop;
+mod desktop_helper;
 mod events;
 pub mod guest;
 mod sandbox;
 pub mod service;
+pub use desktop_helper::DesktopHelper;
 mod transport;
 
 use serde_json::Value;
@@ -32,6 +34,7 @@ use crate::ws_routes::{auth_mode_is_at_least_as_strict, ScopedWsHandler, ScopedW
 /// [`crate::PermissionGrantTable`] and strict `(tenant_id, plugin_id)` isolation.
 #[derive(Clone)]
 pub struct ScopedHostApi {
+    pub(crate) desktop_helper: Option<DesktopHelper>,
     pub(crate) service: Option<service::Service>,
     pub(crate) package_id: String,
     pub(crate) resource_id: String,
