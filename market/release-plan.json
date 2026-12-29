@@ -2,9 +2,9 @@
   "schema_version": 1,
   "mode": "plan",
   "status": "READY",
-  "plan_id": "plan-01896186ef9e",
-  "plan_sha256": "01896186ef9eb3dd662a2a338c7aeae7fa89f47fcab8624911e1039bc36e28f5",
-  "base_source_sha": "d1c6aef1219965ca55929ded3d6d705d0fe0791a",
+  "plan_id": "plan-d3e4cb70fe55",
+  "plan_sha256": "d3e4cb70fe5518630ee5abcb2be1df60ebd33e51885ef4ec51256153c73069ef",
+  "base_source_sha": "49f6e95fe671d7ae316ad939c718787019d56bfc",
   "consumed_changesets": [
     {
       "file": ".changesets/20261225-ask-user-ui-wrap-draft-status.json",
@@ -328,8 +328,8 @@
       "to_version": "0.4.0",
       "bump_source": "changeset",
       "prerelease": false,
-      "input_digest": "2084b4fd31378da6b7b1d103c5e6a7f254d3ed1e389b6a7572a9a5bc63474c28",
-      "content_digest": "3aaeb53cd075dad546b390f5e4f2b0894c9d2c8523d070d8e15547a0f2d8e66d",
+      "input_digest": "ca32dbe19d85ba2f83d53a6fa5aac2d68ea2a636a59a5a45bc5d059cb8fa9ca6",
+      "content_digest": "6f304d7e6b5e929212a31abf457783fbc5f130b4c9b90cda5b9520643dd6fadc",
       "expected_checksums_sha256": null,
       "missing_variants": [
         "linux-x86_64",
@@ -530,8 +530,8 @@
       "to_version": "0.4.0",
       "bump_source": "changeset",
       "prerelease": false,
-      "input_digest": "ee70cadb3cb3137a1254df7855db815742c88b87160287d23901240ee64b89a6",
-      "content_digest": "49ccc657e8386ae0422edfb54ec94b50ac168be82ee9761608ebed2b106d9ab4",
+      "input_digest": "dcb4196a99159b3fcb0267b95894eacc295d0ff173fac99436352c1ed5a6e6b1",
+      "content_digest": "d9d6d7eebb82c7049a93ed996ef539c7febe2865e07c06919797622439859e10",
       "expected_checksums_sha256": null,
       "missing_variants": [
         "linux-x86_64",
@@ -644,8 +644,8 @@
       "to_version": null,
       "bump_source": "initial",
       "prerelease": false,
-      "input_digest": "977bd439a56436afa2e6f9333594b3ac2123cc16e4f7a2f72c63e8ce2c53a270",
-      "content_digest": "97cf99be891567123d47edfa2f281d4b87a95f820a99dc1670dc4b146aed29e2",
+      "input_digest": "e82323bb0b1ab5fc88f5b8a5549fda535dcc02af72a4a30a0283a1d9d6aa968c",
+      "content_digest": "83f6d7a690726001120db1517d20f30a29663a9b45b5ebe98c944c6c92116ddc",
       "expected_checksums_sha256": null,
       "missing_variants": [
         "linux-x86_64",
