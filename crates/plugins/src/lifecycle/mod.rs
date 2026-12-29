@@ -16,6 +16,7 @@ mod disk_rows;
 pub(crate) mod first_boot;
 pub(crate) mod install;
 mod instances;
+pub(crate) mod migration;
 mod permissions;
 mod provision;
 mod replacement;

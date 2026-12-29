@@ -33,8 +33,10 @@ function validatePostPublicationLedgerRefresh({
   planDeleted,
   inventory,
   graph,
+  hostCompatibilityPolicy = null,
 }) {
   const issues = [...validateReleaseStateIntegrity({ releaseState: nextState, inventory })];
+  const retiredByPolicy = hostCompatibilityPolicy?.retired_packages ?? {};
   if (!SHA256_RE.test(String(nextState.live_index_sha256 ?? ''))) {
     issues.push({
       code: 'BLOCK_INVALID_LEDGER_REFRESH',
@@ -82,7 +84,11 @@ function validatePostPublicationLedgerRefresh({
   // Verify every package carries real published archive provenance and authorized transitions only.
   for (const [id, nextPkg] of Object.entries(nextState.packages ?? {})) {
     const wsPlugin = inventory.byId.get(id);
-    if (!wsPlugin) {
+    const prevEntry = baseState.packages?.[id] ?? null;
+    const isAuthorizedRetired = Boolean(prevEntry)
+      && nextPkg?.status === 'retired'
+      && (prevEntry?.status === 'retired' || Object.prototype.hasOwnProperty.call(retiredByPolicy, id));
+    if (!wsPlugin && !isAuthorizedRetired) {
       issues.push({
         code: 'BLOCK_INVALID_LEDGER_REFRESH',
         plugin_id: id,
@@ -461,6 +467,7 @@ export function evaluatePrGovernanceGate({
         planDeleted: files.includes(planPath) && !existsSync(absPlanPath),
         inventory,
         graph,
+        hostCompatibilityPolicy,
       }));
     } catch (err) {
       issues.push({ code: 'BLOCK_INVALID_RELEASE_STATE', plugin_id: '*', message: err.message });

@@ -80,7 +80,7 @@ const noopRuntime = {
   setActiveScopeKey: () => {},
 };
 
-export function SkillsSettingsView({ sdk }: PluginSettingsViewProps) {
+export function SkillsSettingsView({ sdk }: Partial<PluginSettingsViewProps> & Pick<PluginSettingsViewProps, 'sdk'>) {
   const existing = useSkillWorkspace();
   const reload = useCallback(async () => {
     await sdk.routes.fetch('/reload', { method: 'POST', body: '{}' });

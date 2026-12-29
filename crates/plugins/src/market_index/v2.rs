@@ -39,6 +39,37 @@ pub struct PackageContractOverride {
     pub verified_baselines: Vec<String>,
 }
 
+/// Governance record declaring that a previously published plugin package has
+/// been retired/absorbed into a successor package while preserving its frozen
+/// historical `.agipkg` releases for older Host versions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetiredPackagePolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_in_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default = "default_preserve_legacy_index")]
+    pub preserve_legacy_index: bool,
+}
+
+const fn default_preserve_legacy_index() -> bool {
+    true
+}
+
+impl Default for RetiredPackagePolicy {
+    fn default() -> Self {
+        Self {
+            replaced_by: None,
+            retired_in_host: None,
+            reason: None,
+            preserve_legacy_index: true,
+        }
+    }
+}
+
 /// Repository-checked compatibility matrix driving dual v1/v2 index generation
 /// without mutating or re-signing any immutable `.agipkg` archive.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +90,8 @@ pub struct HostCompatibilityPolicy {
     pub legacy_v1_upgrade_notes: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default)]
     pub package_overrides: BTreeMap<String, PackageContractOverride>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retired_packages: BTreeMap<String, RetiredPackagePolicy>,
 }
 
 impl HostCompatibilityPolicy {
@@ -114,8 +147,38 @@ impl HostCompatibilityPolicy {
                 ));
             }
         }
+        policy.validate_retired_packages()?;
         policy.validate_package_overrides()?;
         Ok(policy)
+    }
+
+    pub fn validate_retired_packages(&self) -> Result<(), String> {
+        for (plugin_id, spec) in &self.retired_packages {
+            if plugin_id.trim().is_empty() {
+                return Err("retired_packages contains an empty plugin ID".into());
+            }
+            if let Some(target) = spec.replaced_by.as_deref() {
+                let trimmed = target.trim();
+                if trimmed.is_empty() {
+                    return Err(format!(
+                        "retired_packages.{plugin_id}.replaced_by must not be empty"
+                    ));
+                }
+                if trimmed == plugin_id {
+                    return Err(format!(
+                        "retired_packages.{plugin_id}.replaced_by must not reference itself"
+                    ));
+                }
+            }
+            if let Some(host_ver) = spec.retired_in_host.as_deref() {
+                if semver::Version::parse(host_ver.trim()).is_err() {
+                    return Err(format!(
+                        "retired_packages.{plugin_id}.retired_in_host declares invalid SemVer '{host_ver}'"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn validate_package_overrides(&self) -> Result<(), String> {

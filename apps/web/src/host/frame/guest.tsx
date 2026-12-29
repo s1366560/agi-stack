@@ -49,6 +49,7 @@ function mapImports(boot: FrameBoot) {
 
 const SCROLLABLE_FLOW_VIEWS = new Set([
   'agistack.mcp:mcp',
+  'agistack.skills-rules:skills',
   'agistack.memory-graph:memory',
   'agistack.orchestration:schedules',
   'agistack.subagent-team:team',

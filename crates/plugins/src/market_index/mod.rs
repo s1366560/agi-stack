@@ -20,6 +20,8 @@ mod tests;
 pub(crate) mod transport;
 pub(crate) mod v2;
 #[cfg(test)]
+mod v2_retirement_tests;
+#[cfg(test)]
 mod v2_tests;
 
 pub(crate) const MAX_PACKAGE: usize = 64 * 1024 * 1024;

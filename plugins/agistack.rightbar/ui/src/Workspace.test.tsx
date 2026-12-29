@@ -175,20 +175,18 @@ it('offers an explicit layout switch only after all tasks have closed', async ()
   expect(usePublishedLayout).toHaveBeenCalledOnce();
 });
 
-it('orders, hides and resets guide cards including the overflow', async () => {
+it('orders, hides and resets guide cards without manual Rows or /layout RPC', async () => {
   const { right } = setup();
   fireEvent.click(right.getByTestId('rightbar-settings-btn'));
+  expect(right.queryByLabelText('Rows')).toBeNull();
   const source = right.getByTestId('rightbar-preference-shell');
   fireEvent.dragStart(source, { dataTransfer: { setData: vi.fn() } });
   fireEvent.drop(right.getByTestId('rightbar-preference-files'));
   fireEvent.click(right.getByLabelText('Move up Files'));
   fireEvent.click(right.getByLabelText('Move up Files'));
   fireEvent.click(right.getByLabelText('Hide Shell'));
-  fireEvent.change(right.getByLabelText('Rows'), { target: { value: '1' } });
   fireEvent.click(right.getByText('Done'));
   expect(right.getByTestId('rightbar-guide-files')).toBeVisible();
-  expect(right.queryByTestId('rightbar-guide-notes')).toBeNull();
-  fireEvent.click(right.getByText('More (1)'));
   expect(right.getByTestId('rightbar-guide-notes')).toBeVisible();
   expect(right.queryByTestId('rightbar-guide-shell')).toBeNull();
   fireEvent.click(right.getByTestId('rightbar-settings-btn'));
