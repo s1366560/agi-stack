@@ -4,6 +4,11 @@ on:
   push:
     branches: [cua-validation/background-desktop-9aeb33a32]
   workflow_dispatch:
+    inputs:
+      public_version:
+        description: 'Expected CUA version on the signed public market (leave empty to test local packages)'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -44,6 +49,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
+      AGISTACK_CUA_PUBLIC_VERSION: ${{ inputs.public_version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -64,8 +70,14 @@ jobs:
       - run: rustup target add wasm32-unknown-unknown
       - run: pnpm install --frozen-lockfile
       - run: make cua-helper
-      - run: node --test apps/host/src/plugin_cli/project/build.test.mjs tests/e2e/cua/background_actions.test.mjs tests/e2e/cua/background_desktop.test.mjs tests/e2e/cua/real*.test.mjs
-      - run: make plugin-test-host
+      - run: node --test apps/host/src/plugin_cli/project/build.test.mjs tests/e2e/cua/public_editor.test.mjs tests/e2e/cua/background_actions.test.mjs tests/e2e/cua/background_desktop.test.mjs tests/e2e/cua/real*.test.mjs
+      - run: |
+          if [[ -n "$AGISTACK_CUA_PUBLIC_VERSION" ]]; then
+            [[ "$AGISTACK_CUA_PUBLIC_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            version="$(node -p "require('./apps/desktop/package.json').version")"
+            export AGISTACK_RELEASE_VERSION="$version"
+          fi
+          make plugin-test-host
         id: host
       - run: cargo test --locked -p agistack-workspace-policy --lib dev_workspace_fs::tests
       - name: Verify native Windows messages and capture
