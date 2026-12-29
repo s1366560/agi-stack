@@ -102,12 +102,14 @@ impl StagedLifecycle<'_> {
     /// Detach under the lock. Deliver after unlocking in strict commit order so
     /// subscribers can safely read the committed profile or initiate another
     /// transaction without adjacent commits inverting notifications or cleanup.
-    pub(super) fn commit(self) -> impl Future<Output = ()> + Send + 'static {
+    pub(super) fn commit(
+        self,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
         let ticket = self.manager.post_commit.reserve();
         let notify = self.notifications.commit();
-        async move {
+        Box::pin(async move {
             ticket.run(notify).await;
-        }
+        })
     }
 }
 

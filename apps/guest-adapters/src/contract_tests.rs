@@ -1,4 +1,10 @@
 //! Lazy service contract preflight and fail-closed verification tests.
+#[cfg(any(
+    feature = "bot",
+    feature = "cloud-sandbox",
+    feature = "llm-router",
+    all(feature = "workflows", feature = "cloud-edge")
+))]
 use super::*;
 
 #[cfg(feature = "bot")]

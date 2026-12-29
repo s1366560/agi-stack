@@ -151,9 +151,10 @@ pub fn legacy_service_manifest(profile: &str, base_version: &str) -> Option<Plug
     if profile != "desktop" || !matches!(base_version, "0.2.2" | "0.2.3") {
         return None;
     }
-    // The removed workspace settings page declared an empty object.
+    // The removed workspace settings page declared an empty object and predated parallel mounts.
     let mut contract = crate::build_manifest();
     contract.version = base_version.into();
+    contract.runtime.parallel = false;
     contract.settings.schema = Some(json!({"type": "object", "properties": {}}));
     Some(contract)
 }

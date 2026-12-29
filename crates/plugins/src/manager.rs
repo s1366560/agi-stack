@@ -439,20 +439,19 @@ impl PluginManager {
         grants: Option<Vec<String>>,
         restoring: bool,
     ) -> Result<(), String> {
-        // Disk package takes precedence over statically packaged factory (zero privilege!).
-        if let Some(pkg) = self.disk_package_for(plugin_id) {
-            let mut manifest = pkg.manifest.clone();
-            manifest.id = plugin_id.into();
-            return self
-                .mount_zero_privilege(
-                    &manifest,
-                    self.prepare_disk_implementation(&pkg, false, restoring)
-                        .await?,
-                    grants,
-                )
-                .await;
-        }
-        self.activate_native_plugin(plugin_id, grants).await
+        Box::pin(async {
+            // Disk package takes precedence over statically packaged factory (zero privilege!).
+            if let Some(pkg) = self.disk_package_for(plugin_id) {
+                let mut manifest = pkg.manifest.clone();
+                manifest.id = plugin_id.into();
+                let plugin = self
+                    .prepare_disk_implementation(&pkg, false, restoring)
+                    .await?;
+                return self.mount_zero_privilege(&manifest, plugin, grants).await;
+            }
+            self.activate_native_plugin(plugin_id, grants).await
+        })
+        .await
     }
 
     pub(crate) async fn mount_installed_package(
