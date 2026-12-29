@@ -187,8 +187,19 @@ Notepad with its Win32 Edit control.
 AGISTACK_CUA_BACKGROUND_LIVE=1 AGISTACK_CUA_REAL_EDITORS=1 node --test --test-force-exit tests/e2e/cua/background_live.mjs
 ```
 
-The test creates a private profile, signs and verifies the local package,
-launches `make dev-desktop CUA=1`, and installs CUA from the Plugins tab.
+The test creates a private profile, launches `make dev-desktop CUA=1`, and
+installs CUA from the Plugins tab. By default it signs and verifies a local
+package. To test a published release, set the workflow input `public_version`
+or export `AGISTACK_CUA_PUBLIC_VERSION` with the expected stable version
+before running the command. For example, use `0.4.0` when that is the current
+release. In this mode the Host builds with the Desktop product version, the
+local market stays off, and all seven default plugins come from the official
+market. The test verifies the signed v2 index and CUA archive independently,
+then checks the install request, trusted signer, active version and source.
+For installation alone, use the same environment variable with
+`node --test --test-force-exit tests/e2e/cua/public_install.mjs`.
+
+The model test runs after installation.
 It grants access only to the editor and revokes it during cleanup. System
 input stays blocked. A pinned llama.cpp build runs Qwen2.5-3B-Instruct
 Q4_K_M on the runner CPU. The test checks the downloads against SHA-256

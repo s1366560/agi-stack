@@ -1,4 +1,4 @@
-// Boot the normal development shell with an isolated publisher, store and Electron profile.
+// Boot the normal development shell with an isolated store and Electron profile.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -9,6 +9,15 @@ import { basename, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { prepareLocalMarket } from '../../../scripts/plugin-local.mjs';
 import { REPO_ROOT, waitUntil } from '../lib/env.mjs';
+import {
+  publicDesktop,
+  publicHostVersion,
+  verifyDesktopHost,
+  inspectPublicEditor,
+  verifyPublicPackages,
+  verifyPublicRequest,
+  verifyPublicSource,
+} from './public_editor.mjs';
 
 const id = 'agistack.cua';
 const platform = process.platform;
@@ -219,6 +228,8 @@ export function verifyInstallation({
   policy,
   applications,
   system,
+  entries,
+  plugins,
 }) {
   assert.deepEqual(
     Object.keys(packages).sort(),
@@ -226,10 +237,14 @@ export function verifyInstallation({
     'unexpected installed package set',
   );
   const installed = packages[id];
-  assert.equal(installed.source, 'market:agistack-local');
-  // The market spec names the archive. The ledger hashes extracted files
-  // and expected_sha256 binds the inspection to the publisher trust decision.
-  assert.equal(spec, 'local-market:' + id + '@' + installed.version + '#' + digest);
+  if (entries) {
+    verifyPublicPackages(entries, packages, plugins);
+  } else {
+    assert.equal(installed.source, 'market:agistack-local');
+    // The market spec names the archive. The ledger hashes extracted files
+    // and expected_sha256 binds the inspection to the publisher trust decision.
+    assert.equal(spec, 'local-market:' + id + '@' + installed.version + '#' + digest);
+  }
   assert.equal(installed.package_trust?.trusted, true);
   assert.equal(installed.package_trust?.risk_accepted, false);
   assert.ok(status.mounted && status.connected, 'the native CUA provider must be connected');
@@ -240,9 +255,9 @@ export function verifyInstallation({
   assert.equal(applications.refusals?.length, 0, 'expected no application refusals');
 }
 
-async function install(page, market) {
+async function install(page, market, t) {
   const { api } = await import('./live_desktop.mjs');
-  const { defaults, digest, profile } = market;
+  const { defaults, digest, profile, entries } = market;
   const base = '/api/v1/p/' + id;
   page.setDefaultTimeout(30000);
   const navigation = page.getByTestId('nav-host:plugins');
@@ -254,39 +269,75 @@ async function install(page, market) {
       const state = await api(page, '/api/v1/plugins/bootstrap');
       return ['completed', 'failed'].includes(state.status) && state;
     },
-    { timeoutMs: 180000, intervalMs: 500, label: 'private Desktop bootstrap' },
+    { timeoutMs: entries ? 300000 : 180000, intervalMs: 500, label: 'private Desktop bootstrap' },
   );
+  if (entries) {
+    const health = await api(page, '/health');
+    verifyDesktopHost(health);
+    t.diagnostic('Verified Desktop Host ' + health.version);
+    assert.deepEqual(Object.keys(bootstrap.failed_plugins), [], 'Official desktop defaults did not install');
+    verifyPublicSource(await api(page, '/api/v1/plugins/market/indexes'));
+  }
   assert.equal(bootstrap.completed, true);
   assert.deepEqual([...bootstrap.installed_plugins].sort(), [...defaults].sort());
   await navigation.click();
   assert.match(await page.title(), /AGI Stack/i);
   await page.getByRole('tab', { name: /^(Market|市场)$/ }).click();
-  const card = page.getByTestId('market-card-' + id);
-  await card.locator('code[title="' + digest + '"]').waitFor();
-  assert.equal(await page.getByTestId('market-source-local').getAttribute('aria-pressed'), 'true');
-  await page.getByTestId('market-install-' + id).click();
+  let inspection;
+  if (entries) {
+    t.diagnostic('Desktop online defaults ' + defaults.join(', '));
+    inspection = await inspectPublicEditor(page, entries.get(id));
+  } else {
+    const card = page.getByTestId('market-card-' + id);
+    await card.locator('code[title="' + digest + '"]').waitFor();
+    assert.equal(await page.getByTestId('market-source-local').getAttribute('aria-pressed'), 'true');
+    await page.getByTestId('market-install-' + id).click();
+  }
   const [res] = await Promise.all([
     page.waitForResponse(
       (r) => new URL(r.url()).pathname === '/api/v1/plugins/install' && r.request().method() === 'POST',
     ),
     page.getByTestId('plugin-confirm-install').click(),
   ]);
-  assert.ok(res.ok(), 'local CUA installation HTTP ' + res.status());
+  assert.ok(res.ok(), 'CUA installation HTTP ' + res.status());
   const request = res.request().postDataJSON();
   assert.match(request.expected_sha256, /^[a-f0-9]{64}$/);
-  await page.getByTestId('nav-view-agistack.cua:computer-use').waitFor({ timeout: 90000 });
+  if (entries) verifyPublicRequest(entries.get(id), inspection, request);
+  await page.getByTestId('nav-view-agistack.cua:computer-use').waitFor({ timeout: entries ? 150000 : 90000 });
   const { plugins } = await api(page, '/api/v1/plugins');
   assert.equal(plugins.find((p) => p.id === id)?.state, 'active');
+  const packages = JSON.parse(readFileSync(join(profile, 'installed-versions.json'), 'utf8')).packages;
   verifyInstallation({
     defaults,
     digest,
     spec: request.local_spec ?? request.spec,
-    packages: JSON.parse(readFileSync(join(profile, 'installed-versions.json'), 'utf8')).packages,
+    packages,
+    plugins,
+    entries,
     status: await api(page, base + '/status'),
     policy: await api(page, base + '/access/system-input'),
     applications: await api(page, base + '/access/applications'),
     system: await api(page, base + '/access/system'),
   });
+  if (entries) {
+    const { artifact } = await api(page, '/api/v1/plugins/' + id + '/release');
+    const installed = packages[id];
+    assert.equal(artifact, installed.sha256);
+    t.diagnostic(
+      'Desktop public installation ' +
+        JSON.stringify({
+          id,
+          version: installed.version,
+          source: installed.source,
+          signer: installed.package_trust.signer_key_id,
+          archiveSha256: entries.get(id).sha256,
+          inspection,
+          artifact,
+          trusted: true,
+          active: true,
+        }),
+    );
+  }
 }
 
 // Startup recovery may be waiting in a native dialog before there is a
@@ -346,8 +397,12 @@ export async function startBackgroundDesktop(t, root) {
     if (status !== 0) throw new Error(label + ' exited with code ' + status + current.reason);
   };
   try {
+    const version = process.env.AGISTACK_CUA_PUBLIC_VERSION || undefined;
+    // Match the release workflow's compile-time Host product version, never a caller override.
+    if (version !== undefined) env.AGISTACK_RELEASE_VERSION = publicHostVersion();
     await build('make', ['plugin-test-host'], 'make plugin-test-host');
-    const market = await publish(root, env, build);
+    const market =
+      version === undefined ? await publish(root, env, build) : await publicDesktop(t, root, env, version);
     t.signal.throwIfAborted();
     t.diagnostic('Desktop setup · make dev-desktop CUA=1');
     current = ownedProcess('make', ['dev-desktop', 'CUA=1'], market.launch);
@@ -378,7 +433,7 @@ export async function startBackgroundDesktop(t, root) {
     const readyDeadline = Date.now() + 90000;
     while (!current.finished && Date.now() < readyDeadline) {
       if (existsSync(reports)) {
-        const report = readdirSync(reports).find(name => /^crash-.*\.log$/.test(name));
+        const report = readdirSync(reports).find((name) => /^crash-.*\.log$/.test(name));
         if (report) throw new Error(startupFailure(readFileSync(join(reports, report), 'utf8')));
       }
       const pages = browser
@@ -386,7 +441,7 @@ export async function startBackgroundDesktop(t, root) {
         .flatMap((c) => c.pages())
         .filter((p) => /^http:\/\/127\.0\.0\.1:\d+\//.test(p.url()));
       if (pages.length === 1) {
-        await install(pages[0], market);
+        await install(pages[0], market, t);
         return pages[0];
       }
       await sleep(100, undefined, { signal: t.signal });

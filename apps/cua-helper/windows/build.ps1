@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Output, [switch]$Fixture)
+param([Parameter(Mandatory=$true)][string]$Output, [switch]$Fixture, [switch]$WindowTests)
 $ErrorActionPreference = 'Stop'
 $framework = [System.Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()
 if (-not (Test-Path -LiteralPath (Join-Path $framework 'csc.exe'))) {
@@ -15,6 +15,10 @@ if ($Fixture) {
 }
 $arguments = @('/nologo', '/target:exe', '/optimize+', '/warnaserror+', '/langversion:5',
     "/out:$destination", '/r:System.Web.Extensions.dll', '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll')
+if ($WindowTests) {
+    $files += 'WindowTests.cs'
+    $arguments += '/main:AgiStack.Cua.WindowTests'
+}
 if ($Fixture) {
     $arguments += '/r:System.Xaml.dll'
 } else {
