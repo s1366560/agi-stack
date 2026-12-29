@@ -143,14 +143,14 @@ impl PluginManager {
         let (manifest, contracts, trust) = self.read_package_metadata_with_contracts(dir)?;
         let advertised = self.kernel.host_capabilities();
         for cap in &contracts.required_capabilities {
-            let unavailable = if matches!(cap.as_str(), "execution:process" | "execution:process:v2")
-            {
-                crate::plugin_host_executable().is_err()
-            } else if cap.starts_with("host_port:") {
-                !advertised.iter().any(|h| h == cap)
-            } else {
-                false
-            };
+            let unavailable =
+                if matches!(cap.as_str(), "execution:process" | "execution:process:v2") {
+                    crate::plugin_host_executable().is_err()
+                } else if cap.starts_with("host_port:") {
+                    !advertised.iter().any(|h| h == cap)
+                } else {
+                    false
+                };
             if unavailable {
                 return Err(format!(
                     "ERR_CLIENT_UPGRADE_REQUIRED: plugin '{}' v{} requires host capability '{cap}' which is unavailable on this client",

@@ -24,9 +24,11 @@ fn retired_host_requirements_are_exact_and_independent_of_package_identity() {
     ] {
         let grant = format!("event:request:host.{topic}");
         manifest.permissions.required = vec![grant.clone()];
-        let error =
-            check_host_requirements(&manifest, &agistack_runtime::CompatibilityContracts::default())
-                .unwrap_err();
+        let error = check_host_requirements(
+            &manifest,
+            &agistack_runtime::CompatibilityContracts::default(),
+        )
+        .unwrap_err();
         assert!(error.contains(&grant));
         assert!(error.contains("example.independent@1.0.0"));
     }
@@ -48,7 +50,11 @@ fn retired_host_requirements_are_exact_and_independent_of_package_identity() {
         "event:request:host.agent.op.extension".into(),
     ];
     manifest.permissions.optional = vec!["event:request:host.agent.op".into()];
-    check_host_requirements(&manifest, &agistack_runtime::CompatibilityContracts::default()).unwrap();
+    check_host_requirements(
+        &manifest,
+        &agistack_runtime::CompatibilityContracts::default(),
+    )
+    .unwrap();
 }
 
 #[tokio::test]
