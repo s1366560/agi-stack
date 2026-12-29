@@ -56,9 +56,7 @@ impl Activity {
 async fn next_event(events: &mut broadcast::Receiver<HarnessEvent>, session_id: &str) -> bool {
     loop {
         match events.recv().await {
-            Ok(HarnessEvent::SessionEvent { session_id: s, .. }) if s == session_id => {
-                return true
-            }
+            Ok(HarnessEvent::SessionEvent { session_id: s, .. }) if s == session_id => return true,
             Ok(_) => continue,
             // Missed events may include ours; let the caller re-read.
             Err(broadcast::error::RecvError::Lagged(_)) => return true,

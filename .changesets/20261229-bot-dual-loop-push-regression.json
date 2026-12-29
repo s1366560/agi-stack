@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "id": "20261229-bot-dual-loop-push-regression",
+  "summary": "Restore the Bot dual event loop: milestone-driven wakeups, push-style Agent activity and long-poll approvals with legacy fallback",
+  "changes": [
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Add optional wait_ms long-poll to session commands so bridges can block on new session activity instead of fixed-interval polling"
+    },
+    {
+      "plugin_id": "agistack.bot",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Bot runtime wakes the coordination loop on milestone progress events and forwards progress_update codes through the shared bot bridge"
+    },
+    {
+      "plugin_id": "agistack.bot-acp",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Rebuild against the shared bot runtime and bot bridge milestone wakeup and progress passthrough changes"
+    },
+    {
+      "plugin_id": "agistack.bot-agent-bridge",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Push Agent session activity as milestones and long-poll pending approvals, falling back to the legacy polling protocol on older agent-runtime"
+    }
+  ]
+}

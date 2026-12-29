@@ -97,5 +97,8 @@ async fn lagged_receiver_wakes_so_the_caller_re_reads() {
     for _ in 0..3 {
         let _ = tx.send(event("other"));
     }
-    assert!(act.wait("s1", Instant::now() + Duration::from_secs(5)).await);
+    assert!(
+        act.wait("s1", Instant::now() + Duration::from_secs(5))
+            .await
+    );
 }
