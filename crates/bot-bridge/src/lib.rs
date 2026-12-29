@@ -26,6 +26,8 @@ use tokio::sync::{mpsc, watch, Mutex};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+pub use agistack_bot_protocol::{PROGRESS_PEER_MESSAGE, PROGRESS_PEER_TOOL_FINISHED};
+
 const DEACTIVATED: &str = "host.plugin.deactivated";
 pub const MAX_BYTES: usize = 64 * 1024;
 pub const DEFAULT_TIMEOUT_MS: u64 = 600_000;
