@@ -79,6 +79,11 @@ pub enum HostCall {
         topic: String,
         payload: Value,
     },
+    EventsRequestTo {
+        target_plugin_id: String,
+        topic: String,
+        payload: Value,
+    },
     EventsRequestBound {
         target_plugin_id: String,
         topic: String,
@@ -88,6 +93,47 @@ pub enum HostCall {
         capability: String,
         topic: String,
         payload: Value,
+    },
+    EventsPublish {
+        topic: String,
+        payload: Value,
+    },
+    StorageGet {
+        key: String,
+    },
+    StorageSet {
+        key: String,
+        value: Value,
+    },
+    StorageDelete {
+        key: String,
+    },
+    StorageDeleteMany {
+        keys: Vec<String>,
+    },
+    StorageList {
+        prefix: String,
+    },
+    StorageAppendOnce {
+        prefix: String,
+        item: String,
+        value: Value,
+    },
+    RuntimeProfile,
+    ClockNowMs,
+    CheckPrincipalPermission {
+        permission: String,
+    },
+    JournalLoad {
+        permission: String,
+    },
+    JournalPage {
+        permission: String,
+        query: agistack_plugin_abi::AbiJournalPageQuery,
+    },
+    JournalCompareAndAppend {
+        permission: String,
+        batch: agistack_plugin_abi::AbiJournalAppendBatch,
     },
 }
 

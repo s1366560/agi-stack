@@ -397,12 +397,13 @@ impl Guest {
         self.invoke_with(caller, kind, request).await
     }
 
-    pub(super) async fn process_http(
+    pub(super) async fn process_invoke(
         &mut self,
+        kind: u32,
         callbacks: Callbacks,
         request: &Value,
     ) -> Result<Value> {
-        self.invoke_with(Some(ImportTarget::Process(callbacks)), 2, request)
+        self.invoke_with(Some(ImportTarget::Process(callbacks)), kind, request)
             .await
     }
 

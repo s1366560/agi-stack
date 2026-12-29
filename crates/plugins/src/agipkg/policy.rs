@@ -130,7 +130,9 @@ impl PluginManager {
     ) -> Result<(PluginManifestV2, PackageTrust), String> {
         let (manifest, contracts, trust) = self.read_package_metadata_with_contracts(dir)?;
         for cap in &contracts.required_capabilities {
-            if cap == "execution:process" && crate::plugin_host_executable().is_err() {
+            if matches!(cap.as_str(), "execution:process" | "execution:process:v2")
+                && crate::plugin_host_executable().is_err()
+            {
                 return Err(format!(
                     "ERR_CLIENT_UPGRADE_REQUIRED: plugin '{}' v{} requires host capability '{cap}' which is unavailable on this client",
                     manifest.id, manifest.version

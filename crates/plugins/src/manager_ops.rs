@@ -304,6 +304,7 @@ impl PluginManager {
         let mut capabilities = Vec::new();
         if crate::plugin_host_executable().is_ok() {
             capabilities.push("execution:process".to_owned());
+            capabilities.push("execution:process:v2".to_owned());
         }
         self.kernel.capabilities_snapshot(
             self.host_version(),

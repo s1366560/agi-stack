@@ -76,6 +76,17 @@ pub(super) fn source_with_contracts(
         return Err("standalone UI builds require assets.ui_dir = ui".into());
     }
     agistack_plugins::manifest::check_package_transport(&manifest)?;
+    if manifest.requires_process_v2()
+        && !contracts
+            .required_capabilities
+            .iter()
+            .any(|cap| cap == "execution:process:v2")
+    {
+        return Err(
+            "Schema 2.2 process v2 manifests must explicitly declare 'execution:process:v2' in [compatibility].required_capabilities"
+                .into(),
+        );
+    }
     permissions(&manifest, strict)?;
     if enforce_version_parity {
         check_version_parity(dir, &manifest.version)?;

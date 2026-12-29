@@ -180,6 +180,7 @@ impl Worker {
     pub(super) async fn start(
         module: &Module,
         cache: &MountCache,
+        config: Value,
         purpose: Purpose,
     ) -> Result<Self, &'static str> {
         let start = async {
@@ -188,9 +189,7 @@ impl Worker {
             let hello = HostFrame::Init {
                 version: VERSION,
                 manifest: Box::new(module.manifest.clone()),
-                // This execution profile declares no settings, including when
-                // the previous version left configuration on disk.
-                config: serde_json::json!({}),
+                config,
                 wasm: encode_wasm(&module.bytes).map_err(|_| "invalid wasm size")?,
             };
             write_frame(&mut input, &hello)

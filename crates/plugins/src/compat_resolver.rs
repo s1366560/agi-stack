@@ -152,6 +152,9 @@ pub fn extract_version_contracts_from_manifest(
     };
     if manifest.runtime.is_process() {
         push_cap("execution:process");
+        if manifest.requires_process_v2() {
+            push_cap("execution:process:v2");
+        }
     }
     if manifest.runtime.is_on_tool() {
         push_cap("activation:on_tool");

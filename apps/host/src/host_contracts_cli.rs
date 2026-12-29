@@ -34,6 +34,7 @@ use crate::wiring::{SqliteScheduleAdapter, SqliteStateAdapter};
 
 pub const HOST_CONTRACTS_EXPORT_SCHEMA_VERSION: &str = "1.0";
 const CAP_EXECUTION_PROCESS: &str = "execution:process";
+const CAP_EXECUTION_PROCESS_V2: &str = "execution:process:v2";
 
 /// Single compile-time Host product version source stamped by `desktop-release.yml`
 /// via `AGISTACK_RELEASE_VERSION` (tracked by `apps/host/build.rs`).
@@ -348,6 +349,7 @@ fn build_export_payload(req: ExportPayloadRequest<'_>) -> Result<HostContractsEx
     let mut capabilities = Vec::new();
     if plugin_host_binary_sha256.is_some() {
         capabilities.push(CAP_EXECUTION_PROCESS.to_owned());
+        capabilities.push(CAP_EXECUTION_PROCESS_V2.to_owned());
     }
 
     let kernel = build_in_memory_kernel(req.profile)?;
@@ -355,7 +357,7 @@ fn build_export_payload(req: ExportPayloadRequest<'_>) -> Result<HostContractsEx
         let filtered: Vec<String> = kernel
             .host_capabilities()
             .into_iter()
-            .filter(|cap| cap != CAP_EXECUTION_PROCESS)
+            .filter(|cap| cap != CAP_EXECUTION_PROCESS && cap != CAP_EXECUTION_PROCESS_V2)
             .collect();
         kernel.set_host_capabilities(filtered);
     }
@@ -512,6 +514,9 @@ mod tests {
             .contains(&CAP_EXECUTION_PROCESS.to_owned()));
         assert!(exported
             .capabilities
+            .contains(&CAP_EXECUTION_PROCESS_V2.to_owned()));
+        assert!(exported
+            .capabilities
             .contains(&"activation:on_tool".to_owned()));
         assert!(exported
             .capabilities
@@ -654,6 +659,9 @@ mod tests {
         assert!(!optional_ok
             .capabilities
             .contains(&CAP_EXECUTION_PROCESS.to_owned()));
+        assert!(!optional_ok
+            .capabilities
+            .contains(&CAP_EXECUTION_PROCESS_V2.to_owned()));
         assert_eq!(optional_ok.plugin_host_binary_sha256, None);
     }
 

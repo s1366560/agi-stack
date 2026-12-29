@@ -1,5 +1,5 @@
-//! One immutable guest per mount. Routes and dependency registrations remain
-//! live even when there is no child process. Never look up the default release
+//! One immutable guest per mount. Routes, tools, events, and dependency registrations
+//! remain live even when there is no child process. Never look up the default release
 //! or acquire the profile lock on the request path.
 mod client;
 mod transport;
@@ -9,13 +9,17 @@ use agistack_plugin_abi as abi;
 use agistack_plugin_host_protocol::{
     HostCall, HostFrame, WorkerFrame, MAX_GUEST_FRAME_BYTES, MAX_IN_FLIGHT,
 };
+use agistack_runtime::journal::JournalCaller;
+use agistack_runtime::scoped_api::guest::{
+    bind_guest, guest_principal, GuestCallbacks, GuestEventKind,
+};
 use agistack_runtime::{
-    route_handler, PluginHttpRequest, PluginHttpResponse, PluginManifestV2, PrincipalContext,
-    RuntimeError, RuntimeResult, ScopedHostApi, ZeroPrivilegePlugin,
+    route_handler, EventEnvelope, PluginHttpRequest, PluginHttpResponse, PluginManifestV2,
+    PrincipalContext, RuntimeError, RuntimeResult, ScopedHostApi, ZeroPrivilegePlugin,
 };
 use async_trait::async_trait;
 use client::{Client, Pending};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
@@ -32,6 +36,7 @@ const IDLE: Duration = Duration::from_secs(300);
 const RESTART_WINDOW: Duration = Duration::from_secs(300);
 const MAX_RESTARTS: usize = 3;
 const MAX_TENANTS: usize = 64;
+const LONG_RPC_WALL_MS: u64 = 300_000;
 
 struct Module {
     manifest: PluginManifestV2,
@@ -77,20 +82,27 @@ impl ZeroPrivilegePlugin for ProcessPlugin {
         // mount. A normal boot of the verified release needs only its proxies.
         let cache = MountCache::default();
         if !self.restoring {
-            Worker::start(&self.module, &cache, transport::Purpose::Preflight)
-                .await
-                .map_err(|error| RuntimeError::Other(error.into()))?
-                .shutdown()
-                .await;
+            Worker::start(
+                &self.module,
+                &cache,
+                host.settings_get(),
+                transport::Purpose::Preflight,
+            )
+            .await
+            .map_err(|error| RuntimeError::Other(error.into()))?
+            .shutdown()
+            .await;
         }
         let pool = Arc::new(Pool {
             module: self.module.clone(),
+            host: host.clone(),
             cache,
             stats: self.diagnostics.mount(host)?,
             slots: Mutex::new(Some(BTreeMap::new())),
         });
         let retired = pool.clone();
         host.on_dispose_async(move || async move { retired.close().await });
+        bind_guest(host, Arc::new(PoolHandle(pool.clone())))?;
         for route in &expected.routes {
             let pool = pool.clone();
             let api = host.clone();
@@ -124,9 +136,51 @@ impl Slot {
 
 struct Pool {
     module: Arc<Module>,
+    host: ScopedHostApi,
     cache: MountCache,
     stats: ProcessStats,
     slots: Mutex<Option<BTreeMap<String, Slot>>>,
+}
+
+struct PoolHandle(Arc<Pool>);
+
+struct CallSpec<'a> {
+    host: &'a ScopedHostApi,
+    principal: &'a PrincipalContext,
+    journal_caller: &'a JournalCaller,
+    cap: &'a str,
+    kind: u32,
+    request: Value,
+    allow_retry: bool,
+}
+
+enum CallError {
+    Forbidden,
+    Timeout,
+    Unavailable,
+    Guest {
+        error: abi::PluginError,
+        calls_made: u32,
+    },
+}
+
+fn outer_call_timeout(manifest: &PluginManifestV2) -> Duration {
+    let wall_ms = manifest.runtime.limits.max_wall_ms.unwrap_or(5000);
+    let long_rpc = wall_ms >= 20_000
+        || manifest.permissions.required.iter().any(|p| {
+            matches!(
+                p.as_str(),
+                "event:request:host.ptc.eval"
+                    | "event:request:host.memory"
+                    | "event:request:host.graph"
+                    | "event:request:agent.session.distill"
+            ) || p.starts_with("event:request:llm.")
+        });
+    Duration::from_millis(if long_rpc {
+        wall_ms.max(LONG_RPC_WALL_MS)
+    } else {
+        wall_ms
+    })
 }
 
 impl Pool {
@@ -168,16 +222,111 @@ impl Pool {
         Some(client)
     }
 
+    fn is_read_only_tool(&self, name: &str) -> bool {
+        self.module
+            .manifest
+            .runtime
+            .tools
+            .iter()
+            .find(|t| t.name == name)
+            .is_some_and(|t| t.effective_risk_flags().0)
+    }
+
+    async fn call_worker(self: &Arc<Self>, spec: CallSpec<'_>) -> Result<Value, CallError> {
+        let CallSpec {
+            host,
+            principal,
+            journal_caller,
+            cap,
+            kind,
+            request,
+            allow_retry,
+        } = spec;
+        let tenant = &principal.tenant_id;
+        if !authorized(host, tenant, cap) {
+            return Err(CallError::Forbidden);
+        }
+        let duration = outer_call_timeout(&self.module.manifest);
+        let max_attempts = if allow_retry { 2 } else { 1 };
+        for attempt in 0..max_attempts {
+            let Some(mut client) = self.connect(tenant) else {
+                return Err(CallError::Unavailable);
+            };
+            if client.stopping() {
+                // This request has never been dispatched. Finish draining the
+                // previous process before acquiring a new slot for this tenant.
+                client.wait_closed().await;
+                if !authorized(host, tenant, cap) {
+                    return Err(CallError::Forbidden);
+                }
+                let Some(next) = self.connect(tenant) else {
+                    return Err(CallError::Unavailable);
+                };
+                client = next;
+            }
+            let _permit = match client.admit().await {
+                Ok(permit) => permit,
+                Err(client::AdmitError::ClosedAfterReady) if attempt + 1 < max_attempts => {
+                    client.wait_closed().await;
+                    if !authorized(host, tenant, cap) {
+                        return Err(CallError::Forbidden);
+                    }
+                    continue;
+                }
+                Err(_) => return Err(CallError::Unavailable),
+            };
+            if !authorized(host, tenant, cap) {
+                return Err(CallError::Forbidden);
+            }
+            let config = host.settings_get();
+            let result = timeout(
+                duration,
+                client.invoke(client::InvokeRequest {
+                    host,
+                    principal,
+                    journal_caller,
+                    cap,
+                    kind,
+                    config,
+                    request: request.clone(),
+                }),
+            )
+            .await;
+            if !authorized(host, tenant, cap) {
+                return Err(CallError::Forbidden);
+            }
+            return match result {
+                Ok(client::InvokeOutcome::Value { value }) => Ok(value),
+                Ok(client::InvokeOutcome::PluginError { error, calls_made }) => {
+                    Err(CallError::Guest { error, calls_made })
+                }
+                Ok(client::InvokeOutcome::NotDispatchedClosed) if attempt + 1 < max_attempts => {
+                    drop(_permit);
+                    client.wait_closed().await;
+                    if !authorized(host, tenant, cap) {
+                        return Err(CallError::Forbidden);
+                    }
+                    continue;
+                }
+                Ok(_) => Err(CallError::Unavailable),
+                Err(_) => {
+                    self.stats.record_timeout();
+                    Err(CallError::Timeout)
+                }
+            };
+        }
+        Err(CallError::Unavailable)
+    }
+
     async fn request(
         self: &Arc<Self>,
         host: &ScopedHostApi,
         cap: &str,
         req: PluginHttpRequest,
     ) -> PluginHttpResponse {
-        let tenant = &req.principal.tenant_id;
         let denied = || PluginHttpResponse::error(403, "forbidden");
         let unavailable = || PluginHttpResponse::error(503, "plugin worker unavailable");
-        if !authorized(host, tenant, cap) {
+        if !authorized(host, &req.principal.tenant_id, cap) {
             return denied();
         }
         // At least one digit and a separator per byte in the guest JSON array.
@@ -189,66 +338,31 @@ impl Pool {
         {
             return PluginHttpResponse::error(413, "plugin request too large");
         }
-        let duration = Duration::from_millis(
-            self.module
-                .manifest
-                .runtime
-                .limits
-                .max_wall_ms
-                .unwrap_or(5000),
-        );
-        for attempt in 0..2 {
-            let Some(mut client) = self.connect(tenant) else {
-                return unavailable();
-            };
-            if client.stopping() {
-                // This request has never been dispatched. Finish draining the
-                // previous process before acquiring a new slot for this tenant.
-                client.wait_closed().await;
-                if !authorized(host, tenant, cap) {
-                    return denied();
-                }
-                let Some(next) = self.connect(tenant) else {
-                    return unavailable();
-                };
-                client = next;
-            }
-            let _permit = match client.admit().await {
-                Ok(permit) => permit,
-                Err(client::AdmitError::ClosedAfterReady) if attempt == 0 => {
-                    client.wait_closed().await;
-                    if !authorized(host, tenant, cap) {
-                        return denied();
-                    }
-                    continue;
-                }
-                Err(_) => return unavailable(),
-            };
-            if !authorized(host, tenant, cap) {
-                return denied();
-            }
-            let result = timeout(duration, client.invoke(host, cap, &req)).await;
-            if !authorized(host, tenant, cap) {
-                return denied();
-            }
-            return match result {
-                Ok(client::InvokeOutcome::Response(response)) => response.into(),
-                Ok(client::InvokeOutcome::NotDispatchedClosed) if attempt == 0 => {
-                    drop(_permit);
-                    client.wait_closed().await;
-                    if !authorized(host, tenant, cap) {
-                        return denied();
-                    }
-                    continue;
-                }
-                Ok(_) => unavailable(),
-                Err(_) => {
-                    self.stats.record_timeout();
-                    PluginHttpResponse::error(504, "plugin request timed out")
-                }
-            };
+        let Ok(request) = serde_json::to_value(abi::PluginHttpRequest::from(&req)) else {
+            return unavailable();
+        };
+        let journal_caller = host.journal_caller_from_route(&req.principal);
+        let allow_retry = req.method == "GET";
+        match self
+            .call_worker(CallSpec {
+                host,
+                principal: &req.principal,
+                journal_caller: &journal_caller,
+                cap,
+                kind: 2,
+                request,
+                allow_retry,
+            })
+            .await
+        {
+            Ok(value) => serde_json::from_value::<abi::PluginHttpResponse>(value)
+                .map(Into::into)
+                .unwrap_or_else(|_| unavailable()),
+            Err(CallError::Forbidden) => denied(),
+            Err(CallError::Timeout) => PluginHttpResponse::error(504, "plugin request timed out"),
+            Err(CallError::Guest { error, .. }) if error.code == "permission_denied" => denied(),
+            Err(_) => unavailable(),
         }
-        unavailable()
     }
 
     async fn close(&self) {
@@ -264,6 +378,98 @@ impl Pool {
         }
         futures::future::join_all(clients.iter().map(|client| client.wait_closed())).await;
         self.cache.retire();
+    }
+}
+
+fn map_callback_error(
+    host: &ScopedHostApi,
+    cap: &str,
+    event_env: Option<&EventEnvelope>,
+    err: CallError,
+) -> RuntimeError {
+    match err {
+        CallError::Forbidden => RuntimeError::PermissionDenied {
+            plugin: host.plugin_id().to_owned(),
+            capability: cap.to_owned(),
+            reason: "forbidden".into(),
+        },
+        CallError::Timeout => RuntimeError::Other("plugin worker timed out".into()),
+        CallError::Unavailable => RuntimeError::Other("plugin worker unavailable".into()),
+        CallError::Guest { error, calls_made } => match error.code.as_str() {
+            "permission_denied" => RuntimeError::PermissionDenied {
+                plugin: host.plugin_id().to_owned(),
+                capability: cap.to_owned(),
+                reason: error.message,
+            },
+            "tool_rejected" if calls_made == 0 => match event_env {
+                Some(env) => host.reject_zero_effect_guest_tool(env, error.message),
+                None => RuntimeError::Other(error.message),
+            },
+            _ => RuntimeError::Other(error.message),
+        },
+    }
+}
+
+#[async_trait]
+impl GuestCallbacks for PoolHandle {
+    async fn tool(
+        &self,
+        name: &str,
+        args: Value,
+        principal: PrincipalContext,
+    ) -> RuntimeResult<Value> {
+        let cap = format!("event:handle:tools.invoke.{name}");
+        let input = json!({
+            "tool": name,
+            "args": args,
+            "ctx": abi::CallContext::from(&principal),
+        });
+        let allow_retry = self.0.is_read_only_tool(name);
+        self.0
+            .call_worker(CallSpec {
+                host: &self.0.host,
+                principal: &principal,
+                journal_caller: &JournalCaller::none(),
+                cap: &cap,
+                kind: 1,
+                request: input,
+                allow_retry,
+            })
+            .await
+            .map_err(|err| map_callback_error(&self.0.host, &cap, None, err))
+    }
+
+    async fn event(&self, kind: GuestEventKind, env: EventEnvelope) -> RuntimeResult<Value> {
+        let mut principal = guest_principal(&self.0.host, &env);
+        let session_tool = !env.caller_superadmin && env.caller_auth_method == "session_tool";
+        if session_tool && principal.auth_method != "session_delegate" {
+            principal.auth_method = "session_tool".into();
+        }
+        let journal_caller = self.0.host.journal_caller_from_event(&env);
+        let cap = match kind {
+            GuestEventKind::Subscribe => format!("event:subscribe:{}", env.topic),
+            GuestEventKind::Request => format!("event:handle:{}", env.topic),
+            GuestEventKind::Intercept => format!("event:intercept:{}", env.topic),
+        };
+        let allow_retry = matches!(kind, GuestEventKind::Request)
+            && env
+                .topic
+                .strip_prefix("tools.invoke.")
+                .is_some_and(|name| self.0.is_read_only_tool(name));
+        let request = serde_json::to_value(abi::EventEnvelope::from(env.clone()))
+            .map_err(|e| RuntimeError::Other(e.to_string()))?;
+        self.0
+            .call_worker(CallSpec {
+                host: &self.0.host,
+                principal: &principal,
+                journal_caller: &journal_caller,
+                cap: &cap,
+                kind: 3,
+                request,
+                allow_retry,
+            })
+            .await
+            .map_err(|err| map_callback_error(&self.0.host, &cap, Some(&env), err))
     }
 }
 

@@ -138,6 +138,7 @@ impl HostKernel {
             host_capabilities: Arc::new(RwLock::new(BTreeSet::from([
                 "activation:on_tool".to_owned(),
                 "execution:process".to_owned(),
+                "execution:process:v2".to_owned(),
                 "wasm_abi:journal:v1".to_owned(),
             ]))),
             verified_package_contracts: Arc::new(RwLock::new(BTreeMap::new())),

@@ -505,10 +505,16 @@ async fn portable_rejected_imports_never_reach_the_parent() {
 
 async fn check_rejected_imports(launch: impl AsyncFn(HostFrame) -> Running) {
     for (op, payload) in [
-        ("storage_get", json!({"key":"key"})),
+        ("unknown_host_op", json!({"key":"key"})),
         (
-            "events_request_to",
-            json!({"target_plugin_id":"other", "topic":"service.read","payload":{}}),
+            "journal_compare_and_append",
+            json!({
+                "permission": "demo:write",
+                "batch": {
+                    "expected_revision": 0,
+                    "entries": [{"payload": {}, "due": 12345}]
+                }
+            }),
         ),
         (
             "events_request",
@@ -695,3 +701,75 @@ async fn portable_zero_callback_repeat_calls_isolate_memory_across_post_response
     drop(pipe);
     worker.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn process_v2_worker_handles_kind_1_2_3_and_storage_journal_host_calls() {
+    let m = manifest();
+    let code = fixture_with_import(
+        &m,
+        "",
+        "call $request",
+        "storage_get",
+        json!({"key":"alpha"}),
+    );
+    for is_portable in [false, true] {
+        let (mut pipe, worker) = if is_portable {
+            launch_portable(init(m.clone(), &code)).await
+        } else {
+            launch(init(m.clone(), &code)).await
+        };
+        assert!(matches!(
+            receive(&mut pipe).await,
+            WorkerFrame::Ready { .. }
+        ));
+        for (id, kind) in [(1, 1u32), (2, 2u32), (3, 3u32)] {
+            let frame = HostFrame::Invoke {
+                id,
+                kind,
+                config: json!({"mode":"v2"}),
+                request: json!({"kind": kind}),
+            };
+            write_frame(&mut pipe, &frame).await.unwrap();
+            let WorkerFrame::Call {
+                id: call_req,
+                call_id,
+                call: HostCall::StorageGet { key },
+            } = receive(&mut pipe).await
+            else {
+                panic!("expected StorageGet HostCall for kind={kind}");
+            };
+            assert_eq!(call_req, id);
+            assert_eq!(call_id, 1);
+            assert_eq!(key, "alpha");
+            write_frame(
+                &mut pipe,
+                &HostFrame::Reply {
+                    id,
+                    call_id,
+                    result: Ok(json!({"found": true, "value": "stored"})),
+                },
+            )
+            .await
+            .unwrap();
+            let WorkerFrame::Response { id: actual, result } = receive(&mut pipe).await else {
+                panic!("expected Response for kind={kind}");
+            };
+            assert_eq!(actual, id);
+            assert_eq!(result.unwrap(), json!({"found": true, "value": "stored"}));
+        }
+        // Invalid kind (4 = pure fold) must fail closed on the worker pipe.
+        write_frame(
+            &mut pipe,
+            &HostFrame::Invoke {
+                id: 9,
+                kind: 4,
+                config: json!({}),
+                request: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(worker.await.unwrap().is_err());
+    }
+}
+

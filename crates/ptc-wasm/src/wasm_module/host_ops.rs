@@ -115,11 +115,27 @@ fn capability_request(raw: &[u8]) -> Result<EventCapabilityReq> {
     Ok(req)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppendReq {
+    prefix: String,
+    item: String,
+    value: Value,
+}
+
 pub(super) fn process_call(op: &[u8], raw: &[u8]) -> Result<HostCall> {
     Ok(match op {
         b"events_request" => {
             let EventReq { topic, payload } = event_request(raw)?;
             HostCall::EventsRequest { topic, payload }
+        }
+        b"events_request_to" => {
+            let req = target_request(raw)?;
+            HostCall::EventsRequestTo {
+                target_plugin_id: req.target_plugin_id,
+                topic: req.topic,
+                payload: req.payload,
+            }
         }
         b"events_request_bound" => {
             let req = target_request(raw)?;
@@ -135,6 +151,95 @@ pub(super) fn process_call(op: &[u8], raw: &[u8]) -> Result<HostCall> {
                 capability: req.capability,
                 topic: req.topic,
                 payload: req.payload,
+            }
+        }
+        b"events_publish" => {
+            let EventReq { topic, payload } = event_request(raw)?;
+            HostCall::EventsPublish { topic, payload }
+        }
+        b"storage_get" => {
+            let req: KeyReq =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
+            validate_key(&req.key)?;
+            HostCall::StorageGet { key: req.key }
+        }
+        b"storage_set" => {
+            let req: SetReq =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
+            validate_key(&req.key)?;
+            HostCall::StorageSet {
+                key: req.key,
+                value: req.value,
+            }
+        }
+        b"storage_delete" => {
+            let req: KeyReq =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
+            validate_key(&req.key)?;
+            HostCall::StorageDelete { key: req.key }
+        }
+        b"storage_delete_many" => {
+            let keys: Vec<String> =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid storage keys"))?;
+            if keys.len() > 32 {
+                return Err(Error::msg("too many guest storage keys"));
+            }
+            for key in &keys {
+                validate_key(key)?;
+            }
+            HostCall::StorageDeleteMany { keys }
+        }
+        b"storage_list" => {
+            let req: PrefixReq =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
+            if req.prefix.len() > 512 {
+                return Err(Error::msg("invalid guest storage prefix"));
+            }
+            HostCall::StorageList { prefix: req.prefix }
+        }
+        b"storage_append_once" => {
+            let req: AppendReq =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid append request"))?;
+            HostCall::StorageAppendOnce {
+                prefix: req.prefix,
+                item: req.item,
+                value: req.value,
+            }
+        }
+        b"runtime_profile" => HostCall::RuntimeProfile,
+        b"clock_now_ms" => HostCall::ClockNowMs,
+        b"check_principal_permission" => {
+            let req: PermissionReq =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
+            validate_permission(&req.permission)?;
+            HostCall::CheckPrincipalPermission {
+                permission: req.permission,
+            }
+        }
+        b"journal_load" => {
+            let req: PermissionReq =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
+            validate_permission(&req.permission)?;
+            HostCall::JournalLoad {
+                permission: req.permission,
+            }
+        }
+        b"journal_page" => {
+            let req: JournalPageReq =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
+            validate_permission(&req.permission)?;
+            HostCall::JournalPage {
+                permission: req.permission,
+                query: req.query,
+            }
+        }
+        b"journal_compare_and_append" => {
+            let req: JournalAppendReq =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
+            validate_permission(&req.permission)?;
+            HostCall::JournalCompareAndAppend {
+                permission: req.permission,
+                batch: req.batch,
             }
         }
         _ => return Err(Error::msg("unsupported process import")),
