@@ -278,6 +278,7 @@ pub struct PgUiLeaseRow {
 pub struct PgUiLeaseStore {
     pool: PgPool,
     project_id: String,
+    shared_vault: bool,
 }
 
 // A rolling-upgrade peer may replay a lease after its installation retired.
@@ -310,7 +311,18 @@ impl PgUiLeaseStore {
         Self {
             pool,
             project_id: normalize_project(project_id),
+            shared_vault: false,
         }
+    }
+
+    /// Only hosts configured for the shared vault may purge PG secrets on uninstall.
+    pub fn with_shared_vault(mut self, enabled: bool) -> Self {
+        self.shared_vault = enabled;
+        self
+    }
+
+    pub fn uses_shared_vault(&self) -> bool {
+        self.shared_vault
     }
 
     pub fn project_id(&self) -> &str {

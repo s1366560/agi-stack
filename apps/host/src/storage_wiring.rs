@@ -256,6 +256,7 @@ pub fn open_storage(
     cli: &HostCli,
     preconnected: Option<PreconnectedCloudStorage>,
     sqlite: &SqliteStore,
+    shared_vault: bool,
 ) -> Result<StorageBundle, Box<dyn std::error::Error>> {
     let Some(cloud) = preconnected else {
         return Ok(sqlite_storage_bundle(sqlite, Arc::new(sqlite.graph())));
@@ -316,7 +317,7 @@ pub fn open_storage(
                 pg.asset_tickets(),
             ));
             let pg_ui_leases = Arc::new(crate::cloud_bootstrap::PgUiLeaseAdapter::new(
-                pg.ui_leases(&pg_project_id),
+                pg.ui_leases(&pg_project_id).with_shared_vault(shared_vault),
             ));
             let replica_id = crate::cloud_bootstrap::resolve_replica_id();
             let pg_tunnel_relay =

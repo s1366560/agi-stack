@@ -343,6 +343,16 @@ pub struct InstalledVersionsLedger {
     pub packages: BTreeMap<String, InstalledVersionRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parallel: BTreeMap<String, ParallelRelease>,
+    /// Published atomically with a seed uninstall. The next profile writer
+    /// must finish this exact retirement before it can claim a replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_seed_retirement: Option<PendingSeedRetirement>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingSeedRetirement {
+    pub plugin_id: String,
+    pub installation: String,
 }
 
 impl InstalledVersionsLedger {

@@ -189,6 +189,10 @@ fn current_epoch_ms_i64() -> i64 {
 }
 
 impl UiLeaseBackend for PgUiLeaseAdapter {
+    fn uses_local_seed_vault(&self) -> bool {
+        !self.store.uses_shared_vault()
+    }
+
     fn claim_seed_installation(&self, id: &str, artifact: &str) -> Result<String, String> {
         let store = self.store.clone();
         let (id, artifact) = (id.to_owned(), artifact.to_owned());

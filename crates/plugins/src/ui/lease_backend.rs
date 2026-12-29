@@ -19,8 +19,15 @@ pub trait UiLeaseBackend: Send + Sync {
         Err("shared bootstrap installations unsupported".into())
     }
 
-    /// Fence only this installation. Run the local publication inside the
-    /// retirement transaction, rolling back revocation if publication fails.
+    /// A pod-local vault must be purged on that pod even for a stale install.
+    fn uses_local_seed_vault(&self) -> bool {
+        false
+    }
+
+    /// Fence only this installation and clean up shared storage and secrets
+    /// only for the last live installation. Run the local publication inside
+    /// the transaction, rolling back revocation if publication fails. Recovery
+    /// may repeat a completed retirement with a no-op publication.
     fn retire_seed_installation(
         &self,
         _id: &str,

@@ -3,7 +3,9 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 
 use agistack_ptc_wasm::WasmtimePtcRuntime;
-use agistack_runtime::HostKernel;
+use agistack_runtime::{
+    HostKernel, InMemoryScopedStorage, RuntimeResult, ScopedSecretPort, ScopedStoragePort,
+};
 use serde_json::{json, Value};
 
 use super::*;
@@ -16,12 +18,18 @@ const PANEL_ID: &str = "demo.shared.panel";
 struct MockUiLeaseBackend {
     rows: Mutex<BTreeMap<String, Value>>,
     fail_reads: Mutex<bool>,
+    fail_commit: Mutex<bool>,
+    local_vault: Mutex<bool>,
     seeds: Mutex<BTreeMap<(String, String), String>>,
     replace_all_calls: AtomicU64,
     transact_calls: AtomicU64,
 }
 
 impl UiLeaseBackend for MockUiLeaseBackend {
+    fn uses_local_seed_vault(&self) -> bool {
+        *self.local_vault.lock().unwrap()
+    }
+
     fn claim_seed_installation(&self, id: &str, artifact: &str) -> Result<String, String> {
         if *self.fail_reads.lock().unwrap() {
             return Err("offline".into());
@@ -45,6 +53,9 @@ impl UiLeaseBackend for MockUiLeaseBackend {
             return Err("offline".into());
         }
         publish()?;
+        if *self.fail_commit.lock().unwrap() {
+            return Err("lost retirement transaction".into());
+        }
         self.rows
             .lock()
             .unwrap()
@@ -323,6 +334,30 @@ async fn uninstall_panel(pm: &Arc<PluginManager>) {
     assert_eq!(result.status, PluginTaskStatus::Done, "{:?}", result.error);
 }
 
+#[derive(Default)]
+struct VaultProbe(AtomicU64);
+
+#[async_trait::async_trait]
+impl ScopedSecretPort for VaultProbe {
+    async fn get_secret(&self, _: &str, _: &str, _: &str) -> RuntimeResult<Option<String>> {
+        Ok(None)
+    }
+
+    async fn set_secret(&self, _: &str, _: &str, _: &str, _: &str) -> RuntimeResult<()> {
+        unreachable!()
+    }
+
+    async fn delete_secret(&self, _: &str, _: &str, _: &str) -> RuntimeResult<bool> {
+        unreachable!()
+    }
+
+    async fn purge_plugin(&self, id: &str) -> RuntimeResult<u64> {
+        assert_eq!(id, PANEL_ID);
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(1)
+    }
+}
+
 #[tokio::test]
 async fn stale_seed_uninstall_does_not_revoke_a_successor_or_grant_a_market_install() {
     let pair = seed_pair().await;
@@ -360,7 +395,20 @@ async fn stale_seed_uninstall_does_not_revoke_a_successor_or_grant_a_market_inst
         )
         .await
         .unwrap();
+    let shared = Arc::new(InMemoryScopedStorage::new());
+    let vault = Arc::new(VaultProbe::default());
+    pair.pm_b.kernel.attach_secret_port(vault.clone());
+    pair.pm_b.kernel.attach_storage_port(shared.clone());
+    shared
+        .set_value("tenant", PANEL_ID, "state", json!(2))
+        .await
+        .unwrap();
     uninstall_panel(&pair.pm_b).await;
+    assert_eq!(vault.0.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        shared.get_value("tenant", PANEL_ID, "state").await.unwrap(),
+        Some(json!(2))
+    );
     pm.ui_lease(
         &owner,
         &issued.lease_id,
@@ -390,6 +438,39 @@ async fn stale_seed_uninstall_does_not_revoke_a_successor_or_grant_a_market_inst
         .unwrap()
         .starts_with("seed:"));
     assert!(pair.backend.seeds.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn seed_retirement_retries_after_restart_before_same_archive_can_rejoin() {
+    let pair = seed_pair().await;
+    let first = pair.pm_a.parallel_installation(PANEL_ID).unwrap();
+    *pair.backend.fail_commit.lock().unwrap() = true;
+    let task = pair.pm_a.enqueue_uninstall(PANEL_ID).unwrap();
+    let result = pair.pm_a.tasks().wait_for(&task.id, 15_000).await.unwrap();
+    assert_eq!(result.status, PluginTaskStatus::Failed);
+    assert!(pair.pm_a.parallel_installation(PANEL_ID).is_none());
+    assert_eq!(pair.backend.seeds.lock().unwrap().len(), 1);
+    let root = pair.pm_dir_a.path();
+    let pm = PluginManager::new(
+        "cloud",
+        root,
+        HostKernel::new("cloud"),
+        Arc::new(WasmtimePtcRuntime::new()),
+    );
+    pm.attach_ui_lease_backend(pair.backend.clone());
+    let vault = Arc::new(VaultProbe::default());
+    *pair.backend.local_vault.lock().unwrap() = true;
+    pm.kernel.attach_secret_port(vault.clone());
+    let pkg = [root.join(format!("{PANEL_ID}.agipkg"))];
+    assert!(pm.provision_missing(&pkg).await.is_err());
+    assert_eq!(vault.0.load(Ordering::Relaxed), 0);
+    *pair.backend.fail_commit.lock().unwrap() = false;
+    pm.provision_missing(&pkg).await.unwrap();
+    let second = pm.parallel_installation(PANEL_ID).unwrap();
+    assert_ne!(first, second);
+    drop(pm.lock_profile().await.unwrap());
+    assert_eq!(vault.0.load(Ordering::Relaxed), 1);
+    assert_eq!(pair.backend.seeds.lock().unwrap().len(), 1);
 }
 
 #[test]

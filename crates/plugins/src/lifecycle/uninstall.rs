@@ -92,6 +92,12 @@ impl PluginManager {
             .map(|release| release.installation)
             .or_else(|| record.and_then(|r| r.seed_installation.map(|s| s.id)))
             .filter(|id| id.starts_with("seed:"));
+        next.pending_seed_retirement =
+            seed.as_ref()
+                .map(|installation| crate::log_store::PendingSeedRetirement {
+                    plugin_id: plugin_id.to_owned(),
+                    installation: installation.clone(),
+                });
         let mut retirement_error = None;
         let publication = change
             .view()
@@ -175,12 +181,16 @@ impl PluginManager {
                     self.collect_unselected(plugin_id, None);
                 }
                 self.kernel.permissions().revoke_plugin_grants(plugin_id);
-                self.purge_config_secrets(plugin_id, &manifest).await;
-                if let Ok(storage) = self.kernel.storage_port() {
-                    let _ = storage.purge_plugin(plugin_id).await;
-                }
-                if let Some(secrets) = self.kernel.secret_port() {
-                    let _ = secrets.purge_plugin(plugin_id).await;
+                // A shared seed's backend purges shared data under the same
+                // lock as retirement. By now another pod may own a new seed.
+                if seed.is_none() {
+                    self.purge_config_secrets(plugin_id, &manifest).await;
+                    if let Ok(storage) = self.kernel.storage_port() {
+                        let _ = storage.purge_plugin(plugin_id).await;
+                    }
+                    if let Some(secrets) = self.kernel.secret_port() {
+                        let _ = secrets.purge_plugin(plugin_id).await;
+                    }
                 }
 
                 self.artifact_cache.invalidate_plugin(plugin_id);
@@ -208,8 +218,11 @@ impl PluginManager {
                 ))
             })
             .await;
-        let recovery = self.recover_policy_change().await;
+        let mut recovery = self.recover_policy_change().await;
         let (notify, result) = publication?;
+        if seed.is_some() && recovery.is_ok() && retirement_error.is_none() {
+            recovery = self.finish_seed_retirement(false).await;
+        }
         self.kernel.events().revoke_executions(plugin_id);
         if was_active && had_desktop {
             self.revoke_desktop_leases_if_applicable(&[plugin_id.to_string()])
@@ -225,6 +238,51 @@ impl PluginManager {
             return Err(error);
         }
         Ok(result)
+    }
+
+    /// Called under the exclusive profile lock, after policy recovery has
+    /// compared the original ledger bytes. A crash or lost database reply
+    /// leaves an idempotent retry in the same ledger as the local removal.
+    pub(crate) async fn finish_seed_retirement(&self, retry: bool) -> Result<(), String> {
+        use crate::config::commit::RECOVERY_PENDING;
+
+        let pending = {
+            let ledger = self.ledger.read().map_err(|_| RECOVERY_PENDING)?;
+            let Some(pending) = &ledger.pending_seed_retirement else {
+                return Ok(());
+            };
+            if self.profile_name != "cloud"
+                || !agistack_runtime::is_valid_plugin_id(&pending.plugin_id)
+                || !pending.installation.starts_with("seed:")
+                || ledger.packages.contains_key(&pending.plugin_id)
+                || ledger.parallel.contains_key(&pending.plugin_id)
+            {
+                return Err(RECOVERY_PENDING.into());
+            }
+            pending.clone()
+        };
+        let backend = self.ui_leases.backend()?.ok_or(RECOVERY_PENDING)?;
+        if retry {
+            backend.retire_seed_installation(
+                &pending.plugin_id,
+                &pending.installation,
+                Box::new(|| Ok(())),
+            )?;
+        }
+        if backend.uses_local_seed_vault() {
+            if let Some(secrets) = self.kernel.secret_port() {
+                secrets
+                    .purge_plugin(&pending.plugin_id)
+                    .await
+                    .map_err(|_| RECOVERY_PENDING)?;
+            }
+        }
+        let mut ledger = self.ledger.write().map_err(|_| RECOVERY_PENDING)?;
+        let mut next = ledger.clone();
+        next.pending_seed_retirement = None;
+        next.save(&self.ledger_path)?;
+        *ledger = next;
+        Ok(())
     }
 }
 

@@ -10,6 +10,9 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::Executor;
 use uuid::Uuid;
 
+#[path = "multi_replica_ui_leases/seed_retirement.rs"]
+mod seed_retirement;
+
 async fn setup_dual_replica_stores() -> Option<(PgStore, PgStore, String)> {
     let url = std::env::var("TEST_DATABASE_URL").ok()?;
     let schema = format!("agistack_ui_leases_{}", Uuid::new_v4().simple());
