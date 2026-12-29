@@ -108,3 +108,75 @@ it('falls back to a static registration only when the manifest does not declare 
     expect(load).toHaveBeenCalledTimes(1);
   } finally { unregister(); }
 });
+
+it('pins a dirty settings editor across module URL upgrades with a reload banner, while security changes remount immediately', async () => {
+  const v2Url = '/api/v1/plugins/' + id + '/modules/' + 'e'.repeat(64) + '/ui/client.mjs';
+  let dirty = true;
+  let mounts = 0;
+  const load = vi.spyOn(graph, 'loadClientEntry').mockImplementation(async (_pluginId, url) => ({
+    moduleUrl: url,
+    planKey: url,
+    config: {},
+    exports: {
+      agistackUi: {
+        sdkVersion: 1,
+        settings: {
+          config: (props: PluginSettingsViewProps) => {
+            const draftRef = vi.fn();
+            void draftRef;
+            props.registerCloseGuard?.(() => !dirty);
+            return <div data-testid="editor-version" data-url={url} data-mounts={++mounts}>Draft editor ({url === v2Url ? 'v2' : 'v1'})</div>;
+          },
+        },
+      },
+    },
+  }));
+  const principalA = { tenant_id: 't1', project_id: 'p1', user_id: 'u1', email: 'a@test', role: 'admin', permissions: ['settings:manage'], auth_method: 'jwt' };
+  const ui = render(
+    <UnifiedSettingsAssembler
+      section={{ ...section, settings_module_url: moduleUrl }}
+      principal={principalA}
+      onNavigateView={vi.fn()}
+      onRefreshAssembly={vi.fn()}
+      onNotify={vi.fn()}
+    />,
+  );
+  await screen.findByText('Draft editor (v1)');
+  expect(load).toHaveBeenCalledTimes(1);
+
+  // Upgrade moduleUrl while form is dirty -> stays pinned to v1 and shows reload banner!
+  ui.rerender(
+    <UnifiedSettingsAssembler
+      section={{ ...section, settings_module_url: v2Url }}
+      principal={principalA}
+      onNavigateView={vi.fn()}
+      onRefreshAssembly={vi.fn()}
+      onNotify={vi.fn()}
+    />,
+  );
+  expect(await screen.findByTestId('settings-update-banner')).toBeVisible();
+  expect(screen.getByText('Draft editor (v1)')).toBeVisible();
+  expect(load).toHaveBeenCalledTimes(1);
+
+  // Clicking Reload settings loads v2 cleanly
+  dirty = false;
+  fireEvent.click(screen.getByTestId('settings-reload-updated'));
+  await screen.findByText('Draft editor (v2)');
+  expect(screen.queryByTestId('settings-update-banner')).toBeNull();
+  expect(load).toHaveBeenCalledTimes(2);
+
+  // Security-boundary change (role change) ALWAYS remounts immediately even when dirty!
+  dirty = true;
+  const v3Url = '/api/v1/plugins/' + id + '/modules/' + 'f'.repeat(64) + '/ui/client.mjs';
+  ui.rerender(
+    <UnifiedSettingsAssembler
+      section={{ ...section, settings_module_url: v3Url }}
+      principal={{ ...principalA, role: 'member' }}
+      onNavigateView={vi.fn()}
+      onRefreshAssembly={vi.fn()}
+      onNotify={vi.fn()}
+    />,
+  );
+  await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(3));
+});
+

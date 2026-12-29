@@ -73,3 +73,56 @@ it('defers on an unread session catalog and refuses to reuse results across an i
   await expect(inspect(()=>({...current(),active:['agistack.dev-workspace'],readChat:undefined,read})))
     .rejects.toThrow('Restart scope changed');
 });
+
+it('skips backend terminal/job probes for page-reload while still enforcing frontend guards and drafts', async () => {
+  const { inspectPageReload } = await import('./desktopRestart');
+  const read = vi.fn(async () => { throw Error('backend probe should not run on page-reload'); });
+  let mode: 'ready' | 'dirty' | 'busy' = 'ready';
+  const stop = registerRestartGuard('settings', () => mode);
+  try {
+    const clean = await inspectPageReload(() => ({
+      owner: 'me',
+      active: ['agistack.dev-workspace', 'agistack.orchestration', 'agistack.agent-runtime'],
+      guard: 'g1',
+      readChat: undefined,
+      notices: [],
+      risks: [],
+      locale: 'en',
+      read,
+    }));
+    expect(clean.blocked).toBe(false);
+    expect(clean.items).toEqual([]);
+    expect(read).not.toHaveBeenCalled();
+
+    mode = 'dirty';
+    const dirty = await inspectPageReload(() => ({
+      owner: 'me',
+      active: ['agistack.dev-workspace'],
+      guard: 'g1',
+      notices: [],
+      risks: [],
+      locale: 'en',
+      read,
+    }));
+    expect(dirty.blocked).toBe(false);
+    expect(dirty.items.join(' ')).toMatch(/Unsaved.*Settings/);
+    expect(read).not.toHaveBeenCalled();
+
+    mode = 'busy';
+    const busy = await inspectPageReload(() => ({
+      owner: 'me',
+      active: ['agistack.dev-workspace'],
+      guard: 'g1',
+      notices: [],
+      risks: [],
+      locale: 'en',
+      read,
+    }));
+    expect(busy.blocked).toBe(true);
+    expect(busy.items.join(' ')).toMatch(/Settings/);
+    expect(read).not.toHaveBeenCalled();
+  } finally {
+    stop();
+  }
+});
+

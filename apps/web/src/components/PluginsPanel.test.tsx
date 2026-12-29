@@ -552,7 +552,7 @@ describe('PluginsPanel (Zero-Privilege Schema v2 Plugin Hub)', () => {
         available_versions: ['1.1.0'],
       },
     ]);
-    const previewSpy = vi.spyOn(hostApiClient, 'previewPluginUpdates').mockResolvedValue([]);
+    const previewSpy = vi.spyOn(hostApiClient, 'previewPluginUpdatesBatch').mockResolvedValue({ reviews: [], errors: [] });
     const applyAllSpy = vi.spyOn(hostApiClient, 'applyPluginUpdates');
     render(<PluginsPanel access={admin} />);
     fireEvent.click(await screen.findByRole('button', { name: 'Check Updates' }));

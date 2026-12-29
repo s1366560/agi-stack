@@ -54,6 +54,15 @@ export const pluginTasksEn = {
   'plugin.ops.reclaiming': 'Reclaiming idle leases...',
   'plugin.ops.reclaimedSummary': 'Reclaimed {count} lease(s). Retrying update...',
   'plugin.ops.reclaimNone': 'No idle leases could be reclaimed yet. Wait for active panels or tasks to finish.',
+  'plugin.ops.reloadConfirmTitle': 'Reload page with active drafts?',
+  'plugin.ops.reloadConfirmDescription': 'Reloading this window will refresh plugin interfaces. Active work that may be interrupted:',
+  'plugin.ops.reloadConfirmAction': 'Reload anyway',
+  'plugin.ops.reloadBlocked': 'Cannot reload while critical operations are in progress:',
+  'plugin.ops.dismiss': 'Dismiss',
+  'plugin.settings.updateAvailable': 'This plugin was updated. Save or discard your edits, then reload settings to use the new interface.',
+  'plugin.settings.reloadUpdated': 'Reload settings',
+  'plugin.update.partialErrors': '{count} plugin(s) could not be previewed and were skipped:',
+  'plugin.update.includePlugin': 'Include {plugin}',
 } as const;
 
 export const pluginTasksZh = {
@@ -112,4 +121,13 @@ export const pluginTasksZh = {
   'plugin.ops.reclaiming': '正在回收空闲租约...',
   'plugin.ops.reclaimedSummary': '已回收 {count} 个租约，正在重试更新...',
   'plugin.ops.reclaimNone': '暂无可回收的空闲租约，请等待活跃面板或任务结束。',
+  'plugin.ops.reloadConfirmTitle': '存在未保存内容，仍要重新加载？',
+  'plugin.ops.reloadConfirmDescription': '重新加载此窗口将切换到新版插件界面，以下进行中的内容可能受影响：',
+  'plugin.ops.reloadConfirmAction': '仍然重新加载',
+  'plugin.ops.reloadBlocked': '当前有正在保存或提交的关键操作，暂时无法重新加载：',
+  'plugin.ops.dismiss': '稍后处理',
+  'plugin.settings.updateAvailable': '此插件已更新。请先保存或放弃当前编辑，再重新加载设置以切换到新界面。',
+  'plugin.settings.reloadUpdated': '重新加载设置',
+  'plugin.update.partialErrors': '{count} 个插件预览失败，已自动跳过：',
+  'plugin.update.includePlugin': '包含 {plugin}',
 } satisfies Record<keyof typeof pluginTasksEn, string>;
