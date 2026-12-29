@@ -89,7 +89,13 @@ test('all signed suites restore staged upgrades and bound workers without sharin
     catalog: '$(SIGNED_TEST_WORKERS)', 'tools-e2e': '$(SIGNED_TEST_WORKERS)', sessions: 2, automation: 2,
   })) {
     const target = 'test-plugin-' + suite + ': plugin-test-host\n\t';
-    assert.ok(makefile.includes(target + 'node --test --test-concurrency=' + workers + ' '), suite);
+    const recipe = makefile.split(target)[1]?.split('\n\n')[0];
+    assert.ok(recipe, suite);
+    const lines = recipe.split('\n\t');
+    if (suite === 'sessions') {
+      assert.match(lines.shift(), /^AGISTACK_E2E_PG_BOOTSTRAP=.*randomBytes\(32\).*\\$/);
+    }
+    assert.ok(lines[0].startsWith('node --test --test-concurrency=' + workers + ' '), suite);
   }
 });
 
