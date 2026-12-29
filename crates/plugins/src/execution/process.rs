@@ -29,6 +29,7 @@ use tokio::{
     sync::{mpsc, watch, Semaphore},
     time::{timeout, Instant},
 };
+pub(crate) use transport::preflight_process_module;
 pub use transport::{plugin_host_executable, validate_process_module};
 use transport::{MountCache, Worker};
 
@@ -37,6 +38,43 @@ const RESTART_WINDOW: Duration = Duration::from_secs(300);
 const MAX_RESTARTS: usize = 3;
 const MAX_TENANTS: usize = 64;
 const LONG_RPC_WALL_MS: u64 = 300_000;
+
+/// Proof that a process module already passed `Purpose::Preflight` (compile,
+/// embedded manifest check, and `__agistack_activate`) with `cache` warmed
+/// outside `ProfileLock`.
+pub(crate) struct ProcessPreflight {
+    pub(crate) cache: Arc<MountCache>,
+    bytes_sha256: String,
+    manifest_digest: String,
+    config_digest: String,
+}
+
+impl ProcessPreflight {
+    pub(crate) fn new(
+        cache: Arc<MountCache>,
+        manifest: &PluginManifestV2,
+        bytes: &[u8],
+        config: &Value,
+    ) -> Self {
+        Self {
+            cache,
+            bytes_sha256: crate::market_download::sha256_hex(bytes),
+            manifest_digest: digest_json(manifest),
+            config_digest: digest_json(config),
+        }
+    }
+
+    pub(crate) fn matches(&self, manifest: &PluginManifestV2, bytes: &[u8], config: &Value) -> bool {
+        self.bytes_sha256 == crate::market_download::sha256_hex(bytes)
+            && self.manifest_digest == digest_json(manifest)
+            && self.config_digest == digest_json(config)
+    }
+}
+
+fn digest_json(value: &impl serde::Serialize) -> String {
+    let bytes = serde_json::to_vec(value).unwrap_or_default();
+    crate::market_download::sha256_hex(&bytes)
+}
 
 struct Module {
     manifest: PluginManifestV2,
@@ -47,6 +85,7 @@ pub(crate) struct ProcessPlugin {
     module: Arc<Module>,
     diagnostics: ProcessDiagnostics,
     restoring: bool,
+    preflight: Option<ProcessPreflight>,
 }
 
 impl ProcessPlugin {
@@ -55,11 +94,13 @@ impl ProcessPlugin {
         bytes: Vec<u8>,
         diagnostics: ProcessDiagnostics,
         restoring: bool,
+        preflight: Option<ProcessPreflight>,
     ) -> Self {
         Self {
             module: Arc::new(Module { manifest, bytes }),
             diagnostics,
             restoring,
+            preflight,
         }
     }
 }
@@ -78,21 +119,32 @@ impl ZeroPrivilegePlugin for ProcessPlugin {
                 "unexpected process guest binding".into(),
             ));
         }
-        // Installation and explicit activation must fail inside the reversible
-        // mount. A normal boot of the verified release needs only its proxies.
-        let cache = MountCache::default();
-        if !self.restoring {
-            Worker::start(
-                &self.module,
-                &cache,
-                host.settings_get(),
-                transport::Purpose::Preflight,
-            )
-            .await
-            .map_err(|error| RuntimeError::Other(error.into()))?
-            .shutdown()
-            .await;
-        }
+        // Reuse the pre-lock preflight proof + warmed MountCache when the
+        // exact bytes, manifest, and live settings match; otherwise fail closed
+        // and run a fresh preflight inside the reversible mount.
+        let live_config = host.settings_get();
+        let cache = if let Some(pf) = self
+            .preflight
+            .as_ref()
+            .filter(|pf| pf.matches(&self.module.manifest, &self.module.bytes, &live_config))
+        {
+            Arc::clone(&pf.cache)
+        } else {
+            let cache = Arc::new(MountCache::default());
+            if !self.restoring {
+                Worker::start(
+                    &self.module,
+                    &cache,
+                    live_config,
+                    transport::Purpose::Preflight,
+                )
+                .await
+                .map_err(|error| RuntimeError::Other(error.into()))?
+                .shutdown()
+                .await;
+            }
+            cache
+        };
         let pool = Arc::new(Pool {
             module: self.module.clone(),
             host: host.clone(),
@@ -137,7 +189,7 @@ impl Slot {
 struct Pool {
     module: Arc<Module>,
     host: ScopedHostApi,
-    cache: MountCache,
+    cache: Arc<MountCache>,
     stats: ProcessStats,
     slots: Mutex<Option<BTreeMap<String, Slot>>>,
 }
@@ -499,5 +551,24 @@ mod tests {
         assert!(!slot.allows_start(now + RESTART_WINDOW - Duration::from_millis(1)));
         assert!(slot.allows_start(now + RESTART_WINDOW));
         assert!(slot.failures.is_empty());
+    }
+
+    #[test]
+    fn process_preflight_matches_only_identical_manifest_bytes_and_config() {
+        let manifest = PluginManifestV2::new(
+            "demo.proc",
+            "Demo Proc",
+            "1.0.0",
+            agistack_runtime::PluginRuntimeKind::WasmModule,
+        );
+        let bytes = b"\0asm\x01\0\0\0";
+        let config = json!({"mode": "fast"});
+        let pf = ProcessPreflight::new(Arc::new(MountCache::default()), &manifest, bytes, &config);
+        assert!(pf.matches(&manifest, bytes, &config));
+        assert!(!pf.matches(&manifest, b"\0asm\x01\0\0\x01", &config));
+        assert!(!pf.matches(&manifest, bytes, &json!({"mode": "safe"})));
+        let mut changed_manifest = manifest.clone();
+        changed_manifest.version = "1.0.1".into();
+        assert!(!pf.matches(&changed_manifest, bytes, &config));
     }
 }

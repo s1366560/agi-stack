@@ -346,7 +346,14 @@ impl PluginManager {
             );
         }
         verify_package_entries(staging_dir, &manifest)?;
-        self.validate_package_runtime(staging_dir, &manifest)
+        let _preflight_guard = self
+            .prepare_runtime_for_install(
+                staging_dir,
+                &manifest,
+                &trust,
+                req.allow_incompatible && req.accept_risk,
+                options.only_missing,
+            )
             .await?;
 
         ctx.report(
@@ -355,6 +362,13 @@ impl PluginManager {
             Some("Evaluating SemVer & platform compatibility".into()),
         );
         let sha256 = compute_dir_sha256(staging_dir)?;
+        let mut pre_staged_guard = self.prestage_parallel_artifact(
+            staging_dir,
+            &manifest,
+            &trust,
+            source_label,
+            &sha256,
+        )?;
         // Parallel releases use their signed execution lease and drain in place.
         // A serial install must first park its users outside the profile lock.
         let guard = if manifest.runtime.parallel {
@@ -548,6 +562,13 @@ impl PluginManager {
                 package_binding,
             };
             let publication = Box::pin(self.install_parallel(ctx, tx, pending)).await;
+            match &publication {
+                Ok(_) => pre_staged_guard.disarm(),
+                Err(err) if err.starts_with("plugin_manager/parallel_slots_busy") => {
+                    pre_staged_guard.disarm();
+                }
+                Err(_) => pre_staged_guard.cleanup_now(),
+            }
             let recovery = self.recover_policy_change().await;
             drop(serial);
             let (notify, result) = publication?;

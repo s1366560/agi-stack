@@ -78,6 +78,8 @@ pub struct PluginManager {
     pub(crate) reviewed_archives: crate::market_download::ReviewedArchives,
     pub(crate) sidecars: crate::execution::PublishedSidecars,
     pub(crate) process_diagnostics: crate::process_diagnostics::ProcessDiagnostics,
+    pub(crate) process_preflights:
+        std::sync::Mutex<BTreeMap<String, crate::execution::process::ProcessPreflight>>,
     pub(crate) ptc: Arc<dyn WasmJsExecutorPort>,
     pub(crate) native_factories: RwLock<BTreeMap<String, Arc<dyn PluginFactory>>>,
     pub(crate) default_enabled: RwLock<BTreeSet<String>>,
@@ -211,6 +213,7 @@ impl PluginManager {
             kernel,
             sidecars: Default::default(),
             process_diagnostics: Default::default(),
+            process_preflights: Default::default(),
             reviewed_archives: Default::default(),
             ptc,
             native_factories: RwLock::new(BTreeMap::new()),

@@ -82,7 +82,7 @@ const MAX_TABLE_ELEMENTS: usize = 65_536;
 const IMPORT: &str = "__agistack_host_call";
 
 /// Administratively set ceilings. A manifest may only lower these budgets.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WasmModuleLimits {
     pub max_memory_bytes: usize,
     pub max_fuel: u64,
@@ -90,6 +90,45 @@ pub struct WasmModuleLimits {
     /// Optional total invocation wall ceiling including async Host RPC waits
     /// (paused from Wasm CPU/epoch accounting). `None` matches `max_wall_ms`.
     pub max_rpc_wait_ms: Option<u64>,
+}
+
+const SHARED_MODULE_LRU_CAP: usize = 64;
+
+type ModuleCacheKey = ([u8; 32], WasmModuleLimits);
+
+struct SharedModuleLru {
+    entries: std::collections::VecDeque<(ModuleCacheKey, Module)>,
+}
+
+impl SharedModuleLru {
+    fn new() -> Self {
+        Self {
+            entries: std::collections::VecDeque::with_capacity(SHARED_MODULE_LRU_CAP),
+        }
+    }
+
+    fn get(&mut self, key: &ModuleCacheKey) -> Option<Module> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos)?;
+        let module = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(module)
+    }
+
+    fn insert(&mut self, key: ModuleCacheKey, module: Module) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= SHARED_MODULE_LRU_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, module));
+    }
+}
+
+fn shared_module_cache() -> &'static std::sync::Mutex<SharedModuleLru> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<SharedModuleLru>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(SharedModuleLru::new()))
 }
 
 impl Default for WasmModuleLimits {
@@ -227,7 +266,29 @@ impl WasmModuleHost {
         engine: &wasmtime::Engine,
     ) -> Result<Self> {
         let limits = Self::checked_limits(bytes, &expected, limits)?;
-        let module = Module::from_binary(engine, bytes)?;
+        let raw_hash: [u8; 32] = Sha256::digest(bytes).into();
+        let use_shared_cache = shared_engine().is_ok_and(|shared| std::ptr::eq(engine, shared));
+        let cache_key = (raw_hash, limits);
+        let cached = if use_shared_cache {
+            shared_module_cache()
+                .lock()
+                .ok()
+                .and_then(|mut lru| lru.get(&cache_key))
+        } else {
+            None
+        };
+        let module = match cached {
+            Some(module) => module,
+            None => {
+                let compiled = Module::from_binary(engine, bytes)?;
+                if use_shared_cache {
+                    if let Ok(mut lru) = shared_module_cache().lock() {
+                        lru.insert(cache_key, compiled.clone());
+                    }
+                }
+                compiled
+            }
+        };
         let service =
             agistack_runtime::scoped_api::service::service_name(&expected).map_err(Error::msg)?;
         if let Some(name) = service {

@@ -226,7 +226,7 @@ impl PluginManager {
         self.store_artifact(staging_dir, &sha256)?;
         #[cfg(test)]
         crate::config::transaction::parallel_crash::interrupt(&self.profile_dir, "artifact");
-        let package = self.open_artifact(id, &record)?;
+        let package = self.open_artifact_cached(id, &record)?;
         if manifest != package.manifest || package.package_binding != package_binding {
             return Err("package or publisher changed during staging".into());
         }
