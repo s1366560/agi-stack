@@ -151,12 +151,15 @@ try {
     if ([System.BitConverter]::ToString($proof).Replace('-', '').ToLowerInvariant() -cne $hello.proof) { throw 'Bad proof.' }
     foreach ($method in @('capabilities', 'requestPermission')) {
         $status = Invoke-CuaFixture $method @{permission = 'accessibility'}
-        if ($status.desktopLocked -ne $false -or $status.accessibility -ne $true -or
-            $status.captureAvailable -ne $true -or $status.screenRecording -ne $true -or
-            $status.elevated -isnot [bool] -or $status.systemInput -ne $false -or
-            $status.responsibleProcess.pid -ne $proc.Id) {
-            throw "Interactive Windows fixture failed $method preflight. $($status.recoveryGuidance)"
+        $expected = @{desktopLocked=$false; accessibility=$true; captureAvailable=$true;
+                      screenRecording=$true; systemInput=$false}
+        foreach ($field in $expected.Keys) {
+            if ($status.$field -isnot [bool] -or $status.$field -ne $expected[$field]) {
+                throw "Windows $method failed $field preflight. $($status.recoveryGuidance)"
+            }
         }
+        if ($status.elevated -isnot [bool]) { throw "Windows $method missing elevation status." }
+        if ($status.responsibleProcess.pid -ne $proc.Id) { throw "Windows $method helper PID mismatch." }
     }
     if ((Invoke-CuaFixture 'openSettings' @{permission = 'accessibility'}).opened -ne $false) {
         throw 'Windows helper must not open privacy settings.'

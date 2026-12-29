@@ -18,10 +18,10 @@ EDITABLE_STATE, ENABLED, VERTICAL = 7, 8, 29
 WINDOW_ROLES = {"window", "frame", "dialog", "alert", "file chooser"}
 
 
-def call(bus, target, interface, name, fmt=None, *args):
+def call(bus, target, interface, name, fmt=None, *args, timeout_ms=1000):
     arguments = GLib.Variant(fmt, args) if fmt else None
     reply = bus.call_sync(
-        *target, interface, name, arguments, None, Gio.DBusCallFlags.NONE, 1000, None
+        *target, interface, name, arguments, None, Gio.DBusCallFlags.NONE, timeout_ms, None
     ).unpack()
     return reply[0] if reply else None
 
@@ -36,8 +36,11 @@ class Application:
 class Atspi:
     def __init__(self):
         session_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        # The first request starts the accessibility bus. Its first property
+        # read starts the registry. Keep ordinary app probes at one second.
         address = call(
-            session_bus, ("org.a11y.Bus", "/org/a11y/bus"), "org.a11y.Bus", "GetAddress"
+            session_bus, ("org.a11y.Bus", "/org/a11y/bus"), "org.a11y.Bus", "GetAddress",
+            timeout_ms=10000,
         )
         self.bus = Gio.DBusConnection.new_for_address_sync(
             address,
@@ -48,7 +51,8 @@ class Atspi:
         )
         self.bus.set_exit_on_close(False)
         self.bus_id = call(self.bus, DBUS, DBUS[0], "GetId")
-        self.get(REGISTRY, "ChildCount")
+        call(self.bus, REGISTRY, PROPERTIES, "Get", "(ss)", ACCESSIBLE, "ChildCount",
+             timeout_ms=10000)
 
     def get(self, node, name, interface=ACCESSIBLE):
         return call(self.bus, node, PROPERTIES, "Get", "(ss)", interface, name)

@@ -11,6 +11,17 @@ from tempfile import TemporaryDirectory
 import time
 
 
+def run_graphical_session(env, *args, timeout):
+    # Start the private accessibility bus headlessly. Only the fixture and
+    # its children need a display. In particular, D-Bus activation must not
+    # depend on Xvfb accepting clients or start Weston's lazy XWayland server.
+    session = env.copy()
+    graphics = [f"{k}={session.pop(k)}" for k in ("DISPLAY", "WAYLAND_DISPLAY", "GDK_BACKEND")
+                if k in session]
+    subprocess.run(["dbus-run-session", "--", "/usr/bin/env", *graphics,
+                    "/usr/bin/python3", "-B", *args], env=session, check=True, timeout=timeout)
+
+
 def private_x11(binary, display, *args):
     if not re.fullmatch(":[0-9]+", display) or Path("/tmp/.X11-unix/X" + display[1:]).exists():
         raise RuntimeError("requested private Xvfb display unavailable")
@@ -33,8 +44,7 @@ def private_x11(binary, display, *args):
                     if Path("/tmp/.X11-unix/X" + display[1:]).exists():
                         break
                     time.sleep(.05)
-                subprocess.run(["dbus-run-session", "--", "/usr/bin/python3", "-B", *args],
-                               env=env, check=True, timeout=50)
+                run_graphical_session(env, *args, timeout=50)
             finally:
                 xvfb.terminate()
 

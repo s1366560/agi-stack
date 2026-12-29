@@ -95,8 +95,7 @@ def main(helper):
                 if "DISPLAY" not in env:
                     raise RuntimeError("private XWayland server did not start")
                 for backend in ("wayland", "x11"):
-                    subprocess.run(["dbus-run-session", "--", "/usr/bin/python3", "-B", __file__, helper, backend],
-                                   env=env, check=True, timeout=45)
+                    test_x11.run_graphical_session(env, __file__, helper, backend, timeout=45)
             finally:
                 weston.terminate()
 
