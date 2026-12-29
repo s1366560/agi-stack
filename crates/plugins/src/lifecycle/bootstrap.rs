@@ -163,7 +163,23 @@ impl PluginManager {
                         self.activate_registered(&id, None, true).await
                     };
                     match res {
-                        Ok(()) => progress = true,
+                        Ok(()) => {
+                            if !use_native_only && manifest.ui.native_companion.is_some() {
+                                if let Err(err) =
+                                    self.notify_companion_activated_if_applicable(&id).await
+                                {
+                                    self.logs.record(
+                                        "warn",
+                                        "lifecycle",
+                                        Some(&id),
+                                        None,
+                                        format!("Native companion boot activation failed: {err}"),
+                                        json!({}),
+                                    );
+                                }
+                            }
+                            progress = true;
+                        }
                         Err(err) => {
                             self.logs.record(
                                 "error",

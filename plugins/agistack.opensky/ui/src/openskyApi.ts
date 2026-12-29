@@ -14,28 +14,6 @@ import type { OpenskyVoiceStatusDto } from '@agistack/opensky-contracts/generate
 import type { OpenskyWorkflowDto } from '@agistack/opensky-contracts/generated/OpenskyWorkflowDto';
 import type { OpenskyWorkflowRunRequest } from '@agistack/opensky-contracts/generated/OpenskyWorkflowRunRequest';
 
-export async function resizeFloatingBar(
-  sdk: PluginUiSdk,
-  width: number,
-  height: number,
-): Promise<boolean> {
-  const resp = await sdk.routes.fetch<{ resized?: boolean }>('/bar/resize', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ width, height }),
-  });
-  return Boolean(resp?.resized);
-}
-
-export interface DesktopRevealBridge {
-  revealPath?: (targetPath: string) => Promise<boolean>;
-}
-
-export function getDesktopRevealBridge(): DesktopRevealBridge | undefined {
-  if (typeof window === 'undefined') return undefined;
-  return (window as unknown as { agistackDesktop?: DesktopRevealBridge }).agistackDesktop;
-}
-
 export interface StopResponse {
   stopped: boolean;
   status?: OpenskyStatusDto;
@@ -276,6 +254,14 @@ export function formatOpenskyError(
       : undefined;
   const rawMessage = err instanceof Error ? err.message.trim() : String(err).trim();
   const isGeneric = !rawMessage || rawMessage === 'Plugin request failed';
+
+  if (
+    code === 'recording_encoder_unavailable' ||
+    code === 'RECORDING_ENCODER_UNAVAILABLE'
+  ) {
+    const encoderText = tr('opensky.error.recordingEncoderUnavailable');
+    return encoderText.includes(code) ? encoderText : `${encoderText} [${code}]`;
+  }
 
   const statusText =
     status === 401

@@ -44,7 +44,7 @@ jobs:
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
           set -euo pipefail
-          programs=(plugins/agistack.browser plugins/agistack.lsp)
+          programs=(plugins/agistack.browser plugins/agistack.lsp plugins/agistack.opensky)
           source=build
           if [[ -n "$PLUGIN_DIR" ]]; then
             source=skip
@@ -61,7 +61,7 @@ jobs:
               source=build
             fi
           elif [[ "$REUSE" == true ]]; then
-            # Reuse verified published MCP releases strictly via the signed Stage 4B dispatcher
+            # Reuse verified published MCP/companion releases strictly via the signed Stage 4B dispatcher
             # (cryptographically verifying v2/index.json + v2/index.json.sig against
             # market/trusted-publishers.json and checking GitHub Releases). Any fetch, signature,
             # or dispatch failure fails closed to source=build.
@@ -120,17 +120,28 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
+          exe_ext=""
           if [[ "$RUNNER_OS" == Windows ]]; then
             export RUSTFLAGS="-C link-arg=/Brepro"
+            exe_ext=".exe"
           fi
-          args=(--locked --release --bins --target "$TARGET" -p agistack-browser-mcp -p agistack-lsp-mcp)
+          args=(--locked --release --bins --target "$TARGET" -p agistack-browser-mcp -p agistack-lsp-mcp -p agistack-opensky-ui)
           cargo clippy "${args[@]}" -- -D warnings
           cargo build "${args[@]}"
+          ui_bin="target/${TARGET}/release/agistack-opensky-ui${exe_ext}"
+          test -f "$ui_bin"
+          ui_bytes="$(wc -c < "$ui_bin" | tr -d '[:space:]')"
+          echo "agistack-opensky-ui (${TARGET}): ${ui_bytes} bytes (limit 9437184)"
+          if (( ui_bytes <= 0 || ui_bytes > 9437184 )); then
+            echo "ERROR: ${ui_bin} is ${ui_bytes} bytes; must be 1..=9437184 (<= 9 MiB)" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: mcp-${{ matrix.platform }}
           path: |
             target/${{ matrix.target }}/release/agistack-browser-mcp${{ runner.os == 'Windows' && '.exe' || '' }}
             target/${{ matrix.target }}/release/agistack-lsp-mcp${{ runner.os == 'Windows' && '.exe' || '' }}
+            target/${{ matrix.target }}/release/agistack-opensky-ui${{ runner.os == 'Windows' && '.exe' || '' }}
           if-no-files-found: error
           retention-days: 3

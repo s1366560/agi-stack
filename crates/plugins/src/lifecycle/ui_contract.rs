@@ -70,4 +70,45 @@ mod tests {
         reject(|ui| ui.settings_view.as_mut().unwrap().nav_group = "work".into());
         reject(|ui| ui.external_imports.push("other".into()));
     }
+
+    #[test]
+    fn native_companion_digest_bump_preserves_parallel_ui_contract() {
+        let mut before = chat();
+        before.native_companion = Some(agistack_runtime::PluginNativeCompanionSpec {
+            program: "agistack-opensky-ui".into(),
+            program_variants: std::collections::BTreeMap::from([(
+                "linux-x86_64".into(),
+                agistack_runtime::ProgramVariantSpec {
+                    sha256: "a".repeat(64),
+                    size: 4096,
+                    chunks: 1,
+                },
+            )]),
+        });
+
+        // V1 -> V2 with same program name and updated digest stays compatible for parallel swap.
+        let mut after = before.clone();
+        after
+            .native_companion
+            .as_mut()
+            .unwrap()
+            .program_variants
+            .get_mut("linux-x86_64")
+            .unwrap()
+            .sha256 = "b".repeat(64);
+        assert!(same_ui_contract(&before, &after));
+        assert!(same_ui_contract(&after, &before));
+
+        // Changing program name breaks parallel UI contract.
+        let mut renamed = before.clone();
+        renamed.native_companion.as_mut().unwrap().program = "agistack-other-ui".into();
+        assert!(!same_ui_contract(&before, &renamed));
+        assert!(!same_ui_contract(&renamed, &before));
+
+        // Adding or removing native_companion breaks parallel UI contract.
+        let mut removed = before.clone();
+        removed.native_companion = None;
+        assert!(!same_ui_contract(&before, &removed));
+        assert!(!same_ui_contract(&removed, &before));
+    }
 }

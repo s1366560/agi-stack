@@ -116,6 +116,7 @@ export function frameComponent(descriptor: Descriptor, incompatible?:()=>void): 
           props:publicFields(props.current), scope:sdk.scope.getSnapshot(), execution:sdk.execution,
           principal:sdk.auth.getPrincipal(),
           commands:['plan.open','workspace.openFile','capabilities.status','memory.distill'].filter(sdk.commands.available),
+          canRevealPluginFile:typeof sdk.ui.revealPluginFile === 'function',
         };
         try { send(boot); } catch { fail(); return; }
         sendState.current = () => send({type:'state',state:read()?.state});

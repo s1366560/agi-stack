@@ -15,8 +15,11 @@ import {
   installLocalPluginAndWait,
   startCloudWithSuperadmin,
 } from './lib/scenario_helpers.mjs';
+import {
+  packageOpenskyWithMockCompanion,
+  startMockCompanionControl,
+} from './lib/opensky_mock_companion.mjs';
 import { packageVersion, signedPackages } from './lib/signed_packages.mjs';
-import { release } from './lib/stream_upgrade.mjs';
 import {
   computeWsAcceptKey,
   createWsFrameDecoder,
@@ -49,16 +52,6 @@ async function startMockSurfaceBridge() {
   const calls = [];
   const sockets = new Set();
   let connected = false;
-  let consentGate = null;
-
-  function armConsentGate() {
-    const deferred = Promise.withResolvers();
-    consentGate = {
-      promise: deferred.promise,
-      resolve: (verdict) => deferred.resolve(verdict),
-    };
-    return consentGate;
-  }
 
   function handleRpc(rpc) {
     const { method, params = {}, scope = null } = rpc;
@@ -74,6 +67,7 @@ async function startMockSurfaceBridge() {
       case 'surface.overlay_mark':
       case 'surface.overlay_clear':
       case 'surface.query_state':
+      case 'companion.lifecycle':
       case 'lease.release_generation':
       case 'lease.revoke_plugin':
       case 'consent.cancel':
@@ -106,13 +100,6 @@ async function startMockSurfaceBridge() {
           pixel_hash: 'pix-before',
           dom_state_hash: 'dom-before',
         });
-      case 'consent.request':
-        if (consentGate) {
-          const gate = consentGate;
-          consentGate = null;
-          return gate.promise;
-        }
-        return Promise.resolve({ approved: true });
       case 'browser.commit':
         return Promise.resolve({
           committed: true,
@@ -223,18 +210,30 @@ async function startMockSurfaceBridge() {
     token,
     calls,
     isConnected: () => connected,
-    armConsentGate,
     async close() {
-      if (consentGate) {
-        consentGate.resolve({ approved: false, reason: 'bridge_closed' });
-        consentGate = null;
-      }
       for (const s of sockets) s.destroy();
       sockets.clear();
       server.closeAllConnections?.();
       server.close();
     },
   };
+}
+
+function readPackageManifest(archive) {
+  return JSON.parse(
+    execFileSync('tar', ['-xzOf', archive, 'agistack-plugin.json'], { encoding: 'utf8' }),
+  );
+}
+
+function hostProgramTarget() {
+  const os = { darwin: 'macos', win32: 'windows' }[process.platform] ?? process.platform;
+  const arch = { arm64: 'aarch64', x64: 'x86_64' }[process.arch] ?? process.arch;
+  return `${os}-${arch}`;
+}
+
+function countSurfaceCommand(session, command) {
+  return session.frames.filter((m) => m?.type === 'surface_command' && m?.command === command)
+    .length;
 }
 
 test(
@@ -251,33 +250,60 @@ test(
     );
     assert.match(strictCheck, /Checked agistack\.opensky@0\.1\.0/);
 
-    // 2. Pack, keygen, sign, and verify V1 (0.1.0) and V2 (0.1.1) in a temp directory.
+    // 2. Pack, sign, and verify the real agistack.opensky checkout (with compiled
+    //    agistack-opensky-ui companion binary <= 9 MiB) plus V1 (0.1.0) and V2
+    //    (0.1.1) test-signed mock companion packages for interactive Drain-Then-Swap.
     const kit = signedPackages();
     let bridge;
+    let companionControl;
     let desktopHost;
-    let activeGate = null;
 
     t.after(async () => {
-      activeGate?.resolve({ approved: false, reason: 'test_cleanup' });
       await desktopHost?.stop();
+      await companionControl?.close();
       await bridge?.close();
       kit.cleanup();
     });
 
-    bridge = await startMockSurfaceBridge();
+    const realPkg = kit.pack('opensky');
+    const realManifest = readPackageManifest(realPkg);
+    assert.equal(realManifest.version, '0.1.0');
+    assert.equal(realManifest.ui?.native_companion?.program, 'agistack-opensky-ui');
+    const hostTarget = hostProgramTarget();
+    const realVariant = realManifest.ui?.native_companion?.program_variants?.[hostTarget];
+    assert.ok(
+      realVariant && typeof realVariant.sha256 === 'string' && realVariant.sha256.length === 64,
+      `expected real compiled agistack-opensky-ui variant for ${hostTarget}, got: ${JSON.stringify(
+        realManifest.ui?.native_companion,
+      )}`,
+    );
+    assert.ok(
+      realVariant.size > 0 && realVariant.size <= 9 * 1024 * 1024,
+      `expected real agistack-opensky-ui size within 9 MiB budget, got ${realVariant.size} bytes`,
+    );
 
-    const [pkgV1, pkgV2] = release(
-      kit,
-      'opensky',
-      [
+    bridge = await startMockSurfaceBridge();
+    companionControl = await startMockCompanionControl();
+
+    const pkgV1 = packageOpenskyWithMockCompanion(kit, {
+      version: '0.1.0',
+      tag: 'v1',
+      controlPort: companionControl.port,
+      controlToken: companionControl.token,
+    });
+    const pkgV2 = packageOpenskyWithMockCompanion(kit, {
+      version: '0.1.1',
+      tag: 'v2',
+      controlPort: companionControl.port,
+      controlToken: companionControl.token,
+      edits: [
         [
           'backend/src/policy.rs',
           'pub fn dispatch(operation: &str, input: Value) -> Option<Value> {',
           'pub fn dispatch(operation: &str, input: Value) -> Option<Value> {\n    let _v2_release_marker = "0.1.1";',
         ],
       ],
-      false,
-    );
+    });
     assert.equal(packageVersion(pkgV1), '0.1.0');
     assert.equal(packageVersion(pkgV2), '0.1.1');
 
@@ -296,7 +322,7 @@ test(
           env: { HOME: kit.stage, PATH: '/usr/bin:/bin' },
         },
       });
-      const cloudJob = await installLocalPluginAndWait(cloudHost, pkgV1, {
+      const cloudJob = await installLocalPluginAndWait(cloudHost, realPkg, {
         auth: adminAuth,
         acceptRisk: false,
       });
@@ -323,9 +349,10 @@ test(
       assert.equal(cloudStatus.status, 503);
     });
 
-    // 4. Desktop profile boots with authenticated loopback Surface Bridge WS,
-    //    installs signed V1, drains an open Approval Window across live V1->V2
-    //    parallel upgrade, rolls back cleanly, and revokes leases on disable.
+    // 4. Desktop profile boots with authenticated loopback auxiliary Surface Bridge WS,
+    //    spawns the signed V1 native UI companion over authenticated local IPC,
+    //    drains an open Approval Card across live V1->V2 Drain-Then-Swap upgrade,
+    //    rolls back cleanly to V1, and transitions to Standby on explicit disable.
     kit.trust(kit.options.dataDir, 'desktop');
     desktopHost = await startHost({
       ...kit.options,
@@ -352,8 +379,26 @@ test(
       assert.equal(desktopHost.child.pid, hostPid);
     }
 
-    // Install signed V1 (0.1.0).
+    // Install signed V1 (0.1.0) -> NativeSurfaceSupervisor spawns V1 companion.
     await publishSigned(pkgV1);
+
+    await waitUntil(
+      () => companionControl.sessionsByTag('v1').some((s) => s.welcome !== null),
+      { label: 'V1 native companion completes Hello/Welcome handshake', timeoutMs: 10000 },
+    );
+    const v1Session = companionControl.sessionsByTag('v1').find((s) => s.welcome !== null);
+    assert.equal(v1Session.welcome.snapshot.plugin_id, PLUGIN_ID);
+    assert.equal(v1Session.welcome.snapshot.enabled, true);
+    const genV1 = v1Session.welcome.snapshot.generation;
+    assert.ok(genV1 >= 1, `expected V1 generation >= 1, got ${genV1}`);
+
+    await waitUntil(
+      () =>
+        bridge.calls.some(
+          (c) => c.method === 'companion.lifecycle' && c.params?.companion_alive === true,
+        ),
+      { label: 'supervisor notifies auxiliary bridge that companion is alive', timeoutMs: 5000 },
+    );
 
     const statusV1 = await desktopHost.json('GET', `${API_BASE}/status`);
     assert.equal(statusV1.mounted, true);
@@ -374,24 +419,26 @@ test(
 
     await waitUntil(
       () =>
-        bridge.calls.some((c) => c.method === 'surface.bind_hotkeys') &&
-        bridge.calls.some((c) => c.method === 'surface.set_tray_status'),
-      { label: 'V1 binds hotkeys and tray status', timeoutMs: 5000 },
+        countSurfaceCommand(v1Session, 'bind_hotkey') >= 1 &&
+        countSurfaceCommand(v1Session, 'set_tray_status') >= 1,
+      { label: 'V1 binds hotkeys and tray status on supervised companion', timeoutMs: 5000 },
     );
-    const v1HotkeyCall = bridge.calls.find((c) => c.method === 'surface.bind_hotkeys');
-    assert.ok(v1HotkeyCall?.scope?.generation >= 1);
-    const genV1 = v1HotkeyCall.scope.generation;
-    assert.equal(v1HotkeyCall.scope.plugin_id, PLUGIN_ID);
+    assert.equal(
+      bridge.calls.some(
+        (c) => c.method === 'surface.bind_hotkeys' || c.method === 'surface.set_tray_status',
+      ),
+      false,
+      'surface commands must route exclusively to NativeSurfaceSupervisor once companion holds lease',
+    );
 
     // Open an isolated browser session on V1, then start a hand-approved browser
-    // click that suspends on an open Approval Window under generation V1.
+    // click that suspends on an open native Approval Card under generation V1.
     const opened = await desktopHost.json('POST', `${API_BASE}/command`, {
       json: { text: '/browser open https://example.com' },
     });
     assert.equal(opened.handled_locally, true);
     assert.equal(opened.status, 'completed');
 
-    activeGate = bridge.armConsentGate();
     const v1PendingClick = desktopHost.request('POST', `${API_BASE}/command`, {
       json: { text: '/browser click Pay' },
       timeoutMs: 60000,
@@ -399,45 +446,67 @@ test(
 
     await waitUntil(
       () =>
-        bridge.calls.some(
-          (c) => c.method === 'consent.request' && c.scope?.generation === genV1,
+        v1Session.frames.some(
+          (m) =>
+            m?.type === 'consent_prompt_open' &&
+            m.generation === genV1 &&
+            companionControl.pendingConsent(m.request_id) !== null,
         ),
-      { label: 'V1 opens Approval Window (consent.request)', timeoutMs: 10000 },
+      { label: 'V1 opens native Approval Card (consent_prompt_open)', timeoutMs: 10000 },
+    );
+    const consentMsg = v1Session.frames.find(
+      (m) => m?.type === 'consent_prompt_open' && m.generation === genV1,
+    );
+    assert.ok(consentMsg?.request_id, 'expected consent_prompt_open with request_id');
+    assert.equal(
+      bridge.calls.some((c) => c.method === 'consent.request'),
+      false,
+      'consent.request must route exclusively to supervised native companion, never auxiliary bridge',
     );
 
-    // Upgrade live to signed V2 (0.1.1) while V1's Approval Window is open!
+    const v1BindCountBeforeV2 = countSurfaceCommand(v1Session, 'bind_hotkey');
+    const v1TrayCountBeforeV2 = countSurfaceCommand(v1Session, 'set_tray_status');
+
+    // Upgrade live to signed V2 (0.1.1) while V1's Approval Card is open!
+    // Drain-Then-Swap MUST keep V1 companion alive until G1's approval finishes.
     await publishSigned(pkgV2);
 
-    // V2 claims singletons under a strictly newer generation while V1 stays draining.
     await waitUntil(
       () =>
-        bridge.calls.some(
-          (c) => c.method === 'surface.bind_hotkeys' && (c.scope?.generation ?? 0) > genV1,
-        ) &&
-        bridge.calls.some(
-          (c) => c.method === 'surface.set_tray_status' && (c.scope?.generation ?? 0) > genV1,
-        ),
-      { label: 'V2 claims hotkeys and tray status upon publication', timeoutMs: 5000 },
+        countSurfaceCommand(v1Session, 'bind_hotkey') > v1BindCountBeforeV2 &&
+        countSurfaceCommand(v1Session, 'set_tray_status') > v1TrayCountBeforeV2,
+      {
+        label: 'V2 publishes hotkey and tray updates through live V1 companion during Drain-Then-Swap',
+        timeoutMs: 5000,
+      },
     );
-    const v2HotkeyCall = bridge.calls.findLast((c) => c.method === 'surface.bind_hotkeys');
-    const genV2 = v2HotkeyCall.scope.generation;
-    assert.ok(genV2 > genV1, `expected V2 generation (${genV2}) > V1 (${genV1})`);
 
-    const v2TrayCall = bridge.calls.findLast((c) => c.method === 'surface.set_tray_status');
-    assert.equal(v2TrayCall.scope.generation, genV2);
-
-    // V1's generation MUST NOT have been released or cancelled before its Approval Window resolves.
+    assert.equal(
+      v1Session.shutdownReason,
+      null,
+      'V1 companion must stay alive across V2 publish while G1 Approval Card is open',
+    );
+    assert.equal(
+      v1Session.frames.some((m) => m?.type === 'consent_prompt_close'),
+      false,
+      'parallel V1->V2 cutover must not cancel V1 open Approval Card',
+    );
+    assert.equal(
+      companionControl.sessionsByTag('v2').length,
+      0,
+      'V2 companion must not spawn until G1 approval drains (Drain-Then-Swap)',
+    );
     assert.equal(
       bridge.calls.some(
         (c) => c.method === 'lease.release_generation' && c.params?.generation === genV1,
       ),
       false,
-      'V1 generation must stay alive while its Approval Window is draining',
+      'V1 generation must stay alive while its Approval Card is draining',
     );
     assert.equal(
       bridge.calls.some((c) => c.method === 'consent.cancel'),
       false,
-      'parallel V1->V2 cutover must not cancel V1 open Approval Window',
+      'parallel V1->V2 cutover must not emit consent.cancel',
     );
 
     // Installed version is now 0.1.1 and live endpoints serve V2 cleanly.
@@ -447,10 +516,9 @@ test(
     assert.equal(openskyV2?.state, 'active');
     assert.equal((await desktopHost.json('GET', `${API_BASE}/status`)).mounted, true);
 
-    // Resolve V1's open Approval Window -> V1 commits under G1 and drains cleanly!
-    const gateToResolve = activeGate;
-    activeGate = null;
-    gateToResolve.resolve({ approved: true });
+    // Resolve V1's open Approval Card (respecting real 400ms settle guard) ->
+    // V1 commits under G1, drains cleanly, receives Shutdown(replaced), and V2 spawns!
+    companionControl.approveConsent(consentMsg.request_id, { approved: true });
 
     const v1ClickResp = await v1PendingClick;
     assert.equal(
@@ -465,7 +533,6 @@ test(
     );
     assert.ok(v1Commit, 'expected V1 browser.commit executed under original V1 generation');
 
-    // Once V1 finishes draining, Host releases V1's generation cleanly.
     await waitUntil(
       () =>
         bridge.calls.some(
@@ -473,11 +540,22 @@ test(
             c.method === 'lease.release_generation' &&
             c.params?.plugin_id === PLUGIN_ID &&
             c.params?.generation === genV1,
-        ),
-      { label: 'V1 generation released after drain', timeoutMs: 5000 },
+        ) &&
+        v1Session.shutdownReason === 'replaced' &&
+        companionControl.sessionsByTag('v2').some((s) => s.welcome !== null),
+      {
+        label: 'G1 drain releases lease, shuts down V1 companion (replaced), and spawns V2 companion',
+        timeoutMs: 10000,
+      },
     );
+    const v2Session = companionControl.sessionsByTag('v2').find((s) => s.welcome !== null);
+    assert.equal(v2Session.welcome.snapshot.plugin_id, PLUGIN_ID);
+    assert.equal(v2Session.welcome.snapshot.enabled, true);
+    const genV2 = v2Session.welcome.snapshot.generation;
+    assert.ok(genV2 > genV1, `expected V2 generation (${genV2}) > V1 (${genV1})`);
 
-    // Clean rollback from V2 -> V1 preserves process liveness and hands off singletons.
+    // Clean rollback from V2 -> V1 preserves host process liveness, shuts down V2
+    // companion (replaced), respawns V1 companion under G3 > G2, and re-binds surface.
     const rel = await desktopHost.json('GET', `${CONTROL_BASE}/release`);
     const rbJob = await desktopHost.json('POST', `${CONTROL_BASE}/rollback/${rel.revision}`, {
       json: {},
@@ -491,23 +569,34 @@ test(
       pluginsAfterRb.find((p) => p.id === PLUGIN_ID)?.version,
       '0.1.0',
     );
+
     await waitUntil(
       () =>
-        bridge.calls.some(
-          (c) => c.method === 'surface.bind_hotkeys' && (c.scope?.generation ?? 0) > genV2,
-        ) &&
-        bridge.calls.some(
-          (c) => c.method === 'surface.set_tray_status' && (c.scope?.generation ?? 0) > genV2,
-        ),
-      { label: 'rolled-back V1 re-claims hotkeys and tray under G3 > G2', timeoutMs: 5000 },
+        v2Session.shutdownReason === 'replaced' &&
+        companionControl.sessionsByTag('v1').filter((s) => s.welcome !== null).length >= 2,
+      {
+        label: 'rollback shuts down V2 companion (replaced) and spawns restored V1 companion',
+        timeoutMs: 10000,
+      },
     );
-    const v3HotkeyCall = bridge.calls.findLast((c) => c.method === 'surface.bind_hotkeys');
-    const genV3 = v3HotkeyCall.scope.generation;
+    const v1RbSession = companionControl
+      .sessionsByTag('v1')
+      .find((s) => s.instanceId !== v1Session.instanceId && s.welcome !== null);
+    assert.equal(v1RbSession.welcome.snapshot.plugin_id, PLUGIN_ID);
+    assert.equal(v1RbSession.welcome.snapshot.enabled, true);
+    const genV3 = v1RbSession.welcome.snapshot.generation;
     assert.ok(genV3 > genV2, `expected rollback generation (${genV3}) > V2 (${genV2})`);
-    const v3TrayCall = bridge.calls.findLast((c) => c.method === 'surface.set_tray_status');
-    assert.equal(v3TrayCall.scope.generation, genV3);
 
-    // Explicit disable MUST send lease.revoke_plugin and tear down routes immediately.
+    await waitUntil(
+      () =>
+        countSurfaceCommand(v1RbSession, 'bind_hotkey') >= 1 &&
+        countSurfaceCommand(v1RbSession, 'set_tray_status') >= 1,
+      { label: 'rolled-back V1 re-binds hotkeys and tray on restored V1 companion', timeoutMs: 5000 },
+    );
+
+    // Explicit disable MUST send lease.revoke_plugin on aux bridge, transition the
+    // live companion into Standby mode (enabled=false, mode=standby, generation=null),
+    // and tear down plugin routes immediately without killing the host or companion.
     const toggleRes = await desktopHost.json('POST', `${CONTROL_BASE}/toggle`, {
       json: { enabled: false, cascade: false },
     });
@@ -516,8 +605,23 @@ test(
       () =>
         bridge.calls.some(
           (c) => c.method === 'lease.revoke_plugin' && c.params?.plugin_id === PLUGIN_ID,
+        ) &&
+        v1RbSession.frames.some(
+          (m) =>
+            m?.type === 'lifecycle_snapshot' &&
+            m.enabled === false &&
+            m.mode === 'standby' &&
+            m.generation == null,
         ),
-      { label: 'disable triggers lease.revoke_plugin on bridge', timeoutMs: 5000 },
+      {
+        label: 'disable revokes lease on bridge and transitions companion to Standby mode',
+        timeoutMs: 5000,
+      },
+    );
+    assert.equal(
+      v1RbSession.shutdownReason,
+      null,
+      'explicit disable keeps companion alive in Standby mode rather than shutting it down',
     );
     const disabledStatus = await desktopHost.request('GET', `${API_BASE}/status`);
     assert.equal(disabledStatus.status, 503);

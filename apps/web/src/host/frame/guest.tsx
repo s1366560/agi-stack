@@ -167,6 +167,9 @@ async function mount(boot: FrameBoot, port: MessagePort) {
         actions.delete(id);
         send('withdraw',id,reason);
       },
+      ...(boot.canRevealPluginFile
+        ? { revealPluginFile: (filePath: string) => request<boolean>('revealPluginFile', filePath) }
+        : {}),
     },
     auth:{getPrincipal:() => boot.principal},
     drafts:{open:scope => ({

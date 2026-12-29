@@ -8,7 +8,10 @@ use agistack_opensky_contracts::{
     DesktopActionDto, OpenskyBadgeDto, OpenskyCommandRequest, OpenskyCommandResponse,
     OpenskyStreamEvent, OpenskyWorkflowRunRequest,
 };
-use agistack_runtime::{DesktopInspectRequest, DesktopSurfaceRequest, PrincipalContext};
+use agistack_runtime::{
+    DesktopInspectRequest, DesktopOverlayBadge, DesktopOverlayPrimitive, DesktopSurfaceRequest,
+    PrincipalContext, MAX_DESKTOP_OVERLAY_BADGES,
+};
 use serde_json::{json, Value};
 
 mod diagnostics;
@@ -331,6 +334,7 @@ async fn execute_local_command(
             }
             state.set_window_lock(Some(fg.window_id.clone()), Some(fg.title.clone()));
             state.broadcast_status_for_tenant(&principal.tenant_id);
+            crate::hud::publish_hud_state(state, principal).await;
             Ok(local_ok(
                 command_id,
                 "completed",
@@ -540,19 +544,37 @@ async fn execute_show_numbers(
         })
         .collect();
     state.set_badges(badges.clone());
-    for badge in &badges {
+    if !badges.is_empty() {
+        let items: Vec<DesktopOverlayBadge> = badges
+            .iter()
+            .take(MAX_DESKTOP_OVERLAY_BADGES)
+            .map(|badge| DesktopOverlayBadge {
+                number: badge.number,
+                x: badge.x,
+                y: badge.y,
+                width: badge.width,
+                height: badge.height,
+                label: (!badge.label.trim().is_empty()).then(|| badge.label.clone()),
+            })
+            .collect();
         let _ = host
             .desktop_surface_call(
                 principal,
-                DesktopSurfaceRequest::OverlayMark {
-                    mark_id: Some(format!("badge-{}", badge.number)),
-                    x: badge.x,
-                    y: badge.y,
-                    width: Some(badge.width),
-                    height: Some(badge.height),
-                    label: Some(badge.number.to_string()),
-                    duration_ms: Some(20_000),
+                DesktopSurfaceRequest::OverlayBatch {
+                    primitives: vec![DesktopOverlayPrimitive::Badges {
+                        id: Some("opensky-badges".into()),
+                        items,
+                        color: None,
+                        duration_ms: Some(20_000),
+                    }],
                 },
+            )
+            .await;
+    } else {
+        let _ = host
+            .desktop_surface_call(
+                principal,
+                DesktopSurfaceRequest::OverlayClear { mark_id: None },
             )
             .await;
     }

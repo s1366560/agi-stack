@@ -181,6 +181,9 @@ impl PluginManager {
             self.revoke_desktop_leases_if_applicable(&[plugin_id.to_string()])
                 .await;
         }
+        if manifest.ui.native_companion.is_some() {
+            self.notify_companion_uninstalled(plugin_id).await;
+        }
         drop(serial);
         notify.await;
         recovery?;

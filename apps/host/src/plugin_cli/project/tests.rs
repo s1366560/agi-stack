@@ -433,3 +433,79 @@ fn concurrent_pack_has_one_winner_and_one_preserved_conflict() {
         1
     );
 }
+
+#[test]
+fn native_companion_source_toml_schema_and_pack_verify_roundtrip() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path().join("acme.desktop");
+    fs::create_dir_all(root.join("locale")).unwrap();
+    let locale = r#"{"meta":{"title":"Desktop","description":"Desktop companion"},"ui":{}}"#;
+    fs::write(root.join("locale/en.json"), locale).unwrap();
+    fs::write(root.join("locale/zh-CN.json"), locale).unwrap();
+
+    let source = r#"schema_version = "2.1"
+id = "acme.desktop"
+name = "Desktop"
+version = "0.1.0"
+[compatibility]
+host_api = "^0.2.0"
+platforms = ["desktop"]
+[runtime]
+kind = "declarative"
+parallel = true
+[permissions]
+required = ["desktop:surface"]
+[ui.native_companion]
+program = "agistack-opensky-ui"
+"#;
+    let manifest_path = root.join("agistack-plugin.toml");
+
+    // Reject hand-written program_variants, unknown fields, non-desktop, parallel=false, missing desktop:surface, schema 2.0.
+    for invalid in [
+        format!(
+            "{source}\n[ui.native_companion.program_variants.linux-x86_64]\nsha256 = \"{}\"\nsize = 10\nchunks = 1\n",
+            "a".repeat(64)
+        ),
+        format!("{source}\nprogram_variants = {{}}\n"),
+        format!("{source}\ncommand = \"/bin/sh\"\n"),
+        source.replace("platforms = [\"desktop\"]", "platforms = [\"*\"]"),
+        source.replace("parallel = true", "parallel = false"),
+        source.replace("required = [\"desktop:surface\"]", "required = []"),
+        source.replace("schema_version = \"2.1\"", "schema_version = \"2.0\""),
+    ] {
+        fs::write(&manifest_path, invalid).unwrap();
+        assert!(super::check::source(&root, true, true).is_err());
+    }
+
+    fs::write(&manifest_path, source).unwrap();
+    let target = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let bin_name = if target.starts_with("windows-") {
+        "agistack-opensky-ui.exe"
+    } else {
+        "agistack-opensky-ui"
+    };
+    let prog_dir = root.join("programs").join(&target);
+    fs::create_dir_all(&prog_dir).unwrap();
+    fs::write(prog_dir.join(bin_name), b"signed-companion-bytes").unwrap();
+
+    let stage = tempdir().unwrap();
+    let staged_manifest = build(&root, stage.path(), true).unwrap();
+    let companion = staged_manifest.ui.native_companion.as_ref().unwrap();
+    assert!(companion.program_variants.contains_key(&target));
+
+    let package = workspace.path().join("desktop.agipkg");
+    agistack_plugins::agipkg::pack(stage.path(), &package).unwrap();
+    let key = workspace.path().join("publisher.key");
+    agistack_plugins::agipkg::keygen(&key).unwrap();
+    agistack_plugins::agipkg::sign(&package, &key).unwrap();
+
+    let verified = agistack_plugins::agipkg::verify(&fs::read(&package).unwrap(), None).unwrap();
+    assert_eq!(verified.manifest, staged_manifest);
+    let resolved = agistack_plugins::program::resolve_native_companion(
+        stage.path(),
+        verified.manifest.ui.native_companion.as_ref().unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(fs::read(&resolved.path).unwrap(), b"signed-companion-bytes");
+}

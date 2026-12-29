@@ -33,6 +33,8 @@ const TOPIC_LLM_REALTIME_REBOUND: &str = "llm.realtime.rebound";
 const TOPIC_HOST_PLUGIN_ACTIVATED: &str = "host.plugin.activated";
 const TOPIC_DESKTOP_SURFACE_HOTKEY: &str = "desktop.surface.hotkey";
 const TOPIC_DESKTOP_SURFACE_TRAY_ASK: &str = "desktop.surface.tray_ask";
+const TOPIC_DESKTOP_SURFACE_VOICE_CONTROL: &str = "desktop.surface.voice_control";
+const TOPIC_DESKTOP_SURFACE_PROMPT_SUBMITTED: &str = "desktop.surface.prompt_submitted";
 const TOPIC_DESKTOP_EPOCH_BUMPED: &str = "desktop.epoch.bumped";
 const OPENSKY_SKILL_NAME: &str = "opensky-desktop";
 
@@ -154,11 +156,11 @@ impl ZeroPrivilegePlugin for OpenskyPlugin {
             let st = Arc::clone(&state);
             host.on_settings_change(move |val| {
                 let hotkey_changed = st.apply_settings(val);
-                if hotkey_changed
-                    && st.host().is_current()
-                    && st.host().runtime_profile() == "desktop"
-                {
-                    st.spawn_sync_hotkeys();
+                if st.host().is_current() && st.host().runtime_profile() == "desktop" {
+                    if hotkey_changed {
+                        st.spawn_sync_hotkeys();
+                    }
+                    crate::hud::spawn_publish_hud_state(&st);
                 }
             });
         }
@@ -218,6 +220,8 @@ impl ZeroPrivilegePlugin for OpenskyPlugin {
                     let st = Arc::clone(&st);
                     Box::pin(async move {
                         st.handle_model_rebind(false, &env.payload);
+                        crate::hud::publish_hud_state(&st, &PrincipalContext::local_desktop())
+                            .await;
                     })
                 }),
             )?;
@@ -233,6 +237,8 @@ impl ZeroPrivilegePlugin for OpenskyPlugin {
                         st.voice().bump_rebind_epoch();
                         st.voice().stop_all(&st).await;
                         st.handle_model_rebind(true, &env.payload);
+                        crate::hud::publish_hud_state(&st, &PrincipalContext::local_desktop())
+                            .await;
                     })
                 }),
             )?;
@@ -342,6 +348,42 @@ impl ZeroPrivilegePlugin for OpenskyPlugin {
             let st = Arc::clone(&state);
             let api = host.clone();
             host.events_subscribe(
+                TOPIC_DESKTOP_SURFACE_VOICE_CONTROL,
+                "*",
+                Arc::new(move |env| {
+                    let st = Arc::clone(&st);
+                    let api = api.clone();
+                    Box::pin(async move {
+                        if !matches_current_instance(&api, &env.payload) {
+                            return;
+                        }
+                        crate::hud::handle_voice_control_event(&st, &env.payload).await;
+                    })
+                }),
+            )?;
+        }
+        {
+            let st = Arc::clone(&state);
+            let api = host.clone();
+            host.events_subscribe(
+                TOPIC_DESKTOP_SURFACE_PROMPT_SUBMITTED,
+                "*",
+                Arc::new(move |env| {
+                    let st = Arc::clone(&st);
+                    let api = api.clone();
+                    Box::pin(async move {
+                        if !matches_current_instance(&api, &env.payload) {
+                            return;
+                        }
+                        crate::hud::spawn_prompt_submitted_event(&st, &env.payload);
+                    })
+                }),
+            )?;
+        }
+        {
+            let st = Arc::clone(&state);
+            let api = host.clone();
+            host.events_subscribe(
                 TOPIC_DESKTOP_EPOCH_BUMPED,
                 "*",
                 Arc::new(move |env| {
@@ -356,7 +398,14 @@ impl ZeroPrivilegePlugin for OpenskyPlugin {
                             .get("reason")
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        if matches!(reason, "escape_hotkey" | "tray_stop") {
+                        if matches!(
+                            reason,
+                            "escape_hotkey"
+                                | "tray_stop"
+                                | "pill_stop"
+                                | "double_escape"
+                                | "companion_crashed"
+                        ) {
                             st.emergency_stop_all(&PrincipalContext::local_desktop())
                                 .await;
                         }
@@ -372,6 +421,7 @@ impl ZeroPrivilegePlugin for OpenskyPlugin {
             let published_state = Arc::clone(&state);
             host.on_published(move || async move {
                 let principal = PrincipalContext::local_desktop();
+                let _ = published_state.status_snapshot_for_tenant(&principal.tenant_id);
                 published_state.sync_hotkeys_now().await;
                 let _ = published_host
                     .desktop_surface_call(
@@ -382,6 +432,7 @@ impl ZeroPrivilegePlugin for OpenskyPlugin {
                         },
                     )
                     .await;
+                crate::hud::publish_hud_state(&published_state, &principal).await;
                 register_opensky_runtime_skill(&published_host).await;
             })?;
         }

@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "opensky-independent-native-ui",
+  "summary": "Introduce agistack.opensky with independent native Rust companion UI and cross-platform native desktop engine",
+  "changes": [
+    {
+      "plugin_id": "agistack.opensky",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "initial": true,
+      "reason": "Add initial agistack.opensky plugin (0.1.0) with signed ui.native_companion binary (agistack-opensky-ui), hardened desktop-surface-protocol IPC, and native Linux/macOS/Windows desktop capture, input, accessibility, echo-gated audio, and recording engine"
+    }
+  ]
+}

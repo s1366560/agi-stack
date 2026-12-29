@@ -36,11 +36,13 @@ pub use crate::host_ports::{
     DesktopAudioStream, DesktopBrowserRequest, DesktopBrowserResponse, DesktopConsentProposal,
     DesktopConsentVerdict, DesktopHotkeyBinding, DesktopInputRequest, DesktopInputResponse,
     DesktopInspectRequest, DesktopInspectResponse, DesktopLeaseScope, DesktopMouseButton,
-    DesktopSurfaceRequest, DesktopSurfaceResponse, HostModelBinding, HostModelMetadata,
-    HostRealtimeModelBinding, HostRealtimeModelMetadata, HostSandboxProviderBinding,
-    HostSandboxProviderMetadata, InMemoryScopedStorage, SandboxAvailability, SandboxExecRequest,
-    SandboxExecResult, SandboxFsEntry, SandboxFsOp, SandboxFsRequest, SandboxFsResult,
-    ScopedDesktopPort, ScopedSandboxPort, ScopedSecretPort, ScopedStoragePort,
+    DesktopOverlayBadge, DesktopOverlayPrimitive, DesktopSurfaceRequest, DesktopSurfaceResponse,
+    HostModelBinding, HostModelMetadata, HostRealtimeModelBinding, HostRealtimeModelMetadata,
+    HostSandboxProviderBinding, HostSandboxProviderMetadata, InMemoryScopedStorage,
+    SandboxAvailability, SandboxExecRequest, SandboxExecResult, SandboxFsEntry, SandboxFsOp,
+    SandboxFsRequest, SandboxFsResult, ScopedDesktopPort, ScopedSandboxPort, ScopedSecretPort,
+    ScopedStoragePort, MAX_DESKTOP_HUD_TRANSCRIPT_CHARS, MAX_DESKTOP_OVERLAY_BADGES,
+    MAX_DESKTOP_OVERLAY_PRIMITIVES,
 };
 pub use crate::scoped_api::ScopedHostApi;
 

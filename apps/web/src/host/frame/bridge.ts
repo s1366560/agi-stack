@@ -219,6 +219,20 @@ export function connectFrame({sdk, surface, name, channel, endpoint, props, fail
         return;
       }
       case 'notify': if (typeof a === 'string') sdk.ui.notify(a); return;
+      case 'revealPluginFile': {
+        if (
+          surface === 'views' &&
+          gesture?.() &&
+          typeof a === 'string' &&
+          a.length > 0 &&
+          a.length < 4096 &&
+          !/[\r\n\0]/.test(a) &&
+          typeof sdk.ui.revealPluginFile === 'function'
+        ) {
+          return sdk.ui.revealPluginFile(a);
+        }
+        return false;
+      }
       case 'navigate':
         if (typeof a === 'string' && a.startsWith(sdk.pluginId+':')) sdk.ui.navigate(a);
         else if (surface === 'slot' && name === 'WorkflowPanel' && sdk.pluginId === 'agistack.workflows' &&

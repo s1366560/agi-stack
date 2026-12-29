@@ -21,5 +21,6 @@ export type FrameBoot = {
   principal: ReturnType<PluginUiSdk['auth']['getPrincipal']>;
   scope: PluginScope;
   commands:string[];
+  canRevealPluginFile?:boolean;
   resources:Awaited<ReturnType<typeof frameResources>>;
 };

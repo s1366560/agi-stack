@@ -577,3 +577,44 @@ test('ci-impact CLI handles dash-prefixed commit messages and labels without par
   assert.equal(parsed.mode, 'full');
   assert.ok(parsed.reasons.some((r) => r.includes('ci:full')));
 });
+
+test('editing apps/opensky-ui or crates/desktop-surface-protocol marks agistack.opensky catalog and --market-programs affected', () => {
+  for (const file of ['apps/opensky-ui/src/main.rs', 'crates/desktop-surface-protocol/src/lib.rs']) {
+    const plan = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: [file] });
+    assert.equal(plan.mode, 'incremental', `Expected incremental mode for ${file}`);
+    assert.equal(plan.run_market_programs, true, `Expected run_market_programs=true for ${file}`);
+    assert.equal(plan.run_signed_catalog, true, `Expected run_signed_catalog=true for ${file}`);
+    assert.equal(plan.run_plugin_host, true, `Expected run_plugin_host=true for ${file}`);
+    assert.ok(
+      plan.reasons.some((r) => r.includes('agistack.opensky')),
+      `Expected agistack.opensky in plan reasons for ${file}, got: ${JSON.stringify(plan.reasons)}`,
+    );
+
+    const cliOut = execFileSync(
+      process.execPath,
+      ['scripts/ci-impact.mjs', `--changed-files=${file}`, '--market-programs'],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    assert.equal(cliOut.trim(), 'build', `Expected --market-programs=build for ${file}`);
+  }
+
+  const openskyUi = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: ['apps/opensky-ui/src/main.rs'] });
+  assert.equal(openskyUi.run_signed_sessions, false);
+  assert.equal(openskyUi.run_signed_automation, false);
+  assert.equal(openskyUi.run_tools_e2e, false);
+
+  const openskyManifest = planCiImpact({
+    repoRoot: REPO_ROOT,
+    changedFiles: ['plugins/agistack.opensky/agistack-plugin.toml'],
+  });
+  assert.equal(openskyManifest.run_market_programs, true);
+  assert.equal(openskyManifest.run_signed_catalog, true);
+
+  const programsUnitTest = planCiImpact({
+    repoRoot: REPO_ROOT,
+    changedFiles: ['scripts/plugin-programs.test.mjs'],
+  });
+  assert.equal(programsUnitTest.run_market_programs, true);
+  assert.equal(programsUnitTest.run_script_tests, true);
+});
+

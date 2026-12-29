@@ -115,6 +115,20 @@ export const PLUGIN_E2E_SUITES = Object.freeze({
   'agistack.workflows': Object.freeze(['catalog', 'sessions', 'automation']),
 });
 
+// Native program crates (MCP sidecars and UI companions) built across 6 platforms
+// by .github/workflows/plugin-programs.yml and assembled by scripts/plugin-programs.mjs.
+export const MARKET_PROGRAM_CRATE_DIRS = Object.freeze([
+  'apps/browser-mcp',
+  'apps/lsp-mcp',
+  'apps/opensky-ui',
+]);
+
+// Extra-Cargo crate -> owning plugin mappings for native UI companions whose crate
+// is packaged into the plugin .agipkg without a direct Cargo.toml edge from backend/.
+export const PLUGIN_COMPANION_CRATES = Object.freeze({
+  'apps/opensky-ui': 'agistack.opensky',
+});
+
 function toPosix(rel) {
   return rel.split(path.sep).join('/');
 }

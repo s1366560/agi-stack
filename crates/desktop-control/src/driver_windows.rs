@@ -1,61 +1,113 @@
-//! Windows native desktop driver (`#[cfg(target_os = "windows")]`).
-//!
-//! Strictly avoids `cmd.exe` and PowerShell interpolation; launches only
-//! fixed-path allowlisted binaries with `env_clear()`. Unwired Win32/UIA
-//! primitives fail closed rather than simulating in-memory state.
+//! Windows native desktop driver (`WGC`/GDI capture with verified
+//! `WDA_EXCLUDEFROMCAPTURE` + virtual-adapter HideFallback, `SendInput` +
+//! `WH_*_LL` physical provenance, out-of-process Job-Object UIA helper,
+//! Win32 Clipboard with marker, and `ShellExecuteExW` `ms-settings:` launcher).
 
-use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, Mutex as StdMutex};
 
+use agistack_desktop_surface_protocol::CaptureExclusionMode;
 use agistack_runtime::DesktopMouseButton;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::clipboard::ClipboardSnapshot;
+#[cfg(not(target_os = "windows"))]
+use crate::driver::CursorPoint;
 use crate::driver::{
-    spawn_allowlisted_app, AppLaunchAllowlist, CapturedFrame, CursorPoint, DesktopControlNode,
+    spawn_allowlisted_app, AppLaunchAllowlist, CapturedFrame, DesktopControlNode,
     DesktopNativeDriver, DisplayInfo, DriverCapabilities, DriverDiagnostics,
     ForegroundWindowIdentity, HardwareActivityCounters, WindowInfo, WindowLockState,
 };
+use crate::hud_exclusion::HudExclusionRegistry;
+use crate::protected_entry::ProtectedEntryState;
 
-struct WindowsState {
-    locked_window_id: Option<String>,
-    held_modifiers: Vec<String>,
-    last_cursor: CursorPoint,
-    allowlist: AppLaunchAllowlist,
-}
+#[path = "driver_windows_capture.rs"]
+pub mod capture;
+#[path = "driver_windows_input.rs"]
+pub mod input;
+#[path = "driver_windows_uia.rs"]
+pub mod uia;
 
-/// Windows native desktop driver behind [`DesktopNativeDriver`].
+#[cfg(test)]
+#[path = "driver_windows_policy_tests.rs"]
+mod policy_tests;
+#[cfg(test)]
+#[path = "driver_windows_tests.rs"]
+mod tests;
+
+#[cfg(target_os = "windows")]
+pub use uia::run_uia_helper_stdio;
+pub use uia::UIA_HELPER_ARG;
+
+/// Production Windows native driver implementing [`DesktopNativeDriver`].
 pub struct WindowsDesktopDriver {
-    state: StdMutex<WindowsState>,
-}
-
-impl Default for WindowsDesktopDriver {
-    fn default() -> Self {
-        Self::new()
-    }
+    locked_window: StdMutex<Option<String>>,
+    allowlist: AppLaunchAllowlist,
+    hud_exclusion: StdMutex<Option<Arc<HudExclusionRegistry>>>,
+    #[cfg(not(target_os = "windows"))]
+    hook_counters: Arc<input::WindowsHookCounters>,
+    #[cfg(target_os = "windows")]
+    native_hooks: StdMutex<Option<input::hooks_native::NativeHookGuard>>,
 }
 
 impl WindowsDesktopDriver {
     pub fn new() -> Self {
         Self {
-            state: StdMutex::new(WindowsState {
-                locked_window_id: None,
-                held_modifiers: Vec::new(),
-                last_cursor: CursorPoint::default(),
-                allowlist: AppLaunchAllowlist::default_platform(),
-            }),
+            locked_window: StdMutex::new(None),
+            allowlist: AppLaunchAllowlist::default_platform(),
+            hud_exclusion: StdMutex::new(None),
+            #[cfg(not(target_os = "windows"))]
+            hook_counters: Arc::new(input::WindowsHookCounters::new()),
+            #[cfg(target_os = "windows")]
+            native_hooks: StdMutex::new(None),
         }
     }
 
-    pub fn with_allowlist(allowlist: AppLaunchAllowlist) -> Self {
-        Self {
-            state: StdMutex::new(WindowsState {
-                locked_window_id: None,
-                held_modifiers: Vec::new(),
-                last_cursor: CursorPoint::default(),
-                allowlist,
-            }),
+    pub fn with_allowlist(mut self, allowlist: AppLaunchAllowlist) -> Self {
+        self.allowlist = allowlist;
+        self
+    }
+
+    /// Returns deduplicated, sorted non-zero companion HUD `HWND` IDs from the
+    /// attached [`HudExclusionRegistry`].
+    pub fn excluded_hud_hwnds(&self) -> Vec<u64> {
+        let guard = self.hud_exclusion.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_deref()
+            .map(capture::build_hud_exclusion_hwnds)
+            .unwrap_or_default()
+    }
+
+    /// Returns the companion-reported [`CaptureExclusionMode`] (or `Unavailable`).
+    pub fn hud_exclusion_mode(&self) -> CaptureExclusionMode {
+        let guard = self.hud_exclusion.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_deref()
+            .map(HudExclusionRegistry::capture_exclusion_mode)
+            .unwrap_or(CaptureExclusionMode::Unavailable)
+    }
+
+    fn current_locked_window(&self) -> Option<String> {
+        self.locked_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn ensure_native_hooks(&self) {
+        let mut guard = self.native_hooks.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            if let Ok(hooks) = input::hooks_native::NativeHookGuard::start() {
+                *guard = Some(hooks);
+            }
         }
+    }
+}
+
+impl Default for WindowsDesktopDriver {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -66,205 +118,294 @@ impl DesktopNativeDriver for WindowsDesktopDriver {
     }
 
     fn driver_kind(&self) -> &'static str {
-        "windows"
+        "windows_wgc_sendinput_uia"
+    }
+
+    fn attach_hud_exclusion(&self, registry: Arc<HudExclusionRegistry>) {
+        *self.hud_exclusion.lock().unwrap_or_else(|e| e.into_inner()) = Some(registry);
+    }
+
+    async fn protected_entry_state(&self) -> ProtectedEntryState {
+        uia::dispatch_protected_entry_state(self.excluded_hud_hwnds()).await
+    }
+
+    async fn open_permission_settings(&self, permission: &str) -> Result<bool, String> {
+        input::dispatch_open_permission_settings(permission).await
     }
 
     async fn mouse_move(&self, x: f64, y: f64) -> Result<(), String> {
-        if !x.is_finite() || !y.is_finite() {
-            return Err("mouse_move coordinates must be finite".into());
-        }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.last_cursor = CursorPoint { x, y };
-        Err("Windows SendInput mouse synthesis requires native UIA helper".into())
+        #[cfg(target_os = "windows")]
+        self.ensure_native_hooks();
+        input::dispatch_mouse_move(x, y).await
     }
 
     async fn mouse_click(
         &self,
-        _x: f64,
-        _y: f64,
-        _button: DesktopMouseButton,
-        _clicks: u8,
-        _modifiers: &[String],
+        x: f64,
+        y: f64,
+        button: DesktopMouseButton,
+        clicks: u8,
+        modifiers: &[String],
     ) -> Result<(), String> {
-        Err("Windows SendInput mouse click requires native UIA helper".into())
+        #[cfg(target_os = "windows")]
+        self.ensure_native_hooks();
+        input::dispatch_mouse_click(Some(x), Some(y), button, clicks, modifiers.to_vec()).await
+    }
+
+    async fn mouse_click_in_place(
+        &self,
+        button: DesktopMouseButton,
+        clicks: u8,
+        modifiers: &[String],
+    ) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        self.ensure_native_hooks();
+        input::dispatch_mouse_click(None, None, button, clicks, modifiers.to_vec()).await
     }
 
     async fn mouse_drag(
         &self,
-        _from_x: f64,
-        _from_y: f64,
-        _to_x: f64,
-        _to_y: f64,
-        _button: DesktopMouseButton,
-        _duration_ms: Option<u64>,
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+        button: DesktopMouseButton,
+        duration_ms: Option<u64>,
     ) -> Result<(), String> {
-        Err("Windows SendInput mouse drag requires native UIA helper".into())
+        #[cfg(target_os = "windows")]
+        self.ensure_native_hooks();
+        input::dispatch_mouse_drag(from_x, from_y, to_x, to_y, button, duration_ms).await
     }
 
-    async fn mouse_scroll(
-        &self,
-        _x: f64,
-        _y: f64,
-        _delta_x: f64,
-        _delta_y: f64,
-    ) -> Result<(), String> {
-        Err("Windows SendInput mouse scroll requires native UIA helper".into())
+    async fn mouse_scroll(&self, x: f64, y: f64, delta_x: f64, delta_y: f64) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        self.ensure_native_hooks();
+        input::dispatch_mouse_scroll(Some(x), Some(y), delta_x, delta_y).await
     }
 
-    async fn type_text(&self, _text: &str) -> Result<(), String> {
-        Err("Windows SendInput keyboard synthesis requires native UIA helper".into())
+    async fn mouse_scroll_in_place(&self, delta_x: f64, delta_y: f64) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        self.ensure_native_hooks();
+        input::dispatch_mouse_scroll(None, None, delta_x, delta_y).await
     }
 
-    async fn key_press(&self, _key: &str, _modifiers: &[String]) -> Result<(), String> {
-        Err("Windows SendInput key press requires native UIA helper".into())
+    async fn type_text(&self, text: &str) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        self.ensure_native_hooks();
+        input::dispatch_type_text(text.to_owned()).await
     }
 
-    async fn key_combo(&self, _keys: &[String]) -> Result<(), String> {
-        Err("Windows SendInput key combo requires native UIA helper".into())
+    async fn key_press(&self, key: &str, modifiers: &[String]) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        self.ensure_native_hooks();
+        input::dispatch_key_press(key.to_owned(), modifiers.to_vec()).await
+    }
+
+    async fn key_combo(&self, keys: &[String]) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        self.ensure_native_hooks();
+        input::dispatch_key_combo(keys.to_vec()).await
     }
 
     async fn release_all_modifiers(&self) -> Result<(), String> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.held_modifiers.clear();
-        Ok(())
+        input::dispatch_release_all_modifiers().await
     }
 
     async fn hardware_activity_counters(&self) -> Result<HardwareActivityCounters, String> {
-        let cursor = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_cursor;
-        Ok(HardwareActivityCounters {
-            mouse_events: 0,
-            key_events: 0,
-            cursor,
-        })
+        #[cfg(target_os = "windows")]
+        {
+            self.ensure_native_hooks();
+            tokio::task::spawn_blocking(input::hooks_native::native_hardware_counters)
+                .await
+                .map_err(|e| format!("Windows hardware counter read failed: {e}"))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(self.hook_counters.snapshot(None, CursorPoint::default()))
+        }
     }
 
     async fn clipboard_read_snapshot(&self) -> Result<ClipboardSnapshot, String> {
-        Err("Windows clipboard read requires native Win32 helper".into())
+        input::dispatch_clipboard_read().await
     }
 
     async fn clipboard_write_with_marker(
         &self,
-        _text: &str,
-        _marker: Option<&str>,
+        text: &str,
+        marker: Option<&str>,
     ) -> Result<(), String> {
-        Err("Windows clipboard write requires native Win32 helper".into())
+        input::dispatch_clipboard_write(text.to_owned(), marker.map(str::to_owned)).await
     }
 
     async fn clipboard_clear(&self) -> Result<(), String> {
-        Err("Windows clipboard clear requires native Win32 helper".into())
+        input::dispatch_clipboard_clear().await
     }
 
     async fn capabilities(&self) -> Result<DriverCapabilities, String> {
+        #[cfg(target_os = "windows")]
+        let capture_available = tokio::task::spawn_blocking(capture::probe_capture_ready)
+            .await
+            .map(|(ready, _)| ready)
+            .unwrap_or(false);
+        #[cfg(not(target_os = "windows"))]
+        let capture_available = false;
+
         Ok(DriverCapabilities {
-            platform: "windows".into(),
-            driver_kind: "windows".into(),
-            input_available: false,
-            accessibility_available: false,
-            capture_available: false,
+            platform: self.platform().into(),
+            driver_kind: self.driver_kind().into(),
+            input_available: cfg!(target_os = "windows"),
+            accessibility_available: cfg!(target_os = "windows"),
+            capture_available,
             window_lock_supported: true,
             app_launcher_supported: true,
         })
     }
 
     async fn list_displays(&self) -> Result<Vec<DisplayInfo>, String> {
-        Ok(Vec::new())
+        capture::dispatch_list_displays().await
     }
 
-    async fn list_windows(&self, _include_minimized: bool) -> Result<Vec<WindowInfo>, String> {
-        Ok(Vec::new())
+    async fn list_windows(&self, include_minimized: bool) -> Result<Vec<WindowInfo>, String> {
+        capture::dispatch_list_windows(self.excluded_hud_hwnds(), include_minimized).await
     }
 
     async fn active_controls(
         &self,
-        _window_id: Option<&str>,
-        _max_depth: Option<u32>,
+        window_id: Option<&str>,
+        max_depth: Option<u32>,
     ) -> Result<Vec<DesktopControlNode>, String> {
-        Ok(Vec::new())
+        let locked = self.current_locked_window();
+        let effective = capture::resolve_windows_capture_window(locked.as_deref(), window_id)?;
+        uia::dispatch_active_controls(effective.as_deref(), max_depth, self.excluded_hud_hwnds())
+            .await
     }
 
     async fn background_controls(
         &self,
-        _window_id: &str,
-        _max_depth: Option<u32>,
+        window_id: &str,
+        max_depth: Option<u32>,
     ) -> Result<Vec<DesktopControlNode>, String> {
-        Ok(Vec::new())
+        let locked = self.current_locked_window();
+        let effective =
+            capture::resolve_windows_capture_window(locked.as_deref(), Some(window_id))?;
+        uia::dispatch_active_controls(effective.as_deref(), max_depth, self.excluded_hud_hwnds())
+            .await
     }
 
     async fn foreground_identity(&self) -> Result<ForegroundWindowIdentity, String> {
-        Err("Windows foreground identity requires native UIA helper".into())
+        capture::dispatch_foreground_identity(self.excluded_hud_hwnds()).await
     }
 
     async fn direct_invoke(
         &self,
-        _control_id: &str,
-        _action: &str,
-        _window_id: Option<&str>,
-        _value: Option<Value>,
+        control_id: &str,
+        action: &str,
+        window_id: Option<&str>,
+        value: Option<Value>,
     ) -> Result<Value, String> {
-        Err("Windows UIA direct invoke requires native UIA helper".into())
+        let locked = self.current_locked_window();
+        let effective = capture::resolve_windows_capture_window(locked.as_deref(), window_id)?;
+        uia::dispatch_direct_invoke(
+            control_id,
+            action,
+            effective.as_deref(),
+            value,
+            self.excluded_hud_hwnds(),
+        )
+        .await
     }
 
     async fn set_window_lock(&self, window_id: Option<&str>) -> Result<WindowLockState, String> {
-        let locked_window_id = window_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.locked_window_id = locked_window_id.clone();
-        Ok(WindowLockState { locked_window_id })
+        let normalized = match window_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let parsed = capture::parse_windows_hwnd(raw)
+                    .ok_or_else(|| format!("invalid Windows HWND '{raw}' for window_lock"))?;
+                Some(capture::format_windows_hwnd(parsed))
+            }
+            None => None,
+        };
+        let mut guard = self.locked_window.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = normalized.clone();
+        Ok(WindowLockState {
+            locked_window_id: normalized,
+        })
     }
 
     async fn window_lock_state(&self) -> Result<WindowLockState, String> {
-        let locked_window_id = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .locked_window_id
-            .clone();
-        Ok(WindowLockState { locked_window_id })
+        Ok(WindowLockState {
+            locked_window_id: self.current_locked_window(),
+        })
     }
 
     async fn capture_frame(
         &self,
-        _display_id: Option<&str>,
-        _window_id: Option<&str>,
-        _max_width: Option<u32>,
-        _format: Option<&str>,
+        display_id: Option<&str>,
+        window_id: Option<&str>,
+        max_width: Option<u32>,
+        format: Option<&str>,
     ) -> Result<CapturedFrame, String> {
-        Err("Windows native capture requires Electron bridge or UIA helper".into())
+        let locked = self.current_locked_window();
+        let effective_window =
+            capture::resolve_windows_capture_window(locked.as_deref(), window_id)?;
+        capture::dispatch_capture_frame(
+            display_id,
+            effective_window,
+            max_width,
+            format,
+            self.excluded_hud_hwnds(),
+            self.hud_exclusion_mode(),
+        )
+        .await
     }
 
     async fn launch_app(&self, app_id: &str, args: &[String]) -> Result<Value, String> {
-        let validated = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.allowlist.validate(app_id, args)?
-        };
+        let validated = self.allowlist.validate(app_id, args)?;
         let pid = spawn_allowlisted_app(&validated)?;
         Ok(json!({
-            "launched": true,
-            "pid": pid,
+            "ok": true,
             "app_id": validated.app_id,
             "executable": validated.executable.to_string_lossy(),
+            "pid": pid,
+            "platform": "windows",
         }))
     }
 
     async fn diagnostics(&self) -> Result<DriverDiagnostics, String> {
-        let (locked_window_id, held_modifiers) = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.locked_window_id.clone(), st.held_modifiers.clone())
-        };
+        let displays = self.list_displays().await.unwrap_or_default();
+        let hud_count = self.excluded_hud_hwnds().len();
+        let hud_mode = self.hud_exclusion_mode();
+        #[cfg(target_os = "windows")]
+        let (capture_ready, wgc_ready) = tokio::task::spawn_blocking(capture::probe_capture_ready)
+            .await
+            .unwrap_or((false, false));
+        #[cfg(not(target_os = "windows"))]
+        let (capture_ready, wgc_ready) = (false, false);
+
         Ok(DriverDiagnostics {
-            platform: "windows".into(),
-            driver_kind: "windows".into(),
-            display_count: 0,
-            locked_window_id,
-            held_modifiers,
-            permissions: json!({}),
-            notes: vec!["Windows native driver (env_clear, zero cmd.exe/PowerShell)".into()],
+            platform: self.platform().into(),
+            driver_kind: self.driver_kind().into(),
+            display_count: displays.len(),
+            locked_window_id: self.current_locked_window(),
+            held_modifiers: Vec::new(),
+            permissions: json!({
+                "capture_ready": capture_ready,
+                "wgc_available": wgc_ready,
+                "input_available": cfg!(target_os = "windows"),
+                "uia_helper_mode": UIA_HELPER_ARG,
+                "hud_exclusion_windows": hud_count,
+                "hud_exclusion_mode": format!("{hud_mode:?}"),
+                "settings_uris": {
+                    "microphone": input::WINDOWS_SETTINGS_MICROPHONE,
+                    "accessibility": input::WINDOWS_SETTINGS_ACCESSIBILITY,
+                    "screen": input::WINDOWS_SETTINGS_SCREEN,
+                    "automation": input::WINDOWS_SETTINGS_AUTOMATION,
+                },
+            }),
+            notes: vec![
+                "WGC + GDI capture with WDA_EXCLUDEFROMCAPTURE verification and virtual-adapter HideFallback".into(),
+                "SendInput (dwExtraInfo 0x44445645) + WH_MOUSE_LL/WH_KEYBOARD_LL physical provenance".into(),
+                "Out-of-process Job-Object UIA helper (--agistack-uia-helper) with ES_PASSWORD/IsPassword filtering".into(),
+            ],
         })
     }
 }

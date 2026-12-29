@@ -219,3 +219,95 @@ async fn hyprland_driver_uses_allowlisted_env_exact_args_and_fails_closed_on_mod
         }
     }
 }
+
+#[tokio::test]
+async fn hyprland_wires_shared_atspi_and_evdev_monitor() {
+    use std::fs::File;
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    use std::time::Instant;
+
+    use crate::linux_evdev::{EV_KEY, EV_REL, KEY_ESC};
+
+    let env = EnvSnapshot {
+        wayland_display: Some("wayland-1".into()),
+        hyprland_instance_signature: Some("hypr-sig-9".into()),
+        xdg_runtime_dir: Some("/run/user/1000".into()),
+        ..EnvSnapshot::default()
+    };
+
+    let mut fds = [0i32; 2];
+    // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    // SAFETY: Configuring O_NONBLOCK on our newly created read fd.
+    assert_eq!(
+        unsafe { libc::fcntl(fds[0], libc::F_SETFL, libc::O_NONBLOCK) },
+        0
+    );
+    // SAFETY: Taking sole ownership of pipe descriptors.
+    let read_file = unsafe { File::from_raw_fd(fds[0]) };
+    let mut write_file = unsafe { File::from_raw_fd(fds[1]) };
+    let evdev = Arc::new(EvdevPhysicalMonitor::start_from_files(vec![read_file]));
+
+    let encode = |ev_type: u16, code: u16, value: i32| {
+        let mut out = Vec::with_capacity(std::mem::size_of::<libc::input_event>());
+        out.extend_from_slice(&(1 as libc::c_long).to_ne_bytes());
+        out.extend_from_slice(&(20 as libc::c_long).to_ne_bytes());
+        out.extend_from_slice(&ev_type.to_ne_bytes());
+        out.extend_from_slice(&code.to_ne_bytes());
+        out.extend_from_slice(&value.to_ne_bytes());
+        out
+    };
+    write_file.write_all(&encode(EV_REL, 0, 7)).unwrap();
+    write_file.write_all(&encode(EV_KEY, KEY_ESC, 1)).unwrap();
+    write_file.flush().unwrap();
+
+    let driver = HyprlandDriver::with_full_backends(
+        env,
+        Arc::new(MockHyprRunner::new()),
+        AppLaunchAllowlist::default_platform(),
+        AtspiClient::with_address("unix:path=/nonexistent/agistack-hypr-atspi"),
+        Arc::clone(&evdev),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let hw = driver.hardware_activity_counters().await.unwrap();
+        if hw.mouse_events >= 1 && hw.key_events >= 1 {
+            assert_eq!(hw.cursor, CursorPoint { x: 320.0, y: 180.0 });
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out awaiting Hyprland evdev counts"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(
+        driver.protected_entry_state().await,
+        ProtectedEntryState::Unavailable
+    );
+    assert!(driver
+        .direct_invoke(
+            "atspi::1.5|/org/a11y/atspi/accessible/1",
+            "press",
+            None,
+            None
+        )
+        .await
+        .is_err());
+    let diag = driver.diagnostics().await.unwrap();
+    assert_eq!(
+        diag.permissions.get("evdev_monitor_active"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        diag.permissions.get("evdev_escape_presses"),
+        Some(&json!(1))
+    );
+
+    drop(driver);
+    drop(evdev);
+    drop(write_file);
+}

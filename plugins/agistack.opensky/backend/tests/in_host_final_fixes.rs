@@ -3,15 +3,15 @@
 mod support;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use agistack_desktop_control::{
     CapturedFrame, ClipboardSnapshot, ConsentTokenRegistry, DesktopControlNode, DesktopControlPort,
     DesktopHardwareArbiter, DesktopNativeDriver, DisplayInfo, DriverCapabilities,
-    DriverDiagnostics, FakeDesktopAction, FakeDesktopDriver, FakeSurfaceBridge,
-    ForegroundWindowIdentity, HardwareActivityCounters, SurfaceBridgeTransport, WindowInfo,
-    WindowLockState,
+    DriverDiagnostics, FakeDesktopAction, FakeDesktopDriver, FakeNativeRecorderBackend,
+    FakeSurfaceBridge, ForegroundWindowIdentity, HardwareActivityCounters, NativeRecorderBackend,
+    SurfaceBridgeTransport, WindowInfo, WindowLockState,
 };
 use agistack_opensky_contracts::{
     OpenskyCommandRequest, OpenskyCommandResponse, OpenskyDisplayDto, OpenskyStatusDto,
@@ -693,21 +693,16 @@ async fn recordings_rejects_unknown_action_and_window_lock_preserves_state_on_re
     let inner = Arc::new(FakeDesktopDriver::new());
     let faulty = Arc::new(FaultyDriver::new(Arc::clone(&inner)));
     let bridge = Arc::new(FakeSurfaceBridge::new());
-    let rec_starts = Arc::new(Mutex::new(0usize));
-    let rec_starts_h = Arc::clone(&rec_starts);
-    bridge.set_handler(Arc::new(move |method, _params, _scope| {
-        if method == "capture.record_start" {
-            *rec_starts_h.lock().unwrap() += 1;
-        }
-        Ok(json!({ "ok": true }))
-    }));
-
-    let port = Arc::new(DesktopControlPort::new(
-        Arc::new(DesktopHardwareArbiter::new()),
-        Arc::new(ConsentTokenRegistry::new()),
-        Arc::clone(&faulty) as Arc<dyn DesktopNativeDriver>,
-        Arc::clone(&bridge) as Arc<dyn SurfaceBridgeTransport>,
-    ));
+    let recorder = Arc::new(FakeNativeRecorderBackend::new());
+    let port = Arc::new(
+        DesktopControlPort::new(
+            Arc::new(DesktopHardwareArbiter::new()),
+            Arc::new(ConsentTokenRegistry::new()),
+            Arc::clone(&faulty) as Arc<dyn DesktopNativeDriver>,
+            Arc::clone(&bridge) as Arc<dyn SurfaceBridgeTransport>,
+        )
+        .with_recorder_backend(Arc::clone(&recorder) as Arc<dyn NativeRecorderBackend>),
+    );
     kernel.attach_desktop_port(port as Arc<dyn ScopedDesktopPort>);
 
     let plugin = OpenskyFactory::new()
@@ -728,11 +723,11 @@ async fn recordings_rejects_unknown_action_and_window_lock_preserves_state_on_re
     )
     .await;
     assert_eq!(typo_resp.status, 400);
-    assert_eq!(
-        *rec_starts.lock().unwrap(),
-        0,
-        "typo action must never start recording"
-    );
+    assert_eq!(recorder.start_count(), 0);
+    assert!(!bridge
+        .recorded_calls()
+        .iter()
+        .any(|c| c.method.starts_with("capture.record_")));
 
     // 2. Lock window cleanly first.
     let lock_resp = call_route(
@@ -743,8 +738,10 @@ async fn recordings_rejects_unknown_action_and_window_lock_preserves_state_on_re
     )
     .await;
     assert_eq!(lock_resp.status, 200);
-    let locked_body: Value = parse_json(&lock_resp);
-    assert_eq!(locked_body["window_locked"], json!(true));
+    assert_eq!(
+        parse_json::<Value>(&lock_resp)["window_locked"],
+        json!(true)
+    );
 
     // 3. Simulate driver failure on release -> HTTP 500 AND window_locked stays true!
     faulty.fail_window_lock.store(true, Ordering::SeqCst);

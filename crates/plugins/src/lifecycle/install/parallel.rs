@@ -423,6 +423,11 @@ impl PluginManager {
         // behind the same synchronous publication as execution admission.
         // Cleanup and subscribers run only after all guards are released.
         let mut staged = Some(change);
+        let companion_dir = manifest
+            .ui
+            .native_companion
+            .is_some()
+            .then(|| package.dir.clone());
         let committed = result.and_then(|()| {
             let mut publication = self.lock_install_publication()?;
             ctx.check_cancelled()?;
@@ -441,6 +446,14 @@ impl PluginManager {
         };
         self.artifact_cache.invalidate_plugin(id);
         self.collect_unselected(id, None);
+        self.notify_companion_after_parallel_publish(
+            id,
+            &manifest,
+            companion_dir.as_deref(),
+            intent.enabled,
+            was_active,
+        )
+        .await;
         let summary = format!(
             "Installed '{}' v{} ({})",
             id,

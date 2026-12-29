@@ -132,7 +132,7 @@ fn build_desktop_system_prompt(
     prompt
 }
 
-fn fail_agent_turn(
+async fn fail_agent_turn(
     state: &OpenskyState,
     principal: &PrincipalContext,
     status: u16,
@@ -147,6 +147,16 @@ fn fail_agent_turn(
         },
     );
     state.broadcast_status_for_tenant(&principal.tenant_id);
+    crate::hud::publish_hud_note(
+        state,
+        principal,
+        "trouble",
+        Some("agent_unavailable"),
+        &msg,
+        false,
+    )
+    .await;
+    crate::hud::publish_hud_state(state, principal).await;
     (status, msg)
 }
 
@@ -181,12 +191,9 @@ pub async fn run_floating_bar_agent_turn(
     // accessibility controls when agent-turn delegation is unauthorized or absent.
     let send_capability = format!("event:request:{TOPIC_AGENT_CMD_SEND}");
     if let Err(err) = host.require_capability(&principal.tenant_id, &send_capability) {
-        return Err(fail_agent_turn(
-            state,
-            principal,
-            403,
-            format!("permission_denied: {err}"),
-        ));
+        return Err(
+            fail_agent_turn(state, principal, 403, format!("permission_denied: {err}")).await,
+        );
     }
     if host
         .providers_for_capability("capability:agent-runtime")
@@ -197,7 +204,8 @@ pub async fn run_floating_bar_agent_turn(
             principal,
             503,
             "agent_runtime_unavailable: no active agent-runtime provider".into(),
-        ));
+        )
+        .await);
     }
 
     let session_id = resolve_desktop_session_id(state, principal, req.session_id.as_deref());
@@ -251,6 +259,7 @@ pub async fn run_floating_bar_agent_turn(
 
     state.set_activity(true, "acting");
     state.broadcast_status_for_tenant(&principal.tenant_id);
+    crate::hud::publish_hud_state(state, principal).await;
     let _turn_scope_guard = state.enter_session_turn_scope(
         &principal.tenant_id,
         &session_id,
@@ -294,6 +303,11 @@ pub async fn run_floating_bar_agent_turn(
                 },
             );
             state.broadcast_status_for_tenant(&principal.tenant_id);
+            if !final_text.trim().is_empty() {
+                crate::hud::publish_hud_note(state, principal, "reply", None, &final_text, false)
+                    .await;
+            }
+            crate::hud::publish_hud_state(state, principal).await;
             Ok(OpenskyCommandResponse {
                 command_id,
                 handled_locally: false,
@@ -309,7 +323,7 @@ pub async fn run_floating_bar_agent_turn(
                 RuntimeError::PermissionDenied { .. } => (403, format!("permission_denied: {err}")),
                 other => (503, format!("agent_runtime_unavailable: {other}")),
             };
-            Err(fail_agent_turn(state, principal, status, msg))
+            Err(fail_agent_turn(state, principal, status, msg).await)
         }
     }
 }

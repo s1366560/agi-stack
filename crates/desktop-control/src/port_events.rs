@@ -17,12 +17,17 @@ use crate::port::DesktopControlPort;
 pub const TOPIC_DESKTOP_SURFACE_HOTKEY: &str = "desktop.surface.hotkey";
 /// Generic Host EventBus topic emitted when Electron fires `surface.tray_ask`.
 pub const TOPIC_DESKTOP_SURFACE_TRAY_ASK: &str = "desktop.surface.tray_ask";
+/// Generic Host EventBus topic emitted when a surface companion fires `surface.voice_control`.
+pub const TOPIC_DESKTOP_SURFACE_VOICE_CONTROL: &str = "desktop.surface.voice_control";
+/// Generic Host EventBus topic emitted when a surface companion fires `surface.prompt_submitted`.
+pub const TOPIC_DESKTOP_SURFACE_PROMPT_SUBMITTED: &str = "desktop.surface.prompt_submitted";
 /// Generic Host EventBus topic emitted when Electron fires `epoch.bump`.
 pub const TOPIC_DESKTOP_EPOCH_BUMPED: &str = "desktop.epoch.bumped";
 
 impl DesktopControlPort {
     /// Attaches a generic background forwarder translating inbound Surface Bridge
-    /// notifications (`surface.hotkey_triggered`, `surface.tray_ask`, `epoch.bump`)
+    /// notifications (`surface.hotkey_triggered`, `surface.tray_ask`,
+    /// `surface.voice_control`, `surface.prompt_submitted`, `epoch.bump`)
     /// onto canonical Host EventBus system topics.
     ///
     /// Replaces and aborts any previously attached bridge task. Automatically
@@ -56,6 +61,54 @@ impl DesktopControlPort {
                                     "timestamp_ms": notif.params.get("timestamp_ms").cloned().unwrap_or(Value::Null),
                                 }),
                             )),
+                            "surface.voice_control" => notif
+                                .params
+                                .get("action")
+                                .and_then(Value::as_str)
+                                .filter(|action| {
+                                    matches!(
+                                        *action,
+                                        "start"
+                                            | "stop"
+                                            | "toggle"
+                                            | "interrupt"
+                                            | "mute"
+                                            | "unmute"
+                                    )
+                                })
+                                .map(|action| {
+                                    (
+                                        TOPIC_DESKTOP_SURFACE_VOICE_CONTROL,
+                                        json!({
+                                            "plugin_id": notif.params.get("plugin_id").cloned().unwrap_or(Value::Null),
+                                            "generation": notif.params.get("generation").cloned().unwrap_or(Value::Null),
+                                            "action": action,
+                                            "timestamp_ms": notif.params.get("timestamp_ms").cloned().unwrap_or(Value::Null),
+                                        }),
+                                    )
+                                }),
+                            "surface.prompt_submitted" => notif
+                                .params
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .filter(|text| !text.trim().is_empty())
+                                .map(|text| {
+                                    let reset_session = notif
+                                        .params
+                                        .get("reset_session")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    (
+                                        TOPIC_DESKTOP_SURFACE_PROMPT_SUBMITTED,
+                                        json!({
+                                            "plugin_id": notif.params.get("plugin_id").cloned().unwrap_or(Value::Null),
+                                            "generation": notif.params.get("generation").cloned().unwrap_or(Value::Null),
+                                            "text": text,
+                                            "reset_session": reset_session,
+                                            "timestamp_ms": notif.params.get("timestamp_ms").cloned().unwrap_or(Value::Null),
+                                        }),
+                                    )
+                                }),
                             "epoch.bump" => {
                                 let epoch = arbiter.current_epoch();
                                 Some((

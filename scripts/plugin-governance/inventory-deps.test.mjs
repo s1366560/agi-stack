@@ -762,3 +762,4 @@ test('resolvePluginGraph evaluates build-dependency and proc-macro descendants i
   assert.notEqual(node3.contentDigest, node2.contentDigest);
   assert.notEqual(node3.inputDigest, node2.inputDigest);
 });
+

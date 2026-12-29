@@ -37,6 +37,12 @@ pub(super) fn source_with_contracts(
     if data.get("artifact_hashes").is_some() || data.get("sdk_api_version").is_some() {
         return Err("the packager owns artifact_hashes and sdk_api_version".into());
     }
+    if data
+        .pointer("/ui/native_companion/program_variants")
+        .is_some()
+    {
+        return Err("the packager owns ui.native_companion.program_variants".into());
+    }
     VALIDATOR
         .as_ref()
         .map_err(Clone::clone)?
@@ -49,6 +55,7 @@ pub(super) fn source_with_contracts(
         })?;
     let contracts = agistack_runtime::CompatibilityContracts::from_manifest_value(&data)?;
     let manifest = agistack_plugins::parse_manifest_value(data)?.into_wasm_module();
+    manifest.validate_source()?;
     if !manifest.supports_portable_runtime() {
         return Err("standalone builds require a Schema 2.1+ source manifest".into());
     }
@@ -163,6 +170,9 @@ fn permissions(m: &PluginManifestV2, strict: bool) -> Result<(), String> {
     if !m.runtime.mcp_servers.is_empty() {
         needed.insert("event:request:mcp.server.connect".into());
         needed.insert("event:request:mcp.server.disconnect".into());
+    }
+    if m.ui.native_companion.is_some() {
+        needed.insert("desktop:surface".into());
     }
     for (name, dir) in [
         ("skills", &m.assets.skills_dir),

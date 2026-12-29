@@ -162,24 +162,31 @@ pub fn extract_version_contracts_from_manifest(
 
     let mut program_targets = BTreeSet::new();
     let mut no_common_program_target = false;
+    let mut intersection: Option<BTreeSet<String>> = None;
+    let mut intersect_keys = |keys: BTreeSet<String>| {
+        intersection = Some(match intersection.take() {
+            Some(prev) => prev.intersection(&keys).cloned().collect(),
+            None => keys,
+        });
+    };
     if manifest.runtime.kind == PluginRuntimeKind::Mcp && manifest.runtime.parallel {
-        let mut intersection: Option<BTreeSet<String>> = None;
         for server in &manifest.runtime.mcp_servers {
             let Some(variants) = server.get("program_variants").and_then(|v| v.as_object()) else {
                 continue;
             };
-            let keys: BTreeSet<String> = variants.keys().cloned().collect();
-            intersection = Some(match intersection {
-                Some(prev) => prev.intersection(&keys).cloned().collect(),
-                None => keys,
-            });
+            intersect_keys(variants.keys().cloned().collect());
         }
-        if let Some(targets) = intersection {
-            if targets.is_empty() {
-                no_common_program_target = true;
-            } else {
-                program_targets = targets;
-            }
+    }
+    if let Some(companion) = &manifest.ui.native_companion {
+        if !companion.program_variants.is_empty() {
+            intersect_keys(companion.program_variants.keys().cloned().collect());
+        }
+    }
+    if let Some(targets) = intersection {
+        if targets.is_empty() {
+            no_common_program_target = true;
+        } else {
+            program_targets = targets;
         }
     }
 

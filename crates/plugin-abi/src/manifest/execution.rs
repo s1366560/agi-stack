@@ -132,6 +132,7 @@ impl PluginManifestV2 {
             || self.assets.patch_file.is_some()
             || self.settings != PluginSettingsSpec::default()
             || self.ui.settings_view.is_some()
+            || self.ui.native_companion.is_some()
             || self.ui.commands.iter().any(|cmd| cmd.event_topic.is_some())
             || self.provides.iter().any(|p| !p.starts_with("capability:"))
         {
