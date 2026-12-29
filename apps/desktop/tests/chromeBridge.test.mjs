@@ -3,11 +3,56 @@ import { EventEmitter, once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
+import { availableParallelism, loadavg } from 'node:os';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const require = createRequire(import.meta.url);
 const { browserExecutable, createChromeBridge } = require('../dist/chromeBridge.js');
+
+function observeChromeLaunch(t, chromium = require('playwright-core').chromium) {
+  const launch = chromium.launch.bind(chromium);
+  t.mock.method(chromium, 'launch', async options => {
+    const start = performance.now();
+    let details = '';
+    try {
+      return await launch(options);
+    } catch (error) {
+      // Playwright logs include command lines and profile paths. Only report known markers.
+      const log = String(error?.message);
+      details = ` launched=${log.includes('<launched>')} exited=${log.includes('<process did exit')}`
+        + ` fontCacheError=${log.includes('Fontconfig error: No writable cache directories')}`;
+      throw error;
+    } finally {
+      t.diagnostic(`Chrome launch ${Math.round(performance.now() - start)}ms/${options.timeout}ms`
+        + ` cpus=${availableParallelism()} load1m=${loadavg()[0].toFixed(2)}`
+        + ` availableMiB=${Math.floor(process.availableMemory() / 1048576)}${details}`);
+    }
+  });
+}
+
+async function serve(t, handler) {
+  const server = createServer(handler).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => {
+    server.close(resolve);
+    server.closeAllConnections();
+  }));
+  await once(server, 'listening');
+  return server;
+}
+
+test('launch diagnostics preserve the failure without copying Chrome logs or retrying', async t => {
+  const failure = new Error('<launched> pid=123 --user-data-dir=private-path\nFontconfig error: No writable cache directories');
+  const launch = t.mock.fn(async () => { throw failure; });
+  const chromium = { launch };
+  const diagnostic = t.mock.method(t, 'diagnostic', () => {});
+  observeChromeLaunch(t, chromium);
+  await assert.rejects(chromium.launch({ timeout: 15_000 }), error => error === failure);
+  assert.equal(launch.mock.callCount(), 1);
+  const [line] = diagnostic.mock.calls[0].arguments;
+  assert.match(line, /launched=true exited=false fontCacheError=true/);
+  assert.doesNotMatch(line, /private-path|pid=|--user-data-dir/);
+});
 
 test('the bridge rejects privileged targets before launching Chrome', async t => {
   const bridge = createChromeBridge(() => {});
@@ -53,18 +98,17 @@ test('a private Chrome page supports the signed browser tool protocol', { timeou
   t.after(() => bridge.close());
 
   if (!browserExecutable()) return t.skip('Google Chrome is not installed on this runner');
+  observeChromeLaunch(t);
   const { tabs } = await bridge.request('getTabs', {});
   assert.equal(tabs.length, 1);
   assert.equal(tabs[0].url, 'about:blank');
   assert.equal(tabs[0].active, true);
   const { tabId } = tabs[0];
 
-  const server = createServer((_req, res) => {
+  const server = await serve(t, (_req, res) => {
     res.setHeader('content-type', 'text/html');
     res.end('<title>Bridge probe</title><label>Sample<input></label><button onclick="document.title = document.querySelector(\'input\').value">Save</button>');
-  }).listen(0, '127.0.0.1');
-  t.after(() => server.close());
-  await once(server, 'listening');
+  });
   const url = 'http://127.0.0.1:' + server.address().port + '/';
   const cdp = async (method, params = {}) =>
     (await bridge.request('executeCdp', { tabId, method, params })).result;
@@ -130,9 +174,8 @@ test('a private Chrome page supports the signed browser tool protocol', { timeou
 
 test('back and forward navigate only to entries in the current Chrome tab', { timeout: 45_000 }, async t => {
   if (!browserExecutable()) return t.skip('Google Chrome is not installed on this runner');
-  const server = createServer((req, res) => res.end('<title>' + req.url + '</title>')).listen(0, '127.0.0.1');
-  t.after(() => server.close());
-  await once(server, 'listening');
+  observeChromeLaunch(t);
+  const server = await serve(t, (req, res) => res.end('<title>' + req.url + '</title>'));
   const origin = 'http://127.0.0.1:' + server.address().port;
   const events = new EventEmitter();
   const bridge = createChromeBridge((method, params) => {
@@ -160,12 +203,11 @@ test('back and forward navigate only to entries in the current Chrome tab', { ti
 
 test('closing a bridge interrupts work and a new connection sees a fresh context', { timeout: 45_000 }, async t => {
   if (!browserExecutable()) return t.skip('Google Chrome is not installed on this runner');
-  const server = createServer((req, res) => {
+  observeChromeLaunch(t);
+  const server = await serve(t, (req, res) => {
     if (req.url === '/wait') server.emit('requestStarted');
     else res.end('<title>Context isolation</title>');
-  }).listen(0, '127.0.0.1');
-  t.after(() => { server.closeAllConnections(); server.close(); });
-  await once(server, 'listening');
+  });
   const url = 'http://127.0.0.1:' + server.address().port;
   for (const first of [true, false]) {
     const bridge = createChromeBridge(() => {});

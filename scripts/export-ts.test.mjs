@@ -134,6 +134,7 @@ test('scoped export-ts expands shared output directories, checks only selected d
   assert.deepEqual(parseExportArgs(['--check', '--packages', 'agistack-api,agistack-cua-contracts']), {
     check: true,
     packages: ['agistack-api', 'agistack-cua-contracts'],
+    cargoArtifacts: null,
   });
 
   const projects = [
@@ -192,6 +193,16 @@ test('scoped export-ts expands shared output directories, checks only selected d
   assert.deepEqual([...apiScope.dirs], ['packages/plugin-contracts/src/generated']);
 });
 
+test('only full export checks can consume a workspace Cargo build from the same job', () => {
+  const reuse = ['--cargo-artifacts', 'workspace-tests.jsonl'];
+  assert.deepEqual(parseExportArgs(['--check', ...reuse]), {
+    check: true, packages: null, cargoArtifacts: 'workspace-tests.jsonl',
+  });
+  assert.throws(() => parseExportArgs(reuse), /requires --check/);
+  assert.throws(() => parseExportArgs(['--check', '--cargo-artifacts']), /Expected/);
+  assert.throws(() => parseExportArgs(['--check', '--packages=foo', ...reuse]), /--packages/);
+});
+
 test('parseCompiledTestBinaries maps lib test executables strictly and fails closed on missing crates', (t) => {
   const project = temp(t);
   write(project, 'crates/a/Cargo.toml', '[package]\nname="crate-a"\nversion="0.1.0"\n');
@@ -237,6 +248,10 @@ test('parseCompiledTestBinaries maps lib test executables strictly and fails clo
   const binaries = parseCompiledTestBinaries(stdout, project, projects);
   assert.equal(binaries.get('crate-a'), '/tmp/crate_a-abc');
   assert.equal(binaries.get('crate-b'), '/tmp/crate_b-def');
+  assert.throws(
+    () => parseCompiledTestBinaries(stdout + '\n' + stdout.replace('crate_b-def', 'crate_b-different'), project, projects),
+    /Ambiguous compiled lib test binary.*crate-b/,
+  );
 
   assert.throws(
     () => parseCompiledTestBinaries(stdout.split('\n').slice(0, 4).join('\n'), project, projects),

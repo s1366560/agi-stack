@@ -34,6 +34,20 @@ test('pairs the latest market run and CI attempt, summing parallel jobs but meas
   assert.equal(output.ciOnly.count, 1);
 });
 
+test('first-attempt comparison excludes retries in either workflow without falling back to an older push', () => {
+  const output = report({ 'first-attempt': true, limit: 1 }, path => {
+    if (path.includes('ci.yml')) return runs([
+      { ...run(4), run_attempt: 2 }, { ...run(3), pull_requests: [{ number: 4 }] }, run(2), run(1),
+    ]);
+    if (path.includes('head_sha=2')) return runs([{ ...run(5), run_attempt: 2 }]);
+    if (path.includes('head_sha=1')) return runs([]);
+    if (path.includes('/1/attempts/1/jobs')) return jobs(job(0, 1));
+    assert.fail(path);
+  });
+  assert.deepEqual(output.samples.map(s => s.pr), [1]);
+  assert.deepEqual(output.excluded, { ci: { rerun: 1 }, market: { rerun: 1 } });
+});
+
 test('filters by CI creation, discards stale heads and excludes pending or failed workflows', () => {
   const output = report({ since: time(1), until: time(5), limit: '1' }, path => {
     if (path.includes('ci.yml')) {
@@ -101,6 +115,28 @@ test('reports start delay and cache matches without downloading logs', () => {
   assert.equal(output.samples[0].ciStartDelaySeconds, 60);
   assert.deepEqual(output.samples[0].jobs.map(j => [j.name, j.seconds, j.cargoCacheHit]), [
     ['Warm', 120, true], ['Cold', 120, false], ['Gate', 60, null],
+  ]);
+});
+
+test('reports Rust step times when present without attributing skipped stages to scoped runs', () => {
+  const output = report({}, path => {
+    if (path.includes('ci.yml')) return runs([run(2), run(1)]);
+    if (path.includes('head_sha=')) return runs([]);
+    if (path.includes('/2/attempts/')) return jobs({ ...job(0, 12), steps: [
+      { name: 'Compile workspace test binaries', ...job(1, 7) },
+      { name: 'Verify repeatable TypeScript exports', conclusion: 'skipped' },
+      { name: 'Verify repeatable TypeScript exports from workspace binaries', ...job(7, 8) },
+      { name: 'Run Rust tests with nextest', ...job(8, 11) },
+      { name: 'Run Rust documentation tests', ...job(11, 12) },
+    ] });
+    return jobs({ ...job(0, 6), steps: [
+      { name: 'Compile workspace test binaries', conclusion: 'skipped' },
+      { name: 'Run Rust tests with nextest', ...job(1, 6) },
+    ] });
+  });
+  assert.deepEqual(output.samples.map(s => s.rustTiming), [
+    { compileSeconds: 360, reusedExportSeconds: 60, nextestSeconds: 180, docSeconds: 60 },
+    { nextestSeconds: 300 },
   ]);
 });
 

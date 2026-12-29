@@ -1,5 +1,5 @@
 // Assemble native CI outputs before the host CLI chunks, hashes and signs them.
-import { copyFileSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
+import { copyFileSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -18,6 +18,49 @@ export const PROGRAM_SPECS = Object.freeze([
 const targets = ['linux', 'macos', 'windows'].flatMap((system) =>
   ['x86_64', 'aarch64'].map((arch) => `${system}-${arch}`),
 );
+
+const pluginId = ({ plugin }) => `agistack.${plugin}`;
+const nativeIds = new Set(PROGRAM_SPECS.map(pluginId));
+
+function programsFor(ids) {
+  if (!Array.isArray(ids) || ids.some(id => !nativeIds.has(id)) || new Set(ids).size !== ids.length) {
+    throw new Error('Expected an array of unique native plugin IDs');
+  }
+  // Derive package names and build order only from the checked-in specs.
+  return PROGRAM_SPECS.filter(spec => ids.includes(pluginId(spec)));
+}
+
+function programsForDispatch(dispatch) {
+  const targets = dispatch?.publish_targets;
+  if (dispatch?.status !== 'READY' || !Array.isArray(dispatch.blockers) || dispatch.blockers.length
+      || !Array.isArray(targets) || targets.some(t => !t?.plugin_id || typeof t.plugin_id !== 'string'
+        || t.is_mcp !== nativeIds.has(t.plugin_id))) {
+    throw new Error('Invalid native publish targets');
+  }
+  const programs = programsFor(targets.filter(t => t.is_mcp).map(t => t.plugin_id));
+  if (dispatch.needs_mcp_build !== (programs.length > 0)) {
+    throw new Error('Inconsistent native build flag');
+  }
+  return programs;
+}
+
+function selectPrograms(option, value) {
+  if (!option) return PROGRAM_SPECS;
+  if (option === '--plugin-dir') {
+    const requested = realpathSync(value);
+    return PROGRAM_SPECS.filter(spec => requested === realpathSync(join('plugins', pluginId(spec))));
+  }
+  // The workflow supplies a dispatch file only after signed verification succeeds.
+  // Any unrecognized ID or incomplete selection must build the entire known set.
+  try {
+    if (option === '--dispatch') return programsForDispatch(JSON.parse(readFileSync(value, 'utf8')));
+    if (option === '--plugins') return programsFor(JSON.parse(value));
+  } catch {
+    console.warn('Invalid native program selection. Building all native programs.');
+    return PROGRAM_SPECS;
+  }
+  throw new Error('Unknown native program selector');
+}
 
 export function checkSizes(sizes) {
   if (!Array.isArray(sizes) || sizes.length === 0) {
@@ -95,5 +138,20 @@ export function assemblePrograms(downloads, plugins, specs = PROGRAM_SPECS) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  assemblePrograms(process.argv[2], 'plugins');
+  const [command, option, value, ...extra] = process.argv.slice(2);
+  if (!command || extra.length || (option !== undefined && !value)) {
+    throw new Error('Expected <downloads> [--plugins <json>] or --select [--plugins <json> | --dispatch <file> | --plugin-dir <dir>]');
+  }
+  if (command === '--select') {
+    const specs = selectPrograms(option, value);
+    const source = specs.length ? 'build' : option === '--dispatch' ? 'published' : 'skip';
+    console.log(`source=${source}`);
+    console.log(`native_ids=${JSON.stringify(specs.map(pluginId))}`);
+    console.log(`programs=${specs.map(s => s.program).join(' ')}`);
+  } else {
+    if (option !== undefined && option !== '--plugins') throw new Error('Expected --plugins <json>');
+    const specs = option ? programsFor(JSON.parse(value)) : PROGRAM_SPECS;
+    if (!specs.length) throw new Error('No native plugins selected for assembly');
+    assemblePrograms(command, 'plugins', specs);
+  }
 }

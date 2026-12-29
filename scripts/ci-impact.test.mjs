@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -382,6 +382,13 @@ test('resolveChangedFiles captures renames (both paths), deletions, and non-ASCI
   git(root, ['add', '-A']);
   git(root, ['commit', '-m', 'pr changes']);
   git(root, ['checkout', 'main']);
+  writeFile(root, 'docs/main-only.md', 'main branch');
+  git(root, ['add', '-A']);
+  git(root, ['commit', '-m', 'main changes']);
+  // A push compares the exact endpoint trees, including paths lost after a force-push.
+  const push = resolveChangedFiles(root, { baseRef: 'main', headRef: 'pr-branch', direct: true });
+  assert.equal(push.statuses.get('docs/main-only.md'), 'D');
+  assert.ok(!resolveChangedFiles(root, { baseRef: 'main', headRef: 'pr-branch' }).files.includes('docs/main-only.md'));
   git(root, ['merge', '--no-ff', 'pr-branch', '-m', 'Merge PR']);
 
   const merged = resolveChangedFiles(root, { prMerge: true });
@@ -390,6 +397,86 @@ test('resolveChangedFiles captures renames (both paths), deletions, and non-ASCI
   assert.ok(merged.files.includes('crates/renamed.rs'));
   assert.ok(merged.files.includes('crates/remove.rs'));
   assert.ok(merged.files.includes('docs/中文 笔记.md'));
+  assert.equal(merged.statuses.get('crates/old.rs'), 'R');
+  assert.equal(merged.statuses.get('crates/renamed.rs'), 'R');
+  assert.equal(merged.statuses.get('crates/remove.rs'), 'D');
+  assert.equal(merged.statuses.get('docs/中文 笔记.md'), 'A');
+});
+
+function changeset(id, overrides = {}) {
+  return JSON.stringify({
+    schema_version: 1, id, summary: 'Adjust the timeline',
+    changes: [{ plugin_id: 'agistack.agent-runtime', bump: 'patch', ...overrides }],
+  });
+}
+
+test('PR merge with a new changeset preserves UI and signed checks without scheduling unrelated builds', (t) => {
+  const root = makeTempRepo(t);
+  git(root, ['init', '--initial-branch=main']);
+  git(root, ['config', 'user.email', 'test@agistack.test']);
+  git(root, ['config', 'user.name', 'Test']);
+  writeFile(root, 'Cargo.toml', '[workspace]\nmembers = []\n');
+  git(root, ['add', '-A']);
+  git(root, ['commit', '-m', 'base']);
+  git(root, ['checkout', '-b', 'timeline']);
+  writeFile(root, '.changesets/wrap.json', changeset('wrap'));
+  writeFile(root, 'plugins/agistack.agent-runtime/ui/src/styles/timeline.css', '.title {}');
+  writeFile(root, 'plugins/agistack.agent-runtime/ui/src/timeline/DisclosureTitleLayout.test.tsx', '');
+  git(root, ['add', '-A']);
+  git(root, ['commit', '-m', 'wrap titles']);
+  git(root, ['checkout', 'main']);
+  git(root, ['merge', '--no-ff', 'timeline', '-m', 'Merge PR']);
+  const cli = (...args) => execFileSync(process.execPath,
+    [path.join(REPO_ROOT, 'scripts/ci-impact.mjs'), '--event=pull_request', ...args],
+    { cwd: root, encoding: 'utf8' }).trim();
+  const plan = JSON.parse(cli());
+  assert.equal(plan.mode, 'incremental');
+  assert.equal(plan.changed_files_count, 3);
+  for (const key of ['frontend', 'plugin_host', 'signed_catalog', 'signed_sessions', 'signed_automation', 'tools_e2e']) {
+    assert.equal(plan['run_' + key], true, key);
+  }
+  for (const key of ['rust', 'rust_lint_wasm', 'bench', 'tools_rust', 'market_programs']) {
+    assert.equal(plan['run_' + key], false, key);
+  }
+  assert.equal(cli('--pr-merge', '--market-programs'), 'skip');
+  assert.equal(cli('--pr-merge', '--market-programs', '--labels=ci:full'), 'build');
+  assert.equal(JSON.parse(cli('--base=HEAD^1')).mode, 'incremental');
+  writeFile(root, '.changesets/wrap.json', changeset('wrap', { bump: 'minor' }));
+  git(root, ['commit', '-am', 'modify declaration']);
+  assert.equal(JSON.parse(cli('--base=HEAD^1')).mode, 'full');
+});
+
+test('changeset optimization requires a validated ordinary addition and keeps all other triggers', (t) => {
+  const root = makeTempRepo(t);
+  writeFile(root, 'Cargo.toml', '[workspace]\nmembers = []\n');
+  const file = '.changesets/wrap.json';
+  const plan = (extra = [], options = {}) => planCiImpact({
+    repoRoot: root, changedFiles: [file, ...extra], statuses: new Map([[file, 'A']]), ...options,
+  });
+  writeFile(root, file, changeset('wrap'));
+  assert.equal(plan().mode, 'incremental');
+  for (const plugin of ['browser', 'lsp']) {
+    assert.equal(plan(['plugins/agistack.' + plugin + '/ui/index.ts']).run_market_programs, true);
+  }
+  for (const status of [undefined, 'M', 'R', 'D', 'T']) {
+    assert.equal(plan([], { statuses: new Map([[file, status]]) }).mode, 'full');
+  }
+  for (const other of ['Cargo.lock', 'market/release-plan.json', 'market/release-state.json',
+    '.changesets/deleted.json', 'unknown/foo', '.changesets/nested/intent.json']) {
+    assert.equal(plan([other]).mode, 'full', other);
+  }
+  assert.equal(plan([], { commitMessage: '[ci full]' }).mode, 'full');
+  assert.equal(plan([], { eventName: 'push' }).mode, 'full');
+  for (const raw of ['{', '{}', changeset('wrap', { initial: true }), changeset('wrap', { bump: 'typo' }),
+    changeset('wrap', { plugin_id: 'agistack.unknown' }), changeset('different-id')]) {
+    writeFile(root, file, raw);
+    assert.equal(plan().mode, 'full', raw);
+  }
+  rmSync(path.join(root, file));
+  assert.equal(plan().mode, 'full');
+  writeFile(root, 'other.json', changeset('wrap'));
+  symlinkSync('../other.json', path.join(root, file));
+  assert.equal(plan().mode, 'full');
 });
 
 test('buildWasmCommands emits minimal targeted commands for incremental plans and full commands for full plans', () => {

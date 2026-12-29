@@ -32,6 +32,7 @@ import {
   validateReleaseStateIntegrity,
 } from './release-state.mjs';
 import { applyReleasePlanTransaction } from './tx-sync.mjs';
+import { planPluginBuild } from '../ci-plugin-plan.mjs';
 import { buildReleasePlan } from './version-planner.mjs';
 
 const REPO_ROOT = path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
@@ -310,6 +311,17 @@ test('Stage 4B S2: plan/state separation, 3 normal resume states (A/B/C), signed
   assert.equal(plan.summary.publish, 2);
   const tx = applyReleasePlanTransaction({ repoRoot: fx.root, plan, inventory, dryRun: false });
   assert.ok(tx.planned_writes.includes('market/release-plan.json'));
+  // Only the main push defers validated publish targets to the signed market workflow.
+  const changedFiles = [...tx.planned_writes, 'plugins/agistack.agent-runtime/README.md'];
+  const preview = planPluginBuild({ repoRoot: fx.root, changedFiles });
+  assert.deepEqual(preview.native_ids, ['agistack.lsp']);
+  assert.ok(preview.plugin_ids.includes('agistack.bot'));
+  const merged = planPluginBuild({ repoRoot: fx.root, changedFiles, eventName: 'push' });
+  assert.deepEqual(merged.plugin_ids, ['agistack.agent-runtime']);
+  assert.equal(merged.run_native, false);
+  const largePush = [...changedFiles, ...Array.from({ length: 300 }, (_, i) => 'docs/' + i + '.md')];
+  assert.deepEqual(planPluginBuild({ repoRoot: fx.root, changedFiles: largePush, eventName: 'push' }).plugin_ids,
+    preview.plugin_ids);
   // Plan/state separation: release-state.json MUST NOT be pre-mutated before publication
   assert.equal(tx.planned_writes.includes('market/release-state.json'), false);
   const untouchedState = JSON.parse(readFileSync(path.join(fx.root, 'market/release-state.json'), 'utf8'));
@@ -717,10 +729,14 @@ test('Stage 4B S5: real repo bootstrap release-state, signed trust-chain alignme
 
   // plugin-programs.yml: delegates REUSE selection directly to signed cli.mjs publish-dispatch --require-v2-sig (1:1 trust-chain alignment)
   const programsWf = readFileSync(path.join(REPO_ROOT, '.github/workflows/plugin-programs.yml'), 'utf8');
-  assert.match(programsWf, /if:\s*\$\{\{\s*inputs\.changed_only \|\| inputs\.reuse_published\s*\}\}/);
+  assert.doesNotMatch(programsWf, /changed_only/);
+  assert.match(programsWf, /REUSE: \$\{\{ inputs\.reuse_published \}\}/);
+  assert.match(programsWf, /NATIVE_IDS: \$\{\{ inputs\.native_ids \}\}/);
+  assert.match(programsWf, /value: \$\{\{ jobs\.select\.outputs\.native_ids \}\}/);
   assert.match(programsWf, /v2\/index\.json\.sig/);
   assert.match(programsWf, /node scripts\/plugin-governance\/cli\.mjs publish-dispatch/);
-  assert.match(programsWf, /--require-v2-sig/);
+  assert.match(programsWf, /--require-v2-sig[\s\S]*--github-releases "\$GH_RELEASES"[\s\S]*--out "\$DISPATCH"; then\s+args=\(--dispatch "\$DISPATCH"\)/);
+  assert.match(programsWf, /node scripts\/plugin-programs\.mjs --select "\${args\[@\]}" >> "\$GITHUB_OUTPUT"/);
 
   // plugin-release.yml, ci.yml, AGENTS.md, integrity, and Client-First (#276 activation:on_tool still blocked)
   const releaseWf = readFileSync(path.join(REPO_ROOT, '.github/workflows/plugin-release.yml'), 'utf8');

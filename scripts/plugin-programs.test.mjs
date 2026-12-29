@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -21,6 +22,18 @@ const TARGETS = [
   'windows-x86_64',
   'windows-aarch64',
 ];
+const CLI = join(import.meta.dirname, 'plugin-programs.mjs');
+const NATIVE_IDS = ['agistack.browser', 'agistack.lsp', 'agistack.opensky'];
+
+function runCli(root, ...args) {
+  return execFileSync(process.execPath, [CLI, ...args], { cwd: root, encoding: 'utf8', stdio: 'pipe' });
+}
+
+function select(root, ...args) {
+  const output = runCli(root, '--select', ...args).trimEnd();
+  const fields = Object.fromEntries(output.split('\n').map(line => line.split('=')));
+  return { source: fields.source, ids: JSON.parse(fields.native_ids), programs: fields.programs };
+}
 
 function stubBinary(target, byteLength = 128) {
   const [os, arch] = target.split('-');
@@ -62,6 +75,72 @@ function makeFixture(t) {
   }
   return { root, downloads, plugins };
 }
+
+test('select emits a fixed Cargo package list for requested native IDs, with all programs on ambiguity', (t) => {
+  const { root, plugins } = makeFixture(t);
+  const all = { source: 'build', ids: NATIVE_IDS, programs: 'agistack-browser-mcp agistack-lsp-mcp agistack-opensky-ui' };
+  const skip = { source: 'skip', ids: [], programs: '' };
+  assert.deepEqual(select(root), all);
+  assert.deepEqual(select(root, '--plugins', '[]'), skip);
+  assert.deepEqual(select(root, '--plugins', '["agistack.opensky","agistack.browser"]'), {
+    source: 'build', ids: ['agistack.browser', 'agistack.opensky'], programs: 'agistack-browser-mcp agistack-opensky-ui',
+  });
+  for (const bad of ['[', 'null', '"agistack.browser"', '["agistack.lsp","agistack.lsp"]', '["agistack.lsp","../x"]']) {
+    assert.deepEqual(select(root, '--plugins', bad), all);
+  }
+  assert.deepEqual(select(root, '--plugin-dir', './plugins/agistack.lsp'), {
+    source: 'build', ids: ['agistack.lsp'], programs: 'agistack-lsp-mcp',
+  });
+  mkdirSync(join(plugins, 'third-party'));
+  assert.deepEqual(select(root, '--plugin-dir', 'plugins/third-party'), skip);
+});
+
+test('only a consistent READY dispatch can narrow native builds or reuse published assets', (t) => {
+  const { root } = makeFixture(t);
+  const dispatchFile = join(root, 'dispatch.json');
+  const choose = (doc) => {
+    writeFileSync(dispatchFile, JSON.stringify(doc));
+    return select(root, '--dispatch', dispatchFile);
+  };
+  const regular = { plugin_id: 'agistack.bot', is_mcp: false };
+  const companion = { plugin_id: 'agistack.opensky', is_mcp: true };
+  const ready = { status: 'READY', blockers: [], needs_mcp_build: true, publish_targets: [regular, companion] };
+  assert.deepEqual(choose(ready), { source: 'build', ids: ['agistack.opensky'], programs: 'agistack-opensky-ui' });
+  assert.deepEqual(choose({ ...ready, needs_mcp_build: false, publish_targets: [regular] }),
+    { source: 'published', ids: [], programs: '' });
+  const all = select(root);
+  for (const invalid of [
+    { status: 'BLOCKED' }, { blockers: ['failed'] }, { needs_mcp_build: false },
+    { publish_targets: [] }, { publish_targets: [companion, companion] },
+    { publish_targets: [{ plugin_id: 'agistack.unknown', is_mcp: true }] },
+    { publish_targets: [null] }, { publish_targets: undefined },
+    { publish_targets: [{ ...companion, is_mcp: false }], needs_mcp_build: false },
+    { publish_targets: [{ ...companion, is_mcp: 'true' }] },
+  ]) {
+    assert.deepEqual(choose({ ...ready, ...invalid }), all);
+  }
+  writeFileSync(dispatchFile, '{');
+  assert.deepEqual(select(root, '--dispatch', dispatchFile), all);
+});
+
+test('CLI assembles exactly the selected programs and requires every target for each', (t) => {
+  const { root, downloads, plugins } = makeFixture(t);
+  rmSync(join(downloads, 'mcp-windows-x86_64', 'agistack-lsp-mcp.exe'));
+  const args = [downloads, '--plugins'];
+  for (const bad of ['[]', '["agistack.lsp"]', '["browser"]', '["agistack.browser","agistack.unknown"]']) {
+    assert.throws(() => runCli(root, ...args, bad));
+  }
+  assert.throws(() => runCli(root, ...args));
+  assert.throws(() => runCli(root, downloads, '--typo', '["agistack.browser"]'));
+  runCli(root, ...args, '["agistack.opensky","agistack.browser"]');
+  assert.equal(existsSync(join(plugins, 'agistack.lsp', 'programs')), false);
+  for (const target of TARGETS) {
+    for (const [plugin, program] of [['browser', 'agistack-browser-mcp'], ['opensky', 'agistack-opensky-ui']]) {
+      const binary = program + (target.startsWith('windows') ? '.exe' : '');
+      assert.deepEqual(readFileSync(join(plugins, `agistack.${plugin}`, 'programs', target, binary)), stubBinary(target));
+    }
+  }
+});
 
 test('checkCompanionSizes accepts 6 x 9 MiB and rejects 9 MiB + 1 byte, empty, > 54 MiB, or 64 MiB total', () => {
   assert.equal(COMPANION_MAX_BYTES, 9 * MIB);
