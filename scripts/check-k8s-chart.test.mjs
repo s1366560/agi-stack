@@ -458,3 +458,21 @@ test('rejects Dockerfile.operator or Dockerfile.backup omitting a Cargo workspac
     result.failures.join('\n'),
   );
 });
+
+test('rejects Dockerfile runtime CMD omitting --data-dir or --workspace under /var/lib/agistack', (t) => {
+  const root = cloneChartFixture(t);
+  const dfPath = path.join(root, 'Dockerfile');
+  const raw = readFileSync(dfPath, 'utf8');
+  writeFileSync(
+    dfPath,
+    raw.replace(
+      /^CMD\s+.*$/m,
+      'CMD ["--profile", "cloud", "--bind", "0.0.0.0:8000", "--web-dist", "/srv/agistack/web-dist"]',
+    ),
+  );
+
+  const result = checkK8sChart(root, { runHelm: false });
+  assert.equal(result.ok, false);
+  assert.ok(result.failures.some((f) => f.includes('--data-dir')), result.failures.join('\n'));
+  assert.ok(result.failures.some((f) => f.includes('--workspace')), result.failures.join('\n'));
+});

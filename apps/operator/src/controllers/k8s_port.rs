@@ -315,12 +315,13 @@ pub(crate) fn map_kube_err(err: kube::Error) -> ControllerError {
     }
 }
 
-fn map_json_patch_err(err: kube::Error) -> ControllerError {
+pub(crate) fn map_json_patch_err(err: kube::Error) -> ControllerError {
     match err {
         kube::Error::Api(ref status)
             if status.is_conflict()
                 || (status.code == 422
                     && (status.message.contains("test operation failed")
+                        || status.message.contains("test failed")
                         || status.message.contains("does not match"))) =>
         {
             ControllerError::Conflict(status.message.clone())

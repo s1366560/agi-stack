@@ -563,6 +563,7 @@ fn build_dind_sidecar(cluster: &AgiStackCluster) -> Container {
         args: Some(vec![
             "dockerd".to_string(),
             format!("--host={DIND_SOCKET_HOST_URL}"),
+            "--exec-root=/var/run/docker-exec".to_string(),
             format!("--group={NON_ROOT_UID}"),
         ]),
         env: Some(vec![env_plain("DOCKER_TLS_CERTDIR", "")]),

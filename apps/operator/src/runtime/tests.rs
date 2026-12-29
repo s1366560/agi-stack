@@ -56,6 +56,14 @@ impl FakeLeasePort {
             .get(&(ns.to_string(), name.to_string()))
             .cloned()
     }
+
+    pub(super) fn remove(&self, ns: &str, name: &str) -> Option<Lease> {
+        self.state
+            .lock()
+            .unwrap()
+            .leases
+            .remove(&(ns.to_string(), name.to_string()))
+    }
 }
 
 #[async_trait]

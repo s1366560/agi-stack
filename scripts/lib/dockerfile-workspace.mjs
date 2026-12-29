@@ -183,5 +183,20 @@ export function checkDockerfilesWorkspaceMembers(
         `${name}: rust-builder stage is missing Cargo workspace member(s): ${missing.join(', ')}`,
       );
     }
+    if (name === 'Dockerfile') {
+      const dfText = readFileSync(dfPath, 'utf8');
+      const logical = joinDockerfileContinuations(dfText);
+      const cmdLine = [...logical].reverse().find((line) => /^CMD\s+/i.test(line)) ?? '';
+      if (!cmdLine.includes('--data-dir') || !cmdLine.includes('/var/lib/agistack/data')) {
+        failures.push(
+          `${name}: runtime CMD must pass "--data-dir", "/var/lib/agistack/data" so non-root USER 10001:10001 never writes into root-owned /srv/agistack`,
+        );
+      }
+      if (!cmdLine.includes('--workspace') || !cmdLine.includes('/var/lib/agistack/workspace')) {
+        failures.push(
+          `${name}: runtime CMD must pass "--workspace", "/var/lib/agistack/workspace" so non-root USER 10001:10001 never writes into root-owned /srv/agistack`,
+        );
+      }
+    }
   }
 }

@@ -574,10 +574,11 @@ fn deployment_builder_mounts_seed_plugins_and_opt_in_dind_sidecar() {
             &[
                 "dockerd".to_string(),
                 "--host=unix:///var/run/docker/docker.sock".to_string(),
+                "--exec-root=/var/run/docker-exec".to_string(),
                 "--group=10001".to_string(),
             ][..]
         ),
-        "DinD args must start with `dockerd` and expose only the shared Unix socket"
+        "DinD args must start with `dockerd`, isolate exec-root, and expose only the shared Unix socket"
     );
     let dind_sc = dind
         .security_context

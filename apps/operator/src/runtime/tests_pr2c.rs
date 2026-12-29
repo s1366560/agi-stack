@@ -15,7 +15,9 @@ use tower::ServiceExt;
 
 use crate::controllers::event_dedup::{EventDeduplicator, DEFAULT_EVENT_DEDUP_COOLDOWN};
 use crate::controllers::fake_k8s::FakeK8sApiPort;
-use crate::controllers::k8s_port::{build_finalizer_json_patch, K8sApiPort, K8sEventSpec};
+use crate::controllers::k8s_port::{
+    build_finalizer_json_patch, map_json_patch_err, K8sApiPort, K8sEventSpec,
+};
 use crate::controllers::ControllerError;
 use crate::crd::{AgiStackBackup, AgiStackBackupSpec, BACKUP_CLEANUP_FINALIZER};
 use crate::metrics::{build_operator_http_router, ControllerKind, OperatorMetrics};
@@ -126,12 +128,15 @@ async fn leader_renew_loop_treats_unexpected_acquired_as_lease_loss() {
     );
 
     // Clear holder_identity externally (simulating another holder releasing/clearing the lease
-    // while pod-a stalled) so next try_acquire_or_renew returns Acquired instead of Renewed.
+    // while pod-a stalled) so renew-only check must detect LostLeadership WITHOUT re-writing
+    // holder_identity = pod-a onto the Lease.
     let mut cleared = port.stored("op-ns", "agistack-operator-leader").unwrap();
     cleared.spec.as_mut().unwrap().holder_identity = None;
-    port.replace_lease("op-ns", "agistack-operator-leader", &cleared)
+    let saved_cleared = port
+        .replace_lease("op-ns", "agistack-operator-leader", &cleared)
         .await
         .unwrap();
+    let cleared_rv = saved_cleared.metadata.resource_version.clone();
 
     let metrics = Arc::new(OperatorMetrics::new());
     metrics.set_leader(true);
@@ -150,6 +155,64 @@ async fn leader_renew_loop_treats_unexpected_acquired_as_lease_loss() {
     assert_eq!(exit, LeaderLoopExit::LostLeadership);
     assert!(controller_cancel.is_cancelled());
     assert!(!metrics.is_leader());
+
+    let after = port.stored("op-ns", "agistack-operator-leader").unwrap();
+    assert_eq!(
+        after
+            .spec
+            .as_ref()
+            .and_then(|s| s.holder_identity.as_deref()),
+        None,
+        "run_renew_loop must not re-write holder_identity when lease was cleared"
+    );
+    assert_eq!(
+        after.metadata.resource_version, cleared_rv,
+        "run_renew_loop must not mutate a cleared lease before exiting"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn leader_renew_loop_loses_leadership_on_deleted_lease_without_recreating() {
+    let port = Arc::new(FakeLeasePort::new());
+    let mut cfg = LeaseConfig::new("agistack-operator-leader", "op-ns", "pod-a");
+    cfg.lease_duration = Duration::from_secs(15);
+    cfg.renew_deadline = Duration::from_secs(10);
+    cfg.retry_period = Duration::from_secs(1);
+    let pod_a = LeaseElector::new(Arc::clone(&port), cfg);
+
+    let acquired_at = Instant::now();
+    assert_eq!(
+        pod_a
+            .try_acquire_or_renew_at(Utc::now(), acquired_at)
+            .await
+            .unwrap(),
+        LeaseOutcome::Acquired { transitions: 0 }
+    );
+
+    // Delete the Lease externally while pod-a is running.
+    port.remove("op-ns", "agistack-operator-leader");
+
+    let metrics = Arc::new(OperatorMetrics::new());
+    metrics.set_leader(true);
+    let shutdown = CancellationToken::new();
+    let controller_cancel = CancellationToken::new();
+
+    let exit = pod_a
+        .run_renew_loop(
+            acquired_at,
+            Arc::clone(&metrics),
+            shutdown,
+            controller_cancel.clone(),
+        )
+        .await;
+
+    assert_eq!(exit, LeaderLoopExit::LostLeadership);
+    assert!(controller_cancel.is_cancelled());
+    assert!(!metrics.is_leader());
+    assert!(
+        port.stored("op-ns", "agistack-operator-leader").is_none(),
+        "run_renew_loop must NOT recreate a deleted Lease right before exiting"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -357,5 +420,21 @@ async fn patch_backup_finalizers_uses_json_patch_test_guard_and_rejects_concurre
     assert_eq!(
         current.metadata.finalizers.as_deref(),
         Some(&["other.io/keep".to_string()][..])
+    );
+}
+
+#[test]
+fn map_json_patch_err_classifies_evanphx_422_test_failed_as_conflict() {
+    let status = kube::core::Status {
+        code: 422,
+        message: "the server rejected our request due to an error in our request: test failed"
+            .to_string(),
+        reason: "Invalid".to_string(),
+        ..Default::default()
+    };
+    let mapped = map_json_patch_err(kube::Error::Api(status.boxed()));
+    assert!(
+        matches!(mapped, ControllerError::Conflict(_)),
+        "expected evanphx/json-patch 422 'test failed' to map to Conflict, got {mapped:?}"
     );
 }

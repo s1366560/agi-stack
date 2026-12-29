@@ -56,4 +56,4 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD ["curl", "-fsS", "http://127.0.0.1:8000/health"]
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/agistack-host"]
-CMD ["--profile", "cloud", "--bind", "0.0.0.0:8000", "--web-dist", "/srv/agistack/web-dist"]
+CMD ["--profile", "cloud", "--bind", "0.0.0.0:8000", "--web-dist", "/srv/agistack/web-dist", "--data-dir", "/var/lib/agistack/data", "--workspace", "/var/lib/agistack/workspace"]

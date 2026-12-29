@@ -86,6 +86,16 @@ pub enum LeaseOutcome {
     },
 }
 
+/// Result of a renew-only check by an active leader via [`LeaseElector::try_renew_only`].
+///
+/// Unlike [`LeaseOutcome`], a renew-only check never creates a deleted Lease or re-acquires a
+/// cleared/taken-over Lease, avoiding pinning a dead pod identity onto the Lease right before exit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeaseRenewOutcome {
+    Renewed { transitions: i32 },
+    Lost { reason: String },
+}
+
 /// Why the background leader lease renewal loop terminated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeaderLoopExit {
@@ -349,6 +359,58 @@ impl<P: LeasePort> LeaseElector<P> {
         })
     }
 
+    /// Attempt a renew-only CAS update while we already believe we hold the Lease.
+    ///
+    /// If the Lease has been deleted, cleared (`holder_identity` empty), or taken over by another
+    /// holder, returns [`LeaseRenewOutcome::Lost`] immediately WITHOUT creating or mutating the
+    /// Lease so a stepping-down replica never pins its identity onto Kubernetes state.
+    pub async fn try_renew_only(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<LeaseRenewOutcome, LeaseError> {
+        let ns = &self.config.lease_namespace;
+        let name = &self.config.lease_name;
+        let duration_secs = self.config.lease_duration_secs();
+        let now_mt = utc_to_micro_time(now);
+
+        let Some(mut existing) = self.port.get_lease(ns, name).await? else {
+            return Ok(LeaseRenewOutcome::Lost {
+                reason: "leader lease was deleted".to_string(),
+            });
+        };
+
+        let spec = existing.spec.clone().unwrap_or_default();
+        let current_holder = spec
+            .holder_identity
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty());
+        let transitions = spec.lease_transitions.unwrap_or(0);
+
+        match current_holder {
+            Some(holder) if holder == self.config.holder_id.as_str() => {
+                let mut renewed = spec;
+                renewed.holder_identity = Some(self.config.holder_id.clone());
+                renewed.lease_duration_seconds = Some(duration_secs);
+                if renewed.acquire_time.is_none() {
+                    renewed.acquire_time = Some(now_mt.clone());
+                }
+                renewed.renew_time = Some(now_mt);
+                renewed.lease_transitions = Some(transitions);
+                existing.spec = Some(renewed);
+                self.port.replace_lease(ns, name, &existing).await?;
+                self.clear_observed();
+                Ok(LeaseRenewOutcome::Renewed { transitions })
+            }
+            Some(other_holder) => Ok(LeaseRenewOutcome::Lost {
+                reason: format!("leader lease taken over by '{other_holder}'"),
+            }),
+            None => Ok(LeaseRenewOutcome::Lost {
+                reason: "leader lease holder identity was cleared".to_string(),
+            }),
+        }
+    }
+
     /// Gracefully release leadership on shutdown if and only if we currently hold the Lease.
     ///
     /// Returns `Ok(true)` if the lease was released, or `Ok(false)` if absent or held by another pod.
@@ -505,11 +567,11 @@ impl<P: LeasePort> LeaseElector<P> {
             let attempt_started = Instant::now();
             let outcome = tokio::select! {
                 () = shutdown.cancelled() => return LeaderLoopExit::ShutdownRequested,
-                res = tokio::time::timeout(remaining, self.try_acquire_or_renew(Utc::now())) => res,
+                res = tokio::time::timeout(remaining, self.try_renew_only(Utc::now())) => res,
             };
 
             match outcome {
-                Ok(Ok(LeaseOutcome::Renewed { .. })) => {
+                Ok(Ok(LeaseRenewOutcome::Renewed { .. })) => {
                     last_renewed = attempt_started;
                     last_attempt_failed = false;
                     if last_renewed.elapsed() >= self.config.renew_deadline {
@@ -520,21 +582,8 @@ impl<P: LeasePort> LeaseElector<P> {
                         );
                     }
                 }
-                Ok(Ok(LeaseOutcome::Acquired { transitions })) => {
-                    return self.relinquish_on_loss(
-                        &metrics,
-                        &controller_cancel,
-                        &format!(
-                            "leader lease unexpectedly re-acquired during renewal (transitions={transitions}); another holder held or cleared the lease"
-                        ),
-                    );
-                }
-                Ok(Ok(LeaseOutcome::HeldByOther { holder_id, .. })) => {
-                    return self.relinquish_on_loss(
-                        &metrics,
-                        &controller_cancel,
-                        &format!("leader lease taken over by '{holder_id}'"),
-                    );
+                Ok(Ok(LeaseRenewOutcome::Lost { reason })) => {
+                    return self.relinquish_on_loss(&metrics, &controller_cancel, &reason);
                 }
                 Ok(Err(err)) => {
                     last_attempt_failed = true;

@@ -240,6 +240,10 @@ fn dind_uses_unix_socket_volume_with_zero_tcp_2375() {
     assert!(args
         .iter()
         .any(|a| a == "--host=unix:///var/run/docker/docker.sock"));
+    assert!(
+        args.iter().any(|a| a == "--exec-root=/var/run/docker-exec"),
+        "dind sidecar must isolate --exec-root outside the 16Mi shared socket volume"
+    );
     assert!(args.iter().any(|a| a == "--group=10001"));
     assert!(
         dind.resources.is_some(),
