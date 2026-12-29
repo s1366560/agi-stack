@@ -12,6 +12,7 @@ use agistack_cua_contracts::{
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+use crate::capabilities::Capabilities;
 use crate::client::{CuaCallContext, CuaClient};
 use crate::dsh_protocol::{DshCuaError, DshCuaRequest, DSH_CUA_METHODS};
 use crate::session_state::CuaHeldInput;
@@ -24,6 +25,12 @@ pub trait CuaProvider: Send + Sync {
 
     /// Dispatch a validated DSH operation for `session_id`.
     async fn dispatch(&self, session_id: &str, req: &DshCuaRequest) -> Result<Value, DshCuaError>;
+
+    /// Native helpers can describe their limits before a raw caller obtains a
+    /// handle. In-process providers can use explicit getCapabilities instead.
+    async fn initial_capabilities(&self) -> Result<Option<Value>, DshCuaError> {
+        Ok(None)
+    }
 
     /// Observe OS-level system permissions independently of saved app grants.
     async fn system_status(&self) -> CuaSystemPermissionStateDto;
@@ -70,6 +77,7 @@ pub trait CuaProvider: Send + Sync {
 }
 
 struct RegisteredSlot {
+    capabilities: Option<Capabilities>,
     name: String,
     provider: Arc<dyn CuaProvider>,
 }
@@ -102,7 +110,11 @@ impl CuaProviderRegistry {
                 ),
             ));
         }
-        *guard = Some(RegisteredSlot { name, provider });
+        *guard = Some(RegisteredSlot {
+            name,
+            provider,
+            capabilities: None,
+        });
         Ok(())
     }
 
@@ -113,6 +125,31 @@ impl CuaProviderRegistry {
             return true;
         }
         false
+    }
+
+    pub(crate) fn capabilities(&self) -> Option<Capabilities> {
+        self.slot
+            .lock()
+            .expect("provider registry lock")
+            .as_ref()?
+            .capabilities
+            .clone()
+    }
+
+    pub(crate) fn update_capabilities(
+        &self,
+        provider: &Arc<dyn CuaProvider>,
+        caps: Option<Capabilities>,
+    ) {
+        if let Some(slot) = self
+            .slot
+            .lock()
+            .expect("provider registry lock")
+            .as_mut()
+            .filter(|s| Arc::ptr_eq(&s.provider, provider))
+        {
+            slot.capabilities = caps;
+        }
     }
 
     pub fn current(&self) -> Option<(String, Arc<dyn CuaProvider>)> {
@@ -242,6 +279,12 @@ pub fn current_platform_tag() -> &'static str {
 
 #[async_trait]
 impl CuaProvider for HelperCuaProvider {
+    async fn initial_capabilities(&self) -> Result<Option<Value>, DshCuaError> {
+        self.system_request("getCapabilities", json!({}))
+            .await
+            .map(Some)
+    }
+
     fn provider_name(&self) -> &str {
         &self.name
     }
@@ -512,12 +555,19 @@ impl CuaProvider for MockCuaProvider {
             "getCapabilities" => Ok(json!({
                 "platform": self.platform,
                 "methods": DSH_CUA_METHODS,
+                "rootElementId":true, "captureRegion":true,
                 "appLevelAccessibility": true,
                 "keyboard": ["app", "window"],
                 "systemInput": true,
                 "coordinateSpace": "screenshot",
                 "accessibility": "granted",
                 "screenRecording": "granted"
+            })),
+            "getInputCapabilities" => Ok(json!({
+                "pointer":{"move":true,"click":true,"drag":true,"scroll":true,"toggle":true,
+                    "buttons":["left","right","middle"],"doubleClick":true},
+                "keyboard":{"text":true,"press":true,"hold":true,"modifiers":["shift","control","alt","meta"]},
+                "screenshot":true,"overlay":true,"coordinateSpace":"screenshot","limitations":[]
             })),
             "listApps" | "findApps" => Ok(json!([
                 {
@@ -557,18 +607,34 @@ impl CuaProvider for MockCuaProvider {
                     "isMinimized": false
                 }
             ])),
-            "getState" => Ok(json!({
+            "getState" => {
+                let mut elements = vec![
+                    json!({"elementId":"el-1","role":"Button","title":"Submit","canPress":true}),
+                    json!({"elementId":"el-2","role":"TextField","title":"Title","canSetValue":true}),
+                ];
+                if let Some(root) = req.params.get("rootElementId") {
+                    elements.retain(|el| &el["elementId"] == root);
+                }
+                let mut state = json!({
                 "appHandle": req.params.get("appHandle").cloned().unwrap_or(json!("handle-1")),
                 "windowId": req.params.get("windowId").cloned().unwrap_or(Value::Null),
                 "snapshotId": format!("snap-{next}"),
                 "tree": "[el-1] Button \"Submit\" (x=120, y=48)\n[el-2] TextField \"Title\" value=\"\"",
                 "truncated": false
-            })),
+                });
+                if req.params["details"] == true {
+                    state["elements"] = json!(elements);
+                }
+                Ok(state)
+            }
+            "getText" => Ok(
+                json!({"lines":[{"text":"Fixture","confidence":1.0,"bounds":{"x":10,"y":10,"width":48,"height":24}}],"width":1280,"height":800,"truncated":false}),
+            ),
             "screenshot" => Ok(json!({
                 "attachmentId": format!("att-{next}"),
                 "path": format!("/tmp/mock-screenshot-{next}.png"),
-                "width": 1280,
-                "height": 800,
+                "width": req.params["region"]["width"].as_u64().unwrap_or(1280),
+                "height": req.params["region"]["height"].as_u64().unwrap_or(800),
                 "mimeType": "image/png"
             })),
             "show" => Ok(json!({

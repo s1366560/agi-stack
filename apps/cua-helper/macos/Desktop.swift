@@ -10,15 +10,19 @@ func capabilities() -> Object {
   ]
   if ax {
     methods += [
-      "listWindows", "getState", "listActions", "performAction", "invoke", "click", "setValue",
-      "selectText",
-      "typeText",
+      "listWindows", "show", "getState", "listActions", "performAction", "invoke", "click", "setValue",
+      "selectText", "typeText", "scroll", "getInputCapabilities",
     ]
-    if screen { methods.append("screenshot") }
+    if screen { methods += ["screenshot", "getText"] }
+    if CGPreflightPostEventAccess() {
+      methods += ["pressKey", "sendKeyEvent"]
+      if screen { methods += ["mouseMove", "toggleMouse", "drag"] }
+    }
   }
   var result: Object = [
     "protocol_version": version, "platform": "darwin", "methods": methods,
     "accessibility": ax, "screenRecording": screen, "captureAvailable": screen && ax,
+    "rootElementId": ax, "captureRegion": screen && ax,
     "keyboard": ax ? ["app", "window"] : [], "systemInput": false,
     "appLevelAccessibility": ax, "coordinateSpace": "screenshot",
     "responsibleProcess": [
@@ -60,8 +64,10 @@ final class Session {
   let generation = UUID().uuidString
   private var targets = [String: Target]()
   private var selectionOrder = [String]()
+  private let inputs = VirtualInput()
 
   func stop() {
+    inputs.release()
     targets.removeAll()
     selectionOrder.removeAll()
   }
@@ -81,8 +87,18 @@ final class Session {
     case "requestPermission", "openSettings": return try permissionAction(method, p)
     case "getActionSchema":
       throw Failure("unsupported", "this helper supports AXPress via invoke or click")
-    case "getHeldInputs": return ["held": []]
-    case "releaseHeldInputs": return ["released": 0]
+    case "getHeldInputs": return ["held": inputs.held.map { $0.info }]
+    case "releaseHeldInputs":
+      if let mouse = inputs.held.first(where: { $0.kind == "mouse" }) {
+        for target in targets.values where target.directory.screenshot?.windowID == mouse.target.windowID {
+          target.directory.screenshot = nil
+        }
+      }
+      let released = inputs.release()
+      guard inputs.held.isEmpty else {
+        throw Failure("ax_write_failed", "could not verify release at the original window")
+      }
+      return ["released": released]
     case "applicationIcons":
       // Internal desktop settings request only. No file paths, persistent handles or prompts.
       let ids = Set(((p["ids"] as? [String]) ?? []).prefix(32))
@@ -146,7 +162,7 @@ final class Session {
       guard AXIsProcessTrusted() else {
         throw Failure("permission_required", "Accessibility permission required")
       }
-      return try await target.dispatch(method, p)
+      return try await target.dispatch(method, p, inputs: inputs)
     }
   }
 }
@@ -154,9 +170,10 @@ final class Session {
 // A screenshot never falls back to a display crop. Resolve exactly one same-process
 // window by its AX frame, and fail closed for coincident or moving windows.
 @MainActor
-func capture(_ window: AXUIElement, windowID: String, frame: CGRect, app: NSRunningApplication)
-  async throws -> (Object, PressMap?)
-{
+func capture(
+  _ window: AXUIElement, windowID: String, frame: CGRect, app: NSRunningApplication,
+  region: Any?, ocr: Bool
+) async throws -> (Object, PressMap?) {
   guard CGPreflightScreenCaptureAccess() else {
     throw Failure("permission_required", "Screen Recording permission required")
   }
@@ -182,15 +199,31 @@ func capture(_ window: AXUIElement, windowID: String, frame: CGRect, app: NSRunn
     let scale = min(1, 1024 / max(frame.width, frame.height))
     config.width = max(1, Int(frame.width * scale))
     config.height = max(1, Int(frame.height * scale))
+    let size = CGSize(width: config.width, height: config.height)
+    let crop = try captureRegion(region, size: size)
     // Bind the actionable controls before capturing. A control introduced
     // after the screenshot must never become the target of a stale click.
     let map = PressMap(
-      windowID, window, frame, CGSize(width: config.width, height: config.height),
-      app.processIdentifier)
-    let image = try await SCScreenshotManager.captureImage(
+      windowID, window, frame, size, app.processIdentifier, number: selected.windowID,
+      collectControls: !ocr && region == nil)
+    guard let before = map.protectedFrames else {
+      throw Failure("ax_unavailable", "could not check this window for protected fields")
+    }
+    let captured = try await SCScreenshotManager.captureImage(
       contentFilter: filter, configuration: config)
-    guard !app.isTerminated, uniquelyVisible(window, frame, app.processIdentifier) else {
+    guard captured.width == config.width, captured.height == config.height,
+      !app.isTerminated, uniquelyVisible(window, frame, app.processIdentifier),
+      let after = PressMap.protectedFrames(window, app.processIdentifier)
+    else {
       throw Failure("stale_window", "window changed during capture")
+    }
+    let image = try protectedCrop(captured, frame: frame, crop: crop, masks: before + after)
+    if ocr {
+      let result = try recognizeText(image, crop: crop, size: size)
+      guard !app.isTerminated, uniquelyVisible(window, frame, app.processIdentifier) else {
+        throw Failure("stale_window", "window changed during text recognition")
+      }
+      return (result, nil)
     }
     let bitmap = NSBitmapImageRep(cgImage: image)
     for quality in [0.82, 0.56, 0.32, 0.16] {
@@ -201,7 +234,7 @@ func capture(_ window: AXUIElement, windowID: String, frame: CGRect, app: NSRunn
           "width": image.width, "height": image.height, "mimeType": "image/jpeg",
           "dataUrl": "data:image/jpeg;base64," + jpeg.base64EncodedString(),
         ]
-        return (result, image.width == config.width && image.height == config.height ? map : nil)
+        return (result, region == nil ? map : nil)
       }
     }
     throw Failure("screenshot_too_large", "image exceeds the inline output limit")

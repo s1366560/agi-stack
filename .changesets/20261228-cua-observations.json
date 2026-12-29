@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261228-cua-observations",
+  "summary": "Add window-specific background keyboard and mouse input, scoped observations, local OCR and screenshot history controls.",
+  "changes": [
+    {
+      "plugin_id": "agistack.cua",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Expose window input capabilities, structured snapshots and read-only waits through QuickJS. Show session input status and held inputs. Support version 4 native helpers and release or restore earlier desktop screenshots in model requests."
+    }
+  ]
+}

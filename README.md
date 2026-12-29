@@ -105,7 +105,17 @@ and open a workspace containing `Cargo.toml`. Initial indexing can take time.
 A connected MCP process confirms tool discovery. Verify a symbol with
 `goToDefinition` or `hover` to check the language server itself.
 
-### Desktop Computer Use on macOS
+### Desktop Computer Use
+
+Read the [Computer Use guide](docs/computer-use.md) for scoped snapshots,
+background mouse and keyboard actions, local OCR, screenshot history and
+platform limits. Rebuild the host, MCP and native helper together for IPC
+version 4. Check `await win.getInputCapabilities()` for each authorized window.
+Linux uses [AT-SPI2 and X11](apps/cua-helper/linux/README.md) and Windows uses
+[UI Automation and Win32](apps/cua-helper/windows/README.md). Run `make test-cua-linux`
+or `make test-cua-windows` on the corresponding platform.
+
+#### macOS
 
 On macOS 14 or later with Xcode, run `make plugin-local PLUGIN=agistack.cua`
 and `make dev-desktop LOCAL_MARKET=1 CUA=1`. Install the package from the

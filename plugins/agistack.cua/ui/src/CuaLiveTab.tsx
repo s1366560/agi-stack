@@ -1,8 +1,8 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Monitor, RefreshCw } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Monitor, MousePointer2, RefreshCw } from 'lucide-react';
 import { AutomationControls, useI18n, usePluginScope, type PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { CuaStatusDto } from '@agistack/cua-contracts/generated/CuaStatusDto';
-import { fetchCuaStatus } from './cuaApi';
+import { fetchCuaStatus, resetCuaInput } from './cuaApi';
 import { translateCua, type CuaI18nKey } from './locale';
 
 export interface CuaLiveTabProps {
@@ -10,7 +10,7 @@ export interface CuaLiveTabProps {
 }
 
 export function CuaLiveTab({ sdk }: CuaLiveTabProps): React.JSX.Element {
-  const { locale: scopeLocale } = usePluginScope(sdk);
+  const { locale: scopeLocale, sessionId } = usePluginScope(sdk);
   const { t, locale: i18nLocale } = useI18n();
   const activeLocale = scopeLocale || i18nLocale || 'en';
   const tr = (key: CuaI18nKey) => translateCua(key, activeLocale, t);
@@ -19,26 +19,68 @@ export function CuaLiveTab({ sdk }: CuaLiveTabProps): React.JSX.Element {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const loadStatus = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  const [resetting, setResetting] = useState(false);
+  const [failedReset, setFailedReset] = useState<string | null>(null);
+  const generation = useRef(0);
+  const [loadedSession, setLoadedSession] = useState<string | null>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const loadStatus = useCallback(async (quiet = false) => {
+    const request = ++generation.current;
+    if (!quiet) setLoading(true);
     try {
-      const next = await fetchCuaStatus(sdk);
+      const next = await fetchCuaStatus(sdk, sessionId);
+      if (request !== generation.current) return;
+      setLoadedSession(sessionId ?? null);
       setStatus(next);
+      setError(null);
     } catch {
+      if (request !== generation.current) return;
       setStatus(null);
       setError(activeLocale.startsWith('zh') ? '无法读取电脑状态，请刷新。' : 'Could not check the computer. Refresh to try again.');
     } finally {
-      setLoading(false);
+      if (request === generation.current) setLoading(false);
     }
-  }, [sdk, activeLocale]);
+  }, [sdk, activeLocale, sessionId]);
 
   useEffect(() => {
-    void loadStatus();
-  }, [loadStatus]);
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const update = async (initial = false) => {
+      if (initial || (!document.hidden && panel.current?.getClientRects().length)) {
+        await loadStatus(!initial);
+      }
+      if (!stopped && sessionId) timer = setTimeout(() => void update(), 1000);
+    };
+    void update(true);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      generation.current++;
+    };
+  }, [loadStatus, sessionId]);
+
+  const reset = async () => {
+    if (!sessionId || resetting) return;
+    setResetting(true);
+    setFailedReset(null);
+    try {
+      await resetCuaInput(sdk, sessionId);
+      if (sdk.scope.getSnapshot().sessionId === sessionId) await loadStatus();
+    } catch {
+      setFailedReset(sessionId);
+    } finally {
+      setResetting(false);
+    }
+  };
+
+  const input = sessionId && loadedSession === sessionId ? status?.input : undefined;
+  const point = input?.pointer;
+  const effect = input?.effect === 'matched' ? 'cua.live.matched'
+    : input?.effect === 'unchanged' ? 'cua.live.unchanged' : 'cua.live.unverified';
 
   return (
     <div
+      ref={panel}
       data-testid="cua-live-tab"
       style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: 12 }}
     >
@@ -74,7 +116,36 @@ export function CuaLiveTab({ sdk }: CuaLiveTabProps): React.JSX.Element {
         </div>
       </div>
 
-      <AutomationControls sdk={sdk} target="cua" onChange={loadStatus} zh={activeLocale.startsWith('zh')} />
+      <AutomationControls sdk={sdk} target="cua" onChange={() => void loadStatus()} zh={activeLocale.startsWith('zh')} />
+
+      <div className="cua-muted">{tr('cua.live.backgroundHint')}</div>
+      {sessionId && status?.connected && (
+        <button type="button" className="btn sm" disabled={resetting} onClick={() => void reset()}>
+          {tr('cua.live.reset')}
+        </button>
+      )}
+      {sessionId && failedReset === sessionId && (
+        <div role="alert" className="cua-error-banner">{tr('cua.live.resetFailed')}</div>
+      )}
+      {input && (
+        <section className="cua-last-input" data-testid="cua-last-input">
+          <div className="cua-live-heading">
+            <MousePointer2 size={15} aria-hidden />
+            <strong>{tr('cua.live.action')}</strong>
+            <span className="pill">{tr(input.system ? 'cua.live.system' : 'cua.live.background')}</span>
+          </div>
+          <strong>{input.application}</strong>
+          <div><code>{input.method}</code> · {tr(effect)}</div>
+          {point && (
+            <div>
+              {tr('cua.live.pointer')} ({point.x}, {point.y}) · {point.width} × {point.height}
+              {input.overlay && <span> · {tr('cua.live.overlay')}</span>}
+            </div>
+          )}
+          <div>{tr('cua.live.held')} · {input.held}</div>
+          {input.uncertain && <div role="alert">{tr('cua.live.uncertain')}</div>}
+        </section>
+      )}
 
       {error && (
         <div role="alert" className="cua-error-banner">

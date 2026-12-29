@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agistack_adapters_cua::{
-    cua_bridge::{build_cua_request, cua_run_failure, cua_run_output},
+    cua_bridge::{build_desktop_request, cua_run_failure, cua_run_output},
     dsh_engine::CuaEffects,
     CuaClient, CuaOperationObserver, CuaPermissionStore, CuaProvider, CuaProviderRegistry,
     DshCuaEngine, DshCuaRequest, HelperCuaProvider, DEFAULT_MAX_CLICK_HOLD_MS,
@@ -459,9 +459,11 @@ impl ZeroPrivilegePlugin for CuaPlugin {
                             .get("arguments")
                             .cloned()
                             .unwrap_or_else(|| env.payload.clone());
-                        let req =
-                            build_cua_request(format!("cua-ptc-{}", uuid::Uuid::new_v4()), &args)
-                                .map_err(|e| env.reject_tool(e.to_string()))?;
+                        let req = build_desktop_request(
+                            format!("cua-ptc-{}", uuid::Uuid::new_v4()),
+                            args,
+                        )
+                        .map_err(|e| env.reject_tool(e.to_string()))?;
                         let effects = eng.effects();
                         let invoker = Arc::new(EnginePtcInvoker {
                             listing: Listing::select(&api, &env.to_principal()).await?,
@@ -529,10 +531,15 @@ impl ZeroPrivilegePlugin for CuaPlugin {
             let eng = Arc::clone(&engine);
             host.events_handle(
                 tool_invoke_topic(TOOL_CUA_GET_API_REFERENCE),
-                Arc::new(move |_env| {
+                Arc::new(move |env| {
                     let eng = Arc::clone(&eng);
                     Box::pin(async move {
-                        Ok(json!({ "output": { "reference": eng.api_reference() } }))
+                        let mut reference = match bound_session(&env) {
+                            Ok(session) => eng.current_api_reference(&session).await,
+                            Err(_) => eng.api_reference(),
+                        };
+                        reference.push_str("\nDesktop cua_run_code accepts screenshotHistory alongside code. Use {release:[attachmentId]} to omit an earlier CUA screenshot from later requests or {restore:[attachmentId]} to see it again while available. A history-only call can use code 'return null'.");
+                        Ok(json!({ "output": { "reference": reference } }))
                     })
                 }),
             )?;

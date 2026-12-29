@@ -343,3 +343,81 @@ async fn full_object_api_with_mock_provider_stays_within_one_program_budget() {
     assert_eq!(result["output_truncated"], false);
     assert_eq!(mock.dispatched_methods().len(), 28);
 }
+
+#[tokio::test]
+async fn structured_observation_and_wait_preserve_receipt_without_repeating_input() {
+    let (state, mock) = mock_server();
+    let result = run(
+        &state,
+        r#"
+        const app = await cua.getApp("com.demo.Notes");
+        const win = await app.getWindow("win-1");
+        const before = await win.getSnapshot();
+        const pressed = await win.invoke(before.elements[0].elementId);
+        const read = await win.waitForElement({role:"Button", title:"Submit"});
+        const absent = await win.waitForElement({title:"Pending"}, {timeoutMs:30});
+        const unchanged = await win.getSnapshot({showDiff:true});
+        return {complete:before.truncated === false, pressed, read, absent, unchanged};
+    "#,
+    )
+    .await;
+    let out = &result["output"]["result"];
+    assert_eq!(out["complete"], true);
+    assert_eq!(out["pressed"]["dispatched"], true);
+    assert_eq!(out["read"]["status"], "matched");
+    assert_eq!(out["read"]["element"]["title"], "Submit");
+    assert_eq!(out["absent"]["status"], "timeout");
+    assert_eq!(out["unchanged"]["unchanged"], true);
+    assert!(out["unchanged"].get("tree").is_none());
+    assert_eq!(
+        mock.dispatched_methods()
+            .iter()
+            .filter(|m| *m == "invoke")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn region_and_subtree_requests_use_the_current_window() {
+    let (state, _) = mock_server();
+    let result = run(
+        &state,
+        r#"
+        const win = await (await cua.getApp("com.demo.Notes")).getWindow("win-1");
+        const {elements} = await win.getSnapshot();
+        const child = await win.getSnapshot({rootElementId:elements[1].elementId});
+        const region = {x:10,y:10,width:48,height:24};
+        const text = await win.getText({region});
+        const crop = await win.getScreenshot({region});
+        return [child.elements.length, text.lines[0].text, crop.width];
+    "#,
+    )
+    .await;
+    assert_eq!(result["output"]["result"], json!([1, "Fixture", 48]));
+}
+
+#[tokio::test]
+async fn per_window_capabilities_and_virtual_input_keep_system_input_off() {
+    let (state, mock) = mock_server();
+    let result=run(&state,r#"
+      const app=await cua.getApp("com.demo.Notes");
+      const [win]=await app.getWindows();
+      const capabilities=await win.getInputCapabilities();
+      if(!capabilities.keyboard.hold || !capabilities.pointer.move) throw Error("unsupported fixture");
+      await win.mouseMove([50,40]);
+      await win.toggleMouse("left","down");
+      try { await win.mouseMove([70,90]); } finally { await win.toggleMouse("left","up"); }
+      await win.pressKey("A",["Ctrl"]);
+      return [capabilities.coordinateSpace,capabilities.overlay,(await cua.getCapabilities()).systemInput];
+    "#).await;
+    assert_eq!(
+        result["output"]["result"],
+        json!(["screenshot", true, false])
+    );
+    assert_eq!(result["held_inputs"], json!([]));
+    assert!(mock
+        .dispatched_methods()
+        .iter()
+        .any(|m| m == "getInputCapabilities"));
+}

@@ -2,10 +2,20 @@
 import { existsSync } from 'node:fs';
 import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const [dir, stage, part, sdk, pluginId, version, imports] = process.argv.slice(1);
+// Rust canonicalizes paths before invoking Node. Vite treats the question
+// mark in a Windows verbatim path as the beginning of a URL query.
+function compilerPath(path) {
+  if (process.platform !== 'win32') return path;
+  if (/^\\\\\?\\[a-z]:\\/i.test(path)) return path.slice(4);
+  if (/^\\\\\?\\UNC\\/i.test(path)) return '\\\\' + path.slice(8);
+  return path;
+}
+
+const [projectPath, stagePath, part, sdkPath, pluginId, version, imports] = process.argv.slice(1);
+const [dir, stage, sdk] = [projectPath, stagePath, sdkPath].map(compilerPath);
 const root = join(dir, part);
 const parent = pathToFileURL(join(root, 'package.json')).href;
 const local = path => join(sdk, 'packages', path);
@@ -54,7 +64,8 @@ async function normalizeMaps(output) {
     map.sources = map.sources.map(source => {
       const absolute = resolve(dirname(path), source);
       const name = relative(dir, absolute).split(sep).join('/');
-      if (!name.startsWith('../')) return name;
+      // On Windows relative() returns an absolute path across volumes.
+      if (!isAbsolute(name) && !name.startsWith('../')) return name;
       // pnpm resolves this bundled public SDK module to its checkout path.
       // Keep the same portable source name as an installed npm dependency.
       if (sdk && absolute === local(sessionNames)) return 'node_modules/@agistack/' + sessionNames;

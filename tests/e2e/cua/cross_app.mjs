@@ -100,6 +100,8 @@ async function run(page, ctx) {
   const activity = scope.events();
   const digest = createHash('sha256').update(order.receipt).digest('hex');
   const readback = activity.filter((e) => e.ok && e.method === 'getState');
+  const imageSends = transport.requests.reduce((sum, r) => sum + r.images, 0);
+  const cachedInputTokens = messages.reduce((sum, m) => sum + (m.usage?.cached_tokens ?? 0), 0);
   const summary = {
     provider: header?.provider,
     model: header?.model,
@@ -119,6 +121,11 @@ async function run(page, ctx) {
     browserRead: readback.some((e) => e.kind === 'browser' && e.valueHash === digest),
     statusRead: readback.some((e) => e.accepted),
     frames: transport.frames.length,
+    imageSends,
+    repeatedImageSends: imageSends - transport.frames.length,
+    cachedInputTokens,
+    uncachedInputTokens:
+      messages.reduce((sum, m) => sum + (m.usage?.prompt_tokens ?? 0), 0) - cachedInputTokens,
     requests: transport.requests.length,
     tools: calls.map((c) => c.name),
     errors: results.filter((r) => r.is_error).length,

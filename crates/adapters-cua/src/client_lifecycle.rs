@@ -30,6 +30,25 @@ pub(super) fn helper_command(helper: &std::path::Path) -> Command {
 }
 
 impl CuaClient {
+    pub async fn shutdown(&self) {
+        self.input_telemetry.send_replace(BTreeMap::new());
+        let connection = self.state.lock().await.take();
+        if let Some(connection) = connection {
+            connection.finish_shutdown("runtime shutdown").await;
+        }
+    }
+
+    pub async fn capabilities_if_connected(&self) -> Option<Result<Value, CuaError>> {
+        let connection = self
+            .state
+            .lock()
+            .await
+            .as_ref()
+            .filter(|connection| connection.alive.load(Ordering::Acquire))
+            .cloned()?;
+        Some(self.exchange(connection, "capabilities", json!({})).await)
+    }
+
     /// Keep an external device lease until a timed-out exchange has actually
     /// stopped. Healthy connections retain their sessions and observations.
     pub async fn wait_for_retired_helper(&self) {

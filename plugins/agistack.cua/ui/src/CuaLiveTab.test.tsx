@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { AutomationRequest } from '@agistack/plugin-contracts/generated/AutomationRequest';
@@ -37,4 +37,40 @@ describe('CuaLiveTab', () => {
     expect(commands[1]).toEqual({ target_id, pause: false, expected_revision: 2, operation_id: expect.any(String) });
     expect(commands[1].operation_id).not.toBe(commands[0].operation_id);
   });
+});
+
+it('shows the last background action only for the selected session', async () => {
+  let cleared = false;
+  const fetch = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path === '/reset') {
+      expect(init?.method).toBe('POST');
+      expect(JSON.parse(String(init?.body))).toEqual({session_id: 'demo'});
+      cleared = true;
+      return {reset: true, session_id: 'demo', released_held_inputs: 1};
+    }
+    if (path === '/automation') return {
+      target_id: 'local', revision: 1, status: 'running', manual: true, can_control: false, blocked_by_other: false,
+    };
+    return {
+      connected: true, platform: 'linux', provider_name: 'CUA',
+      input: !cleared && path === '/status?session_id=demo' ? {
+        application: 'Sketch', method: 'drag', held: 1, system: false,
+        effect: 'unverified', overlay: true, uncertain: false,
+        pointer: { x: 24, y: 78, width: 300, height: 200 },
+      } : undefined,
+    };
+  });
+  const scope = {locale: 'en', sessionId: 'demo'};
+  const sdk = { pluginId:'agistack.cua', routes:{fetch},
+    scope:{getSnapshot: () => scope, subscribe: () => () => {}} } as unknown as PluginUiSdk;
+  const view = render(<CuaLiveTab sdk={sdk}/>);
+  const state = await screen.findByTestId('cua-last-input');
+  expect(state.textContent).toContain('Sketch');
+  expect(state.textContent).toContain('24, 78');
+  expect(state.textContent).toContain('Background');
+  expect(state.textContent).toContain('Unverified');
+  fireEvent.click(screen.getByRole('button', {name: 'Reset session input'}));
+  await waitFor(() => expect(screen.queryByTestId('cua-last-input')).toBeNull());
+  expect(cleared).toBe(true);
+  view.unmount();
 });

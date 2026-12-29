@@ -15,7 +15,9 @@ help:
 	@echo "  make dev DEV_MARKET_FAKE_DNS=1 - Trust synthetic DNS for the official market on loopback Cloud"
 	@echo "  make dev-web      - Start Vite dev server on :3000 (proxying :8000)"
 	@echo "  make dev-desktop  - Build Rust host + web bundle and launch Electron shell"
-	@echo "  make cua-helper  - Build the background macOS Computer Use helper (macOS 14+)"
+	@echo "  make cua-helper  - Build the native Computer Use helper for this platform"
+	@echo "  make test-cua-linux - Test the AT-SPI helper and MCP with an isolated D-Bus fixture"
+	@echo "  make test-cua-windows - Test UI Automation on a disposable WPF window"
 	@echo "  make test-cua-macos - Run isolated native, signed Desktop and Electron tests"
 	@echo "  make test-cua-apps - Run real Chrome, Finder and TextEdit checks on temporary data"
 	@echo "  make test-cua-deepseek - Run a paid DeepSeek Flash order in Electron and macOS apps"
@@ -78,9 +80,10 @@ endif
 dev-web:
 	pnpm --filter @agistack/web dev
 
+CUA_HELPER := $(or $(CARGO_TARGET_DIR),target)/debug/agistack-cua-helper$(if $(filter Windows_NT,$(OS)),.exe)
 ifeq ($(CUA),1)
 dev-desktop: cua-helper
-dev-desktop: export AGISTACK_CUA_HELPER_BIN := $(abspath $(or $(CARGO_TARGET_DIR),target)/debug/agistack-cua-helper)
+dev-desktop: export AGISTACK_CUA_HELPER_BIN := $(abspath $(CUA_HELPER))
 endif
 
 # Prefer the pair built below over an older release in Electron's search path.
@@ -274,12 +277,29 @@ disk-usage:
 clean:
 	rm -rf apps/web/dist apps/desktop/dist .agistack-data
 
-.PHONY: cua-helper test-cua-macos test-cua-vision test-cua-apps test-cua-deepseek
+.PHONY: cua-helper test-cua-linux test-cua-windows test-cua-macos test-cua-vision test-cua-apps test-cua-deepseek
 cua-helper:
-	@mkdir -p "$${CARGO_TARGET_DIR:-target}/debug"
-	xcrun swiftc -target "$$(uname -m)-apple-macos14.0" -O -warnings-as-errors apps/cua-helper/macos/*.swift -o "$${CARGO_TARGET_DIR:-target}/debug/agistack-cua-helper"
+	@mkdir -p "$(dir $(CUA_HELPER))"
+ifeq ($(OS),Windows_NT)
+	powershell.exe -NoProfile -File apps/cua-helper/windows/build.ps1 -Output "$(CUA_HELPER)"
+else ifeq ($(shell uname -s),Darwin)
+	xcrun swiftc -target "$$(uname -m)-apple-macos14.0" -O -warnings-as-errors apps/cua-helper/macos/*.swift -o "$(CUA_HELPER)"
+else ifeq ($(shell uname -s),Linux)
+	/usr/bin/python3 -I -c 'from gi.repository import Gio, GLib'
+	/usr/bin/python3 -I -c 'from zipapp import create_archive; create_archive("apps/cua-helper/linux", "$(CUA_HELPER)", interpreter="/usr/bin/python3 -I", main="cua_session:main", filter=lambda path: str(path) in ("atspi_backend.py", "cua_session.py", "window_input.py", "x11.py"))'
+else
+	@echo "No native Computer Use helper on this platform" >&2; exit 1
+endif
 
-test-cua-macos test-cua-vision test-cua-apps test-cua-deepseek: export AGISTACK_CUA_TEST_HELPER := $(abspath $(or $(CARGO_TARGET_DIR),target)/debug/agistack-cua-helper)
+test-cua-windows:
+	powershell.exe -NoProfile -File apps/cua-helper/windows/test.ps1
+
+test-cua-linux: cua-helper
+	cargo build --locked -p agistack-cua-mcp
+	/usr/bin/python3 -B -m unittest discover -s apps/cua-helper/linux
+	/usr/bin/python3 -B tests/e2e/cua/linux.py "$(abspath $(CUA_HELPER))"
+
+test-cua-macos test-cua-vision test-cua-apps test-cua-deepseek: export AGISTACK_CUA_TEST_HELPER := $(abspath $(CUA_HELPER))
 test-cua-macos test-cua-vision test-cua-apps test-cua-deepseek: export AGISTACK_HOST_BIN := $(abspath $(or $(CARGO_TARGET_DIR),target)/debug/agistack-host)
 test-cua-macos test-cua-apps: export AGISTACK_CUA_MCP_BIN := $(abspath $(or $(CARGO_TARGET_DIR),target)/debug/agistack-cua-mcp)
 test-cua-macos: cua-helper check-workspace
