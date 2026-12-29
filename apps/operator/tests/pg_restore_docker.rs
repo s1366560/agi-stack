@@ -320,6 +320,85 @@ async fn mid_restore_sql_error_rolls_back_atomically_leaving_v2_tables_intact() 
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL pointing to a real PostgreSQL 16 server"]
+async fn pg_restore_exiting_nonzero_mid_stream_never_commits_partial_restore() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let admin_url = test_database_url();
+    let db_name = "agistack_pr1c_partial_exit";
+    recreate_db(&admin_url, db_name, None);
+    let db_url = database_url_for_db(&admin_url, db_name);
+    let conn = PgConnectionConfig::parse_database_url(&db_url).expect("parse db url");
+
+    // 1. Dump v1 schema so pg_restore --list produces a valid TOC.
+    run_psql_sql(&db_url, V1_SCHEMA_AND_DATA_SQL);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dump_path = tmp.path().join("v1.dump");
+    SystemPgTools::default()
+        .dump(&conn, &dump_path, tmp.path())
+        .await
+        .expect("pg_dump v1");
+
+    // 2. Apply v2 migration with sentinel data that MUST survive if pg_restore dies mid-stream.
+    run_psql_sql(&db_url, V2_POST_BACKUP_MIGRATION_SQL);
+
+    // 3. Synthetic pg_restore wrapper emits 100% valid partial SQL at a statement boundary
+    // (after PRE_RESTORE_CLEANUP_SQL has dropped v2 tables inside the open transaction) and then
+    // exits non-zero (simulating OOM-kill / corrupt archive block mid-stream).
+    let wrapper = tmp.path().join("partial-exit-pg-restore.sh");
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\nset -eu\n\
+         if [ \"$1\" = \"--version\" ] || [ \"$1\" = \"--list\" ]; then\n\
+           exec pg_restore \"$@\"\n\
+         fi\n\
+         printf 'CREATE TABLE public.partial_v1_table (id int PRIMARY KEY);\\n'\n\
+         printf 'INSERT INTO public.partial_v1_table VALUES (1);\\n'\n\
+         printf 'pg_restore: error: simulated mid-stream archive truncation\\n' >&2\n\
+         exit 1\n",
+    )
+    .expect("write partial-exit wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).expect("chmod wrapper");
+
+    let faulty_tools = SystemPgTools {
+        pg_dump_bin: PathBuf::from("pg_dump"),
+        pg_restore_bin: wrapper,
+        psql_bin: PathBuf::from("psql"),
+    };
+
+    let err = faulty_tools
+        .restore(&conn, &dump_path, tmp.path())
+        .await
+        .expect_err("non-zero pg_restore exit mid-stream must fail closed");
+    assert!(
+        err.contains("pg_restore failed")
+            && err.contains("simulated mid-stream archive truncation"),
+        "expected pg_restore failure diagnostic, got: {err}"
+    );
+
+    // 4. Verify transaction was rolled back (NOT committed!) so ALL v2 tables & rows remain intact
+    // and partial_v1_table was NEVER committed!
+    assert_eq!(
+        run_psql_sql(&db_url, "SELECT to_regclass('public.partial_v1_table');"),
+        "",
+        "partial table from failed pg_restore must never be committed"
+    );
+    assert_eq!(
+        run_psql_sql(&db_url, "SELECT name FROM public.tenants WHERE id = 't-1';"),
+        "Acme V2 Mutated"
+    );
+    assert_eq!(
+        run_psql_sql(&db_url, "SELECT note FROM public.v2_post_backup_audit;"),
+        "v2-must-survive"
+    );
+    assert_eq!(
+        run_psql_sql(&db_url, "SELECT count(*) FROM public._sqlx_migrations;"),
+        "2"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a real PostgreSQL 16 server"]
 async fn non_plpgsql_extension_preinstalled_auto_installed_and_missing_fail_closed() {
     use std::os::unix::fs::PermissionsExt;
 

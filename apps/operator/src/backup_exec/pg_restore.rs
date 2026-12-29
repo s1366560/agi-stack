@@ -31,173 +31,7 @@ const MAX_PG_IDENT_BYTES: usize = 63;
 /// restores (for example restoring a `v1` backup over a `v2` database containing new tables with
 /// foreign keys referencing `tenants`/`users`/`session_headers`) for both superusers and managed
 /// non-superuser database roles, while rolling back atomically on any subsequent restore error.
-pub const PRE_RESTORE_CLEANUP_SQL: &str = r#"DO $$
-DECLARE
-    target_schema text := COALESCE(pg_catalog.current_schema(), 'public');
-    rec record;
-BEGIN
-    FOR rec IN
-        SELECT c.relname AS obj_name
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = target_schema
-          AND c.relkind = 'm'
-          AND pg_catalog.pg_has_role(current_user, c.relowner, 'MEMBER')
-          AND NOT EXISTS (
-              SELECT 1 FROM pg_catalog.pg_depend d
-              WHERE d.classid = 'pg_catalog.pg_class'::regclass
-                AND d.objid = c.oid
-                AND d.deptype = 'e'
-          )
-        ORDER BY c.relname
-    LOOP
-        EXECUTE format('DROP MATERIALIZED VIEW IF EXISTS %I.%I CASCADE', target_schema, rec.obj_name);
-    END LOOP;
-
-    FOR rec IN
-        SELECT c.relname AS obj_name
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = target_schema
-          AND c.relkind = 'v'
-          AND pg_catalog.pg_has_role(current_user, c.relowner, 'MEMBER')
-          AND NOT EXISTS (
-              SELECT 1 FROM pg_catalog.pg_depend d
-              WHERE d.classid = 'pg_catalog.pg_class'::regclass
-                AND d.objid = c.oid
-                AND d.deptype = 'e'
-          )
-        ORDER BY c.relname
-    LOOP
-        EXECUTE format('DROP VIEW IF EXISTS %I.%I CASCADE', target_schema, rec.obj_name);
-    END LOOP;
-
-    FOR rec IN
-        SELECT c.relname AS obj_name
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = target_schema
-          AND c.relkind = 'f'
-          AND pg_catalog.pg_has_role(current_user, c.relowner, 'MEMBER')
-          AND NOT EXISTS (
-              SELECT 1 FROM pg_catalog.pg_depend d
-              WHERE d.classid = 'pg_catalog.pg_class'::regclass
-                AND d.objid = c.oid
-                AND d.deptype = 'e'
-          )
-        ORDER BY c.relname
-    LOOP
-        EXECUTE format('DROP FOREIGN TABLE IF EXISTS %I.%I CASCADE', target_schema, rec.obj_name);
-    END LOOP;
-
-    FOR rec IN
-        SELECT c.relname AS obj_name
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = target_schema
-          AND c.relkind IN ('r', 'p')
-          AND pg_catalog.pg_has_role(current_user, c.relowner, 'MEMBER')
-          AND NOT EXISTS (
-              SELECT 1 FROM pg_catalog.pg_depend d
-              WHERE d.classid = 'pg_catalog.pg_class'::regclass
-                AND d.objid = c.oid
-                AND d.deptype = 'e'
-          )
-        ORDER BY c.relname
-    LOOP
-        EXECUTE format('DROP TABLE IF EXISTS %I.%I CASCADE', target_schema, rec.obj_name);
-    END LOOP;
-
-    FOR rec IN
-        SELECT c.relname AS obj_name
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = target_schema
-          AND c.relkind = 'S'
-          AND pg_catalog.pg_has_role(current_user, c.relowner, 'MEMBER')
-          AND NOT EXISTS (
-              SELECT 1 FROM pg_catalog.pg_depend d
-              WHERE d.classid = 'pg_catalog.pg_class'::regclass
-                AND d.objid = c.oid
-                AND d.deptype = 'e'
-          )
-        ORDER BY c.relname
-    LOOP
-        EXECUTE format('DROP SEQUENCE IF EXISTS %I.%I CASCADE', target_schema, rec.obj_name);
-    END LOOP;
-
-    FOR rec IN
-        SELECT p.proname AS obj_name,
-               p.prokind AS kind,
-               pg_catalog.pg_get_function_identity_arguments(p.oid) AS identity_args
-        FROM pg_catalog.pg_proc p
-        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-        WHERE n.nspname = target_schema
-          AND p.prokind IN ('f', 'p', 'a', 'w')
-          AND pg_catalog.pg_has_role(current_user, p.proowner, 'MEMBER')
-          AND NOT EXISTS (
-              SELECT 1 FROM pg_catalog.pg_depend d
-              WHERE d.classid = 'pg_catalog.pg_proc'::regclass
-                AND d.objid = p.oid
-                AND d.deptype = 'e'
-          )
-        ORDER BY p.proname, p.oid
-    LOOP
-        IF rec.kind = 'p' THEN
-            EXECUTE format('DROP PROCEDURE IF EXISTS %I.%I(%s) CASCADE', target_schema, rec.obj_name, rec.identity_args);
-        ELSIF rec.kind = 'a' THEN
-            EXECUTE format('DROP AGGREGATE IF EXISTS %I.%I(%s) CASCADE', target_schema, rec.obj_name, rec.identity_args);
-        ELSE
-            EXECUTE format('DROP FUNCTION IF EXISTS %I.%I(%s) CASCADE', target_schema, rec.obj_name, rec.identity_args);
-        END IF;
-    END LOOP;
-
-    FOR rec IN
-        SELECT t.typname AS obj_name
-        FROM pg_catalog.pg_type t
-        JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
-        WHERE n.nspname = target_schema
-          AND t.typtype = 'd'
-          AND pg_catalog.pg_has_role(current_user, t.typowner, 'MEMBER')
-          AND NOT EXISTS (
-              SELECT 1 FROM pg_catalog.pg_depend d
-              WHERE d.classid = 'pg_catalog.pg_type'::regclass
-                AND d.objid = t.oid
-                AND d.deptype = 'e'
-          )
-        ORDER BY t.typname
-    LOOP
-        EXECUTE format('DROP DOMAIN IF EXISTS %I.%I CASCADE', target_schema, rec.obj_name);
-    END LOOP;
-
-    FOR rec IN
-        SELECT t.typname AS obj_name
-        FROM pg_catalog.pg_type t
-        JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
-        WHERE n.nspname = target_schema
-          AND (
-              t.typtype IN ('e', 'r', 'm')
-              OR (
-                  t.typtype = 'c'
-                  AND EXISTS (
-                      SELECT 1 FROM pg_catalog.pg_class c
-                      WHERE c.oid = t.typrelid AND c.relkind = 'c'
-                  )
-              )
-          )
-          AND pg_catalog.pg_has_role(current_user, t.typowner, 'MEMBER')
-          AND NOT EXISTS (
-              SELECT 1 FROM pg_catalog.pg_depend d
-              WHERE d.classid = 'pg_catalog.pg_type'::regclass
-                AND d.objid = t.oid
-                AND d.deptype = 'e'
-          )
-        ORDER BY t.typname
-    LOOP
-        EXECUTE format('DROP TYPE IF EXISTS %I.%I CASCADE', target_schema, rec.obj_name);
-    END LOOP;
-END $$;
-"#;
+pub const PRE_RESTORE_CLEANUP_SQL: &str = include_str!("pre_restore_cleanup.sql");
 
 #[derive(Debug, PartialEq, Eq)]
 enum ExtensionTocEntry {
@@ -379,6 +213,27 @@ pub(super) async fn run_command_cancellable(
         stdout,
         stderr,
     })
+}
+
+async fn abort_restore_children(
+    mut restore_child: Option<&mut tokio::process::Child>,
+    psql_child: &mut tokio::process::Child,
+    psql_writer: Option<BufWriter<tokio::process::ChildStdin>>,
+    restore_err_task: &tokio::task::JoinHandle<Vec<u8>>,
+    psql_err_task: &tokio::task::JoinHandle<Vec<u8>>,
+) {
+    if let Some(rc) = restore_child.as_deref_mut() {
+        let _ = rc.kill().await;
+    }
+    let _ = psql_child.kill().await;
+    drop(psql_writer);
+    if let Some(rc) = restore_child {
+        let _ = tokio::join!(rc.wait(), psql_child.wait());
+    } else {
+        let _ = psql_child.wait().await;
+    }
+    restore_err_task.abort();
+    psql_err_task.abort();
 }
 
 impl SystemPgTools {
@@ -571,46 +426,156 @@ impl SystemPgTools {
             .take()
             .ok_or_else(|| "psql stderr pipe unavailable".to_string())?;
 
-        let pump_fut = async move {
-            let mut writer = BufWriter::new(psql_stdin);
-            if let Err(err) = writer.write_all(PRE_RESTORE_CLEANUP_SQL.as_bytes()).await {
-                if err.kind() == std::io::ErrorKind::BrokenPipe {
-                    return Ok(super::pg_compat::StreamFilterOutcome {
-                        stripped_lines: 0,
-                        broken_pipe: true,
-                    });
-                }
-                return Err(format!(
-                    "failed writing pre-restore cleanup SQL to psql: {err}"
-                ));
-            }
-            stream_filtered_sql(
-                BufReader::new(restore_stdout),
-                writer,
-                filter_server_version_num,
-            )
-            .await
-        };
-        let read_restore_err = read_bounded_stderr(restore_stderr);
-        let read_psql_err = read_bounded_stderr(psql_stderr);
+        let mut psql_writer = BufWriter::new(psql_stdin);
+        let restore_err_task = tokio::spawn(read_bounded_stderr(restore_stderr));
+        let psql_err_task = tokio::spawn(read_bounded_stderr(psql_stderr));
 
-        let joined = async { tokio::join!(pump_fut, read_restore_err, read_psql_err) };
-        let (pump_res, restore_err_bytes, psql_err_bytes) = tokio::select! {
+        // Step 1: Stream pre-restore cleanup SQL + pg_restore SQL into psql WITHOUT dropping
+        // `psql_writer` at EOF. Keeping `psql_stdin` open prevents `psql --single-transaction`
+        // from issuing `COMMIT;` before `pg_restore`'s exit status is verified.
+        let pump_res = tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                let _ = restore_child.kill().await;
-                let _ = psql_child.kill().await;
-                let _ = tokio::join!(restore_child.wait(), psql_child.wait());
+                abort_restore_children(
+                    Some(&mut restore_child),
+                    &mut psql_child,
+                    Some(psql_writer),
+                    &restore_err_task,
+                    &psql_err_task,
+                ).await;
                 return Err("pg_restore/psql cancelled by termination signal".into());
             }
-            out = joined => out,
+            res = async {
+                if let Err(err) = psql_writer
+                    .write_all(PRE_RESTORE_CLEANUP_SQL.as_bytes())
+                    .await
+                {
+                    if err.kind() == std::io::ErrorKind::BrokenPipe {
+                        return Ok(super::pg_compat::StreamFilterOutcome {
+                            stripped_lines: 0,
+                            broken_pipe: true,
+                        });
+                    }
+                    return Err(format!(
+                        "failed writing pre-restore cleanup SQL to psql: {err}"
+                    ));
+                }
+                let mut restore_reader = BufReader::new(restore_stdout);
+                stream_filtered_sql(
+                    &mut restore_reader,
+                    &mut psql_writer,
+                    filter_server_version_num,
+                )
+                .await
+            } => res,
+        };
+        // `restore_stdout` is dropped above so early `psql` exit unblocks `pg_restore` via EPIPE.
+
+        // Step 2: Wait for `pg_restore` to exit BEFORE deciding whether to let `psql` commit.
+        let restore_status = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                abort_restore_children(
+                    Some(&mut restore_child),
+                    &mut psql_child,
+                    Some(psql_writer),
+                    &restore_err_task,
+                    &psql_err_task,
+                ).await;
+                return Err("pg_restore/psql cancelled by termination signal".into());
+            }
+            res = restore_child.wait() => {
+                res.map_err(|err| format!("failed waiting for pg_restore process: {err}"))?
+            }
         };
 
-        let (restore_wait, psql_wait) = tokio::join!(restore_child.wait(), psql_child.wait());
-        let psql_status =
-            psql_wait.map_err(|err| format!("failed waiting for psql restore process: {err}"))?;
-        let restore_status =
-            restore_wait.map_err(|err| format!("failed waiting for pg_restore process: {err}"))?;
+        let broken_pipe = matches!(&pump_res, Ok(outcome) if outcome.broken_pipe);
+        let commit_allowed = restore_status.success()
+            && matches!(&pump_res, Ok(outcome) if !outcome.broken_pipe)
+            && !cancel.is_cancelled();
+
+        // Step 3: Only flush and close `psql_stdin` cleanly (allowing `psql --single-transaction`
+        // to `COMMIT;`) when `pg_restore` exited 0 and the stream completed without error.
+        if commit_allowed {
+            let flush_res = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    abort_restore_children(
+                        None,
+                        &mut psql_child,
+                        Some(psql_writer),
+                        &restore_err_task,
+                        &psql_err_task,
+                    ).await;
+                    return Err("pg_restore/psql cancelled by termination signal".into());
+                }
+                res = psql_writer.flush() => res,
+            };
+            if let Err(err) = flush_res {
+                if err.kind() != std::io::ErrorKind::BrokenPipe {
+                    abort_restore_children(
+                        None,
+                        &mut psql_child,
+                        Some(psql_writer),
+                        &restore_err_task,
+                        &psql_err_task,
+                    )
+                    .await;
+                    return Err(format!("failed flushing SQL stream to psql: {err}"));
+                }
+            }
+            drop(psql_writer);
+        } else if broken_pipe {
+            // `psql` already closed stdin (e.g. `ON_ERROR_STOP=1` aborted and rolled back);
+            // drop writer and reap `psql` so its real stderr and exit status are surfaced.
+            drop(psql_writer);
+        } else {
+            // `pg_restore` failed or stream errored while `psql_stdin` was still open: terminate
+            // `psql` BEFORE dropping `psql_writer` so `psql` never observes EOF and never commits;
+            // PostgreSQL unconditionally rolls back the uncommitted transaction on disconnect.
+            let _ = psql_child.kill().await;
+            drop(psql_writer);
+        }
+
+        let psql_status = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                abort_restore_children(
+                    None,
+                    &mut psql_child,
+                    None,
+                    &restore_err_task,
+                    &psql_err_task,
+                ).await;
+                return Err("pg_restore/psql cancelled by termination signal".into());
+            }
+            res = psql_child.wait() => {
+                res.map_err(|err| format!("failed waiting for psql restore process: {err}"))?
+            }
+        };
+
+        let restore_err_bytes = restore_err_task.await.unwrap_or_default();
+        let psql_err_bytes = psql_err_task.await.unwrap_or_default();
+
+        if !commit_allowed && !broken_pipe {
+            if !restore_status.success() {
+                let mut msg = format!(
+                    "pg_restore failed with status {restore_status}: {}",
+                    format_stderr_snippet(&restore_err_bytes, conn)
+                );
+                if !psql_err_bytes.is_empty() {
+                    msg.push_str(&format!(
+                        "; psql stderr: {}",
+                        format_stderr_snippet(&psql_err_bytes, conn)
+                    ));
+                }
+                return Err(msg);
+            }
+            if let Err(err) = &pump_res {
+                return Err(err.clone());
+            }
+            return Err("pg_restore/psql aborted before commit".into());
+        }
 
         if !psql_status.success() {
             let mut msg = format!(

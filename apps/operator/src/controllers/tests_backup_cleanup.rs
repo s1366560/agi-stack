@@ -332,3 +332,90 @@ async fn backup_deletion_handles_missing_secret_no_such_bucket_and_force_finaliz
     assert!(api.backup(TEST_NS, "bk-no-bucket").is_none());
     assert!(bk_c.name_any() == "bk-no-bucket");
 }
+
+#[tokio::test]
+async fn backup_deletion_delays_cleanup_while_backup_job_has_none_status_until_terminal_or_force_finalize(
+) {
+    let api = FakeK8sApiPort::new();
+    let cfg = ControllerConfig::default();
+    let now = t0();
+    let clock = || now;
+    boot_ready_cluster(&api, sample_cluster("v1.0.0"), now).await;
+
+    // 1. Start backup Job: newly created Job has status: None (pre-Pod startup window).
+    let bk = api.put_backup(sample_backup_cr("bk-prepod", true));
+    reconcile_backup(&bk, &api, &cfg, &clock)
+        .await
+        .expect("create backup job");
+    let bk = api.backup(TEST_NS, "bk-prepod").unwrap();
+    let backup_job_name = bk.status.as_ref().unwrap().job_name.clone().unwrap();
+    assert!(
+        api.job(TEST_NS, &backup_job_name).unwrap().status.is_none(),
+        "freshly created backup Job starts with status: None"
+    );
+
+    // 2. Request deletion immediately before kube-controller-manager populates Job status ->
+    // MUST requeue without launching cleanup-exec!
+    api.mark_backup_deleting(TEST_NS, "bk-prepod", now);
+    let bk = api.backup(TEST_NS, "bk-prepod").unwrap();
+    let dec = reconcile_backup(&bk, &api, &cfg, &clock)
+        .await
+        .expect("requeue while backup Job status is None");
+    assert!(matches!(dec, ReconcileDecision::RequeueAfter(_)));
+    let bk = api
+        .backup(TEST_NS, "bk-prepod")
+        .expect("finalizer retained");
+    assert!(
+        bk.status.as_ref().unwrap().cleanup_job_name.is_none(),
+        "must not start cleanup job while backup job is non-terminal (status: None)"
+    );
+
+    // 3. Even with status: Some(JobStatus { active: Some(0), .. }) (neither succeeded nor failed),
+    // deletion MUST continue waiting.
+    api.mark_job_active(TEST_NS, &backup_job_name, 0);
+    let dec = reconcile_backup(&bk, &api, &cfg, &clock)
+        .await
+        .expect("requeue while backup Job active=0 and non-terminal");
+    assert!(matches!(dec, ReconcileDecision::RequeueAfter(_)));
+    assert!(api
+        .backup(TEST_NS, "bk-prepod")
+        .unwrap()
+        .status
+        .as_ref()
+        .unwrap()
+        .cleanup_job_name
+        .is_none());
+
+    // 4. Once backup Job reaches a terminal state (Failed), deletion now launches cleanup-exec.
+    api.mark_job_failed(TEST_NS, &backup_job_name, "BackoffLimitExceeded", None);
+    let bk = api.backup(TEST_NS, "bk-prepod").unwrap();
+    let dec = reconcile_backup(&bk, &api, &cfg, &clock)
+        .await
+        .expect("launch cleanup job after backup Job becomes terminal");
+    assert!(matches!(dec, ReconcileDecision::RequeueAfter(_)));
+    assert!(api
+        .backup(TEST_NS, "bk-prepod")
+        .unwrap()
+        .status
+        .as_ref()
+        .unwrap()
+        .cleanup_job_name
+        .is_some());
+
+    // 5. Force-finalize still breaks out immediately even if a backup Job is stuck in status: None.
+    let bk2 = api.put_backup(sample_backup_cr("bk-prepod-force", true));
+    reconcile_backup(&bk2, &api, &cfg, &clock).await.unwrap();
+    api.mark_backup_deleting(TEST_NS, "bk-prepod-force", now);
+    api.annotate_backup(
+        TEST_NS,
+        "bk-prepod-force",
+        "agistack.io/force-finalize",
+        "true",
+    );
+    let bk2 = api.backup(TEST_NS, "bk-prepod-force").unwrap();
+    let dec = reconcile_backup(&bk2, &api, &cfg, &clock)
+        .await
+        .expect("force-finalize unlocks even when backup Job has status: None");
+    assert_eq!(dec, ReconcileDecision::AwaitChange);
+    assert!(api.backup(TEST_NS, "bk-prepod-force").is_none());
+}

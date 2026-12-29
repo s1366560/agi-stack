@@ -301,11 +301,8 @@ fn has_force_finalize_annotation(backup: &AgiStackBackup) -> bool {
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
 }
 
-fn is_job_active(job: &Job) -> bool {
-    if is_job_succeeded(job) || is_job_failed(job) {
-        return false;
-    }
-    job.status.as_ref().and_then(|s| s.active).unwrap_or(0) > 0
+fn is_job_terminal(job: &Job) -> bool {
+    is_job_succeeded(job) || is_job_failed(job)
 }
 
 fn detect_missing_secret_config_error(pods: &[Pod]) -> Option<String> {
@@ -385,7 +382,10 @@ async fn reconcile_backup_deletion(
         .and_then(|s| s.job_name.clone())
         .unwrap_or_else(|| make_k8s_name(&format!("backup-{}", ctx.name), &ctx.name));
     let existing_backup_job = ctx.api.get_job(&ctx.ns, &backup_job_name).await?;
-    if existing_backup_job.as_ref().is_some_and(is_job_active) {
+    if existing_backup_job
+        .as_ref()
+        .is_some_and(|job| !is_job_terminal(job))
+    {
         return Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL));
     }
 

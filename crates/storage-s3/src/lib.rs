@@ -196,22 +196,37 @@ impl S3ObjectStore {
         Ok(deleted)
     }
 
-    /// List and batch-delete all objects strictly under a non-empty `prefix`.
+    /// List and batch-delete all objects strictly under a non-empty `prefix` directory boundary.
+    ///
+    /// Rejects empty, slash-only, or path-traversal prefixes and enforces a trailing `'/'`
+    /// segment boundary so `"nightly/bk-1"` never deletes sibling keys like `"nightly/bk-10/..."`.
     /// Treats `NoSuchBucket` cleanly as 0 objects deleted.
     pub async fn delete_prefix(&self, prefix: &str) -> CoreResult<u64> {
-        if prefix.trim().is_empty() {
+        let trimmed = prefix.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
             return Err(CoreError::Plan(
-                "refusing S3 delete_prefix with an empty prefix".into(),
+                "refusing S3 delete_prefix with an empty or invalid prefix".into(),
             ));
         }
-        let keys = match self.list(prefix).await {
+        let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.is_empty()
+            || segments
+                .iter()
+                .any(|&seg| seg.trim().is_empty() || seg == "." || seg == "..")
+        {
+            return Err(CoreError::Plan(format!(
+                "refusing S3 delete_prefix with invalid or root-only prefix '{prefix}'"
+            )));
+        }
+        let scope = format!("{}/", segments.join("/"));
+        let keys = match self.list(&scope).await {
             Ok(keys) => keys,
             Err(CoreError::Storage(ref msg)) if is_no_such_bucket_message(msg) => return Ok(0),
             Err(err) => return Err(err),
         };
-        if keys.iter().any(|k| !k.starts_with(prefix)) {
+        if keys.iter().any(|k| !k.starts_with(&scope)) {
             return Err(CoreError::Storage(format!(
-                "refusing S3 delete_prefix: listed key outside expected prefix '{prefix}'"
+                "refusing S3 delete_prefix: listed key outside expected prefix '{scope}'"
             )));
         }
         self.delete_objects_batch(&keys).await

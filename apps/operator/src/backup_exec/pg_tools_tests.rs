@@ -502,6 +502,7 @@ async fn pg17_client_restores_to_pg16_via_filtered_psql_and_fails_closed_on_erro
     let tmp = tempfile::tempdir().expect("tempdir");
     let capture_psql_sql = tmp.path().join("psql-stdin.sql");
     let capture_psql_meta = tmp.path().join("psql-meta.txt");
+    let psql_eof_marker = tmp.path().join("psql-eof.txt");
     let fake_restore = tmp.path().join("fake-pg17-restore.sh");
     let fake_psql = tmp.path().join("fake-psql.sh");
     let server_ver_file = tmp.path().join("server_ver.txt");
@@ -563,15 +564,21 @@ SET transaction_timeout = 0;\n\
 \\.\n\
 \\unrestrict key99\n\
 SQL_EOF\n\
-         if [ \"$mode\" = \"psql_early_fail\" ] || [ \"$mode\" = \"psql_early_ok\" ]; then\n\
+         if [ \"$mode\" = \"dual_fail\" ]; then\n\
+           printf 'pg_restore: error: corrupt custom archive block\\n' >&2\n\
+         fi\n\
+         if [ \"$mode\" = \"psql_early_fail\" ] || [ \"$mode\" = \"psql_early_ok\" ] || [ \"$mode\" = \"dual_fail\" ]; then\n\
            i=0\n\
            while [ \"$i\" -lt 4096 ]; do\n\
-             printf '-- padding line %04d 0123456789abcdef0123456789abcdef0123456789abcdef\\n' \"$i\"\n\
+             printf -- '-- padding line %04d 0123456789abcdef0123456789abcdef0123456789abcdef\\n' \"$i\"\n\
              i=$((i + 1))\n\
            done\n\
+           if [ \"$mode\" = \"dual_fail\" ]; then\n\
+             exit 1\n\
+           fi\n\
            exit 0\n\
          fi\n\
-         if [ \"$mode\" = \"restore_fail\" ] || [ \"$mode\" = \"dual_fail\" ]; then\n\
+         if [ \"$mode\" = \"restore_fail\" ]; then\n\
            printf 'pg_restore: error: corrupt custom archive block\\n' >&2\n\
            exit 1\n\
          fi\n",
@@ -606,11 +613,16 @@ SQL_EOF\n\
            printf 'ERROR: early ON_ERROR_STOP abort (secret_pw_999)\\n' >&2\n\
            exit 3\n\
          fi\n\
+         if [ \"$fmode\" = \"dual_fail\" ]; then\n\
+           printf 'ERROR: permission denied for schema public (secret_pw_999)\\n' >&2\n\
+           exit 3\n\
+         fi\n\
          if [ \"$fmode\" = \"psql_early_ok\" ]; then\n\
            exit 0\n\
          fi\n\
          cat > \"{}\"\n\
-         if [ \"$fmode\" = \"psql_fail\" ] || [ \"$fmode\" = \"dual_fail\" ]; then\n\
+         printf 'EOF\\n' > \"{}\"\n\
+         if [ \"$fmode\" = \"psql_fail\" ]; then\n\
            printf 'ERROR: permission denied for schema public (secret_pw_999)\\n' >&2\n\
            exit 3\n\
          fi\n",
@@ -618,7 +630,8 @@ SQL_EOF\n\
         server_ver_file.display(),
         capture_psql_meta.display(),
         fail_mode_file.display(),
-        capture_psql_sql.display()
+        capture_psql_sql.display(),
+        psql_eof_marker.display()
     );
     fs::write(&fake_psql, psql_script).unwrap();
     fs::set_permissions(&fake_psql, fs::Permissions::from_mode(0o700)).unwrap();
@@ -692,7 +705,10 @@ SQL_EOF\n\
         .await
         .expect_err("early psql abort must fail closed");
     assert_no_pgpass_left();
-    assert!(err.contains("psql restore failed") && err.contains("early ON_ERROR_STOP abort"));
+    assert!(
+        err.contains("psql restore failed") && err.contains("early ON_ERROR_STOP abort"),
+        "unexpected error for psql_early_fail: {err}"
+    );
     assert!(!err.contains("secret_pw_999"));
 
     // 4. Unexpected early stdin close with exit 0 still fails closed via broken_pipe.
@@ -707,13 +723,18 @@ SQL_EOF\n\
         "unexpected error: {err}"
     );
 
-    // 5. Fail closed when pg_restore exits non-zero mid-stream.
+    // 5. Fail closed when pg_restore exits non-zero mid-stream without sending EOF to psql.
+    let _ = fs::remove_file(&psql_eof_marker);
     fs::write(&fail_mode_file, "restore_fail").unwrap();
     let err = tools
         .restore(&conn, &dump_path, &scratch)
         .await
         .expect_err("pg_restore error must fail closed");
     assert_no_pgpass_left();
+    assert!(
+        !psql_eof_marker.exists(),
+        "psql must be killed before observing EOF when pg_restore fails"
+    );
     assert!(err.contains("pg_restore failed") && err.contains("corrupt custom archive"));
 
     // 6. Dual failure surfaces both psql and pg_restore diagnostics (redacted).

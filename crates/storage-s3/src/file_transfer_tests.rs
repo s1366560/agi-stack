@@ -586,6 +586,51 @@ async fn delete_prefix_batches_deletions_and_treats_no_such_bucket_as_zero() {
 }
 
 #[tokio::test]
+async fn delete_prefix_enforces_segment_boundary_and_rejects_slash_only_prefixes() {
+    let server = MiniS3::start().await;
+    let store = connect_with_config(&server.config())
+        .await
+        .expect("connect to mini s3");
+    {
+        let mut st = server.state.lock().unwrap();
+        st.objects.insert("nightly/bk-1/a".into(), b"a".to_vec());
+        st.objects
+            .insert("nightly/bk-1/nested/c".into(), b"c".to_vec());
+        st.objects
+            .insert("nightly/bk-10/b".into(), b"keep".to_vec());
+    }
+
+    for invalid in [
+        "",
+        "   ",
+        "/",
+        "///",
+        " / / ",
+        "../escape",
+        "nightly/../other",
+    ] {
+        assert!(
+            store.delete_prefix(invalid).await.is_err(),
+            "prefix '{invalid}' must be rejected by delete_prefix"
+        );
+    }
+
+    // Passing prefix without trailing '/' must normalize to 'nightly/bk-1/' and preserve sibling 'nightly/bk-10/b'.
+    let deleted = store
+        .delete_prefix("nightly/bk-1")
+        .await
+        .expect("delete_prefix without trailing slash succeeds");
+    assert_eq!(deleted, 2);
+    let st = server.state.lock().unwrap();
+    assert!(!st.objects.contains_key("nightly/bk-1/a"));
+    assert!(!st.objects.contains_key("nightly/bk-1/nested/c"));
+    assert!(
+        st.objects.contains_key("nightly/bk-10/b"),
+        "sibling prefix nightly/bk-10/b must never be deleted by delete_prefix(\"nightly/bk-1\")"
+    );
+}
+
+#[tokio::test]
 async fn put_file_bounded_cancellable_aborts_inflight_multipart_upload() {
     let server = MiniS3::start().await;
     let store = connect_with_config(&server.config())
