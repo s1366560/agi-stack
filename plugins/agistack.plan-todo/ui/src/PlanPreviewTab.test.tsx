@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createTestUiSdk } from '@agistack/plugin-testkit/ui';
 import { PlanPreviewTab, PlanTabSlot } from './PlanPreviewTab';
@@ -55,13 +55,16 @@ it('blocks repeated changes after a lost mode response and rechecks with a GET o
   fireEvent.click(screen.getByRole('button',{name:'composer.cmd.plan'}));
   expect(await screen.findByRole('alert')).not.toHaveTextContent('private');
   expect(screen.queryByRole('button',{name:'composer.cmd.plan'})).toBeNull();
-  const notice = ui.publishNotice.mock.calls.at(-1)?.[0];
-  expect(notice.sessionId).toBe('A');
+  const notice = await waitFor(() => {
+    const published = ui.publishNotice.mock.calls.at(-1)?.[0];
+    expect(published?.sessionId).toBe('A');
+    return published;
+  });
   await act(async()=>{ fireEvent.click(screen.getByRole('button',{name:'Check mode'})); });
   expect(screen.getByRole('alert')).toHaveTextContent('unconfirmed');
   await act(async()=>{ await notice.action.run(); });
   expect(screen.getByText('rightbar.plan.waiting')).toBeVisible();
-  expect(ui.withdrawNotice).toHaveBeenCalledWith(notice.id,'resolved');
+  await waitFor(() => expect(ui.withdrawNotice).toHaveBeenCalledWith(notice.id, 'resolved'));
   expect(ui.notify).not.toHaveBeenCalled();
   act(()=>setScope({sessionId:'B'}));
   await notice.action.run();
