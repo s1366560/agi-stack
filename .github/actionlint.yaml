@@ -1,0 +1,6 @@
+paths:
+  .github/workflows/ci.yml:
+    ignore:
+      # Remove when actionlint supports GitHub's queue key (rhysd/actionlint#657).
+      # scripts/ci-impact-workflows.test.mjs checks the concurrency policy.
+      - '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'

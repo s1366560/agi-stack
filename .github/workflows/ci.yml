@@ -7,7 +7,10 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}
+  # Each main push has its own before..sha plugin selection. Keep waiting
+  # pushes, even when several PRs merge while a full CI run is in progress.
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && 'ci-main-push' || format('ci-run-{0}', github.run_id) }}
+  queue: ${{ github.event_name == 'push' && 'max' || 'single' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -395,6 +398,7 @@ jobs:
     uses: ./.github/workflows/plugin-programs.yml
     with:
       native_ids: ${{ needs.plan.outputs.native_ids }}
+      max_parallel: ${{ needs.plan.outputs.mode == 'full' && (github.event_name == 'push' || github.event_name == 'pull_request') && 4 || 6 }}
 
   # The signed suites retain their own builds when sharing is disabled. In that
   # case (or when no signed suite runs) build just one CLI for both pack jobs.

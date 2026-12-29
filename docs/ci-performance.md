@@ -65,11 +65,17 @@ node scripts/ci-plugin-plan.mjs --event=push --before="$(git rev-parse HEAD^1)"
 - 只读市场作业使用 CI 的 `plugin-host` 作业 ID 作为 `shared-key`。改名时同步更新两处，保持一致的 Rust 工具链和 `CARGO_TERM_COLOR`。市场作业仍在自己的检出目录执行 `cargo build --locked -p agistack-host -p agistack-plugin-host`，无需等待另一个工作流或下载其可执行文件。
 - 只有正式发布需要单独编译并运行 `export_curated`。保留发布专用的 `build-and-verify` 缓存，避免每小时重编导出器的开发依赖。关闭共享 Host 实验时，只读市场作业也从这个缓存恢复。CI 的全目标 Clippy 和工作区测试继续覆盖示例编译。
 
-## 让只读检查与发布分开
+## 控制多个 PR 和主分支之间的 Runner 竞争
 
-CI 和[市场工作流](../.github/workflows/plugin-market-index.yml)分别按 PR 编号取消同一 PR 的过期检查。手动只读运行与正式发布使用不同并发组。只有发布任务共用 `plugin-market-pages`，保留正在运行的发布。GitHub 仍可能替换同组中等待的运行，排查时核对事件和提交。
+- CI 和[市场工作流](../.github/workflows/plugin-market-index.yml)分别按 PR 编号取消同一 PR 的过期检查。不同 PR 可以并行。手动 CI 按运行 ID 隔离，即使在 `main` 上执行也不占用推送队列。
+- 推送到 `main` 的 CI 共用 `ci-main-push`，一次运行一条全量检查。每次推送都有独立的插件差异范围，使用 [GitHub Actions 的 `queue: max`](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency) 保留等待中的推送。按进入并发组的先后调度，最多等待 100 条，超出上限的新运行会被取消。连续合并时主分支反馈可能延后，需单独统计从创建运行到首个作业启动的等待时间。
+- 全量 PR 和主分支推送在需要原生编译时，六个平台最多同时编译四个。矩阵优先列出耗时较长的 macOS 和 Windows，让较短的 Linux 构建有机会与长任务重叠。实际启动顺序取决于 Runner 调度。增量 PR、手动 CI、独立构建和发布仍可同时编译六个平台。复测时从 `select` 完成算到最后一个平台结束，包含等待矩阵名额的时间。
 
 准备连续提交时，先在本地跑完受影响的检查，再把可分别审查的提交一次推送到 PR。新提交触发取消时，已运行的作业时间仍会计入消耗。若旧提交已运行数分钟，优先减少中间推送，避免给每次 PR 检查增加固定等待。
+
+## 让只读检查与发布分开
+
+手动只读运行与正式发布使用不同并发组。只有发布任务共用 `plugin-market-pages`，保留正在运行的发布。GitHub 仍可能替换同组中等待的发布，排查时核对事件和提交。
 
 市场工作流对 PR 和 `main` 使用不同路径过滤。手动验证市场时选择 `read_only=true`，在 `main` 上默认会发布。非 PR 运行根据已验签的在线索引、GitHub Releases 和发布计划，只为本次需要发布的 Browser、LSP 或 OpenSky 执行[六平台构建](../.github/workflows/plugin-programs.yml)。预选失败时回退为全部原生程序。发布前在干净检出上重新核验目标，缺少所需程序时停止签名。沿用[市场签名验证](plugin-market.md)和同版本内容一致性校验，不复用其他运行的未签名制品。
 
