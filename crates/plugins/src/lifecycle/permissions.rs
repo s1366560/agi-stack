@@ -209,7 +209,6 @@ impl PluginManager {
             }
         }
         drop(serial);
-        notify.await;
         if let Ok(ref res) = result {
             if res.reloaded
                 && self.manifest_has_native_companion(plugin_id)
@@ -232,6 +231,7 @@ impl PluginManager {
                 }
             }
         }
+        notify.await;
         if notification_only {
             self.kernel.notify_ui_changed().await;
         }

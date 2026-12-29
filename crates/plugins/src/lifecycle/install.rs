@@ -569,11 +569,11 @@ impl PluginManager {
             if let Some(old) = &repair {
                 self.note_guest_repair(&old.id);
             }
-            notify.await;
             if let Some(notice) = companion_notice {
                 self.apply_companion_publish_notice(notice, &mut result)
                     .await;
             }
+            notify.await;
             recovery?;
             return Ok(result);
         }
@@ -771,7 +771,6 @@ impl PluginManager {
             approval.committed();
         }
         drop(serial);
-        notify.await;
         let mut result = result;
         if manifest.ui.native_companion.is_some() {
             self.apply_companion_publish_notice(
@@ -785,6 +784,7 @@ impl PluginManager {
             )
             .await;
         }
+        notify.await;
         Ok(result)
     }
 }

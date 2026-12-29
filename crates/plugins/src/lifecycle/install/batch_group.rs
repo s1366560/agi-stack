@@ -523,7 +523,6 @@ impl PluginManager {
             json!({ "group": names }),
         );
         drop(serial);
-        notify.await;
         let mut warnings = Vec::new();
         for member in &prepared {
             if let Some(warn) = self
@@ -539,6 +538,7 @@ impl PluginManager {
                 warnings.push(warn);
             }
         }
+        notify.await;
         recovery?;
         let final_summary = if warnings.is_empty() {
             summary
