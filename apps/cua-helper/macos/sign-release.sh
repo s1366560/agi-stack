@@ -10,9 +10,17 @@ bin=${1:?Expected built executable}
 : "${APPLE_API_ISSUER:?Missing App Store Connect issuer}"
 work=$(mktemp -d "${RUNNER_TEMP:?}/cua-sign.XXXXXXXX")
 chain="$work/temporary.keychain-db"
+created=false
+restore=(security list-keychains -d user -s)
+search=(security list-keychains -d user -s "$chain")
 cleanup() {
-  security delete-keychain "$chain" >/dev/null 2>&1 || true
-  rm -rf "$work"
+  local result=$?
+  if "$created"; then
+    "${restore[@]}" || result=1
+    security delete-keychain "$chain" || result=1
+  fi
+  rm -rf "$work" || result=1
+  exit "$result"
 }
 trap cleanup EXIT
 pass=$(openssl rand -hex 32)
@@ -23,18 +31,38 @@ else
   printf '%s' "${APPLE_API_KEY:?Missing App Store Connect key}" > "$work/key.p8"
 fi
 unset APPLE_CERT_B64 APPLE_API_KEY_B64 APPLE_API_KEY
+echo 'Preparing isolated helper signing keychain'
+# codesign --keychain limits identity lookup. Certificate chain building
+# still uses the user search list, including the runner's original keychains.
+security list-keychains -d user > "$work/original"
+while read -r item; do
+  [[ -n "$item" ]] || continue
+  item=${item#\"}
+  item=${item%\"}
+  # Decode security's escaped quotes and backslashes without shell evaluation.
+  IFS= read -r entry < <(printf '%s\n' "$item" | sed 's/\\\(.\)/\1/g')
+  restore+=("$entry")
+  search+=("$entry")
+done < "$work/original"
 security create-keychain -p "$pass" "$chain"
+created=true
 security unlock-keychain -p "$pass" "$chain"
-security import "$work/cert.p12" -k "$chain" -P "$APPLE_CERT_PASSWORD" -T /usr/bin/codesign >/dev/null
+security set-keychain-settings -lut 21600 "$chain"
+"${search[@]}"
+echo 'Importing the Developer ID identity'
+security import "$work/cert.p12" -k "$chain" -P "$APPLE_CERT_PASSWORD" -f pkcs12 -T /usr/bin/codesign >/dev/null
 unset APPLE_CERT_PASSWORD
-security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pass" "$chain" >/dev/null
+echo 'Authorizing codesign for the imported signing key'
+security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$chain" >/dev/null
 identity=$(security find-identity -v -p codesigning "$chain" | awk '/Developer ID Application:/ {print $2}')
 [[ "$identity" =~ ^[0-9A-Fa-f]{40}$ ]] || { echo "Expected one Developer ID Application identity" >&2; exit 1; }
-codesign --force --keychain "$chain" --sign "$identity" --options runtime --timestamp \
+echo 'Signing and verifying the Computer Use helper'
+codesign --force --sign "$identity" --keychain "$chain" --options runtime --timestamp \
   --identifier com.agistack.cua.helper "$bin"
 codesign --verify --strict -R='anchor apple generic and identifier "com.agistack.cua.helper"' "$bin"
 # Standalone Mach-O executables support online notarization, not stapling.
 ditto -c -k --keepParent "$bin" "$work/helper.zip"
+echo 'Submitting the signed helper to Apple for notarization'
 xcrun notarytool submit "$work/helper.zip" --wait --timeout 15m \
   --key "$work/key.p8" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" \
   --output-format json > "$work/result.json"
