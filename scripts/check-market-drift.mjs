@@ -324,6 +324,7 @@ export function evaluateMarketDrift({
   const v1ById = new Map((v1.packages ?? []).map((pkg) => [pkg.id, pkg]));
   const v2ById = new Map((v2.packages ?? []).map((pkg) => [pkg.id, pkg]));
   const legacyCaps = policy?.legacy_v1_caps ?? {};
+  const legacyExcluded = new Set(policy?.legacy_v1_excluded ?? []);
   let curatedVersionCount = 0;
   for (const curated of curatedReleases) {
     if (Array.isArray(curated.versionParityErrors) && curated.versionParityErrors.length > 0) {
@@ -340,10 +341,15 @@ export function evaluateMarketDrift({
       return { needsPublish: true, reason: `Missing curated plugin ${curated.id} in live v2 index` };
     }
     const isCappedInV1 = Object.prototype.hasOwnProperty.call(legacyCaps, curated.id);
+    const isExcludedInV1 = legacyExcluded.has(curated.id);
     const v1Entry = v1ById.get(curated.id);
-    if (!isCappedInV1 && !v1Entry) {
+    if (isExcludedInV1 && v1Entry) {
+      return { needsPublish: true, reason: `Excluded curated plugin ${curated.id} leaked into live Legacy v1 index` };
+    }
+    if (!isCappedInV1 && !isExcludedInV1 && !v1Entry) {
       return { needsPublish: true, reason: `Missing curated plugin ${curated.id} in live Legacy v1 index` };
     }
+    const checkV1 = !isCappedInV1 && !isExcludedInV1;
     const stableExported = versions.filter((ver) => !isPrerelease(ver));
     if (stableExported.length > 0) {
       const highestStable = [...stableExported].sort((a, b) => compareSemver(b, a))[0];
@@ -353,7 +359,7 @@ export function evaluateMarketDrift({
           reason: `Curated plugin ${curated.id} live v2 top-level version '${String(v2Entry.version)}' does not match highest exported stable '${highestStable}'`,
         };
       }
-      if (!isCappedInV1 && v1Entry.version !== highestStable) {
+      if (checkV1 && v1Entry.version !== highestStable) {
         return {
           needsPublish: true,
           reason: `Curated plugin ${curated.id} live Legacy v1 top-level version '${String(v1Entry.version)}' does not match highest exported stable '${highestStable}'`,
@@ -367,7 +373,7 @@ export function evaluateMarketDrift({
           reason: `Curated prerelease plugin ${curated.id} live v2 top-level version '${String(v2Entry.version)}' lags behind exported '${highestPre}'`,
         };
       }
-      if (!isCappedInV1 && compareSemver(v1Entry.version, highestPre) < 0) {
+      if (checkV1 && compareSemver(v1Entry.version, highestPre) < 0) {
         return {
           needsPublish: true,
           reason: `Curated prerelease plugin ${curated.id} live Legacy v1 top-level version '${String(v1Entry.version)}' lags behind exported '${highestPre}'`,
@@ -392,7 +398,7 @@ export function evaluateMarketDrift({
           reason: `Missing or invalid curated release ${curated.id}@${ver} in live v2 index`,
         };
       }
-      if (!isCappedInV1) {
+      if (checkV1) {
         const v1Matches = (v1Entry.versions ?? []).filter((item) => item.version === ver);
         if (v1Matches.length !== 1) {
           return {
