@@ -65,6 +65,7 @@ pub struct SessionSandboxManager {
     pub(crate) circuit: RwLock<FallbackCircuitState>,
     pub(crate) on_degraded: RwLock<Option<DegradationCallback>>,
     pub(crate) persistence_mode: RwLock<WorkspacePersistenceMode>,
+    pub(crate) quota_port: RwLock<Option<Arc<dyn crate::quota_port::SandboxQuotaPort>>>,
 }
 
 impl SessionSandboxManager {
@@ -88,6 +89,7 @@ impl SessionSandboxManager {
             circuit: RwLock::new(FallbackCircuitState::default()),
             on_degraded: RwLock::new(None),
             persistence_mode: RwLock::new(WorkspacePersistenceMode::EphemeralLocalDev),
+            quota_port: RwLock::new(None),
         }
     }
 
@@ -352,6 +354,8 @@ impl SessionSandboxManager {
                 provider.destroy_sandbox(&old.sandbox_id),
             )
             .await;
+            self.notify_quota_sandbox_state(&old.provider_id, &old.sandbox_id, "stopped")
+                .await;
         }
     }
 
@@ -428,7 +432,7 @@ impl SessionSandboxManager {
             self.create_durable_sandbox_tracked(key, provider, &mut spec)
                 .await?
         } else {
-            provider.create_sandbox(spec).await?
+            self.create_sandbox_with_quota(provider, spec).await?
         };
         let lease = SessionSandboxLease::from(&created);
         let superseded = self

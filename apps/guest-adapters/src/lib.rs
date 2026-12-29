@@ -77,6 +77,7 @@ pub struct Resources {
     pub schedule_ledger: Arc<dyn agistack_runtime::journal::AggregateLedger>,
     pub schedule_persistence: Arc<dyn SchedulePersistencePort>,
     pub tunnel_relay: Option<Arc<dyn DeviceTunnelRelayPort>>,
+    pub sandbox_quota: Option<Arc<dyn agistack_sandbox_provider::SandboxQuotaPort>>,
     pub default_provider: String,
     pub default_model: String,
     pub default_base_url: String,
@@ -128,10 +129,13 @@ impl Resources {
         {
             let image = self.default_docker_image.clone();
             let policy = self.docker_hardening.clone();
+            let sandbox_quota = self.sandbox_quota;
             register_cloud_sandbox_adapter(kernel, move || {
-                Arc::new(agistack_cloud_sandbox::CloudSandboxFactory::new(
-                    image, policy,
-                ))
+                let factory = agistack_cloud_sandbox::CloudSandboxFactory::new(image, policy);
+                Arc::new(match sandbox_quota {
+                    Some(quota) => factory.with_quota_port(quota),
+                    None => factory,
+                })
             })?;
         }
         #[cfg(feature = "cua")]

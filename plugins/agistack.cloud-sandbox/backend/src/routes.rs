@@ -57,6 +57,13 @@ async fn restore_stored_config(h: &ScopedHostApi, prev_stored: Option<serde_json
 }
 
 fn provider_err_response(err: SandboxProviderError) -> PluginHttpResponse {
+    if let SandboxProviderError::QuotaExceeded(msg) = err {
+        return PluginHttpResponse::json(
+            429,
+            &json!({ "error": "quota_exceeded", "message": msg }),
+        )
+        .with_header("Cache-Control", "no-store");
+    }
     let status = match &err {
         SandboxProviderError::NotFound(_) | SandboxProviderError::VolumeNotFound(_) => 404,
         SandboxProviderError::Conflict(_) | SandboxProviderError::VolumeInUse(_) => 409,
@@ -66,6 +73,7 @@ fn provider_err_response(err: SandboxProviderError) -> PluginHttpResponse {
         SandboxProviderError::Unsupported(_, _) => 501,
         SandboxProviderError::Unavailable(_, _) | SandboxProviderError::Transport(_) => 503,
         SandboxProviderError::Execution(_) => 500,
+        SandboxProviderError::QuotaExceeded(_) => 429,
     };
     json_err(status, err.to_string())
 }
@@ -570,4 +578,28 @@ pub(crate) fn register_routes(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod route_error_tests {
+    use super::*;
+    use agistack_plugin_sdk::native::PluginHttpBody;
+
+    #[test]
+    fn quota_exceeded_maps_to_429_quota_exceeded_with_no_store() {
+        let resp = provider_err_response(SandboxProviderError::QuotaExceeded(
+            "concurrent_sandboxes limit 1 exceeded".into(),
+        ));
+        assert_eq!(resp.status, 429);
+        assert_eq!(resp.headers["cache-control"], "no-store");
+        let PluginHttpBody::Bytes(bytes) = resp.body else {
+            panic!("expected buffered JSON error body");
+        };
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "quota_exceeded");
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .contains("concurrent_sandboxes"));
+    }
 }

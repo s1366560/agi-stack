@@ -144,16 +144,25 @@ impl PgUiLeaseAdapter {
     }
 }
 
+fn decode_pg_ui_lease_payload(row: PgUiLeaseRow) -> Value {
+    let mut payload = row.payload_json;
+    if let (Some(tid), Some(obj)) = (row.tenant_id, payload.as_object_mut()) {
+        obj.insert("tenant_id".to_string(), Value::String(tid));
+    }
+    payload
+}
+
 fn encode_pg_ui_lease_rows(rows: &BTreeMap<String, Value>) -> Vec<PgUiLeaseRow> {
     let mut pg_rows = Vec::with_capacity(rows.len());
     for (lease_id, payload) in rows {
-        let plugin_id = payload
+        let mut stored_payload = payload.clone();
+        let plugin_id = stored_payload
             .get("plugin_id")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("unknown")
             .to_string();
-        let owner = payload.get("owner");
+        let owner = stored_payload.get("owner");
         let owner_tenant = owner
             .and_then(|o| o.get("tenant_hash"))
             .and_then(Value::as_str)
@@ -164,7 +173,13 @@ fn encode_pg_ui_lease_rows(rows: &BTreeMap<String, Value>) -> Vec<PgUiLeaseRow> 
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let expires_at_ms = payload
+        let tenant_id = stored_payload
+            .as_object_mut()
+            .and_then(|obj| obj.remove("tenant_id"))
+            .and_then(|val| val.as_str().map(str::to_string))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let expires_at_ms = stored_payload
             .get("expires_at_ms")
             .and_then(Value::as_u64)
             .map(|v| v.min(i64::MAX as u64) as i64)
@@ -172,9 +187,10 @@ fn encode_pg_ui_lease_rows(rows: &BTreeMap<String, Value>) -> Vec<PgUiLeaseRow> 
         pg_rows.push(PgUiLeaseRow {
             lease_id: lease_id.clone(),
             owner_tenant,
+            tenant_id,
             owner_user,
             plugin_id,
-            payload_json: payload.clone(),
+            payload_json: stored_payload,
             expires_at_ms,
         });
     }
@@ -230,7 +246,7 @@ impl UiLeaseBackend for PgUiLeaseAdapter {
             block_on_cloud_io(async move { store.load_all().await.map_err(|e| e.to_string()) })?;
         let mut out = BTreeMap::new();
         for row in rows {
-            out.insert(row.lease_id, row.payload_json);
+            out.insert(row.lease_id.clone(), decode_pg_ui_lease_payload(row));
         }
         Ok(out)
     }
@@ -243,7 +259,7 @@ impl UiLeaseBackend for PgUiLeaseAdapter {
             store
                 .get(&clean_id, now_ms)
                 .await
-                .map(|opt| opt.map(|row| row.payload_json))
+                .map(|opt| opt.map(decode_pg_ui_lease_payload))
                 .map_err(|e| e.to_string())
         })
     }
@@ -263,7 +279,7 @@ impl UiLeaseBackend for PgUiLeaseAdapter {
                 .transact(|current| {
                     let mut map = BTreeMap::new();
                     for row in current {
-                        map.insert(row.lease_id, row.payload_json);
+                        map.insert(row.lease_id.clone(), decode_pg_ui_lease_payload(row));
                     }
                     match mutate(map) {
                         Ok(Some(updated)) => Ok((Some(encode_pg_ui_lease_rows(&updated)), ())),

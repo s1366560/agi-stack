@@ -186,3 +186,43 @@ pub(crate) fn open_credential_vault(data_dir: &Path) -> Option<Arc<ApplicationCr
         }
     }
 }
+
+/// Bootstrap an initial platform administrator when `AGISTACK_BOOTSTRAP_ADMIN_*` env vars are set
+/// and the identity store is currently empty.
+pub(crate) fn maybe_bootstrap_initial_admin(
+    identity: &agistack_vault_auth::TenantUserStore,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(cfg) = resolve_bootstrap_admin_config(
+        std::env::var("AGISTACK_BOOTSTRAP_ADMIN_EMAIL")
+            .ok()
+            .as_deref(),
+        std::env::var("AGISTACK_BOOTSTRAP_ADMIN_PASSWORD")
+            .ok()
+            .as_deref(),
+        std::env::var("AGISTACK_BOOTSTRAP_ADMIN_ROLE")
+            .ok()
+            .as_deref(),
+        std::env::var("AGISTACK_BOOTSTRAP_ADMIN_TENANT")
+            .ok()
+            .as_deref(),
+    )? {
+        let created = identity
+            .bootstrap_admin_if_empty(
+                &cfg.email,
+                "Platform Administrator",
+                &cfg.password,
+                &cfg.tenant_id,
+                cfg.role,
+            )
+            .map_err(|err| format!("failed to bootstrap initial admin account: {err}"))?;
+        if created {
+            tracing::info!(
+                email = %cfg.email,
+                tenant = %cfg.tenant_id,
+                role = cfg.role.as_str(),
+                "bootstrapped initial platform admin account"
+            );
+        }
+    }
+    Ok(())
+}

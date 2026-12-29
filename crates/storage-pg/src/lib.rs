@@ -101,6 +101,14 @@ pub const MIGRATION_0013_SQL: &str =
 /// Static SQL for migration `0016` (RFC 0001 Phase 1B Cloud multi-replica plugin registry).
 pub const MIGRATION_0016_SQL: &str = include_str!("../migrations/0016_cloud_plugin_registry.sql");
 
+/// Minimum applied `_sqlx_migrations` version required by this release.
+pub const MIN_REQUIRED_MIGRATION_VERSION: i64 = 18;
+
+/// Static SQL for migration `0018` (SaaS governance hardening: UI lease tenant attribution,
+/// tenant status constraint, double-confirm redemption ledger, and retention indexes).
+pub const MIGRATION_0018_SQL: &str =
+    include_str!("../migrations/0018_saas_governance_hardening.sql");
+
 /// Connection handle to the AGI Stack PostgreSQL database.
 #[derive(Clone)]
 pub struct PgStore {
@@ -209,14 +217,13 @@ impl PgStore {
         Ok(())
     }
 
-    /// Fast schema-presence check (`SELECT 1 FROM _sqlx_migrations LIMIT 1`) used when
-    /// serving pods boot with `AGISTACK_SKIP_AUTO_MIGRATE=1`.
+    /// Strict schema-version check ensuring at least [`MIN_REQUIRED_MIGRATION_VERSION`] has been
+    /// applied successfully in `_sqlx_migrations` when serving pods boot with
+    /// `AGISTACK_SKIP_AUTO_MIGRATE=1`.
     pub async fn verify_migrations_present(&self) -> CoreResult<()> {
-        let _: i32 = sqlx::query_scalar("SELECT 1 FROM _sqlx_migrations LIMIT 1")
-            .fetch_one(&self.pool)
+        self.verify_min_migration_version(MIN_REQUIRED_MIGRATION_VERSION)
             .await
-            .map_err(|e| CoreError::Storage(format!("pg verify migrations present: {e}")))?;
-        Ok(())
+            .map(|_| ())
     }
 
     /// Strict schema-version readiness check ensuring at least `min_version` has been

@@ -190,7 +190,7 @@ impl AgentRuntimePlugin {
                                 409,
                                 format!("session_id '{session_id}' already exists"),
                             ),
-                            Err(e) => PluginHttpResponse::error(500, e.to_string()),
+                            Err(e) => map_tenant_write_http_error(&e, 500),
                         }
                     }
                 }),

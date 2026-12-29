@@ -35,6 +35,19 @@ pub trait AttachmentStorePort: Send + Sync {
         bytes: &[u8],
     ) -> CoreResult<AttachmentMeta>;
 
+    /// Persist attachment bytes attributed to an explicit authoritative `tenant_id`
+    /// (enforcing `StorageBytes` quota in Cloud PostgreSQL+S3 deployments).
+    fn save_bytes_for_tenant(
+        &self,
+        _tenant_id: &str,
+        session_id: &str,
+        filename: &str,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> CoreResult<AttachmentMeta> {
+        self.save_bytes(session_id, filename, mime_type, bytes)
+    }
+
     fn get_meta(&self, id: &str) -> CoreResult<Option<AttachmentMeta>>;
 
     fn read_bytes(&self, id: &str) -> CoreResult<Option<(AttachmentMeta, Vec<u8>)>>;

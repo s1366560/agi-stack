@@ -193,20 +193,45 @@ async fn create_user(
     let role = TenantRole::parse(&req.role)
         .ok_or_else(|| bad_req(format!("invalid role '{}'", req.role)))?;
     ensure_role_assignable(&principal, role)?;
-    let (user, membership) = state
-        .identity
-        .create_user(
-            &req.email,
-            &req.display_name,
-            &req.password,
-            &req.tenant_id,
-            role,
-        )
-        .map_err(bad_req)?;
-    Ok(Json(json!({
-        "user": UserDto::from(user),
-        "membership": MembershipDto::from(membership),
-    })))
+    let quota_res_id = if let Some(ref guard) = state.governance_guard {
+        let idem = format!("member:{}:{}", req.tenant_id, uuid::Uuid::new_v4().simple());
+        guard
+            .reserve_api_quota(
+                &req.tenant_id,
+                crate::governance::ApiQuotaDimension::Members,
+                1,
+                &format!("member:{}", req.email.trim()),
+                &idem,
+            )
+            .await
+            .map_err(crate::governance::denial_to_json_err)?
+    } else {
+        None
+    };
+    let created = state.identity.create_user(
+        &req.email,
+        &req.display_name,
+        &req.password,
+        &req.tenant_id,
+        role,
+    );
+    match created {
+        Ok((user, membership)) => {
+            if let (Some(guard), Some(res_id)) = (&state.governance_guard, quota_res_id) {
+                let _ = guard.commit_api_quota(&res_id).await;
+            }
+            Ok(Json(json!({
+                "user": UserDto::from(user),
+                "membership": MembershipDto::from(membership),
+            })))
+        }
+        Err(err) => {
+            if let (Some(guard), Some(res_id)) = (&state.governance_guard, quota_res_id) {
+                guard.release_api_quota(&res_id).await;
+            }
+            Err(bad_req(err))
+        }
+    }
 }
 
 async fn list_memberships(
@@ -234,12 +259,12 @@ async fn assign_membership(
     let role = TenantRole::parse(&req.role)
         .ok_or_else(|| bad_req(format!("invalid role '{}'", req.role)))?;
     ensure_role_assignable(&principal, role)?;
+    let existing_role = state
+        .identity
+        .get_membership_role(&tenant_id, &req.user_id)
+        .map_err(bad_req)?;
     if !principal.is_platform_superadmin() {
-        let Some(existing_role) = state
-            .identity
-            .get_membership_role(&tenant_id, &req.user_id)
-            .map_err(bad_req)?
-        else {
+        let Some(existing_role) = existing_role else {
             return Err((
                 StatusCode::FORBIDDEN,
                 Json(json!({
@@ -263,11 +288,47 @@ async fn assign_membership(
         }
         ensure_role_assignable(&principal, existing_role)?;
     }
-    let rec = state
+    let quota_res_id = if existing_role.is_none() {
+        if let Some(ref guard) = state.governance_guard {
+            let idem = format!(
+                "membership:{}:{}:{}",
+                tenant_id,
+                req.user_id,
+                uuid::Uuid::new_v4().simple()
+            );
+            guard
+                .reserve_api_quota(
+                    &tenant_id,
+                    crate::governance::ApiQuotaDimension::Members,
+                    1,
+                    &format!("member:{}", req.user_id),
+                    &idem,
+                )
+                .await
+                .map_err(crate::governance::denial_to_json_err)?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    match state
         .identity
         .assign_membership(&tenant_id, &req.user_id, role)
-        .map_err(bad_req)?;
-    Ok(Json(rec.into()))
+    {
+        Ok(rec) => {
+            if let (Some(guard), Some(res_id)) = (&state.governance_guard, quota_res_id) {
+                let _ = guard.commit_api_quota(&res_id).await;
+            }
+            Ok(Json(rec.into()))
+        }
+        Err(err) => {
+            if let (Some(guard), Some(res_id)) = (&state.governance_guard, quota_res_id) {
+                guard.release_api_quota(&res_id).await;
+            }
+            Err(bad_req(err))
+        }
+    }
 }
 
 async fn list_permissions_catalog(

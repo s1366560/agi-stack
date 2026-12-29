@@ -134,6 +134,21 @@ impl PgAttachmentMetadataStore {
     }
 
     pub async fn insert(&self, record: &StoredPgAttachment) -> CoreResult<()> {
+        self.insert_for_tenant(self.tenant_id.as_deref(), record)
+            .await
+    }
+
+    /// Insert attachment metadata with an explicit per-call `tenant_id` override
+    /// (falling back to unambiguous `session_headers` lookup when `None`).
+    pub async fn insert_for_tenant(
+        &self,
+        tenant_id: Option<&str>,
+        record: &StoredPgAttachment,
+    ) -> CoreResult<()> {
+        let clean_tenant = tenant_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(self.tenant_id.as_deref());
         sqlx::query(
             "INSERT INTO attachments
                 (id, project_id, session_id, filename, mime_type, byte_size, sha256, object_key, created_at_ms, tenant_id)
@@ -158,11 +173,27 @@ impl PgAttachmentMetadataStore {
         .bind(&record.sha256)
         .bind(&record.object_key)
         .bind(record.created_at_ms)
-        .bind(&self.tenant_id)
+        .bind(clean_tenant)
         .execute(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(format!("pg insert attachment metadata: {e}")))?;
         Ok(())
+    }
+
+    /// Resolve the unique owning `tenant_id` of `session_id` within this project when
+    /// callers do not pass an explicit tenant ID.
+    pub async fn resolve_session_tenant(&self, session_id: &str) -> CoreResult<Option<String>> {
+        let tenant: Option<String> = sqlx::query_scalar(
+            "SELECT CASE WHEN COUNT(DISTINCT tenant_id) = 1 THEN MIN(tenant_id) END
+             FROM session_headers
+             WHERE project_id = $1 AND session_id = $2",
+        )
+        .bind(&self.project_id)
+        .bind(session_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(format!("pg resolve attachment session tenant: {e}")))?;
+        Ok(tenant)
     }
 
     pub async fn get_meta(&self, id: &str) -> CoreResult<Option<StoredPgAttachment>> {

@@ -159,6 +159,7 @@ async fn pg_live_0016_gc_respects_ui_lease_dependency_pins_and_expiry() {
         .upsert(&PgUiLeaseRow {
             lease_id: format!("lease-root-{suffix}"),
             owner_tenant: "tenant-1".into(),
+            tenant_id: Some("tenant-1".into()),
             owner_user: "user-1".into(),
             plugin_id: "agistack.root-ui".into(),
             payload_json: lease_payload,
@@ -254,6 +255,7 @@ async fn pg_live_0016_gc_respects_ui_lease_dependency_pins_and_expiry() {
         .upsert(&PgUiLeaseRow {
             lease_id: format!("lease-malformed-{suffix}"),
             owner_tenant: "tenant-1".into(),
+            tenant_id: Some("tenant-1".into()),
             owner_user: "user-1".into(),
             plugin_id: "agistack.root-ui".into(),
             payload_json: json!({"plugin_id": "agistack.root-ui"}),

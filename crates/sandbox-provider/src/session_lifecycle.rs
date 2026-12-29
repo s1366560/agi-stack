@@ -56,6 +56,8 @@ impl SessionSandboxManager {
             return Err(err);
         }
         self.sync_lease_state(&key, sandbox_id, SandboxState::Paused);
+        self.notify_quota_sandbox_state(&current.provider_id, sandbox_id, "paused")
+            .await;
         Ok(())
     }
 
@@ -140,6 +142,8 @@ impl SessionSandboxManager {
         if let Ok(mut leases) = self.leases.write() {
             leases.insert(key, updated.clone());
         }
+        self.notify_quota_sandbox_state(&updated.provider_id, &updated.sandbox_id, "running")
+            .await;
         Ok(updated)
     }
 
@@ -169,6 +173,8 @@ impl SessionSandboxManager {
             } else {
                 let provider = self.resolve_provider(Some(&current.provider_id))?;
                 provider.destroy_sandbox(sandbox_id).await?;
+                self.notify_quota_sandbox_state(&current.provider_id, sandbox_id, "stopped")
+                    .await;
                 if let Ok(mut leases) = self.leases.write() {
                     if leases
                         .get(&key)
@@ -271,7 +277,15 @@ impl SessionSandboxManager {
             )
             .await
             {
-                Ok(Ok(())) => destroyed += 1,
+                Ok(Ok(())) => {
+                    self.notify_quota_sandbox_state(
+                        &lease.provider_id,
+                        &lease.sandbox_id,
+                        "stopped",
+                    )
+                    .await;
+                    destroyed += 1;
+                }
                 Ok(Err(err)) => {
                     tracing::warn!(
                         provider = %lease.provider_id,
@@ -370,6 +384,12 @@ impl SessionSandboxManager {
                             }
                         }
                     }
+                    self.notify_quota_sandbox_state(
+                        &current.provider_id,
+                        &current.sandbox_id,
+                        "paused",
+                    )
+                    .await;
                     reaped += 1;
                 }
             } else if self.persistence_mode() == WorkspacePersistenceMode::DurableVolume {
@@ -381,6 +401,12 @@ impl SessionSandboxManager {
                     reaped += 1;
                 }
             } else if provider.destroy_sandbox(&current.sandbox_id).await.is_ok() {
+                self.notify_quota_sandbox_state(
+                    &current.provider_id,
+                    &current.sandbox_id,
+                    "stopped",
+                )
+                .await;
                 if let Ok(mut leases) = self.leases.write() {
                     if leases
                         .get(&key)
@@ -400,12 +426,17 @@ impl SessionSandboxManager {
     }
 
     pub(crate) async fn exec_ephemeral_on(
+        &self,
         provider: Arc<dyn CloudSandboxProvider>,
         spec: SandboxCreateSpec,
         req: SandboxExecRequest,
     ) -> SandboxProviderResult<SandboxExecResult> {
-        let inst = provider.create_sandbox(spec).await?;
-        let guard = EphemeralSandboxGuard::new(Arc::clone(&provider), inst.sandbox_id.clone());
+        let inst = self.create_sandbox_with_quota(&provider, spec).await?;
+        let guard = EphemeralSandboxGuard::new(
+            Arc::clone(&provider),
+            inst.sandbox_id.clone(),
+            self.quota_port(),
+        );
         let res = provider.exec(&inst.sandbox_id, req).await;
         guard.destroy_now().await;
         res
@@ -446,7 +477,7 @@ impl SessionSandboxManager {
                 require_durable_volume: false,
                 volume_mounts: Vec::new(),
             });
-            return Self::exec_ephemeral_on(provider, spec, req).await;
+            return self.exec_ephemeral_on(provider, spec, req).await;
         }
 
         let primary = self.active_provider();
@@ -465,7 +496,7 @@ impl SessionSandboxManager {
                     require_durable_volume: false,
                     volume_mounts: Vec::new(),
                 });
-                return Self::exec_ephemeral_on(fb, spec, req).await;
+                return self.exec_ephemeral_on(fb, spec, req).await;
             }
         }
 
@@ -479,7 +510,10 @@ impl SessionSandboxManager {
             require_durable_volume: false,
             volume_mounts: Vec::new(),
         });
-        match Self::exec_ephemeral_on(Arc::clone(&primary), primary_spec, req.clone()).await {
+        match self
+            .exec_ephemeral_on(Arc::clone(&primary), primary_spec, req.clone())
+            .await
+        {
             Ok(out) => {
                 self.reset_circuit();
                 Ok(out)
@@ -500,7 +534,7 @@ impl SessionSandboxManager {
                     require_durable_volume: false,
                     volume_mounts: Vec::new(),
                 });
-                Self::exec_ephemeral_on(fb, fb_spec, req)
+                self.exec_ephemeral_on(fb, fb_spec, req)
                     .await
                     .map_err(|fb_err| {
                         combine_dual_failure_error(&primary_id, &primary_err, &fallback_id, &fb_err)

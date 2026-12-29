@@ -29,6 +29,39 @@ impl PgExternalResourceStore {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
+
+    /// Idempotently ensure a parent row exists in `external_resource_providers` so
+    /// `external_sandbox_instances` writes on a fresh cluster never violate the foreign key.
+    pub async fn ensure_provider_exists(
+        &self,
+        provider_id: &str,
+        kind: ExternalProviderKind,
+        display_name: &str,
+        endpoint_url: &str,
+    ) -> GovernanceResult<()> {
+        let caps = serde_json::to_value(crate::external_resources::default_capabilities_for_kind(
+            kind,
+        ))
+        .unwrap_or_default();
+        let note = crate::external_resources::default_limitations_note(kind);
+        sqlx::query(
+            "INSERT INTO external_resource_providers \
+             (provider_id, kind, display_name, endpoint_url, capabilities_json, enabled, limitations_note, updated_at_ms) \
+             VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7) \
+             ON CONFLICT (provider_id) DO NOTHING",
+        )
+        .bind(provider_id.trim())
+        .bind(kind.as_str())
+        .bind(display_name.trim())
+        .bind(endpoint_url.trim())
+        .bind(&caps)
+        .bind(note)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| pg_err("ensure external provider exists", e))?;
+        Ok(())
+    }
 }
 
 #[async_trait]

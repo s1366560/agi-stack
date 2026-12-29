@@ -18,6 +18,7 @@ mod cli;
 mod cloud_bootstrap;
 mod desktop_control;
 mod desktop_watchdog;
+mod governance_reaper;
 mod governance_wiring;
 mod headless;
 mod host_contracts_cli;
@@ -28,6 +29,7 @@ use agistack_llm::echo as mock_model;
 mod plugin_cli;
 mod plugins;
 mod profile_lock;
+mod sandbox_quota_wiring;
 mod sandbox_wiring;
 mod session_document;
 mod storage_adapters;
@@ -548,6 +550,7 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         )),
         schedule_persistence: Arc::new(SqliteScheduleAdapter(sqlite.schedules())),
         tunnel_relay: storage.tunnel_relay,
+        sandbox_quota: storage.sandbox_quota,
         default_provider: provider_name,
         default_model: model_name,
         default_base_url: initial_base_url,
@@ -621,38 +624,7 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         HostProfile::Acp => run_acp_stdio_via_kernel(&kernel).await?,
         HostProfile::Desktop | HostProfile::Cloud => {
             let bind_addr = bind_addr.expect("bind address validated for HTTP profiles");
-            if let Some(cfg) = auth_bootstrap::resolve_bootstrap_admin_config(
-                std::env::var("AGISTACK_BOOTSTRAP_ADMIN_EMAIL")
-                    .ok()
-                    .as_deref(),
-                std::env::var("AGISTACK_BOOTSTRAP_ADMIN_PASSWORD")
-                    .ok()
-                    .as_deref(),
-                std::env::var("AGISTACK_BOOTSTRAP_ADMIN_ROLE")
-                    .ok()
-                    .as_deref(),
-                std::env::var("AGISTACK_BOOTSTRAP_ADMIN_TENANT")
-                    .ok()
-                    .as_deref(),
-            )? {
-                let created = identity
-                    .bootstrap_admin_if_empty(
-                        &cfg.email,
-                        "Platform Administrator",
-                        &cfg.password,
-                        &cfg.tenant_id,
-                        cfg.role,
-                    )
-                    .map_err(|err| format!("failed to bootstrap initial admin account: {err}"))?;
-                if created {
-                    tracing::info!(
-                        email = %cfg.email,
-                        tenant = %cfg.tenant_id,
-                        role = cfg.role.as_str(),
-                        "bootstrapped initial platform admin account"
-                    );
-                }
-            }
+            auth_bootstrap::maybe_bootstrap_initial_admin(identity.as_ref())?;
 
             let is_cloud = cli.profile == HostProfile::Cloud;
             let is_loopback = bind_addr.ip().is_loopback();
@@ -692,11 +664,16 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(readiness) = storage.readiness_check {
                 state = state.with_readiness_check(readiness);
             }
+            let mut _governance_reaper_handle = None;
             if let Some(ref pg) = cloud_pg {
-                state = state
-                    .with_deterministic_plugin_generations(true)
-                    .with_require_plugin_bootstrap_ready(!skip_first_boot)
-                    .with_governance_guard(governance_wiring::PgTenantGovernanceGuard::from_pg(pg));
+                let (next_state, handle) = governance_reaper::attach_cloud_pg_governance(
+                    state,
+                    pg,
+                    skip_first_boot,
+                    &shutdown_token,
+                );
+                state = next_state;
+                _governance_reaper_handle = Some(handle);
             }
             state.project_id = project_id;
             if let Some(policy) = cloud_network_policy {

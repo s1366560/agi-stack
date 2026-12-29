@@ -623,6 +623,7 @@ dependencies = [
  "agistack-ptc-wasm-plugin",
  "agistack-runtime",
  "agistack-sandbox-docker",
+ "agistack-sandbox-provider",
  "agistack-skills-rules-plugin",
  "agistack-tools-workspace",
  "agistack-workflows-plugin",

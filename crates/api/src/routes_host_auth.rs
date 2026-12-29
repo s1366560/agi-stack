@@ -328,10 +328,44 @@ async fn create_api_key(
             ));
         }
     }
-    let (summary, minted) = state
-        .identity
-        .mint_tenant_api_key(&principal.tenant_id, &principal.user_id, &label, role)
-        .map_err(bad_req)?;
+    let quota_res_id = if let Some(ref guard) = state.governance_guard {
+        let idem = format!(
+            "api_key:{}:{}",
+            principal.tenant_id,
+            Uuid::new_v4().simple()
+        );
+        guard
+            .reserve_api_quota(
+                &principal.tenant_id,
+                crate::governance::ApiQuotaDimension::ApiKeys,
+                1,
+                &format!("api_key:{label}"),
+                &idem,
+            )
+            .await
+            .map_err(crate::governance::denial_to_json_err)?
+    } else {
+        None
+    };
+    let (summary, minted) = match state.identity.mint_tenant_api_key(
+        &principal.tenant_id,
+        &principal.user_id,
+        &label,
+        role,
+    ) {
+        Ok(res) => {
+            if let (Some(guard), Some(res_id)) = (&state.governance_guard, quota_res_id) {
+                let _ = guard.commit_api_quota(&res_id).await;
+            }
+            res
+        }
+        Err(err) => {
+            if let (Some(guard), Some(res_id)) = (&state.governance_guard, quota_res_id) {
+                guard.release_api_quota(&res_id).await;
+            }
+            return Err(bad_req(err));
+        }
+    };
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(MintApiKeyResponse {
@@ -443,16 +477,45 @@ async fn create_device_token(
         .to_string();
     // Least-privilege cap: device tokens never carry tenant-admin/owner/superadmin privileges.
     let device_role = TenantRole::Member;
-    let (summary, minted) = state
-        .identity
-        .mint_device_token(
-            &principal.tenant_id,
-            &principal.user_id,
-            &device_id,
-            &label,
-            device_role,
-        )
-        .map_err(bad_req)?;
+    let quota_res_id = if let Some(ref guard) = state.governance_guard {
+        let idem = format!(
+            "device_token:{}:{}",
+            principal.tenant_id,
+            Uuid::new_v4().simple()
+        );
+        guard
+            .reserve_api_quota(
+                &principal.tenant_id,
+                crate::governance::ApiQuotaDimension::ApiKeys,
+                1,
+                &format!("device_token:{device_id}"),
+                &idem,
+            )
+            .await
+            .map_err(crate::governance::denial_to_json_err)?
+    } else {
+        None
+    };
+    let (summary, minted) = match state.identity.mint_device_token(
+        &principal.tenant_id,
+        &principal.user_id,
+        &device_id,
+        &label,
+        device_role,
+    ) {
+        Ok(res) => {
+            if let (Some(guard), Some(res_id)) = (&state.governance_guard, quota_res_id) {
+                let _ = guard.commit_api_quota(&res_id).await;
+            }
+            res
+        }
+        Err(err) => {
+            if let (Some(guard), Some(res_id)) = (&state.governance_guard, quota_res_id) {
+                guard.release_api_quota(&res_id).await;
+            }
+            return Err(bad_req(err));
+        }
+    };
 
     let body = MintDeviceTokenResponse {
         key_id: summary.id,

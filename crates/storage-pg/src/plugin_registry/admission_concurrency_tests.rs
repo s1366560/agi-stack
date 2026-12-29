@@ -152,6 +152,7 @@ async fn pg_live_0016_document_and_ui_lease_admission_serialize_with_gc_and_reje
         .upsert(&PgUiLeaseRow {
             lease_id: format!("lease-del-{suffix}"),
             owner_tenant: "org-1".into(),
+            tenant_id: Some("org-1".into()),
             owner_user: "user-1".into(),
             plugin_id: "agistack.root-ui".into(),
             payload_json: json!({

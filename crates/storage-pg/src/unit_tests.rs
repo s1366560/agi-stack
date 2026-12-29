@@ -642,3 +642,30 @@ async fn multi_replica_stores_enforce_offline_validation_and_fast_path_guards() 
     let leases = store.ui_leases("  ");
     assert_eq!(leases.project_id(), "default");
 }
+
+#[test]
+fn migration_0018_hardening_invariants_and_min_version() {
+    assert_eq!(crate::MIN_REQUIRED_MIGRATION_VERSION, 18);
+    let sql = crate::MIGRATION_0018_SQL;
+    for expected in [
+        "ALTER TABLE client_ui_leases",
+        "ADD COLUMN IF NOT EXISTS tenant_id TEXT",
+        "idx_client_ui_leases_tenant_expires",
+        "tenants_status_check",
+        "CHECK (status IN ('active', 'suspended', 'deprovisioning'))",
+        "CREATE TABLE IF NOT EXISTS confirm_token_redemptions",
+        "idx_confirm_token_redemptions_expires",
+        "idx_user_sessions_expires",
+        "idx_quota_reservations_terminal_updated",
+    ] {
+        assert!(
+            sql.contains(expected),
+            "migration 0018 missing required DDL clause: {expected}"
+        );
+    }
+    let migrator = sqlx::migrate!("./migrations");
+    assert!(
+        migrator.migrations.iter().any(|m| m.version == 18),
+        "embedded migrator must include migration version 18"
+    );
+}

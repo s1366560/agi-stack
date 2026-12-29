@@ -1,10 +1,10 @@
-//! PostgreSQL implementation of [`QuotaLedger`] using row-locked transactions.
+//! PostgreSQL implementation of [`QuotaLedger`] using dimension-scoped, row-locked transactions.
 
 use std::collections::BTreeMap;
 
 use agistack_admin_contracts::{
-    ClusterIsolationMode, QuotaDimension, QuotaReservationDto, QuotaReservationState,
-    TenantQuotaLimitsDto, TenantQuotaPolicyDto, TenantUsageSummaryDto, UsageLedgerEventDto,
+    QuotaDimension, QuotaReservationDto, QuotaReservationState, TenantQuotaLimitsDto,
+    TenantQuotaPolicyDto, TenantUsageSummaryDto, UsageLedgerEventDto,
 };
 use async_trait::async_trait;
 use sqlx::{PgPool, Postgres, Row, Transaction};
@@ -12,35 +12,35 @@ use uuid::Uuid;
 
 use crate::error::{now_ms, GovernanceError, GovernanceResult};
 pub use crate::pg_audit::PgPlatformAuditStore;
-use crate::quota::{
-    base_usage_for_dimension, build_usage_summary, limit_for_dimension, reservation_matches_input,
-    usage_event_matches_input, AuthoritativeCounters, InMemoryQuotaLedger, QuotaLedger,
-    RecordUsageInput, ReserveOutcome, ReserveQuotaInput, DEFAULT_RESERVATION_TTL_MS,
+#[cfg(test)]
+pub(crate) use crate::pg_quota_counters::rolling_30d_window_bounds;
+pub(crate) use crate::pg_quota_counters::HOUR_MS;
+use crate::pg_quota_counters::{
+    fetch_counter_for_dimension_tx, fetch_counters_tx, row_to_policy, row_to_reservation,
+    row_to_usage_event,
 };
-
+#[cfg(test)]
 pub(crate) use crate::quota::THIRTY_DAYS_MS;
-pub(crate) const HOUR_MS: i64 = 60 * 60 * 1000;
-
-/// Returns `(window_start_ms, full_buckets_start_ms)` for a rolling 30-day window ending at `now_ms`.
-/// Events in `[window_start_ms, full_buckets_start_ms)` live inside a partial cutoff hour bucket
-/// and must be summed by exact `recorded_at_ms`; buckets with `bucket_start_ms >= full_buckets_start_ms`
-/// lie wholly inside the window and are summed from `usage_rollups_hourly`.
-pub(crate) fn rolling_30d_window_bounds(now_ms: i64) -> (i64, i64) {
-    let window_start = now_ms.saturating_sub(THIRTY_DAYS_MS);
-    let rem = window_start.rem_euclid(HOUR_MS);
-    let full_buckets_start = if rem == 0 {
-        window_start
-    } else {
-        window_start.saturating_add(HOUR_MS - rem)
-    };
-    (window_start, full_buckets_start)
-}
+use crate::quota::{
+    build_usage_summary, limit_for_dimension, reservation_matches_input, usage_event_matches_input,
+    InMemoryQuotaLedger, QuotaLedger, RecordUsageInput, ReserveOutcome, ReserveQuotaInput,
+    DEFAULT_RESERVATION_TTL_MS,
+};
 
 fn pg_err(ctx: &str, err: sqlx::Error) -> GovernanceError {
     crate::error::map_pg_err(ctx, err)
 }
 
-/// PostgreSQL-backed authoritative [`QuotaLedger`] with transactional `FOR UPDATE` locking.
+fn state_label(state: QuotaReservationState) -> &'static str {
+    match state {
+        QuotaReservationState::Active => "active",
+        QuotaReservationState::Committed => "committed",
+        QuotaReservationState::Released => "released",
+        QuotaReservationState::Expired => "expired",
+    }
+}
+
+/// PostgreSQL-backed authoritative [`QuotaLedger`] with transactional advisory locking.
 #[derive(Clone)]
 pub struct PgQuotaLedger {
     pool: PgPool,
@@ -51,118 +51,19 @@ impl PgQuotaLedger {
         Self { pool }
     }
 
-    async fn fetch_counters_tx(
-        tx: &mut Transaction<'_, Postgres>,
+    /// Dimension-scoped current authoritative usage (excluding active reservations), avoiding
+    /// multi-table scans on hot-path admission checks such as `MonthlyModelTokens`.
+    pub async fn current_dimension_usage(
+        &self,
         tenant_id: &str,
-        now: i64,
-    ) -> GovernanceResult<AuthoritativeCounters> {
-        let members: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM memberships WHERE tenant_id = $1")
-                .bind(tenant_id)
-                .fetch_one(&mut **tx)
-                .await
-                .map_err(|e| pg_err("count memberships", e))?;
-        let api_keys: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM api_keys \
-             WHERE tenant_id = $1 AND revoked_at_ms IS NULL \
-               AND (expires_at_ms IS NULL OR expires_at_ms > $2)",
-        )
-        .bind(tenant_id)
-        .bind(now)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|e| pg_err("count api_keys", e))?;
-        let sessions: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM session_headers WHERE tenant_id = $1")
-                .bind(tenant_id)
-                .fetch_one(&mut **tx)
-                .await
-                .map_err(|e| pg_err("count session_headers", e))?;
-        let ui_leases: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM client_ui_leases WHERE owner_tenant = $1 AND expires_at_ms > $2",
-        )
-        .bind(tenant_id)
-        .bind(now)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|e| pg_err("count ui_leases", e))?;
-        let spill_bytes: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(byte_len), 0)::BIGINT FROM spill_reservations WHERE tenant_id = $1",
-        )
-        .bind(tenant_id)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|e| pg_err("sum spill_reservations", e))?;
-        let attachment_bytes: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(a.byte_size), 0)::BIGINT \
-             FROM attachments a \
-             LEFT JOIN ( \
-                 SELECT project_id, session_id, MIN(tenant_id) AS tenant_id \
-                 FROM session_headers \
-                 GROUP BY project_id, session_id \
-                 HAVING COUNT(DISTINCT tenant_id) = 1 \
-             ) sh ON a.tenant_id IS NULL \
-                 AND a.project_id = sh.project_id \
-                 AND a.session_id = sh.session_id \
-             WHERE COALESCE(a.tenant_id, sh.tenant_id) = $1",
-        )
-        .bind(tenant_id)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|e| pg_err("sum attachments", e))?;
-        let sbx_row = sqlx::query(
-            "SELECT COUNT(*)::BIGINT AS cnt, \
-                    COALESCE(SUM(vcpu_millis), 0)::BIGINT AS vcpu, \
-                    COALESCE(SUM(memory_mb), 0)::BIGINT AS mem \
-             FROM external_sandbox_instances \
-             WHERE tenant_id = $1 AND state IN ('starting', 'running', 'paused')",
-        )
-        .bind(tenant_id)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|e| pg_err("sum active sandboxes", e))?;
-        let (window_start, full_buckets_start) = rolling_30d_window_bounds(now);
-        let monthly_model_tokens: i64 = sqlx::query_scalar(
-            "SELECT ( \
-                 COALESCE(( \
-                     SELECT SUM(total_delta) FROM usage_rollups_hourly \
-                     WHERE tenant_id = $1 AND dimension = 'monthly_model_tokens' \
-                       AND bucket_start_ms >= $3 \
-                 ), 0) \
-                 + COALESCE(( \
-                     SELECT SUM(delta) FROM usage_ledger_events \
-                     WHERE tenant_id = $1 AND dimension = 'monthly_model_tokens' \
-                       AND recorded_at_ms >= $2 AND recorded_at_ms < $3 \
-                 ), 0) \
-             )::BIGINT",
-        )
-        .bind(tenant_id)
-        .bind(window_start)
-        .bind(full_buckets_start)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|e| pg_err("sum monthly tokens", e))?;
-        let iso_raw: Option<String> = sqlx::query_scalar(
-            "SELECT isolation_mode FROM tenant_cluster_bindings WHERE tenant_id = $1",
-        )
-        .bind(tenant_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|e| pg_err("lookup isolation_mode", e))?;
-
-        Ok(AuthoritativeCounters {
-            members: members.max(0) as u64,
-            api_keys: api_keys.max(0) as u64,
-            sessions: sessions.max(0) as u64,
-            ui_leases: ui_leases.max(0) as u64,
-            spill_bytes: spill_bytes.max(0) as u64,
-            attachment_bytes: attachment_bytes.max(0) as u64,
-            active_sandboxes: sbx_row.get::<i64, _>("cnt").max(0) as u64,
-            sandbox_vcpu_millis: sbx_row.get::<i64, _>("vcpu").max(0) as u64,
-            sandbox_memory_mb: sbx_row.get::<i64, _>("mem").max(0) as u64,
-            monthly_model_tokens: monthly_model_tokens.max(0) as u64,
-            isolation_mode: iso_raw.as_deref().and_then(ClusterIsolationMode::parse),
-        })
+        dimension: QuotaDimension,
+    ) -> GovernanceResult<u64> {
+        let mut tx = self.pool.begin().await.map_err(|e| pg_err("begin tx", e))?;
+        let used = fetch_counter_for_dimension_tx(&mut tx, tenant_id, dimension, now_ms()).await?;
+        tx.commit()
+            .await
+            .map_err(|e| pg_err("commit dim usage", e))?;
+        Ok(used)
     }
 
     /// Evaluate tenant usage summary at an explicit timestamp `now` (epoch ms).
@@ -173,7 +74,7 @@ impl PgQuotaLedger {
     ) -> GovernanceResult<TenantUsageSummaryDto> {
         let policy = self.get_policy(tenant_id).await?;
         let mut tx = self.pool.begin().await.map_err(|e| pg_err("begin tx", e))?;
-        let counters = Self::fetch_counters_tx(&mut tx, tenant_id, now).await?;
+        let counters = fetch_counters_tx(&mut tx, tenant_id, now).await?;
         let res_rows = sqlx::query(
             "SELECT dimension, COALESCE(SUM(amount), 0)::BIGINT AS total \
              FROM quota_reservations WHERE tenant_id = $1 AND state = 'active' AND lease_expires_at_ms > $2 \
@@ -198,6 +99,41 @@ impl PgQuotaLedger {
             &active_reserved,
             now,
         ))
+    }
+
+    async fn resolve_existing_idempotent_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        existing: QuotaReservationDto,
+        input: &ReserveQuotaInput,
+        now: i64,
+    ) -> GovernanceResult<ReserveOutcome> {
+        if !reservation_matches_input(&existing, input) {
+            return Err(GovernanceError::Conflict(
+                "idempotency_key reused with different reservation parameters".into(),
+            ));
+        }
+        if existing.state == QuotaReservationState::Active && existing.lease_expires_at_ms > now {
+            return Ok(ReserveOutcome::IdempotentReplay(existing));
+        }
+        if existing.state == QuotaReservationState::Active && existing.lease_expires_at_ms <= now {
+            let _ = sqlx::query(
+                "UPDATE quota_reservations SET state = 'expired', updated_at_ms = $2 \
+                 WHERE reservation_id = $1 AND state = 'active' AND lease_expires_at_ms <= $2",
+            )
+            .bind(&existing.reservation_id)
+            .bind(now)
+            .execute(&mut **tx)
+            .await;
+            return Err(GovernanceError::Conflict(format!(
+                "idempotency_key '{}' refers to an expired reservation and cannot be replayed",
+                input.idempotency_key
+            )));
+        }
+        Err(GovernanceError::Conflict(format!(
+            "idempotency_key '{}' refers to a '{}' reservation and cannot be replayed",
+            input.idempotency_key,
+            state_label(existing.state)
+        )))
     }
 }
 
@@ -309,6 +245,12 @@ impl QuotaLedger for PgQuotaLedger {
                 "idempotency_key must be non-empty".into(),
             ));
         }
+        let amount_i64 = i64::try_from(input.amount).map_err(|_| {
+            GovernanceError::Validation(format!(
+                "reservation amount {} exceeds maximum supported i64 value",
+                input.amount
+            ))
+        })?;
         if matches!(
             input.dimension,
             QuotaDimension::ModelCostUsd
@@ -340,14 +282,17 @@ impl QuotaLedger for PgQuotaLedger {
         .map_err(|e| pg_err("lookup idempotent reservation", e))?
         {
             let existing = row_to_reservation(row);
-            if !reservation_matches_input(&existing, &input) {
-                let _ = tx.rollback().await;
-                return Err(GovernanceError::Conflict(
-                    "idempotency_key reused with different reservation parameters".into(),
-                ));
+            let outcome = Self::resolve_existing_idempotent_tx(&mut tx, existing, &input, now).await;
+            match outcome {
+                Ok(replay) => {
+                    tx.commit().await.map_err(|e| pg_err("commit replay", e))?;
+                    return Ok(replay);
+                }
+                Err(err) => {
+                    let _ = tx.commit().await;
+                    return Err(err);
+                }
             }
-            tx.commit().await.map_err(|e| pg_err("commit replay", e))?;
-            return Ok(ReserveOutcome::IdempotentReplay(existing));
         }
 
         // Expire stale active leases for this tenant/dimension before checking limits.
@@ -383,9 +328,9 @@ impl QuotaLedger for PgQuotaLedger {
         .await
         .map_err(|e| pg_err("sum active reservations", e))?;
 
-        let counters = Self::fetch_counters_tx(&mut tx, &input.tenant_id, now).await?;
-        let current = base_usage_for_dimension(&counters, input.dimension)
-            .saturating_add(active_reserved.max(0) as u64);
+        let base_used =
+            fetch_counter_for_dimension_tx(&mut tx, &input.tenant_id, input.dimension, now).await?;
+        let current = base_used.saturating_add(active_reserved.max(0) as u64);
 
         if policy.enforcement_mode == "enforce" {
             if let Some(limit) = limit_for_dimension(&policy.limits, input.dimension) {
@@ -416,7 +361,7 @@ impl QuotaLedger for PgQuotaLedger {
         .bind(&reservation_id)
         .bind(&input.tenant_id)
         .bind(input.dimension.as_str())
-        .bind(input.amount as i64)
+        .bind(amount_i64)
         .bind(&input.resource_ref)
         .bind(&input.idempotency_key)
         .bind(lease_expires_at_ms)
@@ -440,14 +385,18 @@ impl QuotaLedger for PgQuotaLedger {
                     "idempotency_key conflicted with a concurrent reservation".into(),
                 )
             })?;
-            if !reservation_matches_input(&existing, &input) {
-                let _ = tx.rollback().await;
-                return Err(GovernanceError::Conflict(
-                    "idempotency_key reused with different reservation parameters".into(),
-                ));
+            let outcome =
+                Self::resolve_existing_idempotent_tx(&mut tx, existing, &input, now).await;
+            match outcome {
+                Ok(replay) => {
+                    tx.commit().await.map_err(|e| pg_err("commit replay", e))?;
+                    return Ok(replay);
+                }
+                Err(err) => {
+                    let _ = tx.commit().await;
+                    return Err(err);
+                }
             }
-            tx.commit().await.map_err(|e| pg_err("commit replay", e))?;
-            return Ok(ReserveOutcome::IdempotentReplay(existing));
         }
 
         tx.commit().await.map_err(|e| pg_err("commit reserve", e))?;
@@ -468,20 +417,21 @@ impl QuotaLedger for PgQuotaLedger {
         &self,
         reservation_id: &str,
     ) -> GovernanceResult<QuotaReservationDto> {
+        let now = now_ms();
         let row = sqlx::query(
             "UPDATE quota_reservations SET state = 'committed', updated_at_ms = $2 \
-             WHERE reservation_id = $1 AND state = 'active' \
+             WHERE reservation_id = $1 AND state = 'active' AND lease_expires_at_ms > $2 \
              RETURNING reservation_id, tenant_id, dimension, amount, resource_ref, idempotency_key, state, lease_expires_at_ms, created_at_ms",
         )
         .bind(reservation_id)
-        .bind(now_ms())
+        .bind(now)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| pg_err("commit reservation", e))?;
         if let Some(r) = row {
             return Ok(row_to_reservation(r));
         }
-        let existing = sqlx::query(
+        let existing_row = sqlx::query(
             "SELECT reservation_id, tenant_id, dimension, amount, resource_ref, idempotency_key, state, lease_expires_at_ms, created_at_ms \
              FROM quota_reservations WHERE reservation_id = $1",
         )
@@ -490,7 +440,27 @@ impl QuotaLedger for PgQuotaLedger {
         .await
         .map_err(|e| pg_err("fetch reservation", e))?
         .ok_or_else(|| GovernanceError::NotFound(format!("reservation '{reservation_id}'")))?;
-        Ok(row_to_reservation(existing))
+        let existing = row_to_reservation(existing_row);
+        match existing.state {
+            QuotaReservationState::Committed => Ok(existing),
+            QuotaReservationState::Active if existing.lease_expires_at_ms <= now => {
+                let _ = sqlx::query(
+                    "UPDATE quota_reservations SET state = 'expired', updated_at_ms = $2 \
+                     WHERE reservation_id = $1 AND state = 'active' AND lease_expires_at_ms <= $2",
+                )
+                .bind(reservation_id)
+                .bind(now)
+                .execute(&self.pool)
+                .await;
+                Err(GovernanceError::Conflict(format!(
+                    "reservation '{reservation_id}' expired and cannot be committed"
+                )))
+            }
+            other => Err(GovernanceError::Conflict(format!(
+                "reservation '{reservation_id}' is '{}' and cannot be committed",
+                state_label(other)
+            ))),
+        }
     }
 
     async fn release_reservation(
@@ -734,57 +704,5 @@ impl QuotaLedger for PgQuotaLedger {
         .await
         .map_err(|e| pg_err("count active reservations", e))?;
         Ok(cnt.max(0) as u64)
-    }
-}
-
-fn row_to_policy(r: sqlx::postgres::PgRow) -> TenantQuotaPolicyDto {
-    let limits_json: serde_json::Value = r.get("limits_json");
-    let limits: TenantQuotaLimitsDto = serde_json::from_value(limits_json).unwrap_or_default();
-    TenantQuotaPolicyDto {
-        tenant_id: r.get("tenant_id"),
-        revision: r.get::<i64, _>("revision").max(0) as u64,
-        enforcement_mode: r.get("enforcement_mode"),
-        limits,
-        updated_by: r.get("updated_by"),
-        updated_at_ms: r.get("updated_at_ms"),
-    }
-}
-
-fn row_to_reservation(r: sqlx::postgres::PgRow) -> QuotaReservationDto {
-    let state = match r.get::<String, _>("state").as_str() {
-        "committed" => QuotaReservationState::Committed,
-        "released" => QuotaReservationState::Released,
-        "expired" => QuotaReservationState::Expired,
-        _ => QuotaReservationState::Active,
-    };
-    QuotaReservationDto {
-        reservation_id: r.get("reservation_id"),
-        tenant_id: r.get("tenant_id"),
-        dimension: QuotaDimension::parse(&r.get::<String, _>("dimension"))
-            .unwrap_or(QuotaDimension::ConcurrentTurns),
-        amount: r.get::<i64, _>("amount").max(0) as u64,
-        resource_ref: r.get("resource_ref"),
-        idempotency_key: r.get("idempotency_key"),
-        state,
-        lease_expires_at_ms: r.get("lease_expires_at_ms"),
-        created_at_ms: r.get("created_at_ms"),
-    }
-}
-
-fn row_to_usage_event(r: sqlx::postgres::PgRow) -> UsageLedgerEventDto {
-    UsageLedgerEventDto {
-        event_id: r.get("event_id"),
-        tenant_id: r.get("tenant_id"),
-        user_id: r.get("user_id"),
-        session_id: r.get("session_id"),
-        dimension: QuotaDimension::parse(&r.get::<String, _>("dimension"))
-            .unwrap_or(QuotaDimension::MonthlyModelTokens),
-        delta: r.get("delta"),
-        unit: r.get("unit"),
-        provider_id: r.get("provider_id"),
-        model_id: r.get("model_id"),
-        resource_ref: r.get("resource_ref"),
-        idempotency_key: r.get("idempotency_key"),
-        recorded_at_ms: r.get("recorded_at_ms"),
     }
 }

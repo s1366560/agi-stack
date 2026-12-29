@@ -357,80 +357,96 @@ impl HarnessRuntime {
                 .as_ref()
                 .map(|h| normalize_tenant_id(&h.tenant_id))
         });
+        let quota_tenant = child_tenant.as_deref().unwrap_or("default");
+        let quota_res = self.reserve_session_quota(quota_tenant, child_id).await?;
 
-        let zero_copy_created = if let Some(exp) = expected_tenant {
-            self.persistence
-                .fork_session_zero_copy_for_tenant(parent_id, exp, child_id, inherited, now_ms)
-                .await?
-        } else {
-            self.persistence
-                .fork_session_zero_copy(parent_id, child_id, inherited, now_ms)
-                .await?
-        };
+        let fork_res: CoreResult<()> = async {
+            let zero_copy_created = if let Some(exp) = expected_tenant {
+                self.persistence
+                    .fork_session_zero_copy_for_tenant(parent_id, exp, child_id, inherited, now_ms)
+                    .await?
+            } else {
+                self.persistence
+                    .fork_session_zero_copy(parent_id, child_id, inherited, now_ms)
+                    .await?
+            };
 
-        if zero_copy_created {
-            let tail = &child.events()[inherited as usize..];
-            if !tail.is_empty() {
-                if let Some(tenant) = child_tenant.as_deref() {
+            if zero_copy_created {
+                let tail = &child.events()[inherited as usize..];
+                if !tail.is_empty() {
+                    if let Some(tenant) = child_tenant.as_deref() {
+                        self.persistence
+                            .append_events_for_tenant(child_id, tenant, tail)
+                            .await?;
+                    } else {
+                        self.persistence.append_events(child_id, tail).await?;
+                    }
+                }
+            } else {
+                let parent_header = if let Some(exp) = expected_tenant {
+                    Some(self.verify_session_tenant(parent_id, exp).await?)
+                } else {
+                    verified_parent
+                };
+                let parent_tenant = child_tenant
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string());
+                let visibility = parent_header
+                    .as_ref()
+                    .map(|h| h.visibility.clone())
+                    .unwrap_or_default();
+                let parent_workspace = parent_header
+                    .as_ref()
+                    .and_then(|h| h.workspace_root.clone());
+                let child_header = SessionHeader {
+                    visibility,
+                    session_id: child_id.to_string(),
+                    tenant_id: parent_tenant.clone(),
+                    format_version: 3,
+                    parent_session_id: Some(parent_id.to_string()),
+                    inherited_event_count: inherited,
+                    agent_preset: None,
+                    title: None,
+                    workspace_root: parent_workspace,
+                    workspace_binding: parent_header.and_then(|h| h.workspace_binding),
+                    pinned: false,
+                    archived: false,
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                };
+                if expected_tenant.is_some() {
+                    if !self
+                        .persistence
+                        .create_header_if_absent(&child_header)
+                        .await?
+                    {
+                        return Err(CoreError::Storage(format!(
+                            "session_id '{child_id}' already exists"
+                        )));
+                    }
                     self.persistence
-                        .append_events_for_tenant(child_id, tenant, tail)
+                        .append_events_for_tenant(child_id, &parent_tenant, child.events())
                         .await?;
                 } else {
-                    self.persistence.append_events(child_id, tail).await?;
+                    self.persistence.write_header(&child_header).await?;
+                    self.persistence
+                        .append_events(child_id, child.events())
+                        .await?;
                 }
             }
-        } else {
-            let parent_header = if let Some(exp) = expected_tenant {
-                Some(self.verify_session_tenant(parent_id, exp).await?)
-            } else {
-                verified_parent
-            };
-            let parent_tenant = child_tenant
-                .clone()
-                .unwrap_or_else(|| "default".to_string());
-            let visibility = parent_header
-                .as_ref()
-                .map(|h| h.visibility.clone())
-                .unwrap_or_default();
-            let parent_workspace = parent_header
-                .as_ref()
-                .and_then(|h| h.workspace_root.clone());
-            let child_header = SessionHeader {
-                visibility,
-                session_id: child_id.to_string(),
-                tenant_id: parent_tenant.clone(),
-                format_version: 3,
-                parent_session_id: Some(parent_id.to_string()),
-                inherited_event_count: inherited,
-                agent_preset: None,
-                title: None,
-                workspace_root: parent_workspace,
-                workspace_binding: parent_header.and_then(|h| h.workspace_binding),
-                pinned: false,
-                archived: false,
-                created_at_ms: now_ms,
-                updated_at_ms: now_ms,
-            };
-            if expected_tenant.is_some() {
-                if !self
-                    .persistence
-                    .create_header_if_absent(&child_header)
-                    .await?
-                {
-                    return Err(CoreError::Storage(format!(
-                        "session_id '{child_id}' already exists"
-                    )));
-                }
-                self.persistence
-                    .append_events_for_tenant(child_id, &parent_tenant, child.events())
-                    .await?;
-            } else {
-                self.persistence.write_header(&child_header).await?;
-                self.persistence
-                    .append_events(child_id, child.events())
-                    .await?;
+            Ok(())
+        }
+        .await;
+
+        match fork_res {
+            Ok(()) => {
+                self.commit_session_quota(quota_res).await;
+                Ok(child)
+            }
+            Err(err) => {
+                self.release_session_quota(quota_res).await;
+                Err(err)
             }
         }
-        Ok(child)
     }
 }

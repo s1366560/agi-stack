@@ -293,7 +293,23 @@ impl HarnessRuntime {
             user_id: user_id.into(),
         };
         let (_slot, _guard) = self.acquire_live_slot(sid).await;
-        if !self.persistence.create_header_if_absent(&header).await? {
+        let already_exists = self.persistence.read_header(sid).await?.is_some();
+        let quota_res = if !already_exists {
+            self.reserve_session_quota(&header.tenant_id, sid).await?
+        } else {
+            None
+        };
+        let created = match self.persistence.create_header_if_absent(&header).await {
+            Ok(created) => created,
+            Err(err) => {
+                self.release_session_quota(quota_res).await;
+                return Err(err);
+            }
+        };
+        if created {
+            self.commit_session_quota(quota_res).await;
+        } else {
+            self.release_session_quota(quota_res).await;
             let existing = self.persistence.read_header(sid).await?;
             if !existing.is_some_and(|h| {
                 h.tenant_id == header.tenant_id
@@ -350,8 +366,19 @@ impl HarnessRuntime {
             return Ok(false);
         }
         let (slot, _turn_guard) = self.acquire_live_slot(sid).await;
+        if self.persistence.read_header(sid).await?.is_some() {
+            return Ok(false);
+        }
+        let quota_res = match self.reserve_session_quota(&hdr.tenant_id, sid).await {
+            Ok(id) => id,
+            Err(err) => {
+                self.evict_slot_if_current(sid, &slot).await;
+                return Err(err);
+            }
+        };
         let res = self.persistence.create_header_if_absent(&hdr).await;
         if matches!(res, Ok(true)) {
+            self.commit_session_quota(quota_res).await;
             if let Some(ws_root) = hdr
                 .workspace_root
                 .as_deref()
@@ -362,6 +389,7 @@ impl HarnessRuntime {
             }
             return Ok(true);
         }
+        self.release_session_quota(quota_res).await;
         if self
             .persistence
             .read_header(sid)

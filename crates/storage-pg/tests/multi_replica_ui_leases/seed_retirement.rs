@@ -54,6 +54,7 @@ fn pinned_lease(lease_id: &str, plugin: &str, installation: &str, artifact: &str
     PgUiLeaseRow {
         lease_id: lease_id.into(),
         owner_tenant: "tenant-a".into(),
+        tenant_id: Some("tenant-a".into()),
         owner_user: "u1".into(),
         plugin_id: plugin.into(),
         payload_json: json!({

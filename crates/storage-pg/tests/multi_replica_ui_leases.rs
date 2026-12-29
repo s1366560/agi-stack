@@ -60,6 +60,7 @@ fn make_row(id: &str, expires_at_ms: i64) -> PgUiLeaseRow {
     PgUiLeaseRow {
         lease_id: id.into(),
         owner_tenant: "demo".into(),
+        tenant_id: Some("demo".into()),
         owner_user: "usr-1".into(),
         plugin_id: "ext.pinned".into(),
         payload_json: json!({

@@ -16,7 +16,7 @@ use agistack_sandbox_docker::DockerHardeningPolicy;
 use agistack_sandbox_provider::{
     BoundCloudSandboxHandle, CloudSandboxProvider, CubeSandboxConfig, CubeSandboxProvider,
     DockerCloudSandboxConfig, DockerCloudSandboxProvider, SandboxProviderRegistry,
-    SessionSandboxManager, WorkspacePersistenceMode,
+    SandboxQuotaPort, SessionSandboxManager, WorkspacePersistenceMode,
 };
 use async_trait::async_trait;
 use serde_json::json;
@@ -31,6 +31,7 @@ pub struct CloudSandboxFactory {
     default_docker_image: String,
     docker_hardening: DockerHardeningPolicy,
     extra_providers: Vec<Arc<dyn CloudSandboxProvider>>,
+    quota_port: Option<Arc<dyn SandboxQuotaPort>>,
 }
 
 impl CloudSandboxFactory {
@@ -42,11 +43,17 @@ impl CloudSandboxFactory {
             default_docker_image: default_docker_image.into(),
             docker_hardening,
             extra_providers: Vec::new(),
+            quota_port: None,
         }
     }
 
     pub fn with_extra_provider(mut self, provider: Arc<dyn CloudSandboxProvider>) -> Self {
         self.extra_providers.push(provider);
+        self
+    }
+
+    pub fn with_quota_port(mut self, quota_port: Arc<dyn SandboxQuotaPort>) -> Self {
+        self.quota_port = Some(quota_port);
         self
     }
 }
@@ -63,11 +70,15 @@ impl PluginFactory for CloudSandboxFactory {
     }
 
     fn build(&self) -> Arc<dyn ZeroPrivilegePlugin> {
-        Arc::new(CloudSandboxPlugin::new(
+        let mut plugin = CloudSandboxPlugin::new(
             self.default_docker_image.clone(),
             self.docker_hardening.clone(),
             self.extra_providers.clone(),
-        ))
+        );
+        if let Some(ref quota_port) = self.quota_port {
+            plugin = plugin.with_quota_port(Arc::clone(quota_port));
+        }
+        Arc::new(plugin)
     }
 }
 
@@ -75,6 +86,7 @@ pub struct CloudSandboxPlugin {
     default_docker_image: String,
     docker_hardening: DockerHardeningPolicy,
     extra_providers: Vec<Arc<dyn CloudSandboxProvider>>,
+    quota_port: Option<Arc<dyn SandboxQuotaPort>>,
     state: Arc<RwLock<Option<Arc<CloudSandboxState>>>>,
 }
 
@@ -97,8 +109,14 @@ impl CloudSandboxPlugin {
             default_docker_image,
             docker_hardening,
             extra_providers,
+            quota_port: None,
             state: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub fn with_quota_port(mut self, quota_port: Arc<dyn SandboxQuotaPort>) -> Self {
+        self.quota_port = Some(quota_port);
+        self
     }
 
     pub(crate) fn build_cube_config(
@@ -237,6 +255,7 @@ impl ZeroPrivilegePlugin for CloudSandboxPlugin {
                 cfg.build_session_config(),
             )),
         };
+        manager.set_quota_port(self.quota_port.clone());
 
         let degrade_host = host.clone();
         manager.set_degradation_hook(Arc::new(move |ev| {

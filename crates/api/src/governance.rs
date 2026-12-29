@@ -31,6 +31,14 @@ pub struct VerifiedPrincipalAccess {
     pub is_platform_superadmin: bool,
 }
 
+/// Host-managed quota dimensions enforced directly in `crates/api` before creating resources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiQuotaDimension {
+    Members,
+    ApiKeys,
+    UiLeases,
+}
+
 /// Pluggable data-plane governance guard wired by `apps/host` in Cloud PostgreSQL mode.
 #[async_trait]
 pub trait TenantGovernanceGuard: Send + Sync {
@@ -57,6 +65,28 @@ pub trait TenantGovernanceGuard: Send + Sync {
         principal: &PrincipalContext,
         session_id: Option<&str>,
     ) -> Result<VerifiedPrincipalAccess, GovernanceDenial>;
+
+    /// Reserve `amount` units of a host-managed quota dimension before creating a resource.
+    /// Returns `Ok(Some(reservation_id))` when enforced (caller must commit on success or
+    /// release on error), or `Ok(None)` when quota enforcement is inactive.
+    async fn reserve_api_quota(
+        &self,
+        _tenant_id: &str,
+        _dimension: ApiQuotaDimension,
+        _amount: u64,
+        _resource_ref: &str,
+        _idempotency_key: &str,
+    ) -> Result<Option<String>, GovernanceDenial> {
+        Ok(None)
+    }
+
+    /// Commit a previously reserved API quota slot after the resource is durably created.
+    async fn commit_api_quota(&self, _reservation_id: &str) -> Result<(), GovernanceDenial> {
+        Ok(())
+    }
+
+    /// Release a previously reserved API quota slot on failure or rollback.
+    async fn release_api_quota(&self, _reservation_id: &str) {}
 }
 
 /// Returns true when a Cloud multi-tenant route mutates or probes process-global sandbox
@@ -125,15 +155,21 @@ pub(crate) async fn enforce_principal_governance(
     }
 }
 
-/// Convert a [`GovernanceDenial`] into a structured Axum HTTP response.
-pub(crate) fn denial_to_response(denial: GovernanceDenial) -> axum::response::Response {
-    use axum::response::IntoResponse;
+/// Convert a [`GovernanceDenial`] into a structured Axum `(StatusCode, Json)` error tuple.
+pub(crate) fn denial_to_json_err(
+    denial: GovernanceDenial,
+) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
     let (code, err_name, msg) = denial_parts(denial);
     (
         code,
         axum::Json(serde_json::json!({ "error": err_name, "message": msg })),
     )
-        .into_response()
+}
+
+/// Convert a [`GovernanceDenial`] into a structured Axum HTTP response.
+pub(crate) fn denial_to_response(denial: GovernanceDenial) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    denial_to_json_err(denial).into_response()
 }
 
 /// Decompose a [`GovernanceDenial`] into `(StatusCode, error_code, message)`.
@@ -180,3 +216,7 @@ mod governance_pr1a_streams_tests;
 #[cfg(test)]
 #[path = "governance_pr1a_hardening_tests.rs"]
 mod governance_pr1a_hardening_tests;
+
+#[cfg(test)]
+#[path = "governance_pr2a_quota_tests.rs"]
+mod governance_pr2a_quota_tests;

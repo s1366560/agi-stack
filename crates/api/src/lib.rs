@@ -28,7 +28,9 @@ pub mod state;
 pub mod ws;
 pub mod ws_ticket;
 
-pub use governance::{GovernanceDenial, TenantGovernanceGuard, VerifiedPrincipalAccess};
+pub use governance::{
+    ApiQuotaDimension, GovernanceDenial, TenantGovernanceGuard, VerifiedPrincipalAccess,
+};
 pub use login_rate_limit::{LoginRateLimitConfig, LoginRateLimiter};
 pub use network_policy::HostNetworkPolicyManager;
 pub use routes::build_router;

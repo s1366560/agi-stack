@@ -49,8 +49,8 @@ pub use runtime::durable_inbox::{
     DURABLE_INBOX_KEY_PREFIX,
 };
 pub use runtime::turn_overrides::{
-    narrow_allowed_tools, persist_inline_attachments, InlineAttachmentInput, SendOperationOptions,
-    TurnExecutionOverrides,
+    narrow_allowed_tools, persist_inline_attachments, persist_inline_attachments_for_tenant,
+    InlineAttachmentInput, SendOperationOptions, TurnExecutionOverrides,
 };
 pub use session_actor::{HarnessConfig, HarnessEvent, HarnessRuntime};
 pub use session_ops::{SessionLineage, SessionSearchHit, WorkspaceReloadSummary};

@@ -159,8 +159,13 @@ pub async fn prepare_cloud_storage(
                 std::env::var("AGISTACK_SKIP_AUTO_MIGRATE").ok().as_deref(),
             );
             if skip_auto_migrate {
-                // Cross-replica UI lease reads require the seed installation table.
-                tokio::time::timeout(PG_BOOT_HARD_TIMEOUT, pg.verify_min_migration_version(17))
+                // Verify required governance and multi-replica schema migrations are present.
+                tokio::time::timeout(
+                    PG_BOOT_HARD_TIMEOUT,
+                    pg.verify_min_migration_version(
+                        agistack_storage_pg::MIN_REQUIRED_MIGRATION_VERSION,
+                    ),
+                )
                     .await
                     .map_err(|_| {
                         "cloud PostgreSQL schema verification timed out after 10s".to_string()
@@ -223,6 +228,7 @@ fn sqlite_storage_bundle(sqlite: &SqliteStore, graph: Arc<dyn GraphStore>) -> St
         asset_ticket_backend: None,
         ui_lease_backend: None,
         tunnel_relay: None,
+        sandbox_quota: None,
         readiness_check: None,
     }
 }
@@ -284,13 +290,15 @@ pub fn open_storage(
                 remote_graph.unwrap_or_else(|| Arc::new(pg.graph_store("default")));
             let reservation_ledger =
                 Arc::new(PgSpillReservationAdapter::new(pg.spill_reservations()));
+            let spill_quota = Arc::new(crate::storage_adapters::PgSpillQuotaAdapter::new(&pg));
             let s3_attachment_blobs = agistack_storage_s3::S3AttachmentBlobStore::new(
                 Arc::new(s3_obj.clone()),
                 s3_key_prefix.as_deref(),
             )?;
             let s3_spills = S3SpillStore::new(s3_obj, "default", &pg_project_id, "default")?
                 .with_key_prefix(s3_key_prefix.as_deref())?
-                .with_ledger(reservation_ledger);
+                .with_ledger(reservation_ledger)
+                .with_quota(spill_quota);
 
             let session_documents = crate::storage_adapters::SessionDocuments {
                 project: pg_project_id.clone(),
@@ -303,10 +311,13 @@ pub fn open_storage(
             let pg_durable_inbox =
                 Arc::new(PgDurableInboxAdapter::new(pg.durable_inbox(&pg_project_id)));
             let pg_scoped_storage = Arc::new(pg.scoped_storage());
-            let pg_s3_attachments = Arc::new(crate::storage_adapters::PgS3AttachmentAdapter::new(
-                pg.attachments(&pg_project_id),
-                s3_attachment_blobs,
-            ));
+            let pg_s3_attachments = Arc::new(
+                crate::storage_adapters::PgS3AttachmentAdapter::new(
+                    pg.attachments(&pg_project_id),
+                    s3_attachment_blobs,
+                )
+                .with_quota(&pg),
+            );
             let pg_audit = Arc::new(crate::storage_adapters::PgAuditAdapter::new(
                 pg.audit_store(&pg_project_id),
             ));
@@ -324,6 +335,7 @@ pub fn open_storage(
                 Arc::new(crate::cloud_bootstrap::PgDeviceTunnelRelayAdapter::new(
                     pg.tunnel_broker(replica_id.clone()),
                 ));
+            let pg_sandbox_quota = crate::sandbox_quota_wiring::PgSandboxQuotaAdapter::from_pg(&pg);
             let pg_readiness = Arc::new(crate::cloud_bootstrap::PgReadinessCheck::new(pg.clone()));
             let pg_multi_mem = Arc::new(pg.multi_tenant_memories());
             let memory_resolver: Arc<dyn TenantMemoryResolver> =
@@ -356,6 +368,7 @@ pub fn open_storage(
                 asset_ticket_backend: Some(pg_asset_tickets),
                 ui_lease_backend: Some(pg_ui_leases),
                 tunnel_relay: Some(pg_tunnel_relay),
+                sandbox_quota: Some(pg_sandbox_quota),
                 readiness_check: Some(pg_readiness),
             })
         }

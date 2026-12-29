@@ -255,6 +255,26 @@ pub fn persist_inline_attachments(
     session_id: &str,
     inputs: &[InlineAttachmentInput],
 ) -> CoreResult<Vec<String>> {
+    persist_inline_attachments_inner(store, None, session_id, inputs)
+}
+
+/// Validate and persist inline image attachments attributed to an explicit authoritative
+/// `tenant_id` (so Cloud PG+S3 `StorageBytes` quota checks run against the exact owner tenant).
+pub fn persist_inline_attachments_for_tenant(
+    store: &dyn AttachmentStorePort,
+    tenant_id: &str,
+    session_id: &str,
+    inputs: &[InlineAttachmentInput],
+) -> CoreResult<Vec<String>> {
+    persist_inline_attachments_inner(store, Some(tenant_id), session_id, inputs)
+}
+
+fn persist_inline_attachments_inner(
+    store: &dyn AttachmentStorePort,
+    tenant_id: Option<&str>,
+    session_id: &str,
+    inputs: &[InlineAttachmentInput],
+) -> CoreResult<Vec<String>> {
     if inputs.is_empty() {
         return Ok(Vec::new());
     }
@@ -309,7 +329,12 @@ pub fn persist_inline_attachments(
 
     let mut ids = Vec::with_capacity(validated.len());
     for (filename, media_type, bytes) in validated {
-        let meta = store.save_bytes(session_id, &filename, &media_type, &bytes)?;
+        let meta = match tenant_id {
+            Some(tid) => {
+                store.save_bytes_for_tenant(tid, session_id, &filename, &media_type, &bytes)?
+            }
+            None => store.save_bytes(session_id, &filename, &media_type, &bytes)?,
+        };
         ids.push(meta.id);
     }
     Ok(ids)

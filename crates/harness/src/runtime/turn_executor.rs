@@ -125,6 +125,16 @@ impl HarnessRuntime {
             guard.cancel_on_loss(cancel);
         }
         let attempt_id = operation.as_ref().and_then(|f| f.operation_attempt);
+        let is_continuation =
+            !enqueue_user_prompt || resume.is_some() || !matches!(source, MessageSource::User);
+        self.check_monthly_token_budget_with_lease(&session_tenant_id, &mut turn_lease)
+            .await
+            .map_err(|error| match error {
+                CoreError::TurnQuotaExceeded(message) if is_continuation => {
+                    CoreError::Harness(format!("QUOTA_EXCEEDED: {message}"))
+                }
+                other => other,
+            })?;
         let turn_quota = self
             .acquire_turn_quota_with_lease(
                 &session_tenant_id,
@@ -138,11 +148,7 @@ impl HarnessRuntime {
             .map_err(|error| match error {
                 // An approval continuation may already have consumed the
                 // pending decision or executed its approved tool.
-                CoreError::TurnQuotaExceeded(message)
-                    if !enqueue_user_prompt
-                        || resume.is_some()
-                        || !matches!(source, MessageSource::User) =>
-                {
+                CoreError::TurnQuotaExceeded(message) if is_continuation => {
                     CoreError::Harness(format!("QUOTA_EXCEEDED: {message}"))
                 }
                 other => other,
@@ -444,11 +450,19 @@ impl HarnessRuntime {
         let initial_step = tool_step_provider
             .discover_with_cancel(&session, turn, 1, Some(cancel)).await?.unwrap_or_default();
 
-        let current_model = super::turn_overrides::wrap_system_prompt_override(
-            super::workspace_model::WorkspaceModel::for_turn(
-                selected.port, &tool_step_provider, &session,
+        let current_model = super::token_quota_model::QuotaMeteredModel::wrap(
+            super::turn_overrides::wrap_system_prompt_override(
+                super::workspace_model::WorkspaceModel::for_turn(
+                    selected.port,
+                    &tool_step_provider,
+                    &session,
+                ),
+                prompt_override.clone(),
             ),
-            prompt_override.clone(),
+            self.turn_quota.clone(),
+            tool_step_provider.session_tenant_id.clone(),
+            session_id.to_string(),
+            turn,
         );
 
         let model_name = if preset.model == "inherit" || preset.model.trim().is_empty() {

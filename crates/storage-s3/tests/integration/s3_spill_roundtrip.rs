@@ -385,3 +385,144 @@ async fn scenario_7_8_multi_tenant_prefix_safe_delete_and_reservation_ledger() {
     let tamper_err = tenant_a.load("sess-2", "sp-heal").await.unwrap_err();
     assert!(tamper_err.to_string().contains("integrity"));
 }
+
+#[derive(Default)]
+struct MockSpillQuotaState {
+    limit: u64,
+    committed_bytes: u64,
+    active: std::collections::BTreeMap<String, u64>,
+    commits: usize,
+    releases: usize,
+    seq: u64,
+}
+
+struct MockSpillQuota {
+    state: std::sync::Mutex<MockSpillQuotaState>,
+}
+
+impl MockSpillQuota {
+    fn with_limit(limit: u64) -> Self {
+        Self {
+            state: std::sync::Mutex::new(MockSpillQuotaState {
+                limit,
+                ..Default::default()
+            }),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl agistack_storage_s3::SpillQuotaPort for MockSpillQuota {
+    async fn reserve_storage_bytes(
+        &self,
+        _tenant_id: &str,
+        byte_len: u64,
+        _resource_ref: &str,
+        _idempotency_key: &str,
+    ) -> agistack_core::ports::CoreResult<Option<String>> {
+        let mut g = self.state.lock().unwrap();
+        let in_flight: u64 = g.active.values().sum();
+        if g.committed_bytes + in_flight + byte_len > g.limit {
+            return Err(agistack_core::ports::CoreError::TurnQuotaExceeded(
+                "storage_bytes quota exceeded".into(),
+            ));
+        }
+        g.seq += 1;
+        let id = format!("sq-{}", g.seq);
+        g.active.insert(id.clone(), byte_len);
+        Ok(Some(id))
+    }
+
+    async fn commit_storage_reservation(
+        &self,
+        reservation_id: &str,
+    ) -> agistack_core::ports::CoreResult<()> {
+        let mut g = self.state.lock().unwrap();
+        if let Some(bytes) = g.active.remove(reservation_id) {
+            g.committed_bytes += bytes;
+            g.commits += 1;
+        }
+        Ok(())
+    }
+
+    async fn release_storage_reservation(&self, reservation_id: &str) {
+        let mut g = self.state.lock().unwrap();
+        if g.active.remove(reservation_id).is_some() {
+            g.releases += 1;
+        }
+    }
+}
+
+#[tokio::test]
+async fn scenario_9_storage_bytes_quota_enforcement_commit_release_and_idempotency() {
+    let srv = MockServer::start(&["quota-bucket"]).await;
+    let obj = connect_with_config(&srv.config("quota-bucket", true))
+        .await
+        .unwrap();
+    let ledger = Arc::new(InMemorySpillReservationLedger::new());
+    let quota = Arc::new(MockSpillQuota::with_limit(20));
+
+    let store = S3SpillStore::new(obj, "tenant_q", "proj1", "acct1")
+        .unwrap()
+        .with_ledger(ledger.clone())
+        .with_quota(quota.clone());
+
+    // 1. 12-byte spill fits within 20-byte budget and commits reservation.
+    store.save("sess-q", "sp-1", "123456789012").await.unwrap();
+    {
+        let g = quota.state.lock().unwrap();
+        assert_eq!(g.committed_bytes, 12);
+        assert_eq!(g.commits, 1);
+        assert_eq!(g.releases, 0);
+        assert!(g.active.is_empty());
+    }
+
+    // 2. Idempotent retry for existing ledger row skips double-charging quota.
+    store.save("sess-q", "sp-1", "123456789012").await.unwrap();
+    {
+        let g = quota.state.lock().unwrap();
+        assert_eq!(g.committed_bytes, 12);
+        assert_eq!(g.commits, 1);
+    }
+
+    // 3. 10-byte spill exceeds remaining 8-byte budget -> rejected before any S3 PUT or ledger write.
+    let puts_before = srv.rt.put_count.load(Ordering::SeqCst);
+    let err = store
+        .save("sess-q", "sp-2", "1234567890")
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        agistack_core::ports::CoreError::TurnQuotaExceeded(_)
+    ));
+    assert_eq!(srv.rt.put_count.load(Ordering::SeqCst), puts_before);
+    assert!(ledger
+        .lookup("tenant_q", "proj1", "sess-q", "sp-2")
+        .await
+        .unwrap()
+        .is_none());
+
+    // 4. S3 500 failure releases the quota reservation and deletes the ledger row.
+    srv.set_fault(MockFault::Force500);
+    assert!(store.save("sess-q", "sp-3", "123456").await.is_err());
+    assert!(ledger
+        .lookup("tenant_q", "proj1", "sess-q", "sp-3")
+        .await
+        .unwrap()
+        .is_none());
+    {
+        let g = quota.state.lock().unwrap();
+        assert_eq!(g.committed_bytes, 12);
+        assert_eq!(g.releases, 1);
+        assert!(g.active.is_empty());
+    }
+
+    // 5. After fault clears, 8-byte upload succeeds cleanly using the freed quota.
+    srv.set_fault(MockFault::None);
+    store.save("sess-q", "sp-3", "12345678").await.unwrap();
+    {
+        let g = quota.state.lock().unwrap();
+        assert_eq!(g.committed_bytes, 20);
+        assert_eq!(g.commits, 2);
+    }
+}

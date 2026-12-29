@@ -30,8 +30,8 @@ pub use plugin_artifact_store::{
 };
 pub use prepared_spill_objects::{PreparedSpillObjects, PutSpillObject};
 pub use spill_store::{
-    InMemorySpillReservationLedger, S3SpillStore, SpillReservation, SpillReservationLedger,
-    SpillReservationOutcome,
+    InMemorySpillReservationLedger, S3SpillStore, SpillQuotaPort, SpillReservation,
+    SpillReservationLedger, SpillReservationOutcome,
 };
 
 /// Default safety ceiling (`64 MiB`) on [`ObjectStore::get`] to prevent OOM on unbounded objects.

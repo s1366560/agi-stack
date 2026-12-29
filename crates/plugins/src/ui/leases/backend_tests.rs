@@ -115,6 +115,7 @@ fn sample_lease(owner: &UiLeaseOwner) -> Lease {
     Lease {
         session: None,
         owner: owner.clone(),
+        tenant_id: Some("default".into()),
         plugin_id: PANEL_ID.into(),
         scope: "tab-shared".into(),
         entry: "ui/main.mjs".into(),

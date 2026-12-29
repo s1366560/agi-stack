@@ -15,6 +15,7 @@ pub mod docker_provider;
 pub mod mock_provider;
 pub mod provider;
 pub mod provider_workspace;
+pub mod quota_port;
 mod session_durable;
 mod session_fallback;
 mod session_lifecycle;
@@ -38,6 +39,10 @@ pub use provider_workspace::{
     VolumeAttachSpec, VolumeContentUrl, VolumeContentUrlSpec, VolumeCreateSpec, VolumeInfo,
     VolumeMountSpec, WorkspacePersistenceMode, MAX_VM_SNAPSHOT_NAME_LEN, MAX_VOLUME_ID_LEN,
     MAX_VOLUME_PRIVATE_DATA_BYTES,
+};
+pub use quota_port::{
+    SandboxInstanceRecord, SandboxQuotaLease, SandboxQuotaPort, SandboxQuotaReserveRequest,
+    DEFAULT_SANDBOX_MEMORY_MB, DEFAULT_SANDBOX_QUOTA_TTL_MS, DEFAULT_SANDBOX_VCPU_MILLIS,
 };
 pub use session_manager::{
     BoundCloudSandboxHandle, DegradationCallback, DegradationEvent, SandboxFallbackStatus,

@@ -102,7 +102,10 @@ pub(super) async fn ensure_or_authorize_session(
     let created = rt
         .create_session_header_if_absent_for_tenant(sid, &desired, None, None, None)
         .await
-        .map_err(|e| SessionAuthError::Internal(e.to_string()))?;
+        .map_err(|e| match e {
+            CoreError::TurnQuotaExceeded(msg) => SessionAuthError::QuotaExceeded(msg),
+            other => SessionAuthError::Internal(other.to_string()),
+        })?;
 
     if created {
         return Ok(desired);
@@ -333,9 +336,15 @@ impl AgentRuntimePlugin {
                             }
                             Err(e) => return PluginHttpResponse::error(500, e.to_string()),
                         }
-                        match store.save_bytes(sid, &body.filename, &body.mime_type, &bytes) {
+                        match store.save_bytes_for_tenant(
+                            &owner_tenant,
+                            sid,
+                            &body.filename,
+                            &body.mime_type,
+                            &bytes,
+                        ) {
                             Ok(meta) => PluginHttpResponse::ok_json(&meta),
-                            Err(e) => PluginHttpResponse::error(400, e.to_string()),
+                            Err(e) => map_tenant_write_http_error(&e, 400),
                         }
                     }
                 }),

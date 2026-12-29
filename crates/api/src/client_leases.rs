@@ -149,10 +149,38 @@ async fn acquire(
     Extension(principal): Extension<PrincipalContext>,
     headers: HeaderMap,
     Json(req): Json<UiLeaseRequestDto>,
-) -> Result<Response, StatusCode> {
-    let owner = lease_owner(&state, &principal, &headers)?;
+) -> Result<Response, Response> {
+    let owner = lease_owner(&state, &principal, &headers).map_err(IntoResponse::into_response)?;
     let _issuing = state.asset_tickets.leases.read().await;
-    let row = state
+    let is_renewal = req.expected_lease_id.is_some()
+        || state
+            .plugin_manager
+            .has_ui_lease_for_scope(&owner, &req.plugin_id, &req.scope)
+            .await;
+    let quota_res_id = if !is_renewal {
+        if let Some(ref guard) = state.governance_guard {
+            let idem = format!(
+                "ui_lease:{}:{}",
+                principal.tenant_id,
+                uuid::Uuid::new_v4().simple()
+            );
+            guard
+                .reserve_api_quota(
+                    &principal.tenant_id,
+                    crate::governance::ApiQuotaDimension::UiLeases,
+                    1,
+                    &format!("ui_lease:{}:{}", req.plugin_id, req.scope),
+                    &idem,
+                )
+                .await
+                .map_err(crate::governance::denial_to_response)?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let row = match state
         .plugin_manager
         .acquire_ui_lease(
             &owner,
@@ -166,8 +194,22 @@ async fn acquire(
             },
         )
         .await
-        .map_err(status)?;
+    {
+        Ok(row) => {
+            if let (Some(guard), Some(res_id)) = (&state.governance_guard, quota_res_id) {
+                let _ = guard.commit_api_quota(&res_id).await;
+            }
+            row
+        }
+        Err(err) => {
+            if let (Some(guard), Some(res_id)) = (&state.governance_guard, quota_res_id) {
+                guard.release_api_quota(&res_id).await;
+            }
+            return Err(status(err).into_response());
+        }
+    };
     response(&state, &principal, &headers, vec![project(row)], false)
+        .map_err(IntoResponse::into_response)
 }
 
 async fn renew(

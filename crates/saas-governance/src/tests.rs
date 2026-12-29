@@ -172,13 +172,16 @@ async fn usage_summary_explicitly_marks_unsupported_dimensions() {
 
 #[test]
 fn double_confirm_rejects_tamper_wrong_actor_wrong_phrase_and_expiry() {
-    let svc =
-        DoubleConfirmService::new(b"test-admin-secret-at-least-32-bytes-long!").with_ttl_ms(60_000);
+    let svc = DoubleConfirmService::new(b"test-admin-secret-at-least-32-bytes-long!")
+        .expect("valid 32+ byte secret")
+        .with_ttl_ms(60_000);
     let payload = json!({ "backup_ref": "bk-01", "suspend": true });
     let challenge = svc
         .issue_challenge_at(
             crate::ConfirmChallengeInput {
                 actor_user_id: "usr_super",
+                actor_session_id: Some("sess-admin-1"),
+                actor_platform_role: "platform_superadmin",
                 action: "cluster_restore",
                 target_ref: "agistack/prod-shared",
                 payload: &payload,
@@ -195,65 +198,56 @@ fn double_confirm_rejects_tamper_wrong_actor_wrong_phrase_and_expiry() {
         confirm_phrase: challenge.required_phrase.clone(),
         idempotency_key: "restore-req-1".into(),
     };
-    svc.verify_submission_at(
-        "usr_super",
-        "cluster_restore",
-        "agistack/prod-shared",
-        &payload,
-        &valid,
-        1_010_000,
-    )
-    .expect("valid submission");
+    let ctx = crate::ConfirmVerifyInput {
+        actor_user_id: "usr_super",
+        actor_session_id: Some("sess-admin-1"),
+        actor_platform_role: "platform_superadmin",
+        action: "cluster_restore",
+        target_ref: "agistack/prod-shared",
+        payload: &payload,
+    };
+    svc.verify_submission_at(&ctx, &valid, 1_010_000)
+        .expect("valid submission");
 
     // Different payload key order still matches canonical hash.
     let reordered = json!({ "suspend": true, "backup_ref": "bk-01" });
     svc.verify_submission_at(
-        "usr_super",
-        "cluster_restore",
-        "agistack/prod-shared",
-        &reordered,
+        &crate::ConfirmVerifyInput {
+            payload: &reordered,
+            ..ctx
+        },
         &valid,
         1_010_000,
     )
     .expect("canonical payload matches");
 
-    // Tampered payload rejected.
+    // Tampered payload, wrong actor, wrong session, wrong role, and expiry are all rejected.
     let tampered = json!({ "backup_ref": "bk-99", "suspend": true });
+    for bad in [
+        crate::ConfirmVerifyInput {
+            payload: &tampered,
+            ..ctx
+        },
+        crate::ConfirmVerifyInput {
+            actor_user_id: "usr_other",
+            ..ctx
+        },
+        crate::ConfirmVerifyInput {
+            actor_session_id: Some("sess-other"),
+            ..ctx
+        },
+        crate::ConfirmVerifyInput {
+            actor_platform_role: "platform_operator",
+            ..ctx
+        },
+    ] {
+        assert!(matches!(
+            svc.verify_submission_at(&bad, &valid, 1_010_000),
+            Err(GovernanceError::ConfirmationInvalid(_))
+        ));
+    }
     assert!(matches!(
-        svc.verify_submission_at(
-            "usr_super",
-            "cluster_restore",
-            "agistack/prod-shared",
-            &tampered,
-            &valid,
-            1_010_000,
-        ),
-        Err(GovernanceError::ConfirmationInvalid(_))
-    ));
-
-    // Different actor rejected.
-    assert!(matches!(
-        svc.verify_submission_at(
-            "usr_other",
-            "cluster_restore",
-            "agistack/prod-shared",
-            &payload,
-            &valid,
-            1_010_000,
-        ),
-        Err(GovernanceError::ConfirmationInvalid(_))
-    ));
-
-    // Expired challenge rejected.
-    assert!(matches!(
-        svc.verify_submission_at(
-            "usr_super",
-            "cluster_restore",
-            "agistack/prod-shared",
-            &payload,
-            &valid,
-            1_070_000,
-        ),
+        svc.verify_submission_at(&ctx, &valid, 1_070_000),
         Err(GovernanceError::ConfirmationInvalid(_))
     ));
 }

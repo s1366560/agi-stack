@@ -35,6 +35,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../storage-pg/migrations/0013_cloud_multi_replica_state.sql"),
     include_str!("../../storage-pg/migrations/0014_saas_admin_governance.sql"),
     include_str!("../../storage-pg/migrations/0015_external_resources.sql"),
+    include_str!("../../storage-pg/migrations/0016_cloud_plugin_registry.sql"),
+    include_str!("../../storage-pg/migrations/0017_cloud_seed_installations.sql"),
+    include_str!("../../storage-pg/migrations/0018_saas_governance_hardening.sql"),
 ];
 
 async fn isolated_pool(base_url: &str, schema: &str) -> PgPool {
@@ -409,7 +412,7 @@ async fn pg_p3_api_key_expiry_status_and_fk_not_found_parity() {
     assert_eq!(renewed.state, QuotaReservationState::Active);
     assert!(renewed.lease_expires_at_ms > r1.lease_expires_at_ms);
 
-    // Released reservation rejects renewal and replays as Released (caller must not accept as live).
+    // Released reservation rejects renewal and fails closed with Conflict on replay.
     quota.release_reservation(&r1.reservation_id).await.unwrap();
     assert!(matches!(
         quota.renew_reservation(&r1.reservation_id, 60_000).await,
@@ -424,14 +427,11 @@ async fn pg_p3_api_key_expiry_status_and_fk_not_found_parity() {
             idempotency_key: "pg-renew-1".into(),
             ttl_ms: 2_000,
         })
-        .await
-        .unwrap();
-    match replay {
-        ReserveOutcome::IdempotentReplay(prev) => {
-            assert_eq!(prev.state, QuotaReservationState::Released);
-        }
-        other => panic!("expected IdempotentReplay of released row, got {other:?}"),
-    }
+        .await;
+    assert!(
+        matches!(replay, Err(GovernanceError::Conflict(_))),
+        "expected Conflict when replaying released reservation, got {replay:?}"
+    );
 
     // Expired active reservation fails renewal and transitions to expired so a fresh turn succeeds.
     let ReserveOutcome::Reserved(r2) = quota

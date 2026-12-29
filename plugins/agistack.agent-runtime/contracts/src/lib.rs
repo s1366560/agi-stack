@@ -103,5 +103,6 @@ pub enum SessionAuthError {
     BadRequest(String),
     NotFound(String),
     Forbidden(String),
+    QuotaExceeded(String),
     Internal(String),
 }
