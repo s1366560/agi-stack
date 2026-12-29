@@ -22,6 +22,7 @@ struct ControlIdentity {
   let title: String?
   let description: String?
   private let identifier: String?
+  private let descriptionUnavailable: Bool
 
   init?(_ element: AXUIElement) {
     var failed = false
@@ -30,13 +31,30 @@ struct ControlIdentity {
     }
     self.role = role
     title = readAttribute(element, kAXTitleAttribute, incomplete: &failed) as? String
-    description = readAttribute(element, kAXDescriptionAttribute, incomplete: &failed) as? String
-    identifier = readAttribute(element, kAXIdentifierAttribute, incomplete: &failed) as? String
+    let identifier = readAttribute(element, kAXIdentifierAttribute, incomplete: &failed) as? String
+    self.identifier = identifier
     if failed { return nil }
+
+    // TextEdit reports AXError.failure for the optional AXDescription of its
+    // identified document text area. Keep the failure distinct from an absent
+    // description during revalidation. Secure subrole checks remain mandatory.
+    var value: CFTypeRef?
+    let status = AXUIElementCopyAttributeValue(element, kAXDescriptionAttribute as CFString, &value)
+    switch status {
+    case .success, .attributeUnsupported, .noValue:
+      description = value as? String
+      descriptionUnavailable = false
+    case .failure where role == kAXTextAreaRole && identifier != nil:
+      description = nil
+      descriptionUnavailable = true
+    default:
+      return nil
+    }
   }
 
   var digest: SHA256.Digest {
     var hash = SHA256()
+    hash.update(data: Data([descriptionUnavailable ? 1 : 0]))
     let fields: [String?] = [role, title, description, identifier]
     for field in fields {
       if let field {

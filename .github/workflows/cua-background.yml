@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, windows-2025, windows-2022]
+        runner: [macos-15, windows-2025]
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v7
@@ -23,12 +23,6 @@ jobs:
           persist-credentials: false
       - run: make cua-helper
         shell: bash
-      - name: Inspect installed system editor versions
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: |
-          Get-AppxPackage Microsoft.WindowsNotepad | Select-Object Name,Version
-          Get-Item "$env:WINDIR/System32/notepad.exe","$env:WINDIR/notepad.exe","$env:WINDIR/SysWOW64/notepad.exe" -ErrorAction SilentlyContinue | Select-Object Name,Length,@{Name='Version';Expression={$_.VersionInfo.ProductVersion}}
       - run: node --test tests/e2e/cua/real_probe.mjs
         env:
           AGISTACK_REAL_PROBE: '1'

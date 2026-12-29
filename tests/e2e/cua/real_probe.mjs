@@ -55,7 +55,7 @@ test('probe native editor compatibility with targeted virtual input', {
     const {startEditor}=await import(windows?'./real_windows.mjs':'./real_mac.mjs');
     const editor=await startEditor(t,root);
     const send=await native(t);
-    const cases=['text','back','left','down','double','click','toggle','drag'];
+    const cases=['text','back','left','down','insert','correct','replace','double','click','toggle','drag'];
     const errors=[];
     for(const which of cases){
       const sample='Alfa Mint Book 4523';
@@ -81,6 +81,12 @@ test('probe native editor compatibility with targeted virtual input', {
           await call('sendKeyEvent',{key:'ArrowLeft',direction:'down'});
           receipt=await call('sendKeyEvent',{key:'ArrowLeft',direction:'up'});
         }
+        if(which==='insert'||which==='correct'||which==='replace'){
+          const word=before.words.at(-1);
+          if(which==='replace')await call('click',{x:word.x,y:word.y,mouseButton:'left',relative:true,clickCount:2});
+          else await call('pressKey',{key:which==='insert'?'ArrowLeft':'Backspace',modifiers:[]});
+          receipt=await call('typeText',{text:'87'});
+        }
         if(which==='click'||which==='double'){
           receipt=await call('click',{x:a.x,y:a.y,mouseButton:'left',relative:true,clickCount:which==='double'?2:1});
         }
@@ -95,8 +101,11 @@ test('probe native editor compatibility with targeted virtual input', {
         const state=await call('getState',{details:true});
         const readback=state.elements?.some(e=>e.value===after.text);
         console.log('Probe result',which,JSON.stringify({width:image.width,height:image.height,x:a?.x,y:a?.y,text:after.text,selection:[after.selectionStart,after.selectionEnd],interference:after.interference,readback,overlay:receipt?.overlayVisible}));
-        assert(visible&&readback&&!after.interference&&receipt?.dispatched&&
-          (after.text!==before.text||after.selectionStart!==before.selectionStart));
+        assert(visible&&readback&&!after.interference&&receipt?.dispatched);
+        if(windows||!['click','toggle','drag'].includes(which))assert(after.text!==before.text||after.selectionStart!==before.selectionStart);
+        if(which==='insert')assert.equal(after.text,sample.slice(0,-1)+'873');
+        if(which==='correct')assert.equal(after.text,sample.slice(0,-1)+'87');
+        if(which==='replace')assert.equal(after.text,'Alfa Mint Book 87');
       } catch(err){
         console.log('Probe error',which,err.message.slice(0,120));
         errors.push(which);

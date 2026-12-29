@@ -32,6 +32,9 @@ namespace AgiStack.Cua
         [DllImport("user32.dll")] private static extern bool PhysicalToLogicalPointForPerMonitorDPI(IntPtr hwnd, ref Point pt);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetClassName(IntPtr hwnd, StringBuilder name, int length);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string type, string title);
+        [DllImport("user32.dll")] private static extern IntPtr GetLastActivePopup(IntPtr window);
         [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr window, int index);
         [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref GuiInfo info);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
@@ -162,12 +165,34 @@ namespace AgiStack.Cua
                 throw new Failure("protected_window", "protected edit control");
         }
 
+        // Inactive classic Notepad often has no thread focus. Its top-level
+        // window ignores WM_CHAR. Only the named single-document window of
+        // that application gets this fallback, never an arbitrary form.
+        private IntPtr UnfocusedKeyboardTarget(GuiInfo info)
+        {
+            if (!String.Equals(app.Name, "notepad", StringComparison.OrdinalIgnoreCase)) return Root;
+            var rootClass = new StringBuilder(256);
+            if (GetClassName(Root, rootClass, rootClass.Capacity) == 0 ||
+                !String.Equals(rootClass.ToString(), "Notepad", StringComparison.OrdinalIgnoreCase) ||
+                (info.Focus != IntPtr.Zero && info.Focus != Root) ||
+                (info.Active != IntPtr.Zero && info.Active != Root) ||
+                info.MenuOwner != IntPtr.Zero || GetLastActivePopup(Root) != Root)
+                throw new Failure("invalid_window", "select the unambiguous Notepad document");
+            var editor = FindWindowEx(Root, IntPtr.Zero, "Edit", null);
+            const int Style = -16, Multiline = 4, ReadOnly = 0x800;
+            if (editor == IntPtr.Zero || FindWindowEx(Root, editor, "Edit", null) != IntPtr.Zero ||
+                (GetWindowLong(editor, Style) & (Multiline | ReadOnly)) != Multiline)
+                throw new Failure("unsupported", "Notepad needs one writable multiline document");
+            return editor;
+        }
+
         public IntPtr KeyboardTarget()
         {
             var info = new GuiInfo { Size = Marshal.SizeOf(typeof(GuiInfo)) };
             if (!GetGUIThreadInfo(thread, ref info)) throw Invalid();
             var target = info.Focus;
-            if (target == IntPtr.Zero || GetAncestor(target, 2) != Root) target = Root;
+            if (target == IntPtr.Zero || target == Root || GetAncestor(target, 2) != Root)
+                target = UnfocusedKeyboardTarget(info);
             CheckControl(target);
             if (!IsWindowVisible(target) || !IsWindowEnabled(target)) throw Invalid();
             return target;
