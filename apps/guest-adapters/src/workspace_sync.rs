@@ -1,5 +1,5 @@
 use super::dev_workspace_registry::DesktopFolders;
-use agistack_dev_workspace::workspace_sync::{self, ReloadPolicy};
+use agistack_dev_workspace_contracts::sync::{self as workspace_sync, ReloadPolicy};
 use agistack_runtime::{PluginHttpResponse, PrincipalContext, RuntimeResult, ScopedHostApi};
 use std::path::PathBuf;
 /// Shared, restricted native workspace authority. All authorization requests
@@ -36,6 +36,6 @@ impl agistack_dev_workspace_contracts::WorkspaceAccess for WorkspaceAdapter {
     }
 
     fn validated_folders(&self, raw: &[String]) -> Result<Vec<PathBuf>, (u16, String)> {
-        agistack_dev_workspace::validated_folders::<DesktopFolders>(raw)
+        agistack_dev_workspace_contracts::validated_folders::<DesktopFolders>(raw)
     }
 }

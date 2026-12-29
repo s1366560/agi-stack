@@ -11,7 +11,7 @@ name = "agistack-host"
 path = "src/main.rs"
 
 [features]
-default = ["native-ports", "legacy-plans"]
+default = ["native-ports"]
 native-ports = ["agistack-guest-adapters/current"]
 legacy-plans = ["agistack-guest-adapters/legacy-plans"]
 

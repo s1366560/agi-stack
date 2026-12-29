@@ -1,8 +1,7 @@
 //! Native desktop folder grants and read-only Git metadata for the workspace plugin.
 use std::path::{Path, PathBuf};
 
-use agistack_dev_workspace::filesystem::read_git_branch;
-use agistack_dev_workspace::WorkspaceFolderPort;
+use agistack_dev_workspace_contracts::WorkspaceFolderPort;
 use agistack_workspace_policy::dev_workspace_fs::{
     validate_mounted_root, validate_workspace_root_allowed,
 };
@@ -19,8 +18,16 @@ impl WorkspaceFolderPort for DesktopFolders {
         validate_and_canonicalize_folder(raw)
     }
     fn branch(path: &Path) -> Option<String> {
-        validate_mounted_root(path).ok()?;
-        read_git_branch(path)
+        #[cfg(feature = "dev-workspace")]
+        {
+            validate_mounted_root(path).ok()?;
+            agistack_dev_workspace::filesystem::read_git_branch(path)
+        }
+        #[cfg(not(feature = "dev-workspace"))]
+        {
+            let _ = path;
+            None
+        }
     }
 }
 

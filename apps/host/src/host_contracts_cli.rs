@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agistack_core::agent::session::SessionPersistencePort;
+#[cfg(feature = "legacy-plans")]
 use agistack_core::ports::session_document::SessionDocumentStore;
 use agistack_core::ports::{GraphStore, MemoryRepository};
 use agistack_core::SandboxMode;
@@ -209,6 +210,7 @@ fn build_in_memory_kernel(profile: HostProfile) -> Result<HostKernel, String> {
     let ptc_runtime = Arc::new(WasmtimePtcRuntime::new());
     let memories: Arc<dyn MemoryRepository> = Arc::new(sqlite.memories());
     let graph: Arc<dyn GraphStore> = Arc::new(sqlite.graph());
+    #[cfg(feature = "legacy-plans")]
     let plugin_documents: Arc<dyn SessionDocumentStore> = Arc::new(sqlite.plugin_documents());
     let journal: Arc<dyn agistack_runtime::ScopedJournalPort> = Arc::new(sqlite.journal());
 
@@ -227,11 +229,20 @@ fn build_in_memory_kernel(profile: HostProfile) -> Result<HostKernel, String> {
         vectors: None,
         embedder: None,
         image_resolver: None,
-        legacy_plans: crate::session_document::legacy_document(
+        #[cfg(feature = "legacy-plans")]
+        legacy_plans: Some(crate::session_document::legacy_document(
             Arc::clone(&plugin_documents),
             "plans",
-        ),
-        legacy_todos: crate::session_document::legacy_document(plugin_documents, "todos"),
+        )),
+        #[cfg(not(feature = "legacy-plans"))]
+        legacy_plans: None,
+        #[cfg(feature = "legacy-plans")]
+        legacy_todos: Some(crate::session_document::legacy_document(
+            plugin_documents,
+            "todos",
+        )),
+        #[cfg(not(feature = "legacy-plans"))]
+        legacy_todos: None,
         session_documents: None,
         state_persistence: Arc::new(SqliteStateAdapter(state_store)),
         schedule_ledger: Arc::new(crate::wiring::schedule::ScheduleJournal::new(

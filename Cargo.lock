@@ -572,10 +572,14 @@ dependencies = [
 name = "agistack-dev-workspace-contracts"
 version = "0.2.0"
 dependencies = [
+ "agistack-agent-runtime-contracts",
+ "agistack-core",
  "agistack-plugin-sdk",
+ "agistack-workspace-policy",
  "async-trait",
  "serde",
  "serde_json",
+ "tokio",
  "ts-rs",
 ]
 

@@ -1,20 +1,46 @@
 //! Reconcile desktop mount consumers from one authenticated authority.
 //! Notifications are invalidations. Only a directed request can grant new roots.
-use crate::WorkspaceFolderPort;
-use agistack_agent_runtime_contracts::{AGENT_RUNTIME_PLUGIN_ID, TOPIC_AGENT_CMD_AUTHORIZE};
-use agistack_dev_workspace_contracts::{
+use crate::{
     WorkspaceUpdate, DEV_WORKSPACE_PLUGIN_ID, TOPIC_WORKSPACE_RELOAD,
     TOPIC_WORKSPACE_SNAPSHOT as SNAPSHOT, TOPIC_WORKSPACE_SWITCHED,
 };
+use agistack_agent_runtime_contracts::{AGENT_RUNTIME_PLUGIN_ID, TOPIC_AGENT_CMD_AUTHORIZE};
 use agistack_plugin_sdk::native::{
     EventEnvelope, PluginHttpResponse, PrincipalContext, RuntimeError, RuntimeResult, ScopedHostApi,
 };
 use serde_json::{json, Value};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
 const ACTIVATED: &str = "host.plugin.activated";
 const DEACTIVATED: &str = "host.plugin.deactivated";
 
-pub(crate) fn dynamic(host: &ScopedHostApi) -> bool {
+/// The host retains filesystem authority. Resolving a new folder and
+/// revalidating an existing mount are distinct operations: an existing mount
+/// must never silently follow a symlink to a different directory.
+pub trait WorkspaceFolderPort: Clone + Send + Sync + 'static {
+    fn canonicalize_or_keep(path: &Path) -> PathBuf;
+    fn mounted(path: &Path) -> Result<(), String>;
+    fn resolve(raw: &str) -> Result<PathBuf, (u16, String)>;
+    fn branch(path: &Path) -> Option<String>;
+}
+
+pub fn validated_folders<P: WorkspaceFolderPort>(
+    raw: &[String],
+) -> Result<Vec<PathBuf>, (u16, String)> {
+    let mut roots = Vec::new();
+    for folder in raw {
+        let canon = P::resolve(folder)?;
+        if !roots.contains(&canon) {
+            roots.push(canon);
+        }
+    }
+    Ok(roots)
+}
+
+pub fn dynamic(host: &ScopedHostApi) -> bool {
     matches!(host.runtime_profile(), "desktop" | "test")
 }
 
@@ -41,7 +67,7 @@ pub fn event_roots<P: WorkspaceFolderPort>(env: &EventEnvelope) -> Vec<PathBuf> 
         }
         roots
     } else {
-        crate::validated_folders::<P>(&paths).unwrap_or_default()
+        validated_folders::<P>(&paths).unwrap_or_default()
     }
 }
 
@@ -196,14 +222,14 @@ pub async fn session_roots<P: WorkspaceFolderPort>(
         .roots)
 }
 
-pub(crate) struct SessionWorkspace {
+pub struct SessionWorkspace {
     pub roots: Vec<PathBuf>,
     pub pinned: bool,
     pub tenant_id: String,
 }
 
 /// Pinned sessions retain their own authorized mount across desktop switches.
-pub(crate) async fn session_workspace<P: WorkspaceFolderPort>(
+pub async fn session_workspace<P: WorkspaceFolderPort>(
     host: &ScopedHostApi,
     roots: Vec<PathBuf>,
     principal: &PrincipalContext,
@@ -255,12 +281,12 @@ pub(crate) async fn session_workspace<P: WorkspaceFolderPort>(
             Some(Value::Null) => (roots, false),
             Some(Value::String(path)) => {
                 let root = agistack_workspace_policy::dev_workspace_auth::authorize_workspace_root_for_execution_detailed(
-                std::path::Path::new(path),
-                Some(primary),
-                host.runtime_profile().eq_ignore_ascii_case("cloud"),
-                false,
-            )
-            .map_err(|e| PluginHttpResponse::error(403, e.to_string()))?;
+                    Path::new(path),
+                    Some(primary),
+                    host.runtime_profile().eq_ignore_ascii_case("cloud"),
+                    false,
+                )
+                .map_err(|e| PluginHttpResponse::error(403, e.to_string()))?;
                 (vec![root], true)
             }
             _ => return Err(PluginHttpResponse::error(503, "session scope unavailable")),

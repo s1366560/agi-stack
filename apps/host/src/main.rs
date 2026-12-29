@@ -535,11 +535,20 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         vectors: storage.vectors,
         embedder: Some(build_local_embedder(llm_allow_loopback)),
         image_resolver: Some(image_resolver),
-        legacy_plans: crate::session_document::legacy_document(
+        #[cfg(feature = "legacy-plans")]
+        legacy_plans: Some(crate::session_document::legacy_document(
             storage.plugin_documents.clone(),
             "plans",
-        ),
-        legacy_todos: crate::session_document::legacy_document(storage.plugin_documents, "todos"),
+        )),
+        #[cfg(not(feature = "legacy-plans"))]
+        legacy_plans: None,
+        #[cfg(feature = "legacy-plans")]
+        legacy_todos: Some(crate::session_document::legacy_document(
+            storage.plugin_documents,
+            "todos",
+        )),
+        #[cfg(not(feature = "legacy-plans"))]
+        legacy_todos: None,
         session_documents: storage.session_documents,
         state_persistence: Arc::new(SqliteStateAdapter(state_store)),
         schedule_ledger: Arc::new(crate::wiring::schedule::ScheduleJournal::new(

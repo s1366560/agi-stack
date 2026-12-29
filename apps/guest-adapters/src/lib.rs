@@ -70,8 +70,8 @@ pub struct Resources {
     pub vectors: Option<Arc<dyn VectorIndexPort>>,
     pub embedder: Option<Arc<dyn EmbeddingPort>>,
     pub image_resolver: Option<Arc<dyn ImageBlobResolver>>,
-    pub legacy_plans: Arc<dyn SessionDocumentPort>,
-    pub legacy_todos: Arc<dyn SessionDocumentPort>,
+    pub legacy_plans: Option<Arc<dyn SessionDocumentPort>>,
+    pub legacy_todos: Option<Arc<dyn SessionDocumentPort>>,
     pub session_documents: Option<SessionDocuments>,
     pub state_persistence: Arc<dyn StatePersistencePort>,
     pub schedule_ledger: Arc<dyn agistack_runtime::journal::AggregateLedger>,
@@ -213,15 +213,16 @@ impl Resources {
             Arc::new(agistack_bot_agent_bridge::shared_factory())
         })?;
         #[cfg(feature = "legacy-plans")]
-        kernel.register_guest_adapter(
-            agistack_plan_todo::PlanTodoPlugin::build_manifest(),
-            move || {
-                Arc::new(agistack_plan_todo::PlanTodoFactory::with_documents(
-                    self.legacy_plans,
-                    self.legacy_todos,
-                ))
-            },
-        )?;
+        if let (Some(plans), Some(todos)) = (self.legacy_plans, self.legacy_todos) {
+            kernel.register_guest_adapter(
+                agistack_plan_todo::PlanTodoPlugin::build_manifest(),
+                move || {
+                    Arc::new(agistack_plan_todo::PlanTodoFactory::with_documents(
+                        plans, todos,
+                    ))
+                },
+            )?;
+        }
         #[cfg(feature = "orchestration")]
         {
             let goals = self

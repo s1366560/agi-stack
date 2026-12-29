@@ -12,7 +12,9 @@ mod terminal_ws;
 #[cfg(feature = "in-host")]
 mod terminals;
 #[cfg(feature = "in-host")]
-pub mod workspace_sync;
+pub use agistack_dev_workspace_contracts::sync as workspace_sync;
+#[cfg(feature = "in-host")]
+pub use agistack_dev_workspace_contracts::{validated_folders, WorkspaceFolderPort};
 #[cfg(feature = "in-host")]
 pub use desktop::{DevWorkspaceFactory, DevWorkspacePlugin};
 #[cfg(feature = "in-host")]
@@ -20,7 +22,7 @@ pub use ports::{DesktopPort, TerminalPort};
 #[cfg(feature = "in-host")]
 mod registry;
 #[cfg(feature = "in-host")]
-pub use registry::{validated_folders, WorkspaceFolderPort, WorkspaceRegistryState};
+pub use registry::WorkspaceRegistryState;
 #[cfg(feature = "in-host")]
 mod routes;
 #[cfg(feature = "in-host")]
