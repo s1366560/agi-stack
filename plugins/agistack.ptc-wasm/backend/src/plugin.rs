@@ -100,13 +100,19 @@ pub struct PtcWasmPlugin {
     ptc: Arc<dyn PtcRuntimePort>,
 }
 
+/// Preserve the authorization contract of signed 0.3.x `host.service.ptc-wasm`
+/// stream-service guests during the one-release Host transition window.
+pub fn legacy_service_manifest() -> PluginManifestV2 {
+    agistack_plugin_sdk::decode_manifest(include_str!("legacy_service_v03.json"))
+}
+
 impl PtcWasmPlugin {
     pub fn new(ptc: Arc<dyn PtcRuntimePort>) -> Self {
         Self { ptc }
     }
 
     pub fn build_manifest() -> PluginManifestV2 {
-        let mut manifest = crate::manifest();
+        let mut manifest = legacy_service_manifest();
         manifest.runtime.parallel = false;
         manifest
     }
@@ -283,7 +289,7 @@ impl PtcWasmFactory {
 
 impl PluginFactory for PtcWasmFactory {
     fn guest_contract(&self) -> PluginManifestV2 {
-        crate::manifest()
+        legacy_service_manifest()
     }
 
     fn manifest(&self) -> PluginManifestV2 {

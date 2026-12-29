@@ -163,7 +163,7 @@ fn permissions(m: &PluginManifestV2, strict: bool) -> Result<(), String> {
         && m.permissions
             .required
             .iter()
-            .any(|g| g == "event:request:host.service.ptc-wasm")
+            .any(|g| g == "event:request:host.service.ptc-wasm" || g == "event:request:host.ptc.eval")
     {
         needed.insert("event:request:ptc.callback.*".into());
     }

@@ -1,0 +1,87 @@
+{
+  "schema_version": "2.1",
+  "id": "agistack.ptc-wasm",
+  "name": "QuickJS-NG WASM PTC Runtime",
+  "version": "0.3.8",
+  "description": "Run JavaScript in QuickJS on Wasmtime and call only tools authorized for the session.",
+  "category": "runtime",
+  "keywords": [
+    "ptc",
+    "wasm",
+    "quickjs",
+    "run_code",
+    "sandbox"
+  ],
+  "listed_by_default": true,
+  "dependencies": [],
+  "provides": [
+    "capability:ptc-wasm",
+    "tool:run_code"
+  ],
+  "projections": [],
+  "compatibility": {
+    "host_api": "^0.2.0",
+    "platforms": [
+      "*"
+    ]
+  },
+  "runtime": {
+    "parallel": true,
+    "kind": "wasm_module",
+    "entry": "backend/plugin.wasm",
+    "tools": [],
+    "allowed_host_tools": [],
+    "mcp_servers": [],
+    "limits": {}
+  },
+  "permissions": {
+    "required": [
+      "route:register:/status",
+      "event:intercept:tools.catalog",
+      "event:handle:tools.invoke.run_code",
+      "event:request:host.service.ptc-wasm",
+      "event:request:ptc.callback.*"
+    ],
+    "optional": [],
+    "declares": []
+  },
+  "events": {
+    "publishes": [],
+    "subscribes": [],
+    "handles": [
+      {
+        "topic": "tools.invoke.run_code",
+        "description": "Execute ES2023 async JavaScript inside Wasmtime QuickJS-NG"
+      }
+    ],
+    "intercepts": [
+      {
+        "topic": "tools.catalog",
+        "priority": 25,
+        "description": "Advertise run_code WASM programmatic tool calling tool"
+      }
+    ]
+  },
+  "routes": [
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/status",
+      "auth": "required",
+      "description": "Inspect WASM PTC runtime readiness"
+    }
+  ],
+  "settings": {
+    "scope": "tenant",
+    "secret_fields": [],
+    "defaults": {},
+    "ui_schema": {}
+  },
+  "ui": {
+    "views": [],
+    "slots": [],
+    "commands": [],
+    "external_imports": []
+  },
+  "assets": {}
+}

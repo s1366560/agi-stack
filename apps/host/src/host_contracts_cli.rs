@@ -548,8 +548,6 @@ mod tests {
                 "bot-acp",
                 "bot-agent-bridge",
                 "workflows",
-                "memory-graph",
-                "ptc-wasm",
                 "skills-rules",
                 "tools-workspace",
                 "dev-workspace",
@@ -562,6 +560,18 @@ mod tests {
                     specs.first().map(|s| s.contract_version.as_str()),
                     Some("1.0.0"),
                     "service {service} must advertise decoupled 1.0.0 contract"
+                );
+            }
+            #[cfg(feature = "legacy-compat")]
+            for service in ["memory-graph", "ptc-wasm"] {
+                let specs = exported
+                    .service_contracts
+                    .get(service)
+                    .unwrap_or_else(|| panic!("missing legacy-compat contract for {service}"));
+                assert_eq!(
+                    specs.first().map(|s| s.contract_version.as_str()),
+                    Some("1.0.0"),
+                    "legacy service {service} must advertise 1.0.0 transition contract"
                 );
             }
             let has_legacy = |svc: &str, ver: &str| {

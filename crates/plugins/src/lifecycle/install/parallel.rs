@@ -2,13 +2,20 @@
 //! checks as ordinary installs. Only the pointer changes at commit.
 use std::{collections::BTreeSet, future::Future};
 
-use agistack_runtime::scoped_api::service::{service_name, stream_service};
+use agistack_runtime::scoped_api::service::stream_service;
 use agistack_runtime::{permission_matches, PluginManifestV2};
+
+#[path = "parallel_checks.rs"]
+mod parallel_checks;
+#[cfg(test)]
+use parallel_checks::settings_transition;
+use parallel_checks::{
+    can_drain_legacy, check_dependencies, classify_replacement, validate_consumers, ReplacementMode,
+};
 
 use super::intent::InstallIntent;
 use super::*;
 use crate::config::transaction::PatchTransaction;
-use crate::lifecycle::ui_contract::same_ui_contract;
 use crate::log_store::ParallelRelease;
 use crate::market_packs::provides;
 
@@ -289,33 +296,32 @@ impl PluginManager {
             unavailable_optional: missing.clone(),
         };
         let legacy = prior.is_none() && current.is_some();
-        if prior.is_some()
-            && self.disk_package_for(id).is_some_and(|old| {
+        if prior.is_some() {
+            if let Some(old) = self.disk_package_for(id) {
                 let before = &old.manifest;
                 let restoring = rollback && previous.is_some_and(|saved| saved.sha256 == sha256);
-                if restoring && restores_panel(before, &manifest) {
-                    return false;
+                let mode = classify_replacement(before, &manifest, approved, restoring)?;
+                match mode {
+                    ReplacementMode::Normal => {}
+                    ReplacementMode::StreamToStandalone => {
+                        if self.kernel.has_retired_executions(id) {
+                            self.collect_unselected(id, Some(&sha256));
+                            return Err(BUSY.into());
+                        }
+                    }
+                    ReplacementMode::StandaloneToStreamRollback => {
+                        self.kernel
+                            .preflight_guest_service(&manifest)
+                            .map_err(|e| e.to_string())?;
+                        if self.kernel.has_retired_executions(id)
+                            || current.is_some_and(|r| self.has_ui_references(id, &r.sha256))
+                        {
+                            self.collect_unselected(id, Some(&sha256));
+                            return Err(BUSY.into());
+                        }
+                    }
                 }
-                // A page can call the current command endpoint after cutover.
-                // Preserve its adapter and declared entry points across both slots.
-                agistack_runtime::session_module(before)
-                    != agistack_runtime::session_module(&manifest)
-                    || (before.runtime.kind == agistack_runtime::PluginRuntimeKind::WasmModule
-                        && !stream_service(before)
-                        && !agistack_runtime::session_module(before)
-                        && (!same_ui_contract(&before.ui, &manifest.ui)
-                            || before.routes != manifest.routes
-                            || before.runtime.kind != manifest.runtime.kind))
-                    || ((stream_service(before) || stream_service(&manifest))
-                        && (service_name(before).ok() != service_name(&manifest).ok()
-                            || (!same_ui_contract(&before.ui, &manifest.ui)
-                                && !settings_transition(before, &manifest, approved, restoring))))
-            })
-        {
-            return Err(
-                "cannot change session binding contract or stream interface during replacement"
-                    .into(),
-            );
+            }
         }
         // A prior host can have installed an opt-in build in the old location.
         // Import it only after checking its original record, signer and digest.
@@ -510,196 +516,92 @@ impl PluginManager {
     }
 }
 
-// A provider may keep its callers running only when every existing
-// required edge still resolves to that provider under the new version.
-fn validate_consumers(
-    old: &PluginManifestV2,
-    next: &PluginManifestV2,
-    active: &[PluginManifestV2],
-) -> Result<(), String> {
-    for consumer in active.iter().filter(|m| m.id != old.id) {
-        for dep in consumer
-            .dependencies
-            .iter()
-            .filter(|dep| !dep.optional && provides(old, &dep.target))
-        {
-            if !provides(next, &dep.target)
-                || dep.version_range.as_ref().is_some_and(|range| {
-                    !crate::semver_matches_range(&next.version, range).unwrap_or(false)
-                })
-            {
-                return Err(format!(
-                    "{} requires compatible provider for {}",
-                    consumer.id, dep.target
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn check_dependencies<'a>(
-    m: &'a PluginManifestV2,
-    all: &'a [PluginManifestV2],
-    visiting: &mut BTreeSet<&'a str>,
-    done: &mut BTreeSet<&'a str>,
-    missing: &mut BTreeSet<String>,
-) -> Result<(), String> {
-    if done.contains(m.id.as_str()) {
-        return Ok(());
-    }
-    if !visiting.insert(&m.id) {
-        return Err(format!("circular dependency on {}", m.id));
-    }
-    for dep in &m.dependencies {
-        let mut found = all.iter().filter(|p| provides(p, &dep.target));
-        let first = found.next();
-        if found.next().is_some() {
-            return Err(format!("conflicting providers for {}", dep.target));
-        }
-        let selected = first.filter(|p| {
-            dep.version_range
-                .as_ref()
-                .is_none_or(|v| crate::semver_matches_range(&p.version, v).unwrap_or(false))
-        });
-        if let Some(provider) = selected {
-            check_dependencies(provider, all, visiting, done, missing)?;
-        } else if dep.optional {
-            missing.insert(dep.target.clone());
-        } else {
-            return Err(format!(
-                "required dependency unavailable or incompatible: {}",
-                dep.target
-            ));
-        }
-    }
-    visiting.remove(m.id.as_str());
-    done.insert(&m.id);
-    Ok(())
-}
-
-// A parallel service can expose its existing client module in Settings
-// after explicit consent. Only rollback to the retained build can remove it.
-// All prior entry points stay identical for pages with outstanding leases.
-fn settings_transition(
-    before: &PluginManifestV2,
-    next: &PluginManifestV2,
-    approved: &[&str],
-    restoring: bool,
-) -> bool {
-    use agistack_runtime::{PluginRuntimeKind, PluginUiRenderer};
-    let (base, extended) = match (&before.ui.settings_view, &next.ui.settings_view) {
-        (None, Some(_)) if approved.contains(&"ui:view") => (before, next),
-        (Some(_), None) if restoring => (next, before),
-        _ => return false,
-    };
-    if base.id != extended.id
-        || !stream_service(base)
-        || !stream_service(extended)
-        || service_name(base).ok() != service_name(extended).ok()
-        || base.runtime.kind != PluginRuntimeKind::WasmModule
-        || base.runtime.kind != extended.runtime.kind
-        || base.assets.ui_dir.is_none()
-        || base.assets.ui_dir != extended.assets.ui_dir
-        || !base.ui.views.is_empty()
-    {
-        return false;
-    }
-    let mut ui = extended.ui.clone();
-    let Some(settings) = ui.settings_view.take() else {
-        return false;
-    };
-    let [slot] = base.ui.slots.as_slice() else {
-        return false;
-    };
-    // Reuse the client module and settings entry checks from UI migration.
-    let declared = |m: &PluginManifestV2| {
-        session_approval::ui_grants(m).is_some_and(|required| {
-            required
-                .iter()
-                .all(|cap| m.permissions.required.iter().any(|p| p == cap))
-        })
-    };
-    ui.same_entries(&base.ui)
-        && slot.renderer == PluginUiRenderer::ClientModule
-        && slot.entry.as_deref().is_some_and(|entry| !entry.is_empty())
-        && settings.id == slot.id
-        && settings.nav_group == "settings"
-        && settings.declarative_spec.is_none()
-        && declared(base)
-        && declared(extended)
-}
-
 #[cfg(test)]
 #[path = "parallel_settings_tests.rs"]
 mod parallel_settings_tests;
 
-// A panel may add a read-only layout helper to an otherwise declarative UI.
-// Only a revision-checked rollback to its retained artifact can remove that
-// helper. Existing leases keep their signed UI and cannot call another handler.
-fn restores_panel(current: &PluginManifestV2, previous: &PluginManifestV2) -> bool {
-    use agistack_runtime::PluginRuntimeKind;
-    if current.runtime.kind != PluginRuntimeKind::WasmModule
-        || previous.runtime.kind != PluginRuntimeKind::Declarative
-        || previous.runtime.entry.is_some()
-        || previous.ui.slots.is_empty()
-        || !previous.routes.is_empty()
-        || current.routes.is_empty()
-        || current.routes.iter().any(|r| r.method != "GET")
-        || !previous
-            .permissions
-            .required
-            .iter()
-            .all(|grant| grant.starts_with("ui:"))
-        || !previous.permissions.optional.is_empty()
-    {
-        return false;
-    }
-    let mut panel = current.clone();
-    panel.version.clone_from(&previous.version);
-    panel.description.clone_from(&previous.description);
-    // A retained Schema 2.1 panel predates the worker options. Removing its
-    // read-only helper also removes the execution policy for that helper.
-    if panel.runtime.is_process() && previous.supports_portable_runtime() {
-        panel.schema_version.clone_from(&previous.schema_version);
-        panel.runtime.execution = None;
-        panel.runtime.activation = None;
-    }
-    panel.runtime.kind = PluginRuntimeKind::Declarative;
-    panel.runtime.entry = None;
-    for route in panel.routes.drain(..) {
-        let grant = format!("route:register:{}", route.path);
-        panel.permissions.required.retain(|cap| cap != &grant);
-    }
-    &panel == previous
-}
-
-// A validated service can keep its existing consumers and drain old calls
-// when the only change to its authority is an explicitly approved extension.
-// The retiring generation retains its original grants.
-fn can_drain_legacy(old: &PluginManifestV2, next: &PluginManifestV2, approved: &[&str]) -> bool {
-    if !stream_service(next)
-        || service_name(old).ok() != service_name(next).ok()
-        || old.routes != next.routes
-        || old.events != next.events
-    {
-        return false;
-    }
-    if old.permissions.same_backend_permissions(&next.permissions)
-        || agistack_runtime::scoped_api::service::first_ui_transition(old, next)
-    {
-        return true;
-    }
-    let mut before = next.permissions.clone();
-    before.required.retain(|p| !approved.contains(&p.as_str()));
-    !approved.is_empty()
-        && !old.runtime.parallel
-        && before.same_backend_permissions(&old.permissions)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::parallel_checks::{
+        restores_panel, standalone_to_stream_rollback, stream_to_standalone_transition,
+    };
     use super::*;
+
+    #[test]
+    fn stream_service_to_standalone_and_rollback_require_explicit_grants_and_matching_surface() {
+        let mut stream = PluginManifestV2::new(
+            "agistack.ptc-wasm",
+            "PTC",
+            "0.3.8",
+            agistack_runtime::PluginRuntimeKind::WasmModule,
+        );
+        stream.runtime.parallel = true;
+        stream.routes =
+            serde_json::from_value(json!([{"method":"GET","path":"/status"}])).unwrap();
+        stream.permissions.required = vec![
+            "route:register:/status".into(),
+            "event:request:host.service.ptc-wasm".into(),
+            "event:request:ptc.callback.*".into(),
+        ];
+
+        let mut standalone = stream.clone();
+        standalone.version = "0.4.0".into();
+        standalone.permissions.required = vec![
+            "route:register:/status".into(),
+            "event:request:host.ptc.eval".into(),
+            "event:request:ptc.callback.*".into(),
+        ];
+
+        // Forward upgrade requires explicit approval of new host.ptc.eval grant.
+        assert!(!stream_to_standalone_transition(&stream, &standalone, &[]));
+        assert!(stream_to_standalone_transition(
+            &stream,
+            &standalone,
+            &["event:request:host.ptc.eval"]
+        ));
+        assert_eq!(
+            classify_replacement(&stream, &standalone, &["event:request:host.ptc.eval"], false),
+            Ok(ReplacementMode::StreamToStandalone)
+        );
+
+        // Changing routes blocks stream -> standalone transition.
+        let mut route_changed = standalone.clone();
+        route_changed.routes.clear();
+        assert!(!stream_to_standalone_transition(
+            &stream,
+            &route_changed,
+            &["event:request:host.ptc.eval"]
+        ));
+
+        // Symmetric reverse rollback requires restoring=true and approved service grant.
+        assert!(!standalone_to_stream_rollback(
+            &standalone,
+            &stream,
+            &["event:request:host.service.ptc-wasm"],
+            false
+        ));
+        assert!(!standalone_to_stream_rollback(
+            &standalone,
+            &stream,
+            &[],
+            true
+        ));
+        assert!(standalone_to_stream_rollback(
+            &standalone,
+            &stream,
+            &["event:request:host.service.ptc-wasm"],
+            true
+        ));
+        assert_eq!(
+            classify_replacement(
+                &standalone,
+                &stream,
+                &["event:request:host.service.ptc-wasm"],
+                true
+            ),
+            Ok(ReplacementMode::StandaloneToStreamRollback)
+        );
+    }
     #[test]
     fn draining_a_legacy_provider_requires_an_exact_authorized_extension() {
         let mut old = PluginManifestV2::new(

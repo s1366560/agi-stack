@@ -38,7 +38,7 @@ pub mod dev_workspace_registry;
 ))]
 pub mod workspace_sync;
 
-#[cfg(feature = "memory-graph")]
+#[cfg(feature = "legacy-memory-graph")]
 pub mod memory_graph {
     pub use agistack_memory_graph_plugin::{MemoryGraphFactory, MEMORY_PLUGIN_ID};
 }
@@ -318,13 +318,13 @@ impl Resources {
                 },
             )?;
         }
-        #[cfg(feature = "memory-graph")]
+        #[cfg(feature = "legacy-memory-graph")]
         kernel.register_guest_adapter_with_contracts(
-            agistack_memory_graph_plugin::manifest(),
+            agistack_memory_graph_plugin::legacy_service_manifest(),
             vec![agistack_runtime::ServiceContractSpec::from_manifest(
                 "memory-graph",
                 "1.0.0",
-                agistack_memory_graph_plugin::manifest(),
+                agistack_memory_graph_plugin::legacy_service_manifest(),
             )],
             move || {
                 let factory = agistack_memory_graph_plugin::MemoryGraphFactory::new(
@@ -339,13 +339,13 @@ impl Resources {
                 })
             },
         )?;
-        #[cfg(feature = "ptc-wasm")]
+        #[cfg(feature = "legacy-ptc-wasm")]
         kernel.register_guest_adapter_with_contracts(
-            agistack_ptc_wasm_plugin::manifest(),
+            agistack_ptc_wasm_plugin::legacy_service_manifest(),
             vec![agistack_runtime::ServiceContractSpec::from_manifest(
                 "ptc-wasm",
                 "1.0.0",
-                agistack_ptc_wasm_plugin::manifest(),
+                agistack_ptc_wasm_plugin::legacy_service_manifest(),
             )],
             move || {
                 Arc::new(agistack_ptc_wasm_plugin::PtcWasmFactory::new(
