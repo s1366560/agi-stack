@@ -377,22 +377,24 @@ describe('ChatWorkbench', () => {
     fireEvent.change(input, { target: { value: 'Synthetic custom reply' } });
     fireEvent.click(screen.getByRole('button', { name: /Submit Answer/i }));
 
+    // The parent can show the failure before the card finishes clearing its busy state.
     await waitFor(() => {
       expect(screen.getByTestId('hitl-question-feedback')).toHaveAttribute('role', 'alert');
+      expect(screen.getByTestId('hitl-question-dismiss')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Submit Answer/i })).toBeEnabled();
     });
     expect(screen.getByTestId('approval-card-c-ask-1')).toBeInTheDocument();
-    expect(screen.getByTestId('hitl-question-dismiss')).toBeInTheDocument();
     expect(input).toHaveValue('Synthetic custom reply');
 
     fireEvent.click(screen.getByRole('button', { name: /Submit Answer/i }));
     await waitFor(() => {
       expect(screen.getByTestId('hitl-question-feedback')).toHaveAttribute('role', 'status');
+      expect(input).toHaveValue('');
     });
     expect(screen.getByTestId('hitl-question-feedback')).toHaveTextContent(
       'receipt alone does not mean the task is complete',
     );
     expect(screen.queryByTestId('hitl-question-dismiss')).not.toBeInTheDocument();
-    expect(input).toHaveValue('');
     expect(onResolveApproval).toHaveBeenCalledTimes(2);
 
     // Once the server consumes the ask_user prompt, the card unmounts cleanly.
