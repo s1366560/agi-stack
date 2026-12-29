@@ -243,7 +243,10 @@ impl HarnessRuntime {
             }
             for id in attachment_ids {
                 let store = self.attachments.as_ref().ok_or(CoreError::NotFound)?;
-                if store.read_bytes(id)?.is_none_or(|(meta, _)| meta.session_id != session_id) {
+                if store
+                    .read_bytes_for_tenant(&session_tenant_id, id)?
+                    .is_none_or(|(meta, _)| meta.session_id != session_id)
+                {
                     return Err(CoreError::Checkpoint("STALE_FOLLOW_UP".into()).into());
                 }
             }
@@ -289,7 +292,15 @@ impl HarnessRuntime {
             max_steps = max_steps.min(cp.remaining_steps(&session, &policy_digest, &current, operation.as_ref(), cancel)?);
         }
         let user_blocks = enqueue_user_prompt
-            .then(|| self.build_user_content_blocks(session_id, prompt, attachment_ids)).transpose()?;
+            .then(|| {
+                self.build_user_content_blocks(
+                    &session_tenant_id,
+                    session_id,
+                    prompt,
+                    attachment_ids,
+                )
+            })
+            .transpose()?;
         let clear_pending = resume.is_none() && !matches!(&source,
             MessageSource::Injected { producer, .. } if producer.starts_with("hitl_resolution|"));
         self.fs_observations.set_session_tenant(session_id, &session_tenant_id);
@@ -426,7 +437,7 @@ impl HarnessRuntime {
         };
         let tool_step_provider = DynamicEventBusToolStepProvider {
             session_id: session_id.to_string(),
-            session_tenant_id,
+            session_tenant_id: session_tenant_id.clone(),
             tool_principal: tool_principal.clone(),
             effective_workspace_root,
             workspace_snapshot,
@@ -493,8 +504,10 @@ impl HarnessRuntime {
         };
 
         let image_authority = self.attachments.as_ref().map(|store| {
-            Arc::new(LocalImageOffloadAuthority::new(Arc::clone(store)))
-                as Arc<dyn agistack_core::agent::image_offload::ImageOffloadAuthority>
+            Arc::new(LocalImageOffloadAuthority::for_tenant(
+                Arc::clone(store),
+                session_tenant_id.clone(),
+            )) as Arc<dyn agistack_core::agent::image_offload::ImageOffloadAuthority>
         });
 
         let compaction_seam = Arc::new(CompactionSeam {

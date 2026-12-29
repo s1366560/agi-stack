@@ -15,6 +15,7 @@ use crate::error::{now_ms, GovernanceError, GovernanceResult};
 const REDACTED: &str = "[REDACTED]";
 const SENSITIVE_KEYS: &[&str] = &[
     "password",
+    "passphrase",
     "secret",
     "token",
     "api_key",
@@ -24,6 +25,7 @@ const SENSITIVE_KEYS: &[&str] = &[
     "jwt",
     "plaintext",
     "credential",
+    "bearer",
     "kubeconfig",
     "private_key",
     "vault_master_key",
@@ -65,8 +67,11 @@ pub fn redact_audit_json(val: &Value) -> Value {
         Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
-                let lower = k.to_ascii_lowercase();
-                if SENSITIVE_KEYS.iter().any(|needle| lower.contains(needle)) {
+                let normalized = k.to_ascii_lowercase().replace('-', "_");
+                if SENSITIVE_KEYS
+                    .iter()
+                    .any(|needle| normalized.contains(needle))
+                {
                     out.insert(k.clone(), Value::String(REDACTED.to_string()));
                 } else {
                     out.insert(k.clone(), redact_audit_json(v));

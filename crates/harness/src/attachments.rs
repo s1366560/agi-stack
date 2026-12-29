@@ -94,11 +94,28 @@ pub trait AttachmentStorePort: Send + Sync {
 /// `CompactionSeam` offloads historical image blocks from model context.
 pub struct LocalImageOffloadAuthority {
     store: Arc<dyn AttachmentStorePort>,
+    tenant_id: Option<String>,
 }
 
 impl LocalImageOffloadAuthority {
     pub fn new(store: Arc<dyn AttachmentStorePort>) -> Self {
-        Self { store }
+        Self {
+            store,
+            tenant_id: None,
+        }
+    }
+
+    pub fn for_tenant(store: Arc<dyn AttachmentStorePort>, tenant_id: impl Into<String>) -> Self {
+        let raw = tenant_id.into();
+        let normalized = if raw.trim().is_empty() {
+            "default".to_string()
+        } else {
+            raw.trim().to_string()
+        };
+        Self {
+            store,
+            tenant_id: Some(normalized),
+        }
     }
 }
 
@@ -110,7 +127,12 @@ impl ImageOffloadAuthority for LocalImageOffloadAuthority {
         _generation: &str,
         media_id: &str,
     ) -> CoreResult<bool> {
-        self.store.exists_for_session(session_id, media_id)
+        if let Some(tid) = &self.tenant_id {
+            self.store
+                .exists_for_session_for_tenant(tid, session_id, media_id)
+        } else {
+            self.store.exists_for_session(session_id, media_id)
+        }
     }
 }
 

@@ -24,8 +24,7 @@ use crate::contracts_host::{
     SecurityAuditDto, TenantDto, UiAssemblyDto, UiHostAccessDto, UserDto,
 };
 use crate::platform_audit::{
-    outcome_and_reason_for_error, redact_host_audit_json, AuditWriteSpec, AuditedPrincipal,
-    HostAuditOutcome,
+    outcome_and_reason_for_error, AuditWriteSpec, AuditedPrincipal, HostAuditOutcome,
 };
 use crate::routes_host_auth::host_auth_routes;
 use crate::state::ApiState;
@@ -512,9 +511,18 @@ async fn publish_admin_event(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let principal = &ctx.principal;
     let topic_owned = req.topic.trim().to_string();
+    let payload_keys: Vec<String> = req
+        .payload
+        .as_object()
+        .map(|m| m.keys().take(64).cloned().collect())
+        .unwrap_or_default();
+    let payload_bytes = serde_json::to_vec(&req.payload)
+        .map(|b| b.len())
+        .unwrap_or(0);
     let summary = json!({
         "topic": topic_owned,
-        "payload": redact_host_audit_json(&req.payload),
+        "payload_keys": payload_keys,
+        "payload_bytes": payload_bytes,
     });
     let res = async {
         if !principal.is_platform_superadmin() {

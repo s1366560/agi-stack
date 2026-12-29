@@ -272,13 +272,15 @@ impl AgentRuntimePlugin {
                     let rt = Arc::clone(&h);
                     async move {
                         let sid = req.param("id").unwrap_or("");
-                        if let Err(resp) = authorize_http_existing(&rt, sid, &req.principal).await {
-                            return resp;
-                        }
+                        let owner_tenant =
+                            match authorize_http_existing(&rt, sid, &req.principal).await {
+                                Ok(owner) => owner,
+                                Err(resp) => return resp,
+                            };
                         let Some(store) = rt.attachments() else {
                             return PluginHttpResponse::ok_json(&Vec::<Value>::new());
                         };
-                        match store.list_for_session(sid) {
+                        match store.list_for_session_for_tenant(&owner_tenant, sid) {
                             Ok(list) => PluginHttpResponse::ok_json(&list),
                             Err(e) => PluginHttpResponse::error(500, e.to_string()),
                         }
@@ -362,7 +364,14 @@ impl AgentRuntimePlugin {
                         let Some(store) = rt.attachments() else {
                             return PluginHttpResponse::error(404, "not found");
                         };
-                        let meta = match store.get_meta(id) {
+                        let is_superadmin = req.principal.is_platform_superadmin();
+                        let caller_tenant = normalize_tenant_id(&req.principal.tenant_id);
+                        let meta = if is_superadmin {
+                            store.get_meta(id)
+                        } else {
+                            store.get_meta_for_tenant(&caller_tenant, id)
+                        };
+                        let meta = match meta {
                             Ok(Some(m)) => m,
                             Ok(None) => {
                                 return PluginHttpResponse::error(404, "attachment not found")
@@ -373,14 +382,17 @@ impl AgentRuntimePlugin {
                             Ok(Some(h)) if !h.visibility.is_public() => {
                                 return PluginHttpResponse::error(404, "attachment not found")
                             }
-                            Ok(Some(h))
-                                if normalize_tenant_id(&h.tenant_id)
-                                    == normalize_tenant_id(&req.principal.tenant_id) => {}
+                            Ok(Some(h)) if normalize_tenant_id(&h.tenant_id) == caller_tenant => {}
                             Err(e) => return PluginHttpResponse::error(500, e.to_string()),
-                            _ if req.principal.is_platform_superadmin() => {}
+                            _ if is_superadmin => {}
                             _ => return PluginHttpResponse::error(403, "attachment unavailable"),
                         }
-                        match store.read_bytes(id) {
+                        let read_res = if is_superadmin {
+                            store.read_bytes(id)
+                        } else {
+                            store.read_bytes_for_tenant(&caller_tenant, id)
+                        };
+                        match read_res {
                             Ok(Some((meta, bytes))) => {
                                 let safe_name: String = meta
                                     .filename

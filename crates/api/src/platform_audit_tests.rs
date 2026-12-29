@@ -512,6 +512,21 @@ async fn host_auth_admin_network_and_plugin_write_routes_emit_redacted_audit_eve
         "expected plugin.uninstall event"
     );
 
+    let pub_ev_audit = events
+        .iter()
+        .find(|e| e.action == "admin.event.publish")
+        .expect("expected admin.event.publish event");
+    assert_eq!(pub_ev_audit.summary["topic"], "host.test.notice");
+    assert_eq!(pub_ev_audit.summary["payload_keys"], json!(["token"]));
+    assert!(
+        pub_ev_audit.summary["payload_bytes"].as_u64().unwrap_or(0) > 0,
+        "expected numeric payload_bytes in admin.event.publish summary"
+    );
+    assert!(
+        pub_ev_audit.summary.get("payload").is_none(),
+        "admin.event.publish summary must not embed raw payload"
+    );
+
     // Every single event must have a non-empty trace_id and ZERO leaked secrets!
     let serialized = format!("{events:?}");
     for secret in [
@@ -521,6 +536,7 @@ async fn host_auth_admin_network_and_plugin_write_routes_emit_redacted_audit_eve
         "SECRET_BASIC",
         "QUERY_SECRET_XYZ",
         "PLUGIN_SECRET_KEY_123",
+        "should-be-redacted",
         &jwt,
         &plaintext_key,
         &dev_token,
@@ -533,6 +549,49 @@ async fn host_auth_admin_network_and_plugin_write_routes_emit_redacted_audit_eve
     assert!(events.iter().all(|e| !e.trace_id.trim().is_empty()));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn redact_host_audit_json_normalizes_hyphenated_and_auth_secret_keys() {
+    let input = json!({
+        "x-api-key": "KEY-HYPHEN-SECRET",
+        "private-key": "PRIV-HYPHEN-SECRET",
+        "access-key": "ACCESS-HYPHEN-SECRET",
+        "bearer": "BEARER-SECRET",
+        "passphrase": "PASS-PHRASE-SECRET",
+        "nested": {
+            "X-API-KEY": "UPPER-HYPHEN-SECRET",
+            "display-name": "safe-value"
+        },
+        "items": [
+            { "access-key-id": "NESTED-ARRAY-SECRET", "label": "ok" }
+        ]
+    });
+    let redacted = redact_host_audit_json(&input);
+    let dumped = serde_json::to_string(&redacted).unwrap();
+    for secret in [
+        "KEY-HYPHEN-SECRET",
+        "PRIV-HYPHEN-SECRET",
+        "ACCESS-HYPHEN-SECRET",
+        "BEARER-SECRET",
+        "PASS-PHRASE-SECRET",
+        "UPPER-HYPHEN-SECRET",
+        "NESTED-ARRAY-SECRET",
+    ] {
+        assert!(
+            !dumped.contains(secret),
+            "redact_host_audit_json failed to scrub '{secret}': {dumped}"
+        );
+    }
+    assert_eq!(redacted["x-api-key"], "[REDACTED]");
+    assert_eq!(redacted["private-key"], "[REDACTED]");
+    assert_eq!(redacted["access-key"], "[REDACTED]");
+    assert_eq!(redacted["bearer"], "[REDACTED]");
+    assert_eq!(redacted["passphrase"], "[REDACTED]");
+    assert_eq!(redacted["nested"]["X-API-KEY"], "[REDACTED]");
+    assert_eq!(redacted["nested"]["display-name"], "safe-value");
+    assert_eq!(redacted["items"][0]["access-key-id"], "[REDACTED]");
+    assert_eq!(redacted["items"][0]["label"], "ok");
 }
 
 #[tokio::test]

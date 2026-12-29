@@ -420,3 +420,40 @@ async fn in_memory_external_resources_validation_freshness_stale_and_cascade_del
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn redact_audit_json_normalizes_hyphenated_and_auth_secret_keys() {
+    let input = json!({
+        "x-api-key": "KEY-HYPHEN-SECRET",
+        "private-key": "PRIV-HYPHEN-SECRET",
+        "access-key": "ACCESS-HYPHEN-SECRET",
+        "bearer": "BEARER-SECRET",
+        "passphrase": "PASS-PHRASE-SECRET",
+        "nested": {
+            "X-API-KEY": "UPPER-HYPHEN-SECRET",
+            "display-name": "safe-value"
+        }
+    });
+    let redacted = crate::redact_audit_json(&input);
+    let dumped = serde_json::to_string(&redacted).unwrap();
+    for secret in [
+        "KEY-HYPHEN-SECRET",
+        "PRIV-HYPHEN-SECRET",
+        "ACCESS-HYPHEN-SECRET",
+        "BEARER-SECRET",
+        "PASS-PHRASE-SECRET",
+        "UPPER-HYPHEN-SECRET",
+    ] {
+        assert!(
+            !dumped.contains(secret),
+            "redact_audit_json failed to scrub '{secret}': {dumped}"
+        );
+    }
+    assert_eq!(redacted["x-api-key"], "[REDACTED]");
+    assert_eq!(redacted["private-key"], "[REDACTED]");
+    assert_eq!(redacted["access-key"], "[REDACTED]");
+    assert_eq!(redacted["bearer"], "[REDACTED]");
+    assert_eq!(redacted["passphrase"], "[REDACTED]");
+    assert_eq!(redacted["nested"]["X-API-KEY"], "[REDACTED]");
+    assert_eq!(redacted["nested"]["display-name"], "safe-value");
+}
