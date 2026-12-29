@@ -12,7 +12,9 @@ use agistack_vault_auth::verify_password;
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use crate::auth_store::{PlatformAuthStore, PlatformRoleBinding, VerifiedIdentity};
+use crate::auth_store::{
+    DataPlaneAccessVerdict, PlatformAuthStore, PlatformRoleBinding, VerifiedIdentity,
+};
 use crate::error::{now_ms, GovernanceError, GovernanceResult};
 
 #[derive(Clone)]
@@ -68,6 +70,104 @@ impl InMemoryPlatformAuthStore {
         if let Ok(mut g) = self.state.write() {
             g.api_keys.insert(key.id.clone(), key);
         }
+    }
+
+    pub async fn create_session_with_id(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        tenant_id: &str,
+        _token_hash: &str,
+        expires_at_ms: i64,
+    ) -> GovernanceResult<AdminSessionSummaryDto> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| GovernanceError::Storage("auth store lock poisoned".into()))?;
+        if !guard.tenants.contains_key(tenant_id) {
+            return Err(GovernanceError::NotFound(format!("tenant '{tenant_id}'")));
+        }
+        if !guard.users.contains_key(user_id) {
+            return Err(GovernanceError::NotFound(format!("user '{user_id}'")));
+        }
+        let now = now_ms();
+        let dto = AdminSessionSummaryDto {
+            session_id: session_id.to_string(),
+            user_id: user_id.to_string(),
+            tenant_id: tenant_id.to_string(),
+            created_at_ms: now,
+            expires_at_ms,
+            revoked_at_ms: None,
+            active: expires_at_ms > now,
+        };
+        guard.sessions.insert(dto.session_id.clone(), dto.clone());
+        Ok(dto)
+    }
+
+    pub async fn verify_data_plane_access(
+        &self,
+        user_id: &str,
+        tenant_id: &str,
+        session_id: Option<&str>,
+        auth_method: &str,
+    ) -> GovernanceResult<DataPlaneAccessVerdict> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| GovernanceError::Storage("auth store lock poisoned".into()))?;
+        let now = now_ms();
+        let Some(user) = guard.users.get(user_id) else {
+            return Ok(DataPlaneAccessVerdict::UserInactive(format!(
+                "user '{user_id}' not found"
+            )));
+        };
+        if !user.is_active {
+            return Ok(DataPlaneAccessVerdict::UserInactive(format!(
+                "user '{user_id}' is inactive"
+            )));
+        }
+        let Some((role, _)) = guard
+            .memberships
+            .get(&(tenant_id.to_string(), user_id.to_string()))
+        else {
+            return Ok(DataPlaneAccessVerdict::UserInactive(format!(
+                "user '{user_id}' has no membership in tenant '{tenant_id}'"
+            )));
+        };
+        let Some(tenant) = guard.tenants.get(tenant_id) else {
+            return Ok(DataPlaneAccessVerdict::TenantSuspended(format!(
+                "tenant '{tenant_id}' is unavailable"
+            )));
+        };
+        if auth_method == "jwt" {
+            let valid = session_id
+                .filter(|s| !s.trim().is_empty())
+                .and_then(|sid| guard.sessions.get(sid))
+                .is_some_and(|s| {
+                    s.user_id == user_id
+                        && s.tenant_id == tenant_id
+                        && s.revoked_at_ms.is_none()
+                        && s.expires_at_ms > now
+                });
+            if !valid {
+                return Ok(DataPlaneAccessVerdict::SessionRevoked(
+                    "session has been revoked or expired".into(),
+                ));
+            }
+        }
+        let is_platform_superadmin = matches!(
+            Self::effective_platform_role(&guard, user_id, role),
+            Some(PlatformRoleDto::PlatformSuperadmin)
+        );
+        if tenant.status != AdminTenantStatus::Active && !is_platform_superadmin {
+            return Ok(DataPlaneAccessVerdict::TenantSuspended(format!(
+                "tenant '{tenant_id}' is {}",
+                tenant.status.as_str()
+            )));
+        }
+        Ok(DataPlaneAccessVerdict::Allowed {
+            is_platform_superadmin,
+        })
     }
 
     fn build_tenant_dto(g: &MemAuthState, t: &MemTenant) -> AdminTenantDto {
@@ -265,31 +365,12 @@ impl PlatformAuthStore for InMemoryPlatformAuthStore {
         &self,
         user_id: &str,
         tenant_id: &str,
-        _token_hash: &str,
+        token_hash: &str,
         expires_at_ms: i64,
     ) -> GovernanceResult<AdminSessionSummaryDto> {
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| GovernanceError::Storage("auth store lock poisoned".into()))?;
-        if !guard.tenants.contains_key(tenant_id) {
-            return Err(GovernanceError::NotFound(format!("tenant '{tenant_id}'")));
-        }
-        if !guard.users.contains_key(user_id) {
-            return Err(GovernanceError::NotFound(format!("user '{user_id}'")));
-        }
-        let now = now_ms();
-        let dto = AdminSessionSummaryDto {
-            session_id: format!("asess_{}", Uuid::new_v4().simple()),
-            user_id: user_id.to_string(),
-            tenant_id: tenant_id.to_string(),
-            created_at_ms: now,
-            expires_at_ms,
-            revoked_at_ms: None,
-            active: expires_at_ms > now,
-        };
-        guard.sessions.insert(dto.session_id.clone(), dto.clone());
-        Ok(dto)
+        let session_id = format!("asess_{}", Uuid::new_v4().simple());
+        self.create_session_with_id(&session_id, user_id, tenant_id, token_hash, expires_at_ms)
+            .await
     }
 
     async fn is_session_active(&self, session_id: &str) -> GovernanceResult<bool> {
@@ -455,6 +536,17 @@ impl PlatformAuthStore for InMemoryPlatformAuthStore {
             t.updated_at_ms = now;
             t.clone()
         };
+        if matches!(
+            status,
+            Some(AdminTenantStatus::Suspended | AdminTenantStatus::Deprovisioning)
+        ) {
+            for s in guard.sessions.values_mut() {
+                if s.tenant_id == tenant_id && s.revoked_at_ms.is_none() {
+                    s.revoked_at_ms = Some(now);
+                    s.active = false;
+                }
+            }
+        }
         Ok(Self::build_tenant_dto(&guard, &updated))
     }
 

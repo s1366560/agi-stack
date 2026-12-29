@@ -8,13 +8,14 @@
 use std::sync::Arc;
 
 use agistack_admin_contracts::{AdminTenantStatus, QuotaDimension, QuotaReservationState};
-use agistack_api::{GovernanceDenial, TenantGovernanceGuard};
+use agistack_api::{GovernanceDenial, TenantGovernanceGuard, VerifiedPrincipalAccess};
 use agistack_harness::runtime::{
     HarnessRuntime, TurnQuotaLease, TurnQuotaPort, TurnQuotaRejection,
 };
+use agistack_runtime::PrincipalContext;
 use agistack_saas_governance::{
-    GovernanceError, PgPlatformAuthStore, PgQuotaLedger, PlatformAuthStore, QuotaLedger,
-    ReserveOutcome, ReserveQuotaInput, DEFAULT_RESERVATION_TTL_MS,
+    DataPlaneAccessVerdict, GovernanceError, PgPlatformAuthStore, PgQuotaLedger, PlatformAuthStore,
+    QuotaLedger, ReserveOutcome, ReserveQuotaInput, DEFAULT_RESERVATION_TTL_MS,
 };
 use agistack_storage_pg::PgStore;
 use async_trait::async_trait;
@@ -85,6 +86,64 @@ impl TenantGovernanceGuard for PgTenantGovernanceGuard {
             Err(TurnQuotaRejection::LeaseLost(m) | TurnQuotaRejection::Unavailable(m)) => {
                 Err(GovernanceDenial::Unavailable(m))
             }
+        }
+    }
+
+    async fn record_login_session(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        tenant_id: &str,
+        token_hash: &str,
+        expires_at_ms: i64,
+    ) -> Result<(), GovernanceDenial> {
+        self.auth
+            .create_session_with_id(session_id, user_id, tenant_id, token_hash, expires_at_ms)
+            .await
+            .map(|_| ())
+            .map_err(|err| {
+                GovernanceDenial::Unavailable(format!("session persistence failed: {err}"))
+            })
+    }
+
+    async fn revoke_login_session(&self, session_id: &str) -> Result<bool, GovernanceDenial> {
+        self.auth.revoke_session(session_id).await.map_err(|err| {
+            GovernanceDenial::Unavailable(format!("session revocation failed: {err}"))
+        })
+    }
+
+    async fn verify_principal_access(
+        &self,
+        principal: &PrincipalContext,
+        session_id: Option<&str>,
+    ) -> Result<VerifiedPrincipalAccess, GovernanceDenial> {
+        match self
+            .auth
+            .verify_data_plane_access(
+                &principal.user_id,
+                &principal.tenant_id,
+                session_id,
+                &principal.auth_method,
+            )
+            .await
+        {
+            Ok(DataPlaneAccessVerdict::Allowed {
+                is_platform_superadmin,
+            }) => Ok(VerifiedPrincipalAccess {
+                is_platform_superadmin,
+            }),
+            Ok(DataPlaneAccessVerdict::TenantSuspended(msg)) => {
+                Err(GovernanceDenial::TenantSuspended(msg))
+            }
+            Ok(DataPlaneAccessVerdict::SessionRevoked(msg)) => {
+                Err(GovernanceDenial::SessionRevoked(msg))
+            }
+            Ok(DataPlaneAccessVerdict::UserInactive(msg)) => {
+                Err(GovernanceDenial::UserInactive(msg))
+            }
+            Err(err) => Err(GovernanceDenial::Unavailable(format!(
+                "principal governance verification failed: {err}"
+            ))),
         }
     }
 }
@@ -301,5 +360,105 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL or DATABASE_URL pointing to PostgreSQL"]
+    async fn pg_tenant_governance_guard_enforces_pr1a_session_user_role_and_status_revocation() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL").or_else(|_| std::env::var("DATABASE_URL"))
+        else {
+            return;
+        };
+        let pg = PgStore::connect(&url, 4).await.expect("connect pg");
+        pg.migrate().await.expect("migrate pg");
+        let guard = PgTenantGovernanceGuard::new(&pg);
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let tid = format!("tenant-pr1a-{suffix}");
+        guard
+            .auth
+            .create_tenant(&tid, "PR1A Wiring", "standard")
+            .await
+            .unwrap();
+
+        let email = format!("u-{suffix}@pr1a.local");
+        let created = guard
+            .auth
+            .create_user(&email, "User", "Pass1234!", &tid, "superadmin")
+            .await
+            .unwrap();
+        let uid = created.id;
+        let now = now_ms();
+
+        let principal = PrincipalContext {
+            tenant_id: tid.clone(),
+            user_id: uid.clone(),
+            email: email.clone(),
+            role: "superadmin".into(),
+            permissions: Default::default(),
+            auth_method: "jwt".into(),
+        };
+
+        // 1. Missing session is rejected with SessionRevoked.
+        assert!(matches!(
+            guard
+                .verify_principal_access(&principal, Some("auth-missing"))
+                .await,
+            Err(GovernanceDenial::SessionRevoked(_))
+        ));
+
+        // 2. Recorded session succeeds with bootstrap superadmin = true.
+        let sid = format!("auth-{suffix}");
+        guard
+            .record_login_session(&sid, &uid, &tid, "tokhash", now + 60_000)
+            .await
+            .unwrap();
+        let ok = guard
+            .verify_principal_access(&principal, Some(&sid))
+            .await
+            .unwrap();
+        assert!(ok.is_platform_superadmin);
+
+        // 3. Granting then revoking platform_role_bindings creates tombstone -> removes superadmin bypass.
+        guard
+            .auth
+            .set_platform_role(
+                &uid,
+                agistack_admin_contracts::PlatformRoleDto::PlatformSuperadmin,
+                vec![],
+                "test-admin",
+            )
+            .await
+            .unwrap();
+        assert!(guard.auth.revoke_platform_role(&uid).await.unwrap());
+        let downgraded = guard
+            .verify_principal_access(&principal, Some(&sid))
+            .await
+            .unwrap();
+        assert!(!downgraded.is_platform_superadmin);
+
+        // 4. Logout revokes session -> SessionRevoked.
+        assert!(guard.revoke_login_session(&sid).await.unwrap());
+        assert!(!guard.revoke_login_session(&sid).await.unwrap());
+        assert!(matches!(
+            guard.verify_principal_access(&principal, Some(&sid)).await,
+            Err(GovernanceDenial::SessionRevoked(_))
+        ));
+
+        // 5. Deactivating user rejects API key auth with UserInactive.
+        guard
+            .auth
+            .update_user(&uid, None, Some(false))
+            .await
+            .unwrap();
+        let api_key_principal = PrincipalContext {
+            auth_method: "api_key".into(),
+            ..principal.clone()
+        };
+        assert!(matches!(
+            guard
+                .verify_principal_access(&api_key_principal, None)
+                .await,
+            Err(GovernanceDenial::UserInactive(_))
+        ));
     }
 }

@@ -301,17 +301,34 @@ async fn auth_guard(
     let api_key_hdr = headers.get("x-api-key").and_then(|v| v.to_str().ok());
     let path = request.uri().path().to_string();
 
-    let Some(principal) = state.resolve_principal(auth_hdr, ipc_hdr, api_key_hdr, &path) else {
+    let Some(mut resolved) =
+        state.resolve_principal_with_session(auth_hdr, ipc_hdr, api_key_hdr, &path)
+    else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "missing or invalid credentials" })),
         )
             .into_response();
     };
-    if let Some(resp) = crate::governance::enforce_tenant_active(&state, &principal).await {
+    if let Some(resp) = crate::governance::enforce_principal_governance(
+        &state,
+        &mut resolved.principal,
+        resolved.session_id.as_deref(),
+    )
+    .await
+    {
         return resp;
     }
-    request.extensions_mut().insert(principal);
+    let credential_role = resolved
+        .credential_role
+        .unwrap_or_else(|| resolved.principal.role.clone());
+    request.extensions_mut().insert(resolved.principal);
+    request
+        .extensions_mut()
+        .insert(crate::state::AuthSessionId(resolved.session_id));
+    request
+        .extensions_mut()
+        .insert(crate::state::CredentialRole(credential_role));
     next.run(request).await
 }
 

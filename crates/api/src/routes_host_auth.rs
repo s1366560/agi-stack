@@ -5,7 +5,7 @@
 use agistack_runtime::{PrincipalContext, HOST_PERM_TENANTS_ADMIN};
 use agistack_vault_auth::{sign_session_token, AuthClaims, LoginError, TenantRole};
 use axum::extract::{Extension, Path, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -20,11 +20,12 @@ use crate::contracts_host::{
     AuthOrganizationChoice, MintApiKeyRequest, MintApiKeyResponse, PrincipalDto,
 };
 use crate::routes_host_admin::{bad_req, ensure_role_assignable, require_perm};
-use crate::state::ApiState;
+use crate::state::{ApiState, AuthSessionId};
 
 pub fn host_auth_routes() -> Router<ApiState> {
     Router::new()
         .route("/auth/login", post(auth_login))
+        .route("/auth/logout", post(auth_logout))
         .route("/auth/me", get(auth_me))
         .route(
             "/auth/me/notification-preferences",
@@ -88,11 +89,29 @@ async fn auth_login(
         }
     };
 
-    if state.require_auth && role != TenantRole::Superadmin {
+    let mut effective_role = role.as_str().to_string();
+    if state.require_auth {
         if let Some(ref guard) = state.governance_guard {
-            if let Err(denial) = guard.ensure_tenant_active(&tenant_id).await {
-                let (code, err_name, msg) = crate::governance::denial_parts(denial);
-                return Err((code, Json(json!({ "error": err_name, "message": msg }))));
+            let probe = PrincipalContext {
+                tenant_id: tenant_id.clone(),
+                user_id: user.id.clone(),
+                email: user.email.clone(),
+                role: role.as_str().to_string(),
+                permissions: Default::default(),
+                auth_method: "login".into(),
+            };
+            match guard.verify_principal_access(&probe, None).await {
+                Ok(access) => {
+                    if role == TenantRole::Superadmin && !access.is_platform_superadmin {
+                        effective_role = TenantRole::Member.as_str().to_string();
+                    } else if access.is_platform_superadmin {
+                        effective_role = TenantRole::Superadmin.as_str().to_string();
+                    }
+                }
+                Err(denial) => {
+                    let (code, err_name, msg) = crate::governance::denial_parts(denial);
+                    return Err((code, Json(json!({ "error": err_name, "message": msg }))));
+                }
             }
         }
     }
@@ -111,6 +130,25 @@ async fn auth_login(
         expires_at_secs: now_secs + 86_400,
     };
     let token = sign_session_token(&claims, &state.jwt_secret).map_err(|_| unavailable())?;
+    if let Some(ref guard) = state.governance_guard {
+        let token_hash = agistack_vault_auth::sha256_hex(token.as_bytes());
+        let expires_at_ms = i64::try_from(claims.expires_at_secs)
+            .unwrap_or(i64::MAX / 1000)
+            .saturating_mul(1000);
+        if let Err(denial) = guard
+            .record_login_session(
+                &claims.session_id,
+                &user.id,
+                &tenant_id,
+                &token_hash,
+                expires_at_ms,
+            )
+            .await
+        {
+            let (code, err_name, msg) = crate::governance::denial_parts(denial);
+            return Err((code, Json(json!({ "error": err_name, "message": msg }))));
+        }
+    }
     Ok((
         private,
         Json(AuthLoginResponse {
@@ -118,10 +156,42 @@ async fn auth_login(
             user_id: user.id,
             email: user.email,
             tenant_id,
-            role: role.as_str().to_string(),
+            role: effective_role,
         }),
     )
         .into_response())
+}
+
+async fn auth_logout(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<PrincipalContext>,
+    Extension(AuthSessionId(session_id)): Extension<AuthSessionId>,
+    headers: HeaderMap,
+) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
+    require_authenticated(&principal)?;
+    let revoked = match (session_id.as_deref(), state.governance_guard.as_ref()) {
+        (Some(sid), Some(guard)) => guard.revoke_login_session(sid).await.map_err(|denial| {
+            let (code, err_name, msg) = crate::governance::denial_parts(denial);
+            (code, Json(json!({ "error": err_name, "message": msg })))
+        })?,
+        _ => false,
+    };
+    let mut response = Json(json!({
+        "revoked": revoked,
+        "session_id": session_id,
+    }))
+    .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if principal.auth_method == "jwt" {
+        if let Ok(cookies) = crate::client_tickets::revoke(&state, &headers, None) {
+            for cookie in cookies {
+                response.headers_mut().append(header::SET_COOKIE, cookie);
+            }
+        }
+    }
+    Ok(response)
 }
 
 async fn auth_me(
@@ -149,7 +219,7 @@ async fn create_api_key(
     State(state): State<ApiState>,
     Extension(principal): Extension<PrincipalContext>,
     Json(req): Json<MintApiKeyRequest>,
-) -> Result<Json<MintApiKeyResponse>, (StatusCode, Json<Value>)> {
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     require_perm(&state, &principal, HOST_PERM_TENANTS_ADMIN)?;
     let label = req.label.trim().to_string();
     if label.is_empty() {
@@ -166,13 +236,16 @@ async fn create_api_key(
         .identity
         .mint_tenant_api_key(&principal.tenant_id, &principal.user_id, &label, role)
         .map_err(bad_req)?;
-    Ok(Json(MintApiKeyResponse {
-        key_id: summary.id,
-        prefix: minted.key_prefix,
-        plaintext_key: minted.plaintext_once,
-        label,
-        role: role.as_str().to_string(),
-    }))
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(MintApiKeyResponse {
+            key_id: summary.id,
+            prefix: minted.key_prefix,
+            plaintext_key: minted.plaintext_once,
+            label,
+            role: role.as_str().to_string(),
+        }),
+    ))
 }
 
 async fn revoke_api_key(

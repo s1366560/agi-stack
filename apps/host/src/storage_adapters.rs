@@ -98,6 +98,36 @@ impl WsTicketBackend for PgWsTicketBackend {
             block_on_cloud_io(async move { store.consume(&hash, now_ms).await.ok().flatten() })?;
         serde_json::from_value(val).ok()
     }
+
+    fn store_ticket_with_session(
+        &self,
+        ticket_hash: &str,
+        resolved: &agistack_api::state::ResolvedPrincipal,
+        expires_at_ms: i64,
+    ) -> Result<(), String> {
+        let store = self.store.clone();
+        let hash = ticket_hash.to_string();
+        let payload = serde_json::to_value(resolved)
+            .map_err(|e| format!("serialize ws ticket principal: {e}"))?;
+        block_on_cloud_io(async move {
+            store
+                .insert(&hash, &payload, expires_at_ms)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn consume_ticket_with_session(
+        &self,
+        ticket_hash: &str,
+        now_ms: i64,
+    ) -> Option<agistack_api::state::ResolvedPrincipal> {
+        let store = self.store.clone();
+        let hash = ticket_hash.to_string();
+        let val =
+            block_on_cloud_io(async move { store.consume(&hash, now_ms).await.ok().flatten() })?;
+        serde_json::from_value(val).ok()
+    }
 }
 
 /// Bridges S3 content-addressed blobs + PostgreSQL metadata into both

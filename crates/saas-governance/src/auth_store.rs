@@ -34,6 +34,15 @@ pub struct PlatformRoleBinding {
     pub granted_at_ms: i64,
 }
 
+/// Authoritative single-query Data Plane access verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DataPlaneAccessVerdict {
+    Allowed { is_platform_superadmin: bool },
+    TenantSuspended(String),
+    SessionRevoked(String),
+    UserInactive(String),
+}
+
 /// Shared identity, tenant lifecycle, session revocation, and cluster-binding port.
 #[async_trait]
 pub trait PlatformAuthStore: Send + Sync {

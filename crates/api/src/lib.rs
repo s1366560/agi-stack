@@ -10,6 +10,7 @@ pub mod contracts_host;
 pub mod contracts_plugins;
 pub mod contracts_profile;
 pub mod dynamic_router;
+mod dynamic_router_ws;
 pub mod governance;
 pub mod metrics;
 pub mod network_policy;
@@ -26,10 +27,13 @@ pub mod state;
 pub mod ws;
 pub mod ws_ticket;
 
-pub use governance::{GovernanceDenial, TenantGovernanceGuard};
+pub use governance::{GovernanceDenial, TenantGovernanceGuard, VerifiedPrincipalAccess};
 pub use network_policy::HostNetworkPolicyManager;
 pub use routes::build_router;
-pub use state::{ApiState, HostWsRegistry, PluginWsHandler, ReadinessCheck, WsAuthOutcome};
+pub use state::{
+    ApiState, AuthSessionId, HostWsRegistry, PluginWsHandler, ReadinessCheck, ResolvedPrincipal,
+    WsAuthOutcome,
+};
 pub use ws_ticket::WsTicketStore;
 
 #[cfg(test)]

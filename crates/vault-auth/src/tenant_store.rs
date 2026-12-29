@@ -117,6 +117,7 @@ impl TenantUserStore {
                  email TEXT UNIQUE NOT NULL,
                  display_name TEXT NOT NULL,
                  password_hash TEXT NOT NULL,
+                 is_active INTEGER NOT NULL DEFAULT 1,
                  created_at_ms INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS host_memberships (
@@ -154,6 +155,7 @@ impl TenantUserStore {
         )
         .map_err(|e| format!("init host identity schema: {e}"))?;
 
+        Self::migrate_users_schema(&conn)?;
         Self::migrate_api_keys_schema(&conn)?;
 
         let store = Self {
@@ -161,6 +163,27 @@ impl TenantUserStore {
         };
         let _ = store.ensure_tenant("default", "Default Workspace Tenant");
         Ok(store)
+    }
+
+    fn migrate_users_schema(conn: &Connection) -> Result<(), String> {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(host_users)")
+            .map_err(|e| format!("inspect host_users schema: {e}"))?;
+        let existing: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| format!("query host_users columns: {e}"))?
+            .flatten()
+            .collect();
+        drop(stmt);
+
+        if !existing.contains("is_active") {
+            conn.execute(
+                "ALTER TABLE host_users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1",
+                [],
+            )
+            .map_err(|e| format!("migrate host_users column 'is_active': {e}"))?;
+        }
+        Ok(())
     }
 
     fn migrate_api_keys_schema(conn: &Connection) -> Result<(), String> {
@@ -408,7 +431,7 @@ impl TenantUserStore {
         let row = {
             let conn = conn_arc.lock().map_err(|_| LoginError::Unavailable)?;
             conn.query_row(
-                "SELECT id, email, display_name, created_at_ms, password_hash
+                "SELECT id, email, display_name, created_at_ms, password_hash, is_active
                  FROM host_users WHERE email = ?1",
                 params![clean_email],
                 |r| {
@@ -420,14 +443,15 @@ impl TenantUserStore {
                             created_at_ms: r.get(3)?,
                         },
                         r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)? != 0,
                     ))
                 },
             )
             .optional()
             .map_err(|_| LoginError::Unavailable)?
         };
-        let Some((user, hash)) = row else {
-            // Unknown accounts still incur a password check's work, outside the lock.
+        let Some((user, hash)) = row.and_then(|(u, h, active)| active.then_some((u, h))) else {
+            // Unknown or inactive accounts still incur a password check's work, outside the lock.
             let _ = hash_password(password);
             return Err(LoginError::Denied);
         };
@@ -440,7 +464,7 @@ impl TenantUserStore {
                 "SELECT t.id, t.name, m.role FROM host_memberships m
              JOIN host_tenants t ON t.id = m.tenant_id
              JOIN host_users u ON u.id = m.user_id
-             WHERE m.user_id = ?1 AND u.password_hash = ?2 ORDER BY t.name, t.id",
+             WHERE m.user_id = ?1 AND u.is_active = 1 AND u.password_hash = ?2 ORDER BY t.name, t.id",
             )
             .map_err(|_| LoginError::Unavailable)?;
         let rows = stmt
@@ -450,6 +474,23 @@ impl TenantUserStore {
             .and_then(|iter| iter.collect::<rusqlite::Result<Vec<_>>>())
             .map_err(|_| LoginError::Unavailable)?;
         crate::identity_backend::select_membership(user, preferred_tenant, rows)
+    }
+
+    pub fn set_user_active(&self, user_id: &str, active: bool) -> Result<bool, String> {
+        let conn = match &self.backing {
+            IdentityBacking::External(_) => {
+                return Err("user active status is managed by external identity backend".into());
+            }
+            IdentityBacking::Sqlite(conn) => conn,
+        };
+        let conn = conn.lock().map_err(|_| "identity db lock poisoned")?;
+        let changed = conn
+            .execute(
+                "UPDATE host_users SET is_active = ?2 WHERE id = ?1",
+                params![user_id, i64::from(active)],
+            )
+            .map_err(|e| format!("update user is_active: {e}"))?;
+        Ok(changed > 0)
     }
 
     pub fn list_users(&self) -> Result<Vec<UserRecord>, String> {
@@ -565,7 +606,10 @@ impl TenantUserStore {
         let conn = conn.lock().map_err(|_| "identity db lock poisoned")?;
         let role_str: Option<String> = conn
             .query_row(
-                "SELECT role FROM host_memberships WHERE tenant_id = ?1 AND user_id = ?2",
+                "SELECT m.role
+                 FROM host_memberships m
+                 INNER JOIN host_users u ON u.id = m.user_id
+                 WHERE m.tenant_id = ?1 AND m.user_id = ?2 AND u.is_active = 1",
                 params![tenant_id, user_id],
                 |r| r.get(0),
             )
@@ -645,3 +689,7 @@ mod keys;
 #[cfg(test)]
 #[path = "tenant_store_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tenant_store_active_tests.rs"]
+mod active_tests;

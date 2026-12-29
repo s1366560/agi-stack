@@ -4,6 +4,8 @@
 pub mod audit;
 pub mod auth_store;
 pub mod confirm;
+#[cfg(test)]
+mod data_plane_tests;
 pub mod error;
 pub mod external_resources;
 pub mod mem_auth;
@@ -23,7 +25,9 @@ pub use audit::{
     redact_audit_json, AuditQueryFilter, InMemoryPlatformAuditStore, NewAuditEvent,
     PlatformAuditStore,
 };
-pub use auth_store::{PlatformAuthStore, PlatformRoleBinding, VerifiedIdentity};
+pub use auth_store::{
+    DataPlaneAccessVerdict, PlatformAuthStore, PlatformRoleBinding, VerifiedIdentity,
+};
 pub use confirm::{ConfirmChallengeInput, DoubleConfirmService, DEFAULT_CONFIRM_TTL_MS};
 pub use error::{now_ms, GovernanceError, GovernanceResult};
 pub use external_resources::{

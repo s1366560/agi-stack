@@ -18,10 +18,12 @@ use axum::Json;
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::{mpsc, watch, Mutex, Notify};
+use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock};
 
 use crate::contracts_host::WsTicketResponse;
-use crate::state::{ApiState, WsAuthOutcome};
+use crate::state::{
+    ApiState, AuthSessionId, CredentialRole, ResolvedPrincipal, WsAuthSessionOutcome,
+};
 
 #[derive(Deserialize)]
 pub struct WsQuery {
@@ -38,6 +40,8 @@ pub struct WsQuery {
 pub async fn mint_ws_ticket(
     State(state): State<ApiState>,
     Extension(principal): Extension<PrincipalContext>,
+    session_ext: Option<Extension<AuthSessionId>>,
+    role_ext: Option<Extension<CredentialRole>>,
 ) -> impl IntoResponse {
     if principal.auth_method == "none" {
         return (
@@ -46,7 +50,12 @@ pub async fn mint_ws_ticket(
         )
             .into_response();
     }
-    match state.ws_tickets.issue(principal) {
+    let resolved = ResolvedPrincipal::with_session(
+        principal,
+        session_ext.and_then(|Extension(s)| s.0),
+        role_ext.map(|Extension(r)| r.0),
+    );
+    match state.ws_tickets.issue_with_session(resolved) {
         Ok((ticket, expires_in_secs)) => (
             StatusCode::OK,
             [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -75,15 +84,15 @@ pub async fn ws_handler(
         .get("x-agistack-ipc-secret")
         .and_then(|v| v.to_str().ok());
     let api_key_hdr = headers.get("x-api-key").and_then(|v| v.to_str().ok());
-    let principal = match state.resolve_ws_principal(
+    let mut resolved = match state.resolve_ws_principal_with_session(
         auth_hdr,
         ipc_hdr,
         api_key_hdr,
         query.ticket.as_deref(),
         "/api/v1/ws",
     ) {
-        WsAuthOutcome::Authenticated(p) => p,
-        WsAuthOutcome::InvalidTicket | WsAuthOutcome::Unauthenticated => {
+        WsAuthSessionOutcome::Authenticated(r) => r,
+        WsAuthSessionOutcome::InvalidTicket | WsAuthSessionOutcome::Unauthenticated => {
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "error": "missing or invalid credentials" })),
@@ -91,14 +100,20 @@ pub async fn ws_handler(
                 .into_response();
         }
     };
-    if let Some(resp) = crate::governance::enforce_tenant_active(&state, &principal).await {
+    if let Some(resp) = crate::governance::enforce_principal_governance(
+        &state,
+        &mut resolved.principal,
+        resolved.session_id.as_deref(),
+    )
+    .await
+    {
         return resp;
     }
     ws.on_upgrade(move |socket| {
-        handle_socket_with_ping_interval(
+        handle_socket_with_session_and_ping_interval(
             socket,
             state,
-            principal,
+            resolved,
             query.session_id,
             Duration::from_secs(WS_PING_INTERVAL_SECS),
         )
@@ -116,6 +131,7 @@ const MAX_SESSION_ID_LEN: usize = 128;
 
 enum OutboundWsMsg {
     Frame(ServerWireFrame),
+    CloseAfterError(ServerWireFrame),
 }
 
 enum SubState {
@@ -137,7 +153,10 @@ type LaggedSet = Arc<StdMutex<BTreeSet<String>>>;
 
 struct WsConnCtx {
     state: ApiState,
-    principal: PrincipalContext,
+    principal: Arc<RwLock<PrincipalContext>>,
+    session_id: Option<String>,
+    credential_role: Option<String>,
+    started_as_superadmin: bool,
     subscribed: SubMap,
     lagged_sessions: LaggedSet,
     resync_notify: Arc<Notify>,
@@ -233,23 +252,28 @@ impl WsConnCtx {
             }));
     }
 
-    async fn subscribe_session(&self, session_id: String, after_seq: Option<u64>) {
+    async fn subscribe_session(&self, session_id: String, after_seq: Option<u64>) -> bool {
+        let Ok(principal) = self.verify_live_access(Some(&session_id), None).await else {
+            return false;
+        };
         if let Err(msg) = validate_ws_session_id(&session_id) {
-            return self.send_error(None, "INVALID_SESSION", msg);
+            self.send_error(None, "INVALID_SESSION", msg);
+            return true;
         }
-        if !self.principal.is_platform_superadmin()
+        if !principal.is_platform_superadmin()
             && self
                 .state
                 .kernel
                 .permissions()
-                .check_principal_permission(&self.principal, AGENT_READ_PERM)
+                .check_principal_permission(&principal, AGENT_READ_PERM)
                 .is_err()
         {
-            return self.send_error(
+            self.send_error(
                 Some(&session_id),
                 "PERMISSION_DENIED",
                 format!("forbidden ({AGENT_READ_PERM})"),
             );
+            return true;
         }
         if self
             .state
@@ -258,7 +282,7 @@ impl WsConnCtx {
             .request(EventEnvelope::new(
                 "agent.command.authorize",
                 "host.ws",
-                &self.principal,
+                &principal,
                 json!({ "session_id": session_id, "create_if_missing": false }),
             ))
             .await
@@ -269,7 +293,7 @@ impl WsConnCtx {
                 "SESSION_UNAVAILABLE",
                 "session unavailable or permission denied",
             );
-            return;
+            return true;
         }
 
         let previous = self.subscribed.lock().await.insert(
@@ -289,7 +313,7 @@ impl WsConnCtx {
                 .request(EventEnvelope::new(
                     "agent.session.events",
                     "host.ws",
-                    &self.principal,
+                    &principal,
                     json!({
                         "session_id": session_id,
                         "after_seq": after,
@@ -304,11 +328,12 @@ impl WsConnCtx {
                     else {
                         let mut guard = self.subscribed.lock().await;
                         restore_previous_sub(&mut guard, &session_id, previous);
-                        return self.send_error(
+                        self.send_error(
                             Some(&session_id),
                             "REPLAY_INVALID",
                             "session event replay unavailable",
                         );
+                        return true;
                     };
                     events.retain(|ev| ev.seq > after);
                     events.sort_by_key(|ev| ev.seq);
@@ -328,7 +353,7 @@ impl WsConnCtx {
                         {
                             let mut guard = self.subscribed.lock().await;
                             restore_previous_sub(&mut guard, &session_id, previous);
-                            return;
+                            return true;
                         }
                     }
                 }
@@ -340,7 +365,7 @@ impl WsConnCtx {
                         "REPLAY_FAILED",
                         "session event replay unavailable",
                     );
-                    return;
+                    return true;
                 }
             }
         }
@@ -352,7 +377,7 @@ impl WsConnCtx {
             .request(EventEnvelope::new(
                 "agent.command.snapshot",
                 "host.ws",
-                &self.principal,
+                &principal,
                 json!({ "session_id": session_id }),
             ))
             .await
@@ -367,7 +392,7 @@ impl WsConnCtx {
                         "SNAPSHOT_INVALID",
                         "invalid snapshot frame",
                     );
-                    return;
+                    return true;
                 }
             },
             Err(_) => {
@@ -378,7 +403,7 @@ impl WsConnCtx {
                     "SNAPSHOT_FAILED",
                     "session snapshot unavailable",
                 );
-                return;
+                return true;
             }
         };
 
@@ -391,7 +416,7 @@ impl WsConnCtx {
         {
             let mut guard = self.subscribed.lock().await;
             restore_previous_sub(&mut guard, &session_id, previous);
-            return;
+            return true;
         }
 
         // Atomically transition Buffering -> Live and flush buffered frames synchronously
@@ -423,14 +448,18 @@ impl WsConnCtx {
         if needs_resync {
             mark_lagged(&self.lagged_sessions, &self.resync_notify, &session_id);
         }
+        true
     }
 
-    async fn handle_client_text(&self, text: &str) {
+    async fn handle_client_text(&self, text: &str) -> bool {
         let cmd: ClientWireCommand = match serde_json::from_str(text) {
             Ok(c) => c,
             Err(_) => {
+                if self.verify_live_access(None, None).await.is_err() {
+                    return false;
+                }
                 self.send_error(None, "INVALID_COMMAND", "invalid wire command");
-                return;
+                return true;
             }
         };
 
@@ -439,17 +468,34 @@ impl WsConnCtx {
             after_seq,
         } = cmd
         {
-            self.subscribe_session(session_id, after_seq).await;
-            return;
+            return self.subscribe_session(session_id, after_seq).await;
         }
         self.dispatch_authorized_write(cmd).await
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn handle_socket_with_ping_interval(
     socket: WebSocket,
     state: ApiState,
     principal: PrincipalContext,
+    initial_session: Option<String>,
+    ping_interval: Duration,
+) {
+    handle_socket_with_session_and_ping_interval(
+        socket,
+        state,
+        ResolvedPrincipal::without_session(principal),
+        initial_session,
+        ping_interval,
+    )
+    .await;
+}
+
+pub(crate) async fn handle_socket_with_session_and_ping_interval(
+    socket: WebSocket,
+    state: ApiState,
+    resolved: ResolvedPrincipal,
     initial_session: Option<String>,
     ping_interval: Duration,
 ) {
@@ -462,6 +508,9 @@ pub(crate) async fn handle_socket_with_ping_interval(
     let close_tx = Arc::new(close_tx_raw);
     let missed_pongs = Arc::new(AtomicU8::new(0));
     let (out_tx, mut out_rx) = mpsc::channel::<OutboundWsMsg>(WS_OUTBOX_CAPACITY);
+    let is_superadmin = resolved.principal.is_platform_superadmin();
+    let caller_tenant = resolved.principal.tenant_id.clone();
+    let principal_lock = Arc::new(RwLock::new(resolved.principal));
 
     let writer_missed_pongs = Arc::clone(&missed_pongs);
     let writer_close = Arc::clone(&close_tx);
@@ -472,11 +521,22 @@ pub(crate) async fn handle_socket_with_ping_interval(
         loop {
             tokio::select! {
                 maybe_msg = out_rx.recv() => {
-                    let Some(OutboundWsMsg::Frame(frame)) = maybe_msg else { break; };
-                    if let Ok(json_text) = serde_json::to_string(&frame) {
-                        if sender.send(Message::Text(json_text.into())).await.is_err() {
+                    match maybe_msg {
+                        Some(OutboundWsMsg::Frame(frame)) => {
+                            if let Ok(json_text) = serde_json::to_string(&frame) {
+                                if sender.send(Message::Text(json_text.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Some(OutboundWsMsg::CloseAfterError(frame)) => {
+                            if let Ok(json_text) = serde_json::to_string(&frame) {
+                                let _ = sender.send(Message::Text(json_text.into())).await;
+                            }
+                            let _ = sender.send(Message::Close(None)).await;
                             break;
                         }
+                        None => break,
                     }
                 }
                 _ = ticker.tick() => {
@@ -500,7 +560,7 @@ pub(crate) async fn handle_socket_with_ping_interval(
         let mut close_for_task = close_rx.clone();
         let sub_for_task = Arc::clone(&subscribed);
         let events_for_task = state.kernel.events().clone();
-        let principal_for_task = principal.clone();
+        let principal_for_task = Arc::clone(&principal_lock);
         let out_tx_for_task = out_tx.clone();
         tokio::spawn(async move {
             loop {
@@ -523,6 +583,7 @@ pub(crate) async fn handle_socket_with_ping_interval(
                     if pending.is_empty() {
                         break;
                     }
+                    let current_principal = principal_for_task.read().await.clone();
                     for sid in pending {
                         let is_live =
                             matches!(sub_for_task.lock().await.get(&sid), Some(SubState::Live(_)));
@@ -533,7 +594,7 @@ pub(crate) async fn handle_socket_with_ping_interval(
                             .request(EventEnvelope::new(
                                 "agent.command.snapshot",
                                 "host.ws",
-                                &principal_for_task,
+                                &current_principal,
                                 json!({ "session_id": sid }),
                             ))
                             .await
@@ -571,8 +632,6 @@ pub(crate) async fn handle_socket_with_ping_interval(
         let lagged_for_events = Arc::clone(&lagged_sessions);
         let resync_for_events = Arc::clone(&resync_notify);
         let tx_for_events = out_tx.clone();
-        let is_superadmin = principal.is_platform_superadmin();
-        let caller_tenant = principal.tenant_id.clone();
         let tenant_scope = if is_superadmin {
             "*".to_string()
         } else {
@@ -647,7 +706,10 @@ pub(crate) async fn handle_socket_with_ping_interval(
 
     let ctx = WsConnCtx {
         state,
-        principal,
+        principal: principal_lock,
+        session_id: resolved.session_id,
+        credential_role: resolved.credential_role,
+        started_as_superadmin: is_superadmin,
         subscribed,
         lagged_sessions,
         resync_notify,
@@ -655,35 +717,59 @@ pub(crate) async fn handle_socket_with_ping_interval(
         out_tx: out_tx.clone(),
     };
 
+    let mut revoked = false;
     if let Some(sid) = initial_session {
-        ctx.subscribe_session(sid, None).await;
+        if !ctx.subscribe_session(sid, None).await {
+            revoked = true;
+        }
     }
 
-    loop {
+    let mut auth_ticker = tokio::time::interval(ping_interval);
+    auth_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    auth_ticker.tick().await;
+
+    while !revoked {
         if *close_rx.borrow() || ctx.state.shutdown.is_cancelled() {
             break;
         }
-        let next_msg = tokio::select! {
-            biased;
-            _ = ctx.state.shutdown.cancelled() => break,
-            _ = wait_closed(&mut close_rx) => break,
-            msg = receiver.next() => msg,
-        };
-        let Some(Ok(msg)) = next_msg else {
-            break;
-        };
-        match msg {
-            // Axum's underlying tungstenite transport automatically replies with
-            // RFC 6455 Pong echoing the exact Ping payload; reset liveness counter here.
-            Message::Ping(_) | Message::Pong(_) => {
-                missed_pongs.store(0, Ordering::SeqCst);
-            }
-            Message::Close(_) => break,
-            Message::Binary(_) => {}
-            Message::Text(text) => {
-                ctx.handle_client_text(&text).await;
-            }
+        enum LoopEvent {
+            Closed,
+            AuthTick,
+            Ws(Option<Result<Message, axum::Error>>),
         }
+        let event = tokio::select! {
+            biased;
+            _ = ctx.state.shutdown.cancelled() => LoopEvent::Closed,
+            _ = wait_closed(&mut close_rx) => LoopEvent::Closed,
+            _ = auth_ticker.tick() => LoopEvent::AuthTick,
+            msg = receiver.next() => LoopEvent::Ws(msg),
+        };
+        match event {
+            LoopEvent::Closed => break,
+            LoopEvent::AuthTick => {
+                if ctx.verify_live_access(None, None).await.is_err() {
+                    revoked = true;
+                }
+            }
+            LoopEvent::Ws(Some(Ok(msg))) => match msg {
+                // Axum's underlying tungstenite transport automatically replies with
+                // RFC 6455 Pong echoing the exact Ping payload; reset liveness counter here.
+                Message::Ping(_) | Message::Pong(_) => {
+                    missed_pongs.store(0, Ordering::SeqCst);
+                }
+                Message::Close(_) => break,
+                Message::Binary(_) => {}
+                Message::Text(text) => {
+                    if !ctx.handle_client_text(&text).await {
+                        revoked = true;
+                    }
+                }
+            },
+            LoopEvent::Ws(_) => break,
+        }
+    }
+    if revoked {
+        let _ = tokio::time::timeout(Duration::from_secs(2), wait_closed(&mut close_rx)).await;
     }
 
     let _ = close_tx.send(true);

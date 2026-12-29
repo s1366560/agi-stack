@@ -1,7 +1,7 @@
 //! A user subscription is bound to a single activation, exact tenant and
 //! declared publisher. Session checks run outside the publishing task.
 
-use std::{collections::BTreeSet, convert::Infallible, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, convert::Infallible, sync::Arc};
 
 use agistack_runtime::{
     redact_event_payload, topic_matches, EffectStack, EventEnvelope, EventPublishSpec,
@@ -22,12 +22,15 @@ use tokio::sync::mpsc;
 use crate::{
     contracts_host::EventStreamFrameDto,
     routes_events_sse::{parse_query_topic_patterns, EventsStreamQuery},
-    ApiState, WsAuthOutcome,
+    state::WsAuthSessionOutcome,
+    ApiState,
 };
 
 struct Subscription {
     state: ApiState,
     caller: PrincipalContext,
+    session_id: Option<String>,
+    credential_role: Option<String>,
     plugin: String,
     generation: u64,
     rx: mpsc::Receiver<EventEnvelope>,
@@ -42,7 +45,7 @@ impl Drop for Subscription {
 }
 
 impl Subscription {
-    fn active(&mut self) -> bool {
+    async fn active(&mut self) -> bool {
         if self
             .state
             .kernel
@@ -53,16 +56,31 @@ impl Subscription {
         {
             return false;
         }
-        let p = &mut self.caller;
-        if !self.state.has_current_membership(p) {
+        if !self
+            .state
+            .has_current_membership_for_role(&self.caller, self.credential_role.as_deref())
+        {
             return false;
         }
-        p.permissions = self
+        if let Some(ref base_role) = self.credential_role {
+            self.caller.role = base_role.clone();
+        }
+        self.caller.permissions = self
             .state
             .kernel
             .permissions()
-            .effective_permissions_for_role(&p.role);
-        p.has_permission(&format!("{}:read", self.plugin))
+            .effective_permissions_for_role(&self.caller.role);
+        if crate::governance::check_principal_governance(
+            &self.state,
+            &mut self.caller,
+            self.session_id.as_deref(),
+        )
+        .await
+        .is_err()
+        {
+            return false;
+        }
+        self.caller.has_permission(&format!("{}:read", self.plugin))
     }
 
     fn can_publish(&self, topic: &str) -> bool {
@@ -83,25 +101,31 @@ impl Subscription {
     }
 
     async fn next(mut self) -> Option<(Result<Event, Infallible>, Self)> {
-        while self.active() {
+        while self.active().await {
             if self.state.shutdown.is_cancelled() {
                 return None;
             }
             let shutdown = self.state.shutdown.clone();
+            let recheck_interval = self.state.stream_recheck_interval;
             let event = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => return None,
-                res = tokio::time::timeout(Duration::from_secs(15), self.rx.recv()) => match res {
+                res = tokio::time::timeout(recheck_interval, self.rx.recv()) => match res {
                     Ok(Some(event)) => event,
                     Ok(None) => return None,
-                    Err(_) => return Some((Ok(Event::default().comment("keepalive")), self)),
+                    Err(_) => {
+                        if !self.active().await {
+                            return None;
+                        }
+                        return Some((Ok(Event::default().comment("keepalive")), self));
+                    }
                 }
             };
             if !self.sessions_allowed(&event.payload).await {
                 continue;
             }
             // Both the publishing grant and caller may have changed while queued.
-            if !self.active() || !self.can_publish(&event.topic) {
+            if !self.active().await || !self.can_publish(&event.topic) {
                 return None;
             }
             let frame = EventStreamFrameDto {
@@ -257,21 +281,29 @@ pub(crate) async fn stream(
     Query(query): Query<EventsStreamQuery>,
 ) -> Result<Response, StatusCode> {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    let caller = match state.resolve_ws_principal(
+    let mut resolved = match state.resolve_ws_principal_with_session(
         header("authorization"),
         header("x-agistack-ipc-secret"),
         header("x-api-key"),
         query.ticket.as_deref(),
         &format!("/api/v1/p/{plugin}/events/stream"),
     ) {
-        WsAuthOutcome::Authenticated(p)
-            if p.auth_method != "none" && p.tenant_id != "*" && !p.tenant_id.is_empty() =>
+        WsAuthSessionOutcome::Authenticated(r)
+            if r.principal.auth_method != "none"
+                && r.principal.tenant_id != "*"
+                && !r.principal.tenant_id.is_empty() =>
         {
-            p
+            r
         }
         _ => return Err(StatusCode::UNAUTHORIZED),
     };
-    if let Some(resp) = crate::governance::enforce_tenant_active(&state, &caller).await {
+    if let Some(resp) = crate::governance::enforce_principal_governance(
+        &state,
+        &mut resolved.principal,
+        resolved.session_id.as_deref(),
+    )
+    .await
+    {
         return Ok(resp);
     }
     let patterns = parse_query_topic_patterns(query.topics.as_deref(), query.topic.as_deref())
@@ -291,14 +323,16 @@ pub(crate) async fn stream(
     let (tx, rx) = mpsc::channel(256);
     let mut sub = Subscription {
         state,
-        caller,
+        caller: resolved.principal,
+        session_id: resolved.session_id,
+        credential_role: resolved.credential_role,
         plugin,
         generation,
         rx,
         effects: EffectStack::new(),
         _sse_guard: None,
     };
-    if !sub.active()
+    if !sub.active().await
         || !patterns.iter().all(|pattern| {
             !pattern.starts_with("wire.")
                 && specs.iter().any(|s| {

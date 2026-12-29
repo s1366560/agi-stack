@@ -330,16 +330,16 @@ async fn module(
     State(state): State<ApiState>,
     Path((id, key, rev, path)): Path<(String, String, String, String)>,
     headers: HeaderMap,
-) -> Result<Response, StatusCode> {
-    let (access, owner) = AssetAccess::leased(&state, &headers, &key)?;
+) -> Result<Response, Response> {
+    let (access, owner) = AssetAccess::leased(&state, &headers, &key).await?;
     if !access.permits(&id, &rev) {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(StatusCode::NOT_FOUND.into_response());
     }
     let (mime, data) = state
         .plugin_manager
         .ui_lease_asset(&owner, &key, &id, &rev, &path)
         .await
-        .ok_or(StatusCode::NOT_FOUND)?;
+        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
     Ok(module_response(mime, data))
 }
 
@@ -348,12 +348,12 @@ async fn combo(
     Path(key): Path<String>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
-) -> Result<Response, StatusCode> {
-    let (access, owner) = AssetAccess::leased(&state, &headers, &key)?;
+) -> Result<Response, Response> {
+    let (access, owner) = AssetAccess::leased(&state, &headers, &key).await?;
     let row = state
         .plugin_manager
         .ui_lease(&owner, &key, None)
         .await
-        .map_err(status)?;
-    combo_response(uri, access, row.modules, Some(&key))
+        .map_err(|err| status(err).into_response())?;
+    combo_response(uri, access, row.modules, Some(&key)).map_err(IntoResponse::into_response)
 }

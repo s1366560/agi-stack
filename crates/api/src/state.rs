@@ -25,9 +25,59 @@ pub trait ReadinessCheck: Send + Sync {
     async fn check(&self) -> Result<(), String>;
 }
 
+/// Authenticated JWT session identifier carried as an Axum request extension alongside
+/// [`PrincipalContext`] without altering `PrincipalContext`'s cross-plugin struct layout.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuthSessionId(pub Option<String>);
+
+/// Original membership/credential role captured before D-3 platform-superadmin overrides
+/// so subsequent membership liveness checks compare against the credential's membership role.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialRole(pub String);
+
+/// Resolved principal together with its optional JWT `session_id` and original credential role.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResolvedPrincipal {
+    #[serde(flatten)]
+    pub principal: PrincipalContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_role: Option<String>,
+}
+
+impl ResolvedPrincipal {
+    pub fn without_session(principal: PrincipalContext) -> Self {
+        Self {
+            principal,
+            session_id: None,
+            credential_role: None,
+        }
+    }
+
+    pub fn with_session(
+        principal: PrincipalContext,
+        session_id: Option<String>,
+        credential_role: Option<String>,
+    ) -> Self {
+        Self {
+            principal,
+            session_id,
+            credential_role,
+        }
+    }
+}
+
 /// Result of authenticating a WebSocket upgrade request via one-time `?ticket=` or headers.
 pub enum WsAuthOutcome {
     Authenticated(PrincipalContext),
+    InvalidTicket,
+    Unauthenticated,
+}
+
+/// Session-aware result of authenticating a WebSocket/SSE upgrade request.
+pub(crate) enum WsAuthSessionOutcome {
+    Authenticated(ResolvedPrincipal),
     InvalidTicket,
     Unauthenticated,
 }
@@ -213,6 +263,8 @@ pub struct ApiState {
     pub deterministic_plugin_generations: bool,
     /// Optional authoritative SaaS tenant suspension and concurrency quota guard.
     pub governance_guard: Option<Arc<dyn crate::governance::TenantGovernanceGuard>>,
+    /// Periodic live authorization recheck interval for SSE streams and plugin WebSockets.
+    pub(crate) stream_recheck_interval: std::time::Duration,
 }
 
 fn ephemeral_csprng_secret() -> Vec<u8> {
@@ -267,6 +319,7 @@ impl ApiState {
             metrics: Arc::new(HostMetrics::new()),
             deterministic_plugin_generations: false,
             governance_guard: None,
+            stream_recheck_interval: std::time::Duration::from_secs(15),
         }
     }
 
@@ -275,6 +328,12 @@ impl ApiState {
         guard: Arc<dyn crate::governance::TenantGovernanceGuard>,
     ) -> Self {
         self.governance_guard = Some(guard);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_stream_recheck_interval(mut self, interval: std::time::Duration) -> Self {
+        self.stream_recheck_interval = interval;
         self
     }
 
@@ -348,6 +407,17 @@ impl ApiState {
     /// API keys and device tokens can delegate a role below the user's current role.
     /// Sessions require a fresh login after a role change in either direction.
     pub(crate) fn has_current_membership(&self, principal: &PrincipalContext) -> bool {
+        self.has_current_membership_for_role(principal, None)
+    }
+
+    /// Same as [`Self::has_current_membership`], comparing against `credential_role` when
+    /// provided so D-3 `platform_role_bindings` promotion/downgrade does not falsely fail
+    /// membership equality checks.
+    pub(crate) fn has_current_membership_for_role(
+        &self,
+        principal: &PrincipalContext,
+        credential_role: Option<&str>,
+    ) -> bool {
         if !matches!(
             principal.auth_method.as_str(),
             "jwt" | "api_key" | "device_token"
@@ -360,7 +430,8 @@ impl ApiState {
         else {
             return false;
         };
-        let Some(role) = TenantRole::parse(&principal.role) else {
+        let role_raw = credential_role.unwrap_or(principal.role.as_str());
+        let Some(role) = TenantRole::parse(role_raw) else {
             return false;
         };
         if matches!(principal.auth_method.as_str(), "api_key" | "device_token") {
@@ -370,15 +441,24 @@ impl ApiState {
         }
     }
 
-    fn authenticated_member(&self, mut principal: PrincipalContext) -> Option<PrincipalContext> {
+    fn authenticated_member(
+        &self,
+        mut principal: PrincipalContext,
+        session_id: Option<String>,
+    ) -> Option<ResolvedPrincipal> {
         if !self.has_current_membership(&principal) {
             return None;
         }
+        let credential_role = principal.role.clone();
         principal.permissions = self
             .kernel
             .permissions()
             .effective_permissions_for_role(&principal.role);
-        Some(principal)
+        Some(ResolvedPrincipal::with_session(
+            principal,
+            session_id,
+            Some(credential_role),
+        ))
     }
 
     /// Resolve authenticated [`PrincipalContext`] from Desktop IPC secret, Cloud JWT,
@@ -392,6 +472,19 @@ impl ApiState {
         api_key_header: Option<&str>,
         path: &str,
     ) -> Option<PrincipalContext> {
+        self.resolve_principal_with_session(auth_header, ipc_header, api_key_header, path)
+            .map(|r| r.principal)
+    }
+
+    /// Resolve authenticated [`ResolvedPrincipal`] (principal + optional JWT `session_id` +
+    /// original credential role).
+    pub fn resolve_principal_with_session(
+        &self,
+        auth_header: Option<&str>,
+        ipc_header: Option<&str>,
+        api_key_header: Option<&str>,
+        path: &str,
+    ) -> Option<ResolvedPrincipal> {
         let bearer = auth_header
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::trim);
@@ -403,7 +496,9 @@ impl ApiState {
                     .map(str::trim)
                     .is_some_and(|v| constant_time_str_eq(v, expected));
             return if valid {
-                Some(PrincipalContext::local_desktop())
+                Some(ResolvedPrincipal::without_session(
+                    PrincipalContext::local_desktop(),
+                ))
             } else {
                 None
             };
@@ -417,28 +512,34 @@ impl ApiState {
         if let Some(token) = candidate {
             if token.starts_with("as_sk_") {
                 if let Some(verified) = self.identity.verify_api_key(token) {
-                    return self.authenticated_member(PrincipalContext {
-                        tenant_id: verified.tenant_id,
-                        user_id: verified.user_id,
-                        email: String::new(),
-                        role: verified.role.as_str().into(),
-                        permissions: Default::default(),
-                        auth_method: "api_key".into(),
-                    });
+                    return self.authenticated_member(
+                        PrincipalContext {
+                            tenant_id: verified.tenant_id,
+                            user_id: verified.user_id,
+                            email: String::new(),
+                            role: verified.role.as_str().into(),
+                            permissions: Default::default(),
+                            auth_method: "api_key".into(),
+                        },
+                        None,
+                    );
                 }
                 if self.require_auth {
                     return None;
                 }
             } else if token.starts_with("as_dev_") {
                 if let Some(verified) = self.identity.verify_device_token(token) {
-                    return self.authenticated_member(PrincipalContext {
-                        tenant_id: verified.tenant_id,
-                        user_id: verified.user_id,
-                        email: String::new(),
-                        role: verified.role.as_str().into(),
-                        permissions: Default::default(),
-                        auth_method: "device_token".into(),
-                    });
+                    return self.authenticated_member(
+                        PrincipalContext {
+                            tenant_id: verified.tenant_id,
+                            user_id: verified.user_id,
+                            email: String::new(),
+                            role: verified.role.as_str().into(),
+                            permissions: Default::default(),
+                            auth_method: "device_token".into(),
+                        },
+                        None,
+                    );
                 }
                 if self.require_auth {
                     return None;
@@ -449,14 +550,17 @@ impl ApiState {
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
                 if let Ok(claims) = verify_session_token(token, &self.jwt_secret, now_secs) {
-                    return self.authenticated_member(PrincipalContext {
-                        tenant_id: claims.tenant_id,
-                        user_id: claims.user_id,
-                        email: claims.email,
-                        role: claims.role.as_str().into(),
-                        permissions: Default::default(),
-                        auth_method: "jwt".into(),
-                    });
+                    return self.authenticated_member(
+                        PrincipalContext {
+                            tenant_id: claims.tenant_id,
+                            user_id: claims.user_id,
+                            email: claims.email,
+                            role: claims.role.as_str().into(),
+                            permissions: Default::default(),
+                            auth_method: "jwt".into(),
+                        },
+                        Some(claims.session_id),
+                    );
                 }
                 if self.require_auth {
                     return None;
@@ -471,7 +575,9 @@ impl ApiState {
             || path == "/profile"
             || path == "/api/v1/profile"
         {
-            return Some(PrincipalContext::anonymous("default"));
+            return Some(ResolvedPrincipal::without_session(
+                PrincipalContext::anonymous("default"),
+            ));
         }
 
         if self.require_auth {
@@ -480,10 +586,10 @@ impl ApiState {
 
         // Preserve local development permissions without attesting that
         // this unauthenticated request passed Desktop's one-shot IPC check.
-        Some(PrincipalContext {
+        Some(ResolvedPrincipal::without_session(PrincipalContext {
             auth_method: "local_dev".into(),
             ..PrincipalContext::local_desktop()
-        })
+        }))
     }
 
     /// Resolve a WebSocket upgrade principal from a single-use `?ticket=` query parameter
@@ -500,19 +606,42 @@ impl ApiState {
         query_ticket: Option<&str>,
         path: &str,
     ) -> WsAuthOutcome {
+        match self.resolve_ws_principal_with_session(
+            auth_header,
+            ipc_header,
+            api_key_header,
+            query_ticket,
+            path,
+        ) {
+            WsAuthSessionOutcome::Authenticated(r) => WsAuthOutcome::Authenticated(r.principal),
+            WsAuthSessionOutcome::InvalidTicket => WsAuthOutcome::InvalidTicket,
+            WsAuthSessionOutcome::Unauthenticated => WsAuthOutcome::Unauthenticated,
+        }
+    }
+
+    /// Session-aware variant of [`Self::resolve_ws_principal`].
+    pub(crate) fn resolve_ws_principal_with_session(
+        &self,
+        auth_header: Option<&str>,
+        ipc_header: Option<&str>,
+        api_key_header: Option<&str>,
+        query_ticket: Option<&str>,
+        path: &str,
+    ) -> WsAuthSessionOutcome {
         if let Some(raw_ticket) = query_ticket {
             return match self
                 .ws_tickets
-                .consume(raw_ticket.trim())
-                .filter(|p| self.has_current_membership(p))
-            {
-                Some(principal) => WsAuthOutcome::Authenticated(principal),
-                None => WsAuthOutcome::InvalidTicket,
+                .consume_with_session(raw_ticket.trim())
+                .filter(|r| {
+                    self.has_current_membership_for_role(&r.principal, r.credential_role.as_deref())
+                }) {
+                Some(resolved) => WsAuthSessionOutcome::Authenticated(resolved),
+                None => WsAuthSessionOutcome::InvalidTicket,
             };
         }
-        match self.resolve_principal(auth_header, ipc_header, api_key_header, path) {
-            Some(principal) => WsAuthOutcome::Authenticated(principal),
-            None => WsAuthOutcome::Unauthenticated,
+        match self.resolve_principal_with_session(auth_header, ipc_header, api_key_header, path) {
+            Some(resolved) => WsAuthSessionOutcome::Authenticated(resolved),
+            None => WsAuthSessionOutcome::Unauthenticated,
         }
     }
 }

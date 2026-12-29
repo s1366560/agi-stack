@@ -6,20 +6,16 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use agistack_runtime::{
-    ws_channel_pair, ExecutionBinding, MatchedWsRoute, PluginHttpRequest, PluginWsSession,
-    RouteAuthMode, ScopePath, ScopedWsPort, WsFrame, WsSink, WsStream, DEFAULT_WS_CHANNEL_CAPACITY,
-};
+use agistack_runtime::{PluginHttpRequest, RouteAuthMode, ScopePath, ScopedWsPort};
 use axum::body::Body;
-use axum::extract::ws::{Message as AxumWsMessage, WebSocket};
 use axum::extract::{Path, Query, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use serde_json::json;
 
-use crate::state::{ApiState, WsAuthOutcome};
+use crate::state::{ApiState, ResolvedPrincipal, WsAuthSessionOutcome};
 
 const MAX_PLUGIN_BODY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -165,17 +161,28 @@ pub async fn dispatch_plugin_ws(
 
     // 1. Primary path: wasm32-clean `ScopedWsPort` (`HostKernel::ws_routes`).
     if let Some(matched) = state.kernel.ws_routes().match_ws(&plugin_id, &relative) {
-        let principal =
+        let mut resolved =
             match authenticate_ws_for_mode(&state, &headers, &query, matched.info.auth, &full_path)
             {
-                Ok(p) => p,
+                Ok(r) => r,
                 Err(resp) => return resp,
             };
+        if matched.info.auth != RouteAuthMode::Public {
+            if let Some(resp) = crate::governance::enforce_principal_governance(
+                &state,
+                &mut resolved.principal,
+                resolved.session_id.as_deref(),
+            )
+            .await
+            {
+                return resp;
+            }
+        }
         if let Some(perm) = &matched.info.permission {
             if let Err(reason) = state
                 .kernel
                 .permissions()
-                .check_principal_permission(&principal, perm)
+                .check_principal_permission(&resolved.principal, perm)
             {
                 return (
                     StatusCode::FORBIDDEN,
@@ -184,15 +191,10 @@ pub async fn dispatch_plugin_ws(
                     .into_response();
             }
         }
-        if matched.info.auth != RouteAuthMode::Public {
-            if let Some(resp) = crate::governance::enforce_tenant_active(&state, &principal).await {
-                return resp;
-            }
-        }
         let Ok(binding) = state
             .kernel
             .events()
-            .bind_execution(&ScopePath::Global, &principal)
+            .bind_execution(&ScopePath::Global, &resolved.principal)
         else {
             return StatusCode::FORBIDDEN.into_response();
         };
@@ -208,7 +210,8 @@ pub async fn dispatch_plugin_ws(
                     })
             })
             .await;
-        if !unchanged || stale_activation(&state, &plugin_id, &principal, &headers, &query) {
+        if !unchanged || stale_activation(&state, &plugin_id, &resolved.principal, &headers, &query)
+        {
             return StatusCode::CONFLICT.into_response();
         }
         let sanitized_query = sanitize_query_params(query);
@@ -216,14 +219,17 @@ pub async fn dispatch_plugin_ws(
         return ws
             .on_upgrade(move |socket| async move {
                 let _ws_guard = metrics.track_ws_connection();
-                bridge_axum_socket_to_scoped_ws(
+                crate::dynamic_router_ws::bridge_axum_socket_to_scoped_ws(
                     socket,
-                    plugin_id,
-                    relative,
-                    matched,
-                    sanitized_query,
-                    principal,
-                    binding,
+                    crate::dynamic_router_ws::ScopedWsBridgeParams {
+                        state,
+                        plugin_id,
+                        relative_path: relative,
+                        matched,
+                        query: sanitized_query,
+                        resolved,
+                        binding,
+                    },
                 )
                 .await;
             })
@@ -233,14 +239,25 @@ pub async fn dispatch_plugin_ws(
     // 2. Fallback path: legacy Axum `HostWsRegistry` (retained strictly for existing API tests).
     let Some(matched) = state.ws_registry.match_ws(&plugin_id, &relative) else {
         // Authenticate before revealing plugin/route existence to unauthenticated callers.
-        if let Err(resp) = authenticate_ws_for_mode(
+        match authenticate_ws_for_mode(
             &state,
             &headers,
             &query,
             RouteAuthMode::Required,
             &full_path,
         ) {
-            return resp;
+            Err(resp) => return resp,
+            Ok(mut resolved) => {
+                if let Some(resp) = crate::governance::enforce_principal_governance(
+                    &state,
+                    &mut resolved.principal,
+                    resolved.session_id.as_deref(),
+                )
+                .await
+                {
+                    return resp;
+                }
+            }
         }
         if !state
             .kernel
@@ -261,17 +278,29 @@ pub async fn dispatch_plugin_ws(
             .into_response();
     };
 
-    let principal =
+    let mut resolved =
         match authenticate_ws_for_mode(&state, &headers, &query, matched.auth, &full_path) {
-            Ok(p) => p,
+            Ok(r) => r,
             Err(resp) => return resp,
         };
+
+    if matched.auth != RouteAuthMode::Public {
+        if let Some(resp) = crate::governance::enforce_principal_governance(
+            &state,
+            &mut resolved.principal,
+            resolved.session_id.as_deref(),
+        )
+        .await
+        {
+            return resp;
+        }
+    }
 
     if let Some(perm) = &matched.permission {
         if let Err(reason) = state
             .kernel
             .permissions()
-            .check_principal_permission(&principal, perm)
+            .check_principal_permission(&resolved.principal, perm)
         {
             return (
                 StatusCode::FORBIDDEN,
@@ -281,12 +310,7 @@ pub async fn dispatch_plugin_ws(
         }
     }
 
-    if matched.auth != RouteAuthMode::Public {
-        if let Some(resp) = crate::governance::enforce_tenant_active(&state, &principal).await {
-            return resp;
-        }
-    }
-
+    let principal = resolved.principal;
     let Ok(binding) = state
         .kernel
         .events()
@@ -316,80 +340,6 @@ pub async fn dispatch_plugin_ws(
             .await;
     })
     .into_response()
-}
-
-async fn bridge_axum_socket_to_scoped_ws(
-    socket: WebSocket,
-    plugin_id: String,
-    relative_path: String,
-    matched: MatchedWsRoute,
-    query: BTreeMap<String, String>,
-    principal: agistack_runtime::PrincipalContext,
-    binding: ExecutionBinding,
-) {
-    let ((mut transport_sink, mut transport_stream), (plugin_sink, plugin_stream)) =
-        ws_channel_pair(DEFAULT_WS_CHANNEL_CAPACITY);
-    let session = PluginWsSession {
-        plugin_id,
-        relative_path,
-        path_params: matched.path_params,
-        query,
-        principal,
-        stream: Box::new(plugin_stream),
-        sink: Box::new(plugin_sink),
-    };
-    let plugin_task = tokio::spawn(async move {
-        binding
-            .run(async move { (matched.handler)(session).await })
-            .await;
-    });
-
-    let (mut axum_tx, mut axum_rx) = socket.split();
-    let mut outbound = tokio::spawn(async move {
-        while let Some(frame) = transport_stream.next_frame().await {
-            let msg = match frame {
-                WsFrame::Text(txt) => AxumWsMessage::Text(txt.into()),
-                WsFrame::Binary(bin) => AxumWsMessage::Binary(bin.into()),
-                WsFrame::Close => {
-                    let _ = axum_tx.send(AxumWsMessage::Close(None)).await;
-                    break;
-                }
-            };
-            if axum_tx.send(msg).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let mut inbound = tokio::spawn(async move {
-        while let Some(Ok(msg)) = axum_rx.next().await {
-            let frame = match msg {
-                AxumWsMessage::Text(txt) => WsFrame::Text(txt.to_string()),
-                AxumWsMessage::Binary(bin) => WsFrame::Binary(bin.to_vec()),
-                AxumWsMessage::Close(_) => {
-                    let _ = transport_sink.send_frame(WsFrame::Close).await;
-                    break;
-                }
-                AxumWsMessage::Ping(_) | AxumWsMessage::Pong(_) => continue,
-            };
-            if transport_sink.send_frame(frame).await.is_err() {
-                break;
-            }
-        }
-        let _ = transport_sink.close().await;
-    });
-
-    tokio::select! {
-        _ = &mut outbound => {
-            inbound.abort();
-            let _ = inbound.await;
-        }
-        _ = &mut inbound => {
-            outbound.abort();
-            let _ = outbound.await;
-        }
-    }
-    let _ = plugin_task.await;
 }
 
 fn sanitize_query_params(query: BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -425,13 +375,24 @@ async fn dispatch_plugin_route_inner(
         .match_route(&plugin_id, &method_str, &relative_path)
     else {
         // Authenticate before revealing plugin/route existence to unauthenticated callers.
-        if let Err(resp) = authenticate_http_for_mode(
+        match authenticate_http_for_mode(
             &state,
             &headers,
             RouteAuthMode::Required,
             &format!("/api/v1/p/{plugin_id}{relative_path}"),
         ) {
-            return resp;
+            Err(resp) => return resp,
+            Ok(mut resolved) => {
+                if let Some(resp) = crate::governance::enforce_principal_governance(
+                    &state,
+                    &mut resolved.principal,
+                    resolved.session_id.as_deref(),
+                )
+                .await
+                {
+                    return resp;
+                }
+            }
         }
         if !state
             .kernel
@@ -461,15 +422,32 @@ async fn dispatch_plugin_route_inner(
             .into_response();
     };
 
-    let principal = match authenticate_http_for_mode(
+    let mut resolved = match authenticate_http_for_mode(
         &state,
         &headers,
         matched.info.auth,
         &matched.info.full_path,
     ) {
-        Ok(p) => p,
+        Ok(r) => r,
         Err(resp) => return resp,
     };
+
+    // Enforce governance and apply D-3 effective superadmin promotion/downgrade BEFORE
+    // evaluating plugin permissions or platform-superadmin route gates.
+    if matched.info.auth != RouteAuthMode::Public {
+        if let Some(resp) = crate::governance::enforce_principal_governance(
+            &state,
+            &mut resolved.principal,
+            resolved.session_id.as_deref(),
+        )
+        .await
+        {
+            return resp;
+        }
+    }
+
+    let principal = resolved.principal;
+    let credential_role = resolved.credential_role;
 
     if let Some(perm) = &matched.info.permission {
         if let Err(reason) = state
@@ -502,12 +480,6 @@ async fn dispatch_plugin_route_inner(
             .into_response();
     }
 
-    if matched.info.auth != RouteAuthMode::Public {
-        if let Some(resp) = crate::governance::enforce_tenant_active(&state, &principal).await {
-            return resp;
-        }
-    }
-
     // The first match determined authentication. Admit the authenticated
     // principal before reading the body and resolve again inside its binding.
     let Ok(binding) = state
@@ -528,7 +500,7 @@ async fn dispatch_plugin_route_inner(
         }
     };
 
-    if !state.has_current_membership(&principal) {
+    if !state.has_current_membership_for_role(&principal, credential_role.as_deref()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let unchanged = binding
@@ -660,17 +632,19 @@ fn authenticate_http_for_mode(
     headers: &HeaderMap,
     auth_mode: RouteAuthMode,
     path: &str,
-) -> Result<agistack_runtime::PrincipalContext, Response> {
+) -> Result<ResolvedPrincipal, Response> {
     let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
     let ipc_hdr = headers
         .get("x-agistack-ipc-secret")
         .and_then(|v| v.to_str().ok());
     let api_key_hdr = headers.get("x-api-key").and_then(|v| v.to_str().ok());
 
-    match state.resolve_principal(auth_hdr, ipc_hdr, api_key_hdr, path) {
-        Some(principal) => Ok(principal),
+    match state.resolve_principal_with_session(auth_hdr, ipc_hdr, api_key_hdr, path) {
+        Some(resolved) => Ok(resolved),
         None if matches!(auth_mode, RouteAuthMode::Public | RouteAuthMode::Optional) => {
-            Ok(agistack_runtime::PrincipalContext::anonymous("default"))
+            Ok(ResolvedPrincipal::without_session(
+                agistack_runtime::PrincipalContext::anonymous("default"),
+            ))
         }
         None => Err((
             StatusCode::UNAUTHORIZED,
@@ -690,7 +664,7 @@ fn authenticate_ws_for_mode(
     query: &BTreeMap<String, String>,
     auth_mode: RouteAuthMode,
     path: &str,
-) -> Result<agistack_runtime::PrincipalContext, Response> {
+) -> Result<ResolvedPrincipal, Response> {
     let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
     let ipc_hdr = headers
         .get("x-agistack-ipc-secret")
@@ -698,19 +672,21 @@ fn authenticate_ws_for_mode(
     let api_key_hdr = headers.get("x-api-key").and_then(|v| v.to_str().ok());
     let q_ticket = query.get("ticket").map(String::as_str);
 
-    match state.resolve_ws_principal(auth_hdr, ipc_hdr, api_key_hdr, q_ticket, path) {
-        WsAuthOutcome::Authenticated(principal) => Ok(principal),
-        WsAuthOutcome::InvalidTicket => Err((
+    match state.resolve_ws_principal_with_session(auth_hdr, ipc_hdr, api_key_hdr, q_ticket, path) {
+        WsAuthSessionOutcome::Authenticated(resolved) => Ok(resolved),
+        WsAuthSessionOutcome::InvalidTicket => Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "missing or invalid credentials" })),
         )
             .into_response()),
-        WsAuthOutcome::Unauthenticated
+        WsAuthSessionOutcome::Unauthenticated
             if matches!(auth_mode, RouteAuthMode::Public | RouteAuthMode::Optional) =>
         {
-            Ok(agistack_runtime::PrincipalContext::anonymous("default"))
+            Ok(ResolvedPrincipal::without_session(
+                agistack_runtime::PrincipalContext::anonymous("default"),
+            ))
         }
-        WsAuthOutcome::Unauthenticated => Err((
+        WsAuthSessionOutcome::Unauthenticated => Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "missing or invalid credentials" })),
         )

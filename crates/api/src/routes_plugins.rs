@@ -539,12 +539,8 @@ async fn serve_plugin_asset(
     Path((id, path)): Path<(String, String)>,
     Query(query): Query<PluginAssetQuery>,
 ) -> Response {
-    if let Err(status) = crate::client_tickets::resolve_sandbox_asset(&state, &headers, &id) {
-        return (
-            status,
-            Json(json!({ "error": "missing or invalid credentials" })),
-        )
-            .into_response();
+    if let Err(resp) = crate::client_tickets::resolve_sandbox_asset(&state, &headers, &id).await {
+        return resp;
     }
     match state.plugin_manager.read_plugin_asset_with_meta(&id, &path) {
         Ok(asset) if asset.is_granted_client_module_entry => {

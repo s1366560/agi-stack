@@ -108,19 +108,19 @@ async fn module(
     State(state): State<ApiState>,
     Path((id, rev, path)): Path<(String, String, String)>,
     headers: HeaderMap,
-) -> Result<Response, StatusCode> {
-    let access = AssetAccess::resolve(&state, &headers)?;
+) -> Result<Response, Response> {
+    let access = AssetAccess::resolve(&state, &headers).await?;
     if !access.permits(&id, &rev)
         || !ordered(&state)
             .iter()
             .any(|(name, row)| name == &id && row.revision == rev)
     {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(StatusCode::NOT_FOUND.into_response());
     }
     let (mime, data) = state
         .plugin_manager
         .client_asset(&id, &rev, &path)
-        .ok_or(StatusCode::NOT_FOUND)?;
+        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
     Ok(module_response(mime, data))
 }
 
@@ -150,9 +150,9 @@ async fn combo(
     State(state): State<ApiState>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
-) -> Result<Response, StatusCode> {
-    let access = AssetAccess::resolve(&state, &headers)?;
-    combo_response(uri, access, ordered(&state), None)
+) -> Result<Response, Response> {
+    let access = AssetAccess::resolve(&state, &headers).await?;
+    combo_response(uri, access, ordered(&state), None).map_err(IntoResponse::into_response)
 }
 
 pub(crate) fn combo_response(
