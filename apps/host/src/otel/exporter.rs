@@ -3,18 +3,19 @@
 //! Captures finished tracing spans into a bounded mpsc channel (dropping spans with
 //! an atomic counter when saturated so a slow collector never stalls the Host) and
 //! posts standard OTLP/HTTP JSON (`POST {endpoint}/v1/traces`, `resourceSpans`) via
-//! `agistack_net_guard::reqwest::Client`.
+//! `agistack_net_guard::reqwest::Client` with redirects disabled and redacted,
+//! rate-limited failure diagnostics.
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agistack_net_guard::reqwest;
 use agistack_plugins::log_redact::{is_sensitive_field_name, redact_log_text, REDACTED};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, watch};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::Subscriber;
@@ -22,10 +23,34 @@ use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Layer;
 
-const SPAN_CHANNEL_CAPACITY: usize = 1_024;
+#[cfg(test)]
+use tokio::sync::{oneshot, Notify};
+
+pub(crate) const SPAN_CHANNEL_CAPACITY: usize = 1_024;
 const EXPORT_BATCH_SIZE: usize = 64;
 const EXPORT_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const EXPORT_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+
+const SKIP_TARGET_PREFIXES: &[&str] = &["reqwest", "hyper", "h2", "rustls", "tower", "want", "mio"];
+
+/// Return `true` for internal HTTP client / TLS / runtime targets that would
+/// cause self-amplifying export loops if captured by the OTLP span layer.
+pub(crate) fn should_skip_otel_target(target: &str) -> bool {
+    SKIP_TARGET_PREFIXES.iter().any(|prefix| {
+        target == *prefix
+            || target.strip_prefix(prefix).is_some_and(|rest| {
+                rest.starts_with("::")
+                    || rest.starts_with('_')
+                    || rest.starts_with('.')
+                    || rest.starts_with('-')
+            })
+    })
+}
+
+/// Redact credentials and bearer tokens from OTLP export error text before writing to stderr.
+pub(crate) fn format_export_error(raw: &str) -> String {
+    redact_log_text(raw)
+}
 
 #[derive(Debug, Clone)]
 struct SpanData {
@@ -52,7 +77,6 @@ enum ExportCommand {
     Span(FinishedSpan),
     #[cfg(test)]
     Flush(oneshot::Sender<()>),
-    Shutdown(oneshot::Sender<()>),
 }
 
 fn now_unix_nanos() -> u128 {
@@ -145,6 +169,7 @@ impl Visit for RedactingOtelVisitor<'_> {
 pub(crate) struct OtlpJsonLayer {
     tx: mpsc::Sender<ExportCommand>,
     dropped: Arc<AtomicU64>,
+    closed: Arc<AtomicBool>,
 }
 
 impl<S> Layer<S> for OtlpJsonLayer
@@ -152,6 +177,10 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+        if self.closed.load(Ordering::Acquire) || should_skip_otel_target(attrs.metadata().target())
+        {
+            return;
+        }
         let Some(span) = ctx.span(id) else {
             return;
         };
@@ -181,6 +210,9 @@ where
     }
 
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         let Some(span) = ctx.span(id) else {
             return;
         };
@@ -194,6 +226,9 @@ where
     }
 
     fn on_close(&self, id: Id, ctx: Context<'_, S>) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         let Some(span) = ctx.span(&id) else {
             return;
         };
@@ -219,9 +254,17 @@ where
     }
 }
 
-/// Handle managing the background OTLP exporter task lifecycle.
+/// Handle managing the background OTLP exporter task lifecycle via a dedicated
+/// watch shutdown channel that can never be dropped by span-queue saturation.
 pub(crate) struct OtelGuard {
+    #[cfg(test)]
     tx: mpsc::Sender<ExportCommand>,
+    closed: Arc<AtomicBool>,
+    shutdown_tx: watch::Sender<bool>,
+    #[cfg(test)]
+    stopped: Arc<AtomicBool>,
+    #[cfg(test)]
+    stopped_notify: Arc<Notify>,
 }
 
 impl OtelGuard {
@@ -232,12 +275,17 @@ impl OtelGuard {
             let _ = tokio::time::timeout(Duration::from_secs(4), ack_rx).await;
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn shutdown_handles(&self) -> (Arc<AtomicBool>, Arc<Notify>) {
+        (Arc::clone(&self.stopped), Arc::clone(&self.stopped_notify))
+    }
 }
 
 impl Drop for OtelGuard {
     fn drop(&mut self) {
-        let (ack_tx, _ack_rx) = oneshot::channel();
-        let _ = self.tx.try_send(ExportCommand::Shutdown(ack_tx));
+        self.closed.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
     }
 }
 
@@ -311,6 +359,7 @@ async fn export_batch(
     url: &str,
     service_name: &str,
     batch: &mut Vec<FinishedSpan>,
+    export_errors: &mut u64,
 ) {
     if batch.is_empty() {
         return;
@@ -325,7 +374,11 @@ async fn export_batch(
         .send()
         .await;
     if let Err(err) = res {
-        eprintln!("agistack-host otel OTLP export failed: {err}");
+        *export_errors = export_errors.saturating_add(1);
+        if *export_errors == 1 || (*export_errors).is_multiple_of(50) {
+            let safe_err = format_export_error(&err.to_string());
+            eprintln!("agistack-host otel OTLP export failed (count={export_errors}): {safe_err}");
+        }
     }
 }
 
@@ -338,53 +391,119 @@ fn resolve_traces_url(endpoint: &str) -> String {
     }
 }
 
+fn build_otlp_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(EXPORT_HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 /// Spawn the background OTLP/HTTP JSON exporter task and return `(OtlpJsonLayer, OtelGuard)`.
 pub(crate) fn init_otel_layer(
     endpoint: String,
     service_name: String,
 ) -> (OtlpJsonLayer, OtelGuard) {
     let (tx, mut rx) = mpsc::channel::<ExportCommand>(SPAN_CHANNEL_CAPACITY);
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let closed = Arc::new(AtomicBool::new(false));
+    #[cfg(test)]
+    let stopped = Arc::new(AtomicBool::new(false));
+    #[cfg(test)]
+    let stopped_notify = Arc::new(Notify::new());
+    #[cfg(test)]
+    let stopped_task = Arc::clone(&stopped);
+    #[cfg(test)]
+    let stopped_notify_task = Arc::clone(&stopped_notify);
+
     let url = resolve_traces_url(&endpoint);
-    let client = reqwest::Client::builder()
-        .timeout(EXPORT_HTTP_TIMEOUT)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let client = build_otlp_http_client();
 
     tokio::spawn(async move {
         let mut batch = Vec::with_capacity(EXPORT_BATCH_SIZE);
+        let mut export_errors = 0u64;
         let mut tick = tokio::time::interval(EXPORT_FLUSH_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
             tokio::select! {
+                biased;
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
                 cmd = rx.recv() => {
                     match cmd {
                         Some(ExportCommand::Span(span)) => {
                             batch.push(span);
                             if batch.len() >= EXPORT_BATCH_SIZE {
-                                export_batch(&client, &url, &service_name, &mut batch).await;
+                                export_batch(
+                                    &client,
+                                    &url,
+                                    &service_name,
+                                    &mut batch,
+                                    &mut export_errors,
+                                )
+                                .await;
                             }
                         }
                         #[cfg(test)]
                         Some(ExportCommand::Flush(ack)) => {
-                            export_batch(&client, &url, &service_name, &mut batch).await;
+                            export_batch(
+                                &client,
+                                &url,
+                                &service_name,
+                                &mut batch,
+                                &mut export_errors,
+                            )
+                            .await;
                             let _ = ack.send(());
-                        }
-                        Some(ExportCommand::Shutdown(ack)) => {
-                            export_batch(&client, &url, &service_name, &mut batch).await;
-                            let _ = ack.send(());
-                            break;
                         }
                         None => {
-                            export_batch(&client, &url, &service_name, &mut batch).await;
                             break;
                         }
                     }
                 }
                 _ = tick.tick() => {
-                    export_batch(&client, &url, &service_name, &mut batch).await;
+                    export_batch(
+                        &client,
+                        &url,
+                        &service_name,
+                        &mut batch,
+                        &mut export_errors,
+                    )
+                    .await;
                 }
             }
+        }
+
+        // Best-effort bounded drain of already queued spans (capped at 1 batch on shutdown
+        // so a saturated queue against an unreachable collector never stalls process exit).
+        while batch.len() < EXPORT_BATCH_SIZE {
+            match rx.try_recv() {
+                Ok(ExportCommand::Span(span)) => batch.push(span),
+                #[cfg(test)]
+                Ok(ExportCommand::Flush(ack)) => {
+                    let _ = ack.send(());
+                }
+                Err(_) => break,
+            }
+        }
+        if !batch.is_empty() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                export_batch(&client, &url, &service_name, &mut batch, &mut export_errors),
+            )
+            .await;
+        }
+        #[cfg(test)]
+        {
+            stopped_task.store(true, Ordering::Release);
+            stopped_notify_task.notify_waiters();
         }
     });
 
@@ -392,7 +511,17 @@ pub(crate) fn init_otel_layer(
         OtlpJsonLayer {
             tx: tx.clone(),
             dropped: Arc::new(AtomicU64::new(0)),
+            closed: Arc::clone(&closed),
         },
-        OtelGuard { tx },
+        OtelGuard {
+            #[cfg(test)]
+            tx,
+            closed,
+            shutdown_tx,
+            #[cfg(test)]
+            stopped,
+            #[cfg(test)]
+            stopped_notify,
+        },
     )
 }

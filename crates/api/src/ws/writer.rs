@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, watch};
 use super::{wait_closed, WS_MAX_MISSED_PONGS};
 
 pub(super) const WS_GRACEFUL_CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
-const WS_SHUTDOWN_FLUSH_BUDGET: Duration = Duration::from_millis(1000);
+const WS_SHUTDOWN_FLUSH_BUDGET: Duration = Duration::from_millis(900);
 const WS_SHUTDOWN_CLOSE_CODE: u16 = 1001;
 const WS_SHUTDOWN_CLOSE_REASON: &str = "server shutting down";
 
@@ -67,9 +67,9 @@ async fn flush_and_send_shutdown_close(
             }
         }
     }
-    let close_budget = Duration::from_millis(450);
+    let close_budget = Duration::from_millis(400);
     let _ = tokio::time::timeout(close_budget, sender.send(server_shutdown_close_message())).await;
-    let _ = tokio::time::timeout(Duration::from_millis(200), sender.flush()).await;
+    let _ = tokio::time::timeout(Duration::from_millis(150), sender.flush()).await;
 }
 
 pub(super) fn spawn_ws_writer(

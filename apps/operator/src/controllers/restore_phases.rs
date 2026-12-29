@@ -126,12 +126,12 @@ pub(crate) async fn reconcile_quiescing(
         }
         cluster_status.maintenance_owner = Some(ctx.name.clone());
         cluster_status.active_restore_owner = None;
+        ctx.api
+            .update_cluster_status(ctx.cluster, cluster_status.clone())
+            .await?;
         if let Some(m) = ctx.metrics {
             m.observe_cluster_status(&ctx.ns, &ctx.cluster.name_any(), &cluster_status);
         }
-        ctx.api
-            .update_cluster_status(ctx.cluster, cluster_status)
-            .await?;
         return Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL));
     }
 
@@ -449,12 +449,12 @@ async fn transition_after_data_restore(
             if cluster_status.active_restore_owner.as_deref() == Some(ctx.name.as_str()) {
                 cluster_status.active_restore_owner = None;
             }
+            ctx.api
+                .update_cluster_status(ctx.cluster, cluster_status.clone())
+                .await?;
             if let Some(m) = ctx.metrics {
                 m.observe_cluster_status(&ctx.ns, &ctx.cluster.name_any(), &cluster_status);
             }
-            ctx.api
-                .update_cluster_status(ctx.cluster, cluster_status)
-                .await?;
         }
         status.phase = RestorePhase::ResumingCluster;
         status.message = Some("Released maintenance lock; resuming cluster workloads".to_string());
@@ -496,12 +496,12 @@ async fn transition_after_data_restore(
     if needs_cluster_update {
         cluster_status.active_restore_owner = Some(ctx.name.clone());
         cluster_status.last_restore_rollout = Some(rollout_token.clone());
+        ctx.api
+            .update_cluster_status(ctx.cluster, cluster_status.clone())
+            .await?;
         if let Some(m) = ctx.metrics {
             m.observe_cluster_status(&ctx.ns, &ctx.cluster.name_any(), &cluster_status);
         }
-        ctx.api
-            .update_cluster_status(ctx.cluster, cluster_status)
-            .await?;
         ctx.api
             .emit_event(
                 &ctx.obj_ref,
@@ -535,12 +535,12 @@ pub(crate) async fn reconcile_resuming(
         changed = true;
     }
     if changed {
+        ctx.api
+            .update_cluster_status(ctx.cluster, cluster_status.clone())
+            .await?;
         if let Some(m) = ctx.metrics {
             m.observe_cluster_status(&ctx.ns, &ctx.cluster.name_any(), &cluster_status);
         }
-        ctx.api
-            .update_cluster_status(ctx.cluster, cluster_status)
-            .await?;
     }
     enter_verifying(ctx, status).await
 }
@@ -662,10 +662,12 @@ pub(crate) async fn reconcile_verifying(
     if verified {
         if c_status.active_restore_owner.as_deref() == Some(ctx.name.as_str()) {
             c_status.active_restore_owner = None;
+            ctx.api
+                .update_cluster_status(ctx.cluster, c_status.clone())
+                .await?;
             if let Some(m) = ctx.metrics {
                 m.observe_cluster_status(&ctx.ns, &ctx.cluster.name_any(), &c_status);
             }
-            ctx.api.update_cluster_status(ctx.cluster, c_status).await?;
         }
         status.phase = RestorePhase::Succeeded;
         status.completed_at = Some(ctx.now.to_rfc3339());

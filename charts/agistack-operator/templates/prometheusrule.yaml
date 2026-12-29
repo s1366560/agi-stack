@@ -30,7 +30,7 @@ spec:
             summary: AGI Stack host pod is not ready
             description: An agistack-host instance has reported agistack_ready == 0 for more than 5 minutes.
         - alert: AgiStackHostHighHttp5xxRate
-          expr: (sum by (namespace, pod) (rate(agistack_http_requests_by_class_total{status_class="5xx"}[5m])) / clamp_min(sum by (namespace, pod) (rate(agistack_http_requests_by_class_total[5m])), 1)) > {{ .Values.monitoring.prometheusRule.http5xxRateThreshold }}
+          expr: (sum by (namespace, pod) (rate(agistack_http_requests_by_class_total{status_class="5xx"}[5m])) / (sum by (namespace, pod) (rate(agistack_http_requests_by_class_total[5m])) > 0)) > {{ .Values.monitoring.prometheusRule.http5xxRateThreshold }}
           for: 5m
           labels:
             severity: critical
@@ -38,7 +38,7 @@ spec:
             summary: AGI Stack host HTTP 5xx error ratio exceeded threshold
             description: An agistack-host pod is serving HTTP 5xx responses above the configured error-rate threshold over 5 minutes.
         - alert: AgiStackHostPgPoolExhausted
-          expr: (sum by (namespace, pod, pool) (agistack_pg_pool_connections{state="active"}) / clamp_min(sum by (namespace, pod, pool) (agistack_pg_pool_connections), 1)) > {{ .Values.monitoring.prometheusRule.pgPoolSaturationThreshold }}
+          expr: (sum by (namespace, pod, pool) (agistack_pg_pool_connections{state="active"}) / (sum by (namespace, pod, pool) (agistack_pg_pool_max_connections) > 0)) > {{ .Values.monitoring.prometheusRule.pgPoolSaturationThreshold }}
           for: 5m
           labels:
             severity: warning
@@ -48,7 +48,7 @@ spec:
     - name: agistack.operator.lifecycle
       rules:
         - alert: AgiStackBackupStaleRpo
-          expr: (time() - agistack_backup_last_success_timestamp_seconds) > {{ .Values.monitoring.prometheusRule.backupMaxRpoSeconds }}
+          expr: ((time() - agistack_backup_last_success_timestamp_seconds) > {{ .Values.monitoring.prometheusRule.backupMaxRpoSeconds }}) and (agistack_backup_last_success_timestamp_seconds > 0)
           for: 15m
           labels:
             severity: critical

@@ -135,6 +135,33 @@ impl OperatorMetrics {
             .observe_cluster_status(namespace, cluster, status);
     }
 
+    pub fn remove_cluster(&self, namespace: &str, cluster: &str) {
+        self.domain.remove_cluster(namespace, cluster);
+    }
+
+    pub fn prune_clusters(&self, live: &std::collections::HashSet<(String, String)>) {
+        self.domain.prune_clusters(live);
+    }
+
+    pub fn hydrate_backup_terminal(
+        &self,
+        namespace: &str,
+        cluster: &str,
+        dedup_key: &str,
+        succeeded: bool,
+        completed_unix_secs: Option<i64>,
+        postgres_dump_bytes: Option<u64>,
+    ) {
+        self.domain.hydrate_backup_terminal(
+            namespace,
+            cluster,
+            dedup_key,
+            succeeded,
+            completed_unix_secs,
+            postgres_dump_bytes,
+        );
+    }
+
     pub fn record_backup_terminal(
         &self,
         namespace: &str,
@@ -152,6 +179,17 @@ impl OperatorMetrics {
             completed_unix_secs,
             postgres_dump_bytes,
         )
+    }
+
+    pub fn hydrate_restore_terminal(
+        &self,
+        namespace: &str,
+        cluster: &str,
+        dedup_key: &str,
+        succeeded: bool,
+    ) {
+        self.domain
+            .hydrate_restore_terminal(namespace, cluster, dedup_key, succeeded);
     }
 
     pub fn record_restore_terminal(
@@ -617,3 +655,7 @@ mod tests {
 #[cfg(test)]
 #[path = "metrics_domain_tests.rs"]
 mod domain_tests;
+
+#[cfg(test)]
+#[path = "metrics_domain_hardening_tests.rs"]
+mod domain_hardening_tests;

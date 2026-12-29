@@ -483,8 +483,10 @@ async fn metrics_reads_cached_readiness_without_live_probe_and_exposes_rich_metr
         .with_pg_pool_stats_provider(Arc::new(|| PgPoolStats {
             main_active: 5,
             main_idle: 3,
+            main_max: 32,
             lease_active: 1,
             lease_idle: 2,
+            lease_max: 8,
         }));
 
     let main_app = build_router(state.clone(), None);
@@ -518,7 +520,23 @@ async fn metrics_reads_cached_readiness_without_live_probe_and_exposes_rich_metr
         "/metrics must NEVER call ReadinessCheck::check()"
     );
 
-    // 2. Calling /ready runs check() once and caches ready=true.
+    // 1b. Calling /ready while unhealthy returns 503 and MUST NOT pollute HTTP 5xx class metrics (M-2).
+    probe_healthy.store(false, Ordering::Release);
+    let unready_resp = main_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ready")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unready_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Calling /ready once healthy runs check() and caches ready=true.
+    probe_healthy.store(true, Ordering::Release);
     let ready_resp = main_app
         .clone()
         .oneshot(
@@ -530,7 +548,7 @@ async fn metrics_reads_cached_readiness_without_live_probe_and_exposes_rich_metr
         .await
         .unwrap();
     assert_eq!(ready_resp.status(), StatusCode::OK);
-    assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 2);
 
     // 3. Repeated /metrics scrapes see cached agistack_ready 1 without calling check() again!
     for _ in 0..3 {
@@ -556,7 +574,7 @@ async fn metrics_reads_cached_readiness_without_live_probe_and_exposes_rich_metr
     }
     assert_eq!(
         probe_calls.load(Ordering::SeqCst),
-        1,
+        2,
         "/metrics must stay O(1) cached without additional DB queries"
     );
 
@@ -695,6 +713,8 @@ async fn metrics_reads_cached_readiness_without_live_probe_and_exposes_rich_metr
         r#"agistack_pg_pool_connections{pool="main",state="idle"} 3"#,
         r#"agistack_pg_pool_connections{pool="lease",state="active"} 1"#,
         r#"agistack_pg_pool_connections{pool="lease",state="idle"} 2"#,
+        r#"agistack_pg_pool_max_connections{pool="main"} 32"#,
+        r#"agistack_pg_pool_max_connections{pool="lease"} 8"#,
         r#"agistack_governance_denials_total{reason="tenant_suspended"} 1"#,
         r#"agistack_governance_denials_total{reason="quota_exceeded"} 1"#,
         r#"agistack_quota_denials_total{dimension="api_keys"} 1"#,
@@ -710,6 +730,24 @@ async fn metrics_reads_cached_readiness_without_live_probe_and_exposes_rich_metr
             "expected metric snippet `{expected}` in:\n{text}"
         );
     }
+
+    // M-2: /ready 503 responses must never pollute 5xx HTTP class metrics.
+    assert!(
+        !text.contains(r#"status_class="5xx""#),
+        "/ready 503 probe must not record into HTTP 5xx class metrics:\n{text}"
+    );
+    // I-5: histogram le="+Inf" must strictly equal _count.
+    let inf_val = text
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix(r#"agistack_http_request_duration_seconds_bucket{le="+Inf"} "#)
+        })
+        .expect("+Inf bucket line");
+    let count_val = text
+        .lines()
+        .find_map(|l| l.strip_prefix("agistack_http_request_duration_seconds_count "))
+        .expect("_count line");
+    assert_eq!(inf_val, count_val);
 
     kernel.dispose().await;
     let _ = std::fs::remove_dir_all(&dir);

@@ -108,7 +108,7 @@ pub async fn reconcile_restore(
     if matches!(status.phase, RestorePhase::Succeeded | RestorePhase::Failed) {
         if let Some(m) = metrics {
             let dedup_key = restore_dedup_key(restore, &ns, &name);
-            m.record_restore_terminal(
+            m.hydrate_restore_terminal(
                 &ns,
                 restore.spec.cluster_ref.trim(),
                 &dedup_key,
@@ -426,8 +426,11 @@ async fn reconcile_pending(
             next_cluster_status.active_restore_owner = None;
         }
         ctx.api
-            .update_cluster_status(ctx.cluster, next_cluster_status)
+            .update_cluster_status(ctx.cluster, next_cluster_status.clone())
             .await?;
+        if let Some(m) = ctx.metrics {
+            m.observe_cluster_status(&ctx.ns, &ctx.cluster.name_any(), &next_cluster_status);
+        }
         ctx.api
             .emit_event(
                 &ctx.obj_ref,
@@ -451,8 +454,11 @@ async fn reconcile_pending(
         let mut next_cluster_status = cluster_status;
         next_cluster_status.active_restore_owner = Some(ctx.name.clone());
         ctx.api
-            .update_cluster_status(ctx.cluster, next_cluster_status)
+            .update_cluster_status(ctx.cluster, next_cluster_status.clone())
             .await?;
+        if let Some(m) = ctx.metrics {
+            m.observe_cluster_status(&ctx.ns, &ctx.cluster.name_any(), &next_cluster_status);
+        }
         ctx.api
             .emit_event(
                 &ctx.obj_ref,
@@ -638,12 +644,12 @@ async fn reconcile_validating(
             && cluster_status.active_restore_owner.as_deref() != Some(ctx.name.as_str())
         {
             cluster_status.active_restore_owner = Some(ctx.name.clone());
+            ctx.api
+                .update_cluster_status(ctx.cluster, cluster_status.clone())
+                .await?;
             if let Some(m) = ctx.metrics {
                 m.observe_cluster_status(&ctx.ns, &ctx.cluster.name_any(), &cluster_status);
             }
-            ctx.api
-                .update_cluster_status(ctx.cluster, cluster_status)
-                .await?;
             ctx.api
                 .emit_event(
                     &ctx.obj_ref,
@@ -667,12 +673,12 @@ async fn reconcile_validating(
     {
         cluster_status.maintenance_owner = Some(ctx.name.clone());
         cluster_status.active_restore_owner = None;
+        ctx.api
+            .update_cluster_status(ctx.cluster, cluster_status.clone())
+            .await?;
         if let Some(m) = ctx.metrics {
             m.observe_cluster_status(&ctx.ns, &ctx.cluster.name_any(), &cluster_status);
         }
-        ctx.api
-            .update_cluster_status(ctx.cluster, cluster_status)
-            .await?;
     }
 
     status.phase = RestorePhase::QuiescingCluster;

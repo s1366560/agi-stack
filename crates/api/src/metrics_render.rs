@@ -376,11 +376,12 @@ impl SandboxResultLabel {
     }
 }
 
-/// Lock-free fixed-bucket duration histogram storing nanosecond sum and exact bucket counts.
+/// Lock-free fixed-bucket duration histogram storing nanosecond sum and per-bucket counts.
+/// Total `_count` is derived directly from `cumulative[+Inf]` so `le="+Inf"` and `_count`
+/// can never skew under concurrent HTTP traffic.
 #[derive(Debug)]
 pub(crate) struct DurationHistogram {
     buckets: [AtomicU64; 12],
-    count: AtomicU64,
     sum_nanos: AtomicU64,
 }
 
@@ -388,7 +389,6 @@ impl DurationHistogram {
     pub(crate) fn new() -> Self {
         Self {
             buckets: std::array::from_fn(|_| AtomicU64::new(0)),
-            count: AtomicU64::new(0),
             sum_nanos: AtomicU64::new(0),
         }
     }
@@ -400,7 +400,6 @@ impl DurationHistogram {
             .position(|&le| secs <= le)
             .unwrap_or(HTTP_DURATION_BUCKETS.len());
         self.buckets[idx].fetch_add(1, Ordering::Relaxed);
-        self.count.fetch_add(1, Ordering::Relaxed);
         let nanos = duration.as_nanos().min(u64::MAX as u128) as u64;
         self.sum_nanos.fetch_add(nanos, Ordering::Relaxed);
     }
@@ -412,19 +411,22 @@ impl DurationHistogram {
             running = running.saturating_add(slot.load(Ordering::Relaxed));
             cumulative[i] = running;
         }
-        let count = self.count.load(Ordering::Relaxed);
+        let count = cumulative[HTTP_DURATION_BUCKETS.len()];
         let sum_secs = self.sum_nanos.load(Ordering::Relaxed) as f64 / 1_000_000_000.0;
         (cumulative, count, sum_secs)
     }
 }
 
-/// Point-in-time PostgreSQL pool connection stats exposed as `agistack_pg_pool_connections`.
+/// Point-in-time PostgreSQL pool connection stats exposed as `agistack_pg_pool_connections`
+/// and `agistack_pg_pool_max_connections`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PgPoolStats {
     pub main_active: u64,
     pub main_idle: u64,
+    pub main_max: u64,
     pub lease_active: u64,
     pub lease_idle: u64,
+    pub lease_max: u64,
 }
 
 /// Render all Host Prometheus metrics in exposition format 0.0.4 strictly in O(1) memory/CPU
@@ -574,6 +576,21 @@ pub(crate) fn render_host_prometheus(state: &ApiState) -> String {
         body,
         r#"agistack_pg_pool_connections{{pool="lease",state="idle"}} {}"#,
         pg_stats.lease_idle
+    );
+    let _ = writeln!(
+        body,
+        "# HELP agistack_pg_pool_max_connections Configured maximum connections per PostgreSQL pool."
+    );
+    let _ = writeln!(body, "# TYPE agistack_pg_pool_max_connections gauge");
+    let _ = writeln!(
+        body,
+        r#"agistack_pg_pool_max_connections{{pool="main"}} {}"#,
+        pg_stats.main_max
+    );
+    let _ = writeln!(
+        body,
+        r#"agistack_pg_pool_max_connections{{pool="lease"}} {}"#,
+        pg_stats.lease_max
     );
 
     // 3. Governance denials counter.

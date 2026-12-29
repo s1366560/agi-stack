@@ -477,10 +477,11 @@ where
         let wait_shutdown = shutdown_token.clone();
         tokio::spawn(async move {
             wait_shutdown.cancelled().await;
-            let remaining = h.cancel_and_drain_active_turns(drain_cap).await;
-            if remaining > 0 {
+            let report = h.cancel_and_drain_active_turns(drain_cap).await;
+            if report.remaining > 0 {
                 tracing::warn!(
-                    remaining_turns = remaining,
+                    canceled_turns = report.canceled,
+                    remaining_turns = report.remaining,
                     drain_cap_secs = drain_cap.as_secs(),
                     "active harness turns still running after shutdown drain cap"
                 );

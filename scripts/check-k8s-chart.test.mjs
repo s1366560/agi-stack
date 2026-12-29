@@ -516,3 +516,30 @@ test('rejects prometheusrule.yaml missing opt-in guard or any core production al
     result.failures.join('\n'),
   );
 });
+
+test('rejects prometheusrule.yaml using clamp_min denominator or missing pg_pool_max / RPO > 0 guard', (t) => {
+  const root = cloneChartFixture(t);
+  const prPath = path.join(root, 'charts/agistack-operator/templates/prometheusrule.yaml');
+  const raw = readFileSync(prPath, 'utf8');
+  writeFileSync(
+    prPath,
+    raw
+      .replace('agistack_pg_pool_max_connections', 'clamp_min(agistack_pg_pool_connections, 1)')
+      .replace('and (agistack_backup_last_success_timestamp_seconds > 0)', ''),
+  );
+
+  const result = checkK8sChart(root, { runHelm: false });
+  assert.equal(result.ok, false);
+  assert.ok(
+    result.failures.some((f) => f.includes('agistack_pg_pool_max_connections')),
+    result.failures.join('\n'),
+  );
+  assert.ok(
+    result.failures.some((f) => f.includes('agistack_backup_last_success_timestamp_seconds > 0')),
+    result.failures.join('\n'),
+  );
+  assert.ok(
+    result.failures.some((f) => f.includes('clamp_min')),
+    result.failures.join('\n'),
+  );
+});

@@ -107,7 +107,7 @@ pub async fn reconcile_backup(
         if let Some(m) = ctx.metrics {
             let dedup_key = backup_dedup_key(backup, &ctx.ns, &ctx.name);
             let succeeded = existing_status.phase == BackupPhase::Succeeded;
-            m.record_backup_terminal(
+            m.hydrate_backup_terminal(
                 &ctx.ns,
                 backup.spec.cluster_ref.trim(),
                 &dedup_key,

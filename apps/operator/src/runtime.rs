@@ -10,6 +10,7 @@ mod tests;
 mod tests_leader_timing;
 #[cfg(test)]
 mod tests_pr2c;
+pub(crate) mod watch;
 
 use std::fmt::Debug;
 use std::future::Future;
@@ -27,7 +28,7 @@ use k8s_openapi::api::networking::v1::{Ingress, NetworkPolicy};
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use kube::core::NamespaceResourceScope;
 use kube::runtime::controller::{
-    Action, Config as KubeControllerConfig, Controller, Error as KubeControllerError,
+    Action, Config as KubeControllerConfig, Error as KubeControllerError,
 };
 use kube::runtime::reflector::ObjectRef;
 use kube::runtime::watcher;
@@ -303,18 +304,11 @@ fn log_controller_result<K>(
     let controller = kind.as_str();
     match result {
         Ok((obj_ref, action)) => {
-            metrics.record_watch_ok(kind);
             tracing::debug!(controller, object = %obj_ref, ?action, "reconciled object");
         }
         Err(err) => {
-            match &err {
-                KubeControllerError::QueueError(_) | KubeControllerError::RunnerError(_) => {
-                    metrics.record_watch_error(kind);
-                }
-                KubeControllerError::ReconcilerFailed(..)
-                | KubeControllerError::ObjectNotFound(_) => {
-                    metrics.record_watch_ok(kind);
-                }
+            if matches!(&err, KubeControllerError::RunnerError(_)) {
+                metrics.record_watch_error(kind);
             }
             tracing::warn!(controller, error = %err, "controller reconcile error");
         }
@@ -405,9 +399,12 @@ async fn run_controllers(
 
     let cluster_cancel = controller_cancel.clone();
     let cluster_metrics = Arc::clone(&ctx.metrics);
-    let cluster_loop = Controller::new(
+    let cluster_loop = watch::build_watched_controller(
         scoped_api::<AgiStackCluster>(client.clone(), watch_namespace),
         watcher::Config::default(),
+        ControllerKind::Cluster,
+        Arc::clone(&ctx.metrics),
+        true,
     )
     .with_config(ctrl_cfg.clone())
     .owns(
@@ -457,9 +454,12 @@ async fn run_controllers(
 
     let backup_cancel = controller_cancel.clone();
     let backup_metrics = Arc::clone(&ctx.metrics);
-    let backup_loop = Controller::new(
+    let backup_loop = watch::build_watched_controller(
         scoped_api::<AgiStackBackup>(client.clone(), watch_namespace),
         watcher::Config::default(),
+        ControllerKind::Backup,
+        Arc::clone(&ctx.metrics),
+        false,
     )
     .with_config(ctrl_cfg.clone())
     .owns(
@@ -481,9 +481,12 @@ async fn run_controllers(
 
     let restore_cancel = controller_cancel;
     let restore_metrics = Arc::clone(&ctx.metrics);
-    let restore_loop = Controller::new(
+    let restore_loop = watch::build_watched_controller(
         scoped_api::<AgiStackRestore>(client.clone(), watch_namespace),
         watcher::Config::default(),
+        ControllerKind::Restore,
+        Arc::clone(&ctx.metrics),
+        false,
     )
     .with_config(ctrl_cfg)
     .owns(scoped_api::<Job>(client, watch_namespace), owned_cfg)

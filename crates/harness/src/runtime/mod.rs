@@ -36,7 +36,7 @@ pub mod subagent_coordinator;
 mod subagent_queries;
 mod subagent_storage;
 mod sweeper;
-pub use sweeper::IdleSweepReport;
+pub use sweeper::{IdleSweepReport, TurnDrainReport};
 mod token_quota_model;
 pub mod turn_executor;
 mod turn_flush;

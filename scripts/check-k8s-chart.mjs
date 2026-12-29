@@ -420,10 +420,15 @@ function checkTemplates(repoRoot, failures) {
       '.Values.monitoring.prometheusRule.enabled',
       'apiVersion: monitoring.coreos.com/v1',
       'kind: PrometheusRule',
+      'agistack_pg_pool_max_connections',
+      'agistack_backup_last_success_timestamp_seconds > 0',
     ]) {
       if (!prRaw.includes(needle)) {
         failures.push(`${prRel}: missing '${needle}'`);
       }
+    }
+    if (prRaw.includes('clamp_min(')) {
+      failures.push(`${prRel}: must use zero-safe '> 0' denominator filtering instead of clamp_min()`);
     }
     for (const alertName of REQUIRED_PROMETHEUS_ALERTS) {
       if (!new RegExp(`alert:\\s*${alertName}\\b`).test(prRaw)) {

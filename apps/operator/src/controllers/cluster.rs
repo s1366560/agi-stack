@@ -29,7 +29,7 @@ use super::{
     ReconcileDecision,
 };
 
-use crate::metrics::OperatorMetrics;
+use crate::metrics::{ControllerKind, OperatorMetrics};
 
 pub(crate) const REQUEUE_FAST: Duration = Duration::from_secs(1);
 pub(crate) const REQUEUE_POLL: Duration = Duration::from_secs(5);
@@ -54,10 +54,32 @@ pub(crate) struct ClusterCtx<'a> {
     pub(crate) now: DateTime<Utc>,
 }
 
-pub(crate) fn record_cluster_metrics(ctx: &ClusterCtx<'_>, status: &AgiStackClusterStatus) {
+/// Persist `AgiStackCluster` status to Kubernetes first, then update cluster gauges and
+/// (only on a freshly persisted transition into `UpgradePhase::Failed`) record the
+/// upgrade-failure domain error counter so 409 Conflicts never cause phantom gauge writes
+/// or duplicate error increments.
+pub(crate) async fn persist_cluster_status(
+    ctx: &ClusterCtx<'_>,
+    status: AgiStackClusterStatus,
+) -> Result<(), ControllerError> {
+    let prev_upgrade_phase = ctx
+        .cluster
+        .status
+        .as_ref()
+        .map(|s| s.upgrade_phase)
+        .unwrap_or(UpgradePhase::Idle);
+    let entered_upgrade_failed =
+        prev_upgrade_phase != UpgradePhase::Failed && status.upgrade_phase == UpgradePhase::Failed;
+    ctx.api
+        .update_cluster_status(ctx.cluster, status.clone())
+        .await?;
     if let Some(m) = ctx.metrics {
-        m.observe_cluster_status(&ctx.ns, &ctx.name, status);
+        m.observe_cluster_status(&ctx.ns, &ctx.name, &status);
+        if entered_upgrade_failed {
+            m.record_error(ControllerKind::Cluster);
+        }
     }
+    Ok(())
 }
 
 /// Reconcile an `AgiStackCluster` CR.
@@ -68,6 +90,11 @@ pub async fn reconcile_cluster(
     clock: &(dyn Fn() -> DateTime<Utc> + Sync),
 ) -> Result<ReconcileDecision, ControllerError> {
     if cluster.metadata.deletion_timestamp.is_some() {
+        if let Some(m) = config.metrics.as_deref() {
+            let ns = cluster.namespace().unwrap_or_else(|| "default".to_string());
+            let name = cluster.name_any();
+            m.remove_cluster(&ns, &name);
+        }
         return Ok(ReconcileDecision::AwaitChange);
     }
 
@@ -104,8 +131,7 @@ pub async fn reconcile_cluster(
                 K8sEventSpec::warning("InvalidSpec", "ValidateSpec", err),
             )
             .await?;
-        record_cluster_metrics(&ctx, &status);
-        ctx.api.update_cluster_status(cluster, status).await?;
+        persist_cluster_status(&ctx, status).await?;
         return Ok(ReconcileDecision::AwaitChange);
     }
 
@@ -254,8 +280,7 @@ pub async fn reconcile_cluster(
     // 5. Execute active upgrade phase or steady-state reconciliation.
     if status.upgrade_phase == UpgradePhase::PreUpgradeBackup {
         if let Some(decision) = reconcile_pre_upgrade_backup(&ctx, &mut status).await? {
-            record_cluster_metrics(&ctx, &status);
-            ctx.api.update_cluster_status(cluster, status).await?;
+            persist_cluster_status(&ctx, status).await?;
             return Ok(decision);
         }
     }
@@ -267,8 +292,7 @@ pub async fn reconcile_cluster(
         UpgradePhase::Idle => reconcile_steady_state(&ctx, &mut status).await?,
         UpgradePhase::PreUpgradeBackup | UpgradePhase::Failed => ReconcileDecision::AwaitChange,
     };
-    record_cluster_metrics(&ctx, &status);
-    ctx.api.update_cluster_status(cluster, status).await?;
+    persist_cluster_status(&ctx, status).await?;
     Ok(decision)
 }
 
@@ -432,8 +456,7 @@ async fn reconcile_quiesced(
             .await?;
     }
 
-    record_cluster_metrics(ctx, &status);
-    ctx.api.update_cluster_status(ctx.cluster, status).await?;
+    persist_cluster_status(ctx, status).await?;
     if ready_replicas > 0 {
         Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL))
     } else {

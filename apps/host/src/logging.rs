@@ -13,18 +13,18 @@ use agistack_plugins::log_redact::{
     is_sensitive_field_name, redact_log_text, sanitize_and_bound_line, DEFAULT_MAX_LOG_LINE_BYTES,
     REDACTED,
 };
-use serde_json::{Map, Value};
 use tracing::field::{Field, Visit};
-use tracing::{Event, Subscriber};
 use tracing_subscriber::field::RecordFields;
 use tracing_subscriber::fmt::format::Writer;
-use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, MakeWriter};
+use tracing_subscriber::fmt::{FormatFields, MakeWriter};
 use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
 use crate::cli::HostProfile;
+
+mod json;
+pub(crate) use json::RedactingJsonFormatter;
 
 /// Operational stderr log output format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,239 +177,6 @@ impl<'writer> FormatFields<'writer> for RedactingFields {
         let mut visitor = RedactingFieldVisitor::new(&mut writer);
         fields.record(&mut visitor);
         visitor.result
-    }
-}
-
-fn flatten_control_chars(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        if ch.is_control() {
-            out.push(' ');
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-fn truncate_utf8_prefix(input: &str, max_bytes: usize) -> String {
-    if input.len() <= max_bytes {
-        return input.to_string();
-    }
-    let suffix = "...[truncated]";
-    if max_bytes <= suffix.len() {
-        return suffix[..max_bytes].to_string();
-    }
-    let mut end = max_bytes - suffix.len();
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{suffix}", &input[..end])
-}
-
-#[derive(Default)]
-struct RedactingJsonVisitor {
-    message: Option<String>,
-    fields: Map<String, Value>,
-}
-
-impl RedactingJsonVisitor {
-    fn record_text(&mut self, field: &Field, raw: &str) {
-        let name = field.name();
-        let safe = if is_sensitive_field_name(name) {
-            REDACTED.to_string()
-        } else {
-            flatten_control_chars(&redact_log_text(raw))
-        };
-        if name == "message" {
-            self.message = Some(safe);
-        } else {
-            self.fields.insert(name.to_string(), Value::String(safe));
-        }
-    }
-
-    fn record_scalar(&mut self, field: &Field, value: Value) {
-        let name = field.name();
-        if is_sensitive_field_name(name) {
-            self.fields
-                .insert(name.to_string(), Value::String(REDACTED.to_string()));
-        } else if name == "message" {
-            self.message = Some(value.to_string());
-        } else {
-            self.fields.insert(name.to_string(), value);
-        }
-    }
-}
-
-impl Visit for RedactingJsonVisitor {
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        self.record_scalar(field, Value::Number(value.into()));
-    }
-
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        self.record_scalar(field, Value::Number(value.into()));
-    }
-
-    fn record_i128(&mut self, field: &Field, value: i128) {
-        self.record_text(field, &value.to_string());
-    }
-
-    fn record_u128(&mut self, field: &Field, value: u128) {
-        self.record_text(field, &value.to_string());
-    }
-
-    fn record_f64(&mut self, field: &Field, value: f64) {
-        if let Some(num) = serde_json::Number::from_f64(value) {
-            self.record_scalar(field, Value::Number(num));
-        } else {
-            self.record_text(field, &value.to_string());
-        }
-    }
-
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        self.record_scalar(field, Value::Bool(value));
-    }
-
-    fn record_str(&mut self, field: &Field, value: &str) {
-        if is_sensitive_field_name(field.name()) {
-            self.record_text(field, "");
-        } else {
-            self.record_text(field, value);
-        }
-    }
-
-    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
-        if is_sensitive_field_name(field.name()) {
-            self.record_text(field, "");
-        } else {
-            self.record_text(field, &value.to_string());
-        }
-    }
-
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        if is_sensitive_field_name(field.name()) {
-            self.record_text(field, "");
-        } else {
-            let rendered = format!("{value:?}");
-            self.record_text(field, &rendered);
-        }
-    }
-}
-
-/// Zero-dependency single-line JSON event formatter applying field-name + value redaction
-/// and JSON-safe bounded line truncation so every emitted line stays valid JSON and never
-/// exceeds `max_line_bytes`.
-#[derive(Clone, Copy)]
-pub(crate) struct RedactingJsonFormatter {
-    max_line_bytes: usize,
-}
-
-impl Default for RedactingJsonFormatter {
-    fn default() -> Self {
-        Self::with_max_line_bytes(DEFAULT_MAX_LOG_LINE_BYTES)
-    }
-}
-
-impl RedactingJsonFormatter {
-    pub(crate) fn with_max_line_bytes(max_line_bytes: usize) -> Self {
-        Self {
-            max_line_bytes: max_line_bytes.max(128),
-        }
-    }
-
-    fn serialize_bounded(&self, mut obj: Map<String, Value>) -> String {
-        if let Ok(line) = serde_json::to_string(&obj) {
-            if line.len() <= self.max_line_bytes {
-                return line;
-            }
-        }
-        obj.insert("truncated".into(), Value::Bool(true));
-
-        // 1. Shrink overly long string values inside `fields` first.
-        if let Some(Value::Object(fields)) = obj.get_mut("fields") {
-            for value in fields.values_mut() {
-                if let Value::String(s) = value {
-                    if s.len() > 64 {
-                        *s = truncate_utf8_prefix(s, 64);
-                    }
-                }
-            }
-        }
-        if let Ok(line) = serde_json::to_string(&obj) {
-            if line.len() <= self.max_line_bytes {
-                return line;
-            }
-        }
-
-        // 2. Drop largest fields until within budget.
-        loop {
-            let next_drop = obj
-                .get("fields")
-                .and_then(Value::as_object)
-                .and_then(|fields| {
-                    fields
-                        .iter()
-                        .max_by_key(|(k, v)| k.len() + v.to_string().len())
-                        .map(|(k, _)| k.clone())
-                });
-            let Some(key) = next_drop else {
-                break;
-            };
-            if let Some(Value::Object(fields)) = obj.get_mut("fields") {
-                fields.remove(&key);
-            }
-            if let Ok(line) = serde_json::to_string(&obj) {
-                if line.len() <= self.max_line_bytes {
-                    return line;
-                }
-            }
-        }
-
-        // 3. Finally bound `message` if still above ceiling.
-        let mut msg_cap = 128usize;
-        loop {
-            if let Some(Value::String(msg)) = obj.get_mut("message") {
-                *msg = truncate_utf8_prefix(msg, msg_cap);
-            }
-            if let Ok(line) = serde_json::to_string(&obj) {
-                if line.len() <= self.max_line_bytes || msg_cap <= 16 {
-                    return line;
-                }
-            }
-            msg_cap /= 2;
-        }
-    }
-}
-
-impl<S, N> FormatEvent<S, N> for RedactingJsonFormatter
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-    N: for<'a> FormatFields<'a> + 'static,
-{
-    fn format_event(
-        &self,
-        _ctx: &FmtContext<'_, S, N>,
-        mut writer: Writer<'_>,
-        event: &Event<'_>,
-    ) -> fmt::Result {
-        let mut visitor = RedactingJsonVisitor::default();
-        event.record(&mut visitor);
-
-        let meta = event.metadata();
-        let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let mut obj = Map::with_capacity(6);
-        obj.insert("timestamp".into(), Value::String(timestamp));
-        obj.insert("level".into(), Value::String(meta.level().as_str().into()));
-        obj.insert("target".into(), Value::String(meta.target().into()));
-        obj.insert(
-            "message".into(),
-            Value::String(visitor.message.unwrap_or_default()),
-        );
-        obj.insert("fields".into(), Value::Object(visitor.fields));
-
-        let line = self.serialize_bounded(obj);
-        writer.write_str(&line)?;
-        writer.write_char('\n')
     }
 }
 
@@ -566,10 +333,13 @@ pub(crate) fn init_host_logging_for_profile(
 
     match format {
         LogFormat::Json => {
+            // `RedactingJsonFormatter` owns all field/value redaction, control-char
+            // flattening, and JSON-safe length bounding; never re-pipe serialized JSON
+            // through `RedactingLineWriter` (which corrupts escaped quotes or slices `}`).
             let layer = tracing_subscriber::fmt::layer()
                 .with_ansi(false)
                 .event_format(RedactingJsonFormatter::default())
-                .with_writer(RedactingStderrMakeWriter::default());
+                .with_writer(io::stderr);
             let _ = registry.with(layer).try_init();
         }
         LogFormat::Pretty => {
@@ -619,6 +389,17 @@ mod tests {
 
         fn make_writer(&'a self) -> Self::Writer {
             RedactingLineWriter::new(LockedBuf(Arc::clone(&self.buf.0)), self.max_line_bytes)
+        }
+    }
+
+    #[derive(Clone)]
+    struct DirectSharedMakeWriter(SharedBuf);
+
+    impl<'a> MakeWriter<'a> for DirectSharedMakeWriter {
+        type Writer = LockedBuf;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            LockedBuf(Arc::clone(&self.0 .0))
         }
     }
 
@@ -713,14 +494,10 @@ mod tests {
     #[test]
     fn redacting_json_formatter_emits_valid_json_and_redacts_secrets_under_tight_bounds() {
         let sink = SharedBuf::default();
-        let make = SharedMakeWriter {
-            buf: sink.clone(),
-            max_line_bytes: 512,
-        };
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .event_format(RedactingJsonFormatter::with_max_line_bytes(512))
-            .with_writer(make)
+            .with_writer(DirectSharedMakeWriter(sink.clone()))
             .finish();
 
         tracing::subscriber::with_default(subscriber, || {
@@ -786,5 +563,86 @@ mod tests {
             lines[1].len(),
             lines[1]
         );
+    }
+
+    #[test]
+    fn json_logging_preserves_valid_json_for_debug_structs_and_long_targets_under_extreme_bounds() {
+        #[derive(Debug)]
+        struct Foo {
+            token: String,
+            api_key: String,
+        }
+
+        let sink = SharedBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .event_format(RedactingJsonFormatter::with_max_line_bytes(512))
+            .with_writer(DirectSharedMakeWriter(sink.clone()))
+            .finish();
+
+        let creds = Foo {
+            token: "opaque_debug_tok_111".to_string(),
+            api_key: "opaque_debug_key_222".to_string(),
+        };
+        assert!(!creds.token.is_empty() && !creds.api_key.is_empty());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(
+                debug_obj = ?creds,
+                inline = r#"password="opaque_quoted_pw_333""#,
+                "debug struct and quoted secret"
+            );
+        });
+
+        let output = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        let line = output.lines().next().expect("single JSON line");
+        let parsed: serde_json::Value = serde_json::from_str(line)
+            .expect("Debug struct with escaped quotes must be valid JSON");
+        for secret in [
+            "opaque_debug_tok_111",
+            "opaque_debug_key_222",
+            "opaque_quoted_pw_333",
+        ] {
+            assert!(
+                !output.contains(secret),
+                "secret '{secret}' leaked into Debug JSON line: {line}"
+            );
+        }
+        assert!(parsed["fields"]["debug_obj"]
+            .as_str()
+            .is_some_and(|s| s.contains(REDACTED)));
+        assert!(parsed["fields"]["inline"]
+            .as_str()
+            .is_some_and(|s| s.contains(REDACTED)));
+
+        // Extreme tight bound (128 bytes) with a very long target must still emit valid JSON <= 128 bytes.
+        let tight_sink = SharedBuf::default();
+        let tight_sub = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .event_format(RedactingJsonFormatter::with_max_line_bytes(128))
+            .with_writer(DirectSharedMakeWriter(tight_sink.clone()))
+            .finish();
+
+        tracing::subscriber::with_default(tight_sub, || {
+            tracing::error!(
+                target: "agistack::extremely::deeply::nested::module::hierarchy::that::exceeds::one::hundred::twenty::eight::bytes::all::by::itself::component::handler",
+                detail = "token=opaque_tight_secret_444",
+                "a very long error message that also exceeds the tight 128 byte line limit"
+            );
+        });
+
+        let tight_out = String::from_utf8(tight_sink.0.lock().unwrap().clone()).unwrap();
+        let tight_line = tight_out.lines().next().expect("tight bounded JSON line");
+        assert!(
+            tight_line.len() <= 128,
+            "tight JSON line exceeded 128 bytes ({} > 128): {tight_line}",
+            tight_line.len()
+        );
+        assert!(
+            !tight_out.contains("opaque_tight_secret_444"),
+            "secret leaked in tight line: {tight_line}"
+        );
+        let tight_parsed: serde_json::Value =
+            serde_json::from_str(tight_line).expect("tight bounded line must parse as valid JSON");
+        assert_eq!(tight_parsed["truncated"], true);
     }
 }

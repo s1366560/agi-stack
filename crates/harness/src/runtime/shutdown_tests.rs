@@ -1,6 +1,6 @@
 //! TDD tests for [`HarnessRuntime::cancel_and_drain_active_turns`].
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -133,35 +133,6 @@ impl ToolHost for SlowTool {
     }
 }
 
-struct UncancellableSlowModel {
-    entered: Arc<Notify>,
-    completed: Arc<AtomicBool>,
-    delay: Duration,
-}
-
-#[async_trait]
-impl SurfaceModelPort for UncancellableSlowModel {
-    async fn generate_step(
-        &self,
-        _header: &EpochHeader,
-        _messages: &[DerivedModelMessage],
-    ) -> CoreResult<ModelStepOutput> {
-        self.entered.notify_waiters();
-        tokio::time::sleep(self.delay).await;
-        self.completed.store(true, Ordering::SeqCst);
-        Ok(ModelStepOutput {
-            content: vec![ContentBlock::Text {
-                text: "late".into(),
-            }],
-            tool_calls: vec![],
-            stream: vec![],
-            usage: None,
-            stop_reason: Some(StopReason::EndTurn),
-            resolved_route: None,
-        })
-    }
-}
-
 #[tokio::test]
 async fn cancel_and_drain_active_turns_cancels_in_flight_turn_and_releases_quota() {
     let store = Arc::new(InMemorySessionPersistence::new());
@@ -194,12 +165,15 @@ async fn cancel_and_drain_active_turns_cancels_in_flight_turn_and_releases_quota
     }))
     .into_arc();
 
-    // No active turns -> returns 0 immediately.
+    // No active turns -> returns { canceled: 0, remaining: 0 } immediately.
     assert_eq!(
         harness
             .cancel_and_drain_active_turns(Duration::from_millis(200))
             .await,
-        0
+        crate::runtime::TurnDrainReport {
+            canceled: 0,
+            remaining: 0,
+        }
     );
 
     let turn_harness = Arc::clone(&harness);
@@ -215,10 +189,16 @@ async fn cancel_and_drain_active_turns_cancels_in_flight_turn_and_releases_quota
     assert_eq!(active_quota.load(Ordering::SeqCst), 1);
 
     let started = Instant::now();
-    let canceled = harness
+    let report = harness
         .cancel_and_drain_active_turns(Duration::from_secs(3))
         .await;
-    assert_eq!(canceled, 1);
+    assert_eq!(
+        report,
+        crate::runtime::TurnDrainReport {
+            canceled: 1,
+            remaining: 0,
+        }
+    );
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "turn should cancel and drain promptly instead of waiting 10s"
@@ -237,8 +217,6 @@ async fn cancel_and_drain_active_turns_cancels_in_flight_turn_and_releases_quota
 #[tokio::test]
 async fn cancel_and_drain_active_turns_respects_bounded_timeout() {
     let store = Arc::new(InMemorySessionPersistence::new());
-    let entered = Arc::new(Notify::new());
-    let completed = Arc::new(AtomicBool::new(false));
     let cfg = HarnessConfig {
         use_llm_compaction_summarizer: false,
         default_permission_preset: PermissionPreset::FullAccess,
@@ -247,34 +225,170 @@ async fn cancel_and_drain_active_turns_respects_bounded_timeout() {
     let harness = HarnessRuntime::new(
         cfg,
         store,
-        Arc::new(UncancellableSlowModel {
-            entered: Arc::clone(&entered),
-            completed: Arc::clone(&completed),
-            delay: Duration::from_secs(5),
+        Arc::new(BlockingToolModel {
+            entered: Arc::new(Notify::new()),
+            step_count: AtomicUsize::new(0),
         }),
     )
     .into_arc();
 
-    let turn_harness = Arc::clone(&harness);
-    let entered_wait = entered.notified();
-    let turn_task = tokio::spawn(async move {
-        turn_harness
-            .send_message("sess-drain-timeout", "slow model", None)
-            .await
-    });
-    tokio::time::timeout(Duration::from_secs(2), entered_wait)
-        .await
-        .expect("model must start");
+    // Hold a session slot lock beyond the drain timeout to simulate an un-interruptible
+    // critical section (for example, a stalled persistence flush).
+    let (_slot, stuck_guard) = harness.actors.acquire_live_slot("sess-drain-timeout").await;
 
     let started = Instant::now();
-    let canceled = harness
+    let report = harness
         .cancel_and_drain_active_turns(Duration::from_millis(120))
         .await;
     let elapsed = started.elapsed();
-    assert_eq!(canceled, 1);
-    assert!(
-        elapsed < Duration::from_millis(800),
-        "drain must return promptly after bounded timeout (elapsed={elapsed:?})"
+    assert_eq!(
+        report,
+        crate::runtime::TurnDrainReport {
+            canceled: 1,
+            remaining: 1,
+        }
     );
-    turn_task.abort();
+    assert!(
+        elapsed >= Duration::from_millis(100) && elapsed < Duration::from_millis(800),
+        "drain must wait up to bounded timeout then return promptly (elapsed={elapsed:?})"
+    );
+    drop(stuck_guard);
+}
+
+#[tokio::test]
+async fn cancel_and_drain_active_turns_wakes_approval_waiters_and_waits_for_locked_slots() {
+    use crate::ApprovalDecision;
+
+    let store = Arc::new(InMemorySessionPersistence::new());
+    let cfg = HarnessConfig {
+        use_llm_compaction_summarizer: false,
+        default_permission_preset: PermissionPreset::WorkspaceWrite,
+        ..HarnessConfig::default()
+    };
+    let harness = HarnessRuntime::new(
+        cfg,
+        store,
+        Arc::new(BlockingToolModel {
+            entered: Arc::new(Notify::new()),
+            step_count: AtomicUsize::new(0),
+        }),
+    )
+    .into_arc();
+
+    // 1. Register a suspended approval waiter on a session with an existing slot and hold the
+    //    slot lock briefly (simulating a pre-turn setup or parked approval turn).
+    let sid = "sess-approval-locked";
+    let (_slot, guard) = harness.actors.acquire_live_slot(sid).await;
+
+    let rx = harness
+        .approvals
+        .register_waiter(sid, "call-1", "default", "bash");
+
+    // Release the locked pre-turn slot shortly after drain begins.
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        drop(guard);
+    });
+
+    let report = harness
+        .cancel_and_drain_active_turns(Duration::from_secs(2))
+        .await;
+    assert_eq!(
+        report,
+        crate::runtime::TurnDrainReport {
+            canceled: 1,
+            remaining: 0,
+        }
+    );
+
+    // Waiter channel must have been woken/canceled immediately by shutdown drain.
+    let waiter_res = tokio::time::timeout(Duration::from_millis(200), rx)
+        .await
+        .expect("approval waiter must resolve immediately on shutdown drain");
+    assert!(
+        matches!(waiter_res, Err(_) | Ok(ApprovalDecision::Deny { .. })),
+        "expected canceled/denied approval waiter, got {waiter_res:?}"
+    );
+}
+
+#[tokio::test]
+async fn cancel_and_drain_active_turns_cancels_active_subagents() {
+    use crate::SubagentSpawnRequest;
+    use agistack_core::agent::subagent::SubagentStatus;
+
+    let store = Arc::new(InMemorySessionPersistence::new());
+    let tool_started = Arc::new(Notify::new());
+    let cfg = HarnessConfig {
+        use_llm_compaction_summarizer: false,
+        default_tool_timeout_ms: 30_000,
+        default_permission_preset: PermissionPreset::FullAccess,
+        ..HarnessConfig::default()
+    };
+    let harness = HarnessRuntime::new(
+        cfg,
+        store,
+        Arc::new(BlockingToolModel {
+            entered: Arc::new(Notify::new()),
+            step_count: AtomicUsize::new(0),
+        }),
+    )
+    .with_tool_provider(Arc::new(SlowTool {
+        started: Arc::clone(&tool_started),
+        hold_duration: Duration::from_secs(10),
+    }))
+    .into_arc();
+
+    assert!(harness
+        .create_session_header_if_absent_for_tenant("parent-drain-1", "default", None, None, None)
+        .await
+        .unwrap());
+
+    let mut req = SubagentSpawnRequest::simple("parent-drain-1", "run slow child tool", None, 1);
+    req.wait = false;
+    let started_wait = tool_started.notified();
+    let outcome = harness
+        .spawn_subagent_managed(req, Some("default"))
+        .await
+        .expect("spawn background subagent");
+    tokio::time::timeout(Duration::from_secs(2), started_wait)
+        .await
+        .expect("subagent slow tool must start");
+
+    let started = Instant::now();
+    let report = harness
+        .cancel_and_drain_active_turns(Duration::from_secs(3))
+        .await;
+    assert!(
+        report.canceled >= 1,
+        "expected at least 1 canceled active subagent turn, got {report:?}"
+    );
+    assert_eq!(
+        report.remaining, 0,
+        "subagent turn must drain cleanly on shutdown: {report:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "subagent must cancel promptly instead of waiting 10s"
+    );
+
+    // Wait briefly for child settlement to land in subagent tree.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let list = harness
+            .subagents
+            .list_for_session_for_tenant("parent-drain-1", Some("default"));
+        let child_settled = list
+            .iter()
+            .find(|r| r.child_session_id == outcome.child_session_id)
+            .is_some_and(|r| r.status != SubagentStatus::Active);
+        if child_settled || Instant::now() >= deadline {
+            assert!(
+                child_settled,
+                "child subagent '{}' must leave Active state after shutdown drain: {list:?}",
+                outcome.child_session_id
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

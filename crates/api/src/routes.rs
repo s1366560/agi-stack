@@ -339,9 +339,11 @@ async fn trace_layer(
     let mut response = crate::recovery::annotate(next.run(request).await, &trace_id).await;
     let elapsed = started.elapsed();
     let latency_ms = elapsed.as_millis() as u64;
-    state
-        .metrics
-        .record_http_response(&method, response.status().as_u16(), elapsed);
+    if path != "/ready" && path != "/health" {
+        state
+            .metrics
+            .record_http_response(&method, response.status().as_u16(), elapsed);
+    }
     tracing::debug!(
         target: "agistack.http.trace",
         trace_id = %trace_id,

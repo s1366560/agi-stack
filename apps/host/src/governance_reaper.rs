@@ -110,8 +110,10 @@ pub fn attach_cloud_pg_governance(
             agistack_api::metrics::PgPoolStats {
                 main_active: main_size.saturating_sub(main_idle) as u64,
                 main_idle: main_idle as u64,
+                main_max: u64::from(main_pool.options().get_max_connections()),
                 lease_active: lease_size.saturating_sub(lease_idle) as u64,
                 lease_idle: lease_idle as u64,
+                lease_max: u64::from(lease_pool.options().get_max_connections()),
             }
         }))
         .with_governance_guard(crate::governance_wiring::PgTenantGovernanceGuard::from_pg(
