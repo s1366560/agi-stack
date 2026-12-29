@@ -159,14 +159,15 @@ pub async fn prepare_cloud_storage(
                 std::env::var("AGISTACK_SKIP_AUTO_MIGRATE").ok().as_deref(),
             );
             if skip_auto_migrate {
-                tokio::time::timeout(PG_BOOT_HARD_TIMEOUT, pg.verify_migrations_present())
+                // Cross-replica UI lease reads require the seed installation table.
+                tokio::time::timeout(PG_BOOT_HARD_TIMEOUT, pg.verify_min_migration_version(17))
                     .await
                     .map_err(|_| {
                         "cloud PostgreSQL schema verification timed out after 10s".to_string()
                     })?
                     .map_err(|err| {
                         format!(
-                            "AGISTACK_SKIP_AUTO_MIGRATE=1 failed: schema migrations not present (run `agistack-host migrate` first): {err}"
+                            "AGISTACK_SKIP_AUTO_MIGRATE=1 failed: schema migrations missing or outdated (run `agistack-host migrate` first): {err}"
                         )
                     })?;
                 tracing::info!(
@@ -255,6 +256,7 @@ pub fn open_storage(
     cli: &HostCli,
     preconnected: Option<PreconnectedCloudStorage>,
     sqlite: &SqliteStore,
+    shared_vault: bool,
 ) -> Result<StorageBundle, Box<dyn std::error::Error>> {
     let Some(cloud) = preconnected else {
         return Ok(sqlite_storage_bundle(sqlite, Arc::new(sqlite.graph())));
@@ -315,7 +317,7 @@ pub fn open_storage(
                 pg.asset_tickets(),
             ));
             let pg_ui_leases = Arc::new(crate::cloud_bootstrap::PgUiLeaseAdapter::new(
-                pg.ui_leases(&pg_project_id),
+                pg.ui_leases(&pg_project_id).with_shared_vault(shared_vault),
             ));
             let replica_id = crate::cloud_bootstrap::resolve_replica_id();
             let pg_tunnel_relay =

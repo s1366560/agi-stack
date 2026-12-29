@@ -749,6 +749,9 @@ async fn signed_session_operation_reconciles_after_restart_without_recreating_th
 #[path = "agent_operation_remote_tests.rs"]
 mod remote;
 
+#[path = "agent_quota_tests.rs"]
+mod agent_quota;
+
 #[path = "agent_supervision_tests.rs"]
 mod supervision;
 

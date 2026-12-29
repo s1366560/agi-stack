@@ -8,6 +8,8 @@ use std::{collections::BTreeMap, sync::Mutex};
 struct PrivateAgent {
     approvals: Arc<Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>>,
     sessions: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Model an Agent runtime that predates the `wait_ms` long-poll.
+    legacy: bool,
 }
 
 #[async_trait::async_trait]
@@ -19,6 +21,7 @@ impl ZeroPrivilegePlugin for PrivateAgent {
         for topic in agistack_bot_agent_bridge::TOPICS {
             let sessions = self.sessions.clone();
             let approvals = self.approvals.clone();
+            let legacy = self.legacy;
             host.events_handle(topic,Arc::new(move |env|{
                 let sessions=sessions.clone();
                 let approvals=approvals.clone();
@@ -31,15 +34,30 @@ impl ZeroPrivilegePlugin for PrivateAgent {
                     assert_eq!(env.payload["private"],true);
                     Ok(match topic {
                         "agent.session.events"=>{
-                            let sessions=sessions.lock().unwrap();
-                            if let Some(message)=sessions.get(id) {
-                                assert_eq!(env.payload["after_seq"],u64::MAX);
+                            // Long-polls follow a cursor; legacy polls ask only for approvals.
+                            let waiting=env.payload.get("wait_ms").is_some();
+                            let open=approvals.lock().unwrap().contains_key(id);
+                            let mut reply=if open {
+                                if waiting {
+                                    assert_ne!(env.payload["after_seq"],u64::MAX);
+                                } else {
+                                    assert_eq!(env.payload["after_seq"],u64::MAX);
+                                }
+                                let message=sessions.lock().unwrap()[id].clone();
                                 json!({"events":[],"pending_approvals":[{
                                     "kind":"ask_user","tool_name":"ask_user","call_id":id,"reason":message
                                 }]})
                             } else {
+                                if waiting && !legacy {
+                                    // A real runtime parks until activity or the deadline.
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
                                 json!({"events":[],"pending_approvals":[]})
+                            };
+                            if waiting && !legacy {
+                                reply["waited"]=json!(true);
                             }
+                            reply
                         }
                         "agent.command.send_message"=>{
                             let message=env.payload["message"].as_str().unwrap();
@@ -108,8 +126,20 @@ async fn replace(kernel: &HostKernel, factory: &impl PluginFactory) {
 
 #[tokio::test]
 async fn old_turn_isolated_through_republication_and_tenant_changes() {
+    isolated_through_republication(false).await;
+}
+
+#[tokio::test]
+async fn legacy_agent_without_long_poll_keeps_approval_isolation() {
+    isolated_through_republication(true).await;
+}
+
+async fn isolated_through_republication(legacy: bool) {
     let kernel = HostKernel::new("test");
-    let provider = Arc::new(PrivateAgent::default());
+    let provider = Arc::new(PrivateAgent {
+        legacy,
+        ..Default::default()
+    });
     let factory = agistack_bot_agent_bridge::shared_factory();
     kernel
         .mount_plugin(provider.clone(), None, None)

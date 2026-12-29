@@ -35,6 +35,17 @@ mod supervision;
 mod tool_origin;
 use store::{Record, Store};
 
+impl Record {
+    fn dispatch_error(&mut self, error: &agistack_core::ports::CoreError) -> Status {
+        let Some(failure) = super::auth::admission_failure(error) else {
+            return Status::Unknown;
+        };
+        self.receipt.message_id = None;
+        self.receipt.failure = Some(failure.operation(&self.receipt.operation_id));
+        Status::Failed
+    }
+}
+
 /// The journal is per user, but a session can have concurrent writers with
 /// the same client message ID and event floor. A foreign binding also rules
 /// out falling back to the UserMessage that follows it.
@@ -444,14 +455,7 @@ impl Operations {
                 {
                     Status::Rejected
                 }
-                Err(err) if super::auth::model_unavailable(&err) => {
-                    record.receipt.message_id = None;
-                    record.receipt.failure = Some(
-                        FailureInfo::model_unavailable().operation(&record.receipt.operation_id),
-                    );
-                    Status::Failed
-                }
-                Err(_) => Status::Unknown,
+                Err(err) => record.dispatch_error(&err),
             },
             Command::Steer {
                 message,

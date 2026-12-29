@@ -46,7 +46,7 @@ impl PluginManager {
                     .unwrap_or_else(|| format!("untrusted or incompatible seed for {id}")));
             }
             let digest = preview.package_sha256.ok_or("missing seed digest")?;
-            self.enqueue_missing_at_digest(req(spec), Some(digest))?
+            self.enqueue_bootstrap_package(req(spec), None, Some(digest))?
         } else {
             if catalog.is_none() {
                 *catalog = Some(self.market.default_catalog().await);
@@ -61,7 +61,7 @@ impl PluginManager {
                 .find(|item| item.id == id)
                 .ok_or_else(|| format!("{id} missing from official index"))?;
             let remote = crate::market_packs::official_remote(item)?;
-            self.enqueue_default_remote(req(id.to_owned()), remote, None)?
+            self.enqueue_bootstrap_package(req(id.to_owned()), Some(remote), None)?
         };
         let done = self
             .tasks

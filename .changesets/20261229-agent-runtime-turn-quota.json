@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "20261229-agent-runtime-turn-quota",
+  "summary": "Return HTTP 429 for concurrent turn quota denials and their idempotent replays",
+  "changes": [
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "bump": "none",
+      "prerelease_tag": null,
+      "reason": "Host and Desktop deliver the in-host quota response and receipt fix. The packaged Wasm guest and UI are unchanged."
+    }
+  ]
+}
