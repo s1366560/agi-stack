@@ -34,6 +34,17 @@ use crate::plugin::llm_secrets::LLM_SECRET_TENANT;
 
 pub const REALTIME_BINDING_STORAGE_KEY: &str = "realtime_binding";
 
+// The same native service also runs for signed packages predating Realtime.
+// A rollback must leave a newer package's saved slot dormant and intact.
+fn declares_realtime(host: &ScopedHostApi) -> bool {
+    let routes = &host.manifest().routes;
+    ["GET", "POST"].iter().all(|method| {
+        routes
+            .iter()
+            .any(|route| route.path == "/realtime" && route.method.eq_ignore_ascii_case(method))
+    })
+}
+
 pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "gemini-2.5-flash-native-audio-preview";
 pub const DEFAULT_OPENAI_REALTIME_MODEL: &str = "gpt-realtime";
 
@@ -277,6 +288,9 @@ pub async fn hydrate_realtime_on_activate(
     allow_loopback: bool,
     realtime_gen: &Arc<AtomicU64>,
 ) -> RuntimeResult<(RealtimeSlotState, Option<PersistedRealtimeBinding>)> {
+    if !declares_realtime(host) {
+        return Ok((RealtimeSlotState::default(), None));
+    }
     let Some(raw) = host
         .storage_get(LLM_SECRET_TENANT, REALTIME_BINDING_STORAGE_KEY)
         .await?
