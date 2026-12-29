@@ -21,6 +21,15 @@ test('editor tasks expose every action to the model without telling it the expec
   }
 });
 
+test('readback grammar preserves token boundaries without embedding the answer', () => {
+  const grammar = editorRequest(doc, 'verify').grammar;
+  assert.doesNotMatch(grammar, /Alfa|1234|\[A-Za-z0-9 \]/);
+  assert.equal(grammar, editorRequest('Desk Open File 318072', 'verify').grammar);
+  for (const invalid of [' ' + doc, doc + ' ', doc.replace(' ', '  '), doc + ' extra']) {
+    assert.throws(() => editorRequest(invalid, 'verify'));
+  }
+});
+
 test('only exact safe input on the named document, unambiguous visible words and valid coordinates', () => {
   const select = { action: 'select', word: 'Mint' };
   assert.match(call(select).code, /getScreenshot.*click\(\[50,88\].*clickCount.*2/s);

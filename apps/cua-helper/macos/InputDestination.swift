@@ -101,6 +101,11 @@ struct InputDestination {
       "Use a fresh full-window screenshot for each gesture. Protected regions are unavailable.",
       "Key codes use the US layout. Text is sent without the clipboard.",
     ]
+    if app.bundleIdentifier == "com.apple.TextEdit" && !app.isActive {
+      limitations.append(
+        "Inactive TextEdit may ignore single clicks, mouse down/up or drags in the document. "
+        + "Double-click can select a word. Verify the selection before editing.")
+    }
     if !available { limitations.append("Check Accessibility permission and close other app windows.") }
     if !screenshot { limitations.append("Check Screen Recording and target window visibility.") }
     if focus == nil { limitations.append("Keyboard input requires verified, non-secure focus.") }

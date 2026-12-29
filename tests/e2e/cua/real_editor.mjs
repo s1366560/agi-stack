@@ -15,7 +15,7 @@ const methods = {
 };
 const usesWord = (kind) => methods[kind].includes('click');
 const types = (kind) => methods[kind].includes('typeText');
-const line = /^[A-Za-z0-9]+( [A-Za-z0-9]+){3}$/;
+const line = /^[A-Za-z0-9]{1,12}( [A-Za-z0-9]{1,12}){3}$/;
 
 export function editorTasks() {
   const cases = [
@@ -61,7 +61,10 @@ export function editorRequest(tree, phase, prompt) {
       if (usesWord(kind)) tokens.push(lit(',"word":"'), '[A-Za-z0-9]{1,12}', lit('"'));
       if (types(kind)) tokens.push(lit(',"code":"'), '[0-9] [0-9]', lit('"'));
     }
-    if (kind === 'report') tokens.push(lit(',"receipt":"'), '[A-Za-z0-9 ]{1,48}', lit('"'));
+    // Only constrain the four-token document format. Every word and digit
+    // still has to be transcribed by the model from the new observation.
+    if (kind === 'report')
+      tokens.push(lit(',"receipt":"'), Array(4).fill('[A-Za-z0-9]{1,12}').join(' " " '), lit('"'));
     return tokens.concat(lit('}')).join(' ');
   };
   const options = act ? Object.keys(methods) : report ? ['report'] : ['observe'];

@@ -21,6 +21,16 @@ test(
       const { decision: result } = await infer(url, seed, 'verify', editorRequest(seed, 'verify'));
       if (result.receipt !== seed) failures.push({ seed, result });
     }
+    // Regression for extra whitespace in an unbounded Qwen transcription.
+    for (const sample of [
+      'Blue Bay Order 8105',
+      'Red Pine Room 5897',
+      'Vale Rose Item 1193',
+      'East Park Zone 8197',
+    ]) {
+      const { decision } = await infer(url, sample, 'verify', editorRequest(sample, 'verify'));
+      if (decision.receipt !== sample) failures.push({ sample, decision });
+    }
     assert.deepEqual(failures, []);
   },
 );

@@ -94,6 +94,7 @@ test(
           const caps = await call('getInputCapabilities');
           const view = await call('getState', { details: true });
           const visible = view.elements?.some((e) => e.value === sample);
+          if (!windows) assert.ok(caps.limitations.some((item) => item.includes('TextEdit')));
           if (which === 'text') console.log('Probe capabilities', JSON.stringify(caps), 'visible', visible);
           if (!visible)
             console.log(
