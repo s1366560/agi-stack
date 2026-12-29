@@ -1,16 +1,9 @@
 //! `agistack-host`: pure 5-responsibility Zero-Privilege Host bootloader powering
 //! `--profile cloud`, `--profile desktop`, `--profile headless`, and `--profile acp`.
 //!
-//! Host responsibilities ONLY:
-//! 1. Plugin lifecycle (`HostKernel` + `PluginManager`)
-//! 2. UI assembly (`/api/v1/ui/assembly`)
-//! 3. Event-driven inter-plugin bus (`HostEventBus`)
-//! 4. Dynamic route & WS isolation (`/api/v1/p/{plugin_id}/*`)
-//! 5. Security, RBAC permissions, users, tenants, and encrypted vault.
-//!
-//! All domain capabilities (Agent Loop, LLM, Tools, Plan/Todo, Orchestration,
-//! Skills, Workflows, Deliverables, Team, Memory/Graph, Dev Workspace, MCP, LSP,
-//! Browser, CUA, Observability, Plugin Tools) are equal zero-privilege plugins!
+//! Host responsibilities: plugin lifecycle, UI assembly, event bus, dynamic
+//! route/WS isolation (`/api/v1/p/{plugin_id}/*`), and security/RBAC/vault.
+//! All domain capabilities run as equal zero-privilege plugins.
 
 mod adapters;
 mod auth_bootstrap;
@@ -23,11 +16,13 @@ mod headless;
 mod host_contracts_cli;
 mod identity_adapter;
 mod logging;
+mod memory_graph_port;
 #[cfg(test)]
 use agistack_llm::echo as mock_model;
 mod plugin_cli;
 mod plugins;
 mod profile_lock;
+mod ptc_port;
 mod sandbox_wiring;
 mod session_document;
 mod storage_adapters;
@@ -512,10 +507,17 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     }
     plugin_manager.enforce_package_trust();
     desktop_control::wire_desktop_companion_lifecycle(desktop_port.as_ref(), &plugin_manager);
-    session_document::register(
-        &plugin_manager,
-        storage.plugin_documents.clone(),
-        Some(current_identity),
+    let embedder = Some(build_local_embedder(llm_allow_loopback));
+    let id_port: Arc<dyn agistack_runtime::ScopedIdentityPort> = current_identity;
+    let ptc_port_ref: Arc<dyn agistack_core::agent::ptc::PtcRuntimePort> = ptc_runtime.clone();
+    session_document::register(&plugin_manager, storage.plugin_documents.clone(), Some(Arc::clone(&id_port)))?;
+    ptc_port::register(plugin_manager.kernel(), ptc_port_ref, Some(Arc::clone(&id_port)))?;
+    memory_graph_port::register(
+        plugin_manager.kernel(),
+        Arc::clone(&storage.memory_resolver),
+        Arc::clone(&storage.graph),
+        embedder.clone(),
+        Some(id_port),
     )?;
     if let Some(dir) = &cli.local_market_dir {
         plugin_manager.market().enable_local_dir(dir)?;
@@ -535,7 +537,7 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         memory_resolver: Some(storage.memory_resolver),
         graph: storage.graph,
         vectors: storage.vectors,
-        embedder: Some(build_local_embedder(llm_allow_loopback)),
+        embedder,
         image_resolver: Some(image_resolver),
         legacy_plans,
         legacy_todos,

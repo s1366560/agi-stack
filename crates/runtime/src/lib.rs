@@ -32,7 +32,9 @@ mod session_artifact;
 pub mod upgrade;
 pub use session_artifact::{
     current_session_artifact, current_session_invocation, resume_operation_id, session_module,
-    SessionArtifactPort, SessionInvocation, SessionModule, SessionSender, SESSION_DOCUMENT,
+    SessionArtifactPort, SessionInvocation, SessionModule, SessionSender,
+    CAP_HOST_PORT_MEMORY_GRAPH, CAP_HOST_PORT_PTC_EVAL, HOST_GRAPH, HOST_MEMORY, HOST_PTC_EVAL,
+    SESSION_DOCUMENT,
 };
 pub mod volatile;
 pub mod waterfall;

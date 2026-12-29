@@ -134,6 +134,10 @@ impl EventEnvelope {
         }
     }
 
+    pub fn request_scope(&self) -> Option<&ScopePath> {
+        self.request_scope.as_ref()
+    }
+
     /// Reconstruct a caller [`PrincipalContext`] from this event envelope while
     /// preserving the strict anti-escalation invariant:
     /// `env.to_principal().is_platform_superadmin() == env.caller_superadmin`.

@@ -215,6 +215,18 @@ fn build_in_memory_kernel(profile: HostProfile) -> Result<HostKernel, String> {
     let journal: Arc<dyn agistack_runtime::ScopedJournalPort> = Arc::new(sqlite.journal());
 
     let kernel = HostKernel::new(profile.as_str());
+    let ptc_port_ref: Arc<dyn agistack_core::agent::ptc::PtcRuntimePort> = ptc_runtime.clone();
+    crate::ptc_port::register(&kernel, ptc_port_ref, None)
+        .map_err(|err| format!("failed to register host.ptc.eval port: {err}"))?;
+    let mem_resolver: Arc<dyn agistack_memory_graph_contracts::storage::TenantMemoryResolver> =
+        Arc::new(
+            agistack_memory_graph_contracts::storage::StaticTenantMemoryResolver::new(
+                Arc::clone(&memories),
+                None,
+            ),
+        );
+    crate::memory_graph_port::register(&kernel, mem_resolver, Arc::clone(&graph), None, None)
+        .map_err(|err| format!("failed to register host.memory/graph ports: {err}"))?;
     agistack_guest_adapters::Resources {
         runtime_profile: profile.as_str().to_owned(),
         workspace_root: PathBuf::from("."),
@@ -504,6 +516,12 @@ mod tests {
         assert!(exported
             .capabilities
             .contains(&"wasm_abi:journal:v1".to_owned()));
+        assert!(exported
+            .capabilities
+            .contains(&agistack_runtime::CAP_HOST_PORT_PTC_EVAL.to_owned()));
+        assert!(exported
+            .capabilities
+            .contains(&agistack_runtime::CAP_HOST_PORT_MEMORY_GRAPH.to_owned()));
         assert_eq!(exported.host_binary_sha256.len(), 64);
         assert_eq!(exported.host_binary_size, 28);
         assert_eq!(

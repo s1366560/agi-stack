@@ -258,6 +258,12 @@ export function extractManifestContractSummary(manifest) {
   if (runtimeKind === 'wasm_module' && serviceNames.length === 0 && requiredPerms.includes('storage:journal:self')) {
     implicitCapabilitiesSet.add('wasm_abi:journal:v1');
   }
+  if (requiredPerms.includes('event:request:host.ptc.eval')) {
+    implicitCapabilitiesSet.add('host_port:ptc_eval');
+  }
+  if (requiredPerms.includes('event:request:host.memory') || requiredPerms.includes('event:request:host.graph')) {
+    implicitCapabilitiesSet.add('host_port:memory_graph');
+  }
   const implicitCapabilities = [...implicitCapabilitiesSet].sort(cmpCodepoint);
   const requiredCapabilities = [...new Set([...declaredCapabilities, ...implicitCapabilities])].sort(cmpCodepoint);
   const contractFingerprint = computeAuthorizationContractFingerprint(manifest);

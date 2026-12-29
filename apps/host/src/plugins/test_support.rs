@@ -128,6 +128,25 @@ async fn boot_packaged_profile_inner(
     let ptc = Arc::new(WasmtimePtcRuntime::new());
     let pm = PluginManager::new(profile.as_str(), dir, kernel.clone(), ptc.clone());
     crate::session_document::register(&pm, Arc::new(sqlite.plugin_documents()), None).unwrap();
+    let memories: Arc<dyn agistack_core::ports::MemoryRepository> = Arc::new(sqlite.memories());
+    let graph: Arc<dyn agistack_core::ports::GraphStore> = Arc::new(sqlite.graph());
+    let memory_resolver: Arc<dyn agistack_memory_graph_contracts::storage::TenantMemoryResolver> =
+        Arc::new(
+            agistack_memory_graph_contracts::storage::StaticTenantMemoryResolver::new(
+                Arc::clone(&memories),
+                None,
+            ),
+        );
+    let ptc_port_ref: Arc<dyn agistack_core::agent::ptc::PtcRuntimePort> = ptc.clone();
+    crate::ptc_port::register(pm.kernel(), ptc_port_ref, None).unwrap();
+    crate::memory_graph_port::register(
+        pm.kernel(),
+        Arc::clone(&memory_resolver),
+        Arc::clone(&graph),
+        None,
+        None,
+    )
+    .unwrap();
     agistack_guest_adapters::Resources {
         runtime_profile: profile.as_str().to_string(),
         workspace_root: ws,
@@ -136,9 +155,9 @@ async fn boot_packaged_profile_inner(
         harness: Arc::clone(&harness),
         models_registry: Arc::new(ModelsDevRegistry::new(None, None)),
         ptc_runtime: ptc,
-        memories: Arc::new(sqlite.memories()),
-        memory_resolver: None,
-        graph: Arc::new(sqlite.graph()),
+        memories,
+        memory_resolver: Some(memory_resolver),
+        graph,
         vectors: None,
         embedder: None,
         image_resolver: None,
