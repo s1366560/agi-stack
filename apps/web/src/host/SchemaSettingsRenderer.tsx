@@ -24,6 +24,7 @@ interface JsonSchemaProperty {
 interface UiFieldMeta {
   allow_custom?: boolean;
   legacy_only?: boolean;
+  hidden?: boolean;
   advanced?: boolean;
   label?: string;
   help?: string;
@@ -249,6 +250,7 @@ export function SchemaSettingsRenderer({
           >
             {Object.entries(propsMap).map(([key, prop]) => {
               const uiMeta = fieldMeta(key);
+              if (uiMeta.hidden) return null;
               if (uiMeta.legacy_only && !baseValue[key] && !draft[key]) return null;
               if (hiddenBy(key) || (!advanced && advancedField(key))) return null;
               const label = uiMeta.label ?? prop.title ?? key;

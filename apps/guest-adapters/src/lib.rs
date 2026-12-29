@@ -644,21 +644,21 @@ mod cloud_sandbox_contract_tests {
 
 /// Build the independent `memory-graph` service contract revisions supported by
 /// this Host binary from declaration metadata alone:
-/// - `0.3.7`: Additive `PUT /memories/{id}` route for inline memory editing.
-/// - `0.3.6`: Legacy compatibility revision so already-published
-///   `agistack.memory-graph@0.3.6` packages remain loadable for rollback continuity.
+/// - `1.0.0`: Additive `PUT /memories/{id}` route for inline memory editing.
+/// - `0.3.7`: Legacy compatibility revision covering already-published
+///   `agistack.memory-graph@0.3.6`, `0.3.7`, and `0.4.0` packages for rollback continuity.
 #[cfg(feature = "memory-graph")]
 fn memory_graph_service_contracts() -> Vec<agistack_runtime::ServiceContractSpec> {
     let current = agistack_memory_graph_plugin::manifest();
-    let mut legacy_036 = current.clone();
-    legacy_036.version = "0.3.6".into();
-    legacy_036
+    let mut legacy = current.clone();
+    legacy.version = "0.3.7".into();
+    legacy
         .routes
         .retain(|r| !(r.method.eq_ignore_ascii_case("PUT") && r.path == "/memories/{id}"));
     vec![
-        agistack_runtime::ServiceContractSpec::from_manifest("memory-graph", "0.3.7", current),
-        agistack_runtime::ServiceContractSpec::from_manifest("memory-graph", "0.3.6", legacy_036)
-            .with_legacy_versions(["0.3.6"]),
+        agistack_runtime::ServiceContractSpec::from_manifest("memory-graph", "1.0.0", current),
+        agistack_runtime::ServiceContractSpec::from_manifest("memory-graph", "0.3.7", legacy)
+            .with_legacy_versions(["0.3.6", "0.3.7", "0.4.0"]),
     ]
 }
 

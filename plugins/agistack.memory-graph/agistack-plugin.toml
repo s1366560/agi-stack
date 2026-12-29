@@ -20,7 +20,7 @@ host_api = "^0.2.0"
 platforms = ["*"]
 
 [compatibility.service_contracts]
-memory-graph = "^0.3.7"
+memory-graph = "^1.0.0"
 
 [runtime]
 kind = "wasm_module"

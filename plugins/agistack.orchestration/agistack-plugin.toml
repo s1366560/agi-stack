@@ -187,9 +187,22 @@ description = "Read active goal for session"
 scope = "tenant"
 secret_fields = []
 
+[settings.schema]
+type = "object"
+
+[settings.schema.properties.poll_interval_secs]
+maximum = 300
+minimum = 1
+title = "Scheduler Tick (seconds)"
+type = "integer"
+
 [settings.defaults]
+poll_interval_secs = 1
 
 [settings.ui_schema]
+
+[settings.ui_schema.poll_interval_secs]
+hidden = true
 
 [ui]
 isolation = "sandbox"

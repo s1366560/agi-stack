@@ -225,7 +225,15 @@ pub fn render_pill(
         };
         let width = 137.0 * s;
         let rect = Rect::new(mic_rect.x - gap - width, btn_y, width, btn_h);
-        draw_pill_button(ctx, &mut pixmap, rect, caption, color, s);
+        draw_pill_button(
+            ctx,
+            &mut pixmap,
+            rect,
+            caption,
+            color,
+            Palette::INK_PRIMARY,
+            s,
+        );
         (rect, hit)
     });
     let text_right = share_button.map_or(mic_rect.x, |(rect, _)| rect.x);

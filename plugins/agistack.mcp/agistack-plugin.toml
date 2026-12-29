@@ -44,7 +44,6 @@ required = [
     "route:register:/execd/mount",
     "secret:self",
     "ui:view",
-    "ui:command",
     "ui:client_module",
 ]
 optional = []

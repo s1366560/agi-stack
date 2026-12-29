@@ -77,6 +77,7 @@ export function searchResults(section: Section, term: string, locale = 'en') {
   for (const [field, schema] of Object.entries(properties)) {
     const fieldMeta = metadata(section.ui_schema[field]);
     const { label, search_keywords, tab } = fieldMeta;
+    if (fieldMeta.hidden) continue;
     if (fieldMeta.legacy_only && !section.value[field]) continue;
     const translations = metadata(fieldMeta.translations);
     const localized = metadata(translations[locale]);
