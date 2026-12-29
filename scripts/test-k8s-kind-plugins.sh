@@ -253,8 +253,30 @@ build_seed_container_image() {
 FROM alpine:3.20
 RUN mkdir -p /seed-plugins
 COPY test.echo-1.0.0.agipkg test.echo-2.0.0.agipkg /seed-plugins/
+RUN chmod 0644 /seed-plugins/*.agipkg
 EOF
   docker build -t "${SEED_IMAGE}" "${seed_ctx}" >/dev/null
+}
+
+patch_cluster_and_wait_rollout() {
+  local patch_json="$1"
+  local expected_ready="${2:-2}"
+  local prev_gen curr_gen elapsed=0
+  prev_gen="$(kubectl -n "${WORKLOAD_NS}" get deployment/agistack-dev -o jsonpath='{.metadata.generation}')"
+  [[ "${prev_gen}" =~ ^[0-9]+$ ]] || die "failed to read deployment/agistack-dev generation (got '${prev_gen}')"
+  kubectl -n "${WORKLOAD_NS}" patch agistackcluster/agistack-dev --type=merge -p "${patch_json}" >/dev/null
+  while (( elapsed < 120 )); do
+    curr_gen="$(kubectl -n "${WORKLOAD_NS}" get deployment/agistack-dev -o jsonpath='{.metadata.generation}' 2>/dev/null || true)"
+    if [[ "${curr_gen}" =~ ^[0-9]+$ ]] && (( curr_gen > prev_gen )); then
+      kubectl -n "${WORKLOAD_NS}" rollout status deployment/agistack-dev --timeout=180s
+      wait_for_jsonpath "${WORKLOAD_NS}" agistackcluster/agistack-dev '{.status.readyReplicas}' "${expected_ready}" 180
+      return 0
+    fi
+    sleep 2
+    elapsed=$((elapsed + 2))
+  done
+  kubectl -n "${WORKLOAD_NS}" describe agistackcluster/agistack-dev >&2 || true
+  die "timed out waiting for deployment/agistack-dev generation > ${prev_gen} after cluster patch"
 }
 
 render_cluster_manifest() {
@@ -401,10 +423,8 @@ boot_cluster() {
   # stays 100% offline without fetching public default_plugins from the internet.
   pg_exec "UPDATE plugin_cluster_head SET bootstrap_status = 'completed' WHERE project_id = 'agistack-dev' AND profile_name = 'cloud';" >/dev/null
 
-  kubectl -n "${WORKLOAD_NS}" patch agistackcluster agistack-dev --type=merge \
-    -p "{\"spec\":{\"plugins\":{\"skipDefaultPlugins\":false,\"disableExternalPlugins\":false,\"seedImage\":\"${SEED_IMAGE}\"}}}"
-  kubectl -n "${WORKLOAD_NS}" rollout status deployment/agistack-dev --timeout=180s
-  wait_for_jsonpath "${WORKLOAD_NS}" agistackcluster/agistack-dev '{.status.readyReplicas}' '2' 180
+  patch_cluster_and_wait_rollout \
+    "{\"spec\":{\"plugins\":{\"skipDefaultPlugins\":false,\"disableExternalPlugins\":false,\"seedImage\":\"${SEED_IMAGE}\"}}}" 2
 }
 
 scenario_1_dual_replica_install_and_cross_pod_read() {
@@ -431,7 +451,7 @@ scenario_1_dual_replica_install_and_cross_pod_read() {
   task_id="$(install_echo_spec "http://127.0.0.1:18101" "test.echo@1.0.0")"
   wait_for_task_and_cluster_sync "http://127.0.0.1:18102" "${ADMIN_TOKEN}" "${task_id}" 2 120
 
-  # Direct cross-Pod read on Pod 1: /plugins, /asset-ticket cookie, /assets/index.html, /api/v1/p/test.echo/version.
+  # Direct cross-Pod read on Pod 1: /plugins, /asset-ticket cookie, /assets/ui/index.html, /api/v1/p/test.echo/version.
   local pod1_ver
   pod1_ver="$(curl -fsS "http://127.0.0.1:18102/api/v1/plugins" \
     -H "authorization: Bearer ${ADMIN_TOKEN}" \
@@ -489,7 +509,7 @@ scenario_2_dropped_notify_catchup_hard_proof() {
       || die "Scenario 2(b): Pod 1 release.artifact '${pod1_artifact}' != PG current_dir_sha256 '${expected_dir_sha}'"
   fi
 
-  # Hard proof (c): Direct Pod 1 /assets/index.html content hash matches v2.
+  # Hard proof (c): Direct Pod 1 /assets/ui/index.html content hash matches v2.
   local asset_hash
   asset_hash="$(fetch_echo_asset_sha256 "http://127.0.0.1:18102" "http://127.0.0.1:18102" "${TMP_WORK_DIR}/ticket-s2.cookies")"
   [[ "${asset_hash}" == "${ASSET_V2_SHA256}" ]] || die "Scenario 2(c): Pod 1 v2 asset hash mismatch (got '${asset_hash}')"
@@ -539,10 +559,7 @@ scenario_3_upgrade_rollback_strong_ref_and_tamper_rejection() {
 
   # Detach seedImage now that both v1 and v2 are persisted in MinIO S3 + PG so cold-start
   # Pods in Scenarios 3, 4, and 5 must pull & verify archives strictly from S3.
-  kubectl -n "${WORKLOAD_NS}" patch agistackcluster agistack-dev --type=merge \
-    -p '{"spec":{"plugins":{"seedImage":null,"skipDefaultPlugins":true}}}'
-  kubectl -n "${WORKLOAD_NS}" rollout status deployment/agistack-dev --timeout=180s
-  wait_for_jsonpath "${WORKLOAD_NS}" agistackcluster/agistack-dev '{.status.readyReplicas}' '2' 180
+  patch_cluster_and_wait_rollout '{"spec":{"plugins":{"seedImage":null,"skipDefaultPlugins":true}}}' 2
 
   # Verify tampered S3 object bytes cause a fresh replica sync to reject mount and report degraded.
   local v2_key minio_pod
@@ -717,10 +734,7 @@ scenario_6_rbac_declarative_only_and_logout_revocation() {
   stop_port_forwards
 
   # 6b. Switch cluster to managementMode=DeclarativeOnly and confirm superadmin mutation returns 403.
-  kubectl -n "${WORKLOAD_NS}" patch agistackcluster agistack-dev --type=merge \
-    -p '{"spec":{"plugins":{"managementMode":"DeclarativeOnly"}}}'
-  kubectl -n "${WORKLOAD_NS}" rollout status deployment/agistack-dev --timeout=180s
-  wait_for_jsonpath "${WORKLOAD_NS}" agistackcluster/agistack-dev '{.status.readyReplicas}' '2' 180
+  patch_cluster_and_wait_rollout '{"spec":{"plugins":{"managementMode":"DeclarativeOnly"}}}' 2
 
   read -r -a PODS <<< "$(kubectl -n "${WORKLOAD_NS}" get pods -l app.kubernetes.io/instance=agistack-dev,app.kubernetes.io/component=host -o jsonpath='{.items[*].metadata.name}')"
   start_port_forward "${WORKLOAD_NS}" "pod/${PODS[0]}" 18101:8000
