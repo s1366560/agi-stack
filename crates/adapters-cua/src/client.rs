@@ -780,23 +780,6 @@ impl CuaClient {
         }
         result
     }
-    pub async fn shutdown(&self) {
-        self.input_telemetry.send_replace(BTreeMap::new());
-        let connection = self.state.lock().await.take();
-        if let Some(connection) = connection {
-            connection.finish_shutdown("runtime shutdown").await;
-        }
-    }
-    pub async fn capabilities_if_connected(&self) -> Option<Result<Value, CuaError>> {
-        let connection = self
-            .state
-            .lock()
-            .await
-            .as_ref()
-            .filter(|connection| connection.alive.load(Ordering::Acquire))
-            .cloned()?;
-        Some(self.exchange(connection, "capabilities", json!({})).await)
-    }
     pub async fn list_apps(&self) -> Result<Value, CuaError> {
         self.request("list_apps", json!({})).await
     }

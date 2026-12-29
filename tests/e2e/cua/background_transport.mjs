@@ -6,6 +6,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { buildCall, modelRequest } from './background_actions.mjs';
+import { editorCall, editorRequest } from './real_editor.mjs';
 
 const model = 'cua-local';
 export function observation(message) {
@@ -50,7 +51,7 @@ export async function infer(url, tree, phase, request = modelRequest(tree, phase
   return { decision, tokens: body.usage.completion_tokens, durationMs: Date.now() - start };
 }
 
-export async function startTransport(t, endpoint, id) {
+export async function startTransport(t, endpoint, id, editorTitle) {
   const token = randomBytes(32).toString('hex');
   let active = false,
     round,
@@ -96,19 +97,29 @@ export async function startTransport(t, endpoint, id) {
         );
       send({ role: 'assistant' });
       heartbeat = setInterval(() => res.write(': active\n\n'), 3000);
-      const phase = round.wrote ? 'verify' : round.steps.length ? 'act' : 'start';
+      let phase = round.wrote ? 'verify' : round.steps.length ? 'act' : 'start';
+      if (editorTitle)
+        assert.ok(
+          JSON.stringify(messages[first].content).includes(round.prompt),
+          'editor request missing from chat',
+        );
       let tree = '';
       if (phase !== 'start') {
         const msg = messages.slice(first + 1).findLast((m) => m.role === 'tool');
         assert.equal(msg?.tool_call_id, round.callId, 'the current CUA result is required');
         const state = observation(msg);
         tree = state.tree;
+        if (editorTitle && state.issued) {
+          assert(phase === 'verify' && round.steps.at(-1).phase === 'act');
+          phase = 'readback';
+        }
         if (phase === 'act') {
-          assert.ok(state.tree?.includes('Task:'), 'task not visible in accessible window');
+          if (!editorTitle) assert.ok(state.tree?.includes('Task:'), 'task not visible in accessible window');
           round.caps = state.caps;
         }
       }
-      const step = { phase, ...(await infer(endpoint, tree, phase)) };
+      const request = editorTitle ? editorRequest(tree, phase, round.prompt) : modelRequest(tree, phase);
+      const step = { phase, ...(await infer(endpoint, tree, phase, request)) };
       const { decision, tokens } = step;
       round.steps.push(step);
       t.diagnostic(
@@ -124,7 +135,9 @@ export async function startTransport(t, endpoint, id) {
       );
       if (decision.action === 'stop') throw Error('The model stopped');
       if (decision.action === 'report') {
-        assert.ok(phase === 'verify' && /^OK-[a-f0-9]{8}$/.test(decision.receipt));
+        assert.equal(phase, 'verify');
+        if (editorTitle) assert.equal(decision.receipt, tree, 'model did not transcribe the editor');
+        else assert.match(decision.receipt, /^OK-[a-f0-9]{8}$/);
         round.finished = true;
         send({ content: decision.receipt });
         send({}, 'stop');
@@ -134,7 +147,9 @@ export async function startTransport(t, endpoint, id) {
           assert(!round.wrote);
           round.wrote = true;
         }
-        const args = buildCall(id, decision);
+        const args = editorTitle
+          ? editorCall(id, editorTitle, decision, tree, round.words)
+          : buildCall(id, decision);
         const callId = 'call_' + randomUUID().replaceAll('-', '').slice(0, 24);
         round.calls.set(callId, args);
         round.callId = callId;
@@ -174,10 +189,12 @@ export async function startTransport(t, endpoint, id) {
       activate: true,
       base_url: 'http://127.0.0.1:' + server.address().port + '/v1',
     },
-    start() {
+    start(prompt, words) {
       assert.ok(!round || round.finished);
       round = {
         marker: 'CUA-' + randomUUID().slice(0, 12),
+        prompt,
+        words,
         steps: [],
         calls: new Map(),
         finished: false,

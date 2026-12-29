@@ -140,11 +140,43 @@ private final class Monitor {
     return Document(window: window, area: area, title: title)
   }
 
+  // Keep the first line unobscured. Resize only this run's private Electron
+  // profile, before launching TextEdit or sampling the user's focus.
+  func arrangeDesktop() throws {
+    let profile = file.deletingLastPathComponent().deletingLastPathComponent()
+      .appendingPathComponent("electron").path
+    guard FileManager.default.fileExists(atPath: profile + "/DevToolsActivePort"),
+      let previous, previous.executableURL?.lastPathComponent == "Electron"
+    else { return }
+    let process = Process()
+    let output = Pipe()
+    process.executableURL = URL(fileURLWithPath: "/bin/ps")
+    process.arguments = ["-ww", "-p", String(previous.processIdentifier), "-o", "command="]
+    process.standardOutput = output
+    try process.run()
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0,
+      String(decoding: data, as: UTF8.self).contains("--user-data-dir=" + profile)
+    else { return }
+    let application = AXUIElementCreateApplication(previous.processIdentifier)
+    guard let window = attr(application, kAXFocusedWindowAttribute) else { return }
+    let target = window as! AXUIElement
+    var size = CGSize(width: 960, height: 620)
+    var origin = CGPoint(x: 0, y: 112)
+    guard let dimensions = AXValueCreate(.cgSize, &size),
+      let point = AXValueCreate(.cgPoint, &origin),
+      AXUIElementSetAttributeValue(target, kAXSizeAttribute as CFString, dimensions) == .success,
+      AXUIElementSetAttributeValue(target, kAXPositionAttribute as CFString, point) == .success
+    else { throw Failure("Cannot arrange temporary Electron window") }
+  }
+
   func launch() async throws -> [String: Any] {
     guard app == nil, AXIsProcessTrusted(),
       NSRunningApplication.runningApplications(withBundleIdentifier: identifier).isEmpty
     else { throw Failure("Requires Accessibility permission and no preexisting TextEdit session") }
     previous = NSWorkspace.shared.frontmostApplication
+    try arrangeDesktop()
     let config = NSWorkspace.OpenConfiguration()
     config.activates = false
     config.promptsUserIfNeeded = false

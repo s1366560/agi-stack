@@ -178,36 +178,49 @@ offloaded by compaction. Without a decision, history keeps its usual behavior.
 ### Ten live background tasks on hosted desktops
 
 The [CUA background desktop workflow](../.github/workflows/cua-background.yml)
-uses a signed-in macOS 15 (Arm64) or Windows Server 2025 (x64) runner with a
-graphical session. After installing the normal workspace dependencies, the
-same test can run in an idle disposable session with the required OS permissions.
+uses one commit for both macOS 15 (Arm64) and Windows Server 2025 (x64).
+Use a disposable graphical login with the required OS permissions. Close
+TextEdit before starting on macOS. The Windows tests require the classic
+Notepad with its Win32 Edit control.
 
 ```bash
-AGISTACK_CUA_BACKGROUND_LIVE=1 node --test tests/e2e/cua/background_live.mjs
+AGISTACK_CUA_BACKGROUND_LIVE=1 AGISTACK_CUA_REAL_EDITORS=1 node --test --test-force-exit tests/e2e/cua/background_live.mjs
 ```
 
 The test creates a private profile, signs and verifies the local package,
 launches `make dev-desktop CUA=1`, and installs CUA from the Plugins tab.
-Only the temporary AppKit or WinForms application receives a grant. System
-input stays blocked. The test downloads pinned llama.cpp and Qwen2.5-3B-Instruct
-Q4_K_M files (about 2.1 GB) and verifies their hashes before use. Inference
-runs on the runner CPU. No hosted model key is needed.
+It grants access only to the editor and revokes it during cleanup. System
+input stays blocked. A pinned llama.cpp build runs Qwen2.5-3B-Instruct
+Q4_K_M on the runner CPU. The test checks the downloads against SHA-256
+hashes and requires about 2.1 GB for the model.
 
-A new chat starts each round. The model reads an accessibility tree, chooses
-a structured action and supplies its arguments. A local adapter translates
-the action into a bounded `cua_run_code` call. The plugin captures a fresh
-window screenshot for coordinate mapping. The model reads the task and
-receipt from accessibility text. The task order, coordinates, text, function
-keys and receipts vary.
-The ten tasks cover single left, right and middle clicks, double-click,
-scroll, drag, explicit mouse movement and button down/up, a shortcut,
-key down/up, and Unicode text.
+Each round starts a new chat and a new synthetic line in a temporary file.
+The model reads the document through CUA accessibility observations. It
+chooses an editing operation and its arguments using a structured interface.
+For double-clicks the model identifies the word. A native observer provides
+word bounds, checked against the observed line and mapped to window-relative
+coordinates. The plugin captures a fresh window screenshot before input.
+The model receives text, without pixel data or the expected result. Only
+the bounded `cua_run_code` calls for the current round can receive approval.
 
-Each pass requires the native application to receive the expected gesture
-once and the model to read back the resulting random receipt. The test also
-checks the tool trace, held inputs, and samples the foreground window or
-application and system pointer every 25 ms. The JSON report under
-`target/cua-background/` contains only synthetic task data and checks.
-The workflow retains it for seven days, including partial results on failure.
-This covers the two runner images and the fixture toolkits. Other apps can
-ignore targeted messages or enforce additional restrictions.
+The tasks include appending digits, deleting, moving the caret, sending
+separate key down and up events, inserting digits, correcting the last
+character, selecting three different words and replacing a word. A fresh
+CUA read supplies the model's final transcription. The verifier checks
+that answer against independent native readback of the editor text and
+selection, the tool sequence, cursor overlay for mouse actions and release
+of held inputs. A monitor samples the foreground application or window and
+the system pointer every 25 ms. Results in `target/cua-background/` are
+retained for seven days, including partial results on failure.
+
+The optional native probe checks further gestures separately. Inactive
+TextEdit accepts double-click word selection but a single click, mouse
+down/up or drag may leave its selection unchanged. An event receipt only
+confirms dispatch. Other applications can also ignore targeted input.
+
+Omit `AGISTACK_CUA_REAL_EDITORS` to run the separate AppKit or WinForms
+fixture suite. It covers left, middle and right clicks, double-click,
+scroll, drag, mouse movement, button down/up, shortcuts, key down/up and
+Unicode text. Each fixture task requires one matching gesture and the model
+must return the new random receipt. Fixture results and native probes do
+not count toward live editor rounds.

@@ -1,5 +1,5 @@
-// Opt-in end-to-end acceptance. Only an isolated, synthetic native window is
-// authorized. The model sees only its accessibility tree via the packaged CUA.
+// Opt-in acceptance with synthetic data in an isolated native fixture or
+// installed editor. Only the test target is authorized in the fresh profile.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -16,6 +16,9 @@ import { startTransport } from './background_transport.mjs';
 import { api } from './live_desktop.mjs';
 import { fixture } from './probe.mjs';
 
+import { editorTasks, judgeEditor } from './real_editor.mjs';
+
+const real = process.env.AGISTACK_CUA_REAL_EDITORS === '1';
 const cua = '/api/v1/p/agistack.cua';
 const router = '/api/v1/p/agistack.llm-router';
 const sessions = '/api/v1/p/agistack.agent-runtime/sessions';
@@ -67,9 +70,15 @@ async function submit(page, id, round) {
     .locator('.composer-textarea')
     .fill(
       round.marker +
-        ' Use Computer Use to read the current Task in the authorized ' +
-        id +
-        ' window CUA Background. Perform it once with virtual input, check the result and reply only with the receipt.',
+        (round.prompt
+          ? ' In the authorized background editor ' +
+            id +
+            ' use virtual input once. ' +
+            round.prompt +
+            ' Read back and reply with the complete line.'
+          : ' Use Computer Use to read the current Task in the authorized ' +
+            id +
+            ' window CUA Background. Perform it once with virtual input, check the result and reply only with the receipt.'),
     );
   await ui.locator('.composer-send-btn').evaluate((button) => button.click());
   return waitUntil(
@@ -136,7 +145,8 @@ async function runTurn(page, sid, transport, round) {
       assert.ok(methods.lastIndexOf('getState') > methods.indexOf('screenshot'));
       assert.ok(dispatch.length > 0 && dispatch.every((d) => d.systemPointerMoved === false));
       const reply = data('assistant_message').at(-1).content[0].text;
-      assert.match(reply, /^OK-[a-f0-9]{8}$/);
+      if (round.prompt) assert.equal(reply, round.steps.at(-1).decision.receipt);
+      else assert.match(reply, /^OK-[a-f0-9]{8}$/);
       return { reply, methods, dispatch, approvalCount: approved.size };
     }
     await sleep(300);
@@ -147,14 +157,19 @@ async function runTurn(page, sid, transport, round) {
 async function runRound(page, probe, transport, task, row) {
   await sessionList(page).getByTestId('ws-new-session').click();
   await sleep(800);
-  const round = transport.start();
-  row.steps = round.steps;
-  writeFileSync(probe.file + '.task', JSON.stringify(task));
-  await waitUntil(() => probe.state().round === task.round, { label: 'fresh target state' });
-  const before = probe.state();
-  assert.equal(before.actions, 0);
+  let before;
+  if (real) before = await probe.prepare(task.seed);
+  else {
+    writeFileSync(probe.file + '.task', JSON.stringify(task));
+    await waitUntil(() => probe.state().round === task.round, { label: 'fresh target state' });
+    before = probe.state();
+    assert.equal(before.actions, 0);
+    assert.equal(before.pid, probe.child.pid);
+  }
   assert.equal(before.interference, false);
-  assert.equal(before.pid, probe.child.pid);
+  const round = real ? transport.start(task.prompt, before.words) : transport.start();
+  row.steps = round.steps;
+  row.before = before;
   const sid = await submit(page, probe.id, round);
   try {
     const trace = await runTurn(page, sid, transport, round);
@@ -162,12 +177,22 @@ async function runRound(page, probe, transport, task, row) {
     const status = await api(page, cua + '/status?session_id=' + encodeURIComponent(sid));
     assert.ok(status.system_input_blocked && !status.input.system && !status.input.uncertain);
     await sleep(250);
-    const after = probe.state();
+    const after = real ? await probe.read() : probe.state();
+    row.after = after;
+    row.held = status.input.held;
     const actual = trace.methods.filter((method) => !reads.has(method));
-    judge(before, after, { kind: task.kind, actual, reply: trace.reply, held: status.input.held });
+    if (real) {
+      assert.deepEqual(
+        round.steps.map((s) => s.phase),
+        ['start', 'act', 'readback', 'verify'],
+      );
+      assert.equal(round.steps[1].decision.action, task.kind);
+      judgeEditor(task, before, after, { actual, held: row.held, ...trace });
+    } else judge(before, after, { kind: task.kind, actual, reply: trace.reply, held: status.input.held });
     row.passed = true;
   } finally {
-    Object.assign(row, { before, after: probe.state(), capabilities: round.caps });
+    row.capabilities = round.caps;
+    if (!row.after) row.after = real ? await probe.read() : probe.state();
     await api(page, cua + '/reset', { session_id: sid });
   }
 }
@@ -182,16 +207,29 @@ test(
     const root = mkdtempSync(join(realpathSync(tmpdir()), 'cua-bg-'));
     const output = resolve('target', 'cua-background');
     mkdirSync(output, { recursive: true });
-    const report = { platform: process.platform, model: 'Qwen2.5-3B-Instruct Q4_K_M', rounds: [] };
+    const application = real ? (process.platform === 'darwin' ? 'TextEdit' : 'Notepad') : 'Fixture';
+    const report = {
+      application,
+      platform: process.platform,
+      model: 'Qwen2.5-3B-Instruct Q4_K_M',
+      rounds: [],
+    };
     const save = () =>
-      writeFileSync(join(output, process.platform + '.json'), JSON.stringify(report, null, 2) + '\n');
+      writeFileSync(
+        join(output, process.platform + (real ? '-editors' : '') + '.json'),
+        JSON.stringify(report, null, 2) + '\n',
+      );
     save();
     try {
       const page = await startBackgroundDesktop(t, root);
       const endpoint = await startModel(t, root);
-      const probe = await nativeWindow(t, root, page);
+      const probe = real
+        ? await (
+            await import(process.platform === 'darwin' ? './real_mac.mjs' : './real_windows.mjs')
+          ).startEditor(t, root)
+        : await nativeWindow(t, root, page);
       const id = probe.id;
-      const transport = await startTransport(t, endpoint, id);
+      const transport = await startTransport(t, endpoint, id, real ? probe.title : undefined);
       const grants = await api(page, cua + '/access/decision', { id, decision: 'always_allow' });
       try {
         assert.deepEqual(
@@ -210,7 +248,7 @@ test(
           async () => (await selector.getAttribute('title'))?.includes(transport.config.model),
           { label: 'local model' },
         );
-        for (const task of generateTasks()) {
+        for (const task of real ? editorTasks() : generateTasks()) {
           const start = Date.now();
           const row = { task, passed: false };
           report.rounds.push(row);
@@ -219,16 +257,37 @@ test(
           } finally {
             row.durationMs = Date.now() - start;
             save();
-            t.diagnostic(
-              'Round ' +
-                task.round +
-                ' ' +
-                task.kind +
-                ' ' +
-                (row.passed ? 'PASS' : 'FAIL') +
-                ' ' +
-                JSON.stringify(row.after),
-            );
+            if (real)
+              t.diagnostic(
+                'Editor round ' +
+                  JSON.stringify({
+                    application,
+                    round: task.round,
+                    passed: row.passed,
+                    task: task.prompt,
+                    seed: task.seed,
+                    action: row.steps?.[1]?.decision,
+                    reply: row.reply,
+                    text: row.after?.text,
+                    selection: [row.after?.selectionStart, row.after?.selectionEnd],
+                    interference: row.after?.interference,
+                    overlay: row.dispatch?.find((d) => d.virtualCursor)?.overlayVisible,
+                    held: row.held,
+                    methods: row.methods,
+                    ms: row.durationMs,
+                  }),
+              );
+            else
+              t.diagnostic(
+                'Round ' +
+                  task.round +
+                  ' ' +
+                  task.kind +
+                  ' ' +
+                  (row.passed ? 'PASS' : 'FAIL') +
+                  ' ' +
+                  JSON.stringify(row.after),
+              );
           }
         }
         assert.equal(new Set(report.rounds.map((r) => r.reply)).size, 10);

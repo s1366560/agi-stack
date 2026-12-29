@@ -34,10 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: >-
-          ${{ fromJSON(contains(github.event.head_commit.message, '[windows-only]') && '["windows-2025"]' ||
-          contains(github.event.head_commit.message, '[macos-only]') && '["macos-15"]' ||
-          '["macos-15","windows-2025"]') }}
+        runner: [macos-15, windows-2025]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     defaults:
@@ -67,7 +64,7 @@ jobs:
       - run: rustup target add wasm32-unknown-unknown
       - run: pnpm install --frozen-lockfile
       - run: make cua-helper
-      - run: node --test apps/host/src/plugin_cli/project/build.test.mjs tests/e2e/cua/background_actions.test.mjs tests/e2e/cua/background_desktop.test.mjs
+      - run: node --test apps/host/src/plugin_cli/project/build.test.mjs tests/e2e/cua/background_actions.test.mjs tests/e2e/cua/background_desktop.test.mjs tests/e2e/cua/real*.test.mjs
       - run: make plugin-test-host
         id: host
       - run: cargo test --locked -p agistack-workspace-policy --lib dev_workspace_fs::tests
@@ -80,12 +77,13 @@ jobs:
           export AGISTACK_CUA_TEST_HELPER="$PWD/target/debug/agistack-cua-helper"
           export AGISTACK_CUA_MCP_BIN="$PWD/target/debug/agistack-cua-mcp"
           node --test --test-name-pattern='macOS MCP and QuickJS' tests/e2e/cua/native.mjs
-      - name: Run ten live Desktop tasks under local Qwen inference
+      - name: Run ten live Desktop tasks on TextEdit or Notepad under local Qwen inference
         if: ${{ !cancelled() && steps.host.outcome == 'success' }}
         env:
           AGISTACK_CUA_BACKGROUND_LIVE: '1'
+          AGISTACK_CUA_REAL_EDITORS: '1'
         run: node --test --test-force-exit tests/e2e/cua/background_live.mjs
-      - name: Save synthetic receipts and input checks
+      - name: Save editor readbacks and input checks
         if: always() && steps.host.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
