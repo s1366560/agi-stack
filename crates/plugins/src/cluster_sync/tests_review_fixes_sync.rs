@@ -410,14 +410,44 @@ async fn i7_m2_m3_patch_validation_empty_indexes_sync_and_lease_preemption_abort
     );
     state.set_force_commit_error(None);
 
-    // [M2] Empty market_indexes (`[]`) synchronizes across replicas once desired_revision > 0!
-    // Clear custom indexes via cluster commit (or direct empty PG list) and verify Pod B drops `custom-idx`.
+    // [M2] & [M-R1-3] Empty market_indexes (`[]`) synchronizes across replicas once desired_revision > 0!
     pod_a.replace_indexes_cluster(vec![]).await.unwrap();
     pod_b.reconcile_from_cluster_once().await.unwrap();
     assert!(
         !pod_b.list_indexes().iter().any(|i| i.id == "custom-idx"),
         "replacing with empty indexes must remove custom-idx on Pod B when desired_revision > 0"
     );
+    let listed = pod_b.list_indexes_cluster().await.unwrap();
+    assert!(
+        !listed.iter().any(|i| i.id == "custom-idx"),
+        "list_indexes_cluster must not fall back to stale local custom indexes when desired_revision > 0"
+    );
+
+    // [M-R1-4] Transient `renew_task_lease` Err retries on next tick instead of falsely aborting!
+    let pkg_transient = build_signed_declarative_agipkg(
+        tmp.path(),
+        "test.transient",
+        "1.0.0",
+        "<html>transient</html>",
+        &key_path,
+    );
+    let t_tr = pod_a
+        .enqueue_install_cluster(
+            install_req(pkg_transient.display().to_string()),
+            ClusterInstallOptions::default(),
+        )
+        .await
+        .unwrap();
+    blobs.set_put_delay_ms(140);
+    state.set_force_renew_error_once(true);
+    assert!(pod_a.run_cluster_task_once().await.unwrap());
+    let tr_after = state.get_task(&t_tr.id).await.unwrap().unwrap();
+    assert_eq!(
+        tr_after.status,
+        ClusterTaskStatus::Succeeded,
+        "transient lease renewal error must not abort a healthy cluster task"
+    );
+    assert!(pod_a.manifest_for("test.transient").is_some());
 
     // [M3] Lease preemption (`renew_task_lease` -> Ok(false)) aborts execution promptly without committing!
     let pkg_slow = build_signed_declarative_agipkg(
@@ -447,4 +477,31 @@ async fn i7_m2_m3_patch_validation_empty_indexes_sync_and_lease_preemption_abort
     let task_after = state.get_task(&t_slow.id).await.unwrap().unwrap();
     assert_eq!(task_after.status, ClusterTaskStatus::Running);
     assert!(pod_a.manifest_for("test.slow").is_none());
+
+    // [M-R1-1] Bootstrapping replica (`!boot_synced`) MUST report TimedOut (503 PLUGIN_SYNCING),
+    // never false Converged (-> 404)!
+    let boot_state = MockStateStore::new("proj-test", "cloud");
+    let boot_pod = make_cluster_manager(
+        &tmp.path().join("pod-boot-catchup"),
+        "pod-boot-catchup",
+        boot_state,
+        Arc::new(MockBlobStore::default()),
+        MockSyncBroker::new(),
+        Arc::new(InMemKvAndSecrets::default()),
+    );
+    *boot_pod
+        .cluster_runtime()
+        .unwrap()
+        .boot_default_plugins
+        .write()
+        .unwrap() = vec!["test.boot".into()];
+    let boot_outcome = boot_pod
+        .catch_up_for_data_plane(Duration::from_millis(120))
+        .await
+        .unwrap();
+    assert_eq!(
+        boot_outcome,
+        CatchUpOutcome::TimedOut,
+        "bootstrapping replica must return TimedOut (503 PLUGIN_SYNCING), not false Converged"
+    );
 }

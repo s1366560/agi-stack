@@ -423,16 +423,22 @@ impl PluginManager {
             .map(|f| f.id)
             .collect();
         for active_id in active_ids {
+            let row = snap.rows.iter().find(|r| r.row_id == active_id);
+            let backing_pkg = self
+                .instance_package(&active_id)
+                .or_else(|| row.map(|r| r.plugin_id.clone()))
+                .unwrap_or_else(|| active_id.clone());
             let is_native = self
                 .native_factories
                 .read()
                 .ok()
-                .is_some_and(|f| f.contains_key(&active_id));
-            let row = snap.rows.iter().find(|r| r.row_id == active_id);
+                .is_some_and(|f| f.contains_key(&backing_pkg))
+                && !desired_pkg_set.contains(backing_pkg.as_str());
             let should_be_enabled = match row {
                 Some(r) => r.enabled && (is_native || !external_disabled),
                 None if is_native => {
-                    next_patch.is_enabled(&active_id, self.is_default_enabled(&active_id))
+                    active_id == backing_pkg
+                        && next_patch.is_enabled(&active_id, self.is_default_enabled(&active_id))
                 }
                 None => desired_pkg_set.contains(active_id.as_str()),
             };

@@ -140,6 +140,10 @@ impl PluginManager {
                                     || readiness.phase == ClusterSyncPhase::Degraded
                                 {
                                     Ok(CatchUpOutcome::Degraded)
+                                } else if !readiness.boot_synced
+                                    || readiness.phase != ClusterSyncPhase::Synced
+                                {
+                                    Ok(CatchUpOutcome::TimedOut)
                                 } else {
                                     Ok(CatchUpOutcome::Converged)
                                 }
@@ -165,6 +169,9 @@ impl PluginManager {
                     let post = rt.readiness_snapshot();
                     if post.degraded || post.phase == ClusterSyncPhase::Degraded {
                         return Ok(CatchUpOutcome::Degraded);
+                    }
+                    if !post.boot_synced || post.phase != ClusterSyncPhase::Synced {
+                        return Ok(CatchUpOutcome::TimedOut);
                     }
                     if post.applied_revision >= target_rev {
                         return Ok(CatchUpOutcome::Converged);

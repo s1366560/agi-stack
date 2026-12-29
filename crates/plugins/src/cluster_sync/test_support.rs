@@ -23,7 +23,9 @@ struct MockStateInner {
     now_ms: i64,
     next_log_seq: i64,
     force_renew_false: bool,
+    force_renew_error_once: bool,
     force_commit_error: Option<String>,
+    force_commit_conflict_once: bool,
 }
 
 pub(super) struct MockStateStore {
@@ -60,7 +62,9 @@ impl MockStateStore {
                 now_ms: 10_000,
                 next_log_seq: 1,
                 force_renew_false: false,
+                force_renew_error_once: false,
                 force_commit_error: None,
+                force_commit_conflict_once: false,
             }),
         })
     }
@@ -81,8 +85,16 @@ impl MockStateStore {
         self.inner.lock().unwrap().force_renew_false = val;
     }
 
+    pub(super) fn set_force_renew_error_once(&self, val: bool) {
+        self.inner.lock().unwrap().force_renew_error_once = val;
+    }
+
     pub(super) fn set_force_commit_error(&self, err: Option<String>) {
         self.inner.lock().unwrap().force_commit_error = err;
+    }
+
+    pub(super) fn set_force_commit_conflict_once(&self, val: bool) {
+        self.inner.lock().unwrap().force_commit_conflict_once = val;
     }
 
     pub(super) fn set_row_enabled(
@@ -208,6 +220,12 @@ impl PluginClusterStateStore for MockStateStore {
         let mut g = self.inner.lock().unwrap();
         if let Some(err) = g.force_commit_error.clone() {
             return Err(err);
+        }
+        if g.force_commit_conflict_once {
+            g.force_commit_conflict_once = false;
+            return Ok(ClusterCommitOutcome::RevisionConflict {
+                current_revision: g.head.desired_revision + 1,
+            });
         }
         if g.head.desired_revision != m.expected_desired_revision {
             return Ok(ClusterCommitOutcome::RevisionConflict {
@@ -428,6 +446,10 @@ impl PluginClusterStateStore for MockStateStore {
         lease_ttl_ms: i64,
     ) -> Result<bool, String> {
         let mut g = self.inner.lock().unwrap();
+        if g.force_renew_error_once {
+            g.force_renew_error_once = false;
+            return Err("transient pg timeout".into());
+        }
         if g.force_renew_false {
             return Ok(false);
         }

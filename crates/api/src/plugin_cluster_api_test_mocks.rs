@@ -580,3 +580,102 @@ pub(super) fn setup_identity_and_superadmin(
     };
     (identity, jwt_secret, sa_token, principal)
 }
+
+/// Native plugin whose HTTP `GET /open` and WS `/open` routes start as `RouteAuthMode::Public`
+/// (`permission: None`) in v1 and tighten to `RouteAuthMode::Required` (`permission: None`) in v2.
+struct PublicToRequiredPlugin {
+    require_auth_now: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PublicToRequiredPlugin {
+    fn build_manifest(require_auth_now: bool) -> PluginManifestV2 {
+        let auth = if require_auth_now {
+            RouteAuthMode::Required
+        } else {
+            RouteAuthMode::Public
+        };
+        let mut m = PluginManifestV2::new(
+            "pub.upgrade",
+            "Pub Upgrade",
+            if require_auth_now { "2.0.0" } else { "1.0.0" },
+            PluginRuntimeKind::NativeModule,
+        );
+        m.permissions.required = vec!["route:register:/open".into()];
+        m.permissions.optional = vec!["event:publish:pub.opt".into()];
+        m.routes.push(PluginRouteSpec {
+            response_mode: RouteResponseMode::Unary,
+            method: "GET".into(),
+            path: "/open".into(),
+            auth,
+            permission: None,
+            description: "Route upgrading from Public to Required".into(),
+            request_schema: None,
+            response_schema: None,
+        });
+        m.routes.push(PluginRouteSpec {
+            response_mode: RouteResponseMode::DuplexWs,
+            method: "WS".into(),
+            path: "/open".into(),
+            auth,
+            permission: None,
+            description: "WS route upgrading from Public to Required".into(),
+            request_schema: None,
+            response_schema: None,
+        });
+        m
+    }
+}
+
+#[async_trait]
+impl ZeroPrivilegePlugin for PublicToRequiredPlugin {
+    fn manifest(&self) -> PluginManifestV2 {
+        Self::build_manifest(self.require_auth_now.load(Ordering::SeqCst))
+    }
+
+    async fn activate(&self, api: &ScopedHostApi) -> RuntimeResult<()> {
+        let require_now = self.require_auth_now.load(Ordering::SeqCst);
+        let auth = if require_now {
+            RouteAuthMode::Required
+        } else {
+            RouteAuthMode::Public
+        };
+        api.routes_register(
+            "GET",
+            "/open",
+            route_handler(move |_req| async move {
+                PluginHttpResponse::ok_json(&json!({ "ok": true, "v2": require_now }))
+            }),
+        )?;
+        api.ws_register(
+            "/open",
+            auth,
+            None,
+            Arc::new(|mut session| {
+                Box::pin(async move {
+                    let _ = session
+                        .sink
+                        .send_frame(WsFrame::Text("ws-open-ok".into()))
+                        .await;
+                    let _ = session.sink.close().await;
+                })
+            }),
+        )?;
+        Ok(())
+    }
+}
+
+pub(super) struct PublicToRequiredFactory {
+    pub(super) require_auth_now: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PluginFactory for PublicToRequiredFactory {
+    fn manifest(&self) -> PluginManifestV2 {
+        PublicToRequiredPlugin::build_manifest(self.require_auth_now.load(Ordering::SeqCst))
+    }
+
+    fn build(&self) -> Arc<dyn ZeroPrivilegePlugin> {
+        Arc::new(PublicToRequiredPlugin {
+            require_auth_now: Arc::clone(&self.require_auth_now),
+        })
+    }
+}

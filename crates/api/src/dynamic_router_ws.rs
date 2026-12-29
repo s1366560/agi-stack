@@ -21,7 +21,10 @@ use axum::Json;
 use futures::{SinkExt, StreamExt};
 use serde_json::json;
 
-use crate::dynamic_router::{check_route_permission, sanitize_query_params, stale_activation};
+use crate::dynamic_router::{
+    check_post_catchup_auth_mode, check_route_permission,
+    revalidate_post_catchup_membership_and_governance, sanitize_query_params, stale_activation,
+};
 use crate::state::{ApiState, ResolvedPrincipal, ShutdownSignal, WsAuthSessionOutcome};
 
 const PLUGIN_WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -442,7 +445,7 @@ pub async fn dispatch_plugin_ws(
     }
 
     if let Some(mut matched) = matched_scoped_ws {
-        let resolved = match pre_resolved {
+        let mut resolved = match pre_resolved {
             Some(r) => r,
             None => {
                 match auth_and_govern_ws(&state, &headers, &query, matched.info.auth, &full_path)
@@ -481,11 +484,17 @@ pub async fn dispatch_plugin_ws(
             })
             .await;
         let mut stale = stale_activation(&state, &plugin_id, &resolved.principal, &headers, &query);
-        // [I6] Post-auth stale generation catch-up in cluster mode.
+        // [I6][R1-C1] Post-auth stale generation catch-up in cluster mode.
         if stale && state.plugin_manager.is_cluster_mode() {
             drop(binding);
             match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
                 agistack_plugins::CatchUpOutcome::Converged => {
+                    if let Err(resp) =
+                        revalidate_post_catchup_membership_and_governance(&state, &mut resolved)
+                            .await
+                    {
+                        return resp;
+                    }
                     let Ok(next_binding) = state
                         .kernel
                         .events()
@@ -498,6 +507,15 @@ pub async fn dispatch_plugin_ws(
                         .run(async { state.kernel.ws_routes().match_ws(&plugin_id, &relative) })
                         .await;
                     if let Some(next_matched) = refreshed {
+                        if let Err(resp) = check_post_catchup_auth_mode(
+                            &state,
+                            &resolved.principal,
+                            next_matched.info.auth,
+                            &headers,
+                            query.get("ticket").map(String::as_str),
+                        ) {
+                            return resp;
+                        }
                         if let Err(resp) = check_route_permission(
                             &state,
                             &resolved.principal,
@@ -573,7 +591,7 @@ pub async fn dispatch_plugin_ws(
             .into_response();
     };
 
-    let resolved = match pre_resolved {
+    let mut resolved = match pre_resolved {
         Some(r) => r,
         None => {
             match auth_and_govern_ws(&state, &headers, &query, matched.auth, &full_path).await {
@@ -591,11 +609,10 @@ pub async fn dispatch_plugin_ws(
         return resp;
     }
 
-    let principal = resolved.principal;
     let Ok(mut binding) = state
         .kernel
         .events()
-        .bind_execution(&ScopePath::Global, &principal)
+        .bind_execution(&ScopePath::Global, &resolved.principal)
     else {
         return StatusCode::FORBIDDEN.into_response();
     };
@@ -607,23 +624,37 @@ pub async fn dispatch_plugin_ws(
                 && current.auth == matched.auth
                 && current.permission == matched.permission
         });
-    let mut stale = stale_activation(&state, &plugin_id, &principal, &headers, &query);
+    let mut stale = stale_activation(&state, &plugin_id, &resolved.principal, &headers, &query);
     if stale && state.plugin_manager.is_cluster_mode() {
         drop(binding);
         match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
             agistack_plugins::CatchUpOutcome::Converged => {
+                if let Err(resp) =
+                    revalidate_post_catchup_membership_and_governance(&state, &mut resolved).await
+                {
+                    return resp;
+                }
                 let Ok(next_binding) = state
                     .kernel
                     .events()
-                    .bind_execution(&ScopePath::Global, &principal)
+                    .bind_execution(&ScopePath::Global, &resolved.principal)
                 else {
                     return StatusCode::FORBIDDEN.into_response();
                 };
                 binding = next_binding;
                 if let Some(next_matched) = state.ws_registry.match_ws(&plugin_id, &relative) {
+                    if let Err(resp) = check_post_catchup_auth_mode(
+                        &state,
+                        &resolved.principal,
+                        next_matched.auth,
+                        &headers,
+                        query.get("ticket").map(String::as_str),
+                    ) {
+                        return resp;
+                    }
                     if let Err(resp) = check_route_permission(
                         &state,
-                        &principal,
+                        &resolved.principal,
                         next_matched.permission.as_ref(),
                         false,
                     ) {
@@ -631,7 +662,8 @@ pub async fn dispatch_plugin_ws(
                     }
                     matched = next_matched;
                     unchanged = true;
-                    stale = stale_activation(&state, &plugin_id, &principal, &headers, &query);
+                    stale =
+                        stale_activation(&state, &plugin_id, &resolved.principal, &headers, &query);
                 } else {
                     unchanged = false;
                 }
@@ -648,6 +680,7 @@ pub async fn dispatch_plugin_ws(
     if !unchanged || stale {
         return StatusCode::CONFLICT.into_response();
     }
+    let principal = resolved.principal;
     let handler = matched.handler;
     let params = matched.path_params;
     let metrics = Arc::clone(&state.metrics);

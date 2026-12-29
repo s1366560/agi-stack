@@ -237,17 +237,27 @@ impl PluginManager {
                     delete_rows.push(ch.row_id.clone());
                 }
                 PluginRowOp::Insert => {
-                    let pkg_id = ch
-                        .plugin_id
-                        .clone()
-                        .ok_or_else(|| "plugin_manager/invalid_instance_row".to_string())?;
-                    let manifest = self
-                        .manifest_for(&pkg_id)
-                        .ok_or_else(|| format!("plugin '{pkg_id}' not found"))?;
+                    let pkg_id = match ch.plugin_id.clone() {
+                        Some(id) => id,
+                        None => {
+                            self.restore_secret_snapshots(&vault_snapshots).await;
+                            return Err("plugin_manager/invalid_instance_row".into());
+                        }
+                    };
+                    let mut manifest = match self.manifest_for(&pkg_id) {
+                        Some(m) => m,
+                        None => {
+                            self.restore_secret_snapshots(&vault_snapshots).await;
+                            return Err(format!("plugin '{pkg_id}' not found"));
+                        }
+                    };
                     if !manifest.multi_instance {
                         self.restore_secret_snapshots(&vault_snapshots).await;
                         return Err("plugin_manager/invalid_instance_row".into());
                     }
+                    // [I2-A] Scope manifest.id to the new row_id so prepare_config never reads
+                    // the primary instance's live SettingsStore or validator (matches batch/plan.rs).
+                    manifest.id = ch.row_id.clone();
                     let src = if snap.packages.iter().any(|p| p.plugin_id == pkg_id) {
                         ClusterRowSource::Installed
                     } else {

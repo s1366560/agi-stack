@@ -11,6 +11,8 @@
 //! - [I6] Post-auth `ActivationResolution::Stale` triggering cluster catch-up (`200` / `503` / `409`).
 //! - `Idempotency-Key` header deduplication and `409` active-plugin task conflict.
 
+#[path = "plugin_cluster_api_auth_tests.rs"]
+mod auth_tests;
 #[path = "plugin_cluster_api_test_mocks.rs"]
 mod mocks;
 

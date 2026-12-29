@@ -102,7 +102,7 @@ impl PluginManager {
         // If `renew_task_lease` returns `Ok(false)` (lease preempted), signal `lease_lost_tx`
         // so execution aborts immediately instead of racing with the successor worker (M3).
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-        let (lease_lost_tx, mut lease_lost_rx) = oneshot::channel::<()>();
+        let (lease_lost_tx, lease_lost_rx) = oneshot::channel::<()>();
         let renew_state = Arc::clone(&rt.backend.state);
         let renew_task_id = task.task_id.clone();
         let renew_replica = rt.backend.replica_id.clone();
@@ -125,7 +125,14 @@ impl PluginManager {
                                 }
                                 break;
                             }
-                            Err(_) => break,
+                            Err(err) => {
+                                tracing::warn!(
+                                    task_id = %renew_task_id,
+                                    epoch = renew_epoch,
+                                    error = %err,
+                                    "transient error renewing cluster task lease; retrying on next tick"
+                                );
+                            }
                         }
                     }
                     _ = &mut stop_rx => break,
@@ -137,9 +144,15 @@ impl PluginManager {
             LeasePreempted,
             Finished(Result<(i64, serde_json::Value, String), String>),
         }
+        let wait_lease_lost = async move {
+            if lease_lost_rx.await.is_ok() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        };
         let outcome = tokio::select! {
             biased;
-            _ = &mut lease_lost_rx => TaskOutcome::LeasePreempted,
+            _ = wait_lease_lost => TaskOutcome::LeasePreempted,
             res = self.execute_claimed_cluster_task(&task, &rt) => TaskOutcome::Finished(res),
         };
         let _ = stop_tx.send(());

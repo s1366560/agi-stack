@@ -150,6 +150,67 @@ pub async fn dispatch_plugin_subpath(
     dispatch_plugin_route_inner(state, plugin_id, relative, method, headers, query, body).await
 }
 
+pub(crate) async fn revalidate_post_catchup_membership_and_governance(
+    state: &ApiState,
+    resolved: &mut ResolvedPrincipal,
+) -> Result<(), Response> {
+    if resolved.principal.auth_method == "none" {
+        return Ok(());
+    }
+    if !state
+        .has_current_membership_for_role(&resolved.principal, resolved.credential_role.as_deref())
+    {
+        return Err(StatusCode::UNAUTHORIZED.into_response());
+    }
+    if matches!(
+        resolved.principal.auth_method.as_str(),
+        "jwt" | "api_key" | "device_token"
+    ) {
+        if let Some(ref base_role) = resolved.credential_role {
+            resolved.principal.role = base_role.clone();
+        }
+        resolved.principal.permissions = state
+            .kernel
+            .permissions()
+            .effective_permissions_for_role(&resolved.principal.role);
+    }
+    if let Some(resp) = crate::governance::enforce_principal_governance(
+        state,
+        &mut resolved.principal,
+        resolved.session_id.as_deref(),
+    )
+    .await
+    {
+        return Err(resp);
+    }
+    Ok(())
+}
+
+pub(crate) fn check_post_catchup_auth_mode(
+    state: &ApiState,
+    principal: &agistack_runtime::PrincipalContext,
+    next_auth: RouteAuthMode,
+    headers: &HeaderMap,
+    q_ticket: Option<&str>,
+) -> Result<(), Response> {
+    if next_auth == RouteAuthMode::Required && principal.auth_method == "none" {
+        let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
+        let ipc_hdr = headers
+            .get("x-agistack-ipc-secret")
+            .and_then(|v| v.to_str().ok());
+        let api_key_hdr = headers.get("x-api-key").and_then(|v| v.to_str().ok());
+        let (method, reason) =
+            state.classify_auth_failure(auth_hdr, ipc_hdr, api_key_hdr, q_ticket);
+        state.metrics.record_auth_failure(method, reason);
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing or invalid credentials" })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
 pub(crate) fn check_route_permission(
     state: &ApiState,
     principal: &agistack_runtime::PrincipalContext,
@@ -291,7 +352,7 @@ async fn dispatch_plugin_route_inner(
             .into_response();
     };
 
-    let resolved = match pre_resolved {
+    let mut resolved = match pre_resolved {
         Some(r) => r,
         None => {
             match auth_and_govern_http(&state, &headers, matched.info.auth, &matched.info.full_path)
@@ -303,12 +364,12 @@ async fn dispatch_plugin_route_inner(
         }
     };
 
-    let principal = resolved.principal;
-    let credential_role = resolved.credential_role;
-
-    if let Err(resp) =
-        check_route_permission(&state, &principal, matched.info.permission.as_ref(), true)
-    {
+    if let Err(resp) = check_route_permission(
+        &state,
+        &resolved.principal,
+        matched.info.permission.as_ref(),
+        true,
+    ) {
         return resp;
     }
 
@@ -317,10 +378,10 @@ async fn dispatch_plugin_route_inner(
         &plugin_id,
         &method_str,
         &relative_path,
-    ) && !principal.is_platform_superadmin()
+    ) && !resolved.principal.is_platform_superadmin()
     {
         state.metrics.record_auth_failure(
-            crate::metrics::AuthMethodLabel::from_auth_method(&principal.auth_method),
+            crate::metrics::AuthMethodLabel::from_auth_method(&resolved.principal.auth_method),
             crate::metrics::AuthFailureReason::Forbidden,
         );
         return (
@@ -338,7 +399,7 @@ async fn dispatch_plugin_route_inner(
     let Ok(mut binding) = state
         .kernel
         .events()
-        .bind_execution(&ScopePath::Global, &principal)
+        .bind_execution(&ScopePath::Global, &resolved.principal)
     else {
         return StatusCode::FORBIDDEN.into_response();
     };
@@ -353,7 +414,9 @@ async fn dispatch_plugin_route_inner(
         }
     };
 
-    if !state.has_current_membership_for_role(&principal, credential_role.as_deref()) {
+    if !state
+        .has_current_membership_for_role(&resolved.principal, resolved.credential_role.as_deref())
+    {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let mut unchanged = binding
@@ -372,22 +435,28 @@ async fn dispatch_plugin_route_inner(
     let mut activation = resolve_activation(
         &state,
         &plugin_id,
-        &principal,
+        &resolved.principal,
         &headers,
         &query,
         matched.path_params.get("id").map(String::as_str),
         require_session,
     );
-    // [I6] Post-auth stale generation catch-up in cluster mode: drop the old binding first
-    // so unload/reload does not conflict and re-bind to the converged route generation.
+    // [I6][R1-C1] Post-auth stale generation catch-up in cluster mode: drop the old binding first
+    // so unload/reload does not conflict, re-verify membership/governance, re-bind, and re-verify
+    // the converged route's auth mode, permission, superadmin gate, and activation.
     if matches!(activation, ActivationResolution::Stale) && state.plugin_manager.is_cluster_mode() {
         drop(binding);
         match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
             agistack_plugins::CatchUpOutcome::Converged => {
+                if let Err(resp) =
+                    revalidate_post_catchup_membership_and_governance(&state, &mut resolved).await
+                {
+                    return resp;
+                }
                 let Ok(next_binding) = state
                     .kernel
                     .events()
-                    .bind_execution(&ScopePath::Global, &principal)
+                    .bind_execution(&ScopePath::Global, &resolved.principal)
                 else {
                     return StatusCode::FORBIDDEN.into_response();
                 };
@@ -401,20 +470,51 @@ async fn dispatch_plugin_route_inner(
                     })
                     .await;
                 if let Some(next_matched) = refreshed {
+                    if let Err(resp) = check_post_catchup_auth_mode(
+                        &state,
+                        &resolved.principal,
+                        next_matched.info.auth,
+                        &headers,
+                        None,
+                    ) {
+                        return resp;
+                    }
                     if let Err(resp) = check_route_permission(
                         &state,
-                        &principal,
+                        &resolved.principal,
                         next_matched.info.permission.as_ref(),
                         true,
                     ) {
                         return resp;
+                    }
+                    if crate::governance::requires_cloud_platform_superadmin(
+                        state.require_auth,
+                        &plugin_id,
+                        &method_str,
+                        &relative_path,
+                    ) && !resolved.principal.is_platform_superadmin()
+                    {
+                        state.metrics.record_auth_failure(
+                            crate::metrics::AuthMethodLabel::from_auth_method(
+                                &resolved.principal.auth_method,
+                            ),
+                            crate::metrics::AuthFailureReason::Forbidden,
+                        );
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({
+                                "error": "forbidden",
+                                "message": "global cloud-sandbox provider configuration requires platform superadmin"
+                            })),
+                        )
+                            .into_response();
                     }
                     let next_req_session = state.plugin_manager.session_ui(&plugin_id)
                         && headers.contains_key("x-agistack-ui-lease");
                     activation = resolve_activation(
                         &state,
                         &plugin_id,
-                        &principal,
+                        &resolved.principal,
                         &headers,
                         &query,
                         next_matched.path_params.get("id").map(String::as_str),
@@ -435,6 +535,7 @@ async fn dispatch_plugin_route_inner(
             }
         }
     }
+    let principal = resolved.principal;
     let session = match activation {
         ActivationResolution::Active(session) if unchanged => session,
         _ => return StatusCode::CONFLICT.into_response(),

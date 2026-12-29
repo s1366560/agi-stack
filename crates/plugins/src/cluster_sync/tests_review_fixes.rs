@@ -578,3 +578,197 @@ async fn i3_failed_bootstrap_marks_degraded_and_retry_recovers_to_synced() {
     assert_eq!(r_ok.phase, ClusterSyncPhase::Synced);
     assert_eq!(pod.manifest_for("test.boot").unwrap().version, "1.0.0");
 }
+
+#[tokio::test]
+async fn i2a_and_i2b_insert_redacted_isolation_and_post_vault_write_cas_and_batch_rollback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key_path = tmp.path().join("pub.key");
+    let _kid = agipkg::keygen(&key_path).unwrap();
+    let pub_b64 = std::fs::read_to_string(tmp.path().join("pub.pub")).unwrap();
+    let pkg = build_multi_instance_agipkg(tmp.path(), "test.multi", "1.0.0", &key_path);
+
+    let state = MockStateStore::new("proj-test", "cloud");
+    let blobs = Arc::new(MockBlobStore::default());
+    let broker = MockSyncBroker::new();
+    let shared_kv = Arc::new(InMemKvAndSecrets::default());
+    let pod_a = make_cluster_manager(
+        &tmp.path().join("pod-a"),
+        "pod-a",
+        state.clone(),
+        blobs.clone(),
+        broker.clone(),
+        shared_kv.clone(),
+    );
+    let pod_b = make_cluster_manager(
+        &tmp.path().join("pod-b"),
+        "pod-b",
+        state.clone(),
+        blobs,
+        broker,
+        shared_kv,
+    );
+
+    pod_a
+        .add_trusted_publisher_cluster(&pub_b64, None)
+        .await
+        .unwrap();
+    pod_a
+        .enqueue_install_cluster(
+            install_req(pkg.display().to_string()),
+            ClusterInstallOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(pod_a.run_cluster_task_once().await.unwrap());
+
+    // Configure primary instance `test.multi` with a live secret in SettingsStore + Vault.
+    let (_, rev0) = pod_a.list_plugins_versioned().await.unwrap();
+    pod_a
+        .update_plugin_config_at_revision(
+            "test.multi",
+            json!({"greeting": "primary", "api_token": "primary-top-secret"}),
+            Some(1),
+            Some(rev0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pod_a
+            .kernel()
+            .context()
+            .settings()
+            .get_raw("plugin:test.multi")
+            .unwrap()["api_token"],
+        "primary-top-secret"
+    );
+
+    // [I2-A] Insert a brand-new row with `api_token: "[REDACTED]"` while primary instance is active:
+    // MUST NOT copy `primary-top-secret` into the new row's `_row_<sha256>` Vault slot!
+    let (_, rev1) = pod_a.list_plugins_versioned().await.unwrap();
+    pod_a
+        .apply_profile_patch_at_revision(
+            vec![PluginRowChange {
+                op: PluginRowOp::Insert,
+                row_id: "test.multi-fresh".into(),
+                plugin_id: Some("test.multi".into()),
+                enabled: Some(true),
+                config: Some(json!({"greeting": "fresh", "api_token": "[REDACTED]"})),
+                ..Default::default()
+            }],
+            rev1,
+        )
+        .await
+        .unwrap();
+    pod_b.reconcile_from_cluster_once().await.unwrap();
+    let fresh_live = pod_b
+        .kernel()
+        .context()
+        .settings()
+        .get_raw("plugin:test.multi-fresh")
+        .unwrap();
+    assert_ne!(
+        fresh_live.get("api_token").and_then(|v| v.as_str()),
+        Some("primary-top-secret"),
+        "new row Insert with [REDACTED] must never inherit primary instance's secret"
+    );
+
+    // Seed an explicit secret on `test.multi-fresh` for I2-B rollback assertions.
+    let (_, rev2) = pod_a.list_plugins_versioned().await.unwrap();
+    pod_a
+        .update_plugin_config_at_revision(
+            "test.multi-fresh",
+            json!({"greeting": "fresh", "api_token": "orig-row-secret"}),
+            Some(1),
+            Some(rev2),
+        )
+        .await
+        .unwrap();
+
+    // [I2-B (1)] Mid-batch error on change #2 (`plugin_id: None` AND missing package) AFTER
+    // change #1 wrote to Vault MUST restore change #1's prior Vault secret!
+    let (_, rev3) = pod_a.list_plugins_versioned().await.unwrap();
+    for bad_second in [
+        PluginRowChange {
+            op: PluginRowOp::Insert,
+            row_id: "test.multi-bad-none".into(),
+            plugin_id: None,
+            ..Default::default()
+        },
+        PluginRowChange {
+            op: PluginRowOp::Insert,
+            row_id: "test.multi-bad-missing".into(),
+            plugin_id: Some("no.such.plugin".into()),
+            ..Default::default()
+        },
+    ] {
+        let err = pod_a
+            .apply_profile_patch_at_revision(
+                vec![
+                    PluginRowChange {
+                        op: PluginRowOp::Patch,
+                        row_id: "test.multi-fresh".into(),
+                        config: Some(json!({"greeting": "mut", "api_token": "leaked-batch-sec"})),
+                        ..Default::default()
+                    },
+                    bad_second,
+                ],
+                rev3,
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.is_empty());
+        let mut hydrated = json!({"greeting": "fresh"});
+        let m = pod_a.manifest_for("test.multi-fresh").unwrap();
+        pod_a
+            .hydrate_config_secrets("test.multi-fresh", &m, &mut hydrated)
+            .await;
+        assert_eq!(
+            hydrated["api_token"], "orig-row-secret",
+            "mid-batch error must restore earlier row's Vault secret"
+        );
+    }
+
+    // [I2-B (2)] Real post-Vault-write PG CAS `RevisionConflict` (snapshot revision matches
+    // pre-check, Vault writes happen, then concurrent writer wins PG CAS) MUST restore Vault!
+    state.set_force_commit_conflict_once(true);
+    let cas_err = pod_a
+        .update_plugin_config_at_revision(
+            "test.multi-fresh",
+            json!({"greeting": "raced", "api_token": "raced-corrupted-secret"}),
+            Some(2),
+            Some(rev3),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(cas_err, ERR_REVISION_CONFLICT);
+    let mut after_cas = json!({"greeting": "fresh"});
+    let m = pod_a.manifest_for("test.multi-fresh").unwrap();
+    pod_a
+        .hydrate_config_secrets("test.multi-fresh", &m, &mut after_cas)
+        .await;
+    assert_eq!(
+        after_cas["api_token"], "orig-row-secret",
+        "post-Vault-write PG RevisionConflict must roll back Vault secret cleanly"
+    );
+
+    // Also verify post-Vault-write PG `RevisionConflict` on `apply_profile_patch_at_revision`.
+    state.set_force_commit_conflict_once(true);
+    let batch_cas_err = pod_a
+        .apply_profile_patch_at_revision(
+            vec![PluginRowChange {
+                op: PluginRowOp::Patch,
+                row_id: "test.multi-fresh".into(),
+                config: Some(json!({"greeting": "raced2", "api_token": "raced-batch-secret"})),
+                ..Default::default()
+            }],
+            rev3,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(batch_cas_err, ERR_REVISION_CONFLICT);
+    let mut after_batch_cas = json!({"greeting": "fresh"});
+    pod_a
+        .hydrate_config_secrets("test.multi-fresh", &m, &mut after_batch_cas)
+        .await;
+    assert_eq!(after_batch_cas["api_token"], "orig-row-secret");
+}

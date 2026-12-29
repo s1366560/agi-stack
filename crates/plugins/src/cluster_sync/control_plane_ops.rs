@@ -165,7 +165,7 @@ impl PluginManager {
             return Ok(self.list_indexes());
         }
         let snap = self.cluster_load_snapshot().await?;
-        if snap.market_indexes.is_empty() {
+        if snap.market_indexes.is_empty() && snap.head.desired_revision == 0 {
             return Ok(self.list_indexes());
         }
         Ok(snap
