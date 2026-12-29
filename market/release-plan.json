@@ -2,9 +2,9 @@
   "schema_version": 1,
   "mode": "plan",
   "status": "READY",
-  "plan_id": "plan-3cc13744d473",
-  "plan_sha256": "3cc13744d473032f1e6dbac5378f9aaab2d0c3f32f92ee9fb91cc82f11b442f3",
-  "base_source_sha": "7d712055c2e31418ec7399c2d2a5d121363e55c0",
+  "plan_id": "plan-fa8bd69c43f3",
+  "plan_sha256": "fa8bd69c43f3b0e86c11a0918cbb88cccd3a3907843a6b5bd3fddb88eb323811",
+  "base_source_sha": "d930db944cd546ed22a25d40043a459e32c9a553",
   "consumed_changesets": [
     {
       "file": ".changesets/20261229-ux-consolidation-post-pr350.json",
@@ -300,8 +300,8 @@
       "to_version": "0.5.0",
       "bump_source": "changeset",
       "prerelease": false,
-      "input_digest": "95325031dd9b2a6ccdac22930187043759a3269a29f990f6dfe140322574155e",
-      "content_digest": "18c6b4e528eddb12a9111366427d41d91518dbfd110690d082c7e73737086877",
+      "input_digest": "b71b00b96c98d04d8c179c2d7dd5aaa8c16d7dcb9a17d3f38113b36d6f2f884e",
+      "content_digest": "6ba4e51b7753c6d49b9dde5e1f862a5d38176ddfd2b5edd78ecbbaad152d2925",
       "expected_checksums_sha256": null,
       "missing_variants": [
         "linux-x86_64",
