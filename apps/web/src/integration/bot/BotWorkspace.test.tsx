@@ -10,7 +10,6 @@ import { localeRuntime } from '../../i18n/localeRuntime';
 import { draftBot } from '@agistack/bot-ui/testing';
 import { task, message } from '@agistack/bot-ui/testing';
 import BotWorkspace from '@agistack/bot-ui';
-import { BotHeaderAction } from '@agistack/bot-ui/header';
 
 function render(element: ReactElement) {
   const owner = crypto.randomUUID();
@@ -161,14 +160,6 @@ describe('Isolated Bot workspace', () => {
       model:'',workspace:'',tools:[],targets:[],allow_network:false,approval_mode:'ask_before_action'}));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
-  it('opens scoped status and exposes unread and approval counts', async () => {
-    const { sdk } = setup({});
-    const open = vi.fn();
-    render(<BotHeaderAction sdk={sdk} open={open} />);
-    fireEvent.click(await screen.findByLabelText(/1 unread · 3 pending approvals/));
-    expect(open).toHaveBeenCalledOnce();
-  });
-
   it('keeps drafts per conversation and reuses the nonce after a lost acknowledgement', async () => {
     const { sdk, sent, fetch } = setup({
       bots: [bot, { ...draftBot(), name: 'Research', id: 'research' }],

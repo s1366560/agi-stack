@@ -42,6 +42,7 @@ export const cloudPanels = {
     async verify(root, next) {
       const section = root.locator('section.card').filter({hasText:'MCP Servers'});
       const transport = section.getByLabel('MCP transport');
+      if (!await transport.isVisible()) await section.getByRole('button',{name:'Add connection'}).click();
       await transport.waitFor();
       assert.deepEqual(await transport.evaluate(el=>Array.from(el.options,o=>o.value).sort()), ['http','ws']);
       const badge = section.locator('.count-badge');

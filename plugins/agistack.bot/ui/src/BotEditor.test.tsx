@@ -106,6 +106,7 @@ describe('Bot settings', () => {
   it('preserves a concurrent model change when merging edits to reasoning only', async () => {
     const { saved } = open(409, {provider:'server', model:'new-model'});
     click('Model & context');
+    expect(screen.getByText(/this Bot only.*system default/i)).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('Reasoning effort'), {target:{value:'high'}});
     click('Save');
     fireEvent.click(await screen.findByText('Review my changes on latest'));

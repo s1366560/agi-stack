@@ -2,15 +2,14 @@ import type { SessionUiSlotSpec as SessionUiSlotPayload } from '@/generated/Sess
 import type { SessionPluginView as ProposedSessionPlugin } from '@/generated/SessionPluginView';
 import type { PluginRecommendation } from '@/generated/PluginRecommendation';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { createStore, useStore, type StoreApi } from 'zustand';
+import { createStore, type StoreApi } from 'zustand';
 
 import type { EventStreamFrameDto } from '@/generated/EventStreamFrameDto';
 import { hostApiClient, subscribeHostEvents } from '@/services/hostApiClient';
 import type { SlotRegistry } from '@/slots/SlotRegistry';
 import type { NotificationStore } from './notifications/store';
-import { usePluginTasks } from './notifications/pluginTasks';
-import { useRecommendationGrant } from './notifications/recommendationGrant';
-import { localeRuntime, useI18n } from '@/i18n/localeRuntime';
+import { RecommendationActions, type RecommendationAccess } from './notifications/RecommendationActions';
+import { localeRuntime } from '@/i18n/localeRuntime';
 
 export const SESSION_DYNAMIC_PLUGIN_TOPICS = [
   'host.session_plugin.proposed',
@@ -22,67 +21,7 @@ export const SESSION_DYNAMIC_PLUGIN_TOPICS = [
 
 type Registration = { sessionId: string | null; dispose: () => void };
 type MountedRegistration = Registration & { rev: string; slot: string; entryId: string };
-type RecommendationRegistration = Registration & { pending: StoreApi<boolean> };
-
-// Only the mounted composer is inside PanelFeedback. The registration outlives
-// it when switching conversations, so keep its submission lock on the entry.
-function RecommendationActions({ rec, pending, permission, current, dismiss, refresh, reportUnconfirmed }: {
-  rec: PluginRecommendation;
-  pending: StoreApi<boolean>;
-  permission: StoreApi<boolean>;
-  current: () => boolean;
-  dismiss: () => void;
-  refresh: () => Promise<void>;
-  reportUnconfirmed: () => void;
-}) {
-  const tasks = usePluginTasks();
-  const { t } = useI18n();
-  const busy = useStore(pending);
-  const grant = useRecommendationGrant(rec, permission, current, busy);
-  const confirm = async () => {
-    if (pending.getState() || !current() || grant.checking) return;
-    pending.setState(true);
-    try {
-      if (rec.action === 'install') {
-        if (!rec.source?.trim()) return;
-        const task = await hostApiClient.installPlugin({
-          spec: rec.source, allow_incompatible: false, accept_risk: false, risk_reason: null,
-          ...grant.choice(),
-        });
-        // The host owns an accepted task even if its original card is gone.
-        tasks?.submitted([task]);
-      } else if (rec.action === 'enable') {
-        const result = await hostApiClient.togglePlugin(rec.plugin_id, { enabled: true });
-        tasks?.toggled(result);
-      }
-    } catch {
-      if (rec.action === 'install' && tasks) tasks.reportSubmissionFailure();
-      else if (current()) reportUnconfirmed();
-      // A lost response does not establish that the write failed. Leave only
-      // the verification action, never a second submit for the same request.
-      dismiss();
-      return;
-    } finally {
-      pending.setState(false);
-    }
-    if (!current()) return;
-    dismiss();
-    await refresh();
-  };
-  return (
-    <div className="approval-card-actions">
-      {grant.control}
-      <button type="button" className="btn primary sm" disabled={busy || grant.checking}
-        data-testid="plugin-recommend-confirm-btn" onClick={() => void confirm()}>
-        {t(rec.action === 'install' ? 'plugin.action.install' : 'plugin.enable')}
-      </button>
-      <button type="button" className="btn ghost sm" disabled={busy}
-        data-testid="plugin-recommend-dismiss-btn" onClick={dismiss}>
-        {t('common.dismiss')}
-      </button>
-    </div>
-  );
-}
+type RecommendationRegistration = Registration & { pending: StoreApi<boolean>; ticket:StoreApi<string|null> };
 
 // Bare fragments have no color scheme, so Chromium paints an opaque white
 // canvas in dark workspaces. Complete documents control their own appearance.
@@ -107,11 +46,14 @@ export function useSessionDynamicPlugins(
   restoreTenantId?: string,
   notices?: NotificationStore,
   canReviewNotifications = false,
+  manage = false, profile?:string,
 ): (frame: EventStreamFrameDto) => void {
   // Permission changes must reach an existing action card without disposing
   // unrelated approvals or losing its submission lock.
-  const [permission] = useState(() => createStore<boolean>(() => canReviewNotifications));
-  useLayoutEffect(() => permission.setState(canReviewNotifications), [permission, canReviewNotifications]);
+  const [permission] = useState(() => createStore<RecommendationAccess>(() => ({manage,grants:canReviewNotifications,profile})));
+  useLayoutEffect(() => {
+    permission.setState({manage,grants:canReviewNotifications,profile},true);
+  }, [permission, canReviewNotifications, manage, profile]);
   const activeSessionRef = useRef<string | null>(activeSessionId);
   activeSessionRef.current = activeSessionId;
   const frameHandlerRef = useRef<((frame: EventStreamFrameDto) => void) | null>(null);
@@ -300,6 +242,7 @@ export function useSessionDynamicPlugins(
           if (!rec.recommendation_id || !rec.plugin_id || !['install', 'enable'].includes(rec.action)
             || (rec.action === 'install' && (typeof rec.source !== 'string' || !rec.source.trim()))) return;
           const previous = recDisposers.get(rec.recommendation_id);
+          const ticket = createStore<string|null>(()=>null);
           const pending = previous?.pending ?? createStore<boolean>(() => false);
           previous?.dispose();
           const current = () => recDisposers.get(rec.recommendation_id)?.dispose === dispose;
@@ -327,7 +270,7 @@ export function useSessionDynamicPlugins(
                       <span>{rec.plugin_id}</span>
                     </div>
                     <p className="approval-card-body">{rec.reason}</p>
-                    <RecommendationActions rec={rec} pending={pending} current={current} permission={permission}
+                    <RecommendationActions rec={rec} ticket={ticket} pending={pending} current={current} permission={permission}
                       dismiss={dismiss} refresh={refresh} reportUnconfirmed={reportUnconfirmed} />
                   </div>
                   {next ? next(props) : children}
@@ -335,7 +278,7 @@ export function useSessionDynamicPlugins(
               );
             },
           });
-          recDisposers.set(rec.recommendation_id, { sessionId: rec.session_id, dispose, pending });
+          recDisposers.set(rec.recommendation_id, { sessionId: rec.session_id, dispose, pending, ticket });
         }
     };
 

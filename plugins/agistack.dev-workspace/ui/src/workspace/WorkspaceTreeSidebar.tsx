@@ -1,5 +1,5 @@
 import { useWorkspacePorts, type SessionNavigation } from '../ports';
-import React, { Suspense, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useMemo, useState } from 'react';
 import {
   ChevronRight,
   Folder,
@@ -26,10 +26,9 @@ import {
 } from './workspaceUtils';
 import type { HostViewContext } from '@agistack/plugin-ui-sdk';
 import { useI18n } from '@agistack/plugin-ui-sdk';
-import { sessionNames } from '@agistack/plugin-ui-sdk/session-names';
+import { SessionRow, useSessionList } from '@agistack/plugin-ui-sdk/session-names';
 import { useWorkspaceStore } from '../activeWorkspace';
 
-import type { SessionSearchHitDto } from '@agistack/plugin-contracts/generated/SessionSearchHitDto';
 import type { SessionSummaryDto } from '@agistack/plugin-contracts/generated/SessionSummaryDto';
 import type { SwitchWorkspaceResponse } from '@agistack/dev-workspace-contracts/generated/SwitchWorkspaceResponse';
 import type { WorkspaceFolderDto } from '@agistack/dev-workspace-contracts/generated/WorkspaceFolderDto';
@@ -57,11 +56,9 @@ export function WorkspaceTreeSidebar({
   const health = useWorkspaceHealth();
   const copy = useFeedbackCopy();
   const [localError, setLocalError] = useState('');
-  const [searchError, setSearchError] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchHits, setSearchHits] = useState<SessionSearchHitDto[]>([]);
+  const {query:searchQuery,setQuery:setSearchQuery,archived:showArchived,setArchived:setShowArchived,
+    visible,names:sessionName,hits,feedback} = useSessionList(agentRuntime,locale);
   const [groupMode, setGroupMode] = useState<'workspace' | 'flat'>('workspace');
-  const [showArchived, setShowArchived] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [collapsedFolderTrays, setCollapsedFolderTrays] = useState<Record<string, boolean>>({});
   const [expandedWatermarks, setExpandedWatermarks] = useState<Record<string, boolean>>({});
@@ -71,37 +68,12 @@ export function WorkspaceTreeSidebar({
   const { workspaceInfo, setWorkspaceInfo } = useWorkspaceStore(
     useShallow((s) => ({ workspaceInfo: s.workspaceInfo, setWorkspaceInfo: s.setWorkspaceInfo })),
   );
-  const { sessions, sessionSummaries, activeSessionId, search, SessionMenu } = agentRuntime;
+  const { sessions, sessionSummaries, activeSessionId, SessionMenu } = agentRuntime;
 
   const normalizedWs = useMemo(
     () => (workspaceInfo ? normalizeWorkspaceInfo(workspaceInfo) : null),
     [workspaceInfo],
   );
-
-  useEffect(() => {
-    setSearchError(false);
-    const q = searchQuery.trim();
-    if (!q) {
-      setSearchHits([]);
-      return;
-    }
-    let current = true;
-    setSearchHits([]);
-    const timer = setTimeout(() => {
-      void search(q)
-        .then(rows => { if (current) setSearchHits(rows); })
-        .catch(() => { if (current) setSearchError(true); });
-    }, 180);
-    return () => { current = false; clearTimeout(timer); };
-  }, [search, searchQuery]);
-
-  const hitBySession = useMemo(() => {
-    const map = new Map<string, SessionSearchHitDto>();
-    for (const hit of searchHits) {
-      if (!map.has(hit.session_id)) map.set(hit.session_id, hit);
-    }
-    return map;
-  }, [searchHits]);
 
   const matches = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -112,9 +84,8 @@ export function WorkspaceTreeSidebar({
   }, [normalizedWs, searchQuery]);
 
   const defaultWorkspaceRoot = defaultSessionWorkspaceRoot(normalizedWs);
-  const sessionName = useMemo(() => sessionNames(sessions,sessionSummaries,locale),[sessions,sessionSummaries,locale]);
   const normalizedSessions = useMemo<SessionSummaryDto[]>(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const matching = new Set(visible);
     const list: SessionSummaryDto[] = sessions.map((id) => {
       const existing = sessionSummaries[id];
       return (
@@ -135,19 +106,12 @@ export function WorkspaceTreeSidebar({
     return list
       .filter((s) => Boolean(s.archived) === showArchived)
       .filter((s) => {
-        if (!q) return true;
+        if (matching.has(s.session_id)) return true;
         const binding = s.workspace_binding;
         const root = binding
           ? normalizedWs?.workspaces.find(w => w.workspace_id === binding.workspace_id)?.primary_root
           : s.workspace_root ?? normalizedWs?.current_root;
-        if (root && matches.has(root)) return true;
-        return (
-          s.session_id.toLowerCase().includes(q) ||
-          sessionName(s.session_id).toLowerCase().includes(q) ||
-          (s.workspace_root ?? '').toLowerCase().includes(q) ||
-          s.workspace_binding?.folders.some(f => (f.path + ' ' + (f.branch ?? '')).toLowerCase().includes(q)) ||
-          hitBySession.has(s.session_id)
-        );
+        return !!root && matches.has(root);
       })
       .sort((a, b) => {
         if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
@@ -156,13 +120,12 @@ export function WorkspaceTreeSidebar({
   }, [
     sessions,
     sessionSummaries,
-    sessionName,
+    visible,
     defaultWorkspaceRoot,
     normalizedWs,
     matches,
     showArchived,
-    searchQuery,
-    hitBySession,
+
   ]);
 
   const workspaceGroups = useMemo(() => {
@@ -268,30 +231,16 @@ export function WorkspaceTreeSidebar({
     s: SessionSummaryDto,
     showWorkspaceBadge: boolean,
   ): React.JSX.Element => {
-    const isActive = s.session_id === activeSessionId;
-    const label = sessionName(s.session_id);
-    const hit = hitBySession.get(s.session_id);
-
-    return (
-      <div
-        key={s.session_id}
-        className={`ws-session-row ${isActive ? 'active' : ''}`}
-        data-testid={`session-item-${s.session_id}`}
-      >
-        <button
-          type="button"
-          className="ws-session-main"
-          aria-current={isActive ? 'page' : undefined}
-          title={label}
-          onClick={() => {
-            void agentRuntime.selectAndHydrate(s.session_id);
-            host.onNavigateView('agistack.agent-runtime:chat');
-          }}
-        >
-          <span className="ws-session-title-row">
-            {s.pinned && <Pin size={10} className="ws-pin-indicator" />}
-            <span className="ws-session-title">{label}</span>
-          </span>
+    const id = s.session_id;
+    const label = sessionName(id);
+    return <SessionRow tree key={id} catalog={agentRuntime} id={id} label={label} locale={locale}
+      onSelect={sid=>{
+        void agentRuntime.selectAndHydrate(sid);
+        host.onNavigateView('agistack.agent-runtime:chat');
+      }}
+      pin={s.pinned && <Pin size={10} className="ws-pin-indicator"/>}
+      menu={<SessionMenu id={id} name={label}/>} snippet={hits?.get(id)}
+      metadata={
           <span className="ws-session-meta">
             {showWorkspaceBadge && s.workspace_root && (
               <span className="ws-mini-tag">{folderBasename(s.workspace_root)}</span>
@@ -303,12 +252,7 @@ export function WorkspaceTreeSidebar({
             </span>}
             {s.updated_at_ms > 0 && <span>{formatRelativeTime(s.updated_at_ms)}</span>}
           </span>
-          {hit && <span className="ws-search-snippet">{hit.snippet}</span>}
-        </button>
-
-        <SessionMenu id={s.session_id} name={label} />
-      </div>
-    );
+      }/>;
   };
 
   return (
@@ -326,17 +270,17 @@ export function WorkspaceTreeSidebar({
       {localError && <div className="ws-inline-issue" role="alert">{localError}
         <button type="button" className="btn sm" onClick={()=>setLocalError('')}>{copy.close}</button>
       </div>}
-      {searchError && <div className="ws-inline-issue" role="alert">{copy.sessions}</div>}
+      {feedback}
       <div className="ws-tree-scroll">
         {groupMode === 'flat' ? (
           normalizedSessions.length === 0 ? (
-            <div className="ws-empty">{t('workspace.noMatches')}</div>
+            !feedback && <div className="ws-empty">{t('workspace.noMatches')}</div>
           ) : (
             normalizedSessions.map((s) => renderSessionItem(s, true))
           )
         ) : (
           workspaceGroups.length === 0 && searchQuery.trim() ? (
-            <div className="ws-empty">{t('workspace.noMatches')}</div>
+            !feedback && <div className="ws-empty">{t('workspace.noMatches')}</div>
           ) : workspaceGroups.map((group) => {
             const isCollapsed = Boolean(collapsedGroups[group.key]);
             const showAll = Boolean(expandedWatermarks[group.key]) || Boolean(searchQuery.trim());

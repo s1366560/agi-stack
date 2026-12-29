@@ -374,7 +374,7 @@ describe('agistack.opensky resilience and RBAC', () => {
       },
     ];
     const memberFetch = vi.fn(async (path: string, init?: RequestInit) => {
-      if (path === '/status') return baseStatus();
+      if (path === '/status') return baseStatus({ learning_workflow_name: 'draft-lesson' });
       if (path === '/workflows') return workflows;
       if (path === '/diagnostics') {
         return { platform: 'linux', all_ok: true, items: [], checked_at_ms: 1700000000000 };
@@ -419,25 +419,16 @@ describe('agistack.opensky resilience and RBAC', () => {
       expect(screen.getByText('Secondary')).toBeTruthy();
     });
 
-    // Trigger review (allowed for :use) to render the active lesson Save button
-    fireEvent.click(screen.getByText('Review draft'));
-    await waitFor(() => {
-      expect(screen.getByTestId('opensky-learning-save-btn')).toBeTruthy();
-    });
-
-    // Manage-only buttons must be disabled for member without agistack.opensky:manage
+    // Members with :use can review the draft but must never reach manage-only actions.
+    expect(await screen.findByText('click 1')).toBeTruthy();
+    expect(screen.getByText('Review draft')).toBeTruthy();
     expect(
       (screen.getByTestId('opensky-toggle-create-workflow') as HTMLButtonElement).disabled,
     ).toBe(true);
-    expect(
-      (screen.getByTestId('opensky-delete-workflow-daily-sync') as HTMLButtonElement).disabled,
-    ).toBe(true);
-    expect(
-      (screen.getByTestId('opensky-learning-start-btn') as HTMLButtonElement).disabled,
-    ).toBe(true);
-    expect(
-      (screen.getByTestId('opensky-learning-save-btn') as HTMLButtonElement).disabled,
-    ).toBe(true);
+    expect(screen.queryByTestId('opensky-more-workflow-daily-sync')).toBeNull();
+    expect(screen.queryByTestId('opensky-delete-workflow-daily-sync')).toBeNull();
+    expect(screen.queryByTestId('opensky-learning-start-btn')).toBeNull();
+    expect(screen.queryByTestId('opensky-learning-save-btn')).toBeNull();
     expect(
       (screen.getByTestId('opensky-select-display-display-2') as HTMLButtonElement).disabled,
     ).toBe(true);

@@ -76,7 +76,8 @@ function SessionTarget({
   }>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<'read' | 'write'>();
-  const [pendingTarget, setPendingTarget] = useState<string | null>(null);
+  const [pending, setPending] = useState<{ target: string; label: string } | null>(null);
+  const pendingTarget = pending?.target;
   const [acknowledgedTarget, setAcknowledgedTarget] = useState<string | null>(null);
   const path = id ? '/sessions/' + encodeURIComponent(id) + '/target' : null;
 
@@ -96,10 +97,12 @@ function SessionTarget({
       ) {
         throw Error('Missing selection');
       }
+      const value = selection ? encode(selection.target) : '';
+      setPending((pending) => pending?.target === value ? null : pending);
       setState({
         status,
         devices: available(data.devices, status),
-        value: selection ? encode(selection.target) : '',
+        value,
       });
       setError(undefined);
     } catch {
@@ -114,11 +117,18 @@ function SessionTarget({
   const devices = state && canReach(state.status) ? state.devices : [];
   const online = !cloud && !!state?.status.connected;
   const value = state?.value ?? '';
-  const missing = value.startsWith('device:') && !devices.some((d) => 'device:' + d.device_id === value);
+  const missingCloud = value === 'cloud' && !cloud && !online;
+  const missingDevice = value.startsWith('device:') && !devices.some((d) => 'device:' + d.device_id === value);
+  const missing = missingCloud || missingDevice;
   const canDispatch = can(sdk, 'dispatch');
   const locked = !id || !state || !!error || saving || !canDispatch;
 
   async function commitChange(next: string) {
+    if (!can(sdk, 'dispatch')) {
+      // Grants can change between the last poll and the confirmation click.
+      if (pending) setPending({ ...pending });
+      return;
+    }
     if (locked || !path || next === value || (next === 'cloud' && !online)) return;
     if (next !== 'cloud' && next !== 'local' && !devices.some((d) => 'device:' + d.device_id === next)) {
       return;
@@ -129,7 +139,7 @@ function SessionTarget({
         : { mode: 'device', device_id: next.slice(7) };
     const request = ++generation.current;
     setSaving(true);
-    setPendingTarget(null);
+    setPending(null);
     try {
       const saved = await sdk.routes.fetch<Selection>(path, { ...post(target), method: 'PUT' });
       if (saved?.session_id !== id || encode(saved.target) !== next) {
@@ -152,10 +162,10 @@ function SessionTarget({
       return;
     }
     if (isCrossEnvironment(next, cloud)) {
-      setPendingTarget(next);
+      setPending({ target: next, label: describeTarget(next) });
       return;
     }
-    setPendingTarget(null);
+    setPending(null);
     void commitChange(next);
   }
 
@@ -196,14 +206,21 @@ function SessionTarget({
     isCrossEnvironment(value, cloud) &&
     acknowledgedTarget !== value;
 
-  const confirmTargetLabel = pendingTarget ? describeTarget(pendingTarget) : '';
-  const confirmDetail = pendingTarget === 'cloud'
+  const confirmTargetLabel = pending?.label ?? '';
+  const unavailable = !canDispatch
+    ? tr('cloudEdge.targetDenied')
+    : pendingTarget === 'cloud' && !online
+      ? tr('cloudEdge.cloudDisconnected')
+      : pendingTarget?.startsWith('device:') && !devices.some((d) => 'device:' + d.device_id === pendingTarget)
+        ? tr('cloudEdge.deviceUnavailable')
+        : null;
+  const confirmDetail = unavailable ?? (pendingTarget === 'cloud'
     ? hasLocalWorkspace
       ? tr('cloudEdge.confirmNoLocalSync')
       : tr('cloudEdge.confirmIsolatedCloud')
     : pendingTarget
       ? tr('cloudEdge.confirmRemoteNoSync')
-      : '';
+      : '');
 
   const mismatchTitle = value === 'cloud'
     ? hasLocalWorkspace
@@ -226,12 +243,12 @@ function SessionTarget({
         onKeyDown={(e) => {
           if (e.key === 'Escape' && !saving) {
             e.preventDefault();
-            setPendingTarget(null);
+            setPending(null);
           }
         }}
       >
         <span
-          role="status"
+          role={unavailable ? 'alert' : 'status'}
           data-testid="edge-target-confirm"
           className="pill warn edge-target-confirm-bar"
           title={`${confirmTargetLabel} · ${confirmDetail}`}
@@ -245,7 +262,7 @@ function SessionTarget({
               type="button"
               className="btn primary sm"
               data-testid="edge-target-confirm-btn"
-              disabled={saving}
+              disabled={locked || !!unavailable}
               autoFocus
               onClick={() => void commitChange(pendingTarget)}
             >
@@ -256,7 +273,7 @@ function SessionTarget({
               className="btn sm"
               data-testid="edge-target-cancel-btn"
               disabled={saving}
-              onClick={() => setPendingTarget(null)}
+              onClick={() => setPending(null)}
             >
               {tr('cloudEdge.cancel')}
             </button>
@@ -288,7 +305,7 @@ function SessionTarget({
               {online ? tr('cloudEdge.cloud') : tr('cloudEdge.cloudDisconnected')}
             </option>
           )}
-          {missing && (
+          {missingDevice && (
             <option disabled value={value}>
               {tr('cloudEdge.deviceUnavailable')}
             </option>
@@ -345,10 +362,10 @@ function SessionTarget({
           role="alert"
           data-testid="edge-target-undetermined"
           className="pill err edge-target-notice"
-          title={tr('cloudEdge.deviceUndetermined')}
+          title={tr(missingCloud ? 'cloudEdge.cloudDisconnected' : 'cloudEdge.deviceUndetermined')}
         >
           <span className="edge-target-copy">
-            <span>{tr('cloudEdge.deviceUndetermined')}</span>
+            <span>{tr(missingCloud ? 'cloudEdge.cloudDisconnected' : 'cloudEdge.deviceUndetermined')}</span>
           </span>
         </span>
       )}

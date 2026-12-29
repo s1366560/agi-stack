@@ -13,11 +13,12 @@ function operation(input:unknown):LocalOperation {
   const data=input as LocalOperation;
   if (!data?.id || !['approval','send','steer','cancel','remote'].includes(data.kind)) throw Error();
   const out:LocalOperation={id:bounded(data.id,128),kind:data.kind};
-  if (data.text!==undefined) out.text=bounded(data.text,maxTextLength);
   if (data.turn!==undefined) {
     if (!Number.isSafeInteger(data.turn) || data.turn<0) throw Error();
     out.turn=data.turn;
   }
+  if (data.kind==='approval') return out;
+  if (data.text!==undefined) out.text=bounded(data.text,maxTextLength);
   if (data.attachmentIds!==undefined) {
     if (!Array.isArray(data.attachmentIds) || data.attachmentIds.length>256) throw Error();
     out.attachmentIds=data.attachmentIds.map(id=>bounded(id,256));
@@ -48,7 +49,10 @@ export function agentRecovery(sdk:PluginUiSdk,[method,session,data,clear,expecte
       if (data.length>maxTextLength) return store.rejectDraft();
       return store.saveDraft(data,draftEdit(clear),expected === undefined ? undefined : bounded(expected,128));
     case 'clear':return store.clearDraft(bounded(data,128));
-    case 'remember':return store.remember(operation(data),typeof clear === 'string' ? bounded(clear,128) : clear===true);
+    case 'remember': {
+      const op=operation(data);
+      return store.remember(op,op.kind==='approval'?false:typeof clear === 'string' ? bounded(clear,128) : clear===true);
+    }
     case 'forget':return store.forget(bounded(data,128));
     default:throw Error('Unknown recovery method');
   }

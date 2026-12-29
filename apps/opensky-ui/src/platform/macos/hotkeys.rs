@@ -4,7 +4,6 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -81,7 +80,6 @@ struct HotkeyCallbackState {
     events: Arc<Mutex<VecDeque<SurfaceEvent>>>,
     waker: Arc<Mutex<Option<Arc<Notify>>>>,
     main_hotkey_id: Mutex<String>,
-    approval_open: AtomicBool,
     last_escape: Mutex<Option<Instant>>,
 }
 
@@ -118,16 +116,12 @@ unsafe extern "C" fn carbon_hotkey_handler(
             SurfaceEvent::HotkeyTriggered(id)
         }
         HOTKEY_ID_ESCAPE => {
-            if state.approval_open.load(Ordering::Acquire) {
-                SurfaceEvent::ApprovalHotkeyDeny
-            } else {
-                let now = Instant::now();
-                let mut last = state.last_escape.lock().unwrap_or_else(|e| e.into_inner());
-                let double_escape =
-                    last.is_some_and(|prev| now.duration_since(prev) <= DOUBLE_ESCAPE_WINDOW);
-                *last = Some(now);
-                SurfaceEvent::EscapePressed { double_escape }
-            }
+            let now = Instant::now();
+            let mut last = state.last_escape.lock().unwrap_or_else(|e| e.into_inner());
+            let double_escape =
+                last.is_some_and(|prev| now.duration_since(prev) <= DOUBLE_ESCAPE_WINDOW);
+            *last = Some(now);
+            SurfaceEvent::EscapePressed { double_escape }
         }
         HOTKEY_ID_APPROVAL_CONFIRM => SurfaceEvent::ApprovalHotkeyApprove,
         _ => return 0,
@@ -168,7 +162,6 @@ impl MacHotkeyManager {
             events,
             waker,
             main_hotkey_id: Mutex::new(String::new()),
-            approval_open: AtomicBool::new(false),
             last_escape: Mutex::new(None),
         }));
         let spec: EventTypeSpec = [K_EVENT_CLASS_KEYBOARD, K_EVENT_HOT_KEY_PRESSED];
@@ -266,11 +259,6 @@ impl MacHotkeyManager {
     }
 
     pub fn sync_approval_hotkey(&mut self, approval_open: bool) {
-        unsafe {
-            (*self.state_ptr)
-                .approval_open
-                .store(approval_open, Ordering::Release);
-        }
         if approval_open == !self.approval_ref.is_null() {
             return;
         }

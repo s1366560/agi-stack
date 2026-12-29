@@ -19,6 +19,8 @@ mod pre_step;
 #[cfg(feature = "in-host")]
 mod project_rules;
 #[cfg(feature = "in-host")]
+mod skill_write;
+#[cfg(feature = "in-host")]
 mod skills;
 #[cfg(feature = "in-host")]
 mod skills_fs;

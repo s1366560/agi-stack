@@ -427,6 +427,9 @@ describe('InboxView unified single-column triage', () => {
     vi.useFakeTimers();
     const memCard = view.container.querySelector('[data-inbox-id="memory_proposal:mem-2"]') as HTMLElement;
     await act(async () => { fireEvent.click(within(memCard).getByRole('button', { name: 'Dismiss' })); });
+    expect(controlMemory).not.toHaveBeenCalled();
+    expect(within(memCard).getByText(/cannot be undone/i)).toBeVisible();
+    await act(async () => { fireEvent.click(within(memCard).getByRole('button', { name: 'Confirm removal' })); });
     expect(controlMemory).toHaveBeenCalledWith({ bot_id: 'alpha', id: 'mem-2', version: 1, action: 'delete' });
     expect(within(memCard).getByText('Rejected')).toBeVisible();
     view.unmount();

@@ -444,7 +444,7 @@ it('requires StandaloneProvider compatibility on owned provider header actions w
       slots: [{ ...slot, module_url: leasedUrl }],
     },
   };
-  const principal = { tenant_id: 't1', user_id: 'u1', auth_method: 'ipc', email: '', role: 'member', permissions: [] };
+  const principal = { tenant_id: 't1', user_id: 'u1', auth_method: 'ipc', email: '', role: 'member', permissions: ['agistack.bot:use'] };
   const pages = new Map([[pluginId, lease]]);
   const sdkHook = renderHook(() => useHostPluginSdk(
     [pluginId], principal, vi.fn(), vi.fn(), vi.fn(), { [pluginId]: 'gen-1' }, undefined, undefined, pages,

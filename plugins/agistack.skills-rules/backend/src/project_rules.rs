@@ -75,6 +75,16 @@ impl ProjectRulesCatalog {
             .unwrap_or_default()
     }
 
+    /// Keep workspace switches from retargeting a checked, synchronous file commit.
+    pub(super) fn with_current_roots<T>(
+        &self,
+        expected: &[PathBuf],
+        commit: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let roots = self.workspace_roots.read().ok()?;
+        (roots.as_slice() == expected).then(commit)
+    }
+
     pub fn set_workspace_root(&self, workspace_root: &Path) -> usize {
         self.set_workspace_roots(&[workspace_root.to_path_buf()])
     }

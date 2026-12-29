@@ -154,11 +154,14 @@ impl WaylandInputState {
     }
 
     pub fn handle_key(&mut self, linux_evdev_key: u32, emit: &mut impl FnMut(SurfaceEvent)) {
+        let card_focused = self.approval_open
+            && self.keyboard_surface.is_some()
+            && self.keyboard_surface == self.surfaces.approval;
         // Linux evdev keycodes (Wayland wl_keyboard sends raw evdev scancodes).
         match linux_evdev_key {
             1 => {
                 // KEY_ESC
-                if self.approval_open {
+                if card_focused {
                     emit(SurfaceEvent::ApprovalHotkeyDeny);
                     return;
                 }
@@ -173,7 +176,7 @@ impl WaylandInputState {
                 emit(SurfaceEvent::ImeBackspace);
             }
             28 | 96 => {
-                if self.approval_open && self.ctrl_down && self.shift_down {
+                if card_focused && self.ctrl_down && self.shift_down {
                     emit(SurfaceEvent::ApprovalHotkeyApprove);
                 } else if self.panel_editing && !self.preedit_active {
                     emit(SurfaceEvent::ImeSubmit {
@@ -238,12 +241,15 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                     state.emit(SurfaceEvent::ApprovalClick { x, y });
                 }
             }
-            wl_pointer::Event::Axis { value, .. }
-                if state.input.pointer_surface == state.input.surfaces.approval =>
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value,
+                ..
+            } if state.input.pointer_surface.is_some()
+                && state.input.pointer_surface == state.input.surfaces.approval =>
             {
                 state.emit(SurfaceEvent::ApprovalScroll {
                     delta_y: (value as f32) * 3.0,
-                    reached_bottom: false,
                 });
             }
             _ => {}
@@ -423,6 +429,15 @@ mod tests {
         };
 
         let mut events = Vec::new();
+        input.handle_key(28, &mut |ev| events.push(ev));
+        input.handle_key(1, &mut |ev| events.push(ev));
+        assert!(matches!(
+            events.as_slice(),
+            [SurfaceEvent::EscapePressed { .. }]
+        ));
+        events.clear();
+        input.surfaces.approval = Some(ObjectId::null());
+        input.keyboard_surface = input.surfaces.approval.clone();
         input.handle_key(28, &mut |ev| events.push(ev)); // KEY_ENTER
         input.handle_key(1, &mut |ev| events.push(ev)); // KEY_ESC
         assert_eq!(

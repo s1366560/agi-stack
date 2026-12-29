@@ -9,6 +9,37 @@ import { lookupMcpMessage } from './locale';
 
 afterEach(cleanup);
 
+async function addConnection() {
+  fireEvent.click(await screen.findByRole('button', {name:'Add connection'}));
+}
+
+it('lists connections first and infers supported URL protocols without sending a request', async () => {
+  const fetch = vi.fn(async (path:string) => path === '/capabilities'
+    ? {can_manage:true, transports:['stdio','http','ws'],execd_modes:[]}
+    : [{name:'docs',enabled:true,sidecar:false,transport:'http',tool_count:3,call_timeout_ms:30000}]);
+  const {sdk} = createTestUiSdk('agistack.mcp', {fetch});
+  render(<McpSettingsPanel sdk={sdk} resources={<div>Skills summary</div>}/>);
+  const server = await screen.findByText('docs');
+  expect(server.closest('article')).toHaveTextContent('Connected');
+  expect(server.compareDocumentPosition(screen.getByText('Skills summary')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(screen.queryByLabelText('MCP server name')).toBeNull();
+  await addConnection();
+  fireEvent.change(screen.getByLabelText('MCP command'), {target:{value:'https://example.test/mcp'}});
+  expect(screen.getByLabelText('MCP transport')).toHaveValue('http');
+  fireEvent.change(screen.getByLabelText('MCP bearer token'), {target:{value:'sensitive'}});
+  fireEvent.change(screen.getByLabelText('MCP URL'), {target:{value:'wss://example.test/mcp'}});
+  expect(screen.getByLabelText('MCP transport')).toHaveValue('ws');
+  expect(screen.getByLabelText('MCP bearer token')).toHaveValue('');
+  fireEvent.change(screen.getByLabelText('MCP server name'),{target:{value:'notes'}});
+  fireEvent.change(screen.getByLabelText('MCP bearer token'), {target:{value:'sensitive'}});
+  fireEvent.click(screen.getByRole('button',{name:'Close form'}));
+  expect(screen.queryByLabelText('MCP URL')).toBeNull();
+  await addConnection();
+  expect(screen.getByLabelText('MCP server name')).toHaveValue('notes');
+  expect(screen.getByLabelText('MCP bearer token')).toHaveValue('');
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
 function createDraftStore() {
   let saved: LocalRecovery = {draft:'',operations:[]};
   const port = {
@@ -46,6 +77,7 @@ it('filters callers by supported transport and removes writes immediately after 
   const local = createDraftStore();
   const sdk = {...host.sdk,drafts:{open:()=>local.port}};
   render(<McpSettingsPanel sdk={sdk} />);
+  await addConnection();
   const select = await screen.findByLabelText('MCP transport');
   expect(Array.from(select.querySelectorAll('option'), o => o.value)).toEqual(['http', 'ws']);
   expect(screen.queryByLabelText('MCP command')).toBeNull();
@@ -65,6 +97,7 @@ it('filters callers by supported transport and removes writes immediately after 
   expect(screen.queryByRole('button', {name: 'Remove'})).toBeNull();
   can_manage = true;
   await act(async () => host.setScope({capabilityGeneration: 3}));
+  await addConnection();
   expect(screen.getByLabelText('MCP server name')).toHaveValue('');
   expect(screen.getByLabelText('MCP URL')).toHaveValue('');
 });
@@ -79,6 +112,7 @@ it('does not let a previous MCP grant complete into a new editor', async () => {
     },
   });
   const { rerender } = render(<McpSettingsPanel sdk={host.sdk} />);
+  await addConnection();
   fireEvent.change(await screen.findByLabelText('MCP server name'), {target: {value: 'old'}});
   fireEvent.change(screen.getByLabelText('MCP URL'), {target: {value: 'https://example.test/mcp'}});
   fireEvent.click(screen.getByRole('button', {name: 'Connect MCP'}));
@@ -86,6 +120,7 @@ it('does not let a previous MCP grant complete into a new editor', async () => {
     fetch: async path => path === '/capabilities' ? { can_manage: true, transports: ['http'], execd_modes: [] } : [],
   });
   rerender(<McpSettingsPanel sdk={next.sdk} />);
+  await addConnection();
   expect(await screen.findByLabelText('MCP server name')).toBeEnabled();
   fireEvent.change(screen.getByLabelText('MCP server name'), {target: {value: 'new'}});
   await act(async () => finish({ name: 'old', tool_count: 3 }));
@@ -107,6 +142,7 @@ it('disables connection fields and ignores the initial server list after connect
     },
   });
   render(<McpSettingsPanel sdk={sdk} />);
+  await addConnection();
   const name = await screen.findByLabelText('MCP server name');
   const url = screen.getByLabelText('MCP URL');
   const token = screen.getByLabelText('MCP bearer token');
@@ -178,6 +214,7 @@ it('only recovers the name and transport and never reconnects on reopen', async 
   const change = (name: string, value: string) =>
     fireEvent.change(screen.getByLabelText('MCP '+name),{target:{value}});
   const first = render(<McpSettingsPanel sdk={sdk}/>);
+  await addConnection();
   await screen.findByLabelText('MCP server name');
   change('server name','资料库');
   change('command','private-launcher');
@@ -192,6 +229,7 @@ it('only recovers the name and transport and never reconnects on reopen', async 
   }
   first.unmount();
   const second = render(<McpSettingsPanel sdk={sdk}/>);
+  await addConnection();
   await waitFor(()=>expect(screen.getByLabelText('MCP server name')).toHaveValue('资料库'));
   expect(screen.getByLabelText('MCP transport')).toHaveValue('http');
   expect(screen.getByLabelText('MCP URL')).toHaveValue('');
@@ -204,6 +242,7 @@ it('only recovers the name and transport and never reconnects on reopen', async 
   fireEvent.click(screen.getByRole('button',{name:'Connect MCP'}));
   second.unmount();
   render(<McpSettingsPanel sdk={sdk}/>);
+  await addConnection();
   await waitFor(()=>expect(screen.getByLabelText('MCP server name')).toHaveValue('资料库'));
   change('server name','另一个服务');
   await act(async()=>complete({name:'资料库',tool_count:1}));
@@ -239,6 +278,7 @@ it('previews argv boundaries without values, rejects invalid JSON and preserves 
     path==='/capabilities' ? {can_manage:true,transports:['stdio'],execd_modes:[]} :
       init?.method==='POST' ? post(String(init.body)) : []});
   render(<McpSettingsPanel sdk={{...sdk,drafts:{open:()=>local.port}}}/>);
+  await addConnection();
   fireEvent.change(await screen.findByLabelText('MCP server name'),{target:{value:'docs'}});
   fireEvent.change(screen.getByLabelText('MCP command'),{target:{value:'reader'}});
   fireEvent.change(screen.getByLabelText('MCP args'),{target:{value:'--root'}});

@@ -15,7 +15,7 @@ use agistack_runtime::{DesktopBrowserRequest, DesktopConsentProposal, PrincipalC
 use serde_json::{json, Value};
 
 use crate::guard::risk_reviewer::review_desktop_action_risk;
-use crate::plugin::{BrowserSessionRecord, OpenskyState};
+use crate::plugin::{BrowserSessionRecord, OpenskyState, Resource};
 use crate::policy::{escape_hidden_chars, BrowserCommand, RiskContext};
 use net::{
     compute_browser_request_hash, extract_https_host, is_blocked_host, validate_https_origin,
@@ -161,6 +161,7 @@ async fn execute_open(
         ));
     }
 
+    let (epoch, _opening) = state.begin_transition(&principal.tenant_id, Resource::Browser);
     if let Some(existing) = state.take_active_browser_session(&principal.tenant_id) {
         let _ = state
             .host()
@@ -173,6 +174,9 @@ async fn execute_open(
             .await;
     }
 
+    if epoch != state.cancel_epoch() {
+        return Err((409, "aborted_by_stop".into()));
+    }
     let resp = state
         .host()
         .desktop_browser_call(
@@ -231,14 +235,17 @@ async fn execute_open(
         .to_string();
 
     // Close any session displaced by a concurrent open for the same tenant.
-    if let Some(displaced) = state.set_active_browser_session(
+    let registered = state.set_active_browser_session(
         &principal.tenant_id,
-        Some(BrowserSessionRecord {
+        BrowserSessionRecord {
             session_id,
             origin,
             url: final_url.clone(),
-        }),
-    ) {
+        },
+        epoch,
+    );
+    let interrupted = registered.is_err();
+    if let Some(displaced) = registered.unwrap_or_else(Some) {
         let _ = state
             .host()
             .desktop_browser_call(
@@ -250,6 +257,9 @@ async fn execute_open(
             .await;
     }
 
+    if interrupted {
+        return Err((409, "aborted_by_stop".into()));
+    }
     Ok(browser_ok(
         command_id,
         format!(
@@ -266,6 +276,7 @@ async fn execute_close(
     principal: &PrincipalContext,
     command_id: String,
 ) -> Result<OpenskyCommandResponse, (u16, String)> {
+    let _closing = state.begin_transition(&principal.tenant_id, Resource::Browser);
     // Strictly scoped to this tenant's own recorded session: never emit a wildcard close.
     let Some(session) = state.take_active_browser_session(&principal.tenant_id) else {
         return Ok(browser_ok(

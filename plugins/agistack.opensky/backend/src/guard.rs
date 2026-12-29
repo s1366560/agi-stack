@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 mod dispatch;
+pub(crate) mod display;
 pub mod risk_reviewer;
 mod sanitize;
 pub mod verify;
@@ -28,8 +29,8 @@ use crate::policy::{
 use dispatch::{dispatch_single_action, DispatchTarget};
 use verify::{
     capture_target_snapshot, compute_request_hash, display_point_to_normalized,
-    find_control_at_point, is_password_role, normalized_to_display_point, query_displays,
-    query_foreground_identity, verify_post_approval_no_drift, ControlRefEntry, DisplayGeometry,
+    find_control_at_point, is_password_role, normalized_to_display_point,
+    query_foreground_identity, verify_post_approval_no_drift, ControlRefEntry,
     SanitizedControlView, SnapshotTarget,
 };
 
@@ -187,20 +188,6 @@ pub fn should_request_consent(
     }
 }
 
-fn resolve_display(displays: &[DisplayGeometry], requested: Option<&str>) -> DisplayGeometry {
-    if let Some(id) = requested {
-        if let Some(found) = displays.iter().find(|d| d.id == id) {
-            return found.clone();
-        }
-    }
-    displays
-        .iter()
-        .find(|d| d.primary)
-        .or_else(|| displays.first())
-        .cloned()
-        .unwrap_or_default()
-}
-
 /// Executes a validated closed-set batch of desktop actions through the Opensky Guard.
 pub async fn execute_batch(
     state: &OpenskyState,
@@ -228,12 +215,12 @@ pub async fn execute_batch(
     }
 
     let start_cancel_epoch = state.cancel_epoch();
-    let displays = query_displays(host, principal).await.unwrap_or_default();
     let effective_display_id = req
         .display_id
         .clone()
         .or_else(|| state.selected_display_id());
-    let display = resolve_display(&displays, effective_display_id.as_deref());
+    let display =
+        display::current_display(host, principal, effective_display_id.as_deref()).await?;
     let locked_window_id = state.locked_window_id();
     let enforce_window_only = req.window_only.unwrap_or(false)
         || state.window_only_enabled()

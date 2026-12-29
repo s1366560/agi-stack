@@ -87,3 +87,33 @@ it('keeps Skills pending work on same-revision metadata refresh and retires it o
   expect(sdk.scope.getSnapshot().workspaceGeneration).toBe(first+1);
   disposePluginUiSdk(sdk);
 });
+
+it('limits review coordination to the active authorized plugin, session and workspace', async () => {
+  const {FileReview}=await import('./fileReview');
+  const fileReview=new FileReview();
+  const owner='agistack.deliverables', workspace='agistack.dev-workspace';
+  const permissions=[owner+':read',owner+':write'];
+  const active=[owner,memory,workspace];
+  const services=(id:string)=>createPluginUiSdk(id,{
+    fileReview, sources:{session:activeSession},getActivePlugins:()=>active,navigate:vi.fn(),notify:vi.fn(),
+    getPrincipal:()=>({tenant_id:'tenant',user_id:'user',email:'',role:'member',auth_method:'jwt',permissions}),
+  });
+  const page=services(owner), tab=services(owner), other=services(memory);
+  useSessionStore.getState().setActiveSession('a');
+  const prior={action:'select',epoch:page.scope.getSnapshot().fileReview!.epoch,version:'c'.repeat(64)};
+  expect(await page.commands.execute('file.review',prior)).toBe(true);
+  expect(tab.scope.getSnapshot().fileReview?.version).toBe(prior.version);
+  expect(other.scope.getSnapshot().fileReview).toBeUndefined();
+  expect(other.commands.available('file.review')).toBe(false);
+  useSessionStore.getState().setActiveSession('b');
+  expect(await tab.commands.execute('file.review',prior)).toBe(false);
+  expect(tab.scope.getSnapshot().fileReview?.version).toBeUndefined();
+  permissions.pop();
+  expect(tab.scope.getSnapshot().fileReview?.writable).toBe(false);
+  permissions.pop();
+  expect(tab.scope.getSnapshot().fileReview).toBeUndefined();
+  permissions.push(owner+':read');
+  active.pop();
+  expect(page.commands.available('file.review')).toBe(false);
+  [page,tab,other].forEach(disposePluginUiSdk);
+});

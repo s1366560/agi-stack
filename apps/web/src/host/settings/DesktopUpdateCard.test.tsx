@@ -50,6 +50,7 @@ function createMockUpdater(initial: DesktopUpdateState): MockUpdaterController {
     checkForUpdates: vi.fn().mockResolvedValue({ ...initial, phase: 'checking' }),
     downloadUpdate: vi.fn().mockResolvedValue({ ...initial, phase: 'downloading' }),
     installAndRestart: vi.fn().mockResolvedValue(true),
+    onRestartCheck: vi.fn(() => () => {}),
     setPreferences: vi.fn().mockImplementation(async (patch: Partial<DesktopUpdatePreferences>) => {
       currentPrefs = { ...currentPrefs, ...patch };
       return currentPrefs;
@@ -123,7 +124,7 @@ describe('DesktopUpdateCard', () => {
     const { unmount } = render(<DesktopUpdateCard />);
 
     expect(await screen.findByText('v0.2.0')).toBeInTheDocument();
-    expect(screen.getByText('Up to date')).toBeInTheDocument();
+    expect(screen.getByText('Not checked yet')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Check for updates' }));
     expect(mock.updater.checkForUpdates).toHaveBeenCalledTimes(1);
@@ -179,6 +180,9 @@ describe('DesktopUpdateCard', () => {
     const restartBtn = screen.getByRole('button', { name: 'Restart to update' });
     fireEvent.click(restartBtn);
     expect(mock.updater.installAndRestart).toHaveBeenCalledTimes(1);
+    expect(mock.updater.installAndRestart).toHaveBeenCalledWith('0.3.0');
+    act(() => mock.emit(makeState({phase:'downloaded', downloadedVersion:'0.3.0', reviewing:true})));
+    expect(screen.getByRole('button',{name:/checking restart/i})).toBeDisabled();
 
     // 3. available + autoDownload: false -> Download update CTA
     act(() => {
@@ -231,6 +235,18 @@ describe('DesktopUpdateCard', () => {
     const alert = screen.getByRole('alert');
     expect(alert).toHaveTextContent(/signature or checksum verification failed/i);
     expect(alert).toHaveTextContent('manifest signature mismatch');
+  });
+
+  it('uses the manual release link if the older shell cannot check for affected work', async () => {
+    const mock=createMockUpdater(makeState({phase:'downloaded',downloadedVersion:'0.3.0',releaseUrl:'https://example.org'}));
+    delete mock.updater.onRestartCheck;
+    installDesktopUpdater(mock.updater);
+    render(<DesktopUpdateCard />);
+    const action=await screen.findByRole('button',{name:'Open release page'});
+    expect(screen.queryByRole('button',{name:'Restart to update'})).toBeNull();
+    fireEvent.click(action);
+    expect(mock.updater.openReleasePage).toHaveBeenCalledTimes(1);
+    expect(mock.updater.installAndRestart).not.toHaveBeenCalled();
   });
 
   it('updates track, autoCheck, and autoDownload via updater.setPreferences', async () => {

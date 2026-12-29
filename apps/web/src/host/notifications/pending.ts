@@ -93,15 +93,16 @@ function mount(store: NotificationStore, plugin: string, generation: string, pol
   let channel = new AbortController();
   let publisher = store.connect(plugin,channel.signal);
   const rows = new Map<string,PendingNoticeDto>();
-  const incomplete = 'pending-incomplete';
+  const report = store.trackCheck(plugin, lifetime.signal);
   const idFor = (id:string) => 'p:'+id;
   let request: AbortController | undefined;
   let timer: number | undefined;
   let retryTimer: number | undefined;
   let reloadHint: string | undefined;
 
-  function render() {
+  function render(changed?: ReadonlySet<string>) {
     for (const row of rows.values()) {
+      if (changed && !changed.has(row.id)) continue;
       const label = t('notice.pendingRecord',{number:row.sequence});
       const reasonKey = 'notice.reason.'+plugin+'.'+row.reason;
       const reason = t(reasonKey);
@@ -126,11 +127,6 @@ function mount(store: NotificationStore, plugin: string, generation: string, pol
     }
   }
 
-  function failed() {
-    publisher.publishNotice({ id:incomplete, title:t('notice.pendingIncomplete'),
-      action:{label:t('notice.pendingRefresh'),run:scan} });
-  }
-
   async function scan(attempt = 0) {
     if (lifetime.signal.aborted) return;
     window.clearTimeout(timer);
@@ -138,6 +134,7 @@ function mount(store: NotificationStore, plugin: string, generation: string, pol
     timer = undefined;
     request?.abort();
     const {signal} = request = new AbortController();
+    report('checking');
     const timeout = AbortSignal.timeout(60000);
     try {
       const {result,complete} = await readPending(plugin,generation,policy,AbortSignal.any([signal,timeout]));
@@ -151,14 +148,21 @@ function mount(store: NotificationStore, plugin: string, generation: string, pol
           publisher.withdrawNotice(idFor(id),'removed');
         }
       }
-      if (complete) publisher.withdrawNotice(incomplete);
+      // A duplicate background GET must not reorder the list or replace a
+      // click in progress. A new revision always retires the previous action.
+      const changed = new Set<string>();
       for (const [id,row] of result) {
-        if (rows.size < maxRecords || rows.has(id)) {
-          if ((rows.get(id)?.revision ?? -1) <= row.revision) rows.set(id,row);
-        }
+        const old = rows.get(id);
+        if (!old && rows.size >= maxRecords) continue;
+        if (old && (old.revision > row.revision || (old.revision === row.revision &&
+            old.sequence === row.sequence && old.reason === row.reason && old.view_id === row.view_id &&
+            old.session_id === row.session_id && old.created_at_ms === row.created_at_ms))) continue;
+        rows.set(id,row);
+        changed.add(id);
       }
-      render();
-      if (!complete) failed();
+      render(changed);
+      if (complete) report('complete');
+      else report('failed', scan);
     } catch (err) {
       if (signal.aborted) return;
       const code = status(err);
@@ -174,7 +178,7 @@ function mount(store: NotificationStore, plugin: string, generation: string, pol
         const delay = retryDelays[attempt];
         if (delay !== undefined) retryTimer = window.setTimeout(() => void scan(attempt + 1),delay);
       }
-      failed();
+      report('failed', scan);
     }
   }
 

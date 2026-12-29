@@ -4,6 +4,7 @@ import {
 } from 'lucide-react';
 import { ConfirmDialog } from '@agistack/ui-primitives';
 
+import { MemoryRemoval } from './MemoryActions';
 import { ActionCard } from './ActionCard';
 import { errorText, type BotClient } from './client';
 import { FailureNotice, failureHintKey } from './FailureNotice';
@@ -459,14 +460,8 @@ export function InboxItemCard({
               >
                 {bt('bot.inbox.memoryConfirm')}
               </button>
-              <button
-                type="button"
-                className="btn ghost sm"
-                disabled={busy}
-                onClick={() => void runMemoryAction('delete')}
-              >
-                {bt('bot.inbox.memoryReject')}
-              </button>
+              <MemoryRemoval key={item.ref_id} scope="bot" pending disabled={busy}
+                label={bt('bot.inbox.memoryReject')} onConfirm={() => void runMemoryAction('delete')} />
             </DeepViewActions>
           }
         />

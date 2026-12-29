@@ -83,14 +83,22 @@ impl Agent {
     }
 
     pub(super) async fn pending(&self) -> Vec<PendingApproval> {
-        self.request(
-            TOPIC_AGENT_CMD_APPROVALS_LIST,
-            json!({"session_id":self.session}),
-        )
-        .await
-        .ok()
-        .and_then(|resp| resp.get("approvals").cloned())
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default()
+        let mut pending: Vec<PendingApproval> = self
+            .request(
+                TOPIC_AGENT_CMD_APPROVALS_LIST,
+                json!({"session_id":self.session}),
+            )
+            .await
+            .ok()
+            .filter(|response| {
+                response
+                    .get("session_id")
+                    .is_none_or(|id| id == &self.session)
+            })
+            .and_then(|resp| resp.get("approvals").cloned())
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        pending.retain(|item| item.session_id == self.session);
+        pending
     }
 }

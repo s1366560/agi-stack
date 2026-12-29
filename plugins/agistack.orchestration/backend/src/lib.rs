@@ -18,12 +18,10 @@ pub use schedules::ledger::ScheduleLedger;
 mod service;
 #[cfg(feature = "in-host")]
 pub use agistack_orchestration_contracts::{
-    GoalStore, ManagedSchedule, SchedulePersistencePort, SessionGoal,
+    BackgroundJobInfo, GoalStore, JobStatus, ManagedSchedule, SchedulePersistencePort, SessionGoal,
 };
 #[cfg(feature = "in-host")]
-pub use service::{
-    BackgroundJobInfo, GoalService, JobStatus, JobsService, OrchestrationTools, ScheduleService,
-};
+pub use service::{GoalService, JobsService, OrchestrationTools, ScheduleService};
 
 #[cfg(all(target_arch = "wasm32", not(feature = "in-host")))]
 mod guest;

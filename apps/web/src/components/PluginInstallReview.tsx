@@ -1,3 +1,5 @@
+import { usePluginProgress } from '@/host/notifications/pluginTasks';
+import { desktopOnly, missingDependencies } from './pluginRequirements';
 import { declaresNotifications, NotificationGrant } from './NotificationGrant';
 import React, { useId, useState } from 'react';
 import { ShieldAlert, ShieldCheck } from 'lucide-react';
@@ -79,7 +81,9 @@ export function PluginInstallReview({
   onInstall,
   onUpdate,
   onCancel,
+  confirmTestId='plugin-confirm-install',
 }: {
+  confirmTestId?: string;
   report: PluginInspectDto;
   spec: string;
   profile: string | undefined;
@@ -156,8 +160,12 @@ export function PluginInstallReview({
         : addedPerms)
     : [];
   const downgradeAddsPermissions = ungrantedDowngradePerms.length > 0;
+  const feed=usePluginProgress();
+  const running=feed?.locked(report.id,spec);
+  const missing=missingDependencies(report,installedPlugins);
+  const desktop=desktopOnly(report.platforms,profile);
   const blocked =
-    busy ||
+    busy || running || desktop || missing.length>0 ||
     missingDigest ||
     (review && !matchesReport) ||
     (requiresConsent && (!reviewed || incompatible || !canManageGrants || approvedReview !== review.review_token)) ||
@@ -171,6 +179,8 @@ export function PluginInstallReview({
 
   async function submit() {
     if (blocked) return;
+    const release=feed?.reserve(report.id,spec);
+    if (feed && !release) return;
     setBusy(true);
     try {
       const approval = migration && approvedMigration === migration
@@ -201,6 +211,7 @@ export function PluginInstallReview({
         });
       }
     } finally {
+      release?.();
       setBusy(false);
     }
   }
@@ -214,6 +225,9 @@ export function PluginInstallReview({
       data-testid={incompatible ? 'compat-risk-confirm' : undefined}
     >
       <PluginPublisher report={report} />
+      {desktop && <span role="status">{t('plugin.review.desktop')}</span>}
+      {!!missing.length && <span role="status">{t('plugin.review.missing',{names:missing.join(', ')})}</span>}
+      {running && !busy && <span role="status">{t('plugin.review.busy')}</span>}
       {!report.entries_valid && (
         <div role="alert" data-testid="plugin-entry-invalid-alert">
           {t('plugin.entryInvalid')}
@@ -410,7 +424,7 @@ export function PluginInstallReview({
         />
       )}
       <div style={{ display: 'flex', gap: 8 }}>
-        <button type="button" className="btn primary" data-testid="plugin-confirm-install" disabled={blocked} onClick={() => void submit()}>
+        <button type="button" className="btn primary" data-testid={confirmTestId} disabled={blocked} onClick={() => void submit()}>
           {incompatible || needsTrust ? t('plugin.acceptRisk', { action: actionLabel }) : actionLabel}
         </button>
         {onCancel && (

@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "20261229-opensky-stop-receipts",
+  "summary": "Keep Opensky emergency actions available, report verified outcomes and protect display and workflow choices",
+  "changes": [
+    {
+      "plugin_id": "agistack.opensky",
+      "bump": "minor",
+      "initial": true,
+      "prerelease_tag": null,
+      "reason": "Include per-step stop receipts with tenant-scoped readback and legacy feedback, verified display selection, guarded workflow deletion and versioned learning drafts in the initial Opensky release"
+    }
+  ]
+}

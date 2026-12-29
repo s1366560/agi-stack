@@ -450,7 +450,10 @@ async fn port_delegates_non_numeric_window_and_display_capture_to_scoped_bridge(
     use crate::consent::ConsentTokenRegistry;
     use crate::port::DesktopControlPort;
 
-    let driver = Arc::new(MacOsDesktopDriver::new());
+    // No host focus probe or native screenshot, even if a real display has this ID.
+    let mut driver = MacOsDesktopDriver::new();
+    driver.capture_fixture = Some((ProtectedEntryState::Clear, Vec::new()));
+    let driver = Arc::new(driver);
     driver.set_window_lock(Some("window:77:0")).await.unwrap();
     let bridge = Arc::new(FakeSurfaceBridge::new());
     bridge.set_handler(Arc::new(|method, _scope, params| {
@@ -490,7 +493,7 @@ async fn port_delegates_non_numeric_window_and_display_capture_to_scoped_bridge(
         )
         .await
         .expect("bridge fallback should succeed for locked non-numeric window");
-    assert!(resp.ok);
+    assert!(resp.ok, "{:?}", resp.error);
     assert_eq!(resp.data["window_id"], "window:77:0");
     assert!(bridge
         .recorded_calls()
@@ -557,7 +560,7 @@ async fn port_delegates_non_numeric_window_and_display_capture_to_scoped_bridge(
         )
         .await
         .expect("display-scoped capture should delegate to scoped bridge");
-    assert!(disp_resp.ok);
+    assert!(disp_resp.ok, "{:?}", disp_resp.error);
     assert_eq!(disp_resp.data["display_id"], "69733248");
 }
 

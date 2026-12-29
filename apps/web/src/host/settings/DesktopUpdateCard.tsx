@@ -1,3 +1,4 @@
+import { requestRestart,updateCommand } from '../desktopMenu';
 import React, { useEffect, useRef, useState } from 'react';
 
 import { useI18n, type I18nKey } from '@/i18n/localeRuntime';
@@ -30,6 +31,7 @@ function resolveStatusPill(
   t: ReturnType<typeof useI18n>['t'],
 ): { label: string; tone: '' | 'neutral' | 'ok' | 'warn' | 'err' } {
   if (state.capability === 'disabled' || state.phase === 'unsupported') return { label: t('update.status.disabled'), tone: '' };
+  if (state.phase==='idle' && state.capability==='auto') return {label:t('update.status.unchecked'),tone:''};
   if (state.phase === 'checking') return { label: t('update.status.checking'), tone: 'neutral' };
   if (state.phase === 'downloading') return { label: t('update.status.downloading', { percent: Math.round(state.progress?.percent ?? 0) }), tone: 'neutral' };
   if (state.phase === 'downloaded') return { label: t('update.status.ready'), tone: 'ok' };
@@ -45,19 +47,21 @@ function resolvePrimaryAction(
   t: ReturnType<typeof useI18n>['t'],
   runWithStateResult: (fn: () => Promise<DesktopUpdateState>) => void,
 ): { label: string; primary?: boolean; disabled?: boolean; onClick?: () => void } | null {
-  if (state.phase === 'downloaded') {
-    return { label: t('update.action.restart'), primary: true, onClick: () => void updater.installAndRestart().catch(() => {}) };
+  const command=updateCommand(state);
+  if (state.reviewing) return {label:t('update.action.reviewing'),disabled:true};
+  if (command==='update-restart') {
+    return { label: t('update.action.restart'), primary: true, onClick: () => void requestRestart(updater,state).catch(() => {}) };
   }
-  if (state.phase === 'available' && state.capability === 'notify-only') {
+  if (command==='update-release') {
     return { label: t('update.action.openRelease'), primary: true, onClick: () => void updater.openReleasePage().catch(() => {}) };
   }
-  if (state.phase === 'available' && state.capability === 'auto') {
+  if (command==='update-download') {
     return { label: t('update.action.download'), primary: true, onClick: () => runWithStateResult(() => updater.downloadUpdate()) };
   }
   if (state.phase === 'checking' || state.phase === 'downloading') {
     return { label: t(state.phase === 'checking' ? 'update.action.checking' : 'update.action.downloading'), disabled: true };
   }
-  if (state.capability !== 'disabled' && state.phase !== 'unsupported') {
+  if (command==='update-check') {
     return { label: t('update.action.check'), onClick: () => runWithStateResult(() => updater.checkForUpdates()) };
   }
   return null;
@@ -90,7 +94,7 @@ export function DesktopUpdateCard(): React.JSX.Element | null {
 
   if (!updater || !state) return null;
 
-  const isDisabled = state.capability === 'disabled' || state.phase === 'unsupported';
+  const isDisabled = !!state.reviewing || state.capability === 'disabled' || state.phase === 'unsupported';
   const isNotifyOnly = state.capability === 'notify-only';
   const pill = resolveStatusPill(state, t);
   const percent = Math.min(100, Math.max(0, state.progress?.percent ?? 0));
@@ -130,7 +134,7 @@ export function DesktopUpdateCard(): React.JSX.Element | null {
       : state.phase === 'available' && state.availableVersion
         ? t('update.version.available', { version: state.availableVersion })
         : null;
-  const showSecondaryRelease = Boolean(state.releaseUrl) && state.phase !== 'error' && !(state.phase === 'available' && isNotifyOnly);
+  const showSecondaryRelease = Boolean(state.releaseUrl) && state.phase !== 'error' && updateCommand(state,updater)!=='update-release';
   const errorDesc = t((state.errorCode ? ERROR_KEYS[state.errorCode] : undefined) ?? 'update.error.unknown');
   const toggleRows = [
     {

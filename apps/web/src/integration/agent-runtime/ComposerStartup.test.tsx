@@ -18,7 +18,8 @@ function gate() {
   return { pending, release };
 }
 
-function start({ workspace = false, empty = false, failFirst = false, initialModel = 'ready' } = {}) {
+function start({ workspace = false, empty = false, failFirst = false, initialModel = 'ready',
+  canConfigureModel = true, copyText = vi.fn(async (_value:string) => {}) } = {}) {
   let model = initialModel, capacity: number|null=32000, contextTokens=8000;
   const openSettings=vi.fn();
   const catalog = gate(), history = gate();
@@ -56,6 +57,8 @@ function start({ workspace = false, empty = false, failFirst = false, initialMod
     }),
   } };
   const ports: AgentPorts = {
+    canConfigureModel,
+    media: {copyText,download: vi.fn()},
     workspace: workspace ? {
       ensureRoot: async () => '/project', files: async () => [], reload: async () => {},
       draft: () => ({
@@ -173,6 +176,46 @@ it('keeps user text and files while explicitly previewing echo and configuring a
   expect(editor).toHaveValue('show my files');
   expect(screen.getByText('draft.txt')).toBeVisible();
   expect(screen.queryByTestId('echo-preview')).toBeNull();
+  expect(runner.send).not.toHaveBeenCalled();
+});
+
+it('copies only an administrator request when model configuration is unavailable', async () => {
+  const copyText = vi.fn(async (_value:string) => {});
+  const runner = start({workspace:true,initialModel:'echo',canConfigureModel:false,copyText});
+  fireEvent.click(screen.getByText('New local draft'));
+  const editor = await screen.findByRole('textbox');
+  await act(async()=>runner.catalog.release());
+  expect(await screen.findByText(/administrator/i)).toBeVisible();
+  expect(screen.queryByRole('button',{name:'Configure model'})).toBeNull();
+  expect(screen.getByRole('button',{name:/try echo/i})).toBeEnabled();
+  fireEvent.change(editor,{target:{value:'private text'}});
+  fireEvent.change(document.querySelector('input[type=file]')!,{target:{files:[new File(['secret'],'private.txt')]}});
+  await screen.findByText('private.txt');
+  fireEvent.click(screen.getByRole('button',{name:/copy setup request/i}));
+  expect(await screen.findByText(/request copied/i)).toBeVisible();
+  expect(copyText).toHaveBeenCalledOnce();
+  expect(copyText.mock.calls[0][0]).toMatch(/model/i);
+  expect(copyText.mock.calls[0][0]).not.toMatch(/private|secret|project|workspace_id/i);
+  expect(runner.openSettings).not.toHaveBeenCalled();
+  expect(editor).toHaveValue('private text');
+  runner.binding('ready');
+  runner.focus();
+  await waitFor(() => expect(document.querySelector('.composer-send-btn')).toBeEnabled());
+  expect(screen.queryByRole('button',{name:/copy setup request/i})).toBeNull();
+  expect(runner.send).not.toHaveBeenCalled();
+});
+
+it('keeps the administrator request selectable if clipboard access fails', async () => {
+  const copyText = vi.fn(async (_value:string) => { throw Error('denied'); });
+  const runner = start({workspace:true,initialModel:'echo',canConfigureModel:false,copyText});
+  fireEvent.click(screen.getByText('New local draft'));
+  const editor = await screen.findByRole('textbox');
+  await act(async()=>runner.catalog.release());
+  fireEvent.change(editor,{target:{value:'keep typing'}});
+  fireEvent.click(await screen.findByRole('button',{name:/copy setup request/i}));
+  expect(await screen.findByText(/copy manually/i)).toBeVisible();
+  expect(screen.getByText(copyText.mock.calls[0][0])).toBeVisible();
+  expect(editor).toHaveValue('keep typing');
   expect(runner.send).not.toHaveBeenCalled();
 });
 

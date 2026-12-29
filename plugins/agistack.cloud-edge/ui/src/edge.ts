@@ -4,10 +4,12 @@ import type { UserDeviceDto } from '@agistack/cloud-edge-contracts/generated/Use
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import { useCallback, useEffect, useRef } from 'react';
 
-export function can(sdk: PluginUiSdk, operation: 'dispatch' | 'connect') {
+export function can(sdk: PluginUiSdk, operation: 'read' | 'dispatch' | 'connect') {
   const principal = sdk.auth.getPrincipal();
-  return !!principal && (principal.permissions.includes('*')
-    || principal.permissions.includes(`${sdk.pluginId}:${operation}`));
+  if (!principal) return false;
+  if (principal.role === 'superadmin' || ['local_ipc', 'system'].includes(principal.auth_method)) return true;
+  const required = sdk.pluginId + ':' + operation;
+  return principal.permissions.some(p => p === required || (p.endsWith('*') && required.startsWith(p.slice(0, -1))));
 }
 
 export function account(sdk: PluginUiSdk) {

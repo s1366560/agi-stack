@@ -10,9 +10,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agistack_core::ports::CoreResult;
 use agistack_opensky_contracts::{
-    OpenskyBadgeDto, OpenskyLessonDto, OpenskyRecordingDto, OpenskyStatusDto, OpenskyStreamEvent,
+    OpenskyBadgeDto, OpenskyLessonDto, OpenskyRecordingDto, OpenskyStatusDto,
+    OpenskyStopReceiptDto, OpenskyStreamEvent,
 };
-use agistack_plugin_sdk::native::ScopedHostApi;
+use agistack_plugin_sdk::native::{PrincipalContext, ScopedHostApi};
 use serde_json::Value;
 use tokio::sync::broadcast;
 use tokio::task::AbortHandle;
@@ -28,9 +29,16 @@ use crate::voice::{inspect_realtime_binding, LiveVoiceController};
 mod hotkeys;
 #[path = "state_ops.rs"]
 mod ops;
+#[path = "state_resources.rs"]
+mod resources;
+#[path = "state_stop.rs"]
+mod stop;
+#[path = "state_workflows.rs"]
+mod workflows;
 
 pub use hotkeys::{ActiveEscapeGuard, OpenskySensitivity, HOTKEY_TOGGLE_BAR_ID};
 pub use ops::RecordingStopClaim;
+pub(crate) use resources::Resource;
 
 const BADGES_TTL: Duration = Duration::from_secs(20);
 const MAX_RECORDING_HISTORY: usize = 32;
@@ -62,6 +70,9 @@ struct ActiveBadges {
 
 #[derive(Debug, Clone)]
 pub struct SessionTurnScope {
+    tenant: String,
+    user: String,
+    session: String,
     pub(super) guard_id: u64,
     pub display_id: Option<String>,
     pub window_only: Option<bool>,
@@ -114,7 +125,8 @@ pub(super) struct OpenskyInner {
     recordings: HashMap<String, Vec<OpenskyRecordingDto>>,
     recording_timers: HashMap<String, (String, AbortHandle)>,
     stopping_recordings: HashSet<String>,
-    active_workflows: HashMap<String, String>,
+    active_workflows: HashMap<String, Vec<(String, String)>>,
+    workflow_locks: HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
     desktop_sessions: BTreeMap<String, String>,
     browser_sessions: HashMap<String, BrowserSessionRecord>,
     badges: Option<ActiveBadges>,
@@ -127,6 +139,8 @@ pub(super) struct OpenskyInner {
     pub(super) last_synced_hotkey: Option<String>,
     pub(super) last_synced_escape: bool,
     cancel_epoch: u64,
+    last_stops: HashMap<String, OpenskyStopReceiptDto>,
+    resource_calls: HashMap<(String, Resource), usize>,
     updated_at_ms: u64,
 }
 
@@ -159,6 +173,7 @@ impl Default for OpenskyInner {
             recording_timers: HashMap::new(),
             stopping_recordings: HashSet::new(),
             active_workflows: HashMap::new(),
+            workflow_locks: HashMap::new(),
             desktop_sessions: BTreeMap::new(),
             browser_sessions: HashMap::new(),
             badges: None,
@@ -171,6 +186,8 @@ impl Default for OpenskyInner {
             last_synced_hotkey: None,
             last_synced_escape: false,
             cancel_epoch: 1,
+            last_stops: HashMap::new(),
+            resource_calls: HashMap::new(),
             updated_at_ms: now_ms(),
         }
     }
@@ -392,6 +409,8 @@ impl OpenskyState {
             recording_active,
             active_workflow_id,
             learning_workflow_name,
+            guarded_workflow_writes: Some(true),
+            last_stop: None,
             updated_at_ms: st.updated_at_ms,
         }
     }
@@ -424,19 +443,22 @@ impl OpenskyState {
                 st.lessons.remove(tenant_id);
                 expired = true;
             }
-            let active_workflow_id = st.active_workflows.get(tenant_id).cloned();
+            let active_workflow_id = st
+                .active_workflows
+                .get(tenant_id)
+                .and_then(|runs| runs.last())
+                .map(|(_, id)| id.clone());
             let learning_workflow_name = st.lessons.get(tenant_id).map(|l| l.name.clone());
             let recording_active = st.active_recordings.contains_key(tenant_id);
-            (
-                Self::build_status_dto(
-                    &st,
-                    active_workflow_id,
-                    learning_workflow_name,
-                    recording_active,
-                    voice_active,
-                ),
-                expired,
-            )
+            let mut dto = Self::build_status_dto(
+                &st,
+                active_workflow_id,
+                learning_workflow_name,
+                recording_active,
+                voice_active,
+            );
+            dto.last_stop = st.last_stops.get(tenant_id).cloned();
+            (dto, expired)
         };
         if lesson_expired {
             self.spawn_sync_hotkeys();
@@ -545,16 +567,6 @@ impl OpenskyState {
         st.updated_at_ms = now_ms();
     }
 
-    pub fn set_active_workflow(&self, tenant_id: &str, wf_id: Option<String>) {
-        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(id) = wf_id {
-            st.active_workflows.insert(tenant_id.to_string(), id);
-        } else {
-            st.active_workflows.remove(tenant_id);
-        }
-        st.updated_at_ms = now_ms();
-    }
-
     pub fn issue_control_refs(
         &self,
         controls: Vec<RawControlNode>,
@@ -601,12 +613,12 @@ impl OpenskyState {
 
     pub fn enter_session_turn_scope(
         &self,
-        tenant_id: &str,
+        principal: &PrincipalContext,
         session_id: &str,
         display_id: Option<String>,
         window_only: Option<bool>,
     ) -> SessionTurnScopeGuard {
-        let key = Self::session_zoom_key(tenant_id, session_id);
+        let key = Self::session_zoom_key(&principal.tenant_id, session_id);
         let guard_id = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let id = st.next_turn_scope_id;
@@ -614,6 +626,9 @@ impl OpenskyState {
             st.session_turn_scopes.insert(
                 key.clone(),
                 SessionTurnScope {
+                    tenant: principal.tenant_id.clone(),
+                    user: principal.user_id.clone(),
+                    session: session_id.to_owned(),
                     guard_id: id,
                     display_id,
                     window_only,
@@ -676,77 +691,6 @@ impl OpenskyState {
     pub fn clear_badges(&self) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.badges = None;
-    }
-
-    pub fn start_lesson_inner(&self, tenant_id: &str, slug: String) -> OpenskyLessonDto {
-        let dto = {
-            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let lesson = WorkflowLesson::new(slug);
-            let dto = lesson.to_dto();
-            st.lessons.insert(tenant_id.to_string(), lesson);
-            st.updated_at_ms = now_ms();
-            dto
-        };
-        self.spawn_sync_hotkeys();
-        dto
-    }
-
-    pub fn active_lesson_snapshot(&self, tenant_id: &str) -> Option<WorkflowLesson> {
-        let (snap, expired) = {
-            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if st
-                .lessons
-                .get(tenant_id)
-                .is_some_and(WorkflowLesson::is_expired)
-            {
-                st.lessons.remove(tenant_id);
-                (None, true)
-            } else {
-                (st.lessons.get(tenant_id).cloned(), false)
-            }
-        };
-        if expired {
-            self.spawn_sync_hotkeys();
-        }
-        snap
-    }
-
-    pub fn record_lesson_step<F>(&self, tenant_id: &str, f: F)
-    where
-        F: FnOnce(&mut WorkflowLesson),
-    {
-        let expired = {
-            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if st
-                .lessons
-                .get(tenant_id)
-                .is_some_and(WorkflowLesson::is_expired)
-            {
-                st.lessons.remove(tenant_id);
-                true
-            } else {
-                if let Some(lesson) = st.lessons.get_mut(tenant_id) {
-                    f(lesson);
-                    st.updated_at_ms = now_ms();
-                }
-                false
-            }
-        };
-        if expired {
-            self.spawn_sync_hotkeys();
-        }
-    }
-
-    pub fn clear_lesson_inner(&self, tenant_id: &str) {
-        let removed = {
-            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let removed = st.lessons.remove(tenant_id).is_some();
-            st.updated_at_ms = now_ms();
-            removed
-        };
-        if removed {
-            self.spawn_sync_hotkeys();
-        }
     }
 
     pub fn desktop_session_id(&self, user_key: &str) -> Option<String> {

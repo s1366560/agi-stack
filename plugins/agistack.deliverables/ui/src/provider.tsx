@@ -1,6 +1,6 @@
 import { usePageIssue, type PageIssue } from './feedback';
 import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
+import { usePluginScope, type PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { DeliverableDto } from '@agistack/deliverables-contracts/generated/DeliverableDto';
 import type { DeliverablePage } from '@agistack/deliverables-contracts/generated/DeliverablePage';
 
@@ -16,14 +16,24 @@ export const useDeliverables = () => useContext(Context);
 
 export function DeliverablesProvider({ sdk, children }: { sdk: PluginUiSdk; children: ReactNode }) {
   const report = usePageIssue(sdk);
-  const [state, setState] = useState<{ id: string | null; items: DeliverableDto[]; failed:boolean }>(
-    { id: null, items: [], failed:false });
+  const { capabilityGeneration, sessionId } = usePluginScope(sdk);
+  const [state, setState] = useState<{
+    owner: PluginUiSdk;
+    access?: number;
+    id: string;
+    items: DeliverableDto[];
+    failed: boolean;
+  }>();
   const generation = useRef(0);
   const refreshDeliverables = useCallback(async (id: string) => {
     const seq = ++generation.current;
     const path = '/sessions/' + encodeURIComponent(id) + '/deliverables';
     const items: DeliverableDto[] = [];
-    const current = () => seq === generation.current && sdk.scope.getSnapshot().sessionId === id;
+    const access = sdk.scope.getSnapshot().capabilityGeneration;
+    const current = () => {
+      const snapshot = sdk.scope.getSnapshot();
+      return seq === generation.current && snapshot.sessionId === id && snapshot.capabilityGeneration === access;
+    };
     try {
       let cursor = 0;
       do {
@@ -42,13 +52,19 @@ export function DeliverablesProvider({ sdk, children }: { sdk: PluginUiSdk; chil
       } while (current());
       // Reverse after joining pages so the newest submission is always
       // first, even when several cards share a timestamp.
-      if (current()) setState({ id, items: items.reverse(), failed:false });
+      if (current()) setState({ owner:sdk, access, id, items: items.reverse(), failed:false });
     } catch {
       // Never leave another session's history visible after access changes.
-      if (current()) setState({ id, items: [], failed:true });
+      if (current()) setState({ owner:sdk, access, id, items: [], failed:true });
     }
   }, [sdk]);
-  return <Context.Provider value={{ ...state, active: true, report, refreshDeliverables }}>{children}</Context.Provider>;
+  // A new grant can retain the same session ID. Never expose the previous grant's
+  // report text while the next authorized read is pending.
+  const visible = state?.owner === sdk && state.access === capabilityGeneration && state.id === sessionId;
+  return <Context.Provider value={{
+    id: visible ? state.id : null, items: visible ? state.items : [], failed: visible && state.failed,
+    active: true, report, refreshDeliverables,
+  }}>{children}</Context.Provider>;
 }
 
 export function useDeliverablesHydration() {

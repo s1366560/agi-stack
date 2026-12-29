@@ -1,10 +1,11 @@
+import { applicationMenu } from './appMenu';
+import { bindRestartReview } from './restartReview';
 import {
   app,
   BrowserWindow,
   dialog,
   ipcMain,
   Menu,
-  type MenuItemConstructorOptions,
   nativeTheme,
   powerMonitor,
   session,
@@ -318,7 +319,11 @@ function createWindow(handshake: HostHandshake, initialHash?: string): void {
   });
 
   mainWindow = win;
+  win.webContents.on('did-start-navigation',(_event,_url,inPlace,mainFrame)=>{
+    if (mainFrame && !inPlace) invalidatePage();
+  });
   win.webContents.on('render-process-gone', () => {
+    invalidatePage();
     if (activeHandshake) recoverPage(win, activeHandshake, 'RENDERER_EXIT');
   });
   loadPage(win, handshake, initialHash);
@@ -340,6 +345,7 @@ function createWindow(handshake: HostHandshake, initialHash?: string): void {
   win.on('session-end', () => updateManager?.notifyOsShutdown());
 
   win.on('closed', () => {
+    invalidatePage();
     pageRecovery.reset();
     mainWindow = null;
     if (
@@ -380,82 +386,18 @@ async function pickWorkspaceFolders(title = 'Add Folder(s) to AGI Stack Workspac
   return result.filePaths;
 }
 
-function installAppMenu(locale = 'en'): void {
-  const isMac = process.platform === 'darwin';
-  const isZh = locale.toLowerCase().startsWith('zh');
-  const template: MenuItemConstructorOptions[] = [
-    ...(isMac ? [{ role: 'appMenu' as const }] : []),
-    {
-      label: isZh ? '文件' : 'File',
-      submenu: [
-        {
-          label: isZh ? '打开工作区...' : 'Open Workspace...',
-          accelerator: 'CmdOrCtrl+O',
-          click: () => {
-            void pickWorkspaceFolders(isZh ? '打开工作区' : 'Open AGI Stack Workspace').then((chosen) => {
-              if (chosen.length > 0 && mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('desktop:workspace-picked', chosen);
-              }
-            });
-          },
-        },
-        {
-          label: isZh ? '向工作区添加文件夹...' : 'Add Folder to Workspace...',
-          accelerator: 'CmdOrCtrl+Shift+O',
-          click: () => {
-            void pickWorkspaceFolders(isZh ? '向工作区添加文件夹' : 'Add Folders to Workspace').then((chosen) => {
-              if (chosen.length > 0 && mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('desktop:folders-added', chosen);
-              }
-            });
-          },
-        },
-        {
-          label: isZh ? '新建会话' : 'New Session',
-          accelerator: 'CmdOrCtrl+N',
-          click: () => {
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('desktop:menu-command', 'new-session');
-            }
-          },
-        },
-        {
-          label: isZh ? '命令面板' : 'Command Palette',
-          accelerator: 'CmdOrCtrl+K',
-          click: () => {
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('desktop:menu-command', 'command-palette');
-            }
-          },
-        },
-        {
-          label: isZh ? '设置...' : 'Settings...',
-          accelerator: 'CmdOrCtrl+,',
-          click: () => {
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('desktop:menu-command', 'open-settings');
-            }
-          },
-        },
-        {
-          label: isZh ? '检查更新...' : 'Check for Updates...',
-          click: () => {
-            void updateManager?.checkForUpdates('manual');
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('desktop:menu-command', 'open-update-settings');
-            }
-          },
-        },
-        { type: 'separator' },
-        isMac ? { role: 'close' } : { role: 'quit' },
-      ],
-    },
-    { role: 'editMenu' },
-    { role: 'viewMenu' },
-    { role: 'windowMenu' },
-  ];
-  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+const menu=applicationMenu(
+  template=>Menu.setApplicationMenu(Menu.buildFromTemplate(template)),()=>mainWindow,pickWorkspaceFolders,
+);
+const restartReview=bindRestartReview(ipcMain,assertTrustedSender);
+function invalidatePage() {
+  restartReview.reset();
+  menu.reset();
 }
+ipcMain.handle('desktop:menu-commands',(event,commands:unknown)=>{
+  assertTrustedSender(event);
+  return menu.update(commands);
+});
 
 function navigateMainWindow(hash: string): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -571,7 +513,7 @@ async function startAndConnectHost(opts: { disableExternalPlugins: boolean }): P
     mainWindow.setTitle(windowTitleForSafeMode(activeSafeMode));
     loadPage(mainWindow, handshake);
   } else {
-    installAppMenu();
+    menu.reset();
     createWindow(handshake);
   }
   allowHeadlessQuit = true;
@@ -652,7 +594,7 @@ ipcMain.handle('desktop:set-locale', (event, rawLocale: unknown): boolean => {
   if (typeof rawLocale !== 'string' || rawLocale.trim().length === 0) {
     return false;
   }
-  installAppMenu(rawLocale.trim());
+  menu.locale(rawLocale.trim());
   return true;
 });
 
@@ -700,6 +642,13 @@ function initUpdater(): void {
     currentVersion: app.getVersion(), platform: process.platform, arch: process.arch,
     isPackaged: app.isPackaged, execPath: process.execPath, resourcesPath: process.resourcesPath ?? '',
     dataDir: resolveDataDir(), env: process.env, argv: process.argv, logBuffer: hostLogBuffer,
+    reviewRestart: async () => {
+      const win=mainWindow;
+      const host=activeHandshake;
+      if (!win || !host || !hostManager.child || !isProcessAlive(hostManager.child) || hostManager.stopping || appQuitting) return false;
+      const accepted=await restartReview.inspect(win, async opts=>(await dialog.showMessageBox(win,opts)).response,menu.chinese());
+      return accepted && mainWindow===win && activeHandshake===host && !hostManager.stopping && !appQuitting;
+    },
     stopHost, restartHost: () => startAndConnectHost({ disableExternalPlugins: activeSafeMode }),
     beginUpdateQuit: () => { appQuitting = true; }, endUpdateQuit: () => { appQuitting = false; },
     openExternal: (url) => shell.openExternal(url), feedBaseUrlOverride: feedOverride,

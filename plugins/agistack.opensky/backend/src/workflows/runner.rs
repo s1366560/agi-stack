@@ -147,6 +147,8 @@ pub async fn run_workflow(
         ));
     }
 
+    let start_cancel_epoch = state.cancel_epoch();
+    let write = state.workflow_write(&principal.tenant_id).await;
     let wf = get_workflow(host, &principal.tenant_id, id)
         .await?
         .ok_or_else(|| WorkflowError::NotFound(format!("workflow '{id}' not found")))?;
@@ -156,8 +158,11 @@ pub async fn run_workflow(
 
     let run_id = format!("run-{}", uuid::Uuid::new_v4());
     let total_steps = bound_steps.len();
-    let start_cancel_epoch = state.cancel_epoch();
-    state.set_active_workflow(&principal.tenant_id, Some(wf.id.clone()));
+    let registration = state
+        .register_workflow(&principal.tenant_id, &run_id, &wf.id, start_cancel_epoch)
+        .ok_or_else(|| WorkflowError::Execution("workflow halted by emergency stop".into()))?;
+    drop(write);
+    state.broadcast_status_for_tenant(&principal.tenant_id);
     let escape_guard = state.enter_active_escape_scope().await;
 
     let result = execute_bound_steps(
@@ -172,7 +177,7 @@ pub async fn run_workflow(
     .await;
 
     escape_guard.release().await;
-    state.set_active_workflow(&principal.tenant_id, None);
+    drop(registration);
     state.broadcast_status_for_tenant(&principal.tenant_id);
 
     match result {

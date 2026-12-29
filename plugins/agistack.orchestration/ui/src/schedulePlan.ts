@@ -22,7 +22,7 @@ export const defaultTime: Record<Kind, string> = {
 };
 export const kinds = Object.keys(defaultTime) as Kind[];
 export const initial: Form = {
-  title:'', prompt:'', session:'', kind:'every', specValue:defaultTime.every,
+  title:'', prompt:'', session:'', kind:'at', specValue:defaultTime.at,
   timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone,
 };
 

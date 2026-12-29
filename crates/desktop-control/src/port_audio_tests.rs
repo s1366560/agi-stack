@@ -673,3 +673,65 @@ async fn host_audio_open_drop_mid_await_cleans_up_hub_and_stops_late_native_mic_
         .expect("another plugin must open audio cleanly after cancelled start");
     next.close().await.expect("close next stream");
 }
+
+#[test]
+fn stopped_microphone_precedes_eof_on_emergency_and_lease_release() {
+    use crate::native_audio_in::NativeMicHandle;
+    use agistack_runtime::DesktopAudioFrame;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::mpsc;
+
+    struct CheckStop {
+        sender: mpsc::WeakSender<(u64, DesktopAudioFrame)>,
+        stopped: Arc<AtomicBool>,
+    }
+    impl NativeMicHandle for CheckStop {
+        fn stop(&self) {
+            assert!(
+                self.sender.upgrade().is_some(),
+                "native stop must complete before the last sender is dropped"
+            );
+            assert!(!self.stopped.swap(true, Ordering::SeqCst));
+        }
+    }
+
+    let (port, _, _, _) = make_test_port();
+    for reason in ["emergency", "generation", "plugin", "replace", "close"] {
+        let (tx, rx) = mpsc::channel(1);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let handle = CheckStop {
+            sender: tx.downgrade(),
+            stopped: Arc::clone(&stopped),
+        };
+        let scope = audio_scope("agistack.opensky", 1);
+        assert!(port
+            .audio
+            .register_exclusive(reason.into(), scope, tx)
+            .unwrap()
+            .is_empty());
+        assert!(port.audio.attach_mic_handle(reason, Box::new(handle)));
+        match reason {
+            "emergency" => port.audio.emergency_stop_audio(None),
+            "generation" => port.audio.stop_mic_generation("agistack.opensky", 1),
+            "plugin" => port.audio.stop_mic_plugin("agistack.opensky"),
+            "replace" => {
+                let (next_tx, _next_rx) = mpsc::channel(1);
+                let replaced = port
+                    .audio
+                    .register_exclusive("next".into(), audio_scope("agistack.opensky", 1), next_tx)
+                    .unwrap();
+                assert_eq!(replaced.len(), 1);
+                for stream in replaced {
+                    stream.stop();
+                }
+                assert!(port.audio.remove_and_stop("next"));
+            }
+            _ => assert!(port.audio.remove_and_stop(reason)),
+        }
+        assert!(
+            stopped.load(Ordering::SeqCst),
+            "{reason} did not stop the mic"
+        );
+        assert!(rx.is_closed(), "{reason} did not close the stopped stream");
+    }
+}

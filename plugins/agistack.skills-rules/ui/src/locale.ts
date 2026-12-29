@@ -1,4 +1,12 @@
 export const en = {
+  workspaceChanged: 'The workspace changed or could not be verified. Your draft is still here. Reopen the original workspace to save it.',
+  duplicateName: 'A skill with this name already exists. Choose another name. Your draft is still here.',
+  invalidWrite: 'Check the name and SKILL.md header. Saving also requires an updated host.',
+  readOnly: 'This source is read-only. Only versioned SKILL.md files in the primary workspace’s .agents/skills folder can be edited here.',
+  writeDenied: 'You cannot write to this workspace. Your draft is still here.',
+  writeUnknown: 'Could not confirm the save. Check the skill before trying again. Your draft is still here.',
+  unavailableSource: 'The original file could not be verified. Copy your draft or reopen the skill.',
+
   versionChanged: 'The skill changed. Compare the saved version before editing.',
   resumeOnVersion: 'Continue editing against this version',
   keepEditing: 'Keep editing',
@@ -6,6 +14,8 @@ export const en = {
   keepDraftClose: 'Keep draft and close',
   discardEdits: 'Discard edits',
   resumeNew: 'Resume new skill',
+  unboundDraft: 'An earlier draft has no workspace recorded. Choose whether to open it in this workspace.',
+  reviewDraft: 'Review earlier draft here',
   discardNewDraft: 'Discard new skill draft',
   discardNewWarning: 'The unsaved name and body will be lost.',
   confirmDiscard: 'Confirm discard',
@@ -20,6 +30,8 @@ export const en = {
   rulesEmpty:
     'No workspace rule files detected. Add `AGENTS.md` or `.agistack/rules/*.md` for automatic KV-cached system guidance.',
   ruleSize: '{name} ({bytes} B)',
+  summaryUnavailable: 'Could not check enabled skills.',
+  openSkills: 'View skills and project rules',
   skillsTitle: 'Progressive Skills (SKILL.md)',
   enabledSummary: '{enabled} enabled / {total}',
   skillsEmpty:
@@ -93,6 +105,14 @@ export const en = {
 export type SkillsMessageKey = keyof typeof en;
 
 export const zhCN: Record<SkillsMessageKey, string> = {
+  workspaceChanged: '工作区已切换或暂时无法核对。草稿已保留，请回到原工作区再保存。',
+  duplicateName: '已存在同名技能，请换个名称。草稿已保留。',
+  invalidWrite: '请检查技能名称和 SKILL.md 文件头。旧版主机需更新后才能保存。',
+  readOnly: '该来源只读。这里仅能编辑主工作区 .agents/skills 下可核对版本的 SKILL.md。',
+  writeDenied: '当前工作区不可写，草稿已保留。',
+  writeUnknown: '尚未确认保存结果，请先核对技能。草稿已保留。',
+  unavailableSource: '无法确认原文件，请先复制草稿或重新打开技能。',
+
   versionChanged: '技能已有新版本，已保留原稿。请对照新版本后再编辑。',
   resumeOnVersion: '在新版本上继续编辑',
   keepEditing: '继续编辑',
@@ -100,6 +120,8 @@ export const zhCN: Record<SkillsMessageKey, string> = {
   keepDraftClose: '保留草稿并关闭',
   discardEdits: '放弃修改',
   resumeNew: '继续新建技能',
+  unboundDraft: '旧版草稿没有记录所属工作区。可以在当前工作区打开并核对内容。',
+  reviewDraft: '在这里查看旧草稿',
   discardNewDraft: '放弃新技能草稿',
   discardNewWarning: '将删除尚未保存的名称和正文。',
   confirmDiscard: '确认放弃',
@@ -114,6 +136,8 @@ export const zhCN: Record<SkillsMessageKey, string> = {
   rulesEmpty:
     '未检测到工作区规则文件。添加 AGENTS.md 或 .agistack/rules/*.md 以自动注入项目规范。',
   ruleSize: '{name} ({bytes} B)',
+  summaryUnavailable: '无法核对已启用的技能。',
+  openSkills: '查看技能和项目规则',
   skillsTitle: '渐进式技能 (SKILL.md)',
   enabledSummary: '已启用 {enabled} / 共 {total}',
   skillsEmpty:
@@ -211,4 +235,10 @@ export function createSkillsT(locale: string) {
     }
     return template;
   };
+}
+
+export function skillSaveError(status?: number): SkillsMessageKey {
+  if (status === 400) return 'invalidWrite';
+  if (status === 403) return 'writeDenied';
+  return 'writeUnknown';
 }

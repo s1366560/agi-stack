@@ -281,19 +281,58 @@ it('reveals the latest resource on compact screens even with an open floating wi
   expect(overlay.getByLabelText(notes.id)).toBe(draft);
 });
 
-it('offers help instead of empty start page controls until a provider is installed', () => {
-  const { right, change } = setup();
+it('collapses empty regions and waits for a deliberate open after the first tool arrives', () => {
+  const { right, bottom, change, nav, present } = setup();
+  act(() => nav.toggleBottom());
   change([]);
-  expect(right.getByText(/install or enable/i)).toBeVisible();
-  expect(right.queryByTestId('rightbar-settings-btn')).toBeNull();
-  expect(right.queryByTestId('rightbar-add-btn')).toBeNull();
-  expect(right.queryByTestId('rightbar-split-btn')).toBeNull();
+  expect(right.queryByTestId('right-sidebar-host')).toBeNull();
+  expect(bottom.queryByTestId('rightbar-bottom')).toBeNull();
+  expect(present).toHaveBeenLastCalledWith(expect.objectContaining({
+    expanded:false, bottomHeight:0, recoverRight:false, recoverBottom:false,
+  }));
   change([files]);
+  expect(right.queryByTestId('rightbar-guide')).toBeNull();
+  act(() => nav.toggleRightbar());
   expect(right.getByTestId('rightbar-guide-files')).toBeVisible();
   expect(right.getByTestId('rightbar-settings-btn')).toBeVisible();
   expect(right.queryByTestId('rightbar-bottom-btn')).toBeNull();
   change(entries);
   expect(right.getByTestId('rightbar-bottom-btn')).toBeVisible();
+  expect(bottom.queryByTestId('rightbar-bottom')).toBeNull();
+  act(() => nav.toggleRightbar());
+  expect(right.queryByTestId('rightbar-guide')).toBeNull();
+});
+
+it('reports recoverable tabs per region and releases space only after the last real close', () => {
+  const { nav, right, bottom, change, present, onTabClosed } = setup();
+  let tab!: string;
+  act(() => { tab = nav.openTab({ entryId: shell.id })!; });
+  change([]);
+  expect(present).toHaveBeenLastCalledWith(expect.objectContaining({
+    expanded:false, recoverRight:false, recoverBottom:true,
+  }));
+  expect(right.queryByTestId('right-sidebar-host')).toBeNull();
+  expect(bottom.getByTestId('rightbar-unavailable')).toBeVisible();
+  expect(onTabClosed).not.toHaveBeenCalled();
+  act(() => nav.toggleBottom());
+  expect(present).toHaveBeenLastCalledWith(expect.objectContaining({bottomHeight:0,recoverBottom:true}));
+  act(() => nav.toggleBottom());
+  act(() => nav.closeTab(tab));
+  expect(present).toHaveBeenLastCalledWith(expect.objectContaining({bottomHeight:0,recoverBottom:false}));
+  expect(bottom.queryByTestId('rightbar-bottom')).toBeNull();
+});
+
+it('retains a repair path for unsaved preferences even after losing every tool', async () => {
+  const savePreferences = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+  const { right, change, present } = setup({layout:null,preferences:null,saveLayout:vi.fn(),savePreferences});
+  fireEvent.click(right.getByTestId('rightbar-settings-btn'));
+  fireEvent.click(right.getByLabelText('Hide Notes'));
+  expect(await right.findByRole('alert')).toBeVisible();
+  change([]);
+  expect(present).toHaveBeenLastCalledWith(expect.objectContaining({expanded:true,recoverRight:true}));
+  fireEvent.click(right.getByRole('button',{name:'Save again'}));
+  await waitFor(() => expect(right.queryByTestId('right-sidebar-host')).toBeNull());
+  expect(present).toHaveBeenLastCalledWith(expect.objectContaining({expanded:false,recoverRight:false}));
 });
 
 it('keeps unavailable tools in their previous order while customizing a partial installation', () => {

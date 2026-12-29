@@ -39,6 +39,10 @@ const STRICT: GlobalNetworkPolicyConfigDto = {
   blocked_hosts: [],
 };
 
+function errorStatus(err: unknown) {
+  return err && typeof err === 'object' && 'status' in err ? Number(err.status) : 0;
+}
+
 function parseHostLines(raw: string): string[] {
   return raw
     .split(/\r?\n/)
@@ -64,11 +68,13 @@ function samePolicy(a: GlobalNetworkPolicyConfigDto, b: GlobalNetworkPolicyConfi
 }
 
 interface Props {
+  allowed?: boolean;
+  destination?: { field?: string; testUrl?: string };
   registerCloseGuard?: (guard: () => boolean | string) => () => void;
   onNotify?: (message: string) => void;
 }
 
-export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): React.JSX.Element {
+export function NetworkSecurityPane({ allowed = true, destination, registerCloseGuard, onNotify }: Props): React.JSX.Element {
   const { t } = useI18n();
   const panel = usePanel('settings:network');
   const serial = useRef(0);
@@ -88,7 +94,40 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
   const [testResult, setTestResult] = useState<TestGlobalNetworkPolicyResponse | null>(null);
   const [confirmRefreshOpen, setConfirmRefreshOpen] = useState(false);
 
+  const [confirmSave, setConfirmSave] = useState(false);
+  const [blocked, setBlocked] = useState<string>();
+  const locked = useRef(false);
+  const testField = useRef<HTMLInputElement>(null);
+  const loaded = !!server;
+  useLayoutEffect(() => {
+    const field = destination?.field;
+    if (!loaded || !field || !['general', ...purposes].includes(field)) return;
+    setPurpose(field);
+    if (destination?.testUrl) setTestUrl(destination.testUrl);
+    testField.current?.focus();
+  }, [destination, loaded]);
+
+  const deny = useCallback(() => {
+    testSerial.current++;
+    serial.current++;
+    setLoading(false);
+    setSaving(false);
+    setSavedNotice(false);
+    setTesting(false);
+    setServer(null);
+    setDraft(STRICT);
+    setGrantFields(grantText());
+    setTestUrl('');
+    setTestResult(null);
+    setAllowlistText('');
+    setBlocklistText('');
+    setBlocked(undefined);
+    setError(t('settings.network.denied'));
+  }, [t]);
+
   const hydrate = useCallback((dto: GlobalNetworkPolicyDto) => {
+    setBlocked(undefined);
+    setConfirmSave(false);
     setServer(dto);
     setDraft(dto.policy);
     setGrantFields(grantText(dto.policy.synthetic_dns_grants));
@@ -99,6 +138,7 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
 
   const load = useCallback(async () => {
     const current = ++serial.current;
+    setSavedNotice(false);
     setLoading(true);
     setError(null);
     try {
@@ -107,14 +147,15 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
       hydrate(dto);
       panel?.resolve('read');
       panel?.resolve('write');
-    } catch {
+    } catch (err) {
       if (current !== serial.current) return;
+      if ([401, 403].includes(errorStatus(err))) return deny();
       setError(t('notice.networkRead'));
       panel?.report('read','notice.networkRead');
     } finally {
       if (current === serial.current) setLoading(false);
     }
-  }, [hydrate, t, panel]);
+  }, [hydrate, t, panel, deny]);
 
   useEffect(() => {
     void load();
@@ -134,7 +175,7 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
   };
 
   const dirty = server !== null && !samePolicy(server.policy, effectiveDraft);
-  const canManage = server?.can_manage ?? false;
+  const canManage = allowed && server?.can_manage === true;
 
   useEffect(() => {
     if (!registerCloseGuard) return;
@@ -143,12 +184,13 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
 
   useLayoutEffect(() => {
     testSerial.current++;
+    setConfirmSave(false);
     setTesting(false);
     setTestResult(null);
   }, [purpose, testUrl, grantFields, draft, allowlistText, blocklistText]);
 
   const selectMode = (mode: Mode) => {
-    if (!canManage || saving) return;
+    if (!canManage || saving || loading) return;
     setSavedNotice(false);
     setError(null);
     if (mode !== 'custom') setGrantFields(grantText());
@@ -175,7 +217,7 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
       | 'allow_system_proxy',
     checked: boolean,
   ) => {
-    if (!canManage || saving || (hasGrants && incompatibleFlags.has(key))) return;
+    if (!canManage || saving || loading || (hasGrants && incompatibleFlags.has(key))) return;
     setSavedNotice(false);
     setError(null);
     setDraft((prev) => ({
@@ -186,7 +228,12 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
   };
 
   const handleSave = async () => {
-    if (!server || !canManage || saving || invalidGrants) return;
+    if (!server || !canManage || !dirty || loading || blocked || locked.current || saving || invalidGrants) return;
+    locked.current = true;
+    setConfirmSave(false);
+    const current = ++serial.current;
+    testSerial.current++;
+    setTesting(false);
     setSaving(true);
     setError(null);
     setSavedNotice(false);
@@ -195,20 +242,26 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
         revision: server.revision,
         policy: effectiveDraft,
       });
+      if (serial.current !== current) return;
+      if (updated.profile !== server.profile || !Number.isSafeInteger(updated.revision) || updated.revision <= server.revision ||
+          !samePolicy(updated.policy, effectiveDraft)) {
+        setBlocked(t('notice.checkChange'));
+        return;
+      }
       hydrate(updated);
       panel?.resolve('write');
       setSavedNotice(true);
       onNotify?.(t('settings.network.saved'));
     } catch (err) {
-      const status = err && typeof err === 'object' && 'status' in err ? Number(err.status) : 0;
-      panel?.report('write',status === 409 ? 'settings.network.conflict' : 'notice.checkChange');
-      if (status === 409) {
-        setError(t('settings.network.conflict'));
-      } else {
-        setError(t('notice.checkChange'));
-      }
+      if (serial.current !== current) return;
+      const status = errorStatus(err);
+      if (status === 401 || status === 403) return deny();
+      const message = status === 409 ? 'settings.network.conflict' : 'notice.checkChange';
+      panel?.report('write', message);
+      setBlocked(t(message));
     } finally {
-      setSaving(false);
+      locked.current = false;
+      if (serial.current === current) setSaving(false);
     }
   };
 
@@ -218,6 +271,7 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
 
   const handleDiscard = () => {
     if (!server) return;
+    if (blocked) { setConfirmRefreshOpen(true); return; }
     hydrate(server);
     setError(null);
     setSavedNotice(false);
@@ -225,7 +279,7 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
 
   const handleTest = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!testUrl.trim() || testing || invalidGrants) return;
+    if (!testUrl.trim() || testing || saving || loading || invalidGrants) return;
     const current = ++testSerial.current;
     setTesting(true);
     setError(null);
@@ -236,8 +290,9 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
         policy: canManage ? effectiveDraft : null,
       });
       if (current === testSerial.current) setTestResult(res);
-    } catch {
+    } catch (err) {
       if (current !== testSerial.current) return;
+      if ([401, 403].includes(errorStatus(err))) return deny();
       setTestResult(null);
       setError(t('notice.networkTest'));
     } finally {
@@ -275,6 +330,23 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
     { key: 'allow_system_proxy', label: t('settings.network.allowProxy'), desc: t('settings.network.allowProxyDesc') },
   ] as const;
 
+  const expanded = toggles.filter(({ key }) => server && effectiveDraft[key] && !server.policy[key])
+    .map(({ label }) => label);
+  if (server) {
+    const previous = server.policy;
+    if (previous.mode !== 'unrestricted' && effectiveDraft.mode === 'unrestricted')
+      expanded.push(t('settings.network.mode.unrestricted'));
+    if (previous.allowed_hosts.length && (!effectiveDraft.allowed_hosts.length ||
+        effectiveDraft.allowed_hosts.some(host => !previous.allowed_hosts.includes(host))))
+      expanded.push(t('settings.network.allowlist'));
+    if (previous.blocked_hosts.some(host => !effectiveDraft.blocked_hosts.includes(host)))
+      expanded.push(t('settings.network.blocklist'));
+    for (const key of purposes) {
+      if (grants[key].some(host => !previous.synthetic_dns_grants?.[key]?.includes(host)))
+        expanded.push(t(`settings.network.dns.${key}`));
+    }
+  }
+
   if (loading && !server) {
     return (
       <div className="general-settings-pane" data-testid="network-security-pane">
@@ -289,7 +361,7 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
         {t('settings.network.desc')}
       </p>
 
-      {error && (
+      {(error || blocked) && (
         <div
           role="alert"
           data-testid="network-policy-error"
@@ -297,9 +369,9 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <CircleAlert size={15} />
-            {error}
+            {error ?? blocked}
           </span>
-          <button type="button" className="btn ghost sm" onClick={() => {
+          <button type="button" className="btn ghost sm" disabled={saving || loading} onClick={() => {
             if (!dirty) {
               void load();
             } else {
@@ -358,7 +430,7 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
                 type="button"
                 role="radio"
                 aria-checked={active}
-                disabled={!canManage || saving}
+                disabled={!canManage || saving || loading}
                 data-testid={`network-mode-${id}`}
                 onClick={() => selectMode(id)}
                 className={`settings-card`}
@@ -402,7 +474,7 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
                   aria-describedby={hasGrants && incompatibleFlags.has(key) ? 'network-grants-locked' : undefined}
                   data-testid={`network-toggle-${key}`}
                   checked={draft[key]}
-                  disabled={!canManage || saving || (hasGrants && incompatibleFlags.has(key))}
+                  disabled={!canManage || saving || loading || (hasGrants && incompatibleFlags.has(key))}
                   onChange={(e) => toggleFlag(key, e.target.checked)}
                 />
                 <span className="toggle-track" aria-hidden="true">
@@ -417,7 +489,7 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
       {hasGrants && <p className="settings-row-desc" id="network-grants-locked" style={{ margin: 0 }}>{t('settings.network.dns.locked')}</p>}
       {draft.mode === 'custom' && (
         <SyntheticDnsGrants text={grantFields} lists={grants} conflicts={grantConflicts}
-          disabled={!canManage || saving} onChange={text => {
+          disabled={!canManage || saving || loading} onChange={text => {
             setGrantFields(text);
             setSavedNotice(false);
           }} />
@@ -439,7 +511,7 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
               className="text-input mono"
               rows={3}
               spellCheck={false}
-              disabled={!canManage || saving}
+              disabled={!canManage || saving || loading}
               data-testid="network-allowlist"
               placeholder={'api.openai.com\n*.anthropic.com'}
               value={allowlistText}
@@ -464,7 +536,7 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
               className="text-input mono"
               rows={3}
               spellCheck={false}
-              disabled={!canManage || saving}
+              disabled={!canManage || saving || loading}
               data-testid="network-blocklist"
               placeholder={'metadata.google.internal\n169.254.169.254'}
               value={blocklistText}
@@ -495,7 +567,7 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
               className="text-input mono"
               style={{ flex: '1 1 180px', minWidth: 0, fontSize: 12 }}
               spellCheck={false}
-              data-testid="network-test-url"
+              ref={testField} data-testid="network-test-url"
               aria-label={t('settings.network.test.url')}
               placeholder={t('settings.network.test.placeholder')}
               value={testUrl}
@@ -504,7 +576,7 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
             <button
               type="submit"
               className="btn sm"
-              disabled={!testUrl.trim() || testing || invalidGrants}
+              disabled={!testUrl.trim() || testing || saving || loading || invalidGrants}
               data-testid="network-test-btn"
             >
               <Activity size={13} />
@@ -567,8 +639,8 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
               type="button"
               className="btn primary sm"
               data-testid="network-save-btn"
-              disabled={!dirty || saving || invalidGrants}
-              onClick={() => void handleSave()}
+              disabled={!dirty || saving || loading || !!blocked || invalidGrants}
+              onClick={() => expanded.length ? setConfirmSave(true) : void handleSave()}
             >
               {saving ? t('settings.network.saving') : t('settings.network.save')}
             </button>
@@ -576,6 +648,16 @@ export function NetworkSecurityPane({ registerCloseGuard, onNotify }: Props): Re
         </div>
       )}
       </>}
+      <ConfirmDialog
+        open={confirmSave && canManage && !!expanded.length}
+        tone="danger"
+        title={t('settings.network.confirmTitle')}
+        description={t('settings.network.confirmDetail', { changes: expanded.join(', ') })}
+        confirmLabel={t('settings.network.confirmSave')}
+        cancelLabel={t('common.cancel')}
+        onCancel={() => setConfirmSave(false)}
+        onConfirm={() => void handleSave()}
+      />
       <ConfirmDialog
         open={confirmRefreshOpen}
         tone="danger"

@@ -5,7 +5,7 @@ import { PlanProvider, usePlan } from '@agistack/plan-todo-ui/provider';
 import { createPluginUiSdk } from '@/integration/packages';
 import { WorkspaceProvider } from '@/integration/WorkspaceFixtures';
 import { useWorkspaceStore } from '@agistack/dev-workspace-ui/testing';
-import { act, fireEvent, screen } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { WorkspaceTreeSidebar } from '@/integration/views';
@@ -715,7 +715,12 @@ describe('useAgentRuntimeController targeted hydration & SSE lifecycle', () => {
   });
 
   it.each([1, 2])('defers every desktop entry and reconciles a lost create response (%i folders)', async count => {
+    vi.useRealTimers();
     const { sdk, hostRuntime } = makeSdkAndHost();
+    // Conditional draft writes need the same owner scope as the desktop bridge.
+    vi.spyOn(sdk.auth,'getPrincipal').mockReturnValue({
+      tenant_id:'desktop', user_id:crypto.randomUUID(), email:'', role:'member', permissions:[], auth_method:'local',
+    });
     const folders = [
       { path: '/repo/a', name: 'a', is_primary: true },
       { path: '/repo/b', name: 'b', is_primary: false },
@@ -757,12 +762,12 @@ describe('useAgentRuntimeController targeted hydration & SSE lifecycle', () => {
       </AgentRuntimeProvider>
       </WorkspaceProvider>,
     );
-    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
-    const click = async (name: string) => act(async () => {
+    await waitFor(() => expect(actions.localSession?.selection?.folders).toHaveLength(count));
+    const click = async (name: string) => {
+      vi.mocked(hostRuntime.navigate).mockClear();
       fireEvent.click(getByRole('button', { name }));
-      await vi.advanceTimersByTimeAsync(10);
-    });
-    expect(actions.localSession?.selection?.folders).toHaveLength(count);
+      await waitFor(()=>expect(hostRuntime.navigate).toHaveBeenCalledWith('agistack.agent-runtime:chat'));
+    };
     await click('New session');
     await click('New session in c');
     expect(actions.localSession?.selection?.workspace_id).toBe('other');

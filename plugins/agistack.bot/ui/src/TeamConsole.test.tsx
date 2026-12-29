@@ -378,6 +378,8 @@ describe('TeamConsole lazy loading, tabs, batch models, and UsageView SVG chart'
     });
     expect(await modal.findByText('Provider credentials missing')).toBeVisible();
     expect(modal.getByText(/1 updated.*1 failed/)).toBeVisible();
+    expect(modal.getByRole('checkbox',{name:/Chief/})).not.toBeChecked();
+    expect(modal.getByRole('checkbox',{name:/Coder/})).toBeChecked();
 
     // Usage tab: pure SVG stacked bars, range switch, mode switch
     fireEvent.click(modal.getByRole('tab', { name: /^Usage/ }));
@@ -628,9 +630,14 @@ describe('TeamConsole Routines CRUD, run history, archived conversations, and Ba
 
     // Create a new cross-conversation routine targeting the Engineering group
     fireEvent.click(screen.getByRole('button', { name: 'New routine' }));
-    fireEvent.change(screen.getByLabelText('Conversation'), { target: { value: 'room:eng' } });
+    expect(screen.getByLabelText('Conversation')).toHaveValue('');
     fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Weekly Release' } });
     fireEvent.change(screen.getByLabelText('Instructions'), { target: { value: 'Draft changelog' } });
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('Conversation'), { target: { value: 'room:eng' } });
+    const preview = screen.getByLabelText('Routine preview');
+    expect(preview).toHaveTextContent(/Engineering.*Daily.*09:00.*Paused/);
+    expect(screen.getByLabelText('Enable on save')).not.toBeChecked();
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => {
       expect(savedRoutines).toContainEqual(
@@ -661,62 +668,6 @@ describe('TeamConsole Routines CRUD, run history, archived conversations, and Ba
     await waitFor(() => {
       expect(controls).toContainEqual(expect.objectContaining({ id: 'rt-1', action: 'remove' }));
     });
-  });
-
-  it('separates Keep existing (omits reasoning) from Use default (sends reasoning: "") in Batch Models', async () => {
-    const batchRequests: BotBatchModelRequest[] = [];
-    const client = makeMockClient({
-      capabilities: vi.fn(async () => ({
-        root: '/repo',
-        tools: [],
-        targets: [],
-        models: [{ provider: 'openai', model: 'gpt-5', name: 'GPT-5', active: true }],
-      })),
-      batchModels: vi.fn(async (req: BotBatchModelRequest) => {
-        batchRequests.push(req);
-        return { updated: req.bot_ids.length, failed: 0, results: req.bot_ids.map((bot_id) => ({ bot_id, ok: true })) };
-      }),
-    });
-    const { sdk } = createTestUiSdk('agistack.bot');
-    const data: BotSnapshot = {
-      revision: 1,
-      bots: [makeBot({ id: 'chief', name: 'Chief', reasoning: 'high' })],
-      rooms: [],
-      tasks: [],
-      messages: [],
-    };
-
-    render(
-      <TeamConsole
-        sdk={sdk}
-        data={data}
-        client={client}
-        initialTab="models"
-        onSelectConversation={vi.fn()}
-        onEditBot={vi.fn()}
-        onEditRoom={vi.fn()}
-        onCreateBot={vi.fn()}
-        onCreateRoom={vi.fn()}
-        onClose={vi.fn()}
-      />,
-    );
-
-    const reasoningSelect = await screen.findByLabelText('Reasoning effort');
-    expect(within(reasoningSelect).getByRole('option', { name: 'Keep existing' })).toBeInTheDocument();
-    expect(within(reasoningSelect).getByRole('option', { name: 'Use default' })).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('checkbox', { name: /Chief/ }));
-    // 1. Default "Keep existing" MUST omit reasoning from request payload
-    fireEvent.click(screen.getByRole('button', { name: /Apply to 1/ }));
-    await waitFor(() => expect(batchRequests).toHaveLength(1));
-    expect('reasoning' in batchRequests[0]).toBe(false);
-
-    // 2. Selecting "Use default" MUST send reasoning: ""
-    const resetOption = within(reasoningSelect).getByRole('option', { name: 'Use default' }) as HTMLOptionElement;
-    fireEvent.change(reasoningSelect, { target: { value: resetOption.value } });
-    fireEvent.click(screen.getByRole('button', { name: /Apply to 1/ }));
-    await waitFor(() => expect(batchRequests).toHaveLength(2));
-    expect(batchRequests[1]).toEqual({ bot_ids: ['chief'], provider: '', model: '', reasoning: '' });
   });
 
   it('hides Duplicate for Private Bots, duplicates public Bots cleanly, toggles Main Bot, and supports narrow stacked back bar', async () => {

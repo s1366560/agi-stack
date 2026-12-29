@@ -9,6 +9,7 @@ import type { FailureInfo } from '@agistack/plugin-contracts/generated/FailureIn
 import type { OperationReceipt } from '@agistack/plugin-contracts/generated/OperationReceipt';
 import type { BotAcpPaths } from '@agistack/bot-contracts/generated/BotAcpPaths';
 import type { BotAcpSelection } from '@agistack/bot-contracts/generated/BotAcpSelection';
+import type { BotBatchModelPatch } from '@agistack/bot-contracts/generated/BotBatchModelPatch';
 import type { BotBatchModelRequest } from '@agistack/bot-contracts/generated/BotBatchModelRequest';
 import type { BotBatchModelResult } from '@agistack/bot-contracts/generated/BotBatchModelResult';
 import type { BotBoardTask } from '@agistack/bot-contracts/generated/BotBoardTask';
@@ -143,6 +144,9 @@ export function errorText(e: unknown, locale?: string) {
   const code = (e as { failure?: FailureInfo } | null)?.failure?.code;
   if (code && Object.hasOwn(checkpointHintKeys, code)) {
     return lookupBotMessage(resolved, checkpointHintKeys[code as keyof typeof checkpointHintKeys]);
+  }
+  if (code === 'BATCH_MODEL_UPDATE_REQUIRED') {
+    return lookupBotMessage(resolved, 'bot.console.batchUpgrade');
   }
   if (code === 'MEMORY_FULL') {
     return lookupBotMessage(resolved, 'bot.error.memoryFull');
@@ -422,6 +426,7 @@ export function useBotClient(sdk: PluginUiSdk) {
       | BotGroupGoalCommand
       | BotSideAskRequest
       | BotBatchModelRequest
+      | BotBatchModelPatch
       | BotRoutine
       | BotRoutineControl
       | Record<string, unknown>,
@@ -568,7 +573,7 @@ export function useBotClient(sdk: PluginUiSdk) {
   }, [post]);
   const usageReport = useCallback((range: BotUsageRange = '7d', signal?: AbortSignal) =>
     http.current.fetch<BotUsageReport>('/usage?range=' + encodeURIComponent(range), { signal, cache: 'no-store' }), []);
-  const batchModels = useCallback((request: BotBatchModelRequest) =>
+  const batchModels = useCallback((request: BotBatchModelRequest | BotBatchModelPatch) =>
     post<BotBatchModelResult>('/bots/batch-model', request), [post]);
   const routines = useCallback((signal?: AbortSignal) =>
     http.current.fetch<BotRoutine[]>('/routines', { signal, cache: 'no-store' }), []);

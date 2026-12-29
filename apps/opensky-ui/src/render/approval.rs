@@ -71,7 +71,7 @@ pub struct RenderedApproval {
 
 pub fn render_approval(
     ctx: &mut RenderContext,
-    approval: &ApprovalState,
+    approval: &mut ApprovalState,
     strings: &UiStrings,
     scale_factor: f32,
     now: Instant,
@@ -174,7 +174,7 @@ pub fn render_approval(
         10.0 * s,
         Palette::SURFACE_ELEVATED,
     );
-    draw_text_wrapped(
+    let scroll = draw_text_wrapped(
         ctx,
         &mut pixmap,
         summary_viewport.inset(10.0 * s, 8.0 * s),
@@ -182,6 +182,7 @@ pub fn render_approval(
         TextStyle::wrapped(12.0 * s, 17.0 * s, Weight::NORMAL, Palette::INK_PRIMARY),
         approval.scroll_offset * s,
     );
+    approval.record_summary_layout(s, scroll);
     cursor_y += summary_h + 8.0 * s;
 
     let settle_progress = approval.settle_progress(now);

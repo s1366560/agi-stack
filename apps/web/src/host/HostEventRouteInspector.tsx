@@ -1,27 +1,50 @@
+import { ConfirmDialog } from '@agistack/ui-primitives';
+import { useAdminList, type AdminListState } from './useAdminList';
 import { useI18n } from '@/i18n/localeRuntime';
 import { InlineIssues } from './notifications/InlineIssues';
 import { usePanel } from './notifications/panels';
 import type { Access } from './settings/catalog';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useLayoutEffect, useEffect, useRef, useState } from 'react';
 import { Pause, Play, Radio, RefreshCw, Route, Send } from 'lucide-react';
 
 import { hostApiClient, subscribeHostEvents } from '@/services/hostApiClient';
 
-import type { EventAuditDto } from '@/generated/EventAuditDto';
-import type { EventCatalogDto } from '@/generated/EventCatalogDto';
 import type { EventStreamFrameDto } from '@/generated/EventStreamFrameDto';
-import type { RegisteredRouteDto } from '@/generated/RegisteredRouteDto';
 
 const MAX_LIVE_EVENTS = 100;
 
 /**
  * Pure Host Event Bus & Dynamic Route Inspector (Responsibilities #3 & #4).
  */
-export function HostEventRouteInspector({ access }: { access: Access }): React.JSX.Element {
+type InspectorProps = {
+  access: Access;
+  destination?: {field?: string};
+  registerCloseGuard?: (guard: () => boolean | string) => () => void;
+};
+const readEvents = () => hostApiClient.listEventAudit(100);
+export function HostEventRouteInspector(props: InspectorProps): React.JSX.Element {
+  return <Inspector key={JSON.stringify(props.access)} {...props} />;
+}
+
+function Inspector({ access, destination, registerCloseGuard }: InspectorProps): React.JSX.Element {
   const [subTab, setSubTab] = useState<'routes' | 'catalog' | 'log'>(access.can_inspect_routes ? 'routes' : 'catalog');
-  const [routes, setRoutes] = useState<RegisteredRouteDto[]>([]);
-  const [catalog, setCatalog] = useState<EventCatalogDto[]>([]);
-  const [log, setLog] = useState<EventAuditDto[]>([]);
+  const routeList = useAdminList(!!access.can_inspect_routes, hostApiClient.listRegisteredRoutes);
+  const topicList = useAdminList(!!access.can_inspect_events, hostApiClient.listEventCatalog);
+  const eventList = useAdminList(!!access.can_inspect_events, readEvents);
+  const lists = [routeList, topicList, eventList].filter(list => list.enabled);
+  const count = (list:AdminListState, extra = 0) =>
+    list.phase === 'ready' ? list.rows.length + extra : t('security.state.' + list.phase);
+  const denied = lists.some(list => list.phase === 'denied');
+  const failed = lists.some(list => list.phase === 'failed' || list.retrying);
+  const root = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const field = destination?.field;
+    if ((field === 'routes' && access.can_inspect_routes) ||
+        ((field === 'log' || field === 'catalog') && access.can_inspect_events)) {
+      setSubTab(field);
+      root.current?.querySelector<HTMLElement>(`[data-inspect="${field}"]`)?.focus();
+    }
+  }, [destination, access.can_inspect_routes, access.can_inspect_events]);
   const [liveEvents, setLiveEvents] = useState<EventStreamFrameDto[]>([]);
   const [liveEnabled, setLiveEnabled] = useState(true);
   const [pubTopic, setPubTopic] = useState('custom.ping');
@@ -29,7 +52,22 @@ export function HostEventRouteInspector({ access }: { access: Access }): React.J
   const {t} = useI18n();
   const [delivered, setDelivered] = useState<number>();
   const [invalid, setInvalid] = useState(false);
-  const request = useRef(0);
+  const [pending, setPending] = useState<Record<string,unknown>>();
+  const [busy, setBusy] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const sending = useRef(false);
+  useLayoutEffect(() => registerCloseGuard?.(() =>
+    busy ? false : dirty ? t('security.discardDraft') : true
+  ), [registerCloseGuard, busy, dirty, t]);
+  useLayoutEffect(() => () => { sending.current = false; }, []);
+  useLayoutEffect(() => {
+    if (!denied) return;
+    setLiveEvents([]);
+    setPending(undefined);
+    setDirty(false);
+    setPubTopic('');
+    setPubPayload('');
+  }, [denied]);
   useEffect(() => {
     if (delivered == null) return;
     const timer = setTimeout(() => setDelivered(undefined), 3200);
@@ -37,32 +75,19 @@ export function HostEventRouteInspector({ access }: { access: Access }): React.J
   }, [delivered]);
   const panel = usePanel('settings:inspector');
 
-  const loadAll = useCallback(async () => {
-    const id = ++request.current;
-    const results = await Promise.allSettled([
-      !access.can_inspect_routes ? [] : hostApiClient.listRegisteredRoutes(),
-      !access.can_inspect_events ? [] : hostApiClient.listEventCatalog(),
-      !access.can_inspect_events ? [] : hostApiClient.listEventAudit(100),
-    ]);
-    if (id !== request.current) return;
-    if (results.some(r => r.status === 'rejected')) panel.report('read','notice.eventRead');
+  const loadAll = () => Promise.all(lists.filter(list =>
+    !failed || list.phase === 'failed').map(list => list.reload()));
+  useEffect(() => {
+    if (failed) panel.report('read','notice.eventRead');
     else panel.resolve('read');
-    setRoutes(results[0].status === 'fulfilled' ? results[0].value : []);
-    setCatalog(results[1].status === 'fulfilled' ? results[1].value : []);
-    setLog(results[2].status === 'fulfilled' ? results[2].value : []);
-  }, [access, panel]);
+  }, [failed, panel]);
 
   useEffect(() => {
-    void loadAll();
-    return () => { request.current++; };
-  }, [loadAll]);
-
-  useEffect(() => {
-    if (!liveEnabled || !access.can_inspect_events) return;
+    if (!liveEnabled || denied || !access.can_inspect_events) return;
     return subscribeHostEvents(['*'], (frame) => {
       setLiveEvents((prev) => [frame, ...prev].slice(0, MAX_LIVE_EVENTS));
     });
-  }, [liveEnabled, access]);
+  }, [liveEnabled, denied, access.can_inspect_events]);
 
   const handlePublish = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault();
@@ -76,17 +101,32 @@ export function HostEventRouteInspector({ access }: { access: Access }): React.J
       return;
     }
     setInvalid(false);
+    if (access.can_publish_events && !denied && pubTopic.trim() && !sending.current) setPending(payload);
+  };
+
+  const publish = async () => {
+    if (!pending || !access.can_publish_events || denied || sending.current) return;
+    sending.current = true;
+    setBusy(true);
+    setPending(undefined);
     try {
-      const res = await hostApiClient.publishEvent({ topic: pubTopic.trim(), payload });
+      const res = await hostApiClient.publishEvent({ topic: pubTopic.trim(), payload: pending });
+      if (!sending.current) return;
+      if (!Number.isSafeInteger(res.delivered) || res.delivered < 0) throw Error();
       setDelivered(res.delivered);
+      setDirty(false);
       await loadAll();
     } catch {
-      panel.report('publish','notice.checkPublish');
+      if (sending.current) panel.report('publish','notice.checkPublish');
+    } finally {
+      sending.current = false;
+      setBusy(false);
     }
   };
 
   return (
     <div
+      ref={root}
       data-testid="host-event-route-inspector"
       style={{ display: 'flex', flexDirection: 'column', gap: 14 }}
     >
@@ -104,7 +144,7 @@ export function HostEventRouteInspector({ access }: { access: Access }): React.J
           {t('inspector.title')}
         </span>
         <div style={{ display: 'flex', gap: 6 }}>
-          {access.can_inspect_events && <button
+          {access.can_inspect_events && !denied && <button
             type="button"
             className="btn ghost sm"
             onClick={() => setLiveEnabled((v) => !v)}
@@ -123,24 +163,24 @@ export function HostEventRouteInspector({ access }: { access: Access }): React.J
         {access.can_inspect_routes && <button
           type="button"
           className={`btn sm ${subTab === 'routes' ? 'primary' : 'ghost'}`}
-          onClick={() => setSubTab('routes')}
+          data-inspect="routes" onClick={() => setSubTab('routes')}
         >
           <Route size={12} />
-          {t('inspector.tab.routes', { count: routes.length })}
+          {t('inspector.tab.routes', { count: count(routeList) })}
         </button>}
         {access.can_inspect_events && <button
           type="button"
           className={`btn sm ${subTab === 'catalog' ? 'primary' : 'ghost'}`}
-          onClick={() => setSubTab('catalog')}
+          data-inspect="catalog" onClick={() => setSubTab('catalog')}
         >
-          {t('inspector.tab.catalog', { count: catalog.length })}
+          {t('inspector.tab.catalog', { count: count(topicList) })}
         </button>}
         {access.can_inspect_events && <button
           type="button"
           className={`btn sm ${subTab === 'log' ? 'primary' : 'ghost'}`}
-          onClick={() => setSubTab('log')}
+          data-inspect="log" onClick={() => setSubTab('log')}
         >
-          {t('inspector.tab.log', { count: log.length + liveEvents.length })}
+          {t('inspector.tab.log', { count: count(eventList, liveEvents.length) })}
         </button>}
       </div>
 
@@ -148,7 +188,11 @@ export function HostEventRouteInspector({ access }: { access: Access }): React.J
       {delivered != null && <div className="host-issue" role="status">{t('notice.published',{count:delivered})}</div>}
       {invalid && <div className="host-issue" role="alert">{t('settings.invalidJson')}</div>}
 
-      {access.can_publish_events && <form
+      <ConfirmDialog open={!!pending && !denied} destructive
+        title={t('inspector.publish')} description={t('inspector.confirmTopic', {topic:pubTopic.trim()})}
+        confirmLabel={t('inspector.confirmPublish')} cancelLabel={t('common.cancel')}
+        onConfirm={() => void publish()} onCancel={() => setPending(undefined)} />
+      {access.can_publish_events && !denied && <form
         className="card"
         onSubmit={(e) => void handlePublish(e)}
         style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}
@@ -158,7 +202,7 @@ export function HostEventRouteInspector({ access }: { access: Access }): React.J
           className="text-input mono"
           style={{ width: 200 }}
           value={pubTopic}
-          onChange={(e) => setPubTopic(e.target.value)}
+          disabled={busy} onChange={(e) => { setDirty(true); setPubTopic(e.target.value); }}
           placeholder="topic.name"
         />
         <input
@@ -167,9 +211,9 @@ export function HostEventRouteInspector({ access }: { access: Access }): React.J
           style={{ flex: 1, minWidth: 220 }}
           value={pubPayload}
           aria-invalid={invalid}
-          onChange={(e) => { setPubPayload(e.target.value); setInvalid(false); }}
+          disabled={busy} onChange={(e) => { setDirty(true); setPubPayload(e.target.value); setInvalid(false); }}
         />
-        <button type="submit" className="btn primary sm">
+        <button type="submit" disabled={busy || !pubTopic.trim()} className="btn primary sm">
           <Send size={12} />
           {t('inspector.publish')}
         </button>
@@ -178,7 +222,7 @@ export function HostEventRouteInspector({ access }: { access: Access }): React.J
       {subTab === 'routes' && (
         <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
           <div className="card-title">{t('inspector.routesTitle')}</div>
-          {routes.map((r) => (
+          {routeList.rows.map((r) => (
             <div
               key={`${r.plugin_id}:${r.method}:${r.full_path}`}
               style={{
@@ -205,7 +249,7 @@ export function HostEventRouteInspector({ access }: { access: Access }): React.J
       {access.can_inspect_events && subTab === 'catalog' && (
         <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
           <div className="card-title">{t('inspector.catalogTitle')}</div>
-          {catalog.map((c, idx) => (
+          {topicList.rows.map((c, idx) => (
             <div
               key={`${c.owner_plugin}:${c.kind}:${c.topic}:${idx}`}
               style={{
@@ -255,7 +299,7 @@ export function HostEventRouteInspector({ access }: { access: Access }): React.J
               <span className="pill ok">{e.tenant_id}</span>
             </div>
           ))}
-          {log.map((e) => (
+          {eventList.rows.map((e) => (
             <div
               key={e.seq}
               style={{

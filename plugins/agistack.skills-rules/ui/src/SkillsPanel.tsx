@@ -6,14 +6,17 @@ import type { ProjectRuleDto } from '@agistack/skills-rules-contracts/generated/
 import type { SkillDetailDto } from '@agistack/skills-rules-contracts/generated/SkillDetailDto';
 import type { SkillSummaryDto } from '@agistack/skills-rules-contracts/generated/SkillSummaryDto';
 import type { ToggleSkillRequest } from '@agistack/skills-rules-contracts/generated/ToggleSkillRequest';
-import type { UpsertSkillRequest } from '@agistack/skills-rules-contracts/generated/UpsertSkillRequest';
+import type { SkillWriteRequest } from '@agistack/skills-rules-contracts/generated/SkillWriteRequest';
 import { SkillsProvider, useSkillWorkspace } from './SkillsProvider';
+import { SkillSummary } from './SkillSummary';
 import { SkillDetailDrawer } from './SkillDetailDrawer';
-import { createSkillsT } from './locale';
+import { createSkillsT, skillSaveError } from './locale';
 
 type FilterKind = 'all' | 'workspace' | 'user' | 'user_only';
 
 interface ScanDiagnostics {
+  can_manage?: boolean;
+  workspace_token?: string;
   read_errors?: number;
   oversized?: number;
   truncated?: number;
@@ -25,18 +28,20 @@ function parseScanHeader(headers?: Headers): ScanDiagnostics | null {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as ScanDiagnostics;
-    if (
-      (parsed.oversized ?? 0) > 0 ||
-      (parsed.invalid_frontmatter ?? 0) > 0 ||
-      (parsed.read_errors ?? 0) > 0 ||
-      (parsed.truncated ?? 0) > 0
-    ) {
-      return parsed;
-    }
-    return null;
+    return parsed && typeof parsed === 'object' ? parsed : null;
   } catch {
     return null;
   }
+}
+
+function readDraft(raw: string) {
+  if (!raw) return;
+  try {
+    const value = JSON.parse(raw);
+    if (typeof value?.name === 'string' && typeof value.content === 'string') {
+      return { name: value.name as string, content: value.content as string };
+    }
+  } catch { /* Ignore malformed local data. */ }
 }
 
 function skillTemplate(name: string): string {
@@ -54,6 +59,7 @@ function skillTemplate(name: string): string {
 }
 
 type PanelProps = {
+  open?: () => void;
   rescan?: () => Promise<void>;
   countWorkflows?: () => Promise<number>;
 };
@@ -61,7 +67,9 @@ type PanelProps = {
 export function SkillsPanel(props: PanelProps) {
   const workspace = useSkillWorkspace();
   if (!workspace) return null;
-  return <Panel {...props} workspace={workspace} />;
+  if (props.open) return <SkillSummary workspace={workspace} open={props.open}/>;
+  const scope = workspace.owner.sdk.scope.getSnapshot();
+  return <Panel key={JSON.stringify([scope.workspaceGeneration,scope.capabilityGeneration])} {...props} workspace={workspace} />;
 }
 
 const noopRuntime = {
@@ -100,7 +108,12 @@ function Panel({
   const tr = useMemo(() => createSkillsT(locale), [locale]);
   const [skills, setSkills] = useState<SkillSummaryDto[]>([]);
   const [rules, setRules] = useState<ProjectRuleDto[]>([]);
-  const [scanDiagnostics, setScanDiagnostics] = useState<ScanDiagnostics | null>(null);
+  const [scan, setScan] = useState<ScanDiagnostics | null>(null);
+  const scanDiagnostics = scan && (scan.oversized || scan.invalid_frontmatter || scan.read_errors || scan.truncated)
+    ? scan : null;
+  const canManage = scan?.can_manage !== false;
+  const workspaceToken = canManage && typeof scan?.workspace_token === 'string' ? scan.workspace_token : undefined;
+  const [workspaceChanged, setWorkspaceChanged] = useState(false);
   const [status, setStatus] = useState<string>();
   const [busy, setBusy] = useState<'read' | 'rescan' | 'toggle' | null>('read');
   const [ready, setReady] = useState<typeof owner>();
@@ -110,17 +123,23 @@ function Panel({
   const [creating, setCreating] = useState(false);
   const [discarding, setDiscarding] = useState<string>();
   const session = owner.sdk.scope.getSnapshot().sessionId;
-  const form = useLocalDraft(owner.sdk, JSON.stringify(['skill-create',session]));
-  const {name:newName,content:newContent} = useMemo(() => {
-    try {
-      const value = JSON.parse(form.value);
-      if (typeof value?.name === 'string' && typeof value.content === 'string')
-        return {name:value.name as string,content:value.content as string};
-    } catch { /* No saved editor. */ }
-    return {name:'',content:skillTemplate('my-skill')};
-  },[form.value]);
+  const form = useLocalDraft(owner.sdk, workspaceToken ? JSON.stringify(['skill-create', session, workspaceToken]) : null);
+  // Older drafts had no workspace. Never attach one silently, and keep the
+  // old copy until the user-selected destination confirms local storage.
+  const legacy = useLocalDraft(owner.sdk, creating ? JSON.stringify(['skill-create', session]) : null);
+  const [recovery, setRecovery] = useState<string>();
+  useEffect(() => {
+    if (recovery && recovery === legacy.revision && form.saved) {
+      legacy.clear(recovery);
+      setRecovery(undefined);
+    }
+  }, [form.saved, recovery, legacy.revision, legacy.clear]);
+  const { name: newName, content: newContent } = useMemo(() =>
+    readDraft(form.value) ?? { name: '', content: skillTemplate('my-skill') }, [form.value]);
   const updateNew = (name:string,content:string) => form.setValue(JSON.stringify({name,content}));
   const [createBusy, setCreateBusy] = useState(false);
+  const [createError, setCreateError] = useState<string>();
+  const duplicate = skills.some(skill => skill.name === newName.trim());
 
   const load = useCallback(async () => {
     const reading = (owner.reading = Symbol());
@@ -140,7 +159,8 @@ function Panel({
       if (!current()) return;
       const sk = skRes.data;
       setSkills(sk);
-      setScanDiagnostics(parseScanHeader(skRes.headers));
+      setScan(parseScanHeader(skRes.headers));
+      setWorkspaceChanged(false);
       setRules(rl);
       setReady(owner);
       report();
@@ -170,7 +190,7 @@ function Panel({
     }
   }, [skillsRevision, busy, issue, creating, selectedSkill, load]);
 
-  const blocked = !!busy || !!issue;
+  const blocked = !!busy || !!issue || !canManage;
   function write(kind: 'rescan' | 'toggle', run: () => Promise<void>) {
     if (blocked || !owner.active || owner.writing || owner.raised) return;
     owner.reading = undefined;
@@ -229,20 +249,26 @@ function Panel({
   };
 
   const handleCreateSkill = async () => {
-    if (blocked) return;
+    if (blocked || createBusy || duplicate || !owner.active || !workspaceToken || workspaceChanged) return;
     const trimmed = newName.trim();
     if (!trimmed) return;
+    setCreateError(undefined);
     setCreateBusy(true);
     try {
-      const payload: UpsertSkillRequest = {
+      const payload: SkillWriteRequest = {
+        operation: 'create',
+        workspace_token: workspaceToken,
         name: trimmed,
-        content: newContent,
+        markdown: newContent,
       };
       const created = await routes.fetch<SkillDetailDto>('/skills', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
       if (!owner.active) return;
+      if (!created?.file_version || created.summary.name !== trimmed || created.content !== newContent) {
+        throw Error('Unconfirmed skill');
+      }
       const unchanged = form.isCurrent(form.revision);
       if (unchanged) {
         form.clear(form.revision);
@@ -252,7 +278,21 @@ function Panel({
       await load();
       setStatus(tr('saveDone', { name: created.summary.name }));
     } catch (err) {
-      if (owner.active) setStatus(tr('saveFailed', { err: String(err) }));
+      if (!owner.active || !form.isCurrent(form.revision)) return;
+      const status = (err as { status?: number })?.status;
+      if (status === 409) {
+        // Read back only the destination. A refresh of the entire panel could
+        // replace the open draft with an empty form for a different workspace.
+        const latest = await routes.fetchWithHeaders?.('/skills').catch(() => null);
+        if (!owner.active) return;
+        if (parseScanHeader(latest?.headers)?.workspace_token !== workspaceToken) {
+          setWorkspaceChanged(true);
+        } else if (form.isCurrent(form.revision)) {
+          setCreateError(tr('duplicateName'));
+        }
+      } else {
+        setCreateError(tr(skillSaveError(status)));
+      }
     } finally {
       if (owner.active) setCreateBusy(false);
     }
@@ -313,7 +353,7 @@ function Panel({
           </span>
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <span className="pill">{tr('activeCount', { count: rules.length })}</span>
-            <button
+            {canManage && <button
               type="button"
               className="btn sm"
               disabled={blocked || !rescan}
@@ -322,7 +362,7 @@ function Panel({
             >
               <RefreshCw size={12} />
               {busy === 'rescan' ? tr('scanning') : tr('rescanWorkspace')}
-            </button>
+            </button>}
           </div>
         </div>
         {rules.length === 0 ? (
@@ -351,19 +391,20 @@ function Panel({
                 total: skills.length,
               })}
             </span>
-            <button
+            {workspaceToken && <button
               type="button"
               className="btn sm"
               disabled={blocked || !form.ready}
               onClick={() => {
                 setDiscarding(undefined);
+                setCreateError(undefined);
                 setCreating((v) => !v);
                 setSelectedSkill(null);
               }}
             >
               <Plus size={12} />
               {!creating && form.edited ? tr('resumeNew') : tr('newSkill')}
-            </button>
+            </button>}
           </div>
         </div>
 
@@ -413,12 +454,21 @@ function Panel({
             style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}
           >
             <strong>{tr('createSkillTitle')}</strong>
+            {!form.edited && readDraft(legacy.value) && <div>
+              <p>{tr('unboundDraft')}</p>
+              <button type="button" className="btn sm" onClick={() => {
+                setRecovery(legacy.revision);
+                form.setValue(legacy.value);
+              }}>{tr('reviewDraft')}</button>
+            </div>}
             <input
               type="text"
               aria-label={tr('createSkillTitle')}
               placeholder={tr('skillNamePlaceholder')}
               value={newName}
+              aria-invalid={duplicate}
               onChange={(e) => {
+                setCreateError(undefined);
                 const next = e.target.value;
                 const previous = newName.trim() || 'my-skill';
                 const name = next.trim() || 'my-skill';
@@ -436,6 +486,11 @@ function Panel({
                 fontSize: 13,
               }}
             />
+            {(workspaceChanged || duplicate || createError) && (
+              <div role="alert">
+                {workspaceChanged ? tr('workspaceChanged') : duplicate ? tr('duplicateName') : createError}
+              </div>
+            )}
             <textarea
               aria-label={tr('skillContentLabel')}
               className="mono"
@@ -475,7 +530,7 @@ function Panel({
               <button
                 type="button"
                 className="btn sm primary"
-                disabled={blocked || createBusy || !newName.trim()}
+                disabled={blocked || createBusy || duplicate || !workspaceToken || workspaceChanged || !newName.trim()}
                 onClick={() => void handleCreateSkill()}
               >
                 {createBusy ? tr('saving') : tr('saveSkill')}
@@ -582,7 +637,7 @@ function Panel({
                       {userOnly && <span className="pill warn">{tr('userOnlyBadge')}</span>}
                       {modelOnly && <span className="pill neutral">{tr('modelOnlyBadge')}</span>}
                     </div>
-                    <label className="toggle-switch toggle-switch-labeled">
+                    {canManage ? <label className="toggle-switch toggle-switch-labeled">
                       <input
                         type="checkbox"
                         aria-label={tr('enableSkillAria', { name: sk.name })}
@@ -594,7 +649,7 @@ function Panel({
                         <span className="toggle-thumb" />
                       </span>
                       <span>{sk.enabled ? tr('enabled') : tr('disabled')}</span>
-                    </label>
+                    </label> : <span>{sk.enabled ? tr('enabled') : tr('disabled')}</span>}
                   </div>
                   <div className="card-subtitle">{sk.description}</div>
                   <div
@@ -613,6 +668,7 @@ function Panel({
                     <button
                       type="button"
                       className="btn sm"
+                      aria-haspopup="dialog"
                       onClick={() => setSelectedSkill(sk.name)}
                     >
                       <Eye size={11} />
@@ -631,6 +687,7 @@ function Panel({
           key={JSON.stringify([session,selectedSkill])}
           sdk={owner.sdk}
           skillName={selectedSkill}
+          readOnly={!canManage}
           routes={routes}
           Markdown={owner.sdk.ui?.Markdown}
           locale={locale}

@@ -639,7 +639,13 @@ async fn workflow_save_run_with_wait_for_and_in_memory_learning_lesson_redacts_s
         parse_json(&call_route(&h.kernel, "GET", "/workflows", None).await);
     assert!(!list_before.iter().any(|w| w.name == "daily-checkin"));
 
-    let save_resp = call_route(&h.kernel, "POST", "/learning/save", Some(json!({}))).await;
+    let save_resp = call_route(
+        &h.kernel,
+        "POST",
+        "/learning/save",
+        Some(json!({"expected_revision":reviewed.revision})),
+    )
+    .await;
     assert_eq!(save_resp.status, 200);
     assert_eq!(
         parse_json::<OpenskyWorkflowDto>(&save_resp).name,

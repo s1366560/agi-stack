@@ -740,3 +740,6 @@ async fn rewrite_disables_tool_advertisement_and_dispatch_without_changing_empty
         .iter()
         .any(|t| t == RUN_CODE_TOOL));
 }
+
+#[path = "ptc_receipts_tests.rs"]
+mod receipts;

@@ -27,7 +27,7 @@ import {
   MessageIconActions,
   UserAttachments,
 } from './MessagePrimitives';
-import { extractPartialField } from './partialJson';
+import { isProgram, summarizeProcess } from './executionSummary';
 import { SkillContextRow, summarizeSkillProcessGroup, UserInvokedSkillChips } from './SkillTimelineViews';
 import { DisclosureRow, SpecializedToolRow } from './ToolViews';
 import { TurnReviewFocus, useReviewFocus, type ReviewTarget } from './reviewFocus';
@@ -302,7 +302,8 @@ function ProcessGroupRow({
   const { t } = useI18n();
   const { timelineDensity } = useTimelinePreferences();
   const flatUncapped =
-    timelineDensity === 'verbose' || (timelineDensity === 'detailed' && group.running);
+    timelineDensity === 'verbose' || (timelineDensity === 'detailed' && group.running) ||
+    (group.entries.length === 1 && group.tools.length === 1 && isProgram(group.tools[0]));
   const userToggledRef = useRef(false);
   const skippedCount = group.tools.filter(tool => tool.status === 'skipped').length;
   const [open, setOpen] = useState(flatUncapped || group.running || skippedCount > 0);
@@ -360,16 +361,8 @@ function ProcessGroupRow({
     return group.running ? t('timeline.runningThinking') : t('timeline.thoughtLabel');
   }, [group.categories, group.running, skillSummary, skippedCount, t]);
 
-  const rawDetail = useMemo(() => {
-    if (group.running && activeTool) {
-      const argPreview = extractPartialField(activeTool.rawArguments, undefined, 72);
-      return argPreview ? `${activeTool.name}: ${argPreview}` : activeTool.name;
-    }
-    if (group.tools.length > 0) {
-      return t('timeline.stepsCount', { count: group.tools.length });
-    }
-    return '';
-  }, [activeTool, group.running, group.tools.length, t]);
+  const rawDetail = useMemo(() => summarizeProcess(group.tools,group.running ? activeTool : undefined,t),
+    [activeTool,group.running,group.tools,t]);
 
   const stableTitle = useDebouncedValue(rawTitle, group.running ? 150 : 0);
   const stableDetail = useDebouncedValue(rawDetail, group.running ? 150 : 0);
@@ -422,7 +415,8 @@ function ProcessGroupRow({
       <DisclosureRow
         icon={leadIcon}
         title={stableTitle}
-        summary={stableDetail || undefined}
+        summary={open ? undefined : stableDetail || undefined}
+        detailedSummary={group.tools.some(tool=>isProgram(tool) || tool.isError || tool.unknownOutcome)}
         running={group.running}
         expandable
         open={open}
@@ -462,7 +456,10 @@ function TimelineTurnViewImpl({
   const { t, formatDuration } = useI18n();
   const { timelineDensity, autoCollapseTurns, collapseTiming, foldedReplies } = useTimelinePreferences();
 
-  const hasProcess = turn.items.some((it) => it.kind === 'process_group');
+  const groups = turn.items.filter(it => it.kind === 'process_group');
+  const singleProgram = groups.length === 1 && groups[0].entries.length === 1 &&
+    groups[0].tools.length === 1 && isProgram(groups[0].tools[0]);
+  const hasProcess = groups.length > 0 && !singleProgram;
   const terminal = [...turn.items].reverse().find(item => item.kind === 'turn_error' || item.kind === 'turn_max_tokens');
   const hasNotice = Boolean(terminal || turn.uncertainTool);
   const isTurnFoldable =

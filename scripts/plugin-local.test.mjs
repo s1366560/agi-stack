@@ -41,6 +41,7 @@ function fixture(t) {
       assert.deepEqual([action, keyFlag, targetFlag], ['publish', '--key', '--target']);
       assert.ok(existsSync(key));
       assert.ok(target.startsWith('dir://'));
+      assert.equal(args[7], '--overwrite');
       writeFileSync(join(target.slice(6), basename(source) + '-1.0.0.agipkg'), '');
     }
   }

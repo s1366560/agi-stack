@@ -1,3 +1,4 @@
+import { principalPermission } from '@/host/principalPermission';
 import { MarkdownBody as Markdown } from '@agistack/ui-primitives';
 import type { PluginScope, PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { PrincipalDto } from '@/generated/PrincipalDto';
@@ -32,6 +33,11 @@ export function createUiServices(pluginId: string, opts: {
   getActivePlugins?: () => readonly string[];
   getMessages?: () => PackageMessages | undefined;
   getPrincipal: () => PrincipalDto | null;
+  automation?: import('./automationNavigation').AutomationNavigation;
+  fileReview?: import('./fileReview').FileReview;
+  memoryReview?: import('./memoryReview').MemoryReview;
+  navigate?: (target:string)=>void;
+  memoryPost?: (path:string)=>Promise<import('@/generated/DistillSessionResponse').DistillSessionResponse>;
 }, lifetime: AbortSignal) {
   const sessionSource = opts.sources?.session;
   const workspaceSource = opts.sources?.workspace;
@@ -41,6 +47,20 @@ export function createUiServices(pluginId: string, opts: {
   let previousWorkspace: unknown;
   let workspaceGeneration = 0;
   const active = (id: string) => opts.getActivePlugins?.().includes(id) === true;
+  const records = opts.navigate && opts.automation?.bind({
+    owner: pluginId, active, principal: opts.getPrincipal, session: () => sessionSource?.getSnapshot().sessionId ?? null,
+    navigate: opts.navigate, lifetime,
+  });
+  const review = opts.memoryReview && opts.navigate && opts.memoryPost ? opts.memoryReview.bind({
+    owner:pluginId, principal:opts.getPrincipal, active, navigate:opts.navigate, post:opts.memoryPost,
+    session:()=>sessionSource?.getSnapshot().sessionId ?? null, lifetime,
+    sourceProject:()=>{
+      const summary=sessionSource?.getWorkspaceSummary?.();
+      return summary && summary.session_id===sessionSource?.getSnapshot().sessionId
+        ? summary.tenant_id?.trim() || undefined : undefined;
+    },
+  }) : undefined;
+  const files = pluginId === PLUGIN_IDS.DELIVERABLES ? opts.fileReview?.bind(lifetime) : undefined;
   const reportsCapabilities = pluginId === PLUGIN_IDS.MCP || pluginId === PLUGIN_IDS.OBSERVABILITY;
   let capabilityGeneration = 0;
   let providerState = '';
@@ -48,7 +68,7 @@ export function createUiServices(pluginId: string, opts: {
     subscribe: (listener) => {
       if (lifetime.aborted) return () => {};
       const subscriptions = [
-        sessionSource?.subscribe(listener), workspaceSource?.subscribe(listener), localeRuntime.subscribe(listener),
+        files?.subscribe(listener), records?.subscribe(listener), review?.subscribe(listener), sessionSource?.subscribe(listener), workspaceSource?.subscribe(listener), localeRuntime.subscribe(listener),
       ];
       const stop = () => {
         lifetime.removeEventListener('abort', stop);
@@ -74,7 +94,12 @@ export function createUiServices(pluginId: string, opts: {
           capabilityGeneration++;
         }
       }
-      if (previous && previous.capabilityGeneration === capabilityGeneration && previous.sessionId === sessionId && previousWorkspace === workspace && previous.folderCount === folderCount
+      const memoryReview = review?.snapshot();
+      const fileReview = files && active(pluginId) && active(PLUGIN_IDS.DEV_WORKSPACE) &&
+        principalPermission(opts.getPrincipal(),pluginId+':read')
+        ? files.snapshot(sessionId,workspaceRevision,principalPermission(opts.getPrincipal(),pluginId+':write'))
+        : undefined;
+      if (previous && previous.fileReview === fileReview && previous.memoryReview === memoryReview && previous.capabilityGeneration === capabilityGeneration && previous.sessionId === sessionId && previousWorkspace === workspace && previous.folderCount === folderCount
         && previous.locale === locale && source === previousSource && previousTeam === team) return previous;
       const prefix = pluginId + ':';
       const owned = source ? Object.freeze(Object.fromEntries(Object.entries(source)
@@ -92,7 +117,7 @@ export function createUiServices(pluginId: string, opts: {
         if (!sameSkillsRoot) workspaceGeneration++;
       }
       previous = Object.freeze({
-        sessionId, locale, projections, workspaceRevision, workspaceGeneration, capabilityGeneration, folderCount,
+        ...(fileReview && {fileReview}), ...(memoryReview && {memoryReview}), sessionId, locale, projections, workspaceRevision, workspaceGeneration, capabilityGeneration, folderCount,
       });
       return previous;
     },
@@ -104,7 +129,10 @@ export function createUiServices(pluginId: string, opts: {
     if (pluginId === PLUGIN_IDS.PLAN_TODO && name === 'plan.open') return !!opts.readNavigation?.();
     if ((pluginId === PLUGIN_IDS.DELIVERABLES || pluginId === PLUGIN_IDS.PLAN_TODO || pluginId === PLUGIN_IDS.DEV_WORKSPACE)
       && name === 'workspace.openFile') return !!workspaceSource?.fileResource && active(PLUGIN_IDS.DEV_WORKSPACE) && !!opts.readNavigation?.();
+    if (name === 'file.review') return !!files && !!scope.getSnapshot().fileReview;
+    if (name.startsWith('automation.')) return records?.available(name) ?? false;
     if (name === 'capabilities.status') return reportsCapabilities;
+    if (review && name.startsWith('memory.')) return review.available(name);
     if (pluginId !== PLUGIN_IDS.OBSERVABILITY) return false;
     const permissions = opts.getPrincipal()?.permissions ?? [];
     return name === 'memory.distill' && active(PLUGIN_IDS.MEMORY_GRAPH)
@@ -115,7 +143,13 @@ export function createUiServices(pluginId: string, opts: {
     async execute<T>(name: string, args?: Record<string, unknown>): Promise<T> {
       if (!available(name)) throw new Error('Command unavailable');
       const { sessionId } = scope.getSnapshot();
+      if (name === 'file.review') {
+        const state = scope.getSnapshot().fileReview;
+        return (!!state && !!files?.execute(args,state)) as T;
+      }
+      if (records && name.startsWith('automation.')) return records.execute(name,args) as T;
       if (name === 'capabilities.status') return await fetchCapabilitiesStatus(active, lifetime) as T;
+      if (review && name.startsWith('memory.')) return await review.execute(name,args) as T;
       if (name === 'memory.distill' && sessionId) {
         const result = await pluginFetch<T>(PLUGIN_IDS.MEMORY_GRAPH, '/distill/' + encodeURIComponent(sessionId), {
           method: 'POST', signal: lifetime,

@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import {randomSecret} from './env.mjs';
 
+// A disposable PostgreSQL database bootstraps one administrator across all
+// projects. The Make target gives its worker processes one fresh secret.
+export function fixtureAdminPassword(storage, env = process.env) {
+  const shared = storage.DATABASE_URL && env.AGISTACK_E2E_PG_BOOTSTRAP;
+  return 'Aa!' + (shared || randomSecret());
+}
+
 export function pgFixture(env = process.env) {
   for (const name of ['TEST_DATABASE_URL','AGISTACK_MINIO_FIXTURE_ENDPOINT',
     'AGISTACK_MINIO_FIXTURE_ACCESS','AGISTACK_MINIO_FIXTURE_SECRET']) {

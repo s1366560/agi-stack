@@ -60,6 +60,7 @@ async fn drafts_are_unprivileged_and_introductions_are_one_time_control_messages
         ..Default::default()
     };
     let caps = BotCapabilities {
+        batch_model_patch: None,
         system_folders: None,
         endpoints: None,
         models: None,

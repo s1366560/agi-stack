@@ -7,7 +7,7 @@ import test from 'node:test';
 import {randomSecret,waitUntil} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
-import {pgFixture} from './lib/plan_pg.mjs';
+import {fixtureAdminPassword,pgFixture} from './lib/plan_pg.mjs';
 import {extractToolResultText,findToolResults,startCloudWithSuperadmin} from './lib/scenario_helpers.mjs';
 import {allowLoopbackNetworkPolicy,startMockCubeSandboxServer} from './lib/phase_mocks.mjs';
 import {signedPackages} from './lib/signed_packages.mjs';
@@ -98,7 +98,7 @@ async function verify(t,storage) {
   const dataDir=join(kit.stage,'cloud');
   mkdirSync(dataDir);
   const {host:cloud,adminAuth:auth,adminPassword,adminEmail}=await startCloudWithSuperadmin(t,{
-    adminPassword:'Aa!'+randomSecret(),
+    adminPassword:fixtureAdminPassword(storage),
     hostOpts:{dataDir,workspaceDir:kit.options.workspaceDir,env:{...kit.options.env,...storage}},
   });
   const localModel=await startMockLlm();

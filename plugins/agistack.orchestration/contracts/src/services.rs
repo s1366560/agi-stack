@@ -3,12 +3,7 @@ use agistack_core::ports::CoreResult;
 use agistack_schedule::ScheduleSpec;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionGoal {
-    pub title: String,
-    pub acceptance_criteria: Vec<String>,
-    pub updated_at_ms: i64,
-}
+use crate::SessionGoal;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedSchedule {

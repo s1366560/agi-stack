@@ -99,7 +99,7 @@ export function AcpAccess({ value, catalog, patch, target, moved }: Props) {
       current.workspace === 'changes' ? bt('bot.acpAccess.originalOutsideContainer') :
       ep.workspace === 'changes' && !write ? bt('bot.acpAccess.chooseChangesMode') :
       bt('bot.acpAccess.onlyAuthorizedCopies')}</p>
-    <label className="bot-check"><input type="checkbox" disabled={!ep.allow_network} checked={current.allow_network}
+    <label className="bot-check"><input type="checkbox" disabled={!ep.allow_network && !current.allow_network} checked={current.allow_network}
       aria-label={bt('bot.acpAccess.allowNetworkAria') + ' · ' + target}
       onChange={event => setGrant({ ...current, allow_network: event.target.checked })} />
       {bt('bot.acpAccess.allowContainerNetwork')}</label>

@@ -201,7 +201,7 @@ describe('Stage 4 Local Developer Workbench', () => {
     expect(onSelectSession).toHaveBeenLastCalledWith('sess-grandchild');
   });
 
-  it('McpSettingsPanel displays Project Rules, Rescan Workspace, without global plugin settings', async () => {
+  it('McpSettingsPanel links to project rules and a scoped rescan without loading global settings', async () => {
     let reloadCount = 0;
 
 
@@ -214,7 +214,7 @@ describe('Stage 4 Local Developer Workbench', () => {
         return jsonRes([{ name: 'AGENTS.md', path: '/workspace/AGENTS.md', byte_len: 4200 }]);
       }
       if (url === '/api/v1/p/agistack.workflows/workflows') return jsonRes([]);
-      if (url === '/api/v1/p/agistack.dev-workspace/workspace/reload' && method === 'POST') {
+      if (url === '/api/v1/p/agistack.skills-rules/reload' && method === 'POST') {
         reloadCount += 1;
         return jsonRes({ root: '/workspace', notified: 2 });
       }
@@ -222,6 +222,8 @@ describe('Stage 4 Local Developer Workbench', () => {
     }) as unknown as typeof fetch;
 
     render(<McpSettingsPanel />);
+    expect(screen.queryByRole('button', { name: /Rescan Workspace/i })).toBeNull();
+    fireEvent.click(await screen.findByRole('button',{name:'View skills and project rules'}));
 
     await waitFor(() => expect(screen.getByText(/AGENTS\.md \(4200 B\)/)).toBeInTheDocument());
 

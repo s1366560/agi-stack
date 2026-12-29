@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Lock,
@@ -20,10 +20,10 @@ import {
   formatOpenskyError,
   setWindowLock,
   submitCommand,
-  triggerEmergencyStop,
   useOpenskyStream,
   type WindowLockResponse,
 } from './openskyApi';
+import { useEmergencyStop } from './useEmergencyStop';
 
 export interface OpenskyLiveTabProps {
   sdk: PluginUiSdk;
@@ -38,6 +38,11 @@ interface TimelineEntry {
 const MAX_TIMELINE_ENTRIES = 25;
 
 export function OpenskyLiveTab({ sdk }: OpenskyLiveTabProps): React.JSX.Element {
+  const { capabilityGeneration } = usePluginScope(sdk);
+  return <OpenskyStatus key={capabilityGeneration} sdk={sdk}/>;
+}
+
+function OpenskyStatus({sdk}: OpenskyLiveTabProps) {
   const { locale: scopeLocale } = usePluginScope(sdk);
   const { t, locale: i18nLocale } = useI18n();
   const activeLocale = scopeLocale || i18nLocale || 'en';
@@ -52,8 +57,14 @@ export function OpenskyLiveTab({ sdk }: OpenskyLiveTabProps): React.JSX.Element 
   const [badges, setBadges] = useState<OpenskyBadgeDto[]>([]);
   const [timeline, setTimeline] = useState<TimelineEntry[]>([]);
   const [loading, setLoading] = useState(false);
-  const [stopping, setStopping] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [changingLock, setChangingLock] = useState(false);
+  const serial = useRef(0);
+  const target = useRef<string | undefined>(undefined);
+  const updateTarget = useCallback((next:OpenskyStatusDto) => {
+    const key = JSON.stringify([next.selected_display_id, next.window_locked, next.locked_window_title]);
+    if (target.current !== key) setBadges([]);
+    target.current = key;
+  }, []);
   const [error, setError] = useState<string | null>(null);
 
   const pushTimeline = useCallback((kind: string, summary: string) => {
@@ -64,6 +75,7 @@ export function OpenskyLiveTab({ sdk }: OpenskyLiveTabProps): React.JSX.Element 
   }, []);
 
   const loadSnapshot = useCallback(async () => {
+    const token = ++serial.current;
     setLoading(true);
     setError(null);
     try {
@@ -71,23 +83,35 @@ export function OpenskyLiveTab({ sdk }: OpenskyLiveTabProps): React.JSX.Element 
         fetchStatus(sdk),
         fetchWindowLock(sdk).catch(() => null),
       ]);
+      if (serial.current !== token) return;
+      if (typeof nextStatus?.window_locked !== 'boolean') throw Error();
+      updateTarget(nextStatus);
       setStatus(nextStatus);
-      if (nextLock) setWindowLockState(nextLock);
+      setWindowLockState(typeof nextLock?.window_locked === 'boolean' ? nextLock : null);
     } catch (err) {
+      if (serial.current !== token) return;
+      setStatus(null);
+      setWindowLockState(null);
+      setBadges([]);
+      setTimeline([]);
       setError(formatOpenskyError(err, tr));
     } finally {
-      setLoading(false);
+      if (serial.current === token) setLoading(false);
     }
-  }, [sdk, tr]);
+  }, [sdk, tr, updateTarget]);
 
   useEffect(() => {
     void loadSnapshot();
+    return () => { ++serial.current; };
   }, [loadSnapshot]);
 
   const handleEvent = useCallback(
     (event: OpenskyStreamEvent) => {
       switch (event.kind) {
         case 'status':
+          ++serial.current;
+          setLoading(false);
+          updateTarget(event.status);
           setStatus(event.status);
           setWindowLockState((prev) => ({
             window_locked: event.status.window_locked,
@@ -132,17 +156,19 @@ export function OpenskyLiveTab({ sdk }: OpenskyLiveTabProps): React.JSX.Element 
           break;
       }
     },
-    [pushTimeline],
+    [pushTimeline, updateTarget],
   );
 
   useOpenskyStream(sdk, handleEvent);
 
   const handleToggleWindowLock = async (): Promise<void> => {
+    if (!status || changingLock || loading) return;
+    setChangingLock(true);
     setError(null);
-    setNotice(null);
     try {
       const locked = windowLock?.window_locked ?? status?.window_locked ?? false;
       const next = await setWindowLock(sdk, locked ? { release: true } : { lock: true });
+      updateTarget({...status,window_locked:next.window_locked,locked_window_title:next.title});
       setWindowLockState(next);
       setStatus((prev) =>
         prev
@@ -154,26 +180,16 @@ export function OpenskyLiveTab({ sdk }: OpenskyLiveTabProps): React.JSX.Element 
           : prev,
       );
     } catch (err) {
+      setStatus(null);
+      setWindowLockState(null);
+      setBadges([]);
       setError(formatOpenskyError(err, tr));
+    } finally {
+      setChangingLock(false);
     }
   };
 
-  const handleEmergencyStop = async (): Promise<void> => {
-    if (stopping) return;
-    setStopping(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await triggerEmergencyStop(sdk);
-      if (res.status) setStatus(res.status);
-      setNotice(tr('opensky.bar.stopped'));
-      pushTimeline('stop', tr('opensky.bar.stopped'));
-    } catch (err) {
-      setError(formatOpenskyError(err, tr));
-    } finally {
-      setStopping(false);
-    }
-  };
+  const emergency = useEmergencyStop(sdk, tr, setStatus, (message) => pushTimeline('stop', message));
 
   const handleClickBadge = async (num: number): Promise<void> => {
     try {
@@ -200,14 +216,14 @@ export function OpenskyLiveTab({ sdk }: OpenskyLiveTabProps): React.JSX.Element 
           <Sparkles size={15} />
           <strong>{tr('opensky.live.title')}</strong>
           <span className={status?.active ? 'pill ok' : 'pill'}>
-            {status?.mode ?? 'idle'}
+            {status?.mode ?? tr('opensky.settings.displayUnknown')}
           </span>
         </div>
         <div className="opensky-row-actions">
           <button
             type="button"
             className="btn sm"
-            disabled={loading || stopping}
+            disabled={loading || changingLock}
             onClick={() => void loadSnapshot()}
           >
             <RefreshCw size={12} />
@@ -217,27 +233,30 @@ export function OpenskyLiveTab({ sdk }: OpenskyLiveTabProps): React.JSX.Element 
             type="button"
             className="btn danger sm"
             data-testid="opensky-live-stop-btn"
-            disabled={stopping}
-            onClick={() => void handleEmergencyStop()}
+            onClick={() => {
+              ++serial.current;
+              setLoading(false);
+              setBadges([]);
+              setWindowLockState(null);
+              void emergency.stop();
+            }}
           >
             <OctagonAlert size={12} />
-            {stopping ? tr('opensky.bar.stopping') : tr('opensky.bar.stop')}
+            {tr('opensky.bar.stop')}
           </button>
         </div>
       </div>
 
-      {notice && (
-        <div className="opensky-notice" role="status" data-testid="opensky-live-notice">
-          {notice}
-        </div>
-      )}
+      {emergency.notice('opensky-live-notice')}
       {error && (
         <div className="opensky-error" role="alert" data-testid="opensky-live-error">
           {error}
         </div>
       )}
 
-      <section className="opensky-live-card" data-testid="opensky-live-window-lock">
+      <div className="opensky-muted">{tr('opensky.live.stopScope')}</div>
+      {status && <section className="opensky-live-card" data-testid="opensky-live-window-lock">
+        <div>{tr('opensky.settings.display')} · <strong>{status.selected_display_id || tr('opensky.settings.displayUnknown')}</strong></div>
         <div className="opensky-card-header">
           <div className="opensky-inline-title">
             {isLocked ? <Lock size={14} /> : <Unlock size={14} />}
@@ -247,6 +266,7 @@ export function OpenskyLiveTab({ sdk }: OpenskyLiveTabProps): React.JSX.Element 
             type="button"
             className="btn sm"
             data-testid="opensky-live-window-lock-toggle"
+            disabled={loading || changingLock}
             onClick={() => void handleToggleWindowLock()}
           >
             {isLocked ? tr('opensky.live.releaseLock') : tr('opensky.live.lockWindow')}
@@ -254,24 +274,17 @@ export function OpenskyLiveTab({ sdk }: OpenskyLiveTabProps): React.JSX.Element 
         </div>
         <p className="opensky-muted">
           {isLocked
-            ? tr('opensky.live.lockedTo', { title: lockedTitle || 'Active window' })
+            ? tr('opensky.live.lockedTo', { title: lockedTitle || tr('opensky.settings.displayUnknown') })
             : tr('opensky.live.unlocked')}
         </p>
-      </section>
+        {(status.active_model || status.active_realtime_model) && <details>
+          <summary>{tr('opensky.live.models')}</summary>
+          {status.active_model && <div>{status.active_model}</div>}
+          {status.active_realtime_model && <div>{status.active_realtime_model}</div>}
+        </details>}
+      </section>}
 
-      <section className="opensky-live-card mono">
-        <div>
-          Model: <strong>{status?.active_model ?? 'offline-local'}</strong>
-        </div>
-        <div>
-          Voice: <strong>{status?.active_realtime_model ?? 'off'}</strong>
-        </div>
-        <div>
-          Display: <strong>{status?.selected_display_id ?? 'primary'}</strong>
-        </div>
-      </section>
-
-      {badges.length > 0 && (
+      {status && badges.length > 0 && (
         <section className="opensky-live-card" data-testid="opensky-live-badges">
           <div className="opensky-card-header">
             <strong>{tr('opensky.live.badges')}</strong>

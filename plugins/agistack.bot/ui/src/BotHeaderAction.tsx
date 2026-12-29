@@ -9,13 +9,29 @@ import type { BotSnapshot } from '@agistack/bot-contracts/generated/BotSnapshot'
 import type { BotStatus } from '@agistack/bot-contracts/generated/BotStatus';
 import type { PluginSlotProps } from '@agistack/plugin-ui-sdk';
 
+type Indicator = {unread:number; pending:number; state?:'offline'|'denied'};
+
+// Match PrincipalContext::has_permission even on older hosts without an SDK permission helper.
+function canUseBot(sdk:PluginSlotProps['sdk']) {
+  const user = sdk.auth.getPrincipal();
+  if (!user) return false;
+  if (user.role === 'superadmin' || ['local_ipc','system'].includes(user.auth_method)) return true;
+  const required = 'agistack.bot:use';
+  return user.permissions.some(p => p === required || (p.endsWith('*') && required.startsWith(p.slice(0,-1))));
+}
+
 export function useStatus(sdk:PluginSlotProps['sdk'],enabled:boolean) {
   const notices = botNotices(sdk);
   const http = sdk.routes;
-  const [last, setLast] = useState<{ owner: typeof notices; status: BotStatus }>();
-  const status = last?.owner === notices ? last.status : undefined;
+  const allowed = canUseBot(sdk);
+  const [last, setLast] = useState<{ owner: typeof notices; indicator: Indicator }>();
 
   useEffect(() => {
+    if (!allowed) {
+      notices.sync(true,true);
+      setLast(undefined);
+      return;
+    }
     if (!enabled) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
@@ -27,7 +43,7 @@ export function useStatus(sdk:PluginSlotProps['sdk'],enabled:boolean) {
           const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
           const next = await http.fetch<BotStatus>('/status', { signal, cache: 'no-store' });
           if (current()) {
-            setLast({ owner: notices, status: next });
+            setLast({owner:notices,indicator:{unread:next.unread,pending:next.pending_approvals}});
             // No read receipts, writes or transcript caching in this observer.
             // Reconcile only changed revisions or an interrupted projection.
             if (notices.needsSnapshot(next.revision)) {
@@ -39,8 +55,12 @@ export function useStatus(sdk:PluginSlotProps['sdk'],enabled:boolean) {
         } catch (error) {
           if (current()) {
             const denied = [401, 403].includes(statusOf(error));
-            if (denied) setLast(undefined);
+            setLast(prev => {
+              const counts = !denied && prev?.owner === notices ? prev.indicator : {unread:0,pending:0};
+              return {owner:notices,indicator:{...counts,state:denied ? 'denied' : 'offline'}};
+            });
             notices.sync(true, denied);
+            if (denied) return;
           }
         }
       }
@@ -51,23 +71,24 @@ export function useStatus(sdk:PluginSlotProps['sdk'],enabled:boolean) {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [http, notices, enabled]);
-  return status;
+  }, [http, notices, enabled, allowed]);
+  if (!allowed) return {unread:0,pending:0,state:'denied'} as const;
+  return last?.owner === notices ? last.indicator : null;
 }
 
 export function BotHeaderAction({ sdk, open, indicator }: Pick<PluginSlotProps, 'sdk' | 'open'> & {
-  indicator?:{unread:number;pending:number}|null;
+  indicator?:Indicator|null;
 }) {
   const { bt } = useBotI18n();
   const local = useStatus(sdk,indicator === undefined);
-  const status = indicator === undefined ? local :
-    indicator && {unread:indicator.unread,pending_approvals:indicator.pending};
-
-  const pending = status?.pending_approvals ?? 0;
+  const status = indicator === undefined ? local : indicator;
+  if (local?.state === 'denied' || status?.state === 'denied') return null;
+  const pending = status?.pending ?? 0;
   const unread = status?.unread ?? 0;
-  const label = !status
-    ? bt('bot.header.pending')
-    : bt('bot.header.label', { unread, pending });
+  const counts = bt('bot.header.label', { unread, pending });
+  const label = status?.state === 'offline'
+    ? [unread || pending ? counts : 'Bot', bt('bot.header.offline')].join(' · ')
+    : status ? counts : bt('bot.header.pending');
   return (
     <button type="button" className="btn ghost sm" data-testid="open-bot-workspace"
       aria-label={label} title={label} onClick={open} disabled={!open}>

@@ -135,7 +135,7 @@ pub enum SurfaceEvent {
     PillClick { x: f32, y: f32 },
     PanelClick { x: f32, y: f32 },
     ApprovalClick { x: f32, y: f32 },
-    ApprovalScroll { delta_y: f32, reached_bottom: bool },
+    ApprovalScroll { delta_y: f32 },
     ApprovalHotkeyApprove,
     ApprovalHotkeyDeny,
     ImePreedit(String),
@@ -506,8 +506,6 @@ pub enum FakeControlCommand {
     ImeCancelPreedit,
     ApprovalScroll {
         delta_y: f32,
-        #[serde(default)]
-        reached_bottom: bool,
     },
     ApprovalVerdict {
         approved: bool,

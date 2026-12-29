@@ -62,6 +62,7 @@ export const variants = {
       }
     },
     async verify(root, next) {
+      if (!await root.getByPlaceholder('Title',{exact:true}).count()) await root.getByRole('button',{name:'New memory'}).click();
       const save = await control(root.getByRole('button', {name: 'Save', exact: true}), next);
       await root.getByPlaceholder('Title', {exact: true}).fill('Review');
       await root.getByPlaceholder('Memory content...').fill('Check the totals');

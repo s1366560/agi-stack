@@ -55,8 +55,11 @@ async function exercise(page, publish) {
     assert.match(body.local_spec ?? body.spec, /^local-market:demo\.local-market@0\.1\.0#[a-f0-9]{64}$/);
     assert.match(body.expected_sha256, /^[a-f0-9]{64}$/);
     const task = await res.json();
+    await page.getByTestId('plugin-task-receipt').waitFor();
+    assert.equal(await market.getAttribute('aria-selected'), 'true', 'install keeps its originating page');
+    await card.getByTestId('plugin-row-task-' + task.id).click();
     await page.getByTestId('plugin-task-' + task.id).getByText(/^(done \(100%\)|已完成（100%）)$/).waitFor();
-    // The task row is the immediate receipt. No queued toast or top strip
+    // The task row opens the matching receipt. No queued toast or top strip
     // should compete with it, and completion remains in the host's history.
     assert.equal(await page.locator('.host-banner-strip, .host-feedback, .host-issue[role=status]').count(), 0);
     const bell = page.locator('.host-bell:visible');
@@ -181,6 +184,7 @@ test('Chrome keeps personal preferences and signed plugin consent after restarti
     assert.equal(request.accept_risk, false);
     assert.match(request.expected_sha256, /^[a-f0-9]{64}$/);
     const task = await response.json();
+    await page.getByTestId('plugin-task-receipt').getByRole('button').click();
     await page.getByTestId('plugin-task-' + task.id).getByText('done (100%)').waitFor();
     await page.getByTestId('nav-view-' + localId + ':hello').click();
     await exerciseSignedNotice(page, 2, true);

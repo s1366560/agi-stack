@@ -74,7 +74,7 @@ async fn acp_live_inline_approval_emits_approval_required_and_resumes_without_de
                     tool_calls: vec![ToolCallSpec {
                         call_id: "c-acp-hitl-1".into(),
                         name: "deploy_prod".into(),
-                        raw_arguments: r#"{"env":"prod"}"#.into(),
+                        raw_arguments: r#"{"env":"private-fixture"}"#.into(),
                     }],
                     stream: vec![],
                     usage: None,
@@ -144,6 +144,7 @@ async fn acp_live_inline_approval_emits_approval_required_and_resumes_without_de
     let mut approval_frames = 0usize;
     loop {
         let frame = read_json_line(&mut reader).await;
+        assert!(!frame.to_string().contains("private-fixture"));
         if frame.get("id") == Some(&json!(2)) {
             panic!("session/prompt returned before live approval_required was resolved: {frame}");
         }

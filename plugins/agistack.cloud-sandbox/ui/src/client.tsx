@@ -52,6 +52,7 @@ function CloudSandboxEditor({
   const keyVersion = useRef(0);
   const [activeProvider, setActiveProvider] = useState('cubesandbox');
   const [lifecycle, setLifecycle] = useState('per_session');
+  const [allowTemporary, setAllowTemporary] = useState(false);
   const [persistenceMode, setPersistenceMode] = useState('ephemeral_local_dev');
   const [idleTimeout, setIdleTimeout] = useState(600);
   const [allowInternet, setAllowInternet] = useState(false);
@@ -109,6 +110,7 @@ function CloudSandboxEditor({
       reportIssue?.('write', false);
       setError(null);
       setStatus(st);
+      setAllowTemporary(false);
       if (edited.current === version) {
         setActiveProvider(st.active_provider);
         setLifecycle(st.lifecycle);
@@ -124,6 +126,7 @@ function CloudSandboxEditor({
       }
       setProviders(provData.providers);
       setSandboxes(sbxData.sandboxes);
+      return st;
     } catch (error) {
       if (token !== request.current) return;
       if (error && typeof error === 'object' && 'status' in error &&
@@ -190,6 +193,7 @@ function CloudSandboxEditor({
     if (!status || reviewing) return;
     edited.current++;
     invalidateTest();
+    if (field === 'activeProvider' || field === 'persistenceMode') setAllowTemporary(false);
     if (field === 'cubeApiUrl' || field === 'activeProvider') {
       keyVersion.current++;
       setCubeApiKey('');
@@ -209,6 +213,14 @@ function CloudSandboxEditor({
   const needsKey = changedEndpoint && !cubeApiKey.trim() && !clearKey;
   const invalidNumbers = !Number.isInteger(cubeProxyPort) || cubeProxyPort < 1 || cubeProxyPort > 65535
     || !Number.isInteger(idleTimeout) || idleTimeout < 30 || idleTimeout > 86400;
+  // /status describes the current mode. Only /providers describes the selected draft target.
+  const capabilities = providers.find((p) => p.provider_id === activeProvider)?.capabilities;
+  const supportsDurable = capabilities?.supports_durable_workspace === true && capabilities.supports_volumes === true;
+  const durable = persistenceMode === 'durable_volume';
+  const storageConflict = durable && !supportsDurable;
+  const downgrade = status?.persistence_mode === 'durable_volume' && !durable;
+  const invalidDraft = reviewing || needsKey || invalidNumbers || storageConflict ||
+    (downgrade && !allowTemporary) || (!durable && persistenceMode !== 'ephemeral_local_dev');
   const hasEdits = edited.current > 0 || !!cubeApiKey.trim();
   const configuration = (): ConfigureCloudSandboxRequest => ({
     active_provider: activeProvider,
@@ -228,7 +240,7 @@ function CloudSandboxEditor({
   });
 
   const handleSave = async () => {
-    if (locked || reviewing || needsKey || invalidNumbers) return;
+    if (locked || invalidDraft) return;
     const submitted=edited.current;
     const secret=keyVersion.current;
     setSaving(true);
@@ -246,13 +258,19 @@ function CloudSandboxEditor({
         setCubeApiKey('');
         setClearKey(false);
       }
+      // Retain the draft until the live provider confirms the requested file lifetime.
+      const observed = await loadAll();
+      if (!observed || !mounted.current) return;
+      if ((durable || downgrade) && (
+        observed.active_provider !== activeProvider || observed.persistence_mode !== persistenceMode ||
+        observed.durable_workspace_supported !== durable || (durable && (observed.degraded || observed.fallback_enabled))
+      )) throw new Error('Storage change unconfirmed');
       if (submitted===edited.current) {
         excluded.current.clear();
         setComparison(null);
         form.clear(form.revision);
         edited.current=0;
       }
-      await loadAll();
     } catch {
       if (!mounted.current) return;
       reportIssue?.('write', true);
@@ -263,7 +281,7 @@ function CloudSandboxEditor({
   };
 
   const handleTest = async (draft: boolean) => {
-    if (locked || (draft && (reviewing || needsKey || invalidNumbers))) return;
+    if (locked || (draft && invalidDraft)) return;
     const ticket = ++probeVersion.current;
     setTesting(draft ? 'draft' : 'current');
     setError(null);
@@ -436,6 +454,9 @@ function CloudSandboxEditor({
             value={activeProvider}
             onChange={(e) => { change('activeProvider',e.target.value); setActiveProvider(e.target.value); }}
           >
+            {providers.length > 0 && !providers.some((p) => p.provider_id === activeProvider) && (
+              <option disabled value={activeProvider}>{activeProvider}</option>
+            )}
             {providers.length > 0 ? (
               providers.map((p) => (
                 <option key={p.provider_id} value={p.provider_id}>
@@ -479,7 +500,9 @@ function CloudSandboxEditor({
             }}
           >
             <option value="ephemeral_local_dev">{tr('cloudSandbox.persistenceEphemeral')}</option>
-            <option value="durable_volume">{tr('cloudSandbox.persistenceDurable')}</option>
+            {(supportsDurable || durable) && (
+              <option value="durable_volume" disabled={!supportsDurable}>{tr('cloudSandbox.persistenceDurable')}</option>
+            )}
           </select>
         </label>
       </div>
@@ -598,6 +621,14 @@ function CloudSandboxEditor({
       </label>
 
       </fieldset>
+      {storageConflict && <span role="alert">
+        {tr('cloudSandbox.storageConflict', { provider: activeProvider })}
+      </span>}
+      {downgrade && <label>
+        <input type="checkbox" checked={allowTemporary} disabled={locked || reviewing}
+          onChange={e => setAllowTemporary(e.target.checked)} />
+        {tr('cloudSandbox.confirmTemporary')}
+      </label>}
       {invalidNumbers && <span role="alert">
         {tr('cloudSandbox.invalidLimits')}
       </span>}
@@ -616,7 +647,7 @@ function CloudSandboxEditor({
         <button
           type="button"
           className="btn primary"
-          disabled={locked || reviewing || needsKey || invalidNumbers}
+          disabled={locked || invalidDraft}
           onClick={() => void handleSave()}
         >
           {saving ? tr('cloudSandbox.applying') : tr('cloudSandbox.applySwitch')}
@@ -629,7 +660,7 @@ function CloudSandboxEditor({
         >
           {testing === 'current' ? tr('cloudSandbox.testing') : tr('cloudSandbox.testConnection')}
         </button>
-        {hasEdits && <button type="button" className="btn" disabled={locked || needsKey || invalidNumbers}
+        {hasEdits && <button type="button" className="btn" disabled={locked || invalidDraft}
           onClick={() => void handleTest(true)}>
           {testing === 'draft' ? tr('cloudSandbox.testing') : tr('cloudSandbox.testDraft')}
         </button>}
