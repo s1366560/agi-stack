@@ -12,6 +12,7 @@ pub mod contracts_profile;
 pub mod dynamic_router;
 mod dynamic_router_ws;
 pub mod governance;
+pub mod login_rate_limit;
 pub mod metrics;
 pub mod network_policy;
 pub mod notification_preferences;
@@ -28,6 +29,7 @@ pub mod ws;
 pub mod ws_ticket;
 
 pub use governance::{GovernanceDenial, TenantGovernanceGuard, VerifiedPrincipalAccess};
+pub use login_rate_limit::{LoginRateLimitConfig, LoginRateLimiter};
 pub use network_policy::HostNetworkPolicyManager;
 pub use routes::build_router;
 pub use state::{
@@ -407,3 +409,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod auth_pr1b_tests;
+#[cfg(test)]
+mod security_pr1b_tests;
+#[cfg(test)]
+mod transport_pr1b_tests;

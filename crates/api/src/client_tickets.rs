@@ -140,17 +140,12 @@ fn cookie_name(lease: Option<&str>) -> String {
 }
 
 fn asset_cookie(
-    headers: &HeaderMap,
+    secure_transport: bool,
     lease: Option<&str>,
     key: &str,
     age: u64,
 ) -> Result<HeaderValue, StatusCode> {
-    let loopback = headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.parse::<axum::http::uri::Authority>().ok())
-        .is_some_and(|a| matches!(a.host(), "localhost" | "127.0.0.1" | "[::1]"));
-    let secure = if loopback { "" } else { "; Secure" };
+    let secure = if secure_transport { "; Secure" } else { "" };
     let name = cookie_name(lease);
     HeaderValue::from_str(&format!(
         "{name}={key}; Max-Age={age}; Path=/api/v1/plugins/; HttpOnly; SameSite=Strict{secure}"
@@ -257,7 +252,7 @@ fn issue_revisions(
     }
     let key = agistack_vault_auth::secrets::try_generate_urlsafe_token(32)
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let value = asset_cookie(headers, lease, &key, age)?;
+    let value = asset_cookie(state.secure_transport, lease, &key, age)?;
     if let Some(backend) = &state.asset_tickets.backend {
         let ticket_hash = agistack_vault_auth::sha256_hex(key.as_bytes());
         backend
@@ -351,7 +346,7 @@ pub(crate) fn revoke(
     };
     expired
         .into_iter()
-        .map(|id| asset_cookie(headers, id.as_deref(), "", 0))
+        .map(|id| asset_cookie(state.secure_transport, id.as_deref(), "", 0))
         .collect()
 }
 

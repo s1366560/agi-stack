@@ -63,6 +63,19 @@ pub(crate) fn effective_credential_superadmin(
     }
 }
 
+/// Process-local dummy bcrypt hash matching the platform's cost factor, used on missing or
+/// inactive user login attempts to eliminate user-existence and account-status timing oracles.
+pub(crate) fn dummy_bcrypt_hash() -> &'static str {
+    static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DUMMY
+        .get_or_init(|| {
+            agistack_vault_auth::hash_password("agistack-dummy-timing-guard").unwrap_or_else(|_| {
+                "$2b$12$C6UzMDM.H6dfI/f/IKxGhu6pA/2G9eB0xU1L7e5gH6w2c0w2q7M2K".to_string()
+            })
+        })
+        .as_str()
+}
+
 /// Shared identity, tenant lifecycle, session revocation, and cluster-binding port.
 #[async_trait]
 pub trait PlatformAuthStore: Send + Sync {

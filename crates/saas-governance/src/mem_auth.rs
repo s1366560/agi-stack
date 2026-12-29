@@ -258,23 +258,37 @@ impl PlatformAuthStore for InMemoryPlatformAuthStore {
         requested_tenant_id: Option<&str>,
     ) -> GovernanceResult<VerifiedIdentity> {
         let email_norm = email.trim().to_ascii_lowercase();
+        let candidate = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| GovernanceError::Storage("auth store lock poisoned".into()))?;
+            guard
+                .users
+                .values()
+                .find(|u| u.email == email_norm)
+                .map(|u| (u.id.clone(), u.is_active, u.password_hash.clone()))
+        };
+        let Some((user_id, is_active, password_hash)) = candidate else {
+            let _ = verify_password(password, crate::auth_store::dummy_bcrypt_hash());
+            return Err(GovernanceError::Forbidden("invalid credentials".into()));
+        };
+        if !is_active {
+            let _ = verify_password(password, crate::auth_store::dummy_bcrypt_hash());
+            return Err(GovernanceError::Forbidden("invalid credentials".into()));
+        }
+        if !verify_password(password, &password_hash) {
+            return Err(GovernanceError::Forbidden("invalid credentials".into()));
+        }
         let guard = self
             .state
             .read()
             .map_err(|_| GovernanceError::Storage("auth store lock poisoned".into()))?;
         let user = guard
             .users
-            .values()
-            .find(|u| u.email == email_norm)
+            .get(&user_id)
+            .filter(|u| u.is_active)
             .ok_or_else(|| GovernanceError::Forbidden("invalid credentials".into()))?;
-        if !user.is_active {
-            return Err(GovernanceError::Forbidden(
-                "user account is inactive".into(),
-            ));
-        }
-        if !verify_password(password, &user.password_hash) {
-            return Err(GovernanceError::Forbidden("invalid credentials".into()));
-        }
         let (tenant_id, role) = if let Some(req_tid) = requested_tenant_id {
             let (role, _) = guard
                 .memberships

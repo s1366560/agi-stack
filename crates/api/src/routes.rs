@@ -9,9 +9,10 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
+use agistack_runtime::PrincipalContext;
 use axum::body::Body;
-use axum::extract::State;
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::extract::{Extension, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
@@ -87,7 +88,10 @@ pub fn build_router(state: ApiState, static_web_dir: Option<std::path::PathBuf>)
         .merge(crate::routes_session_plugins::session_plugin_routes())
         .layer(middleware::from_fn_with_state(state.clone(), auth_guard));
 
-    let cors = build_cors_layer(&state.cors_origins);
+    let allow_loopback_default =
+        !(state.profile.eq_ignore_ascii_case("cloud") && state.secure_transport);
+    let cors = build_cors_layer(&state.cors_origins, allow_loopback_default);
+    let sec_state = state.clone();
 
     let mut router = Router::new()
         .route("/health", get(health))
@@ -122,7 +126,10 @@ pub fn build_router(state: ApiState, static_web_dir: Option<std::path::PathBuf>)
         router = router.merge(web);
     }
 
-    router
+    router.layer(middleware::from_fn_with_state(
+        sec_state,
+        security_headers_layer,
+    ))
 }
 
 /// Only transform HTML from the static Web distribution. Plugin assets have their own policies.
@@ -191,33 +198,96 @@ async fn spa_script_policy(mut response: Response) -> Result<Response, StatusCod
     ))
 }
 
-fn build_cors_layer(origins: &[String]) -> CorsLayer {
+async fn security_headers_layer(
+    State(state): State<ApiState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    let has_frame_ancestors = headers
+        .get_all(header::CONTENT_SECURITY_POLICY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|csp| csp.to_ascii_lowercase().contains("frame-ancestors"));
+    if !has_frame_ancestors {
+        headers
+            .entry(header::X_FRAME_OPTIONS)
+            .or_insert_with(|| HeaderValue::from_static("DENY"));
+    }
+    if state.profile.eq_ignore_ascii_case("cloud") && state.require_auth && state.secure_transport {
+        headers
+            .entry(header::STRICT_TRANSPORT_SECURITY)
+            .or_insert_with(|| HeaderValue::from_static("max-age=31536000; includeSubDomains"));
+    }
+    response
+}
+
+fn build_cors_layer(origins: &[String], allow_loopback_default: bool) -> CorsLayer {
     let base = CorsLayer::new()
-        .allow_methods(Any)
-        .allow_headers(Any)
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            header::CACHE_CONTROL,
+            header::PRAGMA,
+            header::IF_NONE_MATCH,
+            HeaderName::from_static("x-api-key"),
+            HeaderName::from_static("x-agistack-ipc-secret"),
+            HeaderName::from_static("x-agistack-plugin-generation"),
+            HeaderName::from_static("x-agistack-ui-lease"),
+            HeaderName::from_static("x-agistack-patch-revision"),
+            HeaderName::from_static("x-agistack-operation-id"),
+            HeaderName::from_static("x-request-id"),
+            HeaderName::from_static("idempotency-key"),
+            HeaderName::from_static("traceparent"),
+            HeaderName::from_static("x-trace-id"),
+            HeaderName::from_static("last-event-id"),
+        ])
         .expose_headers([
+            header::RETRY_AFTER,
             HeaderName::from_static("x-has-more"),
             HeaderName::from_static("x-oldest-seq"),
             HeaderName::from_static("x-trace-id"),
             HeaderName::from_static(PATCH_REVISION_HEADER),
         ]);
-    if origins.iter().any(|o| o.trim() == "*") {
+    if allow_loopback_default && origins.iter().any(|o| o.trim() == "*") {
         return base.allow_origin(Any);
     }
     let parsed: Vec<HeaderValue> = if origins.is_empty() {
-        [
-            "http://localhost:3000",
-            "http://127.0.0.1:3000",
-            "http://localhost:8000",
-            "http://127.0.0.1:8000",
-        ]
-        .iter()
-        .filter_map(|o| HeaderValue::from_str(o).ok())
-        .collect()
+        if allow_loopback_default {
+            [
+                "http://localhost:3000",
+                "http://127.0.0.1:3000",
+                "http://localhost:8000",
+                "http://127.0.0.1:8000",
+            ]
+            .iter()
+            .filter_map(|o| HeaderValue::from_str(o).ok())
+            .collect()
+        } else {
+            Vec::new()
+        }
     } else {
         origins
             .iter()
-            .filter_map(|o| HeaderValue::from_str(o.trim()).ok())
+            .map(|o| o.trim())
+            .filter(|o| !o.is_empty() && *o != "*")
+            .filter_map(|o| HeaderValue::from_str(o).ok())
             .collect()
     };
     base.allow_origin(parsed)
@@ -332,23 +402,42 @@ async fn auth_guard(
     next.run(request).await
 }
 
-async fn health(State(state): State<ApiState>) -> Json<HealthResponse> {
-    Json(HealthResponse {
+fn build_health_response(state: &ApiState, minimal: bool) -> HealthResponse {
+    HealthResponse {
         status: "ok".into(),
         profile: state.profile.clone(),
         version: state.plugin_manager.host_version().to_owned(),
-        active_capabilities: state.kernel.context().active_capabilities(),
-        active_plugins: state
-            .kernel
-            .active_manifests()
-            .into_iter()
-            .map(|m| m.id)
-            .collect(),
-    })
+        active_capabilities: if minimal {
+            Vec::new()
+        } else {
+            state.kernel.context().active_capabilities()
+        },
+        active_plugins: if minimal {
+            Vec::new()
+        } else {
+            state
+                .kernel
+                .active_manifests()
+                .into_iter()
+                .map(|m| m.id)
+                .collect()
+        },
+    }
 }
 
-async fn get_profile(State(state): State<ApiState>) -> Json<HealthResponse> {
-    health(State(state)).await
+async fn health(State(state): State<ApiState>) -> Json<HealthResponse> {
+    let minimal = state.profile.eq_ignore_ascii_case("cloud") && state.require_auth;
+    Json(build_health_response(&state, minimal))
+}
+
+async fn get_profile(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<PrincipalContext>,
+) -> Json<HealthResponse> {
+    let minimal = state.profile.eq_ignore_ascii_case("cloud")
+        && state.require_auth
+        && principal.auth_method == "none";
+    Json(build_health_response(&state, minimal))
 }
 
 #[cfg(test)]

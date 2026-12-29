@@ -59,8 +59,8 @@ pub trait TenantGovernanceGuard: Send + Sync {
     ) -> Result<VerifiedPrincipalAccess, GovernanceDenial>;
 }
 
-/// Returns true when a Cloud multi-tenant route mutates process-global sandbox infrastructure
-/// that must strictly require a platform superadmin principal.
+/// Returns true when a Cloud multi-tenant route mutates or probes process-global sandbox
+/// infrastructure that must strictly require a platform superadmin principal.
 pub(crate) fn requires_cloud_platform_superadmin(
     require_auth: bool,
     plugin_id: &str,
@@ -70,7 +70,7 @@ pub(crate) fn requires_cloud_platform_superadmin(
     require_auth
         && plugin_id == "agistack.cloud-sandbox"
         && method == "POST"
-        && relative_path.trim_matches('/') == "configure"
+        && matches!(relative_path.trim_matches('/'), "configure" | "test")
 }
 
 /// Enforce authoritative Data Plane governance and apply D-3 effective platform superadmin

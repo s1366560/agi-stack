@@ -303,3 +303,74 @@ async fn in_memory_verify_data_plane_access_enforces_sessions_active_and_d3_role
         DataPlaneAccessVerdict::UserInactive(_)
     ));
 }
+
+#[tokio::test]
+async fn platform_auth_authenticate_returns_uniform_invalid_credentials_and_enforces_password_policy(
+) {
+    let auth = InMemoryPlatformAuthStore::new();
+    auth.create_tenant("tenant-alpha", "Alpha", "standard")
+        .await
+        .unwrap();
+
+    // 7-char password rejected; 8-char password accepted.
+    assert!(matches!(
+        auth.create_user(
+            "short@alpha.test",
+            "Short",
+            "1234567",
+            "tenant-alpha",
+            "member"
+        )
+        .await,
+        Err(crate::GovernanceError::Validation(_))
+    ));
+    let user = auth
+        .create_user(
+            "alice@alpha.test",
+            "Alice",
+            "12345678",
+            "tenant-alpha",
+            "member",
+        )
+        .await
+        .unwrap();
+
+    // Active user with valid password succeeds.
+    assert!(auth
+        .authenticate("alice@alpha.test", "12345678", Some("tenant-alpha"))
+        .await
+        .is_ok());
+
+    // Missing email and wrong password both return uniform Forbidden("invalid credentials").
+    let missing_err = auth
+        .authenticate("missing@alpha.test", "12345678", Some("tenant-alpha"))
+        .await
+        .unwrap_err();
+    let wrong_pw_err = auth
+        .authenticate("alice@alpha.test", "wrongpass", Some("tenant-alpha"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        missing_err.to_string(),
+        "forbidden: invalid credentials",
+        "missing email must return uniform invalid credentials"
+    );
+    assert_eq!(
+        wrong_pw_err.to_string(),
+        "forbidden: invalid credentials",
+        "wrong password must return uniform invalid credentials"
+    );
+
+    // Inactive user with the CORRECT password MUST return the exact same uniform error
+    // (no user-status enumeration oracle).
+    auth.update_user(&user.id, None, Some(false)).await.unwrap();
+    let inactive_err = auth
+        .authenticate("alice@alpha.test", "12345678", Some("tenant-alpha"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        inactive_err.to_string(),
+        "forbidden: invalid credentials",
+        "inactive user must return uniform invalid credentials, got: {inactive_err}"
+    );
+}

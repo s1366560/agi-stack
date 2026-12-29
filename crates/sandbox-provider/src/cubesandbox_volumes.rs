@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 use super::CubeSandboxProvider;
 use crate::cubesandbox_http::{
     classify_cube_http_error, map_net_guard_err, prepare_cube_request, read_bounded_err_text,
-    MAX_CUBE_JSON_BYTES,
+    CubeEndpointScope, MAX_CUBE_JSON_BYTES,
 };
 use crate::provider::{SandboxProviderError, SandboxProviderResult};
 use crate::provider_workspace::{
@@ -98,6 +98,7 @@ impl CubeSandboxProvider {
         let headers = self.control_headers(&cfg)?;
         let (client, url) = prepare_cube_request(
             &self.api_url(&cfg, endpoint),
+            &CubeEndpointScope::from_config(&cfg),
             VOLUME_OP_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
         )
@@ -152,6 +153,7 @@ impl CubeSandboxProvider {
         let headers = self.control_headers(&cfg)?;
         let (client, url) = prepare_cube_request(
             &self.api_url(&cfg, &format!("/volumes/{volume_id}")),
+            &CubeEndpointScope::from_config(&cfg),
             VOLUME_OP_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
         )
@@ -194,6 +196,7 @@ impl CubeSandboxProvider {
         let headers = self.control_headers(&cfg)?;
         let (client, url) = prepare_cube_request(
             &self.api_url(&cfg, "/volumes"),
+            &CubeEndpointScope::from_config(&cfg),
             VOLUME_OP_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
         )
@@ -249,6 +252,7 @@ impl CubeSandboxProvider {
         let headers = self.control_headers(&cfg)?;
         let (client, url) = prepare_cube_request(
             &self.api_url(&cfg, &format!("/volumes/{volume_id}")),
+            &CubeEndpointScope::from_config(&cfg),
             VOLUME_OP_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
         )
@@ -296,6 +300,7 @@ impl CubeSandboxProvider {
         let headers = self.control_headers(&cfg)?;
         let (client, url) = prepare_cube_request(
             &self.api_url(&cfg, &format!("/sandboxes/{sandbox_id}/volumes")),
+            &CubeEndpointScope::from_config(&cfg),
             VOLUME_OP_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
         )
@@ -386,6 +391,7 @@ impl CubeSandboxProvider {
         let headers = self.control_headers(&cfg)?;
         let (client, url) = prepare_cube_request(
             &self.api_url(&cfg, &format!("/volumes/{volume_id}/content-url")),
+            &CubeEndpointScope::from_config(&cfg),
             VOLUME_OP_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
         )

@@ -654,10 +654,15 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
+            let is_cloud = cli.profile == HostProfile::Cloud;
+            let is_loopback = bind_addr.ip().is_loopback();
+            let cors_env = std::env::var("AGISTACK_CORS_ORIGINS").ok();
             let cors_origins = resolve_cors_origins(
                 &profile_cfg.host.cors_origins,
-                std::env::var("AGISTACK_CORS_ORIGINS").ok().as_deref(),
-            );
+                cors_env.as_deref(),
+                is_cloud,
+                is_loopback,
+            )?;
             let shutdown_token = agistack_api::state::ShutdownSignal::new();
             let _sweeper_handle = sweeper_harness.spawn_idle_sweeper(
                 std::time::Duration::from_secs(60),
@@ -676,6 +681,7 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 identity,
             )
             .with_cors_origins(cors_origins)
+            .with_secure_transport(is_cloud && !is_loopback)
             .with_shutdown_token(shutdown_token.clone());
             if let Some(ws_backend) = storage.ws_ticket_backend {
                 state.ws_tickets = state.ws_tickets.with_backend(ws_backend);

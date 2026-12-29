@@ -2,6 +2,7 @@
 //! process reader, HTTP outage classification, and remote `SendSignal` kill helper
 //! for `CubeSandboxProvider`.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use agistack_net_guard::url;
@@ -12,6 +13,7 @@ use agistack_net_guard::{
 use reqwest::header::HeaderMap;
 use serde_json::json;
 
+use crate::cubesandbox_config::CubeSandboxConfig;
 #[cfg(test)]
 pub(crate) use crate::cubesandbox_parse::parse_envd_process_response_bounded;
 use crate::cubesandbox_parse::{
@@ -34,6 +36,69 @@ pub(crate) enum EnvdStreamOutcome {
     Completed(ParsedEnvdExec),
     TimedOut { observed_pid: Option<u32> },
     Transport(String),
+}
+
+/// Operator-configured CubeSandbox endpoint scope permitting VPC/private-network
+/// traffic strictly to the configured control-plane API, proxy node, or `*.domain`
+/// `envd` virtual hosts without weakening process-wide `NetGuardPolicy::global()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CubeEndpointScope {
+    pub api_host: Option<String>,
+    pub proxy_host: Option<String>,
+    pub domain: Option<String>,
+}
+
+fn normalize_host(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    })
+}
+
+impl CubeEndpointScope {
+    pub(crate) fn from_config(cfg: &CubeSandboxConfig) -> Self {
+        let api_host = url::Url::parse(cfg.api_url.trim())
+            .ok()
+            .and_then(|u| u.host_str().and_then(normalize_host));
+        let proxy_host = cfg.proxy_node_ip.as_deref().and_then(normalize_host);
+        let domain = normalize_host(&cfg.domain);
+        Self {
+            api_host,
+            proxy_host,
+            domain,
+        }
+    }
+
+    fn match_request_host(&self, raw_url: &str) -> Option<String> {
+        let parsed = url::Url::parse(raw_url.trim()).ok()?;
+        let req_host = parsed.host_str().and_then(normalize_host)?;
+        if self.api_host.as_deref() == Some(req_host.as_str())
+            || self.proxy_host.as_deref() == Some(req_host.as_str())
+        {
+            return Some(req_host);
+        }
+        if let Some(domain) = self.domain.as_deref() {
+            if req_host.ends_with(&format!(".{domain}")) {
+                return Some(req_host);
+            }
+        }
+        None
+    }
 }
 
 /// Ensure TCP/TLS connect timeout always expires strictly before `exec_timeout_ms`
@@ -65,14 +130,26 @@ pub(crate) fn classify_cube_http_error(
 }
 
 /// Build the per-request [`NetGuardPolicy`] for CubeSandbox control-plane and `envd` traffic.
-/// Always blocks cloud metadata/special IPs, HTTP redirects, and system proxies while inheriting
-/// loopback/private IP rules from the live Host global network policy.
+///
+/// When `raw_url` targets an operator-configured CubeSandbox host (`api_url` host,
+/// `proxy_node_ip`, or `*.<domain>`), allows private RFC1918/ULA IPs (and loopback ONLY
+/// when the matched configured endpoint itself is loopback/localhost) while unconditionally
+/// blocking cloud metadata/link-local/special IPs, redirects, and system proxies.
+/// For any host outside `scope`, falls back fail-closed to `NetGuardPolicy::global()`.
 pub(crate) fn cube_net_guard_policy(
+    raw_url: &str,
+    scope: &CubeEndpointScope,
     timeout: Duration,
     max_response_bytes: usize,
 ) -> NetGuardPolicy {
-    NetGuardPolicy::global()
-        .with_allow_special_ips(false)
+    let base = if let Some(matched_host) = scope.match_request_host(raw_url) {
+        NetGuardPolicy::strict()
+            .with_allow_private_ips(true)
+            .with_allow_loopback(is_loopback_host(&matched_host))
+    } else {
+        NetGuardPolicy::global()
+    };
+    base.with_allow_special_ips(false)
         .with_follow_redirects(false)
         .with_allow_system_proxy(false)
         .with_connect_timeout(CUBE_CONNECT_TIMEOUT)
@@ -100,10 +177,11 @@ pub(crate) fn map_net_guard_err(err: NetGuardError) -> SandboxProviderError {
 
 pub(crate) async fn prepare_cube_request(
     url: &str,
+    scope: &CubeEndpointScope,
     timeout: Duration,
     max_response_bytes: usize,
 ) -> SandboxProviderResult<(reqwest::Client, url::Url)> {
-    let policy = cube_net_guard_policy(timeout, max_response_bytes);
+    let policy = cube_net_guard_policy(url, scope, timeout, max_response_bytes);
     ValidatedHttpClient::new(policy)
         .prepare_url(url)
         .await
@@ -112,10 +190,11 @@ pub(crate) async fn prepare_cube_request(
 
 pub(crate) async fn prepare_cube_streaming_request(
     url: &str,
+    scope: &CubeEndpointScope,
     connect_timeout: Duration,
     max_response_bytes: usize,
 ) -> SandboxProviderResult<(reqwest::Client, url::Url)> {
-    let policy = cube_net_guard_policy(Duration::from_secs(300), max_response_bytes)
+    let policy = cube_net_guard_policy(url, scope, Duration::from_secs(300), max_response_bytes)
         .with_connect_timeout(connect_timeout);
     ValidatedHttpClient::new(policy)
         .prepare_streaming_url(url)
@@ -273,6 +352,7 @@ pub(crate) async fn stream_and_parse_envd_process(
 /// or the per-execution `tag` sent in `process.Process/Start`.
 pub(crate) async fn send_envd_kill_signal(
     envd_base: &str,
+    scope: &CubeEndpointScope,
     headers: &HeaderMap,
     observed_pid: Option<u32>,
     tag: &str,
@@ -282,7 +362,7 @@ pub(crate) async fn send_envd_kill_signal(
         envd_base.trim_end_matches('/')
     );
     let Ok((client, validated_url)) =
-        prepare_cube_request(&url, Duration::from_secs(2), MAX_CUBE_ERR_BYTES).await
+        prepare_cube_request(&url, scope, Duration::from_secs(2), MAX_CUBE_ERR_BYTES).await
     else {
         return;
     };
@@ -300,4 +380,93 @@ pub(crate) async fn send_envd_kill_signal(
         .json(&payload)
         .send()
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use agistack_net_guard::{with_global_policy_async, GlobalNetworkPolicyConfig};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn scoped_policy_allows_configured_private_vpc_hosts_and_blocks_imds_and_unconfigured_hosts(
+    ) {
+        with_global_policy_async(GlobalNetworkPolicyConfig::strict(), || async {
+            let cfg = CubeSandboxConfig {
+                api_url: "http://10.20.30.40:3000".into(),
+                proxy_node_ip: Some("10.20.30.41".into()),
+                proxy_port: 80,
+                domain: "cube.vpc.example".into(),
+                ..Default::default()
+            };
+            let scope = CubeEndpointScope::from_config(&cfg);
+
+            // Configured private API host and proxy host succeed under global strict().
+            assert!(prepare_cube_request(
+                "http://10.20.30.40:3000/sandboxes",
+                &scope,
+                Duration::from_secs(2),
+                MAX_CUBE_JSON_BYTES,
+            )
+            .await
+            .is_ok());
+            assert!(prepare_cube_request(
+                "http://10.20.30.41:80/health",
+                &scope,
+                Duration::from_secs(2),
+                MAX_CUBE_JSON_BYTES,
+            )
+            .await
+            .is_ok());
+
+            // Configured private endpoint MUST NOT enable loopback or special/metadata IPs.
+            let api_policy = cube_net_guard_policy(
+                "http://10.20.30.40:3000/sandboxes",
+                &scope,
+                Duration::from_secs(2),
+                MAX_CUBE_JSON_BYTES,
+            );
+            assert!(api_policy.allow_private_ips);
+            assert!(!api_policy.allow_loopback);
+            assert!(!api_policy.allow_special_ips);
+            assert!(!api_policy.follow_redirects);
+            assert!(!api_policy.allow_system_proxy);
+
+            // Wildcard `*.<domain>` allows private IPs (without loopback/special IPs).
+            let envd_policy = cube_net_guard_policy(
+                "https://49983-sbx1.cube.vpc.example/files",
+                &scope,
+                Duration::from_secs(2),
+                MAX_CUBE_JSON_BYTES,
+            );
+            assert!(envd_policy.allow_private_ips);
+            assert!(!envd_policy.allow_loopback);
+            assert!(!envd_policy.allow_special_ips);
+
+            // Unconfigured private IP, loopback, link-local, IMDS, and metadata hosts MUST fail closed.
+            for blocked in [
+                "http://10.99.99.99:3000/sandboxes",
+                "http://192.168.1.10:3000/sandboxes",
+                "http://127.0.0.1:3000/sandboxes",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://[fe80::1]/",
+                "http://metadata.google.internal/computeMetadata/v1/",
+                "http://metadata.azure.com/metadata/instance",
+            ] {
+                let err = prepare_cube_request(
+                    blocked,
+                    &scope,
+                    Duration::from_secs(2),
+                    MAX_CUBE_JSON_BYTES,
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    err.to_string().contains("SSRF_DENIED"),
+                    "expected SSRF_DENIED for out-of-scope or metadata URL '{blocked}', got: {err}"
+                );
+            }
+        })
+        .await;
+    }
 }

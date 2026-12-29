@@ -13,6 +13,7 @@ pub use grants::{
 pub mod http;
 pub mod ip;
 pub mod policy;
+mod proxy;
 pub mod ws;
 
 use std::net::{IpAddr, SocketAddr};
@@ -333,7 +334,10 @@ pub async fn evaluate_url_policy(raw_url: &str, policy: &NetGuardPolicy) -> Poli
         }
     };
     let pinned_ws = policy.purpose == NetworkPurpose::Mcp && matches!(url.scheme(), "ws" | "wss");
-    if !pinned_ws && (policy.is_unrestricted() || policy.allow_system_proxy) {
+    if !pinned_ws
+        && (policy.is_unrestricted()
+            || (policy.allow_system_proxy && proxy::system_proxy_applies(&url)))
+    {
         let resolved_addresses = match url.host() {
             Some(Host::Ipv4(v4)) => vec![v4.to_string()],
             Some(Host::Ipv6(v6)) => vec![v6.to_string()],

@@ -215,20 +215,22 @@ impl PlatformAuthStore for PgPlatformAuthStore {
         requested_tenant_id: Option<&str>,
     ) -> GovernanceResult<VerifiedIdentity> {
         let email_norm = email.trim().to_ascii_lowercase();
-        let user_row = sqlx::query(
+        let Some(user_row) = sqlx::query(
             "SELECT id, email, display_name, password_hash, is_active FROM users WHERE LOWER(email) = $1",
         )
         .bind(&email_norm)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| pg_err("query user by email", e))?
-        .ok_or_else(|| GovernanceError::Forbidden("invalid credentials".into()))?;
+        else {
+            let _ = verify_password(password, crate::auth_store::dummy_bcrypt_hash());
+            return Err(GovernanceError::Forbidden("invalid credentials".into()));
+        };
 
         let is_active: bool = user_row.get("is_active");
         if !is_active {
-            return Err(GovernanceError::Forbidden(
-                "user account is inactive".into(),
-            ));
+            let _ = verify_password(password, crate::auth_store::dummy_bcrypt_hash());
+            return Err(GovernanceError::Forbidden("invalid credentials".into()));
         }
         let pw_hash: String = user_row.get("password_hash");
         if !verify_password(password, &pw_hash) {

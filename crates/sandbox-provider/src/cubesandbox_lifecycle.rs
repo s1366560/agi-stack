@@ -7,7 +7,8 @@ use serde_json::json;
 use super::{CubeSandboxProvider, CONTROL_PLANE_TIMEOUT};
 use crate::cubesandbox_config::CubeVolumeMountDto;
 use crate::cubesandbox_http::{
-    classify_cube_http_error, prepare_cube_request, read_bounded_err_text, MAX_CUBE_JSON_BYTES,
+    classify_cube_http_error, prepare_cube_request, read_bounded_err_text, CubeEndpointScope,
+    MAX_CUBE_JSON_BYTES,
 };
 use crate::provider::{
     now_ms, CloudSandboxProvider, SandboxInstance, SandboxProviderError, SandboxProviderResult,
@@ -103,6 +104,7 @@ impl CubeSandboxProvider {
         let _ = self.envd_headers(&cfg, &virtual_host, live.access_token.as_deref())?;
         let (client, url) = prepare_cube_request(
             &self.api_url(&cfg, &format!("/sandboxes/{sandbox_id}/resume")),
+            &CubeEndpointScope::from_config(&cfg),
             CONTROL_PLANE_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
         )

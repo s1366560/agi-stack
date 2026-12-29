@@ -480,12 +480,35 @@ fn can_manage_network_policy(state: &ApiState, principal: &PrincipalContext) -> 
         && require_perm(state, principal, HOST_PERM_PERMISSIONS_MANAGE).is_ok()
 }
 
+fn can_access_network_policy(state: &ApiState, principal: &PrincipalContext) -> bool {
+    if !state.require_auth
+        && matches!(
+            principal.auth_method.as_str(),
+            "none" | "local_dev" | "local_ipc" | "system"
+        )
+    {
+        return true;
+    }
+    can_manage_network_policy(state, principal)
+}
+
 async fn get_global_network_policy(
     State(state): State<ApiState>,
     Extension(principal): Extension<PrincipalContext>,
-) -> Json<GlobalNetworkPolicyDto> {
+) -> Result<Json<GlobalNetworkPolicyDto>, (StatusCode, Json<Value>)> {
+    if !can_access_network_policy(&state, &principal) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "forbidden",
+                "detail": "inspecting global network security policy requires platform superadmin privilege"
+            })),
+        ));
+    }
     let can_manage = can_manage_network_policy(&state, &principal);
-    Json(state.network_policy.get(&state.profile, can_manage).await)
+    Ok(Json(
+        state.network_policy.get(&state.profile, can_manage).await,
+    ))
 }
 
 async fn update_global_network_policy(
@@ -514,6 +537,15 @@ async fn test_global_network_policy(
     Extension(principal): Extension<PrincipalContext>,
     Json(mut req): Json<TestGlobalNetworkPolicyRequest>,
 ) -> Result<Json<TestGlobalNetworkPolicyResponse>, (StatusCode, Json<Value>)> {
+    if !can_access_network_policy(&state, &principal) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "forbidden",
+                "detail": "testing global network security policy requires platform superadmin privilege"
+            })),
+        ));
+    }
     if req.policy.is_some() && !can_manage_network_policy(&state, &principal) {
         // Non-administrators may only test against the active policy, not arbitrary drafts.
         req.policy = None;

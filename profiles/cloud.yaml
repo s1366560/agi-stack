@@ -11,8 +11,7 @@ default_plugins:
   - agistack.skills-rules
 host:
   bind: "0.0.0.0:8000"
-  cors_origins:
-    - "http://localhost:3000"
+  cors_origins: []
   telemetry:
     otel_enabled: true
     redact_secrets: true

@@ -301,8 +301,8 @@ impl TenantUserStore {
         if clean_email.is_empty() || !clean_email.contains('@') {
             return Err("valid email is required".into());
         }
-        if password.trim().len() < 4 {
-            return Err("password must contain at least 4 non-whitespace characters".into());
+        if password.trim().len() < 8 {
+            return Err("password must contain at least 8 non-whitespace characters".into());
         }
         let tenant = self.ensure_tenant(tenant_id, tenant_id)?;
         let password_hash = hash_password(password).map_err(|e| format!("hash password: {e}"))?;

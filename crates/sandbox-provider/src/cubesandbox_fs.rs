@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use super::CubeSandboxProvider;
 use crate::cubesandbox_http::{
     classify_cube_http_error, is_cube_outage_status, map_net_guard_err, prepare_cube_request,
-    read_bounded_err_text, MAX_CUBE_FILE_BYTES, MAX_CUBE_JSON_BYTES,
+    read_bounded_err_text, CubeEndpointScope, MAX_CUBE_FILE_BYTES, MAX_CUBE_JSON_BYTES,
 };
 use crate::provider::{SandboxProviderError, SandboxProviderResult};
 
@@ -24,6 +24,7 @@ impl CubeSandboxProvider {
         req: SandboxFsRequest,
     ) -> SandboxProviderResult<SandboxFsResult> {
         let cfg = self.config();
+        let scope = CubeEndpointScope::from_config(&cfg);
         let inst = self
             .cached_instance(sandbox_id)
             .ok_or_else(|| SandboxProviderError::NotFound(sandbox_id.to_string()))?;
@@ -35,7 +36,7 @@ impl CubeSandboxProvider {
             SandboxFsOp::ReadFile => {
                 let url = format!("{}/files", envd_base.trim_end_matches('/'));
                 let (client, validated_url) =
-                    prepare_cube_request(&url, FS_OP_TIMEOUT, MAX_CUBE_FILE_BYTES).await?;
+                    prepare_cube_request(&url, &scope, FS_OP_TIMEOUT, MAX_CUBE_FILE_BYTES).await?;
                 let resp = client
                     .get(validated_url)
                     .headers(headers)
@@ -84,7 +85,7 @@ impl CubeSandboxProvider {
                     .map_err(|e| SandboxProviderError::Execution(e.to_string()))?;
                 let url = format!("{}/files", envd_base.trim_end_matches('/'));
                 let (client, validated_url) =
-                    prepare_cube_request(&url, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES).await?;
+                    prepare_cube_request(&url, &scope, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES).await?;
                 let resp = client
                     .post(validated_url)
                     .headers(headers)
@@ -120,7 +121,7 @@ impl CubeSandboxProvider {
                     envd_base.trim_end_matches('/')
                 );
                 let (client, validated_url) =
-                    prepare_cube_request(&url, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES).await?;
+                    prepare_cube_request(&url, &scope, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES).await?;
                 let resp = client
                     .post(validated_url)
                     .headers(headers)
@@ -167,7 +168,7 @@ impl CubeSandboxProvider {
                     envd_base.trim_end_matches('/')
                 );
                 let (client, validated_url) =
-                    prepare_cube_request(&url, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES).await?;
+                    prepare_cube_request(&url, &scope, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES).await?;
                 let resp = client
                     .post(validated_url)
                     .headers(headers)
@@ -233,7 +234,7 @@ impl CubeSandboxProvider {
                     envd_base.trim_end_matches('/')
                 );
                 let (client, validated_url) =
-                    prepare_cube_request(&url, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES).await?;
+                    prepare_cube_request(&url, &scope, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES).await?;
                 let resp = client
                     .post(validated_url)
                     .headers(headers)
@@ -264,7 +265,7 @@ impl CubeSandboxProvider {
                     envd_base.trim_end_matches('/')
                 );
                 let (client, validated_url) =
-                    prepare_cube_request(&url, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES).await?;
+                    prepare_cube_request(&url, &scope, FS_OP_TIMEOUT, MAX_CUBE_JSON_BYTES).await?;
                 let resp = client
                     .post(validated_url)
                     .headers(headers)

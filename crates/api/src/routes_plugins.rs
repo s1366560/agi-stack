@@ -581,7 +581,7 @@ async fn serve_plugin_asset(
             .header(
                 header::CONTENT_SECURITY_POLICY,
                 HeaderValue::from_static(
-                    "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'self'; style-src 'unsafe-inline' 'self'; img-src 'self' data: blob:;",
+                    "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' 'self'; style-src 'unsafe-inline' 'self'; img-src 'self' data: blob:; frame-ancestors 'self';",
                 ),
             )
             .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))

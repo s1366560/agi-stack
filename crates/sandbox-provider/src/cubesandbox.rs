@@ -22,7 +22,7 @@ use crate::cubesandbox_config::{
 };
 use crate::cubesandbox_http::{
     classify_cube_http_error, map_net_guard_err, prepare_cube_request, read_bounded_err_text,
-    MAX_CUBE_JSON_BYTES,
+    CubeEndpointScope, MAX_CUBE_JSON_BYTES,
 };
 use crate::provider::{
     now_ms, CloudSandboxProvider, ProviderHealth, SandboxCreateSpec, SandboxInstance,
@@ -201,13 +201,18 @@ impl CubeSandboxProvider {
     async fn wait_envd_ready(
         &self,
         base_url: &str,
+        scope: &CubeEndpointScope,
         headers: &HeaderMap,
     ) -> SandboxProviderResult<()> {
         let health_url = format!("{}/health", base_url.trim_end_matches('/'));
         for _ in 0..20 {
-            let (client, url) =
-                prepare_cube_request(&health_url, Duration::from_secs(2), MAX_CUBE_JSON_BYTES)
-                    .await?;
+            let (client, url) = prepare_cube_request(
+                &health_url,
+                scope,
+                Duration::from_secs(2),
+                MAX_CUBE_JSON_BYTES,
+            )
+            .await?;
             if let Ok(resp) = client.get(url).headers(headers.clone()).send().await {
                 if resp.status().as_u16() == 204 || resp.status().is_success() {
                     return Ok(());
@@ -229,6 +234,7 @@ impl CubeSandboxProvider {
         let headers = self.control_headers(&cfg)?;
         let (client, url) = prepare_cube_request(
             &self.api_url(&cfg, &format!("/sandboxes/{sandbox_id}")),
+            &CubeEndpointScope::from_config(&cfg),
             CONTROL_PLANE_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
         )
@@ -312,19 +318,23 @@ impl CloudSandboxProvider for CubeSandboxProvider {
         let started = now_ms();
         let headers = self.control_headers(&cfg)?;
         let url = self.api_url(&cfg, "/sandboxes");
-        let resp = match prepare_cube_request(&url, Duration::from_secs(5), MAX_CUBE_JSON_BYTES)
-            .await
-        {
-            Ok((client, validated_url)) => client.get(validated_url).headers(headers).send().await,
-            Err(e) => {
-                return Ok(ProviderHealth {
-                    provider_id: self.provider_id.clone(),
-                    healthy: false,
-                    latency_ms: now_ms().saturating_sub(started),
-                    message: format!("CubeAPI blocked or unreachable: {e}"),
-                });
-            }
-        };
+        let scope = CubeEndpointScope::from_config(&cfg);
+        let resp =
+            match prepare_cube_request(&url, &scope, Duration::from_secs(5), MAX_CUBE_JSON_BYTES)
+                .await
+            {
+                Ok((client, validated_url)) => {
+                    client.get(validated_url).headers(headers).send().await
+                }
+                Err(e) => {
+                    return Ok(ProviderHealth {
+                        provider_id: self.provider_id.clone(),
+                        healthy: false,
+                        latency_ms: now_ms().saturating_sub(started),
+                        message: format!("CubeAPI blocked or unreachable: {e}"),
+                    });
+                }
+            };
         let latency_ms = now_ms().saturating_sub(started);
         match resp {
             Ok(r) if r.status().is_success() => Ok(ProviderHealth {
@@ -391,6 +401,7 @@ impl CloudSandboxProvider for CubeSandboxProvider {
         let headers = self.control_headers(&cfg)?;
         let (client, url) = prepare_cube_request(
             &self.api_url(&cfg, "/sandboxes"),
+            &CubeEndpointScope::from_config(&cfg),
             CONTROL_PLANE_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
         )
@@ -448,7 +459,12 @@ impl CloudSandboxProvider for CubeSandboxProvider {
             self.envd_route(&cfg, &created.sandbox_id, created.domain.as_deref());
         let envd_headers =
             self.envd_headers(&cfg, &virtual_host, created.envd_access_token.as_deref())?;
-        self.wait_envd_ready(&envd_base, &envd_headers).await?;
+        self.wait_envd_ready(
+            &envd_base,
+            &CubeEndpointScope::from_config(&cfg),
+            &envd_headers,
+        )
+        .await?;
 
         let merged_meta = if created.metadata.is_empty() {
             metadata
@@ -492,6 +508,7 @@ impl CloudSandboxProvider for CubeSandboxProvider {
         let headers = self.control_headers(&cfg)?;
         let (client, url) = prepare_cube_request(
             &self.api_url(&cfg, &format!("/sandboxes/{sandbox_id}/pause")),
+            &CubeEndpointScope::from_config(&cfg),
             CONTROL_PLANE_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
         )
@@ -534,6 +551,7 @@ impl CloudSandboxProvider for CubeSandboxProvider {
         let headers = self.control_headers(&cfg)?;
         let (client, url) = prepare_cube_request(
             &self.api_url(&cfg, &format!("/sandboxes/{sandbox_id}")),
+            &CubeEndpointScope::from_config(&cfg),
             CONTROL_PLANE_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
         )
@@ -581,6 +599,7 @@ impl CloudSandboxProvider for CubeSandboxProvider {
         // Strictly Cube-native `GET /sandboxes` (includes running, paused, and `unknown`).
         let (client, url) = prepare_cube_request(
             &self.api_url(&cfg, "/sandboxes"),
+            &CubeEndpointScope::from_config(&cfg),
             CONTROL_PLANE_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
         )

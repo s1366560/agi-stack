@@ -402,7 +402,11 @@ pub(crate) async fn serve_http_with_drain(
             pre_drain,
         );
 
-        let serve_fut = axum::serve(listener, app).with_graceful_shutdown(graceful_trigger);
+        let serve_fut = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(graceful_trigger);
         let drain_guard = async {
             shutdown_token.cancelled().await;
             tokio::time::sleep(Duration::from_secs(drain_cfg.drain_cap_secs)).await;

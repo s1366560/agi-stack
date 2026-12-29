@@ -605,3 +605,123 @@ async fn draft_tests_are_isolated_and_do_not_fall_back_or_expose_endpoints() {
         );
     }
 }
+
+async fn call_route_as(
+    kernel: &HostKernel,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    principal: PrincipalContext,
+) -> agistack_plugin_sdk::native::PluginHttpResponse {
+    let matched = kernel
+        .routes()
+        .match_route("agistack.cloud-sandbox", method, path)
+        .unwrap_or_else(|| panic!("route {method} {path} must exist"));
+    (matched.handler)(PluginHttpRequest {
+        method: method.into(),
+        plugin_id: "agistack.cloud-sandbox".into(),
+        relative_path: path.into(),
+        full_path: format!("/api/v1/p/agistack.cloud-sandbox{path}"),
+        query: Default::default(),
+        headers: Default::default(),
+        body: body
+            .map(|v| serde_json::to_vec(&v).unwrap())
+            .unwrap_or_default(),
+        path_params: Default::default(),
+        principal,
+        trace_id: String::new(),
+    })
+    .await
+}
+
+#[tokio::test]
+async fn status_redacts_infrastructure_topology_for_authenticated_non_superadmins() {
+    let kernel = HostKernel::new("cloud");
+    let factory =
+        CloudSandboxFactory::new("agistack/execd:latest", DockerHardeningPolicy::default());
+    kernel
+        .mount_plugin(factory.build(), None, None)
+        .await
+        .unwrap();
+
+    let cfg_resp = call_route(
+        &kernel,
+        "POST",
+        "/configure",
+        Some(json!({
+            "active_provider": "cubesandbox",
+            "cubesandbox_api_url": "http://10.20.30.40:3000",
+            "cubesandbox_domain": "cube.vpc.example",
+            "cubesandbox_proxy_node_ip": "10.20.30.41",
+            "cubesandbox_proxy_port": 8443
+        })),
+    )
+    .await;
+    assert_eq!(cfg_resp.status, 200);
+
+    // Authenticated non-superadmin tenant roles must receive redacted topology fields
+    // while keeping non-sensitive capability/provider status intact.
+    for role in ["viewer", "member", "admin", "owner"] {
+        let principal = PrincipalContext {
+            tenant_id: "tenant-alpha".into(),
+            user_id: format!("usr-{role}"),
+            email: format!("{role}@alpha.test"),
+            role: role.into(),
+            permissions: Default::default(),
+            auth_method: "jwt".into(),
+        };
+        let resp = call_route_as(&kernel, "GET", "/status", None, principal).await;
+        assert_eq!(resp.status, 200);
+        let status: CloudSandboxStatusDto = serde_json::from_slice(&body_bytes(resp)).unwrap();
+        assert_eq!(status.active_provider, "cubesandbox");
+        assert!(!status.persistence_mode.is_empty());
+        assert!(status.capabilities.hardware_isolated);
+        assert!(
+            status.cubesandbox_api_url.is_empty(),
+            "role '{role}' must not receive cubesandbox_api_url"
+        );
+        assert!(
+            status.cubesandbox_domain.is_empty(),
+            "role '{role}' must not receive cubesandbox_domain"
+        );
+        assert!(
+            status.cubesandbox_proxy_node_ip.is_empty(),
+            "role '{role}' must not receive cubesandbox_proxy_node_ip"
+        );
+        assert_eq!(
+            status.cubesandbox_proxy_port, 0,
+            "role '{role}' must not receive cubesandbox_proxy_port"
+        );
+        assert!(
+            !status.cubesandbox_has_api_key,
+            "role '{role}' must not receive cubesandbox_has_api_key"
+        );
+        assert!(
+            status.fallback_reason.is_none(),
+            "role '{role}' must not receive raw fallback_reason"
+        );
+    }
+
+    // Platform superadmin, local desktop IPC, and local non-authenticated mode retain full details.
+    let privileged_principals = [
+        PrincipalContext {
+            tenant_id: "tenant-alpha".into(),
+            user_id: "usr-super".into(),
+            email: "super@cloud.test".into(),
+            role: "superadmin".into(),
+            permissions: Default::default(),
+            auth_method: "jwt".into(),
+        },
+        PrincipalContext::local_desktop(),
+        PrincipalContext::anonymous("default"),
+    ];
+    for principal in privileged_principals {
+        let resp = call_route_as(&kernel, "GET", "/status", None, principal.clone()).await;
+        assert_eq!(resp.status, 200);
+        let status: CloudSandboxStatusDto = serde_json::from_slice(&body_bytes(resp)).unwrap();
+        assert_eq!(status.cubesandbox_api_url, "http://10.20.30.40:3000");
+        assert_eq!(status.cubesandbox_domain, "cube.vpc.example");
+        assert_eq!(status.cubesandbox_proxy_node_ip, "10.20.30.41");
+        assert_eq!(status.cubesandbox_proxy_port, 8443);
+    }
+}

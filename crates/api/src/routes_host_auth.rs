@@ -2,11 +2,13 @@
 //!
 //! Extracted from `routes_host_admin.rs` to keep both modules compact and focused.
 
+use std::net::SocketAddr;
+
 use agistack_runtime::{PrincipalContext, HOST_PERM_TENANTS_ADMIN};
 use agistack_vault_auth::{sign_session_token, AuthClaims, LoginError, TenantRole};
-use axum::extract::{Extension, Path, State};
+use axum::extract::{ConnectInfo, Extension, Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -19,6 +21,7 @@ use crate::contracts_host::{
     ApiKeySummaryDto, AuthLoginRequest, AuthLoginResponse, AuthOrganization,
     AuthOrganizationChoice, MintApiKeyRequest, MintApiKeyResponse, PrincipalDto,
 };
+use crate::login_rate_limit::LoginLimitError;
 use crate::routes_host_admin::{bad_req, ensure_role_assignable, require_perm};
 use crate::state::{ApiState, AuthSessionId};
 
@@ -43,49 +46,92 @@ pub fn host_auth_routes() -> Router<ApiState> {
 
 async fn auth_login(
     State(state): State<ApiState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<AuthLoginRequest>,
-) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+) -> Response {
+    let no_store = || [(header::CACHE_CONTROL, "no-store")];
     if req.email.trim().is_empty() || req.password.is_empty() {
-        return Err(bad_req("email and password are required".into()));
+        return (
+            no_store(),
+            bad_req("email and password are required".into()),
+        )
+            .into_response();
     }
-    // Password checks are CPU-bound. Keep them off the async worker threads
-    // and never queue an unbounded number of requests holding credentials.
-    static LOGINS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let client_ip = connect_info
+        .map(|Extension(ConnectInfo(addr))| addr.ip().to_string())
+        .unwrap_or_else(|| "unknown".into());
+    let email_norm = req.email.trim().to_ascii_lowercase();
+
     let unavailable = || {
         (
             StatusCode::SERVICE_UNAVAILABLE,
+            no_store(),
             Json(json!({"error":"login unavailable"})),
         )
+            .into_response()
     };
-    let permit = LOGINS.try_acquire().map_err(|_| unavailable())?;
+
+    // Enforce sliding-window per-email & per-IP limits plus per-IP concurrency cap
+    // in front of the global bcrypt semaphore so one attacker IP cannot starve tenants.
+    let permit = match state.login_limiter.acquire(&client_ip, &email_norm) {
+        Ok(permit) => permit,
+        Err(LoginLimitError::RateLimited { retry_after_secs }) => {
+            let retry_val = retry_after_secs.max(1).to_string();
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                no_store(),
+                Json(json!({
+                    "error": "too many login attempts",
+                    "retry_after_secs": retry_after_secs.max(1),
+                })),
+            )
+                .into_response();
+            if let Ok(hdr) = HeaderValue::from_str(&retry_val) {
+                resp.headers_mut().insert(header::RETRY_AFTER, hdr);
+            }
+            return resp;
+        }
+        Err(LoginLimitError::GlobalConcurrencyExhausted) => return unavailable(),
+    };
+
     let identity = state.identity;
-    let result = tokio::task::spawn_blocking(move || {
+    let result = match tokio::task::spawn_blocking(move || {
         let _permit = permit;
         identity.authenticate_user(&req.email, &req.password, req.tenant_id.as_deref())
     })
     .await
-    .map_err(|_| unavailable())?;
-    let private = [(header::CACHE_CONTROL, "no-store")];
+    {
+        Ok(res) => res,
+        Err(_) => return unavailable(),
+    };
+
     let (user, tenant_id, role) = match result {
-        Ok(selected) => selected,
-        Err(LoginError::Denied) => {
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                Json(json!({"error":"invalid credentials"})),
-            ))
+        Ok(selected) => {
+            state.login_limiter.clear_email_failures(&email_norm);
+            selected
         }
-        Err(LoginError::Unavailable) => return Err(unavailable()),
+        Err(LoginError::Denied) => {
+            state.login_limiter.record_email_failure(&email_norm);
+            return (
+                StatusCode::UNAUTHORIZED,
+                no_store(),
+                Json(json!({"error":"invalid credentials"})),
+            )
+                .into_response();
+        }
+        Err(LoginError::Unavailable) => return unavailable(),
         Err(LoginError::OrganizationRequired(options)) => {
+            state.login_limiter.clear_email_failures(&email_norm);
             let organizations = options
                 .into_iter()
                 .map(|(id, name)| AuthOrganization { id, name })
                 .collect();
-            return Ok((
+            return (
                 StatusCode::CONFLICT,
-                private,
+                no_store(),
                 Json(AuthOrganizationChoice { organizations }),
             )
-                .into_response());
+                .into_response();
         }
     };
 
@@ -110,7 +156,12 @@ async fn auth_login(
                 }
                 Err(denial) => {
                     let (code, err_name, msg) = crate::governance::denial_parts(denial);
-                    return Err((code, Json(json!({ "error": err_name, "message": msg }))));
+                    return (
+                        code,
+                        no_store(),
+                        Json(json!({ "error": err_name, "message": msg })),
+                    )
+                        .into_response();
                 }
             }
         }
@@ -129,7 +180,9 @@ async fn auth_login(
         issued_at_secs: now_secs,
         expires_at_secs: now_secs + 86_400,
     };
-    let token = sign_session_token(&claims, &state.jwt_secret).map_err(|_| unavailable())?;
+    let Ok(token) = sign_session_token(&claims, &state.jwt_secret) else {
+        return unavailable();
+    };
     if let Some(ref guard) = state.governance_guard {
         let token_hash = agistack_vault_auth::sha256_hex(token.as_bytes());
         let expires_at_ms = i64::try_from(claims.expires_at_secs)
@@ -146,11 +199,16 @@ async fn auth_login(
             .await
         {
             let (code, err_name, msg) = crate::governance::denial_parts(denial);
-            return Err((code, Json(json!({ "error": err_name, "message": msg }))));
+            return (
+                code,
+                no_store(),
+                Json(json!({ "error": err_name, "message": msg })),
+            )
+                .into_response();
         }
     }
-    Ok((
-        private,
+    (
+        no_store(),
         Json(AuthLoginResponse {
             token,
             user_id: user.id,
@@ -159,7 +217,7 @@ async fn auth_login(
             role: effective_role,
         }),
     )
-        .into_response())
+        .into_response()
 }
 
 async fn auth_logout(
@@ -237,7 +295,7 @@ async fn create_api_key(
         principal.auth_method.as_str(),
         "jwt" | "api_key" | "device_token"
     ) {
-        let max_mintable_role = role_ext
+        let Some(max_role) = role_ext
             .as_ref()
             .and_then(|Extension(crate::state::CredentialRole(raw))| TenantRole::parse(raw))
             .or_else(|| {
@@ -246,21 +304,28 @@ async fn create_api_key(
                     .get_membership_role(&principal.tenant_id, &principal.user_id)
                     .ok()
                     .flatten()
-            });
-        if let Some(max_role) = max_mintable_role {
-            if role > max_role {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    Json(json!({
-                        "error": "forbidden",
-                        "detail": format!(
-                            "cannot mint '{}' api key above caller's tenant membership role '{}'",
-                            role.as_str(),
-                            max_role.as_str()
-                        )
-                    })),
-                ));
-            }
+            })
+        else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "forbidden",
+                    "detail": "unable to verify caller tenant membership role"
+                })),
+            ));
+        };
+        if role > max_role {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "forbidden",
+                    "detail": format!(
+                        "cannot mint '{}' api key above caller's tenant membership role '{}'",
+                        role.as_str(),
+                        max_role.as_str()
+                    )
+                })),
+            ));
         }
     }
     let (summary, minted) = state
@@ -317,6 +382,7 @@ fn require_authenticated(principal: &PrincipalContext) -> Result<(), (StatusCode
 async fn create_device_token(
     State(state): State<ApiState>,
     Extension(principal): Extension<PrincipalContext>,
+    role_ext: Option<Extension<crate::state::CredentialRole>>,
     Json(req): Json<MintDeviceTokenRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     require_authenticated(&principal)?;
@@ -329,12 +395,34 @@ async fn create_device_token(
             })),
         ));
     }
-    let caller_role = TenantRole::parse(&principal.role).ok_or_else(|| {
-        (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "forbidden", "detail": "unknown principal role" })),
-        )
-    })?;
+    let caller_role = if matches!(principal.auth_method.as_str(), "jwt" | "api_key") {
+        role_ext
+            .as_ref()
+            .and_then(|Extension(crate::state::CredentialRole(raw))| TenantRole::parse(raw))
+            .or_else(|| {
+                state
+                    .identity
+                    .get_membership_role(&principal.tenant_id, &principal.user_id)
+                    .ok()
+                    .flatten()
+            })
+            .ok_or_else(|| {
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": "forbidden",
+                        "detail": "unable to verify caller tenant membership role"
+                    })),
+                )
+            })?
+    } else {
+        TenantRole::parse(&principal.role).ok_or_else(|| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "forbidden", "detail": "unknown principal role" })),
+            )
+        })?
+    };
     if caller_role < TenantRole::Member {
         return Err((
             StatusCode::FORBIDDEN,

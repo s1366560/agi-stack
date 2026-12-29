@@ -106,3 +106,47 @@ fn list_api_keys_and_device_tokens_exclude_expired_rows() {
     let dev_ids: Vec<&str> = listed_devs.iter().map(|k| k.id.as_str()).collect();
     assert_eq!(dev_ids, vec![active_dev.id.as_str()]);
 }
+
+#[test]
+fn password_policy_requires_at_least_eight_non_whitespace_chars() {
+    let store = TenantUserStore::open_in_memory().unwrap();
+    for short in ["", "   ", "abcd", "1234567", "  1234567  "] {
+        assert!(
+            store
+                .bootstrap_admin_if_empty(
+                    "root@acme.io",
+                    "Root",
+                    short,
+                    "default",
+                    TenantRole::Superadmin,
+                )
+                .is_err(),
+            "bootstrap_admin_if_empty must reject short password '{short}'"
+        );
+        assert!(
+            store
+                .create_user("u@acme.io", "User", short, "default", TenantRole::Member)
+                .is_err(),
+            "create_user must reject short password '{short}'"
+        );
+    }
+
+    assert!(store
+        .bootstrap_admin_if_empty(
+            "root@acme.io",
+            "Root",
+            "12345678",
+            "default",
+            TenantRole::Superadmin,
+        )
+        .unwrap());
+    assert!(store
+        .create_user(
+            "member@acme.io",
+            "Member",
+            "abcdefgh",
+            "default",
+            TenantRole::Member,
+        )
+        .is_ok());
+}

@@ -20,7 +20,7 @@ use super::CubeSandboxProvider;
 use crate::cubesandbox_config::CubeVolumeMountDto;
 use crate::cubesandbox_http::{
     classify_cube_http_error, map_net_guard_err, prepare_cube_request, read_bounded_err_text,
-    MAX_CUBE_JSON_BYTES,
+    CubeEndpointScope, MAX_CUBE_JSON_BYTES,
 };
 use crate::provider::{SandboxInstance, SandboxProviderError, SandboxProviderResult, SandboxState};
 use crate::provider_workspace::{
@@ -111,6 +111,7 @@ impl CubeSandboxProvider {
         let headers = self.control_headers(&cfg)?;
         let (client, url) = prepare_cube_request(
             &self.api_url(&cfg, &format!("/sandboxes/{sandbox_id}/snapshots")),
+            &CubeEndpointScope::from_config(&cfg),
             SNAPSHOT_OP_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
         )
@@ -163,6 +164,7 @@ impl CubeSandboxProvider {
         let headers = self.control_headers(&cfg)?;
         let (client, url) = prepare_cube_request(
             &self.api_url(&cfg, "/snapshots"),
+            &CubeEndpointScope::from_config(&cfg),
             SNAPSHOT_OP_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
         )
@@ -245,6 +247,7 @@ impl CubeSandboxProvider {
         let headers = self.control_headers(&cfg)?;
         let (client, url) = prepare_cube_request(
             &self.api_url(&cfg, &format!("/snapshots/{target}")),
+            &CubeEndpointScope::from_config(&cfg),
             SNAPSHOT_OP_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
         )
@@ -287,6 +290,7 @@ impl CubeSandboxProvider {
         let headers = self.control_headers(&cfg)?;
         let (client, url) = prepare_cube_request(
             &self.api_url(&cfg, &format!("/sandboxes/{sandbox_id}/rollback")),
+            &CubeEndpointScope::from_config(&cfg),
             SNAPSHOT_OP_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
         )

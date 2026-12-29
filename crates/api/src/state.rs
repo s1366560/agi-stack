@@ -244,8 +244,12 @@ pub struct ApiState {
     /// When true in cloud mode, enforces signed HMAC session tokens or `as_sk_` API keys.
     pub require_auth: bool,
     pub jwt_secret: Vec<u8>,
-    /// Allowed CORS origins (from profile config). Empty restricts to local loopback origins.
+    /// Allowed CORS origins (from profile config). Empty restricts to local loopback origins
+    /// unless `secure_transport` is enabled in non-loopback Cloud mode (which fails closed).
     pub cors_origins: Vec<String>,
+    /// True in non-loopback Cloud deployments behind TLS termination; controls HSTS,
+    /// fail-closed CORS (no localhost fallback / no wildcard), and unconditional Cookie `Secure`.
+    pub secure_transport: bool,
     /// Guards one-time registration of the Host `cloud_edge.device.changed` revocation subscriber.
     pub(crate) device_revoke_hook_attached: Arc<AtomicBool>,
     /// Process-wide graceful shutdown signal closed on SIGTERM/SIGINT so WS and SSE streams drain cleanly.
@@ -265,6 +269,8 @@ pub struct ApiState {
     pub governance_guard: Option<Arc<dyn crate::governance::TenantGovernanceGuard>>,
     /// Periodic live authorization recheck interval for SSE streams and plugin WebSockets.
     pub(crate) stream_recheck_interval: std::time::Duration,
+    /// In-memory sliding-window brute-force rate limiter and per-IP concurrency guard for `/auth/login`.
+    pub login_limiter: Arc<crate::login_rate_limit::LoginRateLimiter>,
 }
 
 fn ephemeral_csprng_secret() -> Vec<u8> {
@@ -311,6 +317,7 @@ impl ApiState {
             require_auth: false,
             jwt_secret: ephemeral_csprng_secret(),
             cors_origins: Vec::new(),
+            secure_transport: false,
             device_revoke_hook_attached: Arc::new(AtomicBool::new(false)),
             shutdown: ShutdownSignal::new(),
             draining: Arc::new(AtomicBool::new(false)),
@@ -320,7 +327,16 @@ impl ApiState {
             deterministic_plugin_generations: false,
             governance_guard: None,
             stream_recheck_interval: std::time::Duration::from_secs(15),
+            login_limiter: Arc::new(crate::login_rate_limit::LoginRateLimiter::default()),
         }
+    }
+
+    pub fn with_login_rate_limiter(
+        mut self,
+        limiter: Arc<crate::login_rate_limit::LoginRateLimiter>,
+    ) -> Self {
+        self.login_limiter = limiter;
+        self
     }
 
     pub fn with_governance_guard(
@@ -400,6 +416,11 @@ impl ApiState {
 
     pub fn with_cors_origins(mut self, origins: Vec<String>) -> Self {
         self.cors_origins = origins;
+        self
+    }
+
+    pub fn with_secure_transport(mut self, enabled: bool) -> Self {
+        self.secure_transport = enabled;
         self
     }
 

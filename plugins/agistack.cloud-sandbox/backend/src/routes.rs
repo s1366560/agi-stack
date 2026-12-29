@@ -98,12 +98,17 @@ pub(crate) fn register_routes(
                     let durable_workspace_supported = persistence_mode
                         == WorkspacePersistenceMode::DurableVolume
                         && caps.supports_durable_workspace;
-                    let has_key = h
-                        .secret_get("default", SECRET_CUBESANDBOX_API_KEY)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some_and(|k| !k.trim().is_empty());
+                    let show_infra_details = req.principal.is_platform_superadmin()
+                        || matches!(req.principal.auth_method.as_str(), "none" | "local_dev");
+                    let has_key = if show_infra_details {
+                        h.secret_get("default", SECRET_CUBESANDBOX_API_KEY)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|k| !k.trim().is_empty())
+                    } else {
+                        false
+                    };
                     let count = st.manager.list_leases(Some(&req.principal.tenant_id)).len();
                     let dto = CloudSandboxStatusDto {
                         active_provider: active.provider_id().to_string(),
@@ -111,7 +116,11 @@ pub(crate) fn register_routes(
                         fallback_provider: fb.fallback_provider,
                         fallback_enabled: fb.fallback_enabled,
                         degraded: fb.degraded,
-                        fallback_reason: fb.fallback_reason,
+                        fallback_reason: if show_infra_details {
+                            fb.fallback_reason
+                        } else {
+                            None
+                        },
                         display_name: active.display_name().to_string(),
                         lifecycle: cfg.lifecycle,
                         persistence_mode: persistence_mode_wire_str(persistence_mode).to_string(),
@@ -119,10 +128,26 @@ pub(crate) fn register_routes(
                         idle_timeout_secs: cfg.idle_timeout_secs,
                         allow_internet_access: cfg.allow_internet_access,
                         remote_fs_enabled: caps.supports_remote_fs,
-                        cubesandbox_api_url: cfg.cubesandbox_api_url,
-                        cubesandbox_domain: cfg.cubesandbox_domain,
-                        cubesandbox_proxy_node_ip: cfg.cubesandbox_proxy_node_ip,
-                        cubesandbox_proxy_port: cfg.cubesandbox_proxy_port,
+                        cubesandbox_api_url: if show_infra_details {
+                            cfg.cubesandbox_api_url
+                        } else {
+                            String::new()
+                        },
+                        cubesandbox_domain: if show_infra_details {
+                            cfg.cubesandbox_domain
+                        } else {
+                            String::new()
+                        },
+                        cubesandbox_proxy_node_ip: if show_infra_details {
+                            cfg.cubesandbox_proxy_node_ip
+                        } else {
+                            String::new()
+                        },
+                        cubesandbox_proxy_port: if show_infra_details {
+                            cfg.cubesandbox_proxy_port
+                        } else {
+                            0
+                        },
                         cubesandbox_template_id: cfg.cubesandbox_template_id,
                         cubesandbox_has_api_key: has_key,
                         docker_image: cfg.docker_image,
