@@ -244,7 +244,7 @@ struct CloudTurnParams<'a> {
 }
 
 impl CloudEdgeClient {
-    async fn receipt_get<T: serde::de::DeserializeOwned>(
+    pub(crate) async fn receipt_get<T: serde::de::DeserializeOwned>(
         &self,
         binding: &CloudBinding,
         url: String,

@@ -405,13 +405,14 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
   const browserSection = assembly.host_access?.can_manage_plugins &&
     composition.sections.find(s => s.plugin_id === 'agistack.browser' && s.schema);
   const ports = useMemo(() => ({ ...bindings, runtimes,
+    cloudEdgeSdk: assembly.active_plugins.includes('agistack.cloud-edge') ? makeSdk('agistack.cloud-edge') : undefined,
     openSkills: skillsSection ? () => openSettings(categoryOf(skillsSection), {viewId:targetOf(skillsSection), tab:''}) : undefined,
     openBrowserSettings: browserSection ? () => openSettings(categoryOf(browserSection), {viewId:targetOf(browserSection), tab:''}) : undefined,
     skillsSdk: bindings.pages?.has('agistack.skills-rules') ? makeSdk('agistack.skills-rules') : undefined,
     workflowSdk: availableWorkflows && bindings.pages?.has('agistack.workflows') ? makeSdk('agistack.workflows') : undefined,
     mcpSdk: bindings.pages?.has('agistack.mcp') ? makeSdk('agistack.mcp') : undefined,
     embedded: embedded ? { sdk: makeSdk(embedded) } : undefined,
-  }), [bindings, embedded, makeSdk, runtimes, availableWorkflows, skillsSection, browserSection, openSettings]);
+  }), [bindings, embedded, makeSdk, runtimes, assembly.active_plugins, availableWorkflows, skillsSection, browserSection, openSettings]);
 
   useSkillsPage(ports.skillsSdk, openSettings);
   const activePluginView: UiAssemblyViewDto | undefined = useMemo(

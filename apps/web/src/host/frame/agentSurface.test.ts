@@ -5,7 +5,7 @@ import { agentSurface } from './agentSurface';
 import { agentRecovery } from './agentRecovery';
 import { guestPage } from './guestPage';
 import type { Request } from './guestRoutes';
-import { placement, menuClip } from '@/plugins/packages/ChatSurface';
+import { placement, menuClip, confirmLocalTarget } from '@/plugins/packages/ChatSurface';
 import { useStorageRisks } from '@/host/notifications/storage';
 
 afterEach(()=>{localStorage.clear();vi.unstubAllGlobals();});
@@ -152,4 +152,18 @@ it('restores the selection without taking focus from the shell or a sibling gues
     sibling.remove();
     search.remove();
   }
+});
+
+it('checks legacy locality only for the active session and rejects mismatched responses',async()=>{
+  const fetch=vi.fn().mockResolvedValueOnce({session_id:'other',target:{mode:'local'}})
+    .mockResolvedValueOnce({session_id:'one',target:{mode:'cloud'}})
+    .mockResolvedValueOnce({session_id:'one',target:{mode:'local'}});
+  const edge={routes:{fetch}} as unknown as PluginUiSdk;
+  expect(await confirmLocalTarget(undefined,'one','one')).toBe(true);
+  expect(await confirmLocalTarget(edge,'one','other')).toBe(false);
+  expect(fetch).not.toHaveBeenCalled();
+  expect(await confirmLocalTarget(edge,'one','one')).toBe(false);
+  expect(await confirmLocalTarget(edge,'one','one')).toBe(false);
+  expect(await confirmLocalTarget(edge,'one','one')).toBe(true);
+  expect(fetch).toHaveBeenCalledWith('/sessions/one/target',{cache:'no-store'});
 });

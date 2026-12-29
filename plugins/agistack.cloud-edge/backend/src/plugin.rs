@@ -196,6 +196,7 @@ impl ZeroPrivilegePlugin for CloudEdgePlugin {
         {
             let c = Arc::clone(&client);
             let t = Arc::clone(&tasks);
+            let d = Arc::clone(&devices);
             host.events_handle_bail_with_journal(
                 TOPIC_AGENT_EXECUTION_DISPATCH,
                 50,
@@ -203,6 +204,7 @@ impl ZeroPrivilegePlugin for CloudEdgePlugin {
                 move |env, journal| {
                     let c = Arc::clone(&c);
                     let t = Arc::clone(&t);
+                    let d = Arc::clone(&d);
                     async move {
                         let sid = env
                             .payload
@@ -224,6 +226,17 @@ impl ZeroPrivilegePlugin for CloudEdgePlugin {
                             .await?;
                         if target == ExecutionTarget::Local {
                             return Ok(None);
+                        }
+                        if env.payload["query_only"] == true && env.payload["view"] == "model" {
+                            let state = c
+                                .destination_model(
+                                    &env.to_principal(),
+                                    &d,
+                                    journal.as_ref().ok(),
+                                    &target,
+                                )
+                                .await?;
+                            return Ok(Some(json!(state)));
                         }
                         let route = ExecutionRoute {
                             client: &c,
@@ -444,3 +457,7 @@ impl ZeroPrivilegePlugin for CloudEdgePlugin {
 #[cfg(test)]
 #[path = "plugin_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "execution_model_tests.rs"]
+mod execution_model_tests;

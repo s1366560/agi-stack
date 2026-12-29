@@ -240,3 +240,30 @@ it.each([
   expect(open).toHaveBeenCalledTimes(1);
   lifecycle.abort();
 });
+
+it('invalidates the chat model after target writes only, including a lost acknowledgement', async () => {
+  const { watchChatBindings } = await import('./editorChannel');
+  const lifecycle = new AbortController();
+  const refresh = vi.fn();
+  watchChatBindings(lifecycle.signal,refresh);
+  const port = { close: vi.fn() } as unknown as MessagePort;
+  const fetch = vi.fn().mockResolvedValue({target:{mode:'cloud'}});
+  const send = vi.fn();
+  connectFrame({
+    surface:'slot',name:'edge',props:()=>({}),send,width:vi.fn(),fail:vi.fn(),
+    sdk:{pluginId:'agistack.cloud-edge',routes:{fetch}} as unknown as PluginUiSdk,
+  },port,lifecycle.signal);
+  const run = async (id:number,path:string,verb:string) => {
+    port.onmessage!(new MessageEvent('message',{data:{id,method:'fetch',args:[id,path,verb]}}));
+    await waitFor(()=>expect(send).toHaveBeenCalledTimes(id));
+  };
+  try {
+    await run(1,'/sessions/one/target','GET');
+    await run(2,'/sessions/one/other','PUT');
+    expect(refresh).not.toHaveBeenCalled();
+    await run(3,'/sessions/one/target','PUT');
+    fetch.mockRejectedValueOnce(Error('offline'));
+    await run(4,'/sessions/two/target','PUT');
+    expect(refresh.mock.calls).toEqual([['executionChanged'],['executionChanged']]);
+  } finally { lifecycle.abort(); }
+});

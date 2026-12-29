@@ -421,6 +421,7 @@ async fn server_tunnel_evicts_and_closes_replaced_and_forgotten_and_stale_connec
             app_version: "0.2.0".into(),
             capabilities: vec!["local_agent".into()],
             workspaces: vec![],
+            execution_model: None,
         };
         async move {
             c_sink

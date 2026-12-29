@@ -415,6 +415,9 @@ async fn agent_command_send_message_propagates_overrides_and_inline_attachments(
     assert!(bad.is_err(), "disallowed MIME type must fail closed");
 }
 
+#[path = "model_probe_tests.rs"]
+mod model_probe_tests;
+
 #[tokio::test]
 async fn remote_bail_and_failed_fence_reject_overrides_without_persisting_orphan_attachments() {
     use agistack_harness::event_contracts::TOPIC_AGENT_EXECUTION_DISPATCH;

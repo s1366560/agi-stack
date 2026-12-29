@@ -115,6 +115,62 @@ async fn only_a_current_desktop_can_clear_its_cloud_credential() {
 }
 
 #[tokio::test]
+async fn model_probe_is_owner_scoped_and_rechecks_the_connection_after_http() {
+    use crate::device_registry::DeviceRegistry;
+
+    let (kernel, client, listener) = setup().await;
+    let actor = PrincipalContext::local_desktop();
+    let (response, ()) = tokio::join!(client.connect(&actor, connect_request(&listener)), async {
+        reply(
+            accept(&listener, "GET /api/v1/auth/me ").await,
+            json!({"user_id":"cloud-member","tenant_id":"default"}),
+        )
+        .await
+    });
+    response.unwrap();
+    let (mut ws, device_id) = handshake(&listener).await;
+    ws.send(Message::Text(
+        json!({"type":"hello_ack","device_id":device_id,"server_time_ms":10}).to_string(),
+    ))
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while !client.status().connected {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let devices = DeviceRegistry::new(client.host.clone());
+    let probe = || client.destination_model(&actor, &devices, None, &ExecutionTarget::Cloud);
+    let mut stranger = actor.clone();
+    stranger.user_id = "another-user".into();
+    assert!(client
+        .destination_model(&stranger, &devices, None, &ExecutionTarget::Cloud)
+        .await
+        .unwrap()
+        .binding
+        .is_none());
+    let path = "GET /api/v1/p/agistack.agent-runtime/presets?view=model ";
+    let model = json!({"provider":"deepseek","model":"cloud-model","llm_intelligence":true,"context_limit":16384});
+    let (result, ()) = tokio::join!(probe(), async {
+        reply(accept(&listener, path).await, model.clone()).await;
+    });
+    assert_eq!(
+        json!(result.unwrap()),
+        json!({"target":"cloud","binding":model})
+    );
+    let (result, ()) = tokio::join!(probe(), async {
+        let stream = accept(&listener, path).await;
+        *client.binding.write().unwrap() = None;
+        reply(stream, model).await;
+    });
+    assert!(result.unwrap().binding.is_none());
+    client.disconnect().await;
+    kernel.dispose().await;
+}
+
+#[tokio::test]
 async fn identity_rejection_keeps_the_original_name_and_unbound_state() {
     let (kernel, client, listener) = setup().await;
     let original = client.device_name();
@@ -214,6 +270,68 @@ fn cloud_endpoint_requires_tls_except_for_loopback_and_omits_credentials() {
     ] {
         assert_eq!(endpoint(&format!("{url}/")).unwrap(), url);
     }
+}
+
+#[tokio::test]
+async fn live_model_binding_and_revocation_send_early_heartbeats() {
+    struct Binder;
+    #[async_trait]
+    impl ZeroPrivilegePlugin for Binder {
+        fn manifest(&self) -> PluginManifestV2 {
+            let mut manifest = PluginManifestV2::new(
+                "test.binder",
+                "Binder",
+                "1.0.0",
+                agistack_runtime::PluginRuntimeKind::NativeModule,
+            );
+            manifest.permissions.required = vec!["llm:bind".into()];
+            manifest
+        }
+        async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
+            host.model_bind("ollama", "qwen2.5:1.5b", true, Some(8192), Arc::new(()))
+        }
+    }
+
+    async fn heartbeat(ws: &mut tokio_tungstenite::WebSocketStream<TcpStream>) -> Value {
+        // The normal heartbeat takes five seconds. Changes should arrive earlier.
+        let msg = timeout(Duration::from_secs(3), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let frame: Value = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+        assert_eq!(frame["type"], "heartbeat");
+        let ack = json!({"type":"heartbeat_ack","ts_ms":frame["ts_ms"]});
+        ws.send(Message::Text(ack.to_string())).await.unwrap();
+        frame
+    }
+
+    let (kernel, client, listener) = setup().await;
+    let owner = PrincipalContext::local_desktop();
+    let (response, ()) = tokio::join!(client.connect(&owner, connect_request(&listener)), async {
+        reply(
+            accept(&listener, "GET /api/v1/auth/me ").await,
+            json!({"user_id":"user","tenant_id":"default"}),
+        )
+        .await
+    });
+    response.unwrap();
+    let (mut ws, device_id) = handshake(&listener).await;
+    let hello = json!({"type":"hello_ack","device_id":device_id,"server_time_ms":10});
+    ws.send(Message::Text(hello.to_string())).await.unwrap();
+    assert!(heartbeat(&mut ws).await.get("execution_model").is_none());
+    kernel
+        .mount_plugin(Arc::new(Binder), None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        heartbeat(&mut ws).await["execution_model"],
+        json!({"provider":"ollama","model":"qwen2.5:1.5b","llm_intelligence":true,"context_limit":8192})
+    );
+    kernel.clear_active_model_if_owner("test.binder");
+    assert!(heartbeat(&mut ws).await.get("execution_model").is_none());
+    client.disconnect().await;
+    kernel.dispose().await;
 }
 
 #[tokio::test]
