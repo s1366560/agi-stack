@@ -306,6 +306,8 @@ async fn pre_journal_workflow_and_orchestration_contracts_do_not_gain_new_grants
         agistack_orchestration_plugin::manifest(),
     ] {
         if manifest.id == "agistack.orchestration" {
+            // The last signed contract before the optional schedule-title grant.
+            manifest.version = "0.3.8".into();
             manifest
                 .permissions
                 .optional
