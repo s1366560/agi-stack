@@ -89,25 +89,25 @@
     },
     {
       "plugin_id": "agistack-plugin-json-tools",
-      "bump": "patch",
+      "bump": "none",
       "prerelease_tag": null,
       "reason": "The workspace adds the shared automation control crate. Recheck the curated build input and retain identical package payloads under the release reuse policy."
     },
     {
       "plugin_id": "agistack-plugin-nextgen-preview",
-      "bump": "patch",
+      "bump": "none",
       "prerelease_tag": null,
       "reason": "The workspace adds the shared automation control crate. Recheck the curated build input and retain identical package payloads under the release reuse policy."
     },
     {
       "plugin_id": "agistack-plugin-release-pack",
-      "bump": "patch",
+      "bump": "none",
       "prerelease_tag": null,
       "reason": "The workspace adds the shared automation control crate. Recheck the curated build input and retain identical package payloads under the release reuse policy."
     },
     {
       "plugin_id": "agistack-plugin-text-metrics",
-      "bump": "patch",
+      "bump": "none",
       "prerelease_tag": null,
       "reason": "The workspace adds the shared automation control crate. Recheck the curated build input and retain identical package payloads under the release reuse policy."
     }
