@@ -268,7 +268,7 @@ mod cpal_in {
     use std::sync::{Arc, Mutex as StdMutex};
 
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    use cpal::{Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
+    use cpal::{Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
 
     use super::{NativeMicFrameCallback, NativeMicHandle};
     use crate::native_audio_rate::RateConverter;
