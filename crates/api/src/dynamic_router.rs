@@ -331,11 +331,14 @@ pub async fn dispatch_plugin_ws(
     let handler = matched.handler;
     let params = matched.path_params;
     let metrics = Arc::clone(&state.metrics);
+    let shutdown = state.shutdown.clone();
     ws.on_upgrade(move |socket| async move {
         let _ws_guard = metrics.track_ws_connection();
-        binding
-            .run(async move { handler(socket, params, principal).await })
-            .await;
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {}
+            _ = binding.run(async move { handler(socket, params, principal).await }) => {}
+        }
     })
     .into_response()
 }
@@ -452,6 +455,10 @@ async fn dispatch_plugin_route_inner(
             .permissions()
             .check_principal_permission(&principal, perm)
         {
+            state.metrics.record_auth_failure(
+                crate::metrics::AuthMethodLabel::from_auth_method(&principal.auth_method),
+                crate::metrics::AuthFailureReason::Forbidden,
+            );
             return (
                 StatusCode::FORBIDDEN,
                 Json(json!({ "error": "forbidden", "permission": perm, "detail": reason })),
@@ -467,6 +474,10 @@ async fn dispatch_plugin_route_inner(
         &relative_path,
     ) && !principal.is_platform_superadmin()
     {
+        state.metrics.record_auth_failure(
+            crate::metrics::AuthMethodLabel::from_auth_method(&principal.auth_method),
+            crate::metrics::AuthFailureReason::Forbidden,
+        );
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
@@ -572,17 +583,17 @@ async fn dispatch_plugin_route_inner(
     };
     let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let is_stream = resp.body.is_stream();
+    let is_sse = resp.headers.iter().any(|(key, value)| {
+        key.eq_ignore_ascii_case("content-type")
+            && value
+                .split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+    });
     if status.is_success() {
-        let sse = resp.headers.iter().any(|(key, value)| {
-            key.eq_ignore_ascii_case("content-type")
-                && value
-                    .split(';')
-                    .next()
-                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
-        });
         let valid = match matched.info.response_mode {
-            agistack_runtime::RouteResponseMode::Unary => !is_stream && !sse,
-            agistack_runtime::RouteResponseMode::SseStream => is_stream && sse,
+            agistack_runtime::RouteResponseMode::Unary => !is_stream && !is_sse,
+            agistack_runtime::RouteResponseMode::SseStream => is_stream && is_sse,
             agistack_runtime::RouteResponseMode::DuplexWs => false,
         };
         if !valid {
@@ -612,6 +623,14 @@ async fn dispatch_plugin_route_inner(
     }
     let body = match resp.body {
         agistack_runtime::PluginHttpBody::Bytes(bytes) => Body::from(bytes),
+        agistack_runtime::PluginHttpBody::Stream(stream) if is_sse => {
+            let sse_guard = state.metrics.track_sse_connection();
+            crate::dynamic_router_ws::shutdown_aware_sse_body(
+                stream,
+                state.shutdown.clone(),
+                sse_guard,
+            )
+        }
         agistack_runtime::PluginHttpBody::Stream(stream) => Body::from_stream(stream.map(|r| {
             r.map(axum::body::Bytes::from)
                 .map_err(std::io::Error::other)
@@ -643,11 +662,16 @@ fn authenticate_http_for_mode(
                 agistack_runtime::PrincipalContext::anonymous("default"),
             ))
         }
-        None => Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "missing or invalid credentials" })),
-        )
-            .into_response()),
+        None => {
+            let (method, reason) =
+                state.classify_auth_failure(auth_hdr, ipc_hdr, api_key_hdr, None);
+            state.metrics.record_auth_failure(method, reason);
+            Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "missing or invalid credentials" })),
+            )
+                .into_response())
+        }
     }
 }
 
@@ -671,11 +695,16 @@ fn authenticate_ws_for_mode(
 
     match state.resolve_ws_principal_with_session(auth_hdr, ipc_hdr, api_key_hdr, q_ticket, path) {
         WsAuthSessionOutcome::Authenticated(resolved) => Ok(resolved),
-        WsAuthSessionOutcome::InvalidTicket => Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "missing or invalid credentials" })),
-        )
-            .into_response()),
+        WsAuthSessionOutcome::InvalidTicket => {
+            let (method, reason) =
+                state.classify_auth_failure(auth_hdr, ipc_hdr, api_key_hdr, q_ticket);
+            state.metrics.record_auth_failure(method, reason);
+            Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "missing or invalid credentials" })),
+            )
+                .into_response())
+        }
         WsAuthSessionOutcome::Unauthenticated
             if matches!(auth_mode, RouteAuthMode::Public | RouteAuthMode::Optional) =>
         {
@@ -683,10 +712,15 @@ fn authenticate_ws_for_mode(
                 agistack_runtime::PrincipalContext::anonymous("default"),
             ))
         }
-        WsAuthSessionOutcome::Unauthenticated => Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "missing or invalid credentials" })),
-        )
-            .into_response()),
+        WsAuthSessionOutcome::Unauthenticated => {
+            let (method, reason) =
+                state.classify_auth_failure(auth_hdr, ipc_hdr, api_key_hdr, q_ticket);
+            state.metrics.record_auth_failure(method, reason);
+            Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "missing or invalid credentials" })),
+            )
+                .into_response())
+        }
     }
 }

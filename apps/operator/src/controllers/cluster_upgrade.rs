@@ -13,10 +13,12 @@ use crate::crd::{
     BackupPhase, ClusterPhase, UpgradePhase,
 };
 
+use crate::metrics::ControllerKind;
+
 use super::cluster::{
-    apply_cluster_workloads, effective_desired_replicas, ClusterCtx, CONDITION_MAINTENANCE,
-    CONDITION_READY, CONDITION_ROLLOUT_VERIFYING, CONDITION_UPGRADING, REQUEUE_DEGRADED,
-    REQUEUE_FAST, REQUEUE_POLL, REQUEUE_STEADY_DRIFT,
+    apply_cluster_workloads, effective_desired_replicas, record_cluster_metrics, ClusterCtx,
+    CONDITION_MAINTENANCE, CONDITION_READY, CONDITION_ROLLOUT_VERIFYING, CONDITION_UPGRADING,
+    REQUEUE_DEGRADED, REQUEUE_FAST, REQUEUE_POLL, REQUEUE_STEADY_DRIFT,
 };
 use super::cluster_schedule::reconcile_scheduled_backups;
 use super::{
@@ -84,6 +86,7 @@ pub(crate) async fn reconcile_failed_upgrade(
     } else {
         None
     };
+    record_cluster_metrics(ctx, &status);
     ctx.api.update_cluster_status(ctx.cluster, status).await?;
 
     let has_schedule = ctx
@@ -156,6 +159,9 @@ pub(crate) async fn reconcile_pre_upgrade_backup(
                     .and_then(|s| s.message.clone())
                     .unwrap_or_else(|| format!("Pre-upgrade backup '{backup_name}' failed"));
                 status.upgrade_phase = UpgradePhase::Failed;
+                if let Some(m) = ctx.metrics {
+                    m.record_error(ControllerKind::Cluster);
+                }
                 status.phase = if status.current_image.is_some() {
                     ClusterPhase::Degraded
                 } else {
@@ -305,6 +311,9 @@ pub(crate) async fn reconcile_migrating(
                 .or_else(|| job_failure_reason(&job))
                 .unwrap_or_else(|| format!("Migration job '{job_name}' failed"));
             status.upgrade_phase = UpgradePhase::Failed;
+            if let Some(m) = ctx.metrics {
+                m.record_error(ControllerKind::Cluster);
+            }
             status.phase = if status.current_image.is_some() {
                 ClusterPhase::Degraded
             } else {
@@ -557,6 +566,9 @@ async fn handle_rollout_deadline_exceeded(
     desired: i32,
 ) -> Result<ReconcileDecision, ControllerError> {
     status.upgrade_phase = UpgradePhase::Failed;
+    if let Some(m) = ctx.metrics {
+        m.record_error(ControllerKind::Cluster);
+    }
     upsert_condition(
         &mut status.conditions,
         condition_at(

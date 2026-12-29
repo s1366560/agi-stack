@@ -316,12 +316,14 @@ pub async fn dispatch_early_cli() -> Result<bool, Box<dyn std::error::Error>> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     match raw_args.first().map(String::as_str) {
         Some("plugin") => {
+            crate::logging::init_host_logging();
             crate::plugin_cli::run(&raw_args[1..])
                 .await
                 .map_err(std::io::Error::other)?;
             Ok(true)
         }
         Some("migrate") => {
+            crate::logging::init_host_logging();
             crate::cloud_bootstrap::run_migrate_cli(&raw_args[1..]).await?;
             Ok(true)
         }

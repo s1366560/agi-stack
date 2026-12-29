@@ -126,6 +126,9 @@ pub(crate) async fn reconcile_quiescing(
         }
         cluster_status.maintenance_owner = Some(ctx.name.clone());
         cluster_status.active_restore_owner = None;
+        if let Some(m) = ctx.metrics {
+            m.observe_cluster_status(&ctx.ns, &ctx.cluster.name_any(), &cluster_status);
+        }
         ctx.api
             .update_cluster_status(ctx.cluster, cluster_status)
             .await?;
@@ -446,6 +449,9 @@ async fn transition_after_data_restore(
             if cluster_status.active_restore_owner.as_deref() == Some(ctx.name.as_str()) {
                 cluster_status.active_restore_owner = None;
             }
+            if let Some(m) = ctx.metrics {
+                m.observe_cluster_status(&ctx.ns, &ctx.cluster.name_any(), &cluster_status);
+            }
             ctx.api
                 .update_cluster_status(ctx.cluster, cluster_status)
                 .await?;
@@ -490,6 +496,9 @@ async fn transition_after_data_restore(
     if needs_cluster_update {
         cluster_status.active_restore_owner = Some(ctx.name.clone());
         cluster_status.last_restore_rollout = Some(rollout_token.clone());
+        if let Some(m) = ctx.metrics {
+            m.observe_cluster_status(&ctx.ns, &ctx.cluster.name_any(), &cluster_status);
+        }
         ctx.api
             .update_cluster_status(ctx.cluster, cluster_status)
             .await?;
@@ -526,6 +535,9 @@ pub(crate) async fn reconcile_resuming(
         changed = true;
     }
     if changed {
+        if let Some(m) = ctx.metrics {
+            m.observe_cluster_status(&ctx.ns, &ctx.cluster.name_any(), &cluster_status);
+        }
         ctx.api
             .update_cluster_status(ctx.cluster, cluster_status)
             .await?;
@@ -650,6 +662,9 @@ pub(crate) async fn reconcile_verifying(
     if verified {
         if c_status.active_restore_owner.as_deref() == Some(ctx.name.as_str()) {
             c_status.active_restore_owner = None;
+            if let Some(m) = ctx.metrics {
+                m.observe_cluster_status(&ctx.ns, &ctx.cluster.name_any(), &c_status);
+            }
             ctx.api.update_cluster_status(ctx.cluster, c_status).await?;
         }
         status.phase = RestorePhase::Succeeded;
@@ -691,6 +706,10 @@ pub(crate) async fn reconcile_verifying(
             )
             .await?;
         ctx.api.update_restore_status(ctx.restore, status).await?;
+        if let Some(m) = ctx.metrics {
+            let dedup_key = super::restore::restore_dedup_key(ctx.restore, &ctx.ns, &ctx.name);
+            m.record_restore_terminal(&ctx.ns, &ctx.cluster.name_any(), &dedup_key, true);
+        }
         return Ok(ReconcileDecision::AwaitChange);
     }
 

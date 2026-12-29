@@ -77,6 +77,10 @@ async fn auth_login(
     };
 
     if req.email.trim().is_empty() || req.password.is_empty() {
+        state.metrics.record_auth_failure(
+            crate::metrics::AuthMethodLabel::Login,
+            crate::metrics::AuthFailureReason::Missing,
+        );
         record_login_audit(
             &state,
             &pre_ctx,
@@ -106,6 +110,10 @@ async fn auth_login(
     let permit = match state.login_limiter.acquire(&client_ip, &email_norm) {
         Ok(permit) => permit,
         Err(LoginLimitError::RateLimited { retry_after_secs }) => {
+            state.metrics.record_auth_failure(
+                crate::metrics::AuthMethodLabel::Login,
+                crate::metrics::AuthFailureReason::RateLimited,
+            );
             record_login_audit(
                 &state,
                 &pre_ctx,
@@ -170,6 +178,10 @@ async fn auth_login(
         }
         Err(LoginError::Denied) => {
             state.login_limiter.record_email_failure(&email_norm);
+            state.metrics.record_auth_failure(
+                crate::metrics::AuthMethodLabel::Login,
+                crate::metrics::AuthFailureReason::InvalidCredentials,
+            );
             record_login_audit(
                 &state,
                 &pre_ctx,
@@ -245,6 +257,11 @@ async fn auth_login(
                     }
                 }
                 Err(denial) => {
+                    crate::governance::record_governance_denial_metric(
+                        &state,
+                        &denial,
+                        Some("login"),
+                    );
                     let (code, err_name, msg) = crate::governance::denial_parts(denial);
                     let body = json!({ "error": err_name, "message": msg });
                     let (outcome, reason) = outcome_and_reason_for_error(code, &body);
@@ -306,6 +323,7 @@ async fn auth_login(
             )
             .await
         {
+            crate::governance::record_governance_denial_metric(&state, &denial, Some("login"));
             let (code, err_name, msg) = crate::governance::denial_parts(denial);
             let body = json!({ "error": err_name, "message": msg });
             let (outcome, reason) = outcome_and_reason_for_error(code, &body);
@@ -483,7 +501,14 @@ async fn create_api_key(
                     &idem,
                 )
                 .await
-                .map_err(crate::governance::denial_to_json_err)?
+                .map_err(|denial| {
+                    crate::governance::record_api_quota_denial(
+                        &state,
+                        crate::governance::ApiQuotaDimension::ApiKeys,
+                        &denial,
+                    );
+                    crate::governance::denial_to_json_err(denial)
+                })?
         } else {
             None
         };

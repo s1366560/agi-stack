@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::http::{header, HeaderValue, StatusCode};
@@ -12,6 +12,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::json;
+
+use crate::crd::AgiStackClusterStatus;
+use crate::metrics_domain::DomainMetrics;
 
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
@@ -33,7 +36,7 @@ impl ControllerKind {
     }
 }
 
-/// Lock-free telemetry counters and readiness/leadership gauges for `agistack-operator`.
+/// Lock-free telemetry counters, domain metrics, and readiness/leadership gauges for `agistack-operator`.
 #[derive(Debug)]
 pub struct OperatorMetrics {
     started_at: Instant,
@@ -46,6 +49,7 @@ pub struct OperatorMetrics {
     leader: AtomicBool,
     shutting_down: AtomicBool,
     unhealthy_reason: Mutex<Option<String>>,
+    domain: DomainMetrics,
 }
 
 impl Default for OperatorMetrics {
@@ -67,6 +71,7 @@ impl OperatorMetrics {
             leader: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             unhealthy_reason: Mutex::new(None),
+            domain: DomainMetrics::new(),
         }
     }
 
@@ -94,6 +99,70 @@ impl OperatorMetrics {
     pub fn record_error(&self, controller: ControllerKind) {
         self.error_counter(controller)
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_reconcile_duration(&self, controller: ControllerKind, elapsed: Duration) {
+        self.domain.record_reconcile_duration(controller, elapsed);
+    }
+
+    pub fn record_lease_renew_error(&self) {
+        self.domain.record_lease_renew_error();
+    }
+
+    pub fn lease_renew_errors(&self) -> u64 {
+        self.domain.lease_renew_errors()
+    }
+
+    pub fn record_watch_ok(&self, controller: ControllerKind) {
+        self.domain.record_watch_ok(controller);
+    }
+
+    pub fn record_watch_error(&self, controller: ControllerKind) {
+        self.domain.record_watch_error(controller);
+    }
+
+    pub fn is_watch_healthy(&self) -> bool {
+        self.domain.is_watch_healthy()
+    }
+
+    pub fn observe_cluster_status(
+        &self,
+        namespace: &str,
+        cluster: &str,
+        status: &AgiStackClusterStatus,
+    ) {
+        self.domain
+            .observe_cluster_status(namespace, cluster, status);
+    }
+
+    pub fn record_backup_terminal(
+        &self,
+        namespace: &str,
+        cluster: &str,
+        dedup_key: &str,
+        succeeded: bool,
+        completed_unix_secs: Option<i64>,
+        postgres_dump_bytes: Option<u64>,
+    ) -> bool {
+        self.domain.record_backup_terminal(
+            namespace,
+            cluster,
+            dedup_key,
+            succeeded,
+            completed_unix_secs,
+            postgres_dump_bytes,
+        )
+    }
+
+    pub fn record_restore_terminal(
+        &self,
+        namespace: &str,
+        cluster: &str,
+        dedup_key: &str,
+        succeeded: bool,
+    ) -> bool {
+        self.domain
+            .record_restore_terminal(namespace, cluster, dedup_key, succeeded)
     }
 
     pub fn reconciles(&self, controller: ControllerKind) -> u64 {
@@ -146,9 +215,9 @@ impl OperatorMetrics {
     }
 
     /// Whether this replica is healthy and ready to serve probes/metrics (true for both leader
-    /// and standby replicas until graceful shutdown or fatal lease loss).
+    /// and standby replicas until graceful shutdown, fatal lease loss, or repeated kube watch failure).
     pub fn is_ready(&self) -> bool {
-        !self.is_shutting_down() && self.is_healthy()
+        !self.is_shutting_down() && self.is_healthy() && self.is_watch_healthy()
     }
 
     /// Whether this replica currently holds leadership and is not shutting down.
@@ -171,7 +240,7 @@ impl OperatorMetrics {
         let leader = u8::from(self.is_leader());
         let uptime = self.uptime_seconds();
 
-        let mut body = String::with_capacity(768);
+        let mut body = String::with_capacity(2048);
         let _ = writeln!(
             body,
             "# HELP agistack_operator_reconciles_total Total reconciliations invoked per controller."
@@ -230,6 +299,8 @@ impl OperatorMetrics {
         );
         let _ = writeln!(body, "# TYPE agistack_operator_uptime_seconds gauge");
         let _ = writeln!(body, "agistack_operator_uptime_seconds {uptime}");
+
+        self.domain.render_prometheus(&mut body);
         body
     }
 }
@@ -254,6 +325,7 @@ async fn healthz_handler(State(metrics): State<Arc<OperatorMetrics>>) -> Respons
 async fn readyz_handler(State(metrics): State<Arc<OperatorMetrics>>) -> Response {
     let leader = metrics.is_leader();
     let shutting_down = metrics.is_shutting_down();
+    let watch_healthy = metrics.is_watch_healthy();
     let ready = metrics.is_ready();
     let status = if ready {
         StatusCode::OK
@@ -267,6 +339,7 @@ async fn readyz_handler(State(metrics): State<Arc<OperatorMetrics>>) -> Response
             "ready": ready,
             "leader": leader,
             "shutting_down": shutting_down,
+            "watch_healthy": watch_healthy,
         })),
     )
         .into_response()
@@ -540,3 +613,7 @@ mod tests {
         assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
     }
 }
+
+#[cfg(test)]
+#[path = "metrics_domain_tests.rs"]
+mod domain_tests;

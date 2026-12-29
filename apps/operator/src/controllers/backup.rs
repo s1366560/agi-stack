@@ -27,6 +27,8 @@ use super::{
     K8sEventSpec, ReconcileDecision,
 };
 
+use crate::metrics::{ControllerKind, OperatorMetrics};
+
 const REQUEUE_POLL: Duration = Duration::from_secs(5);
 const CONDITION_COMPLETED: &str = "Completed";
 
@@ -36,11 +38,26 @@ pub const FORCE_FINALIZE_ANNOTATION: &str = "agistack.io/force-finalize";
 
 struct BackupCtx<'a> {
     api: &'a dyn K8sApiPort,
+    metrics: Option<&'a OperatorMetrics>,
     ns: String,
     name: String,
     gen: Option<i64>,
     obj_ref: ObjectReference,
     now: DateTime<Utc>,
+}
+
+fn backup_dedup_key(backup: &AgiStackBackup, ns: &str, name: &str) -> String {
+    backup
+        .metadata
+        .uid
+        .clone()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| format!("{ns}/{name}"))
+}
+
+fn parse_completed_unix_secs(raw: Option<&str>) -> Option<i64> {
+    raw.and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp())
 }
 
 /// A legacy backup with an explicit destination and an unchanged spec can
@@ -69,6 +86,7 @@ pub async fn reconcile_backup(
 ) -> Result<ReconcileDecision, ControllerError> {
     let ctx = BackupCtx {
         api,
+        metrics: config.metrics.as_deref(),
         ns: backup.namespace().unwrap_or_else(|| "default".to_string()),
         name: backup.name_any(),
         gen: backup.metadata.generation,
@@ -86,6 +104,18 @@ pub async fn reconcile_backup(
         existing_status.phase,
         BackupPhase::Succeeded | BackupPhase::Failed
     ) {
+        if let Some(m) = ctx.metrics {
+            let dedup_key = backup_dedup_key(backup, &ctx.ns, &ctx.name);
+            let succeeded = existing_status.phase == BackupPhase::Succeeded;
+            m.record_backup_terminal(
+                &ctx.ns,
+                backup.spec.cluster_ref.trim(),
+                &dedup_key,
+                succeeded,
+                parse_completed_unix_secs(existing_status.completed_at.as_deref()),
+                existing_status.postgres_dump_bytes,
+            );
+        }
         return Ok(ReconcileDecision::AwaitChange);
     }
 
@@ -688,7 +718,19 @@ async fn handle_backup_job_succeeded(
             ),
         )
         .await?;
+    let dump_bytes = status.postgres_dump_bytes;
     ctx.api.update_backup_status(backup, status).await?;
+    if let Some(m) = ctx.metrics {
+        let dedup_key = backup_dedup_key(backup, &ctx.ns, &ctx.name);
+        m.record_backup_terminal(
+            &ctx.ns,
+            backup.spec.cluster_ref.trim(),
+            &dedup_key,
+            true,
+            Some(ctx.now.timestamp()),
+            dump_bytes,
+        );
+    }
     Ok(ReconcileDecision::AwaitChange)
 }
 
@@ -720,5 +762,18 @@ async fn fail_backup(
         )
         .await?;
     ctx.api.update_backup_status(backup, status).await?;
+    if let Some(m) = ctx.metrics {
+        let dedup_key = backup_dedup_key(backup, &ctx.ns, &ctx.name);
+        if m.record_backup_terminal(
+            &ctx.ns,
+            backup.spec.cluster_ref.trim(),
+            &dedup_key,
+            false,
+            None,
+            None,
+        ) {
+            m.record_error(ControllerKind::Backup);
+        }
+    }
     Ok(ReconcileDecision::AwaitChange)
 }

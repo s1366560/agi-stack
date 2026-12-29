@@ -3,12 +3,16 @@
 //! decoupled SIGTERM pre-drain (Decision 2A), and isolated `--metrics-bind` server.
 
 mod adapters;
+mod readiness;
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agistack_api::metrics::build_metrics_router;
 use agistack_api::state::{ApiState, ShutdownSignal};
+use agistack_harness::HarnessRuntime;
 use agistack_runtime::HostKernel;
 use agistack_storage_pg::{PgPoolConfig, PgStore};
 use serde_json::{json, Map, Value};
@@ -16,9 +20,8 @@ use serde_json::{json, Map, Value};
 use crate::cli::HostProfile;
 use crate::desktop_watchdog::{self, ParentDeathWatchdog};
 
-pub use adapters::{
-    PgAssetTicketAdapter, PgDeviceTunnelRelayAdapter, PgReadinessCheck, PgUiLeaseAdapter,
-};
+pub use adapters::{PgAssetTicketAdapter, PgDeviceTunnelRelayAdapter, PgUiLeaseAdapter};
+pub use readiness::{resolve_s3_readiness_ttl, CachedS3ReadinessProbe, CloudReadinessCheck};
 
 pub const CLOUD_SANDBOX_PLUGIN_ID: &str = "agistack.cloud-sandbox";
 const CLOUD_SANDBOX_SECRET_TENANT: &str = "default";
@@ -356,18 +359,100 @@ pub(crate) async fn run_decoupled_drain(
     shutdown.cancel();
 }
 
+/// Default bounded cap for `HostKernel::dispose()` in Cloud profile so shutdown never hangs
+/// until Kubernetes `SIGKILL`.
+pub const CLOUD_KERNEL_DISPOSE_TIMEOUT: Duration = Duration::from_secs(4);
+/// Bounded cap for `HostKernel::dispose()` when the Desktop parent-death watchdog fired.
+pub const DESKTOP_WATCHDOG_DISPOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Resolve the disposal cap for `HostKernel::dispose()` based on runtime profile and watchdog state.
+pub fn dispose_timeout_for_profile(
+    profile: HostProfile,
+    desktop_watchdog_triggered: bool,
+) -> Option<Duration> {
+    if desktop_watchdog_triggered {
+        Some(DESKTOP_WATCHDOG_DISPOSE_TIMEOUT)
+    } else if profile == HostProfile::Cloud {
+        Some(CLOUD_KERNEL_DISPOSE_TIMEOUT)
+    } else {
+        None
+    }
+}
+
+/// Run an async disposal future under an optional timeout cap, returning `true` if completed
+/// within the cap and `false` if the timeout fired.
+pub(crate) async fn dispose_future_with_cap<F: Future<Output = ()>>(
+    cap: Option<Duration>,
+    fut: F,
+) -> bool {
+    match cap {
+        Some(limit) => tokio::time::timeout(limit, fut).await.is_ok(),
+        None => {
+            fut.await;
+            true
+        }
+    }
+}
+
+/// Dispose `HostKernel` boundedly: capped at 4s in Cloud profile and 1s on Desktop watchdog trigger.
+pub(crate) async fn dispose_kernel_bounded(
+    profile: HostProfile,
+    desktop_watchdog_triggered: bool,
+    kernel: &HostKernel,
+) {
+    let cap = dispose_timeout_for_profile(profile, desktop_watchdog_triggered);
+    if !dispose_future_with_cap(cap, kernel.dispose()).await {
+        tracing::warn!(
+            profile = profile.as_str(),
+            timeout_secs = cap.map(|d| d.as_secs()).unwrap_or(0),
+            "shutdown kernel disposal cap reached; exiting"
+        );
+    }
+}
+
+/// Parameters for [`serve_http_with_drain`] and [`serve_http_with_drain_trigger`].
+pub(crate) struct HttpDrainContext {
+    pub listener: tokio::net::TcpListener,
+    pub app: axum::Router,
+    pub state: ApiState,
+    pub metrics_listener: Option<tokio::net::TcpListener>,
+    pub shutdown_token: ShutdownSignal,
+    pub desktop_watchdog: Option<ParentDeathWatchdog>,
+    pub harness: Option<Arc<HarnessRuntime>>,
+    pub drain_cfg: ShutdownDrainConfig,
+}
+
 /// Serve the main HTTP router and optional isolated `--metrics-bind` router with
 /// Decision 2A decoupled `SIGTERM` pre-drain:
-/// `mark_draining()` -> sleep `pre_drain_secs` -> `shutdown_token.cancel()` -> bounded drain cap.
+/// `mark_draining()` -> sleep `pre_drain_secs` -> `shutdown_token.cancel()` ->
+/// concurrent Axum graceful drain + active Harness turn cancellation/drain (bounded by `drain_cap`) ->
+/// stop `/metrics` server ONLY AFTER main HTTP and turn drain completes.
 pub(crate) async fn serve_http_with_drain(
-    listener: tokio::net::TcpListener,
-    app: axum::Router,
-    state: ApiState,
-    metrics_listener: Option<tokio::net::TcpListener>,
-    shutdown_token: ShutdownSignal,
-    desktop_watchdog: Option<ParentDeathWatchdog>,
-    drain_cfg: ShutdownDrainConfig,
+    ctx: HttpDrainContext,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let wd_for_signal = ctx.desktop_watchdog.clone();
+    serve_http_with_drain_trigger(ctx, desktop_watchdog::shutdown_signal(wd_for_signal)).await
+}
+
+pub(crate) async fn serve_http_with_drain_trigger<F>(
+    ctx: HttpDrainContext,
+    shutdown_trigger: F,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let HttpDrainContext {
+        listener,
+        app,
+        state,
+        metrics_listener,
+        shutdown_token,
+        desktop_watchdog,
+        harness,
+        drain_cfg,
+    } = ctx;
+
+    let metrics_shutdown = ShutdownSignal::new();
     let metrics_handle = if let Some(metrics_listener) = metrics_listener {
         let bound_metrics = metrics_listener.local_addr()?;
         tracing::info!(
@@ -375,10 +460,10 @@ pub(crate) async fn serve_http_with_drain(
             "serving internal Prometheus /metrics endpoint"
         );
         let metrics_app = build_metrics_router(state.clone());
-        let metrics_shutdown = shutdown_token.clone();
+        let metrics_stop = metrics_shutdown.clone();
         Some(tokio::spawn(async move {
             let server = axum::serve(metrics_listener, metrics_app)
-                .with_graceful_shutdown(async move { metrics_shutdown.cancelled().await });
+                .with_graceful_shutdown(async move { metrics_stop.cancelled().await });
             if let Err(err) = server.await {
                 tracing::warn!(error = %err, "internal metrics server exited with error");
             }
@@ -387,16 +472,33 @@ pub(crate) async fn serve_http_with_drain(
         None
     };
 
+    let drain_cap = Duration::from_secs(drain_cfg.drain_cap_secs);
+    let harness_drain_handle = harness.map(|h| {
+        let wait_shutdown = shutdown_token.clone();
+        tokio::spawn(async move {
+            wait_shutdown.cancelled().await;
+            let remaining = h.cancel_and_drain_active_turns(drain_cap).await;
+            if remaining > 0 {
+                tracing::warn!(
+                    remaining_turns = remaining,
+                    drain_cap_secs = drain_cap.as_secs(),
+                    "active harness turns still running after shutdown drain cap"
+                );
+            }
+            let _ = h.evict_idle_slots().await;
+        })
+    });
+
+    let mut serve_err: Option<std::io::Error> = None;
     if !desktop_watchdog
         .as_ref()
         .is_some_and(ParentDeathWatchdog::is_triggered)
     {
         let state_for_signal = state.clone();
         let shutdown_for_signal = shutdown_token.clone();
-        let wd_for_signal = desktop_watchdog.clone();
         let pre_drain = Duration::from_secs(drain_cfg.pre_drain_secs);
         let graceful_trigger = run_decoupled_drain(
-            desktop_watchdog::shutdown_signal(wd_for_signal),
+            shutdown_trigger,
             state_for_signal,
             shutdown_for_signal,
             pre_drain,
@@ -407,13 +509,24 @@ pub(crate) async fn serve_http_with_drain(
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(graceful_trigger);
+        let shutdown_for_main = shutdown_token.clone();
+        let main_and_turns = async move {
+            let res = serve_fut.await;
+            shutdown_for_main.cancel();
+            if let Some(handle) = harness_drain_handle {
+                let _ = handle.await;
+            }
+            res
+        };
         let drain_guard = async {
             shutdown_token.cancelled().await;
-            tokio::time::sleep(Duration::from_secs(drain_cfg.drain_cap_secs)).await;
+            tokio::time::sleep(drain_cap).await;
         };
         tokio::select! {
-            res = serve_fut => {
-                res?;
+            res = main_and_turns => {
+                if let Err(err) = res {
+                    serve_err = Some(err);
+                }
             }
             _ = drain_guard => {
                 tracing::warn!(
@@ -422,10 +535,22 @@ pub(crate) async fn serve_http_with_drain(
                 );
             }
         }
+    } else {
+        shutdown_token.cancel();
+        if let Some(handle) = harness_drain_handle {
+            let _ = tokio::time::timeout(drain_cap, handle).await;
+        }
     }
+
     shutdown_token.cancel();
+    // Stop `/metrics` strictly AFTER main HTTP + Harness turn drain completes so Prometheus
+    // scrapes observe final draining/shutdown counters cleanly.
+    metrics_shutdown.cancel();
     if let Some(handle) = metrics_handle {
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+    if let Some(err) = serve_err {
+        return Err(err.into());
     }
     Ok(())
 }

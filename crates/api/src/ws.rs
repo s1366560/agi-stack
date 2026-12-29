@@ -15,12 +15,13 @@ use axum::extract::{Extension, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock};
 
 use crate::contracts_host::WsTicketResponse;
+use crate::metrics::{AuthFailureReason, AuthMethodLabel};
 use crate::state::{
     ApiState, AuthSessionId, CredentialRole, ResolvedPrincipal, WsAuthSessionOutcome,
 };
@@ -44,6 +45,9 @@ pub async fn mint_ws_ticket(
     role_ext: Option<Extension<CredentialRole>>,
 ) -> impl IntoResponse {
     if principal.auth_method == "none" {
+        state
+            .metrics
+            .record_auth_failure(AuthMethodLabel::Unknown, AuthFailureReason::Missing);
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "missing or invalid credentials" })),
@@ -93,6 +97,13 @@ pub async fn ws_handler(
     ) {
         WsAuthSessionOutcome::Authenticated(r) => r,
         WsAuthSessionOutcome::InvalidTicket | WsAuthSessionOutcome::Unauthenticated => {
+            let (method, reason) = state.classify_auth_failure(
+                auth_hdr,
+                ipc_hdr,
+                api_key_hdr,
+                query.ticket.as_deref(),
+            );
+            state.metrics.record_auth_failure(method, reason);
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "error": "missing or invalid credentials" })),
@@ -129,10 +140,8 @@ const AGENT_WRITE_PERM: &str = "agistack.agent-runtime:write";
 
 const MAX_SESSION_ID_LEN: usize = 128;
 
-enum OutboundWsMsg {
-    Frame(ServerWireFrame),
-    CloseAfterError(ServerWireFrame),
-}
+mod writer;
+use writer::{spawn_ws_writer, OutboundWsMsg, WS_GRACEFUL_CLOSE_TIMEOUT};
 
 enum SubState {
     Buffering {
@@ -500,59 +509,27 @@ pub(crate) async fn handle_socket_with_session_and_ping_interval(
     ping_interval: Duration,
 ) {
     let _ws_guard = state.metrics.track_ws_connection();
-    let (mut sender, mut receiver) = socket.split();
+    let (sender, mut receiver) = socket.split();
     let subscribed: SubMap = Arc::new(Mutex::new(BTreeMap::new()));
     let lagged_sessions: LaggedSet = Arc::new(StdMutex::new(BTreeSet::new()));
     let resync_notify = Arc::new(Notify::new());
     let (close_tx_raw, mut close_rx) = watch::channel(false);
     let close_tx = Arc::new(close_tx_raw);
+    let (graceful_close_tx, graceful_close_rx) = watch::channel(false);
     let missed_pongs = Arc::new(AtomicU8::new(0));
-    let (out_tx, mut out_rx) = mpsc::channel::<OutboundWsMsg>(WS_OUTBOX_CAPACITY);
+    let (out_tx, out_rx) = mpsc::channel::<OutboundWsMsg>(WS_OUTBOX_CAPACITY);
     let is_superadmin = resolved.principal.is_platform_superadmin();
     let caller_tenant = resolved.principal.tenant_id.clone();
     let principal_lock = Arc::new(RwLock::new(resolved.principal));
 
-    let writer_missed_pongs = Arc::clone(&missed_pongs);
-    let writer_close = Arc::clone(&close_tx);
-    let writer_task = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(ping_interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await;
-        loop {
-            tokio::select! {
-                maybe_msg = out_rx.recv() => {
-                    match maybe_msg {
-                        Some(OutboundWsMsg::Frame(frame)) => {
-                            if let Ok(json_text) = serde_json::to_string(&frame) {
-                                if sender.send(Message::Text(json_text.into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        Some(OutboundWsMsg::CloseAfterError(frame)) => {
-                            if let Ok(json_text) = serde_json::to_string(&frame) {
-                                let _ = sender.send(Message::Text(json_text.into())).await;
-                            }
-                            let _ = sender.send(Message::Close(None)).await;
-                            break;
-                        }
-                        None => break,
-                    }
-                }
-                _ = ticker.tick() => {
-                    let missed = writer_missed_pongs.fetch_add(1, Ordering::SeqCst);
-                    if missed >= WS_MAX_MISSED_PONGS {
-                        let _ = sender.send(Message::Close(None)).await;
-                        break;
-                    }
-                    if sender.send(Message::Ping(Vec::new().into())).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        let _ = writer_close.send(true);
-    });
+    let mut writer_task = spawn_ws_writer(
+        sender,
+        out_rx,
+        graceful_close_rx,
+        Arc::clone(&missed_pongs),
+        Arc::clone(&close_tx),
+        ping_interval,
+    );
 
     let resync_task = {
         let lagged_for_task = Arc::clone(&lagged_sessions);
@@ -718,6 +695,7 @@ pub(crate) async fn handle_socket_with_session_and_ping_interval(
     };
 
     let mut revoked = false;
+    let mut shutting_down = false;
     if let Some(sid) = initial_session {
         if !ctx.subscribe_session(sid, None).await {
             revoked = true;
@@ -729,22 +707,31 @@ pub(crate) async fn handle_socket_with_session_and_ping_interval(
     auth_ticker.tick().await;
 
     while !revoked {
-        if *close_rx.borrow() || ctx.state.shutdown.is_cancelled() {
+        if *close_rx.borrow() {
+            break;
+        }
+        if ctx.state.shutdown.is_cancelled() {
+            shutting_down = true;
             break;
         }
         enum LoopEvent {
+            Shutdown,
             Closed,
             AuthTick,
             Ws(Option<Result<Message, axum::Error>>),
         }
         let event = tokio::select! {
             biased;
-            _ = ctx.state.shutdown.cancelled() => LoopEvent::Closed,
+            _ = ctx.state.shutdown.cancelled() => LoopEvent::Shutdown,
             _ = wait_closed(&mut close_rx) => LoopEvent::Closed,
             _ = auth_ticker.tick() => LoopEvent::AuthTick,
             msg = receiver.next() => LoopEvent::Ws(msg),
         };
         match event {
+            LoopEvent::Shutdown => {
+                shutting_down = true;
+                break;
+            }
             LoopEvent::Closed => break,
             LoopEvent::AuthTick => {
                 if ctx.verify_live_access(None, None).await.is_err() {
@@ -768,14 +755,26 @@ pub(crate) async fn handle_socket_with_session_and_ping_interval(
             LoopEvent::Ws(_) => break,
         }
     }
-    if revoked {
-        let _ = tokio::time::timeout(Duration::from_secs(2), wait_closed(&mut close_rx)).await;
-    }
 
-    let _ = close_tx.send(true);
     conn_effects.dispose().await;
     resync_task.abort();
-    writer_task.abort();
+    if revoked {
+        let _ = tokio::time::timeout(Duration::from_secs(2), wait_closed(&mut close_rx)).await;
+        let _ = close_tx.send(true);
+        writer_task.abort();
+    } else if shutting_down {
+        let _ = graceful_close_tx.send(true);
+        if tokio::time::timeout(WS_GRACEFUL_CLOSE_TIMEOUT, &mut writer_task)
+            .await
+            .is_err()
+        {
+            writer_task.abort();
+        }
+        let _ = close_tx.send(true);
+    } else {
+        let _ = close_tx.send(true);
+        writer_task.abort();
+    }
 }
 
 #[cfg(test)]

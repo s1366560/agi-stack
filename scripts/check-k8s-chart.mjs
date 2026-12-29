@@ -33,8 +33,20 @@ const REQUIRED_TEMPLATES = [
   'pdb.yaml',
   'service.yaml',
   'servicemonitor.yaml',
+  'prometheusrule.yaml',
   'networkpolicy.yaml',
   'NOTES.txt',
+];
+
+const REQUIRED_PROMETHEUS_ALERTS = [
+  'AgiStackHostDown',
+  'AgiStackHostNotReady',
+  'AgiStackHostHighHttp5xxRate',
+  'AgiStackHostPgPoolExhausted',
+  'AgiStackBackupStaleRpo',
+  'AgiStackBackupFailed',
+  'AgiStackClusterMaintenanceLockedTooLong',
+  'AgiStackOperatorLeaseRenewErrors',
 ];
 
 const REQUIRED_VALUES_KEYS = [
@@ -48,6 +60,7 @@ const REQUIRED_VALUES_KEYS = [
   'rbac',
   'service',
   'serviceMonitor',
+  'monitoring',
   'pdb',
   'networkPolicy',
   'podSecurityContext',
@@ -400,6 +413,25 @@ function checkTemplates(repoRoot, failures) {
     }
   }
 
+  const prRel = `${CHART_REL}/templates/prometheusrule.yaml`;
+  const prRaw = readText(repoRoot, prRel, failures);
+  if (prRaw !== null) {
+    for (const needle of [
+      '.Values.monitoring.prometheusRule.enabled',
+      'apiVersion: monitoring.coreos.com/v1',
+      'kind: PrometheusRule',
+    ]) {
+      if (!prRaw.includes(needle)) {
+        failures.push(`${prRel}: missing '${needle}'`);
+      }
+    }
+    for (const alertName of REQUIRED_PROMETHEUS_ALERTS) {
+      if (!new RegExp(`alert:\\s*${alertName}\\b`).test(prRaw)) {
+        failures.push(`${prRel}: missing required PrometheusRule alert '${alertName}'`);
+      }
+    }
+  }
+
   const helpersRel = `${CHART_REL}/templates/_helpers.tpl`;
   const helpersRaw = readText(repoRoot, helpersRel, failures);
   if (helpersRaw !== null && rbacRaw !== null) {
@@ -570,6 +602,9 @@ function checkHelmMatrix(repoRoot, options, failures) {
     failures.push(`helm template (default) failed: ${defaultRender.stderr}`);
   } else {
     const out = defaultRender.stdout;
+    if (out.includes('kind: PrometheusRule')) {
+      failures.push('helm template (default): PrometheusRule must be opt-in (disabled by default)');
+    }
     for (const needle of ['kind: ClusterRole', 'kind: ClusterRoleBinding', 'leases', 'runAsNonRoot: true', 'allowPrivilegeEscalation: false', '/healthz', '/readyz']) {
       if (!out.includes(needle)) {
         failures.push(`helm template (default): missing '${needle}'`);
@@ -609,16 +644,24 @@ function checkHelmMatrix(repoRoot, options, failures) {
       'pdb.enabled=true',
       '--set',
       'serviceMonitor.enabled=true',
+      '--set',
+      'monitoring.prometheusRule.enabled=true',
     ],
     repoRoot,
   );
   if (haRender.status !== 0) {
-    failures.push(`helm template (HA+PDB+ServiceMonitor) failed: ${haRender.stderr}`);
+    failures.push(`helm template (HA+PDB+ServiceMonitor+PrometheusRule) failed: ${haRender.stderr}`);
   } else {
     const out = haRender.stdout;
-    for (const needle of ['kind: PodDisruptionBudget', 'kind: ServiceMonitor', 'replicas: 2']) {
+    for (const needle of [
+      'kind: PodDisruptionBudget',
+      'kind: ServiceMonitor',
+      'kind: PrometheusRule',
+      'replicas: 2',
+      ...REQUIRED_PROMETHEUS_ALERTS,
+    ]) {
       if (!out.includes(needle)) {
-        failures.push(`helm template (HA+PDB+ServiceMonitor): missing '${needle}'`);
+        failures.push(`helm template (HA+PDB+ServiceMonitor+PrometheusRule): missing '${needle}'`);
       }
     }
   }

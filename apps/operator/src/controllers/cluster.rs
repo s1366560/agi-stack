@@ -29,6 +29,8 @@ use super::{
     ReconcileDecision,
 };
 
+use crate::metrics::OperatorMetrics;
+
 pub(crate) const REQUEUE_FAST: Duration = Duration::from_secs(1);
 pub(crate) const REQUEUE_POLL: Duration = Duration::from_secs(5);
 pub(crate) const REQUEUE_DEGRADED: Duration = Duration::from_secs(10);
@@ -43,6 +45,7 @@ pub(crate) const CONDITION_ROLLOUT_VERIFYING: &str = "RolloutVerifying";
 pub(crate) struct ClusterCtx<'a> {
     pub(crate) cluster: &'a AgiStackCluster,
     pub(crate) api: &'a dyn K8sApiPort,
+    pub(crate) metrics: Option<&'a OperatorMetrics>,
     pub(crate) ns: String,
     pub(crate) name: String,
     pub(crate) gen: Option<i64>,
@@ -51,11 +54,17 @@ pub(crate) struct ClusterCtx<'a> {
     pub(crate) now: DateTime<Utc>,
 }
 
+pub(crate) fn record_cluster_metrics(ctx: &ClusterCtx<'_>, status: &AgiStackClusterStatus) {
+    if let Some(m) = ctx.metrics {
+        m.observe_cluster_status(&ctx.ns, &ctx.name, status);
+    }
+}
+
 /// Reconcile an `AgiStackCluster` CR.
 pub async fn reconcile_cluster(
     cluster: &AgiStackCluster,
     api: &dyn K8sApiPort,
-    _config: &ControllerConfig,
+    config: &ControllerConfig,
     clock: &(dyn Fn() -> DateTime<Utc> + Sync),
 ) -> Result<ReconcileDecision, ControllerError> {
     if cluster.metadata.deletion_timestamp.is_some() {
@@ -65,6 +74,7 @@ pub async fn reconcile_cluster(
     let ctx = ClusterCtx {
         cluster,
         api,
+        metrics: config.metrics.as_deref(),
         ns: cluster.namespace().unwrap_or_else(|| "default".to_string()),
         name: cluster.name_any(),
         gen: cluster.metadata.generation,
@@ -94,6 +104,7 @@ pub async fn reconcile_cluster(
                 K8sEventSpec::warning("InvalidSpec", "ValidateSpec", err),
             )
             .await?;
+        record_cluster_metrics(&ctx, &status);
         ctx.api.update_cluster_status(cluster, status).await?;
         return Ok(ReconcileDecision::AwaitChange);
     }
@@ -243,6 +254,7 @@ pub async fn reconcile_cluster(
     // 5. Execute active upgrade phase or steady-state reconciliation.
     if status.upgrade_phase == UpgradePhase::PreUpgradeBackup {
         if let Some(decision) = reconcile_pre_upgrade_backup(&ctx, &mut status).await? {
+            record_cluster_metrics(&ctx, &status);
             ctx.api.update_cluster_status(cluster, status).await?;
             return Ok(decision);
         }
@@ -255,6 +267,7 @@ pub async fn reconcile_cluster(
         UpgradePhase::Idle => reconcile_steady_state(&ctx, &mut status).await?,
         UpgradePhase::PreUpgradeBackup | UpgradePhase::Failed => ReconcileDecision::AwaitChange,
     };
+    record_cluster_metrics(&ctx, &status);
     ctx.api.update_cluster_status(cluster, status).await?;
     Ok(decision)
 }
@@ -419,6 +432,7 @@ async fn reconcile_quiesced(
             .await?;
     }
 
+    record_cluster_metrics(ctx, &status);
     ctx.api.update_cluster_status(ctx.cluster, status).await?;
     if ready_replicas > 0 {
         Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL))

@@ -190,7 +190,14 @@ pub(crate) async fn acquire_ui_lease_guarded(
             &idem,
         )
         .await
-        .map_err(crate::governance::denial_to_response)?;
+        .map_err(|denial| {
+            crate::governance::record_api_quota_denial(
+                state,
+                crate::governance::ApiQuotaDimension::UiLeases,
+                &denial,
+            );
+            crate::governance::denial_to_response(denial)
+        })?;
 
     match state
         .plugin_manager

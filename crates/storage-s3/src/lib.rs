@@ -127,6 +127,23 @@ impl S3ObjectStore {
         &self.bucket
     }
 
+    /// Verify bucket reachability and credentials via S3 `HeadBucket`.
+    pub async fn head_bucket(&self) -> CoreResult<()> {
+        self.client
+            .head_bucket()
+            .bucket(&self.bucket)
+            .send()
+            .await
+            .map_err(|e| {
+                CoreError::Storage(format!(
+                    "S3 bucket '{}' head_bucket check failed: {}",
+                    self.bucket,
+                    summarize_sdk_error(&e)
+                ))
+            })?;
+        Ok(())
+    }
+
     /// Stream an object with an explicit upper bound (`max_bytes`) checking both
     /// `Content-Length` and incremental chunk counts to prevent unbounded allocations.
     pub async fn get_bounded(&self, key: &str, max_bytes: usize) -> CoreResult<Option<Vec<u8>>> {

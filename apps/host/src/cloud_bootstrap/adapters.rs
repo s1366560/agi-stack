@@ -5,13 +5,12 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use agistack_api::client_tickets::{AssetTicketBackend, StoredAssetTicket};
-use agistack_api::state::ReadinessCheck;
 use agistack_guest_adapters::{DeviceTunnelFrame, DeviceTunnelRelayPort, RelayedTunnelFrame};
 use agistack_plugins::UiLeaseBackend;
 use agistack_runtime::{RuntimeError, RuntimeResult};
 use agistack_storage_pg::{
-    PgAssetTicketRow, PgAssetTicketStore, PgDeviceTunnelBroker, PgStore, PgUiLeaseRow,
-    PgUiLeaseStore, TunnelBrokerEnvelope,
+    PgAssetTicketRow, PgAssetTicketStore, PgDeviceTunnelBroker, PgUiLeaseRow, PgUiLeaseStore,
+    TunnelBrokerEnvelope,
 };
 use agistack_vault_auth::AuthClaims;
 use async_trait::async_trait;
@@ -19,28 +18,6 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::storage_adapters::block_on_cloud_io;
-
-/// Bounded 2-second PostgreSQL `SELECT 1` readiness probe for `GET /ready`.
-#[derive(Clone)]
-pub struct PgReadinessCheck {
-    pg: PgStore,
-}
-
-impl PgReadinessCheck {
-    pub fn new(pg: PgStore) -> Self {
-        Self { pg }
-    }
-}
-
-#[async_trait]
-impl ReadinessCheck for PgReadinessCheck {
-    async fn check(&self) -> Result<(), String> {
-        tokio::time::timeout(Duration::from_secs(2), self.pg.check_health())
-            .await
-            .map_err(|_| "database readiness probe timed out".to_string())?
-            .map_err(|_| "database readiness probe failed".to_string())
-    }
-}
 
 /// Bridges PostgreSQL [`PgAssetTicketStore`] into [`AssetTicketBackend`] for multi-replica Cloud.
 #[derive(Clone)]

@@ -11,7 +11,7 @@ pub mod k8s_port;
 pub mod restore;
 mod restore_phases;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 mod tests_active_restore;
 #[cfg(test)]
@@ -26,6 +26,7 @@ mod tests_regressions;
 mod tests_restore;
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -34,6 +35,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 
 use crate::backup_exec::{sha256_bytes_hex, TerminationSummary};
 use crate::crd::{AgiStackRestore, Condition, RestorePhase};
+use crate::metrics::OperatorMetrics;
 
 pub use backup::{reconcile_backup, FORCE_FINALIZE_ANNOTATION};
 pub use cluster::reconcile_cluster;
@@ -52,15 +54,25 @@ pub const BACKUP_TRIGGER_PRE_UPGRADE: &str = "pre-upgrade";
 pub const CLUSTER_REF_LABEL: &str = "agistack.io/cluster";
 
 /// Static operator configuration injected into reconciler state machines.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ControllerConfig {
     pub default_backup_tools_image: String,
+    pub metrics: Option<Arc<OperatorMetrics>>,
 }
+
+impl PartialEq for ControllerConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.default_backup_tools_image == other.default_backup_tools_image
+    }
+}
+
+impl Eq for ControllerConfig {}
 
 impl Default for ControllerConfig {
     fn default() -> Self {
         Self {
             default_backup_tools_image: DEFAULT_BACKUP_TOOLS_IMAGE.to_string(),
+            metrics: None,
         }
     }
 }

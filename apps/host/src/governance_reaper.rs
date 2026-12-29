@@ -89,22 +89,39 @@ pub fn spawn_governance_reaper(
     })
 }
 
-/// Attach Cloud PG governance state onto `ApiState` and spawn the governance background reaper.
+/// Attach Cloud PG governance state, PG pool stats metrics callback, background cached readiness
+/// refresher, and the governance reservation reaper onto `ApiState`.
 pub fn attach_cloud_pg_governance(
     state: ApiState,
     pg: &PgStore,
     skip_first_boot: bool,
     shutdown: &ShutdownSignal,
 ) -> (ApiState, tokio::task::JoinHandle<()>) {
+    let main_pool = pg.pool().clone();
+    let lease_pool = pg.lease_pool().clone();
     let state = state
         .with_deterministic_plugin_generations(true)
         .with_require_plugin_bootstrap_ready(!skip_first_boot)
+        .with_pg_pool_stats_provider(std::sync::Arc::new(move || {
+            let main_size = main_pool.size() as usize;
+            let main_idle = main_pool.num_idle();
+            let lease_size = lease_pool.size() as usize;
+            let lease_idle = lease_pool.num_idle();
+            agistack_api::metrics::PgPoolStats {
+                main_active: main_size.saturating_sub(main_idle) as u64,
+                main_idle: main_idle as u64,
+                lease_active: lease_size.saturating_sub(lease_idle) as u64,
+                lease_idle: lease_idle as u64,
+            }
+        }))
         .with_governance_guard(crate::governance_wiring::PgTenantGovernanceGuard::from_pg(
             pg,
         ))
         .with_platform_audit(crate::governance_wiring::PgHostPlatformAuditSink::from_pg(
             pg,
         ));
+    let _readiness_handle =
+        agistack_api::metrics::spawn_readiness_refresher(state.clone(), Duration::from_secs(10));
     let handle = spawn_governance_reaper(pg.clone(), shutdown.subscribe());
     (state, handle)
 }

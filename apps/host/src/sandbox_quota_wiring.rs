@@ -7,6 +7,9 @@ use std::sync::Arc;
 use agistack_admin_contracts::{
     AdminTenantStatus, ExternalProviderKind, QuotaDimension, SandboxAttributionStatus,
 };
+use agistack_api::metrics::{
+    GovernanceDenialReason, HostMetrics, QuotaDimensionLabel, SandboxOpLabel, SandboxResultLabel,
+};
 use agistack_saas_governance::{
     ExternalResourceStore, GovernanceError, PgExternalResourceStore, PgPlatformAuthStore,
     PgQuotaLedger, PlatformAuthStore, QuotaLedger, ReserveOutcome, ReserveQuotaInput,
@@ -26,6 +29,10 @@ fn provider_kind_for_id(provider_id: &str) -> ExternalProviderKind {
         "docker" => ExternalProviderKind::Docker,
         _ => ExternalProviderKind::Custom,
     }
+}
+
+fn map_sandbox_quota_dimension(dim: QuotaDimension) -> QuotaDimensionLabel {
+    QuotaDimensionLabel::from_str_lossy(dim.as_str())
 }
 
 fn map_reserve_error(err: GovernanceError) -> SandboxProviderError {
@@ -51,36 +58,63 @@ pub struct PgSandboxQuotaAdapter {
     auth: PgPlatformAuthStore,
     quota: PgQuotaLedger,
     external: PgExternalResourceStore,
+    metrics: Option<Arc<HostMetrics>>,
 }
 
 impl PgSandboxQuotaAdapter {
+    #[cfg(test)]
     pub fn new(pg: &PgStore) -> Arc<Self> {
         let pool = pg.pool().clone();
         Arc::new(Self {
             auth: PgPlatformAuthStore::new(pool.clone()),
             quota: PgQuotaLedger::new(pool.clone()),
             external: PgExternalResourceStore::new(pool),
+            metrics: None,
         })
     }
 
-    pub fn from_pg(pg: &PgStore) -> Arc<dyn SandboxQuotaPort> {
-        Self::new(pg)
+    pub fn from_pg_with_metrics(
+        pg: &PgStore,
+        metrics: Option<Arc<HostMetrics>>,
+    ) -> Arc<dyn SandboxQuotaPort> {
+        let pool = pg.pool().clone();
+        Arc::new(Self {
+            auth: PgPlatformAuthStore::new(pool.clone()),
+            quota: PgQuotaLedger::new(pool.clone()),
+            external: PgExternalResourceStore::new(pool),
+            metrics,
+        })
     }
 
     async fn check_tenant_active(&self, tenant_id: &str) -> SandboxProviderResult<()> {
         match self.auth.get_tenant(tenant_id).await {
             Ok(Some(t)) if t.status == AdminTenantStatus::Active => Ok(()),
-            Ok(Some(t)) => Err(SandboxProviderError::Conflict(format!(
-                "tenant '{tenant_id}' is {}",
-                t.status.as_str()
-            ))),
-            Ok(None) => Err(SandboxProviderError::Conflict(format!(
-                "tenant '{tenant_id}' is unavailable"
-            ))),
-            Err(err) => Err(SandboxProviderError::Unavailable(
-                "quota".into(),
-                format!("tenant status check failed: {err}"),
-            )),
+            Ok(Some(t)) => {
+                if let Some(ref m) = self.metrics {
+                    m.record_governance_denial(GovernanceDenialReason::TenantSuspended);
+                }
+                Err(SandboxProviderError::Conflict(format!(
+                    "tenant '{tenant_id}' is {}",
+                    t.status.as_str()
+                )))
+            }
+            Ok(None) => {
+                if let Some(ref m) = self.metrics {
+                    m.record_governance_denial(GovernanceDenialReason::TenantSuspended);
+                }
+                Err(SandboxProviderError::Conflict(format!(
+                    "tenant '{tenant_id}' is unavailable"
+                )))
+            }
+            Err(err) => {
+                if let Some(ref m) = self.metrics {
+                    m.record_governance_denial(GovernanceDenialReason::Unavailable);
+                }
+                Err(SandboxProviderError::Unavailable(
+                    "quota".into(),
+                    format!("tenant status check failed: {err}"),
+                ))
+            }
         }
     }
 
@@ -97,7 +131,16 @@ impl SandboxQuotaPort for PgSandboxQuotaAdapter {
         &self,
         req: SandboxQuotaReserveRequest,
     ) -> SandboxProviderResult<Option<SandboxQuotaLease>> {
-        self.check_tenant_active(&req.tenant_id).await?;
+        if let Err(err) = self.check_tenant_active(&req.tenant_id).await {
+            if let Some(ref m) = self.metrics {
+                m.record_sandbox_operation(
+                    &req.provider_id,
+                    SandboxOpLabel::Create,
+                    SandboxResultLabel::Error,
+                );
+            }
+            return Err(err);
+        }
         let ttl_ms = if req.ttl_ms <= 0 {
             DEFAULT_SHORT_RESERVATION_TTL_MS
         } else {
@@ -130,6 +173,27 @@ impl SandboxQuotaPort for PgSandboxQuotaAdapter {
                 }
                 Err(err) => {
                     self.release_ids(&reserved_ids).await;
+                    if let Some(ref m) = self.metrics {
+                        match &err {
+                            GovernanceError::QuotaExceeded { dimension, .. } => {
+                                m.record_governance_denial(GovernanceDenialReason::QuotaExceeded);
+                                m.record_quota_denial(map_sandbox_quota_dimension(*dimension));
+                                m.record_sandbox_operation(
+                                    &req.provider_id,
+                                    SandboxOpLabel::Create,
+                                    SandboxResultLabel::QuotaExceeded,
+                                );
+                            }
+                            _ => {
+                                m.record_governance_denial(GovernanceDenialReason::Unavailable);
+                                m.record_sandbox_operation(
+                                    &req.provider_id,
+                                    SandboxOpLabel::Create,
+                                    SandboxResultLabel::Error,
+                                );
+                            }
+                        }
+                    }
                     return Err(map_reserve_error(err));
                 }
             }
@@ -145,7 +209,8 @@ impl SandboxQuotaPort for PgSandboxQuotaAdapter {
         instance: SandboxInstanceRecord,
     ) -> SandboxProviderResult<()> {
         let kind = provider_kind_for_id(&instance.provider_id);
-        self.external
+        if let Err(e) = self
+            .external
             .ensure_provider_exists(
                 &instance.provider_id,
                 kind,
@@ -153,14 +218,27 @@ impl SandboxQuotaPort for PgSandboxQuotaAdapter {
                 "internal://agistack-host",
             )
             .await
-            .map_err(|e| SandboxProviderError::Unavailable("quota".into(), e.to_string()))?;
+        {
+            if let Some(ref m) = self.metrics {
+                m.record_sandbox_operation(
+                    &instance.provider_id,
+                    SandboxOpLabel::Create,
+                    SandboxResultLabel::Error,
+                );
+            }
+            return Err(SandboxProviderError::Unavailable(
+                "quota".into(),
+                e.to_string(),
+            ));
+        }
 
         let template_id = if instance.template_id.trim().is_empty() {
             "default".to_string()
         } else {
             instance.template_id.clone()
         };
-        self.external
+        if let Err(e) = self
+            .external
             .upsert_instance(UpsertSandboxInstanceInput {
                 provider_id: instance.provider_id.clone(),
                 external_sandbox_id: instance.external_sandbox_id.clone(),
@@ -176,7 +254,19 @@ impl SandboxQuotaPort for PgSandboxQuotaAdapter {
                 expires_at_ms: None,
             })
             .await
-            .map_err(|e| SandboxProviderError::Unavailable("quota".into(), e.to_string()))?;
+        {
+            if let Some(ref m) = self.metrics {
+                m.record_sandbox_operation(
+                    &instance.provider_id,
+                    SandboxOpLabel::Create,
+                    SandboxResultLabel::Error,
+                );
+            }
+            return Err(SandboxProviderError::Unavailable(
+                "quota".into(),
+                e.to_string(),
+            ));
+        }
 
         for res_id in &lease.reservation_ids {
             if let Err(err) = self.quota.commit_reservation(res_id).await {
@@ -189,11 +279,25 @@ impl SandboxQuotaPort for PgSandboxQuotaAdapter {
                         None,
                     )
                     .await;
+                if let Some(ref m) = self.metrics {
+                    m.record_sandbox_operation(
+                        &instance.provider_id,
+                        SandboxOpLabel::Create,
+                        SandboxResultLabel::Error,
+                    );
+                }
                 return Err(SandboxProviderError::Unavailable(
                     "quota".into(),
                     format!("commit sandbox quota reservation '{res_id}': {err}"),
                 ));
             }
+        }
+        if let Some(ref m) = self.metrics {
+            m.record_sandbox_operation(
+                &instance.provider_id,
+                SandboxOpLabel::Create,
+                SandboxResultLabel::Ok,
+            );
         }
         Ok(())
     }
@@ -203,18 +307,34 @@ impl SandboxQuotaPort for PgSandboxQuotaAdapter {
     }
 
     async fn mark_sandbox_state(&self, provider_id: &str, external_sandbox_id: &str, state: &str) {
-        if let Err(err) = self
+        let op = match state.trim().to_ascii_lowercase().as_str() {
+            "paused" => Some(SandboxOpLabel::Pause),
+            "running" => Some(SandboxOpLabel::Resume),
+            "stopped" | "destroyed" | "terminated" => Some(SandboxOpLabel::Destroy),
+            _ => None,
+        };
+        match self
             .external
             .update_instance_state(provider_id, external_sandbox_id, state, None)
             .await
         {
-            tracing::warn!(
-                provider_id,
-                external_sandbox_id,
-                state,
-                error = %err,
-                "failed to update external_sandbox_instances state"
-            );
+            Ok(_) => {
+                if let (Some(ref m), Some(op)) = (&self.metrics, op) {
+                    m.record_sandbox_operation(provider_id, op, SandboxResultLabel::Ok);
+                }
+            }
+            Err(err) => {
+                if let (Some(ref m), Some(op)) = (&self.metrics, op) {
+                    m.record_sandbox_operation(provider_id, op, SandboxResultLabel::Error);
+                }
+                tracing::warn!(
+                    provider_id,
+                    external_sandbox_id,
+                    state,
+                    error = %err,
+                    "failed to update external_sandbox_instances state"
+                );
+            }
         }
     }
 }

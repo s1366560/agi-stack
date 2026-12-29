@@ -105,7 +105,14 @@ pub(super) async fn create_device_token(
                     &idem,
                 )
                 .await
-                .map_err(crate::governance::denial_to_json_err)?
+                .map_err(|denial| {
+                    crate::governance::record_api_quota_denial(
+                        &state,
+                        crate::governance::ApiQuotaDimension::ApiKeys,
+                        &denial,
+                    );
+                    crate::governance::denial_to_json_err(denial)
+                })?
         } else {
             None
         };

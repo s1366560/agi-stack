@@ -334,6 +334,11 @@ impl ApiState {
         }
     }
 
+    pub fn with_metrics(mut self, metrics: Arc<HostMetrics>) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
     pub fn with_login_rate_limiter(
         mut self,
         limiter: Arc<crate::login_rate_limit::LoginRateLimiter>,
@@ -370,7 +375,16 @@ impl ApiState {
     }
 
     pub fn with_readiness_check(mut self, check: Arc<dyn ReadinessCheck>) -> Self {
+        self.metrics.update_cached_ready(false);
         self.readiness_check = Some(check);
+        self
+    }
+
+    pub fn with_pg_pool_stats_provider(
+        self,
+        provider: crate::metrics::PgPoolStatsProvider,
+    ) -> Self {
+        self.metrics.set_pg_pool_stats_provider(provider);
         self
     }
 
@@ -381,10 +395,76 @@ impl ApiState {
 
     pub fn mark_draining(&self) {
         self.draining.store(true, Ordering::Release);
+        self.metrics.update_cached_ready(false);
     }
 
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::Acquire)
+    }
+
+    /// Classify an authentication rejection into low-cardinality `(method, reason)` labels
+    /// strictly on 401 failure paths (never called for anonymous Public/Optional routes).
+    pub(crate) fn classify_auth_failure(
+        &self,
+        auth_header: Option<&str>,
+        ipc_header: Option<&str>,
+        api_key_header: Option<&str>,
+        query_ticket: Option<&str>,
+    ) -> (
+        crate::metrics::AuthMethodLabel,
+        crate::metrics::AuthFailureReason,
+    ) {
+        use crate::metrics::{AuthFailureReason, AuthMethodLabel};
+
+        if let Some(raw_ticket) = query_ticket {
+            let reason = if raw_ticket.trim().is_empty() {
+                AuthFailureReason::Missing
+            } else {
+                AuthFailureReason::InvalidCredentials
+            };
+            return (AuthMethodLabel::Unknown, reason);
+        }
+
+        let bearer = auth_header
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ipc = ipc_header.map(str::trim).filter(|s| !s.is_empty());
+        let api_key = api_key_header.map(str::trim).filter(|s| !s.is_empty());
+
+        if self.ipc_secret.is_some() {
+            let reason = if bearer.is_none() && ipc.is_none() {
+                AuthFailureReason::Missing
+            } else {
+                AuthFailureReason::InvalidCredentials
+            };
+            return (AuthMethodLabel::Ipc, reason);
+        }
+
+        let Some(token) = bearer.or(api_key) else {
+            return (AuthMethodLabel::Unknown, AuthFailureReason::Missing);
+        };
+        if token.starts_with("as_sk_") {
+            (
+                AuthMethodLabel::ApiKey,
+                AuthFailureReason::InvalidCredentials,
+            )
+        } else if token.starts_with("as_dev_") {
+            (
+                AuthMethodLabel::DeviceToken,
+                AuthFailureReason::InvalidCredentials,
+            )
+        } else {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let reason = match verify_session_token(token, &self.jwt_secret, now_secs) {
+                Err(agistack_vault_auth::AuthError::Expired) => AuthFailureReason::Expired,
+                _ => AuthFailureReason::InvalidCredentials,
+            };
+            (AuthMethodLabel::Jwt, reason)
+        }
     }
 
     pub fn with_ws_registry(mut self, ws_registry: HostWsRegistry) -> Self {

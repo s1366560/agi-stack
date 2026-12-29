@@ -121,7 +121,13 @@ pub(crate) async fn check_principal_governance(
     let Some(guard) = state.governance_guard.as_ref() else {
         return Ok(());
     };
-    let access = guard.verify_principal_access(principal, session_id).await?;
+    let access = match guard.verify_principal_access(principal, session_id).await {
+        Ok(access) => access,
+        Err(denial) => {
+            record_governance_denial_metric(state, &denial, Some(principal.auth_method.as_str()));
+            return Err(denial);
+        }
+    };
     let effective_superadmin = access.is_platform_superadmin
         && (principal.auth_method == "jwt"
             || (principal.auth_method != "device_token"
@@ -140,6 +146,41 @@ pub(crate) async fn check_principal_governance(
         superadmin_perms,
     );
     Ok(())
+}
+
+/// Record governance denial metrics (and session-revoked auth failure when applicable).
+pub(crate) fn record_governance_denial_metric(
+    state: &crate::state::ApiState,
+    denial: &GovernanceDenial,
+    auth_method: Option<&str>,
+) {
+    state
+        .metrics
+        .record_governance_denial(crate::metrics::GovernanceDenialReason::from_denial(denial));
+    if matches!(denial, GovernanceDenial::SessionRevoked(_)) {
+        let method = auth_method
+            .map(crate::metrics::AuthMethodLabel::from_auth_method)
+            .unwrap_or(crate::metrics::AuthMethodLabel::Jwt);
+        state
+            .metrics
+            .record_auth_failure(method, crate::metrics::AuthFailureReason::Revoked);
+    }
+}
+
+/// Record both governance denial and dimension-specific quota denial metrics for API quota gates.
+pub(crate) fn record_api_quota_denial(
+    state: &crate::state::ApiState,
+    dimension: ApiQuotaDimension,
+    denial: &GovernanceDenial,
+) {
+    record_governance_denial_metric(state, denial, None);
+    if matches!(denial, GovernanceDenial::QuotaExceeded(_)) {
+        state
+            .metrics
+            .record_quota_denial(crate::metrics::QuotaDimensionLabel::from_api_dimension(
+                dimension,
+            ));
+    }
 }
 
 /// Enforce authoritative Data Plane governance for an HTTP/upgrade principal, returning an

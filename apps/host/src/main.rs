@@ -26,6 +26,7 @@ mod identity_adapter;
 mod logging;
 #[cfg(test)]
 use agistack_llm::echo as mock_model;
+mod otel;
 mod plugin_cli;
 mod plugins;
 mod profile_lock;
@@ -73,7 +74,9 @@ use crate::cli::{HostCli, HostProfile};
 use crate::identity_adapter::{HostIdentity, PgIdentityBackend};
 use crate::plugins::migrate_legacy_provider_keys_to_plugin_secrets;
 use crate::sandbox_wiring::{initial_tool_permission, resolve_sandbox_config};
-use crate::storage_wiring::{open_storage, prepare_cloud_storage};
+#[cfg(test)]
+use crate::storage_wiring::open_storage;
+use crate::storage_wiring::{open_storage_with_metrics, prepare_cloud_storage};
 use crate::wiring::{
     build_local_embedder, load_runtime_profile, SqliteAttachmentAdapter, SqliteAuditAdapter,
     SqliteScheduleAdapter, SqliteStateAdapter,
@@ -101,8 +104,6 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    logging::init_host_logging();
-
     if cli::dispatch_early_cli().await? {
         return Ok(());
     }
@@ -111,6 +112,8 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     //    and validate Cloud auth & vault policies BEFORE touching storage (fail-closed security).
     let mut cli = HostCli::from_env_and_args()?;
     let profile_cfg = load_runtime_profile(cli.profile)?;
+    let _otel_guard =
+        logging::init_host_logging_for_profile(cli.profile, &profile_cfg.host.telemetry);
     let bind_addr: Option<SocketAddr> = match cli.profile {
         HostProfile::Desktop | HostProfile::Cloud => {
             let raw = cli.bind.as_deref().unwrap_or(&profile_cfg.host.bind);
@@ -272,11 +275,13 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         None if cli.profile != HostProfile::Cloud => Arc::new(sqlite.journal()),
         None => return Err("missing preflighted Cloud storage plan".into()),
     };
-    let storage = open_storage(
+    let host_metrics = Arc::new(agistack_api::metrics::HostMetrics::new());
+    let storage = open_storage_with_metrics(
         &cli,
         preconnected_cloud,
         &sqlite,
         shared_vault_cipher.is_some(),
+        Some(Arc::clone(&host_metrics)),
     )?;
     let project_id = storage.sessions.session_project_id().to_owned();
 
@@ -485,7 +490,11 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(durable_inbox) = storage.durable_inbox {
         builder = builder.with_durable_inbox(durable_inbox);
     }
-    let builder = governance_wiring::maybe_attach_turn_quota(builder, cloud_pg.as_ref());
+    let builder = governance_wiring::maybe_attach_turn_quota(
+        builder,
+        cloud_pg.as_ref(),
+        Some(Arc::clone(&host_metrics)),
+    );
     let harness = builder.into_arc();
     let boot_context_limit = boot_catalog
         .provider(&provider_name)
@@ -641,18 +650,13 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 std::time::Duration::from_secs(60),
                 shutdown_token.subscribe(),
             );
-            let drain_harness = Arc::clone(&sweeper_harness);
-            let mut drain_shutdown = shutdown_token.subscribe();
-            tokio::spawn(async move {
-                let _ = drain_shutdown.changed().await;
-                let _ = drain_harness.evict_idle_slots().await;
-            });
             let mut state = ApiState::new(
                 cli.profile.as_str(),
                 kernel.clone(),
                 Arc::clone(&plugin_manager),
                 identity,
             )
+            .with_metrics(host_metrics)
             .with_cors_origins(cors_origins)
             .with_secure_transport(is_cloud && !is_loopback)
             .with_shutdown_token(shutdown_token.clone());
@@ -741,33 +745,25 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     .ok()
                     .as_deref(),
             );
-            cloud_bootstrap::serve_http_with_drain(
+            cloud_bootstrap::serve_http_with_drain(cloud_bootstrap::HttpDrainContext {
                 listener,
                 app,
                 state,
                 metrics_listener,
                 shutdown_token,
-                desktop_watchdog.clone(),
+                desktop_watchdog: desktop_watchdog.clone(),
+                harness: Some(sweeper_harness),
                 drain_cfg,
-            )
+            })
             .await?;
         }
     }
 
     desktop_control::shutdown_desktop_companion(desktop_port.as_ref()).await;
-    if desktop_watchdog
+    let watchdog_triggered = desktop_watchdog
         .as_ref()
-        .is_some_and(desktop_watchdog::ParentDeathWatchdog::is_triggered)
-    {
-        if tokio::time::timeout(std::time::Duration::from_secs(1), kernel.dispose())
-            .await
-            .is_err()
-        {
-            tracing::warn!("desktop shutdown kernel disposal cap (1s) reached; exiting");
-        }
-    } else {
-        kernel.dispose().await;
-    }
+        .is_some_and(desktop_watchdog::ParentDeathWatchdog::is_triggered);
+    cloud_bootstrap::dispose_kernel_bounded(cli.profile, watchdog_triggered, &kernel).await;
     Ok(())
 }
 

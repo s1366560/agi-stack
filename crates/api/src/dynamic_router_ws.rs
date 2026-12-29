@@ -8,13 +8,53 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use agistack_runtime::{
-    ws_channel_pair, ExecutionBinding, MatchedWsRoute, PluginWsSession, RouteAuthMode, WsFrame,
-    WsSink, WsStream, DEFAULT_WS_CHANNEL_CAPACITY,
+    ws_channel_pair, ExecutionBinding, MatchedWsRoute, PluginBodyStream, PluginWsSession,
+    RouteAuthMode, WsFrame, WsSink, WsStream, DEFAULT_WS_CHANNEL_CAPACITY,
 };
-use axum::extract::ws::{Message as AxumWsMessage, WebSocket};
+use axum::body::Body;
+use axum::extract::ws::{CloseFrame, Message as AxumWsMessage, WebSocket};
 use futures::{SinkExt, StreamExt};
 
-use crate::state::{ApiState, ResolvedPrincipal};
+use crate::state::{ApiState, ResolvedPrincipal, ShutdownSignal};
+
+const PLUGIN_WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
+const PLUGIN_TASK_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn shutdown_close_msg() -> AxumWsMessage {
+    AxumWsMessage::Close(Some(CloseFrame {
+        code: 1001,
+        reason: "server shutting down".into(),
+    }))
+}
+
+/// Wrap a plugin `text/event-stream` response body so Host shutdown terminates the SSE
+/// stream promptly instead of blocking graceful HTTP drain until hard timeout.
+pub(crate) fn shutdown_aware_sse_body(
+    stream: PluginBodyStream,
+    shutdown: ShutdownSignal,
+    sse_guard: crate::metrics::SseConnectionGuard,
+) -> Body {
+    let wrapped = futures::stream::unfold(
+        (stream, shutdown, sse_guard),
+        |(mut stream, shutdown, sse_guard)| async move {
+            if shutdown.is_cancelled() {
+                return None;
+            }
+            let next = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => None,
+                item = stream.next() => item,
+            };
+            next.map(|res| {
+                let mapped = res
+                    .map(axum::body::Bytes::from)
+                    .map_err(std::io::Error::other);
+                (mapped, (stream, shutdown, sse_guard))
+            })
+        },
+    );
+    Body::from_stream(wrapped)
+}
 
 async fn verify_live_plugin_ws_access(
     state: &ApiState,
@@ -106,7 +146,7 @@ pub(crate) async fn bridge_axum_socket_to_scoped_ws(
         stream: Box::new(plugin_stream),
         sink: Box::new(plugin_sink),
     };
-    let plugin_task = tokio::spawn(async move {
+    let mut plugin_task = tokio::spawn(async move {
         binding
             .run(async move { (matched.handler)(session).await })
             .await;
@@ -120,7 +160,12 @@ pub(crate) async fn bridge_axum_socket_to_scoped_ws(
             tokio::select! {
                 biased;
                 _ = shutdown_out.cancelled() => {
-                    let _ = axum_tx.send(AxumWsMessage::Close(None)).await;
+                    let _ = tokio::time::timeout(
+                        PLUGIN_WS_CLOSE_TIMEOUT,
+                        axum_tx.send(shutdown_close_msg()),
+                    )
+                    .await;
+                    let _ = tokio::time::timeout(Duration::from_millis(250), axum_tx.flush()).await;
                     break;
                 }
                 changed = revoke_rx.changed() => {
@@ -165,7 +210,11 @@ pub(crate) async fn bridge_axum_socket_to_scoped_ws(
             };
             match ev {
                 InboundEvent::Shutdown => {
-                    let _ = transport_sink.send_frame(WsFrame::Close).await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        transport_sink.send_frame(WsFrame::Close),
+                    )
+                    .await;
                     break;
                 }
                 InboundEvent::Recheck => {
@@ -235,11 +284,16 @@ pub(crate) async fn bridge_axum_socket_to_scoped_ws(
 
     tokio::select! {
         _ = &mut outbound => {
-            inbound.abort();
-            let _ = inbound.await;
+            if tokio::time::timeout(Duration::from_millis(750), &mut inbound)
+                .await
+                .is_err()
+            {
+                inbound.abort();
+                let _ = inbound.await;
+            }
         }
         _ = &mut inbound => {
-            if tokio::time::timeout(Duration::from_secs(1), &mut outbound)
+            if tokio::time::timeout(PLUGIN_WS_CLOSE_TIMEOUT, &mut outbound)
                 .await
                 .is_err()
             {
@@ -248,5 +302,11 @@ pub(crate) async fn bridge_axum_socket_to_scoped_ws(
             }
         }
     }
-    let _ = plugin_task.await;
+    if tokio::time::timeout(PLUGIN_TASK_DRAIN_TIMEOUT, &mut plugin_task)
+        .await
+        .is_err()
+    {
+        plugin_task.abort();
+        let _ = plugin_task.await;
+    }
 }

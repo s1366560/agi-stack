@@ -282,3 +282,200 @@ fn cubesandbox_env_config_debug_redacts_api_key() {
         "Debug output should show None when key absent: {rendered_none}"
     );
 }
+
+#[tokio::test]
+async fn serve_http_with_drain_keeps_metrics_alive_until_main_drain_finishes() {
+    use agistack_api::state::ReadinessCheck;
+    use axum::routing::get;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct OkReady;
+    #[async_trait]
+    impl ReadinessCheck for OkReady {
+        async fn check(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("agistack-drain-order-{}", uuid::Uuid::new_v4()));
+    let kernel = HostKernel::new("cloud");
+    let ptc = Arc::new(agistack_ptc_wasm::WasmtimePtcRuntime::new());
+    let pm = agistack_plugins::PluginManager::new("cloud", &dir, kernel.clone(), ptc);
+    let identity = Arc::new(agistack_vault_auth::TenantUserStore::open_in_memory().unwrap());
+    let shutdown = ShutdownSignal::new();
+    let state = ApiState::new("cloud", kernel.clone(), pm, identity)
+        .with_readiness_check(Arc::new(OkReady))
+        .with_shutdown_token(shutdown.clone());
+
+    let in_flight_started = Arc::new(tokio::sync::Notify::new());
+    let release_in_flight = Arc::new(tokio::sync::Notify::new());
+    let started_clone = Arc::clone(&in_flight_started);
+    let release_clone = Arc::clone(&release_in_flight);
+    let app = axum::Router::new().route(
+        "/slow",
+        get(move || {
+            let s = Arc::clone(&started_clone);
+            let r = Arc::clone(&release_clone);
+            async move {
+                s.notify_waiters();
+                r.notified().await;
+                "done"
+            }
+        }),
+    );
+
+    let main_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let main_addr = main_listener.local_addr().unwrap();
+    let metrics_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics_addr = metrics_listener.local_addr().unwrap();
+    let trigger = Arc::new(tokio::sync::Notify::new());
+    let trigger_wait = Arc::clone(&trigger);
+
+    let server_task = tokio::spawn(async move {
+        serve_http_with_drain_trigger(
+            HttpDrainContext {
+                listener: main_listener,
+                app,
+                state,
+                metrics_listener: Some(metrics_listener),
+                shutdown_token: shutdown,
+                desktop_watchdog: None,
+                harness: None,
+                drain_cfg: ShutdownDrainConfig {
+                    pre_drain_secs: 0,
+                    drain_cap_secs: 5,
+                },
+            },
+            async move { trigger_wait.notified().await },
+        )
+        .await
+        .expect("serve_http_with_drain_trigger ok");
+    });
+
+    // Open a slow HTTP request to hold the main Axum graceful drain open.
+    let started_wait = in_flight_started.notified();
+    let slow_client = tokio::spawn(async move {
+        let mut stream = tokio::net::TcpStream::connect(main_addr).await.unwrap();
+        stream
+            .write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        String::from_utf8_lossy(&resp).into_owned()
+    });
+    tokio::time::timeout(Duration::from_secs(2), started_wait)
+        .await
+        .expect("slow request must enter handler");
+
+    // Fire shutdown: main server enters draining phase, but /metrics MUST STAY UP!
+    trigger.notify_one();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let mut metrics_stream = tokio::net::TcpStream::connect(metrics_addr)
+        .await
+        .expect("/metrics must remain reachable during active main HTTP drain");
+    metrics_stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut metrics_buf = Vec::new();
+    metrics_stream.read_to_end(&mut metrics_buf).await.unwrap();
+    let metrics_text = String::from_utf8_lossy(&metrics_buf);
+    assert!(
+        metrics_text.contains("200 OK") && metrics_text.contains("agistack_ready 0\n"),
+        "expected live 200 /metrics with agistack_ready 0 during drain, got:\n{metrics_text}"
+    );
+
+    // Release the slow request so main drain finishes, then metrics server stops cleanly.
+    release_in_flight.notify_one();
+    let slow_resp = tokio::time::timeout(Duration::from_secs(2), slow_client)
+        .await
+        .expect("slow request timeout")
+        .expect("slow client ok");
+    assert!(slow_resp.contains("done"));
+    tokio::time::timeout(Duration::from_secs(3), server_task)
+        .await
+        .expect("server task must finish cleanly")
+        .expect("server join ok");
+
+    // After server exits, metrics listener must be closed.
+    assert!(
+        tokio::net::TcpStream::connect(metrics_addr).await.is_err(),
+        "/metrics listener must stop after main drain finishes"
+    );
+
+    kernel.dispose().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn dispose_future_bounded_caps_cloud_profile_at_four_seconds() {
+    assert_eq!(
+        dispose_timeout_for_profile(HostProfile::Cloud, false),
+        Some(Duration::from_secs(4))
+    );
+    assert_eq!(
+        dispose_timeout_for_profile(HostProfile::Desktop, true),
+        Some(Duration::from_secs(1))
+    );
+    assert_eq!(
+        dispose_timeout_for_profile(HostProfile::Desktop, false),
+        None
+    );
+
+    let completed =
+        dispose_future_with_cap(Some(Duration::from_millis(40)), std::future::pending()).await;
+    assert!(!completed, "hanging dispose must time out when cap expires");
+
+    let completed_fast = dispose_future_with_cap(Some(Duration::from_secs(4)), async {}).await;
+    assert!(completed_fast, "fast Cloud dispose must report completed");
+}
+
+#[tokio::test]
+async fn cached_s3_readiness_probe_caches_within_ttl_and_surfaces_failure() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let healthy = Arc::new(AtomicBool::new(true));
+    let calls_ref = Arc::clone(&calls);
+    let healthy_ref = Arc::clone(&healthy);
+
+    let probe = CachedS3ReadinessProbe::with_probe(
+        Duration::from_millis(60),
+        Duration::from_secs(2),
+        Arc::new(move || {
+            let c = Arc::clone(&calls_ref);
+            let h = Arc::clone(&healthy_ref);
+            Box::pin(async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                if h.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err("s3 head_bucket failed".to_string())
+                }
+            })
+        }),
+    );
+
+    // 3 probes within TTL hit S3 exactly once.
+    probe.check().await.expect("initial healthy");
+    probe.check().await.expect("cached healthy 1");
+    probe.check().await.expect("cached healthy 2");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Flip S3 unhealthy and wait past TTL -> surfaces failure and caches it within next TTL.
+    healthy.store(false, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let err = probe.check().await.expect_err("must surface S3 failure");
+    assert!(err.contains("s3"), "unexpected S3 error: {err}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(probe.check().await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Recover S3 and wait past TTL -> healthy again.
+    healthy.store(true, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    probe.check().await.expect("must recover after TTL");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}

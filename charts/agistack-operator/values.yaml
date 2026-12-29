@@ -67,6 +67,16 @@ serviceMonitor:
   scrapeTimeout: 10s
   labels: {}
 
+monitoring:
+  prometheusRule:
+    enabled: false
+    namespace: ""
+    additionalLabels: {}
+    backupMaxRpoSeconds: 93600
+    maintenanceLockMinutes: 30
+    http5xxRateThreshold: 0.05
+    pgPoolSaturationThreshold: 0.9
+
 pdb:
   enabled: false
   minAvailable: null

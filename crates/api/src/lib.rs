@@ -14,6 +14,7 @@ mod dynamic_router_ws;
 pub mod governance;
 pub mod login_rate_limit;
 pub mod metrics;
+mod metrics_render;
 pub mod network_policy;
 pub mod notification_preferences;
 pub mod platform_audit;
@@ -419,6 +420,8 @@ mod tests {
 
 #[cfg(test)]
 mod auth_pr1b_tests;
+#[cfg(test)]
+mod pr3a_observability_drain_tests;
 #[cfg(test)]
 mod security_pr1b_tests;
 #[cfg(test)]

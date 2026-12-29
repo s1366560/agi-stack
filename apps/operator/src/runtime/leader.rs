@@ -587,6 +587,7 @@ impl<P: LeasePort> LeaseElector<P> {
                 }
                 Ok(Err(err)) => {
                     last_attempt_failed = true;
+                    metrics.record_lease_renew_error();
                     tracing::warn!(
                         lease = %self.config.lease_name,
                         namespace = %self.config.lease_namespace,
@@ -603,6 +604,7 @@ impl<P: LeasePort> LeaseElector<P> {
                     }
                 }
                 Err(_) => {
+                    metrics.record_lease_renew_error();
                     return self.relinquish_on_loss(
                         &metrics,
                         &controller_cancel,

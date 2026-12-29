@@ -31,10 +31,21 @@ use super::{
     K8sEventSpec, ReconcileDecision,
 };
 
+use crate::metrics::{ControllerKind, OperatorMetrics};
+
 pub(crate) const REQUEUE_FAST: Duration = Duration::from_secs(1);
 pub(crate) const REQUEUE_POLL: Duration = Duration::from_secs(5);
 pub(crate) const CONDITION_READY: &str = "Ready";
 pub(crate) const CONDITION_VERIFYING: &str = "Verifying";
+
+pub(crate) fn restore_dedup_key(restore: &AgiStackRestore, ns: &str, name: &str) -> String {
+    restore
+        .metadata
+        .uid
+        .clone()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| format!("{ns}/{name}"))
+}
 
 pub(crate) struct ResolvedRestoreSource {
     pub(crate) destination: S3BackupDestination,
@@ -56,6 +67,7 @@ pub(crate) struct RestoreCtx<'a> {
     pub(crate) cluster: &'a AgiStackCluster,
     pub(crate) source: Option<&'a ResolvedRestoreSource>,
     pub(crate) api: &'a dyn K8sApiPort,
+    pub(crate) metrics: Option<&'a OperatorMetrics>,
     pub(crate) ns: String,
     pub(crate) name: String,
     pub(crate) gen: Option<i64>,
@@ -91,8 +103,18 @@ pub async fn reconcile_restore(
     let gen = restore.metadata.generation;
     let obj_ref = restore.object_ref(&());
     let mut status = restore.status.clone().unwrap_or_default();
+    let metrics = config.metrics.as_deref();
 
     if matches!(status.phase, RestorePhase::Succeeded | RestorePhase::Failed) {
+        if let Some(m) = metrics {
+            let dedup_key = restore_dedup_key(restore, &ns, &name);
+            m.record_restore_terminal(
+                &ns,
+                restore.spec.cluster_ref.trim(),
+                &dedup_key,
+                status.phase == RestorePhase::Succeeded,
+            );
+        }
         return Ok(ReconcileDecision::AwaitChange);
     }
 
@@ -101,10 +123,10 @@ pub async fn reconcile_restore(
         return fail_restore_early(
             restore,
             status,
-            &obj_ref,
             "RestoreValidationFailed",
             err,
             api,
+            metrics,
             now,
         )
         .await;
@@ -117,13 +139,13 @@ pub async fn reconcile_restore(
         return fail_restore_early(
             restore,
             status,
-            &obj_ref,
             "ClusterNotFound",
             format!(
                 "Referenced AgiStackCluster '{}' not found in namespace '{ns}'",
                 restore.spec.cluster_ref
             ),
             api,
+            metrics,
             now,
         )
         .await;
@@ -161,7 +183,7 @@ pub async fn reconcile_restore(
                 return Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL));
             }
             SourceResolution::Failed { reason, message } => {
-                return fail_restore_early(restore, status, &obj_ref, reason, message, api, now)
+                return fail_restore_early(restore, status, reason, message, api, metrics, now)
                     .await;
             }
         }
@@ -174,6 +196,7 @@ pub async fn reconcile_restore(
         cluster: &cluster,
         source: resolved_source.as_ref(),
         api,
+        metrics,
         ns,
         name,
         gen,
@@ -615,6 +638,9 @@ async fn reconcile_validating(
             && cluster_status.active_restore_owner.as_deref() != Some(ctx.name.as_str())
         {
             cluster_status.active_restore_owner = Some(ctx.name.clone());
+            if let Some(m) = ctx.metrics {
+                m.observe_cluster_status(&ctx.ns, &ctx.cluster.name_any(), &cluster_status);
+            }
             ctx.api
                 .update_cluster_status(ctx.cluster, cluster_status)
                 .await?;
@@ -641,6 +667,9 @@ async fn reconcile_validating(
     {
         cluster_status.maintenance_owner = Some(ctx.name.clone());
         cluster_status.active_restore_owner = None;
+        if let Some(m) = ctx.metrics {
+            m.observe_cluster_status(&ctx.ns, &ctx.cluster.name_any(), &cluster_status);
+        }
         ctx.api
             .update_cluster_status(ctx.cluster, cluster_status)
             .await?;
@@ -686,10 +715,10 @@ pub(crate) async fn fail_restore(
     fail_restore_early(
         ctx.restore,
         status,
-        &ctx.obj_ref,
         reason,
         message,
         ctx.api,
+        ctx.metrics,
         ctx.now,
     )
     .await
@@ -698,12 +727,13 @@ pub(crate) async fn fail_restore(
 async fn fail_restore_early(
     restore: &AgiStackRestore,
     mut status: AgiStackRestoreStatus,
-    obj_ref: &ObjectReference,
     reason: &str,
     message: String,
     api: &dyn K8sApiPort,
+    metrics: Option<&OperatorMetrics>,
     now: DateTime<Utc>,
 ) -> Result<ReconcileDecision, ControllerError> {
+    let obj_ref = restore.object_ref(&());
     status.phase = RestorePhase::Failed;
     status.completed_at = Some(now.to_rfc3339());
     status.message = Some(message.clone());
@@ -718,8 +748,16 @@ async fn fail_restore_early(
             now,
         ),
     );
-    api.emit_event(obj_ref, K8sEventSpec::warning(reason, "Restore", message))
+    api.emit_event(&obj_ref, K8sEventSpec::warning(reason, "Restore", message))
         .await?;
     api.update_restore_status(restore, status).await?;
+    if let Some(m) = metrics {
+        let ns = restore.namespace().unwrap_or_else(|| "default".to_string());
+        let name = restore.name_any();
+        let dedup_key = restore_dedup_key(restore, &ns, &name);
+        if m.record_restore_terminal(&ns, restore.spec.cluster_ref.trim(), &dedup_key, false) {
+            m.record_error(ControllerKind::Restore);
+        }
+    }
     Ok(ReconcileDecision::AwaitChange)
 }

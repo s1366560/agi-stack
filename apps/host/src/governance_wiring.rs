@@ -11,6 +11,7 @@ use agistack_admin_contracts::{
     AdminTenantStatus, PlatformAuditAccessKind, PlatformAuditOutcome, QuotaDimension,
     QuotaReservationState,
 };
+use agistack_api::metrics::{GovernanceDenialReason, HostMetrics, QuotaDimensionLabel};
 use agistack_api::{
     ApiQuotaDimension, GovernanceDenial, HostAuditAccessKind, HostAuditOutcome,
     HostPlatformAuditEvent, HostPlatformAuditSink, TenantGovernanceGuard, VerifiedPrincipalAccess,
@@ -46,6 +47,10 @@ fn map_api_dimension(dim: ApiQuotaDimension) -> QuotaDimension {
     }
 }
 
+fn map_metric_dimension(dim: QuotaDimension) -> QuotaDimensionLabel {
+    QuotaDimensionLabel::from_str_lossy(dim.as_str())
+}
+
 /// Authoritative Cloud PG governance guard shared by all `agistack-host` replicas,
 /// serving HTTP/WS tenant status + host quota gates, Harness session/turn/token admission,
 /// and D-4 monthly model token metering.
@@ -54,6 +59,7 @@ pub struct PgTenantGovernanceGuard {
     auth: PgPlatformAuthStore,
     quota: PgQuotaLedger,
     count_cache_tokens: bool,
+    metrics: Option<Arc<HostMetrics>>,
 }
 
 impl PgTenantGovernanceGuard {
@@ -63,6 +69,7 @@ impl PgTenantGovernanceGuard {
             auth: PgPlatformAuthStore::new(pool.clone()),
             quota: PgQuotaLedger::new(pool),
             count_cache_tokens: false,
+            metrics: None,
         })
     }
 
@@ -74,6 +81,13 @@ impl PgTenantGovernanceGuard {
     pub fn with_count_cache_tokens(&self, enabled: bool) -> Arc<Self> {
         let mut cloned = self.clone();
         cloned.count_cache_tokens = enabled;
+        Arc::new(cloned)
+    }
+
+    /// Return a cloned guard wired to shared Host Prometheus metrics.
+    pub fn with_metrics(&self, metrics: Option<Arc<HostMetrics>>) -> Arc<Self> {
+        let mut cloned = self.clone();
+        cloned.metrics = metrics;
         Arc::new(cloned)
     }
 
@@ -92,6 +106,24 @@ impl PgTenantGovernanceGuard {
             Err(err) => Err(TurnQuotaRejection::Unavailable(format!(
                 "tenant status check failed: {err}"
             ))),
+        }
+    }
+
+    fn record_turn_quota_metric(&self, dimension: QuotaDimension, rej: &TurnQuotaRejection) {
+        let Some(ref m) = self.metrics else {
+            return;
+        };
+        match rej {
+            TurnQuotaRejection::TenantSuspended(_) => {
+                m.record_governance_denial(GovernanceDenialReason::TenantSuspended);
+            }
+            TurnQuotaRejection::QuotaExceeded { .. } => {
+                m.record_governance_denial(GovernanceDenialReason::QuotaExceeded);
+                m.record_quota_denial(map_metric_dimension(dimension));
+            }
+            TurnQuotaRejection::LeaseLost(_) | TurnQuotaRejection::Unavailable(_) => {
+                m.record_governance_denial(GovernanceDenialReason::Unavailable);
+            }
         }
     }
 
@@ -132,11 +164,16 @@ impl PgTenantGovernanceGuard {
 }
 
 /// Attach PostgreSQL-backed authoritative [`TurnQuotaPort`] to [`HarnessRuntime`] in Cloud PG mode.
-pub fn maybe_attach_turn_quota(builder: HarnessRuntime, pg: Option<&PgStore>) -> HarnessRuntime {
+pub fn maybe_attach_turn_quota(
+    builder: HarnessRuntime,
+    pg: Option<&PgStore>,
+    metrics: Option<Arc<HostMetrics>>,
+) -> HarnessRuntime {
     match pg {
         Some(store) => builder.with_turn_quota(
             PgTenantGovernanceGuard::new(store)
-                .with_count_cache_tokens(default_count_cache_tokens()),
+                .with_count_cache_tokens(default_count_cache_tokens())
+                .with_metrics(metrics),
         ),
         None => builder,
     }
@@ -258,7 +295,10 @@ impl TurnQuotaPort for PgTenantGovernanceGuard {
         idempotency_key: &str,
         ttl_ms: i64,
     ) -> Result<TurnQuotaLease, TurnQuotaRejection> {
-        self.check_tenant_active(tenant_id).await?;
+        if let Err(rej) = self.check_tenant_active(tenant_id).await {
+            self.record_turn_quota_metric(QuotaDimension::ConcurrentTurns, &rej);
+            return Err(rej);
+        }
         let effective_ttl = if ttl_ms <= 0 {
             DEFAULT_RESERVATION_TTL_MS
         } else {
@@ -280,17 +320,23 @@ impl TurnQuotaPort for PgTenantGovernanceGuard {
                 // Never treat a historical settled/released/expired reservation receipt
                 // as currently valid authorization.
                 if r.state != QuotaReservationState::Active || r.lease_expires_at_ms <= now_ms() {
-                    return Err(TurnQuotaRejection::LeaseLost(format!(
+                    let rej = TurnQuotaRejection::LeaseLost(format!(
                         "reservation '{}' is no longer active",
                         r.reservation_id
-                    )));
+                    ));
+                    self.record_turn_quota_metric(QuotaDimension::ConcurrentTurns, &rej);
+                    return Err(rej);
                 }
                 Ok(TurnQuotaLease {
                     reservation_id: r.reservation_id,
                     lease_expires_at_ms: r.lease_expires_at_ms,
                 })
             }
-            Err(err) => Err(Self::map_quota_error(tenant_id, err)),
+            Err(err) => {
+                let rej = Self::map_quota_error(tenant_id, err);
+                self.record_turn_quota_metric(QuotaDimension::ConcurrentTurns, &rej);
+                Err(rej)
+            }
         }
     }
 
@@ -333,7 +379,10 @@ impl TurnQuotaPort for PgTenantGovernanceGuard {
         session_id: &str,
         idempotency_key: &str,
     ) -> Result<Option<String>, TurnQuotaRejection> {
-        self.check_tenant_active(tenant_id).await?;
+        if let Err(rej) = self.check_tenant_active(tenant_id).await {
+            self.record_turn_quota_metric(QuotaDimension::Sessions, &rej);
+            return Err(rej);
+        }
         let res = self
             .quota
             .reserve(ReserveQuotaInput {
@@ -345,7 +394,11 @@ impl TurnQuotaPort for PgTenantGovernanceGuard {
                 ttl_ms: DEFAULT_SHORT_RESERVATION_TTL_MS,
             })
             .await
-            .map_err(|err| Self::map_quota_error(tenant_id, err))?;
+            .map_err(|err| {
+                let rej = Self::map_quota_error(tenant_id, err);
+                self.record_turn_quota_metric(QuotaDimension::Sessions, &rej);
+                rej
+            })?;
         let (ReserveOutcome::Reserved(r) | ReserveOutcome::IdempotentReplay(r)) = res;
         Ok(Some(r.reservation_id))
     }
@@ -366,7 +419,10 @@ impl TurnQuotaPort for PgTenantGovernanceGuard {
     }
 
     async fn check_monthly_token_budget(&self, tenant_id: &str) -> Result<(), TurnQuotaRejection> {
-        self.check_tenant_active(tenant_id).await?;
+        if let Err(rej) = self.check_tenant_active(tenant_id).await {
+            self.record_turn_quota_metric(QuotaDimension::MonthlyModelTokens, &rej);
+            return Err(rej);
+        }
         let policy = self
             .quota
             .get_policy(tenant_id)
@@ -390,12 +446,14 @@ impl TurnQuotaPort for PgTenantGovernanceGuard {
                 );
                 return Ok(());
             }
-            return Err(TurnQuotaRejection::QuotaExceeded {
+            let rej = TurnQuotaRejection::QuotaExceeded {
                 message: format!(
                     "tenant '{tenant_id}' exceeded 'monthly_model_tokens' quota (used={used}, limit={limit})"
                 ),
                 limit,
-            });
+            };
+            self.record_turn_quota_metric(QuotaDimension::MonthlyModelTokens, &rej);
+            return Err(rej);
         }
         Ok(())
     }

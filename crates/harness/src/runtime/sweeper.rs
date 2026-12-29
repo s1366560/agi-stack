@@ -89,4 +89,54 @@ impl HarnessRuntime {
             }
         })
     }
+
+    /// Cancel every active session slot's in-flight turn and wait up to `timeout`
+    /// for active turn actors to flush durable termination and release locks/quotas.
+    ///
+    /// Returns the number of active turns signaled for cancellation.
+    pub async fn cancel_and_drain_active_turns(&self, timeout: Duration) -> usize {
+        let session_ids = self.actors.active_session_ids().await;
+        let mut draining = Vec::new();
+        for sid in session_ids {
+            let Some(slot) = self.actors.get_existing(&sid).await else {
+                continue;
+            };
+            if let Some(cancel) = slot.active_cancel_snapshot() {
+                cancel.cancel();
+                draining.push(slot);
+            } else if slot.is_turn_running() {
+                draining.push(slot);
+            }
+        }
+        let canceled_count = draining.len();
+        if canceled_count == 0 {
+            return 0;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        for slot in draining {
+            let mut rx = slot.subscribe_inbox_state();
+            loop {
+                if !slot.is_turn_running() && slot.lock.try_lock().is_ok() {
+                    break;
+                }
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return canceled_count;
+                }
+                if let Some(cancel) = slot.active_cancel_snapshot() {
+                    cancel.cancel();
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                match tokio::time::timeout(remaining, rx.changed()).await {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(_)) | Err(_) => break,
+                }
+            }
+        }
+        canceled_count
+    }
 }
+
+#[cfg(test)]
+#[path = "shutdown_tests.rs"]
+mod shutdown_tests;

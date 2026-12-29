@@ -207,6 +207,23 @@ kind: ServiceMonitor
 metadata:
   name: test-op-agistack-operator
 ---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: test-op-agistack-operator
+spec:
+  groups:
+    - name: agistack.alerts
+      rules:
+        - alert: AgiStackHostDown
+        - alert: AgiStackHostNotReady
+        - alert: AgiStackHostHighHttp5xxRate
+        - alert: AgiStackHostPgPoolExhausted
+        - alert: AgiStackBackupStaleRpo
+        - alert: AgiStackBackupFailed
+        - alert: AgiStackClusterMaintenanceLockedTooLong
+        - alert: AgiStackOperatorLeaseRenewErrors
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -475,4 +492,27 @@ test('rejects Dockerfile runtime CMD omitting --data-dir or --workspace under /v
   assert.equal(result.ok, false);
   assert.ok(result.failures.some((f) => f.includes('--data-dir')), result.failures.join('\n'));
   assert.ok(result.failures.some((f) => f.includes('--workspace')), result.failures.join('\n'));
+});
+
+test('rejects prometheusrule.yaml missing opt-in guard or any core production alert', (t) => {
+  const root = cloneChartFixture(t);
+  const prPath = path.join(root, 'charts/agistack-operator/templates/prometheusrule.yaml');
+  const raw = readFileSync(prPath, 'utf8');
+  writeFileSync(
+    prPath,
+    raw
+      .replace('.Values.monitoring.prometheusRule.enabled', '.Values.alwaysOn')
+      .replace('AgiStackBackupStaleRpo', 'AgiStackBackupRenamed'),
+  );
+
+  const result = checkK8sChart(root, { runHelm: false });
+  assert.equal(result.ok, false);
+  assert.ok(
+    result.failures.some((f) => f.includes('.Values.monitoring.prometheusRule.enabled')),
+    result.failures.join('\n'),
+  );
+  assert.ok(
+    result.failures.some((f) => f.includes('AgiStackBackupStaleRpo')),
+    result.failures.join('\n'),
+  );
 });

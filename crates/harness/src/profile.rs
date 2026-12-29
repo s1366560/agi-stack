@@ -407,7 +407,7 @@ mod tests {
 
         assert_eq!(cloud.profile, "cloud");
         assert_eq!(cloud.host.bind, "0.0.0.0:8000");
-        assert!(cloud.host.telemetry.otel_enabled);
+        assert!(!cloud.host.telemetry.otel_enabled);
         assert_eq!(cloud.storage.sessions, "postgres");
         assert_eq!(cloud.storage.memories, "postgres");
         assert_eq!(cloud.storage.vectors, "postgres");

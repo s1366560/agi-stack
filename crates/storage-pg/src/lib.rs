@@ -217,6 +217,16 @@ impl PgStore {
         Ok(())
     }
 
+    /// Lightweight connectivity probe (`SELECT 1`) executed on the dedicated
+    /// `lease_pool` so `/ready` probes remain immune to general query pool saturation.
+    pub async fn check_lease_health(&self) -> CoreResult<()> {
+        let _: i32 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(&self.lease_pool)
+            .await
+            .map_err(|e| CoreError::Storage(format!("pg lease health check: {e}")))?;
+        Ok(())
+    }
+
     /// Strict schema-version check ensuring at least [`MIN_REQUIRED_MIGRATION_VERSION`] has been
     /// applied successfully in `_sqlx_migrations` when serving pods boot with
     /// `AGISTACK_SKIP_AUTO_MIGRATE=1`.

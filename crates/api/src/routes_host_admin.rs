@@ -64,6 +64,14 @@ pub fn host_admin_routes() -> Router<ApiState> {
         .route("/ui/client-slots/reply", post(reply_client_slots))
 }
 
+fn has_perm(state: &ApiState, principal: &PrincipalContext, perm: &str) -> bool {
+    state
+        .kernel
+        .permissions()
+        .check_principal_permission(principal, perm)
+        .is_ok()
+}
+
 pub(crate) fn require_perm(
     state: &ApiState,
     principal: &PrincipalContext,
@@ -74,6 +82,10 @@ pub(crate) fn require_perm(
         .permissions()
         .check_principal_permission(principal, perm)
         .map_err(|detail| {
+            state.metrics.record_auth_failure(
+                crate::metrics::AuthMethodLabel::from_auth_method(&principal.auth_method),
+                crate::metrics::AuthFailureReason::Forbidden,
+            );
             (
                 StatusCode::FORBIDDEN,
                 Json(json!({ "error": "forbidden", "permission": perm, "detail": detail })),
@@ -226,7 +238,14 @@ async fn create_user(
                     &idem,
                 )
                 .await
-                .map_err(crate::governance::denial_to_json_err)?
+                .map_err(|denial| {
+                    crate::governance::record_api_quota_denial(
+                        &state,
+                        crate::governance::ApiQuotaDimension::Members,
+                        &denial,
+                    );
+                    crate::governance::denial_to_json_err(denial)
+                })?
         } else {
             None
         };
@@ -369,7 +388,14 @@ async fn assign_membership(
                         &idem,
                     )
                     .await
-                    .map_err(crate::governance::denial_to_json_err)?
+                    .map_err(|denial| {
+                        crate::governance::record_api_quota_denial(
+                            &state,
+                            crate::governance::ApiQuotaDimension::Members,
+                            &denial,
+                        );
+                        crate::governance::denial_to_json_err(denial)
+                    })?
             } else {
                 None
             }
@@ -414,11 +440,15 @@ async fn list_permissions_catalog(
     State(state): State<ApiState>,
     Extension(principal): Extension<PrincipalContext>,
 ) -> Result<Json<Vec<PermissionCatalogDto>>, (StatusCode, Json<Value>)> {
-    let allowed = require_perm(&state, &principal, HOST_PERM_PERMISSIONS_MANAGE).is_ok()
-        || require_perm(&state, &principal, HOST_PERM_PLUGINS_INSPECT).is_ok()
-        || require_perm(&state, &principal, HOST_PERM_TENANTS_ADMIN).is_ok()
-        || require_perm(&state, &principal, HOST_PERM_USERS_MANAGE).is_ok();
+    let allowed = has_perm(&state, &principal, HOST_PERM_PERMISSIONS_MANAGE)
+        || has_perm(&state, &principal, HOST_PERM_PLUGINS_INSPECT)
+        || has_perm(&state, &principal, HOST_PERM_TENANTS_ADMIN)
+        || has_perm(&state, &principal, HOST_PERM_USERS_MANAGE);
     if !allowed {
+        state.metrics.record_auth_failure(
+            crate::metrics::AuthMethodLabel::from_auth_method(&principal.auth_method),
+            crate::metrics::AuthFailureReason::Forbidden,
+        );
         return Err((
             StatusCode::FORBIDDEN,
             Json(json!({

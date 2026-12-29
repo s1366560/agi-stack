@@ -259,6 +259,7 @@ async fn backup_lifecycle_parses_termination_summary_and_finalizer_cleans_remote
     let api = FakeK8sApiPort::new();
     let cfg = ControllerConfig {
         default_backup_tools_image: DEFAULT_BACKUP_TOOLS_IMAGE.to_string(),
+        ..ControllerConfig::default()
     };
     let now = t0();
     let clock = || now;

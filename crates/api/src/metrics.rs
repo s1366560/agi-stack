@@ -1,10 +1,10 @@
 //! Host readiness probe (`GET /ready`) and isolated Prometheus metrics endpoint
 //! (`GET /metrics` served strictly on `--metrics-bind`, never on the public router).
 
-use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agistack_plugins::BootstrapStatus;
 use axum::extract::State;
@@ -14,18 +14,55 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::json;
 
+use crate::metrics_render::{render_host_prometheus, DurationHistogram};
 use crate::state::ApiState;
+
+pub use crate::metrics_render::{
+    AuthFailureReason, AuthMethodLabel, GovernanceDenialReason, HttpMethodLabel, HttpStatusClass,
+    PgPoolStats, QuotaDimensionLabel, SandboxOpLabel, SandboxProviderLabel, SandboxResultLabel,
+};
 
 const READINESS_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
-/// Process-local telemetry counters and RAII connection gauges.
-#[derive(Debug)]
+pub type PgPoolStatsProvider = Arc<dyn Fn() -> PgPoolStats + Send + Sync>;
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+/// Process-local telemetry counters, histograms, cached readiness, and RAII connection gauges.
 pub struct HostMetrics {
     started_at: Instant,
     active_ws_connections: AtomicU64,
     active_sse_connections: AtomicU64,
     http_requests_total: AtomicU64,
+    http_requests_by_class: [AtomicU64; 24],
+    http_request_duration: DurationHistogram,
+    governance_denials: [AtomicU64; 5],
+    quota_denials: [AtomicU64; 11],
+    auth_failures: [AtomicU64; 36],
+    sandbox_operations: [AtomicU64; 90],
+    plugin_sync_degraded: AtomicBool,
+    cached_ready: AtomicBool,
+    cached_ready_updated_ms: AtomicI64,
+    pg_pool_stats_provider: RwLock<Option<PgPoolStatsProvider>>,
+}
+
+impl fmt::Debug for HostMetrics {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostMetrics")
+            .field("active_ws_connections", &self.active_ws_connections())
+            .field("active_sse_connections", &self.active_sse_connections())
+            .field("http_requests_total", &self.http_requests_total())
+            .field("cached_ready", &self.cached_ready())
+            .field("cached_ready_updated_ms", &self.cached_ready_updated_ms())
+            .field("plugin_sync_degraded", &self.is_plugin_sync_degraded())
+            .finish()
+    }
 }
 
 impl Default for HostMetrics {
@@ -41,6 +78,16 @@ impl HostMetrics {
             active_ws_connections: AtomicU64::new(0),
             active_sse_connections: AtomicU64::new(0),
             http_requests_total: AtomicU64::new(0),
+            http_requests_by_class: std::array::from_fn(|_| AtomicU64::new(0)),
+            http_request_duration: DurationHistogram::new(),
+            governance_denials: std::array::from_fn(|_| AtomicU64::new(0)),
+            quota_denials: std::array::from_fn(|_| AtomicU64::new(0)),
+            auth_failures: std::array::from_fn(|_| AtomicU64::new(0)),
+            sandbox_operations: std::array::from_fn(|_| AtomicU64::new(0)),
+            plugin_sync_degraded: AtomicBool::new(false),
+            cached_ready: AtomicBool::new(true),
+            cached_ready_updated_ms: AtomicI64::new(0),
+            pg_pool_stats_provider: RwLock::new(None),
         }
     }
 
@@ -60,6 +107,114 @@ impl HostMetrics {
 
     pub fn record_http_request(&self) {
         self.http_requests_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_http_response(
+        &self,
+        method: &axum::http::Method,
+        status: u16,
+        duration: Duration,
+    ) {
+        let m = HttpMethodLabel::from_method(method) as usize;
+        let c = HttpStatusClass::from_status(status) as usize;
+        self.http_requests_by_class[m * 4 + c].fetch_add(1, Ordering::Relaxed);
+        self.http_request_duration.observe(duration);
+    }
+
+    pub(crate) fn http_class_count(&self, method: HttpMethodLabel, class: HttpStatusClass) -> u64 {
+        self.http_requests_by_class[(method as usize) * 4 + (class as usize)]
+            .load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn http_duration_snapshot(&self) -> ([u64; 12], u64, f64) {
+        self.http_request_duration.snapshot()
+    }
+
+    pub fn set_pg_pool_stats_provider(&self, provider: PgPoolStatsProvider) {
+        if let Ok(mut guard) = self.pg_pool_stats_provider.write() {
+            *guard = Some(provider);
+        }
+    }
+
+    pub fn pg_pool_stats(&self) -> Option<PgPoolStats> {
+        let provider = self
+            .pg_pool_stats_provider
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone());
+        provider.map(|f| f())
+    }
+
+    pub fn record_governance_denial(&self, reason: GovernanceDenialReason) {
+        self.governance_denials[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn governance_denials(&self, reason: GovernanceDenialReason) -> u64 {
+        self.governance_denials[reason as usize].load(Ordering::Relaxed)
+    }
+
+    pub fn record_quota_denial(&self, dimension: QuotaDimensionLabel) {
+        self.quota_denials[dimension as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_quota_denial_str(&self, dimension: &str) {
+        self.record_quota_denial(QuotaDimensionLabel::from_str_lossy(dimension));
+    }
+
+    pub(crate) fn quota_denials(&self, dimension: QuotaDimensionLabel) -> u64 {
+        self.quota_denials[dimension as usize].load(Ordering::Relaxed)
+    }
+
+    pub fn record_auth_failure(&self, method: AuthMethodLabel, reason: AuthFailureReason) {
+        self.auth_failures[(method as usize) * 6 + (reason as usize)]
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn auth_failures(&self, method: AuthMethodLabel, reason: AuthFailureReason) -> u64 {
+        self.auth_failures[(method as usize) * 6 + (reason as usize)].load(Ordering::Relaxed)
+    }
+
+    pub fn record_sandbox_operation(
+        &self,
+        provider_id: &str,
+        op: SandboxOpLabel,
+        result: SandboxResultLabel,
+    ) {
+        let p = SandboxProviderLabel::from_provider_id(provider_id) as usize;
+        let idx = (p * 6 + (op as usize)) * 3 + (result as usize);
+        self.sandbox_operations[idx].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn sandbox_operations(
+        &self,
+        provider: SandboxProviderLabel,
+        op: SandboxOpLabel,
+        result: SandboxResultLabel,
+    ) -> u64 {
+        let idx = ((provider as usize) * 6 + (op as usize)) * 3 + (result as usize);
+        self.sandbox_operations[idx].load(Ordering::Relaxed)
+    }
+
+    pub fn set_plugin_sync_degraded(&self, degraded: bool) {
+        self.plugin_sync_degraded.store(degraded, Ordering::Release);
+    }
+
+    pub fn is_plugin_sync_degraded(&self) -> bool {
+        self.plugin_sync_degraded.load(Ordering::Acquire)
+    }
+
+    pub fn update_cached_ready(&self, ready: bool) {
+        self.cached_ready.store(ready, Ordering::Release);
+        self.cached_ready_updated_ms
+            .store(now_epoch_ms(), Ordering::Release);
+    }
+
+    pub fn cached_ready(&self) -> bool {
+        self.cached_ready.load(Ordering::Acquire)
+    }
+
+    pub fn cached_ready_updated_ms(&self) -> i64 {
+        self.cached_ready_updated_ms.load(Ordering::Acquire)
     }
 
     pub fn active_ws_connections(&self) -> u64 {
@@ -125,6 +280,7 @@ pub(crate) async fn evaluate_readiness(state: &ApiState) -> ReadinessReport {
     };
 
     if draining {
+        state.metrics.update_cached_ready(false);
         let database = if state.readiness_check.is_some() {
             "draining"
         } else {
@@ -145,13 +301,45 @@ pub(crate) async fn evaluate_readiness(state: &ApiState) -> ReadinessReport {
             Ok(Err(_)) | Err(_) => ("unavailable", false),
         },
     };
+    let ready = db_ok && plugins_ok;
+    state.metrics.update_cached_ready(db_ok);
 
     ReadinessReport {
-        ready: db_ok && plugins_ok,
+        ready,
         draining: false,
         database,
         plugins,
     }
+}
+
+/// Spawn a lightweight periodic background refresher updating [`HostMetrics::cached_ready`]
+/// so `GET /metrics` always serves fresh readiness in O(1) without executing per-scrape DB queries.
+pub fn spawn_readiness_refresher(
+    state: ApiState,
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut shutdown = state.shutdown.subscribe();
+        let period = interval.max(Duration::from_secs(1));
+        let mut ticker = tokio::time::interval(period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let _ = evaluate_readiness(&state).await;
+                }
+            }
+        }
+    })
 }
 
 /// Kubernetes-compatible readiness probe mounted at `GET /ready`.
@@ -186,64 +374,7 @@ pub fn build_metrics_router(state: ApiState) -> Router {
 }
 
 async fn metrics_handler(State(state): State<ApiState>) -> Response {
-    let readiness = evaluate_readiness(&state).await;
-    let ready_val = u8::from(readiness.ready);
-    let active_ws = state.metrics.active_ws_connections();
-    let active_sse = state.metrics.active_sse_connections();
-    let http_total = state.metrics.http_requests_total();
-    let active_plugins = state.kernel.active_manifests().len();
-    let uptime_secs = state.metrics.uptime_seconds();
-
-    let mut body = String::with_capacity(768);
-    let _ = writeln!(
-        body,
-        "# HELP agistack_up Whether the agistack-host process is alive."
-    );
-    let _ = writeln!(body, "# TYPE agistack_up gauge");
-    let _ = writeln!(body, "agistack_up 1");
-
-    let _ = writeln!(
-        body,
-        "# HELP agistack_ready Whether the agistack-host instance is ready to serve traffic."
-    );
-    let _ = writeln!(body, "# TYPE agistack_ready gauge");
-    let _ = writeln!(body, "agistack_ready {ready_val}");
-
-    let _ = writeln!(
-        body,
-        "# HELP agistack_active_ws_connections Number of active WebSocket connections."
-    );
-    let _ = writeln!(body, "# TYPE agistack_active_ws_connections gauge");
-    let _ = writeln!(body, "agistack_active_ws_connections {active_ws}");
-
-    let _ = writeln!(
-        body,
-        "# HELP agistack_active_sse_connections Number of active SSE streams."
-    );
-    let _ = writeln!(body, "# TYPE agistack_active_sse_connections gauge");
-    let _ = writeln!(body, "agistack_active_sse_connections {active_sse}");
-
-    let _ = writeln!(
-        body,
-        "# HELP agistack_http_requests_total Total HTTP requests handled by the main router."
-    );
-    let _ = writeln!(body, "# TYPE agistack_http_requests_total counter");
-    let _ = writeln!(body, "agistack_http_requests_total {http_total}");
-
-    let _ = writeln!(
-        body,
-        "# HELP agistack_active_plugins Number of currently active plugins."
-    );
-    let _ = writeln!(body, "# TYPE agistack_active_plugins gauge");
-    let _ = writeln!(body, "agistack_active_plugins {active_plugins}");
-
-    let _ = writeln!(
-        body,
-        "# HELP agistack_uptime_seconds Process uptime in seconds."
-    );
-    let _ = writeln!(body, "# TYPE agistack_uptime_seconds gauge");
-    let _ = writeln!(body, "agistack_uptime_seconds {uptime_secs}");
-
+    let body = render_host_prometheus(&state);
     (
         StatusCode::OK,
         [

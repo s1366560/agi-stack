@@ -337,7 +337,11 @@ async fn trace_layer(
         .insert(crate::platform_audit::RequestTraceId(trace_id.clone()));
 
     let mut response = crate::recovery::annotate(next.run(request).await, &trace_id).await;
-    let latency_ms = started.elapsed().as_millis() as u64;
+    let elapsed = started.elapsed();
+    let latency_ms = elapsed.as_millis() as u64;
+    state
+        .metrics
+        .record_http_response(&method, response.status().as_u16(), elapsed);
     tracing::debug!(
         target: "agistack.http.trace",
         trace_id = %trace_id,
@@ -377,6 +381,8 @@ async fn auth_guard(
     let Some(mut resolved) =
         state.resolve_principal_with_session(auth_hdr, ipc_hdr, api_key_hdr, &path)
     else {
+        let (method, reason) = state.classify_auth_failure(auth_hdr, ipc_hdr, api_key_hdr, None);
+        state.metrics.record_auth_failure(method, reason);
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "missing or invalid credentials" })),

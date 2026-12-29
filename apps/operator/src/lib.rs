@@ -5,4 +5,5 @@ pub mod builders;
 pub mod controllers;
 pub mod crd;
 pub mod metrics;
+mod metrics_domain;
 pub mod runtime;

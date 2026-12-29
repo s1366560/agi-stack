@@ -239,88 +239,84 @@ fn controller_error_policy_for<K: Resource>(
     Action::requeue(ctx.backoff.next_backoff(kind, &ns, &name, err))
 }
 
+async fn run_reconcile_entry<K, F>(
+    kind: ControllerKind,
+    obj: &K,
+    ctx: &ReconcileContext,
+    fut: F,
+) -> Result<Action, ControllerError>
+where
+    K: Resource,
+    F: Future<Output = Result<ReconcileDecision, ControllerError>>,
+{
+    ctx.metrics.record_reconcile(kind);
+    let started = std::time::Instant::now();
+    let ns = obj.namespace().unwrap_or_else(|| "default".to_string());
+    let name = obj.name_any();
+    let res = fut.await;
+    ctx.metrics
+        .record_reconcile_duration(kind, started.elapsed());
+    match res {
+        Ok(decision) => {
+            ctx.backoff.record_success(kind, &ns, &name);
+            Ok(decision_to_action(decision))
+        }
+        Err(err) => {
+            ctx.metrics.record_error(kind);
+            Err(err)
+        }
+    }
+}
+
 async fn reconcile_cluster_entry(
     obj: Arc<AgiStackCluster>,
     ctx: Arc<ReconcileContext>,
 ) -> Result<Action, ControllerError> {
-    ctx.metrics.record_reconcile(ControllerKind::Cluster);
-    let ns = obj.namespace().unwrap_or_else(|| "default".to_string());
-    let name = obj.name_any();
-    match reconcile_cluster(obj.as_ref(), ctx.api.as_ref(), &ctx.config, &Utc::now).await {
-        Ok(decision) => {
-            ctx.backoff
-                .record_success(ControllerKind::Cluster, &ns, &name);
-            Ok(decision_to_action(decision))
-        }
-        Err(err) => {
-            ctx.metrics.record_error(ControllerKind::Cluster);
-            Err(err)
-        }
-    }
+    let fut = reconcile_cluster(obj.as_ref(), ctx.api.as_ref(), &ctx.config, &Utc::now);
+    run_reconcile_entry(ControllerKind::Cluster, obj.as_ref(), &ctx, fut).await
 }
 
 async fn reconcile_backup_entry(
     obj: Arc<AgiStackBackup>,
     ctx: Arc<ReconcileContext>,
 ) -> Result<Action, ControllerError> {
-    ctx.metrics.record_reconcile(ControllerKind::Backup);
-    let ns = obj.namespace().unwrap_or_else(|| "default".to_string());
-    let name = obj.name_any();
-    match reconcile_backup(obj.as_ref(), ctx.api.as_ref(), &ctx.config, &Utc::now).await {
-        Ok(decision) => {
-            ctx.backoff
-                .record_success(ControllerKind::Backup, &ns, &name);
-            Ok(decision_to_action(decision))
-        }
-        Err(err) => {
-            ctx.metrics.record_error(ControllerKind::Backup);
-            Err(err)
-        }
-    }
+    let fut = reconcile_backup(obj.as_ref(), ctx.api.as_ref(), &ctx.config, &Utc::now);
+    run_reconcile_entry(ControllerKind::Backup, obj.as_ref(), &ctx, fut).await
 }
 
 async fn reconcile_restore_entry(
     obj: Arc<AgiStackRestore>,
     ctx: Arc<ReconcileContext>,
 ) -> Result<Action, ControllerError> {
-    ctx.metrics.record_reconcile(ControllerKind::Restore);
-    let ns = obj.namespace().unwrap_or_else(|| "default".to_string());
-    let name = obj.name_any();
-    match reconcile_restore(obj.as_ref(), ctx.api.as_ref(), &ctx.config, &Utc::now).await {
-        Ok(decision) => {
-            ctx.backoff
-                .record_success(ControllerKind::Restore, &ns, &name);
-            Ok(decision_to_action(decision))
-        }
-        Err(err) => {
-            ctx.metrics.record_error(ControllerKind::Restore);
-            Err(err)
-        }
-    }
+    let fut = reconcile_restore(obj.as_ref(), ctx.api.as_ref(), &ctx.config, &Utc::now);
+    run_reconcile_entry(ControllerKind::Restore, obj.as_ref(), &ctx, fut).await
 }
 
 fn log_controller_result<K>(
-    controller: &'static str,
+    kind: ControllerKind,
+    metrics: &OperatorMetrics,
     result: Result<(ObjectRef<K>, Action), KubeControllerError<ControllerError, watcher::Error>>,
 ) where
     K: Resource,
     K::DynamicType: Debug,
 {
+    let controller = kind.as_str();
     match result {
         Ok((obj_ref, action)) => {
-            tracing::debug!(
-                controller,
-                object = %obj_ref,
-                ?action,
-                "reconciled object"
-            );
+            metrics.record_watch_ok(kind);
+            tracing::debug!(controller, object = %obj_ref, ?action, "reconciled object");
         }
         Err(err) => {
-            tracing::warn!(
-                controller,
-                error = %err,
-                "controller reconcile error"
-            );
+            match &err {
+                KubeControllerError::QueueError(_) | KubeControllerError::RunnerError(_) => {
+                    metrics.record_watch_error(kind);
+                }
+                KubeControllerError::ReconcilerFailed(..)
+                | KubeControllerError::ObjectNotFound(_) => {
+                    metrics.record_watch_ok(kind);
+                }
+            }
+            tracing::warn!(controller, error = %err, "controller reconcile error");
         }
     }
 }
@@ -408,6 +404,7 @@ async fn run_controllers(
     let owned_cfg = owned_watcher_config();
 
     let cluster_cancel = controller_cancel.clone();
+    let cluster_metrics = Arc::clone(&ctx.metrics);
     let cluster_loop = Controller::new(
         scoped_api::<AgiStackCluster>(client.clone(), watch_namespace),
         watcher::Config::default(),
@@ -453,11 +450,13 @@ async fn run_controllers(
         |obj, err, ctx| controller_error_policy_for(ControllerKind::Cluster, obj, err, ctx),
         Arc::clone(&ctx),
     )
-    .for_each(|res| async move {
-        log_controller_result("cluster", res);
+    .for_each(move |res| {
+        let m = Arc::clone(&cluster_metrics);
+        async move { log_controller_result(ControllerKind::Cluster, &m, res) }
     });
 
     let backup_cancel = controller_cancel.clone();
+    let backup_metrics = Arc::clone(&ctx.metrics);
     let backup_loop = Controller::new(
         scoped_api::<AgiStackBackup>(client.clone(), watch_namespace),
         watcher::Config::default(),
@@ -475,11 +474,13 @@ async fn run_controllers(
         |obj, err, ctx| controller_error_policy_for(ControllerKind::Backup, obj, err, ctx),
         Arc::clone(&ctx),
     )
-    .for_each(|res| async move {
-        log_controller_result("backup", res);
+    .for_each(move |res| {
+        let m = Arc::clone(&backup_metrics);
+        async move { log_controller_result(ControllerKind::Backup, &m, res) }
     });
 
     let restore_cancel = controller_cancel;
+    let restore_metrics = Arc::clone(&ctx.metrics);
     let restore_loop = Controller::new(
         scoped_api::<AgiStackRestore>(client.clone(), watch_namespace),
         watcher::Config::default(),
@@ -494,8 +495,9 @@ async fn run_controllers(
         |obj, err, ctx| controller_error_policy_for(ControllerKind::Restore, obj, err, ctx),
         ctx,
     )
-    .for_each(|res| async move {
-        log_controller_result("restore", res);
+    .for_each(move |res| {
+        let m = Arc::clone(&restore_metrics);
+        async move { log_controller_result(ControllerKind::Restore, &m, res) }
     });
 
     tokio::join!(cluster_loop, backup_loop, restore_loop);
@@ -708,6 +710,7 @@ async fn run_operator_inner(
         api: Arc::new(KubeApiPort::new(client.clone())),
         config: ControllerConfig {
             default_backup_tools_image: config.default_backup_tools_image.clone(),
+            metrics: Some(Arc::clone(&metrics)),
         },
         metrics: Arc::clone(&metrics),
         backoff: Arc::new(ObjectBackoffTracker::new()),

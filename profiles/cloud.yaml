@@ -13,7 +13,7 @@ host:
   bind: "0.0.0.0:8000"
   cors_origins: []
   telemetry:
-    otel_enabled: true
+    otel_enabled: false
     redact_secrets: true
 
 storage:

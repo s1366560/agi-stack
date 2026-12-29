@@ -262,11 +262,24 @@ pub(crate) async fn protect_legacy_plans(
 
 /// Finalize the active [`StorageBundle`] from pre-validated/pre-connected Cloud handles
 /// (or local SQLite for Desktop / Headless / ACP profiles).
+#[cfg(test)]
 pub fn open_storage(
     cli: &HostCli,
     preconnected: Option<PreconnectedCloudStorage>,
     sqlite: &SqliteStore,
     shared_vault: bool,
+) -> Result<StorageBundle, Box<dyn std::error::Error>> {
+    open_storage_with_metrics(cli, preconnected, sqlite, shared_vault, None)
+}
+
+/// Finalize the active [`StorageBundle`] and optionally wire shared [`HostMetrics`]
+/// into sandbox quota adapters.
+pub fn open_storage_with_metrics(
+    cli: &HostCli,
+    preconnected: Option<PreconnectedCloudStorage>,
+    sqlite: &SqliteStore,
+    shared_vault: bool,
+    metrics: Option<Arc<agistack_api::metrics::HostMetrics>>,
 ) -> Result<StorageBundle, Box<dyn std::error::Error>> {
     let Some(cloud) = preconnected else {
         return Ok(sqlite_storage_bundle(sqlite, Arc::new(sqlite.graph())));
@@ -304,6 +317,7 @@ pub fn open_storage(
             let reservation_ledger =
                 Arc::new(PgSpillReservationAdapter::new(pg.spill_reservations()));
             let spill_quota = Arc::new(crate::storage_adapters::PgSpillQuotaAdapter::new(&pg));
+            let s3_for_readiness = s3_obj.clone();
             let s3_attachment_blobs = agistack_storage_s3::S3AttachmentBlobStore::new(
                 Arc::new(s3_obj.clone()),
                 s3_key_prefix.as_deref(),
@@ -348,8 +362,18 @@ pub fn open_storage(
                 Arc::new(crate::cloud_bootstrap::PgDeviceTunnelRelayAdapter::new(
                     pg.tunnel_broker(replica_id.clone()),
                 ));
-            let pg_sandbox_quota = crate::sandbox_quota_wiring::PgSandboxQuotaAdapter::from_pg(&pg);
-            let pg_readiness = Arc::new(crate::cloud_bootstrap::PgReadinessCheck::new(pg.clone()));
+            let pg_sandbox_quota =
+                crate::sandbox_quota_wiring::PgSandboxQuotaAdapter::from_pg_with_metrics(
+                    &pg, metrics,
+                );
+            let s3_probe = crate::cloud_bootstrap::CachedS3ReadinessProbe::for_s3(
+                s3_for_readiness,
+                crate::cloud_bootstrap::resolve_s3_readiness_ttl(),
+            );
+            let cloud_readiness = Arc::new(crate::cloud_bootstrap::CloudReadinessCheck::new(
+                pg.clone(),
+                Some(s3_probe),
+            ));
             let pg_multi_mem = Arc::new(pg.multi_tenant_memories());
             let memory_resolver: Arc<dyn TenantMemoryResolver> =
                 Arc::new(PgTenantMemoryResolver::new(pg));
@@ -383,7 +407,7 @@ pub fn open_storage(
                 ui_lease_backend: Some(pg_ui_leases),
                 tunnel_relay: Some(pg_tunnel_relay),
                 sandbox_quota: Some(pg_sandbox_quota),
-                readiness_check: Some(pg_readiness),
+                readiness_check: Some(cloud_readiness),
             })
         }
     }
