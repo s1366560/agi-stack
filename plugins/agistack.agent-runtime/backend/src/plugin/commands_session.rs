@@ -14,6 +14,9 @@ use super::super::auth::{
 };
 use super::super::{events, AgentRuntimePlugin};
 
+#[path = "commands_session_wait.rs"]
+mod wait;
+
 impl AgentRuntimePlugin {
     pub(super) fn register_telemetry_and_session_commands(
         &self,
@@ -68,23 +71,44 @@ impl AgentRuntimePlugin {
                             .get("wire_dtos")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
-                        let events = if let Some(after) = after_seq {
-                            match after.checked_add(1) {
-                                Some(start) => rt
-                                    .load_events_range(sid, start, None)
+                        let wait = private.then(|| wait::wait_budget(&env.payload)).flatten();
+                        // Subscribe before reading so no append is missed.
+                        let mut activity = wait.map(|_| wait::Activity {
+                            events: rt.subscribe(),
+                            waiters: rt.approvals().subscribe_waiter_events(),
+                        });
+                        let deadline = wait.map(|d| tokio::time::Instant::now() + d);
+                        let read = || async {
+                            if let Some(after) = after_seq {
+                                match after.checked_add(1) {
+                                    Some(start) => rt
+                                        .load_events_range(sid, start, None)
+                                        .await
+                                        .map_err(|e| RuntimeError::Other(e.to_string())),
+                                    None => Ok(Vec::new()),
+                                }
+                            } else {
+                                Ok(rt
+                                    .load_session(sid)
                                     .await
-                                    .map_err(|e| RuntimeError::Other(e.to_string()))?,
-                                None => Vec::new(),
+                                    .map_err(|e| RuntimeError::Other(e.to_string()))?
+                                    .events()
+                                    .to_vec())
                             }
-                        } else {
-                            rt.load_session(sid)
-                                .await
-                                .map_err(|e| RuntimeError::Other(e.to_string()))?
-                                .events()
-                                .to_vec()
                         };
+                        let mut events = read().await?;
                         if private {
-                            let pending = rt.list_pending_approvals_durable(sid).await;
+                            let mut pending = rt.list_pending_approvals_durable(sid).await;
+                            if let (Some(act), Some(deadline)) = (activity.as_mut(), deadline) {
+                                while wait::is_idle(&events, &pending)
+                                    && act.wait(sid, deadline).await
+                                {
+                                    events = read().await?;
+                                    pending = rt.list_pending_approvals_durable(sid).await;
+                                }
+                                return Ok(json!({"session_id":sid, "events":events,
+                                    "pending_approvals":pending, "waited":true}));
+                            }
                             return Ok(
                                 json!({"session_id":sid, "events":events, "pending_approvals":pending}),
                             );
