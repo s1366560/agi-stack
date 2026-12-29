@@ -306,11 +306,22 @@ async fn pre_journal_workflow_and_orchestration_contracts_do_not_gain_new_grants
         agistack_orchestration_plugin::manifest(),
     ] {
         if manifest.id == "agistack.orchestration" {
+            let mut pre_title = manifest.clone();
+            pre_title.version = "0.3.8".into();
+            pre_title
+                .permissions
+                .optional
+                .retain(|c| c != "event:request:agent.command.suggest_schedule_title");
+            kernel.preflight_guest_service(&pre_title).unwrap();
+            pre_title
+                .permissions
+                .required
+                .retain(|cap| cap != "storage:journal:self");
+            assert!(kernel.preflight_guest_service(&pre_title).is_err());
             manifest
                 .permissions
                 .optional
                 .retain(|c| c != "event:request:agent.command.suggest_schedule_title");
-            kernel.preflight_guest_service(&manifest).unwrap();
         }
         // Removing a capability is compatible only with the exact old contract.
         manifest
