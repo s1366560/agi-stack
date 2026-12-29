@@ -61,6 +61,54 @@ test('portable builds need only the plan and host while native packs require suc
   }
 });
 
+test('CI bounds portable runner demand alongside signed tests without blocking on them', () => {
+  const pack = workflow('plugin-pack');
+  assert.match(pack, /max_parallel:\s+type: number\s+default: 4/);
+  assert.match(pack, /max-parallel: \$\{\{ inputs\.max_parallel \}\}/);
+  const ci = workflow('ci');
+  const portable = job(ci, 'plugin-portable');
+  assert.match(portable, /max_parallel: \$\{\{ needs\.plan\.outputs\.run_plugin_host == 'true' && 2 \|\| 4 \}\}/);
+  assert.doesNotMatch(job(ci, 'plugin-native'), /max_parallel/);
+  assert.doesNotMatch(workflow('plugin-build'), /max_parallel/);
+});
+
+test('all signed suites restore staged upgrades and bound workers without sharing signing state', () => {
+  const ci = workflow('ci');
+  const catalog = job(ci, 'signed-catalog');
+  assert.match(catalog, /steps: &signed-steps/);
+  for (const name of ['signed-sessions', 'signed-automation', 'tools-e2e']) {
+    assert.match(job(ci, name), /steps: \*signed-steps/);
+  }
+  assert.match(catalog, /if: vars\.CI_SHARE_PLUGIN_HOST != 'false'\s+id: staged-cargo-cache/);
+  assert.match(catalog, /shared-key: signed-guests-staged[\s\S]+save-if: \$\{\{ github\.ref == 'refs\/heads\/main' && env\.SUITE == 'sessions' \}\}/);
+  assert.match(catalog, /AGISTACK_E2E_UNSIGNED_CACHE=\$\(mktemp -d/);
+  assert.match(catalog, /if \(\( \$\(nproc\) >= 4 \)\); then\s+export SIGNED_TEST_WORKERS=3/);
+  const makefile = readFileSync(new URL('../Makefile', import.meta.url), 'utf8');
+  assert.match(makefile, /^SIGNED_TEST_WORKERS \?= 2$/m);
+  for (const suite of ['catalog', 'sessions', 'automation', 'tools-e2e']) {
+    assert.ok(makefile.includes('test-plugin-' + suite + ': plugin-test-host\n\tnode --test --test-concurrency=$(SIGNED_TEST_WORKERS) '));
+  }
+});
+
+test('lightweight aggregation jobs still fail closed on every upstream result', () => {
+  const ci = workflow('ci');
+  for (const [name, checks] of [
+    ['rust-check', ['rust', 'rust-lint-wasm', 'bench']],
+    ['tools-check', ['tools-rust', 'tools-e2e']],
+  ]) {
+    const gate = job(ci, name);
+    assert.ok(gate.includes('needs: [plan, ' + checks.join(', ') + ']'));
+    assert.match(gate, /if: always\(\)\s+runs-on: ubuntu-slim/);
+    assert.ok(gate.includes('test "${{ needs.plan.result }}" = success'));
+    for (const check of checks) {
+      const flag = 'needs.plan.outputs.run_' + check.replaceAll('-', '_');
+      for (const [expected, status] of [['true', 'success'], ['false', 'skipped']]) {
+        assert.ok(gate.includes(flag + ' }}" = "' + expected + '" ]; then\n            test "${{ needs.' + check + '.result }}" = ' + status));
+      }
+    }
+  }
+});
+
 test('one environment per batch, with distinct unsigned uploads even after a sibling failed', () => {
   const build = workflow('plugin-build');
   const pack = workflow('plugin-pack');

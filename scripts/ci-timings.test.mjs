@@ -118,6 +118,27 @@ test('reports start delay and cache matches without downloading logs', () => {
   ]);
 });
 
+test('measures each job queue from its own creation and omits unreliable or rerun delays', () => {
+  const output = report({}, path => {
+    if (path.includes('ci.yml')) return runs([{ ...run(1), created_at: time(0) }]);
+    if (path.includes('head_sha=1')) return runs([{ ...run(2, '1'), run_attempt: 2 }]);
+    if (path.includes('/1/attempts/1/jobs')) return jobs(
+      { ...job(1, 2), created_at: time(1) },
+      { ...job(5, 6), created_at: time(2) },
+      job(5, 6),
+      { ...job(5, 6), created_at: 'invalid' },
+      { ...job(5, 6), created_at: time(7) },
+    );
+    if (path.includes('/2/attempts/2/jobs')) return jobs({ ...job(7, 8), created_at: time(3) });
+    assert.fail(path);
+  });
+  const [sample] = output.samples;
+  assert.deepEqual(sample.jobs.map(j => j.queueSeconds), [0, 180, null, null, null, null]);
+  assert.equal(sample.ciStartDelaySeconds, 60);
+  assert.equal(sample.wallSeconds, 420);
+  assert.equal(sample.runnerMinutes, 6);
+});
+
 test('reports Rust step times when present without attributing skipped stages to scoped runs', () => {
   const output = report({}, path => {
     if (path.includes('ci.yml')) return runs([run(2), run(1)]);

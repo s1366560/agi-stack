@@ -312,9 +312,10 @@ jobs:
     name: Rust Workspace, Wasm32 & Benchmarks
     needs: [plan, rust, rust-lint-wasm, bench]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
       - name: Verify Rust and benchmark gate
+        shell: bash
         run: |
           set -euo pipefail
           test "${{ needs.plan.result }}" = success
@@ -417,6 +418,9 @@ jobs:
     with:
       batches: ${{ needs.plan.outputs.portable_batches }}
       native: false
+      # run_plugin_host means at least one signed suite was selected, even
+      # when host sharing is off. Leave room for those longer-running jobs.
+      max_parallel: ${{ needs.plan.outputs.run_plugin_host == 'true' && 2 || 4 }}
 
   plugin-native:
     needs: [plan, plugin-host, plugin-cli, plugin-programs]
@@ -455,10 +459,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && env.SUITE == 'catalog' }}
       - *cache-hit
       - uses: Swatinem/rust-cache@v2
-        if: vars.CI_SHARE_PLUGIN_HOST != 'false' && env.SUITE != 'catalog'
+        if: vars.CI_SHARE_PLUGIN_HOST != 'false'
         id: staged-cargo-cache
         with:
-          # Upgrade fixtures compile outside the workspace with Cargo's default release profile.
+          # Every suite builds staged upgrades, including Catalog's OpenSky companion.
           shared-key: signed-guests-staged
           workspaces: '. -> target/plugin-wasm-staged'
           save-if: ${{ github.ref == 'refs/heads/main' && env.SUITE == 'sessions' }}
@@ -501,6 +505,10 @@ jobs:
         run: |
           AGISTACK_E2E_UNSIGNED_CACHE=$(mktemp -d "$RUNNER_TEMP/unsigned.XXXXXXXX")
           export AGISTACK_E2E_UNSIGNED_CACHE
+          # Leave CPU capacity for the Host, its workers and guest builds.
+          if (( $(nproc) >= 4 )); then
+            export SIGNED_TEST_WORKERS=3
+          fi
           if [[ "${{ needs.plugin-host.result }}" == success ]]; then
             make -o plugin-test-host "test-plugin-$SUITE"
           else
@@ -538,9 +546,10 @@ jobs:
     name: Signed packages and isolated runtime profiles (tools)
     needs: [plan, tools-rust, tools-e2e]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
       - name: Verify tools native and E2E gate
+        shell: bash
         run: |
           set -euo pipefail
           test "${{ needs.plan.result }}" = success

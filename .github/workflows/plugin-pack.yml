@@ -7,6 +7,9 @@ on:
         description: Nonempty JSON array of numbered batches from the plugin plan
         type: string
         required: true
+      max_parallel:
+        type: number
+        default: 4
       native:
         description: Each plugin in this matrix requires six native variants
         type: boolean
@@ -25,7 +28,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: ${{ inputs.max_parallel }}
       matrix:
         include: ${{ fromJSON(inputs.batches) }}
     env:
