@@ -47,11 +47,22 @@ const DEFAULT_AUDIO_FRAME_MS: u16 = 20;
 type AudioFrameTx = mpsc::Sender<(u64, DesktopAudioFrame)>;
 type AudioDispatchTarget = (String, String, AudioFrameTx);
 
-struct ActiveAudioEntry {
+pub(super) struct ActiveAudioEntry {
     scope: DesktopLeaseScope,
     desktop_epoch: u64,
     tx: AudioFrameTx,
     handle: Option<Box<dyn NativeMicHandle>>,
+}
+
+impl ActiveAudioEntry {
+    // Detach from the hub first, then stop outside its mutex. Dropping the
+    // final sender earlier would let callers observe EOF while capture is live.
+    pub(super) fn stop(self) {
+        if let Some(handle) = self.handle {
+            handle.stop();
+        }
+        drop(self.tx);
+    }
 }
 
 /// Host-owned native audio router delivering bounded PCM16 mic frames to active
@@ -80,16 +91,7 @@ impl Drop for AudioStreamHub {
         {
             handle.abort();
         }
-        let handles: Vec<Box<dyn NativeMicHandle>> = {
-            let mut guard = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .drain()
-                .filter_map(|(_, entry)| entry.handle)
-                .collect()
-        };
-        for handle in handles {
-            handle.stop();
-        }
+        self.stop_matching_mics(|_| true);
         if let Some(speaker) = self
             .speaker
             .lock()
@@ -190,25 +192,18 @@ impl AudioStreamHub {
 
     /// Atomically checks single-owner lease exclusivity, removes any prior stream(s)
     /// owned by the *same* `(plugin_id, generation)`, and registers the new stream.
-    /// Returns any replaced native mic handles so callers stop them outside locks.
-    pub(crate) fn register_exclusive(
+    /// Returns replaced streams so callers stop them outside locks.
+    pub(super) fn register_exclusive(
         &self,
         session_id: String,
         scope: DesktopLeaseScope,
         tx: AudioFrameTx,
-    ) -> Result<Vec<Box<dyn NativeMicHandle>>, String> {
+    ) -> Result<Vec<ActiveAudioEntry>, String> {
         let mut guard = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stale_handles = Vec::new();
-        guard.retain(|_, entry| {
-            if entry.tx.is_closed() {
-                if let Some(h) = entry.handle.take() {
-                    stale_handles.push(h);
-                }
-                false
-            } else {
-                true
-            }
-        });
+        let mut stale: Vec<_> = guard
+            .extract_if(|_, entry| entry.tx.is_closed())
+            .map(|(_, entry)| entry)
+            .collect();
         for entry in guard.values() {
             if entry.scope.plugin_id != scope.plugin_id
                 || entry.scope.generation != scope.generation
@@ -218,17 +213,13 @@ impl AudioStreamHub {
                     entry.scope.plugin_id, entry.scope.generation
                 );
                 drop(guard);
-                for h in stale_handles {
-                    h.stop();
+                for stream in stale {
+                    stream.stop();
                 }
                 return Err(err);
             }
         }
-        for (_, entry) in guard.drain() {
-            if let Some(h) = entry.handle {
-                stale_handles.push(h);
-            }
-        }
+        stale.extend(guard.drain().map(|(_, entry)| entry));
         guard.insert(
             session_id,
             ActiveAudioEntry {
@@ -238,7 +229,7 @@ impl AudioStreamHub {
                 handle: None,
             },
         );
-        Ok(stale_handles)
+        Ok(stale)
     }
 
     /// Attaches a newly opened [`NativeMicHandle`] to an existing `session_id`.
@@ -278,29 +269,27 @@ impl AudioStreamHub {
         let Some(entry) = removed else {
             return false;
         };
-        if let Some(handle) = entry.handle {
-            handle.stop();
-        }
+        entry.stop();
         true
     }
 
-    pub(crate) fn stop_mic_generation(&self, plugin_id: &str, generation: u64) {
-        let handles: Vec<Box<dyn NativeMicHandle>> = {
-            let mut guard = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-            let ids: Vec<String> = guard
-                .iter()
-                .filter(|(_, entry)| {
-                    entry.scope.plugin_id == plugin_id && entry.scope.generation == generation
-                })
-                .map(|(id, _)| id.clone())
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| guard.remove(&id).and_then(|entry| entry.handle))
-                .collect()
-        };
-        for handle in handles {
-            handle.stop();
+    fn stop_matching_mics(&self, matches: impl Fn(&ActiveAudioEntry) -> bool) {
+        let removed: Vec<_> = self
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extract_if(|_, entry| matches(entry))
+            .map(|(_, entry)| entry)
+            .collect();
+        for entry in removed {
+            entry.stop();
         }
+    }
+
+    pub(crate) fn stop_mic_generation(&self, plugin_id: &str, generation: u64) {
+        self.stop_matching_mics(|entry| {
+            entry.scope.plugin_id == plugin_id && entry.scope.generation == generation
+        });
     }
 
     pub(crate) fn stop_mic_plugin(&self, plugin_id: &str) {
@@ -308,39 +297,13 @@ impl AudioStreamHub {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(plugin_id);
-        let handles: Vec<Box<dyn NativeMicHandle>> = {
-            let mut guard = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-            let ids: Vec<String> = guard
-                .iter()
-                .filter(|(_, entry)| entry.scope.plugin_id == plugin_id)
-                .map(|(id, _)| id.clone())
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| guard.remove(&id).and_then(|entry| entry.handle))
-                .collect()
-        };
-        for handle in handles {
-            handle.stop();
-        }
+        self.stop_matching_mics(|entry| entry.scope.plugin_id == plugin_id);
     }
 
     /// Terminates active mic streams and flushes playback on emergency stop/crash.
     /// When `epoch` is `Some(cutoff)`, only sessions started before `cutoff` stop.
     pub(crate) fn emergency_stop_audio(&self, epoch: Option<u64>) {
-        let mut handles = Vec::new();
-        {
-            let mut guard = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-            guard.retain(|_, e| {
-                if epoch.is_some_and(|cutoff| e.desktop_epoch >= cutoff) {
-                    return true;
-                }
-                if let Some(h) = e.handle.take() {
-                    handles.push(h);
-                }
-                false
-            });
-        }
-        handles.into_iter().for_each(|h| h.stop());
+        self.stop_matching_mics(|entry| epoch.is_none_or(|cutoff| entry.desktop_epoch < cutoff));
         match epoch {
             Some(cutoff) => self.flush_playback_for_epoch_change(cutoff),
             None => self.stop_and_flush_all_playback(),
@@ -734,8 +697,8 @@ impl DesktopControlPort {
             hub: Arc::clone(&self.audio),
         };
 
-        for handle in replaced {
-            handle.stop();
+        for stream in replaced {
+            stream.stop();
         }
 
         let hub_weak = Arc::downgrade(&self.audio);

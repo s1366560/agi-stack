@@ -55,6 +55,8 @@ pub struct MacOsDesktopDriver {
     state: StdMutex<MacOsState>,
     hud_exclusion: StdMutex<Option<Arc<HudExclusionRegistry>>>,
     event_tap_counters: Arc<input::MacOsEventTapCounters>,
+    #[cfg(test)]
+    capture_fixture: Option<(ProtectedEntryState, Vec<capture::RawMacDisplay>)>,
 }
 
 impl Drop for MacOsDesktopDriver {
@@ -85,6 +87,8 @@ impl MacOsDesktopDriver {
             }),
             hud_exclusion: StdMutex::new(None),
             event_tap_counters: Arc::new(input::MacOsEventTapCounters::new()),
+            #[cfg(test)]
+            capture_fixture: None,
         }
     }
 
@@ -123,6 +127,10 @@ impl DesktopNativeDriver for MacOsDesktopDriver {
     }
 
     async fn protected_entry_state(&self) -> ProtectedEntryState {
+        #[cfg(test)]
+        if let Some((state, _)) = &self.capture_fixture {
+            return *state;
+        }
         ax::dispatch_protected_entry_state().await
     }
 
@@ -355,6 +363,15 @@ impl DesktopNativeDriver for MacOsDesktopDriver {
             .clone();
         let effective_window_id =
             resolve_macos_capture_window(locked_window_id.as_deref(), window_id)?;
+        #[cfg(test)]
+        if let Some((_, displays)) = &self.capture_fixture {
+            capture::resolve_macos_capture_target(
+                display_id,
+                effective_window_id.as_deref(),
+                displays,
+            )?;
+            panic!("bridge fallback fixture unexpectedly resolved a native capture target");
+        }
         capture::dispatch_capture_frame(
             display_id,
             effective_window_id,
