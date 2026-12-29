@@ -41,13 +41,35 @@ export async function startEditor(t, root) {
   // Preserve the account's real shell paths for Notepad's packaged-app
   // launcher. No build credentials, tokens or model settings are inherited.
   const names = new Set([
-    'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'APPDATA', 'LOCALAPPDATA', 'HOME', 'HOMEDRIVE',
-    'HOMEPATH', 'USERPROFILE', 'USERNAME', 'USERDOMAIN', 'PUBLIC', 'PROGRAMDATA', 'ALLUSERSPROFILE',
-    'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432', 'COMMONPROGRAMFILES', 'COMMONPROGRAMFILES(X86)',
-    'COMMONPROGRAMW6432', 'OS', 'COMSPEC', 'PROCESSOR_ARCHITECTURE', 'PATHEXT', 'TEMP', 'TMP',
+    'SYSTEMROOT',
+    'SYSTEMDRIVE',
+    'WINDIR',
+    'APPDATA',
+    'LOCALAPPDATA',
+    'HOME',
+    'HOMEDRIVE',
+    'HOMEPATH',
+    'USERPROFILE',
+    'USERNAME',
+    'USERDOMAIN',
+    'PUBLIC',
+    'PROGRAMDATA',
+    'ALLUSERSPROFILE',
+    'PROGRAMFILES',
+    'PROGRAMFILES(X86)',
+    'PROGRAMW6432',
+    'COMMONPROGRAMFILES',
+    'COMMONPROGRAMFILES(X86)',
+    'COMMONPROGRAMW6432',
+    'OS',
+    'COMSPEC',
+    'PROCESSOR_ARCHITECTURE',
+    'PATHEXT',
+    'TEMP',
+    'TMP',
   ]);
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => names.has(k.toUpperCase())));
-  env.PATH = [join(system, 'System32'),system,join(system,'System32','Wbem')].join(';');
+  env.PATH = [join(system, 'System32'), system, join(system, 'System32', 'Wbem')].join(';');
   writeFileSync(file, 'A new note', { flag: 'wx' });
   execFileSync(
     join(system, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
@@ -65,7 +87,12 @@ export async function startEditor(t, root) {
     { env, windowsHide: true, stdio: 'inherit', timeout: 30000 },
   );
 
-  const observer = spawn(exe, [file], { cwd: root, env, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
+  const observer = spawn(exe, [file], {
+    cwd: root,
+    env,
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
   const closed = once(observer, 'close').catch(() => {});
   const reader = createInterface({ input: observer.stdout, crlfDelay: Infinity });
   const iterator = reader[Symbol.asyncIterator]();
@@ -110,10 +137,15 @@ export async function startEditor(t, root) {
   assert.equal(id.split('.')[1], String(pid));
   let round = 0;
   return {
-    id, pid, title,
+    id,
+    pid,
+    title,
     async prepare(line) {
       const state = verifyState(await exchange('prepare ' + validateLine(line)), pid, ++round);
-      assert.ok(state.text === line && state.selectionStart === line.length, 'Notepad is not ready at line end');
+      assert.ok(
+        state.text === line && state.selectionStart === line.length,
+        'Notepad is not ready at line end',
+      );
       return state;
     },
     async read() {

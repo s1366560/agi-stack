@@ -166,7 +166,18 @@ private final class Monitor {
   func prepare(_ line: String) async throws {
     guard let app else { throw Failure("Missing TextEdit process") }
     sampling = false
+    let front = NSWorkspace.shared.frontmostApplication
+    let expected = front?.processIdentifier == app.processIdentifier ? previous : front
     let doc = try document()
+    if round == 0, let screen = NSScreen.screens.first {
+      // Public AX coordinates have their origin at the top left. Keep the
+      // editor's first line in the strip left clear by the desktop setup.
+      let visible = screen.visibleFrame
+      var origin = CGPoint(x: visible.minX + 2, y: screen.frame.maxY - visible.maxY + 2)
+      guard let position = AXValueCreate(.cgPoint, &origin),
+        AXUIElementSetAttributeValue(doc.window, kAXPositionAttribute as CFString, position) == .success
+      else { throw Failure("Cannot position the TextEdit test window") }
+    }
     let root = AXUIElementCreateApplication(app.processIdentifier)
     if attr(root, kAXFocusedUIElementAttribute) == nil {
       _ = AXUIElementSetAttributeValue(doc.area, kAXFocusedAttribute as CFString, kCFBooleanTrue)
@@ -175,10 +186,11 @@ private final class Monitor {
     try await Task.sleep(for: .milliseconds(150))
     if foreground == app.processIdentifier || foreground == 0 {
       let backup = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
-      _ = (previous ?? backup)?.activate(options: [])
+      _ = (expected ?? previous ?? backup)?.activate(options: [])
     }
     for _ in 0..<50 {
       if foreground > 0 && foreground != app.processIdentifier,
+        expected == nil || expected?.processIdentifier == foreground,
         let (text, range) = try? document().textAndRange(),
         text == line, range.location == text.utf16.count, range.length == 0 {
         initialPID = foreground

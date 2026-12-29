@@ -85,13 +85,24 @@ namespace AgiStack.Cua
                 allowed = false;
                 notes.Add("The window is unavailable or protected. Refresh after the window changes.");
             }
+            // A valid capture does not imply that the selected window has a
+            // keyboard route. Check the same recipient as the eventual write.
+            bool keyboard = false;
+            if (allowed)
+            {
+                try { keyboard = frame.KeyboardTarget() != IntPtr.Zero; }
+                catch (Failure)
+                {
+                    notes.Add("No unambiguous keyboard target. Close any popup and refresh this window.");
+                }
+            }
             bool capture = allowed && WindowCapture.Supported;
             if (!WindowCapture.Supported) notes.Add("Windows Graphics Capture is unavailable.");
             return new {
                 pointer = new { move = allowed, click = allowed, drag = capture, scroll = capture,
                     toggle = allowed, buttons = allowed ? Buttons : new string[0], doubleClick = allowed },
-                keyboard = new { text = allowed, press = allowed, hold = allowed,
-                    modifiers = allowed ? Modifiers : new string[0] },
+                keyboard = new { text = keyboard, press = keyboard, hold = keyboard,
+                    modifiers = keyboard ? Modifiers : new string[0] },
                 screenshot = capture, overlay = allowed && AgentCursor.Available,
                 coordinateSpace = capture ? "screenshot" : "none", limitations = notes
             };

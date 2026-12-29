@@ -164,7 +164,10 @@ try {
     Invoke-CuaFixture 'invoke' $old 'stale_element'
     $field.value = 'Test ' + [char]0x4e2d + [char]0x6587
     if ((Invoke-CuaFixture 'setValue' $field).effect -ne 'matched') { throw 'No confirmed write.' }
-    if ((Invoke-CuaFixture 'getInputCapabilities').screenshot) { throw 'Protected window allowed capture.' }
+    $blocked = Invoke-CuaFixture 'getInputCapabilities'
+    if ($blocked.screenshot) { throw 'Protected window allowed capture.' }
+    if ($blocked.keyboard.text -or $blocked.keyboard.hold -or $blocked.keyboard.press -or
+        $blocked.keyboard.modifiers.Count -ne 0) { throw 'Protected window advertised keyboard input.' }
     Invoke-CuaFixture 'pressKey' @{key = 'a'} 'protected_window'
     Invoke-CuaFixture 'screenshot' @{} 'protected_window'
     $control = Get-FixtureElement 'Apply' 'ControlType.Button'
@@ -181,7 +184,9 @@ try {
     if ($window.Count -ne 1) { throw 'Expected the message window.' }
     $session.windowId = $window[0].windowId
     $cap = Invoke-CuaFixture 'getInputCapabilities'
-    if (-not ($cap.pointer.drag -and $cap.keyboard.hold -and $cap.screenshot -and $cap.overlay)) {
+    if (-not ($cap.keyboard.text -and $cap.keyboard.hold -and $cap.keyboard.press -and
+        $cap.keyboard.modifiers.Count -eq 4)) { throw 'Missing keyboard route for message window.' }
+    if (-not ($cap.pointer.drag -and $cap.screenshot -and $cap.overlay)) {
         throw 'Run the native fixture on a Windows desktop with WGC and a D3D11 device.'
     }
     Add-Type -AssemblyName System.Drawing

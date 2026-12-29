@@ -34,9 +34,8 @@ export function observation(message) {
   return state;
 }
 
-export async function infer(url, tree, phase) {
+export async function infer(url, tree, phase, request = modelRequest(tree, phase)) {
   const start = Date.now();
-  const request = modelRequest(tree, phase);
   const result = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
