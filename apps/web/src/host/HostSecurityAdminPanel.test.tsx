@@ -52,7 +52,7 @@ describe('Host administration scope', () => {
     fireEvent.click(screen.getByText('Retry'));
     expect(await screen.findByText('Security Audit (0)')).toBeVisible();
     expect(screen.getByText(/No capability audit/)).toBeVisible();
-    expect(screen.queryByRole('alert')).toBeNull();
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
     expect(audit).toHaveBeenCalledTimes(2);
     expect(hostApiClient.listUsers).toHaveBeenCalledOnce();
     expect(hostApiClient.listPermissionCatalog).toHaveBeenCalledOnce();
@@ -72,7 +72,8 @@ describe('Host administration scope', () => {
     fireEvent.click(await screen.findByText('Retry'));
     expect(await screen.findByText(/permission to view/)).toBeVisible();
     expect(screen.queryByText(/old-plugin|Last updated|No capability audit|internal|Security Audit \(0\)/)).toBeNull();
-    expect(screen.queryByText('Retry')).toBeNull();
+    // A separate effect retires the transient read error once access is denied.
+    await waitFor(() => expect(screen.queryByText('Retry')).toBeNull());
     expect(hostApiClient.listUsers).not.toHaveBeenCalled();
   });
 
