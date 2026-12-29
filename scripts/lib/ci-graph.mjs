@@ -60,6 +60,7 @@ export const SIGNED_SUITE_FILES = Object.freeze({
     'tests/e2e/plugin_mcp_upgrade.mjs',
     'tests/e2e/plugin_workspace_upgrade.mjs',
     'tests/e2e/plugin_bot_workspace.mjs',
+    'tests/e2e/plugin_ux_rollback.mjs',
   ]),
   sessions: Object.freeze([
     'tests/e2e/plugin_stream_upgrade.mjs',
