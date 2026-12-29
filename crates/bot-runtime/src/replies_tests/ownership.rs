@@ -276,3 +276,75 @@ async fn postgres_two_hosts_cancel_on_the_executing_bridge() {
     assert_eq!(*one.calls.lock().unwrap(), ["start", "cancel"]);
     assert!(two.calls.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn late_progress_preserves_idempotent_approval_and_rejects_stale_votes() {
+    let key = Owner {
+        tenant: "approval".into(),
+        user: id(),
+    };
+    let c = Caller {
+        owner: key.clone(),
+        auth: Value::Null,
+    };
+    let rt = Runtime::new(
+        store::sqlite::open(std::path::Path::new(":memory:")).unwrap(),
+        Bridge::new(&key),
+    );
+    let task = rt
+        .store
+        .update(&key, |account| {
+            let (mut a, _, child) = delegate("agent:peer");
+            let start = a.claim()?.unwrap();
+            let question = json!({
+                "status": "waiting_approval", "approval_kind": "question",
+                "approval_id": "first", "text": "Confirm?"
+            });
+            a.complete(&start, &Ok((question, vec![])))?;
+            *account = a;
+            Ok(account.jobs[&child].task.clone())
+        })
+        .await
+        .unwrap();
+    let mut cmd = BotControl {
+        operation_id: Some(id()),
+        action: "approve".into(),
+        task_id: task.task_id.clone(),
+        expected_revision: task.revision,
+        approval_id: task.approval_id.clone(),
+        text: Some("Yes".into()),
+        ..Default::default()
+    };
+    let event = BotDomainEvent {
+        event_id: id(),
+        seq: 1,
+        idempotency_key: id(),
+        correlation_id: task.root_task_id.clone(),
+        causation_id: None,
+        conversation_id: task.conversation_id.clone(),
+        task_id: task.task_id.clone(),
+        parent_task_id: task.parent_task_id.clone(),
+        target: task.target.clone(),
+        source: "bot.agent.v1".into(),
+        timestamp_ms: now(),
+        payload: BotEventPayload::TaskProgress {
+            text: "Running ask_user".into(),
+            progress_code: None,
+            announce: false,
+        },
+    };
+    assert!(rt.ingest_bridge_event(&key, event).await.unwrap());
+    let (first, second) = tokio::join!(
+        rt.submit_control(&c, cmd.clone()),
+        rt.submit_control(&c, cmd.clone())
+    );
+    let saved = first.unwrap();
+    assert!(saved.is_some());
+    assert_eq!(second.unwrap(), saved);
+    assert_eq!(rt.submit_control(&c, cmd.clone()).await.unwrap(), saved);
+    cmd.operation_id = Some(id());
+    assert_eq!(
+        rt.submit_control(&c, cmd).await.unwrap_err(),
+        "stale task revision"
+    );
+}
