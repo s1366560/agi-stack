@@ -155,7 +155,6 @@ async fn live_voice_rebind_cancels_active_tool_approval_without_hanging() {
     struct BlockingApprovalBridge {
         consent_entered: Arc<Notify>,
         cancel_seen: Arc<Notify>,
-        audio_stop_seen: Arc<Notify>,
         notif_tx: broadcast::Sender<SurfaceBridgeNotification>,
     }
 
@@ -165,7 +164,7 @@ async fn live_voice_rebind_cancels_active_tool_approval_without_hanging() {
             &self,
             method: &str,
             _scope: Option<&DesktopLeaseScope>,
-            params: Value,
+            _params: Value,
         ) -> Result<Value, String> {
             match method {
                 "consent.request" => {
@@ -175,14 +174,6 @@ async fn live_voice_rebind_cancels_active_tool_approval_without_hanging() {
                 "consent.cancel" => {
                     self.cancel_seen.notify_one();
                     Ok(json!({ "cancelled": true }))
-                }
-                "capture.audio_start" => Ok(json!({
-                    "ok": true,
-                    "session_id": params["session_id"],
-                })),
-                "capture.audio_stop" => {
-                    self.audio_stop_seen.notify_one();
-                    Ok(json!({ "ok": true, "stopped": true }))
                 }
                 _ => Ok(json!({ "ok": true })),
             }
@@ -199,13 +190,11 @@ async fn live_voice_rebind_cancels_active_tool_approval_without_hanging() {
 
     let consent_entered = Arc::new(Notify::new());
     let cancel_seen = Arc::new(Notify::new());
-    let audio_stop_seen = Arc::new(Notify::new());
     let (notif_tx, _) = broadcast::channel(32);
 
     let bridge = Arc::new(BlockingApprovalBridge {
         consent_entered: Arc::clone(&consent_entered),
         cancel_seen: Arc::clone(&cancel_seen),
-        audio_stop_seen: Arc::clone(&audio_stop_seen),
         notif_tx,
     });
 
@@ -214,6 +203,7 @@ async fn live_voice_rebind_cancels_active_tool_approval_without_hanging() {
     let arbiter = Arc::new(DesktopHardwareArbiter::new());
     let consent = Arc::new(ConsentTokenRegistry::new());
     let driver = Arc::new(FakeDesktopDriver::new());
+    let audio = Arc::new(agistack_desktop_control::FakeNativeAudioBackend::new());
     driver.set_capture_frame(solid_png_frame(30, 80, 140));
     driver.set_foreground_identity("win-1", "demo.app", "Demo Workspace", 4242);
     driver.set_controls(vec![make_control(
@@ -224,12 +214,17 @@ async fn live_voice_rebind_cancels_active_tool_approval_without_hanging() {
         500.0,
     )]);
 
-    let port = Arc::new(DesktopControlPort::new(
-        arbiter,
-        Arc::clone(&consent),
-        Arc::clone(&driver) as Arc<dyn DesktopNativeDriver>,
-        bridge as Arc<dyn SurfaceBridgeTransport>,
-    ));
+    let port = Arc::new(
+        DesktopControlPort::new(
+            arbiter,
+            Arc::clone(&consent),
+            Arc::clone(&driver) as Arc<dyn DesktopNativeDriver>,
+            bridge as Arc<dyn SurfaceBridgeTransport>,
+        )
+        .with_audio_backend(
+            Arc::clone(&audio) as Arc<dyn agistack_desktop_control::NativeAudioBackend>
+        ),
+    );
     kernel.attach_desktop_port(port as Arc<dyn ScopedDesktopPort>);
 
     let factory = OpenskyFactory::new().with_image_store(Some(memory_image_store()));
@@ -350,9 +345,14 @@ async fn live_voice_rebind_cancels_active_tool_approval_without_hanging() {
     tokio::time::timeout(Duration::from_secs(2), cancel_seen.notified())
         .await
         .expect("aborting voice tool task must trigger Host ConsentCancelGuard consent.cancel");
-    tokio::time::timeout(Duration::from_secs(2), audio_stop_seen.notified())
-        .await
-        .expect("rebind stop must dispatch capture.audio_stop");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while audio.mic_stop_count() < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "rebind stop must stop native mic handle"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(
         closed_count.load(Ordering::SeqCst) >= 1,
         "RealtimeSession must close cleanly on provider switch rebind"
@@ -640,11 +640,15 @@ async fn live_voice_unload_disposes_active_session_and_missing_grant_returns_403
         "unload_plugin must stop active voice and close RealtimeSession via on_dispose_async"
     );
     assert!(
-        h.bridge
+        h.audio.mic_stop_count() >= 1,
+        "unload_plugin must stop native mic capture"
+    );
+    assert!(
+        !h.bridge
             .recorded_calls()
             .iter()
-            .any(|c| c.method == "capture.audio_stop"),
-        "unload_plugin must dispatch capture.audio_stop to Electron"
+            .any(|c| c.method.starts_with("capture.audio_")),
+        "zero legacy capture.audio_* RPCs may hit bridge"
     );
 }
 

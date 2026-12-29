@@ -180,7 +180,7 @@ test('all CI test suites cover 100% of their transitive local script/helper impo
     ['SIGNED_TOOLS_E2E', [...SIGNED_SUITE_FILES['tools-e2e']], (p) => p.run_tools_e2e && p.run_plugin_host],
     ['SIGNED_SESSIONS', [...SIGNED_SUITE_FILES.sessions], (p) => p.run_signed_sessions && p.run_plugin_host],
     ['SIGNED_AUTOMATION', [...SIGNED_SUITE_FILES.automation], (p) => p.run_signed_automation && p.run_plugin_host],
-    ['MARKET_PROGRAMS', ['scripts/plugin-programs.mjs', 'scripts/lib/plugin-programs.test.mjs'], (p) => p.run_market_programs],
+    ['MARKET_PROGRAMS', ['scripts/plugin-programs.mjs', 'scripts/plugin-programs.test.mjs', 'scripts/lib/plugin-programs.test.mjs'], (p) => p.run_market_programs],
     ['PLANNER_SELF', ['scripts/ci-impact.mjs', 'scripts/lib/ci-graph.mjs', 'scripts/ci-run-wasm.mjs'], (p) => p.mode === 'full'],
     ['EXPORT_TS_SELF', ['scripts/export-ts.mjs'], (p) => p.run_rust && p.run_export_ts && p.export_ts_scope === 'full'],
     ['WASM_OBS_JS', ['plugins/agistack.observability/tests/guest.mjs'], (p) => p.run_rust_lint_wasm && p.wasm_plan.observability_js],

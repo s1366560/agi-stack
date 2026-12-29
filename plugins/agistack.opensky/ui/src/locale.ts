@@ -80,6 +80,8 @@ export const en = {
     'Action rejected or blocked by desktop safety policy (HTTP 409).',
   'opensky.error.unavailable':
     'Desktop runtime or surface bridge is unavailable (HTTP 503).',
+  'opensky.error.recordingEncoderUnavailable':
+    'Native screen recording encoder unavailable. Install ffmpeg with libx264 on Linux or verify OS screen recording support.',
   'opensky.settings.title': 'Opensky Settings',
   'opensky.settings.subtitle':
     'Configure approval review mode, risk sensitivity, target display, control sharing, and desktop preferences.',
@@ -200,6 +202,8 @@ export const zhCN: Record<OpenskyI18nKey, string> = {
   'opensky.error.rejected': '请求被拒绝：参数无效或不受支持（HTTP 400）。',
   'opensky.error.conflict': '操作被拒绝或受桌面安全策略阻止（HTTP 409）。',
   'opensky.error.unavailable': '桌面运行时或表面桥接不可用（HTTP 503）。',
+  'opensky.error.recordingEncoderUnavailable':
+    '原生录屏编码器不可用：Linux 请安装支持 libx264 的 ffmpeg，或检查系统录屏权限。',
   'opensky.settings.title': 'Opensky 设置',
   'opensky.settings.subtitle': '配置确认策略、风险灵敏度、目标显示器、控件共享和桌面偏好。',
   'opensky.settings.reviewMode': '操作审核模式',
@@ -266,6 +270,8 @@ export const zhTW: Record<OpenskyI18nKey, string> = {
   'opensky.error.rejected': '請求遭拒：參數無效或不受支援（HTTP 400）。',
   'opensky.error.conflict': '操作遭拒或受桌面安全策略阻止（HTTP 409）。',
   'opensky.error.unavailable': '桌面執行環境或表面橋接無法使用（HTTP 503）。',
+  'opensky.error.recordingEncoderUnavailable':
+    '原生錄影編碼器無法使用：Linux 請安裝支援 libx264 的 ffmpeg，或檢查系統錄影權限。',
   'opensky.settings.title': 'Opensky 設定',
   'opensky.settings.locale': '助手語言',
   'opensky.settings.hotkey': '懸浮指令列全域快速鍵',
@@ -321,6 +327,8 @@ export const ko: Record<OpenskyI18nKey, string> = {
   'opensky.error.rejected': '요청이 거부되었습니다: 잘못되었거나 지원되지 않는 매개변수입니다 (HTTP 400).',
   'opensky.error.conflict': '데스크톱 안전 정책에 의해 작업이 거부되었습니다 (HTTP 409).',
   'opensky.error.unavailable': '데스크톱 런타임 또는 서피스 브리지를 사용할 수 없습니다 (HTTP 503).',
+  'opensky.error.recordingEncoderUnavailable':
+    '기본 화면 녹화 인코더를 사용할 수 없습니다. Linux에서는 libx264가 포함된 ffmpeg를 설치하거나 OS 화면 녹화 권한을 확인하세요.',
   'opensky.settings.title': 'Opensky 설정',
   'opensky.settings.locale': '도우미 언어',
   'opensky.settings.hotkey': '플로팅 바 전역 단축키',

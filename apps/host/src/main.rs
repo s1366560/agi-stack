@@ -43,7 +43,7 @@ use std::sync::Arc;
 use agistack_api::{build_router, ApiState};
 use agistack_core::agent::tool_pipeline::{SpillPolicyConfig, ToolExecutionPipeline};
 use agistack_harness::acp_bus::run_acp_stdio_via_kernel;
-use agistack_harness::{HarnessConfig, HarnessRuntime, PermissionPreset, PresetCatalog};
+use agistack_harness::{HarnessConfig, HarnessRuntime, PresetCatalog};
 use agistack_llm::{ImageBlobResolver, ModelsDevRegistry};
 use agistack_plugins::{PluginBootstrapOptions, PluginManager};
 use agistack_ptc_wasm::WasmtimePtcRuntime;
@@ -70,7 +70,7 @@ use crate::auth_bootstrap::{
 use crate::cli::{HostCli, HostProfile};
 use crate::identity_adapter::{HostIdentity, PgIdentityBackend};
 use crate::plugins::migrate_legacy_provider_keys_to_plugin_secrets;
-use crate::sandbox_wiring::resolve_sandbox_config;
+use crate::sandbox_wiring::{initial_tool_permission, resolve_sandbox_config};
 use crate::storage_wiring::{open_storage, prepare_cloud_storage};
 use crate::wiring::{
     build_local_embedder, load_runtime_profile, SqliteAttachmentAdapter, SqliteAuditAdapter,
@@ -79,25 +79,17 @@ use crate::wiring::{
 
 const BUILTIN_PRESETS_YAML: &str = include_str!("../../../profiles/presets/builtins.yaml");
 
-fn initial_tool_permission(legacy: Option<&serde_json::Value>) -> PermissionPreset {
-    match legacy {
-        None => PermissionPreset::default(),
-        Some(row) if row.is_object() && row.get("preset").is_none() => PermissionPreset::default(),
-        Some(row) => row
-            .get("preset")
-            .and_then(serde_json::Value::as_str)
-            .and_then(PermissionPreset::parse)
-            .unwrap_or_else(|| {
-                tracing::warn!(
-                    "Tool settings unreadable. Using read-only permissions until restored."
-                );
-                PermissionPreset::ReadOnly
-            }),
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(res) = desktop_control::maybe_run_windows_uia_helper() {
+        return res;
     }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_main())
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     // Install the ring CryptoProvider process-wide before any TLS client
     // (Neo4j Bolt TLS, MCP wss:// WebSocket, etc.) calls `rustls::ClientConfig::builder()`,
     // because linking both `agistack-storage-s3` (aws-lc-rs) and `ring` disables
@@ -356,7 +348,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &cloud_bootstrap::CubeSandboxEnvConfig::from_process_env(),
     )
     .await;
-    let desktop_arbiter = desktop_control::attach(&cli, &kernel, desktop_surface_bridge);
+    let (desktop_port, desktop_arbiter) =
+        desktop_control::attach(&cli, &kernel, desktop_surface_bridge);
 
     // 4. Hydrate initial plugin defaults (lossless migration from legacy SQLite rows if present).
     let local_attachments = Arc::new(SqliteAttachmentAdapter(sqlite.attachments()));
@@ -513,6 +506,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         plugin_manager.attach_ui_lease_backend(ui_lease_backend);
     }
     plugin_manager.enforce_package_trust();
+    desktop_control::wire_desktop_companion_lifecycle(desktop_port.as_ref(), &plugin_manager);
     session_document::register(
         &plugin_manager,
         storage.plugin_documents.clone(),
@@ -771,6 +765,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    desktop_control::shutdown_desktop_companion(desktop_port.as_ref()).await;
     if desktop_watchdog
         .as_ref()
         .is_some_and(desktop_watchdog::ParentDeathWatchdog::is_triggered)

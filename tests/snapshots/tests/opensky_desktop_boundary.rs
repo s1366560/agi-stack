@@ -131,6 +131,7 @@ async fn parallel_v1_to_v2_upgrade_drains_open_approval_and_hands_off_singletons
         consent,
         driver,
         bridge,
+        ..
     } = build_desktop_port(tmp.path().to_path_buf());
     driver.set_controls(vec![make_pay_control()]);
     kernel.attach_desktop_port(Arc::clone(&port) as Arc<dyn ScopedDesktopPort>);
@@ -481,6 +482,7 @@ async fn disable_or_revoke_capability_bumps_epoch_and_destroys_all_surfaces() {
         arbiter,
         driver,
         bridge,
+        audio,
         ..
     } = build_desktop_port(tmp.path().to_path_buf());
     kernel.attach_desktop_port(Arc::clone(&port) as Arc<dyn ScopedDesktopPort>);
@@ -598,7 +600,14 @@ async fn disable_or_revoke_capability_bumps_epoch_and_destroys_all_surfaces() {
         .calls_matching("lease.revoke_plugin")
         .iter()
         .any(|c| { c.params.get("plugin_id").and_then(Value::as_str) == Some(OPENSKY_PLUGIN_ID) }));
-    assert!(!bridge.calls_matching("capture.audio_stop").is_empty());
+    assert!(
+        audio.mic_stop_count() >= 1,
+        "disabling agistack.opensky must stop native mic capture immediately"
+    );
+    assert!(
+        bridge.calls_matching("capture.audio_stop").is_empty(),
+        "native audio must not invoke legacy capture.audio_stop bridge RPC"
+    );
     assert!(arbiter.active_leases_for(OPENSKY_PLUGIN_ID).is_empty());
     assert!(driver.held_modifiers().is_empty());
     assert!(driver
@@ -759,4 +768,14 @@ async fn cua_and_opensky_coexist_under_shared_arbiter_without_interleaving() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn floating_bar_turn_through_agent_runtime_blocks_shell_tools_and_avoids_double_approval() {
     run_floating_bar_agent_runtime_scenario().await;
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 7: Native companion Drain-Then-Swap on V1 -> V2 open approval and
+//             Standby / scoped TogglePlugin CAS through PluginManager
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_companion_drain_then_swap_and_standby_lifecycle() {
+    opensky_boundary_support::companion::run_companion_drain_then_swap_and_standby_scenario().await;
 }

@@ -18,11 +18,12 @@ use serde_json::{json, Value};
 
 use crate::arbiter::DesktopHardwareArbiter;
 use crate::bridge_client::SurfaceBridgeTransport;
+use crate::companion_supervisor::NativeSurfaceSupervisor;
 use crate::consent::ConsentTokenRegistry;
 use crate::driver::{
-    crop_captured_frame, filter_password_controls, CapturedFrame, ControlBounds,
-    DesktopNativeDriver,
+    crop_captured_frame, filter_password_controls, ControlBounds, DesktopNativeDriver,
 };
+use crate::hud_exclusion::HudExclusionRegistry;
 
 #[path = "port_audio.rs"]
 mod audio;
@@ -35,7 +36,9 @@ pub mod events;
 #[path = "port_input.rs"]
 mod input;
 #[path = "port_recording.rs"]
-mod recording;
+pub(crate) mod recording;
+#[path = "port_surface.rs"]
+mod surface;
 
 const DEFAULT_CONSENT_TOKEN_TTL: Duration = Duration::from_secs(30);
 const MAX_CONSENT_TOKEN_TTL: Duration = Duration::from_secs(60);
@@ -47,15 +50,20 @@ pub struct DesktopControlPort {
     pub(crate) consent: Arc<ConsentTokenRegistry>,
     pub(crate) driver: Arc<dyn DesktopNativeDriver>,
     pub(crate) bridge: Arc<dyn SurfaceBridgeTransport>,
+    pub(crate) hud_exclusion: Arc<HudExclusionRegistry>,
+    pub(crate) companion_supervisor: Option<Arc<NativeSurfaceSupervisor>>,
     pub(crate) audio: Arc<audio::AudioStreamHub>,
     pub(crate) browser_previews: browser::BrowserPreviewRegistry,
-    pub(crate) recordings: recording::RecordingRegistry,
+    pub(crate) recordings: Arc<recording::RecordingRegistry>,
     pub(crate) data_dir: Option<PathBuf>,
     pub(crate) event_bridge_abort: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+    pub(crate) protected_entry_mute: Arc<crate::protected_entry::ProtectedEntryMuteSlot>,
 }
 
 impl Drop for DesktopControlPort {
     fn drop(&mut self) {
+        self.protected_entry_mute.clear();
+        self.recordings.shutdown();
         if let Some(handle) = self
             .event_bridge_abort
             .lock()
@@ -74,17 +82,50 @@ impl DesktopControlPort {
         driver: Arc<dyn DesktopNativeDriver>,
         bridge: Arc<dyn SurfaceBridgeTransport>,
     ) -> Self {
+        let hud_exclusion = Arc::new(HudExclusionRegistry::new());
+        driver.attach_hud_exclusion(Arc::clone(&hud_exclusion));
+        let audio = Arc::new(audio::AudioStreamHub::with_default_backend(Arc::clone(
+            &arbiter,
+        )));
+        let recordings = Arc::new(recording::RecordingRegistry::with_default_backend(
+            Arc::clone(&arbiter),
+        ));
         Self {
             arbiter,
             consent,
             driver,
             bridge,
-            audio: Arc::new(audio::AudioStreamHub::new()),
+            hud_exclusion,
+            companion_supervisor: None,
+            audio,
             browser_previews: browser::BrowserPreviewRegistry::new(),
-            recordings: recording::RecordingRegistry::new(),
+            recordings,
             data_dir: None,
             event_bridge_abort: std::sync::Mutex::new(None),
+            protected_entry_mute: Arc::new(crate::protected_entry::ProtectedEntryMuteSlot::new()),
         }
+    }
+
+    /// Replaces the [`HudExclusionRegistry`] with a shared instance (for example
+    /// shared with [`NativeSurfaceSupervisor`]) and re-attaches it to the driver.
+    #[must_use]
+    pub fn with_hud_exclusion(mut self, hud_exclusion: Arc<HudExclusionRegistry>) -> Self {
+        self.driver.attach_hud_exclusion(Arc::clone(&hud_exclusion));
+        self.hud_exclusion = hud_exclusion;
+        self
+    }
+
+    /// Attaches the supervised [`NativeSurfaceSupervisor`] so generation drains,
+    /// emergency stops, crash teardowns, and recordings coordinate directly with
+    /// the companion lifecycle and native audio.
+    #[must_use]
+    pub fn with_companion_supervisor(mut self, supervisor: Arc<NativeSurfaceSupervisor>) -> Self {
+        let audio_hub = Arc::clone(&self.audio);
+        supervisor.attach_audio_stop_callback(Arc::new(move || {
+            audio_hub.emergency_stop_audio(Some(audio_hub.arbiter.current_epoch()));
+        }));
+        self.companion_supervisor = Some(supervisor);
+        self
     }
 
     /// Configures the canonical Desktop host `data_dir` for managed plugin
@@ -93,6 +134,27 @@ impl DesktopControlPort {
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
         self.data_dir = Some(data_dir);
         self
+    }
+
+    /// Replaces the native audio backend (for deterministic test doubles or custom host wiring).
+    #[must_use]
+    pub fn with_audio_backend(
+        self,
+        backend: Arc<dyn crate::native_audio_in::NativeAudioBackend>,
+    ) -> Self {
+        self.audio.set_backend(backend);
+        self
+    }
+
+    /// Overrides the [`AudioTopologyConfig`] used by [`PlaybackEchoGate`].
+    #[must_use]
+    pub fn with_audio_topology(self, config: crate::playback_echo::AudioTopologyConfig) -> Self {
+        self.audio.set_topology_config(config);
+        self
+    }
+
+    pub fn echo_gate(&self) -> &Arc<crate::playback_echo::PlaybackEchoGate> {
+        &self.audio.echo_gate
     }
 
     pub fn arbiter(&self) -> &Arc<DesktopHardwareArbiter> {
@@ -109,6 +171,14 @@ impl DesktopControlPort {
 
     pub fn bridge(&self) -> &Arc<dyn SurfaceBridgeTransport> {
         &self.bridge
+    }
+
+    pub fn hud_exclusion(&self) -> &Arc<HudExclusionRegistry> {
+        &self.hud_exclusion
+    }
+
+    pub fn companion_supervisor(&self) -> Option<&Arc<NativeSurfaceSupervisor>> {
+        self.companion_supervisor.as_ref()
     }
 
     /// Verifies and consumes a single-use consent token against the arbiter's current epoch.
@@ -136,131 +206,6 @@ impl DesktopControlPort {
         self.arbiter.register_lease(scope);
         self.driver.launch_app(app_id, args).await
     }
-
-    fn map_surface_request(request: DesktopSurfaceRequest) -> (&'static str, Value) {
-        match request {
-            DesktopSurfaceRequest::BindHotkeys { bindings } => {
-                ("surface.bind_hotkeys", json!({ "bindings": bindings }))
-            }
-            DesktopSurfaceRequest::UnbindHotkeys { ids } => {
-                ("surface.unbind_hotkeys", json!({ "ids": ids }))
-            }
-            DesktopSurfaceRequest::OpenFloatingBar {
-                route,
-                width,
-                height,
-                payload,
-            } => (
-                "surface.open_floating_bar",
-                json!({
-                    "route": route,
-                    "width": width,
-                    "height": height,
-                    "payload": payload,
-                }),
-            ),
-            DesktopSurfaceRequest::CloseFloatingBar => ("surface.close_floating_bar", json!({})),
-            DesktopSurfaceRequest::ResizeFloatingBar { width, height } => (
-                "surface.resize_floating_bar",
-                json!({ "width": width, "height": height }),
-            ),
-            DesktopSurfaceRequest::OverlayMark {
-                mark_id,
-                x,
-                y,
-                width,
-                height,
-                label,
-                duration_ms,
-            } => (
-                "surface.overlay_mark",
-                json!({
-                    "mark_id": mark_id,
-                    "x": x,
-                    "y": y,
-                    "width": width,
-                    "height": height,
-                    "label": label,
-                    "duration_ms": duration_ms,
-                }),
-            ),
-            DesktopSurfaceRequest::OverlayClear { mark_id } => {
-                ("surface.overlay_clear", json!({ "mark_id": mark_id }))
-            }
-            DesktopSurfaceRequest::SetTrayStatus { status, tooltip } => (
-                "surface.set_tray_status",
-                json!({ "status": status, "tooltip": tooltip }),
-            ),
-            DesktopSurfaceRequest::SetLoginItem { enabled } => {
-                ("surface.set_login_item", json!({ "enabled": enabled }))
-            }
-            DesktopSurfaceRequest::QueryState => ("surface.query_state", json!({})),
-        }
-    }
-
-    async fn resolve_effective_capture_window(
-        &self,
-        requested_window_id: Option<&str>,
-    ) -> Result<Option<String>, String> {
-        let locked = self.driver.window_lock_state().await?.locked_window_id;
-        match (locked, requested_window_id) {
-            (Some(lock_id), Some(req_id)) if req_id != lock_id => Err(format!(
-                "window_lock_violation: requested capture window '{req_id}' does not match locked window '{lock_id}'"
-            )),
-            (Some(lock_id), _) => Ok(Some(lock_id)),
-            (None, req) => Ok(req.map(str::to_owned)),
-        }
-    }
-
-    async fn capture_frame_with_fallback(
-        &self,
-        scope: &DesktopLeaseScope,
-        display_id: Option<&str>,
-        window_id: Option<&str>,
-        max_width: Option<u32>,
-        format: Option<&str>,
-    ) -> Result<CapturedFrame, String> {
-        let effective_window = self.resolve_effective_capture_window(window_id).await?;
-        let effective_window_ref = effective_window.as_deref();
-        match self
-            .driver
-            .capture_frame(display_id, effective_window_ref, max_width, format)
-            .await
-        {
-            Ok(frame) => Ok(frame),
-            Err(native_err)
-                if self.bridge.is_connected()
-                    && !native_err.contains("experimental_backend_restricted")
-                    && !native_err.contains("window_lock_violation") =>
-            {
-                let bridge_display_id = match (effective_window_ref, display_id) {
-                    (None, Some(did)) => Some(self.resolve_bridge_display_id(scope, did).await?),
-                    _ => display_id.map(str::to_owned),
-                };
-                let raw = self
-                    .bridge
-                    .request(
-                        "capture.frame",
-                        Some(scope),
-                        json!({
-                            "display_id": bridge_display_id,
-                            "window_id": effective_window_ref,
-                            "max_width": max_width,
-                            "format": format,
-                        }),
-                    )
-                    .await
-                    .map_err(|bridge_err| {
-                        format!(
-                            "native capture failed ({native_err}); bridge failed ({bridge_err})"
-                        )
-                    })?;
-                serde_json::from_value(raw)
-                    .map_err(|e| format!("invalid bridge capture.frame payload: {e}"))
-            }
-            Err(native_err) => Err(native_err),
-        }
-    }
 }
 
 #[async_trait]
@@ -272,7 +217,10 @@ impl ScopedDesktopPort for DesktopControlPort {
         request: DesktopSurfaceRequest,
     ) -> RuntimeResult<DesktopSurfaceResponse> {
         self.arbiter.register_lease(&scope);
-        let (method, params) = Self::map_surface_request(request);
+        let (method, params) = match Self::map_surface_request(request) {
+            Ok(mapped) => mapped,
+            Err(err) => return Ok(DesktopSurfaceResponse::err(err)),
+        };
         match self.bridge.request(method, Some(&scope), params).await {
             Ok(data) => Ok(DesktopSurfaceResponse::ok(data)),
             Err(err) => Ok(DesktopSurfaceResponse::err(err)),
@@ -331,8 +279,7 @@ impl ScopedDesktopPort for DesktopControlPort {
         }
 
         let audio_mute = self.consent.acquire_audio_mute();
-        self.stop_playback_on_bridge(self.audio.take_any_playback_owner())
-            .await;
+        self.audio.stop_and_flush_all_playback();
         let mut epoch_rx = self.arbiter.subscribe_epoch();
         let epoch_before = *epoch_rx.borrow_and_update();
 
@@ -463,13 +410,19 @@ impl ScopedDesktopPort for DesktopControlPort {
             DesktopInspectRequest::Displays => match self.driver.list_displays().await {
                 Ok(displays) if !displays.is_empty() => Ok(json!({ "displays": displays })),
                 Err(err) if err.contains("experimental_backend_restricted") => Err(err),
-                _ if self.bridge.is_connected() => {
-                    let raw = self
+                native_result if self.bridge.is_connected() => {
+                    match self
                         .bridge
                         .request("capture.displays", Some(&scope), json!({}))
-                        .await;
-                    raw.and_then(events::normalize_bridge_displays)
-                        .map(|displays| json!({ "displays": displays }))
+                        .await
+                    {
+                        Ok(raw) => events::normalize_bridge_displays(raw)
+                            .map(|displays| json!({ "displays": displays })),
+                        Err(err) if crate::protected_entry::is_bridge_method_unavailable(&err) => {
+                            native_result.map(|displays| json!({ "displays": displays }))
+                        }
+                        Err(err) => Err(err),
+                    }
                 }
                 Ok(displays) => Ok(json!({ "displays": displays })),
                 Err(err) => Err(err),
@@ -478,10 +431,20 @@ impl ScopedDesktopPort for DesktopControlPort {
                 match self.driver.list_windows(include_minimized).await {
                     Ok(windows) if !windows.is_empty() => Ok(json!({ "windows": windows })),
                     Err(err) if err.contains("experimental_backend_restricted") => Err(err),
-                    _ if self.bridge.is_connected() => {
-                        self.bridge
+                    native_result if self.bridge.is_connected() => {
+                        match self
+                            .bridge
                             .request("capture.windows", Some(&scope), json!({}))
                             .await
+                        {
+                            Ok(raw) => Ok(raw),
+                            Err(err)
+                                if crate::protected_entry::is_bridge_method_unavailable(&err) =>
+                            {
+                                native_result.map(|windows| json!({ "windows": windows }))
+                            }
+                            Err(err) => Err(err),
+                        }
                     }
                     Ok(windows) => Ok(json!({ "windows": windows })),
                     Err(err) => Err(err),
@@ -490,19 +453,10 @@ impl ScopedDesktopPort for DesktopControlPort {
             DesktopInspectRequest::ActiveControls {
                 window_id,
                 max_depth,
-            } => self
-                .driver
-                .active_controls(window_id.as_deref(), max_depth)
-                .await
-                .map(|nodes| {
-                    let focused_is_password = nodes
-                        .iter()
-                        .any(|node| node.focused && crate::driver::is_password_control(node));
-                    json!({
-                        "controls": filter_password_controls(nodes),
-                        "focused_is_password": focused_is_password,
-                    })
-                }),
+            } => {
+                self.inspect_active_controls_with_protected_state(window_id.as_deref(), max_depth)
+                    .await
+            }
             DesktopInspectRequest::BackgroundControls {
                 window_id,
                 max_depth,
@@ -626,6 +580,16 @@ impl ScopedDesktopPort for DesktopControlPort {
             DesktopInspectRequest::RecordStop { recording_id } => {
                 self.execute_record_stop(&scope, recording_id).await
             }
+            DesktopInspectRequest::OpenPermissionSettings { permission } => self
+                .driver
+                .open_permission_settings(&permission)
+                .await
+                .map(|opened| {
+                    json!({
+                        "opened": opened,
+                        "permission": permission,
+                    })
+                }),
             DesktopInspectRequest::Diagnostics => {
                 let diag = self.driver.diagnostics().await;
                 let bridge_perms = if self.bridge.is_connected() {
@@ -636,6 +600,8 @@ impl ScopedDesktopPort for DesktopControlPort {
                 } else {
                     None
                 };
+                let recording_encoder_available =
+                    self.recordings.is_encoder_available_async().await;
                 diag.map(|d| {
                     json!({
                         "driver": d,
@@ -643,6 +609,9 @@ impl ScopedDesktopPort for DesktopControlPort {
                         "surface_bridge_connected": self.bridge.is_connected(),
                         "epoch": self.arbiter.current_epoch(),
                         "audio_muted": self.consent.audio_muted(),
+                        "audio_topology": self.audio.effective_topology(),
+                        "echo_suppressed_frames": self.audio.echo_gate.suppressed_count(),
+                        "recording_encoder_available": recording_encoder_available,
                     })
                 })
             }
@@ -689,12 +658,17 @@ impl ScopedDesktopPort for DesktopControlPort {
         self.arbiter.release_generation(plugin_id, generation);
         self.browser_previews
             .clear_generation(plugin_id, generation);
-        self.recordings.clear_generation(plugin_id, generation);
-        let stopped_audio = self.audio.clear_generation(plugin_id, generation);
-        self.stop_audio_sessions_on_bridge(stopped_audio).await;
-        let stopped_playback = self.audio.clear_playback_generation(plugin_id, generation);
-        self.stop_playback_on_bridge(stopped_playback).await;
+        self.recordings
+            .clear_generation_async(plugin_id, generation)
+            .await;
+        self.audio.stop_mic_generation(plugin_id, generation);
+        self.audio.stop_playback_generation(plugin_id, generation);
         let _ = self.driver.release_all_modifiers().await;
+        if let Some(supervisor) = self.companion_supervisor.as_ref() {
+            supervisor
+                .on_plugin_generation_released(plugin_id, generation)
+                .await;
+        }
         if self.bridge.is_connected() {
             if let Err(err) = self
                 .bridge
@@ -715,12 +689,13 @@ impl ScopedDesktopPort for DesktopControlPort {
         self.arbiter.revoke_plugin(plugin_id);
         self.consent.revoke_plugin(plugin_id);
         self.browser_previews.clear_plugin(plugin_id);
-        self.recordings.clear_plugin(plugin_id);
-        let stopped_audio = self.audio.clear_plugin(plugin_id);
-        self.stop_audio_sessions_on_bridge(stopped_audio).await;
-        let stopped_playback = self.audio.clear_playback_plugin(plugin_id);
-        self.stop_playback_on_bridge(stopped_playback).await;
+        self.recordings.clear_plugin_async(plugin_id).await;
+        self.audio.stop_mic_plugin(plugin_id);
+        self.audio.stop_playback_plugin(plugin_id);
         let _ = self.driver.release_all_modifiers().await;
+        if let Some(supervisor) = self.companion_supervisor.as_ref() {
+            supervisor.on_plugin_revoked(plugin_id);
+        }
         if self.bridge.is_connected() {
             if let Err(err) = self
                 .bridge
@@ -759,9 +734,17 @@ mod audio_tests;
 mod audio_playback_tests;
 
 #[cfg(test)]
+#[path = "port_native_audio_tests.rs"]
+mod native_audio_tests;
+
+#[cfg(test)]
 #[path = "port_final_fix_tests.rs"]
 mod final_fix_tests;
 
 #[cfg(test)]
 #[path = "port_display_id_tests.rs"]
 mod display_id_tests;
+
+#[cfg(test)]
+#[path = "port_surface_tests.rs"]
+mod surface_tests;

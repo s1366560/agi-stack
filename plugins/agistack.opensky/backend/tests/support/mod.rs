@@ -11,7 +11,8 @@ use agistack_agent_runtime_contracts::{
 };
 use agistack_desktop_control::{
     CapturedFrame, ConsentTokenRegistry, ControlBounds, DesktopControlNode, DesktopControlPort,
-    DesktopHardwareArbiter, DesktopNativeDriver, FakeDesktopDriver, FakeSurfaceBridge,
+    DesktopHardwareArbiter, DesktopNativeDriver, FakeDesktopDriver, FakeNativeAudioBackend,
+    FakeNativeRecorderBackend, FakeSurfaceBridge, NativeAudioBackend, NativeRecorderBackend,
     SurfaceBridgeTransport,
 };
 use agistack_opensky_contracts::{DesktopActionDto, OPENSKY_PLUGIN_ID, TOOL_DESKTOP};
@@ -48,6 +49,8 @@ pub struct Harness {
     pub kernel: HostKernel,
     pub driver: Arc<FakeDesktopDriver>,
     pub bridge: Arc<FakeSurfaceBridge>,
+    pub audio: Arc<FakeNativeAudioBackend>,
+    pub recorder: Arc<FakeNativeRecorderBackend>,
     pub arbiter: Arc<DesktopHardwareArbiter>,
     _data_dir: TempDataDirGuard,
 }
@@ -116,6 +119,8 @@ pub async fn setup_opensky_with_options(
     let consent = Arc::new(ConsentTokenRegistry::new());
     let driver = Arc::new(FakeDesktopDriver::new());
     let bridge = Arc::new(FakeSurfaceBridge::new());
+    let audio = Arc::new(FakeNativeAudioBackend::new());
+    let recorder = Arc::new(FakeNativeRecorderBackend::new());
     let port = Arc::new(
         DesktopControlPort::new(
             Arc::clone(&arbiter),
@@ -123,6 +128,8 @@ pub async fn setup_opensky_with_options(
             Arc::clone(&driver) as Arc<dyn DesktopNativeDriver>,
             Arc::clone(&bridge) as Arc<dyn SurfaceBridgeTransport>,
         )
+        .with_audio_backend(Arc::clone(&audio) as Arc<dyn NativeAudioBackend>)
+        .with_recorder_backend(Arc::clone(&recorder) as Arc<dyn NativeRecorderBackend>)
         .with_data_dir(data_dir.0.clone()),
     );
     kernel.attach_desktop_port(port as Arc<dyn ScopedDesktopPort>);
@@ -142,6 +149,8 @@ pub async fn setup_opensky_with_options(
         kernel,
         driver,
         bridge,
+        audio,
+        recorder,
         arbiter,
         _data_dir: data_dir,
     }

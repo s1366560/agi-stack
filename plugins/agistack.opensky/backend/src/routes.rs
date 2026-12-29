@@ -174,6 +174,8 @@ fn register_core_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> Runti
                         Err((status, msg)) => {
                             let code = if status == 403 {
                                 "FORBIDDEN"
+                            } else if msg.contains("recording_encoder_unavailable") {
+                                "recording_encoder_unavailable"
                             } else {
                                 "COMMAND_ERROR"
                             };
@@ -267,10 +269,28 @@ fn register_core_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> Runti
                             Ok(dto) => PluginHttpResponse::ok_json(&dto),
                             Err((status, msg)) => err_resp(status, "VOICE_NOT_ACTIVE", &msg),
                         },
+                        "mute" => match st
+                            .voice()
+                            .set_muted_for_tenant(&st, &req.principal, true)
+                            .await
+                        {
+                            Ok(dto) => PluginHttpResponse::ok_json(&dto),
+                            Err((status, msg)) => err_resp(status, "VOICE_NOT_ACTIVE", &msg),
+                        },
+                        "unmute" => match st
+                            .voice()
+                            .set_muted_for_tenant(&st, &req.principal, false)
+                            .await
+                        {
+                            Ok(dto) => PluginHttpResponse::ok_json(&dto),
+                            Err((status, msg)) => err_resp(status, "VOICE_NOT_ACTIVE", &msg),
+                        },
                         other => err_resp(
                             400,
                             "INVALID_VOICE_ACTION",
-                            &format!("unsupported voice action '{other}' (expected start, stop, or interrupt)"),
+                            &format!(
+                                "unsupported voice action '{other}' (expected start, stop, interrupt, mute, or unmute)"
+                            ),
                         ),
                     }
                 }

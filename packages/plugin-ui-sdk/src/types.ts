@@ -110,6 +110,8 @@ export interface PluginUiSdk {
     refreshPendingNotices?: () => void;
     /** Only suppress duplicate badges for these records on the current view and session. */
     showingPendingNotices?: (ids: readonly string[]) => void;
+    /** Reveals a validated file owned by this plugin under `<data_dir>/plugins/<pluginId>/` on Desktop. */
+    revealPluginFile?: (filePath: string) => Promise<boolean>;
   };
   readonly auth: {
     getPrincipal: () => PrincipalDto | null;

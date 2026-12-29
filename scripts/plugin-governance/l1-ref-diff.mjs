@@ -1,14 +1,15 @@
 // Exact (baseRef, HEAD) Layer-1 ref-diff helpers for Cargo.lock, pnpm-lock.yaml,
 // mixed Rust/TS contract directories, and strict fail-closed type-only TS contracts.
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { parsePnpmLock } from './pnpm-lock.mjs';
+import { parsePnpmLock, resolveUiLockSubgraphDetailed } from './pnpm-lock.mjs';
 import {
   isProvenUnreachableWasmBackendRsFile,
   resolveWasmModuleBackendReachabilityAtCommit,
 } from './rust-wasm-reachability.mjs';
-import { parseCargoLock } from './toml.mjs';
+import { parseCargoLock, parseToml } from './toml.mjs';
 import {
   isStrictTypeOnlyContractPackage,
   isStrictTypeOnlyTsSource,
@@ -254,6 +255,26 @@ export function isVerifiedTypeOnlyContractEdit(repoRoot, contractDir, relFile, b
   return true;
 }
 
+export function isVerifiedWorkspaceApiVersionUnchanged(repoRoot, baseOid) {
+  if (!baseOid) return false;
+  const baseText = readGitBlobAtCommit(repoRoot, baseOid, 'Cargo.toml');
+  const headPath = path.join(repoRoot, 'Cargo.toml');
+  if (baseText === null || !existsSync(headPath)) return false;
+  try {
+    const baseToml = parseToml(baseText);
+    const headToml = parseToml(readFileSync(headPath, 'utf8'));
+    const baseVer = baseToml?.workspace?.package?.version;
+    const headVer = headToml?.workspace?.package?.version;
+    return typeof baseVer === 'string'
+      && baseVer.trim().length > 0
+      && typeof headVer === 'string'
+      && headVer.trim().length > 0
+      && baseVer.trim() === headVer.trim();
+  } catch {
+    return false;
+  }
+}
+
 export function createBaseRefDiffContext(graph, baseRef) {
   const ref = typeof baseRef === 'string' && baseRef.trim() ? baseRef.trim() : null;
   let baseOidResolved = false;
@@ -292,6 +313,16 @@ export function createBaseRefDiffContext(graph, baseRef) {
     return basePnpmLock;
   };
 
+  let workspaceApiChecked = false;
+  let workspaceApiUnchanged = false;
+  const isWorkspaceApiVersionUnchanged = () => {
+    if (!workspaceApiChecked) {
+      workspaceApiChecked = true;
+      workspaceApiUnchanged = isVerifiedWorkspaceApiVersionUnchanged(graph.repoRoot, getBaseOid());
+    }
+    return workspaceApiUnchanged;
+  };
+
   const pkgTypeOnlyCache = new Map();
   const baseWasmReachCache = new Map();
   const getBaseWasmReach = (backendDir) => {
@@ -306,6 +337,7 @@ export function createBaseRefDiffContext(graph, baseRef) {
   return {
     getBaseCargoLock,
     getBasePnpmLock,
+    isWorkspaceApiVersionUnchanged,
     isTypeOnlyContractEdit(contractDir, relFile) {
       return isVerifiedTypeOnlyContractEdit(
         graph.repoRoot,
@@ -337,4 +369,40 @@ export function createBaseRefDiffContext(graph, baseRef) {
       return Boolean(baseReach?.complete && baseReach.reachableRsFiles.has(relFile));
     },
   };
+}
+
+function sha256Json(value) {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+export function evaluateCargoLockImpact(graph, node, refCtx) {
+  const baseLock = refCtx.getBaseCargoLock();
+  if (!graph.hasCargoLock) return 'lockfile:Cargo.lock(missing_or_invalid_head)';
+  if (!node.lockSubgraphComplete) return 'lockfile:Cargo.lock(incomplete_head)';
+  if (!baseLock) return 'lockfile:Cargo.lock';
+  const baseRes = resolveExternalLockSubgraphDetailed(
+    baseLock,
+    graph.workspaceCrateNames,
+    node.externalRoots,
+    node.activeWorkspaceCrates,
+  );
+  if (!baseRes.complete) return 'lockfile:Cargo.lock(incomplete_base)';
+  return sha256Json(baseRes.entries) !== node.components.lockSubgraph
+    ? 'lockfile:Cargo.lock(subgraph_changed)'
+    : null;
+}
+
+export function evaluatePnpmLockImpact(graph, node, refCtx, externalModules) {
+  const basePnpm = refCtx.getBasePnpmLock();
+  if (!graph.hasPnpmLock) return 'lockfile:pnpm-lock.yaml(missing_or_invalid_head)';
+  if (!node.uiLockSubgraphComplete) return 'lockfile:pnpm-lock.yaml(incomplete_head)';
+  if (!basePnpm) return 'lockfile:pnpm-lock.yaml';
+  const baseUiRes = resolveUiLockSubgraphDetailed(basePnpm, `${node.dir}/ui`, {
+    externalModules,
+    requireBundlerImporter: graph.requireBundlerImporter,
+  });
+  if (!baseUiRes.complete) return 'lockfile:pnpm-lock.yaml(incomplete_base)';
+  return sha256Json(baseUiRes.entries) !== node.components.uiLockSubgraph
+    ? 'lockfile:pnpm-lock.yaml(subgraph_changed)'
+    : null;
 }

@@ -4,6 +4,7 @@
 //! dropped strictly before any `.await` or reentrant Host callback.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -189,6 +190,7 @@ pub struct OpenskyState {
     image_store: Option<OpenskyImageStore>,
     voice: Arc<LiveVoiceController>,
     sse_tx: broadcast::Sender<TenantSseEnvelope>,
+    hud_transcript_seq: AtomicU64,
     pub(super) cancel_epoch_tx: tokio::sync::watch::Sender<u64>,
     pub(super) inner: Arc<StdMutex<OpenskyInner>>,
     pub(super) hotkey_sync_lock: Arc<tokio::sync::Mutex<()>>,
@@ -212,6 +214,7 @@ impl OpenskyState {
             image_store,
             voice: Arc::new(LiveVoiceController::new()),
             sse_tx,
+            hud_transcript_seq: AtomicU64::new(0),
             cancel_epoch_tx,
             inner: Arc::new(StdMutex::new(OpenskyInner::default())),
             hotkey_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -228,6 +231,10 @@ impl OpenskyState {
 
     pub fn host(&self) -> &ScopedHostApi {
         &self.host
+    }
+
+    pub fn next_hud_transcript_seq(&self) -> u64 {
+        self.hud_transcript_seq.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     pub fn subscribe_cancel_epoch(&self) -> tokio::sync::watch::Receiver<u64> {

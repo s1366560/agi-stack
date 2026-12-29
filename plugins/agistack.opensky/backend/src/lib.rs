@@ -15,6 +15,8 @@ mod commands;
 #[cfg(feature = "in-host")]
 pub mod guard;
 #[cfg(feature = "in-host")]
+mod hud;
+#[cfg(feature = "in-host")]
 mod learning;
 #[cfg(feature = "in-host")]
 mod plugin;

@@ -17,8 +17,9 @@ pub use desktop::{
     DesktopAudioStream, DesktopBrowserRequest, DesktopBrowserResponse, DesktopConsentProposal,
     DesktopConsentVerdict, DesktopHotkeyBinding, DesktopInputRequest, DesktopInputResponse,
     DesktopInspectRequest, DesktopInspectResponse, DesktopLeaseScope, DesktopMouseButton,
-    DesktopSurfaceRequest, DesktopSurfaceResponse, HostRealtimeModelBinding,
-    HostRealtimeModelMetadata, ScopedDesktopPort,
+    DesktopOverlayBadge, DesktopOverlayPrimitive, DesktopSurfaceRequest, DesktopSurfaceResponse,
+    HostRealtimeModelBinding, HostRealtimeModelMetadata, ScopedDesktopPort,
+    MAX_DESKTOP_HUD_TRANSCRIPT_CHARS, MAX_DESKTOP_OVERLAY_BADGES, MAX_DESKTOP_OVERLAY_PRIMITIVES,
 };
 
 /// Host-provided tenant-and-plugin-isolated encrypted secret store port.

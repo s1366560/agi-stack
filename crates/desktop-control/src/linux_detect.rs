@@ -19,6 +19,7 @@ use crate::driver::{
 };
 use crate::driver_gnome_wayland::GnomeWaylandDriver;
 use crate::driver_hyprland::HyprlandDriver;
+use crate::driver_kde_wayland::KdeWaylandDriver;
 use crate::driver_wlroots_experimental::{WlrootsCompositor, WlrootsExperimentalDriver};
 use crate::driver_x11::X11DesktopDriver;
 
@@ -32,6 +33,14 @@ pub const HYPRLAND_ENV_ALLOWLIST: &[&str] = &[
 
 /// Allowlisted environment variables for GNOME Wayland Portal utilities.
 pub const GNOME_WAYLAND_ENV_ALLOWLIST: &[&str] = &[
+    "WAYLAND_DISPLAY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
+    "PATH",
+];
+
+/// Allowlisted environment variables for KDE Plasma Wayland utilities.
+pub const KDE_WAYLAND_ENV_ALLOWLIST: &[&str] = &[
     "WAYLAND_DISPLAY",
     "DBUS_SESSION_BUS_ADDRESS",
     "XDG_RUNTIME_DIR",
@@ -71,6 +80,8 @@ const ALLOWED_LINUX_TOOL_BINARIES: &[&str] = &[
     "swaymsg",
     "gdbus",
     "gsettings",
+    "gst-launch-1.0",
+    "gst-inspect-1.0",
 ];
 
 const FIXED_BINARY_DIRS: &[&str] = &["/usr/bin", "/usr/local/bin", "/bin"];
@@ -87,7 +98,9 @@ pub struct EnvSnapshot {
     pub swaysock: Option<String>,
     pub wayland_display: Option<String>,
     pub xdg_current_desktop: Option<String>,
+    pub xdg_session_desktop: Option<String>,
     pub desktop_session: Option<String>,
+    pub kde_full_session: Option<String>,
     pub xdg_session_type: Option<String>,
     pub display: Option<String>,
     pub xdg_runtime_dir: Option<String>,
@@ -113,7 +126,9 @@ impl EnvSnapshot {
             swaysock: read("SWAYSOCK"),
             wayland_display: read("WAYLAND_DISPLAY"),
             xdg_current_desktop: read("XDG_CURRENT_DESKTOP"),
+            xdg_session_desktop: read("XDG_SESSION_DESKTOP"),
             desktop_session: read("DESKTOP_SESSION"),
+            kde_full_session: read("KDE_FULL_SESSION"),
             xdg_session_type: read("XDG_SESSION_TYPE"),
             display: read("DISPLAY"),
             xdg_runtime_dir: read("XDG_RUNTIME_DIR"),
@@ -154,6 +169,7 @@ pub enum LinuxDesktopBackend {
     X11,
     Hyprland,
     GnomeWayland,
+    KdeWayland,
     NiriExperimental,
     SwayExperimental,
     Unsupported,
@@ -165,8 +181,14 @@ fn non_empty(value: &Option<String>) -> Option<&str> {
 
 fn desktop_tokens(env: &EnvSnapshot) -> Vec<String> {
     let mut tokens = Vec::new();
-    if let Some(xdg) = non_empty(&env.xdg_current_desktop) {
-        for part in xdg.split(':') {
+    for raw in [
+        non_empty(&env.xdg_current_desktop),
+        non_empty(&env.xdg_session_desktop),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for part in raw.split(':') {
             let trimmed = part.trim();
             if !trimmed.is_empty() {
                 tokens.push(trimmed.to_ascii_lowercase());
@@ -181,6 +203,13 @@ fn desktop_tokens(env: &EnvSnapshot) -> Vec<String> {
 
 fn is_gnome_token(token: &str) -> bool {
     token == "gnome" || token.starts_with("gnome-") || token.ends_with("-gnome")
+}
+
+fn is_kde_token(token: &str) -> bool {
+    token == "kde"
+        || token.contains("plasma")
+        || token.starts_with("kde-")
+        || token.ends_with("-kde")
 }
 
 /// Detects the active Linux desktop session purely from an [`EnvSnapshot`]
@@ -209,6 +238,12 @@ pub fn detect_linux_session(env: &EnvSnapshot) -> LinuxDesktopBackend {
         }
         if tokens.iter().any(|t| is_gnome_token(t)) {
             return LinuxDesktopBackend::GnomeWayland;
+        }
+        if tokens.iter().any(|t| is_kde_token(t))
+            || (tokens.is_empty()
+                && non_empty(&env.kde_full_session).is_some_and(|v| v.eq_ignore_ascii_case("true")))
+        {
+            return LinuxDesktopBackend::KdeWayland;
         }
         return LinuxDesktopBackend::Unsupported;
     }
@@ -588,6 +623,7 @@ pub fn select_linux_driver(
         LinuxDesktopBackend::GnomeWayland => {
             Arc::new(GnomeWaylandDriver::new(data_dir, env.clone()))
         }
+        LinuxDesktopBackend::KdeWayland => Arc::new(KdeWaylandDriver::new(env.clone())),
         LinuxDesktopBackend::NiriExperimental => Arc::new(WlrootsExperimentalDriver::new(
             WlrootsCompositor::Niri,
             env.clone(),
@@ -610,149 +646,5 @@ pub fn default_linux_driver(data_dir: PathBuf) -> Arc<dyn DesktopNativeDriver> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn detects_hyprland_gnome_wayland_niri_sway_and_x11_without_shell() {
-        let hyprland = EnvSnapshot {
-            hyprland_instance_signature: Some("sig-abc123".into()),
-            wayland_display: Some("wayland-1".into()),
-            display: Some(":0".into()),
-            ..EnvSnapshot::default()
-        };
-        assert_eq!(
-            detect_linux_session(&hyprland),
-            LinuxDesktopBackend::Hyprland
-        );
-
-        let gnome = EnvSnapshot {
-            wayland_display: Some("wayland-0".into()),
-            xdg_current_desktop: Some("ubuntu:GNOME".into()),
-            display: Some(":0".into()),
-            ..EnvSnapshot::default()
-        };
-        assert_eq!(
-            detect_linux_session(&gnome),
-            LinuxDesktopBackend::GnomeWayland
-        );
-
-        let gnome_session = EnvSnapshot {
-            wayland_display: Some("wayland-0".into()),
-            desktop_session: Some("gnome-wayland".into()),
-            ..EnvSnapshot::default()
-        };
-        assert_eq!(
-            detect_linux_session(&gnome_session),
-            LinuxDesktopBackend::GnomeWayland
-        );
-
-        let niri = EnvSnapshot {
-            niri_socket: Some("/run/user/1000/niri.wayland-1.sock".into()),
-            wayland_display: Some("wayland-1".into()),
-            display: Some(":0".into()),
-            ..EnvSnapshot::default()
-        };
-        assert_eq!(
-            detect_linux_session(&niri),
-            LinuxDesktopBackend::NiriExperimental
-        );
-
-        let sway = EnvSnapshot {
-            swaysock: Some("/run/user/1000/sway-ipc.sock".into()),
-            wayland_display: Some("wayland-1".into()),
-            display: Some(":0".into()),
-            ..EnvSnapshot::default()
-        };
-        assert_eq!(
-            detect_linux_session(&sway),
-            LinuxDesktopBackend::SwayExperimental
-        );
-
-        let x11 = EnvSnapshot {
-            display: Some(":0".into()),
-            xdg_session_type: Some("x11".into()),
-            ..EnvSnapshot::default()
-        };
-        assert_eq!(detect_linux_session(&x11), LinuxDesktopBackend::X11);
-
-        let unknown_wayland = EnvSnapshot {
-            wayland_display: Some("wayland-0".into()),
-            xdg_current_desktop: Some("KDE".into()),
-            display: Some(":0".into()),
-            ..EnvSnapshot::default()
-        };
-        assert_eq!(
-            detect_linux_session(&unknown_wayland),
-            LinuxDesktopBackend::Unsupported
-        );
-
-        assert_eq!(
-            detect_linux_session(&EnvSnapshot::default()),
-            LinuxDesktopBackend::Unsupported
-        );
-    }
-
-    #[test]
-    fn select_linux_driver_maps_all_backends_and_rejects_shell_helpers() {
-        let data_dir = PathBuf::from("/tmp/agistack-select-test");
-
-        let hypr = select_linux_driver(
-            &EnvSnapshot {
-                hyprland_instance_signature: Some("sig".into()),
-                ..EnvSnapshot::default()
-            },
-            data_dir.clone(),
-            false,
-        );
-        assert_eq!(hypr.driver_kind(), "hyprland");
-
-        let gnome = select_linux_driver(
-            &EnvSnapshot {
-                wayland_display: Some("wayland-0".into()),
-                xdg_current_desktop: Some("GNOME".into()),
-                ..EnvSnapshot::default()
-            },
-            data_dir.clone(),
-            false,
-        );
-        assert_eq!(gnome.driver_kind(), "gnome-wayland");
-
-        let niri = select_linux_driver(
-            &EnvSnapshot {
-                niri_socket: Some("/run/user/1000/niri.sock".into()),
-                ..EnvSnapshot::default()
-            },
-            data_dir.clone(),
-            false,
-        );
-        assert_eq!(niri.driver_kind(), "niri-experimental");
-
-        let sway = select_linux_driver(
-            &EnvSnapshot {
-                swaysock: Some("/run/user/1000/sway.sock".into()),
-                ..EnvSnapshot::default()
-            },
-            data_dir.clone(),
-            false,
-        );
-        assert_eq!(sway.driver_kind(), "sway-experimental");
-
-        let x11 = select_linux_driver(
-            &EnvSnapshot {
-                display: Some(":0".into()),
-                ..EnvSnapshot::default()
-            },
-            data_dir.clone(),
-            false,
-        );
-        assert_eq!(x11.driver_kind(), "x11");
-
-        let unsupported = select_linux_driver(&EnvSnapshot::default(), data_dir, false);
-        assert_eq!(unsupported.driver_kind(), "linux-unsupported");
-
-        assert!(SystemLinuxCommandRunner::resolve_fixed_binary("sh").is_err());
-        assert!(SystemLinuxCommandRunner::resolve_fixed_binary("bash").is_err());
-        assert!(SystemLinuxCommandRunner::resolve_fixed_binary("../hyprctl").is_err());
-    }
-}
+#[path = "linux_detect_tests.rs"]
+mod tests;

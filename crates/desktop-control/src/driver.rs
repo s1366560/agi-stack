@@ -3,21 +3,21 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::io::Cursor;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
 use agistack_runtime::DesktopMouseButton;
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use base64::Engine as _;
-use image::ImageFormat;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::clipboard::{ClipboardBackend, ClipboardSnapshot};
+
+#[path = "driver_crop.rs"]
+mod crop;
+pub use self::crop::crop_captured_frame;
 
 /// Strict environment variable allowlist passed to spawned desktop tools and apps.
 /// Host credentials, IPC secrets, and API tokens are NEVER forwarded.
@@ -484,6 +484,23 @@ pub trait DesktopNativeDriver: Send + Sync {
         true
     }
 
+    /// Attaches the live [`crate::HudExclusionRegistry`] so native screen-capture
+    /// drivers can exclude companion HUD windows without flicker.
+    fn attach_hud_exclusion(&self, _registry: Arc<crate::HudExclusionRegistry>) {}
+
+    /// Probes whether keyboard focus currently resides in a protected/password entry field.
+    async fn protected_entry_state(&self) -> crate::ProtectedEntryState {
+        crate::ProtectedEntryState::Unavailable
+    }
+
+    /// Opens the OS privacy/permission settings surface for `permission`
+    /// (e.g. `"accessibility"`, `"screen"`, `"microphone"`, `"automation"`).
+    /// Returns `Ok(true)` when the OS settings launcher was invoked, or
+    /// `Ok(false)` when unsupported on the active platform/backend.
+    async fn open_permission_settings(&self, _permission: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
     async fn mouse_move(&self, x: f64, y: f64) -> Result<(), String>;
     async fn mouse_click(
         &self,
@@ -698,68 +715,6 @@ pub fn is_password_control(node: &DesktopControlNode) -> bool {
     }
     let normalized = node.role.trim().to_ascii_lowercase();
     PASSWORD_FIELD_ROLES.contains(&normalized.as_str())
-}
-
-/// Crops a base64-encoded PNG/JPEG [`CapturedFrame`] to `region`.
-pub fn crop_captured_frame(
-    frame: &CapturedFrame,
-    region: ControlBounds,
-    format: Option<&str>,
-) -> Result<CapturedFrame, String> {
-    let ControlBounds {
-        x,
-        y,
-        width,
-        height,
-    } = region;
-    if !x.is_finite()
-        || !y.is_finite()
-        || !width.is_finite()
-        || !height.is_finite()
-        || x < 0.0
-        || y < 0.0
-        || width <= 0.0
-        || height <= 0.0
-    {
-        return Err("crop rectangle must have finite non-negative origin and positive size".into());
-    }
-    let raw = BASE64_STANDARD
-        .decode(frame.data_base64.trim())
-        .map_err(|e| format!("invalid base64 image frame: {e}"))?;
-    let img = image::load_from_memory(&raw)
-        .map_err(|e| format!("failed to decode capture frame: {e}"))?;
-    let cx = x.floor() as u32;
-    let cy = y.floor() as u32;
-    if cx >= img.width() || cy >= img.height() {
-        return Err("crop origin lies outside captured frame bounds".into());
-    }
-    let cw = (width.round() as u32).min(img.width().saturating_sub(cx));
-    let ch = (height.round() as u32).min(img.height().saturating_sub(cy));
-    if cw == 0 || ch == 0 {
-        return Err("cropped frame has zero area".into());
-    }
-    let cropped = img.crop_imm(cx, cy, cw, ch);
-    let use_jpeg = matches!(
-        format.map(str::to_ascii_lowercase).as_deref(),
-        Some("jpeg" | "jpg")
-    );
-    let mut out = Cursor::new(Vec::new());
-    let (img_fmt, mime_type) = if use_jpeg {
-        (ImageFormat::Jpeg, "image/jpeg")
-    } else {
-        (ImageFormat::Png, "image/png")
-    };
-    cropped
-        .write_to(&mut out, img_fmt)
-        .map_err(|e| format!("failed to encode cropped frame: {e}"))?;
-    Ok(CapturedFrame {
-        mime_type: mime_type.into(),
-        width: cw,
-        height: ch,
-        data_base64: BASE64_STANDARD.encode(out.into_inner()),
-        display_id: frame.display_id.clone(),
-        window_id: frame.window_id.clone(),
-    })
 }
 
 /// Constructs the default OS native driver for the current compilation target.

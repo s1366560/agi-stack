@@ -328,3 +328,30 @@ async fn stale_market_cache_retains_usable_packages_without_hiding_failed_refres
         .unwrap();
     assert_eq!(remote.source_label, "market:mirror");
 }
+
+#[test]
+fn curated_manifests_round_trip_without_native_companion_key() {
+    let entries = official_curated_plugins();
+    assert!(!entries.is_empty());
+    for entry in entries {
+        let parsed: agistack_runtime::PluginManifestV2 =
+            serde_json::from_value(entry.manifest_json.clone()).unwrap_or_else(|e| {
+                panic!(
+                    "curated plugin {} failed to deserialize into PluginManifestV2: {e}",
+                    entry.id
+                )
+            });
+        assert!(
+            parsed.ui.native_companion.is_none(),
+            "curated plugin {} unexpectedly populated ui.native_companion",
+            entry.id
+        );
+        let reserialized = serde_json::to_value(&parsed)
+            .expect("curated PluginManifestV2 should serialize cleanly");
+        assert!(
+            reserialized["ui"].get("native_companion").is_none(),
+            "curated plugin {} injected ui.native_companion during re-serialization",
+            entry.id
+        );
+    }
+}

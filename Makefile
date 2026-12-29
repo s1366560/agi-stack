@@ -3,6 +3,7 @@
 # The Host resolves the worker alongside its own executable, including CLI checks.
 HOST_PACKAGES := -p agistack-host -p agistack-plugin-host
 MCP_PACKAGES := -p agistack-browser-mcp -p agistack-cua-mcp -p agistack-lsp-mcp
+COMPANION_PACKAGES := -p agistack-opensky-ui
 PURE_NODE_SCRIPT_TESTS := $(filter-out scripts/plugin-workspace.test.mjs scripts/export-ts.test.mjs scripts/plugin-governance.test.mjs,$(wildcard scripts/*.test.mjs)) scripts/lib/css-hygiene.test.mjs $(filter-out scripts/plugin-governance/inventory-deps.test.mjs scripts/plugin-governance/policy-parity.test.mjs,$(wildcard scripts/plugin-governance/*.test.mjs)) tests/e2e/cua/window_filter.test.mjs
 
 help:
@@ -55,7 +56,7 @@ init:
 	pnpm install
 
 build: check-workspace
-	cargo build $(HOST_PACKAGES) -p agistack-execd $(MCP_PACKAGES)
+	cargo build $(HOST_PACKAGES) -p agistack-execd $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	pnpm --filter @agistack/web build
 	pnpm --filter @agistack/desktop build
 
@@ -69,7 +70,7 @@ generate-crds:
 dev: MAKEOVERRIDES := $(filter-out DEV_MARKET_FAKE_DNS=%,$(MAKEOVERRIDES))
 dev:
 ifeq ($(LOCAL_MARKET),1)
-	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES)
+	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	node scripts/dev-cloud.mjs --local-market $(DEV_HOST_ARGS)
 else
 	cargo build --locked $(HOST_PACKAGES)
@@ -88,7 +89,7 @@ endif
 # Prefer the pair built below over an older release in Electron's search path.
 dev-desktop: export AGISTACK_HOST_BIN ?= $(abspath $(or $(CARGO_TARGET_DIR),target)/debug/agistack-host$(if $(filter Windows_NT,$(OS)),.exe))
 dev-desktop:
-	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES)
+	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	pnpm --filter @agistack/web build
 ifeq ($(LOCAL_MARKET),1)
 	node scripts/plugin-local.mjs desktop $(DEV_DESKTOP_ARGS)
@@ -97,15 +98,15 @@ else
 endif
 
 plugin-local:
-	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES)
+	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	node scripts/plugin-local.mjs publish
 
 plugin-seeds:
-	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES)
+	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	node scripts/plugin-seeds.mjs
 
 headless:
-	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES)
+	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	node scripts/headless.mjs
 
 export-ts:
@@ -148,7 +149,7 @@ test-desktop:
 
 .PHONY: plugin-test-host plugin-test-web
 plugin-test-host:
-	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES)
+	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 
 plugin-test-web:
 	pnpm --filter @agistack/web build

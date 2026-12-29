@@ -11,6 +11,7 @@ use async_trait::async_trait;
 pub(crate) mod artifacts;
 mod batch;
 pub(crate) mod bootstrap;
+pub(crate) mod companion;
 mod disk_rows;
 pub(crate) mod first_boot;
 pub(crate) mod install;

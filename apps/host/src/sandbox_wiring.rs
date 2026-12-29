@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use agistack_core::SandboxMode;
 use agistack_harness::profile::SandboxProfileSection;
+use agistack_harness::PermissionPreset;
 use agistack_sandbox_docker::DockerHardeningPolicy;
 use agistack_tools_builtin::{SandboxBackendMode, DEFAULT_DOCKER_SANDBOX_IMAGE};
 use serde_json::Value;
@@ -139,6 +140,23 @@ pub fn resolve_sandbox_config(
         docker_hardening,
         require_docker_on_boot: parse_bool_flag(env_require_docker_on_boot),
     })
+}
+
+pub(crate) fn initial_tool_permission(legacy: Option<&Value>) -> PermissionPreset {
+    match legacy {
+        None => PermissionPreset::default(),
+        Some(row) if row.is_object() && row.get("preset").is_none() => PermissionPreset::default(),
+        Some(row) => row
+            .get("preset")
+            .and_then(Value::as_str)
+            .and_then(PermissionPreset::parse)
+            .unwrap_or_else(|| {
+                tracing::warn!(
+                    "Tool settings unreadable. Using read-only permissions until restored."
+                );
+                PermissionPreset::ReadOnly
+            }),
+    }
 }
 
 #[cfg(test)]

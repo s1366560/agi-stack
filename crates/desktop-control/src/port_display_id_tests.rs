@@ -275,28 +275,18 @@ async fn x11_native_display_ids_translate_to_electron_bridge_ids_for_capture_and
                 Err("Requested capture source not found".into())
             }
         }
-        "capture.record_start" => {
-            let did = params["display_id"].as_str().unwrap_or("");
-            if did == "2147483649" || did == "2147483650" {
-                Ok(json!({
-                    "recording_id": params["recording_id"],
-                    "status": "recording",
-                    "mime_type": "video/webm",
-                    "max_duration_ms": params["max_duration_ms"],
-                    "display_id": did,
-                }))
-            } else {
-                Err("Requested capture source not found".into())
-            }
-        }
         _ => Ok(json!({ "ok": true })),
     }));
 
+    let recorder = Arc::new(crate::native_recording::FakeNativeRecorderBackend::new());
     let port = DesktopControlPort::new(
         Arc::new(DesktopHardwareArbiter::new()),
         Arc::new(ConsentTokenRegistry::new()),
         Arc::clone(&driver) as Arc<dyn DesktopNativeDriver>,
         Arc::clone(&bridge) as Arc<dyn SurfaceBridgeTransport>,
+    )
+    .with_recorder_backend(
+        Arc::clone(&recorder) as Arc<dyn crate::native_recording::NativeRecorderBackend>
     )
     .with_data_dir(data_dir.clone());
 
@@ -342,7 +332,8 @@ async fn x11_native_display_ids_translate_to_electron_bridge_ids_for_capture_and
     );
     assert_eq!(cap_secondary.data["display_id"], "2147483650");
 
-    // 3. RecordStart translates native "HDMI-1" to Electron "2147483649".
+    // 3. RecordStart resolves native "HDMI-1" geometry directly on NativeRecorderBackend
+    //    without invoking Electron capture.record_start.
     let rec_start = port
         .inspect_call(
             &PrincipalContext::local_desktop(),
@@ -359,15 +350,26 @@ async fn x11_native_display_ids_translate_to_electron_bridge_ids_for_capture_and
         .unwrap();
     assert!(
         rec_start.ok,
-        "RecordStart should translate HDMI-1 to Electron display ID: {:?}",
+        "RecordStart should resolve HDMI-1 natively: {:?}",
         rec_start.error
     );
-    let rec_call = bridge
-        .recorded_calls()
-        .into_iter()
-        .find(|c| c.method == "capture.record_start")
-        .expect("capture.record_start sent");
-    assert_eq!(rec_call.params["display_id"], "2147483649");
+    assert!(
+        !bridge
+            .recorded_calls()
+            .iter()
+            .any(|c| c.method == "capture.record_start"),
+        "native recording must not invoke Electron capture.record_start"
+    );
+    let starts = recorder.recorded_starts();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].display_id.as_deref(), Some("HDMI-1"));
+    assert_eq!(
+        starts[0]
+            .display_geometry
+            .as_ref()
+            .map(|g| (g.id.as_str(), g.width, g.height)),
+        Some(("HDMI-1", 3840, 2160))
+    );
 
     // 4. Unmatched native display fails closed without calling capture.frame.
     let frame_calls_before = bridge

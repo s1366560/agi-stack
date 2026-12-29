@@ -33,7 +33,6 @@ import {
   fetchWindowLock,
   fetchWorkflows,
   formatOpenskyError,
-  getDesktopRevealBridge,
   openPermissionSettings,
   requestPermission,
   reviewLearning,
@@ -325,9 +324,8 @@ export function OpenskyWorkbench({
     setError(null);
     setNotice(null);
     try {
-      const desktop = getDesktopRevealBridge();
-      if (typeof desktop?.revealPath === 'function') {
-        const revealed = await desktop.revealPath(targetPath);
+      if (typeof sdk.ui.revealPluginFile === 'function') {
+        const revealed = await sdk.ui.revealPluginFile(targetPath);
         if (revealed) {
           setNotice(tr('opensky.workbench.recordingRevealed', { path: targetPath }));
         } else {

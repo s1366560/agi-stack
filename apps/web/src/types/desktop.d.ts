@@ -76,6 +76,7 @@ export interface AgiStackDesktopBridge {
   pickWorkspace?: () => Promise<string | null>;
   pickWorkspaceFolders?: () => Promise<string[]>;
   revealPath?: (targetPath: string) => Promise<boolean>;
+  revealPluginFile?: (pluginId: string, targetPath: string) => Promise<boolean>;
   /**
    * Opens a validated workspace file with the OS default application only.
    * Passing an explicit non-empty `appName` is unsupported and returns `false`
@@ -90,16 +91,9 @@ export interface AgiStackDesktopBridge {
   updater?: DesktopUpdaterBridge;
 }
 
-export interface AgiStackSurfaceBarBridge {
-  resize: (width: number, height: number) => Promise<boolean>;
-  hide: () => Promise<boolean>;
-  focusMain: () => Promise<boolean>;
-}
-
 declare global {
   interface Window {
     agistackDesktop?: AgiStackDesktopBridge;
-    agistackSurfaceBar?: AgiStackSurfaceBarBridge;
   }
 }
 

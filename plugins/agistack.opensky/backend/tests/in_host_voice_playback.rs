@@ -20,8 +20,6 @@ use agistack_runtime::{
     PluginRuntimeKind, RuntimeResult, ScopedDesktopPort, ScopedHostApi, ZeroPrivilegePlugin,
 };
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use base64::Engine as _;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, Notify};
 
@@ -118,32 +116,46 @@ fn pattern_pcm16(byte_len: usize) -> Vec<u8> {
     out
 }
 
-async fn wait_for_bridge_count(
-    bridge: &FakeSurfaceBridge,
-    method: &str,
+async fn wait_for_speaker_chunks(
+    audio: &agistack_desktop_control::FakeNativeAudioBackend,
     min_count: usize,
     label: &str,
 ) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        let count = bridge
-            .recorded_calls()
-            .iter()
-            .filter(|c| c.method == method)
-            .count();
+        let count = audio.written_speaker_chunks().len();
         if count >= min_count {
             return;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for {label}: expected >= {min_count} '{method}' calls, got {count}"
+            "timed out waiting for {label}: expected >= {min_count} speaker chunks, got {count}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_speaker_flushes(
+    audio: &agistack_desktop_control::FakeNativeAudioBackend,
+    min_count: usize,
+    label: &str,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let count = audio.speaker_flush_count();
+        if count >= min_count {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {label}: expected >= {min_count} speaker flushes, got {count}"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
 #[tokio::test]
-async fn live_voice_streams_chunked_audio_out_to_capture_audio_play_and_stops_on_barge_in_go_away_and_stop(
+async fn live_voice_streams_chunked_audio_out_to_native_speaker_and_flushes_on_barge_in_go_away_and_stop(
 ) {
     let h = setup_opensky(None, &["llm:realtime"]).await;
     let outbound = Arc::new(Mutex::new(Vec::new()));
@@ -192,50 +204,41 @@ async fn live_voice_streams_chunked_audio_out_to_capture_audio_play_and_stops_on
     }))
     .unwrap();
 
-    wait_for_bridge_count(&h.bridge, "capture.audio_play", 2, "chunked 150 KiB burst").await;
-    let play_calls: Vec<_> = h
-        .bridge
-        .recorded_calls()
-        .into_iter()
-        .filter(|c| c.method == "capture.audio_play")
-        .collect();
+    wait_for_speaker_chunks(&h.audio, 2, "chunked 150 KiB burst").await;
     assert_eq!(
-        play_calls.len(),
+        h.audio.speaker_open_count(),
+        1,
+        "persistent native speaker stream must be opened once across chunked burst"
+    );
+    let chunks = h.audio.written_speaker_chunks();
+    assert_eq!(
+        chunks.len(),
         2,
         "150 KiB PCM16 burst must split cleanly into 2 chunks (128 KiB + 22 KiB)"
     );
     let mut reconstructed = Vec::new();
-    for call in &play_calls {
-        assert_eq!(call.params["sample_rate_hz"], json!(24_000));
-        assert_eq!(call.params["channels"], json!(1));
-        let b64 = call.params["pcm_base64"].as_str().expect("pcm_base64");
-        let bytes = BASE64_STANDARD.decode(b64).expect("valid base64");
+    for (rate, bytes) in &chunks {
+        assert_eq!(*rate, 24_000);
         assert!(bytes.len() <= 128 * 1024);
         assert_eq!(bytes.len() % 2, 0);
-        reconstructed.extend_from_slice(&bytes);
+        reconstructed.extend_from_slice(bytes);
     }
     assert_eq!(
         reconstructed, burst,
         "reconstructed PCM16 bytes must match original AudioOut burst exactly"
     );
 
-    // 2. Server-side VAD Interrupted must immediately send capture.audio_stop_playback.
+    // 2. Server-side VAD Interrupted must immediately flush native speaker playback.
     tx1.send(Ok(RealtimeServerEvent::Interrupted)).unwrap();
-    wait_for_bridge_count(
-        &h.bridge,
-        "capture.audio_stop_playback",
-        1,
-        "VAD Interrupted",
-    )
-    .await;
+    wait_for_speaker_flushes(&h.audio, 1, "VAD Interrupted").await;
 
-    // 3. Explicit user barge-in (`POST /voice { action: "interrupt" }`) must stop playback.
+    // 3. Explicit user barge-in (`POST /voice { action: "interrupt" }`) must flush playback.
     tx1.send(Ok(RealtimeServerEvent::AudioOut {
         sample_rate_hz: 24_000,
         pcm_le: pattern_pcm16(960),
     }))
     .unwrap();
-    wait_for_bridge_count(&h.bridge, "capture.audio_play", 3, "audio before interrupt").await;
+    wait_for_speaker_chunks(&h.audio, 3, "audio before interrupt").await;
     let intr = call_route(
         &h.kernel,
         "POST",
@@ -244,40 +247,28 @@ async fn live_voice_streams_chunked_audio_out_to_capture_audio_play_and_stops_on
     )
     .await;
     assert_eq!(intr.status, 200);
-    wait_for_bridge_count(
-        &h.bridge,
-        "capture.audio_stop_playback",
-        2,
-        "user interrupt",
-    )
-    .await;
+    wait_for_speaker_flushes(&h.audio, 2, "user interrupt").await;
 
-    // 4. GoAway reconnect must stop stale speaker playback before opening resumed session.
+    // 4. GoAway reconnect must flush stale speaker playback before opening resumed session.
     tx1.send(Ok(RealtimeServerEvent::AudioOut {
         sample_rate_hz: 24_000,
         pcm_le: pattern_pcm16(960),
     }))
     .unwrap();
-    wait_for_bridge_count(&h.bridge, "capture.audio_play", 4, "audio before GoAway").await;
+    wait_for_speaker_chunks(&h.audio, 4, "audio before GoAway").await;
     tx1.send(Ok(RealtimeServerEvent::GoAway {
         reason: Some("server_restart".into()),
     }))
     .unwrap();
-    wait_for_bridge_count(&h.bridge, "capture.audio_stop_playback", 3, "GoAway").await;
+    wait_for_speaker_flushes(&h.audio, 3, "GoAway").await;
 
-    // 5. After reconnect on session 2, explicit Stop must also send capture.audio_stop_playback on loop teardown.
+    // 5. After reconnect on session 2, explicit Stop must also flush speaker playback on teardown.
     tx2.send(Ok(RealtimeServerEvent::AudioOut {
         sample_rate_hz: 24_000,
         pcm_le: pattern_pcm16(960),
     }))
     .unwrap();
-    wait_for_bridge_count(
-        &h.bridge,
-        "capture.audio_play",
-        5,
-        "audio on resumed session",
-    )
-    .await;
+    wait_for_speaker_chunks(&h.audio, 5, "audio on resumed session").await;
     let stop = call_route(
         &h.kernel,
         "POST",
@@ -287,13 +278,14 @@ async fn live_voice_streams_chunked_audio_out_to_capture_audio_play_and_stops_on
     .await;
     assert_eq!(stop.status, 200);
     assert_eq!(parse_json::<Value>(&stop)["active"], json!(false));
-    wait_for_bridge_count(
-        &h.bridge,
-        "capture.audio_stop_playback",
-        4,
-        "voice stop teardown",
-    )
-    .await;
+    wait_for_speaker_flushes(&h.audio, 4, "voice stop teardown").await;
+    assert!(
+        !h.bridge
+            .recorded_calls()
+            .iter()
+            .any(|c| c.method.starts_with("capture.audio_")),
+        "zero legacy capture.audio_* RPCs may hit bridge"
+    );
 }
 
 struct BlockingConsentPlaybackBridge {
@@ -331,6 +323,7 @@ async fn live_voice_audio_out_stops_and_suppresses_when_approval_window_opens() 
     let arbiter = Arc::new(DesktopHardwareArbiter::new());
     let consent = Arc::new(ConsentTokenRegistry::new());
     let driver = Arc::new(FakeDesktopDriver::new());
+    let audio = Arc::new(agistack_desktop_control::FakeNativeAudioBackend::new());
     driver.set_capture_frame(solid_png_frame(40, 80, 120));
     driver.set_controls(vec![make_control(
         "btn-del",
@@ -347,12 +340,17 @@ async fn live_voice_audio_out_stops_and_suppresses_when_approval_window_opens() 
         consent_entered: Arc::clone(&consent_entered),
         consent_release: Arc::clone(&consent_release),
     });
-    let port = Arc::new(DesktopControlPort::new(
-        arbiter,
-        consent,
-        driver as Arc<dyn DesktopNativeDriver>,
-        bridge as Arc<dyn SurfaceBridgeTransport>,
-    ));
+    let port = Arc::new(
+        DesktopControlPort::new(
+            arbiter,
+            consent,
+            driver as Arc<dyn DesktopNativeDriver>,
+            bridge as Arc<dyn SurfaceBridgeTransport>,
+        )
+        .with_audio_backend(
+            Arc::clone(&audio) as Arc<dyn agistack_desktop_control::NativeAudioBackend>
+        ),
+    );
     kernel.attach_desktop_port(port as Arc<dyn ScopedDesktopPort>);
 
     let factory = OpenskyFactory::new().with_image_store(Some(memory_image_store()));
@@ -400,7 +398,7 @@ async fn live_voice_audio_out_stops_and_suppresses_when_approval_window_opens() 
         pcm_le: pattern_pcm16(960),
     }))
     .unwrap();
-    wait_for_bridge_count(&inner_bridge, "capture.audio_play", 1, "initial speech").await;
+    wait_for_speaker_chunks(&audio, 1, "initial speech").await;
 
     // 2. Model triggers a high-risk desktop action that opens the Approval Window.
     let entered_fut = consent_entered.notified();
@@ -422,35 +420,24 @@ async fn live_voice_audio_out_stops_and_suppresses_when_approval_window_opens() 
         .await
         .expect("Approval Window must open for high-risk desktop action");
 
-    // Active playback must have been silenced BEFORE consent.request opened.
-    let calls = inner_bridge.recorded_calls();
+    // Active native playback must have been flushed BEFORE consent.request opened.
     assert!(
-        calls
-            .iter()
-            .any(|c| c.method == "capture.audio_stop_playback"),
-        "opening Approval Window must stop active speaker playback"
+        audio.speaker_flush_count() >= 1,
+        "opening Approval Window must flush active native speaker playback"
     );
 
     // 3. Any stray AudioOut arriving while Approval Window is open MUST be suppressed at Host.
-    let plays_before = inner_bridge
-        .recorded_calls()
-        .iter()
-        .filter(|c| c.method == "capture.audio_play")
-        .count();
+    let plays_before = audio.written_speaker_chunks().len();
     tx.send(Ok(RealtimeServerEvent::AudioOut {
         sample_rate_hz: 24_000,
         pcm_le: pattern_pcm16(960),
     }))
     .unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
-    let plays_during = inner_bridge
-        .recorded_calls()
-        .iter()
-        .filter(|c| c.method == "capture.audio_play")
-        .count();
+    let plays_during = audio.written_speaker_chunks().len();
     assert_eq!(
         plays_before, plays_during,
-        "stray AudioOut during open Approval Window must not reach Electron bridge"
+        "stray AudioOut during open Approval Window must not reach native speaker"
     );
 
     // 4. Release approval and shut down cleanly.
@@ -527,12 +514,23 @@ async fn force_abort_stop_dispatches_stop_playback_with_session_tenant_principal
     let consent = Arc::new(ConsentTokenRegistry::new());
     let driver = Arc::new(FakeDesktopDriver::new());
     let bridge = Arc::new(FakeSurfaceBridge::new());
-    let port = Arc::new(DesktopControlPort::new(
-        arbiter,
-        consent,
-        driver as Arc<dyn DesktopNativeDriver>,
-        Arc::clone(&bridge) as Arc<dyn SurfaceBridgeTransport>,
-    ));
+    // Use Headphones topology so simultaneous mic injection during active TTS flows full-duplex.
+    let audio = Arc::new(
+        agistack_desktop_control::FakeNativeAudioBackend::with_topology(
+            agistack_desktop_control::AudioOutputTopology::Headphones,
+        ),
+    );
+    let port = Arc::new(
+        DesktopControlPort::new(
+            arbiter,
+            consent,
+            driver as Arc<dyn DesktopNativeDriver>,
+            Arc::clone(&bridge) as Arc<dyn SurfaceBridgeTransport>,
+        )
+        .with_audio_backend(
+            Arc::clone(&audio) as Arc<dyn agistack_desktop_control::NativeAudioBackend>
+        ),
+    );
     tenant_kernel.attach_desktop_port(Arc::clone(&port) as Arc<dyn ScopedDesktopPort>);
 
     let factory = OpenskyFactory::new().with_image_store(Some(memory_image_store()));
@@ -583,7 +581,7 @@ async fn force_abort_stop_dispatches_stop_playback_with_session_tenant_principal
         pcm_le: pattern_pcm16(960),
     }))
     .unwrap();
-    wait_for_bridge_count(&bridge, "capture.audio_play", 1, "tenant-beta speech").await;
+    wait_for_speaker_chunks(&audio, 1, "tenant-beta speech").await;
 
     // 2. Inject a mic frame so run_voice_loop blocks forever inside BlockingSendSession::send(),
     // preventing graceful loop-exit StopPlayback and forcing stop_session_handle's timeout abort path.
@@ -598,7 +596,7 @@ async fn force_abort_stop_dispatches_stop_playback_with_session_tenant_principal
         .expect("voice loop blocked in session.send()");
 
     // 3. Stop voice session: after VOICE_STOP_JOIN_TIMEOUT, force-abort MUST use tenant-beta's
-    // PrincipalContext (not PrincipalContext::local_desktop) to dispatch capture.audio_stop_playback.
+    // PrincipalContext (not PrincipalContext::local_desktop) to dispatch StopPlayback natively.
     let stop = support::call_route_as(
         &tenant_kernel,
         &tenant_beta,
@@ -610,13 +608,8 @@ async fn force_abort_stop_dispatches_stop_playback_with_session_tenant_principal
     assert_eq!(stop.status, 200);
     assert_eq!(parse_json::<Value>(&stop)["active"], json!(false));
 
-    let stop_count = bridge
-        .recorded_calls()
-        .iter()
-        .filter(|c| c.method == "capture.audio_stop_playback")
-        .count();
     assert!(
-        stop_count >= 1,
-        "force-abort stop under tenant-beta must dispatch capture.audio_stop_playback without PermissionDenied"
+        audio.speaker_flush_count() >= 1,
+        "force-abort stop under tenant-beta must flush native speaker without PermissionDenied"
     );
 }

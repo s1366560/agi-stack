@@ -58,6 +58,7 @@ pub use host_plugin_events::{
     TOPIC_HOST_PLUGINS_MANAGE, TOPIC_HOST_PLUGINS_MARKET, TOPIC_HOST_PLUGINS_RUNTIME_INSPECT,
 };
 pub use lifecycle::bootstrap::PluginBootstrapOptions;
+pub use lifecycle::companion::{NativeCompanionActivation, NativeCompanionHostHook};
 pub use lifecycle::first_boot::{BootstrapState, BootstrapStatus, TOPIC_HOST_BOOTSTRAP_PROGRESS};
 pub use log_store::{
     InstalledVersionRecord, InstalledVersionsLedger, PendingRestartItem, PluginLogEntry,

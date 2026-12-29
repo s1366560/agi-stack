@@ -211,6 +211,16 @@ export function createPluginUiSdk(
       notify: message => publication?.notify(message),
       ...publication,
       ...(opts.pendingOwner === false ? {} : pendingClient(opts.notices, pluginId, generation, lifetime.signal)),
+      ...(typeof window !== 'undefined' && typeof window.agistackDesktop?.revealPluginFile === 'function'
+        ? {
+            revealPluginFile: async (filePath: string) => {
+              if (lifetime.signal.aborted) return false;
+              const reveal = window.agistackDesktop?.revealPluginFile;
+              if (typeof reveal !== 'function') return false;
+              return Boolean(await reveal(pluginId, filePath));
+            },
+          }
+        : {}),
     },
     auth: {
       getPrincipal: () => lifetime.signal.aborted ? null : opts.getPrincipal(),

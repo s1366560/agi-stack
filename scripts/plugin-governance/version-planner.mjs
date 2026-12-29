@@ -235,16 +235,16 @@ export function buildReleasePlan({
       continue;
     }
 
-    if (det.verdict === VERDICT.PENDING_MATRIX_VERIFY) {
+    if (det.verdict === VERDICT.PENDING_MATRIX_VERIFY || det.verdict === VERDICT.PENDING_CURATED_VERIFY) {
       if (mode !== 'pr-precheck') {
         blockers.push({
-          code: VERDICT.PENDING_MATRIX_VERIFY,
+          code: det.verdict,
           plugin_id: plugin.id,
           message: det.reasons.join('; '),
         });
       } else {
         warnings.push({
-          code: VERDICT.PENDING_MATRIX_VERIFY,
+          code: det.verdict,
           plugin_id: plugin.id,
           message: det.reasons.join('; '),
         });
@@ -252,7 +252,7 @@ export function buildReleasePlan({
       items.push({
         plugin_id: plugin.id,
         origin: plugin.origin,
-        action: 'pending_matrix_verify',
+        action: det.verdict === VERDICT.PENDING_CURATED_VERIFY ? 'pending_curated_verify' : 'pending_matrix_verify',
         verdict: det.verdict,
         from_version: fromVersion,
         to_version: fromVersion,
@@ -536,6 +536,7 @@ export function buildReleasePlan({
   const publishCount = items.filter((i) => i.action === 'publish').length;
   const reuseCount = items.filter((i) => i.action === 'reuse').length;
   const pendingCount = items.filter((i) => i.action === 'pending_matrix_verify').length;
+  const pendingCuratedCount = items.filter((i) => i.action === 'pending_curated_verify').length;
   const deferredCount = items.filter((i) => i.action === 'deferred_waiting_for_client').length;
 
   let status;
@@ -560,6 +561,7 @@ export function buildReleasePlan({
       reuse: reuseCount,
       ...(deferredCount > 0 ? { deferred_waiting_for_client: deferredCount } : {}),
       pending_matrix_verify: pendingCount,
+      ...(pendingCuratedCount > 0 ? { pending_curated_verify: pendingCuratedCount } : {}),
       blocked: blockers.length,
       warnings: warnings.length,
     },
