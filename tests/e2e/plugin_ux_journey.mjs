@@ -193,7 +193,7 @@ test('Cloud preview, full sidebar searches and read-only reviews preserve the dr
     assert.equal(await chat(admin.page).getByTestId(id).count(), 0);
   }
   await searchSidebar(admin.page, t);
-  await configure.click();
+  await clickGuestControl(configure);
   const models = guest(admin.page.getByTestId('settings-modal'), 'agistack.llm-router');
   await models.getByTestId('llm-models-settings-panel').waitFor();
   await models.getByTestId('llm-provider-select').waitFor();

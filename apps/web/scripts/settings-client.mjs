@@ -1,7 +1,7 @@
 // Shared production-client checks. The caller supplies a disposable Host and browser profile.
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { assertGuestBoundary, botSurfaces, chat, guest } from '../../../tests/e2e/lib/plugin_frames.mjs';
+import { assertGuestBoundary, botSurfaces, chat, clickGuestControl, guest } from '../../../tests/e2e/lib/plugin_frames.mjs';
 import { waitUntil } from '../../../tests/e2e/lib/env.mjs';
 import { mkdir } from 'node:fs/promises';
 
@@ -216,7 +216,7 @@ export async function exerciseSettings(page, app) {
   await modal.waitFor({state:'hidden',timeout:4000});
   assert.equal(await draft.inputValue(), 'Keep this draft');
   await bot.locator('.bot-composer textarea:focus').waitFor({timeout:3000});
-  await bot.getByRole('button',{name:'Bot settings',exact:true}).click();
+  await clickGuestControl(bot.getByRole('button',{name:'Bot settings',exact:true}));
   await editor.getByRole('navigation').waitFor();
   assert.equal(await editor.getByRole('navigation').getByRole('button').count(), 6);
   await editor.getByRole('button',{name:'Connections & collaboration'}).click();
