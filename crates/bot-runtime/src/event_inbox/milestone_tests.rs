@@ -1,0 +1,156 @@
+//! Milestone progress from an external peer wakes the coordinator promptly,
+//! while ordinary streaming progress stays coalesced.
+use super::*;
+
+const NORMAL_COALESCE_MS: i64 = 30_000;
+
+fn coordinator() -> BotDefinition {
+    BotDefinition {
+        id: "chief".into(),
+        version: 1,
+        name: "Chief".into(),
+        concurrency: 3,
+        max_depth: 3,
+        targets: vec!["agent:default".into()],
+        ..Default::default()
+    }
+}
+
+/// Parent waits on one running `agent:default` child. The parent observed a
+/// moment ago, so ordinary progress must not schedule an Observe right away.
+fn waiting_parent(phase: Phase) -> (Account, String, String) {
+    let mut acc = Account::default();
+    let cfg = coordinator();
+    acc.bots.insert("chief".into(), cfg.clone());
+    let mut parent = acc.new_job(cfg, Value::Null, "bot:chief".into(), "build".into());
+    parent.set(BotState::WaitingChildren, phase);
+    parent.last_observed_at = now();
+    let parent_id = parent.task.task_id.clone();
+    let mut child = acc
+        .prepare_child(&parent, "agent:default", "long agent work".into())
+        .unwrap();
+    child.set(BotState::Running, Phase::Bridge("poll".into()));
+    let child_id = child.task.task_id.clone();
+    acc.save(parent);
+    acc.save(child);
+    (acc, parent_id, child_id)
+}
+
+fn event(child: &str, parent: &str, key: &str, payload: BotEventPayload) -> BotDomainEvent {
+    BotDomainEvent {
+        event_id: key.into(),
+        seq: 1,
+        idempotency_key: key.into(),
+        correlation_id: parent.into(),
+        causation_id: None,
+        conversation_id: "bot:chief".into(),
+        task_id: child.into(),
+        parent_task_id: Some(parent.into()),
+        target: "agent:default".into(),
+        source: "bot.agent.v1".into(),
+        timestamp_ms: now(),
+        payload,
+    }
+}
+
+fn progress(text: &str, code: Option<&str>) -> BotEventPayload {
+    BotEventPayload::TaskProgress {
+        text: text.into(),
+        progress_code: code.map(String::from),
+        announce: false,
+    }
+}
+
+#[test]
+fn ordinary_progress_stays_coalesced() {
+    let (mut acc, parent, child) = waiting_parent(Phase::Idle);
+    let before = now();
+    assert!(acc.ingest_bridge_event(event(&child, &parent, "p1", progress("Running read", None))));
+    let owner = &acc.jobs[&parent];
+    assert_eq!(owner.phase, Phase::Observe);
+    assert!(owner.due >= before + NORMAL_COALESCE_MS - 1_000);
+    assert_eq!(acc.jobs[&child].task.progress, "Running read");
+}
+
+#[test]
+fn milestone_progress_wakes_idle_coordinator_immediately() {
+    let (mut acc, parent, child) = waiting_parent(Phase::Idle);
+    let payload = progress("Finished read", Some(PROGRESS_PEER_TOOL_FINISHED));
+    assert!(acc.ingest_bridge_event(event(&child, &parent, "m1", payload)));
+    let owner = &acc.jobs[&parent];
+    assert_eq!(owner.phase, Phase::Observe);
+    assert!(owner.due <= now());
+    assert_eq!(acc.jobs[&child].task.progress, "Finished read");
+    // A Bot-internal code is display state, never a wakeup protocol fact.
+    assert_eq!(acc.jobs[&child].task.progress_code, None);
+}
+
+#[test]
+fn milestone_pulls_a_scheduled_observe_forward() {
+    let (mut acc, parent, child) = waiting_parent(Phase::Idle);
+    assert!(acc.ingest_bridge_event(event(&child, &parent, "p1", progress("Running read", None))));
+    assert!(acc.jobs[&parent].due > now() + 1_000);
+    let payload = progress("The file has 3 sections", Some(PROGRESS_PEER_MESSAGE));
+    assert!(acc.ingest_bridge_event(event(&child, &parent, "m1", payload)));
+    assert!(acc.jobs[&parent].due <= now());
+}
+
+#[test]
+fn milestone_during_running_observe_requests_one_follow_up() {
+    let (mut acc, parent, child) = waiting_parent(Phase::Observe);
+    let lease_due = now() + 60_000;
+    {
+        let owner = acc.jobs.get_mut(&parent).unwrap();
+        owner.fence = "observe-lease".into();
+        owner.due = lease_due;
+    }
+    for (key, text) in [("m1", "Finished read"), ("m2", "Finished grep")] {
+        let payload = progress(text, Some(PROGRESS_PEER_TOOL_FINISHED));
+        assert!(acc.ingest_bridge_event(event(&child, &parent, key, payload)));
+    }
+    let owner = &acc.jobs[&parent];
+    // The running lease keeps its authority; the request is only recorded.
+    assert_eq!(owner.fence, "observe-lease");
+    assert_eq!(owner.due, lease_due);
+    assert!(owner.observe_requested);
+
+    let mut owner = acc.jobs.remove(&parent).unwrap();
+    owner.fence.clear();
+    acc.observe(&mut owner, &json!({"action":"wait"})).unwrap();
+    assert_eq!(owner.task.state, BotState::WaitingChildren);
+    assert_eq!(owner.phase, Phase::Observe);
+    assert!(owner.due <= now());
+    assert!(!owner.observe_requested);
+
+    // The follow-up observes everything so far: no second extra round.
+    acc.observe(&mut owner, &json!({"action":"wait"})).unwrap();
+    assert_eq!(owner.phase, Phase::Idle);
+}
+
+#[test]
+fn input_request_from_peer_wakes_coordinator() {
+    let (mut acc, parent, child) = waiting_parent(Phase::Idle);
+    let payload = BotEventPayload::TaskInputRequired {
+        question_id: "q1".into(),
+        prompt: "Which branch?".into(),
+    };
+    assert!(acc.ingest_bridge_event(event(&child, &parent, "q1", payload)));
+    let owner = &acc.jobs[&parent];
+    assert_eq!(owner.phase, Phase::Observe);
+    assert!(owner.due <= now());
+    assert_eq!(owner.coordinator_inbox.len(), 1);
+}
+
+#[test]
+fn milestone_does_not_wake_a_reviewing_coordinator() {
+    let (mut acc, parent, child) = waiting_parent(Phase::Idle);
+    acc.jobs
+        .get_mut(&parent)
+        .unwrap()
+        .set(BotState::Reviewing, Phase::Review);
+    let payload = progress("Finished read", Some(PROGRESS_PEER_TOOL_FINISHED));
+    assert!(acc.ingest_bridge_event(event(&child, &parent, "m1", payload)));
+    let owner = &acc.jobs[&parent];
+    assert_eq!(owner.phase, Phase::Review);
+    assert!(!owner.observe_requested);
+}

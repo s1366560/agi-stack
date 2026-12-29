@@ -179,6 +179,29 @@ impl BotDomainEvent {
             _ => false,
         }
     }
+
+    /// A structural protocol fact: the peer reached a boundary (a tool
+    /// finished, a message was produced, or input is requested). Whether the
+    /// coordinator acts on it is still decided by its model during Observe.
+    pub fn is_progress_milestone(&self) -> bool {
+        match &self.payload {
+            BotEventPayload::TaskProgress {
+                progress_code: Some(code),
+                ..
+            } => is_milestone_code(code),
+            BotEventPayload::TaskInputRequired { .. } => true,
+            _ => false,
+        }
+    }
+}
+
+/// Progress code a bridge attaches when a delegated tool call finished.
+pub const PROGRESS_PEER_TOOL_FINISHED: &str = "peer_tool_finished";
+/// Progress code a bridge attaches when the peer produced a message.
+pub const PROGRESS_PEER_MESSAGE: &str = "peer_message";
+
+pub fn is_milestone_code(code: &str) -> bool {
+    matches!(code, PROGRESS_PEER_TOOL_FINISHED | PROGRESS_PEER_MESSAGE)
 }
 
 #[cfg(test)]
@@ -211,5 +234,48 @@ mod tests {
         let json = serde_json::to_string(&ev).unwrap();
         let parsed: BotDomainEvent = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, ev);
+    }
+
+    #[test]
+    fn progress_milestones_are_classified_by_code() {
+        let mut ev = BotDomainEvent {
+            event_id: "evt-2".into(),
+            seq: 1,
+            idempotency_key: "k:progress:1".into(),
+            correlation_id: "root".into(),
+            causation_id: None,
+            conversation_id: "bot:main".into(),
+            task_id: "task".into(),
+            parent_task_id: Some("root".into()),
+            target: "agent:default".into(),
+            source: "bot.agent.v1".into(),
+            timestamp_ms: 0,
+            payload: BotEventPayload::TaskProgress {
+                text: "Running read".into(),
+                progress_code: None,
+                announce: false,
+            },
+        };
+        assert!(!ev.is_progress_milestone());
+        for code in [PROGRESS_PEER_TOOL_FINISHED, PROGRESS_PEER_MESSAGE] {
+            ev.payload = BotEventPayload::TaskProgress {
+                text: "Finished read".into(),
+                progress_code: Some(code.into()),
+                announce: false,
+            };
+            assert!(ev.is_progress_milestone());
+            assert!(!ev.needs_coordinator_attention());
+        }
+        ev.payload = BotEventPayload::TaskProgress {
+            text: "Memory updated".into(),
+            progress_code: Some("memory_updated".into()),
+            announce: false,
+        };
+        assert!(!ev.is_progress_milestone());
+        ev.payload = BotEventPayload::TaskInputRequired {
+            question_id: "q".into(),
+            prompt: "Which file?".into(),
+        };
+        assert!(ev.is_progress_milestone());
     }
 }
