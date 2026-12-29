@@ -33,8 +33,10 @@ CI 的 `plan` 作业运行[插件规划器](../scripts/ci-plugin-plan.mjs)，在
 - 插件清单、后端、UI、随包资源及共享依赖按[发布依赖图](../scripts/plugin-governance/dependency-graph.mjs)选择消费者。只改测试、仓库文档或版本声明可跳过打包。比如只改 `plugins/agistack.plan-todo/ui/src` 的业务代码，通常只打包 `agistack.plan-todo`。
 - 跨平台程序按[原生程序清单](../scripts/plugin-programs.mjs)选择。改动 `apps/lsp-mcp` 源码会构建 LSP 的 Linux、macOS 和 Windows 两种架构，跳过 Browser 和 OpenSky。新增原生程序时同步登记清单和依赖图。缺少任一平台、架构不符或体积超限都会失败。
 - 差异不可用、插件删除、无法解析依赖或公共打包工具变更时保守地选择全部官方插件。PR 标签 `ci:full`、提交消息 `[ci full]` 或手动运行完整 CI 也会选择全部。发布计划随 PR 合入时，只有通过验证且能匹配市场工作流路径过滤的发布目标交给市场构建，其余变更继续检查。
-- 在 Actions 选择 [Build plugin packages](../.github/workflows/plugin-build.yml) → Run workflow。输入单个完整 ID、逗号分隔的多个 ID（如 `agistack.plan-todo,agistack.browser`）或 `all`。仅接受仓库中有清单的官方插件。每个插件独立打包，最多四个并行。失败会保留在运行结果中，其他打包任务可以继续。下载对应的 `unsigned-<插件 ID>` 制品，保留三天。
-- 预览作业只有读取权限，使用同一次运行的 Host 和插件宿主，未启用共享构建时单独构建这两个程序。只有 Wasm 模块需要安装 wasm32 工具链，只有带 UI 或 JavaScript 后端的插件需要安装工作区 JS 依赖。未签名包仅供检查。官方发布仍通过 `.changesets/`、统一 Release PR 和市场签名验证流程，不能直接发布预览包。
+- 在 Actions 选择 [Build plugin packages](../.github/workflows/plugin-build.yml) → Run workflow。输入单个完整 ID、逗号分隔的多个 ID（如 `agistack.plan-todo,agistack.browser`）或 `all`。仅接受仓库中有清单的官方插件。每个插件独立生成 `unsigned-<插件 ID>` 制品，保留三天。
+- 普通插件在 Host 就绪后直接打包，只有原生插件等待六平台编译成功。两组使用同一次运行的 Host 和插件宿主。没有签名套件或关闭 Host 共享时，预览作业通过 [plugin-cli.yml](../.github/workflows/plugin-cli.yml) 单独构建一次这两个程序，签名测试的构建方式不变。
+- [打包工作流](../.github/workflows/plugin-pack.yml)对每组最多并行运行四批。每批至多六个插件，共用一次检出、工具链和依赖安装。仅在批内存在 Wasm 模块时安装 wasm32 工具链，存在 UI 或 JavaScript 后端时安装工作区 JS 依赖。批内逐个严格打包到独立目录。失败的插件会标记错误，其余插件继续打包和上传，整批最终报错。调整 `MAX_BATCH_SIZE` 时同步更新上传步骤和工作流测试。
+- 预览作业只有读取权限。未签名包仅供检查。官方发布仍通过 `.changesets/`、统一 Release PR 和市场签名验证流程，不能直接发布预览包。
 
 本地可用以下命令查看手动选择和上一次提交的打包范围。命令只输出构建计划。
 

@@ -398,7 +398,7 @@ export function planCiImpact({
       }
     }
 
-    if (/^\.github\/workflows\/plugin-(?:build|market-index|programs)\.yml$/.test(file)) {
+    if (/^\.github\/workflows\/plugin-(?:build|cli|pack|market-index|programs)\.yml$/.test(file)) {
       runScriptTests = true;
     }
     if (file === '.github/workflows/plugin-programs.yml' || file === '.github/workflows/plugin-market-index.yml') {

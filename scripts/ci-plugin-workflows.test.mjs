@@ -2,9 +2,16 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { MAX_BATCH_SIZE } from './ci-plugin-plan.mjs';
 import { planCiImpact } from './ci-impact.mjs';
 
 const workflow = name => readFileSync(new URL(`../.github/workflows/${name}.yml`, import.meta.url), 'utf8');
+
+function job(contents, name) {
+  const block = contents.split('\n  ' + name + ':\n')[1];
+  assert.ok(block, 'Missing job ' + name);
+  return block.split(/\n  [a-z-]+:\n/)[0];
+}
 
 test('the always-running CI planner starts native compilation beside the shared Host, once per PR', () => {
   const ci = workflow('ci');
@@ -12,41 +19,78 @@ test('the always-running CI planner starts native compilation beside the shared 
   assert.match(ci, /BEFORE: \$\{\{ github\.event\.before \}\}/);
   assert.match(ci, /--event=push .*--commit-message=/);
   assert.match(ci, /node scripts\/ci-plugin-plan\.mjs/);
-  const native = ci.split('\n  plugin-programs:\n')[1].split('\n  plugin-build:\n')[0];
+  const native = job(ci, 'plugin-programs');
   assert.match(native, /needs: plan\n/);
   assert.match(native, /run_native == 'true'/);
   assert.match(native, /native_ids: \$\{\{ needs\.plan\.outputs\.native_ids \}\}/);
-  assert.match(ci, /needs: \[plan, plugin-host, plugin-programs\]/);
-  assert.match(ci, /run_plugins == 'true'/);
-  assert.match(ci, /needs\.plugin-programs\.result == 'success'/);
-  assert.match(ci, /needs\.plugin-programs\.result == 'failure' && needs\.plan\.outputs\.portable_ids \|\|/);
+  const fallback = job(ci, 'plugin-cli');
+  assert.match(fallback, /run_plugins == 'true'/);
+  assert.match(fallback, /CI_SHARE_PLUGIN_HOST == 'false' \|\| needs\.plan\.outputs\.run_plugin_host != 'true'/);
+  assert.match(fallback, /uses: .*plugin-cli\.yml/);
+  assert.doesNotMatch(fallback, /plugin-programs/);
   const market = workflow('plugin-market-index');
   assert.match(market, /programs:\n[\s\S]*?github\.event_name != 'pull_request'/);
   assert.match(market, /github\.event_name == 'pull_request' && needs\.programs\.result == 'skipped'/);
   assert.doesNotMatch(market, /changed_only:/);
 });
 
-test('manual and automatic builds use isolated per-plugin unsigned outputs without credentials', () => {
+test('portable builds need only the plan and host while native packs require successful compilation', () => {
+  for (const name of ['ci', 'plugin-build']) {
+    const wf = workflow(name);
+    const portable = job(wf, 'plugin-portable');
+    const native = job(wf, 'plugin-native');
+    assert.doesNotMatch(portable, /plugin-programs|run_native|native_batches/);
+    assert.match(portable, /portable_batches != '\[\]'/);
+    assert.match(portable, /native: false/);
+    assert.match(native, /needs: \[plan, [^\]]*plugin-programs\]/);
+    assert.match(native, /native: true/);
+    for (const block of [portable, native]) {
+      assert.match(block, /uses: .*plugin-pack\.yml/);
+      if (name === 'ci') {
+        assert.match(block, /!cancelled\(\) && needs\.plan\.result == 'success'/);
+        assert.match(block, /needs\.plugin-host\.result == 'success' \|\| needs\.plugin-cli\.result == 'success'/);
+      }
+    }
+    if (name === 'ci') {
+      assert.match(portable, /needs: \[plan, plugin-host, plugin-cli\]/);
+      assert.match(native, /needs\.plugin-programs\.result == 'success'/);
+    } else {
+      assert.match(portable, /needs: \[plan, plugin-cli\]/);
+      assert.match(job(wf, 'plugin-cli'), /uses: .*plugin-cli\.yml/);
+    }
+  }
+});
+
+test('one environment per batch, with distinct unsigned uploads even after a sibling failed', () => {
   const build = workflow('plugin-build');
+  const pack = workflow('plugin-pack');
   assert.match(build, /workflow_dispatch:/);
-  assert.match(build, /workflow_call:/);
   assert.match(build, /--plugins="\$PLUGINS"/);
-  assert.match(build, /permissions:\n  contents: read/);
-  assert.doesNotMatch(build, /secrets\.|contents: write|plugin sign|gh release|\$\{\{\s*inputs\.plugins\s*\}\}.*--/);
-  assert.match(build, /fail-fast: false/);
-  assert.match(build, /plugin: \$\{\{ fromJSON\(inputs\.plugin_ids \|\| .*needs\.manual-plan\.outputs\.plugin_ids\)/);
-  assert.match(build, /needs\.manual-programs\.result == 'failure' && needs\.manual-plan\.outputs\.portable_ids != '\[\]'/);
-  assert.match(build, /name: plugin-host/);
-  assert.match(build, /if: steps\.tools\.outputs\.js == 'true'[\s\S]*?pnpm install --frozen-lockfile/);
-  assert.equal(build.match(/if: steps\.tools\.outputs\.wasm == 'true'/g)?.length, 2);
-  assert.match(build, /--plugins "\$ONE_PLUGIN"/);
-  assert.match(build, /plugin pack "plugins\/\$PLUGIN_ID" --out-dir/);
-  assert.match(build, /name: unsigned-\$\{\{ matrix\.plugin \}\}/);
-  assert.match(build, /if-no-files-found: error/);
+  for (const wf of [build, pack, workflow('plugin-cli')]) {
+    assert.match(wf, /permissions:\n  contents: read/);
+    assert.doesNotMatch(wf, /secrets\.|contents: write|plugin sign|gh release/);
+  }
+  assert.match(pack, /workflow_call:/);
+  assert.match(pack, /fail-fast: false/);
+  assert.match(pack, /include: \$\{\{ fromJSON\(inputs.batches\) \}\}/);
+  assert.match(pack, /name: plugin-host/);
+  assert.match(pack, /if: steps\.tools\.outputs\.js == 'true'[\s\S]*?pnpm install --frozen-lockfile/);
+  assert.equal(pack.match(/if: steps\.tools\.outputs\.wasm == 'true'/g)?.length, 2);
+  assert.equal(pack.match(/node scripts\/ci-plugin-pack\.mjs --pack/g)?.length, 1);
+  const slots = pack.split('uses: actions/upload-artifact@v7').slice(1);
+  assert.equal(slots.length, MAX_BATCH_SIZE);
+  slots.forEach((slot, i) => {
+    const output = 'steps.pack.outputs.package_' + i;
+    assert.ok(slot.includes("!cancelled() && " + output + " != ''"));
+    assert.ok(slot.includes('name: unsigned-${{ ' + output + ' }}'));
+    assert.ok(slot.includes('/unsigned/${{ ' + output + ' }}/*.agipkg'));
+    assert.match(slot, /if-no-files-found: error/);
+    assert.match(slot, /retention-days: 3/);
+  });
 });
 
 test('plugin workflow changes exercise the workflow contract tests', () => {
-  for (const name of ['build', 'market-index', 'programs']) {
+  for (const name of ['build', 'cli', 'pack', 'market-index', 'programs']) {
     const changedFiles = ['.github/workflows/plugin-' + name + '.yml'];
     const plan = planCiImpact({ repoRoot: fileURLToPath(new URL('..', import.meta.url)), changedFiles });
     assert.equal(plan.run_script_tests, true, name);
