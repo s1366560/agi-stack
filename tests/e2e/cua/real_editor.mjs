@@ -121,15 +121,22 @@ export function editorCall(id, title, decision, tree, words) {
   const fields = ['action'];
   const program = [
     'const app=await cua.getApp(' + JSON.stringify(id) + ');',
-    'const matches=(await app.getWindows()).filter(w=>w.title.includes(' + JSON.stringify(title) + '));',
-    'if(matches.length!==1) throw Error("Ambiguous editor");',
+    'const matches=(await app.getWindows()).filter(w=>typeof w.title==="string" && w.title.includes(' +
+      JSON.stringify(title) +
+      '));',
+    'if(matches.length!==1) throw Error("EDITOR_WINDOW_AMBIGUOUS");',
     'const win=matches[0]; const caps=await win.getInputCapabilities();',
-    'if(!caps.screenshot || caps.coordinateSpace!=="screenshot") throw Error("Capture unavailable");',
+    'if(!caps.screenshot || caps.coordinateSpace!=="screenshot") throw Error("EDITOR_CAPTURE_UNAVAILABLE");',
   ];
   if (action === 'observe') {
+    // Classic Notepad exposes its status panes as Edit controls alongside
+    // the Document. Reject absent or ambiguous document roles.
+    const role = id === 'com.apple.TextEdit' ? 'AXTextArea' : 'ControlType.Document';
     program.push(
-      'const doc=(await win.getSnapshot()).elements.filter(e=>["AXTextArea","ControlType.Edit","ControlType.Document"].includes(e.role) && typeof e.value==="string" && e.value);',
-      'if(doc.length!==1) throw Error("Missing unique document");',
+      'const doc=(await win.getSnapshot()).elements.filter(e=>e.role===' +
+        JSON.stringify(role) +
+        ' && typeof e.value==="string" && e.value);',
+      'if(doc.length!==1) throw Error(doc.length===0?"EDITOR_DOCUMENT_MISSING":"EDITOR_DOCUMENT_AMBIGUOUS");',
       'return {caps,tree:doc[0].value};',
     );
   } else {

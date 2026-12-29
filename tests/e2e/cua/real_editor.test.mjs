@@ -91,3 +91,28 @@ test('readback must independently confirm selection, unchanged focus, cursor and
     assert.throws(() => judgeEditor(task, before, after, { ...trace, ...patch }));
   }
 });
+
+test('Notepad readback excludes Edit controls in the status bar and rejects ambiguous documents', async () => {
+  const { code } = call({ action: 'observe' }, words, 'windows.123.456', 'CuaNote123456789abc');
+  const elements = [
+    { role: 'ControlType.Document', value: doc },
+    ...['Ln 1, Col 20', '100 %', 'Windows (CRLF)', 'UTF-8'].map((value) => ({
+      role: 'ControlType.Edit',
+      value,
+    })),
+  ];
+  const win = {
+    title: '*CuaNote123456789abc.txt - Notepad',
+    getSnapshot: async () => ({ elements }),
+    getInputCapabilities: async () => ({ screenshot: true, coordinateSpace: 'screenshot' }),
+  };
+  const app = { getWindows: async () => [win] };
+  const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+  const observe = new AsyncFunction('cua', code).bind(null, { getApp: async () => app });
+  assert.equal((await observe()).tree, doc);
+  elements.push(elements[0]);
+  await assert.rejects(observe, /EDITOR_DOCUMENT_AMBIGUOUS/);
+  elements.pop();
+  elements.shift();
+  await assert.rejects(observe, /EDITOR_DOCUMENT_MISSING/);
+});
