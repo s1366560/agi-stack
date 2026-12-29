@@ -83,7 +83,7 @@ export async function startEditor(t, root) {
   execFileSync('/usr/bin/xcrun', ['swiftc', '-parse-as-library', source, '-o', executable], {
     timeout: 90000,
   });
-  child = spawn(executable, [file], { env, stdio: ['ignore', 'ignore', 'inherit'] });
+  child = spawn(executable, [file], { env, stdio: ['ignore', 'inherit', 'inherit'] });
   const ready = await command('open');
   const pid = ready.pid;
   assert.ok(Number.isInteger(pid) && pid > 0 && ready.title.includes(title));

@@ -75,20 +75,68 @@ internal sealed class RealWindows
             FindWindowEx(window, edit, "Edit", null) == IntPtr.Zero;
     }
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr handle, StringBuilder name, int size);
+
+    private static string WindowType(IntPtr hwnd)
+    {
+        var name = new StringBuilder(128);
+        if (GetClassName(hwnd, name, name.Capacity) == 0) return "none";
+        return Regex.Replace(name.ToString(), @"[^a-zA-Z0-9.]", "_");
+    }
+
+    private void Diagnose()
+    {
+        using (var log = new StreamWriter(Console.OpenStandardError(), new UTF8Encoding(false)))
+        {
+            log.WriteLine("Notepad process status: " + (app.HasExited
+                ? "0x" + app.ExitCode.ToString("X8") : "running"));
+            foreach (string path in new[] { Environment.SystemDirectory, Environment.GetFolderPath(
+                Environment.SpecialFolder.Windows), Path.Combine(Environment.GetFolderPath(
+                Environment.SpecialFolder.Windows), "SysWOW64") })
+            {
+                var info = new FileInfo(Path.Combine(path, "notepad.exe"));
+                log.WriteLine("Notepad candidate " + new DirectoryInfo(path).Name + ": " +
+                    (info.Exists ? info.Length.ToString() : "absent"));
+            }
+            foreach (var other in Process.GetProcessesByName("notepad"))
+            using (other)
+            {
+                try
+                {
+                    if (!other.MainWindowTitle.Contains(title)) continue;
+                    var main = other.MainWindowHandle;
+                    log.WriteLine("Notepad matching document: top=" + WindowType(main) +
+                        ", first child=" + WindowType(FindWindowEx(main, IntPtr.Zero, null, null)));
+                }
+                catch (InvalidOperationException) { }
+            }
+        }
+    }
+
     private void Attach(IntPtr previous)
     {
         var watch = Stopwatch.StartNew();
         while (true)
         {
             app.Refresh();
-            if (app.HasExited) throw new InvalidOperationException("notepad_exited");
+            if (app.HasExited)
+            {
+                Thread.Sleep(2000);
+                Diagnose();
+                throw new InvalidOperationException("notepad_exited");
+            }
             window = app.MainWindowHandle;
             if (window != IntPtr.Zero)
             {
                 edit = FindWindowEx(window, IntPtr.Zero, "Edit", null);
                 if (CorrectDocument() && IsWindowVisible(edit)) break;
             }
-            if (watch.ElapsedMilliseconds > 20000) throw new InvalidOperationException("no_classic_notepad");
+            if (watch.ElapsedMilliseconds > 20000)
+            {
+                Diagnose();
+                throw new InvalidOperationException("no_classic_notepad");
+            }
             Thread.Sleep(80);
         }
         // Before measurement restore the original foreground if opening

@@ -39,6 +39,29 @@ private struct Document {
   let area: AXUIElement
   let title: String
 
+  func reportAXSupport() {
+    let keys = [kAXRoleAttribute, kAXSubroleAttribute, kAXIdentifierAttribute,
+      kAXDescriptionAttribute, kAXTitleAttribute, kAXValueAttribute]
+    let statuses = keys.map { key -> String in
+      var value: CFTypeRef?
+      let status = AXUIElementCopyAttributeValue(area, key as CFString, &value)
+      return "\(key) = \(status.rawValue)"
+    }
+    var list: CFArray?
+    var value: CFTypeRef?
+    var count = 0
+    if AXUIElementCopyAttributeValue(area, kAXParentAttribute as CFString, &value) == .success,
+      let value, CFGetTypeID(value) == AXUIElementGetTypeID() {
+      let parent = value as! AXUIElement
+      let status = AXUIElementGetAttributeValueCount(parent, kAXChildrenAttribute as CFString, &count)
+      let copied = AXUIElementCopyAttributeValues(parent, kAXChildrenAttribute as CFString, 0, count, &list)
+      let present = (list as? [AXUIElement])?.contains { CFEqual($0, area) } == true
+      print("TextEdit parent status", status.rawValue, "children", count, "copy", copied.rawValue,
+        "area present", present)
+    }
+    print("TextEdit AX status", statuses.joined(separator: ", "))
+  }
+
   func textAndRange() throws -> (String, CFRange) {
     var range = CFRange(location: 0, length: 0)
     guard let text = attr(area, kAXValueAttribute) as? String, text.utf16.count < 4096,
@@ -155,6 +178,7 @@ private final class Monitor {
     app = launched
     for _ in 0..<100 {
       if let doc = try? document(), let (text, _) = try? doc.textAndRange(), text == "CUA" {
+        doc.reportAXSupport()
         return ["pid": launched.processIdentifier, "title": doc.title]
       }
       try await Task.sleep(for: .milliseconds(100))

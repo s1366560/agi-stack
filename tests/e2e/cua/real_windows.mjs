@@ -38,16 +38,16 @@ export async function startEditor(t, root) {
   const file = join(root, title + '.txt');
   const exe = join(root, title + '.exe');
   const system = process.env.SystemRoot;
-  const env = {
-    SystemRoot: system,
-    WINDIR: system,
-    PATH: join(system, 'System32'),
-    TEMP: root,
-    TMP: root,
-    USERPROFILE: root,
-    APPDATA: root,
-    LOCALAPPDATA: root,
-  };
+  // Preserve the account's real shell paths for Notepad's packaged-app
+  // launcher. No build credentials, tokens or model settings are inherited.
+  const names = new Set([
+    'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'APPDATA', 'LOCALAPPDATA', 'HOME', 'HOMEDRIVE',
+    'HOMEPATH', 'USERPROFILE', 'USERNAME', 'USERDOMAIN', 'PUBLIC', 'PROGRAMDATA', 'ALLUSERSPROFILE',
+    'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432', 'COMMONPROGRAMFILES', 'COMMONPROGRAMFILES(X86)',
+    'COMMONPROGRAMW6432', 'OS', 'COMSPEC', 'PROCESSOR_ARCHITECTURE', 'PATHEXT', 'TEMP', 'TMP',
+  ]);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => names.has(k.toUpperCase())));
+  env.PATH = [join(system, 'System32'),system,join(system,'System32','Wbem')].join(';');
   writeFileSync(file, 'A new note', { flag: 'wx' });
   execFileSync(
     join(system, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
@@ -65,7 +65,7 @@ export async function startEditor(t, root) {
     { env, windowsHide: true, stdio: 'inherit', timeout: 30000 },
   );
 
-  const observer = spawn(exe, [file], { cwd: root, env, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+  const observer = spawn(exe, [file], { cwd: root, env, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
   const closed = once(observer, 'close').catch(() => {});
   const reader = createInterface({ input: observer.stdout, crlfDelay: Infinity });
   const iterator = reader[Symbol.asyncIterator]();
