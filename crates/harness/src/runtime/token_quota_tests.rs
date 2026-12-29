@@ -355,6 +355,7 @@ async fn monthly_model_tokens_enforces_turn_entry_and_mid_turn_step2_and_cache_p
     // Case 3: Mid-turn Step 2 termination when `count_cache_tokens = true`:
     // Same Step 1 usage now charges 30 + 50 + 100 + 20 = 200 >= 100 -> Step 2 blocked before LLM!
     {
+        use agistack_core::SessionPersistencePort;
         let persistence = Arc::new(InMemorySessionPersistence::new());
         let model = Arc::new(TwoStepUsageModel {
             calls: AtomicUsize::new(0),
@@ -367,7 +368,7 @@ async fn monthly_model_tokens_enforces_turn_entry_and_mid_turn_step2_and_cache_p
             step2_usage: TokenUsage::default(),
         });
         let quota = Arc::new(BudgetQuotaPort::new(None, Some(100), true));
-        let rt = HarnessRuntime::new(HarnessConfig::default(), persistence, model.clone())
+        let rt = HarnessRuntime::new(HarnessConfig::default(), persistence.clone(), model.clone())
             .with_tool_provider(Arc::new(NoopPingTool))
             .with_turn_quota(quota.clone());
         rt.create_session_header_if_absent_for_tenant("s-cache", "acme", None, None, None)
@@ -377,12 +378,91 @@ async fn monthly_model_tokens_enforces_turn_entry_and_mid_turn_step2_and_cache_p
             .send_message_with_attachments_for_tenant("s-cache", "acme", "run ping", None, &[])
             .await
             .unwrap_err();
-        assert!(matches!(err, CoreError::TurnQuotaExceeded(_)));
+        assert!(
+            matches!(err, CoreError::Harness(ref msg) if msg.starts_with("QUOTA_EXCEEDED:")),
+            "mid-turn Step 2 exhaustion must return CoreError::Harness(\"QUOTA_EXCEEDED: ...\") instead of pre-dispatch TurnQuotaExceeded, got: {err:?}"
+        );
         assert_eq!(
             model.calls.load(Ordering::SeqCst),
             1,
             "Step 2 must be blocked before calling the provider again"
         );
         assert_eq!(quota.state.lock().unwrap().tokens_used, 200);
+        let events = persistence.load_events("s-cache").await.unwrap();
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev.payload,
+                agistack_core::agent::session::SessionEventPayload::ToolResult { .. }
+            )),
+            "Step 1 side effects must remain persisted after mid-turn Step 2 quota exhaustion"
+        );
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev.payload,
+                agistack_core::agent::session::SessionEventPayload::AssistantAttempt {
+                    failure_code: Some(ref code),
+                    ..
+                } if code == "QUOTA_EXCEEDED"
+            )),
+            "Step 2 AssistantAttempt must record failure_code = QUOTA_EXCEEDED"
+        );
     }
+}
+
+#[tokio::test]
+async fn fresh_subagent_spawn_enforces_sessions_quota() {
+    use agistack_core::SessionPersistencePort;
+
+    let persistence = Arc::new(InMemorySessionPersistence::new());
+    let model = Arc::new(TwoStepUsageModel {
+        calls: AtomicUsize::new(0),
+        step1_usage: TokenUsage::default(),
+        step2_usage: TokenUsage::default(),
+    });
+    let quota = Arc::new(BudgetQuotaPort::new(Some(2), None, false));
+    let rt = Arc::new(
+        HarnessRuntime::new(HarnessConfig::default(), persistence.clone(), model)
+            .with_tool_provider(Arc::new(NoopPingTool))
+            .with_turn_quota(quota.clone()),
+    );
+
+    assert!(rt
+        .create_session_header_if_absent_for_tenant("s-parent", "acme", None, None, None)
+        .await
+        .unwrap());
+    // Seed parent session so subagent spawn has a valid parent log.
+    rt.send_message_with_attachments_for_tenant("s-parent", "acme", "seed", None, &[])
+        .await
+        .unwrap();
+
+    // First fresh subagent consumes the 2nd session slot and succeeds.
+    let mut req1 =
+        crate::subagent_tools::SubagentSpawnRequest::simple("s-parent", "child 1", None, 1);
+    req1.mode = agistack_core::agent::subagent::SubagentMode::Spawn;
+    let first = rt
+        .spawn_subagent_managed(req1, Some("acme"))
+        .await
+        .expect("first fresh subagent should fit within max_sessions=2");
+    assert!(persistence
+        .read_header(&first.child_session_id)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Second fresh subagent exceeds max_sessions=2 -> TurnQuotaExceeded with zero leaked slots.
+    let mut req2 =
+        crate::subagent_tools::SubagentSpawnRequest::simple("s-parent", "child 2", None, 1);
+    req2.mode = agistack_core::agent::subagent::SubagentMode::Spawn;
+    let second_err = rt
+        .spawn_subagent_managed(req2, Some("acme"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(second_err, CoreError::TurnQuotaExceeded(_)),
+        "expected TurnQuotaExceeded on fresh subagent spawn over cap, got: {second_err:?}"
+    );
+    let g = quota.state.lock().unwrap();
+    assert_eq!(g.sessions_used, 2);
+    assert_eq!(g.session_commits, 2);
+    assert!(g.active_session_res.is_empty());
 }

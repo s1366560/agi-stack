@@ -455,3 +455,221 @@ async fn ui_leases_acquire_enforces_429_and_releases_on_invalid_plugin() {
     .await;
     assert_eq!(renewal.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn ui_leases_toctou_vanished_lease_cannot_bypass_max_ui_leases() {
+    use crate::contracts_host::UiLeaseRequestDto;
+    use agistack_plugins::agipkg::{keygen, pack, sign};
+    use agistack_plugins::ui::UiLeaseOwner;
+    use agistack_plugins::{PluginInstallRequest, PluginTaskStatus};
+
+    let dir = std::env::temp_dir().join(format!("agistack-pr2a-toctou-{}", uuid::Uuid::new_v4()));
+    let kernel = HostKernel::new("cloud");
+    let pm = PluginManager::new("cloud", &dir, kernel.clone(), Arc::new(NoopWasmJsExecutor));
+    let identity = Arc::new(TenantUserStore::open_in_memory().unwrap());
+    identity.ensure_tenant("acme", "Acme").unwrap();
+    let (alice, _) = identity
+        .create_user(
+            "alice@acme.test",
+            "Alice",
+            "Pass1234!",
+            "acme",
+            TenantRole::Owner,
+        )
+        .unwrap();
+
+    // Stage and install a real signed parallel UI plugin.
+    let key = dir.join("ui.key");
+    keygen(&key).unwrap();
+    let public = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+    std::fs::create_dir_all(dir.join("profiles/cloud")).unwrap();
+    std::fs::write(
+        dir.join("profiles/cloud/trusted_publishers.json"),
+        json!([public.trim()]).to_string(),
+    )
+    .unwrap();
+    let stage = dir.join("stage-panel");
+    std::fs::create_dir_all(stage.join("ui")).unwrap();
+    std::fs::write(
+        stage.join("ui/main.mjs"),
+        "export const Panel = () => null;",
+    )
+    .unwrap();
+    std::fs::write(
+        stage.join("agistack-plugin.json"),
+        json!({
+            "schema_version": "2.1",
+            "id": "ext.quota_panel",
+            "name": "Quota Panel",
+            "version": "1.0.0",
+            "runtime": { "kind": "declarative", "parallel": true },
+            "permissions": { "required": ["ui:client_module", "ui:slot:header.actions"] },
+            "ui": {
+                "slots": [{
+                    "slot": "header.actions",
+                    "id": "panel",
+                    "title": "Panel",
+                    "renderer": "client_module",
+                    "scope": "session_maybe",
+                    "entry": "ui/main.mjs",
+                    "export_name": "Panel",
+                    "match_key": "test"
+                }]
+            },
+            "assets": { "ui_dir": "ui" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let pkg = dir.join("ext.quota_panel.agipkg");
+    pack(&stage, &pkg).unwrap();
+    sign(&pkg, &key).unwrap();
+    let task = pm
+        .enqueue_install(PluginInstallRequest {
+            spec: pkg.display().to_string(),
+            allow_incompatible: false,
+            accept_risk: false,
+            risk_reason: None,
+        })
+        .unwrap();
+    let done = pm.tasks().wait_for(&task.id, 10_000).await.unwrap();
+    assert_eq!(done.status, PluginTaskStatus::Done, "{done:?}");
+
+    let guard = Arc::new(QuotaMockGuard::default());
+    guard.set_limit("acme", ApiQuotaDimension::UiLeases, 1);
+
+    let state = ApiState::new("cloud", kernel, pm, identity)
+        .with_require_auth(true)
+        .with_jwt_secret(b"pr2a-ui-toctou-secret-key-at-least-32-bytes".to_vec())
+        .with_governance_guard(Arc::clone(&guard) as Arc<dyn TenantGovernanceGuard>);
+    let app = build_router(state.clone(), None);
+
+    let login_resp = post_json(
+        &app,
+        "/api/v1/auth/login",
+        None,
+        json!({
+            "email": "alice@acme.test",
+            "password": "Pass1234!",
+            "tenant_id": "acme"
+        }),
+    )
+    .await;
+    let jwt = json_body(login_resp).await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Fetch canonical entry URL from assembled UI.
+    let ui_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/ui/assembly")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ui_resp.status(), StatusCode::OK);
+    let ui_json = json_body(ui_resp).await;
+    let entry = ui_json["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["plugin_id"] == "ext.quota_panel")
+        .unwrap()["module_url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Initial acquire consumes the 1 allowed UiLeases slot and commits.
+    let first_resp = post_json(
+        &app,
+        "/api/v1/ui/leases",
+        Some(&jwt),
+        json!({
+            "plugin_id": "ext.quota_panel",
+            "scope": "window-1",
+            "entry": entry
+        }),
+    )
+    .await;
+    assert_eq!(first_resp.status(), StatusCode::OK);
+    let lease_id_1 = json_body(first_resp).await["lease_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(guard.counts(), (0, 1, 0));
+
+    // 2. Re-acquiring the SAME scope WITHOUT expected_lease_id while at cap (1/1) renews in-place
+    //    via exact expected_lease_id without consuming a 2nd quota slot.
+    let renew_resp = post_json(
+        &app,
+        "/api/v1/ui/leases",
+        Some(&jwt),
+        json!({
+            "plugin_id": "ext.quota_panel",
+            "scope": "window-1",
+            "entry": entry
+        }),
+    )
+    .await;
+    assert_eq!(renew_resp.status(), StatusCode::OK);
+    assert_eq!(json_body(renew_resp).await["lease_id"], lease_id_1);
+    assert_eq!(guard.counts(), (0, 1, 0));
+
+    // 3. TOCTOU regression: if the scope's lease vanished between lookup and acquire while tenant
+    //    is at max_ui_leases=1, acquire_ui_lease_guarded gets UiLeaseError::Missing on the stale
+    //    expected_lease_id and falls through to reserve_api_quota -> 429 quota_exceeded!
+    let principal = agistack_runtime::PrincipalContext {
+        tenant_id: "acme".into(),
+        user_id: alice.id.clone(),
+        email: alice.email.clone(),
+        role: "owner".into(),
+        permissions: Default::default(),
+        auth_method: "jwt".into(),
+    };
+    let owner = UiLeaseOwner::new("default", &principal, "sess-toctou");
+    let toctou_req = UiLeaseRequestDto {
+        plugin_id: "ext.quota_panel".into(),
+        scope: "window-2".into(),
+        entry: entry.clone(),
+        expected_lease_id: None,
+        session_id: None,
+    };
+    let Err(toctou_err) = crate::client_leases::acquire_ui_lease_guarded(
+        &state,
+        guard.as_ref(),
+        &owner,
+        &principal,
+        &toctou_req,
+        Some("vanished-lease-id".into()),
+    )
+    .await
+    else {
+        panic!("stale lease disappearing mid-race must fall through to quota cap 429");
+    };
+    assert_eq!(toctou_err.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(json_body(toctou_err).await["error"], "quota_exceeded");
+
+    // 4. When quota headroom IS available (used=0, limit=1), the vanished-lease fallthrough
+    //    reserves, acquires a brand-new lease, and commits cleanly.
+    guard.set_used("acme", ApiQuotaDimension::UiLeases, 0);
+    let Ok(recovered) = crate::client_leases::acquire_ui_lease_guarded(
+        &state,
+        guard.as_ref(),
+        &owner,
+        &principal,
+        &toctou_req,
+        Some("vanished-lease-id".into()),
+    )
+    .await
+    else {
+        panic!("vanished lease with quota headroom should fall through and create a new lease");
+    };
+    assert_ne!(recovered.lease_id, "vanished-lease-id");
+    assert_eq!(guard.counts(), (0, 2, 0));
+}

@@ -46,6 +46,7 @@ pub struct SandboxInstanceRecord {
     pub external_sandbox_id: String,
     pub tenant_id: String,
     pub session_id: String,
+    pub template_id: String,
     pub vcpu_millis: u64,
     pub memory_mb: u64,
     pub state: String,
@@ -76,6 +77,50 @@ pub trait SandboxQuotaPort: Send + Sync {
 
     /// Update the persisted sandbox lifecycle state (`"running"`, `"paused"`, `"stopped"`).
     async fn mark_sandbox_state(&self, provider_id: &str, external_sandbox_id: &str, state: &str);
+}
+
+/// Destroy a newly created remote sandbox and verify its absence on the provider before
+/// allowing DurableVolume single-writer fencing or pending intents to be cleared.
+pub(crate) async fn confirm_remote_sandbox_destroyed(
+    provider: &Arc<dyn CloudSandboxProvider>,
+    sandbox_id: &str,
+) -> bool {
+    let destroyed = match provider.destroy_sandbox(sandbox_id).await {
+        Ok(()) | Err(crate::provider::SandboxProviderError::NotFound(_)) => true,
+        Err(_) => false,
+    };
+    if !destroyed {
+        return false;
+    }
+    match provider.list_remote_sandboxes().await {
+        Ok(remote) => remote.iter().all(|s| s.sandbox_id != sandbox_id),
+        Err(crate::provider::SandboxProviderError::Unsupported(_, _)) => {
+            matches!(provider.get_sandbox(sandbox_id).await, Ok(None))
+        }
+        Err(_) => false,
+    }
+}
+
+fn build_sandbox_instance_record(
+    created: &SandboxInstance,
+    vcpu_millis: u64,
+    memory_mb: u64,
+) -> SandboxInstanceRecord {
+    let template_id = if created.template_id.trim().is_empty() {
+        "default".to_string()
+    } else {
+        created.template_id.clone()
+    };
+    SandboxInstanceRecord {
+        provider_id: created.provider_id.clone(),
+        external_sandbox_id: created.sandbox_id.clone(),
+        tenant_id: created.tenant_id.clone(),
+        session_id: created.session_id.clone(),
+        template_id,
+        vcpu_millis,
+        memory_mb,
+        state: "running".to_string(),
+    }
 }
 
 impl SessionSandboxManager {
@@ -134,9 +179,11 @@ impl SessionSandboxManager {
         Ok(lease.map(|l| (l, vcpu_millis, memory_mb)))
     }
 
-    pub(crate) async fn commit_or_rollback_created_sandbox(
+    /// Commit a created sandbox's quota reservations without performing remote destroy; on
+    /// error, releases the pending quota reservations so the caller can perform verified
+    /// remote cleanup (used by DurableVolume mode to preserve single-writer fencing).
+    pub(crate) async fn commit_created_sandbox_only(
         &self,
-        provider: &Arc<dyn CloudSandboxProvider>,
         created: &SandboxInstance,
         reserved: Option<(SandboxQuotaLease, u64, u64)>,
     ) -> SandboxProviderResult<()> {
@@ -146,22 +193,26 @@ impl SessionSandboxManager {
         let Some(port) = self.quota_port() else {
             return Ok(());
         };
-        let record = SandboxInstanceRecord {
-            provider_id: created.provider_id.clone(),
-            external_sandbox_id: created.sandbox_id.clone(),
-            tenant_id: created.tenant_id.clone(),
-            session_id: created.session_id.clone(),
-            vcpu_millis,
-            memory_mb,
-            state: "running".to_string(),
-        };
+        let record = build_sandbox_instance_record(created, vcpu_millis, memory_mb);
         if let Err(err) = port.commit_sandbox_created(lease.clone(), record).await {
+            port.release_sandbox_reservation(lease).await;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn commit_or_rollback_created_sandbox(
+        &self,
+        provider: &Arc<dyn CloudSandboxProvider>,
+        created: &SandboxInstance,
+        reserved: Option<(SandboxQuotaLease, u64, u64)>,
+    ) -> SandboxProviderResult<()> {
+        if let Err(err) = self.commit_created_sandbox_only(created, reserved).await {
             let _ = tokio::time::timeout(
                 Duration::from_secs(5),
                 provider.destroy_sandbox(&created.sandbox_id),
             )
             .await;
-            port.release_sandbox_reservation(lease).await;
             return Err(err);
         }
         Ok(())
@@ -185,6 +236,67 @@ impl SessionSandboxManager {
         if let Some(port) = self.quota_port() {
             port.mark_sandbox_state(provider_id, sandbox_id, state)
                 .await;
+        }
+    }
+
+    /// Sync local lease state to `Unknown` and mark the remote sandbox `"stopped"` in the
+    /// authoritative quota table whenever remote disappearance (`NotFound` / `Ok(None)`) is seen.
+    pub(crate) async fn mark_lease_missing(
+        &self,
+        key: &(String, String),
+        provider_id: &str,
+        sandbox_id: &str,
+    ) {
+        self.sync_lease_state(key, sandbox_id, crate::provider::SandboxState::Unknown);
+        self.notify_quota_sandbox_state(provider_id, sandbox_id, "stopped")
+            .await;
+    }
+
+    pub(crate) async fn destroy_superseded_lease(
+        &self,
+        superseded: Option<crate::session_fallback::SessionSandboxLease>,
+    ) {
+        let Some(old) = superseded else {
+            return;
+        };
+        if let Some(provider) = self.registry.get(&old.provider_id) {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                provider.destroy_sandbox(&old.sandbox_id),
+            )
+            .await;
+        }
+        self.notify_quota_sandbox_state(&old.provider_id, &old.sandbox_id, "stopped")
+            .await;
+    }
+
+    pub(crate) fn release_pre_intent_volumes(
+        &self,
+        key: &(String, String),
+        newly_reserved: &[String],
+    ) {
+        if self.leases.read().is_ok_and(|g| !g.contains_key(key)) {
+            self.release_unused_writable_volumes_for_session(key, &[]);
+        } else {
+            self.rollback_writable_volume_reservations(key, newly_reserved);
+        }
+    }
+
+    pub(crate) fn clear_pending_and_release_volumes_if_idle(
+        &self,
+        key: &(String, String),
+        intent_id: &str,
+    ) {
+        if let Ok(mut guard) = self.pending_durable_creates.write() {
+            if guard
+                .get(key)
+                .is_some_and(|p| p.intent.intent_id == intent_id)
+            {
+                guard.remove(key);
+            }
+        }
+        if self.leases.read().is_ok_and(|g| !g.contains_key(key)) {
+            self.release_unused_writable_volumes_for_session(key, &[]);
         }
     }
 

@@ -144,6 +144,84 @@ async fn list(
     )
 }
 
+pub(crate) async fn acquire_ui_lease_guarded(
+    state: &ApiState,
+    guard: &dyn crate::governance::TenantGovernanceGuard,
+    owner: &agistack_plugins::ui::UiLeaseOwner,
+    principal: &PrincipalContext,
+    req: &UiLeaseRequestDto,
+    existing_lease_id: Option<String>,
+) -> Result<UiLeaseSnapshot, Response> {
+    if let Some(found_id) = existing_lease_id {
+        match state
+            .plugin_manager
+            .acquire_ui_lease(
+                owner,
+                principal,
+                agistack_plugins::ui::UiLeaseRequest {
+                    plugin_id: &req.plugin_id,
+                    scope: &req.scope,
+                    entry: &req.entry,
+                    expected_lease_id: Some(found_id.as_str()),
+                    session_id: req.session_id.as_deref(),
+                },
+            )
+            .await
+        {
+            Ok(row) => return Ok(row),
+            // Lease vanished or rotated between lookup and acquire; fall through to
+            // authoritative UiLeases quota admission so a new lease can never bypass cap.
+            Err(UiLeaseError::Missing) => {}
+            Err(err) => return Err(status(err).into_response()),
+        }
+    }
+
+    let idem = format!(
+        "ui_lease:{}:{}",
+        principal.tenant_id,
+        uuid::Uuid::new_v4().simple()
+    );
+    let quota_res_id = guard
+        .reserve_api_quota(
+            &principal.tenant_id,
+            crate::governance::ApiQuotaDimension::UiLeases,
+            1,
+            &format!("ui_lease:{}:{}", req.plugin_id, req.scope),
+            &idem,
+        )
+        .await
+        .map_err(crate::governance::denial_to_response)?;
+
+    match state
+        .plugin_manager
+        .acquire_ui_lease(
+            owner,
+            principal,
+            agistack_plugins::ui::UiLeaseRequest {
+                plugin_id: &req.plugin_id,
+                scope: &req.scope,
+                entry: &req.entry,
+                expected_lease_id: None,
+                session_id: req.session_id.as_deref(),
+            },
+        )
+        .await
+    {
+        Ok(row) => {
+            if let Some(res_id) = quota_res_id {
+                let _ = guard.commit_api_quota(&res_id).await;
+            }
+            Ok(row)
+        }
+        Err(err) => {
+            if let Some(res_id) = quota_res_id {
+                guard.release_api_quota(&res_id).await;
+            }
+            Err(status(err).into_response())
+        }
+    }
+}
+
 async fn acquire(
     State(state): State<ApiState>,
     Extension(principal): Extension<PrincipalContext>,
@@ -152,61 +230,37 @@ async fn acquire(
 ) -> Result<Response, Response> {
     let owner = lease_owner(&state, &principal, &headers).map_err(IntoResponse::into_response)?;
     let _issuing = state.asset_tickets.leases.read().await;
-    let is_renewal = req.expected_lease_id.is_some()
-        || state
+    let row = match (&state.governance_guard, req.expected_lease_id.as_deref()) {
+        (Some(guard), None) => {
+            let existing_lease_id = state
+                .plugin_manager
+                .find_ui_lease_id_for_scope(&owner, &req.plugin_id, &req.scope)
+                .await;
+            acquire_ui_lease_guarded(
+                &state,
+                guard.as_ref(),
+                &owner,
+                &principal,
+                &req,
+                existing_lease_id,
+            )
+            .await?
+        }
+        _ => state
             .plugin_manager
-            .has_ui_lease_for_scope(&owner, &req.plugin_id, &req.scope)
-            .await;
-    let quota_res_id = if !is_renewal {
-        if let Some(ref guard) = state.governance_guard {
-            let idem = format!(
-                "ui_lease:{}:{}",
-                principal.tenant_id,
-                uuid::Uuid::new_v4().simple()
-            );
-            guard
-                .reserve_api_quota(
-                    &principal.tenant_id,
-                    crate::governance::ApiQuotaDimension::UiLeases,
-                    1,
-                    &format!("ui_lease:{}:{}", req.plugin_id, req.scope),
-                    &idem,
-                )
-                .await
-                .map_err(crate::governance::denial_to_response)?
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let row = match state
-        .plugin_manager
-        .acquire_ui_lease(
-            &owner,
-            &principal,
-            agistack_plugins::ui::UiLeaseRequest {
-                plugin_id: &req.plugin_id,
-                scope: &req.scope,
-                entry: &req.entry,
-                expected_lease_id: req.expected_lease_id.as_deref(),
-                session_id: req.session_id.as_deref(),
-            },
-        )
-        .await
-    {
-        Ok(row) => {
-            if let (Some(guard), Some(res_id)) = (&state.governance_guard, quota_res_id) {
-                let _ = guard.commit_api_quota(&res_id).await;
-            }
-            row
-        }
-        Err(err) => {
-            if let (Some(guard), Some(res_id)) = (&state.governance_guard, quota_res_id) {
-                guard.release_api_quota(&res_id).await;
-            }
-            return Err(status(err).into_response());
-        }
+            .acquire_ui_lease(
+                &owner,
+                &principal,
+                agistack_plugins::ui::UiLeaseRequest {
+                    plugin_id: &req.plugin_id,
+                    scope: &req.scope,
+                    entry: &req.entry,
+                    expected_lease_id: req.expected_lease_id.as_deref(),
+                    session_id: req.session_id.as_deref(),
+                },
+            )
+            .await
+            .map_err(|err| status(err).into_response())?,
     };
     response(&state, &principal, &headers, vec![project(row)], false)
         .map_err(IntoResponse::into_response)

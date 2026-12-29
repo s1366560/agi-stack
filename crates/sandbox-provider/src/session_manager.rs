@@ -5,14 +5,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicI64;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 use agistack_runtime::{SandboxExecRequest, SandboxExecResult, SandboxFsRequest, SandboxFsResult};
 use tokio::sync::Mutex;
 
 use crate::provider::{
     now_ms, CloudSandboxProvider, ProviderHealth, SandboxCreateSpec, SandboxProviderCapabilities,
-    SandboxProviderError, SandboxProviderRegistry, SandboxProviderResult, SandboxState,
+    SandboxProviderError, SandboxProviderRegistry, SandboxProviderResult,
 };
 use crate::provider_workspace::{VolumeMountSpec, WorkspacePersistenceMode};
 use crate::session_durable::PendingDurableCreate;
@@ -344,21 +343,6 @@ impl SessionSandboxManager {
         }
     }
 
-    async fn destroy_superseded_lease(&self, superseded: Option<SessionSandboxLease>) {
-        let Some(old) = superseded else {
-            return;
-        };
-        if let Some(provider) = self.registry.get(&old.provider_id) {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(5),
-                provider.destroy_sandbox(&old.sandbox_id),
-            )
-            .await;
-            self.notify_quota_sandbox_state(&old.provider_id, &old.sandbox_id, "stopped")
-                .await;
-        }
-    }
-
     async fn provision_or_reuse_on_provider(
         &self,
         key: &SessionKey,
@@ -429,7 +413,7 @@ impl SessionSandboxManager {
             volume_mounts: mounts,
         });
         let created = if require_durable {
-            self.create_durable_sandbox_tracked(key, provider, &mut spec)
+            self.create_durable_sandbox_tracked(key, provider, &mut spec, &newly_reserved)
                 .await?
         } else {
             self.create_sandbox_with_quota(provider, spec).await?
@@ -670,7 +654,8 @@ impl SessionSandboxManager {
             }
             Err(err) => {
                 if matches!(err, SandboxProviderError::NotFound(_)) {
-                    self.sync_lease_state(&key, &lease.sandbox_id, SandboxState::Unknown);
+                    self.mark_lease_missing(&key, &lease.provider_id, &lease.sandbox_id)
+                        .await;
                 }
                 Err(err)
             }
@@ -756,7 +741,8 @@ impl SessionSandboxManager {
             }
             Err(err) => {
                 if matches!(err, SandboxProviderError::NotFound(_)) {
-                    self.sync_lease_state(&key, &lease.sandbox_id, SandboxState::Unknown);
+                    self.mark_lease_missing(&key, &lease.provider_id, &lease.sandbox_id)
+                        .await;
                 }
                 Err(err)
             }

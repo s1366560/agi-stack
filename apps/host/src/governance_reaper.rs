@@ -26,6 +26,9 @@ pub fn spawn_governance_reaper(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        if *shutdown.borrow() {
+            return;
+        }
         let pool = pg.pool().clone();
         let ledger = PgQuotaLedger::new(pool.clone());
         let reap_period = Duration::from_secs(REAP_INTERVAL_SECS);
@@ -38,8 +41,8 @@ pub fn spawn_governance_reaper(
 
         loop {
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
                         break;
                     }
                 }
@@ -101,4 +104,45 @@ pub fn attach_cloud_pg_governance(
         ));
     let handle = spawn_governance_reaper(pg.clone(), shutdown.subscribe());
     (state, handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lazy_pg_store() -> PgStore {
+        PgStore::connect_lazy("postgres://postgres:postgres@127.0.0.1:1/unused")
+            .expect("lazy pg store")
+    }
+
+    #[tokio::test]
+    async fn reaper_exits_cleanly_on_cancel_pre_cancelled_and_sender_drop() {
+        let pg = lazy_pg_store();
+
+        // 1. Explicit cancel signal exits cleanly.
+        let (tx1, rx1) = tokio::sync::watch::channel(false);
+        let h1 = spawn_governance_reaper(pg.clone(), rx1);
+        tx1.send(true).unwrap();
+        tokio::time::timeout(Duration::from_millis(250), h1)
+            .await
+            .expect("reaper must exit promptly on cancel()")
+            .expect("reaper task must not panic");
+
+        // 2. Pre-cancelled watch channel exits immediately without entering select loop.
+        let (_tx2, rx2) = tokio::sync::watch::channel(true);
+        let h2 = spawn_governance_reaper(pg.clone(), rx2);
+        tokio::time::timeout(Duration::from_millis(250), h2)
+            .await
+            .expect("reaper must exit promptly when watch starts cancelled")
+            .expect("reaper task must not panic");
+
+        // 3. Dropping the watch sender while value is false must exit instead of busy-spinning.
+        let (tx3, rx3) = tokio::sync::watch::channel(false);
+        let h3 = spawn_governance_reaper(pg, rx3);
+        drop(tx3);
+        tokio::time::timeout(Duration::from_millis(250), h3)
+            .await
+            .expect("reaper must exit promptly when shutdown sender is dropped")
+            .expect("reaper task must not panic");
+    }
 }

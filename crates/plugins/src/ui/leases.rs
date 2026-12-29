@@ -457,22 +457,26 @@ impl PluginManager {
             && self.client_modules(id).is_some()
     }
 
-    /// Returns true if an active lease already exists for `(owner.account, plugin_id, scope)`.
-    pub async fn has_ui_lease_for_scope(
+    /// Returns the active lease ID for `(owner.account, plugin_id, scope)`, if present.
+    pub async fn find_ui_lease_id_for_scope(
         &self,
         owner: &UiLeaseOwner,
         plugin_id: &str,
         scope: &str,
-    ) -> bool {
+    ) -> Option<String> {
         let Ok(_guard) = self.lock_lease_profile().await else {
-            return false;
+            return None;
         };
         let Ok(rows) = self.ui_leases.read_synced() else {
-            return false;
+            return None;
         };
-        rows.values().any(|row| {
-            row.owner.account == owner.account && row.plugin_id == plugin_id && row.scope == scope
-        })
+        rows.iter()
+            .find(|(_, row)| {
+                row.owner.account == owner.account
+                    && row.plugin_id == plugin_id
+                    && row.scope == scope
+            })
+            .map(|(key, _)| key.clone())
     }
 
     pub async fn acquire_ui_lease(

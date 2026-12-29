@@ -16,7 +16,9 @@ use crate::runtime::turn_quota::{ModelTokenUsageRecord, TurnQuotaPort, TurnQuota
 
 /// Wraps a [`SurfaceModelPort`] so every LLM step:
 /// 1. Checks `MonthlyModelTokens` budget before calling the provider (terminating immediately
-///    with `CoreError::TurnQuotaExceeded` if over budget).
+///    with `CoreError::Harness("QUOTA_EXCEEDED: ...")` if over budget, keeping
+///    `CoreError::TurnQuotaExceeded` strictly reserved for pre-dispatch rejections with zero
+///    side effects).
 /// 2. Records emitted `TokenUsage` synchronously into `TurnQuotaPort::record_model_token_usage`
 ///    upon step completion before returning, so the very next step observes updated usage.
 pub(crate) struct QuotaMeteredModel {
@@ -55,7 +57,7 @@ impl QuotaMeteredModel {
         self.port
             .check_monthly_token_budget(&self.tenant_id)
             .await
-            .map_err(TurnQuotaRejection::into_admission_core_error)
+            .map_err(TurnQuotaRejection::into_core_error)
     }
 
     async fn record_step_usage(&self, header: &EpochHeader, step: u32, out: &ModelStepOutput) {

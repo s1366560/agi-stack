@@ -26,6 +26,7 @@ pub(super) fn attempt_diagnostic(
     let code = match error {
         CoreError::ModelNetwork(e) => return ("SSRF_DENIED".into(), e.diagnostic_id.clone()),
         CoreError::Cancelled(_) => "ABORTED",
+        CoreError::Harness(message) if message.starts_with("QUOTA_EXCEEDED:") => "QUOTA_EXCEEDED",
         CoreError::Llm(message) => message
             .split(':')
             .next()

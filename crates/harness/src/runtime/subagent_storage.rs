@@ -189,63 +189,66 @@ pub(crate) async fn prepare_child_storage(
     }
 
     let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-    if let Some(exp) = expected_tenant {
+    let (visibility, child_tenant, require_absent) = if let Some(exp) = expected_tenant {
         let parent = runtime
             .verify_session_tenant(parent_session_id, exp)
             .await?;
-        let child_header = SessionHeader {
-            visibility: parent.visibility,
-            session_id: child_session_id.to_string(),
-            tenant_id: normalize_tenant_id(exp),
-            format_version: 3,
-            parent_session_id: Some(parent_session_id.to_string()),
-            inherited_event_count: 0,
-            agent_preset: Some(resolved_preset.to_string()),
-            title: Some(prompt.chars().take(80).collect()),
-            workspace_root: inherited_workspace.map(str::to_string),
-            workspace_binding: workspace_binding.cloned(),
-            pinned: false,
-            archived: false,
-            created_at_ms: now_ms,
-            updated_at_ms: now_ms,
-        };
-        if !runtime
+        (parent.visibility, normalize_tenant_id(exp), true)
+    } else {
+        let vis = runtime
+            .persistence
+            .read_header(parent_session_id)
+            .await?
+            .map(|h| h.visibility)
+            .unwrap_or_default();
+        let tenant = child_expected_tenant
+            .map(normalize_tenant_id)
+            .unwrap_or_else(|| "default".to_string());
+        (vis, tenant, false)
+    };
+    let child_header = SessionHeader {
+        visibility,
+        session_id: child_session_id.to_string(),
+        tenant_id: child_tenant.clone(),
+        format_version: 3,
+        parent_session_id: Some(parent_session_id.to_string()),
+        inherited_event_count: 0,
+        agent_preset: Some(resolved_preset.to_string()),
+        title: Some(prompt.chars().take(80).collect()),
+        workspace_root: inherited_workspace.map(str::to_string),
+        workspace_binding: workspace_binding.cloned(),
+        pinned: false,
+        archived: false,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    };
+    let quota_res = runtime
+        .reserve_session_quota(&child_tenant, child_session_id)
+        .await?;
+    let persisted = if require_absent {
+        runtime
             .persistence
             .create_header_if_absent(&child_header)
-            .await?
-        {
+            .await
+    } else {
+        runtime
+            .persistence
+            .write_header(&child_header)
+            .await
+            .map(|()| true)
+    };
+    match persisted {
+        Ok(true) => runtime.commit_session_quota(quota_res).await,
+        Ok(false) => {
+            runtime.release_session_quota(quota_res).await;
             return Err(CoreError::Storage(format!(
                 "session_id '{child_session_id}' already exists"
             )));
         }
-    } else {
-        let parent_tenant = child_expected_tenant
-            .map(str::to_string)
-            .unwrap_or_else(|| "default".to_string());
-        runtime
-            .persistence
-            .write_header(&SessionHeader {
-                visibility: runtime
-                    .persistence
-                    .read_header(parent_session_id)
-                    .await?
-                    .map(|h| h.visibility)
-                    .unwrap_or_default(),
-                session_id: child_session_id.to_string(),
-                tenant_id: parent_tenant,
-                format_version: 3,
-                parent_session_id: Some(parent_session_id.to_string()),
-                inherited_event_count: 0,
-                agent_preset: Some(resolved_preset.to_string()),
-                title: Some(prompt.chars().take(80).collect()),
-                workspace_root: inherited_workspace.map(str::to_string),
-                workspace_binding: workspace_binding.cloned(),
-                pinned: false,
-                archived: false,
-                created_at_ms: now_ms,
-                updated_at_ms: now_ms,
-            })
-            .await?;
+        Err(err) => {
+            runtime.release_session_quota(quota_res).await;
+            return Err(err);
+        }
     }
     if let Some(ws) = inherited_workspace.map(str::trim).filter(|s| !s.is_empty()) {
         runtime.observe_session_workspace(child_session_id, ws, workspace_binding);

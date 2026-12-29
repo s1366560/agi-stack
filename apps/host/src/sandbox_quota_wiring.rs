@@ -155,6 +155,11 @@ impl SandboxQuotaPort for PgSandboxQuotaAdapter {
             .await
             .map_err(|e| SandboxProviderError::Unavailable("quota".into(), e.to_string()))?;
 
+        let template_id = if instance.template_id.trim().is_empty() {
+            "default".to_string()
+        } else {
+            instance.template_id.clone()
+        };
         self.external
             .upsert_instance(UpsertSandboxInstanceInput {
                 provider_id: instance.provider_id.clone(),
@@ -162,7 +167,7 @@ impl SandboxQuotaPort for PgSandboxQuotaAdapter {
                 tenant_id: Some(instance.tenant_id.clone()),
                 user_id: None,
                 session_id: Some(instance.session_id.clone()),
-                template_id: "default".to_string(),
+                template_id,
                 state: instance.state.clone(),
                 attribution: SandboxAttributionStatus::Attributed,
                 vcpu_millis: Some(instance.vcpu_millis),
@@ -271,14 +276,16 @@ mod tests {
             .unwrap()
             .expect("lease");
         assert_eq!(lease1.reservation_ids.len(), 3);
+        let ext_id = format!("ext-{suffix}-1");
         adapter
             .commit_sandbox_created(
                 lease1,
                 SandboxInstanceRecord {
                     provider_id: provider_id.clone(),
-                    external_sandbox_id: format!("ext-{suffix}-1"),
+                    external_sandbox_id: ext_id.clone(),
                     tenant_id: tid.clone(),
                     session_id: "sess-1".into(),
+                    template_id: "python-3.12".into(),
                     vcpu_millis: 1_000,
                     memory_mb: 512,
                     state: "running".into(),
@@ -286,6 +293,13 @@ mod tests {
             )
             .await
             .unwrap();
+        let (stored_inst, _) = adapter
+            .external
+            .get_instance(&provider_id, &ext_id)
+            .await
+            .unwrap()
+            .expect("persisted external sandbox instance");
+        assert_eq!(stored_inst.template_id, "python-3.12");
         assert_eq!(
             adapter
                 .quota

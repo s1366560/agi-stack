@@ -5,10 +5,18 @@ fn only_an_initial_quota_rejection_is_a_rate_limit_response() {
     use agistack_core::ports::CoreError;
 
     let quota = CoreError::TurnQuotaExceeded("internal ledger details".into());
+    assert!(crate::plugin::auth::admission_failure(&quota).is_some());
+    let mid_turn_quota =
+        CoreError::Harness("QUOTA_EXCEEDED: monthly token cap hit on step 2".into());
+    assert!(
+        crate::plugin::auth::admission_failure(&mid_turn_quota).is_none(),
+        "mid-turn step quota exhaustion must never classify as zero-effect pre-dispatch admission failure"
+    );
     let response = map_tenant_write_http_error(&quota, 500);
     assert_eq!(response.status, 429);
     assert_eq!(response.headers["cache-control"], "no-store");
     for (err, expected_status) in [
+        (mid_turn_quota, 500),
         (
             CoreError::Harness("QUOTA_EXCEEDED: resuming a turn".into()),
             500,

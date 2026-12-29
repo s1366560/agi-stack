@@ -51,7 +51,8 @@ impl SessionSandboxManager {
         let provider = self.resolve_provider(Some(&current.provider_id))?;
         if let Err(err) = provider.pause_sandbox(sandbox_id).await {
             if matches!(err, SandboxProviderError::NotFound(_)) {
-                self.sync_lease_state(&key, sandbox_id, SandboxState::Unknown);
+                self.mark_lease_missing(&key, &current.provider_id, sandbox_id)
+                    .await;
             }
             return Err(err);
         }
@@ -103,7 +104,8 @@ impl SessionSandboxManager {
         let live = match provider.get_sandbox(sandbox_id).await? {
             Some(inst) => inst,
             None => {
-                self.sync_lease_state(&key, sandbox_id, SandboxState::Unknown);
+                self.mark_lease_missing(&key, &current.provider_id, sandbox_id)
+                    .await;
                 return Err(SandboxProviderError::NotFound(sandbox_id.to_string()));
             }
         };
@@ -131,13 +133,26 @@ impl SessionSandboxManager {
         }
         if live.state != SandboxState::Paused {
             self.sync_lease_state(&key, sandbox_id, live.state);
+            if live.state == SandboxState::Stopped {
+                self.notify_quota_sandbox_state(&current.provider_id, sandbox_id, "stopped")
+                    .await;
+            }
             return Err(SandboxProviderError::Conflict(format!(
                 "cannot resume sandbox '{sandbox_id}' in state {:?}; expected Paused",
                 live.state
             )));
         }
 
-        let resumed = provider.resume_sandbox(sandbox_id).await?;
+        let resumed = match provider.resume_sandbox(sandbox_id).await {
+            Ok(inst) => inst,
+            Err(err) => {
+                if matches!(err, SandboxProviderError::NotFound(_)) {
+                    self.mark_lease_missing(&key, &current.provider_id, sandbox_id)
+                        .await;
+                }
+                return Err(err);
+            }
+        };
         let updated = SessionSandboxLease::from(&resumed);
         if let Ok(mut leases) = self.leases.write() {
             leases.insert(key, updated.clone());
@@ -172,7 +187,10 @@ impl SessionSandboxManager {
                     .await?;
             } else {
                 let provider = self.resolve_provider(Some(&current.provider_id))?;
-                provider.destroy_sandbox(sandbox_id).await?;
+                match provider.destroy_sandbox(sandbox_id).await {
+                    Ok(()) | Err(SandboxProviderError::NotFound(_)) => {}
+                    Err(err) => return Err(err),
+                }
                 self.notify_quota_sandbox_state(&current.provider_id, sandbox_id, "stopped")
                     .await;
                 if let Ok(mut leases) = self.leases.write() {
@@ -269,6 +287,8 @@ impl SessionSandboxManager {
         let mut destroyed = 0;
         for lease in drained {
             let Some(provider) = self.registry.get(&lease.provider_id) else {
+                self.notify_quota_sandbox_state(&lease.provider_id, &lease.sandbox_id, "stopped")
+                    .await;
                 continue;
             };
             match tokio::time::timeout(
@@ -277,7 +297,7 @@ impl SessionSandboxManager {
             )
             .await
             {
-                Ok(Ok(())) => {
+                Ok(Ok(())) | Ok(Err(SandboxProviderError::NotFound(_))) => {
                     self.notify_quota_sandbox_state(
                         &lease.provider_id,
                         &lease.sandbox_id,
@@ -376,21 +396,29 @@ impl SessionSandboxManager {
                 continue;
             };
             if provider.capabilities().supports_pause_resume {
-                if provider.pause_sandbox(&current.sandbox_id).await.is_ok() {
-                    if let Ok(mut leases) = self.leases.write() {
-                        if let Some(entry) = leases.get_mut(&key) {
-                            if entry.sandbox_id == current.sandbox_id {
-                                entry.state = SandboxState::Paused;
+                match provider.pause_sandbox(&current.sandbox_id).await {
+                    Ok(()) => {
+                        if let Ok(mut leases) = self.leases.write() {
+                            if let Some(entry) = leases.get_mut(&key) {
+                                if entry.sandbox_id == current.sandbox_id {
+                                    entry.state = SandboxState::Paused;
+                                }
                             }
                         }
+                        self.notify_quota_sandbox_state(
+                            &current.provider_id,
+                            &current.sandbox_id,
+                            "paused",
+                        )
+                        .await;
+                        reaped += 1;
                     }
-                    self.notify_quota_sandbox_state(
-                        &current.provider_id,
-                        &current.sandbox_id,
-                        "paused",
-                    )
-                    .await;
-                    reaped += 1;
+                    Err(SandboxProviderError::NotFound(_)) => {
+                        self.mark_lease_missing(&key, &current.provider_id, &current.sandbox_id)
+                            .await;
+                        reaped += 1;
+                    }
+                    Err(_) => {}
                 }
             } else if self.persistence_mode() == WorkspacePersistenceMode::DurableVolume {
                 if self
@@ -400,7 +428,10 @@ impl SessionSandboxManager {
                 {
                     reaped += 1;
                 }
-            } else if provider.destroy_sandbox(&current.sandbox_id).await.is_ok() {
+            } else if matches!(
+                provider.destroy_sandbox(&current.sandbox_id).await,
+                Ok(()) | Err(SandboxProviderError::NotFound(_))
+            ) {
                 self.notify_quota_sandbox_state(
                     &current.provider_id,
                     &current.sandbox_id,

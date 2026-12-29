@@ -9,7 +9,7 @@ use async_trait::async_trait;
 
 use super::*;
 use crate::mock_provider::MockCloudSandboxProvider;
-use crate::provider::SandboxInstance;
+use crate::provider::{SandboxInstance, SandboxState};
 
 #[derive(Clone, Copy)]
 enum FaultKind {
