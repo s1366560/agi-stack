@@ -44,6 +44,8 @@ namespace AgiStack.Cua
         [DllImport("advapi32.dll")] private static extern bool OpenProcessToken(IntPtr process, int access, out IntPtr token);
         [DllImport("advapi32.dll")] private static extern bool GetTokenInformation(IntPtr token, int info, IntPtr data,
             int size, out int length);
+        [DllImport("advapi32.dll", EntryPoint = "GetTokenInformation")]
+        private static extern bool GetTokenElevation(IntPtr token, int info, out uint flag, int size, out int length);
         [DllImport("advapi32.dll")] private static extern bool IsValidSid(IntPtr sid);
         [DllImport("advapi32.dll")] private static extern int GetLengthSid(IntPtr sid);
         [DllImport("advapi32.dll")] private static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
@@ -130,7 +132,6 @@ namespace AgiStack.Cua
         {
             internal byte[] User;
             internal int Integrity;
-            internal bool? Elevated;
         }
 
         private static Identity ReadIdentity(int pid)
@@ -157,9 +158,7 @@ namespace AgiStack.Cua
                 int count = Marshal.ReadByte(GetSidSubAuthorityCount(label));
                 if (count < 1) return null;
                 int integrity = Marshal.ReadInt32(GetSidSubAuthority(label, count - 1));
-                bool? elevated = GetTokenInformation(token, TokenElevation, data, Size, out length)
-                    ? Marshal.ReadInt32(data) != 0 : (bool?)null;
-                return new Identity { User = user, Integrity = integrity, Elevated = elevated };
+                return new Identity { User = user, Integrity = integrity };
             }
             finally
             {
@@ -176,8 +175,22 @@ namespace AgiStack.Cua
 
         internal static bool? Elevated()
         {
-            var own = Current();
-            return own == null ? null : own.Elevated;
+            // TOKEN_ELEVATION is one DWORD. Query the helper's own token
+            // independently from the variable-length SID and integrity data.
+            IntPtr token;
+            using (var process = Process.GetCurrentProcess())
+            {
+                if (!OpenProcessToken(process.Handle, TokenQuery, out token)) return null;
+            }
+            try
+            {
+                uint flag;
+                int length;
+                if (!GetTokenElevation(token, TokenElevation, out flag, sizeof(uint), out length)
+                    || length != sizeof(uint)) return null;
+                return flag != 0;
+            }
+            finally { CloseHandle(token); }
         }
 
         internal static bool AllowsTarget(int? own, int? target, bool sameAccount)
