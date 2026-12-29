@@ -2,10 +2,13 @@
 use std::collections::BTreeSet;
 
 use agistack_runtime::scoped_api::service::{service_name, stream_service};
-use agistack_runtime::{permission_matches, PluginManifestV2, PluginRuntimeKind, PluginUiRenderer};
+use agistack_runtime::{
+    permission_matches, PluginEventsSpec, PluginManifestV2, PluginRouteSpec, PluginRuntimeKind,
+    PluginUiRenderer,
+};
 
 use super::session_approval;
-use crate::lifecycle::ui_contract::same_ui_contract;
+use crate::lifecycle::ui_contract::{compatible_ui_upgrade, same_ui_contract};
 use crate::market_packs::provides;
 
 pub(super) const CONTRACT_CHANGED: &str =
@@ -20,6 +23,9 @@ pub(super) enum ReplacementMode {
     /// Symmetric rollback from a standalone `WasmModule` back to a retained
     /// `host.service.*` stream adapter.
     StandaloneToStreamRollback,
+    /// Rollback that removes additive UI, route, or event entries introduced in
+    /// the current release; requires full drain of active leases and executions.
+    ShrinkingRollback,
 }
 
 fn all_new_required_approved(
@@ -44,6 +50,50 @@ fn all_new_required_approved(
     added_any
 }
 
+pub(crate) fn all_added_permissions_approved(
+    before: &PluginManifestV2,
+    next: &PluginManifestV2,
+    approved: &[&str],
+) -> bool {
+    next.permissions.required.iter().all(|cap| {
+        before
+            .permissions
+            .required
+            .iter()
+            .any(|old| permission_matches(old, cap))
+            || approved.contains(&cap.as_str())
+    })
+}
+
+pub(crate) fn additive_routes(before: &[PluginRouteSpec], after: &[PluginRouteSpec]) -> bool {
+    before
+        .iter()
+        .all(|old| after.iter().any(|candidate| candidate == old))
+}
+
+pub(crate) fn additive_events(before: &PluginEventsSpec, after: &PluginEventsSpec) -> bool {
+    before
+        .publishes
+        .iter()
+        .all(|e| after.publishes.iter().any(|c| c == e))
+        && before
+            .subscribes
+            .iter()
+            .all(|e| after.subscribes.iter().any(|c| c == e))
+        && before
+            .handles
+            .iter()
+            .all(|e| after.handles.iter().any(|c| c == e))
+        && before
+            .intercepts
+            .iter()
+            .all(|e| after.intercepts.iter().any(|c| c == e))
+        && before
+            .metadata_only_topics
+            .iter()
+            .all(|t| after.metadata_only_topics.iter().any(|c| c == t))
+}
+
 fn requests_generic_host_port(manifest: &PluginManifestV2) -> bool {
     manifest.permissions.required.iter().any(|cap| {
         cap.starts_with("event:request:host.") && !cap.starts_with("event:request:host.service.")
@@ -51,8 +101,8 @@ fn requests_generic_host_port(manifest: &PluginManifestV2) -> bool {
 }
 
 /// Allow upgrading a `stream_service` Wasm plugin into a standalone `WasmModule`
-/// backed by generic Host ports when routes/UI are preserved and all newly
-/// required permissions (including `event:request:host.*`) were explicitly approved.
+/// backed by generic Host ports when routes/UI/events are preserved (or additively
+/// extended) and all newly required permissions were explicitly approved.
 pub(super) fn stream_to_standalone_transition(
     before: &PluginManifestV2,
     next: &PluginManifestV2,
@@ -65,15 +115,16 @@ pub(super) fn stream_to_standalone_transition(
         && !stream_service(next)
         && !agistack_runtime::session_module(before)
         && !agistack_runtime::session_module(next)
-        && same_ui_contract(&before.ui, &next.ui)
-        && before.routes == next.routes
+        && compatible_ui_upgrade(&before.ui, &next.ui, approved)
+        && additive_routes(&before.routes, &next.routes)
+        && additive_events(&before.events, &next.events)
         && requests_generic_host_port(next)
         && all_new_required_approved(before, next, approved)
 }
 
 /// Allow symmetric rollback from a standalone `WasmModule` back to its retained
-/// `stream_service` predecessor when routes/UI match and the restored service
-/// permissions were explicitly approved.
+/// `stream_service` predecessor when routes/UI match (or shrink cleanly) and the
+/// restored service permissions were explicitly approved.
 pub(super) fn standalone_to_stream_rollback(
     before: &PluginManifestV2,
     next: &PluginManifestV2,
@@ -89,9 +140,29 @@ pub(super) fn standalone_to_stream_rollback(
         && service_name(next).is_ok()
         && !agistack_runtime::session_module(before)
         && !agistack_runtime::session_module(next)
-        && same_ui_contract(&before.ui, &next.ui)
-        && before.routes == next.routes
+        && compatible_ui_upgrade(&next.ui, &before.ui, &["ui:view"])
+        && additive_routes(&next.routes, &before.routes)
+        && additive_events(&next.events, &before.events)
         && all_new_required_approved(before, next, approved)
+}
+
+pub(super) fn is_shrinking_surface(before: &PluginManifestV2, next: &PluginManifestV2) -> bool {
+    !same_ui_contract(&before.ui, &next.ui)
+        || before.routes != next.routes
+        || before.events != next.events
+}
+
+fn is_valid_shrinking_rollback(
+    before: &PluginManifestV2,
+    next: &PluginManifestV2,
+    approved: &[&str],
+) -> bool {
+    before.runtime.kind == next.runtime.kind
+        && (compatible_ui_upgrade(&next.ui, &before.ui, &["ui:view"])
+            || settings_transition(before, next, approved, true))
+        && additive_routes(&next.routes, &before.routes)
+        && additive_events(&next.events, &before.events)
+        && all_added_permissions_approved(before, next, approved)
 }
 
 pub(super) fn classify_replacement(
@@ -121,22 +192,49 @@ pub(super) fn classify_replacement(
         };
     }
     if stream_service(before) && stream_service(next) {
-        let ok = service_name(before).ok() == service_name(next).ok()
-            && (same_ui_contract(&before.ui, &next.ui)
-                || settings_transition(before, next, approved, restoring));
-        return if ok {
+        if service_name(before).ok() != service_name(next).ok() {
+            return Err(CONTRACT_CHANGED);
+        }
+        if same_ui_contract(&before.ui, &next.ui)
+            && before.routes == next.routes
+            && before.events == next.events
+        {
+            return Ok(ReplacementMode::Normal);
+        }
+        if restoring && is_valid_shrinking_rollback(before, next, approved) {
+            return Ok(ReplacementMode::ShrinkingRollback);
+        }
+        let forward_ok = (compatible_ui_upgrade(&before.ui, &next.ui, approved)
+            || settings_transition(before, next, approved, restoring))
+            && additive_routes(&before.routes, &next.routes)
+            && additive_events(&before.events, &next.events)
+            && all_added_permissions_approved(before, next, approved);
+        return if forward_ok {
             Ok(ReplacementMode::Normal)
+        } else {
+            Err(CONTRACT_CHANGED)
+        };
+    }
+    if restoring && is_shrinking_surface(before, next) {
+        return if is_valid_shrinking_rollback(before, next, approved) {
+            Ok(ReplacementMode::ShrinkingRollback)
         } else {
             Err(CONTRACT_CHANGED)
         };
     }
     if before.runtime.kind == PluginRuntimeKind::WasmModule
         && !agistack_runtime::session_module(before)
-        && (!same_ui_contract(&before.ui, &next.ui)
-            || before.routes != next.routes
-            || before.runtime.kind != next.runtime.kind)
     {
-        return Err(CONTRACT_CHANGED);
+        let forward_ok = before.runtime.kind == next.runtime.kind
+            && compatible_ui_upgrade(&before.ui, &next.ui, approved)
+            && additive_routes(&before.routes, &next.routes)
+            && additive_events(&before.events, &next.events)
+            && all_added_permissions_approved(before, next, approved);
+        return if forward_ok {
+            Ok(ReplacementMode::Normal)
+        } else {
+            Err(CONTRACT_CHANGED)
+        };
     }
     Ok(ReplacementMode::Normal)
 }

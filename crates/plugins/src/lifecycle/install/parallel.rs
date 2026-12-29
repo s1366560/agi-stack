@@ -6,7 +6,7 @@ use agistack_runtime::scoped_api::service::stream_service;
 use agistack_runtime::{permission_matches, PluginManifestV2};
 
 #[path = "parallel_checks.rs"]
-mod parallel_checks;
+pub(crate) mod parallel_checks;
 #[cfg(test)]
 use parallel_checks::settings_transition;
 use parallel_checks::{
@@ -320,6 +320,35 @@ impl PluginManager {
                             return Err(BUSY.into());
                         }
                     }
+                    ReplacementMode::ShrinkingRollback => {
+                        let current_sha = current.map(|r| r.sha256.as_str());
+                        let ui_busy = current_sha.is_some_and(|sha| self.has_ui_references(id, sha));
+                        let exec_busy = self.kernel.has_retired_executions(id);
+                        let session_busy = match current_sha
+                            .filter(|_| agistack_runtime::session_module(&manifest))
+                        {
+                            Some(sha) => self
+                                .kernel
+                                .session_artifacts()
+                                .map_err(|e| e.to_string())?
+                                .in_use(id, sha)
+                                .await
+                                .map_err(|e| e.to_string())?,
+                            None => false,
+                        };
+                        let policy_busy = match current_sha {
+                            Some(sha) => self
+                                .kernel
+                                .policy_in_use(&manifest, sha)
+                                .await
+                                .map_err(|e| e.to_string())?,
+                            None => false,
+                        };
+                        if ui_busy || exec_busy || session_busy || policy_busy {
+                            self.collect_unselected(id, Some(&sha256));
+                            return Err(BUSY.into());
+                        }
+                    }
                 }
             }
         }
@@ -600,6 +629,58 @@ mod tests {
                 true
             ),
             Ok(ReplacementMode::StandaloneToStreamRollback)
+        );
+    }
+
+    #[test]
+    fn additive_upgrade_and_shrinking_rollback_enforce_approval_and_restoring() {
+        let mut v1 = PluginManifestV2::new(
+            "demo.notes",
+            "Notes",
+            "1.0.0",
+            agistack_runtime::PluginRuntimeKind::WasmModule,
+        );
+        v1.runtime.parallel = true;
+        v1.routes = serde_json::from_value(json!([{"method":"GET","path":"/notes"}])).unwrap();
+        v1.permissions.required = vec!["route:register:/notes".into()];
+
+        let mut v2 = v1.clone();
+        v2.version = "1.1.0".into();
+        v2.routes
+            .push(serde_json::from_value(json!({"method":"POST","path":"/notes/export"})).unwrap());
+        v2.events
+            .publishes
+            .push(serde_json::from_value(json!({"topic":"notes.exported"})).unwrap());
+        v2.permissions
+            .required
+            .push("route:register:/notes/export".into());
+        v2.permissions
+            .required
+            .push("event:publish:notes.exported".into());
+
+        // Forward additive upgrade fails without approval of new route/event grants.
+        assert!(classify_replacement(&v1, &v2, &[], false).is_err());
+        assert!(classify_replacement(&v1, &v2, &["route:register:/notes/export"], false).is_err());
+        // Passes once all new grants are explicitly approved.
+        assert_eq!(
+            classify_replacement(
+                &v1,
+                &v2,
+                &[
+                    "route:register:/notes/export",
+                    "event:publish:notes.exported"
+                ],
+                false
+            ),
+            Ok(ReplacementMode::Normal)
+        );
+
+        // Non-rollback downgrade shrinking routes/events is rejected.
+        assert!(classify_replacement(&v2, &v1, &[], false).is_err());
+        // Rollback to retained V1 classifies as ShrinkingRollback (triggering strict drain guard).
+        assert_eq!(
+            classify_replacement(&v2, &v1, &[], true),
+            Ok(ReplacementMode::ShrinkingRollback)
         );
     }
     #[test]

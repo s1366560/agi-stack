@@ -4,7 +4,7 @@
 mod approval;
 mod intent;
 mod missing;
-mod parallel;
+pub(super) mod parallel;
 mod session_approval;
 mod skipped;
 mod updates;
