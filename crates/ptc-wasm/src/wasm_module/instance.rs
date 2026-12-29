@@ -1,15 +1,20 @@
 //! ABI v1. Nothing from the QuickJS WASI linker is available to these guests.
+use super::host_ops::dispatch_host_op;
+pub(super) use super::host_ops::process_call;
 use super::*;
-use crate::process::{Callbacks, HostCall, MAX_GUEST_FRAME_BYTES as FRAME, MAX_HOST_CALLS};
+use crate::process::{Callbacks, MAX_GUEST_FRAME_BYTES as FRAME, MAX_HOST_CALLS};
 use crate::ptc::EPOCH_TICK_MS;
-use serde::Deserialize;
+use agistack_runtime::journal::JournalCaller;
 use std::sync::OnceLock;
-use wasmtime::{Caller, Linker, Memory, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
+use std::time::Instant;
+use wasmtime::{
+    AsContextMut, Caller, Linker, Memory, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,
+};
 
 pub(super) const HOST_REQUEST: usize = MIB / 4;
 
 enum ImportTarget {
-    Local(Box<(ScopedHostApi, PrincipalContext)>),
+    Local(Box<(ScopedHostApi, PrincipalContext, JournalCaller)>),
     Process(Callbacks),
 }
 
@@ -17,12 +22,24 @@ struct State {
     limits: StoreLimits,
     caller: Option<ImportTarget>,
     calls_left: u32,
+    host_calls_made: u32,
+    guest_budget: Duration,
+    slice_started: Instant,
+}
+
+fn deadline_ticks(budget: Duration) -> u64 {
+    (budget.as_millis() as u64).max(1).div_ceil(EPOCH_TICK_MS)
 }
 
 fn reset(store: &mut Store<State>, limits: WasmModuleLimits) -> Result<()> {
     store.set_fuel(limits.max_fuel)?;
-    store.set_epoch_deadline(limits.max_wall_ms.div_ceil(EPOCH_TICK_MS));
-    store.data_mut().calls_left = MAX_HOST_CALLS;
+    let budget = limits.wall();
+    store.set_epoch_deadline(deadline_ticks(budget));
+    let data = store.data_mut();
+    data.calls_left = MAX_HOST_CALLS;
+    data.host_calls_made = 0;
+    data.guest_budget = budget;
+    data.slice_started = Instant::now();
     Ok(())
 }
 
@@ -59,255 +76,19 @@ pub(super) fn slice(memory: &[u8], ptr: u32, len: u32, limit: usize) -> Result<&
         .ok_or_else(|| Error::msg("guest buffer out of bounds"))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EventReq {
-    topic: String,
-    payload: Value,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EventTargetReq {
-    target_plugin_id: String,
-    topic: String,
-    payload: Value,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EventCapabilityReq {
-    capability: String,
-    topic: String,
-    payload: Value,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KeyReq {
-    key: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SetReq {
-    key: String,
-    value: Value,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PrefixReq {
-    prefix: String,
-}
-
-fn validate_topic(topic: &str) -> Result<()> {
-    if topic.is_empty() || topic.len() > 512 {
-        return Err(Error::msg("invalid guest topic"));
+pub(super) fn truncate_utf8(mut msg: String, limit: usize) -> String {
+    if msg.len() > limit {
+        let mut end = limit;
+        while end > 0 && !msg.is_char_boundary(end) {
+            end -= 1;
+        }
+        msg.truncate(end);
     }
-    Ok(())
+    msg
 }
 
-fn event_request(raw: &[u8]) -> Result<EventReq> {
-    let req: EventReq =
-        serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
-    validate_topic(&req.topic)?;
-    Ok(req)
-}
-
-fn target_request(raw: &[u8]) -> Result<EventTargetReq> {
-    let req: EventTargetReq =
-        serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
-    validate_topic(&req.topic)?;
-    if req.target_plugin_id.is_empty() || req.target_plugin_id.len() > 128 {
-        return Err(Error::msg("invalid guest target plugin"));
-    }
-    Ok(req)
-}
-
-fn capability_request(raw: &[u8]) -> Result<EventCapabilityReq> {
-    let req: EventCapabilityReq =
-        serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
-    validate_topic(&req.topic)?;
-    if req.capability.is_empty() || req.capability.len() > 512 {
-        return Err(Error::msg("invalid guest capability"));
-    }
-    Ok(req)
-}
-
-pub(super) fn process_call(op: &[u8], raw: &[u8]) -> Result<HostCall> {
-    Ok(match op {
-        b"events_request" => {
-            let EventReq { topic, payload } = event_request(raw)?;
-            HostCall::EventsRequest { topic, payload }
-        }
-        b"events_request_bound" => {
-            let req = target_request(raw)?;
-            HostCall::EventsRequestBound {
-                target_plugin_id: req.target_plugin_id,
-                topic: req.topic,
-                payload: req.payload,
-            }
-        }
-        b"events_request_capability_bound" => {
-            let req = capability_request(raw)?;
-            HostCall::EventsRequestCapabilityBound {
-                capability: req.capability,
-                topic: req.topic,
-                payload: req.payload,
-            }
-        }
-        _ => return Err(Error::msg("unsupported process import")),
-    })
-}
-
-fn validate_key(key: &str) -> Result<()> {
-    if key.is_empty() || key.len() > 512 {
-        return Err(Error::msg("invalid guest storage key"));
-    }
-    Ok(())
-}
-
-fn map_host_err(code: &str, err: impl std::fmt::Display) -> abi::PluginError {
-    let mut msg = err.to_string();
-    if msg.len() > 512 {
-        msg.truncate(512);
-    }
-    abi::PluginError::new(code, msg)
-}
-
-async fn dispatch_host_op(
-    op: &[u8],
-    raw: &[u8],
-    host: &ScopedHostApi,
-    principal: &PrincipalContext,
-) -> Result<std::result::Result<Value, abi::PluginError>> {
-    match op {
-        b"events_request" => {
-            let req = event_request(raw)?;
-            Ok(host
-                .events_request(principal, req.topic, req.payload)
-                .await
-                .map_err(|e| map_host_err("event_request", e)))
-        }
-        b"events_request_capability_bound" => {
-            let req = capability_request(raw)?;
-            Ok(host
-                .events_request_capability_bound(
-                    principal,
-                    &req.capability,
-                    &req.topic,
-                    req.payload,
-                )
-                .await
-                .map(|v| json!(v))
-                .map_err(|e| map_host_err("event_request_capability_bound", e)))
-        }
-        b"events_request_to" | b"events_request_bound" => {
-            let req = target_request(raw)?;
-            if op == b"events_request_bound" {
-                return Ok(host
-                    .events_request_bound(principal, &req.target_plugin_id, &req.topic, req.payload)
-                    .await
-                    .map(|v| json!(v))
-                    .map_err(|e| map_host_err("event_request_bound", e)));
-            }
-            Ok(host
-                .events_request_to(principal, &req.target_plugin_id, req.topic, req.payload)
-                .await
-                .map_err(|e| map_host_err("event_request_to", e)))
-        }
-        b"events_publish" => {
-            let req = event_request(raw)?;
-            Ok(host
-                .events_publish(principal, req.topic, req.payload)
-                .await
-                .map(|_| Value::Null)
-                .map_err(|e| map_host_err("event_publish", e)))
-        }
-        b"storage_get" => {
-            let req: KeyReq =
-                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
-            validate_key(&req.key)?;
-            Ok(host
-                .storage_get(&principal.tenant_id, &req.key)
-                .await
-                .map(|opt| json!({"found": opt.is_some(), "value": opt}))
-                .map_err(|e| map_host_err("storage_get", e)))
-        }
-        b"storage_append_once" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Append {
-                prefix: String,
-                item: String,
-                value: Value,
-            }
-            let req: Append =
-                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid append request"))?;
-            Ok(host
-                .storage_append_once(&principal.tenant_id, &req.prefix, &req.item, req.value)
-                .await
-                .map_err(|e| map_host_err("storage_append_once", e)))
-        }
-        b"storage_set" => {
-            let req: SetReq =
-                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
-            validate_key(&req.key)?;
-            Ok(host
-                .storage_set(&principal.tenant_id, &req.key, req.value)
-                .await
-                .map(|()| Value::Null)
-                .map_err(|e| map_host_err("storage_set", e)))
-        }
-        b"storage_delete" => {
-            let req: KeyReq =
-                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
-            validate_key(&req.key)?;
-            Ok(host
-                .storage_delete(&principal.tenant_id, &req.key)
-                .await
-                .map(Value::Bool)
-                .map_err(|e| map_host_err("storage_delete", e)))
-        }
-        b"storage_delete_many" => {
-            let keys: Vec<String> =
-                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid storage keys"))?;
-            if keys.len() > 32 {
-                return Err(Error::msg("too many guest storage keys"));
-            }
-            for key in &keys {
-                validate_key(key)?;
-            }
-            for key in keys {
-                if let Err(err) = host.storage_delete(&principal.tenant_id, &key).await {
-                    return Ok(Err(map_host_err("storage_delete", err)));
-                }
-            }
-            Ok(Ok(Value::Null))
-        }
-        b"storage_list" => {
-            let req: PrefixReq =
-                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
-            if req.prefix.len() > 512 {
-                return Err(Error::msg("invalid guest storage prefix"));
-            }
-            Ok(host
-                .storage_list(&principal.tenant_id, &req.prefix)
-                .await
-                .map(|keys| json!(keys))
-                .map_err(|e| map_host_err("storage_list", e)))
-        }
-        b"runtime_profile" => Ok(Ok(Value::String(host.runtime_profile().to_owned()))),
-        b"clock_now_ms" => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as i64;
-            Ok(Ok(json!(now)))
-        }
-        _ => Err(Error::msg("unsupported guest operation")),
-    }
+pub(super) fn map_host_err(code: &str, err: impl std::fmt::Display) -> abi::PluginError {
+    abi::PluginError::new(code, truncate_utf8(err.to_string(), 512))
 }
 
 async fn host_call(
@@ -321,11 +102,22 @@ async fn host_call(
         .caller
         .take()
         .ok_or_else(|| Error::msg("missing wasm guest caller"))?;
-    caller.data_mut().calls_left = caller
-        .data()
-        .calls_left
-        .checked_sub(1)
-        .ok_or_else(|| Error::msg("guest host-call budget exhausted"))?;
+    let remaining = {
+        let data = caller.data_mut();
+        data.calls_left = data
+            .calls_left
+            .checked_sub(1)
+            .ok_or_else(|| Error::msg("guest host-call budget exhausted"))?;
+        data.host_calls_made = data.host_calls_made.saturating_add(1);
+        let remaining = data
+            .guest_budget
+            .saturating_sub(data.slice_started.elapsed());
+        if remaining.is_zero() {
+            return Err(Error::msg("wasm guest wall budget exhausted"));
+        }
+        data.guest_budget = remaining;
+        remaining
+    };
     let memory = caller
         .get_export("memory")
         .and_then(|e| e.into_memory())
@@ -337,9 +129,13 @@ async fn host_call(
             slice(data, ptr, len, HOST_REQUEST)?.to_vec(),
         )
     };
+    // Pause guest epoch interruption while suspended inside an async Host RPC
+    // (such as LLM distillation or nested tool approval) so Host wait time is
+    // not charged against the 5s-30s Wasm execution wall budget.
+    caller.as_context_mut().set_epoch_deadline(u64::MAX / 2);
     let reply = match &mut target {
         ImportTarget::Local(binding) => {
-            dispatch_host_op(&op_bytes, &raw_bytes, &binding.0, &binding.1).await?
+            dispatch_host_op(&op_bytes, &raw_bytes, &binding.0, &binding.1, &binding.2).await?
         }
         ImportTarget::Process(callbacks) => {
             callbacks
@@ -347,6 +143,10 @@ async fn host_call(
                 .await?
         }
     };
+    caller
+        .as_context_mut()
+        .set_epoch_deadline(deadline_ticks(remaining));
+    caller.data_mut().slice_started = Instant::now();
     let bytes = encode(&reply)?;
     let size = bytes.len() as u32;
     let alloc = caller
@@ -446,6 +246,9 @@ impl Guest {
                     .build(),
                 caller: None,
                 calls_left: 0,
+                host_calls_made: 0,
+                guest_budget: code.limits.wall(),
+                slice_started: Instant::now(),
             },
         );
         store.limiter(|state| &mut state.limits);
@@ -578,6 +381,7 @@ impl Guest {
         &mut self,
         host: &ScopedHostApi,
         principal: PrincipalContext,
+        journal_caller: JournalCaller,
         kind: u32,
         request: &T,
     ) -> Result<R> {
@@ -589,7 +393,7 @@ impl Guest {
         // guest receives a host import, even if it exports a normal event ABI.
         let caller = (kind != 5
             && !agistack_runtime::scoped_api::service::stream_service(host.manifest()))
-        .then(|| ImportTarget::Local(Box::new((host.clone(), principal))));
+        .then(|| ImportTarget::Local(Box::new((host.clone(), principal, journal_caller))));
         self.invoke_with(caller, kind, request).await
     }
 
@@ -617,14 +421,15 @@ impl Guest {
             .call_async(&mut self.store, (kind, ptr, len))
             .await;
         self.store.data_mut().caller = None;
+        let host_calls_made = self.store.data().host_calls_made;
         self.read::<std::result::Result<R, abi::PluginError>>(result?, Some((ptr, len)))
             .await?
             .map_err(|err| {
-                if err.code == "conflict" {
-                    Error::new(super::GuestConflict)
-                } else {
-                    Error::msg("guest invocation failed")
-                }
+                Error::new(super::GuestCallError {
+                    code: err.code,
+                    message: truncate_utf8(err.message, 512),
+                    host_calls_made,
+                })
             })
     }
 

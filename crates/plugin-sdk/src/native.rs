@@ -25,6 +25,7 @@ use serde_json::Value;
 pub struct GuestHostApi {
     scoped: ScopedHostApi,
     principal: Option<PrincipalContext>,
+    journal_caller: Option<agistack_runtime::journal::JournalCaller>,
 }
 
 impl GuestHostApi {
@@ -165,6 +166,67 @@ impl GuestHostApi {
             .unwrap_or_default()
             .as_millis() as i64)
     }
+
+    pub async fn check_principal_permission(&self, permission: &str) -> Result<bool, PluginError> {
+        let principal = self.require_principal()?;
+        Ok(self
+            .scoped
+            .check_principal_permission(principal, permission)
+            .is_ok())
+    }
+
+    fn require_journal_caller(&self) -> Result<&agistack_runtime::journal::JournalCaller, PluginError> {
+        self.journal_caller.as_ref().ok_or_else(|| {
+            PluginError::new("permission_denied", "journal authority unavailable")
+        })
+    }
+
+    pub async fn journal_load(
+        &self,
+        permission: &str,
+    ) -> Result<Option<agistack_plugin_abi::AbiJournalLoad>, PluginError> {
+        let caller = self.require_journal_caller()?;
+        let (journal, tenant, user) = self
+            .scoped
+            .bind_journal_caller(permission, caller)
+            .map_err(|e| PluginError::new("permission_denied", e.to_string()))?;
+        journal
+            .load_guest(&tenant, &user)
+            .await
+            .map_err(|e| PluginError::new("journal_load", e.to_string()))
+    }
+
+    pub async fn journal_page(
+        &self,
+        permission: &str,
+        query: agistack_plugin_abi::AbiJournalPageQuery,
+    ) -> Result<Vec<agistack_plugin_abi::AbiJournalEntry>, PluginError> {
+        let caller = self.require_journal_caller()?;
+        let (journal, tenant, user) = self
+            .scoped
+            .bind_journal_caller(permission, caller)
+            .map_err(|e| PluginError::new("permission_denied", e.to_string()))?;
+        journal
+            .page_guest(&tenant, &user, query)
+            .await
+            .map_err(|e| PluginError::new("journal_page", e.to_string()))
+    }
+
+    pub async fn journal_compare_and_append(
+        &self,
+        permission: &str,
+        batch: agistack_plugin_abi::AbiJournalAppendBatch,
+    ) -> Result<agistack_plugin_abi::AbiJournalAppendResult, PluginError> {
+        let caller = self.require_journal_caller()?;
+        let (journal, tenant, user) = self
+            .scoped
+            .bind_journal_caller(permission, caller)
+            .map_err(|e| PluginError::new("permission_denied", e.to_string()))?;
+        journal
+            .compare_and_append_guest(&tenant, &user, batch)
+            .await
+            .map_err(|e| PluginError::new("journal_compare_and_append", e.to_string()))
+    }
 }
 
 #[doc(hidden)]
@@ -188,6 +250,7 @@ impl<P: AgiStackPlugin + Send + Sync> ZeroPrivilegePlugin for NativePlugin<P> {
             .activate(&GuestHostApi {
                 scoped: host.clone(),
                 principal: None,
+                journal_caller: None,
             })
             .await
             .map_err(|err| RuntimeError::Other(err.to_string()))?;
@@ -215,9 +278,11 @@ impl<P: AgiStackPlugin + Send + Sync> ZeroPrivilegePlugin for NativePlugin<P> {
                     let scoped = scoped.clone();
                     async move {
                         let request = (&req).into();
+                        let journal_caller = Some(scoped.journal_caller_from_route(&req.principal));
                         let api = GuestHostApi {
                             scoped,
                             principal: Some(req.principal),
+                            journal_caller,
                         };
                         match handler.handle_route(request, &api).await {
                             Ok(response) => response.into(),
@@ -273,6 +338,7 @@ impl<P: AgiStackPlugin + Send + Sync> GuestCallbacks for NativeMount<P> {
         let api = GuestHostApi {
             scoped: self.scoped.clone(),
             principal: Some(principal),
+            journal_caller: None,
         };
         let pid = self.scoped.plugin_id().to_owned();
         self.plugin
@@ -284,10 +350,12 @@ impl<P: AgiStackPlugin + Send + Sync> GuestCallbacks for NativeMount<P> {
     async fn event(&self, _: GuestEventKind, env: EventEnvelope) -> RuntimeResult<Value> {
         let topic = env.topic.clone();
         let pid = self.scoped.plugin_id().to_owned();
+        let journal_caller = Some(self.scoped.journal_caller_from_event(&env));
         let principal = agistack_runtime::scoped_api::guest::guest_principal(&self.scoped, &env);
         let api = GuestHostApi {
             scoped: self.scoped.clone(),
             principal: Some(principal),
+            journal_caller,
         };
         self.plugin
             .handle_event(env.into(), &api)

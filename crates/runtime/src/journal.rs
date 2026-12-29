@@ -6,9 +6,11 @@ use crate::{
 use async_trait::async_trait;
 use std::sync::{Arc, RwLock};
 
+mod guest_abi;
 mod publication;
 #[cfg(test)]
 mod service_tests;
+pub use guest_abi::JournalCaller;
 pub use publication::JournalPublication;
 
 pub const JOURNAL_CAPABILITY: &str = "storage:journal:self";

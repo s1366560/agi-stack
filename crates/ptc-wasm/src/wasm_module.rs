@@ -1,8 +1,11 @@
 //! Compiled wasm32 guest adapter. The host supplies a trusted manifest and
 //! caller. Guest bytes can neither select a grant set nor invent a caller.
+mod host_ops;
 mod instance;
 mod portable;
 mod session;
+#[cfg(test)]
+mod abi_v1_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 mod worker;
@@ -13,6 +16,7 @@ use std::{sync::Arc, time::Duration};
 
 use agistack_plugin_abi as abi;
 use agistack_plugin_host_protocol::{MAX_IN_FLIGHT as MAX_CONCURRENT_GUEST_CALLS, MAX_WASM_BYTES};
+use agistack_runtime::journal::JournalCaller;
 use agistack_runtime::scoped_api::guest::{bind_guest, GuestCallbacks, GuestEventKind};
 use agistack_runtime::{
     route_handler, EffectState, PluginHttpResponse, PluginManifestV2, PrincipalContext,
@@ -28,15 +32,49 @@ use wasmtime::{Error, ExternType, Module, Result};
 use crate::ptc::shared_engine;
 use instance::Guest;
 
-// Propagate a fixed protocol error without exposing arbitrary guest messages.
+// Upper bound covering total async Host RPC waits (e.g. LLM distillation or
+// nested tool approval) while active Wasm execution slices remain strictly
+// bounded by `WasmModuleLimits::max_wall_ms` (<= 30s).
+pub(super) const OUTER_INVOCATION_WALL: Duration = Duration::from_secs(300);
+
 #[derive(Debug)]
-struct GuestConflict;
-impl std::fmt::Display for GuestConflict {
+pub(super) struct GuestCallError {
+    pub(super) code: String,
+    pub(super) message: String,
+    pub(super) host_calls_made: u32,
+}
+
+impl std::fmt::Display for GuestCallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("guest operation conflict")
+        write!(f, "guest error ({})", self.code)
     }
 }
-impl std::error::Error for GuestConflict {}
+
+impl std::error::Error for GuestCallError {}
+
+pub(super) fn map_guest_event_error(
+    host: &ScopedHostApi,
+    env: &agistack_runtime::EventEnvelope,
+    err: &Error,
+) -> RuntimeError {
+    if let Some(g) = err.downcast_ref::<GuestCallError>() {
+        return match g.code.as_str() {
+            "conflict" => {
+                RuntimeError::Other("conflict: operation identifier reused with different arguments".into())
+            }
+            "permission_denied" => RuntimeError::PermissionDenied {
+                plugin: host.plugin_id().to_owned(),
+                capability: env.topic.clone(),
+                reason: g.message.clone(),
+            },
+            "tool_rejected" if g.host_calls_made == 0 => {
+                host.reject_zero_effect_guest_tool(env, g.message.clone())
+            }
+            _ => RuntimeError::Other("wasm guest event failed".into()),
+        };
+    }
+    RuntimeError::Other("wasm guest event failed".into())
+}
 
 const MIB: usize = 1024 * 1024;
 const MAX_MEMORY: usize = 256 * MIB;
@@ -49,6 +87,9 @@ pub struct WasmModuleLimits {
     pub max_memory_bytes: usize,
     pub max_fuel: u64,
     pub max_wall_ms: u64,
+    /// Optional total invocation wall ceiling including async Host RPC waits
+    /// (paused from Wasm CPU/epoch accounting). `None` matches `max_wall_ms`.
+    pub max_rpc_wait_ms: Option<u64>,
 }
 
 impl Default for WasmModuleLimits {
@@ -57,6 +98,7 @@ impl Default for WasmModuleLimits {
             max_memory_bytes: 16 * MIB,
             max_fuel: 100_000_000,
             max_wall_ms: 5_000,
+            max_rpc_wait_ms: None,
         }
     }
 }
@@ -64,6 +106,10 @@ impl Default for WasmModuleLimits {
 impl WasmModuleLimits {
     fn wall(self) -> Duration {
         Duration::from_millis(self.max_wall_ms)
+    }
+
+    pub(super) fn outer_wall(self) -> Duration {
+        Duration::from_millis(self.max_rpc_wait_ms.unwrap_or(self.max_wall_ms))
     }
 }
 
@@ -104,10 +150,22 @@ impl WasmModuleHost {
         // explicitly request up to the host ceiling (256 MiB / 500M fuel / 30s).
         let spec = &expected.runtime.limits;
         let defaults = WasmModuleLimits::default();
+        let max_wall_ms = spec.max_wall_ms.unwrap_or(defaults.max_wall_ms);
+        let uses_long_rpc = max_wall_ms >= 20_000
+            || expected.permissions.required.iter().any(|cap| {
+                matches!(
+                    cap.as_str(),
+                    "event:request:agent.session.distill"
+                        | "event:request:host.ptc.eval"
+                        | "event:request:host.memory"
+                        | "event:request:host.graph"
+                ) || cap.starts_with("event:request:llm.")
+            });
         WasmModuleLimits {
             max_memory_bytes: spec.max_memory_bytes.unwrap_or(defaults.max_memory_bytes),
             max_fuel: spec.max_fuel.unwrap_or(defaults.max_fuel),
-            max_wall_ms: spec.max_wall_ms.unwrap_or(defaults.max_wall_ms),
+            max_wall_ms,
+            max_rpc_wait_ms: uses_long_rpc.then_some(OUTER_INVOCATION_WALL.as_millis() as u64),
         }
     }
 
@@ -145,6 +203,12 @@ impl WasmModuleHost {
         }
         if let Some(bytes) = spec.max_memory_bytes {
             limits.max_memory_bytes = limits.max_memory_bytes.min(bytes);
+        }
+        let max_outer_ms = OUTER_INVOCATION_WALL.as_millis() as u64;
+        if let Some(rpc_ms) = limits.max_rpc_wait_ms {
+            if !(limits.max_wall_ms..=max_outer_ms).contains(&rpc_ms) {
+                return Err(Error::msg("invalid wasm module rpc wait budget"));
+            }
         }
         if !(MIB..=MAX_MEMORY).contains(&limits.max_memory_bytes)
             || !(1..=30_000).contains(&limits.max_wall_ms)
@@ -241,20 +305,23 @@ impl Mount {
     async fn invoke<T: Serialize + Sync, R: DeserializeOwned>(
         &self,
         principal: PrincipalContext,
+        journal_caller: JournalCaller,
         kind: u32,
         request: &T,
     ) -> Result<R> {
-        self.invoke_with_slot(principal, kind, request, false).await
+        self.invoke_with_slot(principal, journal_caller, kind, request, false)
+            .await
     }
 
     async fn invoke_with_slot<T: Serialize + Sync, R: DeserializeOwned>(
         &self,
         principal: PrincipalContext,
+        journal_caller: JournalCaller,
         kind: u32,
         request: &T,
         allow_isolation: bool,
     ) -> Result<R> {
-        tokio::time::timeout(self.code.limits.wall(), async {
+        tokio::time::timeout(self.code.limits.outer_wall(), async {
             let permit = if allow_isolation {
                 self.invoke_slots.try_acquire().ok()
             } else {
@@ -277,7 +344,9 @@ impl Mount {
                     .try_acquire()
                     .map_err(|_| Error::msg("session guest busy"))?;
                 let mut guest = self.code.start(settings).await?;
-                let result = guest.invoke(&self.host, principal, kind, request).await;
+                let result = guest
+                    .invoke(&self.host, principal, journal_caller, kind, request)
+                    .await;
                 guest.dispose().await;
                 return result;
             };
@@ -304,7 +373,9 @@ impl Mount {
                 Some(guest) => guest,
                 None => self.code.start(settings).await?,
             };
-            let value = guest.invoke(&self.host, principal, kind, request).await?;
+            let value = guest
+                .invoke(&self.host, principal, journal_caller, kind, request)
+                .await?;
             let overflow = if self.host.effects().state() == EffectState::Active {
                 let mut pool = self.pool.lock().await;
                 if pool.len() < MAX_POOLED_GUESTS {
@@ -410,11 +481,24 @@ impl ZeroPrivilegePlugin for WasmModuleHost {
                         if instance.code.artifact.is_some() {
                             return instance.session_route(req.principal, &request).await;
                         }
+                        let journal_caller = instance.host.journal_caller_from_route(&req.principal);
                         match instance
-                            .invoke::<_, abi::PluginHttpResponse>(req.principal, 2, &request)
+                            .invoke::<_, abi::PluginHttpResponse>(
+                                req.principal,
+                                journal_caller,
+                                2,
+                                &request,
+                            )
                             .await
                         {
                             Ok(response) => response.into(),
+                            Err(err)
+                                if err
+                                    .downcast_ref::<GuestCallError>()
+                                    .is_some_and(|g| g.code == "permission_denied") =>
+                            {
+                                PluginHttpResponse::error(403, "forbidden")
+                            }
                             Err(_) => PluginHttpResponse::error(503, "wasm guest unavailable"),
                         }
                     }
@@ -460,7 +544,9 @@ impl agistack_runtime::scoped_api::service::GuestServiceGate for Mount {
         let request = abi::EventEnvelope::from(event);
         let invoke = async {
             let mut guest = code.start(code.guest_config(&self.host)).await?;
-            let output: Value = guest.invoke(&self.host, principal, 3, &request).await?;
+            let output: Value = guest
+                .invoke(&self.host, principal, JournalCaller::none(), 3, &request)
+                .await?;
             guest.dispose().await;
             Result::<Value>::Ok(output)
         };
@@ -476,13 +562,18 @@ impl agistack_runtime::scoped_api::service::GuestServiceGate for Mount {
         input: Value,
     ) -> RuntimeResult<Value> {
         let event = agistack_runtime::EventEnvelope::new(op, "host", &principal, input);
-        self.invoke(principal, 3, &abi::EventEnvelope::from(event))
-            .await
-            .map_err(|_| RuntimeError::Other("stream policy invocation failed".into()))
+        self.invoke(
+            principal,
+            JournalCaller::none(),
+            3,
+            &abi::EventEnvelope::from(event),
+        )
+        .await
+        .map_err(|_| RuntimeError::Other("stream policy invocation failed".into()))
     }
 
     async fn select(&self, principal: PrincipalContext, op: &str) -> RuntimeResult<String> {
-        self.invoke(principal, 5, &op)
+        self.invoke(principal, JournalCaller::none(), 5, &op)
             .await
             .map_err(|_| RuntimeError::Other("guest operation unavailable".into()))
     }
@@ -497,9 +588,20 @@ impl GuestCallbacks for Mount {
         principal: PrincipalContext,
     ) -> RuntimeResult<Value> {
         let input = json!({"tool": name, "args": args, "ctx": abi::CallContext::from(&principal)});
-        self.invoke(principal, 1, &input)
+        self.invoke(principal, JournalCaller::none(), 1, &input)
             .await
-            .map_err(|_| RuntimeError::Other("wasm guest tool failed".into()))
+            .map_err(|err| {
+                if let Some(g) = err.downcast_ref::<GuestCallError>() {
+                    if g.code == "permission_denied" {
+                        return RuntimeError::PermissionDenied {
+                            plugin: self.host.plugin_id().to_owned(),
+                            capability: name.to_owned(),
+                            reason: g.message.clone(),
+                        };
+                    }
+                }
+                RuntimeError::Other("wasm guest tool failed".into())
+            })
     }
 
     async fn event(
@@ -508,8 +610,13 @@ impl GuestCallbacks for Mount {
         env: agistack_runtime::EventEnvelope,
     ) -> RuntimeResult<Value> {
         let mut principal = agistack_runtime::scoped_api::guest::guest_principal(&self.host, &env);
+        let session_tool = !env.caller_superadmin && env.caller_auth_method == "session_tool";
+        if session_tool && principal.auth_method != "session_delegate" {
+            principal.auth_method = "session_tool".into();
+        }
+        let journal_caller = self.host.journal_caller_from_event(&env);
+        let abi_env = abi::EventEnvelope::from(env.clone());
         if self.code.artifact.is_some() {
-            let session_tool = !env.caller_superadmin && env.caller_auth_method == "session_tool";
             let sid = env.payload["session_id"].as_str().or_else(|| {
                 if session_tool {
                     env.user_id.strip_prefix("session:")
@@ -518,21 +625,17 @@ impl GuestCallbacks for Mount {
                 }
             });
             if let Some(sid) = sid.map(str::to_owned) {
-                if session_tool {
-                    if env.user_id != format!("session:{sid}") {
-                        return Err(RuntimeError::Other("session tool mismatch".into()));
-                    }
-                    principal.auth_method = "session_tool".into();
+                if session_tool && env.user_id != format!("session:{sid}") {
+                    return Err(RuntimeError::Other("session tool mismatch".into()));
                 }
                 return self
-                    .session_call(principal, &sid, 3, &abi::EventEnvelope::from(env))
+                    .session_call(principal, journal_caller, &sid, 3, &abi_env, Some(&env))
                     .await;
             }
         }
         let allow_isolation = self.code.manifest.runtime.parallel
             && self.code.artifact.is_none()
-            && !env.caller_superadmin
-            && env.caller_auth_method == "session_tool"
+            && session_tool
             && (env.topic == "tools.catalog" || env.topic.starts_with("tools.invoke."))
             && env.payload["session_id"].as_str().is_some_and(|sid| {
                 !sid.is_empty() && env.user_id.strip_prefix("session:") == Some(sid)
@@ -544,22 +647,8 @@ impl GuestCallbacks for Mount {
                 .intercepts
                 .iter()
                 .any(|i| i.topic == "tools.catalog");
-        self.invoke_with_slot(
-            principal,
-            3,
-            &abi::EventEnvelope::from(env),
-            allow_isolation,
-        )
-        .await
-        .map_err(|e| {
-            RuntimeError::Other(
-                if e.downcast_ref::<GuestConflict>().is_some() {
-                    "conflict: operation identifier reused with different arguments"
-                } else {
-                    "wasm guest event failed"
-                }
-                .into(),
-            )
-        })
+        self.invoke_with_slot(principal, journal_caller, 3, &abi_env, allow_isolation)
+            .await
+            .map_err(|e| map_guest_event_error(&self.host, &env, &e))
     }
 }

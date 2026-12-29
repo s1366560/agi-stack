@@ -49,6 +49,16 @@ impl EventEnvelope {
             reason: reason.into(),
         })
     }
+
+    pub(crate) fn reject_tool_proven_zero_effect(&self, reason: impl Into<String>) -> RuntimeError {
+        let Some(request) = self.tool_request.as_ref() else {
+            return RuntimeError::Other(reason.into());
+        };
+        RuntimeError::ToolRejected(ToolRejection {
+            identity: request.identity.clone(),
+            reason: reason.into(),
+        })
+    }
 }
 
 fn resolve_topic<'a, T>(handlers: &'a BTreeMap<String, T>, topic: &str) -> Option<&'a T> {

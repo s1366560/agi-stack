@@ -253,9 +253,13 @@ export function extractManifestContractSummary(manifest) {
   if (typeof runtimeKind === 'string' && runtimeKind.trim() && !BASELINE_020_RUNTIME_KINDS.has(runtimeKind.trim())) {
     implicitCapabilitiesSet.add(`runtime_kind:${runtimeKind.trim()}`);
   }
+  const serviceNames = extractRequestedHostServices(manifest);
+  const requiredPerms = Array.isArray(manifest?.permissions?.required) ? manifest.permissions.required : [];
+  if (runtimeKind === 'wasm_module' && serviceNames.length === 0 && requiredPerms.includes('storage:journal:self')) {
+    implicitCapabilitiesSet.add('wasm_abi:journal:v1');
+  }
   const implicitCapabilities = [...implicitCapabilitiesSet].sort(cmpCodepoint);
   const requiredCapabilities = [...new Set([...declaredCapabilities, ...implicitCapabilities])].sort(cmpCodepoint);
-  const serviceNames = extractRequestedHostServices(manifest);
   const contractFingerprint = computeAuthorizationContractFingerprint(manifest);
   const serviceFingerprints = Object.fromEntries(serviceNames.map((svc) => [svc, contractFingerprint]));
   return {

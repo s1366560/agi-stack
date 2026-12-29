@@ -159,6 +159,23 @@ pub fn extract_version_contracts_from_manifest(
     {
         required_capabilities.push("activation:on_tool".to_owned());
     }
+    let is_standalone_wasm = manifest.runtime.kind == PluginRuntimeKind::WasmModule
+        && agistack_runtime::scoped_api::service::service_name(manifest)
+            .ok()
+            .flatten()
+            .is_none();
+    if is_standalone_wasm
+        && manifest
+            .permissions
+            .required
+            .iter()
+            .any(|cap| cap == agistack_runtime::journal::JOURNAL_CAPABILITY)
+        && !required_capabilities
+            .iter()
+            .any(|cap| cap == "wasm_abi:journal:v1")
+    {
+        required_capabilities.push("wasm_abi:journal:v1".to_owned());
+    }
 
     let mut program_targets = BTreeSet::new();
     let mut no_common_program_target = false;
