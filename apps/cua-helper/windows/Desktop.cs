@@ -93,6 +93,21 @@ namespace AgiStack.Cua
 
         public bool Minimized { get { return IsIconic(new IntPtr(Element.Current.NativeWindowHandle)); } }
 
+        public bool Matches(string method, List<AutomationElement> live, Func<List<AutomationElement>> refresh)
+        {
+            Predicate<AutomationElement> same = w => Automation.Compare(w, Element);
+            var matches = live.FindAll(same);
+            // A UIA desktop enumeration can transiently omit a top-level window.
+            // Recheck the process instance and original identity once, before a
+            // read. A changed title or ambiguous identity fails immediately.
+            if (matches.Count == 0 && (method == "getState" || method == "getInputCapabilities"))
+            {
+                Incoming.Pause(50);
+                matches = refresh().FindAll(same);
+            }
+            return matches.Count == 1 && matches[0].Current.Name == Title;
+        }
+
         public object Restore(int pid)
         {
             // WindowPattern.SetWindowVisualState may take focus. The Win32
@@ -148,8 +163,7 @@ namespace AgiStack.Cua
             }
             Window selected;
             if (!Directory.TryGetValue(p.Text("windowId") ?? "", out selected) ||
-                live.Count(w => Automation.Compare(w, selected.Element) &&
-                           w.Current.Name == selected.Title) != 1)
+                !selected.Matches(method, live, CurrentWindows))
             {
                 latest = null;
                 throw new Failure("invalid_window", "refresh windows and select one exact window");
