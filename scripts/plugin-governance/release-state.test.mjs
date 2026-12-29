@@ -44,7 +44,14 @@ test('Stage 4B S5: repository receipts preserve bootstrap history across signed 
     }
   }
   const { officialReleases, curatedReleases } = readPublishedReleasesFromState(REPO_ROOT, statePath);
-  assert.equal(officialReleases.length, 24);
+  // The bootstrap had 24 official packages. First releases add signed receipts
+  // only after publication, even when the workspace already has the manifest.
+  const recordedOfficial = Object.entries(state.packages)
+    .filter(([, pkg]) => pkg.kind === 'official')
+    .map(([id, pkg]) => ({ id, version: pkg.latest_stable_version ?? pkg.latest_prerelease_version }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  assert.ok(recordedOfficial.length >= 24, 'missing official bootstrap receipts');
+  assert.deepEqual(officialReleases, recordedOfficial);
   assert.equal(curatedReleases.length, 4);
   assert.equal(curatedReleases.reduce((sum, c) => sum + c.exportedVersions.length, 0), 7);
   for (const [id, initial] of [['agistack.plugin-tools', '0.2.7'], ['agistack.bot', '0.4.0']]) {
