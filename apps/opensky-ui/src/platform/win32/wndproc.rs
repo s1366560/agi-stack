@@ -16,10 +16,9 @@ use windows_sys::Win32::UI::Input::Ime::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_SHIFT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, PostQuitMessage, SetForegroundWindow, HTCLIENT, HTTRANSPARENT, MA_ACTIVATE,
-    MA_NOACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEWHEEL,
-    WM_NCHITTEST,
+    DefWindowProcW, PostQuitMessage, SetForegroundWindow, HTCLIENT, HTTRANSPARENT, MA_NOACTIVATE,
+    WM_APP, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_NCHITTEST,
 };
 
 use crate::platform::SurfaceEvent;
