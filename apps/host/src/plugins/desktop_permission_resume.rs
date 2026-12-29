@@ -151,6 +151,14 @@ async fn desktop_permission_waits_across_restart_and_deduplicates_resume() {
         assert_eq!(resume("wrong-target").await.0, 409);
         assert_eq!(counts(), (1, 0));
         permission.store(2, Ordering::SeqCst);
+        // Lose the reservation acknowledgement before the action is dispatched.
+        kernel.attach_journal_port(Arc::new(LostAck {
+            inner: sqlite.journal(),
+            before_dispatch: true,
+        }));
+        assert_eq!(resume("click1").await.0, 503);
+        assert_eq!(counts(), (1, 0));
+        kernel.attach_journal_port(Arc::new(sqlite.journal()));
         let (a, b) = tokio::join!(resume("click1"), resume("click2"));
         assert_eq!(counts(), (1, 1), "{a:?} {b:?}");
         assert_eq!(resume("click1").await.1["status"], "completed");

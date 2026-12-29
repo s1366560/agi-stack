@@ -1,5 +1,7 @@
 import { translateLocal } from '../locale';
 import { SessionOptions } from './SessionOptions';
+import { DraftPicker } from './DraftPicker';
+import { MissingAttachment } from './MissingAttachment';
 import { ContextMeter } from './ContextMeter';
 import { usePlusMenuPosition } from './usePlusMenuPosition';
 import { useComposerSize } from './useComposerSize';
@@ -73,7 +75,7 @@ export interface ComposerDockProps {
   stagedAttachments: readonly AttachmentMetaDto[];
   uploading: boolean;
   uploadErr: string | null;
-  onAttachFiles: (files: FileList | null) => Promise<void>;
+  onAttachFiles: (files: FileList | null, replace?: string) => Promise<void>;
   onRemoveAttachment: (id: string) => void;
   snapshot?: SessionSnapshotDto;
   slashCommands: ReadonlyMap<string, (() => void) | undefined>;
@@ -582,19 +584,21 @@ export function ComposerDock({
               </div>
             </React.Suspense>}
           <div className="composer-environment-actions">
+            <DraftPicker disabled={sending || uploading}/>
             <SlotHost name="composer.toolbar" props={{ sessionId: activeSessionId }} />
           </div>
         </div>
         <div className="composer-pill">
+          {localSession && !workspace?.draft && <div role="status" className="hitl-reason">
+            {translateLocal('composer.draftWorkspaceMissing', locale, t)}
+          </div>}
           {unavailablePreset && <div role="alert" className="pill warn">{t('composer.missingPreset')}</div>}
           {editCopy && <div role="status" className="hitl-reason">
             {translateLocal('composer.editingCopy', locale, t)}
             <button type="button" disabled={sending} onClick={editCopy}>{translateLocal('composer.returnToDraft', locale, t)}</button>
           </div>}
-          {fileState?.missing.map((id,i) => <div role="alert" className="hitl-reason" key={id}>
-            {translateLocal('composer.attachmentUnavailable', locale, t)} ({i+1})
-            <button type="button" onClick={()=>onRemoveAttachment(id)}>{translateLocal('composer.remove', locale, t)}</button>
-          </div>)}
+          {fileState?.missing.map((id,i) => <MissingAttachment key={id} id={id} index={i}
+            canAttach={canAttach} attach={onAttachFiles} remove={onRemoveAttachment} />)}
           {uploadErr && <div className="pill err">{uploadErr}</div>}
 
           {reviewing && stagedAttachments.length > 0 &&

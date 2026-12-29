@@ -67,3 +67,27 @@
   align-items: center;
   gap: 8px;
 }
+
+.session-goal {
+  display: grid;
+  gap: 8px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.session-goal ul {
+  padding-inline-start: 1.4em;
+  margin: 0;
+}
+
+.schedule-stop {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.schedule-stop p {
+  flex-basis: 100%;
+  margin: 0;
+  overflow-wrap: anywhere;
+}

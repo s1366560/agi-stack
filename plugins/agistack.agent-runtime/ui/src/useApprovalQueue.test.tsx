@@ -7,7 +7,7 @@ import {useApprovalQueue} from './useApprovalQueue';
 afterEach(cleanup);
 const approvals=['a','b'].map(call_id=>({session_id:'one',tool_name:'bash',kind:'tool_approval',
   call_id,options:[],raw_arguments:'{}',reason:'Confirm',created_at_ms:12}));
-async function setup(state='completed',withAttachment=false,planned=false,checkModel?:()=>Promise<boolean>) {
+async function setup(state='completed',withAttachment=false,planned=false,checkModel?:()=>Promise<boolean>,enqueue=true) {
   let saved:LocalRecovery={draft:'',operations:[]};
   const port:DraftPort={
     load:async()=>saved,
@@ -38,11 +38,31 @@ async function setup(state='completed',withAttachment=false,planned=false,checkM
   const view=render(<View/>);
   const queueButton=await screen.findByRole('button',{name:'Send after approval'});
   await waitFor(()=>expect(queueButton.hasAttribute('disabled')).toBe(false));
-  await act(async()=>fireEvent.click(queueButton));
-  expect(take).toHaveBeenCalledOnce();
+  if (enqueue) {
+    await act(async()=>fireEvent.click(queueButton));
+    expect(take).toHaveBeenCalledOnce();
+  }
   const approve=(i:number)=>queue.decided(approvals[i],'approve_once',{status:'submitted',operationId:'proof-'+i});
-  return {calls,restore,approve,view,View,port,original:queue,deny:()=>queue.decided(approvals[1],'deny',{status:'submitted'})};
+  return {calls,take,restore,approve,view,View,port,original:queue,deny:()=>queue.decided(approvals[1],'deny',{status:'submitted'})};
 }
+it('never submits or takes the current draft simply because an approval succeeded',async()=>{
+  const {calls,take,approve,port}=await setup('completed',true,false,undefined,false);
+  await act(async()=>{approve(0);approve(1);});
+  expect(take).not.toHaveBeenCalled();
+  expect(calls).not.toHaveBeenCalled();
+  expect((await port.load()).draft).toBe('');
+});
+
+it('does not release a queued follow-up for a reused call id with a different creation time',async()=>{
+  const {calls,original,approve}=await setup();
+  await act(async()=>{
+    original.decided({...approvals[0],created_at_ms:99},'approve_once',{status:'submitted',operationId:'later'});
+    approve(1);
+  });
+  expect(calls).not.toHaveBeenCalled();
+  expect(screen.queryByText('Withdraw from queue')).not.toBeNull();
+});
+
 it('requires all matching approvals and submits once as a new message, even for a slash command',async()=>{
   const {calls,approve}=await setup();
   await act(async()=>approve(0));

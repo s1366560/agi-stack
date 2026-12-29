@@ -28,7 +28,10 @@ type Actions = {
   approve: (approved: boolean, version: number, feedback?: string, updated?: number) => Promise<void>;
   onResume: (fn: (id: string) => void) => () => void;
 };
-type Value = Snapshot & Actions & { editFeedback?:(version:number, text:string, updated?:number)=>void; sdk?: PluginUiSdk; modeUnconfirmed?: boolean };
+type Value = Snapshot & Actions & {
+  locateDecision?:()=>void;
+  registerDecision?:(focus:()=>void)=>()=>void;
+ editFeedback?:(version:number, text:string, updated?:number)=>void; sdk?: PluginUiSdk; modeUnconfirmed?: boolean };
 export const PlanContext = createContext<Value | null>(null);
 const session = createSessionContext<Value>();
 const empty: Value = { ...initial, ...inactive };
@@ -44,6 +47,11 @@ export function usePlan() {
 
 export function PlanProvider({ sdk, children }: { sdk: PluginUiSdk; children: ReactNode }) {
   const { sessionId, locale } = usePluginScope(sdk);
+  const [locateDecision,setDecision] = useState<()=>void>();
+  const registerDecision = useMemo(()=> (focus:()=>void)=>{
+    setDecision(()=>focus);
+    return ()=>setDecision(current=>current===focus?undefined:current);
+  },[]);
   const unconfirmed = useMemo(() => new Set<string>(), [sdk]);
   const [state, setState] = useState({ id: sessionId, ...initial });
   const current = state.id === sessionId ? state : initial;
@@ -258,9 +266,9 @@ export function PlanProvider({ sdk, children }: { sdk: PluginUiSdk; children: Re
     });
     return () => { live = false; };
   }, [sdk, sessionId, locale, modeUnconfirmed, actions]);
-  const value = useMemo(() => ({ ...current, ...actions, sdk, modeUnconfirmed, editFeedback,
+  const value = useMemo(() => ({ ...current, ...actions, sdk, modeUnconfirmed, editFeedback, registerDecision, locateDecision,
     previousFeedback:draft.previous, feedback:draft.value, feedbackReady:draft.ready }),
-    [current, actions, sdk, modeUnconfirmed, editFeedback, draft.value, draft.ready, draft.previous?.version, draft.previous?.text]);
+    [current, actions, sdk, modeUnconfirmed, editFeedback, registerDecision, locateDecision, draft.value, draft.ready, draft.previous?.version, draft.previous?.text]);
   return <PlanContext.Provider value={value}>
     <session.Publish value={value} />
     {children}

@@ -119,9 +119,11 @@ it('translates catalog and approval controls live while preserving metadata, spe
 });
 
 it('localizes scoped network failures without exposing raw URLs in warnings or hover text', () => {
+  const check = vi.fn();
   const warning = "index 'demo' unavailable: fetch https://example.org/index.json?private=sample: MARKET_SYNTHETIC_DNS_DENIED: example.org";
   render(
     <PluginMarketTab
+      onCheckMarket={check}
       market={{ items: [], categories: [], total: 0, page: 1, page_size: 24, warnings: [warning] }}
       packs={[]} query="" category="all" sort="relevance" loading={false}
       onQueryChange={vi.fn()} onCategoryChange={vi.fn()} onSortChange={vi.fn()}
@@ -131,6 +133,8 @@ it('localizes scoped network failures without exposing raw URLs in warnings or h
   );
   expect(screen.getByText(/Fake-IP.*example.org/)).toBeVisible();
   expect(document.body.innerHTML).not.toContain('private=sample');
+  fireEvent.click(screen.getByRole('button', {name:'Test marketplace connection'}));
+  expect(check).toHaveBeenCalledExactlyOnceWith('example.org');
   act(() => localeRuntime.setLocale('zh-CN'));
   expect(screen.getByText(/网络安全.*example.org/)).toBeVisible();
 });

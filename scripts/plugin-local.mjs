@@ -127,7 +127,7 @@ export function prepareLocalMarket(mode, args, {
   const state = stateDirectory(root, home, cli);
   const archives = join(state, 'archives');
   const publish = project => cli('publish', project, '--key', join(state, 'keys', 'publisher.key'),
-    '--target', 'dir://' + archives);
+    '--target', 'dir://' + archives, '--overwrite');
   if (mode === 'publish') {
     projects.forEach(publish);
     return { archives };

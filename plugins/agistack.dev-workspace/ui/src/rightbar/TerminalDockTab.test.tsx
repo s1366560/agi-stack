@@ -42,7 +42,7 @@ const term = {
 function setup(create = async () => term) {
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
     if (path === '/terminals' && init?.method === 'POST') return create();
-    if (path === '/terminals/term-42?session_id=s1' && init?.method === 'DELETE') return {};
+    if (path === '/terminals/term-42?session_id=s1' && init?.method === 'DELETE') return { terminal_id: 'term-42', closed: true };
     if (path === '/terminals?session_id=s1') return [term];
     if (path === '/terminals?session_id=s2') return [];
     throw new Error('Unexpected operation');
@@ -92,9 +92,88 @@ it('requires explicit selection, reconnects the bound PTY and only terminates on
   expect(fetch.mock.calls.every(([, init]) => !init?.method)).toBe(true);
   ui.rerender(tab('s1', 'term-42'));
   await waitFor(() => expect(pty.write).toHaveBeenCalledTimes(2));
-  fireEvent.click(screen.getByTestId('terminal-terminate'));
+  openEndConfirmation();
+  const confirm = screen.getByTestId('terminal-confirm-end');
+  fireEvent.click(confirm);
+  fireEvent.click(confirm);
   await waitFor(() => expect(fetch).toHaveBeenCalledWith(
     '/terminals/term-42?session_id=s1', expect.objectContaining({ method: 'DELETE' })));
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === 'DELETE')).toHaveLength(1);
+});
+
+function openEndConfirmation() {
+  expect(screen.queryByTestId('terminal-terminate')).toBeNull();
+  fireEvent.click(screen.getByTestId('terminal-actions'));
+  fireEvent.click(screen.getByTestId('terminal-terminate'));
+  expect(screen.getByTestId('terminal-cancel-end')).toHaveFocus();
+  expect(screen.getByRole('alertdialog')).toHaveTextContent('/workspace');
+}
+
+it('discards confirmation on cancel, escape, hiding, changing target or shell exit without ending a PTY', async () => {
+  const { tab, fetch, terminal } = setup();
+  const ui = render(tab('s1', 'term-42'));
+  await waitFor(() => expect(pty.write).toHaveBeenCalledWith('replay'));
+  const before = fetch.mock.calls.length;
+  openEndConfirmation();
+  fireEvent.click(screen.getByTestId('terminal-cancel-end'));
+  expect(screen.getByTestId('terminal-actions')).toHaveFocus();
+  openEndConfirmation();
+  fireEvent.keyDown(screen.getByTestId('terminal-cancel-end'), { key: 'Escape' });
+  expect(screen.queryByRole('alertdialog')).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(before);
+  openEndConfirmation();
+  ui.rerender(tab('s1', 'term-42', false));
+  ui.rerender(tab('s1', 'term-42'));
+  await waitFor(() => expect(pty.write).toHaveBeenCalledTimes(2));
+  expect(screen.queryByRole('alertdialog')).toBeNull();
+  openEndConfirmation();
+  ui.rerender(tab('s1'));
+  ui.rerender(tab('s1', 'term-42'));
+  expect(screen.queryByRole('alertdialog')).toBeNull();
+  openEndConfirmation();
+  act(() => terminal.mock.calls.at(-1)![1]({ type: 'exit', message: 'Done' }));
+  expect(screen.queryByRole('alertdialog')).toBeNull();
+  expect(fetch.mock.calls.every(([, init]) => !init?.method)).toBe(true);
+});
+
+it('rechecks the terminal creation time before ending it', async () => {
+  const { tab, fetch } = setup();
+  render(tab('s1', 'term-42'));
+  await screen.findByTestId('terminal-actions');
+  openEndConfirmation();
+  fetch.mockResolvedValueOnce([{ ...term, created_at_ms: 2 }]);
+  fireEvent.click(screen.getByTestId('terminal-confirm-end'));
+  await screen.findByRole('alert');
+  expect(fetch.mock.calls.every(([, init]) => !init?.method)).toBe(true);
+});
+
+it('does not send a late DELETE if the tab is hidden during the final check', async () => {
+  const {tab,fetch} = setup();
+  const ui = render(tab('s1','term-42'));
+  await screen.findByTestId('terminal-actions');
+  openEndConfirmation();
+  let release!: () => void;
+  fetch.mockImplementationOnce(()=>new Promise(resolve=>{release=()=>resolve([term]);}));
+  fireEvent.click(screen.getByTestId('terminal-confirm-end'));
+  ui.rerender(tab('s1','term-42',false));
+  await act(async()=>{release();});
+  expect(fetch.mock.calls.every(([,init])=>!init?.method)).toBe(true);
+});
+
+it('clears a confirmed binding when the shell exits just before the DELETE receipt', async () => {
+  const {tab,fetch,update,terminal} = setup();
+  render(tab('s1','term-42'));
+  await waitFor(()=>expect(terminal).toHaveBeenCalled());
+  openEndConfirmation();
+  let finish!: () => void;
+  fetch.mockResolvedValueOnce([term]).mockImplementationOnce(()=>new Promise(resolve=>{
+    finish=()=>resolve({terminal_id:term.terminal_id,closed:true});
+  }));
+  fireEvent.click(screen.getByTestId('terminal-confirm-end'));
+  await waitFor(()=>expect(finish).toBeDefined());
+  act(()=>terminal.mock.calls[0][1]({type:'exit',message:'Done'}));
+  await act(async()=>{finish();});
+  expect(update).toHaveBeenCalledWith(expect.objectContaining({params:{}}));
 });
 
 it('never binds a late create result into a different session', async () => {

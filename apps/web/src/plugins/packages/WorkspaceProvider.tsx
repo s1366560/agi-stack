@@ -35,9 +35,10 @@ function Surface({sdk,Frame,role,name,selector,sidebar,active,frameProps}:Input)
     } : undefined,
     selection:selector && {value:selector.value,session:selector.session,disabled:selector.disabled},
     navigation:navigation && {sessions:navigation.sessions,sessionSummaries:navigation.sessionSummaries,
+      sessionStatusById:navigation.sessionStatusById,draftSessions:navigation.draftSessions,
       activeSessionId:navigation.activeSessionId},
   }),[role,mcp,generation,desktop,summary,selector?.value,selector?.session,selector?.disabled,
-    navigation?.sessions,navigation?.sessionSummaries,navigation?.activeSessionId]);
+    navigation?.sessions,navigation?.sessionSummaries,navigation?.sessionStatusById,navigation?.draftSessions,navigation?.activeSessionId]);
   // The background document may surface a workspace review only after the
   // user invokes that notice from the host. A guest message cannot grant it.
   const approval = useRef(0);

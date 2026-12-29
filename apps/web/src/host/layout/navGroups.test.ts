@@ -53,3 +53,8 @@ describe('Mission Control 4-group navigation', () => {
     expect(grouped[0]!.id).toBe('automations');
   });
 });
+
+it('retains an Automations section with only the workflow slot installed', () => {
+  expect(groupCanvasViews([], true).map(group => group.id)).toEqual(['automations']);
+  expect(groupCanvasViews([], false)).toEqual([]);
+});

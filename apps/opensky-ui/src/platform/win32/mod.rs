@@ -409,8 +409,7 @@ impl Win32WorkerState {
                     let hk_id = self
                         .hotkeys
                         .sync_hotkey(self.pill.hwnd, bound_hotkey.as_ref());
-                    self.hotkeys
-                        .sync_escape_stop(self.pill.hwnd, escape_armed || approval_open);
+                    self.hotkeys.sync_escape_stop(self.pill.hwnd, escape_armed);
                     self.hotkeys
                         .sync_approval_hotkey(self.pill.hwnd, approval_open);
                     WNDPROC_STATE.with(|slot| {

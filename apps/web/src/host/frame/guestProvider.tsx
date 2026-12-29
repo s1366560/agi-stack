@@ -1,6 +1,16 @@
+import type { FrameBoot } from './types';
 import type { guestPage } from './guestPage';
 import { Fragment, type ComponentType, type PropsWithChildren } from 'react';
 import type { ClientUiContributions, HostRuntimeBridgeApi, PluginUiSdk } from '@agistack/plugin-ui-sdk';
+
+// Old schedules packages ignore params and would silently show the creation
+// form on a link to a goal. Keep the observer alive and offer an explicit exit.
+export function unsupportedScheduleTab(boot: Pick<FrameBoot,'plugin'|'surface'|'name'|'props'>, ui?: ClientUiContributions) {
+  if (boot.plugin !== 'agistack.orchestration' || boot.surface !== 'views' || boot.name !== 'schedules') return false;
+  const tab = (boot.props.params as {scheduleTab?:unknown} | undefined)?.scheduleTab;
+  return (tab === 'goals' || tab === 'jobs') &&
+    (ui?.ports?.version !== 1 || ui.ports.bindings.ScheduleTabs !== 1);
+}
 
 /** Bind only the provider selected by the host. All provider state and
  * callbacks remain inside this document for the lifetime of the frame. */
@@ -13,7 +23,10 @@ export function guestProvider(ui:ClientUiContributions | undefined, name:string 
   }
   const hostRuntime: Pick<HostRuntimeBridgeApi,'notify'|'navigate'|'onReconnect'|'isViewAvailable'> = {
     notify:sdk.ui.notify, navigate:sdk.ui.navigate,
-    isViewAvailable:id => canOpen && name === 'WorkflowProvider' && id === 'agistack.orchestration:schedules',
+    isViewAvailable:id => name === 'SchedulesProvider'
+      ? bindings.ScheduleTabs === 1 && id === 'agistack.orchestration:schedules/jobs'
+      : canOpen && name === 'WorkflowProvider' &&
+      (id === 'host:workflows' || id === 'agistack.orchestration:schedules'),
     onReconnect:listener=>{
       listeners.add(listener);
       return () => { listeners.delete(listener); };

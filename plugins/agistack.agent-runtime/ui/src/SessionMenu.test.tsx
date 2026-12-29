@@ -3,8 +3,9 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { UiSurfaceProvider } from '@agistack/plugin-ui-sdk';
 import type { SessionSummaryDto } from '@agistack/plugin-contracts/generated/SessionSummaryDto';
-import { SessionSidebarList } from './SessionSidebarList';
-import { SessionActions } from './SessionMenu';
+import { SessionNavigator } from './navigation';
+import { createTestUiSdk } from '@agistack/plugin-testkit/ui';
+import { SessionActions, SessionMenu } from './SessionMenu';
 import { useSessionStore } from './sessionStore';
 import { translateLocal } from './locale';
 
@@ -21,9 +22,12 @@ function surface(locale: string, children: React.ReactNode) {
       formatDuration:String,formatRelativeTime:String }, Outlet:() => null,
   }}>{children}</UiSurfaceProvider>;
 }
-function list(locale='en', query='', sessions=[b,a], title:string|null=null) {
-  return surface(locale,<SessionSidebarList sessions={sessions} sessionSummaries={{[a]:blank(a,title),[b]:blank(b,'  ')}}
-    activeSessionId={b} sessionStatusById={{}} searchQuery={query} searchHits={[]} onSelect={()=>{}}/>);
+const {sdk} = createTestUiSdk('agistack.agent-runtime');
+function list(locale='en', sessions=[b,a], title:string|null=null) {
+  return surface(locale,<SessionNavigator sdk={sdk} actions={{
+    sessions,sessionSummaries:{[a]:blank(a,title),[b]:blank(b,'  ')},activeSessionId:b,
+    sessionStatusById:{},draftSessions:[],SessionMenu,handleNewSession:vi.fn(),selectAndHydrate:vi.fn(),search:vi.fn(),
+  }} openChat={()=>{}}/>);
 }
 
 it('uses the same distinct names for empty rows, search, management and confirmation without the source store', () => {
@@ -35,18 +39,41 @@ it('uses the same distinct names for empty rows, search, management and confirma
   expect(first).not.toEqual(second);
   expect(container.textContent).not.toContain('internal-');
   expect(container.querySelector('[title*="internal-"], [aria-label*="internal-"]')).toBeNull();
-  rerender(list('en',second,[a,b],'Saved name'));
+  rerender(list('en',[a,b],'Saved name'));
+  fireEvent.change(screen.getByRole('searchbox'),{target:{value:second}});
   expect(name(b)).toBe(second);
   expect(screen.queryByTestId('session-item-'+a)).toBeNull();
   fireEvent.click(screen.getByRole('button',{name:'Manage '+second}));
   fireEvent.click(screen.getByRole('button',{name:'Delete'}));
   expect(screen.getByText('Permanently delete “'+second+'”?')).toBeInTheDocument();
+  expect(screen.getByText(/cancels current work.*to-dos.*terminals/)).toBeInTheDocument();
   expect(screen.getByRole('button',{name:'Cancel'})).toHaveFocus();
-  rerender(list('zh-CN','',[a,b],a));
+  fireEvent.change(screen.getByRole('searchbox'),{target:{value:''}});
+  rerender(list('zh-CN',[a,b],a));
   expect(name(a)).toMatch(/^新对话/);
   expect(screen.getByText('永久删除会话「'+name(b)+'」？')).toBeInTheDocument();
-  rerender(list('zh-CN','',[a,b],'自动名称'));
+  expect(screen.getByText(/取消当前工作.*待办.*终端/)).toBeInTheDocument();
+  rerender(list('zh-CN',[a,b],'自动名称'));
   expect(name(a)).toBe('自动名称');
+});
+
+it('offers archive in the confirmation and invalidates it for a recreated session', () => {
+  const actions = {handleDeleteSession:vi.fn(), handleUpdateSessionMeta:vi.fn(), handleRenameSession:vi.fn()};
+  const view = (snapshot:SessionSummaryDto) =>
+    surface('en',<SessionActions id={a} snapshot={snapshot} actions={actions} close={()=>{}}/>);
+  const ui = render(view(blank(a)));
+  fireEvent.click(screen.getByRole('button',{name:'Delete'}));
+  fireEvent.click(screen.getByRole('button',{name:'Archive'}));
+  expect(actions.handleUpdateSessionMeta).toHaveBeenCalledWith(a,{archived:true});
+  expect(actions.handleDeleteSession).not.toHaveBeenCalled();
+  ui.rerender(view({...blank(a),created_at_ms:789,archived:true}));
+  expect(screen.queryByRole('button',{name:'Cancel'})).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button',{name:'Delete'}));
+  expect(screen.queryByRole('button',{name:'Archive'})).not.toBeInTheDocument();
+  const confirm = screen.getByRole('button',{name:'Delete'});
+  fireEvent.click(confirm);
+  fireEvent.click(confirm);
+  expect(actions.handleDeleteSession).toHaveBeenCalledTimes(1);
 });
 
 it('keeps rename input separate from generated names and reports copying only on success', async () => {

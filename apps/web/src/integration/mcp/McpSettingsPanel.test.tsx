@@ -117,6 +117,8 @@ describe('McpSettingsPanel', () => {
     await waitFor(() => expect(screen.getByText('docs')).toBeInTheDocument());
     expect(screen.getByText(/http · 3 tools/i)).toBeInTheDocument();
 
+    expect(screen.queryByLabelText('Enable skill rust-audit')).toBeNull();
+    fireEvent.click(await screen.findByRole('button', { name:'View skills and project rules' }));
     // Verify canonical pill toggle markup (.toggle-switch-labeled + .toggle-track + .toggle-thumb)
     await screen.findByLabelText('Enable skill rust-audit');
     const toggleLabels = container.querySelectorAll('label.toggle-switch.toggle-switch-labeled');
@@ -134,6 +136,7 @@ describe('McpSettingsPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: /Reload/i }));
     await waitFor(() => expect(reloadedNames).toEqual(['docs']));
 
+    fireEvent.click(screen.getByRole('button', { name:'Add connection' }));
     fireEvent.change(screen.getByLabelText('MCP server name'), {
       target: { value: 'github' },
     });

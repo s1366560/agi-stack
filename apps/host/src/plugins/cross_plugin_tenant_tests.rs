@@ -577,6 +577,19 @@ async fn cross_plugin_multi_tenant_isolation_holds_across_all_cloud_plugins() {
         403
     );
     assert_eq!(s.post(WF, "/workflows", &sa, wf_body).await.0, 200);
+    for duplicate in [
+        json!({"id":"wf-test-1","name":"legacy replacement","steps":[]}),
+        json!({"custom_id":"wf-test-1","name":"replacement","steps":[]}),
+    ] {
+        assert_eq!(s.post(WF, "/workflows", &sa, duplicate).await.0, 409);
+    }
+    let generated = json!({"name":"Auto","steps":[]});
+    let (code, saved) = s.post(WF, "/workflows", &sa, generated.clone()).await;
+    assert_eq!(code, 200);
+    let (code, another) = s.post(WF, "/workflows", &sa, generated).await;
+    assert_eq!(code, 200);
+    assert!(!saved["id"].as_str().unwrap().is_empty());
+    assert_ne!(saved["id"], another["id"]);
     assert_eq!(
         s.post(
             WF,

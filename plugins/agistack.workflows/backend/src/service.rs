@@ -176,6 +176,30 @@ impl WorkflowService {
         self.list().len()
     }
 
+    /// The HTTP creation path must never replace a mounted or stored definition.
+    pub(crate) fn create_definition(&self, def: &WorkflowDefinition) -> CoreResult<bool> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| CoreError::Storage("workflow lock poisoned".into()))?;
+        if guard.defs.contains_key(&def.id)
+            || guard.workspace_workflow_ids.contains(&def.id)
+            || guard
+                .plugin_workflow_ids
+                .values()
+                .any(|ids| ids.contains(&def.id))
+        {
+            return Ok(false);
+        }
+        if let Some(store) = &guard.persistence {
+            if !store.create_workflow(def)? {
+                return Ok(false);
+            }
+        }
+        guard.defs.insert(def.id.clone(), def.clone());
+        Ok(true)
+    }
+
     pub fn register(&self, def: WorkflowDefinition) -> WorkflowDefinition {
         let _ = self.save_definition(def.clone());
         def
@@ -402,6 +426,32 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_registrations_preserve_the_winning_definition() {
+        let svc = WorkflowService::new();
+        let barrier = std::sync::Barrier::new(2);
+        let create = |name: &str| {
+            let def = WorkflowDefinition {
+                id: "review".into(),
+                name: name.into(),
+                description: String::new(),
+                steps: vec![],
+            };
+            barrier.wait();
+            svc.create_definition(&def).unwrap()
+        };
+        let (first, second) = std::thread::scope(|s| {
+            let a = s.spawn(|| create("a"));
+            let b = s.spawn(|| create("b"));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(first, second);
+        assert_eq!(
+            svc.get("review").unwrap().name,
+            if first { "a" } else { "b" }
+        );
+    }
+
+    #[test]
     fn multi_folder_workflows_reload_and_prune_old_roots() {
         let base = std::env::temp_dir().join(format!("agistack-wf-multi-{}", uuid::Uuid::new_v4()));
         let folder_a = base.join("folder-a");
@@ -424,6 +474,10 @@ mod tests {
         svc.set_workspace_roots(&[folder_a.clone(), folder_b.clone()]);
         assert!(svc.get("build-a").is_some());
         assert!(svc.get("deploy-b").is_some());
+        let mut shadow = svc.get("build-a").unwrap();
+        shadow.name = "shadow".into();
+        assert!(!svc.create_definition(&shadow).unwrap());
+        assert_eq!(svc.get("build-a").unwrap().name, "Build A");
 
         let selected = svc.scoped_definitions(std::slice::from_ref(&folder_b));
         assert_eq!(selected.len(), 1);

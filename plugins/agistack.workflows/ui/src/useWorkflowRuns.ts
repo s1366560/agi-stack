@@ -20,6 +20,7 @@ export function useWorkflowRuns(sdk:PluginUiSdk, session:string|null, generation
   const [recent,setRecent] = useState<Run[]>([]);
   const [selected,setSelected] = useState<Run|null>(null);
   const [loading,setLoading] = useState(false);
+  const reading = useRef(false);
   const [pending,setPending] = useState<Set<string>>(new Set());
   const confirmed = useRef(new Map<string,Run>()).current;
   const locks = useRef(new Set<string>()).current;
@@ -31,6 +32,7 @@ export function useWorkflowRuns(sdk:PluginUiSdk, session:string|null, generation
     setPending(new Set());
     setRecent([]);
     setSelected(null);
+    reading.current = false;
     setLoading(false);
   };
   const claim = (key:string) => {
@@ -56,7 +58,8 @@ export function useWorkflowRuns(sdk:PluginUiSdk, session:string|null, generation
     setRecent(previous => withActiveRuns([row,...previous.filter(r=>r.run_id!==row.run_id)],20));
   };
   const load = async () => {
-    if (loading) return;
+    if (reading.current) return;
+    reading.current = true;
     const ticket=generation.current;
     const params = new URLSearchParams({limit:'20'});
     if (session) params.set('session_id',session);
@@ -71,7 +74,10 @@ export function useWorkflowRuns(sdk:PluginUiSdk, session:string|null, generation
     } catch {
       if (ticket===generation.current) setError('workflows.historyFailed');
     } finally {
-      if (ticket===generation.current) setLoading(false);
+      if (ticket === generation.current) {
+        reading.current = false;
+        setLoading(false);
+      }
     }
   };
   const cancel = async (run:Run) => {

@@ -1,3 +1,4 @@
+import { registerRestartGuard } from './desktopRestart';
 import { focusSurface } from '@/host/frame/focus';
 import React, { Suspense, useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowUpRight, Bell, Boxes, Cpu, FolderCog, Globe, Radio, Shield, Sliders, Workflow, X } from 'lucide-react';
@@ -5,7 +6,8 @@ import { ConfirmDialog } from '@agistack/ui-primitives';
 import { GeneralSettingsPane } from '@/host/settings/GeneralSettingsPane';
 import type { NotificationPreferences } from '@/host/notifications/preferences';
 import { NotificationSettingsPane } from '@/host/settings/NotificationSettingsPane';
-import { canOpen, categoryOf, common, desktopSettings, searchResult, targetOf, type Access } from '@/host/settings/catalog';
+import { canOpen, categoryOf, common, desktopSettings, searchResults, targetOf, type Access } from '@/host/settings/catalog';
+import { hostMatches, scopeLabel } from './settings/destinations';
 import { orderedSections, settingsLocation, type useSettingsNavigation } from './settings/navigation';
 import { localizeSectionName } from '@/host/layout/viewLabels';
 import { UnifiedSettingsAssembler, type UnifiedSettingsAssemblerProps } from '@/host/UnifiedSettingsAssembler';
@@ -41,7 +43,7 @@ interface Props extends Omit<UnifiedSettingsAssemblerProps, 'section' | 'inactiv
 export function SettingsModal(props: Props) {
   if (!props.open) return null;
   const p = props.principal;
-  return <SettingsDialog key={JSON.stringify([p?.tenant_id, p?.project_id, p?.user_id])} {...props} />;
+  return <SettingsDialog key={JSON.stringify([p?.tenant_id, p?.project_id, p?.user_id, p?.role, p?.auth_method, p?.permissions])} {...props} />;
 }
 
 function SettingsDialog({ initialCategory = 'general', initialTarget, inactiveSection: inactive, sections, generations, principal, identity, feedback, notificationPreferences,
@@ -57,6 +59,11 @@ function SettingsDialog({ initialCategory = 'general', initialTarget, inactiveSe
     guards.current.add(guard);
     return () => { guards.current.delete(guard); };
   }, []);
+
+  useLayoutEffect(()=>registerRestartGuard('settings',()=>{
+    const values=[...guards.current].map(guard=>guard());
+    return values.includes(false)?'busy':values.every(value=>value===true)?'ready':'dirty';
+  }),[]);
 
   const runGuarded = useCallback((proceed: () => void) => {
     if (leavePromptRef.current) return false;
@@ -161,8 +168,41 @@ function SettingsDialog({ initialCategory = 'general', initialTarget, inactiveSe
   const category = unavailable ? 'general' : selection.category;
   const title = category === 'plugin' ? t('settings.details') : entries.find(e => e.id === category)?.label;
   const heading = useRef<HTMLHeadingElement>(null);
+  const search = useRef<HTMLInputElement>(null);
+  const rail = useRef<HTMLElement>(null);
+  const scroll = useRef<HTMLDivElement>(null);
+  const authority = JSON.stringify(access);
+  type ReturnPoint = { selection: typeof selection; query:string; rail:number; scroll:number; authority:string };
+  const [previous,setPrevious] = useState<ReturnPoint>();
+  const restore = useRef<ReturnPoint | undefined>(undefined);
+  const back = () => {
+    if (!previous || previous.authority !== authority) return;
+    runGuarded(() => {
+      restore.current = previous;
+      setPrevious(undefined);
+      select({...previous.selection});
+    });
+  };
+  useLayoutEffect(()=>{
+    if (previous && previous.authority !== authority) setPrevious(undefined);
+  }, [authority,previous]);
   useLayoutEffect(() => {
+    const point=restore.current;
+    if (point) {
+      restore.current=undefined;
+      setQuery(point.query);
+      search.current?.focus();
+      queueMicrotask(()=>{
+        if (rail.current) rail.current.scrollTop=point.rail;
+        if (scroll.current) scroll.current.scrollTop=point.scroll;
+      });
+      return;
+    }
     setQuery('');
+    if (selection.category === 'general' && selection.field) {
+      const target = selection.field === 'language' ? '[data-testid="settings-locale-select"]' : '[role="radio"][aria-checked="true"]';
+      scroll.current?.querySelector<HTMLElement>(target)?.focus();
+    }
     ref.current?.querySelector<HTMLElement>('[aria-current="page"]')?.scrollIntoView?.({
       block: 'nearest', inline: 'nearest',
     });
@@ -170,20 +210,23 @@ function SettingsDialog({ initialCategory = 'general', initialTarget, inactiveSe
   useLayoutEffect(() => {
     if (!unavailable) return;
     setLeavePrompt(null);
+    setPrevious(undefined);
     setQuery('');
     select({category: 'general', unavailable: true});
   }, [unavailable, select]);
 
-  const choose = (cat: string, item?: Section, target?: Props['initialTarget']) => {
+  const choose = (cat: string, item?: Section, target?: Props['initialTarget'], field?: string) => {
     if (cat === 'plugins') return navigate('host:plugins');
     const same = cat === category && (!item || selected === item);
     const applyChoice = () => {
-      if (!same || target || selection.unavailable) {
+      if (term) setPrevious({selection, query, authority, rail:rail.current?.scrollTop ?? 0, scroll:scroll.current?.scrollTop ?? 0});
+      else setPrevious(undefined);
+      if (!same || target || field || selection.unavailable) {
         const next = item ?? catalog.find(s => categoryOf(s) === cat);
-        select({ category: cat, viewId: next && targetOf(next), target });
+        select({ category: cat, viewId: next && targetOf(next), target, field });
       }
       setQuery('');
-      if (term && !target?.params?.field) queueMicrotask(() => heading.current?.focus());
+      if (term && !target?.params?.field && !field) queueMicrotask(() => heading.current?.focus());
     };
     if (!same) {
       runGuarded(applyChoice);
@@ -193,13 +236,17 @@ function SettingsDialog({ initialCategory = 'general', initialTarget, inactiveSe
   };
   const related = catalog.filter(s => categoryOf(s) === 'plugin' && s.category === category);
   const results = term ? catalog.flatMap(section => {
-    const match = searchResult(section, term, locale);
+    const matches = searchResults(section, term, locale);
     const name = localizeSectionName(t, section.plugin_id, section.plugin_name);
     const named = name.toLowerCase().includes(term);
-    if (!match?.target && named && categoryOf(section).startsWith('section:')) return [];
-    if (match) return [match];
+    if (!matches[0]?.target && named && categoryOf(section).startsWith('section:')) return [];
+    if (matches.length) return matches;
     return named ? [{section, target: undefined, label: undefined}] : [];
   }) : [];
+  const destinations = hostMatches(term,access,t).filter(item=>entries.some(e=>e.id===item.category));
+  const scope = selected ? scopeLabel(selected.scope,t) :
+    category === 'network' ? t('settings.scope.global') :
+    category === 'security' || category === 'inspector' ? t('settings.scope.admin') : t('settings.scope.personal');
   const visible = entries.filter(e => !term || (e.keywords + ' ' + e.label).toLowerCase().includes(term));
   const firstAdmin = visible.find(e => ['security', 'inspector', 'plugins'].includes(e.id));
   const label = (s: Section) => {
@@ -216,9 +263,9 @@ function SettingsDialog({ initialCategory = 'general', initialTarget, inactiveSe
       <div className="settings-modal" data-testid="settings-modal">
         <aside className="settings-rail" aria-label={t('settings.title')}>
           <span className="settings-rail-title">{t('settings.title')}</span>
-          <input type="search" className="text-input" value={query} placeholder={t('settings.search')}
+          <input ref={search} type="search" className="text-input" value={query} placeholder={t('settings.search')}
             aria-label={t('settings.search')} onChange={e => setQuery(e.target.value)} />
-          <nav className="settings-rail-nav">
+          <nav ref={rail} className="settings-rail-nav">
             {visible.map(({ id, label, icon: Icon }, i) => <React.Fragment key={id}>
               {id === firstAdmin?.id && i > 0 &&
                 <span className="settings-group-title">{t('settings.manage')}</span>}
@@ -229,11 +276,15 @@ function SettingsDialog({ initialCategory = 'general', initialTarget, inactiveSe
                 {id === 'plugins' && <ArrowUpRight size={12} />}
               </button>
             </React.Fragment>)}
-            {results.map(({section, target, label: field}) => <button key={section.plugin_id} type="button"
+            {destinations.map(item=><button key={item.category + ':' + item.field} type="button" className="btn ghost sm"
+              onClick={()=>choose(item.category,undefined,undefined,item.field)}>
+              {entries.find(e=>e.id===item.category)?.label} / {t(item.title)}<ArrowUpRight size={12}/>
+            </button>)}
+            {results.map(({section, target, label: field}) => <button key={JSON.stringify([section.plugin_id,target?.params?.field])} type="button"
               className="btn ghost sm" onClick={() => choose(categoryOf(section), section, target)}>
               {field ? label(section) + ' / ' + field : label(section)}<ArrowUpRight size={12} />
             </button>)}
-            {!visible.length && !results.length && <small>{t('settings.noSections')}</small>}
+            {!visible.length && !results.length && !destinations.length && <small>{t('settings.noSections')}</small>}
           </nav>
           <div className="settings-rail-footer">{t('settings.scopeTenant', { tenant: principal?.tenant_id ?? 'default', profile })}</div>
         </aside>
@@ -245,7 +296,10 @@ function SettingsDialog({ initialCategory = 'general', initialTarget, inactiveSe
               onClick={close} data-testid="settings-close-btn"><X size={16} /></button>
           </header>
           {identity}
-          <div className="settings-content-scroll" key={category}>
+          <div className="settings-content-scroll" ref={scroll} key={category}>
+            {previous && previous.authority === authority && <button type="button" className="btn ghost sm"
+              onClick={back}>{t('settings.backSearch')}</button>}
+            {(!selected || selected.settings_view) && <small className="settings-row-desc">{scope}</small>}
             {pendingView && <p role="status">{t('common.loading')}</p>}
             {selection.unavailable && <p role="status">{t('settings.destinationUnavailable')}</p>}
             {category === 'general' && <><GeneralSettingsPane /><SlotHost name="settings.section" props={{}} /></>}
@@ -269,9 +323,10 @@ function SettingsDialog({ initialCategory = 'general', initialTarget, inactiveSe
               <SlotEntryBoundary entryId={'settings:' + category}
                 key={JSON.stringify(access)} fallback={<div role="alert" className="card">{t('shell.viewIsolated')}</div>}>
                 <Suspense fallback={<span role="status">{t('common.loading')}</span>}>
-                  {category === 'network' && <NetworkSecurityPane registerCloseGuard={registerCloseGuard} />}
-                  {category === 'security' && <Security access={access} principal={principal} />}
-                  {category === 'inspector' && <Inspector access={access} />}
+                  {category === 'network' && <NetworkSecurityPane registerCloseGuard={registerCloseGuard}
+                    allowed={access.can_manage_network_policy === true} destination={selection}/>}
+                  {category === 'security' && <Security access={access} principal={principal} destination={selection} registerCloseGuard={registerCloseGuard}/>}
+                  {category === 'inspector' && <Inspector access={access} destination={selection} registerCloseGuard={registerCloseGuard} />}
                 </Suspense>
               </SlotEntryBoundary>}
           </div>

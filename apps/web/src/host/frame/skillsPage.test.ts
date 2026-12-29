@@ -134,3 +134,25 @@ it('lets a new workspace scan immediately without exposing the previous delayed 
   await expect(old).rejects.toThrow('Workspace changed');
   expect(run).not.toHaveBeenCalled();
 });
+
+it('binds an older editor create to its own completed scan and never upgrades an old edit into a create', async () => {
+  const {sdk,fetch,fetchWithHeaders,next} = fixture();
+  const page = skillsFrame(sdk,'settings','skills',new AbortController().signal)!;
+  const create = {method:'POST',body:JSON.stringify({name:'demo',content:'draft'})};
+  await page.scan();
+  await expect(page.routes.fetch('/skills',create)).rejects.toMatchObject({status:409});
+  expect(fetch).not.toHaveBeenCalled();
+  fetchWithHeaders.mockResolvedValue({data:[],headers:new Headers({
+    'x-agistack-skills-scan':JSON.stringify({workspace_token:'root-a'}),
+  })});
+  await page.scan();
+  await page.routes.fetch('/skills',create);
+  expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({
+    operation:'create',name:'demo',markdown:'draft',workspace_token:'root-a',
+  });
+  const edit = {method:'POST',body:JSON.stringify({name:'demo',content:'draft',expected_revision:1})};
+  await expect(page.routes.fetch('/skills',edit)).rejects.toMatchObject({status:409});
+  next();
+  await expect(page.routes.fetch('/skills',create)).rejects.toMatchObject({status:409});
+  expect(fetch).toHaveBeenCalledTimes(1);
+});

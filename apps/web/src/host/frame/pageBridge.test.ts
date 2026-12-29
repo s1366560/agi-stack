@@ -27,6 +27,10 @@ it('isolates the two header counters across leased documents and never relays ta
   expect(header.result.current).toEqual([{unread:4,pending:2},null]);
   await act(async()=>{await publish('indicator',[-1,5],false);});
   expect(header.result.current[0]).toEqual({unread:4,pending:2});
+  await act(async()=>{await publish('indicator',[4,2,'offline'],false);});
+  expect(header.result.current).toEqual([{unread:4,pending:2,state:'offline'},null]);
+  await act(async()=>{await publish('indicator',[null,null,'denied'],false);});
+  expect(header.result.current).toEqual([{unread:0,pending:0,state:'denied'},null]);
   await act(async()=>{await publish('indicator',[null,null],false);});
   expect(header.result.current).toEqual([null,null]);
 });

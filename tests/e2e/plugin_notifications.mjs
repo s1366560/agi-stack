@@ -1,4 +1,4 @@
-import { assertGuestBoundary, chat, sessionList } from './lib/plugin_frames.mjs';
+import { assertGuestBoundary, chat, guest, clickGuestControl, sessionList } from './lib/plugin_frames.mjs';
 // Real signed plugins, navigation, journals and HTTP. Only the five UI lease
 // failures and the interrupted event sequence in an isolated profile are injected.
 import assert from 'node:assert/strict';
@@ -28,9 +28,8 @@ const partial = 'Checks finished. The report is still being written.';
 const bell = (page) => page.locator('[data-chat-slot="header"] .host-bell:visible');
 const input = (page) => chat(page).locator('.composer-textarea');
 
-function injectInterruptedTurn(dataDir) {
-  // The mock returned text and a terminal receipt. Replace the final event in
-  // this stopped fixture with loss of three tool results and 210 later events.
+// Work on the stopped fixture only. Reuse its actual turn and segment identity.
+function replaceEnd(dataDir, append) {
   const db = new DatabaseSync(join(dataDir, 'agistack.db'));
   try {
     const last = db
@@ -54,6 +53,15 @@ function injectInterruptedTurn(dataDir) {
       insert.run(last.segment_id, last.offset_in_segment + i++, seq, timestamp_ms, JSON.stringify(row));
     }
     db.exec('BEGIN');
+    append(push, turn);
+    db.exec('COMMIT');
+  } finally {
+    db.close();
+  }
+}
+
+function injectInterruptedTurn(dataDir) {
+  replaceEnd(dataDir, (push,turn) => {
     for (let step = 1; step <= 3; step++) {
       const id = { turn, step, call_id: 'review-call-' + step };
       push('tool_call', { ...id, name: 'write', raw_arguments: '{}' });
@@ -71,10 +79,7 @@ function injectInterruptedTurn(dataDir) {
         event_type: 'fixture.audit.v1',
         payload: { n },
       });
-    db.exec('COMMIT');
-  } finally {
-    db.close();
-  }
+  });
 }
 
 async function select(page, id) {
@@ -228,13 +233,33 @@ async function fixture(t, native, modules = false) {
   return { run, interrupt: () => injectInterruptedTurn(kit.options.dataDir) };
 }
 
-async function review(page, _reload, dir) {
+async function review(page, reload, dir) {
   const panel = page.locator('.host-notifications');
   const actions = panel.locator('article .notice-row button');
-  await bell(page).locator('.host-bell-dot').waitFor();
+  const pending = url => url.pathname === api + '/operations/pending-notices';
+  // A reconnect can also schedule a GET. Keep the outage in place until
+  // the user's click so that automatic recovery cannot mask a broken retry.
+  const unavailable = async route => {
+    if (await page.evaluate(() => window.retryClicked === true)) return route.continue();
+    return route.fulfill({status: 422, json: {error:'private verification error'}});
+  };
+  await page.route(pending, unavailable);
+  await reload();
+  await bell(page).and(page.getByRole('button', {name:/check failed|检查未完成/i})).waitFor();
+  assert.equal(await bell(page).locator('.host-bell-dot').count(), 0);
   await input(page).fill('Unsent in B');
   await bell(page).click();
+  assert.doesNotMatch(await panel.innerText(), /private verification error/);
+  const retry = panel.getByRole('button', {name:/Check again|重新检查/});
+  await retry.evaluate(node => node.addEventListener('click', () => {window.retryClicked = true;}, {once:true,capture:true}));
+  const [receipt] = await Promise.all([
+    page.waitForResponse(r => r.ok() && pending(new URL(r.url()))),
+    retry.click(),
+  ]);
+  assert.equal(receipt.request().method(), 'GET');
+  await page.unroute(pending, unavailable);
   await actions.nth(2).waitFor();
+  assert.equal(await input(page).inputValue(), 'Unsent in B');
   assert.equal(await actions.count(), 3);
   const tree = await panel.ariaSnapshot();
   assert.equal(new Set(tree.match(/button "(?:View record|查看记录) · [^"]+"/g)).size, 3);
@@ -300,7 +325,12 @@ async function review(page, _reload, dir) {
   assert.equal(await chat(page).locator('.tool-review textarea').count(), 0);
   for (const i of [0, 1]) {
     const row = rows.nth(i);
-    await row.getByRole('button', { name: /Stop tracking|停止跟进/ }).click();
+    const [response] = await Promise.all([
+      page.waitForResponse(r => r.request().method() === 'POST' && new URL(r.url()).pathname.endsWith('/review')),
+      clickGuestControl(row.getByRole('button', { name: /Stop tracking|停止跟进/ })),
+    ]);
+    assert.equal(response.status(), 200);
+    assert.equal(response.request().postDataJSON().call_id, 'review-call-' + (i + 1));
     await row.getByRole('button', { name: /Stop tracking|停止跟进/ }).waitFor({ state: 'detached' });
   }
   if (dir)
@@ -549,4 +579,189 @@ test('Chrome handles session proposals and plugin recommendations in the host co
   await chart.waitFor();
   await host.json('POST', '/api/v1/ui/session-plugins/' + B + '/dispose');
   await tails.first().waitFor({ state: 'detached' });
+});
+
+test('Chrome links the current audit to memory and returns to the same filter with one receipt', {timeout:240000},async t=>{
+  const kit=signedPackages();
+  t.after(kit.cleanup);
+  const mock=await startMockLlm();
+  t.after(()=>mock.close());
+  const host=await startHost({...kit.options,extraArgs:['--web-dist',web]});
+  t.after(()=>host.stop());
+  await kit.install(host,['llm-router','agent-runtime','memory-graph','observability']);
+  await host.configureMockLlm(mock);
+  await host.createSession({session_id:B,title:B});
+  const browser=await chromium.launch({headless:true,...(process.env.CHROME_BIN ? {executablePath:process.env.CHROME_BIN} : {channel:'chrome'})});
+  t.after(()=>browser.close());
+  const page=await browser.newPage({viewport:{width:1350,height:910}});
+  page.setDefaultTimeout(14000);
+  await page.addInitScript(()=>localStorage.setItem('agistack.locale','en'));
+  const origin=new URL(host.url).origin;
+  const posts=[];
+  let release;
+  const gate=new Promise(resolve=>{release=resolve;});
+  t.after(release);
+  await page.context().route('**/*',async route=>{
+    const request=route.request(), url=new URL(request.url());
+    if(url.origin!==origin) return route.abort();
+    if(request.method()==='POST' && url.pathname.includes('/distill/')){
+      posts.push(url.pathname);
+      await gate;
+    }
+    await route.continue({headers:{...request.headers(),...host.authHeaders()}});
+  });
+  await page.goto(host.url);
+  await select(page,B);
+  const audit=guest(page,'agistack.observability');
+  const memory=guest(page,'agistack.memory-graph');
+  const button=(root,name)=>root.getByRole('button',{name,exact:true});
+  await page.getByTestId('nav-view-agistack.observability:observability').click();
+  await audit.getByTestId('audit-binding').waitFor();
+  await button(audit,'Model Route').click();
+  await button(audit,'Review in memory').click();
+  await memory.getByText('Source session · '+B,{exact:true}).waitFor();
+  assert.equal(await memory.getByRole('textbox',{name:'Title'}).count(),0);
+  assert.deepEqual(posts,[]);
+  const initiated=page.waitForRequest(r=>r.method()==='POST' && new URL(r.url()).pathname.endsWith('/distill/'+B));
+  await button(memory,'Distill Active Session').waitFor();
+  if (process.env.AGISTACK_REVIEW_DIR) await page.screenshot({path:join(process.env.AGISTACK_REVIEW_DIR,'memory.png')});
+  await button(memory,'Distill Active Session').click();
+  await initiated;
+  await button(memory,'View audit').click();
+  await audit.getByText('Distilling...',{exact:true}).waitFor();
+  assert.equal(await button(audit,'Model Route').getAttribute('aria-pressed'),'true');
+  if (process.env.AGISTACK_REVIEW_DIR) await page.screenshot({path:join(process.env.AGISTACK_REVIEW_DIR,'audit.png')});
+  release();
+  await audit.getByTestId('distill-outcome').waitFor();
+  await button(audit,'Review in memory').click();
+  await memory.getByText('Distillation skipped.',{exact:true}).waitFor();
+  assert.deepEqual(posts,['/api/v1/p/agistack.memory-graph/distill/'+B]);
+});
+
+test('Chrome reviews signed program steps by keyboard across layouts without resubmitting', {timeout:180000}, async t=>{
+  const kit=signedPackages();
+  t.after(kit.cleanup);
+  const mock=await startMockLlm();
+  t.after(()=>mock.close());
+  const email='review@example.test', password='ux-'+randomSecret();
+  const start=()=>startHost({...kit.options,profile:'cloud',extraArgs:['--web-dist',web],
+    bootstrapAdminEmail:email,bootstrapAdminPassword:password});
+  const original=await start();
+  try {
+    const auth={bearer:(await original.login({email,password})).json.token};
+    await kit.install(original,['llm-router','agent-runtime'],auth);
+    await allowLoopbackNetworkPolicy(original,auth);
+    await original.configureMockLlm(mock,{auth});
+    await original.createSession({session_id:A,title:'Review progress'},auth);
+    mock.enqueueTurn({text:'Review the recorded steps.'});
+    await original.json('POST',api+'/sessions/'+A+'/messages',{auth,json:{message:'Check my changes'}});
+  } finally {
+    await original.stop({keepDirs:true});
+  }
+  replaceEnd(kit.options.dataDir,(push,turn)=>{
+    const id={turn,step:2,call_id:'program-review'};
+    push('tool_call',{...id,name:'run_code',raw_arguments:JSON.stringify({source:'// example source',allowed_tools:['read','grep']})});
+    push('tool_result',{...id,is_error:false,content:[{kind:'text',text:'example output'}]});
+    ['read','grep'].forEach((name,i)=>push('tool_ptc_dispatch',{
+      parent_call_id:id.call_id,sub_call_id:'step-'+i,name,is_error:i===1,content:[],
+    }));
+    push('turn_end',{turn,reason:'completed'});
+  });
+  const host=await start();
+  t.after(()=>host.stop());
+  const sent=mock.requests.length;
+  const origin=new URL(host.url).origin;
+  for(const [locale,theme,scale] of [['zh-CN','dark',1],['en','light',2]]){
+    // Scale the whole process, including isolated plugin renderers.
+    const browser=await chromium.launch({headless:true,args:['--force-device-scale-factor='+scale],
+      ...(process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{channel:'chrome'})});
+    const page=await browser.newPage({locale,deviceScaleFactor:scale,viewport:{width:1440,height:940}});
+    const errors=[];
+    let signedIn=false;
+    page.on('pageerror',e=>errors.push(e.name));
+    page.on('console',m=>{
+      if (!['error','warning'].includes(m.type())) return;
+      const path=URL.canParse(m.location().url) ? new URL(m.location().url).pathname : 'page';
+      if (!signedIn && ['/api/v1/auth/me','/api/v1/ui/assembly'].includes(path) &&
+        m.text().includes('401 (Unauthorized)')) return;
+      errors.push([path,m.type()]);
+    });
+    page.setDefaultTimeout(12000);
+    await page.addInitScript(({locale,theme,scale})=>{
+      if(window.top!==window) return;
+      localStorage.setItem('agistack.locale',locale);
+      localStorage.setItem('agistack.theme.preference',theme);
+      if(scale>1) localStorage.setItem('agistack.font.text','18');
+    },{locale,theme,scale});
+    try {
+      await page.goto(host.url);
+      assert.equal(new URL(page.url()).origin,origin);
+      assert.match(await page.title(),/AGI\s?Stack/i);
+      await page.locator('html[data-theme="'+theme+'"]').waitFor();
+      await page.getByTestId('host-login-email').fill(email);
+      await page.getByTestId('host-login-password').fill(password);
+      await page.getByTestId('host-login-submit').click();
+      await page.getByTestId('nav-view-agistack.agent-runtime:chat').click();
+      signedIn=true;
+      await select(page,A);
+      const doc=chat(page);
+      const issue=locale==='zh-CN' ? '第 2 步失败' : 'Step 2 failed';
+      const program=doc.getByTestId('timeline-tool-program-review');
+      const toggle=program.getByRole('button',{expanded:false}).first();
+      await toggle.waitFor();
+      assert.equal(await doc.locator('.turn-fold-bar').count(),0);
+      assert.equal(await doc.getByText(issue,{exact:false}).count(),1);
+      assert.doesNotMatch(await program.innerText(),/example source|example output/);
+      assert.ok((await program.ariaSnapshot()).includes(issue));
+      await toggle.press('Space');
+      await program.getByTestId('timeline-tool-step-1').waitFor();
+      assert.doesNotMatch(await program.innerText(),/example source|example output/);
+      for(const width of [1440,1280,1100,760,390]){
+        await page.setViewportSize({width,height:920});
+        await program.scrollIntoViewIfNeeded();
+        const frame=await (await page.locator('iframe[data-channel="agent"]').elementHandle()).contentFrame();
+        const box=await page.locator('iframe[data-channel="agent"]').boundingBox();
+        await frame.waitForFunction(width=>Math.abs(innerWidth-width)<2,box.width,{timeout:3000});
+        const bounds=await program.evaluate(el=>[el.scrollWidth,el.clientWidth,document.body.scrollWidth,innerWidth,devicePixelRatio]);
+        assert.equal(bounds[4],scale);
+        if (width===390) {
+          const rect=await page.locator('iframe[data-channel="agent"]').boundingBox();
+          assert.ok(rect && Math.abs(bounds[3]-rect.width)<2 && rect.width>=width-10,JSON.stringify({bounds,rect}));
+        }
+        assert.ok(bounds[0]<=bounds[1]+1 && bounds[2]<=bounds[3]+1,JSON.stringify({locale,width,bounds}));
+        assert.equal(await page.locator('vite-error-overlay').count(),0);
+        if(process.env.AGISTACK_REVIEW_DIR && [1280,390].includes(width)) {
+          await page.screenshot({path:join(process.env.AGISTACK_REVIEW_DIR,'tools-'+locale+'-'+width+'.png'),scale:'device'});
+        }
+      }
+      const source=program.getByRole('button',{name:/Source code|源代码|源码/});
+      await source.press('Enter');
+      await program.getByText('// example source',{exact:true}).waitFor();
+      await source.press('Space');
+      await program.getByText('// example source',{exact:true}).waitFor({state:'detached'});
+      assert.equal(await source.evaluate(el=>el===document.activeElement),true);
+      if(locale==='zh-CN'){
+        // Compose inside the isolated editor. Candidate selection must not
+        // submit the draft or toggle a disclosure, even at the narrowest width.
+        const editor=input(page);
+        await editor.focus();
+        const client=await page.context().newCDPSession(page);
+        await client.send('Input.imeSetComposition',{text:'caogao',selectionStart:0,selectionEnd:6});
+        assert.equal(await editor.inputValue(),'caogao');
+        for (const key of ['Enter','Escape']) {
+          await editor.dispatchEvent('keydown',{key,isComposing:true,keyCode:229});
+          assert.equal(await editor.evaluate(el=>document.activeElement===el),true);
+        }
+        await client.send('Input.insertText',{text:'草稿'});
+        await client.detach();
+        assert.equal(await editor.inputValue(),'草稿');
+        assert.equal(await program.getByTestId('timeline-tool-step-1').count(),1);
+      }
+      assert.equal(mock.requests.length,sent);
+      assert.deepEqual(errors,[]);
+    } finally {
+      if(process.env.AGISTACK_REVIEW_DIR && !await page.getByTestId('host-login-password').isVisible()) await page.screenshot({path:join(process.env.AGISTACK_REVIEW_DIR,'final-'+locale+'.png'),scale:'device'});
+      await browser.close();
+    }
+  }
 });

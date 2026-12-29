@@ -325,7 +325,8 @@ describe('Settings layout & iframe scroll regressions', () => {
     const resourcesSlot = screen.getByTestId('mcp-resources-slot');
     expect(resourcesSlot.style.display).toBe('flex');
     expect(resourcesSlot.style.flexDirection).toBe('column');
-    expect(resourcesSlot.style.height).toBe('clamp(320px, 52vh, 540px)');
+    expect(resourcesSlot.previousElementSibling).toBe(panelHost);
+    expect(resourcesSlot.style.height).toBe('clamp(96px, 16vh, 152px)');
     expect(resourcesSlot.style.overflowY).toBe('auto');
     expect(screen.getByTestId('mock-skills-slot')).toBeInTheDocument();
 

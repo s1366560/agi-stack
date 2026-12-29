@@ -197,7 +197,7 @@ fn set_cloud_mode_prunes_user_roots_and_page_emits_scan_diagnostics_header() {
     catalog.set_cloud_mode(true);
     assert!(catalog.list().iter().all(|s| s.name != "home-only"));
 
-    let req = PluginHttpRequest {
+    let mut req = PluginHttpRequest {
         method: "GET".into(),
         plugin_id: "agistack.skills-rules".into(),
         relative_path: "/skills".into(),
@@ -209,7 +209,7 @@ fn set_cloud_mode_prunes_user_roots_and_page_emits_scan_diagnostics_header() {
         principal: agistack_plugin_sdk::native::PrincipalContext::system(),
         trace_id: "diag-test".into(),
     };
-    let resp = catalog.page(&req, 1);
+    let resp = catalog.page(&req, 1, None, true);
     assert_eq!(resp.status, 200);
     let scan_hdr = resp
         .headers
@@ -217,6 +217,35 @@ fn set_cloud_mode_prunes_user_roots_and_page_emits_scan_diagnostics_header() {
         .expect("x-agistack-skills-scan header must be present");
     let parsed: serde_json::Value = serde_json::from_str(scan_hdr).unwrap();
     assert_eq!(parsed["invalid_frontmatter"], 1);
+    assert_eq!(parsed["can_manage"], true);
+    req.principal = agistack_plugin_sdk::native::PrincipalContext::anonymous("tenant");
+    let resp = catalog.page(&req, 2, Some("stale".into()), true);
+    let read_only: serde_json::Value =
+        serde_json::from_str(&resp.headers["x-agistack-skills-scan"]).unwrap();
+    assert_eq!(read_only["can_manage"], false);
+    assert!(read_only.get("workspace_token").is_none());
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a_failed_fresh_read_never_issues_a_writable_file_version() {
+    let ws = std::env::temp_dir().join(format!("skill-read-{}", uuid::Uuid::new_v4()));
+    let dir = ws.join(".agents/skills/read-check");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("SKILL.md");
+    let raw = "---\nname: read-check\ndescription: Check\n---\noriginal";
+    std::fs::write(&file, raw).unwrap();
+    let catalog = SkillCatalog::discover(&ws, None);
+    assert!(catalog
+        .load_detail("read-check", 1)
+        .unwrap()
+        .file_version
+        .is_some());
+    std::fs::remove_file(file).unwrap();
+    let detail = catalog.load_detail("read-check", 1).unwrap();
+    assert_eq!(detail.content, raw);
+    assert!(!detail.editable);
+    assert!(detail.file_version.is_none());
+    std::fs::remove_dir_all(ws).unwrap();
 }

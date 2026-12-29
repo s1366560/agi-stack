@@ -15,7 +15,7 @@ use agistack_llm::realtime::{
 };
 use agistack_llm_router_contracts::BoundRealtimeBrokerHandle;
 use agistack_opensky_contracts::{
-    OpenskyStreamEvent, OpenskyVoiceActionRequest, OpenskyVoiceStatusDto,
+    OpenskyStopOutcome, OpenskyStreamEvent, OpenskyVoiceActionRequest, OpenskyVoiceStatusDto,
 };
 use agistack_runtime::{DesktopAudioOpenRequest, PrincipalContext, RuntimeError, ScopedHostApi};
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
@@ -237,13 +237,11 @@ impl LiveVoiceController {
             ));
         }
 
-        // Serialize lifecycle transitions (start / stop / rebind / dispose) to eliminate TOCTOU races.
+        // A stop while queued or waiting on the permission probe cancels this start.
+        let fence = pre_fence.unwrap_or_else(|| self.capture_start_fence(state));
         let _lifecycle = self.lifecycle_lock.lock().await;
-
-        if let Some(ref fence) = pre_fence {
-            if self.fence_invalidated(state, fence) {
-                return Err((409, VOICE_STARTUP_CANCELLED_MSG.into()));
-            }
+        if self.fence_invalidated(state, &fence) {
+            return Err((409, VOICE_STARTUP_CANCELLED_MSG.into()));
         }
 
         let locked_window_id = state.locked_window_id();
@@ -297,8 +295,7 @@ impl LiveVoiceController {
                     "another tenant currently holds the active desktop voice session".into(),
                 ));
             }
-            self.stop_for_tenant_locked(state, &principal.tenant_id)
-                .await;
+            self.stop_locked(state, Some(&principal.tenant_id)).await;
         }
 
         let permissions = state
@@ -314,14 +311,15 @@ impl LiveVoiceController {
             return Err((409, "DESKTOP_PERMISSION_REQUIRED:microphone".into()));
         }
 
-        // Reuse the pre-spawn fence if provided, otherwise snapshot epochs & startup cancel
-        // sequence BEFORE re-inspecting binding so concurrent stop/rebind/disposal is visible.
+        if self.fence_invalidated(state, &fence) {
+            return Err((409, VOICE_STARTUP_CANCELLED_MSG.into()));
+        }
         let VoiceStartFence {
             mut startup_cancel_rx,
             startup_seq,
             cancel_epoch: start_cancel_epoch,
             rebind_epoch: start_rebind_epoch,
-        } = pre_fence.unwrap_or_else(|| self.capture_start_fence(state));
+        } = fence;
 
         let (provider, model, broker) = match inspect_realtime_binding(host) {
             Ok(Some(found)) => found,
@@ -620,18 +618,34 @@ impl LiveVoiceController {
         state: &OpenskyState,
         tenant_id: &str,
     ) -> OpenskyVoiceStatusDto {
-        self.bump_startup_cancel();
-        let _lifecycle = self.lifecycle_lock.lock().await;
-        self.stop_for_tenant_locked(state, tenant_id).await;
+        self.stop_with_receipt(state, Some(tenant_id)).await;
         self.status(state, tenant_id)
     }
 
-    async fn stop_for_tenant_locked(&self, state: &OpenskyState, tenant_id: &str) {
+    pub async fn stop_all(&self, state: &OpenskyState) {
+        self.stop_with_receipt(state, None).await;
+    }
+
+    pub(crate) async fn stop_with_receipt(
+        &self,
+        state: &OpenskyState,
+        tenant: Option<&str>,
+    ) -> OpenskyStopOutcome {
+        if tenant.is_some() {
+            self.bump_startup_cancel();
+        } else {
+            self.bump_rebind_epoch();
+        }
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.stop_locked(state, tenant).await
+    }
+
+    async fn stop_locked(&self, state: &OpenskyState, tenant: Option<&str>) -> OpenskyStopOutcome {
         let target = {
             let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .as_ref()
-                .filter(|s| s.tenant_id == tenant_id)
+                .filter(|s| tenant.is_none_or(|tid| s.tenant_id == tid))
                 .map(|s| {
                     (
                         s.principal.clone(),
@@ -642,30 +656,16 @@ impl LiveVoiceController {
                     )
                 })
         };
-        if let Some((principal, sid, cmd_tx, abort_handle, done_rx)) = target {
-            self.stop_session_handle(state, &principal, &sid, cmd_tx, abort_handle, done_rx)
-                .await;
-        }
-    }
-
-    pub async fn stop_all(&self, state: &OpenskyState) {
-        self.bump_rebind_epoch();
-        let _lifecycle = self.lifecycle_lock.lock().await;
-        let target = {
-            let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().map(|s| {
-                (
-                    s.principal.clone(),
-                    s.session_id.clone(),
-                    s.cmd_tx.clone(),
-                    s.abort_handle.clone(),
-                    s.done_rx.clone(),
-                )
-            })
+        let Some((principal, sid, cmd_tx, abort_handle, done_rx)) = target else {
+            return OpenskyStopOutcome::NotActive;
         };
-        if let Some((principal, sid, cmd_tx, abort_handle, done_rx)) = target {
-            self.stop_session_handle(state, &principal, &sid, cmd_tx, abort_handle, done_rx)
-                .await;
+        if self
+            .stop_session_handle(state, &principal, &sid, cmd_tx, abort_handle, done_rx)
+            .await
+        {
+            OpenskyStopOutcome::Confirmed
+        } else {
+            OpenskyStopOutcome::Unconfirmed
         }
     }
 
@@ -677,7 +677,7 @@ impl LiveVoiceController {
         cmd_tx: mpsc::Sender<VoiceLoopCommand>,
         abort_handle: AbortHandle,
         mut done_rx: watch::Receiver<bool>,
-    ) {
+    ) -> bool {
         let _ = cmd_tx.try_send(VoiceLoopCommand::Stop);
         // `watch::Receiver::wait_for` returns immediately if the loop already completed,
         // eliminating lost-wakeup hangs; also clear active state if the loop panicked and dropped `done_tx`.
@@ -722,6 +722,7 @@ impl LiveVoiceController {
             crate::hud::publish_hud_audio_level(state, principal, 0.0, false).await;
             crate::hud::publish_hud_state(state, principal).await;
         }
+        clean_finish
     }
 
     pub(crate) fn update_session_state(&self, session_id: &str, next_state: &str) {

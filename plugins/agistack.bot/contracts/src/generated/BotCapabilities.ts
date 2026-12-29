@@ -2,4 +2,4 @@
 import type { BotEndpoint } from "./BotEndpoint";
 import type { BotModelOption } from "./BotModelOption";
 
-export type BotCapabilities = { system_folders?: boolean, endpoints?: Array<BotEndpoint>, models?: Array<BotModelOption>, tools: Array<string>, targets: Array<string>, root: string, };
+export type BotCapabilities = { batch_model_patch?: boolean, system_folders?: boolean, endpoints?: Array<BotEndpoint>, models?: Array<BotModelOption>, tools: Array<string>, targets: Array<string>, root: string, };

@@ -5,6 +5,7 @@ import { useWorkspaceDraft, type LocalSession, type UploadStaged } from './useWo
 import { useAgentPorts, type SessionSocket, type WorkspaceDraft } from './ports';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useStopTurn } from './useStopTurn';
+import { useDeleteSession } from './useDeleteSession';
 import { lastContinuous, useAgentDelivery } from './useAgentDelivery';
 import { useShallow } from 'zustand/react/shallow';
 
@@ -25,7 +26,7 @@ import {
   type ResolveApprovalOutcome,
 } from './askUserFeedback';
 
-type RestoreIssue = 'catalog' | 'history' | 'creation';
+type RestoreIssue = 'catalog' | 'history' | 'creation' | 'draft';
 
 export interface AgentRuntimeActions extends AgentModel {
   readonly reviews?: ReviewState;
@@ -34,6 +35,8 @@ export interface AgentRuntimeActions extends AgentModel {
   readonly restoreIssue?: RestoreIssue;
   readonly retryRestore?: () => void;
   readonly localSession?: LocalSession;
+  readonly drafts?: LocalSession[];
+  readonly resumeDraft?: (id:string) => Promise<void>;
   readonly editDraft?: (patch: Partial<Pick<LocalSession,'mode'|'selection'|'preset'>>) => void;
   readonly copyEnvironment?: (selection: WorkspaceDraft) => void;
   readonly handleNewSession: (workspaceRoot?: string) => Promise<void>;
@@ -79,7 +82,7 @@ export function useAgentRuntimeController(
 ): AgentRuntimeActions {
   const locale = useI18n().locale;
   const { workspace, workspaceRevision, applyDraftMode, createSocket, restoreStage, defaultWorkspaceRoot, refreshByTool, onResume } = useAgentPorts();
-  const {session, start, edit, restore, create, finish, sending} = useWorkspaceDraft(workspace,workspaceRevision);
+  const {session, drafts, writeFailed, start, edit, restore, create, finish, sending} = useWorkspaceDraft(workspace,workspaceRevision);
   const wsRef = useRef<SessionSocket | null>(null);
   const client = useMemo(() => createAgentRuntimeClient(sdk), [sdk]);
 
@@ -114,7 +117,6 @@ export function useAgentRuntimeController(
     setSessionSummaries,
     updateSessionTitle,
     updateSessionMetaLocal,
-    removeSessionLocal,
     addSession,
     setActiveSession,
     setPresets,
@@ -137,7 +139,6 @@ export function useAgentRuntimeController(
       setSessionSummaries: s.setSessionSummaries,
       updateSessionTitle: s.updateSessionTitle,
       updateSessionMetaLocal: s.updateSessionMetaLocal,
-      removeSessionLocal: s.removeSessionLocal,
       addSession: s.addSession,
       setActiveSession: s.setActiveSession,
       setPresets: s.setPresets,
@@ -216,6 +217,7 @@ export function useAgentRuntimeController(
       const current = useSessionStore.getState().sessionSummaries;
       // A read already in flight must not roll back a rename or resurrect a removed row.
       setSessionSummaries(meta.filter(({session_id:id}) => current[id] === before[id]));
+      return meta;
     } catch {
       // Optional when agent-runtime plugin is unavailable
     }
@@ -436,7 +438,7 @@ export function useAgentRuntimeController(
           const saved = await restore(stale);
           if (stale()) return;
           if (saved || !existing.length) {
-            if (!saved) start();
+            if (!saved) await start(undefined,undefined,undefined,stale);
             return;
           }
         }
@@ -510,25 +512,27 @@ export function useAgentRuntimeController(
     [addSession, hostRuntime, refreshSummaries, seedSnapshotTracking, selectAndHydrate, updateSessionMetaLocal],
   );
 
-  const beginDraft = useCallback((root?:string, selection?:WorkspaceDraft) => {
-    selectSeqRef.current++;
+  const beginDraft = useCallback(async (root?:string, selection?:WorkspaceDraft, reopen?:string) => {
+    const request = ++selectSeqRef.current;
     creationSeqRef.current++;
-    setRestoreIssue(undefined);
     // Global New doubles as the way back from a saved conversation. Keep
     // the draft ID so the composer can recover its text and in-memory files.
-    const resume = !root && !selection && useSessionStore.getState().activeSessionId &&
+    const resume = !root && !selection && !reopen && useSessionStore.getState().activeSessionId &&
       session && !sending.current.has(session.id);
+    const stale = () => request !== selectSeqRef.current;
+    if (!resume && !await start(root,selection,reopen,stale)) return;
+    if (stale()) return;
+    setRestoreIssue(undefined);
     setActiveSession(null);
-    if (!resume) start(root,selection);
     hostRuntime.navigate('agistack.agent-runtime:chat');
   },[hostRuntime,setActiveSession,start,session,sending]);
   const copyEnvironment = useCallback((selection:WorkspaceDraft) => beginDraft(undefined,selection),[beginDraft]);
+  const resumeDraft = useCallback((id:string) => beginDraft(undefined,undefined,id), [beginDraft]);
 
   const handleNewSession = useCallback(
     (workspaceRoot?: string): Promise<void> => {
       if (workspace?.draft) {
-        beginDraft(workspaceRoot);
-        return Promise.resolve();
+        return beginDraft(workspaceRoot);
       }
       const root = workspaceRoot ?? defaultWorkspaceRoot;
       return openCreatedSession(client.createSession({
@@ -570,7 +574,8 @@ export function useAgentRuntimeController(
     async (sessionId: string, update: Partial<UpdateSessionMetaRequest>): Promise<void> => {
       const epoch = getSessionStoreResetEpoch();
       try {
-        await client.updateSessionMeta(sessionId, update);
+        const result = await client.updateSessionMeta(sessionId, update);
+        if (!result.updated) throw new Error('Update declined');
         if (epoch === getSessionStoreResetEpoch()) updateSessionMetaLocal(sessionId, update);
       } catch {
         if (epoch === getSessionStoreResetEpoch()) hostRuntime.notify(translateLocal('session.updateFailed', locale));
@@ -579,29 +584,18 @@ export function useAgentRuntimeController(
     [client, hostRuntime, locale, updateSessionMetaLocal],
   );
 
-  const handleDeleteSession = useCallback(
-    async (sessionId: string): Promise<void> => {
-      const epoch = getSessionStoreResetEpoch();
-      try {
-        await client.deleteSession(sessionId);
-        if (epoch !== getSessionStoreResetEpoch()) return;
-        invalidateSessionPagination(sessionId);
-        const wasActive = useSessionStore.getState().activeSessionId === sessionId;
-        removeSessionLocal(sessionId);
-        const next = useSessionStore.getState().activeSessionId;
-        if (wasActive && next) await selectAndHydrate(next);
-        else if (wasActive && workspace?.draft) beginDraft();
-      } catch {
-        if (epoch === getSessionStoreResetEpoch()) hostRuntime.notify(translateLocal('session.deleteFailed', locale));
-      }
-    },
-    [client, hostRuntime, locale, invalidateSessionPagination, removeSessionLocal, selectAndHydrate, workspace, beginDraft],
+  const onEmpty = useCallback(() => {
+    if (workspace?.draft && !session) beginDraft();
+  }, [workspace, session, beginDraft]);
+  const handleDeleteSession = useDeleteSession(
+    client, hostRuntime, locale, refreshSummaries, invalidateSessionPagination, selectAndHydrate, onEmpty,
   );
 
   const handleSendMessage = useCallback(
     async (message: string, attachmentIds: string[] = [], upload?: UploadStaged): Promise<boolean> => {
       let sid = activeSessionId;
       const epoch = getSessionStoreResetEpoch();
+      if (!sid && session && !workspace?.draft) return false;
       if (!sid && workspace?.draft) {
         if (!session || sending.current.has(session.id) || useSessionStore.getState().activeSessionId) return false;
         const selection = selectSeqRef.current;
@@ -621,7 +615,7 @@ export function useAgentRuntimeController(
             setActiveSession(sid);
             wsRef.current?.send({ type:'subscribe', session_id:sid });
           }
-          finish(sid);
+          void finish(sid);
         } catch {
           if (epoch === getSessionStoreResetEpoch()) hostRuntime.notify(translateLocal('session.startFailed', locale));
           return false;
@@ -751,16 +745,22 @@ export function useAgentRuntimeController(
     [activeSessionId, clearApprovalResolving, owner, client, hostRuntime, locale, markApprovalResolving, refreshApprovals, refreshSummaries],
   );
 
+  const blockedDraft = !!workspace?.draft && !activeSessionId && !session && writeFailed;
+  useEffect(() => {
+    if (writeFailed && !blockedDraft) hostRuntime.notify(translateLocal('composer.draftIndexFailed', locale));
+  }, [hostRuntime, locale, writeFailed, blockedDraft]);
+
   return useMemo(
     () => ({
       // A selected session can accept input while history loads. Without the
       // workspace plugin a settled, empty catalog also supports first send.
       reviews, refreshPermissions,
       waitingForSession: !activeSessionId && (workspace?.draft ? !session : restoring || !!restoreIssue),
-      localSession: !activeSessionId && workspace?.draft ? session ?? undefined : undefined,
+      localSession: !activeSessionId ? session ?? undefined : undefined,
+      drafts, resumeDraft,
       editDraft: edit,
       copyEnvironment,
-      restoreIssue,
+      restoreIssue: blockedDraft ? 'draft' as const : restoreIssue,
       retryRestore: () => {
         if (restoreIssue === 'history' && activeSessionId) void selectAndHydrate(activeSessionId);
         else setRestoreAttempt(n => n + 1);
@@ -778,8 +778,8 @@ export function useAgentRuntimeController(
       handleResolveApproval,
     }),
     [
-      activeSessionId, workspace, session, edit, copyEnvironment,
-      reviews, restoreIssue, restoring, refreshPermissions,
+      activeSessionId, workspace, session, edit, copyEnvironment, drafts, resumeDraft,
+      reviews, restoreIssue, restoring, refreshPermissions, blockedDraft,
       handleCancel,
       handleDeleteSession,
       handleFork,

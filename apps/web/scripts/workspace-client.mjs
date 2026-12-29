@@ -55,8 +55,17 @@ async function editInactiveWorkspace(page, root) {
   await settings.getByTestId('settings-locale-select').selectOption('zh-CN');
   await settings.getByTestId('theme-card-dark').click();
   await settings.getByTestId('settings-cat-workspace').click();
-  await settings.getByTestId('schema-settings-agistack.tools-workspace')
-    .locator('[data-setting=docker_image]').waitFor();
+  const tools = settings.getByTestId('schema-settings-agistack.tools-workspace');
+  const backend = tools.locator('[data-setting=backend]');
+  const image = tools.locator('[data-setting=docker_image]');
+  assert.equal(await backend.inputValue(), 'local');
+  assert.equal(await image.count(), 0);
+  await backend.selectOption('docker');
+  await image.waitFor();
+  assert.equal(await image.getAttribute('aria-label'), 'Bot 终端 Docker 镜像');
+  await backend.selectOption('local');
+  await image.waitFor({state: 'detached'});
+  assert.ok(await tools.getByRole('button', {name: '保存设置', exact:true}).isDisabled());
   await page.keyboard.press('Escape');
   await settings.waitFor({state:'hidden'});
   await sidebar.getByText('工作区', {exact:true}).waitFor();
@@ -161,7 +170,7 @@ async function repositories(directory) {
   return { client, server, notes, linked, git };
 }
 
-export async function exerciseWorkspace(page, app, directory) {
+export async function exerciseWorkspace(page, app, directory, mock) {
   const { client, server, notes, linked, git } = await repositories(directory);
   page.setDefaultTimeout(10000);
   await app.evaluate(({BrowserWindow}) => BrowserWindow.getAllWindows()[0].setContentSize(1280, 860));
@@ -215,6 +224,8 @@ export async function exerciseWorkspace(page, app, directory) {
   const newBranch = panel.getByRole('textbox', {name: /New branch|新建分支/});
   const base = panel.getByLabel(/Base branch|基准分支/);
   const done = panel.getByRole('button', { name: /^(Done|完成)$/ });
+  // The selector is a separate guest. Wait for its new workspace before entering it.
+  await targets.getByText(/^frontend\b/).waitFor();
   await targets.click();
   await panel.getByLabel('Worktree · frontend').selectOption(linked);
   const branch = name => panel.getByLabel(new RegExp('^(Branch|分支) · ' + name + '$'));
@@ -233,6 +244,8 @@ export async function exerciseWorkspace(page, app, directory) {
     await page.screenshot({path: process.env.AGISTACK_SELECTOR_SCREENSHOT});
   }
   await done.click();
+  const targetSummary = 'backend · feature/api';
+  await targets.getByText(targetSummary, {exact:true}).waitFor();
   const prompt = 'Check the API integration.';
   await composer.fill(prompt);
   assert.deepEqual(await list(), []);
@@ -271,6 +284,10 @@ export async function exerciseWorkspace(page, app, directory) {
   assert.deepEqual(writes, []);
   assert.equal(git(server, 'branch', '--list', 'feature/api'), '');
 
+  const reply = 'The API integration review is complete.';
+  const sentPrompt = () => mock.requests.some(req => req.method === 'POST' && req.rawBody.includes(prompt));
+  assert.equal(sentPrompt(), false, 'restoring the draft must not send it to the model');
+  mock.enqueueTurn({ text: reply });
   const [prepared, created, uploaded] = await Promise.all([
     responseFor(trees), responseFor(sessions),
     page.waitForResponse(res => res.request().method() === 'POST' && isUpload(new URL(res.url()).pathname)),
@@ -293,7 +310,8 @@ export async function exerciseWorkspace(page, app, directory) {
   assert.equal(git(server, 'branch', '--show-current'), 'main');
   assert.equal(await readFile(path.join(server, 'README.md'), 'utf8'), 'Keep these local changes\n');
   assert.equal(await readFile(path.join(tree.path, 'README.md'), 'utf8'), 'Project\n');
-  await chat(page).getByTestId('agent-timeline').getByText(/Received: Check the API integration/).first().waitFor();
+  await chat(page).getByTestId('agent-timeline').getByText(reply, {exact:true}).waitFor();
+  assert.equal(sentPrompt(), true, 'the workspace prompt must reach the loopback model');
   await page.reload();
   const row = group.getByTestId('session-item-' + session_id);
   await row.locator('.ws-session-main').click();
@@ -312,7 +330,10 @@ export async function exerciseWorkspace(page, app, directory) {
   assert.deepEqual(saved[0].workspace_binding.folders.map(f => [f.source_root, f.path, f.branch]), [
     [server, tree.path, 'feature/api'], [client, linked, 'review/ui'], [notes, notes, null],
   ]);
-  await environment.getByTestId('environment-folders').click();
+  const fixed = environment.getByTestId('environment-folders');
+  await fixed.getByText(targetSummary, {exact:true}).waitFor();
+  await fixed.getByText(/^(Read only|只读)$/).waitFor();
+  await fixed.click();
   await panel.getByText(tree.path, {exact:true}).waitFor();
   assert.equal(await panel.getByRole('combobox').count(), 0);
   await panel.getByRole('button', {name: /New chat with this setup|使用此配置新建会话/}).click();

@@ -10,12 +10,12 @@ type Localization = { locale: string; tr: OrchestrationTranslator };
 function Occurrence({ row, busy, submit, locale, tr }: Localization & {
   row: ScheduleOccurrence;
   busy: boolean;
-  submit: (request: AgentSupervisionRequest) => void;
+  submit?: (request: AgentSupervisionRequest) => void;
 }) {
   const [guidance, setGuidance] = useState('');
   const [confirmed, setConfirmed] = useState(false);
   const reserved = row.reserved_supervision_action;
-  const target = reserved ? undefined : row.supervision_target;
+  const target = !submit || reserved ? undefined : row.supervision_target;
   const restrictions: Record<string, string> = {
     binding: tr('orchestration.restriction.binding'),
     history: tr('orchestration.restriction.history'),
@@ -32,7 +32,7 @@ function Occurrence({ row, busy, submit, locale, tr }: Localization & {
     end_task: tr('orchestration.endOccurrence'),
   };
   const actions = (Object.keys(labels) as AgentSupervisionRequest['action'][])
-    .filter(action => row.status === 'awaiting_user' && !!row.operation_id && row.revision != null &&
+    .filter(action => submit && row.status === 'awaiting_user' && !!row.operation_id && row.revision != null &&
       row.actions?.includes(action) && (!reserved || action===reserved));
   return <article className="sub-card">
     <strong>{row.schedule_id} · {new Date(row.due_ms).toLocaleString(locale)}</strong>
@@ -48,7 +48,7 @@ function Occurrence({ row, busy, submit, locale, tr }: Localization & {
     {actions.map(action => <button key={action} type="button" className="btn sm"
       disabled={busy || (!reserved && action === 'guide' && !guidance.trim()) ||
         (action !== 'end_task' && !!target && (!confirmed || !target.binding))}
-      onClick={() => submit({
+      onClick={() => submit?.({
         action, session_id:row.session_id, expected_revision:row.revision!, request_id:crypto.randomUUID(),
         ...(!reserved && action === 'guide' ? {guidance:guidance.trim()} : {}),
         ...(action !== 'end_task' && target ? {confirmed_binding:target.binding} : {}),
@@ -56,7 +56,7 @@ function Occurrence({ row, busy, submit, locale, tr }: Localization & {
   </article>;
 }
 
-export function OccurrenceReview({ sdk, locale, tr }: Localization & { sdk: PluginUiSdk }) {
+export function OccurrenceReview({ sdk, editable, locale, tr }: Localization & { sdk: PluginUiSdk; editable: boolean }) {
   const {sessionId,workspaceRevision,workspaceGeneration} = usePluginScope(sdk);
   const [rows,setRows] = useState<ScheduleOccurrence[]>([]);
   const [error,setError] = useState(false);
@@ -81,7 +81,7 @@ export function OccurrenceReview({ sdk, locale, tr }: Localization & { sdk: Plug
     return () => { generation.current++; };
   },[refresh,sessionId,workspaceRevision,workspaceGeneration]);
   async function handle(row:ScheduleOccurrence,supervision:AgentSupervisionRequest) {
-    if (sending.current) return;
+    if (!editable || sending.current) return;
     const ticket = ++generation.current;
     sending.current=true;
     setBusy(true);
@@ -112,8 +112,10 @@ export function OccurrenceReview({ sdk, locale, tr }: Localization & { sdk: Plug
       {tr('orchestration.checkPending')}
     </button>
     {error && <p role="alert">{tr('orchestration.checkOriginal')}</p>}
+    {sdk.ui.SessionRecords && sessionId && rows.some(row => row.session_id === sessionId) &&
+      <sdk.ui.SessionRecords sessionId={sessionId} />}
     {rows.map(row=><Occurrence key={JSON.stringify([row.schedule_id,row.due_ms,row.operation_id,row.current_operation_id,
       row.revision,row.supervision_target,row.reserved_supervision_action])}
-      row={row} busy={busy} locale={locale} tr={tr} submit={request=>void handle(row,request)}/>)}
+      row={row} busy={busy} locale={locale} tr={tr} submit={editable ? request=>void handle(row,request) : undefined}/>)}
   </section>;
 }

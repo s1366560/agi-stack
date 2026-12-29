@@ -511,6 +511,9 @@ export function applyTimelineEvent(
           existing.replayPrevented = errInfo.code === 'TOOL_OUTCOME_UNKNOWN';
           const id = !existing.replayPrevented && callId.trim() && state.operationByTurn.get(evTurn);
           existing.unknownOutcome = true;
+          // Nested receipts carry only an error bit, not the effect of a write.
+          // A parent with an unknown effect cannot confirm any such failure.
+          for (const sub of existing.subCalls) if (sub.isError) sub.unknownOutcome = true;
           existing.resultSeq = ev.seq;
           existing.resultTurn = evTurn;
           if (id) {
@@ -582,6 +585,7 @@ export function applyTimelineEvent(
         };
         const parent = toolByCallId.get(parentCallId);
         if (parent) {
+          if (parent.unknownOutcome && isError) subItem.unknownOutcome = true;
           parent.subCalls.push(subItem);
         }
         break;

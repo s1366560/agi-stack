@@ -147,6 +147,7 @@ pub async fn run_workflow(
         ));
     }
 
+    let start_cancel_epoch = state.cancel_epoch();
     let _claim = state
         .workflow_lock
         .try_lock()
@@ -164,6 +165,7 @@ pub async fn run_workflow(
             status: "discarded".into(),
         });
     }
+    let write = state.workflow_write(&principal.tenant_id).await;
     let wf = get_workflow(host, &principal.tenant_id, id)
         .await?
         .ok_or_else(|| WorkflowError::NotFound(format!("workflow '{id}' not found")))?;
@@ -185,8 +187,11 @@ pub async fn run_workflow(
     };
     let run_id = cursor.pending.run_id.clone();
     let total_steps = bound_steps.len();
-    let start_cancel_epoch = state.cancel_epoch();
-    state.set_active_workflow(&principal.tenant_id, Some(wf.id.clone()));
+    let registration = state
+        .register_workflow(&principal.tenant_id, &run_id, &wf.id, start_cancel_epoch)
+        .ok_or_else(|| WorkflowError::Execution("workflow halted by emergency stop".into()))?;
+    drop(write);
+    state.broadcast_status_for_tenant(&principal.tenant_id);
     let escape_guard = state.enter_active_escape_scope().await;
 
     let result = execute_bound_steps(
@@ -200,7 +205,7 @@ pub async fn run_workflow(
     .await;
 
     escape_guard.release().await;
-    state.set_active_workflow(&principal.tenant_id, None);
+    drop(registration);
     state.broadcast_status_for_tenant(&principal.tenant_id);
 
     if req.resume_run_id.is_some() && matches!(result, Ok(n) if n == total_steps) {
@@ -237,19 +242,25 @@ async fn execute_bound_steps(
     let workflow_id = workflow.as_str();
     let run = cursor.pending.run_id.clone();
     let run_id = run.as_str();
-    for (idx, step) in steps.iter().enumerate().skip(cursor.pending.step_index) {
+    let check_stop = || {
         if state.cancel_epoch() != start_cancel_epoch {
             return Err(WorkflowError::Execution(
                 "workflow halted by emergency stop".into(),
             ));
         }
+        Ok(())
+    };
+    for (idx, step) in steps.iter().enumerate().skip(cursor.pending.step_index) {
+        check_stop()?;
 
         let input = matches!(
             step.action.as_str(),
             "click" | "press" | "type" | "scroll" | "expect" | "wait_for"
         );
         let screen = matches!(step.action.as_str(), "click" | "scroll");
-        if let Some(permission) = state.missing_permission(principal, input, screen).await {
+        let missing = state.missing_permission(principal, input, screen).await;
+        check_stop()?;
+        if let Some(permission) = missing {
             cursor.pause(state, principal, idx, permission).await?;
             state.emit_sse_for_tenant(
                 &principal.tenant_id,
@@ -265,6 +276,7 @@ async fn execute_bound_steps(
         }
         if req.resume_run_id.is_some() {
             cursor.claim(state, principal, idx).await?;
+            check_stop()?;
         }
 
         state.emit_sse_for_tenant(
@@ -337,6 +349,7 @@ async fn execute_bound_steps(
                 let controls = query_active_controls(host, principal, locked_window_id.clone())
                     .await
                     .map_err(|e| WorkflowError::Execution(e.to_string()))?;
+                check_stop()?;
                 let matched_idx = resolve_unique_click_target(&controls, target)?;
                 let issued = state.issue_control_refs(controls, locked_window_id.clone());
                 let ctrl_ref = issued

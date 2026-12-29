@@ -165,7 +165,7 @@ fn render_pill_panel_overlay_approval_produce_nonempty_premultiplied_rgba() {
         },
         now,
     );
-    let approval_state = state.approval.as_ref().expect("approval state");
+    let approval_state = state.approval.as_mut().expect("approval state");
     assert!(
         approval_state.decoded_preview.is_some(),
         "preview PNG must be decoded once and cached on ApprovalState"

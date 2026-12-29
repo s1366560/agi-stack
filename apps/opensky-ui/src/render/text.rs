@@ -73,9 +73,9 @@ pub fn draw_text_wrapped(
     text: &str,
     style: TextStyle,
     scroll_y: f32,
-) {
+) -> Option<(f32, f32)> {
     if bounds.width < 4.0 || bounds.height < 4.0 || text.is_empty() {
-        return;
+        return None;
     }
     let mut buffer = Buffer::new_empty(Metrics::new(
         style.font_size.max(6.0),
@@ -86,7 +86,14 @@ pub fn draw_text_wrapped(
     let attrs = Attrs::new().family(Family::SansSerif).weight(style.weight);
     buffer.set_text(text, &attrs, Shaping::Advanced, Some(style.align));
     buffer.shape_until_scroll(&mut ctx.fonts, false);
-    blit_buffer(ctx, pixmap, bounds, scroll_y, style.color, &mut buffer);
+    // Use the actual shaped and wrapped lines, including line breaks and font fallback.
+    // The blitter clips at the rounded pixel bounds. Clamp before painting the final frame.
+    let last = buffer.layout_runs().last()?;
+    let max_scroll = (last.line_top + last.line_height).ceil() - bounds.height.round();
+    let max_scroll = max_scroll.max(0.0);
+    let offset = scroll_y.clamp(0.0, max_scroll);
+    blit_buffer(ctx, pixmap, bounds, offset, style.color, &mut buffer);
+    Some((offset, max_scroll))
 }
 
 fn blit_buffer(

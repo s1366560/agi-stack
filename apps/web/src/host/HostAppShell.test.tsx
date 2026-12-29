@@ -120,6 +120,22 @@ describe('HostAppShell & Zero-Privilege Frontend Assembly', () => {
     expect(screen.getByRole('button', {name:'Notifications'})).toBeVisible();
   });
 
+  it('returns from palette notifications to the editor with its selection intact', async () => {
+    disposers.push(clientPluginRegistry.registerView('demo.alpha:main', () => <textarea aria-label="Task" />));
+    render(<SlotRegistryProvider registry={new SlotRegistry()}><HostAppShell /></SlotRegistryProvider>);
+    const editor = await screen.findByRole('textbox', {name:'Task'}) as HTMLTextAreaElement;
+    editor.focus();
+    fireEvent.change(editor, {target:{value:'Keep writing'}});
+    editor.setSelectionRange(1,5);
+    fireEvent.keyDown(editor, { ctrlKey:true, key:'k' });
+    const search = screen.getByLabelText('Filter commands');
+    fireEvent.change(search, { target:{ value:'notifications' } });
+    fireEvent.keyDown(search, { key:'Enter' });
+    fireEvent.keyDown(screen.getByRole('dialog', { name:'Notifications' }), {key:'Escape'});
+    expect(editor).toHaveFocus();
+    expect([editor.selectionStart, editor.selectionEnd]).toEqual([1,5]);
+  });
+
   it('opens notifications without the sidebar and keeps identity verification in the active layer', async () => {
     disposers.push(clientPluginRegistry.registerView('demo.alpha:main', () => <div>Editor</div>));
     render(<SlotRegistryProvider registry={new SlotRegistry()}><HostAppShell /></SlotRegistryProvider>);

@@ -87,6 +87,68 @@ pub struct OpenskyBadgeDto {
     pub target_y: f64,
 }
 
+/// Result of a single Opensky cleanup operation, never a machine-wide safety assertion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
+pub enum OpenskyStopOutcome {
+    Pending,
+    Confirmed,
+    NotActive,
+    Unconfirmed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
+pub enum OpenskyStopScope {
+    Tenant,
+    Desktop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
+pub struct OpenskyStopReceiptDto {
+    pub request_id: String,
+    pub scope: OpenskyStopScope,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub epoch: u64,
+    pub modifiers: OpenskyStopOutcome,
+    pub voice: OpenskyStopOutcome,
+    pub recording: OpenskyStopOutcome,
+    pub browser: OpenskyStopOutcome,
+    pub agent: OpenskyStopOutcome,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
+pub struct OpenskyStopRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
+pub struct OpenskyStopResponse {
+    pub stopped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub status: Option<OpenskyStatusDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub receipt: Option<OpenskyStopReceiptDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub error: Option<String>,
+}
+
 /// Runtime status returned by `GET /api/v1/p/agistack.opensky/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -113,6 +175,13 @@ pub struct OpenskyStatusDto {
     #[cfg_attr(test, ts(optional))]
     pub pending_workflow: Option<OpenskyPendingWorkflowDto>,
     pub learning_workflow_name: Option<String>,
+    // Present only when deletion and learning writes verify the reviewed revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub guarded_workflow_writes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub last_stop: Option<OpenskyStopReceiptDto>,
     #[cfg_attr(test, ts(type = "number"))]
     pub updated_at_ms: u64,
 }
@@ -317,6 +386,18 @@ pub struct OpenskyPendingWorkflowDto {
     pub outcome_unknown: bool,
 }
 
+/// The workflow ID is in the body so a legacy host cannot delete by ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
+pub struct OpenskyDeleteWorkflowRequest {
+    pub workflow_id: String,
+    pub expected_version: u32,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub expected_created_at_ms: u64,
+}
+
 /// Request payload for `POST /api/v1/p/agistack.opensky/workflows/{id}/run`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -341,6 +422,13 @@ pub struct OpenskyWorkflowRunRequest {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
 pub struct OpenskyLessonDto {
+    // Changes with each recorded step and each new lesson, including same-name drafts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub remaining_seconds: Option<u32>,
     pub active: bool,
     pub name: Option<String>,
     pub steps: Vec<String>,

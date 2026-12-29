@@ -368,6 +368,16 @@ pub fn verify_market_index(
     })
 }
 
+/// Check a registry target using the push parser without contacting the registry.
+pub fn validate_oci_publish_target(target: &str, version: &str) -> Result<(), String> {
+    oci::Reference::parse_or_tag(target, version).map(|_| ())
+}
+
+/// Apply the same static URL policy as directory index generation.
+pub fn validate_market_base_url(base: &str) -> Result<(), String> {
+    transport::public_url(base).map(|_| ())
+}
+
 /// Push a signed `.agipkg` archive to an OCI Distribution v2 registry target
 /// (`oci://registry/repo` or `oci://registry/repo:version`).
 pub async fn push_oci_package(target: &str, package_bytes: &[u8]) -> Result<String, String> {

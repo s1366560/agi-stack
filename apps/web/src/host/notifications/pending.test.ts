@@ -55,8 +55,10 @@ describe('host pending notification source', () => {
     const signal = fetch.mock.calls[1][2]?.signal;
     toggle(false);
     expect(signal?.aborted).toBe(false);
-    expect(store.read()).toBe(current);
+    expect(store.read().current).toBe(current.current);
+    expect(store.read().checks[0].state).toBe('checking');
     view.unmount();
+    expect(store.read().checks).toEqual([]);
     expect(signal?.aborted).toBe(true);
   });
 
@@ -226,8 +228,9 @@ describe('host pending notification source', () => {
     mount();
     await waitFor(() => expect(store.read().current).toHaveLength(3));
     sdk.refreshPendingNotices!();
-    await waitFor(() => expect(store.read().current).toHaveLength(4));
-    await store.read().current.find(i=>!i.sessionId)!.action!.run();
+    await waitFor(() => expect(store.read().checks[0]?.state).toBe('failed'));
+    expect(store.read().current).toHaveLength(3);
+    await store.read().checks[0].retry!();
     await waitFor(() => expect(store.read().current).toHaveLength(1));
     expect(store.read().current[0].detail).toMatch(/3/);
     sdk.refreshPendingNotices!();
@@ -245,9 +248,9 @@ describe('host pending notification source', () => {
     const {store,fetch,mount} = setup();
     fetch.mockResolvedValue({items:[value]});
     mount();
-    await waitFor(() => expect(store.read().current).toHaveLength(1));
-    expect(store.read().current[0].sessionId).toBeUndefined();
-    expect(store.read().current[0].title).not.toContain('crafted');
+    await waitFor(() => expect(store.read().checks[0]?.state).toBe('failed'));
+    expect(store.read().current).toEqual([]);
+    expect(JSON.stringify(store.read())).not.toContain('crafted');
   });
 });
 
@@ -273,7 +276,7 @@ it('bounds provider responses and reports an incomplete check instead of marking
   fetch.mockResolvedValue({items:many,next_cursor:'more'});
   mount();
   await waitFor(()=>expect(store.read().current.filter(i=>i.kind==='action_required')).toHaveLength(256));
-  expect(store.read().current.find(i=>!i.sessionId)?.title).toMatch(/finish checking/);
+  expect(store.read().checks[0].state).toBe('failed');
   expect(fetch).toHaveBeenCalledOnce();
 });
 
@@ -286,7 +289,7 @@ it('advances a full window across multiple pages without treating displaced rows
   const open = vi.fn();
   sdk.onPendingNotice!(open);
   const ids = () => new Set(store.read().current.filter(i=>i.kind==='action_required').map(i=>i.id));
-  const more = () => store.read().current.find(i=>i.id==='pending-incomplete')?.action;
+  const more = () => store.read().checks[0]?.retry;
   for (const start of [0,1,257]) {
     const batch = windowRows(start);
     for (let offset=0; offset<batch.length; offset+=32) {
@@ -298,7 +301,7 @@ it('advances a full window across multiple pages without treating displaced rows
   await waitFor(()=>expect(ids().size).toBe(256));
   const original = store.read().current.find(i=>i.id==='p:0')!.action!;
   for (const start of [1,257]) {
-    await more()!.run();
+    await more()!();
     expect(ids()).toEqual(new Set(windowRows(start).map(row=>'p:'+row.id)));
     expect(more()).toBeDefined();
     expect(store.read().recent).toEqual([]);
@@ -306,7 +309,7 @@ it('advances a full window across multiple pages without treating displaced rows
   await original.run();
   expect(open).not.toHaveBeenCalled();
   expect(fetch).toHaveBeenCalledTimes(24);
-  await more()!.run();
+  await more()!();
   expect(ids()).toEqual(new Set(['p:'+rows[0].id]));
   expect(more()).toBeUndefined();
   expect(store.read().recent).toEqual([]);
@@ -326,12 +329,14 @@ it('keeps a full window on interrupted scans and budgets consumed by duplicates 
     .mockResolvedValueOnce({items:next.slice(0,100),next_cursor:'interrupted'})
     .mockRejectedValueOnce({status:503});
   mount();
-  await waitFor(()=>expect(store.read().current).toHaveLength(257));
+  await waitFor(()=>expect(store.read().checks[0]?.state).toBe('failed'));
+  expect(store.read().current).toHaveLength(256);
   for (const requests of [2,5,7,9]) {
-    await store.read().current.find(i=>i.id==='pending-incomplete')!.action!.run();
+    await store.read().checks[0].retry!();
+    expect(store.read().checks[0].state).toBe('failed');
     expect(fetch).toHaveBeenCalledTimes(requests);
     expect(new Set(store.read().current.map(i=>i.id))).toEqual(
-      new Set(['pending-incomplete',...first.map(row=>'p:'+row.id)]));
+      new Set(first.map(row=>'p:'+row.id)));
     expect(store.read().recent).toEqual([]);
   }
 });
@@ -342,7 +347,8 @@ it('counts duplicate records toward the read budget across pages', async () => {
     .mockResolvedValueOnce({items:Array(129).fill(rows[0]),next_cursor:'b'})
     .mockResolvedValueOnce({items:[rows[1]]});
   mount();
-  await waitFor(()=>expect(store.read().current).toHaveLength(2));
+  await waitFor(()=>expect(store.read().checks[0]?.state).toBe('failed'));
+  expect(store.read().current).toHaveLength(1);
   expect(fetch).toHaveBeenCalledTimes(2);
   expect(store.read().current.filter(i=>i.kind==='action_required')).toHaveLength(1);
 });
@@ -374,4 +380,27 @@ it('keeps a paused record discoverable and routes administrators to updates with
   await action.run();
   expect(navigate).toHaveBeenCalledWith('host:plugins');
   expect(fetch).toHaveBeenCalledOnce();
+});
+
+it('preserves one actionable notice across duplicate reads and fences the previous revision',async()=>{
+  vi.useFakeTimers();
+  const {store,fetch,sdk,mount} = setup();
+  fetch.mockResolvedValueOnce({items:[rows[0]]})
+    .mockResolvedValueOnce({items:[{...rows[0]}]})
+    .mockResolvedValueOnce({items:[{...rows[0],revision:4}]});
+  const open = vi.fn();
+  sdk.onPendingNotice!(open);
+  mount();
+  await vi.advanceTimersByTimeAsync(1);
+  const first = store.read().current[0];
+  sdk.refreshPendingNotices!();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(store.read().current[0]).toBe(first);
+  sdk.refreshPendingNotices!();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(store.read().current).toHaveLength(1);
+  await first.action!.run();
+  expect(open).not.toHaveBeenCalled();
+  await store.read().current[0].action!.run();
+  expect(open).toHaveBeenCalledExactlyOnceWith(rows[0].id,4);
 });

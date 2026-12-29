@@ -109,14 +109,13 @@ async fn confirm_target(state: &OpenskyState, env: &EventEnvelope, permission: &
     let Ok(Some(saved)) = state.host().storage_get(&env.tenant_id, key).await else {
         return false;
     };
-    if saved["permission"] != permission
-        || !saved["target"].is_string()
-        || target(state, &env.to_principal()).await.as_deref() != saved["target"].as_str()
-        || !state.host().is_current()
-    {
-        return false;
-    }
-    append_unique(state, env, &prefix, "confirmed", json!({})).await
+    // The Agent journal reserves one successor per parent revision. Keep
+    // this check read-only so a crash before reservation can be retried,
+    // including a fresh validation of the permission and target.
+    saved["permission"] == permission
+        && saved["target"].is_string()
+        && target(state, &env.to_principal()).await.as_deref() == saved["target"].as_str()
+        && state.host().is_current()
 }
 
 pub(crate) async fn check(state: &OpenskyState, env: &EventEnvelope) -> Value {

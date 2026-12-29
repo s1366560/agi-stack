@@ -171,8 +171,19 @@ async fn execute_local_command(
     let host = state.host();
     match cmd {
         LocalCommand::Stop => {
-            state.emergency_stop(principal).await;
-            Ok(local_ok(command_id, "stopped", "Stopped", Vec::new()))
+            let result = state.emergency_stop(principal, command_id.clone()).await;
+            if !result.stopped {
+                return Err((
+                    503,
+                    "Opensky stop result unconfirmed. Check the latest stop receipt.".into(),
+                ));
+            }
+            Ok(local_ok(
+                command_id,
+                "stopped",
+                "Opensky confirmed cleanup for this request.",
+                Vec::new(),
+            ))
         }
         LocalCommand::Open { target } => {
             let msg = execute_open_target(state, principal, &target)
@@ -435,7 +446,7 @@ async fn execute_local_command(
                     ));
                 }
                 let dto = learning::start_lesson(state, &principal.tenant_id, &name)
-                    .map_err(|e| (400, e))?;
+                    .map_err(|e| (crate::workflows::workflow_error_json(&e).0, e.to_string()))?;
                 Ok(local_ok(
                     command_id,
                     "learning",
@@ -457,7 +468,9 @@ async fn execute_local_command(
                 ))
             }
             LearningCommand::Cancel => {
-                let _ = learning::cancel_lesson(state, &principal.tenant_id);
+                learning::cancel_lesson(state, &principal.tenant_id, None)
+                    .await
+                    .map_err(|e| (409, e.to_string()))?;
                 Ok(local_ok(
                     command_id,
                     "completed",
@@ -475,7 +488,9 @@ async fn execute_local_command(
                 .await
                 .map_err(|e| match &e {
                     WorkflowError::NotFound(_) => (404, e.to_string()),
-                    WorkflowError::Execution(_) => (409, e.to_string()),
+                    WorkflowError::Conflict(_) | WorkflowError::Execution(_) => {
+                        (409, e.to_string())
+                    }
                     WorkflowError::Invalid(_) => (400, e.to_string()),
                     WorkflowError::Storage(_) => (500, e.to_string()),
                 })?;

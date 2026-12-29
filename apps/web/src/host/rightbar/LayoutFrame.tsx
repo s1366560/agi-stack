@@ -9,6 +9,20 @@ import { layoutStorage } from './layoutStorage';
 
 type Props={Frame:ComponentType<any>;sdk:PluginUiSdk;props:RightbarLayoutProps; local?:boolean};
 const bottom:FrameChannel={kind:'layout'};
+
+// Before layouts reported their live recovery state only persisted tabs
+// distinguished a restorable pane from an empty, previously open guide.
+function savedRegions(raw: string | null) {
+  const regions = new Set<string>();
+  try {
+    const data = JSON.parse(raw ?? 'null');
+    if (Array.isArray(data?.tabs)) for (const tab of data.tabs) {
+      if (typeof tab?.id === 'string' && tab.id && !tab.id.startsWith('guide:') &&
+          typeof tab.entryId === 'string' && tab.entryId) regions.add(tab.location);
+    }
+  } catch { /* A damaged record cannot establish a recovery target. */ }
+  return regions;
+}
 export function BottomFrame({Frame,sdk,props}:{Frame:ComponentType<any>;sdk:PluginUiSdk;props:{mount:(node:HTMLDivElement|null)=>void}}) {
   return <div ref={props.mount} style={{width:'100%',height:'100%',overflow:'hidden'}}>
     <Frame sdk={sdk} channel={bottom}/>
@@ -95,6 +109,7 @@ export function LayoutFrame({Frame,sdk,props:port,local}:Props) {
   const {sessionId,storageKey,entries,compact,persisted,usePublishedLayout}=port;
   const storage=useMemo(()=>layoutStorage(port),[storageKey,sessionId,persisted]);
   const access=useMemo(()=>layoutAccess(storage.layout),[storage]);
+  const previous = useMemo(() => savedRegions(access.layout), [access]);
   const state=useMemo<LayoutState|undefined>(()=>regions && ({
     targets:regions.targets,sessionId,storageKey,entries,
     compact:compact || !!local && (regions.targets.right?.width ?? 0)<768,canReplace:!!usePublishedLayout,
@@ -161,6 +176,8 @@ export function LayoutFrame({Frame,sdk,props:port,local}:Props) {
             !Number.isFinite(view.width) || !Number.isFinite(view.bottomHeight)) break;
           const fullscreen=access.present(view.expanded,view.fullscreen,view.bottomHeight,gesture);
           port.present({expanded:view.expanded,fullscreen,
+            recoverRight: view.recoverRight === undefined ? previous.has('right') : view.recoverRight === true,
+            recoverBottom: view.recoverBottom === undefined ? previous.has('bottom') : view.recoverBottom === true,
             width:Math.min(8192,Math.max(240,view.width)),bottomHeight:port.bottom ?
               Math.min(window.innerHeight*0.72,Math.max(0,view.bottomHeight)) : 0});
           return;

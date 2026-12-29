@@ -390,3 +390,22 @@ it('does not take a new workflow export from a publication when the retained lea
   expect(vi.mocked(useClientModule).mock.calls.filter(([owner,url]) => owner === id && url)).toHaveLength(0);
   expect(ui.result.current.unavailable[0]?.denied).toBe(true);
 });
+
+it('does not start a background workflow lease when read access is withheld', () => {
+  const id = 'agistack.workflows';
+  const data: UiAssemblyDto = {
+    active_plugins:[id],parallel_plugins:[id],plugin_generations:{[id]:'a'},commands:[],views:[],settings_sections:[],
+    slots:[{
+      plugin_id:id, slot:'orchestration.workflows', id:'workflows', title:'Workflows', description:'', order:0,
+      badge:null, renderer:'client_module', action_view:null, action_event:null, scope:'root',
+      entry:'ui/client.mjs', export_name:'WorkflowPanel', match_key:null, asset_url:null,
+      module_url:publication('a').views[0].module_url!.replace(agent,id),
+    }],
+  };
+  const fetch=vi.fn(async()=>new Response('',{status:403}));
+  vi.stubGlobal('fetch',fetch);
+  const ui = renderHook(()=>usePackageComposition(data,null,'denied',undefined,undefined,false));
+  expect(ui.result.current.scheduleViews.flow).toBeUndefined();
+  expect(ui.result.current.unavailable).toHaveLength(0);
+  expect(fetch).not.toHaveBeenCalled();
+});

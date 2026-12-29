@@ -30,6 +30,7 @@ export interface HostCanvasRendererProps {
   profile?: string;
   pageUpdates?: readonly string[];
   navigation?: PluginNavigation;
+  onCheckMarket?: (host?: string) => void;
   onConfigure?: (plugin: InstalledPluginDto) => void;
   principal: PrincipalDto | null;
   hostContext: HostViewContext;
@@ -44,7 +45,7 @@ export function HostCanvasRenderer({
   activeViewId,
   activePluginView,
   assembly,
-  profile, pageUpdates, navigation, onConfigure,
+  profile, pageUpdates, navigation, onConfigure, onCheckMarket,
   hostContext,
   makeSdk,
   onRefreshAssembly,
@@ -83,7 +84,7 @@ export function HostCanvasRenderer({
               navigation={navigation}
               access={assembly.host_access}
               sections={assembly.settings_sections}
-              onConfigure={onConfigure}
+              onConfigure={onConfigure} onCheckMarket={onCheckMarket}
               onAssemblyChanged={onRefreshAssembly}
             />
           </div>

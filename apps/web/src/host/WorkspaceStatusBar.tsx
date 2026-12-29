@@ -1,5 +1,5 @@
 import React, { createRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { Cloud, Laptop, Server } from 'lucide-react';
+import { Cloud, Laptop } from 'lucide-react';
 import { leaseCoordinator, subscribeCoordinatorState } from '@/host/leaseCoordinator';
 import type { NotificationStore } from './notifications/store';
 import { localeRuntime, useI18n } from '@/i18n/localeRuntime';
@@ -11,11 +11,6 @@ import type { EventStreamFrameDto } from '@/generated/EventStreamFrameDto';
 
 export type WorkspaceConnectionStatus = 'live' | 'reconnecting' | 'offline' | 'auth_expired';
 
-export interface WorkspaceExecutionTarget {
-  readonly mode: 'local' | 'cloud' | 'remote';
-  readonly label?: string;
-}
-
 export const WORKSPACE_STATUS_TOPICS = [
   'approval.requested',
   'approval.resolved',
@@ -23,8 +18,6 @@ export const WORKSPACE_STATUS_TOPICS = [
   'workflow.approval.resolved',
   'agent.run.failed',
   'agent.turn.completed',
-  'sandbox.config.updated',
-  'execution.target.changed',
 ] as const;
 
 const WORKSPACE_STATUS_TOPIC_SET = new Set<string>(WORKSPACE_STATUS_TOPICS);
@@ -37,7 +30,10 @@ function identifier(value: unknown) {
   return typeof value === 'string' && value.trim() ? value : undefined;
 }
 
+type Destinations = { workflows: boolean; chat: boolean };
+
 function connectWorkspaceEvents(store: NotificationStore, signal: AbortSignal, jump: (viewId: string) => void) {
+  let available: Destinations = { workflows: false, chat: false };
   const channels = new Map<string, ReturnType<NotificationStore['connect']>>();
   // Keep only the translation callbacks for live notices, never SSE payloads.
   const captions = new Map<string, () => void>();
@@ -62,21 +58,26 @@ function connectWorkspaceEvents(store: NotificationStore, signal: AbortSignal, j
     if (captions.has(id)) return;
     const channel = channels.get(source_plugin) ?? store.connect(source_plugin, signal);
     channels.set(source_plugin, channel);
-    const viewId = workflow ? 'agistack.orchestration:schedules' : 'agistack.agent-runtime:chat';
+    const viewId = workflow ? 'host:workflows' : 'agistack.agent-runtime:chat';
     const publish = () => channel.publishNotice({
       id, sessionId, viewId, title: localeRuntime.translate(key),
-      action: { label: localeRuntime.translate('notice.openPanel'), run: () => jump(viewId) },
+      action: (workflow ? available.workflows : available.chat)
+        ? { label: localeRuntime.translate('notice.openPanel'), run: () => jump(viewId) } : undefined,
     });
     captions.set(id, publish);
     publish();
   }
 
-  return { receive, translate: () => captions.forEach(publish => publish()) };
+  return { receive, refresh: (destinations: Destinations) => {
+    available = destinations;
+    captions.forEach(publish => publish());
+  } };
 }
 
 /** The shell filters by tenant and supplies a store only while event access is granted. */
 export function useWorkspaceStatusEvents(
-  profile: string, store: NotificationStore | undefined, onJumpToView: (viewId: string) => void,
+  store: NotificationStore | undefined, onJumpToView: (viewId: string) => void,
+  { workflows, chat }: Destinations,
 ) {
   const { locale } = useI18n();
   const jump = useRef(onJumpToView);
@@ -92,54 +93,24 @@ export function useWorkspaceStatusEvents(
       controller.abort();
     };
   }, [channel, store]);
-  useLayoutEffect(() => { channel.current?.translate(); }, [channel, locale]);
-  const [executionTarget, setExecutionTarget] = useState<WorkspaceExecutionTarget>(() => ({
-    mode: profile === 'cloud' ? 'cloud' : 'local',
-  }));
-
-  useEffect(() => {
-    setExecutionTarget({ mode: profile === 'cloud' ? 'cloud' : 'local' });
-  }, [profile, store]);
-
+  useLayoutEffect(() => { channel.current?.refresh({ workflows, chat }); }, [channel, locale, workflows, chat]);
   const handleStatusFrame = useCallback((frame: EventStreamFrameDto) => {
-    if (!channel.current) return;
-    const payload = frame.payload ?? {};
-    if (frame.topic === 'sandbox.config.updated' || frame.topic === 'execution.target.changed') {
-      const targetName =
-        typeof payload.device_name === 'string' && payload.device_name.trim()
-          ? payload.device_name.trim()
-          : typeof payload.target_name === 'string' && payload.target_name.trim()
-            ? payload.target_name.trim()
-            : undefined;
-      const backend = typeof payload.backend === 'string' ? payload.backend.toLowerCase() : '';
-      if (targetName) {
-        setExecutionTarget({ mode: 'remote', label: targetName });
-      } else if (backend === 'docker' || backend === 'cubesandbox' || backend === 'cloud') {
-        setExecutionTarget({ mode: 'cloud' });
-      } else if (backend === 'local') {
-        setExecutionTarget({ mode: 'local' });
-      }
-      return;
-    }
-
-    channel.current.receive(frame);
+    channel.current?.receive(frame);
   }, [channel]);
 
-  return { executionTarget, handleStatusFrame };
+  return { handleStatusFrame };
 }
 
 export interface WorkspaceStatusBarProps {
   profile: string;
   runtimeConnected: boolean | null;
   hasHealth: boolean;
-  executionTarget?: WorkspaceExecutionTarget;
 }
 
 export function WorkspaceStatusBar({
   profile,
   runtimeConnected,
   hasHealth,
-  executionTarget,
 }: WorkspaceStatusBarProps): React.JSX.Element {
   const { t } = useI18n();
   const [sseState, setSseState] = useState<HostEventConnectionState>(() =>
@@ -187,14 +158,8 @@ export function WorkspaceStatusBar({
           ? t('status.connection.authExpired')
           : t('status.connection.offline');
 
-  const resolvedTarget: WorkspaceExecutionTarget = executionTarget ?? {
-    mode: profile === 'cloud' ? 'cloud' : 'local',
-  };
-  const executionTargetLabel = resolvedTarget.label
-    ? t('status.execution.target', { name: resolvedTarget.label })
-    : resolvedTarget.mode === 'cloud'
-      ? t('status.execution.cloudRemote')
-      : t('status.execution.localDesktop');
+  const isCloud = profile === 'cloud';
+  const knownHost = hasHealth && (isCloud || profile === 'desktop' || profile === 'local');
 
   return (
     <div className="workspace-status-bar" data-testid="workspace-status-bar">
@@ -208,20 +173,12 @@ export function WorkspaceStatusBar({
         <span>{connectionLabel}</span>
       </span>
 
-      <span
-        className="pill workspace-status-pill"
-        data-testid="workspace-execution-target"
-        data-target-mode={resolvedTarget.mode}
-      >
-        {resolvedTarget.mode === 'cloud' ? (
-          <Cloud size={11} aria-hidden="true" />
-        ) : resolvedTarget.mode === 'remote' ? (
-          <Server size={11} aria-hidden="true" />
-        ) : (
-          <Laptop size={11} aria-hidden="true" />
-        )}
-        <span>{executionTargetLabel}</span>
-      </span>
+      {knownHost && (
+        <span className="pill workspace-status-pill" data-testid="workspace-host" data-profile={profile}>
+          {isCloud ? <Cloud size={11} aria-hidden="true" /> : <Laptop size={11} aria-hidden="true" />}
+          <span>{t(isCloud ? 'status.host.cloud' : 'status.host.local')}</span>
+        </span>
+      )}
     </div>
   );
 }

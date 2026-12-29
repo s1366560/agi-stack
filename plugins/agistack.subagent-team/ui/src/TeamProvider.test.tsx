@@ -10,6 +10,7 @@ const hostRuntime = {
   notify: vi.fn(), navigate: vi.fn(), setConnectionStatus: vi.fn(),
   setRuntimeError: vi.fn(), setActiveScopeKey: vi.fn(),
 };
+const principal = {tenant_id:'tenant',user_id:'user',role:'member',email:'',auth_method:'jwt', permissions:['agistack.agent-runtime:read']};
 const blocked = { id: 'a', status: 'blocked', blocked_by: ['dep'], subject: 'secret title', write_scopes: ['/private/path'], revision: 2 };
 
 it('follows blocked tasks without leaking task content or acting on obsolete links', async () => {
@@ -21,6 +22,7 @@ it('follows blocked tasks without leaking task content or acting on obsolete lin
     ui: { publishNotice, withdrawNotice, navigate },
     fetch: async () => ({}),
   });
+  scope.sdk.auth.getPrincipal = () => principal;
   const wrapper = (visible: boolean) => <TeamProvider sdk={scope.sdk} hostRuntime={hostRuntime}>
     {visible && <TeamBoardView sdk={scope.sdk} />}
   </TeamProvider>;
@@ -52,6 +54,7 @@ it('checks failures on startup and reconnect without retrying a child task', asy
   const { sdk } = createTestUiSdk('agistack.subagent-team', {
     scope: { sessionId: 'current' }, fetch, ui: { publishNotice, withdrawNotice, navigate },
   });
+  sdk.auth.getPrincipal = () => principal;
   const runtime = { ...hostRuntime, onReconnect: (fn: () => void) => { reload = fn; return () => { }; } };
   render(<SessionProviderHost provider={<TeamProvider sdk={sdk} hostRuntime={runtime}>{null}</TeamProvider>}>
     <TeamBoardView sdk={sdk} />
@@ -68,4 +71,17 @@ it('checks failures on startup and reconnect without retrying a child task', asy
   expect(withdrawNotice).toHaveBeenCalledWith(notice.id, 'resolved');
   expect(screen.queryByText(/subagents failed/)).toBeNull();
   expect(fetch.mock.calls.every(([path, init]) => path.startsWith('/status?') && path.includes('session_id=current') && !init?.method)).toBe(true);
+});
+
+it('does not poll or publish session notices without read access', async () => {
+  const fetch = vi.fn();
+  const publishNotice = vi.fn();
+  const {sdk} = createTestUiSdk('agistack.subagent-team',{
+    scope:{sessionId:'sid',projections:{team_tasks:[blocked]}},fetch,ui:{publishNotice},
+  });
+  sdk.auth.getPrincipal = () => ({...principal,permissions:[]});
+  render(<TeamProvider sdk={sdk} hostRuntime={hostRuntime}><TeamBoardView sdk={sdk}/></TeamProvider>);
+  expect(screen.queryByText('secret title')).toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
+  expect(publishNotice).not.toHaveBeenCalled();
 });

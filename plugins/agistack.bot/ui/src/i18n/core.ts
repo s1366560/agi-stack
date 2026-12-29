@@ -96,6 +96,7 @@ export const coreEn = {
 
   'bot.header.label': 'Bot · {unread} unread · {pending} pending approvals',
   'bot.header.pending': 'Bot · Status pending',
+  'bot.header.offline': 'Sync unavailable. Open Bot to check connection.',
 
   'bot.workspace.defaultWorkspace': 'Default workspace',
   'bot.workspace.taskCenter': 'Task center',
@@ -473,6 +474,7 @@ export const coreZh: Record<keyof typeof coreEn, string> = {
 
   'bot.header.label': 'Bot · {unread} 条未读 · {pending} 项待审批',
   'bot.header.pending': 'Bot · 状态待同步',
+  'bot.header.offline': '暂时无法同步，可打开 Bot 检查连接。',
 
   'bot.workspace.defaultWorkspace': '默认工作区',
   'bot.workspace.taskCenter': '任务中心',

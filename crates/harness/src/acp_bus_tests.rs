@@ -93,8 +93,14 @@ impl ZeroPrivilegePlugin for MockAgentRuntimePlugin {
         )?;
         host.events_handle(
             TOPIC_AGENT_CMD_APPROVAL,
-            Arc::new(|_| {
+            Arc::new(|env| {
                 Box::pin(async move {
+                    if env.payload["call_id"] == "pending" {
+                        return Ok(json!({"turn":2,"reason":"awaiting_human","final_text":"private-fixture"}));
+                    }
+                    if env.payload["call_id"] == "unknown" {
+                        return Ok(json!({"turn":2,"final_text":"private-fixture"}));
+                    }
                     Ok(json!({
                         "turn": 1,
                         "reason": "completed",
@@ -112,10 +118,22 @@ impl ZeroPrivilegePlugin for MockAgentRuntimePlugin {
                         "session_id": sid,
                         "approvals": [{
                             "call_id": "call-hitl-1",
+                            "session_id": sid,
+                            "created_at_ms": 1,
+                            "raw_arguments": "private-fixture",
                             "tool_name": "bash",
                             "kind": "approval",
                             "reason": "confirm shell",
                             "options": ["approve_once", "deny"]
+                        }, {
+                            "call_id": "wrong-session",
+                            "session_id": "different",
+                            "created_at_ms": 2,
+                            "raw_arguments": "private-fixture",
+                            "tool_name": "other",
+                            "kind": "approval",
+                            "reason": "private-fixture",
+                            "options": []
                         }]
                     }))
                 })
@@ -230,7 +248,12 @@ async fn acp_via_kernel_routes_all_seven_methods_and_wire_updates_over_event_bus
         json!({"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"s-bus","prompt":"hi"}}),
         json!({"jsonrpc":"2.0","id":5,"method":"session/resolve_approval","params":{"sessionId":"s-bus","callId":"call-hitl-1","decision":"approve_once"}}),
         json!({"jsonrpc":"2.0","id":6,"method":"session/cancel","params":{"sessionId":"s-bus"}}),
-        json!({"jsonrpc":"2.0","id":7,"method":"session/load","params":{"sessionId":"s-bus"}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"session/load","params":{"sessionId":"s-reload"}}),
+        json!({"jsonrpc":"2.0","id":13,"method":"session/resolve_approval","params":{"sessionId":"s-bus","callId":"pending","decision":"approve_once"}}),
+        json!({"jsonrpc":"2.0","id":14,"method":"session/resolve_approval","params":{"sessionId":"s-bus","callId":"unknown","decision":"approve_once"}}),
+        json!({"jsonrpc":"2.0","id":15,"method":"session/resolve_approval","params":{"sessionId":"s-bus","callId":"pending"}}),
+        json!({"jsonrpc":"2.0","id":16,"method":"session/resolve_approval","params":{"sessionId":"s-bus","decision":"deny"}}),
+        json!({"jsonrpc":"2.0","id":17,"method":"private-fixture"}),
     ];
     for req in &requests {
         writer
@@ -251,7 +274,21 @@ async fn acp_via_kernel_routes_all_seven_methods_and_wire_updates_over_event_bus
     }
     server.await.unwrap().unwrap();
 
-    for invalid_id in [8, 9, 10, 11, 12] {
+    assert!(!format!("{lines:?}").contains("private-fixture"));
+    assert!(lines
+        .iter()
+        .any(|v| v["id"] == 17 && v["error"]["code"] == -32601));
+    assert!(lines.iter().any(|v| v["params"]["sessionId"] == "s-reload"
+        && v["params"]["update"]["sessionUpdate"] == "approval_required"
+        && v["params"]["update"]["toolName"] == "bash"));
+    assert!(lines.iter().any(|v| v["id"] == 13
+        && v["result"]["stopReason"] == "awaiting_human"
+        && v["result"]["text"].is_null()
+        && v["result"]["turn"] == 2));
+    assert!(lines
+        .iter()
+        .any(|v| v["id"] == 14 && v["error"]["code"] == -32000));
+    for invalid_id in [8, 9, 10, 11, 12, 15, 16] {
         assert!(lines
             .iter()
             .any(|v| v["id"] == invalid_id && v["error"]["code"] == -32602));

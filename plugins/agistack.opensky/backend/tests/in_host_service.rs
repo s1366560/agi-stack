@@ -45,7 +45,7 @@ async fn local_commands_run_offline_without_llm_or_agent_runtime() {
     assert_eq!(
         registered_routes.len(),
         agistack_opensky_plugin::manifest().routes.len(),
-        "all 24 routes declared in agistack-plugin.toml must be registered 1:1"
+        "all routes declared in agistack-plugin.toml must be registered 1:1"
     );
 
     // 1. Hotkeys and Tray were bound strictly on publication.
@@ -483,13 +483,9 @@ async fn floating_bar_non_local_command_invokes_agent_runtime_with_narrowed_desk
         &h.kernel,
         "POST",
         "/command",
-        Some(json!(OpenskyCommandRequest {
-            text: "Summarize the quarterly revenue chart on screen".into(),
-            locale: Some("en".into()),
-            source: Some("bar".into()),
-            session_id: None,
-            display_id: None,
-            window_only: None,
+        Some(json!({
+            "text": "Summarize the quarterly revenue chart on screen",
+            "locale": "en", "source": "bar"
         })),
     )
     .await;
@@ -526,13 +522,8 @@ async fn floating_bar_non_local_command_invokes_agent_runtime_with_narrowed_desk
         .as_str()
         .is_some_and(|s| !s.is_empty()));
 
-    let stop = call_route(
-        &h.kernel,
-        "POST",
-        "/sharing",
-        Some(json!({"enabled":false})),
-    )
-    .await;
+    let stopped = Some(json!({"enabled": false}));
+    let stop = call_route(&h.kernel, "POST", "/sharing", stopped).await;
     assert_eq!(stop.status, 200);
     let text = call_route(
         &h.kernel,
@@ -668,7 +659,13 @@ async fn workflow_save_run_with_wait_for_and_in_memory_learning_lesson_redacts_s
         parse_json(&call_route(&h.kernel, "GET", "/workflows", None).await);
     assert!(!list_before.iter().any(|w| w.name == "daily-checkin"));
 
-    let save_resp = call_route(&h.kernel, "POST", "/learning/save", Some(json!({}))).await;
+    let save_resp = call_route(
+        &h.kernel,
+        "POST",
+        "/learning/save",
+        Some(json!({"expected_revision":reviewed.revision})),
+    )
+    .await;
     assert_eq!(save_resp.status, 200);
     assert_eq!(
         parse_json::<OpenskyWorkflowDto>(&save_resp).name,

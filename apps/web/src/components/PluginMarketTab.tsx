@@ -1,3 +1,4 @@
+import { desktopOnly } from './pluginRequirements';
 import React, { useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, ExternalLink, Eye, Puzzle, RotateCcw, Star } from 'lucide-react';
 
@@ -14,7 +15,8 @@ import {
 } from './PluginInstallReview';
 import { PluginMarketPacks, type PluginMarketPacksProps } from './PluginMarketPacks';
 import { PluginMarketSearch, type PluginMarketSearchProps } from './PluginMarketSearch';
-import { marketIssueText, safeMarketText } from './marketIssues';
+import { MarketConnection } from './MarketConnection';
+import { marketIssue, marketIssueText, safeMarketText } from './marketIssues';
 import { compatibilityLabel, marketWarning, pluginKindLabel, type PluginTranslate } from './pluginLabels';
 import { catalogDefault } from '@/i18n/dictionaries/pluginMarket';
 import { useI18n } from '@/i18n/localeRuntime';
@@ -28,6 +30,7 @@ import type { InstalledPluginDto } from '@/generated/InstalledPluginDto';
 import './PluginMarket.css';
 
 export interface PluginMarketTabProps extends PluginMarketSearchProps {
+  onCheckMarket?: (host?: string) => void;
   progress?: RenderTask;
   submitted?: PluginTaskDto[];
   market: MarketSearchResponseDto | null;
@@ -67,7 +70,7 @@ function catalogText(item: MarketPluginSummaryDto, locale: string, t: PluginTran
 }
 
 export function PluginMarketTab({
-  market,
+  market, onCheckMarket,
   packs = [],
   profile,
   canManageGrants,
@@ -236,6 +239,7 @@ export function PluginMarketTab({
           {market?.warnings.map((w) => (
             <div key={w} title={marketIssueText(t, w) ?? safeMarketText(w)} style={{ fontSize: 12, color: 'var(--text-muted)', overflowWrap: 'anywhere' }}>
               {t('plugin.marketNotice', { warning: marketWarning(t, w) })}
+              <MarketConnection issue={marketIssue(w)} check={onCheckMarket}/>
             </div>
           ))}
         </div>
@@ -286,7 +290,8 @@ export function PluginMarketTab({
           const resStatus = resolution?.status;
           const upgradeVersion = resolution?.latest_visible_requires_upgrade_version;
           const minRequired = resolution?.min_client_version ?? resolution?.min_host_version;
-          const cardBlocked =
+          const desktop = desktopOnly(item.platforms,profile);
+          const cardBlocked = desktop ||
             resStatus === 'upgrade_required' ||
             resStatus === 'update_requires_upgrade' ||
             resStatus === 'unsupported_or_unknown';
@@ -424,7 +429,7 @@ export function PluginMarketTab({
                     data-testid={`market-install-${item.id}`}
                     disabled
                   >
-                    {resStatus === 'unsupported_or_unknown'
+                    {desktop ? t('plugin.review.desktop') : resStatus === 'unsupported_or_unknown'
                       ? t('plugin.marketUnsupported')
                       : minRequired
                         ? t('plugin.marketUpgradeRequired', { minVersion: minRequired })

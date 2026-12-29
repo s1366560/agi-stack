@@ -483,6 +483,19 @@ impl SqliteStateStore {
         })
     }
 
+    pub fn create_workflow(&self, row: &StoredWorkflowRow) -> CoreResult<bool> {
+        self.db.write_sync(|conn| {
+            conn.execute(
+                "INSERT INTO workflow_definitions (id, name, description, steps_json, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO NOTHING",
+                params![row.id, row.name, row.description, row.steps_json, row.updated_at_ms],
+            )
+            .map(|written| written == 1)
+            .map_err(|e| CoreError::Storage(format!("create workflow: {e}")))
+        })
+    }
+
     pub fn save_workflow(&self, row: &StoredWorkflowRow) -> CoreResult<()> {
         self.db.write_sync(|conn| {
             conn.execute(

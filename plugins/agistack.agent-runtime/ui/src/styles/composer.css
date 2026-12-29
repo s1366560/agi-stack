@@ -99,6 +99,13 @@
   display: none;
 }
 
+.composer-environment-actions .composer-drafts {
+  width: 11em;
+  max-width: 100%;
+  font-size: 12px;
+  text-overflow: ellipsis;
+}
+
 .composer-pill {
   container: composer / inline-size;
   position: relative;

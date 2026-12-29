@@ -1,4 +1,4 @@
-import { hostAdminEn } from '@/i18n/dictionaries/hostAdmin';
+import { hostAdminEn, hostAdminZh } from '@/i18n/dictionaries/hostAdmin';
 import type { I18nKey } from '@/i18n/localeRuntime';
 
 type Translate = (key: I18nKey) => string;
@@ -14,6 +14,11 @@ export function localizeViewTitle(
 ): string {
   const key = `shell.view.${fullViewId}` as keyof typeof hostAdminEn;
   return hostAdminEn[key] === original ? t(key) : original;
+}
+
+export function viewSearchAliases(fullViewId: string, original: string) {
+  const key = `shell.view.${fullViewId}` as keyof typeof hostAdminEn;
+  return hostAdminEn[key] === original ? [original, hostAdminZh[key]] : [original];
 }
 
 /**

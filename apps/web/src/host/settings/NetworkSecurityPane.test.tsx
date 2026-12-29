@@ -146,6 +146,7 @@ describe('NetworkSecurityPane', () => {
       expect(mockedClient.testGlobalNetworkPolicy).toHaveBeenLastCalledWith({ url, purpose, policy });
     }
     fireEvent.click(screen.getByTestId('network-save-btn'));
+    fireEvent.click(screen.getByRole('button',{name:'Confirm network changes'}));
     await screen.findByTestId('network-policy-saved');
     expect(mockedClient.updateGlobalNetworkPolicy).toHaveBeenCalledWith({ revision: 0, policy });
     expect(screen.getByTestId('network-save-btn')).toBeDisabled();
@@ -254,4 +255,54 @@ it('keeps a read failure separate from policy values and never displays backend 
   mockedClient.getGlobalNetworkPolicy.mockResolvedValueOnce(makePolicy());
   fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
   expect(await screen.findByTestId('network-save-btn')).toBeDisabled();
+});
+
+it('confirms broadening the policy, blocks replay after a conflict and never shows the server error',async()=>{
+  vi.clearAllMocks();
+  const initial=makePolicy();
+  initial.policy={...initial.policy,mode:'custom',allow_private_ips:false};
+  mockedClient.getGlobalNetworkPolicy.mockResolvedValueOnce(initial);
+  mockedClient.updateGlobalNetworkPolicy.mockRejectedValueOnce(Object.assign(Error('private detail'),{status:409}));
+  render(<NetworkSecurityPane/>);
+  fireEvent.click(await screen.findByTestId('network-toggle-allow_private_ips'));
+  const save=screen.getByTestId('network-save-btn');
+  fireEvent.click(save);
+  expect(mockedClient.updateGlobalNetworkPolicy).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button',{name:'Confirm network changes'}));
+  await screen.findByTestId('network-policy-error');
+  expect(screen.queryByText('private detail')).toBeNull();
+  expect(screen.getByTestId('network-toggle-allow_private_ips')).toBeChecked();
+  expect(save).toBeDisabled();
+  fireEvent.click(save);
+  expect(mockedClient.updateGlobalNetworkPolicy).toHaveBeenCalledTimes(1);
+});
+
+it('drops a restricted network draft and test address when the authority is withdrawn', async () => {
+  mockedClient.getGlobalNetworkPolicy.mockResolvedValueOnce(makePolicy());
+  mockedClient.testGlobalNetworkPolicy.mockRejectedValueOnce(Object.assign(Error('backend detail'),{status:403}));
+  render(<NetworkSecurityPane/>);
+  fireEvent.change(await screen.findByTestId('network-test-url'),{target:{value:'https://example.org'}});
+  fireEvent.click(screen.getByTestId('network-toggle-allow_private_ips'));
+  fireEvent.click(screen.getByTestId('network-test-btn'));
+  const issue=await screen.findByTestId('network-policy-error');
+  expect(issue).not.toHaveTextContent('backend detail');
+  expect(screen.queryByTestId('network-save-btn')).toBeNull();
+  expect(screen.queryByTestId('network-test-url')).toBeNull();
+  mockedClient.getGlobalNetworkPolicy.mockResolvedValueOnce(makePolicy({can_manage:false}));
+  fireEvent.click(screen.getByRole('button',{name:'Refresh'}));
+  expect(await screen.findByTestId('network-test-url')).toHaveValue('');
+  expect(screen.getByTestId('network-policy-readonly')).toBeVisible();
+});
+
+it('does not treat a stale policy receipt as confirmation', async () => {
+  const initial = makePolicy();
+  mockedClient.getGlobalNetworkPolicy.mockResolvedValueOnce(initial);
+  mockedClient.updateGlobalNetworkPolicy.mockResolvedValueOnce(initial);
+  render(<NetworkSecurityPane/>);
+  fireEvent.click(await screen.findByTestId('network-toggle-allow_private_ips'));
+  fireEvent.click(screen.getByTestId('network-save-btn'));
+  await screen.findByTestId('network-policy-error');
+  expect(screen.queryByTestId('network-policy-saved')).toBeNull();
+  expect(screen.getByTestId('network-save-btn')).toBeDisabled();
+  expect(screen.getByTestId('network-toggle-allow_private_ips')).not.toBeChecked();
 });

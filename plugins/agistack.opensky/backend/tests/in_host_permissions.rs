@@ -285,10 +285,17 @@ async fn agent_preflight_is_read_only_and_confirm_rejects_a_replaced_target() {
     );
     assert_eq!(check(true, id).await.unwrap()["ready"], false);
     assert_eq!(check(true, other).await.unwrap()["ready"], true);
+    // Lose the reply before the Agent has durably reserved a successor.
+    // A retry must validate the target again without consuming the pause.
+    assert_eq!(check(true, other).await.unwrap()["ready"], true);
     h.driver
         .set_foreground_identity("win-1", "demo.app", "Demo Window", 4242);
+    assert_eq!(check(true, other).await.unwrap()["ready"], false);
     let (a, b) = tokio::join!(check(true, id), check(true, id));
-    assert_ne!(a.unwrap()["ready"], b.unwrap()["ready"]);
+    assert_eq!(a.unwrap()["ready"], true);
+    assert_eq!(b.unwrap()["ready"], true);
+    h.driver
+        .set_permissions(json!({"accessibility":true,"screen":"denied"}));
     assert_eq!(check(true, id).await.unwrap()["ready"], false);
     assert!(h.driver.recorded_actions().is_empty());
 }

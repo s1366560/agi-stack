@@ -9,19 +9,16 @@ import {
   Plus,
   RefreshCw,
   Sparkles,
-  Trash2,
 } from 'lucide-react';
 import { useI18n, usePluginScope, type ClientPluginViewProps } from '@agistack/plugin-ui-sdk';
 import type { OpenskyDiagnosticsDto } from '@agistack/opensky-contracts/generated/OpenskyDiagnosticsDto';
 import type { OpenskyDisplayDto } from '@agistack/opensky-contracts/generated/OpenskyDisplayDto';
-import type { OpenskyLessonDto } from '@agistack/opensky-contracts/generated/OpenskyLessonDto';
 import type { OpenskyRecordingDto } from '@agistack/opensky-contracts/generated/OpenskyRecordingDto';
 import type { OpenskyStatusDto } from '@agistack/opensky-contracts/generated/OpenskyStatusDto';
 import type { OpenskyWorkflowDto } from '@agistack/opensky-contracts/generated/OpenskyWorkflowDto';
 
 import { translateOpensky, type OpenskyI18nKey } from './locale';
 import {
-  cancelLearning,
   controlRecording,
   createWorkflow,
   deleteWorkflow,
@@ -35,20 +32,19 @@ import {
   formatOpenskyError,
   openPermissionSettings,
   requestPermission,
-  reviewLearning,
   runWorkflow,
-  saveLearning,
   selectDisplay,
   setWindowLock,
-  startLearning,
   submitCommand,
-  triggerEmergencyStop,
   useOpenskyStream,
   type DesktopPermissionTarget,
   type PermissionsSnapshotResponse,
   type WindowLockResponse,
 } from './openskyApi';
 import { ScreenSharing, WorkflowWait } from './ScreenSharing';
+import { WorkflowActions } from './WorkflowActions';
+import { LearningControls } from './LearningControls';
+import { useEmergencyStop } from './useEmergencyStop';
 import { canManageOpensky, WorkbenchEnvSection } from './WorkbenchEnvSection';
 
 export function OpenskyWorkbench({
@@ -65,6 +61,7 @@ export function OpenskyWorkbench({
   const canManage = canManageOpensky(sdk.auth?.getPrincipal?.());
 
   const [status, setStatus] = useState<OpenskyStatusDto | null>(null);
+  const guardedWrites = status?.guarded_workflow_writes === true;
   const [workflows, setWorkflows] = useState<OpenskyWorkflowDto[]>([]);
   const [diagnostics, setDiagnostics] = useState<OpenskyDiagnosticsDto | null>(null);
   const [displays, setDisplays] = useState<OpenskyDisplayDto[]>([]);
@@ -72,14 +69,12 @@ export function OpenskyWorkbench({
   const [recordings, setRecordings] = useState<OpenskyRecordingDto[]>([]);
   const [permissionRequest, setPermissionRequest] = useState(0);
   const [permissions, setPermissions] = useState<PermissionsSnapshotResponse | null>(null);
-  const [lesson, setLesson] = useState<OpenskyLessonDto | null>(null);
 
   const [varValues, setVarValues] = useState<Record<string, Record<string, string>>>({});
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [wfName, setWfName] = useState('');
   const [wfDesc, setWfDesc] = useState('');
   const [wfLines, setWfLines] = useState('');
-  const [lessonName, setLessonName] = useState('');
   const [recordingSeconds, setRecordingSeconds] = useState(5);
 
   const [busy, setBusy] = useState<string | null>(null);
@@ -161,7 +156,7 @@ export function OpenskyWorkbench({
       });
       if (result.status === 'permission_required') {
         setPermissionRequest((request) => request + 1);
-      setPermissions(await fetchPermissions(sdk));
+        setPermissions(await fetchPermissions(sdk));
         setStatus(await fetchStatus(sdk));
       }
       setNotice(
@@ -203,72 +198,24 @@ export function OpenskyWorkbench({
     }
   };
 
-  const handleDeleteWorkflow = async (id: string): Promise<void> => {
-    if (!canManage) return;
-    setBusy(`del:${id}`);
+  const handleDeleteWorkflow = async (wf: OpenskyWorkflowDto): Promise<void> => {
+    if (!canManage || !guardedWrites || busy !== null ||
+      status?.active_workflow_id === wf.id || status?.pending_workflow?.workflow_id === wf.id) return;
+    setBusy(`del:${wf.id}`);
     setError(null);
+    setNotice(null);
     try {
-      await deleteWorkflow(sdk, id);
-      setWorkflows((prev) => prev.filter((item) => item.id !== id));
+      const receipt = await deleteWorkflow(sdk, wf);
+      if (receipt?.deleted !== true || receipt.id !== wf.id) {
+        setError(tr('opensky.workflow.deleteUnknown'));
+        return;
+      }
+      setWorkflows((prev) => prev.filter((item) => item.id !== wf.id));
+      setNotice(tr('opensky.workflow.deleted', { name: wf.name }));
     } catch (err) {
-      setError(formatOpenskyError(err, tr));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const handleStartLearning = async (): Promise<void> => {
-    if (!canManage || !lessonName.trim()) return;
-    setBusy('learn-start');
-    setError(null);
-    try {
-      const dto = await startLearning(sdk, lessonName.trim());
-      setLesson(dto);
-      setNotice(`Learning started: ${dto.name ?? lessonName.trim()}`);
-    } catch (err) {
-      setError(formatOpenskyError(err, tr));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const handleReviewLearning = async (): Promise<void> => {
-    setBusy('learn-review');
-    setError(null);
-    try {
-      const dto = await reviewLearning(sdk);
-      setLesson(dto);
-    } catch (err) {
-      setError(formatOpenskyError(err, tr));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const handleSaveLearning = async (): Promise<void> => {
-    if (!canManage) return;
-    setBusy('learn-save');
-    setError(null);
-    try {
-      const wf = await saveLearning(sdk, { name: lesson?.name ?? undefined });
-      setWorkflows((prev) => [...prev, wf]);
-      setLesson(null);
-      setLessonName('');
-      setNotice(`Saved learned workflow "${wf.name}".`);
-    } catch (err) {
-      setError(formatOpenskyError(err, tr));
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const handleCancelLearning = async (): Promise<void> => {
-    setBusy('learn-cancel');
-    try {
-      await cancelLearning(sdk);
-      setLesson(null);
-    } catch (err) {
-      setError(formatOpenskyError(err, tr));
+      setError((err as { status?: number })?.status === 409
+        ? tr('opensky.workflow.deleteConflict')
+        : formatOpenskyError(err, tr));
     } finally {
       setBusy(null);
     }
@@ -279,10 +226,12 @@ export function OpenskyWorkbench({
     setBusy(`disp:${displayId}`);
     setError(null);
     try {
-      await selectDisplay(sdk, displayId);
-      setDisplays((prev) =>
-        prev.map((d) => ({ ...d, is_selected: d.id === displayId })),
-      );
+      const selection = await selectDisplay(sdk, displayId);
+      setDisplays(selection.displays);
+      if (!selection.confirmed) {
+        setError(tr('opensky.workbench.displayUnconfirmed'));
+        return;
+      }
       setStatus((prev) => (prev ? { ...prev, selected_display_id: displayId } : prev));
     } catch (err) {
       setError(formatOpenskyError(err, tr));
@@ -404,18 +353,7 @@ export function OpenskyWorkbench({
     }
   };
 
-  const handleEmergencyStop = async (): Promise<void> => {
-    setBusy('stop');
-    try {
-      const res = await triggerEmergencyStop(sdk);
-      if (res.status) setStatus(res.status);
-      setNotice(tr('opensky.bar.stopped'));
-    } catch (err) {
-      setError(formatOpenskyError(err, tr));
-    } finally {
-      setBusy(null);
-    }
-  };
+  const emergency = useEmergencyStop(sdk, tr, setStatus);
 
   const onboardingSteps = [
     {
@@ -431,7 +369,7 @@ export function OpenskyWorkbench({
     {
       id: 'display',
       label: 'Target display detected',
-      ok: displays.length > 0,
+      ok: displays.some((display) => display.is_selected),
     },
     {
       id: 'model',
@@ -475,8 +413,7 @@ export function OpenskyWorkbench({
           <button
             type="button"
             className="btn danger sm"
-            disabled={busy === 'stop'}
-            onClick={() => void handleEmergencyStop()}
+            onClick={() => void emergency.stop()}
           >
             <OctagonAlert size={13} />
             {tr('opensky.bar.stop')}
@@ -484,11 +421,11 @@ export function OpenskyWorkbench({
         </div>
       </header>
 
+      {emergency.notice('opensky-workbench-stop-notice')}
       <ScreenSharing sdk={sdk} status={status} onStatus={setStatus} onError={setError}
         onPermissions={setPermissions} permissionRequest={permissionRequest} tr={tr} />
       <WorkflowWait sdk={sdk} status={status} onStatus={setStatus} onError={setError}
         variables={varValues} permissions={permissions} tr={tr} />
-
       {notice && (
         <div className="opensky-notice" role="status" data-testid="opensky-workbench-notice">
           {notice}
@@ -540,6 +477,9 @@ export function OpenskyWorkbench({
           </button>
         </div>
 
+        {status && !guardedWrites && canManage && (
+          <p className="opensky-muted">{tr('opensky.workflow.updateRequired')}</p>
+        )}
         {showCreateForm && canManage && (
           <form className="opensky-subform" onSubmit={(e) => void handleCreateWorkflow(e)}>
             <input
@@ -622,78 +562,31 @@ export function OpenskyWorkbench({
                     <Play size={12} />
                     {tr('opensky.workbench.runWorkflow')}
                   </button>
-                  <button
-                    type="button"
-                    className="btn ghost sm"
-                    data-testid={`opensky-delete-workflow-${wf.id}`}
-                    disabled={!canManage || busy !== null}
-                    onClick={() => void handleDeleteWorkflow(wf.id)}
-                  >
-                    <Trash2 size={12} />
-                    {tr('opensky.workbench.deleteWorkflow')}
-                  </button>
+                  {canManage && guardedWrites && (
+                    <WorkflowActions
+                      key={`${wf.id}:${wf.created_at_ms}:${wf.version}`}
+                      workflow={wf}
+                      running={status?.active_workflow_id === wf.id || busy === `run:${wf.id}`}
+                      disabled={busy !== null || status === null || status.pending_workflow?.workflow_id === wf.id}
+                      deleting={busy === `del:${wf.id}`}
+                      onDelete={() => void handleDeleteWorkflow(wf)}
+                      tr={tr}
+                    />
+                  )}
                 </div>
               </li>
             ))}
           </ul>
         )}
 
-        <div className="opensky-learning-box">
-          <h4>{tr('opensky.workbench.learningTitle')}</h4>
-          <div className="opensky-inline-controls">
-            <input
-              type="text"
-              className="text-input"
-              placeholder="workflow-slug"
-              disabled={!canManage}
-              value={lessonName}
-              onChange={(e) => setLessonName(e.target.value)}
-            />
-            <button
-              type="button"
-              className="btn sm"
-              data-testid="opensky-learning-start-btn"
-              disabled={!canManage || busy !== null || !lessonName.trim()}
-              onClick={() => void handleStartLearning()}
-            >
-              {tr('opensky.workbench.startLearning')}
-            </button>
-            <button
-              type="button"
-              className="btn sm"
-              disabled={busy !== null}
-              onClick={() => void handleReviewLearning()}
-            >
-              {tr('opensky.workbench.reviewLearning')}
-            </button>
-            {lesson?.active && (
-              <>
-                <button
-                  type="button"
-                  className="btn primary sm"
-                  data-testid="opensky-learning-save-btn"
-                  disabled={!canManage || busy !== null}
-                  onClick={() => void handleSaveLearning()}
-                >
-                  {tr('opensky.workbench.saveLearning')}
-                </button>
-                <button
-                  type="button"
-                  className="btn ghost sm"
-                  disabled={busy !== null}
-                  onClick={() => void handleCancelLearning()}
-                >
-                  {tr('opensky.workbench.cancelLearning')}
-                </button>
-              </>
-            )}
-          </div>
-          {lesson?.active && (
-            <div className="opensky-lesson-draft mono">
-              {lesson.steps.length > 0 ? lesson.steps.join('\n') : '(no steps recorded yet)'}
-            </div>
-          )}
-        </div>
+        <LearningControls
+          sdk={sdk}
+          tr={tr}
+          status={status}
+          canManage={canManage}
+          disabled={busy !== null}
+          onSaved={(wf) => setWorkflows((prev) => [...prev.filter((w) => w.id !== wf.id), wf])}
+        />
       </section>
 
       <section className="opensky-card" data-testid="opensky-diagnostics-section">

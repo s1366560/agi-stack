@@ -137,10 +137,6 @@ impl WndProcState {
     }
 
     fn emit_escape(&mut self) {
-        if self.approval_open {
-            self.emit(SurfaceEvent::ApprovalHotkeyDeny);
-            return;
-        }
         let now = Instant::now();
         let double_escape = self
             .last_escape
@@ -252,7 +248,6 @@ pub unsafe extern "system" fn opensky_wndproc(
                         if hwnd == state.approval {
                             state.emit(SurfaceEvent::ApprovalScroll {
                                 delta_y: (-delta as f32) * 0.4,
-                                reached_bottom: false,
                             });
                         }
                     }
@@ -318,6 +313,8 @@ pub unsafe extern "system" fn opensky_wndproc(
                     if let Some(state) = guard.as_mut() {
                         if hwnd == state.panel {
                             state.handle_char(wp as u16);
+                        } else if hwnd == state.approval && state.approval_open && wp == 0x1b {
+                            state.emit(SurfaceEvent::ApprovalHotkeyDeny);
                         }
                     }
                 }

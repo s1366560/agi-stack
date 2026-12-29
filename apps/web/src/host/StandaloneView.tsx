@@ -1,3 +1,4 @@
+import { registerRestartGuard } from './desktopRestart';
 import { focusSurface } from '@/host/frame/focus';
 import { useLayoutEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from 'react';
 
@@ -48,6 +49,7 @@ export function StandaloneView(props: SurfaceProps & {
   const [modal,setModal] = useState(false);
   const [mounted,setMounted] = useState(false);
   const [dirty,setDirty] = useState(false);
+  useLayoutEffect(()=>dirty ? registerRestartGuard('editor',()=> 'dirty') : undefined,[dirty]);
   useLayoutEffect(()=>{
     if (!active || !dirty) return;
     const warn = (event:BeforeUnloadEvent)=>event.preventDefault();

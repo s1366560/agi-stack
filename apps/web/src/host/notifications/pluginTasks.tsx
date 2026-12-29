@@ -1,11 +1,30 @@
-import { createContext, useContext, useEffect, useMemo, type ReactNode, type RefObject } from 'react';
+import { createContext, useContext, useSyncExternalStore, useEffect, useMemo, type ReactNode, type RefObject } from 'react';
 import type { PendingRestartItemDto } from '@/generated/PendingRestartItemDto';
 import type { PluginToggleResponse } from '@/generated/PluginToggleResponse';
 import type { PluginTaskDto } from '@/generated/PluginTaskDto';
 import { hostApiClient } from '@/services/hostApiClient';
 import type { PanelIssues } from './panels';
 
-export const inProgress = (task: PluginTaskDto) => task.status === 'pending' || task.status === 'running';
+import { PluginProgress, inProgress } from './pluginProgress';
+export { inProgress } from './pluginProgress';
+
+const empty = () => 0;
+const noop = () => () => {};
+export function usePluginProgress() {
+  const watch=usePluginTasks();
+  const feed=watch?.progress;
+  useSyncExternalStore(feed?.subscribe ?? noop,feed?.snapshot ?? empty);
+  return feed;
+}
+
+// Keep the panel's navigation and task history, including receipts fetched
+// before the queue watcher mounted. Prefer the matching live receipt.
+export function useVisibleTasks(local:PluginTaskDto[],manage:boolean) {
+  const feed=usePluginProgress();
+  if (!feed || !manage) return local;
+  const ids=new Set(local.map(row=>row.id));
+  return [...feed.active().filter(row=>!ids.has(row.id)),...local.map(row=>feed.receipt(row.id) ?? row)];
+}
 
 // Before inspection, plugin_id may be the original installation spec.
 export const safeTaskPlugin = (id: string) => /^[a-z0-9][a-z0-9._-]{0,100}$/i.test(id) ? id : undefined;
@@ -20,6 +39,7 @@ export const usePluginTasks = (): PluginTaskWatch | undefined => useContext(Task
 /** The task list includes old failures. Only follow running tasks and the ones
  * submitted here. Opening the notification never invokes the original command. */
 export class PluginTaskWatch {
+  readonly progress = new PluginProgress();
   private active = new Set<string>();
   // Only the initial history can race a late submission receipt. Keep its
   // outcome (no diagnostics or specs) until claimed. Null means handled.
@@ -101,6 +121,7 @@ export class PluginTaskWatch {
       for (const id of this.restarts.values()) this.panel.resolve(id, 'removed');
       this.restarts.clear();
     }
+    this.progress.accept(tasks,snapshot);
     this.syncRestarts(tasks, pending);
     for (const task of tasks) {
       const initial = snapshot ? undefined : this.finished.get(task.id);

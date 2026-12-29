@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::time::{timeout, Duration};
 
+use crate::guard::display::resolve_display;
 use crate::guard::verify::{query_displays, query_foreground_identity};
 use crate::plugin::OpenskyState;
 
@@ -82,14 +83,13 @@ fn register_display_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> Ru
                 async move {
                     match query_displays(&api, &req.principal).await {
                         Ok(displays) => {
-                            let selected = st.selected_display_id();
+                            let selected =
+                                resolve_display(&displays, st.selected_display_id().as_deref())
+                                    .map(|display| display.id.clone());
                             let dtos: Vec<OpenskyDisplayDto> = displays
                                 .into_iter()
                                 .map(|d| OpenskyDisplayDto {
-                                    is_selected: selected
-                                        .as_deref()
-                                        .map(|s| s == d.id)
-                                        .unwrap_or(d.primary),
+                                    is_selected: selected.as_deref() == Some(d.id.as_str()),
                                     id: d.id,
                                     name: d.name,
                                     x: d.x,
@@ -127,18 +127,16 @@ fn register_display_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> Ru
                         Ok(v) => v,
                         Err(e) => return err_resp(400, "INVALID_BODY", &e),
                     };
-                    if let Some(ref did) = body.display_id {
-                        let displays = match query_displays(&api, &req.principal).await {
-                            Ok(d) => d,
-                            Err(e) => return err_resp(503, "DISPLAYS_UNAVAILABLE", &e.to_string()),
-                        };
-                        if !displays.iter().any(|d| d.id == *did) {
-                            return err_resp(
-                                404,
-                                "DISPLAY_NOT_FOUND",
-                                &format!("display '{did}' not connected"),
-                            );
-                        }
+                    let displays = match query_displays(&api, &req.principal).await {
+                        Ok(d) => d,
+                        Err(e) => return err_resp(503, "DISPLAYS_UNAVAILABLE", &e.to_string()),
+                    };
+                    if resolve_display(&displays, body.display_id.as_deref()).is_none() {
+                        return err_resp(
+                            404,
+                            "DISPLAY_NOT_FOUND",
+                            "Target display is unavailable. Reconnect it or select another display.",
+                        );
                     }
                     st.set_selected_display_id(body.display_id.clone());
                     st.broadcast_status_for_tenant(&req.principal.tenant_id);

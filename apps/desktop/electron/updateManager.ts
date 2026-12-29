@@ -30,6 +30,7 @@ export interface DesktopUpdateManagerDeps {
   readonly isPackaged: boolean; readonly execPath: string; readonly resourcesPath: string;
   readonly dataDir: string; readonly env: NodeJS.ProcessEnv; readonly argv: readonly string[];
   readonly logBuffer: Pick<BoundedLogBuffer, 'pushLine'>;
+  readonly reviewRestart: () => Promise<boolean>;
   readonly stopHost: () => Promise<void>; readonly restartHost: () => Promise<void>;
   readonly beginUpdateQuit: () => void; readonly endUpdateQuit: () => void;
   readonly openExternal: (url: string) => Promise<unknown> | unknown;
@@ -127,7 +128,7 @@ export class DesktopUpdateManager {
   }
 
   async checkForUpdates(source: 'auto' | 'manual' = 'manual'): Promise<DesktopUpdateState> {
-    if (this.flags.disposed || this.capability === 'disabled' || !this.adapter || this.flags.installing || this.inflight.download) return this.getState();
+    if (this.flags.disposed || this.capability === 'disabled' || !this.adapter || this.flags.installing || this.state.reviewing || this.inflight.download) return this.getState();
     if (source === 'auto' && this.state.phase === 'downloaded') return this.getState();
     if (this.inflight.check) { if (source === 'manual') this.inflight.source = 'manual'; return this.inflight.check; }
     this.inflight.source = source;
@@ -171,9 +172,20 @@ export class DesktopUpdateManager {
     return promise;
   }
 
-  async installAndRestart(): Promise<boolean> {
-    if (this.flags.disposed || this.flags.installing || this.flags.shuttingDown || this.capability !== 'auto'
-        || this.state.phase !== 'downloaded' || !this.verified.ok || !this.adapter) return false;
+  async installAndRestart(expectedVersion?:unknown): Promise<boolean> {
+    const version = this.state.downloadedVersion;
+    if (this.flags.disposed || this.flags.installing || this.flags.shuttingDown || this.state.reviewing ||
+        this.capability !== 'auto' || this.state.phase !== 'downloaded' || !this.verified.ok || !this.adapter ||
+        !version || version !== this.verified.version || (expectedVersion !== undefined && expectedVersion !== version)) return false;
+    this.updateState({reviewing:true});
+    let accepted = false;
+    try { accepted = await this.deps.reviewRestart(); }
+    catch { this.log('restart review unavailable'); }
+    if (!accepted || this.flags.shuttingDown || this.flags.disposed || !this.verified.ok ||
+        this.verified.version !== version || this.state.downloadedVersion !== version || this.state.phase !== 'downloaded') {
+      if (!this.flags.disposed) this.updateState({reviewing:false});
+      return false;
+    }
     this.flags.installing = true;
     this.install = { phase: 'stopping', syncErr: null };
     this.syncAdapter(this.adapter, false);
@@ -193,6 +205,7 @@ export class DesktopUpdateManager {
   }
 
   async setPreferences(patch: unknown): Promise<DesktopUpdatePreferences> {
+    if (this.state.reviewing || this.flags.installing) return {...this.state.preferences};
     const prevTrack = this.state.preferences.track;
     const saved = saveUpdatePreferences(this.deps.dataDir, { ...this.state.preferences, ...validatePreferencesPatch(patch) });
     const trackChanged = saved.track !== prevTrack;
@@ -351,7 +364,7 @@ export class DesktopUpdateManager {
     this.flags.installing = false;
     this.install = { phase: 'none', syncErr: null };
     this.deps.endUpdateQuit();
-    this.updateState({ phase: 'error', errorCode: 'install_failed', errorMessage: message });
+    this.updateState({ phase: 'error', reviewing:false, errorCode: 'install_failed', errorMessage: message });
     try { await this.deps.restartHost(); } catch (e) { this.log(`host restart after failed install failed: ${redactSecrets(extractErrorMessage(e, 'restart failed'))}`); }
     return false;
   }

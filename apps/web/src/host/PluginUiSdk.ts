@@ -42,6 +42,9 @@ export function createPluginUiSdk(
     pageLease?: boolean;
     pendingOwner?: boolean;
     notificationGeneration?: string;
+    automation?: import('@/plugins/packages/automationNavigation').AutomationNavigation;
+    fileReview?: import('@/plugins/packages/fileReview').FileReview;
+    memoryReview?: import('@/plugins/packages/memoryReview').MemoryReview;
     sources?: import('@/plugins/packages/uiServices').ScopeSources;
     navigate: (viewId: string) => void;
     notify: (message: string) => void;
@@ -118,7 +121,6 @@ export function createPluginUiSdk(
       },
     };
   }
-  const { scope, commands, ui } = createUiServices(pluginId, opts, lifetime.signal);
   const scopedUrl = (url: string) => {
     lifetime.signal.throwIfAborted();
     if (!opts.generation) return url;
@@ -138,6 +140,9 @@ export function createPluginUiSdk(
     else headers.delete('x-agistack-ui-lease');
     return { ...init, signal, headers };
   };
+  const { scope, commands, ui } = createUiServices(pluginId, {
+    ...opts, memoryPost:path=>pluginFetch(pluginId,path,request({method:'POST'})),
+  }, lifetime.signal);
   // A UI lease pins an artifact and has its own transport generation. Only a
   // lease for the live artifact carries a notification declaration.
   const policy = lease?.assembly?.notification_policies?.[pluginId];

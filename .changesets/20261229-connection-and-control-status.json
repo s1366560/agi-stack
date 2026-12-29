@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "id": "20261229-connection-and-control-status",
+  "summary": "Prioritize connection results and make the scope of browser and desktop automation explicit",
+  "changes": [
+    {
+      "plugin_id": "agistack.mcp",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Show server registrations first, reveal the connection form on demand and isolate results after permission changes"
+    },
+    {
+      "plugin_id": "agistack.skills-rules",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Summarize skills in the MCP view, link to the authorized editor and respect read-only scans"
+    },
+    {
+      "plugin_id": "agistack.lsp",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Keep automatic server selection visible and disclose custom language programs when required"
+    },
+    {
+      "plugin_id": "agistack.browser",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Show scoped browser connection details, offer bridge settings on failure and constrain legacy snapshots"
+    },
+    {
+      "plugin_id": "agistack.cua",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Identify computer control status and missing system permissions without prompting for access"
+    },
+    {
+      "plugin_id": "agistack.opensky",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Explain the Opensky stop scope and suppress unverified display, window and model state while preserving emergency stop"
+    }
+  ]
+}

@@ -16,6 +16,10 @@ pub use crate::state_input::{
     MIN_APPROVAL_SETTLE_MS,
 };
 
+// Each queued prompt may contain a full IPC frame of encoded preview data.
+// Limit retained frames and decode only the prompt actually being shown.
+const MAX_WAITING_PROMPTS: usize = 8;
+
 /// Tracks which rendered surfaces require a repaint after state changes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SurfaceDirtyFlags {
@@ -69,6 +73,7 @@ pub struct UiState {
     pub note: Option<AssistantNote>,
     pub overlay: OverlayState,
     pub approval: Option<ApprovalState>,
+    waiting_prompts: VecDeque<(ApprovalState, Option<String>)>,
     pub input: ImeInputBuffer,
     pub dirty: SurfaceDirtyFlags,
 }
@@ -119,6 +124,7 @@ impl UiState {
             note: None,
             overlay: OverlayState::default(),
             approval: None,
+            waiting_prompts: VecDeque::new(),
             input: ImeInputBuffer::new(),
             dirty,
         }
@@ -136,10 +142,38 @@ impl UiState {
         if self.overlay.prune_expired(now) {
             self.dirty.overlay = true;
         }
+        if self
+            .approval
+            .as_ref()
+            .is_some_and(|a| a.elapsed_ms(now) >= a.timeout_ms)
+        {
+            self.approval = None;
+            self.dirty.approval = true;
+        }
+        self.show_next_prompt(now);
         if let Some(approval) = &self.approval {
             if approval.needs_settle_repaint(now) {
                 self.dirty.approval = true;
             }
+        }
+    }
+
+    fn show_next_prompt(&mut self, now: Instant) {
+        while self.approval.is_none() {
+            let Some((mut prompt, preview)) = self.waiting_prompts.pop_front() else {
+                break;
+            };
+            // Queueing consumes the original timeout, but never the review delay.
+            prompt.timeout_ms = prompt.timeout_ms.saturating_sub(prompt.elapsed_ms(now));
+            if prompt.timeout_ms == 0 {
+                continue;
+            }
+            prompt.opened_at = now;
+            prompt.decoded_preview = preview.as_deref().and_then(decode_preview_png);
+            self.approval = Some(prompt);
+            self.dirty.approval = true;
+            self.dirty.pill = true;
+            self.dirty.tray = true;
         }
     }
 
@@ -288,31 +322,48 @@ impl UiState {
                 if !self.approval_supported {
                     return HostMessageEffect::ConsentUnavailable { request_id };
                 }
-                let decoded_preview = preview_png_base64.as_deref().and_then(decode_preview_png);
-                self.approval = Some(ApprovalState {
+                if self
+                    .approval
+                    .as_ref()
+                    .is_some_and(|a| a.request_id == request_id)
+                    || self
+                        .waiting_prompts
+                        .iter()
+                        .any(|(a, _)| a.request_id == request_id)
+                {
+                    return HostMessageEffect::None;
+                }
+                self.waiting_prompts
+                    .retain(|(a, _)| a.elapsed_ms(now) < a.timeout_ms);
+                if self.waiting_prompts.len() >= MAX_WAITING_PROMPTS {
+                    return HostMessageEffect::ConsentUnavailable { request_id };
+                }
+                let prompt = ApprovalState {
                     request_id,
                     generation,
                     title,
                     summary,
                     action_kind,
-                    decoded_preview,
+                    decoded_preview: None,
                     requires_scroll,
                     timeout_ms,
                     opened_at: now,
                     scroll_offset: 0.0,
+                    scroll_layout: None,
                     scroll_reached_bottom: !requires_scroll,
                     min_settle_ms: MIN_APPROVAL_SETTLE_MS,
                     settle_completed_rendered: false,
-                });
-                self.dirty.approval = true;
-                self.dirty.pill = true;
-                self.dirty.tray = true;
+                };
+                self.waiting_prompts.push_back((prompt, preview_png_base64));
+                self.show_next_prompt(now);
                 HostMessageEffect::None
             }
             HostToUiMessage::ConsentPromptClose {
                 request_id,
                 reason: _,
             } => {
+                self.waiting_prompts
+                    .retain(|(a, _)| a.request_id != request_id);
                 if self
                     .approval
                     .as_ref()
@@ -373,6 +424,7 @@ impl UiState {
             self.note = None;
             self.overlay.clear();
             self.approval = None;
+            self.waiting_prompts.clear();
             self.rms.reset();
             self.input.clear();
             self.panel_expanded = false;

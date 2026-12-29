@@ -64,3 +64,14 @@ test('newer identical drafts survive old receipts and form storage is scoped', a
   await localRecovery(root,'A',form,{clearDraft:'a'});
   assert.equal((await localRecovery(root,'A',form)).draft,'');
 });
+
+test('approval recovery persists only the receipt identity and never consumes a matching draft', async t=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'agistack-approval-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const key=JSON.stringify(['A','agistack.agent-runtime','sid']);
+  await localRecovery(root,'A',key,{draft:'leave intact',edit:{revision:'r'}});
+  await localRecovery(root,'A',key,{put:{id:'pending',kind:'approval',turn:4,text:'sensitive answer',
+    reply:'approval detail',decision:'accept',attachmentIds:['private']},clearMatchingDraft:'r'});
+  assert.deepEqual(await localRecovery(root,'A',key),{draft:'leave intact',edit:{revision:'r'},
+    operations:[{id:'pending',kind:'approval',turn:4}]});
+});

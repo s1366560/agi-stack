@@ -23,6 +23,7 @@ const MAX_LEARNED_CONTROL_CHARS: usize = 96;
 #[derive(Debug, Clone)]
 pub struct WorkflowLesson {
     pub name: String,
+    pub revision: String,
     pub steps: Vec<String>,
     pub input_counter: usize,
     pub started_at: Instant,
@@ -33,6 +34,7 @@ impl WorkflowLesson {
     pub fn new(name: String) -> Self {
         Self {
             name,
+            revision: uuid::Uuid::new_v4().to_string(),
             steps: Vec::new(),
             input_counter: 0,
             started_at: Instant::now(),
@@ -41,7 +43,7 @@ impl WorkflowLesson {
     }
 
     pub fn is_expired(&self) -> bool {
-        self.started_at.elapsed() > LESSON_TTL
+        self.started_at.elapsed() >= LESSON_TTL
     }
 
     pub fn to_dto(&self) -> OpenskyLessonDto {
@@ -52,6 +54,13 @@ impl WorkflowLesson {
         };
         OpenskyLessonDto {
             active: true,
+            revision: Some(self.revision.clone()),
+            remaining_seconds: Some(
+                LESSON_TTL
+                    .saturating_sub(self.started_at.elapsed())
+                    .as_millis()
+                    .div_ceil(1000) as u32,
+            ),
             name: Some(self.name.clone()),
             steps: self.steps.clone(),
             max_steps: MAX_LESSON_STEPS,
@@ -64,6 +73,8 @@ impl WorkflowLesson {
 pub fn inactive_lesson_dto() -> OpenskyLessonDto {
     OpenskyLessonDto {
         active: false,
+        revision: None,
+        remaining_seconds: None,
         name: None,
         steps: Vec::new(),
         max_steps: MAX_LESSON_STEPS,
@@ -96,17 +107,30 @@ pub fn start_lesson(
     state: &OpenskyState,
     tenant_id: &str,
     raw_name: &str,
-) -> Result<OpenskyLessonDto, String> {
-    let slug = validate_lesson_slug(raw_name)?;
-    let dto = state.start_lesson_inner(tenant_id, slug);
+) -> Result<OpenskyLessonDto, WorkflowError> {
+    let slug = validate_lesson_slug(raw_name).map_err(WorkflowError::Invalid)?;
+    let dto = state.start_lesson_inner(tenant_id, slug).ok_or_else(|| {
+        WorkflowError::Conflict(
+            "Review, save or discard the active lesson before starting another".into(),
+        )
+    })?;
     state.broadcast_status_for_tenant(tenant_id);
     Ok(dto)
 }
 
-pub fn cancel_lesson(state: &OpenskyState, tenant_id: &str) -> OpenskyLessonDto {
-    state.clear_lesson_inner(tenant_id);
+pub async fn cancel_lesson(
+    state: &OpenskyState,
+    tenant_id: &str,
+    expected: Option<&str>,
+) -> Result<OpenskyLessonDto, WorkflowError> {
+    let _write = state.workflow_write(tenant_id).await;
+    if !state.clear_lesson_inner(tenant_id, expected) {
+        return Err(WorkflowError::Conflict(
+            "Learning draft changed or expired".into(),
+        ));
+    }
     state.broadcast_status_for_tenant(tenant_id);
-    inactive_lesson_dto()
+    Ok(inactive_lesson_dto())
 }
 
 pub fn review_lesson(state: &OpenskyState, tenant_id: &str) -> Result<OpenskyLessonDto, String> {
@@ -131,7 +155,9 @@ pub async fn save_lesson(
     principal: &PrincipalContext,
     override_name: Option<String>,
     override_lines: Option<Vec<String>>,
+    expected: Option<&str>,
 ) -> Result<OpenskyWorkflowDto, WorkflowError> {
+    let _write = state.workflow_write(&principal.tenant_id).await;
     let lesson = state
         .active_lesson_snapshot(&principal.tenant_id)
         .ok_or_else(|| {
@@ -140,6 +166,11 @@ pub async fn save_lesson(
             )
         })?;
 
+    if expected.is_some_and(|rev| rev != lesson.revision) {
+        return Err(WorkflowError::Conflict(
+            "Learning draft changed since review".into(),
+        ));
+    }
     let final_name = match override_name {
         Some(n) if !n.trim().is_empty() => {
             validate_lesson_slug(&n).map_err(WorkflowError::Invalid)?
@@ -172,7 +203,8 @@ pub async fn save_lesson(
     )
     .await?;
 
-    state.clear_lesson_inner(&principal.tenant_id);
+    // A newly recorded step or a fresh draft after stop must survive a late KV write.
+    state.clear_lesson_inner(&principal.tenant_id, Some(&lesson.revision));
     state.broadcast_status_for_tenant(&principal.tenant_id);
     Ok(saved)
 }
@@ -309,4 +341,18 @@ pub fn record_open_target(state: &OpenskyState, tenant_id: &str, target: &str) {
             lesson.steps.push(line);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_draft_expires_at_the_reported_deadline() {
+        let mut draft = WorkflowLesson::new("daily".into());
+        assert_eq!(draft.to_dto().remaining_seconds, Some(300));
+        draft.started_at -= LESSON_TTL;
+        assert!(draft.is_expired());
+        assert_eq!(draft.to_dto().remaining_seconds, Some(0));
+    }
 }

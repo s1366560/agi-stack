@@ -216,6 +216,8 @@ Options:
   -p, --prompt <TEXT>     Single-turn prompt for headless profile
                           Use --prompt=<TEXT> for literal option names
                           Without -p, reads nonempty lines until /exit or EOF
+                          Only completed turns succeed. Check paused or
+                          unconfirmed turns before sending another task.
   --session <ID>          Session identifier (default: default-session)
   --preset <NAME>         Agent preset override
   --plugin-package <PATH> Additional .agipkg package to provision (repeatable)
@@ -318,7 +320,7 @@ pub async fn dispatch_early_cli() -> Result<bool, Box<dyn std::error::Error>> {
         Some("plugin") => {
             crate::plugin_cli::run(&raw_args[1..])
                 .await
-                .map_err(std::io::Error::other)?;
+                .map_err(CliDiagnostic)?;
             Ok(true)
         }
         Some("migrate") => {
@@ -338,6 +340,27 @@ pub async fn dispatch_early_cli() -> Result<bool, Box<dyn std::error::Error>> {
         }
     }
 }
+
+// main returns Result and the termination handler prints Debug. Keep human
+// instructions copyable on separate lines without passing terminal escapes.
+pub(crate) struct CliDiagnostic(pub(crate) String);
+impl std::fmt::Display for CliDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        for c in self.0.chars() {
+            if c == '\n' || !c.is_control() {
+                f.write_char(c)?;
+            }
+        }
+        Ok(())
+    }
+}
+impl std::fmt::Debug for CliDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+impl std::error::Error for CliDiagnostic {}
 
 #[cfg(test)]
 mod tests {

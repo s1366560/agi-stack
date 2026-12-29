@@ -84,6 +84,9 @@ export function skillsFrame(sdk:PluginUiSdk, surface:string, name:string, signal
     generation?: number; edit?: symbol; controller: AbortController;
     result: Promise<{ data: unknown; scan: string | null }>;
   } | undefined;
+  // Older signed editors post {name, content}. Bind that create to the
+  // destination read by this frame, never to a newer host workspace.
+  let destination: { generation?: number; token: string } | undefined;
   let skills: symbol | undefined;
   let rules: symbol | undefined;
   async function read<T>(part:'skills'|'rules', run:()=>Promise<T>) {
@@ -101,6 +104,22 @@ export function skillsFrame(sdk:PluginUiSdk, surface:string, name:string, signal
     return value;
   }
   const fetch: PluginUiSdk['routes']['fetch'] = <T>(path:string,init?:RequestInit) => {
+    if (path === '/skills' && init?.method === 'POST') {
+      const payload = typeof init.body === 'string' ? JSON.parse(init.body) : null;
+      const changed = () => Object.assign(Error('Workspace changed'), {status:409});
+      if (!destination || destination.generation !== owner?.generation) return Promise.reject(changed());
+      if (payload?.operation === 'create' && payload.workspace_token !== destination.token) {
+        return Promise.reject(changed());
+      }
+      if (!payload?.operation) {
+        if (typeof payload?.name !== 'string' || typeof payload.content !== 'string' ||
+            Object.keys(payload).length !== 2) return Promise.reject(changed());
+        const body = JSON.stringify({
+          operation:'create', name:payload.name, markdown:payload.content, workspace_token:destination.token,
+        });
+        return sdk.routes.fetch<T>(path,{...init,body});
+      }
+    }
     if ((init?.method === 'PUT' && path.startsWith('/skills/')) || (path === '/reload' && init?.method === 'POST')) {
       return write(() => sdk.routes.fetch<T>(path,{...init,signal:undefined}));
     }
@@ -125,7 +144,15 @@ export function skillsFrame(sdk:PluginUiSdk, surface:string, name:string, signal
       }).then(response => {
         active.throwIfAborted();
         if (owner && (!current(generation) || owner.edit !== edit)) throw new DOMException('Stale scan','AbortError');
-        return { data:response.data, scan:response.headers.get(diagnostics) };
+        const scan = response.headers.get(diagnostics);
+        destination = undefined;
+        if (scan) {
+          try {
+            const token = JSON.parse(scan)?.workspace_token;
+            if (typeof token === 'string' && token) destination = {generation,token};
+          } catch { /* An unreadable or old scan grants no write destination. */ }
+        }
+        return { data:response.data, scan };
       }).finally(() => { if (scanning?.controller === controller) scanning = undefined; });
       scanning = {generation, edit, controller, result};
       return result;

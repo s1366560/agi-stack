@@ -4,7 +4,7 @@ import {
   RotateCcw, SlidersHorizontal,
 } from 'lucide-react';
 import type { RightbarEntry } from '@agistack/plugin-ui-sdk';
-import { clamp, guideId, type Region } from './layout';
+import { clamp, guideId, offers, type Region } from './layout';
 import { defaults } from './storage';
 import { EntryIcon, suffix, Tool, useSize, useWorkspace } from './ui';
 
@@ -126,7 +126,7 @@ export function Guide({ region }: { region: Region }) {
   const sorted = [...port.entries].sort((a, b) =>
     (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity) ||
     a.order - b.order || a.id.localeCompare(b.id));
-  const available = region === 'right' ? sorted : sorted.filter(item => item.locations.includes('bottom'));
+  const available = sorted.filter(item => offers(item, region));
   const items = available.filter(item => !prefs.hidden.includes(item.id));
   const columns = useColumns(width);
   const capacity = columns * prefs.rows;
@@ -136,7 +136,9 @@ export function Guide({ region }: { region: Region }) {
     {editing ? <Settings items={available} done={() => issues.edit(undefined)} /> : !available.length ? <div className="rb-start rb-empty" role="status">
       <RegionIcon size={24} aria-hidden="true" />
       <h3>{t.empty}</h3>
-      <p>{t.install}</p>
+      {issues.dirty || issues.switching
+        ? <button type="button" className="rb-link" onClick={() => issues.edit(region)}>{t.check}</button>
+        : <p>{t.missing}</p>}
     </div> :
       <div className="rb-start">
         <div className="rb-kicker">

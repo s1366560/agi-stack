@@ -117,7 +117,8 @@ it('reports a denied Fake-IP lookup without stale update notices or raw HTTP dia
       debug: 'private backend detail',
     })),
   );
-  render(<PluginsPanel access={admin} />);
+  const check = vi.fn();
+  render(<PluginsPanel access={admin} onCheckMarket={check} />);
   const button = await screen.findByText('Check Updates');
   await waitFor(() => expect(button).toBeEnabled());
   fireEvent.click(button);
@@ -126,6 +127,8 @@ it('reports a denied Fake-IP lookup without stale update notices or raw HTTP dia
   const alert = await screen.findByRole('alert');
   expect(alert).toHaveTextContent(/Fake-IP.*s1366560.github.io/);
   expect(alert).not.toHaveTextContent('private');
+  fireEvent.click(screen.getByRole('button',{name:'Test marketplace connection'}));
+  expect(check).toHaveBeenCalledExactlyOnceWith('s1366560.github.io');
   expect(screen.queryByText(/up to date/i)).toBeNull();
   act(() => localeRuntime.setLocale('zh-CN'));
   expect(alert).toHaveTextContent(/网络安全.*s1366560.github.io/);

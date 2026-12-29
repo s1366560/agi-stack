@@ -7,7 +7,9 @@ import type { SessionSummaryDto } from '@agistack/plugin-contracts/generated/Ses
 import type { SessionSearchHitDto } from '@agistack/plugin-contracts/generated/SessionSearchHitDto';
 import type { createFileClient } from './fileClient';
 
-export interface SessionNavigation {
+import type { SessionIndicators } from '@agistack/plugin-ui-sdk/session-names';
+
+export interface SessionNavigation extends SessionIndicators {
   readonly SessionMenu: ComponentType<{ id: string; name?: string }>;
   readonly sessions: readonly string[];
   readonly sessionSummaries: Readonly<Record<string, SessionSummaryDto>>;

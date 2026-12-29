@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'react';
-import { BookOpen, CircleAlert, History, Pencil, Plus, RotateCcw, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type JSX } from 'react';
+import { BookOpen, CircleAlert, History, Pencil, Plus, RotateCcw } from 'lucide-react';
 
-import { errorText, type BotClient } from './client';
+import { errorText, statusOf, type BotClient } from './client';
 import { useBotI18n } from './i18n';
 import { Dialog, EmptyState, Segmented, type SegmentedOption } from './ui/Controls';
 import { isImeComposing } from './ui/motion';
+import { MemoryRemoval, useMemoryDrafts } from './MemoryActions';
 import './MemorySide.css';
 
 import type { BotDefinition } from '@agistack/bot-contracts/generated/BotDefinition';
@@ -51,19 +52,25 @@ export function MemoryModal({
   const [journalScope, setJournalScope] = useState<BotMemoryScope>(defaultScope);
 
   const [entries, setEntries] = useState<BotMemory[] | null>(null);
-  const [entriesRev, setEntriesRev] = useState(0);
   const [journal, setJournal] = useState<BotMemoryJournalEntry[] | null>(null);
-  const [journalRev, setJournalRev] = useState(0);
   const [journalHasMore, setJournalHasMore] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
 
-  const [newText, setNewText] = useState('');
-  const [newTopic, setNewTopic] = useState('');
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [editText, setEditText] = useState('');
-  const [editTopic, setEditTopic] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  const scopeIdFor = useCallback(
+    (scope: BotMemoryScope): string => {
+      if (scope === 'team') return 'team';
+      if (scope === 'group') return room?.id ?? '';
+      return bot?.id ?? '';
+    },
+    [bot?.id, room?.id],
+  );
+
+  const activeScope: BotMemoryScope = tab === 'history' ? journalScope : tab;
+  const drafts = useMemoryDrafts(activeScope, scopeIdFor(activeScope));
+  const { busy, error, setBusy, setError, edit, revision } = drafts;
+  const { text: newText, topic: newTopic } = drafts.add;
+  const editText = edit?.text ?? '';
+  const editTopic = edit?.topic ?? '';
 
   const [armedUndoId, setArmedUndoId] = useState<string | null>(null);
   const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -93,7 +100,7 @@ export function MemoryModal({
     };
   }, [clearUndoTimer, abortOlderJournal]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const nextDefault: BotMemoryScope = isGroup ? 'group' : 'bot';
     abortOlderJournal();
     loadedEntriesScopeRef.current = null;
@@ -105,8 +112,6 @@ export function MemoryModal({
     setJournal(null);
     setJournalHasMore(false);
     setLoadingOlder(false);
-    setEditingId(null);
-    setError('');
     setArmedUndoId(null);
     clearUndoTimer();
   }, [bot?.id, room?.id, isGroup, clearUndoTimer, abortOlderJournal]);
@@ -114,23 +119,33 @@ export function MemoryModal({
   useEffect(() => {
     if (!open) {
       abortOlderJournal();
+      setEntries(null);
+      setJournal(null);
+      setJournalHasMore(false);
       setLoadingOlder(false);
       setArmedUndoId(null);
       clearUndoTimer();
     }
   }, [open, clearUndoTimer, abortOlderJournal]);
 
-  const scopeIdFor = useCallback(
-    (scope: BotMemoryScope): string => {
-      if (scope === 'team') return 'team';
-      if (scope === 'group') return room?.id ?? '';
-      return bot?.id ?? '';
-    },
-    [bot?.id, room?.id],
-  );
-
-  const activeScope: BotMemoryScope = tab === 'history' ? journalScope : tab;
   const { memoriesByScope, memoryJournal, getLocale } = client;
+
+  function reportFailure(err: unknown, refresh = false) {
+    const status = statusOf(err);
+    if (status === 401 || status === 403) {
+      abortOlderJournal();
+      drafts.reset();
+      setEntries([]);
+      setJournal([]);
+      setJournalHasMore(false);
+      setLoadingOlder(false);
+      setArmedUndoId(null);
+      clearUndoTimer();
+    } else if (refresh) {
+      drafts.refresh();
+    }
+    setError(errorText(err, getLocale()));
+  }
 
   // Lazy load entries only when modal is open on a memory scope tab.
   useEffect(() => {
@@ -151,11 +166,11 @@ export function MemoryModal({
       .catch((err) => {
         if (!controller.signal.aborted && mountedRef.current) {
           setEntries((prev) => prev ?? []);
-          setError(errorText(err, getLocale()));
+          reportFailure(err);
         }
       });
     return () => controller.abort();
-  }, [open, tab, entriesRev, scopeIdFor, memoriesByScope, getLocale]);
+  }, [open, tab, revision, scopeIdFor, memoriesByScope, getLocale]);
 
   // Lazy load change history only when modal is open on the Change history tab.
   useEffect(() => {
@@ -184,14 +199,14 @@ export function MemoryModal({
       .catch((err) => {
         if (!controller.signal.aborted && mountedRef.current) {
           setJournal((prev) => prev ?? []);
-          setError(errorText(err, getLocale()));
+          reportFailure(err);
         }
       });
     return () => {
       controller.abort();
       abortOlderJournal();
     };
-  }, [open, tab, journalScope, journalRev, scopeIdFor, memoryJournal, getLocale, clearUndoTimer, abortOlderJournal]);
+  }, [open, tab, journalScope, revision, scopeIdFor, memoryJournal, getLocale, clearUndoTimer, abortOlderJournal]);
 
   const tabOptions = useMemo<ReadonlyArray<SegmentedOption<ModalTab>>>(() => {
     if (isGroup) {
@@ -227,10 +242,11 @@ export function MemoryModal({
         : undefined;
 
   function handleTabChange(next: ModalTab) {
+    if (next === tab) return;
     abortOlderJournal();
     setLoadingOlder(false);
-    setError('');
-    setEditingId(null);
+    setEntries(null);
+    setJournal(null);
     setArmedUndoId(null);
     clearUndoTimer();
     if (next === 'history') {
@@ -242,9 +258,11 @@ export function MemoryModal({
   }
 
   function handleJournalScopeChange(next: 'bot' | 'team') {
+    if (next === journalScope) return;
     abortOlderJournal();
     setLoadingOlder(false);
-    setError('');
+    setJournal(null);
+    setJournalHasMore(false);
     setJournalScope(next);
     setArmedUndoId(null);
     clearUndoTimer();
@@ -257,7 +275,7 @@ export function MemoryModal({
     setBusy(true);
     setError('');
     try {
-      await client.controlMemory({
+      const receipt = await client.controlMemory({
         bot_id: bot?.id ?? '',
         id: '',
         version: 0,
@@ -268,12 +286,13 @@ export function MemoryModal({
         ...(trimmedTopic ? { topic: trimmedTopic } : {}),
       });
       if (!mountedRef.current) return;
-      setNewText('');
-      setNewTopic('');
-      setEntriesRev((n) => n + 1);
-      setJournalRev((n) => n + 1);
+      if (!receipt.id || receipt.status !== 'saved' || receipt.version !== 1) {
+        throw Error('Invalid memory receipt');
+      }
+      drafts.clearAdd();
+      drafts.refresh();
     } catch (err) {
-      if (mountedRef.current) setError(errorText(err, client.getLocale()));
+      if (mountedRef.current) reportFailure(err);
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -281,14 +300,14 @@ export function MemoryModal({
 
   async function handleSaveEdit(row: BotMemory) {
     const trimmedText = editText.trim();
-    if (!trimmedText || busy || tab === 'history') return;
+    if (!trimmedText || busy || tab === 'history' || edit?.version !== row.version || edit.id !== row.id) return;
     const trimmedTopic = editTopic.trim();
     const topicChanged = trimmedTopic !== (row.topic ?? '');
     if (trimmedText === row.text && !topicChanged) return;
     setBusy(true);
     setError('');
     try {
-      await client.controlMemory({
+      const receipt = await client.controlMemory({
         bot_id: bot?.id ?? '',
         id: row.id,
         version: row.version,
@@ -299,13 +318,14 @@ export function MemoryModal({
         ...(topicChanged ? { topic: trimmedTopic } : {}),
       });
       if (!mountedRef.current) return;
-      setEditingId(null);
-      setEntriesRev((n) => n + 1);
-      setJournalRev((n) => n + 1);
+      if (receipt.id !== row.id || receipt.version !== row.version + 1 || receipt.status !== 'saved') {
+        throw Error('Invalid memory receipt');
+      }
+      drafts.clearEdit();
+      drafts.refresh();
     } catch (err) {
       if (mountedRef.current) {
-        setError(errorText(err, client.getLocale()));
-        setEntriesRev((n) => n + 1);
+        reportFailure(err, true);
       }
     } finally {
       if (mountedRef.current) setBusy(false);
@@ -317,7 +337,7 @@ export function MemoryModal({
     setBusy(true);
     setError('');
     try {
-      await client.controlMemory({
+      const receipt = await client.controlMemory({
         bot_id: bot?.id ?? '',
         id: row.id,
         version: row.version,
@@ -326,13 +346,15 @@ export function MemoryModal({
         scope_id: scopeIdFor(tab),
       });
       if (!mountedRef.current) return;
-      if (editingId === row.id) setEditingId(null);
-      setEntriesRev((n) => n + 1);
-      setJournalRev((n) => n + 1);
+      if (receipt.id !== row.id || receipt.version !== row.version + 1 ||
+          receipt.status !== (action === 'delete' ? 'deleted' : 'saved')) {
+        throw Error('Invalid memory receipt');
+      }
+      if (edit?.id === row.id) drafts.clearEdit();
+      drafts.refresh();
     } catch (err) {
       if (mountedRef.current) {
-        setError(errorText(err, client.getLocale()));
-        setEntriesRev((n) => n + 1);
+        reportFailure(err, true);
       }
     } finally {
       if (mountedRef.current) setBusy(false);
@@ -362,12 +384,10 @@ export function MemoryModal({
         scope_id: entry.scope_id,
       });
       if (!mountedRef.current) return;
-      setJournalRev((n) => n + 1);
-      setEntriesRev((n) => n + 1);
+      drafts.refresh();
     } catch (err) {
       if (mountedRef.current) {
-        setError(errorText(err, client.getLocale()));
-        setJournalRev((n) => n + 1);
+        reportFailure(err, true);
       }
     } finally {
       if (mountedRef.current) setBusy(false);
@@ -396,7 +416,7 @@ export function MemoryModal({
       setJournalHasMore(older.length >= JOURNAL_PAGE_SIZE);
     } catch (err) {
       if (!controller.signal.aborted && mountedRef.current && olderJournalAbortRef.current === controller) {
-        setError(errorText(err, getLocale()));
+        reportFailure(err);
       }
     } finally {
       if (mountedRef.current && olderJournalAbortRef.current === controller) {
@@ -490,8 +510,7 @@ export function MemoryModal({
                 aria-label={bt('bot.memoryModal.textAria')}
                 placeholder={bt('bot.memoryModal.addPlaceholder')}
                 value={newText}
-                disabled={busy}
-                onChange={(e) => setNewText(e.target.value)}
+                onChange={(e) => drafts.changeAdd({ text: e.target.value })}
                 onKeyDown={(e) => {
                   if (isImeComposing(e)) return;
                   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
@@ -508,8 +527,7 @@ export function MemoryModal({
                   aria-label={bt('bot.memoryModal.topicAria')}
                   placeholder={bt('bot.memoryModal.topicPlaceholder')}
                   value={newTopic}
-                  disabled={busy}
-                  onChange={(e) => setNewTopic(e.target.value)}
+                  onChange={(e) => drafts.changeAdd({ topic: e.target.value })}
                 />
                 <button
                   type="submit"
@@ -517,7 +535,8 @@ export function MemoryModal({
                   disabled={busy || !newText.trim()}
                 >
                   <Plus size={14} aria-hidden="true" />
-                  <span>{bt('bot.memoryModal.addButton')}</span>
+                  <span>{tab === 'team' ? bt('bot.memoryModal.addTeam') :
+                    bt('bot.memoryModal.addTo', { name: subjectName || scopeIdFor(tab) })}</span>
                 </button>
               </div>
             </form>
@@ -535,9 +554,10 @@ export function MemoryModal({
                 {entries.map((row) => {
                   const isManual = row.id === 'definition';
                   const isPending = row.state === 'pending';
-                  const isEditing = editingId === row.id;
+                  const isEditing = edit?.id === row.id;
+                  const stale = isEditing && edit?.version !== row.version;
                   return (
-                    <article key={`${row.id}:${row.version}`} className="bt-mem-item">
+                    <article key={JSON.stringify([tab, scopeIdFor(tab), row.id, row.version])} className="bt-mem-item">
                       <div className="bt-mem-item-head">
                         <div className="bt-mem-item-meta">
                           {row.topic && <span className="bt-mem-topic">{row.topic}</span>}
@@ -558,39 +578,22 @@ export function MemoryModal({
                                 >
                                   {bt('bot.memoryModal.confirm')}
                                 </button>
-                                <button
-                                  type="button"
-                                  className="btn ghost sm"
-                                  disabled={busy}
-                                  onClick={() => void handleRowAction(row, 'delete')}
-                                >
-                                  {bt('bot.common.dismiss')}
-                                </button>
+                                <MemoryRemoval scope={tab} pending={isPending} disabled={busy}
+                                  onConfirm={() => void handleRowAction(row, 'delete')} />
                               </>
                             ) : (
                               <>
                                 <button
                                   type="button"
                                   className="btn ghost sm"
-                                  disabled={busy}
-                                  onClick={() => {
-                                    setEditingId(row.id);
-                                    setEditText(row.text);
-                                    setEditTopic(row.topic ?? '');
-                                  }}
+                                  disabled={busy || Boolean(edit && entries.some(item => item.id === edit.id))}
+                                  onClick={() => drafts.beginEdit(row)}
                                 >
                                   <Pencil size={12} aria-hidden="true" />
                                   <span>{bt('bot.common.edit')}</span>
                                 </button>
-                                <button
-                                  type="button"
-                                  className="btn ghost sm"
-                                  disabled={busy}
-                                  onClick={() => void handleRowAction(row, 'delete')}
-                                >
-                                  <Trash2 size={12} aria-hidden="true" />
-                                  <span>{bt('bot.memoryModal.delete')}</span>
-                                </button>
+                                <MemoryRemoval scope={tab} pending={isPending} disabled={busy}
+                                  onConfirm={() => void handleRowAction(row, 'delete')} />
                               </>
                             )}
                           </div>
@@ -605,13 +608,14 @@ export function MemoryModal({
                             if (e.key === 'Escape') {
                               e.preventDefault();
                               e.stopPropagation();
-                              setEditingId(null);
+                              drafts.clearEdit();
                             } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
                               e.preventDefault();
                               void handleSaveEdit(row);
                             }
                           }}
                         >
+                          {stale && <p role="alert">{bt('bot.memoryModal.changed')} {row.text}</p>}
                           <textarea
                             className="text-area"
                             rows={3}
@@ -619,7 +623,7 @@ export function MemoryModal({
                             value={editText}
                             autoFocus
                             disabled={busy}
-                            onChange={(e) => setEditText(e.target.value)}
+                            onChange={(e) => drafts.changeEdit({ text: e.target.value })}
                           />
                           <div className="bt-mem-add-row">
                             <input
@@ -630,13 +634,13 @@ export function MemoryModal({
                               placeholder={bt('bot.memoryModal.topicPlaceholder')}
                               value={editTopic}
                               disabled={busy}
-                              onChange={(e) => setEditTopic(e.target.value)}
+                              onChange={(e) => drafts.changeEdit({ topic: e.target.value })}
                             />
                             <button
                               type="button"
                               className="btn ghost sm"
                               disabled={busy}
-                              onClick={() => setEditingId(null)}
+                              onClick={() => drafts.clearEdit()}
                             >
                               {bt('bot.common.cancel')}
                             </button>
@@ -644,7 +648,7 @@ export function MemoryModal({
                               type="button"
                               className="btn primary sm"
                               disabled={
-                                busy ||
+                                busy || stale ||
                                 !editText.trim() ||
                                 (editText.trim() === row.text && editTopic.trim() === (row.topic ?? ''))
                               }
@@ -712,7 +716,8 @@ export function MemoryModal({
                             <span className="pill">{bt('bot.memoryModal.undoneBadge')}</span>
                           )}
                         </div>
-                        {!entry.undone && (
+                        {!entry.undone && entry.id && entry.scope === journalScope &&
+                          entry.scope_id === scopeIdFor(journalScope) && (
                           <button
                             type="button"
                             className={isArmed ? 'btn sm bt-mem-undo-armed' : 'btn ghost sm'}
@@ -726,6 +731,9 @@ export function MemoryModal({
                           </button>
                         )}
                       </div>
+                      {isArmed && entry.scope === 'bot' && (
+                        <small role="status">{bt('bot.memoryModal.undoImpact')}</small>
+                      )}
                       <div className="bt-mem-diff">
                         {entry.before && (
                           <div className="bt-mem-diff-line" data-kind="before">

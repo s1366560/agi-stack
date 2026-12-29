@@ -64,6 +64,33 @@ describe('versioned settings recovery', () => {
     expect(onSave).toHaveBeenCalledOnce();
   });
 
+  it('allows closing after reverting the last field and resumes following newer snapshots', () => {
+    const onSave = vi.fn();
+    let canClose: () => boolean | string = () => false;
+    const registerCloseGuard = (guard: typeof canClose) => {
+      canClose = guard;
+      return () => {};
+    };
+    const props = { ...initial, onSave, registerCloseGuard };
+    const view = render(<SchemaSettingsRenderer {...props} />);
+    const save = screen.getByRole('button', { name: 'Save Settings' });
+    const label = screen.getByLabelText('label');
+    fireEvent.change(label, { target: { value: 'temporary' } });
+    expect(canClose()).not.toBe(true);
+    fireEvent.change(label, { target: { value: initial.value.label } });
+    expect(canClose()).toBe(true);
+    expect(save).toBeDisabled();
+    view.rerender(<SchemaSettingsRenderer {...props} revision={2} value={{ ...initial.value, label: 'newer' }} />);
+    expect(label).toHaveValue('newer');
+    fireEvent.change(screen.getByLabelText('api_key'), { target: { value: 'typed' } });
+    fireEvent.change(label, { target: { value: 'temporary' } });
+    fireEvent.change(label, { target: { value: 'newer' } });
+    expect(canClose()).not.toBe(true);
+    expect(save).toBeEnabled();
+    expect(screen.getByLabelText('api_key')).toHaveValue('typed');
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
   it('distinguishes malformed replies from invalid local JSON and verifies both revisions', async () => {
     const onSave = vi.fn().mockRejectedValue(new SyntaxError('truncated response'));
     render(<SchemaSettingsRenderer {...initial} schema={null} patchRevision={6} onSave={onSave} />);
@@ -181,9 +208,14 @@ it('only asks for a container image when needed and keeps unsaved input across s
   expect(screen.getByLabelText('Backend')).toHaveFocus();
   expect(screen.getByText('Choose docker under Backend to see Image.')).toBeVisible();
   const choose = (value: string) => fireEvent.change(screen.getByLabelText('Backend'), { target: {value} });
+  const saveButton = screen.getByRole('button', {name: 'Save Settings'});
+  choose('docker');
+  choose('local');
+  expect(saveButton).toBeDisabled();
   choose('docker');
   fireEvent.change(screen.getByLabelText('Image'), { target: {value: 'next'} });
   choose('local');
+  expect(saveButton).toBeEnabled();
   expect(screen.queryByLabelText('Image')).toBeNull();
   choose('docker');
   expect(screen.getByLabelText('Image')).toHaveValue('next');

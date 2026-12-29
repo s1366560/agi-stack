@@ -20,7 +20,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  max-width: min(250px, 100%);
+  max-width: min(420px, 100%);
   border-radius: 8px;
   padding: 6px 8px;
 }
@@ -33,7 +33,8 @@
   background: var(--bg-hover);
   color: var(--text-primary);
 }
-.ws-env-trigger svg {flex-shrink: 0;}
+.ws-env-trigger svg, .ws-env-trigger .ws-env-count {flex-shrink: 0;}
+.ws-env-heading {flex-wrap: wrap;}
 .ws-env-panel {
   position: fixed;
   z-index: 120;

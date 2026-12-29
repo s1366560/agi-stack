@@ -1,10 +1,10 @@
 import { useLocalDraft } from '@agistack/plugin-ui-sdk';
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Code2, Edit3, FileText, Save, X } from 'lucide-react';
 import type { SkillDetailDto } from '@agistack/skills-rules-contracts/generated/SkillDetailDto';
-import type { UpsertSkillRequest } from '@agistack/skills-rules-contracts/generated/UpsertSkillRequest';
+import type { SkillWriteRequest } from '@agistack/skills-rules-contracts/generated/SkillWriteRequest';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
-import { createSkillsT } from './locale';
+import { createSkillsT, skillSaveError } from './locale';
 
 function stripFrontmatter(raw: string): string {
   const normalized = raw.replace(/\r\n/g, '\n');
@@ -15,7 +15,7 @@ function stripFrontmatter(raw: string): string {
 }
 
 export function SkillDetailDrawer({
-  sdk, skillName,
+  sdk, skillName, readOnly,
   routes,
   Markdown,
   locale,
@@ -23,6 +23,7 @@ export function SkillDetailDrawer({
   onSaved,
 }: {
   sdk?: PluginUiSdk;
+  readOnly?: boolean;
   skillName: string;
   routes: PluginUiSdk['routes'];
   Markdown?: PluginUiSdk['ui']['Markdown'];
@@ -31,29 +32,57 @@ export function SkillDetailDrawer({
   onSaved: (detail: SkillDetailDto) => void;
 }) {
   const tr = createSkillsT(locale);
+  const drawer = useRef<HTMLElement>(null);
   const [detail, setDetail] = useState<SkillDetailDto | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
-  const local = useLocalDraft(sdk,detail?.editable ?
+  const writable = !readOnly && !!detail?.editable && !!detail.file_version;
+  const [unverified, setUnverified] = useState(false);
+  const local = useLocalDraft(sdk,detail ?
     JSON.stringify(['skill',sdk?.scope.getSnapshot().sessionId,skillName]) : null);
   const [confirm,setConfirm] = useState<'leave'|'discard'>();
   const savedDraft = (() => {
     if (!local.value) return;
     try {
       const value = JSON.parse(local.value);
-      if (Number.isSafeInteger(value?.base) && typeof value.content === 'string')
-        return {base:value.base as number,content:value.content as string};
+      if ((Number.isSafeInteger(value?.base) || typeof value?.base === 'string') &&
+          typeof value.content === 'string') {
+        return {base:value.base as number | string,content:value.content as string};
+      }
     } catch { /* Ignore malformed local state. */ }
   })();
-  const conflict = !!savedDraft && savedDraft.base !== detail?.revision;
+  // A numeric base belongs to the old toggle-only revision scheme. Always
+  // require a comparison before the user can adopt the current file version.
+  const conflict = !!savedDraft && savedDraft.base !== detail?.file_version;
   const draft = savedDraft?.content ?? detail?.content ?? '';
-  const setDraft = (content:string) => local.setValue(JSON.stringify({base:savedDraft?.base ?? detail?.revision,content}));
+  const setDraft = (content:string) => local.setValue(JSON.stringify({base:savedDraft?.base ?? detail?.file_version,content}));
   const changed = !!savedDraft && draft !== detail?.content;
   const close = () => editing && changed ? setConfirm('leave') : onClose();
   useEffect(()=>{ if (local.edited) setEditing(true); },[local.edited]);
   const [saving, setSaving] = useState(false);
+
+  // The settings frame scrolls independently. The drawer follows the entire
+  // grid, so even the last card can open a preview completely below the fold.
+  useLayoutEffect(() => {
+    const panel = drawer.current;
+    if (!panel) return;
+    const trigger = document.activeElement;
+    panel.focus();
+    return () => {
+      if (panel.contains(document.activeElement) && trigger instanceof HTMLElement && trigger.isConnected) {
+        trigger.focus();
+      }
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const panel = drawer.current;
+    if (!loading && panel && document.activeElement === panel) {
+      panel.scrollIntoView?.({ block: 'nearest', behavior: 'instant' });
+    }
+  }, [loading]);
 
   useEffect(() => {
     let cancelled = false;
@@ -91,29 +120,49 @@ export function SkillDetailDrawer({
   });
 
   const handleSave = async () => {
-    if (!detail || saving || conflict) return;
+    if (!detail?.file_version || !writable || saving || conflict || unverified || !changed) return;
     setSaving(true);
     setError(null);
     try {
-      const payload: UpsertSkillRequest = {
+      const payload: SkillWriteRequest = {
+        operation: 'edit',
         name: detail.summary.name,
-        content: draft,
-        expected_revision: detail.revision,
+        markdown: draft,
+        expected_file_version: detail.file_version,
       };
       const saved = await routes.fetch<SkillDetailDto>('/skills', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
+      if (!saved?.file_version || saved.summary.name !== skillName || saved.content !== draft) {
+        throw Error('Unconfirmed skill');
+      }
       setDetail(saved);
       if (local.isCurrent(local.revision)) {
         local.clear(local.revision);
         setEditing(false);
       } else {
-        local.setValue(value => JSON.stringify({...JSON.parse(value),base:saved.revision}));
+        local.setValue(value => JSON.stringify({...JSON.parse(value),base:saved.file_version}));
       }
       onSaved(saved);
     } catch (err) {
-      setError(tr('saveFailed', { err: String(err) }));
+      const status = (err as { status?: number })?.status;
+      if (status === 409) {
+        setUnverified(true);
+        try {
+          const latest = await routes.fetch<SkillDetailDto>(`/skills/${encodeURIComponent(skillName)}`);
+          if (!latest.editable || !latest.file_version || latest.summary.name !== skillName) {
+            throw Error('Unavailable skill');
+          }
+          setDetail(latest);
+          setUnverified(false);
+          if (latest.file_version === detail.file_version) setError(tr('writeUnknown'));
+        } catch {
+          setError(tr('unavailableSource'));
+        }
+      } else {
+        setError(tr(skillSaveError(status)));
+      }
     } finally {
       setSaving(false);
     }
@@ -133,6 +182,8 @@ export function SkillDetailDrawer({
 
   return (
     <section
+      ref={drawer}
+      tabIndex={-1}
       className="card"
       role="dialog"
       aria-label={skillName}
@@ -162,7 +213,7 @@ export function SkillDetailDrawer({
               {showRaw ? tr('viewMarkdown') : tr('viewRaw')}
             </button>
           )}
-          {detail?.editable && !editing && (
+          {writable && !editing && (
             <button
               type="button"
               className="btn sm"
@@ -195,6 +246,7 @@ export function SkillDetailDrawer({
       {detail && !loading && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div className="card-subtitle">{detail.summary.description}</div>
+          {!writable && <div className="card-subtitle">{tr('readOnly')}</div>}
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, fontSize: 12 }}>
             {detail.summary.invocation && !detail.summary.invocation.model_invocable && (
@@ -241,9 +293,10 @@ export function SkillDetailDrawer({
               {conflict && <div role="alert">
                 {tr('versionChanged')}
                 <pre>{detail.content}</pre>
-                <button type="button" className="btn sm" onClick={()=>local.setValue(JSON.stringify({base:detail.revision,content:draft}))}>
+                {writable && !unverified && <button type="button" className="btn sm" onClick={()=>
+                  local.setValue(JSON.stringify({base:detail.file_version,content:draft}))}>
                   {tr('resumeOnVersion')}
-                </button>
+                </button>}
               </div>}
               {confirm && <div role="alertdialog" aria-label={tr('closeDrawer')}>
                 <p>{tr('discardBody', { name: skillName })}</p>
@@ -291,7 +344,7 @@ export function SkillDetailDrawer({
                 <button
                   type="button"
                   className="btn sm primary"
-                  disabled={saving || conflict || !local.ready}
+                  disabled={saving || conflict || !local.ready || !writable || unverified || !changed}
                   onClick={() => void handleSave()}
                 >
                   <Save size={12} />

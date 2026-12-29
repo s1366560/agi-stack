@@ -74,3 +74,23 @@ it('shows the last background action only for the selected session', async () =>
   expect(cleared).toBe(true);
   view.unmount();
 });
+
+it('separates denied macOS grants from the saved input policy and leaves takeover reachable', async()=>{
+  const navigate = vi.fn();
+  const fetch = vi.fn(async(path:string)=>{
+    if (path==='/status') return {connected:true,system_input_blocked:false};
+    if (path==='/access/system') return {
+      platform:'darwin', accessibility:'granted',screen_recording:'denied',helper_available:true,
+      helper_error:'private details', responsible_process:{path:'/private/tool'},
+    };
+    return {target_id:'device-1', revision:2, can_control:true,manual:true,status:'running',blocked_by_other:false};
+  });
+  const snapshot={locale:'en',sessionId:null};
+  const sdk={routes:{fetch},ui:{navigate},scope:{getSnapshot:()=>snapshot,subscribe:()=>()=>{}}} as unknown as PluginUiSdk;
+  render(<CuaLiveTab sdk={sdk}/>);
+  expect(await screen.findByText(/Screen Recording · Denied/)).toBeTruthy();
+  expect(screen.queryByText(/private/)).toBeNull();
+  expect(screen.getByRole('button',{name:'Take over now'})).toBeTruthy();
+  fireEvent.click(screen.getByRole('button',{name:'Check permissions'}));
+  expect(navigate).toHaveBeenCalledWith('agistack.cua:computer-use');
+});

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, ChevronDown, ChevronRight, ClipboardList, FileText, RefreshCw } from 'lucide-react';
 import { Button } from '@agistack/ui-primitives';
 import { ModeIssue, PlanDecision } from './Decision';
@@ -31,7 +31,13 @@ function checklistProgress(markdown: string) {
 export function PlanReviewCard({ onApprovePlan }: {
   onApprovePlan?: (approved: boolean, feedback?: string) => void | Promise<void>;
 }) {
-  const { plan, sdk, approve, deciding } = usePlan();
+  const { plan, sdk, approve, deciding, registerDecision } = usePlan();
+  const card = useRef<HTMLElement>(null);
+  const pending = plan?.status==='pending_approval';
+  useLayoutEffect(()=>{
+    if (!pending) return;
+    return registerDecision?.(()=>card.current?.querySelector('textarea')?.focus());
+  },[pending,registerDecision]);
   const markdown = plan?.status === 'pending_approval' ? plan.content_markdown : '';
   const checklist = useMemo(() => checklistProgress(markdown), [markdown]);
   const { key, text: planFeedback, field, busy, comparison } = useFeedback();
@@ -54,7 +60,7 @@ export function PlanReviewCard({ onApprovePlan }: {
   return <div data-plugin={sdk.pluginId} style={{display:'contents'}}>
     <PlanDecision />
     {plan && plan.status === 'pending_approval' && (
-      <section className="plan-card" data-testid="plan-review-card">
+      <section ref={card} className="plan-card" data-testid="plan-review-card">
         <div className="hitl-header">
           <span className="hitl-title-group">
             <span className="pill warn caps">{t('hitl.planPending')}</span>
@@ -113,14 +119,19 @@ export function PlanReviewCard({ onApprovePlan }: {
 }
 
 export function TodoDock() {
-  const { todos, sdk, plan } = usePlan();
+  const { todos, sdk, plan, registerDecision } = usePlan();
+  const receipt = useRef<HTMLDivElement>(null);
+  const delivered = !!plan?.receipt;
+  useLayoutEffect(()=>{
+    if (delivered) return registerDecision?.(()=>receipt.current?.focus());
+  },[delivered,registerDecision]);
   const [todoExpanded, setTodoExpanded] = useState(false);
   if (!sdk) return null;
   const t = sdk.ui.translate;
   const completedTodos = todos.filter(item => item.status === 'completed').length;
   const todoPct = todos.length > 0 ? Math.round((completedTodos / todos.length) * 100) : 0;
   return <div data-plugin={sdk.pluginId} style={{display:'contents'}}>
-    {plan?.receipt && <PlanDecision />}
+    {plan?.receipt && <div tabIndex={-1} ref={receipt}><PlanDecision /></div>}
     {todos.length > 0 && (
       <div className="todo-dock-strip" data-testid="todo-checklist">
         <Button
@@ -135,7 +146,7 @@ export function TodoDock() {
           </span>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <span className="pill ok">
-              {completedTodos}/{todos.length} done
+              {completedTodos}/{todos.length}
             </span>
             {todoExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           </span>

@@ -150,12 +150,12 @@ describe('MemoryModal multi-scope CRUD, budget bar, and two-click journal undo',
     );
 
     fireEvent.change(screen.getByLabelText('Memory text'), { target: { value: 'token sk-secret123456' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Add memory' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add to Alpha' }));
     expect(await screen.findByRole('alert')).toHaveTextContent(/secret or credential/i);
 
     fireEvent.change(screen.getByLabelText('Memory text'), { target: { value: 'Always run vitest' } });
     fireEvent.change(screen.getByLabelText('Memory topic'), { target: { value: 'testing' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Add memory' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add to Alpha' }));
     await waitFor(() =>
       expect(controlMemory).toHaveBeenLastCalledWith({
         bot_id: 'alpha', id: '', version: 0, action: 'add', text: 'Always run vitest', scope: 'bot', scope_id: 'alpha', topic: 'testing',
@@ -173,6 +173,11 @@ describe('MemoryModal multi-scope CRUD, budget bar, and two-click journal undo',
 
     const newArticle = screen.getByText('Always run vitest').closest('article') as HTMLElement;
     fireEvent.click(within(newArticle).getByRole('button', { name: 'Delete' }));
+    expect(within(newArticle).getByText(/Removing this memory may stop/i)).toBeVisible();
+    expect(controlMemory).not.toHaveBeenCalledWith(expect.objectContaining({action:'delete'}));
+    fireEvent.click(within(newArticle).getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(within(newArticle).getByRole('button', { name: 'Delete' }));
+    fireEvent.click(within(newArticle).getByRole('button', { name: 'Confirm removal' }));
     await waitFor(() => expect(screen.queryByText('Always run vitest')).toBeNull());
 
     fireEvent.click(screen.getByRole('button', { name: 'Team' }));

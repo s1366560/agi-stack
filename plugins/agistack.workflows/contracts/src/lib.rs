@@ -31,6 +31,33 @@ pub struct RegisterWorkflowRequest {
     pub steps: Vec<Value>,
 }
 
+/// A separate field name prevents older hosts from treating a new request
+/// as an upsert. Existing callers can continue to send an unused `id`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
+pub struct CreateWorkflowRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(alias = "id")]
+    #[cfg_attr(test, ts(optional))]
+    pub custom_id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[cfg_attr(test, ts(type = "Array<Record<string, unknown>>"))]
+    pub steps: Vec<WorkflowStep>,
+}
+
+#[test]
+fn new_registration_format_cannot_fall_back_to_legacy_upsert() {
+    let req = serde_json::json!({"id":"existing","name":"Legacy","steps":[]});
+    let parsed: CreateWorkflowRequest = serde_json::from_value(req).unwrap();
+    assert_eq!(parsed.custom_id.as_deref(), Some("existing"));
+    let current = serde_json::to_value(parsed).unwrap();
+    assert_eq!(current["custom_id"], "existing");
+    assert!(serde_json::from_value::<WorkflowDefinition>(current).is_err());
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../src/generated/"))]

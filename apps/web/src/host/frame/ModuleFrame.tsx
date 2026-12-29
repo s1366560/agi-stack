@@ -1,3 +1,4 @@
+import { recordCommands } from '@/plugins/packages/automationNavigation';
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ComponentType } from 'react';
 import { BackgroundFailure } from '../notifications/NotificationCenter';
 import type { HostRuntimeBridgeApi, PluginUiSdk } from '@agistack/plugin-ui-sdk';
@@ -96,7 +97,17 @@ export function frameComponent(descriptor: Descriptor, incompatible?:()=>void): 
         const read = () => props.current.channel as FrameChannel | undefined;
         connectFrame({
           channel:kind, endpoint:endpoint(kind,read),
-          ready:()=>window.clearTimeout(timeout),
+          ready:()=>{
+            window.clearTimeout(timeout);
+            if (role==='review'||role==='todos') {
+              const targets=props.current.planTargets as ReturnType<typeof import('./planChannel').decisionTargets>|undefined;
+              targets?.bind(role,(session,version,updated)=>{
+                if (signal.aborted || sdk.scope.getSnapshot().sessionId!==session) return;
+                element?.contentWindow?.focus();
+                send({type:'planFocus',session,version,updated});
+              },signal);
+            }
+          },
           planEvent:planController?.receive,
           fit:fit ? n=>setHeight(Math.max(0,Math.min(n,role === 'review' ? 500 : preferences ? 1200 : 260))) : undefined,
           guard, popup:selector ? composerPopup(element!,send,signal) : undefined,
@@ -108,14 +119,16 @@ export function frameComponent(descriptor: Descriptor, incompatible?:()=>void): 
         if (disconnect) signal.addEventListener('abort', disconnect, {once:true});
         const stop = sdk.scope.subscribe(() => update.current());
         signal.addEventListener('abort',stop,{once:true});
-        update.current = () => send({type:'scope',scope:sdk.scope.getSnapshot(),theme:currentTheme.current});
+        const commands = () => [...recordCommands,'plan.open','file.review','workspace.openFile','capabilities.status','memory.distill',
+          'memory.review','memory.audit','memory.model','memory.submit','memory.checked'].filter(sdk.commands.available);
+        update.current = () => send({type:'scope',scope:sdk.scope.getSnapshot(),theme:currentTheme.current,commands:commands()});
         const boot:FrameBoot = {
           hydrationPort:typeof props.current.hydrationPort === 'string' ? props.current.hydrationPort : undefined,
           channel:kind,channelState:read()?.state,
           ...descriptor, inline, type:'agistack:frame', plugin:sdk.pluginId, theme:currentTheme.current,
           props:publicFields(props.current), scope:sdk.scope.getSnapshot(), execution:sdk.execution,
           principal:sdk.auth.getPrincipal(),
-          commands:['plan.open','workspace.openFile','capabilities.status','memory.distill'].filter(sdk.commands.available),
+          commands:commands(),
           canRevealPluginFile:typeof sdk.ui.revealPluginFile === 'function',
         };
         try { send(boot); } catch { fail(); return; }
@@ -140,7 +153,8 @@ export function frameComponent(descriptor: Descriptor, incompatible?:()=>void): 
     useLayoutEffect(() => sendState.current(),[extension?.state]);
     useLayoutEffect(() => update.current(),[theme]);
     useLayoutEffect(() => updateFields.current(),
-      [revision,child.planSnapshot,child.draftMode,child.viewMounted,child.indicator,child.id,child.visible,child.revision,child.params,!!child.rescan,!!child.countWorkflows,!!child.publishIndicator]);
+      [revision,child.planSnapshot,child.draftMode,child.viewMounted,child.indicator,child.id,child.visible,
+        child.revision,child.params,!!child.rescan,!!child.countWorkflows,!!child.publishIndicator,!!child.onOpenModelsSettings]);
     const restart = useCallback(() => {retry(n=>n+1);setFailed(false);}, []);
     if (failed) return <div role="alert" data-testid={`external-module-error-${sdk.pluginId}:${name}`}>
       {descriptor.providerPort && <BackgroundFailure source={sdk.pluginId} retry={restart} />}

@@ -25,7 +25,7 @@ const path = require('node:path');
 const id = path.basename(process.argv[4]);
 const dir = path.join(process.env.RUNNER_TEMP, 'unsigned', id);
 assert.deepEqual(process.argv.slice(2), ['plugin', 'pack', 'plugins/' + id, '--out-dir', dir]);
-assert.equal(fs.realpathSync(process.env.AGISTACK_SDK_ROOT), fs.realpathSync(process.cwd()));
+assert.equal(fs.realpathSync(process.env.AGISTACK_SDK_ROOT), process.cwd());
 fs.appendFileSync('calls', id + '\\n');
 const file = path.join(dir, id + '-1.2.3.agipkg');
 switch (id) {

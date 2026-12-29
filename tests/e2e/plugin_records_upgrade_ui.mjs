@@ -18,10 +18,10 @@ const {chromium}=createRequire(join(REPO_ROOT,'apps/web/package.json'))('playwri
 const web=process.env.AGISTACK_WEB_DIST ?? join(REPO_ROOT,'apps/web/dist');
 const panels=[
   ['orchestration','schedules','SchedulesPanel','New Civil-Time Schedule','orchestration.newSchedule'],
-  ['workflows',null,'WorkflowPanel','Declarative Workflows','workflows.title'],
+  ['workflows','host:workflows','WorkflowPanel','Declarative Workflows','workflows.title'],
   ['observability','observability','ObservabilityPanel','Agent-First Audit Ledger','obs.title'],
-  ['memory-graph','memory','MemoryGraphPanel','Save Memory (Hybrid Vector + FTS5)','memory.saveCardTitle'],
-  ['subagent-team','team','TeamBoardPanel','No Team DAG tasks in this session yet.','team.empty'],
+  ['memory-graph','memory','MemoryGraphPanel','New memory','memory.saveCardTitle'],
+  ['subagent-team','team','TeamBoardPanel','No team tasks yet.','team.empty'],
   ['deliverables','changes','ChangesDeliverablesPanel','Workspace Git Changes','deliverables.title'],
 ];
 const names=panels.map(([name])=>name);
@@ -128,7 +128,8 @@ test('six signed record panels keep their own leases across independent live upg
       async function navigate(name){
         const [,view]=panels.find(([key])=>key===name);
         if(view){
-          const nav=page.getByTestId('nav-view-'+plugin(name)+':'+view);
+          const id=view.startsWith('host:') ? view : plugin(name)+':'+view;
+          const nav=page.getByTestId('nav-view-'+id);
           await page.getByTestId('host-sidebar').waitFor();
           const toggle=page.locator('.more-views-toggle[aria-expanded=false]');
           if(!await nav.count() && await toggle.count()) await toggle.click();
@@ -166,8 +167,27 @@ test('six signed record panels keep their own leases across independent live upg
     assert.equal(without.leases.has(plugin('workflows')),false);
     assert.equal(await without.page.locator('iframe[data-plugin-frame="agistack.workflows"]').count(),0);
     const scheduling = guest(without.page,plugin('orchestration'));
+    const tab = name => scheduling.getByRole('tab',{name,exact:true});
+    async function checkTab(name,suffix) {
+      await without.page.waitForURL(url=>url.hash==='#/automations/schedules'+suffix);
+      await scheduling.getByRole('tab',{name,exact:true,selected:true}).waitFor();
+      assert.equal(await scheduling.getByLabel('Task instructions').count(),Number(!suffix));
+    }
+    await tab('Background Jobs').click();
+    await checkTab('Background Jobs','/jobs');
+    await tab('Session Goal').click();
+    await checkTab('Session Goal','/goals');
+    await without.page.goBack();
+    await checkTab('Background Jobs','/jobs');
+    await without.page.goForward();
+    await checkTab('Session Goal','/goals');
+    await tab('Schedules').click();
+    await checkTab('Schedules','');
     await scheduling.getByPlaceholder('Schedule title',{exact:false}).fill('independent schedule');
     await scheduling.getByLabel('Task instructions').fill('Summarize progress');
+    assert.equal(await scheduling.getByLabel('kind', {exact:true}).inputValue(), 'at');
+    await scheduling.getByLabel('kind', {exact:true}).selectOption('after');
+    await scheduling.getByLabel('Schedule time or interval').fill('3600');
     await scheduling.getByRole('button',{name:'Create',exact:true}).click();
     await scheduling.getByText('independent schedule',{exact:true}).waitFor();
     await without.called('orchestration','/schedules');
@@ -212,6 +232,7 @@ test('six signed record panels keep their own leases across independent live upg
     await mixed.show('orchestration',false);
     await mixed.show('workflows',true);
     await mixed.called('workflows','/workflows');
+    await mixed.show('orchestration',false);
     await guest(mixed.page,plugin('orchestration')).getByText('independent schedule',{exact:true}).waitFor();
     await mixed.page.close();
     for(const name of other) await publish(name,1);
@@ -234,6 +255,7 @@ test('six signed record panels keep their own leases across independent live upg
     try{
       db.exec("CREATE TRIGGER fail_record_vector BEFORE INSERT ON memory_vectors BEGIN SELECT RAISE(ABORT,'index unavailable'); END");
       await a.show('memory-graph',false);
+      await guest(a.page,plugin('memory-graph')).getByRole('button',{name:'New memory'}).click();
       await guest(a.page,plugin('memory-graph')).getByPlaceholder('Title',{exact:true}).fill('legacy page');
       await guest(a.page,plugin('memory-graph')).getByPlaceholder('Memory content...').fill('single save');
       const confirmed=a.page.waitForResponse(r=>r.request().method()==='POST' &&

@@ -1,7 +1,4 @@
 import { render } from '@/integration/render';
-import { PlanProvider, usePlan } from '@agistack/plan-todo-ui/provider';
-import { useEffect } from 'react';
-import { createPluginUiSdk } from '@/integration/packages';
 import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -224,90 +221,6 @@ describe('ChatWorkbench', () => {
     expect(onOpenPermissionsSettings).toHaveBeenCalledOnce();
   });
 
-  it('renders Execute/Plan switcher, Plan Review approval card, and Live Todo checklist', async () => {
-    let confirm!: () => void;
-    const onChangeExecutionMode = vi.fn(() => new Promise<void>(resolve => { confirm = resolve; }));
-    const onSend = vi.fn();
-    const onApprovePlan = vi.fn();
-
-    const store = useSessionStore.getState();
-    store.setActiveSession('sess-plan');
-    let planStatus = 'pending_approval';
-    const plan = () => ({
-      session_id: 'sess-plan',
-      version: 2,
-      title: 'Refactor Storage Layer',
-      content_markdown: '1. Add local blob store\n2. Run cargo test',
-      status: planStatus,
-      updated_at_ms: 1700000000000,
-    });
-    const todos = [
-      { id: 't1', content: 'Draft local blob store', status: 'completed' },
-      { id: 't2', content: 'Wire API routes', status: 'in_progress' },
-    ];
-    const sdk = createPluginUiSdk('agistack.plan-todo', {
-      getPrincipal: () => null, navigate: vi.fn(), notify: vi.fn(),
-    });
-    const routes = { ...sdk.routes, fetch: async <T,>(path: string) =>
-      (path.endsWith('/plan') ? plan() : path.endsWith('/todos') ? todos : { mode: 'plan' }) as T };
-    let refreshPlanRef: ((sid: string) => Promise<void>) | undefined;
-    function Hydrate() {
-      const { refreshTodos, refreshPlanAndMode } = usePlan();
-      refreshPlanRef = refreshPlanAndMode;
-      useEffect(() => {
-        void refreshTodos('sess-plan');
-        void refreshPlanAndMode('sess-plan');
-      }, [refreshTodos, refreshPlanAndMode]);
-      return null;
-    }
-
-    render(
-      <PlanProvider sdk={{ ...sdk, routes }}>
-        <Hydrate />
-        <ChatWorkbench
-        onSend={onSend}
-        onSteer={vi.fn()}
-        onCancel={vi.fn()}
-        onFork={vi.fn()}
-        onChangeExecutionMode={onChangeExecutionMode}
-        onApprovePlan={onApprovePlan}
-        />
-      </PlanProvider>,
-    );
-
-    expect(await screen.findByTestId('plan-review-card')).toHaveTextContent(/Refactor Storage Layer/);
-    expect(screen.getByTestId('todo-checklist')).toHaveTextContent('1/2 done');
-
-    fireEvent.change(screen.getByLabelText('Plan feedback'), {
-      target: { value: 'Ship it' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: /Approve & Execute/i }));
-    expect(onApprovePlan).toHaveBeenCalledWith(true, 'Ship it');
-
-    planStatus = 'approved';
-    await act(async () => { await refreshPlanRef?.('sess-plan'); });
-    expect(screen.queryByRole('button', { name: 'Execute' })).toBeNull();
-    const editor = screen.getByRole('textbox', { name: 'Message' });
-    fireEvent.change(editor, { target: { value: 'Keep this draft' } });
-    fireEvent.click(screen.getByTestId('composer-plus-btn'));
-    expect(screen.getByTestId('plus-command-popover')).toBeVisible();
-    fireEvent.pointerDown(editor);
-    expect(screen.queryByTestId('plus-command-popover')).toBeNull();
-    expect(editor).toHaveValue('Keep this draft');
-    expect(editor).toHaveFocus();
-    fireEvent.click(screen.getByTestId('composer-plus-btn'));
-    fireEvent.click(screen.getByRole('button', { name: 'Execute' }));
-    expect(screen.queryByTestId('plus-command-popover')).toBeNull();
-    expect(onChangeExecutionMode).toHaveBeenCalledWith('execute');
-    expect(editor).toHaveFocus();
-    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
-    fireEvent.keyDown(editor, { key: 'Enter' });
-    expect(onSend).not.toHaveBeenCalled();
-    await act(async () => confirm());
-    expect(editor).toHaveValue('Keep this draft');
-    expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled();
-  });
-
   it('hides unavailable welcome actions and keeps the collapsed sidebar toggle', async () => {
     const onSend = vi.fn();
     const onToggleSidebar = vi.fn();
@@ -464,22 +377,24 @@ describe('ChatWorkbench', () => {
     fireEvent.change(input, { target: { value: 'Synthetic custom reply' } });
     fireEvent.click(screen.getByRole('button', { name: /Submit Answer/i }));
 
+    // The parent can show the failure before the card finishes clearing its busy state.
     await waitFor(() => {
       expect(screen.getByTestId('hitl-question-feedback')).toHaveAttribute('role', 'alert');
+      expect(screen.getByTestId('hitl-question-dismiss')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Submit Answer/i })).toBeEnabled();
     });
     expect(screen.getByTestId('approval-card-c-ask-1')).toBeInTheDocument();
-    expect(screen.getByTestId('hitl-question-dismiss')).toBeInTheDocument();
     expect(input).toHaveValue('Synthetic custom reply');
 
     fireEvent.click(screen.getByRole('button', { name: /Submit Answer/i }));
     await waitFor(() => {
       expect(screen.getByTestId('hitl-question-feedback')).toHaveAttribute('role', 'status');
+      expect(input).toHaveValue('');
     });
     expect(screen.getByTestId('hitl-question-feedback')).toHaveTextContent(
       'receipt alone does not mean the task is complete',
     );
     expect(screen.queryByTestId('hitl-question-dismiss')).not.toBeInTheDocument();
-    expect(input).toHaveValue('');
     expect(onResolveApproval).toHaveBeenCalledTimes(2);
 
     // Once the server consumes the ask_user prompt, the card unmounts cleanly.

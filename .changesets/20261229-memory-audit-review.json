@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "20261229-memory-audit-review",
+  "summary": "Review a session once in project memory and preserve the originating audit filter.",
+  "changes": [
+    {
+      "plugin_id": "agistack.memory-graph",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Open search first, load graphs on demand and review the current model and destination before distillation."
+    },
+    {
+      "plugin_id": "agistack.observability",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Hand off the authorized session to memory and show the same outcome without resubmitting or losing the audit filter."
+    }
+  ]
+}

@@ -128,6 +128,9 @@ test('production UI loads all signed packages from their authorized graphs and f
       const status = (id, path) => page.waitForResponse(response =>
         new URL(response.url()).pathname === '/api/v1/p/' + id + path && response.ok());
       await Promise.all([status(bridge, '/status'), checkSignedSurfaces(page, bar, navigate)]);
+      // Exercise the workbench separately from the leased rightbar instance.
+      await navigate('agistack.opensky:opensky-workbench');
+      await checkGuest(page,'agistack.opensky',frame=>frame.getByTestId('opensky-workbench'),{styled:true});
       await navigate(cua + ':computer-use');
       const leaseId = await checkGuest(page, cua, guest => guest.getByTestId('cua-settings-panel'), {styled:true});
       const computerUse = leases.get(leaseId);

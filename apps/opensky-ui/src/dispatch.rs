@@ -87,14 +87,8 @@ pub fn translate_fake_command(
         FakeControlCommand::ImeCancelPreedit => {
             surface_events.push(SurfaceEvent::ImeCancelPreedit);
         }
-        FakeControlCommand::ApprovalScroll {
-            delta_y,
-            reached_bottom,
-        } => {
-            surface_events.push(SurfaceEvent::ApprovalScroll {
-                delta_y,
-                reached_bottom,
-            });
+        FakeControlCommand::ApprovalScroll { delta_y } => {
+            surface_events.push(SurfaceEvent::ApprovalScroll { delta_y });
         }
         FakeControlCommand::ApprovalVerdict { approved } => {
             let rect = if approved {
@@ -234,12 +228,9 @@ pub fn handle_surface_event(
                 }
             }
         }
-        SurfaceEvent::ApprovalScroll {
-            delta_y,
-            reached_bottom,
-        } => {
+        SurfaceEvent::ApprovalScroll { delta_y } => {
             if let Some(approval) = state.approval.as_mut() {
-                approval.apply_scroll(delta_y, reached_bottom);
+                approval.apply_scroll(delta_y);
                 state.dirty.approval = true;
             }
         }

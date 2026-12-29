@@ -25,6 +25,8 @@ function description(id: Source, count: number, tr: OrchestrationTranslator, fai
 }
 
 function useReport({ sdk, hostRuntime }: ClientPluginProviderProps, id: Source, tr: OrchestrationTranslator, sid?: string | null): Report {
+  const jobPage = viewId + '/jobs';
+  const destination = id === 'job-failed' && hostRuntime.isViewAvailable?.(jobPage) ? jobPage : viewId;
   const path = id === 'schedule-unconfirmed' ? '/schedules?unconfirmed=1&view=attention' :
     sid ? '/jobs?' + new URLSearchParams({ session_id: sid, view: 'attention' }) : '';
   const [data, setData] = useState<Snapshot>();
@@ -103,7 +105,7 @@ function useReport({ sdk, hostRuntime }: ClientPluginProviderProps, id: Source, 
       : failed === count ? tr('orchestration.checkDeliveryRecord')
         : tr('orchestration.verifyOutcome');
     sdk.ui.publishNotice?.({
-      id, viewId, sessionId: sid ?? undefined, suppressWhenVisible: true,
+      id, viewId:destination, sessionId: sid ?? undefined, suppressWhenVisible: true,
       title: description(id, count, tr, failed),
       detail,
       action: { id: 'open_record',
@@ -111,12 +113,12 @@ function useReport({ sdk, hostRuntime }: ClientPluginProviderProps, id: Source, 
         run: async () => {
           if (!active || !await check.refresh() || !active) return;
           focus(n => n + 1);
-          sdk.ui.navigate(viewId);
+          sdk.ui.navigate(destination);
         },
       },
     });
     return () => { active = false; };
-  }, [sdk, check, id, sid, count, unavailable, tr, failed]);
+  }, [sdk, check, id, sid, count, unavailable, tr, failed, destination]);
   return useMemo(() => ({ rows: snapshot?.rows ?? [], unavailable, focused, refresh: check.refresh, clearFocus: () => focus(0) }), [snapshot, unavailable, focused, check]);
 }
 
@@ -168,12 +170,12 @@ function ReportSection({ id, report, locale, tr }: Localization & { id: Source; 
   </section>;
 }
 
-export function ScheduleIssues({ locale, tr }: Localization) {
+export function ScheduleIssues({ locale, tr, tab }: Localization & {tab?:'schedules'|'jobs'|'goals'}) {
   const local = useContext(Local);
   const published = session.useValue();
   const reports = local ?? published;
   return reports ? <>
-    <ReportSection id="job-failed" report={reports.jobs} locale={locale} tr={tr} />
-    <ReportSection id="schedule-unconfirmed" report={reports.deliveries} locale={locale} tr={tr} />
+    {(!tab || tab === 'jobs') && <ReportSection id="job-failed" report={reports.jobs} locale={locale} tr={tr} />}
+    {(!tab || tab === 'schedules') && <ReportSection id="schedule-unconfirmed" report={reports.deliveries} locale={locale} tr={tr} />}
   </> : null;
 }

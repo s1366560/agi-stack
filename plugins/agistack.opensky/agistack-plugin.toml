@@ -470,8 +470,8 @@ entry = "ui/client.mjs"
 [[ui.slots]]
 slot = "rightbar.tab.body"
 id = "opensky-live"
-title = "Opensky Live"
-description = "Live desktop assistant timeline, numbered badges, and instant Stop control"
+title = "Opensky status"
+description = "Check the target display and window, follow activity, and stop Opensky tasks"
 order = 56
 renderer = "client_module"
 scope = "session_maybe"

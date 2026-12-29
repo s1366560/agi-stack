@@ -1,3 +1,4 @@
+import { scopeLabel } from './settings/destinations';
 import { PresetField, SidecarStatus } from './SidecarSettings';
 import { localizeSectionName } from '@/host/layout/viewLabels';
 import React, { useLayoutEffect, useRef, useState } from 'react';
@@ -23,6 +24,7 @@ interface JsonSchemaProperty {
 interface UiFieldMeta {
   allow_custom?: boolean;
   legacy_only?: boolean;
+  advanced?: boolean;
   label?: string;
   help?: string;
   widget?: string;
@@ -95,6 +97,8 @@ export function SchemaSettingsRenderer({
     (control ?? all.find(el => el.dataset.setting === parent))?.focus();
   }, [focusTarget]);
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
+  const [advanced, setAdvanced] = useState(false);
+  const [needsProgram, setNeedsProgram] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<React.ReactNode>(null);
   const propsMap =
     schema && typeof schema.properties === 'object' && schema.properties !== null
@@ -195,6 +199,15 @@ export function SchemaSettingsRenderer({
     );
   };
 
+  const customProgram = uiSchema.status_path === '/status' && Object.keys(propsMap ?? {}).some(key => {
+    const meta = fieldMeta(key);
+    const selected = draft[key];
+    return meta.allow_custom && meta.option_labels && typeof selected === 'string' &&
+      !!selected && !Object.hasOwn(meta.option_labels,selected);
+  });
+  const advancedField = (key:string) => fieldMeta(key).advanced === true &&
+    !baseValue[key] && !draft[key] && target !== key && !needsProgram && !customProgram;
+  const offerAdvanced = propsMap && Object.keys(propsMap).some(key=>advancedField(key) && !hiddenBy(key));
   return (
     <form ref={form}
       className="card"
@@ -207,8 +220,7 @@ export function SchemaSettingsRenderer({
         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
           {scope && (
             <span className="pill" style={{ fontSize: 11 }}>
-              {scope === 'tenant' ? t('settings.forTenant') : scope === 'user' ? t('settings.forUser')
-                : scope === 'profile' ? t('settings.forProfile') : scope}
+              {scopeLabel(scope,t)}
             </span>
           )}
         </div>
@@ -223,7 +235,9 @@ export function SchemaSettingsRenderer({
           option:fieldMeta(hint.field).option_labels?.[String(hint.equals)] ?? String(hint.equals)})}
       </div>}
       {!readOnly && routes && uiSchema.status_path === '/status' &&
-        <SidecarStatus routes={routes} revision={revision} saving={saving}/>}
+        <SidecarStatus routes={routes} revision={revision} saving={saving} onNeedsProgram={setNeedsProgram}/>}
+      {!readOnly && offerAdvanced && <button className="btn ghost sm" type="button" aria-expanded={advanced}
+        onClick={()=>setAdvanced(prev=>!prev)}>{t('settings.advancedOptions')}</button>}
       <fieldset disabled={saving || readOnly} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
         {propsMap ? (
           <div
@@ -236,7 +250,7 @@ export function SchemaSettingsRenderer({
             {Object.entries(propsMap).map(([key, prop]) => {
               const uiMeta = fieldMeta(key);
               if (uiMeta.legacy_only && !baseValue[key] && !draft[key]) return null;
-              if (hiddenBy(key)) return null;
+              if (hiddenBy(key) || (!advanced && advancedField(key))) return null;
               const label = uiMeta.label ?? prop.title ?? key;
               const isSecret = secretFields.includes(key) || uiMeta.widget === 'password';
               const current = draft[key];
