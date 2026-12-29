@@ -82,7 +82,8 @@ test('all signed suites restore staged upgrades and bound workers without sharin
   assert.match(catalog, /if: vars\.CI_SHARE_PLUGIN_HOST != 'false'\s+id: staged-cargo-cache/);
   assert.match(catalog, /shared-key: signed-guests-staged[\s\S]+save-if: \$\{\{ github\.ref == 'refs\/heads\/main' && env\.SUITE == 'sessions' \}\}/);
   assert.match(catalog, /AGISTACK_E2E_UNSIGNED_CACHE=\$\(mktemp -d/);
-  assert.match(catalog, /if \(\( \$\(nproc\) >= 4 \)\); then\s+export SIGNED_TEST_WORKERS=3/);
+  assert.ok(catalog.includes('if [[ "$SUITE" == catalog || "$SUITE" == tools-e2e ]] && (( $(nproc) >= 4 )); then'));
+  assert.match(catalog, /then\s+export SIGNED_TEST_WORKERS=3\s+fi/);
   const makefile = readFileSync(new URL('../Makefile', import.meta.url), 'utf8');
   assert.match(makefile, /^SIGNED_TEST_WORKERS \?= 2$/m);
   for (const suite of ['catalog', 'sessions', 'automation', 'tools-e2e']) {
