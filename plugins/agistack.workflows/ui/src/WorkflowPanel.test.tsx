@@ -56,7 +56,9 @@ it('drops slow responses from the previous session and hides the form when disab
   expect(screen.queryByText('Stale workflow')).toBeNull();
   expect(fetch.mock.calls.map(([path]) => path)).toEqual([
     '/workflows?session_id=first',
+    '/runs?limit=20&session_id=first',
     '/workflows?session_id=second',
+    '/runs?limit=20&session_id=second',
   ]);
   rerender(<WorkflowPanel />);
   expect(screen.queryByLabelText('Workflow id')).toBeNull();
@@ -494,10 +496,11 @@ it('stops two independent runs, waits for each receipt and rejects a stale histo
   const {sdk}=workflowTestSdk({fetch,scope:{sessionId:'sid'}});
   render(<WorkflowProvider sdk={sdk} hostRuntime={hostRuntime}><WorkflowPanel/></WorkflowProvider>);
   fireEvent.click(await screen.findByRole('button',{name:'Run'}));
-  fireEvent.click(await screen.findByRole('button',{name:'Cancel run'}));
+  const firstCancel = (await screen.findAllByRole('button',{name:'Cancel run'}))[0];
+  fireEvent.click(firstCancel);
   fireEvent.click(screen.getByRole('button',{name:'Confirm cancel'}));
-  fireEvent.click(screen.getByRole('button',{name:'Load history'}));
-  fireEvent.click(await screen.findByRole('button',{name:'Cancel run'}));
+  const secondCancel = (await screen.findAllByRole('button',{name:'Cancel run'}))[0];
+  fireEvent.click(secondCancel);
   fireEvent.click(screen.getByRole('button',{name:'Confirm cancel'}));
   expect(screen.queryByText('cancelled')).toBeNull();
   fireEvent.click(screen.getByRole('button',{name:'Load history'}));

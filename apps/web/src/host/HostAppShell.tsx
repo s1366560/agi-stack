@@ -314,7 +314,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
       if (e.key === 'Escape' && !paletteOpen && sidebarOpen && viewportWidth < SIDEBAR_DRAWER_BREAKPOINT) {
         e.preventDefault();
         setSidebarOpen(false);
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setPaletteOpen((v) => !v);
       } else if ((e.metaKey || e.ctrlKey) && e.key === ',') {

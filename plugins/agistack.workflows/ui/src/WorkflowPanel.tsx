@@ -189,7 +189,8 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
     setPendingCancelRun(null);
     runs.reset();
     void load();
-    if (sdk.ui.SessionRecords && activeSessionId) void loadRunsHistory();
+    if (sdk.ui.SessionRecords && activeSessionId) void loadRunsHistory(false);
+    else void loadRunsHistory(true);
     return () => {
       generation.current++;
     };

@@ -88,7 +88,7 @@ description = "Pause or resume automation across sessions on this target"
 [settings]
 placement = "plugin"
 scope = "tenant"
-category = "skills-mcp"
+category = "automation"
 secret_fields = []
 
 [settings.schema]

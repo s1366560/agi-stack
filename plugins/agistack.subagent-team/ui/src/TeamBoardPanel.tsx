@@ -194,7 +194,7 @@ export function TeamBoardPanel({
               </span>
             </div>
             {controls?.sdk.ui?.SessionRecords && <controls.sdk.ui.SessionRecords sessionId={controls.sid} />}
-            {controls && <TeamControls
+            {controls && selectedTask.status !== 'in_progress' && <TeamControls
               key={JSON.stringify([selectedTask.id, selectedTask.revision, selectedTask.owner_id])}
               sdk={controls.sdk} sid={controls.sid} task={selectedTask} zh={isZh} />}
           </div>
@@ -267,11 +267,22 @@ export function TeamBoardPanel({
                       </div>
                     )}
 
-                    <button type="button" className="btn sm ghost" style={{alignSelf:'flex-start'}}
-                      aria-expanded={selectedTaskId === task.id}
-                      onClick={() => setSelectedTaskId(prev => prev === task.id ? null : task.id)}>
-                      {tr(selectedTaskId === task.id ? 'team.closeDetail' : 'team.inspect')}
-                    </button>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <button type="button" className="btn sm ghost"
+                        aria-expanded={selectedTaskId === task.id}
+                        onClick={() => setSelectedTaskId(prev => prev === task.id ? null : task.id)}>
+                        {tr(selectedTaskId === task.id ? 'team.closeDetail' : 'team.inspect')}
+                      </button>
+                      {controls && task.status === 'in_progress' && (
+                        <TeamControls
+                          key={JSON.stringify(['card', task.id, task.revision, task.owner_id])}
+                          sdk={controls.sdk}
+                          sid={controls.sid}
+                          task={task}
+                          zh={isZh}
+                        />
+                      )}
+                    </div>
                   </article>
                 ))
               )}
