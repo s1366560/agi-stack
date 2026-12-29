@@ -33,6 +33,9 @@ const HOST_CONTAINER_NAME: &str = "agistack-host";
 const SEED_INIT_CONTAINER_NAME: &str = "seed-plugins";
 const DIND_CONTAINER_NAME: &str = "dind";
 
+/// Pod-template annotation stamped after a non-suspended restore to trigger a clean rolling restart.
+pub const RESTORE_ROLLOUT_ANNOTATION: &str = "agistack.io/restore-rollout";
+
 /// Runtime overrides supplied by the cluster/restore controllers when rendering a `Deployment`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeploymentBuildOpts {
@@ -42,6 +45,8 @@ pub struct DeploymentBuildOpts {
     pub quiesced: bool,
     /// When `true`, sets `AGISTACK_SKIP_AUTO_MIGRATE=1` because migrations ran in a dedicated Job.
     pub skip_auto_migrate: bool,
+    /// Optional restore rollout token stamped onto `spec.template.metadata.annotations`.
+    pub restore_rollout_annotation: Option<String>,
 }
 
 /// Build the deterministic `apps/v1 Deployment` for `cluster`.
@@ -91,10 +96,14 @@ pub fn build_deployment(cluster: &AgiStackCluster, opts: DeploymentBuildOpts) ->
         hardened_pod_security_context()
     };
 
-    let pod_annotations = if cluster.spec.pod.pod_annotations.is_empty() {
+    let mut merged_pod_annotations = cluster.spec.pod.pod_annotations.clone();
+    if let Some(rollout) = trimmed_opt(opts.restore_rollout_annotation.as_deref()) {
+        merged_pod_annotations.insert(RESTORE_ROLLOUT_ANNOTATION.to_string(), rollout);
+    }
+    let pod_annotations = if merged_pod_annotations.is_empty() {
         None
     } else {
-        Some(cluster.spec.pod.pod_annotations.clone())
+        Some(merged_pod_annotations)
     };
     let node_selector = if cluster.spec.pod.node_selector.is_empty() {
         None

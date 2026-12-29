@@ -101,6 +101,10 @@ spec:
                 - destination
                 - manifestKey
                 type: object
+              ignoreS3PrefixMismatch:
+                default: false
+                description: Allow restore even if `manifest.s3SourcePrefix` differs from the target cluster's `storage.s3.keyPrefix` (default `false`; PostgreSQL stores full S3 object keys including `keyPrefix`).
+                type: boolean
               ignoreVaultKeyMismatch:
                 default: false
                 description: Allow restore even if `vaultKeyFingerprint` differs from the target cluster's vault master key (default `false`).

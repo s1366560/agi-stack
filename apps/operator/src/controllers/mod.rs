@@ -7,11 +7,14 @@ mod cluster_upgrade;
 #[cfg(test)]
 pub mod fake_k8s;
 pub mod k8s_port;
-pub mod remote_cleaner;
 pub mod restore;
 mod restore_phases;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_active_restore;
+#[cfg(test)]
+mod tests_backup_cleanup;
 #[cfg(test)]
 mod tests_cluster;
 #[cfg(test)]
@@ -29,10 +32,9 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use crate::backup_exec::{sha256_bytes_hex, TerminationSummary};
 use crate::crd::{AgiStackRestore, Condition, RestorePhase};
 
-pub use backup::reconcile_backup;
+pub use backup::{reconcile_backup, FORCE_FINALIZE_ANNOTATION};
 pub use cluster::reconcile_cluster;
 pub use k8s_port::{K8sApiPort, K8sEventSpec, K8sEventType, KubeApiPort};
-pub use remote_cleaner::{RemoteBackupCleaner, S3RemoteBackupCleaner};
 pub use restore::reconcile_restore;
 
 /// Default runner image used when neither a backup/restore CR nor cluster spec overrides `toolsImage`.

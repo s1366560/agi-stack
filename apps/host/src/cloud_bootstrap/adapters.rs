@@ -210,26 +210,17 @@ impl UiLeaseBackend for PgUiLeaseAdapter {
         installation: &str,
         publish: Box<dyn FnOnce() -> Result<(), String> + Send + '_>,
     ) -> Result<(), String> {
-        block_on_cloud_io(async {
-            let mut published = false;
-            let result = self
-                .store
-                .retire_seed_installation_with(id, installation, || {
-                    publish().map_err(agistack_core::ports::CoreError::Storage)?;
-                    published = true;
-                    Ok(())
-                })
-                .await;
-            if published && result.is_err() {
-                // Lost COMMIT acknowledgement: the local ledger has already
-                // changed. Retry only the idempotent, exact-generation delete.
-                return self
-                    .store
-                    .retire_seed_installation(id, installation)
-                    .await
-                    .map_err(|e| e.to_string());
-            }
-            result.map_err(|e| e.to_string())
+        // Execute synchronous local ledger publication outside any PostgreSQL
+        // transaction or advisory lock. The published ledger durably records
+        // `pending_seed_retirement` so an interrupted DB delete retries cleanly.
+        publish()?;
+        let store = self.store.clone();
+        let (id, installation) = (id.to_owned(), installation.to_owned());
+        block_on_cloud_io(async move {
+            store
+                .retire_seed_installation(&id, &installation)
+                .await
+                .map_err(|e| e.to_string())
         })
     }
 

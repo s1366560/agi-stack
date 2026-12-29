@@ -315,7 +315,8 @@ impl PgUiLeaseStore {
         }
     }
 
-    /// Only hosts configured for the shared vault may purge PG secrets on uninstall.
+    /// Record whether this host uses the shared PostgreSQL vault (local seed vaults are
+    /// purged locally by the plugin manager; shared PG KV and vault rows are preserved).
     pub fn with_shared_vault(mut self, enabled: bool) -> Self {
         self.shared_vault = enabled;
         self

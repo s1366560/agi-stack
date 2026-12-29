@@ -1,15 +1,20 @@
 //! `agistack-operator`: Kubernetes operator, CRD generator, and backup/restore runner.
 
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 
 use agistack_operator::backup_exec::{
-    load_backup_env_from_lookup, load_restore_env_from_lookup, run_backup_exec, run_restore_exec,
+    load_backup_env_from_lookup, load_cleanup_env_from_lookup, load_restore_env_from_lookup,
+    run_backup_exec_with_cancel, run_cleanup_exec_with_cancel, run_restore_exec_with_cancel,
+    TerminationSummary,
 };
 use agistack_operator::crd::{render_crd_files, render_crds_yaml};
 use agistack_operator::runtime::{
-    parse_run_args_with_lookup, run_operator, OperatorRunConfig, RunParseOutcome,
+    parse_run_args_with_lookup, run_operator, wait_for_shutdown_signal, OperatorRunConfig,
+    RunParseOutcome,
 };
+use tokio_util::sync::CancellationToken;
 
 const USAGE: &str = "\
 Usage: agistack-operator <subcommand> [options]
@@ -27,6 +32,7 @@ Subcommands:
                                  Default backup/restore runner image (env: AGISTACK_OPERATOR_BACKUP_TOOLS_IMAGE)
   backup-exec                    Run inside backup Job Pods to dump PostgreSQL and sync S3 artifacts
   restore-exec [--validate-only] Run inside restore Job Pods to validate and restore PostgreSQL and S3
+  cleanup-exec                   Run inside cleanup Job Pods to delete remote S3 backup prefixes
 ";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -35,6 +41,7 @@ enum Command {
     Run(Box<OperatorRunConfig>),
     BackupExec,
     RestoreExec { validate_only: bool },
+    CleanupExec,
     Help,
 }
 
@@ -59,6 +66,7 @@ where
         },
         "backup-exec" => parse_backup_exec_args(rest),
         "restore-exec" => parse_restore_exec_args(rest),
+        "cleanup-exec" => parse_cleanup_exec_args(rest),
         other => Err(format!("unknown subcommand '{other}'\n\n{USAGE}")),
     }
 }
@@ -104,6 +112,18 @@ fn parse_backup_exec_args(args: &[String]) -> Result<Command, String> {
     Ok(Command::BackupExec)
 }
 
+fn parse_cleanup_exec_args(args: &[String]) -> Result<Command, String> {
+    if let Some(arg) = args.first() {
+        return match arg.as_str() {
+            "-h" | "--help" => Ok(Command::Help),
+            other => Err(format!(
+                "unknown flag '{other}' for `cleanup-exec` subcommand"
+            )),
+        };
+    }
+    Ok(Command::CleanupExec)
+}
+
 fn parse_restore_exec_args(args: &[String]) -> Result<Command, String> {
     let mut validate_only = false;
     for arg in args {
@@ -136,6 +156,23 @@ fn write_crds_to_dir(dir: &Path) -> Result<usize, String> {
     Ok(files.len())
 }
 
+async fn run_exec_with_signal_cancel<F, Fut>(run: F) -> Result<TerminationSummary, String>
+where
+    F: FnOnce(CancellationToken) -> Fut,
+    Fut: Future<Output = Result<TerminationSummary, String>>,
+{
+    let cancel = CancellationToken::new();
+    let sig_cancel = cancel.clone();
+    let sig_task = tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        tracing::warn!("termination signal received; cancelling active exec job");
+        sig_cancel.cancel();
+    });
+    let result = run(cancel).await;
+    sig_task.abort();
+    result
+}
+
 async fn dispatch(args: &[String]) -> Result<Option<String>, String> {
     dispatch_with_lookup(args, |k| std::env::var(k).ok()).await
 }
@@ -160,12 +197,23 @@ where
         }
         Command::BackupExec => {
             let env = load_backup_env_from_lookup(lookup)?;
-            let summary = run_backup_exec(env).await?;
+            let summary =
+                run_exec_with_signal_cancel(|cancel| run_backup_exec_with_cancel(env, cancel))
+                    .await?;
             Ok(Some(format!("{}\n", summary.to_compact_json()?)))
         }
         Command::RestoreExec { validate_only } => {
             let env = load_restore_env_from_lookup(lookup, validate_only)?;
-            let summary = run_restore_exec(env).await?;
+            let summary =
+                run_exec_with_signal_cancel(|cancel| run_restore_exec_with_cancel(env, cancel))
+                    .await?;
+            Ok(Some(format!("{}\n", summary.to_compact_json()?)))
+        }
+        Command::CleanupExec => {
+            let env = load_cleanup_env_from_lookup(lookup)?;
+            let summary =
+                run_exec_with_signal_cancel(|cancel| run_cleanup_exec_with_cancel(env, cancel))
+                    .await?;
             Ok(Some(format!("{}\n", summary.to_compact_json()?)))
         }
     }
@@ -253,8 +301,13 @@ mod tests {
                 validate_only: true
             }
         );
+        assert_eq!(
+            parse_args(&["cleanup-exec".into()]).expect("parse cleanup-exec"),
+            Command::CleanupExec
+        );
         assert!(parse_args(&["backup-exec".into(), "--unknown".into()]).is_err());
         assert!(parse_args(&["restore-exec".into(), "--unknown".into()]).is_err());
+        assert!(parse_args(&["cleanup-exec".into(), "--unknown".into()]).is_err());
 
         let run_env = BTreeMap::from([
             ("POD_NAMESPACE", "op-ns".to_string()),

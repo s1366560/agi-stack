@@ -216,6 +216,7 @@ fn deployment_builder_omits_replicas_when_hpa_active_and_forces_zero_when_quiesc
             image_override: Some("ghcr.io/s1366560/agistack-host:v0.3.1".into()),
             quiesced: false,
             skip_auto_migrate: true,
+            ..Default::default()
         },
     );
     let spec = dep.spec.as_ref().expect("DeploymentSpec");
@@ -462,6 +463,7 @@ fn deployment_builder_omits_replicas_when_hpa_active_and_forces_zero_when_quiesc
             image_override: None,
             quiesced: true,
             skip_auto_migrate: false,
+            ..Default::default()
         },
     );
     assert_eq!(quiesced_dep.spec.as_ref().and_then(|s| s.replicas), Some(0));

@@ -145,6 +145,99 @@ impl S3ObjectStore {
         }
         Ok(Some(bytes))
     }
+
+    /// Delete keys in batches of up to 1,000 objects via S3 `DeleteObjects`.
+    /// Treats `NoSuchBucket` cleanly as 0 deleted objects.
+    pub async fn delete_objects_batch(&self, keys: &[String]) -> CoreResult<u64> {
+        use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+
+        const MAX_DELETE_BATCH: usize = 1000;
+        let mut deleted: u64 = 0;
+        for chunk in keys.chunks(MAX_DELETE_BATCH) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let mut objects = Vec::with_capacity(chunk.len());
+            for key in chunk {
+                let id = ObjectIdentifier::builder()
+                    .key(key)
+                    .build()
+                    .map_err(|e| CoreError::Storage(format!("invalid S3 key '{key}': {e}")))?;
+                objects.push(id);
+            }
+            let delete = Delete::builder()
+                .set_objects(Some(objects))
+                .quiet(true)
+                .build()
+                .map_err(|e| CoreError::Storage(format!("build S3 DeleteObjects request: {e}")))?;
+            match self
+                .client
+                .delete_objects()
+                .bucket(&self.bucket)
+                .delete(delete)
+                .send()
+                .await
+            {
+                Ok(out) => {
+                    if let Some(first_err) = out.errors().first() {
+                        return Err(CoreError::Storage(format!(
+                            "S3 batch delete failed for key '{}': {} ({})",
+                            first_err.key().unwrap_or("<unknown>"),
+                            first_err.code().unwrap_or("Unknown"),
+                            first_err.message().unwrap_or("no message"),
+                        )));
+                    }
+                    deleted = deleted.saturating_add(chunk.len() as u64);
+                }
+                Err(e) if is_no_such_bucket(&e) => return Ok(deleted),
+                Err(e) => return Err(gerr(e)),
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// List and batch-delete all objects strictly under a non-empty `prefix`.
+    /// Treats `NoSuchBucket` cleanly as 0 objects deleted.
+    pub async fn delete_prefix(&self, prefix: &str) -> CoreResult<u64> {
+        if prefix.trim().is_empty() {
+            return Err(CoreError::Plan(
+                "refusing S3 delete_prefix with an empty prefix".into(),
+            ));
+        }
+        let keys = match self.list(prefix).await {
+            Ok(keys) => keys,
+            Err(CoreError::Storage(ref msg)) if is_no_such_bucket_message(msg) => return Ok(0),
+            Err(err) => return Err(err),
+        };
+        if keys.iter().any(|k| !k.starts_with(prefix)) {
+            return Err(CoreError::Storage(format!(
+                "refusing S3 delete_prefix: listed key outside expected prefix '{prefix}'"
+            )));
+        }
+        self.delete_objects_batch(&keys).await
+    }
+}
+
+/// Return `true` when an S3 error diagnostic clearly indicates a missing bucket (`NoSuchBucket`
+/// or a `HeadBucket` 404 `NotFound` response), while never matching `403`/`AccessDenied`.
+pub fn is_no_such_bucket_message(msg: &str) -> bool {
+    if msg.contains("AccessDenied") || msg.contains("Forbidden") || msg.contains("403") {
+        return false;
+    }
+    if msg.contains("NoSuchBucket") {
+        return true;
+    }
+    msg.contains("preflight check failed")
+        && (msg.contains("NotFound") || msg.contains("status: 404"))
+}
+
+fn is_no_such_bucket<E, R>(err: &SdkError<E, R>) -> bool
+where
+    E: std::fmt::Debug,
+    R: std::fmt::Debug,
+{
+    let dbg = format!("{err:?}");
+    dbg.contains("NoSuchBucket")
 }
 
 fn summarize_sdk_error<E, R>(err: &SdkError<E, R>) -> String

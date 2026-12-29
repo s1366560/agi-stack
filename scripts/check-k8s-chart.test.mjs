@@ -271,21 +271,26 @@ spec:
   assert.equal(calls.filter((c) => c[0] === 'template').length, 3);
 });
 
-test('rejects over-broad secrets RBAC verbs and wildcard permissions', (t) => {
+test('rejects any secrets RBAC rule, batch/jobs delete, or namespaces RBAC rule', (t) => {
   const root = cloneChartFixture(t);
   const helpersPath = path.join(root, 'charts/agistack-operator/templates/_helpers.tpl');
   const original = readFileSync(helpersPath, 'utf8');
   writeFileSync(
     helpersPath,
     original.replace(
-      '  resources:\n    - secrets\n  verbs:\n    - get',
-      '  resources:\n    - secrets\n  verbs:\n    - get\n    - list',
+      '  resources:\n    - pods\n  verbs:\n    - list',
+      '  resources:\n    - pods\n  verbs:\n    - list\n- apiGroups:\n    - ""\n  resources:\n    - secrets\n  verbs:\n    - get\n- apiGroups:\n    - ""\n  resources:\n    - namespaces\n  verbs:\n    - get',
+    ).replace(
+      '  resources:\n    - jobs\n  verbs:\n    - get\n    - list\n    - watch\n    - create',
+      '  resources:\n    - jobs\n  verbs:\n    - get\n    - list\n    - watch\n    - create\n    - delete',
     ),
   );
 
   const result = checkK8sChart(root, { runHelm: false });
   assert.equal(result.ok, false);
-  assert.ok(result.failures.some((f) => f.includes('secrets')));
+  assert.ok(result.failures.some((f) => f.includes('secrets')), result.failures.join('\n'));
+  assert.ok(result.failures.some((f) => f.includes('batch/jobs')), result.failures.join('\n'));
+  assert.ok(result.failures.some((f) => f.includes('namespaces')), result.failures.join('\n'));
 });
 
 test('rejects excess RBAC verbs on deployments, jobs, pods, leases, or core events', (t) => {

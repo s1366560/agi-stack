@@ -95,6 +95,9 @@ pub struct AgiStackRestoreSpec {
     /// Allow restore even if `vaultKeyFingerprint` differs from the target cluster's vault master key (default `false`).
     #[serde(default)]
     pub ignore_vault_key_mismatch: bool,
+    /// Allow restore even if `manifest.s3SourcePrefix` differs from the target cluster's `storage.s3.keyPrefix` (default `false`; PostgreSQL stores full S3 object keys including `keyPrefix`).
+    #[serde(default)]
+    pub ignore_s3_prefix_mismatch: bool,
     /// Quiesce HPA and scale Deployment to `0` before mutating PostgreSQL or S3 (default `true`).
     #[serde(default = "default_true")]
     pub suspend_cluster_during_restore: bool,

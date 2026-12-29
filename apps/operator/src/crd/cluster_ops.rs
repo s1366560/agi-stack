@@ -494,6 +494,10 @@ pub struct AgiStackClusterStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maintenance_owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_restore_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_restore_rollout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acknowledged_resume_token: Option<String>,
     #[serde(default)]
     pub ready_replicas: i32,

@@ -108,9 +108,12 @@ pub async fn reconcile_cluster(
         return reconcile_quiesced(&ctx, manual_paused, status).await;
     }
 
-    // 3. Recovery from UpgradePhase::Failed when user updates spec.image away from failed target.
+    // 3. Recovery from UpgradePhase::Failed when user updates spec.image away from failed target
+    //    (blocked while active_restore_owner holds the restore mutex).
     if status.upgrade_phase == UpgradePhase::Failed {
-        if status.target_image.as_deref() != Some(ctx.target_image.as_str()) {
+        if status.active_restore_owner.is_none()
+            && status.target_image.as_deref() != Some(ctx.target_image.as_str())
+        {
             status.upgrade_phase = UpgradePhase::Idle;
             status.active_migration_job = None;
             status.active_pre_upgrade_backup = None;
@@ -133,8 +136,10 @@ pub async fn reconcile_cluster(
         }
     }
 
-    // 4. Kick off initial install or upgrade from Idle when target image differs from current.
+    // 4. Kick off initial install or upgrade from Idle when target image differs from current
+    //    and no non-suspended restore holds active_restore_owner.
     if status.upgrade_phase == UpgradePhase::Idle
+        && status.active_restore_owner.is_none()
         && status.current_image.as_deref() != Some(ctx.target_image.as_str())
     {
         status.target_image = Some(ctx.target_image.clone());
@@ -206,35 +211,46 @@ async fn evaluate_force_resume_token(
     else {
         return Ok(());
     };
-    let Some(owner_name) = status.maintenance_owner.clone() else {
+    let owners: Vec<String> = [
+        status.maintenance_owner.clone(),
+        status.active_restore_owner.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if owners.is_empty() {
         return Ok(());
-    };
+    }
     if status.acknowledged_resume_token.as_deref() == Some(token) {
         return Ok(());
     }
 
-    if let Some(owner_restore) = ctx.api.get_restore(&ctx.ns, &owner_name).await? {
-        if is_restore_active(&owner_restore) {
-            // Consume the premature token so if the active restore later fails, the stale token
-            // cannot automatically unquiesce the cluster against a half-restored database.
-            status.acknowledged_resume_token = Some(token.to_string());
-            ctx.api
-                .emit_event(
-                    &ctx.obj_ref,
-                    K8sEventSpec::warning(
-                        "ForceResumeBlocked",
-                        "ForceResume",
-                        format!(
-                            "Consumed and ignored premature forceResumeToken while AgiStackRestore '{owner_name}' is actively running; set a new token after failure to resume"
+    for owner_name in &owners {
+        if let Some(owner_restore) = ctx.api.get_restore(&ctx.ns, owner_name).await? {
+            if is_restore_active(&owner_restore) {
+                // Consume the premature token so if the active restore later fails, the stale token
+                // cannot automatically clear the lock against a half-restored database.
+                status.acknowledged_resume_token = Some(token.to_string());
+                ctx.api
+                    .emit_event(
+                        &ctx.obj_ref,
+                        K8sEventSpec::warning(
+                            "ForceResumeBlocked",
+                            "ForceResume",
+                            format!(
+                                "Consumed and ignored premature forceResumeToken while AgiStackRestore '{owner_name}' is actively running; set a new token after failure to resume"
+                            ),
                         ),
-                    ),
-                )
-                .await?;
-            return Ok(());
+                    )
+                    .await?;
+                return Ok(());
+            }
         }
     }
 
+    let cleared = owners.join(", ");
     status.maintenance_owner = None;
+    status.active_restore_owner = None;
     status.acknowledged_resume_token = Some(token.to_string());
     ctx.api
         .emit_event(
@@ -242,7 +258,7 @@ async fn evaluate_force_resume_token(
             K8sEventSpec::normal(
                 "MaintenanceForceResumed",
                 "ForceResume",
-                format!("Cleared maintenance lock '{owner_name}' via forceResumeToken"),
+                format!("Cleared restore/maintenance lock '{cleared}' via forceResumeToken"),
             ),
         )
         .await?;
@@ -270,6 +286,7 @@ async fn reconcile_quiesced(
             image_override: Some(held_image),
             quiesced: true,
             skip_auto_migrate: ctx.cluster.spec.upgrade.run_migration_job,
+            restore_rollout_annotation: status.last_restore_rollout.clone(),
         },
     );
     let applied = ctx.api.apply_deployment(&ctx.ns, &dep).await?;
@@ -351,7 +368,15 @@ async fn reconcile_steady_state(
     ctx: &ClusterCtx<'_>,
     status: &mut AgiStackClusterStatus,
 ) -> Result<ReconcileDecision, ControllerError> {
-    let applied_dep = apply_cluster_workloads(ctx, None).await?;
+    // Hold current_image while a non-suspended restore holds active_restore_owner so editing
+    // spec.image cannot bypass migration and roll out mid-restore.
+    let held_image = if status.active_restore_owner.is_some() {
+        status.current_image.clone()
+    } else {
+        None
+    };
+    let applied_dep =
+        apply_cluster_workloads(ctx, held_image, status.last_restore_rollout.clone()).await?;
 
     let desired = effective_desired_replicas(ctx.cluster, Some(&applied_dep), false);
     let ready = applied_dep
@@ -390,21 +415,35 @@ async fn reconcile_steady_state(
             ctx.now,
         ),
     );
+    let (upg_reason, upg_msg) = if let Some(ref owner) = status.active_restore_owner {
+        (
+            "RestoreInProgress",
+            format!("Upgrades blocked while restore '{owner}' holds activeRestoreOwner"),
+        )
+    } else {
+        ("Idle", "No upgrade in progress".to_string())
+    };
     upsert_condition(
         &mut status.conditions,
         condition_at(
             CONDITION_UPGRADING,
             "False",
-            "Idle",
-            "No upgrade in progress",
+            upg_reason,
+            upg_msg,
             ctx.gen,
             ctx.now,
         ),
     );
 
-    let next_wait = reconcile_scheduled_backups(ctx, status).await?;
+    let next_wait = if status.active_restore_owner.is_none() {
+        reconcile_scheduled_backups(ctx, status).await?
+    } else {
+        None
+    };
     if ready < desired {
         Ok(ReconcileDecision::RequeueAfter(REQUEUE_DEGRADED))
+    } else if status.active_restore_owner.is_some() {
+        Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL))
     } else {
         Ok(ReconcileDecision::RequeueAfter(
             next_wait
@@ -417,6 +456,7 @@ async fn reconcile_steady_state(
 pub(crate) async fn apply_cluster_workloads(
     ctx: &ClusterCtx<'_>,
     image_override: Option<String>,
+    restore_rollout_annotation: Option<String>,
 ) -> Result<Deployment, ControllerError> {
     let res_name = cluster_resource_name(ctx.cluster);
 
@@ -465,6 +505,7 @@ pub(crate) async fn apply_cluster_workloads(
             image_override,
             quiesced: false,
             skip_auto_migrate: ctx.cluster.spec.upgrade.run_migration_job,
+            restore_rollout_annotation,
         },
     );
     let applied = ctx.api.apply_deployment(&ctx.ns, &dep).await?;

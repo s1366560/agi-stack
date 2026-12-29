@@ -109,6 +109,9 @@ spec:
             description: Observed status of an `AgiStackBackup`.
             nullable: true
             properties:
+              cleanupJobName:
+                nullable: true
+                type: string
               clusterImage:
                 nullable: true
                 type: string

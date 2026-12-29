@@ -15,12 +15,13 @@ use crate::crd::{
 };
 
 use super::fake_k8s::FakeK8sApiPort;
-use super::remote_cleaner::validate_remote_cleanup_prefix;
 use super::tests::{
     boot_ready_cluster, sample_backup_cr, sample_backup_dest, sample_cluster, sample_restore_cr,
     t0, TEST_CLUSTER, TEST_NS,
 };
 use super::{reconcile_backup, reconcile_cluster, reconcile_restore, ControllerConfig};
+use crate::backup_exec::validate_remote_cleanup_prefix;
+use crate::builders::ENV_CLEANUP_PREFIX;
 
 fn term_json(op: &str, ok: bool, validate_only: bool) -> String {
     TerminationSummary {
@@ -217,10 +218,16 @@ async fn remote_cleanup_prefix_rejects_dest_prefix_root_and_malformed_manifest_k
     reconcile_backup(&bk, &api, &cfg, &clock)
         .await
         .expect("deletion falls back safely to backup root prefix");
-    let cleanups = api.remote_cleanups();
-    assert_eq!(cleanups.len(), 1);
+    let bk = api.backup(TEST_NS, "bk-tampered").unwrap();
+    let cleanup_job_name = bk
+        .status
+        .as_ref()
+        .and_then(|s| s.cleanup_job_name.clone())
+        .expect("cleanup job created");
+    let cleanup_job = api.job(TEST_NS, &cleanup_job_name).unwrap();
     assert_eq!(
-        cleanups[0].prefix, "nightly/bk-tampered",
+        job_env_value(&cleanup_job, ENV_CLEANUP_PREFIX).as_deref(),
+        Some("nightly/bk-tampered"),
         "must never delete dest.prefix root 'nightly'"
     );
 }
@@ -694,12 +701,26 @@ async fn manual_backup_pins_the_original_bucket_for_restore_and_cleanup() {
 
         api.mark_backup_deleting(TEST_NS, "manual", t0());
         let deleting = api.backup(TEST_NS, "manual").unwrap();
+        let jobs_before = api.all_jobs(TEST_NS).len();
         reconcile_backup(&deleting, &api, &cfg, &t0).await.unwrap();
-        let cleanups = api.remote_cleanups();
-        assert_eq!(cleanups.len(), usize::from(delete_remote));
         if delete_remote {
-            assert_eq!(cleanups[0].destination, original);
-            assert_eq!(cleanups[0].prefix, "nightly/manual");
+            let deleting = api.backup(TEST_NS, "manual").unwrap();
+            let cleanup_name = deleting
+                .status
+                .as_ref()
+                .and_then(|s| s.cleanup_job_name.clone())
+                .expect("cleanup job created");
+            let cleanup_job = api.job(TEST_NS, &cleanup_name).unwrap();
+            assert_eq!(
+                job_env_value(&cleanup_job, ENV_BACKUP_S3_BUCKET).as_ref(),
+                Some(&original.bucket)
+            );
+            assert_eq!(
+                job_env_value(&cleanup_job, ENV_CLEANUP_PREFIX).as_deref(),
+                Some("nightly/manual")
+            );
+        } else {
+            assert_eq!(api.all_jobs(TEST_NS).len(), jobs_before);
         }
     }
 }
@@ -722,10 +743,11 @@ async fn legacy_inherited_backup_never_uses_todays_cluster_default() {
     let st = api.restore(TEST_NS, "read-legacy").unwrap().status.unwrap();
     assert!(st.validation_job_name.is_none());
     assert!(st.message.unwrap().contains("externalSource"));
+    let jobs_before = api.all_jobs(TEST_NS).len();
     api.mark_backup_deleting(TEST_NS, "legacy", t0());
     let deleting = api.backup(TEST_NS, "legacy").unwrap();
     reconcile_backup(&deleting, &api, &cfg, &t0).await.unwrap();
-    assert!(api.remote_cleanups().is_empty());
+    assert_eq!(api.all_jobs(TEST_NS).len(), jobs_before);
     assert!(api
         .events()
         .iter()

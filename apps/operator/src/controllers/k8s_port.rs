@@ -1,7 +1,5 @@
 //! Thin async Kubernetes API port (`K8sApiPort`) and production `KubeApiPort` using Server-Side Apply.
 
-use std::sync::Arc;
-
 use async_trait::async_trait;
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
@@ -20,10 +18,9 @@ use serde_json::json;
 use crate::builders::FIELD_MANAGER;
 use crate::crd::{
     AgiStackBackup, AgiStackBackupStatus, AgiStackCluster, AgiStackClusterStatus, AgiStackRestore,
-    AgiStackRestoreStatus, S3BackupDestination,
+    AgiStackRestoreStatus,
 };
 
-pub use super::remote_cleaner::{RemoteBackupCleaner, S3RemoteBackupCleaner};
 use super::{truncate_utf8_bytes, ControllerError};
 
 const MAX_EVENT_NOTE_BYTES: usize = 1000;
@@ -179,19 +176,13 @@ pub trait K8sApiPort: Send + Sync {
         ns: &str,
         job_name: &str,
     ) -> Result<Option<String>, ControllerError>;
+    async fn list_job_pods(&self, ns: &str, job_name: &str) -> Result<Vec<Pod>, ControllerError>;
 
     async fn emit_event(
         &self,
         regarding: &ObjectReference,
         event: K8sEventSpec,
     ) -> Result<(), ControllerError>;
-
-    async fn delete_remote_backup_prefix(
-        &self,
-        ns: &str,
-        dest: &S3BackupDestination,
-        backup_prefix: &str,
-    ) -> Result<u64, ControllerError>;
 }
 
 /// Production [`K8sApiPort`] backed by `kube::Client` using Server-Side Apply (`agistack-operator`).
@@ -199,19 +190,10 @@ pub trait K8sApiPort: Send + Sync {
 pub struct KubeApiPort {
     client: Client,
     recorder: Recorder,
-    remote_cleaner: Arc<dyn RemoteBackupCleaner>,
 }
 
 impl KubeApiPort {
     pub fn new(client: Client) -> Self {
-        let cleaner = Arc::new(S3RemoteBackupCleaner::new(client.clone()));
-        Self::with_remote_cleaner(client, cleaner)
-    }
-
-    pub fn with_remote_cleaner(
-        client: Client,
-        remote_cleaner: Arc<dyn RemoteBackupCleaner>,
-    ) -> Self {
         let reporter = Reporter {
             controller: FIELD_MANAGER.to_string(),
             instance: std::env::var("POD_NAME")
@@ -220,11 +202,7 @@ impl KubeApiPort {
                 .filter(|s| !s.is_empty()),
         };
         let recorder = Recorder::new(client.clone(), reporter);
-        Self {
-            client,
-            recorder,
-            remote_cleaner,
-        }
+        Self { client, recorder }
     }
 
     fn ssa_params() -> PatchParams {
@@ -560,6 +538,16 @@ impl K8sApiPort for KubeApiPort {
         Ok(best.map(|(_, msg)| msg))
     }
 
+    async fn list_job_pods(&self, ns: &str, job_name: &str) -> Result<Vec<Pod>, ControllerError> {
+        let pods_api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
+        let lp = ListParams::default().labels(&format!("job-name={job_name}"));
+        pods_api
+            .list(&lp)
+            .await
+            .map(|list| list.items)
+            .map_err(map_kube_err)
+    }
+
     async fn emit_event(
         &self,
         regarding: &ObjectReference,
@@ -579,16 +567,5 @@ impl K8sApiPort for KubeApiPort {
             tracing::warn!(error = %err, reason = %event.reason, "failed to publish Kubernetes Event");
         }
         Ok(())
-    }
-
-    async fn delete_remote_backup_prefix(
-        &self,
-        ns: &str,
-        dest: &S3BackupDestination,
-        backup_prefix: &str,
-    ) -> Result<u64, ControllerError> {
-        self.remote_cleaner
-            .delete_prefix(ns, dest, backup_prefix)
-            .await
     }
 }

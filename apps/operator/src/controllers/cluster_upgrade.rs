@@ -318,7 +318,12 @@ pub(crate) async fn reconcile_rolling_out(
         ClusterPhase::Provisioning
     };
 
-    let applied_dep = apply_cluster_workloads(ctx, Some(effective_target.clone())).await?;
+    let applied_dep = apply_cluster_workloads(
+        ctx,
+        Some(effective_target.clone()),
+        status.last_restore_rollout.clone(),
+    )
+    .await?;
 
     status.upgrade_phase = UpgradePhase::Verifying;
     status.desired_replicas = effective_desired_replicas(ctx.cluster, Some(&applied_dep), false);
@@ -514,6 +519,7 @@ async fn handle_rollout_deadline_exceeded(
                     image_override: Some(prev_image.clone()),
                     quiesced: false,
                     skip_auto_migrate: ctx.cluster.spec.upgrade.run_migration_job,
+                    restore_rollout_annotation: status.last_restore_rollout.clone(),
                 },
             );
             ctx.api.apply_deployment(&ctx.ns, &rollback_dep).await?;

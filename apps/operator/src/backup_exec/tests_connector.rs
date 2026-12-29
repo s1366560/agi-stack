@@ -118,6 +118,7 @@ async fn read_only_s3_config_forces_ensure_bucket_false_and_defers_restore_sourc
         restore_s3_artifacts: true,
         purge_s3_prefix_before_restore: false,
         ignore_vault_key_mismatch: false,
+        ignore_s3_prefix_mismatch: false,
         validate_only: true,
         database_url: "postgres://agi:pw@pg.svc:5432/agistack".into(),
         vault_master_key: Some(key_a.clone()),

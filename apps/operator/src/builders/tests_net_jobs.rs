@@ -290,6 +290,7 @@ fn jobs_inject_secrets_strictly_via_env_never_argv() {
             restore_s3_artifacts: true,
             purge_s3_prefix_before_restore: false,
             ignore_vault_key_mismatch: true,
+            ignore_s3_prefix_mismatch: false,
             suspend_cluster_during_restore: true,
             run_post_restore_migration: true,
             tools_image: None,

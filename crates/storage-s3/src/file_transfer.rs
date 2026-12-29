@@ -39,6 +39,32 @@ impl S3ObjectStore {
         .await
     }
 
+    /// Upload a local file to S3 while racing against a cancellation future (`SIGTERM`/`SIGINT`).
+    ///
+    /// If cancelled mid-multipart upload, stops uploading immediately and performs a bounded
+    /// best-effort `AbortMultipartUpload` before returning an error.
+    pub async fn put_file_bounded_cancellable<C>(
+        &self,
+        key: &str,
+        path: &Path,
+        content_type: Option<&str>,
+        max_bytes: u64,
+        cancel: C,
+    ) -> CoreResult<u64>
+    where
+        C: std::future::Future<Output = ()> + Send,
+    {
+        self.put_file_bounded_with_part_size_cancellable(
+            key,
+            path,
+            content_type,
+            max_bytes,
+            MULTIPART_PART_SIZE_BYTES,
+            cancel,
+        )
+        .await
+    }
+
     pub(crate) async fn put_file_bounded_with_part_size(
         &self,
         key: &str,
@@ -47,6 +73,30 @@ impl S3ObjectStore {
         max_bytes: u64,
         part_size: usize,
     ) -> CoreResult<u64> {
+        self.put_file_bounded_with_part_size_cancellable(
+            key,
+            path,
+            content_type,
+            max_bytes,
+            part_size,
+            std::future::pending::<()>(),
+        )
+        .await
+    }
+
+    pub(crate) async fn put_file_bounded_with_part_size_cancellable<C>(
+        &self,
+        key: &str,
+        path: &Path,
+        content_type: Option<&str>,
+        max_bytes: u64,
+        part_size: usize,
+        cancel: C,
+    ) -> CoreResult<u64>
+    where
+        C: std::future::Future<Output = ()> + Send,
+    {
+        let mut cancel = std::pin::pin!(cancel);
         let part_size = part_size.max(1);
         let meta = fs::metadata(path).map_err(|e| {
             CoreError::Storage(format!(
@@ -73,7 +123,14 @@ impl S3ObjectStore {
                     "S3 upload '{key}' exceeds max_bytes limit ({actual_len} > {max_bytes})"
                 )));
             }
-            self.put(key, bytes, content_type).await?;
+            match race_cancel(self.put(key, bytes, content_type), cancel.as_mut()).await {
+                Some(res) => res?,
+                None => {
+                    return Err(CoreError::Storage(format!(
+                        "S3 upload '{key}' cancelled by termination signal"
+                    )));
+                }
+            }
             return Ok(actual_len);
         }
 
@@ -85,7 +142,14 @@ impl S3ObjectStore {
         if let Some(ct) = content_type {
             create = create.content_type(ct);
         }
-        let created = create.send().await.map_err(gerr)?;
+        let created = match race_cancel(create.send(), cancel.as_mut()).await {
+            Some(res) => res.map_err(gerr)?,
+            None => {
+                return Err(CoreError::Storage(format!(
+                    "S3 multipart upload '{key}' cancelled by termination signal"
+                )));
+            }
+        };
         let upload_id = created
             .upload_id()
             .ok_or_else(|| {
@@ -95,28 +159,44 @@ impl S3ObjectStore {
             })?
             .to_string();
 
-        match self
-            .upload_multipart_parts(key, path, &upload_id, max_bytes, part_size)
-            .await
+        let upload_outcome = match race_cancel(
+            self.upload_multipart_parts(key, path, &upload_id, max_bytes, part_size),
+            cancel.as_mut(),
+        )
+        .await
         {
+            Some(res) => res,
+            None => Err(CoreError::Storage(format!(
+                "S3 multipart upload '{key}' cancelled by termination signal"
+            ))),
+        };
+
+        match upload_outcome {
             Ok((total, completed_parts)) => {
                 let completed = CompletedMultipartUpload::builder()
                     .set_parts(Some(completed_parts))
                     .build();
-                if let Err(err) = self
+                let complete_fut = self
                     .client
                     .complete_multipart_upload()
                     .bucket(&self.bucket)
                     .key(key)
                     .upload_id(&upload_id)
                     .multipart_upload(completed)
-                    .send()
-                    .await
-                {
-                    self.abort_multipart_best_effort(key, &upload_id).await;
-                    return Err(gerr(err));
+                    .send();
+                match race_cancel(complete_fut, cancel.as_mut()).await {
+                    Some(Ok(_)) => Ok(total),
+                    Some(Err(err)) => {
+                        self.abort_multipart_best_effort(key, &upload_id).await;
+                        Err(gerr(err))
+                    }
+                    None => {
+                        self.abort_multipart_best_effort(key, &upload_id).await;
+                        Err(CoreError::Storage(format!(
+                            "S3 multipart upload '{key}' cancelled by termination signal"
+                        )))
+                    }
                 }
-                Ok(total)
             }
             Err(err) => {
                 self.abort_multipart_best_effort(key, &upload_id).await;
@@ -196,21 +276,30 @@ impl S3ObjectStore {
     }
 
     async fn abort_multipart_best_effort(&self, key: &str, upload_id: &str) {
-        if let Err(err) = self
+        let abort_fut = self
             .client
             .abort_multipart_upload()
             .bucket(&self.bucket)
             .key(key)
             .upload_id(upload_id)
-            .send()
-            .await
-        {
-            tracing::warn!(
-                key = %key,
-                upload_id = %upload_id,
-                error = ?err,
-                "failed to abort S3 multipart upload after error"
-            );
+            .send();
+        match tokio::time::timeout(std::time::Duration::from_secs(5), abort_fut).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    key = %key,
+                    upload_id = %upload_id,
+                    error = ?err,
+                    "failed to abort S3 multipart upload after error/cancellation"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    key = %key,
+                    upload_id = %upload_id,
+                    "timed out aborting S3 multipart upload after error/cancellation"
+                );
+            }
         }
     }
 
@@ -293,6 +382,25 @@ fn read_chunk(file: &mut File, capacity: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(capacity.min(64 * 1024));
     file.take(capacity as u64).read_to_end(&mut buf)?;
     Ok(buf)
+}
+
+async fn race_cancel<F, C, T>(fut: F, cancel: C) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+    C: std::future::Future<Output = ()>,
+{
+    let mut fut = std::pin::pin!(fut);
+    let mut cancel = std::pin::pin!(cancel);
+    std::future::poll_fn(|cx| {
+        if cancel.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(None);
+        }
+        match fut.as_mut().poll(cx) {
+            std::task::Poll::Ready(val) => std::task::Poll::Ready(Some(val)),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    })
+    .await
 }
 
 #[cfg(test)]

@@ -1576,6 +1576,9 @@ spec:
               activePreUpgradeBackup:
                 nullable: true
                 type: string
+              activeRestoreOwner:
+                nullable: true
+                type: string
               conditions:
                 items:
                   description: Standard Kubernetes condition entry stored in `.status.conditions[]`.
@@ -1615,6 +1618,9 @@ spec:
                 default: 0
                 format: int32
                 type: integer
+              lastRestoreRollout:
+                nullable: true
+                type: string
               lastScheduledBackupTime:
                 nullable: true
                 type: string

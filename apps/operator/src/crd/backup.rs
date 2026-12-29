@@ -89,6 +89,8 @@ pub struct AgiStackBackupStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_job_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub postgres_dump_sha256: Option<String>,

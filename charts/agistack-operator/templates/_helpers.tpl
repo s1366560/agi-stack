@@ -152,12 +152,6 @@ Least-privilege controller RBAC rules shared between ClusterRole and namespaced 
   verbs:
     - list
 - apiGroups:
-    - ""
-  resources:
-    - secrets
-  verbs:
-    - get
-- apiGroups:
     - events.k8s.io
   resources:
     - events

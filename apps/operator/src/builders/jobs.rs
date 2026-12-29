@@ -17,12 +17,12 @@ use crate::crd::{AgiStackBackup, AgiStackCluster, AgiStackRestore, S3BackupDesti
 use super::{
     common_labels, controller_owner_refs, env_plain, env_secret, env_secret_key,
     hardened_container_security_context, hardened_pod_security_context, image_pull_secrets,
-    push_source_s3_env, sanitize_k8s_label_value, trimmed_opt, COMPONENT_BACKUP,
-    COMPONENT_MIGRATION, COMPONENT_RESTORE, COMPONENT_RESTORE_VALIDATE, SCRATCH_TMP_PATH,
-    TERMINATION_LOG_PATH,
+    push_source_s3_env, sanitize_k8s_label_value, trimmed_opt, APP_NAME_VALUE, COMPONENT_BACKUP,
+    COMPONENT_CLEANUP, COMPONENT_MIGRATION, COMPONENT_RESTORE, COMPONENT_RESTORE_VALIDATE,
+    MANAGED_BY_VALUE, SCRATCH_TMP_PATH, TERMINATION_LOG_PATH,
 };
 
-// Shared environment variable contract imported by `backup_exec` (`backup-exec` / `restore-exec`).
+// Shared environment variable contract imported by `backup_exec` (`backup-exec` / `restore-exec` / `cleanup-exec`).
 pub const ENV_DATABASE_URL: &str = "DATABASE_URL";
 pub const ENV_MIGRATE_TIMEOUT_SECS: &str = "AGISTACK_MIGRATE_TIMEOUT_SECS";
 pub const ENV_VAULT_MASTER_KEY: &str = "AGISTACK_VAULT_MASTER_KEY";
@@ -31,6 +31,7 @@ pub const ENV_CLUSTER_NAMESPACE: &str = "AGISTACK_CLUSTER_NAMESPACE";
 pub const ENV_CLUSTER_IMAGE: &str = "AGISTACK_CLUSTER_IMAGE";
 pub const ENV_BACKUP_ID: &str = "AGISTACK_BACKUP_ID";
 pub const ENV_BACKUP_INCLUDE_S3: &str = "AGISTACK_BACKUP_INCLUDE_S3";
+pub const ENV_CLEANUP_PREFIX: &str = "AGISTACK_CLEANUP_PREFIX";
 pub const ENV_SOURCE_S3_BUCKET: &str = "AGISTACK_S3_BUCKET";
 pub const ENV_SOURCE_S3_ENDPOINT: &str = "AGISTACK_S3_ENDPOINT";
 pub const ENV_SOURCE_S3_REGION: &str = "AGISTACK_S3_REGION";
@@ -55,11 +56,14 @@ pub const ENV_RESTORE_S3_ARTIFACTS: &str = "AGISTACK_RESTORE_S3_ARTIFACTS";
 pub const ENV_RESTORE_PURGE_S3_PREFIX: &str = "AGISTACK_RESTORE_PURGE_S3_PREFIX";
 pub const ENV_RESTORE_IGNORE_VAULT_KEY_MISMATCH: &str =
     "AGISTACK_RESTORE_IGNORE_VAULT_KEY_MISMATCH";
+pub const ENV_RESTORE_IGNORE_S3_PREFIX_MISMATCH: &str =
+    "AGISTACK_RESTORE_IGNORE_S3_PREFIX_MISMATCH";
 pub const ENV_RESTORE_VALIDATE_ONLY: &str = "AGISTACK_RESTORE_VALIDATE_ONLY";
 pub const ENV_SCRATCH_DIR: &str = "AGISTACK_SCRATCH_DIR";
 pub const ENV_TERMINATION_LOG_PATH: &str = "AGISTACK_TERMINATION_LOG_PATH";
 
 const VOLUME_TMP: &str = "tmp";
+const MAX_CLEANUP_JOB_DEADLINE_SECS: i64 = 600;
 
 /// Build the pre-rollout / post-restore PostgreSQL schema migration Job (`agistack-host migrate`).
 pub fn build_migration_job(cluster: &AgiStackCluster, target_image: &str, job_name: &str) -> Job {
@@ -82,7 +86,7 @@ pub fn build_migration_job(cluster: &AgiStackCluster, target_image: &str, job_na
         labels: common_labels(cluster, COMPONENT_MIGRATION),
         annotations: BTreeMap::new(),
         owner_references: controller_owner_refs(cluster),
-        cluster,
+        cluster: Some(cluster),
         container_name: "migrate",
         image: target_image.trim(),
         args: vec!["migrate".to_string()],
@@ -131,7 +135,7 @@ pub fn build_backup_job(
         ),
     ];
     push_source_s3_env(&mut env, &cluster.spec.storage.s3);
-    push_backup_s3_env(&mut env, dest);
+    push_backup_s3_env(&mut env, dest, dest.ensure_bucket);
     env.push(env_plain(ENV_SCRATCH_DIR, SCRATCH_TMP_PATH));
     env.push(env_plain(ENV_TERMINATION_LOG_PATH, TERMINATION_LOG_PATH));
 
@@ -148,7 +152,7 @@ pub fn build_backup_job(
         labels,
         annotations,
         owner_references: controller_owner_refs(backup),
-        cluster,
+        cluster: Some(cluster),
         container_name: "backup",
         image: tools_image.trim(),
         args: vec!["backup-exec".to_string()],
@@ -201,6 +205,14 @@ pub fn build_restore_job(
             },
         ),
         env_plain(
+            ENV_RESTORE_IGNORE_S3_PREFIX_MISMATCH,
+            if restore.spec.ignore_s3_prefix_mismatch {
+                "1"
+            } else {
+                "0"
+            },
+        ),
+        env_plain(
             ENV_RESTORE_VALIDATE_ONLY,
             if validate_only { "1" } else { "0" },
         ),
@@ -214,7 +226,7 @@ pub fn build_restore_job(
         ),
     ];
     push_source_s3_env(&mut env, &cluster.spec.storage.s3);
-    push_backup_s3_env(&mut env, dest);
+    push_backup_s3_env(&mut env, dest, dest.ensure_bucket);
     env.push(env_plain(ENV_SCRATCH_DIR, SCRATCH_TMP_PATH));
     env.push(env_plain(ENV_TERMINATION_LOG_PATH, TERMINATION_LOG_PATH));
 
@@ -241,7 +253,7 @@ pub fn build_restore_job(
         labels,
         annotations,
         owner_references: controller_owner_refs(restore),
-        cluster,
+        cluster: Some(cluster),
         container_name: if validate_only {
             "restore-validate"
         } else {
@@ -255,7 +267,74 @@ pub fn build_restore_job(
     })
 }
 
-fn push_backup_s3_env(env: &mut Vec<EnvVar>, dest: &S3BackupDestination) {
+/// Build the workload-namespace `agistack-operator cleanup-exec` Job to delete remote S3 objects
+/// for a deleting `AgiStackBackup` without requiring `secrets: get` on the operator pod.
+pub fn build_cleanup_job(
+    cluster: Option<&AgiStackCluster>,
+    backup: &AgiStackBackup,
+    dest: &S3BackupDestination,
+    cleanup_prefix: &str,
+    tools_image: &str,
+    job_name: &str,
+) -> Job {
+    let backup_name = backup.name_any();
+    let mut env = vec![
+        env_plain(ENV_BACKUP_ID, backup_name.clone()),
+        env_plain(ENV_CLEANUP_PREFIX, cleanup_prefix.trim()),
+    ];
+    // Cleanup must NEVER attempt CreateBucket on a missing destination bucket.
+    push_backup_s3_env(&mut env, dest, false);
+    env.push(env_plain(ENV_TERMINATION_LOG_PATH, TERMINATION_LOG_PATH));
+
+    let mut labels = match cluster {
+        Some(c) => common_labels(c, COMPONENT_CLEANUP),
+        None => BTreeMap::from([
+            (
+                "app.kubernetes.io/name".to_string(),
+                APP_NAME_VALUE.to_string(),
+            ),
+            (
+                "app.kubernetes.io/instance".to_string(),
+                sanitize_k8s_label_value(backup.spec.cluster_ref.trim()),
+            ),
+            (
+                "app.kubernetes.io/component".to_string(),
+                COMPONENT_CLEANUP.to_string(),
+            ),
+            (
+                "app.kubernetes.io/managed-by".to_string(),
+                MANAGED_BY_VALUE.to_string(),
+            ),
+        ]),
+    };
+    labels.insert(
+        "agistack.io/backup".to_string(),
+        sanitize_k8s_label_value(&backup_name),
+    );
+    let annotations = BTreeMap::from([("agistack.io/backup-name".to_string(), backup_name)]);
+
+    build_hardened_job(HardenedJobSpec {
+        job_name,
+        namespace: backup
+            .namespace()
+            .or_else(|| cluster.and_then(|c| c.namespace())),
+        labels,
+        annotations,
+        owner_references: controller_owner_refs(backup),
+        cluster,
+        container_name: "cleanup",
+        image: tools_image.trim(),
+        args: vec!["cleanup-exec".to_string()],
+        env,
+        backoff_limit: 0,
+        active_deadline_seconds: backup
+            .spec
+            .active_deadline_seconds
+            .clamp(1, MAX_CLEANUP_JOB_DEADLINE_SECS),
+    })
+}
+
+fn push_backup_s3_env(env: &mut Vec<EnvVar>, dest: &S3BackupDestination, ensure_bucket: bool) {
     env.push(env_plain(ENV_BACKUP_S3_BUCKET, dest.bucket.trim()));
     if let Some(endpoint) = trimmed_opt(dest.endpoint.as_deref()) {
         env.push(env_plain(ENV_BACKUP_S3_ENDPOINT, endpoint));
@@ -276,7 +355,7 @@ fn push_backup_s3_env(env: &mut Vec<EnvVar>, dest: &S3BackupDestination) {
     ));
     env.push(env_plain(
         ENV_BACKUP_S3_ENSURE_BUCKET,
-        if dest.ensure_bucket { "true" } else { "false" },
+        if ensure_bucket { "true" } else { "false" },
     ));
     env.push(env_secret_key(
         ENV_BACKUP_S3_ACCESS_KEY,
@@ -304,7 +383,7 @@ struct HardenedJobSpec<'a> {
     labels: BTreeMap<String, String>,
     annotations: BTreeMap<String, String>,
     owner_references: Option<Vec<OwnerReference>>,
-    cluster: &'a AgiStackCluster,
+    cluster: Option<&'a AgiStackCluster>,
     container_name: &'a str,
     image: &'a str,
     args: Vec<String>,
@@ -314,16 +393,19 @@ struct HardenedJobSpec<'a> {
 }
 
 fn build_hardened_job(spec: HardenedJobSpec<'_>) -> Job {
-    let node_selector = if spec.cluster.spec.pod.node_selector.is_empty() {
-        None
-    } else {
-        Some(spec.cluster.spec.pod.node_selector.clone())
-    };
-    let tolerations = if spec.cluster.spec.pod.tolerations.is_empty() {
-        None
-    } else {
-        Some(spec.cluster.spec.pod.tolerations.clone())
-    };
+    let node_selector = spec
+        .cluster
+        .filter(|c| !c.spec.pod.node_selector.is_empty())
+        .map(|c| c.spec.pod.node_selector.clone());
+    let tolerations = spec
+        .cluster
+        .filter(|c| !c.spec.pod.tolerations.is_empty())
+        .map(|c| c.spec.pod.tolerations.clone());
+    let service_account_name = spec
+        .cluster
+        .and_then(|c| trimmed_opt(c.spec.pod.service_account_name.as_deref()));
+    let pull_secrets = spec.cluster.and_then(image_pull_secrets);
+    let pull_policy = spec.cluster.and_then(|c| c.spec.image.pull_policy.clone());
     let annotations = if spec.annotations.is_empty() {
         None
     } else {
@@ -349,17 +431,15 @@ fn build_hardened_job(spec: HardenedJobSpec<'_>) -> Job {
                 }),
                 spec: Some(PodSpec {
                     restart_policy: Some("Never".to_string()),
-                    service_account_name: trimmed_opt(
-                        spec.cluster.spec.pod.service_account_name.as_deref(),
-                    ),
-                    image_pull_secrets: image_pull_secrets(spec.cluster),
+                    service_account_name,
+                    image_pull_secrets: pull_secrets,
                     security_context: Some(hardened_pod_security_context()),
                     node_selector,
                     tolerations,
                     containers: vec![Container {
                         name: spec.container_name.to_string(),
                         image: Some(spec.image.to_string()),
-                        image_pull_policy: spec.cluster.spec.image.pull_policy.clone(),
+                        image_pull_policy: pull_policy,
                         args: Some(spec.args),
                         env: Some(spec.env),
                         security_context: Some(hardened_container_security_context()),

@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentCondition, DeploymentStatus};
 use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::batch::v1::{Job, JobCondition, JobStatus};
-use k8s_openapi::api::core::v1::{ObjectReference, Service};
+use k8s_openapi::api::core::v1::{ObjectReference, Pod, Service};
 use k8s_openapi::api::networking::v1::{Ingress, NetworkPolicy};
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
@@ -16,11 +16,10 @@ use kube::ResourceExt;
 
 use crate::crd::{
     AgiStackBackup, AgiStackBackupStatus, AgiStackCluster, AgiStackClusterStatus, AgiStackRestore,
-    AgiStackRestoreStatus, S3BackupDestination,
+    AgiStackRestoreStatus,
 };
 
 use super::k8s_port::{K8sApiPort, K8sEventSpec};
-use super::remote_cleaner::validate_remote_cleanup_prefix;
 use super::ControllerError;
 
 type Key = (String, String);
@@ -29,13 +28,6 @@ type Key = (String, String);
 pub struct RecordedEvent {
     pub regarding: ObjectReference,
     pub event: K8sEventSpec,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecordedRemoteCleanup {
-    pub namespace: String,
-    pub destination: S3BackupDestination,
-    pub prefix: String,
 }
 
 #[derive(Default)]
@@ -54,12 +46,10 @@ struct FakeState {
     network_policies: BTreeMap<Key, NetworkPolicy>,
     service_monitors: BTreeMap<Key, serde_json::Value>,
     jobs: BTreeMap<Key, Job>,
+    job_pods: BTreeMap<Key, Vec<Pod>>,
     job_termination_messages: BTreeMap<Key, String>,
     events: Vec<RecordedEvent>,
-    remote_cleanups: Vec<RecordedRemoteCleanup>,
     prune_backup_destination: bool,
-    remote_cleanup_error: Option<String>,
-    remote_cleanup_deleted_count: u64,
 }
 
 impl FakeState {
@@ -87,12 +77,7 @@ pub struct FakeK8sApiPort {
 
 impl FakeK8sApiPort {
     pub fn new() -> Self {
-        Self {
-            state: Arc::new(Mutex::new(FakeState {
-                remote_cleanup_deleted_count: 3,
-                ..Default::default()
-            })),
-        }
+        Self::default()
     }
 
     fn lock(&self) -> MutexGuard<'_, FakeState> {
@@ -336,21 +321,45 @@ impl FakeK8sApiPort {
         }
     }
 
-    pub fn set_remote_cleanup_error(&self, err: Option<String>) {
-        self.lock().remote_cleanup_error = err;
-    }
-
-    pub fn remote_cleanups(&self) -> Vec<RecordedRemoteCleanup> {
-        self.lock().remote_cleanups.clone()
-    }
-
     pub fn events(&self) -> Vec<RecordedEvent> {
         self.lock().events.clone()
+    }
+
+    pub fn mark_job_active(&self, ns: &str, name: &str, active: i32) {
+        let mut st = self.lock();
+        let k = key(ns, name);
+        let job = st.jobs.get_mut(&k).expect("job exists");
+        job.status = Some(JobStatus {
+            active: Some(active),
+            ..Default::default()
+        });
+    }
+
+    pub fn set_job_pods(&self, ns: &str, job_name: &str, pods: Vec<Pod>) {
+        self.lock().job_pods.insert(key(ns, job_name), pods);
+    }
+
+    pub fn remove_job(&self, ns: &str, name: &str) {
+        let mut st = self.lock();
+        let k = key(ns, name);
+        st.jobs.remove(&k);
+        st.job_pods.remove(&k);
+        st.job_termination_messages.remove(&k);
     }
 
     pub fn mark_backup_deleting(&self, ns: &str, name: &str, now: DateTime<Utc>) {
         if let Some(backup) = self.lock().backups.get_mut(&key(ns, name)) {
             backup.metadata.deletion_timestamp = Some(utc_to_k8s_time(now));
+        }
+    }
+
+    pub fn annotate_backup(&self, ns: &str, name: &str, k_ann: &str, v_ann: &str) {
+        if let Some(backup) = self.lock().backups.get_mut(&key(ns, name)) {
+            backup
+                .metadata
+                .annotations
+                .get_or_insert_with(BTreeMap::new)
+                .insert(k_ann.to_string(), v_ann.to_string());
         }
     }
 }
@@ -719,6 +728,15 @@ impl K8sApiPort for FakeK8sApiPort {
             .cloned())
     }
 
+    async fn list_job_pods(&self, ns: &str, job_name: &str) -> Result<Vec<Pod>, ControllerError> {
+        Ok(self
+            .lock()
+            .job_pods
+            .get(&key(ns, job_name))
+            .cloned()
+            .unwrap_or_default())
+    }
+
     async fn emit_event(
         &self,
         regarding: &ObjectReference,
@@ -729,24 +747,5 @@ impl K8sApiPort for FakeK8sApiPort {
             event,
         });
         Ok(())
-    }
-
-    async fn delete_remote_backup_prefix(
-        &self,
-        ns: &str,
-        dest: &S3BackupDestination,
-        backup_prefix: &str,
-    ) -> Result<u64, ControllerError> {
-        let norm = validate_remote_cleanup_prefix(dest, backup_prefix)?;
-        let mut st = self.lock();
-        if let Some(ref err) = st.remote_cleanup_error {
-            return Err(ControllerError::S3Cleanup(err.clone()));
-        }
-        st.remote_cleanups.push(RecordedRemoteCleanup {
-            namespace: ns.to_string(),
-            destination: dest.clone(),
-            prefix: norm,
-        });
-        Ok(st.remote_cleanup_deleted_count)
     }
 }

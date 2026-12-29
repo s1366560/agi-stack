@@ -6,6 +6,7 @@ use std::path::Path;
 use agistack_core::ports::ObjectStore;
 use agistack_storage_s3::S3ObjectStore;
 use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
 
 pub use crate::crd::validate_disjoint_s3_prefixes;
 
@@ -60,8 +61,31 @@ pub trait ObjectTransferStore: Send + Sync {
         path: &Path,
         content_type: Option<&str>,
     ) -> Result<u64, String>;
+
+    async fn put_file_cancellable(
+        &self,
+        key: &str,
+        path: &Path,
+        content_type: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<u64, String> {
+        if cancel.is_cancelled() {
+            return Err("operation cancelled by signal".into());
+        }
+        self.put_file(key, path, content_type).await
+    }
+
     async fn get_file(&self, key: &str, dest: &Path) -> Result<Option<u64>, String>;
     async fn delete_key(&self, key: &str) -> Result<(), String>;
+
+    async fn delete_keys_batch(&self, keys: &[String]) -> Result<u64, String> {
+        let mut deleted = 0u64;
+        for key in keys {
+            self.delete_key(key).await?;
+            deleted += 1;
+        }
+        Ok(deleted)
+    }
 }
 
 /// Production [`ObjectTransferStore`] backed by [`S3ObjectStore`].
@@ -149,6 +173,25 @@ impl ObjectTransferStore for S3TransferAdapter {
             .map_err(|err| format!("S3 file upload failed for key '{key}': {err}"))
     }
 
+    async fn put_file_cancellable(
+        &self,
+        key: &str,
+        path: &Path,
+        content_type: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<u64, String> {
+        self.store
+            .put_file_bounded_cancellable(
+                key,
+                path,
+                content_type,
+                self.max_dump_bytes,
+                cancel.cancelled(),
+            )
+            .await
+            .map_err(|err| format!("S3 file upload failed for key '{key}': {err}"))
+    }
+
     async fn get_file(&self, key: &str, dest: &Path) -> Result<Option<u64>, String> {
         self.store
             .get_to_file_bounded(key, dest, self.max_dump_bytes)
@@ -161,6 +204,13 @@ impl ObjectTransferStore for S3TransferAdapter {
             .delete(key)
             .await
             .map_err(|err| format!("S3 delete failed for key '{key}': {err}"))
+    }
+
+    async fn delete_keys_batch(&self, keys: &[String]) -> Result<u64, String> {
+        self.store
+            .delete_objects_batch(keys)
+            .await
+            .map_err(|err| format!("S3 batch delete failed: {err}"))
     }
 }
 
@@ -219,6 +269,26 @@ pub fn ensure_key_under_prefix(key: &str, prefix: Option<&str>, field: &str) -> 
         ));
     }
     Ok(())
+}
+
+/// Validate that a remote cleanup prefix is non-empty, normalized, and strictly nested under
+/// `dest_prefix/` when `dest_prefix` is set.
+pub fn validate_cleanup_prefix_scope(
+    dest_prefix: Option<&str>,
+    cleanup_prefix: &str,
+) -> Result<String, String> {
+    let norm = normalize_s3_prefix(Some(cleanup_prefix))?
+        .ok_or_else(|| "refusing remote S3 backup cleanup with an empty prefix".to_string())?;
+    ensure_key_under_prefix(&norm, dest_prefix, "remote backup prefix")?;
+    Ok(norm)
+}
+
+/// Validate a remote backup prefix against an [`crate::crd::S3BackupDestination`].
+pub fn validate_remote_cleanup_prefix(
+    dest: &crate::crd::S3BackupDestination,
+    backup_prefix: &str,
+) -> Result<String, String> {
+    validate_cleanup_prefix_scope(dest.prefix.as_deref(), backup_prefix)
 }
 
 /// Guard `backup-exec` against recursive self-backup when `include_s3_artifacts == true`

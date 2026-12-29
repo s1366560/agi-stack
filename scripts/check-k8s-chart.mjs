@@ -355,7 +355,6 @@ const EXPECTED_MINIMAL_RBAC = new Map([
   ['apps|deployments', ['create', 'get', 'list', 'patch', 'watch']],
   ['|services', ['create', 'get', 'list', 'patch', 'watch']],
   ['|pods', ['list']],
-  ['|secrets', ['get']],
   ['events.k8s.io|events', ['create', 'patch']],
   ['batch|jobs', ['create', 'get', 'list', 'watch']],
   ['networking.k8s.io|ingresses', ['create', 'delete', 'get', 'list', 'patch', 'watch']],
@@ -384,6 +383,13 @@ function checkRbacRules(rel, content, failures) {
   if (actual.has('|events')) {
     failures.push(`${rel}: unused core ""/events RBAC rule must be removed (use events.k8s.io/events)`);
   }
+  for (const [key, verbs] of actual.entries()) {
+    if (key === '|secrets' || key.endsWith('|secrets')) {
+      failures.push(
+        `${rel}: operator RBAC must NEVER grant any verb on 'secrets' (found [${[...verbs].sort().join(', ')}]); use workload-namespace Jobs with secretKeyRef`,
+      );
+    }
+  }
   for (const [key, expectedVerbs] of EXPECTED_MINIMAL_RBAC.entries()) {
     const foundSet = actual.get(key);
     const label = key.replace('|', '/') || key;
@@ -399,7 +405,7 @@ function checkRbacRules(rel, content, failures) {
     }
   }
   for (const key of actual.keys()) {
-    if (!EXPECTED_MINIMAL_RBAC.has(key) && key !== '|events') {
+    if (!EXPECTED_MINIMAL_RBAC.has(key) && key !== '|events' && !key.endsWith('|secrets')) {
       failures.push(`${rel}: unexpected extra RBAC resource '${key.replace('|', '/')}'`);
     }
   }

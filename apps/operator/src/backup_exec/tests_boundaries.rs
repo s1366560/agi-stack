@@ -98,6 +98,7 @@ fn make_restore_env(
         restore_s3_artifacts: true,
         purge_s3_prefix_before_restore: false,
         ignore_vault_key_mismatch: false,
+        ignore_s3_prefix_mismatch: false,
         validate_only: false,
         database_url: "postgres://agi:secret-pg@pg.svc:5432/agistack".into(),
         vault_master_key: Some(vault_key.into()),

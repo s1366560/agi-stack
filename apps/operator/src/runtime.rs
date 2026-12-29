@@ -307,7 +307,8 @@ where
     }
 }
 
-async fn wait_for_shutdown_signal() {
+/// Wait for `SIGTERM` or `SIGINT` so PID 1 operator and exec Job processes shut down cleanly.
+pub async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
         match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
