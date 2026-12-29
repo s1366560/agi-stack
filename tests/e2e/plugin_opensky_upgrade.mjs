@@ -427,11 +427,24 @@ test(
     assert.equal(permsV1.bridge_permissions?.accessibility, true);
     assert.equal(permsV1.bridge_permissions?.screen, 'granted');
     assert.equal(permsV1.bridge_permissions?.microphone, 'not-determined');
-    // macOS reports accessibility as a boolean. Drivers without that
-    // preflight expose "unknown". Neither should inherit the bridge's grant.
-    const accessibility = permsV1.driver_helpers?.accessibility;
-    assert.equal(permsV1.permissions?.accessibility,
-      typeof accessibility === 'boolean' ? accessibility : 'unknown');
+    // The bridge's grant belongs to a different process. Windows and Linux
+    // preflight the host's capabilities even when diagnostics omit them.
+    assert.equal(permsV1.permission_owner, 'agistack-host');
+    const accessibility = permsV1.permissions?.accessibility;
+    if (process.platform === 'darwin') {
+      assert.equal(permsV1.platform, 'macos');
+      assert.equal(typeof accessibility, 'boolean');
+      assert.equal(accessibility, permsV1.driver_helpers?.accessibility);
+    } else {
+      assert.equal(permsV1.platform, process.platform === 'win32' ? 'windows' : 'linux');
+      if (process.platform === 'win32') {
+        assert.equal(accessibility, 'available');
+      } else {
+        // AT-SPI may be absent on a headless runner.
+        assert.match(accessibility, /^(available|unavailable)$/);
+      }
+      assert.equal(permsV1.permissions?.microphone, 'unknown');
+    }
     assert.equal(typeof permsV1.permissions?.screen, 'string');
     assert.equal(typeof permsV1.permissions?.microphone, 'string');
 
