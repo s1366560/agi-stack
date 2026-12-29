@@ -18,6 +18,13 @@ const OPENSKY_IME_UNMARK: u32 = 3;
 const OPENSKY_IME_CANCEL: u32 = 4;
 const OPENSKY_IME_DELETE: u32 = 5;
 const OPENSKY_IME_ENTER: u32 = 6;
+const OPENSKY_IME_DELETE_FORWARD: u32 = 7;
+const OPENSKY_IME_CURSOR_LEFT: u32 = 8;
+const OPENSKY_IME_CURSOR_RIGHT: u32 = 9;
+const OPENSKY_IME_CURSOR_HOME: u32 = 10;
+const OPENSKY_IME_CURSOR_END: u32 = 11;
+const OPENSKY_IME_HISTORY_PREV: u32 = 12;
+const OPENSKY_IME_HISTORY_NEXT: u32 = 13;
 const NSEVENT_MODIFIER_SHIFT: u32 = 1 << 17;
 
 type OpenSkyInputCallback = unsafe extern "C" fn(
@@ -102,6 +109,13 @@ unsafe extern "C" fn ime_callback(
         OPENSKY_IME_ENTER => ctx.push(SurfaceEvent::ImeSubmit {
             reset_session: (modifier_flags & NSEVENT_MODIFIER_SHIFT) != 0,
         }),
+        OPENSKY_IME_DELETE_FORWARD => ctx.push(SurfaceEvent::ImeDeleteForward),
+        OPENSKY_IME_CURSOR_LEFT => ctx.push(SurfaceEvent::ImeCursorLeft),
+        OPENSKY_IME_CURSOR_RIGHT => ctx.push(SurfaceEvent::ImeCursorRight),
+        OPENSKY_IME_CURSOR_HOME => ctx.push(SurfaceEvent::ImeCursorHome),
+        OPENSKY_IME_CURSOR_END => ctx.push(SurfaceEvent::ImeCursorEnd),
+        OPENSKY_IME_HISTORY_PREV => ctx.push(SurfaceEvent::ImeHistoryPrev),
+        OPENSKY_IME_HISTORY_NEXT => ctx.push(SurfaceEvent::ImeHistoryNext),
         _ => {}
     }
 }

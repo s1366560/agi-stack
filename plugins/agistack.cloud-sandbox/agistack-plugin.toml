@@ -12,7 +12,7 @@ projections = []
 
 [compatibility]
 host_api = "^0.2.0"
-platforms = ["cloud"]
+platforms = ["*"]
 
 [compatibility.service_contracts]
 cloud-sandbox = "^0.2.6"

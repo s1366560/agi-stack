@@ -192,6 +192,7 @@ export function PluginMarketTab({
   const allItems = market?.items ?? [];
   const isHiddenSystemItem = (item: MarketPluginSummaryDto) => {
     if (item.installed || item.update_available) return false;
+    if (profile === 'desktop' && item.id === 'agistack.cloud-sandbox') return true;
     return item.listed_by_default === false || incompatibleProfile(item.platforms, profile) !== null;
   };
   const filteringBySystem = !showSystem && !query.trim() && !updatesOnly;
