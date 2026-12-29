@@ -98,6 +98,17 @@ node --test scripts/ci-impact.test.mjs scripts/export-ts.test.mjs scripts/ci-tim
 
 [统计脚本](../scripts/ci-timings.mjs)的 `jobs[].queueSeconds` 按每个作业从创建到启动的时间计算，包含 GitHub 调度延迟。缺失时间、时间倒置或重跑时返回 `null`。多个作业会同时排队，不能将排队时间相加当作 PR 总等待。对比签名测试时，分别检查 Host 完成时间、各作业排队时间与实际执行时间。
 
+用以下命令对比调度策略变更前后两个等长的 UTC 窗口。选择检查已结束的时段，并确保窗口内有连续合并和多个 PR。
+
+```sh
+node scripts/ci-timings.mjs --contention --since 2026-12-29T04:03:00Z --until 2026-12-29T07:03:00Z
+```
+
+`--contention` 按工作流创建时间选取 `ci.yml` 的 PR 和主分支推送，统计每次成功或失败的首次运行，保留同一 PR 的不同提交，排除有重跑的运行、取消和未完成项。仅计算入选运行的完整作业区间。市场检查、窗口前创建的运行和其他仓库的负载不在其中，结果不能代表账户配额。
+
+- `peakRunners` 是同时执行的作业数峰值，`peakRuns` 按运行 ID 去重。主分支新策略生效后，`peakRuns.main` 应至多为 1。另看 `mainStartDelaySeconds`，其中包含等待并发组和等待首个 Runner 的时间。
+- `prQueueSecondsByActiveMainRuns` 按 PR 作业创建时正在使用 Runner 的主分支运行数分组，报告排队秒数的样本量、P50 和 P90。缺少有效创建时间的作业只参与并发统计。各组还会受到 PR 数量、矩阵上限和平台供给影响。
+
 比较首次通过的 PR 时使用 `--first-attempt`。主 CI 或对应市场检查有重跑时，脚本排除该 PR，不回退到旧提交。取消用量仍按整个时间窗口汇总。
 
 ```sh
