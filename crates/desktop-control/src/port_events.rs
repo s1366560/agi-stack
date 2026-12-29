@@ -74,6 +74,8 @@ impl DesktopControlPort {
                                             | "interrupt"
                                             | "mute"
                                             | "unmute"
+                                            | "stop_sharing"
+                                            | "start_sharing"
                                     )
                                 })
                                 .map(|action| {

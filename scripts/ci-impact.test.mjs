@@ -292,7 +292,20 @@ test('planCiImpact scopes low-blast Rust crates, K8s operator, and single plugin
   assert.equal(cuaContract.run_tools_e2e, true);
   assert.equal(cuaContract.run_signed_sessions, false);
   assert.equal(cuaContract.run_signed_automation, false);
-  assert.equal(cuaContract.run_market_programs, false);
+  assert.equal(cuaContract.run_market_programs, true);
+  for (const file of ['apps/cua-helper/macos/Server.swift', 'apps/cua-helper/windows/Program.cs', 'apps/cua-helper/linux/src/main.rs']) {
+    const change = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: [file] });
+    assert.equal(change.run_market_programs, true, file);
+    assert.equal(change.run_tools_e2e, true, file);
+    assert.equal(change.run_signed_catalog, true, file);
+  }
+
+  for (const file of ['tests/e2e/cua/linux.py', 'tests/e2e/cua/linux_wayland.py']) {
+    const linuxFixture = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: [file] });
+    assert.equal(linuxFixture.run_tools_e2e, true);
+    assert.equal(linuxFixture.run_signed_catalog, false);
+    assert.equal(linuxFixture.run_plugin_host, true);
+  }
 
   const browserMcp = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: ['apps/browser-mcp/src/main.rs'] });
   assert.equal(browserMcp.mode, 'incremental');

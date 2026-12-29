@@ -580,6 +580,30 @@ impl ScopedDesktopPort for DesktopControlPort {
             DesktopInspectRequest::RecordStop { recording_id } => {
                 self.execute_record_stop(&scope, recording_id).await
             }
+            DesktopInspectRequest::PermissionStatus => {
+                self.driver.permission_status().await.map(|permissions| {
+                    json!({
+                        "driver": {
+                            "platform": self.driver.platform(),
+                            "driver_kind": self.driver.driver_kind(),
+                            "permissions": permissions,
+                        },
+                        "surface_bridge_connected": self.bridge.is_connected(),
+                    })
+                })
+            }
+            DesktopInspectRequest::RequestPermission { permission } => {
+                if !matches!(
+                    permission.as_str(),
+                    "screen" | "accessibility" | "microphone"
+                ) {
+                    Err("unsupported desktop permission".into())
+                } else {
+                    self.driver.request_permission(&permission).await.map(
+                        |requested| json!({ "requested": requested, "permission": permission }),
+                    )
+                }
+            }
             DesktopInspectRequest::OpenPermissionSettings { permission } => self
                 .driver
                 .open_permission_settings(&permission)

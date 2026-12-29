@@ -493,6 +493,27 @@ pub trait DesktopNativeDriver: Send + Sync {
         crate::ProtectedEntryState::Unavailable
     }
 
+    /// A capability may be available without an OS-wide privacy grant. No pixel,
+    /// audio, accessibility tree, or test input may be collected by this probe.
+    async fn permission_status(&self) -> Result<Value, String> {
+        if !matches!(self.platform(), "windows" | "linux") {
+            return Ok(self.diagnostics().await?.permissions);
+        }
+        let capabilities = self.capabilities().await?;
+        let available = |ok| if ok { "available" } else { "unavailable" };
+        Ok(serde_json::json!({
+            "accessibility": available(capabilities.accessibility_available),
+            "input": available(capabilities.input_available),
+            "screen": available(capabilities.capture_available),
+            "microphone": "unknown",
+        }))
+    }
+
+    /// True only when a native request was initiated. A settings link is separate.
+    async fn request_permission(&self, _permission: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// Opens the OS privacy/permission settings surface for `permission`
     /// (e.g. `"accessibility"`, `"screen"`, `"microphone"`, `"automation"`).
     /// Returns `Ok(true)` when the OS settings launcher was invoked, or

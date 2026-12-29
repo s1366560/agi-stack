@@ -117,3 +117,178 @@ async fn opensky_open_settings_route_delegates_to_driver_and_returns_opened_true
         "denied desktop:inspect must not invoke driver"
     );
 }
+
+#[tokio::test]
+async fn stopping_sharing_survives_remount_without_stopping_voice_or_regranting_on_probe() {
+    let h = setup_opensky(None, &[]).await;
+    let status = || call_route(&h.kernel, "GET", "/status", None);
+    let initial: Value = support::parse_json(&status().await);
+    assert_eq!(initial["sharing"], "ready");
+    let stop = call_route(
+        &h.kernel,
+        "POST",
+        "/sharing",
+        Some(json!({"enabled":false})),
+    )
+    .await;
+    assert_eq!(stop.status, 200);
+    let body: Value = support::parse_json(&stop);
+    assert_eq!(body["sharing"], "stopped");
+    h.kernel
+        .unload_plugin("agistack.opensky", false)
+        .await
+        .unwrap();
+    h.kernel
+        .mount_plugin(Arc::new(OpenskyPlugin::new()), None, None)
+        .await
+        .unwrap();
+    let _ = call_route(&h.kernel, "GET", "/permissions", None).await;
+    let restored: Value = support::parse_json(&status().await);
+    assert_eq!(restored["sharing"], "stopped");
+    let restart = call_route(&h.kernel, "POST", "/sharing", Some(json!({"enabled":true}))).await;
+    assert_eq!(restart.status, 200);
+    let updated: Value = support::parse_json(&restart);
+    assert_eq!(updated["sharing"], "ready");
+}
+
+#[tokio::test]
+async fn permission_requests_require_an_explicit_allowlisted_target() {
+    let h = setup_opensky(None, &[]).await;
+    for path in ["/permissions", "/permissions/open-settings"] {
+        for payload in [json!({}), json!({"permission":"unknown"})] {
+            let response = call_route(&h.kernel, "POST", path, Some(payload)).await;
+            assert_eq!(response.status, 400);
+        }
+    }
+}
+
+#[tokio::test]
+async fn blocked_workflow_resumes_once_after_remount_and_only_on_the_same_target() {
+    let h = setup_opensky(None, &[]).await;
+    h.bridge
+        .set_handler(Arc::new(|_, _, _| Ok(json!({ "approved": true }))));
+    let created = call_route(
+        &h.kernel,
+        "POST",
+        "/workflows",
+        Some(json!({
+            "name":"two-steps", "lines": ["type first", "type second"]
+        })),
+    )
+    .await;
+    let wf: Value = support::parse_json(&created);
+    let path = format!("/workflows/{}/run", wf["id"].as_str().unwrap());
+    h.driver.set_on_input_hook(Some(Arc::new(|action, driver| {
+        if matches!(action, FakeDesktopAction::TypeText { text } if text == "first") {
+            driver.set_permissions(json!({"accessibility":false,"screen":"granted"}));
+        }
+    })));
+    let run = call_route(&h.kernel, "POST", &path, Some(json!({}))).await;
+    let paused: Value = support::parse_json(&run);
+    assert_eq!(paused["status"], "permission_required", "{paused}");
+    assert_eq!(paused["steps_executed"], 1);
+    h.kernel
+        .unload_plugin("agistack.opensky", false)
+        .await
+        .unwrap();
+    h.kernel
+        .mount_plugin(Arc::new(OpenskyPlugin::new()), None, None)
+        .await
+        .unwrap();
+    h.driver
+        .set_permissions(json!({"accessibility":true,"screen":"granted"}));
+    let resume = || {
+        call_route(
+            &h.kernel,
+            "POST",
+            &path,
+            Some(json!({"resume_run_id":paused["run_id"]})),
+        )
+    };
+    let status: Value = support::parse_json(&call_route(&h.kernel, "GET", "/status", None).await);
+    assert_eq!(status["pending_workflow"]["run_id"], paused["run_id"]);
+    h.driver
+        .set_foreground_identity("win-2", "demo.app", "Demo Window", 4242);
+    assert_eq!(resume().await.status, 409);
+    h.driver
+        .set_foreground_identity("win-1", "demo.app", "Demo Window", 4242);
+    let (a, b) = tokio::join!(resume(), resume());
+    assert!(matches!((a.status, b.status), (200, 409) | (409, 200)));
+    let actions: Vec<_> = h
+        .driver
+        .recorded_actions()
+        .into_iter()
+        .filter_map(|a| match a {
+            FakeDesktopAction::TypeText { text } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(actions, ["first", "second"]);
+}
+
+#[tokio::test]
+async fn agent_preflight_is_read_only_and_confirm_rejects_a_replaced_target() {
+    let h = setup_opensky(None, &[]).await;
+    h.driver
+        .set_permissions(json!({"accessibility": true, "screen":"denied"}));
+    let pause = |id: uuid::Uuid| {
+        h.kernel
+            .events()
+            .request(agistack_runtime::EventEnvelope::new(
+                "tools.invoke.desktop",
+                "agistack.agent-runtime",
+                &agistack_runtime::PrincipalContext::local_desktop(),
+                json!({
+                    "session_id":"opensky-test-session",
+                    "permission_id":id.to_string(),
+                    "arguments":{"actions":[support::make_action("screenshot","none")]}
+                }),
+            ))
+    };
+    let id = uuid::Uuid::new_v4();
+    let other = uuid::Uuid::new_v4();
+    let required = "DESKTOP_PERMISSION_REQUIRED:screen_recording";
+    assert!(pause(id).await.unwrap_err().to_string().contains(required));
+    let check = |confirm, id: uuid::Uuid| {
+        let args = json!({
+            "session_id":"opensky-test-session",
+            "permission":"screen_recording",
+            "target":{"permission_id":id.to_string()},
+            "confirm":confirm
+        });
+        h.kernel
+            .events()
+            .request(agistack_runtime::EventEnvelope::new(
+                "opensky.sharing.check",
+                "agistack.agent-runtime",
+                &agistack_runtime::PrincipalContext::local_desktop(),
+                args,
+            ))
+    };
+    assert_eq!(check(false, id).await.unwrap()["ready"], false);
+    assert_eq!(check(true, id).await.unwrap()["ready"], false);
+    h.driver
+        .set_foreground_identity("win-1", "demo.app", "Demo Window", 9942);
+    // Another paused operation in the same session must not overwrite this one.
+    assert!(pause(other)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains(required));
+    assert!(!pause(id).await.unwrap_err().to_string().contains(required));
+    h.driver
+        .set_permissions(json!({"accessibility":true,"screen":"granted"}));
+    assert_eq!(check(false, id).await.unwrap()["ready"], true);
+    assert_eq!(
+        check(true, uuid::Uuid::new_v4()).await.unwrap()["ready"],
+        false
+    );
+    assert_eq!(check(true, id).await.unwrap()["ready"], false);
+    assert_eq!(check(true, other).await.unwrap()["ready"], true);
+    h.driver
+        .set_foreground_identity("win-1", "demo.app", "Demo Window", 4242);
+    let (a, b) = tokio::join!(check(true, id), check(true, id));
+    assert_ne!(a.unwrap()["ready"], b.unwrap()["ready"]);
+    assert_eq!(check(true, id).await.unwrap()["ready"], false);
+    assert!(h.driver.recorded_actions().is_empty());
+}

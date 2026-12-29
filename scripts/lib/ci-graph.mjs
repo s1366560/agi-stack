@@ -55,6 +55,7 @@ export const SIGNED_SUITE_FILES = Object.freeze({
     'tests/e2e/tiers/tier2_core_store.test.mjs',
   ]),
   'tools-e2e': Object.freeze([
+    'tests/e2e/cua/packaged_helper.mjs',
     'tests/e2e/plugin_workspace.mjs',
     'tests/e2e/plugin_process_upgrade.mjs',
     'tests/e2e/plugin_mcp_upgrade.mjs',
@@ -122,12 +123,14 @@ export const MARKET_PROGRAM_CRATE_DIRS = Object.freeze([
   'apps/browser-mcp',
   'apps/lsp-mcp',
   'apps/opensky-ui',
+  'apps/cua-helper/linux',
 ]);
 
 // Extra-Cargo crate -> owning plugin mappings for native UI companions whose crate
 // is packaged into the plugin .agipkg without a direct Cargo.toml edge from backend/.
 export const PLUGIN_COMPANION_CRATES = Object.freeze({
   'apps/opensky-ui': 'agistack.opensky',
+  'apps/cua-helper/linux': 'agistack.cua',
 });
 
 function toPosix(rel) {

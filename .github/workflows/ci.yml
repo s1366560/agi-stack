@@ -371,13 +371,13 @@ jobs:
       - name: Build and archive sibling executables with their permissions
         run: |
           make plugin-test-host
-          # Leave Cargo outputs intact. Browser, LSP, and Opensky UI are already stripped.
+          # Leave Cargo outputs intact. The packaged programs are already stripped.
           stage=$(mktemp -d)
           for bin in agistack-{host,plugin-host,cua-mcp}; do
             strip --strip-debug -o "$stage/$bin" "target/debug/$bin"
           done
-          cp target/debug/agistack-{browser-mcp,lsp-mcp,opensky-ui} "$stage/"
-          tar -C "$stage" -I 'zstd -T2 -1' -cf "$RUNNER_TEMP/plugin-host.tar.zst" agistack-{host,plugin-host,browser-mcp,cua-mcp,lsp-mcp,opensky-ui}
+          cp target/debug/agistack-{browser-mcp,cua-helper,lsp-mcp,opensky-ui} "$stage/"
+          tar -C "$stage" -I 'zstd -T2 -1' -cf "$RUNNER_TEMP/plugin-host.tar.zst" agistack-{host,plugin-host,browser-mcp,cua-mcp,cua-helper,lsp-mcp,opensky-ui}
       - uses: actions/upload-artifact@v7
         with:
           name: plugin-host
@@ -476,7 +476,7 @@ jobs:
         run: |
           mkdir -p target/debug
           tar -C target/debug --zstd -xf "$RUNNER_TEMP/plugin-host.tar.zst"
-          for bin in target/debug/agistack-{host,plugin-host,browser-mcp,cua-mcp,lsp-mcp,opensky-ui}; do
+          for bin in target/debug/agistack-{host,plugin-host,browser-mcp,cua-mcp,cua-helper,lsp-mcp,opensky-ui}; do
             test -x "$bin"
           done
       - uses: pnpm/action-setup@v6
@@ -490,11 +490,15 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
         run: pnpm install --frozen-lockfile
-      - name: Install clangd for workspace definition lookups
+      - name: Install clangd and private GTK test dependencies
         if: env.SUITE == 'tools-e2e'
         run: |
-          test -x /usr/bin/clangd || (sudo apt-get update && sudo apt-get install -y clangd)
+          sudo apt-get update
+          packages=(at-spi2-core dbus-daemon python3-gi python3-pil gir1.2-gtk-3.0 xvfb xauth weston xwayland)
+          test -x /usr/bin/clangd || packages+=(clangd)
+          sudo apt-get install --no-install-recommends -y "${packages[@]}"
           test -x /usr/bin/clangd
+          test -x /usr/bin/Xvfb
       - name: Build, sign and exercise local packages
         env:
           AGISTACK_SDK_ROOT: ${{ github.workspace }}
@@ -514,6 +518,12 @@ jobs:
           else
             make "test-plugin-$SUITE"
           fi
+      - name: Exercise native Linux CUA with isolated AT-SPI, X11 and Wayland
+        if: env.SUITE == 'tools-e2e'
+        env:
+          AGISTACK_XVFB: /usr/bin/Xvfb
+          AGISTACK_CUA_TEST_WAYLAND: "1"
+        run: make test-cua-linux-fixtures
 
   signed-sessions:
     name: Signed packages and isolated runtime profiles (sessions)

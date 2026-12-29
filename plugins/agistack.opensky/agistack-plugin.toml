@@ -51,6 +51,7 @@ required = [
     "storage:journal:self",
     "event:intercept:tools.catalog",
     "event:handle:tools.invoke.desktop",
+    "event:handle:opensky.sharing.check",
     "event:subscribe:llm.model.rebound",
     "event:subscribe:llm.realtime.rebound",
     "event:subscribe:agent.session.deleted",
@@ -78,6 +79,7 @@ required = [
     "route:register:/window-lock",
     "route:register:/recordings",
     "route:register:/permissions",
+    "route:register:/sharing",
     "route:register:/permissions/open-settings",
     "ui:client_module",
     "ui:view",
@@ -141,6 +143,10 @@ description = "Execute a local directive or assistant prompt submitted from the 
 [[events.subscribes]]
 topic = "desktop.epoch.bumped"
 description = "Run emergency stop cleanup when Escape or Tray Stop bumps the desktop epoch"
+
+[[events.handles]]
+topic = "opensky.sharing.check"
+description = "Check the current desktop sharing generation before sending model media"
 
 [[events.handles]]
 topic = "tools.invoke.desktop"
@@ -342,6 +348,14 @@ path = "/recordings"
 auth = "required"
 permission = "agistack.opensky:use"
 description = "Start or stop a short screen recording (1-15 seconds)"
+
+[[routes]]
+response_mode = "unary"
+method = "POST"
+path = "/sharing"
+auth = "required"
+permission = "agistack.opensky:use"
+description = "Stop sharing or explicitly restore automatic screen sharing"
 
 [[routes]]
 response_mode = "unary"

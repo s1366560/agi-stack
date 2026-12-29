@@ -20,7 +20,10 @@ fn before_follow_up_and_starters() -> PluginManifestV2 {
     agent.permissions.required.retain(|c| {
         !matches!(
             c.as_str(),
-            "route:register:/sessions/{id}/follow-up" | "route:register:/starters"
+            "route:register:/sessions/{id}/follow-up"
+                | "route:register:/starters"
+                | "event:request:cua.permission.check"
+                | "event:request:opensky.sharing.check"
         )
     });
     agent
@@ -85,12 +88,14 @@ async fn desktop_upgrade_keeps_local_chat_without_granting_execution_routing() {
     let current = agistack_agent_runtime::manifest();
     assert_eq!(previous.routes.len() + 2, current.routes.len());
     assert_eq!(
-        previous.permissions.required.len() + 3,
+        previous.permissions.required.len() + 5,
         current.permissions.required.len()
     );
     previous.version = "0.3.14".into();
     kernel.preflight_guest_service(&previous).unwrap();
     for cap in [
+        "event:request:cua.permission.check",
+        "event:request:opensky.sharing.check",
         "route:register:/sessions/{id}/follow-up",
         "route:register:/starters",
     ] {
@@ -129,6 +134,8 @@ async fn desktop_upgrade_keeps_local_chat_without_granting_execution_routing() {
     for cap in [
         DISPATCH,
         CONTROL,
+        "event:request:cua.permission.check",
+        "event:request:opensky.sharing.check",
         "route:register:/sessions/{id}/follow-up",
         "route:register:/starters",
     ] {

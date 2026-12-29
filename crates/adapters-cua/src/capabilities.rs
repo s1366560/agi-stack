@@ -8,6 +8,8 @@ pub(crate) struct Capabilities {
     region: bool,
     subtree: bool,
     system_input: bool,
+    needs_ax: bool,
+    needs_screen: bool,
 }
 
 impl Capabilities {
@@ -45,6 +47,8 @@ impl Capabilities {
             methods,
             region: value["captureRegion"] == true,
             subtree: value["rootElementId"] == true,
+            needs_ax: value["platform"] == "darwin" && value["accessibility"] == false,
+            needs_screen: value["platform"] == "darwin" && value["screenRecording"] == false,
             system_input: value["systemInput"] == true,
         })
     }
@@ -62,6 +66,27 @@ impl Capabilities {
     }
 
     pub fn check(&self, req: &DshCuaRequest) -> Result<(), DshCuaError> {
+        if crate::dsh_protocol::method_requires_app_consent(&req.method) && req.method != "getApp" {
+            if self.needs_ax {
+                return Err(DshCuaError::new(
+                    "CUA_ACCESSIBILITY_REQUIRED",
+                    "Allow Accessibility to read or control this application.",
+                )
+                .rejected());
+            }
+            if self.needs_screen
+                && matches!(
+                    req.method.as_str(),
+                    "screenshot" | "getText" | "mouseMove" | "toggleMouse" | "drag"
+                )
+            {
+                return Err(DshCuaError::new(
+                    "CUA_SCREEN_RECORDING_REQUIRED",
+                    "Allow Screen Recording to inspect this window.",
+                )
+                .rejected());
+            }
+        }
         // Re-query and cleanup must remain possible even after permission changes.
         if !matches!(
             req.method.as_str(),
@@ -84,12 +109,35 @@ impl Capabilities {
         Ok(())
     }
 
+    fn permission_hint(&self) -> &'static str {
+        if self.needs_ax {
+            " If window inspection is needed, use getApp and listWindows to pause for Accessibility."
+        } else if self.needs_screen {
+            " If a window image is needed, use screenshot on the selected window to pause for Screen Recording."
+        } else {
+            ""
+        }
+    }
+
     pub fn project(&self, tools: &mut [Value]) {
         for tool in tools {
             let props = &mut tool["input_schema"]["properties"];
             if let Some(method) = props.get_mut("method") {
                 if let Some(methods) = &self.methods {
-                    method["enum"] = json!(methods);
+                    let mut callable = methods.clone();
+                    // Allow one read to reach the permission check. Native
+                    // capabilities still describe only authorized methods.
+                    let blocked = if self.needs_ax {
+                        Some("listWindows")
+                    } else if self.needs_screen {
+                        Some("screenshot")
+                    } else {
+                        None
+                    };
+                    if let Some(name) = blocked.filter(|name| !callable.contains(name)) {
+                        callable.push(name);
+                    }
+                    method["enum"] = json!(callable);
                 }
                 if let Some(fields) = props["params"]["properties"].as_object_mut() {
                     if !self.region {
@@ -117,7 +165,7 @@ impl Capabilities {
                     };
                     let operations = methods.join(", ");
                     tool["description"] = json!(format!(
-                        "{lead} Supported operations include {operations}. Refresh with getCapabilities after permission changes."
+                        "{lead} Supported operations include {operations}. Refresh with getCapabilities after permission changes.{}", self.permission_hint()
                     ));
                 }
             }
@@ -140,6 +188,12 @@ pub(crate) fn reference(blocked: bool, hold: u64, caps: Option<&Capabilities>) -
             "Available operations include {}.",
             methods.join(", ")
         ));
+    }
+    if let Some(hint) = caps
+        .map(Capabilities::permission_hint)
+        .filter(|hint| !hint.is_empty())
+    {
+        lines.push(hint.trim().to_owned());
     }
     if blocked || caps.is_some_and(|c| !c.system_input) {
         lines.push("System input DISABLED. Never escalate automatically.".into());

@@ -176,17 +176,6 @@ pub async fn run_floating_bar_agent_turn(
         ));
     }
 
-    let locked_window_id = state.locked_window_id();
-    let enforce_window_only = req.window_only.unwrap_or(false)
-        || state.window_only_enabled()
-        || locked_window_id.is_some();
-    if enforce_window_only && locked_window_id.is_none() {
-        return Err((
-            400,
-            "window_lock_violation: window_only mode is active but no window is locked".into(),
-        ));
-    }
-
     // Fail closed BEFORE capturing any screen pixels, foreground metadata, or
     // accessibility controls when agent-turn delegation is unauthorized or absent.
     let send_capability = format!("event:request:{TOPIC_AGENT_CMD_SEND}");
@@ -212,6 +201,23 @@ pub async fn run_floating_bar_agent_turn(
     // Reset per-turn zoom crop budget for this desktop session when a new turn begins.
     state.clear_session_zoom_budget(&principal.tenant_id, &session_id);
 
+    // Read the grant before the capture target. A concurrent scope change
+    // must invalidate this frame even while foreground inspection is pending.
+    let _ = state.refresh_permissions(principal).await;
+    let epoch = state.sharing.epoch();
+    let locked_window_id = state.locked_window_id();
+    let enforce_window_only = req.window_only.unwrap_or(false)
+        || state.window_only_enabled()
+        || locked_window_id.is_some();
+    let missing_window = enforce_window_only && locked_window_id.is_none();
+    if missing_window && !state.sharing.stopped() {
+        return Err((
+            400,
+            "window_lock_violation: window_only mode is active but no window is locked".into(),
+        ));
+    }
+
+    let epoch = epoch.filter(|_| !missing_window);
     let display_id = req
         .display_id
         .as_deref()
@@ -220,21 +226,29 @@ pub async fn run_floating_bar_agent_turn(
         .map(str::to_owned)
         .or_else(|| state.selected_display_id());
 
-    let fg = query_foreground_identity(host, principal).await.ok();
+    let fg = if missing_window {
+        None
+    } else {
+        query_foreground_identity(host, principal).await.ok()
+    };
     let fg_title = fg
         .as_ref()
         .map(|f| f.title.as_str())
         .unwrap_or("Unknown Window");
     let fg_app = fg.as_ref().map(|f| f.app_id.as_str()).unwrap_or("unknown");
 
-    let frame = query_capture_frame(
-        host,
-        principal,
-        display_id.clone(),
-        locked_window_id.clone(),
-    )
-    .await
-    .ok();
+    state.set_activity(true, "acting");
+    state.broadcast_status_for_tenant(&principal.tenant_id);
+    crate::hud::publish_hud_state(state, principal).await;
+    let frame = if let Some(ref grant) = epoch {
+        tokio::select! {
+            biased;
+            _ = state.sharing.invalidated(grant) => None,
+            frame = query_capture_frame(host, principal, display_id.clone(), locked_window_id.clone()) => frame.ok(),
+        }
+    } else {
+        None
+    };
     let mut inline_attachments = Vec::new();
     if let Some(ref f) = frame {
         inline_attachments.push(json!({
@@ -244,7 +258,7 @@ pub async fn run_floating_bar_agent_turn(
         }));
     }
 
-    let issued_controls = if state.share_controls() {
+    let issued_controls = if !missing_window && state.share_controls() {
         let raw_controls = query_active_controls(host, principal, locked_window_id.clone())
             .await
             .unwrap_or_default();
@@ -257,18 +271,24 @@ pub async fn run_floating_bar_agent_turn(
     let locale = req.locale.clone().unwrap_or_else(|| state.locale());
     let system_prompt = build_desktop_system_prompt(&locale, fg_title, fg_app, shared_controls);
 
-    state.set_activity(true, "acting");
-    state.broadcast_status_for_tenant(&principal.tenant_id);
-    crate::hud::publish_hud_state(state, principal).await;
     let _turn_scope_guard = state.enter_session_turn_scope(
         &principal.tenant_id,
         &session_id,
         display_id,
-        req.window_only,
+        if enforce_window_only {
+            Some(true)
+        } else {
+            req.window_only
+        },
     );
     let escape_guard = state.enter_active_escape_scope().await;
 
+    let grant = epoch.filter(|e| state.sharing.epoch().as_ref() == Some(e));
+    if grant.is_none() {
+        inline_attachments.clear();
+    }
     let payload = json!({
+        "opensky_sharing_epoch": grant.unwrap_or_default(),
         "session_id": session_id,
         "message": req.text,
         "bypass_execution_router": true,

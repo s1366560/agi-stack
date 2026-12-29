@@ -55,7 +55,7 @@ function fixture(t) {
       const nodeModules = join(uiSrc, 'node_modules');
       if (existsSync(nodeModules)) symlinkSync(nodeModules, join(uiDst, 'node_modules'), 'dir');
     }
-    if (kind === 'companion') {
+    if (kind === 'companion' || kind === 'helper') {
       const backendSrc = resolve('plugins', dir, 'backend');
       const backendDst = join(dst, 'backend');
       mkdirSync(backendDst, { recursive: true });
@@ -105,7 +105,10 @@ test('all six variants reach signed MCP and native companion packages via the ac
     cli('sign', pkg, '--key', 'test.key');
     cli('verify', pkg, '--trusted-keys', 'trust.json');
     const manifest = JSON.parse(execFileSync('tar', ['-xOzf', pkg, 'agistack-plugin.json'], { cwd: stage }));
-    if (kind === 'companion') {
+    if (kind === 'helper') {
+      assert.equal(manifest.runtime.desktop_helper.program, 'agistack-cua-helper');
+      assert.deepEqual(Object.keys(manifest.runtime.desktop_helper.program_variants).sort(), allTargets);
+    } else if (kind === 'companion') {
       assert.equal(manifest.ui.native_companion.program, 'agistack-opensky-ui');
       assert.deepEqual(Object.keys(manifest.ui.native_companion.program_variants).sort(), allTargets);
     } else {
@@ -115,7 +118,7 @@ test('all six variants reach signed MCP and native companion packages via the ac
 });
 
 test('missing, mismatched and truncated variants cannot silently narrow MCP or companion releases', (t) => {
-  for (const binName of ['agistack-browser-mcp.exe', 'agistack-opensky-ui.exe']) {
+  for (const binName of ['agistack-browser-mcp.exe', 'agistack-cua-helper.exe', 'agistack-opensky-ui.exe']) {
     for (const data of [null, stub('windows', true), stub('macos', false), Buffer.from('MZ')]) {
       const stage = fixture(t);
       const file = join(stage, 'downloads', 'mcp-windows-x86_64', binName);

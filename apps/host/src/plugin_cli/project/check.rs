@@ -43,6 +43,12 @@ pub(super) fn source_with_contracts(
     {
         return Err("the packager owns ui.native_companion.program_variants".into());
     }
+    if data
+        .pointer("/runtime/desktop_helper/program_variants")
+        .is_some()
+    {
+        return Err("the packager owns runtime.desktop_helper.program_variants".into());
+    }
     VALIDATOR
         .as_ref()
         .map_err(Clone::clone)?

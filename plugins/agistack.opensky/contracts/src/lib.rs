@@ -104,8 +104,14 @@ pub struct OpenskyStatusDto {
     pub locked_window_title: Option<String>,
     pub selected_display_id: Option<String>,
     pub voice_active: bool,
+    // The local sharing state is independent of voice and recording.
+    #[serde(default)]
+    pub sharing: String,
     pub recording_active: bool,
     pub active_workflow_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub pending_workflow: Option<OpenskyPendingWorkflowDto>,
     pub learning_workflow_name: Option<String>,
     #[cfg_attr(test, ts(type = "number"))]
     pub updated_at_ms: u64,
@@ -298,11 +304,30 @@ pub struct OpenskyWorkflowDto {
     pub updated_at_ms: u64,
 }
 
+/// Resume metadata. No captured pixels, entered values or replayable actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
+pub struct OpenskyPendingWorkflowDto {
+    pub run_id: String,
+    pub workflow_id: String,
+    pub step_index: usize,
+    pub total_steps: usize,
+    pub permission: String,
+    pub outcome_unknown: bool,
+}
+
 /// Request payload for `POST /api/v1/p/agistack.opensky/workflows/{id}/run`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
 pub struct OpenskyWorkflowRunRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub resume_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub discard_run_id: Option<String>,
     #[serde(default)]
     pub variables: BTreeMap<String, String>,
     #[serde(default)]

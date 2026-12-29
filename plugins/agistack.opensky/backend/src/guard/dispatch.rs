@@ -25,6 +25,7 @@ pub(super) struct DispatchTarget<'a> {
     pub session_id: &'a str,
     pub turn_key: &'a str,
     pub display: &'a DisplayGeometry,
+    pub sharing_epoch: Option<&'a str>,
     pub effective_display_id: Option<&'a str>,
     pub locked_window_id: Option<&'a str>,
     pub screen_x: f64,
@@ -67,7 +68,11 @@ fn save_media_frame(
     state: &OpenskyState,
     session_id: &str,
     frame: &CapturedFrameDto,
+    epoch: Option<&str>,
 ) -> Result<Option<MediaAttachment>, GuardError> {
+    let Some(epoch) = epoch.filter(|e| state.sharing.epoch().as_deref() == Some(e)) else {
+        return Err(GuardError::Aborted("SCREEN_SHARING_STOPPED".into()));
+    };
     let mime = frame.mime_type.trim().to_ascii_lowercase();
     if !matches!(mime.as_str(), "image/png" | "image/jpeg") {
         return Err(GuardError::Execution(format!(
@@ -103,7 +108,7 @@ fn save_media_frame(
     let Some(store) = state.image_store() else {
         return Ok(None);
     };
-    let id = store(session_id, &mime, &bytes)
+    let id = store(session_id, &mime, &bytes, epoch)
         .map_err(|e| GuardError::Execution(format!("failed to persist screenshot: {e}")))?;
     Ok(Some(MediaAttachment {
         artifact_path: id,
@@ -463,7 +468,7 @@ async fn dispatch_screenshot(
         .map_err(|e| GuardError::Execution(e.to_string()))?
     };
 
-    let attachment = save_media_frame(state, target.session_id, &frame)?;
+    let attachment = save_media_frame(state, target.session_id, &frame, target.sharing_epoch)?;
     let artifact_path = attachment.as_ref().map(|a| a.artifact_path.clone());
     if let Some(att) = attachment {
         media.push(att);
@@ -511,7 +516,7 @@ async fn dispatch_zoom(
         step.h.unwrap_or(200.0),
     )
     .await?;
-    let attachment = save_media_frame(state, target.session_id, &frame)?;
+    let attachment = save_media_frame(state, target.session_id, &frame, target.sharing_epoch)?;
     let artifact_path = attachment.as_ref().map(|a| a.artifact_path.clone());
     if let Some(att) = attachment {
         media.push(att);

@@ -172,6 +172,29 @@ async fn window_only_fails_closed_without_locked_window() {
     assert!(String::from_utf8_lossy(cmd.body_bytes()).contains("window_lock_violation"));
     assert!(recorded_sends.lock().unwrap().is_empty());
 
+    // An explicit stop still permits a text-only conversation, even when
+    // window-only mode has no target. Keep the desktop tool lock in force.
+    let stop = call_route(
+        &h.kernel,
+        "POST",
+        "/sharing",
+        Some(json!({"enabled":false})),
+    )
+    .await;
+    assert_eq!(stop.status, 200);
+    let text = call_route(
+        &h.kernel,
+        "POST",
+        "/command",
+        Some(json!({"text":"Explain the previous answer", "source":"bar"})),
+    )
+    .await;
+    assert_eq!(text.status, 200);
+    assert_eq!(
+        recorded_sends.lock().unwrap()[0]["inline_attachments"],
+        json!([])
+    );
+
     // Per-request `window_only: true` with `window_only: false` in settings also fails closed.
     let h2 = setup_opensky(
         Some(json!({ "window_only": false })),

@@ -100,6 +100,9 @@ pub(crate) async fn send_with_permit<'a>(
     for (k, v) in &config.extra_headers {
         request = request.header(k, v);
     }
+    if stream.is_some() {
+        crate::media_permission::check().await?;
+    }
     permit.check()?;
     let response = match stream {
         Some((_, token)) => race_cancel(token, request.send()).await?,

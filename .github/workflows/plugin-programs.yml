@@ -2,7 +2,28 @@ name: Build native MCP programs
 
 on:
   workflow_call:
+    secrets:
+      APPLE_CERT_B64:
+        required: false
+      APPLE_CERT_PASSWORD:
+        required: false
+      APPLE_API_KEY_B64:
+        required: false
+      APPLE_API_KEY:
+        required: false
+      APPLE_API_KEY_ID:
+        required: false
+      APPLE_API_ISSUER:
+        required: false
+      WINDOWS_CERT_B64:
+        required: false
+      WINDOWS_CERT_PASSWORD:
+        required: false
     inputs:
+      publish_helpers:
+        description: Sign executable helpers only in a trusted publishing job.
+        type: boolean
+        default: false
       plugin_dir:
         type: string
         default: ""
@@ -31,6 +52,9 @@ jobs:
       source: ${{ steps.choose.outputs.source }}
       native_ids: ${{ steps.choose.outputs.native_ids }}
       programs: ${{ steps.choose.outputs.programs }}
+      sign_helpers: ${{ inputs.publish_helpers && github.ref == 'refs/heads/main' &&
+        github.event_name != 'pull_request' && github.event_name != 'pull_request_target' &&
+        contains(fromJSON(steps.choose.outputs.native_ids), 'agistack.cua') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -120,21 +144,79 @@ jobs:
           mkdir "$RUNNER_TEMP/native-artifacts"
           # One package per invocation keeps features independent of the other selected programs.
           for program in "${programs[@]}"; do
-            args=(--locked --release --bins --target "$TARGET" -p "$program")
-            cargo clippy "${args[@]}" -- -D warnings
-            cargo build "${args[@]}"
             bin="target/${TARGET}/release/${program}${exe_ext}"
+            if [[ "$program" == agistack-cua-helper && "$RUNNER_OS" == macOS ]]; then
+              arch=x86_64
+              [[ "$TARGET" == aarch64-* ]] && arch=arm64
+              bash apps/cua-helper/macos/build.sh "$bin" "$arch"
+            elif [[ "$program" == agistack-cua-helper && "$RUNNER_OS" == Windows ]]; then
+              arch=x64
+              [[ "$TARGET" == aarch64-* ]] && arch=arm64
+              powershell.exe -NoProfile -File apps/cua-helper/windows/build.ps1 -Output "$bin" -Architecture "$arch"
+            elif [[ "$program" == agistack-cua-helper ]]; then
+              bash apps/cua-helper/linux/build-release.sh "$TARGET"
+              bin="target/cua-release/${TARGET}/release/agistack-cua-helper-linux"
+            else
+              args=(--locked --release --bins --target "$TARGET" -p "$program")
+              cargo clippy "${args[@]}" -- -D warnings
+              cargo build "${args[@]}"
+            fi
             test -s "$bin"
-            if [[ "$program" == agistack-opensky-ui ]]; then
+            if [[ "$program" == agistack-opensky-ui || "$program" == agistack-cua-helper ]]; then
               ui_bytes="$(wc -c < "$bin" | tr -d '[:space:]')"
-              echo "agistack-opensky-ui (${TARGET}): ${ui_bytes} bytes (limit 9437184)"
+              echo "$program (${TARGET}): ${ui_bytes} bytes (limit 9437184)"
               if (( ui_bytes > 9437184 )); then
                 echo "ERROR: ${bin} exceeds the 9 MiB companion budget" >&2
                 exit 1
               fi
             fi
-            cp "$bin" "$RUNNER_TEMP/native-artifacts/"
+            cp "$bin" "$RUNNER_TEMP/native-artifacts/${program}${exe_ext}"
           done
+      - uses: actions/upload-artifact@v7
+        with:
+          # The market assembler can only consume mcp-*, never unsigned-mcp-*.
+          name: ${{ needs.select.outputs.sign_helpers == 'true' && runner.os != 'Linux' && 'unsigned-' || '' }}mcp-${{ matrix.platform }}
+          path: ${{ runner.temp }}/native-artifacts
+          if-no-files-found: error
+          retention-days: 3
+
+  sign-helpers:
+    needs: [select, compile]
+    if: needs.select.outputs.sign_helpers == 'true'
+    environment: desktop-release
+    timeout-minutes: 25
+    strategy:
+      matrix:
+        platform: [macos-x86_64, macos-aarch64, windows-x86_64, windows-aarch64]
+    runs-on: ${{ startsWith(matrix.platform, 'macos-') && 'macos-15' || 'windows-2025' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: unsigned-mcp-${{ matrix.platform }}
+          path: ${{ runner.temp }}/native-artifacts
+      - name: Sign and notarize the macOS helper for publication
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERT_B64: ${{ secrets.APPLE_CERT_B64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_API_KEY_B64: ${{ secrets.APPLE_API_KEY_B64 }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          chmod 755 "$RUNNER_TEMP/native-artifacts/agistack-cua-helper"
+          bash apps/cua-helper/macos/sign-release.sh "$RUNNER_TEMP/native-artifacts/agistack-cua-helper"
+      - name: Authenticode-sign the Windows helper when configured
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          WINDOWS_CERT_B64: ${{ secrets.WINDOWS_CERT_B64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: ./apps/cua-helper/windows/sign-release.ps1 -Path "$env:RUNNER_TEMP/native-artifacts/agistack-cua-helper.exe"
       - uses: actions/upload-artifact@v7
         with:
           name: mcp-${{ matrix.platform }}

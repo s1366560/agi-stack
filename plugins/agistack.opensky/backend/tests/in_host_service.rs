@@ -513,6 +513,7 @@ async fn floating_bar_non_local_command_invokes_agent_runtime_with_narrowed_desk
     let inline = sent["inline_attachments"].as_array().unwrap();
     assert_eq!(inline.len(), 1);
     assert_eq!(inline[0]["media_type"], json!("image/png"));
+    assert!(uuid::Uuid::parse_str(sent["opensky_sharing_epoch"].as_str().unwrap()).is_ok());
 
     // 3. Verify `tools.invoke.desktop` screenshot returns valid ToolResult `media` array.
     let tool_resp = invoke_desktop_tool(&h.kernel, vec![make_action("screenshot", "none")])
@@ -524,6 +525,35 @@ async fn floating_bar_non_local_command_invokes_agent_runtime_with_narrowed_desk
     assert!(media[0]["artifact_path"]
         .as_str()
         .is_some_and(|s| !s.is_empty()));
+
+    let stop = call_route(
+        &h.kernel,
+        "POST",
+        "/sharing",
+        Some(json!({"enabled":false})),
+    )
+    .await;
+    assert_eq!(stop.status, 200);
+    let text = call_route(
+        &h.kernel,
+        "POST",
+        "/command",
+        Some(json!({
+            "text":"Answer without the screen", "source":"bar", "session_id":"new"
+        })),
+    )
+    .await;
+    assert_eq!(text.status, 200);
+    let text_turn = recorded_sends.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(text_turn["opensky_sharing_epoch"], "");
+    assert_eq!(text_turn["inline_attachments"], json!([]));
+    assert!(
+        invoke_desktop_tool(&h.kernel, vec![make_action("screenshot", "none")])
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("SCREEN_SHARING_STOPPED")
+    );
 }
 
 #[tokio::test]
@@ -586,8 +616,7 @@ async fn workflow_save_run_with_wait_for_and_in_memory_learning_lesson_redacts_s
         &format!("/workflows/{}/run", created.id),
         Some(json!(OpenskyWorkflowRunRequest {
             variables: vars,
-            display_id: None,
-            window_only: None,
+            ..Default::default()
         })),
     )
     .await;

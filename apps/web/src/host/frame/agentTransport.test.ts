@@ -219,3 +219,22 @@ it('retains only a matching operation id when a supervision request is rejected'
   expect(send.mock.calls.map(([reply])=>reply.failure)).toEqual([{...failure,operation_id:'one'},failure,failure]);
   lifecycle.abort();
 });
+
+it('opens only the permission pages from a user gesture in visible main chat', () => {
+  const navigate = vi.fn();
+  const lifetime = new AbortController();
+  const targets = ['agistack.cua:computer-use','agistack.opensky:opensky-workbench'];
+  for (const [channel, visible, click] of [
+    ['agent',true,false], ['agent',false,true], ['agent-sidebar',true,true], ['agent',true,true],
+  ] as const) {
+    const port = {close:vi.fn()} as unknown as MessagePort;
+    const sdk = {pluginId, ui:{navigate}, auth:{getPrincipal:()=>null}} as unknown as PluginUiSdk;
+    connectFrame({sdk,channel,surface:'views',name:'chat',gesture:()=>click,props:()=>({visible}),
+      width:vi.fn(),send:vi.fn(),fail:vi.fn()},port,lifetime.signal);
+    for (const target of [...targets,'host:plugins','agistack.cua:other','agistack.opensky:opensky-workbench?send=1']) {
+      port.onmessage!(new MessageEvent('message',{data:{method:'navigate',args:[target]}}));
+    }
+  }
+  expect(navigate.mock.calls).toEqual(targets.map(id=>[id]));
+  lifetime.abort();
+});

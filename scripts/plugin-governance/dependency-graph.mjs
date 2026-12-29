@@ -425,7 +425,7 @@ function collectOwnPackagedFiles(repoRoot, plugin, wasmBackendReachability = nul
   } else if (plugin.kind === 'wasm_module' || plugin.kind === 'wasm_js') {
     walkFiles(repoRoot, `${plugin.dir}/backend`, files, (p) => !isTestOnlyFile(p));
   }
-  if (plugin.kind === 'mcp' || plugin.uiCompanionProgram) {
+  if (plugin.kind === 'mcp' || plugin.uiCompanionProgram || plugin.desktopHelperProgram) {
     walkFiles(repoRoot, `${plugin.dir}/programs`, files, () => true, ASSET_EXCLUDED_DIRS);
   }
   if (plugin.hasUi) {
@@ -510,9 +510,14 @@ export function resolvePluginGraph(repoRoot, inventory) {
       ? [
         ...(plugin.kind === 'mcp' ? plugin.mcpPrograms : []),
         ...(plugin.uiCompanionProgram ? [plugin.uiCompanionProgram] : []),
+        ...(plugin.desktopHelperProgram ? [plugin.desktopHelperProgram] : []),
       ]
       : [];
     if (nativePrograms.length > 0 || (plugin.origin === 'official' && plugin.kind === 'mcp')) {
+      // The Rust package covers Linux. Swift and C# inputs live outside Cargo.
+      if (plugin.desktopHelperProgram === 'agistack-cua-helper') {
+        extraDirs.push('apps/cua-helper/macos', 'apps/cua-helper/windows');
+      }
       const wsSet = new Set(workspaceCrateDirs);
       const extSet = new Set(externalRoots);
       for (const prog of nativePrograms) {
@@ -558,7 +563,7 @@ export function resolvePluginGraph(repoRoot, inventory) {
       if (info?.name) activeWorkspaceCrates.push(info.name);
     }
     const usesCargoLock = plugin.origin === 'official'
-      && (plugin.kind === 'wasm_module' || plugin.kind === 'mcp' || Boolean(plugin.uiCompanionProgram))
+      && (plugin.kind === 'wasm_module' || plugin.kind === 'mcp' || Boolean(plugin.uiCompanionProgram || plugin.desktopHelperProgram))
       && (activeWorkspaceCrates.length > 0 || externalRoots.length > 0);
     const lockRes = usesCargoLock
       ? resolveExternalLockSubgraphDetailed(lockIndex, workspaceCrateNames, externalRoots, activeWorkspaceCrates)
@@ -644,6 +649,7 @@ export function resolvePluginGraph(repoRoot, inventory) {
       kind: plugin.kind,
       dir: plugin.dir,
       uiCompanionProgram: plugin.uiCompanionProgram ?? null,
+      desktopHelperProgram: plugin.desktopHelperProgram ?? null,
       targetVariants,
       workspaceCrateDirs,
       usesCargoLock,
@@ -696,7 +702,7 @@ export function affectedPluginsForFiles(graph, changedFiles, options = {}) {
         const sub = file.slice(node.dir.length + 1);
         if (
           (PACKAGED_ASSET_DIRS.some((d) => matchesPrefixOrFile(sub, d))
-            || ((node.kind === 'mcp' || Boolean(node.uiCompanionProgram)) && matchesPrefixOrFile(sub, 'programs')))
+            || ((node.kind === 'mcp' || Boolean(node.uiCompanionProgram || node.desktopHelperProgram)) && matchesPrefixOrFile(sub, 'programs')))
           && !hasExcludedAssetSegment(sub)
         ) {
           add(node.id, `direct:${file}`);

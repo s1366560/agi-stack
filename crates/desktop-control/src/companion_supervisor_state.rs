@@ -99,6 +99,7 @@ pub(crate) fn update_snapshot_active(
         mode: HudMode::Idle,
         voice_active: false,
         voice_muted: false,
+        sharing: None,
         realtime_available: false,
         model_available: false,
         window_locked: false,
@@ -141,6 +142,7 @@ pub(crate) fn build_standby_snapshot(
         mode: HudMode::Standby,
         voice_active: false,
         voice_muted: false,
+        sharing: None,
         realtime_available: false,
         model_available: false,
         window_locked: false,
@@ -173,6 +175,10 @@ pub(crate) fn build_hud_snapshot(
             .get("voice_active")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        sharing: params
+            .get("sharing")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         voice_muted: params
             .get("voice_muted")
             .and_then(Value::as_bool)

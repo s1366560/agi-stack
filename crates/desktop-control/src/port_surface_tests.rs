@@ -97,7 +97,17 @@ async fn host_event_bridge_forwards_voice_control_and_prompt_submitted() {
     );
 
     // Valid voice control actions and prompt submissions must forward with scoped metadata.
-    for action in ["start", "stop", "toggle", "interrupt", "mute", "unmute"] {
+    let actions = [
+        "start",
+        "stop",
+        "toggle",
+        "interrupt",
+        "mute",
+        "unmute",
+        "stop_sharing",
+        "start_sharing",
+    ];
+    for action in actions {
         bridge.emit_notification(
             "surface.voice_control",
             json!({
@@ -128,20 +138,20 @@ async fn host_event_bridge_forwards_voice_control_and_prompt_submitted() {
     );
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while seen.lock().unwrap().len() < 8 {
+    while seen.lock().unwrap().len() < actions.len() + 2 {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "expected 8 forwarded surface events, got {:?}",
+            "missing forwarded surface events, got {:?}",
             *seen.lock().unwrap()
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
     let events = seen.lock().unwrap().clone();
-    assert_eq!(events.len(), 8);
+    assert_eq!(events.len(), actions.len() + 2);
     assert!(events.iter().all(|(_, src, _)| src == "host"));
 
-    for action in ["start", "stop", "toggle", "interrupt", "mute", "unmute"] {
+    for action in actions {
         assert!(
             events.iter().any(|(topic, _, payload)| {
                 topic == TOPIC_DESKTOP_SURFACE_VOICE_CONTROL
@@ -193,6 +203,7 @@ async fn surface_call_forwards_hud_and_overlay_batch_rpc() {
                 mode: "unknown_mode".into(),
                 voice_active: false,
                 voice_muted: false,
+                sharing: None,
                 realtime_available: false,
                 model_available: false,
                 window_locked: false,
@@ -216,6 +227,7 @@ async fn surface_call_forwards_hud_and_overlay_batch_rpc() {
                 mode: "idle".into(),
                 voice_active: false,
                 voice_muted: false,
+                sharing: None,
                 realtime_available: false,
                 model_available: false,
                 window_locked: false,
@@ -239,6 +251,7 @@ async fn surface_call_forwards_hud_and_overlay_batch_rpc() {
                 mode: "listening".into(),
                 voice_active: true,
                 voice_muted: false,
+                sharing: None,
                 realtime_available: true,
                 model_available: true,
                 window_locked: true,

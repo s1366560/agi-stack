@@ -20,7 +20,7 @@ host_api = "^0.2.0"
 platforms = ["*"]
 
 [compatibility.service_contracts]
-cua = "^1.0.0"
+cua = "^1.1.0"
 
 [runtime]
 parallel = true
@@ -29,6 +29,9 @@ entry = "backend/plugin.wasm"
 tools = []
 allowed_host_tools = []
 mcp_servers = []
+
+[runtime.desktop_helper]
+program = "agistack-cua-helper"
 
 [runtime.limits]
 
@@ -40,6 +43,7 @@ optional = true
 required = [
     "event:intercept:tools.catalog",
     "event:handle:tools.invoke.cua",
+    "event:handle:cua.permission.check",
     "event:handle:tools.invoke.cua_run_code",
     "event:handle:tools.invoke.cua_reset",
     "event:handle:tools.invoke.cua_get_api_reference",
@@ -89,6 +93,10 @@ description = "Published when a validated CUA operation is submitted after conse
 [[events.publishes]]
 topic = "cua.operation.prepare"
 description = "Published immediately before a CUA operation executes on the native provider"
+
+[[events.handles]]
+topic = "cua.permission.check"
+description = "Recheck the local desktop permission and paused target without sending input"
 
 [[events.handles]]
 topic = "tools.invoke.cua"

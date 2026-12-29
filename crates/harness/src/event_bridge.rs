@@ -471,6 +471,7 @@ impl ToolHost for EventBusToolHost {
             }
         }
 
+        let permission_id = desktop::bind(tool, &self.tools[tool].plugin_id, &mut payload);
         let topic = tool_invoke_topic(tool);
         let env = EventEnvelope::new(
             topic,
@@ -490,10 +491,7 @@ impl ToolHost for EventBusToolHost {
                 )));
             }
             res = workspace::with_binding(&self.session_id, self.workspace_binding.as_ref(),
-                self.requests.request_to_with_journal(&self.tools[tool].plugin_id, env, owner.as_ref())) => res.map_err(|e| match e {
-                    agistack_runtime::RuntimeError::ToolRejected(_) => CoreError::ToolRejected(e.to_string()),
-                    _ => CoreError::Tool(e.to_string()),
-                })?
+                self.requests.request_to_with_journal(&self.tools[tool].plugin_id, env, owner.as_ref())) => desktop::decode(tool, &self.tools[tool].plugin_id, permission_id, res)?
         };
 
         if let Some(arr) = resp.get("session_events").and_then(Value::as_array) {
@@ -776,6 +774,7 @@ pub(crate) async fn collect_bound_prompt_sections(
     out
 }
 
+mod desktop;
 mod workspace;
 pub(crate) use workspace::with_binding;
 pub use workspace::{resolve_call_roots, resolve_tool_roots};

@@ -2,9 +2,9 @@
 // transport, browser, model endpoint and principal.
 import { chat, sessionList } from './plugin_frames.mjs';
 import assert from 'node:assert/strict';
-import {cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync} from 'node:fs';
-import {join,resolve} from 'node:path';
-import {REPO_ROOT} from './env.mjs';
+import {writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {fixtureSource,stageCuaFixture} from './packaged_fixture.mjs';
 
 // Reproduce two real, independent history reads straddling the first turn.
 // The snapshot is already back when we send. Let the page request reach the
@@ -54,24 +54,15 @@ export function withoutUi(manifest) {
     .replace(/^\[ui\]\n[\s\S]*$/m,'[assets]\n');
 }
 
-export function release(kit,id,edits,legacy) {
-  const source=join(REPO_ROOT,'plugins','agistack.'+id);
-  const dir=join(kit.stage,'release-'+id);
-  const backend=join(dir,'backend');
-  for(const part of ['locale','ui/src','backend/src']) {
-    if (!existsSync(join(source,part))) continue;
-    mkdirSync(join(dir,part),{recursive:true});
-    cpSync(join(source,part),join(dir,part),{recursive:true});
-  }
-  if (existsSync(join(dir,'ui'))) symlinkSync(join(source,'ui/node_modules'),join(dir,'ui/node_modules'),'dir');
-  const read=file=>readFileSync(join(source,file),'utf8');
-  const cargo=read('backend/Cargo.toml').replace(/path\s*=\s*"(\.\.[^"]+)"/g,(_,path)=>
-    'path = '+JSON.stringify(resolve(source,'backend',path)));
-  writeFileSync(join(backend,'Cargo.toml'),cargo+'\n[workspace]\n');
-  cpSync(join(REPO_ROOT,'Cargo.lock'),join(backend,'Cargo.lock'));
-  const manifest='agistack-plugin.toml';
-  writeFileSync(join(dir,manifest),read(manifest));
-  const pack=version=>kit.pack(id,dir,{cacheKey:id+'-'+version});
+export function release(kit,id,edits,legacy,{desktopHelper}={}) {
+  const {dir,backend,read,manifest}=fixtureSource(kit.stage,id);
+  const pack=version=>{
+    if (id==='cua') {
+      const fixture=desktopHelper ? desktopHelper(version) : kit.options.env.AGISTACK_CUA_HELPER_BIN;
+      if (fixture) stageCuaFixture(dir,fixture);
+    }
+    return kit.pack(id,dir,{cacheKey:id+'-'+version});
+  };
   const one=pack(1);
   const version=read(manifest).replace(/^(version = "\d+\.\d+\.)(\d+)"/m,
     (_,base,n)=>base+(Number(n)+1)+'"');
@@ -96,6 +87,8 @@ export function release(kit,id,edits,legacy) {
   }[id];
   let previous=read(manifest).replace('parallel = true\n','').replace(/^version = ".+"$/m,'version = "'+old+'"');
   if (id==='agent-runtime') {
+    previous = previous.replace('agent-runtime = "^1.1.0"', 'agent-runtime = "^1.0.0"')
+      .replace(/^    "event:request:(?:cua\.permission|opensky\.sharing)\.check",\n/gm, '');
     // The 0.2.6 signer never granted a dedicated continuation route.
     assert.doesNotMatch(previous, /\/operations\/\{id\}\/resume/);
   }

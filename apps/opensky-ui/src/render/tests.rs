@@ -57,8 +57,30 @@ fn render_pill_panel_overlay_approval_produce_nonempty_premultiplied_rgba() {
         now,
     );
 
+    state.snapshot.sharing = Some("sharing".into());
     let active_pill = pill::render_pill(&mut ctx, &state, strings, 1.5);
     assert_rounded_pixmap(&active_pill.pixmap, "active pill");
+    let (rect, hit) = active_pill
+        .hits
+        .share_button
+        .expect("visible sharing action");
+    assert_eq!(hit, pill::PillHitTarget::StopSharing);
+    assert_eq!(
+        active_pill.hits.hit_test(rect.x + 1.0, rect.y + 1.0),
+        Some(hit)
+    );
+    state.snapshot.sharing = Some("stopped".into());
+    let stopped = pill::render_pill(&mut ctx, &state, strings, 1.5);
+    assert_eq!(
+        stopped.hits.share_button.unwrap().1,
+        pill::PillHitTarget::StartSharing
+    );
+    state.snapshot.sharing = Some("permission-required".into());
+    let setup = pill::render_pill(&mut ctx, &state, strings, 1.5);
+    assert_eq!(
+        setup.hits.share_button.unwrap().1,
+        pill::PillHitTarget::OpenWorkbench
+    );
     assert!(active_pill.hits.mic_button.is_some());
     assert!(active_pill.hits.stop_button.is_some());
     assert!(active_pill.hits.expand_button.is_some());

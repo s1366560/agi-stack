@@ -27,7 +27,7 @@ async function exercise(t, ctx, { original, updated }) {
   const sessionId = 'probe-' + name;
   await host.createSession({ session_id: sessionId, title: sessionId }, auth);
   const probe = await (processIds.has(id) ? processProbe : businessProbe)({
-    ...ctx, get, post, id, sessionId,
+    ...ctx, get, post, id, sessionId, original, updated,
   });
   if (!updated) {
     await probe('original');

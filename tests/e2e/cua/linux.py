@@ -117,6 +117,11 @@ def programs(helper, checks, display, target):
             return result["output"]["result"]
 
         try:
+            checks.assertTrue(run("""
+                const dup = windows.filter(w => w.title === "Duplicate");
+                if (dup.length !== 2 || (await dup[0].getInputCapabilities()).screenshot) return false;
+                try { await dup[0].getScreenshot(); return false; } catch (e) { return true; }
+            """))
             checks.assertEqual(run("""
                 const caps = await win.getInputCapabilities();
                 const shot = await win.getScreenshot();
@@ -172,6 +177,15 @@ def programs(helper, checks, display, target):
             url = run('return (await secure.getScreenshot()).dataUrl;')
             secure = Image.open(BytesIO(base64.b64decode(url.split(",")[1])))
             checks.assertEqual(secure.getextrema(), ((0, 0), (0, 0), (0, 0)))
+            # Move the same client from an independent X connection. Even a valid
+            # earlier capture cannot authorize a gesture at the new position.
+            from x11 import Int, Ptr, XID, bind
+            run('await win.getScreenshot();')
+            move = bind(display.x, "XMoveWindow", Int, Ptr, XID, Int, Int)
+            move(display.d, target, 82, 95)
+            display.sync()
+            time.sleep(.2)
+            checks.assertTrue(run('try { await win.click([34,111]); return false; } catch(e) { return true; }'))
             run('await win.sendKeyEvent("Shift","down");', held=1)
         finally:
             proc.stdin.close()
@@ -189,7 +203,7 @@ def real_x11(helper):
             status, target = json.loads(gtk.stdout.readline())
             checks.assertEqual(status, "ready")
             for _ in range(100):
-                if any(app.pid == gtk.pid and len(api.windows(app)) == 2 for app in api.applications()):
+                if any(app.pid == gtk.pid and len(api.windows(app)) == 4 for app in api.applications()):
                     break
                 time.sleep(.05)
             before = test_x11.desktop_state(display)
@@ -200,6 +214,7 @@ def real_x11(helper):
             gtk.terminate()
             gtk.wait(timeout=5)
         events = [json.loads(line) for line in gtk.stdout]
+        checks.assertNotIn(["button-press", 34, 111, 0], events)
         checks.assertIn(["button-press", 120, 130, 1], events)
         checks.assertIn(["button-release", 180, 170, 256], events)
         checks.assertTrue(any(e[0] == "motion-notify" and e[3] & 256 for e in events), events)

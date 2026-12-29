@@ -39,7 +39,7 @@ export function inventoryForBuild(repoRoot) {
         || !lstatSync(path.join(repoRoot, plugin.dir, 'agistack-plugin.toml')).isFile()) {
       throw new Error('Unsafe official plugin ID or manifest');
     }
-    const programs = [...plugin.mcpPrograms, plugin.uiCompanionProgram].filter(Boolean);
+    const programs = [...plugin.mcpPrograms, plugin.uiCompanionProgram, plugin.desktopHelperProgram].filter(Boolean);
     for (const program of programs) {
       if (!PROGRAM_SPECS.some(spec => 'agistack.' + spec.plugin === plugin.id && spec.program === program)) {
         throw new Error('Missing native PROGRAM_SPECS entry for ' + plugin.id);

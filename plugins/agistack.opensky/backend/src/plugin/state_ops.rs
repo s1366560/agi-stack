@@ -543,6 +543,14 @@ impl OpenskyState {
             mode: mode.to_string(),
             voice_active,
             voice_muted,
+            sharing: Some(
+                self.sharing
+                    .label(
+                        voice_active || st.active,
+                        st.window_only && !st.window_locked,
+                    )
+                    .into(),
+            ),
             realtime_available: st.realtime_bound,
             model_available: st.model_bound,
             window_locked: st.window_locked,

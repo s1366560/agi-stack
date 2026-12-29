@@ -8,6 +8,7 @@ use agistack_runtime::{PrincipalContext, ScopedHostApi};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+pub(crate) mod checkpoint;
 mod runner;
 pub use runner::run_workflow;
 

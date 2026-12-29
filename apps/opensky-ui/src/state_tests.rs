@@ -330,3 +330,21 @@ fn consent_prompt_fails_closed_when_approval_capability_unavailable() {
         }
     );
 }
+
+#[test]
+fn sharing_keeps_stop_control_visible_even_when_the_panel_is_dismissed() {
+    let mut state = UiState::from_bootstrap(&test_bootstrap(true));
+    state.apply_surface_command(SurfaceCommand::HidePill);
+    assert!(!state.pill_visible);
+    let mut snapshot = state.snapshot.clone();
+    snapshot.sharing = Some("sharing".into());
+    state.apply_snapshot(snapshot.clone());
+    assert!(state.pill_visible);
+    state.toggle_pill_visibility();
+    state.apply_surface_command(SurfaceCommand::HidePill);
+    assert!(state.pill_visible);
+    snapshot.sharing = Some("stopped".into());
+    state.apply_snapshot(snapshot);
+    state.toggle_pill_visibility();
+    assert!(!state.pill_visible);
+}

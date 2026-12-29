@@ -199,6 +199,34 @@
       }
     },
     {
+      "if": { "required": ["runtime"], "properties": { "runtime": { "required": ["desktop_helper"] } } },
+      "then": {
+        "required": ["permissions"],
+        "properties": {
+          "runtime": {
+            "required": ["parallel", "kind"],
+            "properties": {
+              "kind": { "const": "wasm_module" },
+              "parallel": { "const": true },
+              "activation": false,
+              "execution": false,
+              "mcp_servers": { "maxItems": 0 }
+            }
+          },
+          "ui": { "properties": { "native_companion": false } },
+          "permissions": {
+            "required": ["required"],
+            "properties": {
+              "required": {
+                "contains": { "pattern": "^event:request:host[.]service[.][^*]+$" },
+                "maxContains": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    {
       "if": { "required": ["ui"], "properties": { "ui": { "required": ["native_companion"] } } },
       "then": {
         "required": ["compatibility", "permissions"],
@@ -359,6 +387,10 @@
       },
       "additionalProperties": false,
       "properties": {
+        "desktop_helper": {
+          "$ref": "#/properties/ui/properties/native_companion",
+          "description": "Signed desktop helper delivered only to the bound native adapter of a parallel Wasm service."
+        },
         "parallel": {
           "type": "boolean",
           "default": false,

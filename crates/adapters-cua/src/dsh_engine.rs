@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use agistack_cua_contracts::{
-    CuaApplicationStateDto, CuaOperationPrepareEventDto, CuaOperationSubmitEventDto, CuaStatusDto,
-    CuaSystemInputConfigDto, CuaSystemPermission, CuaSystemPermissionStateDto,
+    CuaApplicationStateDto, CuaOperationPrepareEventDto, CuaOperationSubmitEventDto,
+    CuaSystemInputConfigDto,
 };
 use serde_json::{json, Value};
 
@@ -35,10 +35,20 @@ pub trait CuaOperationObserver: Send + Sync {
 pub struct CuaEffects {
     admission: OnceLock<Option<NativeTicket>>,
     pending: AtomicUsize,
+    operation: tokio::sync::OnceCell<tokio::sync::OwnedRwLockReadGuard<()>>,
+    permission: OnceLock<(&'static str, Value)>,
     wrote: AtomicBool,
 }
 
 impl CuaEffects {
+    pub fn permission_required(&self) -> Option<&'static str> {
+        self.permission.get().map(|p| p.0)
+    }
+
+    pub fn permission_target(&self) -> Option<&Value> {
+        self.permission.get().map(|p| &p.1)
+    }
+
     pub fn unconfirmed(&self) -> bool {
         self.pending.load(Ordering::Acquire) != 0
     }
@@ -54,7 +64,7 @@ pub struct DshCuaEngine {
     pub registry: Arc<CuaProviderRegistry>,
     pub permissions: Arc<CuaPermissionStore>,
     pub sessions: Arc<CuaSessionState>,
-    helper_bin: String,
+    pub(crate) helper_bin: String,
     max_click_hold_ms: u64,
     unattended_consent: bool,
     observer: Option<Arc<dyn CuaOperationObserver>>,
@@ -184,60 +194,6 @@ impl DshCuaEngine {
             .map_err(|e| DshCuaError::new("PERMISSION_STORE_ERROR", e))
     }
 
-    pub async fn status(&self) -> CuaStatusDto {
-        let (provider_name, platform, connected) = match self.registry.current() {
-            Some((name, provider)) => {
-                let sys = provider.system_status().await;
-                (name, provider.platform().to_string(), sys.helper_available)
-            }
-            None => (
-                "none".into(),
-                crate::provider_registry::current_platform_tag().into(),
-                false,
-            ),
-        };
-        CuaStatusDto {
-            mounted: true,
-            connected,
-            mode: "dsh_wasm_service".into(),
-            provider_name,
-            platform,
-            helper_bin: if self.helper_bin.trim().is_empty() {
-                "default".into()
-            } else {
-                self.helper_bin.clone()
-            },
-            system_input_blocked: self.permissions.system_input_blocked(),
-            active_sessions: self.sessions.active_session_count(),
-            input: None,
-        }
-    }
-
-    pub async fn system_status(&self) -> Result<CuaSystemPermissionStateDto, DshCuaError> {
-        let (_, provider) = self.require_provider()?;
-        Ok(provider.system_status().await)
-    }
-
-    pub async fn request_permission(
-        &self,
-        permission: CuaSystemPermission,
-        locale: &str,
-    ) -> Result<CuaSystemPermissionStateDto, DshCuaError> {
-        let (_, provider) = self.require_provider()?;
-        let result = provider.request_permission(permission, locale).await;
-        self.registry.update_capabilities(&provider, None);
-        result
-    }
-
-    pub async fn open_settings(
-        &self,
-        permission: CuaSystemPermission,
-        locale: &str,
-    ) -> Result<(), DshCuaError> {
-        let (_, provider) = self.require_provider()?;
-        provider.open_settings(permission, locale).await
-    }
-
     pub async fn application_icons(&self) -> BTreeMap<String, String> {
         let Some((_, provider)) = self.registry.current() else {
             return BTreeMap::new();
@@ -307,11 +263,48 @@ impl DshCuaEngine {
         req: &DshCuaRequest,
         effects: &CuaEffects,
     ) -> Result<Value, DshCuaError> {
-        if req.method == "waitForElement" {
-            validate_dsh_request(req, self.validation_policy())?;
-            return self.wait_for_element(session_id, req, effects).await;
+        // Hold one lease across every operation of a QuickJS invocation, including
+        // gaps between calls. Nested calls must never queue behind a waiting writer.
+        effects
+            .operation
+            .get_or_init(|| self.registry.operations.clone().read_owned())
+            .await;
+        if let Some(code) = effects.permission_required() {
+            return Err(DshCuaError::new(code, "System permission required").rejected());
         }
-        self.execute_once(session_id, req, effects).await
+        if crate::method_is_mutating(&req.method)
+            && req.method != "releaseHeldInputs"
+            && self
+                .registry
+                .handoff
+                .lock()
+                .expect("helper handoff")
+                .input_blocked
+        {
+            return Err(DshCuaError::new(
+                "INPUT_RELEASE_UNCONFIRMED",
+                "Verify held inputs and reset the session before continuing",
+            )
+            .rejected());
+        }
+        let result = if req.method == "waitForElement" {
+            validate_dsh_request(req, self.validation_policy())?;
+            self.wait_for_element(session_id, req, effects).await
+        } else {
+            self.execute_once(session_id, req, effects).await
+        };
+        if let Err(err) = &result {
+            if matches!(
+                err.code,
+                "CUA_ACCESSIBILITY_REQUIRED" | "CUA_SCREEN_RECORDING_REQUIRED"
+            ) {
+                let _ = effects.permission.set((
+                    err.code,
+                    self.sessions.target(session_id, req).unwrap_or_default(),
+                ));
+            }
+        }
+        result
     }
 
     pub(crate) async fn execute_once(
@@ -620,6 +613,17 @@ impl DshCuaEngine {
             _ => {}
         }
 
+        if matches!(req.method.as_str(), "getApp" | "listWindows") {
+            self.sessions.observe_target(session_id, req, &output);
+            if let Some(app) = output.as_object_mut() {
+                app.remove("processStart");
+            }
+            if let Some(rows) = output.as_array_mut() {
+                for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                    row.remove("observedNumber");
+                }
+            }
+        }
         if matches!(
             req.method.as_str(),
             "getState" | "getText" | "screenshot" | "getInputCapabilities"
@@ -687,7 +691,7 @@ impl DshCuaEngine {
         Ok(released)
     }
 
-    fn require_provider(&self) -> Result<(String, Arc<dyn CuaProvider>), DshCuaError> {
+    pub(crate) fn require_provider(&self) -> Result<(String, Arc<dyn CuaProvider>), DshCuaError> {
         self.registry.current().ok_or_else(|| {
             DshCuaError::new(
                 "PROVIDER_UNAVAILABLE",

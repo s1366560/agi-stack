@@ -227,6 +227,36 @@ impl DesktopNativeDriver for GnomeWaylandDriver {
         "gnome-wayland"
     }
 
+    async fn permission_status(&self) -> Result<Value, String> {
+        let caps = self.capabilities().await?;
+        let active = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_session
+            .is_some();
+        let portal = |supported| match (supported, active) {
+            (false, _) => "unavailable",
+            (true, false) => "portal-required",
+            (true, true) => "available",
+        };
+        Ok(json!({
+            "screen": portal(caps.capture_available),
+            "accessibility": if caps.accessibility_available { "available" } else { "unavailable" },
+            "input": portal(caps.input_available),
+            "microphone": "unknown",
+        }))
+    }
+
+    async fn request_permission(&self, permission: &str) -> Result<bool, String> {
+        if permission != "screen" && permission != "accessibility" {
+            return Ok(false);
+        }
+        let _lease = self.inner.ensure_session_lease().await?;
+        Ok(true)
+    }
+
     async fn protected_entry_state(&self) -> ProtectedEntryState {
         if !self.inner.atspi.endpoint_likely_available() {
             return ProtectedEntryState::Unavailable;

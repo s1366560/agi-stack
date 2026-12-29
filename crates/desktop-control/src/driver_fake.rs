@@ -99,6 +99,7 @@ struct FakeState {
     on_input_hook: Option<InputActionHook>,
     protected_entry_state: crate::ProtectedEntryState,
     open_permission_settings_result: Result<bool, String>,
+    permissions: Value,
 }
 
 /// Deterministic in-memory desktop driver for unit and integration tests.
@@ -155,6 +156,7 @@ impl FakeDesktopDriver {
                 on_input_hook: None,
                 protected_entry_state: crate::ProtectedEntryState::Clear,
                 open_permission_settings_result: Ok(false),
+                permissions: json!({ "accessibility": true, "screen": "granted", "microphone": "granted" }),
             }),
         }
     }
@@ -162,6 +164,13 @@ impl FakeDesktopDriver {
     pub fn set_protected_entry_state(&self, state: crate::ProtectedEntryState) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.protected_entry_state = state;
+    }
+
+    pub fn set_permissions(&self, permissions: Value) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .permissions = permissions;
     }
 
     pub fn set_open_permission_settings_result(&self, result: Result<bool, String>) {
@@ -339,6 +348,10 @@ impl DesktopNativeDriver for FakeDesktopDriver {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .protected_entry_state
+    }
+
+    async fn permission_status(&self) -> Result<Value, String> {
+        Ok(self.diagnostics().await?.permissions)
     }
 
     async fn open_permission_settings(&self, permission: &str) -> Result<bool, String> {
@@ -721,11 +734,7 @@ impl DesktopNativeDriver for FakeDesktopDriver {
             display_count: st.displays.len(),
             locked_window_id: st.locked_window_id.clone(),
             held_modifiers: st.held_modifiers.clone(),
-            permissions: json!({
-                "accessibility": true,
-                "screen": "granted",
-                "microphone": "granted",
-            }),
+            permissions: st.permissions.clone(),
             notes: vec!["deterministic fake desktop driver".into()],
         })
     }

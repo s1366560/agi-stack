@@ -15,7 +15,8 @@ use agistack_harness::attachments::{AttachmentMeta, AttachmentStorePort};
 use agistack_harness::event_contracts::TOPIC_AGENT_CMD_SEND;
 use agistack_harness::{HarnessConfig, HarnessRuntime};
 use agistack_plugin_sdk::native::{
-    EventEnvelope, PluginHttpResponse, PrincipalContext, RuntimeResult, ScopedHostApi,
+    EventEnvelope, PluginHttpRequest, PluginHttpResponse, PrincipalContext, RuntimeResult,
+    ScopedHostApi,
 };
 use agistack_runtime::HostKernel;
 use async_trait::async_trait;
@@ -188,6 +189,22 @@ async fn agent_command_send_message_propagates_overrides_and_inline_attachments(
     ));
     kernel.mount_plugin(plugin, None, None).await.unwrap();
 
+    let epoch = "44da6049-51da-415c-872e-6969b7c8dc36";
+    let sharing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let active = sharing.clone();
+    let effects = agistack_runtime::EffectStack::new();
+    kernel
+        .events()
+        .handle(
+            "agistack.opensky",
+            "opensky.sharing.check",
+            Arc::new(move |_| {
+                let enabled = active.load(std::sync::atomic::Ordering::Acquire);
+                Box::pin(async move { Ok(json!({"enabled":enabled, "epoch":epoch})) })
+            }),
+            &effects,
+        )
+        .unwrap();
     let png_bytes = b"\x89PNG\r\n\x1a\nfloating-bar-shot";
     let png_b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
     let principal = PrincipalContext::local_desktop();
@@ -201,6 +218,7 @@ async fn agent_command_send_message_propagates_overrides_and_inline_attachments(
             json!({
                 "session_id": "sess-cmd-1",
                 "message": "What is on screen?",
+                "opensky_sharing_epoch":epoch,
                 "allowed_tools_override": ["desktop"],
                 "system_prompt_override": "You are a narrow desktop assistant.",
                 "inline_attachments": [{
@@ -255,10 +273,41 @@ async fn agent_command_send_message_propagates_overrides_and_inline_attachments(
         })
         .expect("expected ImageRef content block from inline_attachments");
     let (meta, stored) = attachments.read_bytes(&media_id).unwrap().unwrap();
-    assert_eq!(meta.filename, "capture.png");
+    assert_eq!(
+        meta.filename,
+        agistack_harness::runtime::capture_filename(epoch, "image/png")
+    );
     assert_eq!(stored, png_bytes);
 
     // 4. Follow-up turn on existing session honors a new system_prompt_override in-turn.
+    sharing.store(false, std::sync::atomic::Ordering::Release);
+    // A manual upload can have the same name and bytes as the previous capture.
+    let path = "/sessions/sess-cmd-1/attachments";
+    let route = kernel
+        .routes()
+        .match_route(crate::AGENT_RUNTIME_PLUGIN_ID, "POST", path)
+        .unwrap();
+    let upload = (route.handler)(PluginHttpRequest {
+        method: "POST".into(),
+        plugin_id: crate::AGENT_RUNTIME_PLUGIN_ID.into(),
+        relative_path: path.into(),
+        full_path: route.info.full_path.clone(),
+        path_params: route.path_params,
+        query: BTreeMap::new(),
+        headers: BTreeMap::new(),
+        body: serde_json::to_vec(&json!({
+            "filename": meta.filename,
+            "mime_type": "image/png",
+            "data_base64": png_b64,
+        }))
+        .unwrap(),
+        principal: principal.clone(),
+        trace_id: "user-upload".into(),
+    })
+    .await;
+    assert_eq!(upload.status, 200);
+    let uploaded: AttachmentMeta = serde_json::from_slice(upload.body_bytes()).unwrap();
+    assert_ne!(uploaded.id, media_id);
     let resp2 = kernel
         .events()
         .request(EventEnvelope::new(
@@ -268,6 +317,9 @@ async fn agent_command_send_message_propagates_overrides_and_inline_attachments(
             json!({
                 "session_id": "sess-cmd-1",
                 "message": "Second turn",
+                "attachment_ids":[uploaded.id],
+                "opensky_sharing_epoch":epoch,
+                "inline_attachments":[{"media_type":"image/png","data_base64":png_b64}],
                 "allowed_tools_override": ["desktop"],
                 "system_prompt_override": "Follow-up narrow prompt.",
                 "bypass_execution_router": true,
@@ -277,6 +329,19 @@ async fn agent_command_send_message_propagates_overrides_and_inline_attachments(
         .expect("follow-up send_message should succeed");
     assert_eq!(resp2["final_text"], "narrowed reply");
     let turn2_messages = model.messages.lock().unwrap()[1].clone();
+    let images: Vec<_> = turn2_messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            ContentBlock::ImageRef { media_id, .. } => Some(media_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        images,
+        [uploaded.id.as_str()],
+        "stopped sharing excludes queued and historical screenshots, never user uploads"
+    );
     let turn2_system = turn2_messages
         .iter()
         .find(|m| m.role == DerivedRole::System)
@@ -289,7 +354,47 @@ async fn agent_command_send_message_propagates_overrides_and_inline_attachments(
         .expect("expected system message on turn 2");
     assert_eq!(turn2_system, "Follow-up narrow prompt.");
 
-    // 5. Disallowed MIME type in inline_attachments is rejected.
+    // 5. A different plugin can also submit a user image under a legacy capture name.
+    kernel
+        .events()
+        .request(EventEnvelope::new(
+            TOPIC_AGENT_CMD_SEND,
+            "agistack.bot",
+            &principal,
+            json!({
+                "session_id": "sess-cmd-1",
+                "message": "Manual upload",
+                "inline_attachments": [{
+                    "media_type": "image/png",
+                    "filename": "opensky-screen.png",
+                    "data_base64": png_b64,
+                }],
+                "bypass_execution_router": true,
+            }),
+        ))
+        .await
+        .unwrap();
+    let turn3 = model.messages.lock().unwrap()[2].clone();
+    let inline_id = turn3
+        .iter()
+        .rev()
+        .find(|m| m.role == DerivedRole::User)
+        .unwrap()
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::ImageRef { media_id, .. } => Some(media_id),
+            _ => None,
+        })
+        .expect("manual inline upload should survive stopped sharing");
+    assert_ne!(inline_id, &media_id);
+    assert_ne!(inline_id, &uploaded.id);
+    assert_eq!(
+        attachments.read_bytes(inline_id).unwrap().unwrap().1,
+        png_bytes
+    );
+
+    // 6. Disallowed MIME type in inline_attachments is rejected.
     let bad = kernel
         .events()
         .request(EventEnvelope::new(

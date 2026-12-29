@@ -477,11 +477,11 @@ async fn authenticated_deletion_cleans_only_the_deleted_session() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn deleting_an_unused_session_never_starts_the_helper() {
+async fn preflight_probes_the_helper_once_and_unused_session_deletion_never_restarts_it() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let helper = dir.path().join("helper");
-    std::fs::write(&helper, "#!/bin/sh\n: > \"$0.started\"\n").unwrap();
+    std::fs::write(&helper, "#!/bin/sh\necho probe >> \"$0.started\"\n").unwrap();
     std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
     let kernel = HostKernel::new("desktop");
     let plugin = CuaPlugin::new(
@@ -493,7 +493,10 @@ async fn deleting_an_unused_session_never_starts_the_helper() {
         .await
         .unwrap();
     assert_eq!(kernel.events().publish(deletion("unused")).await, 1);
-    assert!(!dir.path().join("helper.started").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("helper.started")).unwrap(),
+        "probe\n"
+    );
     kernel.dispose().await;
 }
 
@@ -604,4 +607,22 @@ async fn desktop_owner_sees_only_the_selected_sessions_input_and_revoking_releas
             .is_none()
     );
     kernel.dispose().await;
+}
+
+#[tokio::test]
+async fn remote_management_cannot_request_system_dialogs_or_open_settings() {
+    let (kernel, _) = with_mock("desktop").await;
+    let mut remote = PrincipalContext::local_desktop();
+    remote.auth_method = "jwt".into();
+    for action in ["/access/open-settings", "/access/request-permission"] {
+        let (status, result) = request(
+            &kernel,
+            remote.clone(),
+            action,
+            json!({"permission":"accessibility"}),
+        )
+        .await;
+        assert_eq!(status, 403, "{action}: {result}");
+        assert_eq!(result["error"], "DESKTOP_OWNER_REQUIRED");
+    }
 }

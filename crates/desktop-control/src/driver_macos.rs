@@ -126,6 +126,28 @@ impl DesktopNativeDriver for MacOsDesktopDriver {
         ax::dispatch_protected_entry_state().await
     }
 
+    #[cfg(target_os = "macos")]
+    async fn permission_status(&self) -> Result<Value, String> {
+        let snap = tokio::task::spawn_blocking(perms::probe_permissions)
+            .await
+            .map_err(|e| format!("macOS permission preflight failed: {e}"))?;
+        Ok(json!({
+            "accessibility": snap.accessibility,
+            "input": snap.post_event,
+            "screen": if snap.screen_capture { "granted" } else { "denied" },
+            "microphone": snap.microphone.as_str(),
+            "listen_event": snap.listen_event,
+        }))
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn request_permission(&self, permission: &str) -> Result<bool, String> {
+        let permission = permission.to_owned();
+        tokio::task::spawn_blocking(move || perms::request_permission(&permission))
+            .await
+            .map_err(|e| format!("macOS permission request failed: {e}"))
+    }
+
     async fn open_permission_settings(&self, permission: &str) -> Result<bool, String> {
         perms::open_macos_permission_settings(permission).await
     }

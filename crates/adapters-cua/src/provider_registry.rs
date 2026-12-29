@@ -35,6 +35,11 @@ pub trait CuaProvider: Send + Sync {
     /// Observe OS-level system permissions independently of saved app grants.
     async fn system_status(&self) -> CuaSystemPermissionStateDto;
 
+    /// Return a single, side-effect free observation for the UI and the tool catalog.
+    async fn probe(&self) -> (CuaSystemPermissionStateDto, Option<Value>) {
+        (self.system_status().await, None)
+    }
+
     /// Trigger OS permission prompt (macOS) or return current observation.
     async fn request_permission(
         &self,
@@ -87,6 +92,16 @@ struct RegisteredSlot {
 #[derive(Default)]
 pub struct CuaProviderRegistry {
     slot: Mutex<Option<RegisteredSlot>>,
+    pub(crate) operations: Arc<tokio::sync::RwLock<()>>,
+    pub(crate) checking: tokio::sync::Mutex<()>,
+    pub(crate) handoff: Mutex<Handoff>,
+}
+
+#[derive(Default)]
+pub(crate) struct Handoff {
+    pub path: Option<String>,
+    pub warning: Option<&'static str>,
+    pub input_blocked: bool,
 }
 
 impl CuaProviderRegistry {
@@ -116,6 +131,18 @@ impl CuaProviderRegistry {
             capabilities: None,
         });
         Ok(())
+    }
+
+    pub(crate) fn replace(
+        &self,
+        provider: Arc<dyn CuaProvider>,
+        capabilities: Option<Capabilities>,
+    ) {
+        *self.slot.lock().expect("provider registry lock") = Some(RegisteredSlot {
+            name: provider.provider_name().to_owned(),
+            provider,
+            capabilities,
+        });
     }
 
     pub fn unregister(&self, name: &str) -> bool {
@@ -325,7 +352,28 @@ impl CuaProvider for HelperCuaProvider {
         self.client
             .request_in_session(&ctx, &req.method, req.params.clone())
             .await
-            .map_err(native_error)
+            .map_err(|err| match &err {
+                crate::CuaError::Request { kind, .. }
+                    if self.platform == "darwin"
+                        && matches!(
+                            kind.as_str(),
+                            "permission_required"
+                                | "accessibility_required"
+                                | "screen_recording_required"
+                        ) =>
+                {
+                    let code = if kind == "screen_recording_required"
+                        || (kind == "permission_required"
+                            && matches!(req.method.as_str(), "screenshot" | "getText"))
+                    {
+                        "CUA_SCREEN_RECORDING_REQUIRED"
+                    } else {
+                        "CUA_ACCESSIBILITY_REQUIRED"
+                    };
+                    DshCuaError::new(code, err.to_string()).rejected()
+                }
+                _ => native_error(err),
+            })
     }
 
     async fn application_icons(&self, targets: &[String]) -> BTreeMap<String, String> {
@@ -376,27 +424,35 @@ impl CuaProvider for HelperCuaProvider {
     }
 
     async fn system_status(&self) -> CuaSystemPermissionStateDto {
+        self.probe().await.0
+    }
+
+    async fn probe(&self) -> (CuaSystemPermissionStateDto, Option<Value>) {
         if self
             .helper_bin
             .as_deref()
             .is_none_or(|p| p.trim().is_empty())
         {
-            return self.unavailable(
-                "No native CUA helper binary configured (`helper_bin`).".into(),
-                "Set helper_bin or AGISTACK_CUA_HELPER_BIN to the absolute path of the native helper.",
+            return (
+                self.unavailable(
+                    "No native CUA helper binary configured (`helper_bin`).".into(),
+                    "Update the desktop app and reinstall the signed Computer Use plugin.",
+                ),
+                None,
             );
         }
-        match self.system_request("getCapabilities", json!({})).await {
-            Ok(caps) if caps.is_object() => self.permission_state(&caps),
+        let state = match self.system_request("getCapabilities", json!({})).await {
+            Ok(caps) if caps.is_object() => return (self.permission_state(&caps), Some(caps)),
             Ok(_) => self.unavailable(
                 "Invalid native capabilities response.".into(),
-                "Check that the configured helper supports the Computer Use protocol.",
+                "Check that the installed helper supports the Computer Use protocol.",
             ),
             Err(err) => self.unavailable(
                 err.to_string(),
-                "Verify the configured helper binary is executable and retry.",
+                "Verify the installed helper is executable and retry.",
             ),
-        }
+        };
+        (state, None)
     }
 
     async fn request_permission(
@@ -460,6 +516,9 @@ fn native_error(err: crate::CuaError) -> DshCuaError {
                     | "app_unavailable"
                     | "invalid_app_handle"
                     | "permission_required"
+                    | "desktop_locked"
+                    | "desktop_unavailable"
+                    | "target_access_denied"
                     | "unsupported"
                     | "ax_unavailable"
                     | "invalid_window"

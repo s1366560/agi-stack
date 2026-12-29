@@ -10,6 +10,7 @@ import {
   resolvePluginGraph,
 } from './dependency-graph.mjs';
 import { createSyntheticWorkspace } from './fixtures.mjs';
+import { computeAuthorizationContractFingerprint } from './contract-audit.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
 import { DISPATCH_MODE, evaluatePublishDispatch } from './publish-dispatch.mjs';
 import { buildReleaseStateFromLiveIndex, computeKeyId } from './release-state.mjs';
@@ -318,4 +319,26 @@ test('uiCompanionProgram triggers MULTI_PLATFORM_TARGETS and tracks companion cr
   assert.equal(affectedPluginsForFiles(graph, ['apps/opensky-ui/src/main.rs']).has('agistack.synth-desktop'), true);
   assert.equal(affectedPluginsForFiles(graph, ['crates/desktop-surface-protocol/src/lib.rs']).has('agistack.synth-desktop'), true);
   assert.equal(affectedPluginsForFiles(graph, ['plugins/agistack.synth-desktop/programs/linux-x86_64/agistack-opensky-ui']).has('agistack.synth-desktop'), true);
+});
+
+test('CUA native helper tracks all platform sources and keeps its service identity independent of architecture', () => {
+  const inventory = loadWorkspaceInventory(REPO_ROOT);
+  const cua = inventory.byId.get('agistack.cua');
+  assert.equal(cua.desktopHelperProgram, 'agistack-cua-helper');
+  assert.equal(cua.uiCompanionProgram, null);
+  const packaged = structuredClone(cua.manifest);
+  packaged.runtime.desktop_helper.program_variants = {
+    'linux-x86_64': {chunks:1, size:32, sha256:'a'.repeat(64)},
+  };
+  assert.equal(computeAuthorizationContractFingerprint(packaged), cua.contractFingerprint);
+  packaged.runtime.desktop_helper.program = 'substituted';
+  assert.notEqual(computeAuthorizationContractFingerprint(packaged), cua.contractFingerprint);
+  const graph = resolvePluginGraph(REPO_ROOT, inventory);
+  const node = graph.nodes.get(cua.id);
+  assert.deepEqual(node.targetVariants, [...MULTI_PLATFORM_TARGETS]);
+  assert.ok(node.workspaceCrateDirs.includes('apps/cua-helper/linux'));
+  for (const file of ['macos/Server.swift', 'macos/sign-release.sh', 'windows/Program.cs', 'windows/build.ps1', 'linux/src/lib.rs']) {
+    assert.deepEqual([...affectedPluginsForFiles(graph, ['apps/cua-helper/' + file]).keys()], [cua.id]);
+  }
+  assert.ok(affectedPluginsForFiles(graph, [cua.dir + '/programs/linux-x86_64/agistack-cua-helper']).has(cua.id));
 });

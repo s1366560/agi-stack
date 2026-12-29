@@ -79,6 +79,7 @@ jobs:
           fi
           make plugin-test-host
         id: host
+      - run: node --test tests/e2e/cua/packaged_helper.mjs
       - run: cargo test --locked -p agistack-workspace-policy --lib dev_workspace_fs::tests
       - name: Verify native Windows messages and capture
         if: runner.os == 'Windows'

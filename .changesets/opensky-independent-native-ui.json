@@ -8,7 +8,7 @@
       "bump": "minor",
       "prerelease_tag": null,
       "initial": true,
-      "reason": "Add initial agistack.opensky plugin (0.1.0) with signed ui.native_companion binary (agistack-opensky-ui), hardened desktop-surface-protocol IPC, and native Linux/macOS/Windows desktop capture, input, accessibility, echo-gated audio, and recording engine"
+      "reason": "Add initial agistack.opensky plugin (0.1.0) with signed ui.native_companion binary (agistack-opensky-ui), hardened desktop-surface-protocol IPC, and native Linux/macOS/Windows desktop capture, input, accessibility, echo-gated audio, and recording engine. Separate silent permission checks from user requests and settings. Show automatic sharing, persist explicit stops across restarts, invalidate stale frames and confirm the original target before resuming paused work."
     }
   ]
 }

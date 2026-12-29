@@ -16,7 +16,10 @@ import unittest
 from gi.repository import Gio, GLib
 
 import atspi_backend as spi
-from cua_session import VERSION
+
+VERSION = "AgiStackComputerUseIPC-4"
+HELPER = Path(os.environ.get("AGISTACK_LINUX_TEST_HELPER",
+                             Path(__file__).resolve().parents[3] / "target/debug/agistack-cua-helper")).resolve()
 
 
 # The real registry supplies process IDs and unique D-Bus names. The synthetic
@@ -29,6 +32,8 @@ INTERFACES = Gio.DBusNodeInfo.new_for_xml("""
   <property name="ChildCount" type="i" access="read"/>
   <method name="GetChildAtIndex"><arg type="i" direction="in"/><arg type="(so)" direction="out"/></method>
   <method name="GetInterfaces"><arg type="as" direction="out"/></method>
+  <method name="GetRole"><arg type="u" direction="out"/></method>
+  <method name="GetAttributes"><arg type="a{ss}" direction="out"/></method>
   <method name="GetRoleName"><arg type="s" direction="out"/></method>
   <method name="GetState"><arg type="au" direction="out"/></method>
  </interface>
@@ -65,11 +70,13 @@ class Fixture:
         self.scroll = 5.0
         self.nodes = {
             spi.ROOT: ("application", "Fixture", ["/win", "/other"]),
-            "/win": ("frame", "Test", ["/input", "/apply", "/secret", "/bar"]),
+            "/win": ("frame", "Test", ["/input", "/apply", "/secret", "/bar", "/secret_attr", "/secret_id"]),
             "/other": ("frame", "Other", []),
             "/input": ("entry", "Message", []),
             "/apply": ("push button", "Apply", []),
             "/secret": ("password text", "sentinel-should-not-be-read", []),
+            "/secret_attr": ("entry", "sentinel-secret-attribute", []),
+            "/secret_id": ("entry", "sentinel-secret-role", []),
             "/bar": ("scroll bar", "Vertical Scroll", []),
         }
         for path in self.nodes:
@@ -83,6 +90,8 @@ class Fixture:
     def get(self, bus, sender, path, interface, name):
         role, title, children = self.nodes[path]
         if name == "Name":
+            if path.startswith("/secret") or role == "password text":
+                self.secure_reads += 1
             return GLib.Variant("s", title)
         if name == "Parent":
             parent = next(k for k, v in self.nodes.items() if path in v[2])
@@ -105,6 +114,11 @@ class Fixture:
         args = params.unpack()
         if name == "GetRoleName":
             value = GLib.Variant("(s)", (role,))
+        elif name == "GetRole":
+            value = GLib.Variant("(u)", (40 if path == "/secret_id" else 79,))
+        elif name == "GetAttributes":
+            attrs = {"text-input-type": "password"} if path == "/secret_attr" else {}
+            value = GLib.Variant("(a{ss})", (attrs,))
         elif name == "GetChildAtIndex":
             value = GLib.Variant("((so))", ((self.owner, children[args[0]]),))
         elif name == "GetInterfaces":
@@ -137,6 +151,7 @@ def private_session(script, *args, timeout=30):
     with TemporaryDirectory(prefix="agistack-atspi-") as directory:
         env = {"PATH": "/usr/bin:/bin", "AGISTACK_PRIVATE_ATSPI_FIXTURE": "1",
                "XDG_RUNTIME_DIR": directory, "XDG_CACHE_HOME": directory, "HOME": directory}
+        env["AGISTACK_LINUX_TEST_HELPER"] = str(HELPER)
         subprocess.run(["dbus-run-session", "--", "/usr/bin/python3", "-B", script, *args],
                        check=True, timeout=timeout, env=env)
 
@@ -149,7 +164,7 @@ class TestHelper(unittest.TestCase):
             return
         fixture = Fixture()
         self.addCleanup(fixture.loop.quit)
-        helper = Path(__file__).with_name("agistack-cua-helper")
+        helper = HELPER
         with subprocess.Popen([helper, "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
             try:
                 self.exercise(proc, fixture)
@@ -184,6 +199,9 @@ class TestHelper(unittest.TestCase):
         verified = rpc("initialize", secret=secret, nonce=nonce, client_api_version=VERSION)
         self.assertEqual(verified["proof"], hmac.new(secret.encode(), nonce.encode(), hashlib.sha256).hexdigest())
         self.assertFalse(rpc("capabilities")["systemInput"])
+        self.assertTrue(rpc("requestPermission", permission="accessibility")["accessibility"])
+        self.assertFalse(rpc("openSettings", permission="accessibility")["opened"])
+        self.assertEqual(rpc("capabilities")["screenRecording"], "unsupported")
         session.update(session_id="sample", input_mode="background")
         rpc("begin_session", "invalid_session", input_mode="foreground")
         session.update(rpc("begin_session"))

@@ -346,3 +346,41 @@ test('Opensky debuts with a single 0.1.0 release and retains workflows across pr
   workflows.shift();
   await assert.rejects(probe('rollback'));
 });
+
+test('public CUA upgrade probes a packaged helper without discovering desktop applications', async () => {
+  const { processProbe } = await import('../tests/e2e/lib/public_upgrade_process.mjs');
+  const methods = [];
+  const probe = await processProbe({
+    id: pkg.id, profile: 'desktop', sessionId: 'demo',
+    original: pkg, updated: { ...pkg, desktopHelper: 'agistack-cua-helper' },
+    processes: { desktop: { pids: () => [42] } },
+    mock: { enqueueTurn: turn => {
+      if (turn.toolCalls) methods.push(turn.toolCalls[0].arguments.method);
+    } },
+    post: async () => ({ reason:'completed' }),
+    get: async path => {
+      if (path.endsWith('/applications')) return {refusals:[{id:'com.demo.blocked'}]};
+      if (path.endsWith('/system')) return {helper_available:true, supports_system_input:false};
+      assert.ok(path.endsWith('/events'));
+      return [{event_type:'tool_result', payload:{
+        is_error:false, call_id:'cua-updated', content:[{text:'AgiStackComputerUseIPC-4'}],
+      }}];
+    },
+  });
+  await probe('updated');
+  assert.deepEqual(methods, ['getCapabilities']);
+});
+
+test('CUA public baseline to packaged helper requires precisely the new routes and permission check', async t => {
+  const {api, report, sent} = fixture(t);
+  const target = {...pkg, desktopHelper:'agistack-cua-helper'};
+  report.installed_version = '0.3.7';
+  report.update_review.current_version = report.installed_version;
+  report.added_permissions = ['route:register:/automation', 'route:register:/access/catalog', 'event:handle:cua.permission.check'];
+  report.update_review.missing_permissions = [...report.added_permissions];
+  await api.update(target);
+  assert.equal(sent[0].approved_review, report.update_review);
+  report.update_review.missing_permissions.push('sandbox:exec');
+  await assert.rejects(api.update(target));
+  assert.equal(sent.length, 1);
+});

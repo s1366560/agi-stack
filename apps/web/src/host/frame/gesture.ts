@@ -1,7 +1,7 @@
 // In Chromium an out-of-process frame can post its click before the parent
 // receives the focus change. Only defer actions already covered by transient
 // activation. The actual handler still checks both activation and focus.
-const interactions = new Set(['manageModels','settings','pickWorkspace','copyDiagnostic','planInvoke','panelShortcut','rescan','revealPluginFile']);
+const interactions = new Set(['navigate','manageModels','settings','pickWorkspace','copyDiagnostic','planInvoke','panelShortcut','rescan','revealPluginFile']);
 const channelActions = new Set([
   'showLayers','presentFullscreen','replace',
   'right','bottom','sidebar','palette','file','changes','settings','preferences','externalLink',

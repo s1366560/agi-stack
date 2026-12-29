@@ -29,6 +29,7 @@ function baseStatus(overrides: Partial<OpenskyStatusDto> = {}): OpenskyStatusDto
     locked_window_title: null,
     selected_display_id: 'display-1',
     voice_active: false,
+    sharing: 'ready',
     recording_active: false,
     active_workflow_id: null,
     learning_workflow_name: null,

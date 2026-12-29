@@ -222,6 +222,11 @@ pub enum DesktopInspectRequest {
     RecordStop {
         recording_id: String,
     },
+    /// Permission checks must never prompt, sample media or activate a portal.
+    PermissionStatus,
+    RequestPermission {
+        permission: String,
+    },
     OpenPermissionSettings {
         permission: String,
     },
@@ -237,6 +242,7 @@ impl DesktopInspectRequest {
                 | Self::WindowLock { .. }
                 | Self::RecordStart { .. }
                 | Self::RecordStop { .. }
+                | Self::RequestPermission { .. }
                 | Self::OpenPermissionSettings { .. }
         )
     }
@@ -246,7 +252,7 @@ impl DesktopInspectRequest {
     pub fn is_preparation_probe(&self) -> bool {
         matches!(
             self,
-            Self::Capabilities | Self::Displays | Self::Diagnostics
+            Self::Capabilities | Self::Displays | Self::Diagnostics | Self::PermissionStatus
         )
     }
 }
@@ -569,6 +575,16 @@ impl HostRealtimeModelBinding {
 #[cfg(test)]
 mod tests {
     use super::DesktopInspectRequest;
+
+    #[test]
+    fn permission_prompts_are_never_preparation_probes() {
+        let check = DesktopInspectRequest::PermissionStatus;
+        let prompt = DesktopInspectRequest::RequestPermission {
+            permission: "microphone".into(),
+        };
+        assert!(check.is_preparation_probe() && !check.is_mutating());
+        assert!(prompt.is_mutating() && !prompt.is_preparation_probe());
+    }
 
     #[test]
     fn open_permission_settings_is_mutating_and_not_preparation_probe() {

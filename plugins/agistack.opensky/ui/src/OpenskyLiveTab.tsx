@@ -13,6 +13,7 @@ import type { OpenskyBadgeDto } from '@agistack/opensky-contracts/generated/Open
 import type { OpenskyStatusDto } from '@agistack/opensky-contracts/generated/OpenskyStatusDto';
 import type { OpenskyStreamEvent } from '@agistack/opensky-contracts/generated/OpenskyStreamEvent';
 
+import { ScreenSharing } from './ScreenSharing';
 import { translateOpensky, type OpenskyI18nKey } from './locale';
 import {
   fetchStatus,
@@ -225,6 +226,8 @@ export function OpenskyLiveTab({ sdk }: OpenskyLiveTabProps): React.JSX.Element 
           </button>
         </div>
       </div>
+
+      <ScreenSharing sdk={sdk} status={status} onStatus={setStatus} onError={setError} tr={tr} />
 
       {notice && (
         <div className="opensky-notice" role="status" data-testid="opensky-live-notice">

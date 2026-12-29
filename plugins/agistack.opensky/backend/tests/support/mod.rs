@@ -93,14 +93,17 @@ pub fn make_control(id: &str, role: &str, name: &str, x: f64, y: f64) -> Desktop
 
 pub fn memory_image_store() -> OpenskyImageStore {
     let counter = Arc::new(AtomicUsize::new(0));
-    Arc::new(move |session_id: &str, mime: &str, bytes: &[u8]| {
-        let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let ext = if mime == "image/jpeg" { "jpg" } else { "png" };
-        Ok(format!(
-            "mem://opensky/{session_id}/frame-{n}-{}.{ext}",
-            bytes.len()
-        ))
-    })
+    Arc::new(
+        move |session_id: &str, mime: &str, bytes: &[u8], epoch: &str| {
+            assert!(!epoch.is_empty());
+            let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let ext = if mime == "image/jpeg" { "jpg" } else { "png" };
+            Ok(format!(
+                "mem://opensky/{session_id}/frame-{n}-{}.{ext}",
+                bytes.len()
+            ))
+        },
+    )
 }
 
 pub async fn setup_opensky(initial_config: Option<Value>, extra_grants: &[&str]) -> Harness {

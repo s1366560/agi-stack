@@ -140,7 +140,7 @@ fn consent_title_for_cost(cost: RiskCost) -> &'static str {
     }
 }
 
-fn is_mutating_action(action: &str) -> bool {
+pub(crate) fn is_mutating_action(action: &str) -> bool {
     matches!(
         action,
         "click"
@@ -161,7 +161,7 @@ fn is_keyboard_action(action: &str) -> bool {
     matches!(action, "type" | "press" | "key_down" | "key_up")
 }
 
-fn is_pointer_action(action: &str) -> bool {
+pub(crate) fn is_pointer_action(action: &str) -> bool {
     matches!(
         action,
         "click" | "double_click" | "right_click" | "middle_click" | "click_control" | "drag"
@@ -227,6 +227,9 @@ pub async fn execute_batch(
         )));
     }
 
+    let (includes_images, epoch) = state
+        .check_batch_permissions(principal, &validated.actions)
+        .await?;
     let start_cancel_epoch = state.cancel_epoch();
     let displays = query_displays(host, principal).await.unwrap_or_default();
     let effective_display_id = req
@@ -265,6 +268,9 @@ pub async fn execute_batch(
             ));
         }
 
+        if includes_images && state.sharing.epoch() != epoch {
+            return Err(GuardError::Aborted("SCREEN_SHARING_STOPPED".into()));
+        }
         let fg = match query_foreground_identity(host, principal).await {
             Ok(id) => Some(id),
             Err(_) if !enforce_window_only && batch_is_strictly_read_only => None,
@@ -476,6 +482,7 @@ pub async fn execute_batch(
             step,
             &DispatchTarget {
                 session_id: &req.session_id,
+                sharing_epoch: epoch.as_deref(),
                 turn_key: &req.turn_key,
                 display: &display,
                 effective_display_id: effective_display_id.as_deref(),
@@ -518,6 +525,9 @@ pub async fn execute_batch(
 
     escape_guard.release().await;
 
+    if includes_images && state.sharing.epoch() != epoch {
+        media.clear();
+    }
     Ok(BatchExecutionOutcome {
         steps: step_outputs,
         sanitized_actions,
@@ -747,7 +757,7 @@ pub async fn execute_desktop_tool(
     // Share the 3-crop zoom budget across all `desktop` tool calls in the same turn/session.
     // Cleared at new turn start (`agent_turn.rs`), `emergency_stop`, and `agent.session.deleted`.
     let turn_key = OpenskyState::session_zoom_key(&env.tenant_id, session_id);
-    let outcome = execute_batch(
+    let execution = execute_batch(
         state,
         &env.to_principal(),
         BatchExecutionRequest {
@@ -759,8 +769,14 @@ pub async fn execute_desktop_tool(
             window_only,
         },
     )
-    .await
-    .map_err(|err| err.into_runtime_error(env))?;
+    .await;
+    let outcome = match execution {
+        Ok(value) => value,
+        Err(GuardError::Invalid(msg)) if msg.starts_with("DESKTOP_PERMISSION_REQUIRED:") => {
+            return crate::permission_wait::pause(state, env, session_id, &msg).await;
+        }
+        Err(err) => return Err(err.into_runtime_error(env)),
+    };
 
     let mut payload = json!({
         "ok": true,

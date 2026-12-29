@@ -250,7 +250,7 @@ impl LiveVoiceController {
         let enforce_window_only = req.window_only.unwrap_or(false)
             || state.window_only_enabled()
             || locked_window_id.is_some();
-        if enforce_window_only && locked_window_id.is_none() {
+        if enforce_window_only && locked_window_id.is_none() && !state.sharing.stopped() {
             return Err((
                 400,
                 "window_lock_violation: window_only mode is active but no window is locked".into(),
@@ -301,6 +301,19 @@ impl LiveVoiceController {
                 .await;
         }
 
+        let permissions = state
+            .refresh_permissions(principal)
+            .await
+            .map_err(|e| (503, e))?;
+        let mic = &permissions["driver"]["permissions"]["microphone"];
+        if matches!(
+            mic.as_str(),
+            Some("restricted" | "denied" | "not-determined" | "unavailable")
+        ) || mic.as_bool() == Some(false)
+        {
+            return Err((409, "DESKTOP_PERMISSION_REQUIRED:microphone".into()));
+        }
+
         // Reuse the pre-spawn fence if provided, otherwise snapshot epochs & startup cancel
         // sequence BEFORE re-inspecting binding so concurrent stop/rebind/disposal is visible.
         let VoiceStartFence {
@@ -337,10 +350,12 @@ impl LiveVoiceController {
 
         let sample_rate_hz = sample_rate_for_provider(&provider);
         let locale = req.locale.clone().unwrap_or_else(|| state.locale());
-        let display_id = req
+        // The UI echoes the current selection. Follow subsequent user
+        // changes unless this request explicitly pinned another display.
+        let display_override = req
             .display_id
             .clone()
-            .or_else(|| state.selected_display_id());
+            .filter(|id| Some(id) != state.selected_display_id().as_ref());
         let effective_window_only = if enforce_window_only {
             Some(true)
         } else {
@@ -443,7 +458,7 @@ impl LiveVoiceController {
             broker,
             base_config: session_config,
             locale,
-            display_id,
+            display_override,
             window_only: effective_window_only,
             start_cancel_epoch,
             start_rebind_epoch,
@@ -477,7 +492,6 @@ impl LiveVoiceController {
                 done_rx,
             });
         }
-        let _ = start_gate_tx.send(());
 
         state.emit_sse_for_tenant(
             &principal.tenant_id,
@@ -491,6 +505,7 @@ impl LiveVoiceController {
         state.broadcast_status_for_tenant(&principal.tenant_id);
         crate::hud::publish_hud_state(state, principal).await;
 
+        let _ = start_gate_tx.send(());
         Ok(OpenskyVoiceStatusDto {
             active: true,
             state: "listening".into(),

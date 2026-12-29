@@ -177,7 +177,12 @@ pub fn extract_version_contracts_from_manifest(
             intersect_keys(variants.keys().cloned().collect());
         }
     }
-    if let Some(companion) = &manifest.ui.native_companion {
+    for companion in manifest
+        .ui
+        .native_companion
+        .iter()
+        .chain(manifest.runtime.desktop_helper.iter())
+    {
         if !companion.program_variants.is_empty() {
             intersect_keys(companion.program_variants.keys().cloned().collect());
         }

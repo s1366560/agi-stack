@@ -39,13 +39,13 @@ fn resolve_permission_status(
     driver_perms: Option<&Value>,
     key: &str,
 ) -> String {
-    normalize_permission_value(bridge_perms.and_then(|obj| obj.get(key)))
-        .or_else(|| normalize_permission_value(driver_perms.and_then(|obj| obj.get(key))))
+    normalize_permission_value(driver_perms.and_then(|obj| obj.get(key)))
+        .or_else(|| normalize_permission_value(bridge_perms.and_then(|obj| obj.get(key))))
         .unwrap_or_else(|| "unknown".into())
 }
 
 fn is_permission_granted(status: &str) -> bool {
-    status.eq_ignore_ascii_case("granted")
+    matches!(status, "granted" | "available")
 }
 
 /// Runs non-destructive desktop capability, display, and safety-policy diagnostics.
@@ -72,17 +72,21 @@ pub async fn run_diagnostics(
         };
     }
 
-    let raw_diag = host
-        .desktop_inspect_call(principal, DesktopInspectRequest::Diagnostics)
-        .await
-        .ok()
-        .filter(|r| r.ok)
-        .map(|r| r.data);
+    let raw_diag = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        host.desktop_inspect_call(principal, DesktopInspectRequest::Diagnostics),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .filter(|r| r.ok)
+    .map(|r| r.data);
     let bridge_perms = raw_diag
         .as_ref()
         .and_then(|d| d.get("bridge_permissions"))
         .filter(|v| v.is_object());
-    let driver_perms = raw_diag
+    let native = state.refresh_permissions(principal).await.ok();
+    let driver_perms = native
         .as_ref()
         .and_then(|d| d.get("driver"))
         .and_then(|d| d.get("permissions"))
@@ -132,7 +136,7 @@ pub async fn run_diagnostics(
                 detail: if bridge_connected {
                     "Desktop surface bridge connected".into()
                 } else {
-                    "Desktop surface bridge disconnected; OS permissions and physical consent UI unverified".into()
+                    "Desktop surface bridge disconnected. Physical consent UI unavailable.".into()
                 },
             });
 
@@ -151,7 +155,7 @@ pub async fn run_diagnostics(
             });
 
             let ax_status = resolve_permission_status(bridge_perms, driver_perms, "accessibility");
-            let ax_ready = ax_ok && bridge_connected && is_permission_granted(&ax_status);
+            let ax_ready = ax_ok && is_permission_granted(&ax_status);
             items.push(OpenskyDiagnosticItemDto {
                 name: "accessibility".into(),
                 ok: ax_ready,
@@ -170,9 +174,7 @@ pub async fn run_diagnostics(
             });
 
             let screen_status = resolve_permission_status(bridge_perms, driver_perms, "screen");
-            let screen_ready = (cap_ok || bridge_connected)
-                && bridge_connected
-                && is_permission_granted(&screen_status);
+            let screen_ready = cap_ok && is_permission_granted(&screen_status);
             items.push(OpenskyDiagnosticItemDto {
                 name: "screen_capture".into(),
                 ok: screen_ready,

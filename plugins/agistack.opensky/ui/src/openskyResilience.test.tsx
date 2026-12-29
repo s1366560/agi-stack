@@ -39,6 +39,7 @@ function baseStatus(overrides: Partial<OpenskyStatusDto> = {}): OpenskyStatusDto
     locked_window_title: null,
     selected_display_id: 'display-1',
     voice_active: false,
+    sharing: 'ready',
     recording_active: false,
     active_workflow_id: null,
     learning_workflow_name: null,
@@ -147,6 +148,7 @@ describe('agistack.opensky resilience and RBAC', () => {
       resolvePermissionStatus(
         {
           platform: 'macos',
+          permission_owner: 'agistack-host',
           surface_bridge_connected: false,
           permissions: { accessibility: 'unknown', screen: 'unknown', microphone: 'unknown' },
           bridge_permissions: null,
@@ -704,10 +706,10 @@ describe('agistack.opensky resilience and RBAC', () => {
     render(<OpenskyWorkbench sdk={sdk} host={makeHost()} />);
 
     const bridgeNotice = await screen.findByTestId('opensky-bridge-disconnected-notice');
-    expect(bridgeNotice.textContent).toMatch(/surface bridge disconnected/i);
+    expect(bridgeNotice.textContent).toMatch(/floating bar is disconnected/i);
     expect(
       (screen.getByTestId('opensky-perm-request-screen') as HTMLButtonElement).disabled,
-    ).toBe(true);
+    ).toBe(false);
 
     // Triggering a sandboxed 403 command denial renders an explicit HTTP 403 / permission-denied prompt,
     // never bare opaque "Plugin request failed".
@@ -716,6 +718,56 @@ describe('agistack.opensky resilience and RBAC', () => {
     expect(errBox.textContent).toMatch(/403|permission denied/i);
     expect(errBox.textContent).toContain('FORBIDDEN');
     expect(errBox.textContent).not.toBe('Plugin request failed');
+  });
+
+  it('keeps the native grant authoritative, rechecks on focus and never resumes a task on its own', async () => {
+    let microphone = 'not-determined';
+    let status = baseStatus({ sharing: 'permission-required', pending_workflow: {
+      workflow_id: 'example', run_id: 'run-1', step_index: 1, total_steps: 2,
+      permission: 'screen_recording', outcome_unknown: false,
+    } });
+    const fetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === '/status') return status;
+      if (path === '/workflows' || path === '/recordings' || path === '/displays') return [];
+      if (path === '/window-lock') return { window_locked: false };
+      if (path === '/diagnostics') return { items: [] };
+      if (path === '/permissions') return {
+        platform: 'macos', permission_owner: 'agistack-host',
+        permissions: { microphone, screen: status.sharing === 'permission-required' ? 'denied' : 'granted' },
+        bridge_permissions: { screen: 'granted' },
+      };
+      if (path === '/sharing') {
+        const enabled = JSON.parse(String(init?.body)).enabled;
+        status = { ...status, sharing: enabled ? 'sharing' : 'stopped' };
+        return status;
+      }
+      throw new Error(path);
+    });
+    render(<OpenskyWorkbench sdk={makeSdk({ fetch })} host={makeHost()} />);
+    await waitFor(() => expect(screen.getByTestId('opensky-perm-status-screen').textContent).toBe('denied'));
+    expect((screen.getByText('Continue') as HTMLButtonElement).disabled).toBe(true);
+    status = { ...status, sharing: 'sharing' };
+    fireEvent.focus(window);
+    await waitFor(() => expect(screen.getByTestId('opensky-perm-status-screen').textContent).toBe('granted'));
+    expect(screen.getByTestId('opensky-workflow-wait')).toBeTruthy();
+    expect((screen.getByText('Continue') as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(screen.getByTestId('opensky-sharing-toggle'));
+    await waitFor(() => expect(screen.getByTestId('opensky-sharing').dataset.state).toBe('stopped'));
+    expect(fetch.mock.calls.some(([path]) => path.endsWith('/run') || path === '/stop')).toBe(false);
+
+    // AVFoundation can complete asynchronously without returning window focus.
+    vi.useFakeTimers();
+    await act(async () => { fireEvent.click(screen.getByTestId('opensky-perm-request-microphone')); });
+    microphone = 'granted';
+    await act(async () => { await vi.advanceTimersByTimeAsync(1200); });
+    expect(screen.getByTestId('opensky-perm-status-microphone').textContent).toBe('granted');
+    await act(async () => { await vi.advanceTimersByTimeAsync(12000); });
+    const reads = () => fetch.mock.calls.filter(([path]) => path === '/permissions').length;
+    const finished = reads();
+    await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
+    expect(reads()).toBe(finished);
+    expect(fetch.mock.calls.filter(([path, init]) =>
+      path === '/permissions' && init?.method === 'POST')).toHaveLength(1);
   });
 
   it('formats recording_encoder_unavailable with localized guidance', () => {

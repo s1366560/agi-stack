@@ -155,7 +155,25 @@ pub(crate) async fn start_managed_recording(
     let secs = requested_seconds.clamp(1, max_s);
     let rec_id = format!("rec-{}", uuid::Uuid::new_v4().simple());
     let resolved_display = display_id.or_else(|| state.selected_display_id());
-    let resolved_window = window_id.or_else(|| state.locked_window_id());
+    let locked = state.locked_window_id();
+    if (state.window_only_enabled() && locked.is_none())
+        || matches!((&window_id, &locked), (Some(requested), Some(bound)) if requested != bound)
+    {
+        return Err((
+            409,
+            "window_lock_violation: select the locked window to record".into(),
+        ));
+    }
+    let resolved_window = window_id.or(locked);
+    // Local recording is a separate explicit action. It never changes the
+    // model-sharing preference and cannot implicitly prompt for OS access.
+    if state
+        .missing_permission(principal, false, true)
+        .await
+        .is_some()
+    {
+        return Err((409, "DESKTOP_PERMISSION_REQUIRED:screen_recording".into()));
+    }
 
     let resp = state
         .host()
