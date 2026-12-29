@@ -74,6 +74,7 @@ export const SIGNED_SUITE_FILES = Object.freeze({
     'tests/e2e/plugin_bot_upgrade.mjs',
     'tests/e2e/plugin_bot_autonomy.mjs',
     'tests/e2e/plugin_bot_agent_upgrade.mjs',
+    'tests/e2e/plugin_bot_dual_loop.mjs',
     'tests/e2e/plugin_bot_acp_upgrade.mjs',
     'tests/e2e/plugin_subagents.mjs',
     'tests/e2e/plugin_tasks.mjs',
