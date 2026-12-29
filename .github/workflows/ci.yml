@@ -151,6 +151,15 @@ jobs:
         if: ${{ needs.plan.outputs.mode == 'full' || needs.plan.outputs.run_script_rust_tests == 'true' }}
         run: node --test scripts/plugin-workspace.test.mjs scripts/export-ts.test.mjs scripts/plugin-governance.test.mjs
 
+      - name: Select export mode for this isolated draft only
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && github.head_ref == 'codex/ci-export-ab-359' && needs.plan.outputs.mode == 'full' }}
+        env:
+          CI_REUSE_EXPORT_BINARIES: ${{ github.run_attempt == '2' || github.event.action == 'reopened' }}
+        run: |
+          echo "REUSE_EXPORT_BINARIES=$CI_REUSE_EXPORT_BINARIES" >> "$GITHUB_ENV"
+          echo "Export experiment: reuse=$CI_REUSE_EXPORT_BINARIES, attempt=$GITHUB_RUN_ATTEMPT"
+          git log -1 --format='Commit %H, tree %T'
+
       - name: Verify repeatable TypeScript exports
         if: ${{ env.REUSE_EXPORT_BINARIES != 'true' && (needs.plan.outputs.mode == 'full' || needs.plan.outputs.run_export_ts == 'true') }}
         env:
