@@ -3,7 +3,7 @@ import { ChatWorkbench as Chat } from '@agistack/agent-runtime-ui';
 import { WorkspaceTreeSidebar as Sidebar } from '@agistack/dev-workspace-ui/sidebar';
 import { useSessionNavigation } from '@agistack/agent-runtime-ui/navigation';
 import { LlmProvider } from '@agistack/llm-router-ui/provider';
-import { SkillsPanel, SkillsSettingsView } from '@agistack/skills-rules-ui';
+import { SkillsSettingsView } from '@agistack/skills-rules-ui';
 import { SkillsProvider } from '@agistack/skills-rules-ui/provider';
 import { WorkflowProvider } from '@agistack/workflows-ui/provider';
 import { WorkflowPanel } from '@agistack/workflows-ui';
@@ -30,39 +30,33 @@ function McpGuestPanel(props: ComponentProps<typeof Panel>) {
   return <Panel {...props} resources={false} />;
 }
 
-export function McpSettingsPanel() {
-  const [settings, setSettings] = useState(false);
+export function SkillsView() {
   const [skillsSdk] = useState(() => testSdk('skills-rules'));
+  return (
+    <SkillsProvider sdk={skillsSdk} hostRuntime={host}>
+      <WorkspaceProvider sdk={testSdk('dev-workspace')} hostRuntime={host}>
+        <SkillsSettingsView sdk={skillsSdk} />
+      </WorkspaceProvider>
+    </SkillsProvider>
+  );
+}
+
+export function McpSettingsPanel() {
   const [mcpSdk] = useState(() => testSdk('mcp'));
-  const registry = useMemo(() => {
-    const reg = new SlotRegistry();
-    reg.register<{ rescan?: () => Promise<void>; countWorkflows: () => Promise<number> }>(
-      'workspace.resources',
-      {
-        id: 'agistack.skills-rules:skills',
-        pluginId: 'agistack.skills-rules',
-        render: () => (
-          <SkillsPanel open={() => setSettings(true)} />
-        ),
-      },
-    );
-    return reg;
-  }, []);
-  return <SlotRegistryProvider registry={registry}>
-    <LlmProvider sdk={testSdk('llm-router')} hostRuntime={host}>
-      <SkillsProvider sdk={skillsSdk} hostRuntime={host}>
-        <WorkflowProvider sdk={testSdk('workflows')} hostRuntime={host}>
-          <WorkspaceProvider sdk={testSdk('dev-workspace')} hostRuntime={host}>
-            {settings && <SkillsSettingsView sdk={skillsSdk}
-              section={{plugin_id:'agistack.skills-rules',plugin_name:'Skills',description:'',scope:'tenant',
-                category:'skills',schema:null,ui_schema:{},secret_fields:[],value:{},settings_view:null,settings_asset_url:null}}
-              onSave={async()=>{}} onRefreshAssembly={async()=>{}}/>}
-            <McpView Panel={McpGuestPanel} sdk={mcpSdk} />
-          </WorkspaceProvider>
-        </WorkflowProvider>
-      </SkillsProvider>
-    </LlmProvider>
-  </SlotRegistryProvider>;
+  const registry = useMemo(() => new SlotRegistry(), []);
+  return (
+    <SlotRegistryProvider registry={registry}>
+      <LlmProvider sdk={testSdk('llm-router')} hostRuntime={host}>
+        <SkillsProvider sdk={testSdk('skills-rules')} hostRuntime={host}>
+          <WorkflowProvider sdk={testSdk('workflows')} hostRuntime={host}>
+            <WorkspaceProvider sdk={testSdk('dev-workspace')} hostRuntime={host}>
+              <McpView Panel={McpGuestPanel} sdk={mcpSdk} />
+            </WorkspaceProvider>
+          </WorkflowProvider>
+        </SkillsProvider>
+      </LlmProvider>
+    </SlotRegistryProvider>
+  );
 }
 
 export function SchedulesPanel() {

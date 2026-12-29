@@ -289,3 +289,65 @@ test('HostRecoveryController handles Retry, Safe Mode, Export Logs loop, failure
   assert.equal(dialogCount, 1);
   assert.equal(dedupCtrl.isActive, false);
 });
+
+test('HostRecoveryController silently auto-retries once on runtime crash and localizes dialog copy', async (t) => {
+  const dataDir = makeTempDir('agistack-autoretry-');
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+  let nowMs = Date.UTC(2026, 6, 1, 12, 0, 0);
+  const restarts = [];
+  const dialogs = [];
+  let shouldFailNext = false;
+
+  const ctrl = new recovery.HostRecoveryController({
+    dataDir,
+    autoRetryRuntimeOnce: true,
+    locale: () => 'zh-CN',
+    now: () => new Date(nowMs),
+    showMessageBox: async (opts) => {
+      dialogs.push(opts);
+      return { response: recovery.RECOVERY_BUTTON_INDEX.QUIT, checkboxChecked: false };
+    },
+    revealPath: () => {},
+    stopHost: async () => {},
+    restartHost: async (opts) => {
+      restarts.push(opts);
+      if (shouldFailNext) throw new Error('still crashing');
+    },
+    quitApp: () => {},
+  });
+
+  const runtimeCtx = {
+    phase: 'runtime',
+    safeMode: false,
+    errorMessage: 'unexpected exit',
+    exitCode: 137,
+    recentLogs: ['[stderr] secret stack line'],
+    appVersion: '0.4.1',
+  };
+
+  // First runtime crash silently recovers without showing a modal.
+  assert.equal(await ctrl.handleFailure(runtimeCtx), 'retry');
+  assert.equal(dialogs.length, 0);
+  assert.deepEqual(restarts, [{ disableExternalPlugins: false }]);
+
+  // Immediate second crash inside 60s cooldown surfaces localized modal without raw stderr dump.
+  nowMs += 5_000;
+  assert.equal(await ctrl.handleFailure(runtimeCtx), 'quit');
+  assert.equal(dialogs.length, 1);
+  assert.ok(dialogs[0].title.includes('意外停止'));
+  assert.equal(dialogs[0].buttons[0], '重试');
+  assert.ok(!dialogs[0].detail.includes('secret stack line'));
+
+  // After > 60s stable uptime, auto-retry budget resets.
+  nowMs += 65_000;
+  assert.equal(await ctrl.handleFailure(runtimeCtx), 'retry');
+  assert.equal(dialogs.length, 1);
+  assert.equal(restarts.length, 2);
+
+  // If silent auto-retry fails, falls through cleanly to modal.
+  nowMs += 65_000;
+  shouldFailNext = true;
+  assert.equal(await ctrl.handleFailure(runtimeCtx), 'quit');
+  assert.equal(dialogs.length, 2);
+});

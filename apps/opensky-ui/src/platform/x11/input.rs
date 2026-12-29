@@ -163,6 +163,13 @@ impl X11InputMapper {
         if ev.event == targets.panel {
             return match keysym {
                 0xff08 => Some(SurfaceEvent::ImeBackspace),
+                0xffff => Some(SurfaceEvent::ImeDeleteForward),
+                0xff51 => Some(SurfaceEvent::ImeCursorLeft),
+                0xff53 => Some(SurfaceEvent::ImeCursorRight),
+                0xff50 => Some(SurfaceEvent::ImeCursorHome),
+                0xff57 => Some(SurfaceEvent::ImeCursorEnd),
+                0xff52 => Some(SurfaceEvent::ImeHistoryPrev),
+                0xff54 => Some(SurfaceEvent::ImeHistoryNext),
                 0xff0d | 0xff8d => Some(SurfaceEvent::ImeSubmit {
                     reset_session: clean_mods.contains(KeyButMask::SHIFT),
                 }),

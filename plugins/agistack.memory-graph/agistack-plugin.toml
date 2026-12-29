@@ -19,6 +19,9 @@ projections = []
 host_api = "^0.2.0"
 platforms = ["*"]
 
+[compatibility.service_contracts]
+memory-graph = "^0.3.7"
+
 [runtime]
 kind = "wasm_module"
 parallel = true
@@ -111,6 +114,14 @@ path = "/memories"
 auth = "required"
 permission = "agistack.memory-graph:write"
 description = "Create a memory record"
+
+[[routes]]
+response_mode = "unary"
+method = "PUT"
+path = "/memories/{id}"
+auth = "required"
+permission = "agistack.memory-graph:write"
+description = "Update a memory record"
 
 [[routes]]
 response_mode = "unary"

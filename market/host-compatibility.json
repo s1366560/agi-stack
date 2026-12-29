@@ -160,6 +160,7 @@
           "0.3.5"
         ],
         "memory-graph": [
+          "0.3.7",
           "0.3.6"
         ],
         "opensky": [
@@ -315,6 +316,7 @@
     "agistack.cua": "0.3.9",
     "agistack.llm-router": "0.3.7",
     "agistack.mcp": "0.3.5",
+    "agistack.memory-graph": "0.3.6",
     "agistack.orchestration": "0.3.8",
     "agistack.plugin-tools": "0.2.7"
   },
@@ -351,6 +353,10 @@
     "agistack.mcp": {
       "en": "Newer release v0.4.0 requires AGI Stack Desktop/Host v0.4.0 supporting mcp contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.5.",
       "zh-CN": "新版本 v0.4.0 需要支持 mcp v1.0 契约的 AGI Stack Desktop/Host v0.4.0（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.5）。"
+    },
+    "agistack.memory-graph": {
+      "en": "Newer release v0.4.0 requires AGI Stack Desktop/Host v0.4.0 supporting memory-graph contract v0.3.7 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.6.",
+      "zh-CN": "新版本 v0.4.0 需要支持 memory-graph v0.3.7 契约的 AGI Stack Desktop/Host v0.4.0（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.6）。"
     },
     "agistack.orchestration": {
       "en": "Newer release v0.4.0 requires AGI Stack Desktop/Host v0.4.0 supporting orchestration contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.8.",

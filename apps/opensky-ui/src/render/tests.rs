@@ -42,6 +42,15 @@ fn render_pill_panel_overlay_approval_produce_nonempty_premultiplied_rgba() {
         initial_enabled: true,
     };
     let mut state = UiState::from_bootstrap(&bootstrap);
+    let idle_pill = pill::render_pill(&mut ctx, &state, strings, 1.5);
+    assert_rounded_pixmap(&idle_pill.pixmap, "idle pill");
+    assert!(idle_pill.hits.mic_button.is_some());
+    let idle_stop = idle_pill
+        .hits
+        .stop_button
+        .expect("idle pill keeps emergency stop reachable");
+    assert!(idle_pill.hits.expand_button.is_some());
+
     state.snapshot.mode = HudMode::Listening;
     state.snapshot.voice_active = true;
     state.rms.push_sample(0.75, false);
@@ -82,8 +91,20 @@ fn render_pill_panel_overlay_approval_produce_nonempty_premultiplied_rgba() {
         pill::PillHitTarget::OpenWorkbench
     );
     assert!(active_pill.hits.mic_button.is_some());
-    assert!(active_pill.hits.stop_button.is_some());
+    let active_stop = active_pill.hits.stop_button.expect("active stop button");
     assert!(active_pill.hits.expand_button.is_some());
+    let idle_px = idle_pill
+        .pixmap
+        .pixel(idle_stop.x as u32 + 4, idle_stop.y as u32 + 4)
+        .expect("idle stop pixel");
+    let active_px = active_pill
+        .pixmap
+        .pixel(active_stop.x as u32 + 4, active_stop.y as u32 + 4)
+        .expect("active stop pixel");
+    assert!(
+        active_px.red() > idle_px.red() + 80,
+        "active Stop button should escalate to high-contrast red vs neutral idle state"
+    );
 
     state.input.commit_text("导出报表 ");
     state.input.set_preedit("pdf");

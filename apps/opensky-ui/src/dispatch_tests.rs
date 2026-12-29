@@ -95,7 +95,7 @@ fn approval_settle_completes_final_enabled_repaint_then_idles() {
         .as_ref()
         .is_some_and(|a| a.settle_completed_rendered));
 
-    // t = 500 ms: post-settle frame already rendered -> stays idle without redundant repaints.
+    // t = 500 ms: post-settle frame already rendered and whole second unchanged (15s) -> stays idle.
     let t500 = start + Duration::from_millis(500);
     state.advance_timers(t500);
     assert!(!state.dirty.approval);
@@ -108,6 +108,22 @@ fn approval_settle_completes_final_enabled_repaint_then_idles() {
         t500,
     );
     assert_eq!(surface.approval_render_count, 3);
+
+    // t = 1100 ms: remaining countdown drops from 15s to 14s -> repaints once, then stays idle.
+    let t1100 = start + Duration::from_millis(1100);
+    state.advance_timers(t1100);
+    assert!(state.dirty.approval);
+    sync_dirty_surfaces(
+        &mut state,
+        &mut ctx,
+        &mut surface,
+        &mut tray,
+        &mut hits,
+        t1100,
+    );
+    assert_eq!(surface.approval_render_count, 4);
+    state.advance_timers(start + Duration::from_millis(1500));
+    assert!(!state.dirty.approval);
 }
 
 #[test]
@@ -209,6 +225,7 @@ fn overlay_honors_show_overlay_marks_and_expires_timed_primitives() {
 fn hidden_surfaces_ignore_clicks_and_explicit_power_buttons_never_invert() {
     let now = Instant::now();
     let mut state = UiState::from_bootstrap(&bootstrap_enabled(true));
+    state.snapshot.mode = HudMode::Acting;
     state.panel_expanded = true;
     state.snapshot.patch_revision = Some(7);
     let mut ctx = RenderContext::new();

@@ -277,18 +277,22 @@ impl Resources {
             })?;
         }
         #[cfg(feature = "memory-graph")]
-        kernel.register_guest_adapter(agistack_memory_graph_plugin::manifest(), move || {
-            let factory = agistack_memory_graph_plugin::MemoryGraphFactory::new(
-                self.memories,
-                self.graph,
-                self.vectors,
-                self.embedder,
-            );
-            Arc::new(match self.memory_resolver {
-                Some(resolver) => factory.with_memory_resolver(resolver),
-                None => factory,
-            })
-        })?;
+        kernel.register_guest_adapter_with_contracts(
+            agistack_memory_graph_plugin::manifest(),
+            memory_graph_service_contracts(),
+            move || {
+                let factory = agistack_memory_graph_plugin::MemoryGraphFactory::new(
+                    self.memories,
+                    self.graph,
+                    self.vectors,
+                    self.embedder,
+                );
+                Arc::new(match self.memory_resolver {
+                    Some(resolver) => factory.with_memory_resolver(resolver),
+                    None => factory,
+                })
+            },
+        )?;
         #[cfg(feature = "ptc-wasm")]
         kernel.register_guest_adapter(agistack_ptc_wasm_plugin::manifest(), move || {
             Arc::new(agistack_ptc_wasm_plugin::PtcWasmFactory::new(
@@ -636,6 +640,26 @@ mod cloud_sandbox_contract_tests {
             .preflight_guest_service_with_contracts(&current, &req_026)
             .is_err());
     }
+}
+
+/// Build the independent `memory-graph` service contract revisions supported by
+/// this Host binary from declaration metadata alone:
+/// - `0.3.7`: Additive `PUT /memories/{id}` route for inline memory editing.
+/// - `0.3.6`: Legacy compatibility revision so already-published
+///   `agistack.memory-graph@0.3.6` packages remain loadable for rollback continuity.
+#[cfg(feature = "memory-graph")]
+fn memory_graph_service_contracts() -> Vec<agistack_runtime::ServiceContractSpec> {
+    let current = agistack_memory_graph_plugin::manifest();
+    let mut legacy_036 = current.clone();
+    legacy_036.version = "0.3.6".into();
+    legacy_036
+        .routes
+        .retain(|r| !(r.method.eq_ignore_ascii_case("PUT") && r.path == "/memories/{id}"));
+    vec![
+        agistack_runtime::ServiceContractSpec::from_manifest("memory-graph", "0.3.7", current),
+        agistack_runtime::ServiceContractSpec::from_manifest("memory-graph", "0.3.6", legacy_036)
+            .with_legacy_versions(["0.3.6"]),
+    ]
 }
 
 /// Build the independent `llm-router` service contract revisions supported by

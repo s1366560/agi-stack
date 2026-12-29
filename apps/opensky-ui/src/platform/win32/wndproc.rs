@@ -296,6 +296,41 @@ pub unsafe extern "system" fn opensky_wndproc(
             });
             DefWindowProcW(hwnd, msg, wp, lp)
         }
+        0x0100 => {
+            // WM_KEYDOWN for non-character navigation & command history keys.
+            let handled = WNDPROC_STATE.with(|cell| {
+                let Ok(guard) = cell.try_borrow() else {
+                    return false;
+                };
+                let Some(state) = guard.as_ref() else {
+                    return false;
+                };
+                if hwnd != state.panel {
+                    return false;
+                }
+                let ev = match wp as u32 {
+                    0x25 => Some(SurfaceEvent::ImeCursorLeft),
+                    0x27 => Some(SurfaceEvent::ImeCursorRight),
+                    0x24 => Some(SurfaceEvent::ImeCursorHome),
+                    0x23 => Some(SurfaceEvent::ImeCursorEnd),
+                    0x2e => Some(SurfaceEvent::ImeDeleteForward),
+                    0x26 => Some(SurfaceEvent::ImeHistoryPrev),
+                    0x28 => Some(SurfaceEvent::ImeHistoryNext),
+                    _ => None,
+                };
+                if let Some(ev) = ev {
+                    state.emit(ev);
+                    true
+                } else {
+                    false
+                }
+            });
+            if handled {
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+        }
         WM_CHAR => {
             WNDPROC_STATE.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {

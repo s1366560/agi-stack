@@ -2,7 +2,7 @@ import { render } from '@/integration/render';
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { McpSettingsPanel } from '@/integration/views';
+import { McpSettingsPanel, SkillsView } from '@/integration/views';
 
 function jsonRes(body: unknown, status = 200): Response {
   return {
@@ -112,13 +112,16 @@ describe('McpSettingsPanel', () => {
       return jsonRes({}, 404);
     }) as unknown as typeof fetch;
 
-    const { container } = render(<McpSettingsPanel />);
+    const { container } = render(
+      <>
+        <McpSettingsPanel />
+        <SkillsView />
+      </>,
+    );
 
     await waitFor(() => expect(screen.getByText('docs')).toBeInTheDocument());
     expect(screen.getByText(/http · 3 tools/i)).toBeInTheDocument();
 
-    expect(screen.queryByLabelText('Enable skill rust-audit')).toBeNull();
-    fireEvent.click(await screen.findByRole('button', { name:'View skills and project rules' }));
     // Verify canonical pill toggle markup (.toggle-switch-labeled + .toggle-track + .toggle-thumb)
     await screen.findByLabelText('Enable skill rust-audit');
     const toggleLabels = container.querySelectorAll('label.toggle-switch.toggle-switch-labeled');

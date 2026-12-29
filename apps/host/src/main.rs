@@ -54,7 +54,7 @@ use agistack_tools_builtin::BuiltinToolsHost;
 #[cfg(test)]
 use agistack_vault_auth::TenantRole;
 use agistack_vault_auth::TenantUserStore;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::adapters::{
     load_legacy_settings_map, resolve_shared_vault_cipher, HostSandboxConfig,
@@ -734,16 +734,15 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 None => None,
             };
 
-            // Structured handshake line consumed by apps/desktop Electron shell.
+            // Structured JSON handshake for apps/desktop and pipes; friendly URL on interactive TTY.
             println!(
                 "{}",
-                json!({
-                    "ready": true,
-                    "profile": cli.profile.as_str(),
-                    "port": actual_addr.port(),
-                    "url": format!("http://{}", actual_addr),
-                    "safe_mode": cli.disable_external_plugins,
-                })
+                cli::format_ready_banner(
+                    cli.profile,
+                    actual_addr,
+                    cli.disable_external_plugins,
+                    std::io::IsTerminal::is_terminal(&std::io::stdout()),
+                )
             );
 
             let drain_cfg = cloud_bootstrap::resolve_shutdown_drain_config(

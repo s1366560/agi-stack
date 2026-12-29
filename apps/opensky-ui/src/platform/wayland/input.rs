@@ -175,6 +175,27 @@ impl WaylandInputState {
             14 if self.panel_editing && !self.preedit_active => {
                 emit(SurfaceEvent::ImeBackspace);
             }
+            111 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeDeleteForward);
+            }
+            105 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeCursorLeft);
+            }
+            106 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeCursorRight);
+            }
+            102 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeCursorHome);
+            }
+            107 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeCursorEnd);
+            }
+            103 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeHistoryPrev);
+            }
+            108 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeHistoryNext);
+            }
             28 | 96 => {
                 if card_focused && self.ctrl_down && self.shift_down {
                     emit(SurfaceEvent::ApprovalHotkeyApprove);
