@@ -256,11 +256,13 @@ async fn install_plugin(
             .plugin_manager
             .enqueue_install_cluster(
                 req.into(),
-                expected_sha256,
-                migration,
-                ui,
-                allow_notifications,
-                idem,
+                agistack_plugins::ClusterInstallOptions {
+                    expected_sha256,
+                    session_document_migration: migration,
+                    ui_module_migration: ui,
+                    allow_notifications,
+                    idempotency_key: idem,
+                },
             )
             .await
             .map_err(bad_request)?;

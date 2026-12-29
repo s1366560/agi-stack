@@ -15,33 +15,49 @@ use crate::manager::PluginManager;
 use crate::manifest::verify_package_entries;
 use crate::market::read_package_readme;
 
+pub(super) struct PendingNonParallelSwap {
+    plugin_id: String,
+    staging_dir: std::path::PathBuf,
+    target_dir: std::path::PathBuf,
+    staging_guard: TempDirCleanup,
+}
+
+pub(super) struct StagedDesiredPackage {
+    pub(super) state: InstalledPackageState,
+    pub(super) ledger_rec: InstalledVersionRecord,
+    pub(super) parallel_rel: Option<ParallelRelease>,
+    pub(super) pending_swap: Option<PendingNonParallelSwap>,
+}
+
 impl PluginManager {
     /// Fetch (seed-dir first, else untrusted S3), locally re-verify SHA-256, canonical `.agipkg`,
     /// `SIGNATURE.ed25519` against PG `plugin_trusted_publishers`, `dir_sha256`, and Cloud
-    /// `accept_risk = false`, then materialize on local `emptyDir`.
+    /// `accept_risk = false`. Parallel packages store into content-addressed `artifacts/`;
+    /// non-parallel packages stay staged until all snapshot packages verify and the profile lock
+    /// is held, then swap via [`Self::commit_non_parallel_swap`].
     pub(super) async fn ensure_verified_desired_package(
         &self,
         pkg: &ClusterDesiredPackageRecord,
         rt: &super::ClusterPluginRuntime,
-    ) -> Result<
-        (
-            InstalledPackageState,
-            InstalledVersionRecord,
-            Option<ParallelRelease>,
-        ),
-        String,
-    > {
+    ) -> Result<StagedDesiredPackage, String> {
         let trusted_path = self.profile_dir.join("trusted_publishers.json");
 
         // Fast path: already verified locally at identical dir_sha256 and still trusted.
-        if let Some(existing) = self.try_reuse_local_verified_package(pkg) {
-            return Ok(existing);
+        if let Some((state, ledger_rec, parallel_rel)) = self.try_reuse_local_verified_package(pkg)
+        {
+            return Ok(StagedDesiredPackage {
+                state,
+                ledger_rec,
+                parallel_rel,
+                pending_swap: None,
+            });
         }
 
         // Fetch raw archive bytes: check read-only --seed-plugins-dir by archive_sha256 first,
         // else fetch from S3 via PluginArtifactBlobStore::get_verified.
-        let bytes = if let Some(seed_bytes) =
-            self.try_read_seed_archive_by_sha256(&pkg.current_archive_sha256)
+        let bytes = if let Some(seed_bytes) = self
+            .try_read_seed_archive_by_sha256(&pkg.current_archive_sha256)
+            .await
         {
             seed_bytes
         } else {
@@ -141,41 +157,27 @@ impl PluginManager {
             .await?;
         let package_binding = Some(trust.binding(&staging_dir)?);
 
-        let final_dir = if manifest.runtime.parallel {
+        let (final_dir, client_assets, readme, pending_swap) = if manifest.runtime.parallel {
             self.store_artifact(&staging_dir, &pkg.current_dir_sha256)?;
-            self.artifact_dir(&pkg.current_dir_sha256)?
+            let dir = self.artifact_dir(&pkg.current_dir_sha256)?;
+            staging_guard.cleanup_now();
+            self.artifact_cache.invalidate_plugin(&pkg.plugin_id);
+            let assets = self.parallel_client_index(&dir, &manifest, &pkg.current_dir_sha256)?;
+            let readme = read_package_readme(&dir);
+            (dir, assets, readme, None)
         } else {
             let target_dir = self.installed_dir.join(&pkg.plugin_id);
-            let backup_dir = self
-                .profile_dir
-                .join("staging")
-                .join(format!("sync-old-{}", uuid::Uuid::new_v4().simple()));
-            let had_prev = target_dir.exists();
-            if had_prev {
-                std::fs::rename(&target_dir, &backup_dir)
-                    .map_err(|e| format!("stage previous installed dir: {e}"))?;
-            }
-            if let Err(err) = copy_dir_safe(&staging_dir, &target_dir) {
-                let _ = std::fs::remove_dir_all(&target_dir);
-                if had_prev {
-                    let _ = std::fs::rename(&backup_dir, &target_dir);
-                }
-                return Err(err);
-            }
-            if had_prev {
-                let _ = std::fs::remove_dir_all(&backup_dir);
-            }
-            target_dir
+            let assets = crate::ui::ClientAssetIndex::build(&staging_dir, &manifest)?;
+            let readme = read_package_readme(&staging_dir);
+            let swap = PendingNonParallelSwap {
+                plugin_id: pkg.plugin_id.clone(),
+                staging_dir,
+                target_dir: target_dir.clone(),
+                staging_guard,
+            };
+            (target_dir, assets, readme, Some(swap))
         };
-        staging_guard.cleanup_now();
-        self.artifact_cache.invalidate_plugin(&pkg.plugin_id);
 
-        let client_assets = if manifest.runtime.parallel {
-            self.parallel_client_index(&final_dir, &manifest, &pkg.current_dir_sha256)?
-        } else {
-            crate::ui::ClientAssetIndex::build(&final_dir, &manifest)?
-        };
-        let readme = read_package_readme(&final_dir);
         let state = InstalledPackageState {
             package_binding,
             client_assets,
@@ -230,7 +232,42 @@ impl PluginManager {
         } else {
             None
         };
-        Ok((state, ledger_rec, parallel_rel))
+        Ok(StagedDesiredPackage {
+            state,
+            ledger_rec,
+            parallel_rel,
+            pending_swap,
+        })
+    }
+
+    /// Commit a staged non-parallel package into `self.installed_dir/<plugin_id>` while the
+    /// profile lock is held and after every desired package in the snapshot has verified.
+    pub(super) fn commit_non_parallel_swap(
+        &self,
+        mut swap: PendingNonParallelSwap,
+    ) -> Result<(), String> {
+        let backup_dir = self
+            .profile_dir
+            .join("staging")
+            .join(format!("sync-old-{}", uuid::Uuid::new_v4().simple()));
+        let had_prev = swap.target_dir.exists();
+        if had_prev {
+            std::fs::rename(&swap.target_dir, &backup_dir)
+                .map_err(|e| format!("stage previous installed dir: {e}"))?;
+        }
+        if let Err(err) = copy_dir_safe(&swap.staging_dir, &swap.target_dir) {
+            let _ = std::fs::remove_dir_all(&swap.target_dir);
+            if had_prev {
+                let _ = std::fs::rename(&backup_dir, &swap.target_dir);
+            }
+            return Err(err);
+        }
+        if had_prev {
+            let _ = std::fs::remove_dir_all(&backup_dir);
+        }
+        swap.staging_guard.cleanup_now();
+        self.artifact_cache.invalidate_plugin(&swap.plugin_id);
+        Ok(())
     }
 
     fn try_reuse_local_verified_package(
@@ -283,9 +320,15 @@ impl PluginManager {
         Some((existing_pkg, existing_rec, parallel_rel))
     }
 
-    fn try_read_seed_archive_by_sha256(&self, expected_archive_sha256: &str) -> Option<Vec<u8>> {
+    async fn try_read_seed_archive_by_sha256(
+        &self,
+        expected_archive_sha256: &str,
+    ) -> Option<Vec<u8>> {
         let seed_dir = self.seed_plugins_dir.read().ok()?.clone()?;
-        find_seed_archive_by_sha256(&seed_dir, expected_archive_sha256)
+        let expected = expected_archive_sha256.to_string();
+        tokio::task::spawn_blocking(move || find_seed_archive_by_sha256(&seed_dir, &expected))
+            .await
+            .ok()?
     }
 }
 

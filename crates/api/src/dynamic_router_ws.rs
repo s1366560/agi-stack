@@ -5,17 +5,24 @@
 //! checks on every inbound frame and periodic recheck ticks.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agistack_runtime::{
     ws_channel_pair, ExecutionBinding, MatchedWsRoute, PluginBodyStream, PluginWsSession,
-    RouteAuthMode, WsFrame, WsSink, WsStream, DEFAULT_WS_CHANNEL_CAPACITY,
+    RouteAuthMode, ScopePath, ScopedWsPort, WsFrame, WsSink, WsStream, DEFAULT_WS_CHANNEL_CAPACITY,
 };
 use axum::body::Body;
 use axum::extract::ws::{CloseFrame, Message as AxumWsMessage, WebSocket};
+use axum::extract::{Path, Query, State, WebSocketUpgrade};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
 use futures::{SinkExt, StreamExt};
+use serde_json::json;
 
-use crate::state::{ApiState, ResolvedPrincipal, ShutdownSignal};
+use crate::dynamic_router::{check_route_permission, sanitize_query_params, stale_activation};
+use crate::state::{ApiState, ResolvedPrincipal, ShutdownSignal, WsAuthSessionOutcome};
 
 const PLUGIN_WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
 const PLUGIN_TASK_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -309,4 +316,349 @@ pub(crate) async fn bridge_axum_socket_to_scoped_ws(
         plugin_task.abort();
         let _ = plugin_task.await;
     }
+}
+
+/// Authenticate plugin WebSocket upgrades via one-time `?ticket=` or standard auth headers.
+///
+/// Fail-closed: an invalid, empty, expired, or replayed `?ticket=` ALWAYS yields `401`
+/// even on `RouteAuthMode::Public` or `RouteAuthMode::Optional` routes.
+fn authenticate_ws_for_mode(
+    state: &ApiState,
+    headers: &HeaderMap,
+    query: &BTreeMap<String, String>,
+    auth_mode: RouteAuthMode,
+    path: &str,
+) -> Result<ResolvedPrincipal, Response> {
+    let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
+    let ipc_hdr = headers
+        .get("x-agistack-ipc-secret")
+        .and_then(|v| v.to_str().ok());
+    let api_key_hdr = headers.get("x-api-key").and_then(|v| v.to_str().ok());
+    let q_ticket = query.get("ticket").map(String::as_str);
+
+    match state.resolve_ws_principal_with_session(auth_hdr, ipc_hdr, api_key_hdr, q_ticket, path) {
+        WsAuthSessionOutcome::Authenticated(resolved) => Ok(resolved),
+        WsAuthSessionOutcome::InvalidTicket => {
+            let (method, reason) =
+                state.classify_auth_failure(auth_hdr, ipc_hdr, api_key_hdr, q_ticket);
+            state.metrics.record_auth_failure(method, reason);
+            Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "missing or invalid credentials" })),
+            )
+                .into_response())
+        }
+        WsAuthSessionOutcome::Unauthenticated
+            if matches!(auth_mode, RouteAuthMode::Public | RouteAuthMode::Optional) =>
+        {
+            Ok(ResolvedPrincipal::without_session(
+                agistack_runtime::PrincipalContext::anonymous("default"),
+            ))
+        }
+        WsAuthSessionOutcome::Unauthenticated => {
+            let (method, reason) =
+                state.classify_auth_failure(auth_hdr, ipc_hdr, api_key_hdr, q_ticket);
+            state.metrics.record_auth_failure(method, reason);
+            Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "missing or invalid credentials" })),
+            )
+                .into_response())
+        }
+    }
+}
+
+async fn auth_and_govern_ws(
+    state: &ApiState,
+    headers: &HeaderMap,
+    query: &BTreeMap<String, String>,
+    auth_mode: RouteAuthMode,
+    path: &str,
+) -> Result<ResolvedPrincipal, Response> {
+    let mut resolved = authenticate_ws_for_mode(state, headers, query, auth_mode, path)?;
+    if let Some(resp) = crate::governance::enforce_principal_governance(
+        state,
+        &mut resolved.principal,
+        resolved.session_id.as_deref(),
+    )
+    .await
+    {
+        return Err(resp);
+    }
+    Ok(resolved)
+}
+
+pub async fn dispatch_plugin_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<ApiState>,
+    Path((plugin_id, rest)): Path<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    let relative = format!("/{}", rest.trim_start_matches('/'));
+    let full_path = format!("/api/v1/p/{plugin_id}/ws{relative}");
+
+    // 1. Primary path: wasm32-clean `ScopedWsPort` (`HostKernel::ws_routes`),
+    //    fallback: legacy Axum `HostWsRegistry` (retained strictly for existing API tests).
+    let mut matched_scoped_ws = state.kernel.ws_routes().match_ws(&plugin_id, &relative);
+    let mut matched_legacy_ws = if matched_scoped_ws.is_none() {
+        state.ws_registry.match_ws(&plugin_id, &relative)
+    } else {
+        None
+    };
+
+    // [C1] On route miss, authenticate & enforce governance BEFORE any cluster catch-up
+    // or PG `get_head()` call, and reuse the resulting principal (never double-consume `?ticket=`).
+    let mut pre_resolved: Option<ResolvedPrincipal> = None;
+    if matched_scoped_ws.is_none() && matched_legacy_ws.is_none() {
+        let resolved = match auth_and_govern_ws(
+            &state,
+            &headers,
+            &query,
+            RouteAuthMode::Required,
+            &full_path,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        };
+        if state.plugin_manager.is_cluster_mode() {
+            match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
+                agistack_plugins::CatchUpOutcome::Converged => {
+                    matched_scoped_ws = state.kernel.ws_routes().match_ws(&plugin_id, &relative);
+                    if matched_scoped_ws.is_none() {
+                        matched_legacy_ws = state.ws_registry.match_ws(&plugin_id, &relative);
+                    }
+                }
+                agistack_plugins::CatchUpOutcome::TimedOut
+                | agistack_plugins::CatchUpOutcome::Degraded => {
+                    return crate::plugin_sync_catchup::plugin_syncing_503_response();
+                }
+                agistack_plugins::CatchUpOutcome::AlreadyCurrent => {}
+            }
+        }
+        pre_resolved = Some(resolved);
+    }
+
+    if let Some(mut matched) = matched_scoped_ws {
+        let resolved = match pre_resolved {
+            Some(r) => r,
+            None => {
+                match auth_and_govern_ws(&state, &headers, &query, matched.info.auth, &full_path)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(resp) => return resp,
+                }
+            }
+        };
+        if let Err(resp) = check_route_permission(
+            &state,
+            &resolved.principal,
+            matched.info.permission.as_ref(),
+            false,
+        ) {
+            return resp;
+        }
+        let Ok(mut binding) = state
+            .kernel
+            .events()
+            .bind_execution(&ScopePath::Global, &resolved.principal)
+        else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        let mut unchanged = binding
+            .run(async {
+                state
+                    .kernel
+                    .ws_routes()
+                    .match_ws(&plugin_id, &relative)
+                    .is_some_and(|current| {
+                        current.info == matched.info
+                            && Arc::ptr_eq(&current.handler, &matched.handler)
+                    })
+            })
+            .await;
+        let mut stale = stale_activation(&state, &plugin_id, &resolved.principal, &headers, &query);
+        // [I6] Post-auth stale generation catch-up in cluster mode.
+        if stale && state.plugin_manager.is_cluster_mode() {
+            drop(binding);
+            match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
+                agistack_plugins::CatchUpOutcome::Converged => {
+                    let Ok(next_binding) = state
+                        .kernel
+                        .events()
+                        .bind_execution(&ScopePath::Global, &resolved.principal)
+                    else {
+                        return StatusCode::FORBIDDEN.into_response();
+                    };
+                    binding = next_binding;
+                    let refreshed = binding
+                        .run(async { state.kernel.ws_routes().match_ws(&plugin_id, &relative) })
+                        .await;
+                    if let Some(next_matched) = refreshed {
+                        if let Err(resp) = check_route_permission(
+                            &state,
+                            &resolved.principal,
+                            next_matched.info.permission.as_ref(),
+                            false,
+                        ) {
+                            return resp;
+                        }
+                        matched = next_matched;
+                        unchanged = true;
+                        stale = stale_activation(
+                            &state,
+                            &plugin_id,
+                            &resolved.principal,
+                            &headers,
+                            &query,
+                        );
+                    } else {
+                        unchanged = false;
+                    }
+                }
+                agistack_plugins::CatchUpOutcome::TimedOut
+                | agistack_plugins::CatchUpOutcome::Degraded => {
+                    return crate::plugin_sync_catchup::plugin_syncing_503_response();
+                }
+                agistack_plugins::CatchUpOutcome::AlreadyCurrent => {
+                    return StatusCode::CONFLICT.into_response();
+                }
+            }
+        }
+        if !unchanged || stale {
+            return StatusCode::CONFLICT.into_response();
+        }
+        let sanitized_query = sanitize_query_params(query);
+        let metrics = Arc::clone(&state.metrics);
+        return ws
+            .on_upgrade(move |socket| async move {
+                let _ws_guard = metrics.track_ws_connection();
+                bridge_axum_socket_to_scoped_ws(
+                    socket,
+                    ScopedWsBridgeParams {
+                        state,
+                        plugin_id,
+                        relative_path: relative,
+                        matched,
+                        query: sanitized_query,
+                        resolved,
+                        binding,
+                    },
+                )
+                .await;
+            })
+            .into_response();
+    }
+
+    let Some(mut matched) = matched_legacy_ws else {
+        if !state
+            .kernel
+            .context()
+            .plugin_registry()
+            .is_active(&plugin_id)
+        {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "plugin_disabled", "plugin_id": plugin_id })),
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("no WS route '/api/v1/p/{plugin_id}{relative}'") })),
+        )
+            .into_response();
+    };
+
+    let resolved = match pre_resolved {
+        Some(r) => r,
+        None => {
+            match auth_and_govern_ws(&state, &headers, &query, matched.auth, &full_path).await {
+                Ok(r) => r,
+                Err(resp) => return resp,
+            }
+        }
+    };
+    if let Err(resp) = check_route_permission(
+        &state,
+        &resolved.principal,
+        matched.permission.as_ref(),
+        false,
+    ) {
+        return resp;
+    }
+
+    let principal = resolved.principal;
+    let Ok(mut binding) = state
+        .kernel
+        .events()
+        .bind_execution(&ScopePath::Global, &principal)
+    else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let mut unchanged = state
+        .ws_registry
+        .match_ws(&plugin_id, &relative)
+        .is_some_and(|current| {
+            Arc::ptr_eq(&current.handler, &matched.handler)
+                && current.auth == matched.auth
+                && current.permission == matched.permission
+        });
+    let mut stale = stale_activation(&state, &plugin_id, &principal, &headers, &query);
+    if stale && state.plugin_manager.is_cluster_mode() {
+        drop(binding);
+        match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
+            agistack_plugins::CatchUpOutcome::Converged => {
+                let Ok(next_binding) = state
+                    .kernel
+                    .events()
+                    .bind_execution(&ScopePath::Global, &principal)
+                else {
+                    return StatusCode::FORBIDDEN.into_response();
+                };
+                binding = next_binding;
+                if let Some(next_matched) = state.ws_registry.match_ws(&plugin_id, &relative) {
+                    if let Err(resp) = check_route_permission(
+                        &state,
+                        &principal,
+                        next_matched.permission.as_ref(),
+                        false,
+                    ) {
+                        return resp;
+                    }
+                    matched = next_matched;
+                    unchanged = true;
+                    stale = stale_activation(&state, &plugin_id, &principal, &headers, &query);
+                } else {
+                    unchanged = false;
+                }
+            }
+            agistack_plugins::CatchUpOutcome::TimedOut
+            | agistack_plugins::CatchUpOutcome::Degraded => {
+                return crate::plugin_sync_catchup::plugin_syncing_503_response();
+            }
+            agistack_plugins::CatchUpOutcome::AlreadyCurrent => {
+                return StatusCode::CONFLICT.into_response();
+            }
+        }
+    }
+    if !unchanged || stale {
+        return StatusCode::CONFLICT.into_response();
+    }
+    let handler = matched.handler;
+    let params = matched.path_params;
+    let metrics = Arc::clone(&state.metrics);
+    let shutdown = state.shutdown.clone();
+    ws.on_upgrade(move |socket| async move {
+        let _ws_guard = metrics.track_ws_connection();
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {}
+            _ = binding.run(async move { handler(socket, params, principal).await }) => {}
+        }
+    })
+    .into_response()
 }

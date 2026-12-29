@@ -19,6 +19,10 @@ mod test_support_mocks;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_review_fixes;
+#[cfg(test)]
+mod tests_review_fixes_sync;
+#[cfg(test)]
 mod tests_runtime;
 
 use std::collections::BTreeMap;
@@ -40,6 +44,7 @@ use crate::manager::PluginManager;
 use crate::task_queue::{PluginTaskKind, PluginTaskSnapshot, PluginTaskStatus};
 
 pub use catchup::CatchUpOutcome;
+pub use control_plane_ops::{ClusterInstallOptions, ClusterUpdateOptions};
 
 /// Runtime coordinator attached to a [`PluginManager`] when running in Cloud multi-replica mode.
 pub struct ClusterPluginRuntime {

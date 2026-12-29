@@ -298,7 +298,7 @@ impl PluginManager {
                     self.check_secret_scope(manifest, field_path, live_raw.as_ref(), &next_config)?;
                 }
             }
-            if has_vault && !preserve {
+            if has_vault && !preserve && !self.is_cluster_mode() {
                 if let Some(legacy) = &slot.legacy {
                     vault_ops.push(SecretVaultOp::Delete(legacy.clone()));
                 }
@@ -437,11 +437,24 @@ impl PluginManager {
         let secret_fields = collect_secret_field_names(manifest);
         for field_path in secret_fields {
             let slot = ConfigSecret::new(self, manifest, &field_path);
-            match self
+            let primary = self
                 .kernel
                 .get_plugin_secret(CONFIG_SECRET_TENANT, &resource, &slot.key)
-                .await
-            {
+                .await;
+            let loaded = match primary {
+                Ok(Some(secret)) if !secret.is_empty() => Ok(Some(secret)),
+                Ok(_) if self.is_cluster_mode() && slot.is_unscoped() => {
+                    if let Some(legacy) = &slot.legacy {
+                        self.kernel
+                            .get_plugin_secret(CONFIG_SECRET_TENANT, &resource, legacy)
+                            .await
+                    } else {
+                        Ok(None)
+                    }
+                }
+                other => other,
+            };
+            match loaded {
                 Ok(Some(secret)) if !secret.is_empty() => {
                     if let Some(value) = slot.decode(secret, cfg) {
                         set_json_path(cfg, &field_path, Value::String(value));
@@ -459,7 +472,32 @@ impl PluginManager {
         }
     }
 
-    /// Purge persisted plugin config secrets from `ScopedSecretPort` on uninstall.
+    /// Purge ONLY this `(project_id, profile_name)`'s scoped config secrets for an explicit
+    /// Vault `resource` (leaving legacy unscoped slots untouched for sibling profiles/projects).
+    pub(crate) async fn purge_scoped_config_secrets_for_resource(
+        &self,
+        resource: &str,
+        manifest: &PluginManifestV2,
+    ) {
+        if self.kernel.secret_port().is_none() {
+            return;
+        }
+        for key in self.scoped_config_secret_keys(manifest) {
+            if self
+                .kernel
+                .delete_plugin_secret(CONFIG_SECRET_TENANT, resource, &key)
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    resource = %resource,
+                    "failed to purge profile-scoped plugin config secret from vault"
+                );
+            }
+        }
+    }
+
+    /// Purge persisted plugin config secrets (including legacy slots) from `ScopedSecretPort`.
     pub(crate) async fn purge_config_secrets(&self, plugin_id: &str, manifest: &PluginManifestV2) {
         if self.kernel.secret_port().is_none() {
             return;
@@ -501,15 +539,27 @@ async fn resolve_existing_secret(
     if manager.kernel.secret_port().is_none() {
         return Ok(None);
     }
-    let Some(record) = manager
+    let primary = manager
         .kernel
         .get_plugin_secret(CONFIG_SECRET_TENANT, resource, &slot.key)
         .await
-        .map_err(|_| "CONFIG_VAULT_ERROR")?
-    else {
+        .map_err(|_| "CONFIG_VAULT_ERROR")?;
+    let record = match primary {
+        Some(v) => Some(v),
+        None if manager.is_cluster_mode() && slot.is_unscoped() => match &slot.legacy {
+            Some(legacy) => manager
+                .kernel
+                .get_plugin_secret(CONFIG_SECRET_TENANT, resource, legacy)
+                .await
+                .map_err(|_| "CONFIG_VAULT_ERROR")?,
+            None => None,
+        },
+        None => None,
+    };
+    let Some(record) = record else {
         return Ok(None);
     };
-    if slot.legacy.is_none() {
+    if slot.is_unscoped() {
         return Ok(Some(record));
     }
     let original = manager.patch.read().map_err(|_| CONFLICT)?.config_for(

@@ -156,6 +156,7 @@ impl ScopedSecretPort for InMemKvAndSecrets {
 pub(super) struct MockBlobStore {
     objects: Mutex<BTreeMap<(String, i64), Vec<u8>>>,
     delay_ms: Mutex<u64>,
+    put_delay_ms: Mutex<u64>,
 }
 
 impl MockBlobStore {
@@ -168,6 +169,9 @@ impl MockBlobStore {
     pub(super) fn set_delay_ms(&self, ms: u64) {
         *self.delay_ms.lock().unwrap() = ms;
     }
+    pub(super) fn set_put_delay_ms(&self, ms: u64) {
+        *self.put_delay_ms.lock().unwrap() = ms;
+    }
 }
 
 #[async_trait]
@@ -178,6 +182,10 @@ impl PluginArtifactBlobStore for MockBlobStore {
         storage_generation: i64,
         bytes: Vec<u8>,
     ) -> Result<(), String> {
+        let delay = *self.put_delay_ms.lock().unwrap();
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
         self.objects
             .lock()
             .unwrap()

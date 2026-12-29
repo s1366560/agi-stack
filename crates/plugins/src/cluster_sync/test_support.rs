@@ -22,6 +22,8 @@ struct MockStateInner {
     other_profile_refs: BTreeMap<String, i64>,
     now_ms: i64,
     next_log_seq: i64,
+    force_renew_false: bool,
+    force_commit_error: Option<String>,
 }
 
 pub(super) struct MockStateStore {
@@ -57,6 +59,8 @@ impl MockStateStore {
                 other_profile_refs: BTreeMap::new(),
                 now_ms: 10_000,
                 next_log_seq: 1,
+                force_renew_false: false,
+                force_commit_error: None,
             }),
         })
     }
@@ -71,6 +75,95 @@ impl MockStateStore {
 
     pub(super) fn advance_clock_ms(&self, delta: i64) {
         self.inner.lock().unwrap().now_ms += delta;
+    }
+
+    pub(super) fn set_force_renew_false(&self, val: bool) {
+        self.inner.lock().unwrap().force_renew_false = val;
+    }
+
+    pub(super) fn set_force_commit_error(&self, err: Option<String>) {
+        self.inner.lock().unwrap().force_commit_error = err;
+    }
+
+    pub(super) fn set_row_enabled(
+        &self,
+        row_id: &str,
+        plugin_id: &str,
+        source: ClusterRowSource,
+        enabled: bool,
+    ) {
+        let mut g = self.inner.lock().unwrap();
+        let now = g.now_ms;
+        let entry = g
+            .rows
+            .entry(row_id.into())
+            .or_insert_with(|| ClusterDesiredRowRecord {
+                row_id: row_id.into(),
+                plugin_id: plugin_id.into(),
+                instance_key: None,
+                source,
+                enabled,
+                config_json: json!({}),
+                config_revision: 1,
+                granted_permissions_json: None,
+                updated_at_ms: now,
+            });
+        entry.enabled = enabled;
+        g.head.desired_revision += 1;
+    }
+
+    pub(super) fn remove_trusted_publisher(&self, key_id: &str) {
+        let mut g = self.inner.lock().unwrap();
+        g.publishers.remove(key_id);
+        g.head.trust_generation += 1;
+        g.head.desired_revision += 1;
+    }
+
+    pub(super) fn insert_unreachable_package(&self, plugin_id: &str) {
+        let mut g = self.inner.lock().unwrap();
+        let now = g.now_ms;
+        let project_id = g.head.project_id.clone();
+        let sha = "e".repeat(64);
+        g.artifacts.insert(
+            sha.clone(),
+            ClusterArtifactRecord {
+                project_id,
+                archive_sha256: sha.clone(),
+                storage_generation: 1,
+                gc_state: ClusterArtifactGcState::Active,
+                dir_sha256: "f".repeat(64),
+                plugin_id: plugin_id.into(),
+                version: "1.0.0".into(),
+                schema_version: "2".into(),
+                runtime_kind: "declarative".into(),
+                parallel: false,
+                signer_key_id: None,
+                package_trust_json: json!({}),
+                manifest_json: json!({}),
+                s3_object_key: format!("missing/{sha}.g1.agipkg"),
+                archive_bytes: 128,
+                created_at_ms: now,
+                gc_after_ms: None,
+            },
+        );
+        g.packages.insert(
+            plugin_id.into(),
+            ClusterDesiredPackageRecord {
+                plugin_id: plugin_id.into(),
+                installation_id: "inst-missing".into(),
+                parallel_revision: 1,
+                current_archive_sha256: sha,
+                current_dir_sha256: "f".repeat(64),
+                current_version: "1.0.0".into(),
+                previous_archive_sha256: None,
+                previous_dir_sha256: None,
+                previous_version: None,
+                source: "test".into(),
+                unavailable_optional_json: json!([]),
+                updated_at_ms: now,
+            },
+        );
+        g.head.desired_revision += 1;
     }
 
     pub(super) fn seed_trusted_publisher(&self, key_id: &str, public_key_ed25519: &str) {
@@ -113,6 +206,9 @@ impl PluginClusterStateStore for MockStateStore {
         m: &ClusterDesiredMutation,
     ) -> Result<ClusterCommitOutcome, String> {
         let mut g = self.inner.lock().unwrap();
+        if let Some(err) = g.force_commit_error.clone() {
+            return Err(err);
+        }
         if g.head.desired_revision != m.expected_desired_revision {
             return Ok(ClusterCommitOutcome::RevisionConflict {
                 current_revision: g.head.desired_revision,
@@ -332,6 +428,9 @@ impl PluginClusterStateStore for MockStateStore {
         lease_ttl_ms: i64,
     ) -> Result<bool, String> {
         let mut g = self.inner.lock().unwrap();
+        if g.force_renew_false {
+            return Ok(false);
+        }
         let now = g.now_ms;
         if let Some(t) = g.tasks.iter_mut().find(|t| {
             t.task_id == task_id
@@ -565,5 +664,19 @@ impl PluginClusterStateStore for MockStateStore {
             .other_profile_refs
             .get(plugin_id)
             .unwrap_or(&0))
+    }
+    async fn set_bootstrap_status(
+        &self,
+        status: ClusterBootstrapStatus,
+        meta_json: Value,
+    ) -> Result<Option<ClusterHeadRecord>, String> {
+        let mut g = self.inner.lock().unwrap();
+        if g.head.desired_revision != 0 {
+            return Ok(None);
+        }
+        g.head.bootstrap_status = status;
+        g.head.bootstrap_meta_json = meta_json;
+        g.head.updated_at_ms = g.now_ms;
+        Ok(Some(g.head.clone()))
     }
 }

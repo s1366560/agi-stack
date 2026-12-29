@@ -639,4 +639,30 @@ impl PgPluginRegistryStore {
             .map_err(|e| CoreError::Storage(format!("pg commit desired mutation: {e}")))?;
         Ok(CommitDesiredOutcome::Committed(committed))
     }
+
+    /// Update `bootstrap_status` and `bootstrap_meta_json` on `plugin_cluster_head` while
+    /// `desired_revision = 0` without advancing `desired_revision`, so failed bootstraps stay
+    /// at revision 0 and remain retryable without tripping `desired_revision > 0` checks.
+    pub async fn set_bootstrap_status(
+        &self,
+        status: super::PluginBootstrapStatus,
+        meta_json: &serde_json::Value,
+    ) -> CoreResult<Option<PluginClusterHeadRecord>> {
+        let row = sqlx::query(
+            "UPDATE plugin_cluster_head
+             SET bootstrap_status = $3,
+                 bootstrap_meta_json = $4,
+                 updated_at_ms = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT
+             WHERE project_id = $1 AND profile_name = $2 AND desired_revision = 0
+             RETURNING *",
+        )
+        .bind(&self.project_id)
+        .bind(&self.profile_name)
+        .bind(status.as_str())
+        .bind(meta_json)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(format!("pg set_bootstrap_status: {e}")))?;
+        row.as_ref().map(map_head_row).transpose()
+    }
 }

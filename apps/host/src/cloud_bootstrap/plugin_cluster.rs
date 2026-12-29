@@ -329,6 +329,18 @@ impl PluginClusterStateStore for PgPluginClusterStateAdapter {
             .await
             .map_err(|e| e.to_string())
     }
+
+    async fn set_bootstrap_status(
+        &self,
+        status: agistack_plugins::cluster_backend::ClusterBootstrapStatus,
+        meta_json: serde_json::Value,
+    ) -> Result<Option<ClusterHeadRecord>, String> {
+        self.store
+            .set_bootstrap_status(convert::to_pg_bootstrap(status), &meta_json)
+            .await
+            .map(|opt| opt.map(from_pg_head))
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// Bridges immutable S3 [`S3PluginArtifactStore`] into [`PluginArtifactBlobStore`].
@@ -476,7 +488,7 @@ pub fn resolve_cluster_sync_config_from(
         cfg.periodic_reconcile_interval = Duration::from_secs(secs.clamp(2, 300));
     }
     if let Some(ms) = catchup_timeout_ms.and_then(|s| s.trim().parse::<u64>().ok()) {
-        cfg.data_plane_catchup_timeout = Duration::from_millis(ms.clamp(200, 15_000));
+        cfg.data_plane_catchup_timeout = Duration::from_millis(ms.clamp(200, 3_000));
     }
     if let Some(secs) = heartbeat_secs.and_then(|s| s.trim().parse::<u64>().ok()) {
         cfg.heartbeat_interval = Duration::from_secs(secs.clamp(2, 120));

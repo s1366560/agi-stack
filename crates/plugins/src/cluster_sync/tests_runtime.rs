@@ -54,11 +54,7 @@ async fn tampered_s3_blob_is_rejected_and_marks_replica_degraded_and_catchup_coa
     pod_a
         .enqueue_install_cluster(
             install_req(pkg_v1.display().to_string()),
-            None,
-            None,
-            None,
-            None,
-            None,
+            crate::ClusterInstallOptions::default(),
         )
         .await
         .unwrap();
@@ -154,7 +150,7 @@ async fn declarative_only_mode_blocks_all_runtime_writes_and_crashed_worker_leas
         ERR_DECLARATIVE_ONLY
     );
     assert_eq!(
-        pod.enqueue_install_cluster(install_req("demo"), None, None, None, None, None)
+        pod.enqueue_install_cluster(install_req("demo"), crate::ClusterInstallOptions::default())
             .await
             .unwrap_err(),
         ERR_DECLARATIVE_ONLY

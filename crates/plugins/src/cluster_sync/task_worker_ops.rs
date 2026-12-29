@@ -150,19 +150,33 @@ impl PluginManager {
         rt: &super::ClusterPluginRuntime,
     ) -> Result<(i64, serde_json::Value, String), String> {
         let plugin_id = &task.plugin_id;
-        let manifest_opt = self.manifest_for(plugin_id);
+        let mut manifest_opt = self.manifest_for(plugin_id);
 
         for _attempt in 0..MAX_COMMIT_RETRIES {
             let snap = self.cluster_load_snapshot().await?;
-            if !snap.packages.iter().any(|p| p.plugin_id == *plugin_id) {
+            let Some(pkg) = snap.packages.iter().find(|p| p.plugin_id == *plugin_id) else {
                 return Err(format!("plugin '{plugin_id}' is not installed"));
-            }
+            };
             if snap
                 .rows
                 .iter()
                 .any(|r| r.plugin_id == *plugin_id && r.row_id != *plugin_id)
             {
                 return Err("plugin_manager/row_conflict".into());
+            }
+            if manifest_opt.is_none() {
+                if let Ok(Some(art)) = rt
+                    .backend
+                    .state
+                    .get_artifact(&pkg.current_archive_sha256)
+                    .await
+                {
+                    if let Ok(m) = serde_json::from_value::<agistack_runtime::PluginManifestV2>(
+                        art.manifest_json,
+                    ) {
+                        manifest_opt = Some(m);
+                    }
+                }
             }
             let mutation = ClusterDesiredMutation {
                 expected_desired_revision: snap.head.desired_revision,
@@ -173,18 +187,24 @@ impl PluginManager {
             };
             match rt.backend.state.commit_desired_mutation(&mutation).await? {
                 ClusterCommitOutcome::Committed(head) => {
-                    // Always purge profile-scoped config secrets for this profile.
+                    // Always purge ONLY this `(project_id, profile_name)`'s scoped config secrets
+                    // (leaving legacy unscoped keys and sibling profiles' scoped keys intact).
                     if let Some(manifest) = &manifest_opt {
-                        self.purge_config_secrets(plugin_id, manifest).await;
+                        self.purge_scoped_config_secrets_for_resource(plugin_id, manifest)
+                            .await;
                     }
-                    // Engineering Call #1: purge shared project KV & secrets ONLY when zero
-                    // other profiles in this project still reference `plugin_id`.
+                    // Engineering Call #1: purge legacy/unscoped config secrets AND shared DB-wide
+                    // plugin KV & secrets ONLY when zero other `(project_id, profile_name)` scopes
+                    // still reference `plugin_id`.
                     let other_refs = rt
                         .backend
                         .state
                         .count_other_profile_references(plugin_id)
                         .await?;
                     if other_refs == 0 {
+                        if let Some(manifest) = &manifest_opt {
+                            self.purge_config_secrets(plugin_id, manifest).await;
+                        }
                         if let Ok(storage) = self.kernel.storage_port() {
                             let _ = storage.purge_plugin(plugin_id).await;
                         }

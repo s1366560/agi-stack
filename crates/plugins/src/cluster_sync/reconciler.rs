@@ -66,7 +66,7 @@ impl PluginManager {
             .collect();
         self.sync_local_trusted_publishers(&snap)?;
         self.sync_local_compat_exemptions(&snap.compat_exemptions);
-        self.sync_local_market_indexes(&snap.market_indexes);
+        self.sync_local_market_indexes(&snap.market_indexes, snap.head.desired_revision);
 
         if cur_readiness.applied_trust_generation != snap.head.trust_generation {
             self.artifact_cache.bump_trust_store_generation();
@@ -74,22 +74,42 @@ impl PluginManager {
         self.enforce_security_first_revocations(&snap, &trusted_keys_set)
             .await;
 
-        // If first-boot bootstrap is still Pending/Running and no desired revision exists yet,
-        // stay in Bootstrapping (NOT ready) until bootstrap completes.
-        let waiting_bootstrap = snap.head.desired_revision == 0
-            && matches!(
-                snap.head.bootstrap_status,
-                ClusterBootstrapStatus::Pending | ClusterBootstrapStatus::Running
-            )
-            && !rt
-                .boot_default_plugins
-                .read()
-                .map(|v| v.is_empty())
-                .unwrap_or(true);
-        if waiting_bootstrap {
-            let readiness = rt.readiness_snapshot();
-            let _ = self.push_cluster_heartbeat_once().await;
-            return Ok(readiness);
+        // If first-boot bootstrap is Pending/Running/Failed and no desired revision exists yet,
+        // never falsely transition `boot_synced = true` with 0 plugins.
+        let wants_defaults = !rt
+            .boot_default_plugins
+            .read()
+            .map(|v| v.is_empty())
+            .unwrap_or(true);
+        if snap.head.desired_revision == 0 && wants_defaults {
+            match snap.head.bootstrap_status {
+                ClusterBootstrapStatus::Pending | ClusterBootstrapStatus::Running => {
+                    let readiness = rt.readiness_snapshot();
+                    let _ = self.push_cluster_heartbeat_once().await;
+                    return Ok(readiness);
+                }
+                ClusterBootstrapStatus::Failed => {
+                    let detail = snap
+                        .head
+                        .bootstrap_meta_json
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .map(sanitize_cluster_error)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "cluster default plugin bootstrap failed".to_string());
+                    rt.update_readiness(|r| {
+                        r.boot_synced = false;
+                        r.degraded = true;
+                        r.last_error = Some(detail.clone());
+                        if r.phase != ClusterSyncPhase::Draining {
+                            r.phase = ClusterSyncPhase::Degraded;
+                        }
+                    });
+                    let _ = self.push_cluster_heartbeat_once().await;
+                    return Err(detail);
+                }
+                ClusterBootstrapStatus::Completed => {}
+            }
         }
 
         // Step 2: Materialize & zero-trust locally re-verify every desired package from
@@ -176,8 +196,12 @@ impl PluginManager {
         }
     }
 
-    fn sync_local_market_indexes(&self, records: &[ClusterMarketIndexRecord]) {
-        if records.is_empty() {
+    fn sync_local_market_indexes(
+        &self,
+        records: &[ClusterMarketIndexRecord],
+        desired_revision: i64,
+    ) {
+        if records.is_empty() && desired_revision == 0 {
             return;
         }
         let converted: Vec<MarketIndexConfig> = records
@@ -201,7 +225,8 @@ impl PluginManager {
     }
 
     /// Prioritizes local deactivation, execution revocation, and UI lease revocation before any
-    /// network or S3 download so publisher revocation & plugin disable never stall on S3 outages.
+    /// network or S3 download so publisher revocation, removed multi-instance rows, and disabled
+    /// native/instance rows never stall on S3 outages.
     async fn enforce_security_first_revocations(
         &self,
         snap: &ClusterDesiredSnapshot,
@@ -209,13 +234,17 @@ impl PluginManager {
     ) {
         let desired_pkgs: BTreeSet<&str> =
             snap.packages.iter().map(|p| p.plugin_id.as_str()).collect();
-        let desired_rows: BTreeMap<&str, bool> = snap
-            .rows
-            .iter()
-            .map(|r| (r.row_id.as_str(), r.enabled))
-            .collect();
+        let desired_rows: BTreeMap<&str, &crate::cluster_backend::ClusterDesiredRowRecord> =
+            snap.rows.iter().map(|r| (r.row_id.as_str(), r)).collect();
+        let native_ids: BTreeSet<String> = self
+            .native_factories
+            .read()
+            .ok()
+            .map(|f| f.keys().cloned().collect())
+            .unwrap_or_default();
+        let external_disabled = self.external_plugins_disabled();
 
-        let mounted_disk_ids: Vec<(String, Option<String>)> = {
+        let mounted_pkg_signers: BTreeMap<String, Option<String>> = {
             let ledger = self.ledger.read().ok();
             self.packages
                 .read()
@@ -236,26 +265,66 @@ impl PluginManager {
         };
 
         let mut revoked_any = false;
-        for (pid, signer_opt) in mounted_disk_ids {
+        let active_fibers: Vec<String> = self
+            .kernel
+            .context()
+            .list_fibers()
+            .into_iter()
+            .filter(|f| f.state == FiberState::Active)
+            .map(|f| f.id)
+            .collect();
+
+        for fid in active_fibers {
+            let backing_pkg = self
+                .instance_package(&fid)
+                .or_else(|| desired_rows.get(fid.as_str()).map(|r| r.plugin_id.clone()))
+                .unwrap_or_else(|| fid.clone());
+            let is_native = native_ids.contains(&backing_pkg)
+                && !mounted_pkg_signers.contains_key(&backing_pkg);
+            let pkg_removed = !is_native && !desired_pkgs.contains(backing_pkg.as_str());
+            let pkg_untrusted = !is_native
+                && mounted_pkg_signers
+                    .get(&backing_pkg)
+                    .and_then(|s| s.as_deref())
+                    .is_none_or(|kid| !trusted_keys.contains(kid));
+            let pkg_safe_mode_blocked = !is_native && external_disabled;
+            let row_entry = desired_rows.get(fid.as_str());
+            let row_disabled = row_entry.is_some_and(|r| !r.enabled);
+            let multi_instance_removed = fid != backing_pkg && row_entry.is_none();
+
+            if pkg_removed
+                || pkg_untrusted
+                || pkg_safe_mode_blocked
+                || row_disabled
+                || multi_instance_removed
+            {
+                let _ = self.kernel.unload_plugin(&fid, false).await;
+                self.kernel.events().revoke_executions(&fid);
+                let _ = self.revoke_ui_leases(&fid);
+                if pkg_removed || pkg_untrusted || pkg_safe_mode_blocked || multi_instance_removed {
+                    self.kernel.permissions().revoke_plugin_grants(&fid);
+                }
+                revoked_any = true;
+            }
+        }
+
+        for (pid, signer_opt) in mounted_pkg_signers {
             let removed = !desired_pkgs.contains(pid.as_str());
-            let disabled = desired_rows.get(pid.as_str()).copied() == Some(false);
             let untrusted_signer = match signer_opt.as_deref() {
                 Some(kid) => !trusted_keys.contains(kid),
                 None => true,
             };
-            if removed || disabled || untrusted_signer {
+            if removed || untrusted_signer || external_disabled {
                 if self.runtime().plugin_registry().is_active(&pid) {
                     let _ = self.kernel.unload_plugin(&pid, false).await;
                 }
                 self.kernel.events().revoke_executions(&pid);
                 let _ = self.revoke_ui_leases(&pid);
-                if removed || untrusted_signer {
-                    self.kernel.permissions().revoke_plugin_grants(&pid);
-                    if let Ok(mut pkgs) = self.packages.write() {
-                        pkgs.remove(&pid);
-                    }
-                    self.artifact_cache.invalidate_plugin(&pid);
+                self.kernel.permissions().revoke_plugin_grants(&pid);
+                if let Ok(mut pkgs) = self.packages.write() {
+                    pkgs.remove(&pid);
                 }
+                self.artifact_cache.invalidate_plugin(&pid);
                 revoked_any = true;
             }
         }
@@ -273,6 +342,7 @@ impl PluginManager {
         let mut next_ledger = InstalledVersionsLedger::default();
         let mut next_archive_map: BTreeMap<String, String> = BTreeMap::new();
         let mut prev_dir_shas: BTreeMap<String, String> = BTreeMap::new();
+        let mut pending_swaps = Vec::new();
 
         if let Ok(ledger) = self.ledger.read() {
             for (pid, rec) in &ledger.packages {
@@ -280,22 +350,40 @@ impl PluginManager {
             }
         }
 
-        for pkg in &snap.packages {
-            let (pkg_state, ledger_rec, parallel_rel) =
-                self.ensure_verified_desired_package(pkg, rt).await?;
-            next_packages.insert(pkg.plugin_id.clone(), pkg_state);
-            next_ledger
-                .packages
-                .insert(pkg.plugin_id.clone(), ledger_rec);
-            if let Some(rel) = parallel_rel {
-                next_ledger.parallel.insert(pkg.plugin_id.clone(), rel);
+        let external_disabled = self.external_plugins_disabled();
+        if !external_disabled {
+            for pkg in &snap.packages {
+                let staged = self.ensure_verified_desired_package(pkg, rt).await?;
+                next_packages.insert(pkg.plugin_id.clone(), staged.state);
+                next_ledger
+                    .packages
+                    .insert(pkg.plugin_id.clone(), staged.ledger_rec);
+                if let Some(rel) = staged.parallel_rel {
+                    next_ledger.parallel.insert(pkg.plugin_id.clone(), rel);
+                }
+                if let Some(swap) = staged.pending_swap {
+                    pending_swaps.push(swap);
+                }
+                next_archive_map.insert(pkg.plugin_id.clone(), pkg.current_archive_sha256.clone());
             }
-            next_archive_map.insert(pkg.plugin_id.clone(), pkg.current_archive_sha256.clone());
+        }
+
+        // Build authoritative ProfilePatchFile projection from PG head + desired_rows.
+        let next_patch = build_patch_from_snapshot(snap);
+
+        // Acquire profile lock first, then commit deferred non-parallel directory swaps and
+        // atomically swap local patch + ledger + packages projection.
+        let serial = self.lock_profile().await?;
+        for swap in pending_swaps {
+            self.commit_non_parallel_swap(swap)?;
         }
 
         // Remove stale non-desired directories from installed_dir.
-        let desired_pkg_set: BTreeSet<&str> =
-            snap.packages.iter().map(|p| p.plugin_id.as_str()).collect();
+        let desired_pkg_set: BTreeSet<&str> = if external_disabled {
+            BTreeSet::new()
+        } else {
+            snap.packages.iter().map(|p| p.plugin_id.as_str()).collect()
+        };
         if let Ok(entries) = std::fs::read_dir(&self.installed_dir) {
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str() {
@@ -306,11 +394,6 @@ impl PluginManager {
             }
         }
 
-        // Build authoritative ProfilePatchFile projection from PG head + desired_rows.
-        let next_patch = build_patch_from_snapshot(snap);
-
-        // Acquire profile lock and atomically swap local patch + ledger + packages projection.
-        let serial = self.lock_profile().await?;
         let old_patch = self
             .patch
             .read()
@@ -327,7 +410,7 @@ impl PluginManager {
             .rows
             .iter()
             .map(|r| r.row_id.clone())
-            .chain(snap.packages.iter().map(|p| p.plugin_id.clone()))
+            .chain(desired_pkg_set.iter().map(|p| (*p).to_string()))
             .collect();
 
         // 1. Unload any active disk plugin or removed/disabled row.
@@ -347,7 +430,7 @@ impl PluginManager {
                 .is_some_and(|f| f.contains_key(&active_id));
             let row = snap.rows.iter().find(|r| r.row_id == active_id);
             let should_be_enabled = match row {
-                Some(r) => r.enabled,
+                Some(r) => r.enabled && (is_native || !external_disabled),
                 None if is_native => {
                     next_patch.is_enabled(&active_id, self.is_default_enabled(&active_id))
                 }
@@ -460,7 +543,7 @@ impl PluginManager {
     }
 }
 
-fn build_patch_from_snapshot(snap: &ClusterDesiredSnapshot) -> ProfilePatchFile {
+pub(super) fn build_patch_from_snapshot(snap: &ClusterDesiredSnapshot) -> ProfilePatchFile {
     let bundles: Vec<Value> = snap
         .head
         .bundles_json
@@ -553,7 +636,6 @@ pub(super) async fn run_replica_sync_loop(pm: Arc<PluginManager>) {
             jitter_tick,
         );
 
-    let mut connected_once = false;
     loop {
         if *shutdown_rx.borrow() {
             return;
@@ -565,14 +647,12 @@ pub(super) async fn run_replica_sync_loop(pm: Arc<PluginManager>) {
                     .config
                     .reconnect_base_delay
                     .max(Duration::from_millis(20));
-                if connected_once {
-                    // Unconditional full reconcile & network policy refresh after every reconnect.
-                    let _ = pm.reconcile_from_cluster_once().await;
-                    if let Some(cb) = &rt.backend.on_network_policy_hint {
-                        (cb)().await;
-                    }
+                // Unconditional full reconcile & network policy refresh after every connect
+                // (closes boot-window, initial-subscribe-error, and disconnect gaps).
+                let _ = pm.reconcile_from_cluster_once().await;
+                if let Some(cb) = &rt.backend.on_network_policy_hint {
+                    (cb)().await;
                 }
-                connected_once = true;
 
                 loop {
                     tokio::select! {

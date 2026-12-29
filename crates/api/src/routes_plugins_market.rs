@@ -77,11 +77,13 @@ pub(super) async fn update_plugin(
             .enqueue_update_cluster(
                 &id,
                 req.into(),
-                review,
-                migration,
-                ui,
-                allow_notifications,
-                idem,
+                agistack_plugins::ClusterUpdateOptions {
+                    review,
+                    session_document_migration: migration,
+                    ui_module_migration: ui,
+                    allow_notifications,
+                    idempotency_key: idem,
+                },
             )
             .await
             .map_err(bad_request)?;
@@ -129,6 +131,7 @@ pub(super) async fn preview_plugin_updates(
 pub(super) async fn apply_plugin_updates(
     State(state): State<ApiState>,
     ctx: AuditedPrincipal,
+    headers: HeaderMap,
     body: Option<Json<PluginBatchUpdateRequest>>,
 ) -> Result<Json<Vec<PluginTaskDto>>, (StatusCode, Json<Value>)> {
     let req = body.map(|Json(req)| req).unwrap_or_default();
@@ -136,6 +139,7 @@ pub(super) async fn apply_plugin_updates(
         "plugin_count": req.plugin_ids.as_ref().map(Vec::len),
         "reviewed_count": req.reviewed_updates.as_ref().map(Vec::len),
     });
+    let idem = extract_idempotency_key(&headers);
     let res = async {
         require_plugin_admin(&state, &ctx.principal, HOST_PERM_PLUGINS_MANAGE)?;
         let tasks = if let Some(reviews) = req.reviewed_updates {
@@ -149,12 +153,12 @@ pub(super) async fn apply_plugin_updates(
             }
             state
                 .plugin_manager
-                .enqueue_confirmed_updates(reviews)
+                .enqueue_confirmed_updates_cluster(reviews, idem)
                 .await
         } else {
             state
                 .plugin_manager
-                .enqueue_batch_update(req.plugin_ids)
+                .enqueue_batch_update_cluster(req.plugin_ids, idem)
                 .await
         }
         .map_err(bad_request)?;
@@ -374,10 +378,16 @@ pub(super) async fn retry_bootstrap(
     State(state): State<ApiState>,
     ctx: AuditedPrincipal,
 ) -> Result<Json<crate::contracts_plugins::BootstrapStateDto>, (StatusCode, Json<Value>)> {
-    let res = (|| {
+    let res = async {
         require_plugin_admin(&state, &ctx.principal, HOST_PERM_PLUGINS_MANAGE)?;
-        Ok(Json(state.plugin_manager.start_bootstrap_retry().into()))
-    })();
+        let st = state
+            .plugin_manager
+            .retry_bootstrap_cluster()
+            .await
+            .map_err(bad_request)?;
+        Ok(Json(st.into()))
+    }
+    .await;
     ctx.audit_plugin(
         &state,
         "plugin.bootstrap.retry",

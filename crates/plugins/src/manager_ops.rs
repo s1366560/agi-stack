@@ -656,6 +656,7 @@ impl PluginManager {
     }
 
     pub fn clear_logs(&self) -> Result<(), String> {
+        self.ensure_writes_allowed()?;
         self.logs.clear();
         Ok(())
     }

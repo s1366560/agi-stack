@@ -43,7 +43,10 @@ pub use cluster_backend::{
     SyncBrokerEvent, SyncHintStream, ERR_ACTIVE_TASK_CONFLICT, ERR_DECLARATIVE_ONLY,
     ERR_PLUGIN_SYNCING, ERR_REVISION_CONFLICT,
 };
-pub use cluster_sync::{CatchUpOutcome, ClusterPluginRuntime, ClusterWorkerHandles};
+pub use cluster_sync::{
+    CatchUpOutcome, ClusterInstallOptions, ClusterPluginRuntime, ClusterUpdateOptions,
+    ClusterWorkerHandles,
+};
 pub use market_index::{
     generate_market_index, generate_market_index_with_options, push_oci_package,
     verify_market_index, IndexGenOptions, VerifiedMarketIndex,

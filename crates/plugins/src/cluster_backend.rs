@@ -553,6 +553,11 @@ pub trait PluginClusterStateStore: Send + Sync {
         storage_generation: i64,
     ) -> Result<bool, String>;
     async fn count_other_profile_references(&self, plugin_id: &str) -> Result<i64, String>;
+    async fn set_bootstrap_status(
+        &self,
+        status: ClusterBootstrapStatus,
+        meta_json: Value,
+    ) -> Result<Option<ClusterHeadRecord>, String>;
 }
 
 /// Content-addressed immutable `.agipkg` blob transport (backed by S3 in Cloud mode).

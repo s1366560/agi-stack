@@ -54,22 +54,20 @@ async fn cluster_install_upgrade_rollback_revoked_publisher_and_engineering_call
     let t1 = pod_a
         .enqueue_install_cluster(
             install_req(pkg_v1.display().to_string()),
-            None,
-            None,
-            None,
-            None,
-            Some("idem-install-1".into()),
+            crate::ClusterInstallOptions {
+                idempotency_key: Some("idem-install-1".into()),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
     let t1_dup = pod_a
         .enqueue_install_cluster(
             install_req(pkg_v1.display().to_string()),
-            None,
-            None,
-            None,
-            None,
-            Some("idem-install-1".into()),
+            crate::ClusterInstallOptions {
+                idempotency_key: Some("idem-install-1".into()),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -77,11 +75,7 @@ async fn cluster_install_upgrade_rollback_revoked_publisher_and_engineering_call
     let conflict = pod_a
         .enqueue_install_cluster(
             install_req(pkg_v1.display().to_string()),
-            None,
-            None,
-            None,
-            None,
-            None,
+            crate::ClusterInstallOptions::default(),
         )
         .await;
     assert_eq!(conflict.unwrap_err(), ERR_ACTIVE_TASK_CONFLICT);
@@ -138,11 +132,7 @@ async fn cluster_install_upgrade_rollback_revoked_publisher_and_engineering_call
                 local_spec: Some(pkg_v2.display().to_string()),
                 ..Default::default()
             },
-            None,
-            None,
-            None,
-            None,
-            None,
+            crate::ClusterUpdateOptions::default(),
         )
         .await
         .unwrap();
@@ -230,11 +220,7 @@ async fn cluster_install_upgrade_rollback_revoked_publisher_and_engineering_call
     pod_a
         .enqueue_install_cluster(
             install_req(pkg_v1.display().to_string()),
-            None,
-            None,
-            None,
-            None,
-            None,
+            crate::ClusterInstallOptions::default(),
         )
         .await
         .unwrap();

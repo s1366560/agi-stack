@@ -4,24 +4,28 @@
 //!   `agistack_plugin_sync_lag_revisions`, and `agistack_plugin_sync_catchup_total`.
 //! - Single-flight bounded data-plane catch-up returning `503 PLUGIN_SYNCING` + `Retry-After: 2`
 //!   when lagging/timed-out/degraded, and `200` after convergence.
-//! - `DeclarativeOnly` mode rejecting plugin writes with `403 PLUGIN_MANAGEMENT_DECLARATIVE_ONLY`
-//!   while allowing reads.
+//! - [C1] Authentication & governance enforced BEFORE data-plane catch-up on HTTP & WS misses,
+//!   reusing `ResolvedPrincipal` without double-consuming one-time WS `?ticket=`.
+//! - [C2] `DeclarativeOnly` rejecting ALL mutating plugin endpoints with
+//!   `403 PLUGIN_MANAGEMENT_DECLARATIVE_ONLY` while allowing reads.
+//! - [I6] Post-auth `ActivationResolution::Stale` triggering cluster catch-up (`200` / `503` / `409`).
 //! - `Idempotency-Key` header deduplication and `409` active-plugin task conflict.
 
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+#[path = "plugin_cluster_api_test_mocks.rs"]
+mod mocks;
+
+use std::sync::Arc;
 use std::time::Duration;
 
 use agistack_plugins::agipkg;
 use agistack_plugins::cluster_backend::*;
 use agistack_plugins::PluginManager;
-use agistack_runtime::{HostKernel, PluginManifestV2, PluginRuntimeKind};
-use agistack_vault_auth::TenantUserStore;
-use async_trait::async_trait;
+use agistack_runtime::HostKernel;
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
+use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tower::ServiceExt;
 
 use crate::build_router;
@@ -29,425 +33,10 @@ use crate::metrics::build_metrics_router;
 use crate::state::ApiState;
 use crate::tests::NoopWasmJsExecutor;
 
-struct MockStateInner {
-    head: ClusterHeadRecord,
-    artifacts: BTreeMap<String, ClusterArtifactRecord>,
-    packages: BTreeMap<String, ClusterDesiredPackageRecord>,
-    rows: BTreeMap<String, ClusterDesiredRowRecord>,
-    publishers: BTreeMap<String, ClusterTrustedPublisherRecord>,
-    tasks: Vec<ClusterTaskRecord>,
-}
-
-struct ApiMockState(Mutex<MockStateInner>);
-
-impl ApiMockState {
-    fn new() -> Arc<Self> {
-        Arc::new(Self(Mutex::new(MockStateInner {
-            head: ClusterHeadRecord {
-                project_id: "proj-api".into(),
-                profile_name: "cloud".into(),
-                desired_revision: 0,
-                patch_schema_version: 2,
-                bundles_json: json!([]),
-                cascade_disabled_json: json!({}),
-                bootstrap_status: ClusterBootstrapStatus::Completed,
-                bootstrap_meta_json: json!({}),
-                trust_generation: 1,
-                updated_at_ms: 1_000,
-                updated_by: None,
-            },
-            artifacts: BTreeMap::new(),
-            packages: BTreeMap::new(),
-            rows: BTreeMap::new(),
-            publishers: BTreeMap::new(),
-            tasks: Vec::new(),
-        })))
-    }
-
-    fn seed_package(&self, p: SeedPackage<'_>) {
-        let mut g = self.0.lock().unwrap();
-        g.publishers.insert(
-            p.key_id.into(),
-            ClusterTrustedPublisherRecord {
-                key_id: p.key_id.into(),
-                public_key_ed25519: p.pub_b64.trim().into(),
-                label: "API Test".into(),
-                created_at_ms: 1_000,
-            },
-        );
-        g.artifacts.insert(
-            p.archive_sha.into(),
-            ClusterArtifactRecord {
-                project_id: "proj-api".into(),
-                archive_sha256: p.archive_sha.into(),
-                storage_generation: 1,
-                gc_state: ClusterArtifactGcState::Active,
-                dir_sha256: p.dir_sha.into(),
-                plugin_id: p.pkg_id.into(),
-                version: p.version.into(),
-                schema_version: p.manifest.schema_version.clone(),
-                runtime_kind: "declarative".into(),
-                parallel: false,
-                signer_key_id: Some(p.key_id.into()),
-                package_trust_json: json!({}),
-                manifest_json: serde_json::to_value(p.manifest).unwrap(),
-                s3_object_key: format!("k/{}.g1.agipkg", p.archive_sha),
-                archive_bytes: p.archive_bytes as i64,
-                created_at_ms: 1_000,
-                gc_after_ms: None,
-            },
-        );
-        g.packages.insert(
-            p.pkg_id.into(),
-            ClusterDesiredPackageRecord {
-                plugin_id: p.pkg_id.into(),
-                installation_id: "inst-1".into(),
-                parallel_revision: 1,
-                current_archive_sha256: p.archive_sha.into(),
-                current_dir_sha256: p.dir_sha.into(),
-                current_version: p.version.into(),
-                previous_archive_sha256: None,
-                previous_dir_sha256: None,
-                previous_version: None,
-                source: "test".into(),
-                unavailable_optional_json: json!([]),
-                updated_at_ms: 1_000,
-            },
-        );
-        g.rows.insert(
-            p.pkg_id.into(),
-            ClusterDesiredRowRecord {
-                row_id: p.pkg_id.into(),
-                plugin_id: p.pkg_id.into(),
-                instance_key: None,
-                source: ClusterRowSource::Installed,
-                enabled: true,
-                config_json: json!({}),
-                config_revision: 1,
-                granted_permissions_json: None,
-                updated_at_ms: 1_000,
-            },
-        );
-        g.head.desired_revision += 1;
-        g.head.trust_generation += 1;
-    }
-}
-
-struct SeedPackage<'a> {
-    key_id: &'a str,
-    pub_b64: &'a str,
-    pkg_id: &'a str,
-    version: &'a str,
-    archive_sha: &'a str,
-    dir_sha: &'a str,
-    manifest: &'a PluginManifestV2,
-    archive_bytes: usize,
-}
-
-#[async_trait]
-impl PluginClusterStateStore for ApiMockState {
-    async fn server_now_ms(&self) -> Result<i64, String> {
-        Ok(10_000)
-    }
-    async fn ensure_head(&self) -> Result<ClusterHeadRecord, String> {
-        Ok(self.0.lock().unwrap().head.clone())
-    }
-    async fn get_head(&self) -> Result<Option<ClusterHeadRecord>, String> {
-        Ok(Some(self.0.lock().unwrap().head.clone()))
-    }
-    async fn get_desired_snapshot(&self) -> Result<Option<ClusterDesiredSnapshot>, String> {
-        let g = self.0.lock().unwrap();
-        Ok(Some(ClusterDesiredSnapshot {
-            head: g.head.clone(),
-            packages: g.packages.values().cloned().collect(),
-            rows: g.rows.values().cloned().collect(),
-            trusted_publishers: g.publishers.values().cloned().collect(),
-            market_indexes: Vec::new(),
-            compat_exemptions: Vec::new(),
-        }))
-    }
-    async fn commit_desired_mutation(
-        &self,
-        m: &ClusterDesiredMutation,
-    ) -> Result<ClusterCommitOutcome, String> {
-        let mut g = self.0.lock().unwrap();
-        if g.head.desired_revision != m.expected_desired_revision {
-            return Ok(ClusterCommitOutcome::RevisionConflict {
-                current_revision: g.head.desired_revision,
-            });
-        }
-        g.head.desired_revision += 1;
-        Ok(ClusterCommitOutcome::Committed(g.head.clone()))
-    }
-    async fn reserve_artifact_generation(
-        &self,
-        _input: &ClusterReserveArtifactInput,
-    ) -> Result<ClusterReserveArtifactOutcome, String> {
-        Err("unused".into())
-    }
-    async fn get_artifact(&self, sha: &str) -> Result<Option<ClusterArtifactRecord>, String> {
-        Ok(self.0.lock().unwrap().artifacts.get(sha).cloned())
-    }
-    async fn enqueue_task(
-        &self,
-        input: &ClusterEnqueueTaskInput,
-    ) -> Result<ClusterEnqueueTaskOutcome, String> {
-        let mut g = self.0.lock().unwrap();
-        if let Some(key) = &input.idempotency_key {
-            if let Some(existing) = g
-                .tasks
-                .iter()
-                .find(|t| t.idempotency_key.as_deref() == Some(key.as_str()))
-            {
-                return Ok(ClusterEnqueueTaskOutcome::Deduplicated(existing.clone()));
-            }
-        }
-        if g.tasks.iter().any(|t| {
-            t.plugin_id == input.plugin_id
-                && matches!(
-                    t.status,
-                    ClusterTaskStatus::Pending | ClusterTaskStatus::Running
-                )
-        }) {
-            return Ok(ClusterEnqueueTaskOutcome::ActivePluginConflict);
-        }
-        let rec = ClusterTaskRecord {
-            task_id: input.task_id.clone(),
-            project_id: "proj-api".into(),
-            profile_name: "cloud".into(),
-            batch_id: input.batch_id.clone(),
-            plugin_id: input.plugin_id.clone(),
-            operation: input.operation,
-            status: ClusterTaskStatus::Pending,
-            idempotency_key: input.idempotency_key.clone(),
-            expected_patch_revision: input.expected_patch_revision,
-            request_json: input.request_json.clone(),
-            result_json: None,
-            target_desired_revision: None,
-            error_message: None,
-            log_lines_json: json!([]),
-            attempt_count: 0,
-            lease_epoch: 0,
-            claimed_by_replica: None,
-            lease_expires_at_ms: None,
-            created_at_ms: 10_000,
-            started_at_ms: None,
-            finished_at_ms: None,
-        };
-        g.tasks.push(rec.clone());
-        Ok(ClusterEnqueueTaskOutcome::Enqueued(rec))
-    }
-    async fn claim_next_task(
-        &self,
-        _: &str,
-        _: i64,
-        _: i32,
-    ) -> Result<Option<ClusterTaskRecord>, String> {
-        Ok(None)
-    }
-    async fn renew_task_lease(&self, _: &str, _: &str, _: i64, _: i64) -> Result<bool, String> {
-        Ok(true)
-    }
-    async fn append_task_log(&self, _: &str, _: &str, _: i64, _: &str) -> Result<bool, String> {
-        Ok(true)
-    }
-    async fn finish_task(
-        &self,
-        _: &ClusterFinishTaskInput,
-    ) -> Result<Option<ClusterTaskRecord>, String> {
-        Ok(None)
-    }
-    async fn cancel_task(&self, _: &str, _: &str) -> Result<Option<ClusterTaskRecord>, String> {
-        Ok(None)
-    }
-    async fn fail_exhausted_expired_tasks(&self, _: i32, _: &str) -> Result<u64, String> {
-        Ok(0)
-    }
-    async fn get_task(&self, id: &str) -> Result<Option<ClusterTaskRecord>, String> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
-            .tasks
-            .iter()
-            .find(|t| t.task_id == id)
-            .cloned())
-    }
-    async fn list_tasks(&self, limit: i64) -> Result<Vec<ClusterTaskRecord>, String> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
-            .tasks
-            .iter()
-            .take(limit as usize)
-            .cloned()
-            .collect())
-    }
-    async fn append_hub_log(&self, e: &ClusterNewHubLog) -> Result<ClusterHubLogRecord, String> {
-        Ok(ClusterHubLogRecord {
-            seq: 1,
-            project_id: "proj-api".into(),
-            profile_name: "cloud".into(),
-            replica_id: e.replica_id.clone(),
-            plugin_id: e.plugin_id.clone(),
-            action: e.action.clone(),
-            level: e.level.clone(),
-            message: e.message.clone(),
-            created_at_ms: 10_000,
-        })
-    }
-    async fn list_hub_logs(&self, _: i64) -> Result<Vec<ClusterHubLogRecord>, String> {
-        Ok(Vec::new())
-    }
-    async fn upsert_replica_state(
-        &self,
-        i: &ClusterUpsertReplicaStateInput,
-    ) -> Result<ClusterReplicaStateRecord, String> {
-        Ok(ClusterReplicaStateRecord {
-            project_id: "proj-api".into(),
-            profile_name: "cloud".into(),
-            replica_id: i.replica_id.clone(),
-            boot_id: i.boot_id.clone(),
-            host_version: i.host_version.clone(),
-            applied_revision: i.applied_revision,
-            applied_trust_generation: i.applied_trust_generation,
-            sync_phase: i.sync_phase,
-            plugins_json: i.plugins_json.clone(),
-            last_error: i.last_error.clone(),
-            last_sync_ms: i.last_sync_ms,
-            heartbeat_at_ms: 10_000,
-            lease_expires_at_ms: 40_000,
-        })
-    }
-    async fn mark_replica_draining(&self, _: &str, _: &str) -> Result<bool, String> {
-        Ok(true)
-    }
-    async fn list_live_replicas(&self) -> Result<Vec<ClusterReplicaStateRecord>, String> {
-        Ok(Vec::new())
-    }
-    async fn aggregate_cluster_sync(&self) -> Result<ClusterSyncSummary, String> {
-        Ok(ClusterSyncSummary {
-            desired_revision: 0,
-            active_replicas: 1,
-            synced_replicas: 1,
-            syncing_replicas: 0,
-            degraded_replicas: 0,
-            status: ClusterSyncStatus::Synced,
-            replicas: Vec::new(),
-        })
-    }
-    async fn stage_unreferenced_for_gc(
-        &self,
-        _: ClusterStageGcOptions,
-    ) -> Result<Vec<ClusterS3GcQueueEntry>, String> {
-        Ok(Vec::new())
-    }
-    async fn claim_gc_queue_batch(
-        &self,
-        _: &str,
-        _: i64,
-        _: i64,
-    ) -> Result<Vec<ClusterS3GcQueueEntry>, String> {
-        Ok(Vec::new())
-    }
-    async fn release_gc_lease(&self, _: &str, _: i64, _: &str) -> Result<bool, String> {
-        Ok(true)
-    }
-    async fn confirm_s3_deleted(&self, _: &str, _: i64) -> Result<bool, String> {
-        Ok(true)
-    }
-    async fn count_other_profile_references(&self, _: &str) -> Result<i64, String> {
-        Ok(0)
-    }
-}
-
-#[derive(Default)]
-struct ApiMockBlobs {
-    objects: Mutex<BTreeMap<(String, i64), Vec<u8>>>,
-    delay_ms: Mutex<u64>,
-}
-
-#[async_trait]
-impl PluginArtifactBlobStore for ApiMockBlobs {
-    async fn put_once_expected(&self, sha: &str, gen: i64, bytes: Vec<u8>) -> Result<(), String> {
-        self.objects
-            .lock()
-            .unwrap()
-            .insert((sha.into(), gen), bytes);
-        Ok(())
-    }
-    async fn get_verified(&self, sha: &str, gen: i64) -> Result<Vec<u8>, String> {
-        let d = *self.delay_ms.lock().unwrap();
-        if d > 0 {
-            tokio::time::sleep(Duration::from_millis(d)).await;
-        }
-        self.objects
-            .lock()
-            .unwrap()
-            .get(&(sha.into(), gen))
-            .cloned()
-            .ok_or_else(|| "missing blob".into())
-    }
-    async fn delete_unreferenced(&self, _: &str, _: i64) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-struct NoopBroker;
-struct PendingStream;
-
-#[async_trait]
-impl SyncHintStream for PendingStream {
-    async fn next_event(&mut self) -> SyncBrokerEvent {
-        std::future::pending().await
-    }
-}
-
-#[async_trait]
-impl PluginSyncHintBroker for NoopBroker {
-    async fn notify(
-        &self,
-        _: &str,
-        _: &str,
-        _: i64,
-        _: i64,
-        _: ClusterSyncHintKind,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    async fn subscribe(&self) -> Result<Box<dyn SyncHintStream>, String> {
-        Ok(Box::new(PendingStream))
-    }
-}
-
-fn build_pkg(
-    dir: &Path,
-    id: &str,
-    version: &str,
-    body: &str,
-    key: &Path,
-) -> (Vec<u8>, String, String, PluginManifestV2) {
-    let stage = dir.join(format!("s-{id}-{version}"));
-    std::fs::create_dir_all(stage.join("ui")).unwrap();
-    let mut m = PluginManifestV2::new(id, id, version, PluginRuntimeKind::Declarative);
-    m.assets.ui_dir = Some("ui".into());
-    std::fs::write(
-        stage.join("agistack-plugin.json"),
-        serde_json::to_vec(&m).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(stage.join("ui/app.js"), body).unwrap();
-    let archive = dir.join(format!("{id}-{version}.agipkg"));
-    agipkg::pack(&stage, &archive).unwrap();
-    agipkg::sign(&archive, key).unwrap();
-    let bytes = std::fs::read(&archive).unwrap();
-    let sha = agipkg::sha256(&bytes);
-    let extract = dir.join(format!("x-{id}-{version}"));
-    agipkg::extract(&bytes, &extract, true).unwrap();
-    let dir_sha = agistack_plugins::compute_dir_sha256(&extract).unwrap();
-    (bytes, sha, dir_sha, m)
-}
+use mocks::{
+    build_pkg, setup_identity_and_superadmin, ApiMockBlobs, ApiMockState, DynEchoFactory,
+    NoopBroker, SeedPackage,
+};
 
 #[tokio::test]
 async fn ready_metrics_503_syncing_declarative_only_and_idempotency_key_end_to_end() {
@@ -489,30 +78,13 @@ async fn ready_metrics_503_syncing_declarative_only_and_idempotency_key_end_to_e
         boot_id: "boot-1".into(),
         s3_key_prefix: None,
         config: ClusterSyncConfig {
-            data_plane_catchup_timeout: Duration::from_millis(25),
+            data_plane_catchup_timeout: Duration::from_millis(200),
             ..Default::default()
         },
         on_network_policy_hint: None,
     });
 
-    let identity = Arc::new(TenantUserStore::open_in_memory().unwrap());
-    identity.ensure_tenant("acme", "Acme").unwrap();
-    let (sa, _) = identity
-        .create_user(
-            "sa@acme.test",
-            "sa",
-            "StrongPass123!",
-            "acme",
-            agistack_vault_auth::TenantRole::Superadmin,
-        )
-        .unwrap();
-    let jwt_secret = b"pr4a-api-cluster-test-jwt-secret-32b!".to_vec();
-    let sa_token = crate::security_pr1b_tests::mint_jwt(
-        &jwt_secret,
-        "acme",
-        &sa.id,
-        agistack_vault_auth::TenantRole::Superadmin,
-    );
+    let (identity, jwt_secret, sa_token, _) = setup_identity_and_superadmin();
     let mut state =
         ApiState::new("cloud", kernel, pm.clone(), identity).with_jwt_secret(jwt_secret);
     state.require_auth = false;
@@ -541,7 +113,7 @@ async fn ready_metrics_503_syncing_declarative_only_and_idempotency_key_end_to_e
     assert_eq!(r0_json["plugins"], "bootstrapping");
 
     // 2. Data-plane asset miss when blob fetch exceeds bounded catch-up -> 503 PLUGIN_SYNCING + Retry-After: 2!
-    *blobs.delay_ms.lock().unwrap() = 80;
+    *blobs.delay_ms.lock().unwrap() = 320;
     let miss_503 = app
         .clone()
         .oneshot(
@@ -563,7 +135,7 @@ async fn ready_metrics_503_syncing_declarative_only_and_idempotency_key_end_to_e
     assert_eq!(miss_json["code"], "PLUGIN_SYNCING");
 
     // Wait for in-flight leader to finish, clear delay, and hit asset again -> 200 OK!
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::sleep(Duration::from_millis(380)).await;
     *blobs.delay_ms.lock().unwrap() = 0;
     let hit_200 = app
         .clone()
@@ -658,7 +230,8 @@ async fn ready_metrics_503_syncing_declarative_only_and_idempotency_key_end_to_e
     let i3 = app.clone().oneshot(make_install(None)).await.unwrap();
     assert_eq!(i3.status(), StatusCode::CONFLICT);
 
-    // 5. `DeclarativeOnly` rejects runtime writes with 403 PLUGIN_MANAGEMENT_DECLARATIVE_ONLY, allows reads.
+    // 5. [C2] `DeclarativeOnly` rejects ALL mutating plugin endpoints with
+    //    403 PLUGIN_MANAGEMENT_DECLARATIVE_ONLY while allowing reads.
     pm.set_management_mode(PluginManagementMode::DeclarativeOnly);
     let read_ok = app
         .clone()
@@ -673,15 +246,472 @@ async fn ready_metrics_503_syncing_declarative_only_and_idempotency_key_end_to_e
         .unwrap();
     assert_eq!(read_ok.status(), StatusCode::OK);
 
-    let write_403 = app.oneshot(make_install(Some("key-other"))).await.unwrap();
-    assert_eq!(write_403.status(), StatusCode::FORBIDDEN);
-    let w_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(write_403.into_body(), 64 * 1024)
+    let mutating_cases: Vec<(Method, &str, Option<Value>)> = vec![
+        (
+            Method::POST,
+            "/api/v1/plugins/install",
+            Some(json!({"spec": "demo.other@1.0.0"})),
+        ),
+        (
+            Method::POST,
+            "/api/v1/plugins/install/batch",
+            Some(json!({"specs": ["demo.a@1.0.0"], "plan_sha256": "0".repeat(64)})),
+        ),
+        (
+            Method::POST,
+            "/api/v1/plugins/updates/apply",
+            Some(json!({"plugin_ids": []})),
+        ),
+        (
+            Method::POST,
+            "/api/v1/plugins/updates/apply",
+            Some(json!({"reviewed_updates": []})),
+        ),
+        (Method::POST, "/api/v1/plugins/bootstrap/retry", None),
+        (Method::DELETE, "/api/v1/plugins/logs", None),
+        (
+            Method::POST,
+            "/api/v1/plugins/test.ui/update",
+            Some(json!({})),
+        ),
+        (
+            Method::POST,
+            "/api/v1/plugins/test.ui/rollback/1",
+            Some(json!({})),
+        ),
+        (Method::DELETE, "/api/v1/plugins/test.ui", None),
+        (Method::POST, "/api/v1/plugins/tasks/task-1/cancel", None),
+        (
+            Method::POST,
+            "/api/v1/plugins/publishers",
+            Some(json!({"public_key_ed25519": "AAAA", "label": "x"})),
+        ),
+        (Method::DELETE, "/api/v1/plugins/publishers/key-1", None),
+        (
+            Method::PUT,
+            "/api/v1/plugins/market/indexes",
+            Some(json!([])),
+        ),
+        (
+            Method::POST,
+            "/api/v1/plugins/exemptions",
+            Some(
+                json!({"plugin_id": "test.ui", "allowed_version": "1.0.0", "accept_risk": true, "reason": "r"}),
+            ),
+        ),
+        (Method::DELETE, "/api/v1/plugins/exemptions/test.ui", None),
+        (
+            Method::POST,
+            "/api/v1/plugins/batch/toggle",
+            Some(
+                json!({"changes": [{"row_id": "test.ui", "enabled": false}], "expected_patch_revision": 1}),
+            ),
+        ),
+        (
+            Method::POST,
+            "/api/v1/plugins/batch/patch",
+            Some(json!({"changes": [], "expected_patch_revision": 1})),
+        ),
+        (
+            Method::POST,
+            "/api/v1/plugins/rows",
+            Some(
+                json!({"plugin_id": "test.ui", "row_id": "test.ui-2", "expected_patch_revision": 1}),
+            ),
+        ),
+        (
+            Method::DELETE,
+            "/api/v1/plugins/rows/test.ui-2?expected_patch_revision=1",
+            None,
+        ),
+        (
+            Method::POST,
+            "/api/v1/plugins/test.ui/toggle",
+            Some(json!({"enabled": false})),
+        ),
+        (
+            Method::PUT,
+            "/api/v1/plugins/test.ui/config",
+            Some(json!({"config": {}})),
+        ),
+        (
+            Method::PATCH,
+            "/api/v1/plugins/test.ui/config",
+            Some(json!({"expected_revision": 1, "changes": {}})),
+        ),
+        (
+            Method::PUT,
+            "/api/v1/plugins/test.ui/permissions",
+            Some(json!({"granted_permissions": []})),
+        ),
+    ];
+
+    for (method, path, body_opt) in mutating_cases {
+        let mut req = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header(header::AUTHORIZATION, &auth_header);
+        let body = if let Some(v) = body_opt {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            Body::from(v.to_string())
+        } else {
+            Body::empty()
+        };
+        let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+        let status = resp.status();
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let json_body: Value = serde_json::from_slice(&body_bytes).unwrap_or(json!({}));
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "DeclarativeOnly must return 403 for {method} {path}, got {status} body={json_body}"
+        );
+        assert_eq!(
+            json_body["code"], "PLUGIN_MANAGEMENT_DECLARATIVE_ONLY",
+            "wrong error code for {method} {path}: {json_body}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn c1_auth_runs_before_catchup_and_single_ws_ticket_converges_without_double_consume() {
+    let root = std::env::temp_dir().join(format!("agistack-api-c1-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+
+    let cluster_state = ApiMockState::new();
+    {
+        let mut g = cluster_state.inner.lock().unwrap();
+        g.rows.insert(
+            "dyn.echo".into(),
+            ClusterDesiredRowRecord {
+                row_id: "dyn.echo".into(),
+                plugin_id: "dyn.echo".into(),
+                instance_key: None,
+                source: ClusterRowSource::Native,
+                enabled: true,
+                config_json: json!({}),
+                config_revision: 1,
+                granted_permissions_json: None,
+                updated_at_ms: 1_000,
+            },
+        );
+        g.head.desired_revision = 1;
+    }
+
+    let kernel = HostKernel::new("api-c1-test");
+    let pm = PluginManager::new(
+        "cloud",
+        &root.join("pod-http"),
+        kernel.clone(),
+        Arc::new(NoopWasmJsExecutor),
+    );
+    pm.register_native_plugin(Arc::new(DynEchoFactory));
+    pm.attach_cluster_backend(ClusterPluginBackend {
+        state: cluster_state.clone(),
+        blobs: Arc::new(ApiMockBlobs::default()),
+        broker: Arc::new(NoopBroker),
+        project_id: "proj-api".into(),
+        replica_id: "pod-http".into(),
+        boot_id: "boot-http".into(),
+        s3_key_prefix: None,
+        config: ClusterSyncConfig::default(),
+        on_network_policy_hint: None,
+    });
+
+    let (identity, jwt_secret, sa_token, principal) = setup_identity_and_superadmin();
+    let state = ApiState::new("cloud", kernel, pm.clone(), identity.clone())
+        .with_jwt_secret(jwt_secret.clone())
+        .with_require_auth(true);
+    let app = build_router(state.clone(), None);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app_for_srv = app.clone();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app_for_srv).await;
+    });
+
+    // 1. Unauthenticated HTTP route miss -> 401 with ZERO catch-ups and ZERO `get_head()` DB calls!
+    let unauth_http = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/p/dyn.echo/ping")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_http.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(pm.cluster_readiness().unwrap().catchup_total, 0);
+    assert_eq!(cluster_state.get_head_call_count(), 0);
+
+    // 2. Unauthenticated WS route miss -> 401 with ZERO catch-ups and ZERO `get_head()` DB calls!
+    let unauth_ws =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/p/dyn.echo/ws/stream")).await;
+    match unauth_ws {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+        other => panic!("expected 401 on unauthenticated WS route miss, got {other:?}"),
+    }
+    assert_eq!(pm.cluster_readiness().unwrap().catchup_total, 0);
+    assert_eq!(cluster_state.get_head_call_count(), 0);
+
+    // 3. Authenticated WS route miss with ONE-TIME `?ticket=` -> triggers catch-up, converges,
+    //    reuses resolved principal (no double ticket consume!), upgrades WS, and echoes frame!
+    let (ticket, _) = state.ws_tickets.issue(principal).unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/v1/p/dyn.echo/ws/stream?ticket={ticket}"
+    ))
+    .await
+    .expect("authenticated single-ticket WS miss must converge and upgrade");
+    ws.send(WsMsg::Text("hello".into())).await.unwrap();
+    let reply = ws.next().await.unwrap().unwrap();
+    assert_eq!(reply, WsMsg::Text("echo:hello".into()));
+    assert_eq!(pm.cluster_readiness().unwrap().catchup_total, 1);
+    assert!(cluster_state.get_head_call_count() >= 1);
+
+    // 4. Fresh lagging pod for authenticated HTTP route miss -> converges and returns 200 OK!
+    let kernel2 = HostKernel::new("api-c1-http2");
+    let pm2 = PluginManager::new(
+        "cloud",
+        &root.join("pod-http2"),
+        kernel2.clone(),
+        Arc::new(NoopWasmJsExecutor),
+    );
+    pm2.register_native_plugin(Arc::new(DynEchoFactory));
+    pm2.attach_cluster_backend(ClusterPluginBackend {
+        state: cluster_state.clone(),
+        blobs: Arc::new(ApiMockBlobs::default()),
+        broker: Arc::new(NoopBroker),
+        project_id: "proj-api".into(),
+        replica_id: "pod-http2".into(),
+        boot_id: "boot-http2".into(),
+        s3_key_prefix: None,
+        config: ClusterSyncConfig::default(),
+        on_network_policy_hint: None,
+    });
+    let state2 = ApiState::new("cloud", kernel2, pm2.clone(), identity.clone())
+        .with_jwt_secret(jwt_secret.clone())
+        .with_require_auth(true);
+    let app2 = build_router(state2, None);
+    let auth_http = app2
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/p/dyn.echo/ping")
+                .header(header::AUTHORIZATION, format!("Bearer {sa_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auth_http.status(), StatusCode::OK);
+    assert_eq!(pm2.cluster_readiness().unwrap().catchup_total, 1);
+
+    // 5. Authenticated miss on degraded pod -> 503 PLUGIN_SYNCING (`Retry-After: 2`).
+    let degraded_state = ApiMockState::new();
+    let key_path = root.join("deg.key");
+    let key_id = agipkg::keygen(&key_path).unwrap();
+    let pub_b64 = std::fs::read_to_string(root.join("deg.pub")).unwrap();
+    let (bytes, sha, dir_sha, manifest) =
+        build_pkg(&root, "test.missing", "1.0.0", "export {};", &key_path);
+    degraded_state.seed_package(SeedPackage {
+        key_id: &key_id,
+        pub_b64: &pub_b64,
+        pkg_id: "test.missing",
+        version: "1.0.0",
+        archive_sha: &sha,
+        dir_sha: &dir_sha,
+        manifest: &manifest,
+        archive_bytes: bytes.len(),
+    });
+    let kernel3 = HostKernel::new("api-c1-deg");
+    let pm3 = PluginManager::new(
+        "cloud",
+        &root.join("pod-deg"),
+        kernel3.clone(),
+        Arc::new(NoopWasmJsExecutor),
+    );
+    pm3.attach_cluster_backend(ClusterPluginBackend {
+        state: degraded_state,
+        blobs: Arc::new(ApiMockBlobs::default()), // missing blob -> Degraded!
+        broker: Arc::new(NoopBroker),
+        project_id: "proj-api".into(),
+        replica_id: "pod-deg".into(),
+        boot_id: "boot-deg".into(),
+        s3_key_prefix: None,
+        config: ClusterSyncConfig::default(),
+        on_network_policy_hint: None,
+    });
+    let state3 = ApiState::new("cloud", kernel3, pm3, identity)
+        .with_jwt_secret(jwt_secret)
+        .with_require_auth(true);
+    let app3 = build_router(state3, None);
+    let deg_resp = app3
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/p/test.missing/ping")
+                .header(header::AUTHORIZATION, format!("Bearer {sa_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deg_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(deg_resp.headers().get(header::RETRY_AFTER).unwrap(), "2");
+    let deg_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(deg_resp.into_body(), 64 * 1024)
             .await
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(w_json["code"], "PLUGIN_MANAGEMENT_DECLARATIVE_ONLY");
+    assert_eq!(deg_json["code"], "PLUGIN_SYNCING");
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn i6_stale_generation_triggers_cluster_catchup_and_dispatches_or_returns_503_or_409() {
+    let root = std::env::temp_dir().join(format!("agistack-api-i6-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+
+    let cluster_state = ApiMockState::new();
+    {
+        let mut g = cluster_state.inner.lock().unwrap();
+        g.rows.insert(
+            "dyn.echo".into(),
+            ClusterDesiredRowRecord {
+                row_id: "dyn.echo".into(),
+                plugin_id: "dyn.echo".into(),
+                instance_key: None,
+                source: ClusterRowSource::Native,
+                enabled: true,
+                config_json: json!({}),
+                config_revision: 1,
+                granted_permissions_json: None,
+                updated_at_ms: 1_000,
+            },
+        );
+        g.head.desired_revision = 1;
+    }
+
+    let kernel = HostKernel::new("api-i6-test");
+    let pm = PluginManager::new(
+        "cloud",
+        &root.join("pod-i6"),
+        kernel.clone(),
+        Arc::new(NoopWasmJsExecutor),
+    );
+    pm.register_native_plugin(Arc::new(DynEchoFactory));
+    pm.attach_cluster_backend(ClusterPluginBackend {
+        state: cluster_state.clone(),
+        blobs: Arc::new(ApiMockBlobs::default()),
+        broker: Arc::new(NoopBroker),
+        project_id: "proj-api".into(),
+        replica_id: "pod-i6".into(),
+        boot_id: "boot-i6".into(),
+        s3_key_prefix: None,
+        config: ClusterSyncConfig::default(),
+        on_network_policy_hint: None,
+    });
+    pm.reconcile_from_cluster_once().await.unwrap();
+
+    let (identity, jwt_secret, sa_token, _) = setup_identity_and_superadmin();
+    let state = ApiState::new("cloud", kernel, pm.clone(), identity)
+        .with_jwt_secret(jwt_secret)
+        .with_require_auth(true);
+    let app = build_router(state.clone(), None);
+
+    let gen1 = crate::plugin_events::generation(&state, "dyn.echo").unwrap();
+    let (prefix, seq_str) = gen1.rsplit_once('-').unwrap();
+    let next_seq = seq_str.parse::<u64>().unwrap() + 1;
+    let gen2 = format!("{prefix}-{next_seq}");
+
+    // Advance cluster desired state to grant the optional permission (forces fiber reload -> gen2!).
+    {
+        let mut g = cluster_state.inner.lock().unwrap();
+        let row = g.rows.get_mut("dyn.echo").unwrap();
+        row.granted_permissions_json = Some(json!([
+            "route:register:/ping",
+            "route:register:/stream",
+            "event:publish:dyn.opt"
+        ]));
+        g.head.desired_revision = 2;
+    }
+
+    // Request carrying gen2 hits lagging replica on gen1 -> Stale triggers catch-up -> converges to gen2 -> 200 OK!
+    let converged = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/p/dyn.echo/ping")
+                .header(header::AUTHORIZATION, format!("Bearer {sa_token}"))
+                .header("x-agistack-plugin-generation", &gen2)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(converged.status(), StatusCode::OK);
+    assert_eq!(pm.cluster_readiness().unwrap().catchup_total, 1);
+
+    // Now replica is already current at rev 2; bogus stale generation must return 409 CONFLICT!
+    let conflict = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/p/dyn.echo/ping")
+                .header(header::AUTHORIZATION, format!("Bearer {sa_token}"))
+                .header("x-agistack-plugin-generation", "bogus-gen-999")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+    // Seed an unreachable package at rev 3 so catch-up degrades -> stale generation returns 503 PLUGIN_SYNCING!
+    let key_path = root.join("i6.key");
+    let key_id = agipkg::keygen(&key_path).unwrap();
+    let pub_b64 = std::fs::read_to_string(root.join("i6.pub")).unwrap();
+    let (bytes, sha, dir_sha, manifest) =
+        build_pkg(&root, "test.broken", "1.0.0", "export {};", &key_path);
+    cluster_state.seed_package(SeedPackage {
+        key_id: &key_id,
+        pub_b64: &pub_b64,
+        pkg_id: "test.broken",
+        version: "1.0.0",
+        archive_sha: &sha,
+        dir_sha: &dir_sha,
+        manifest: &manifest,
+        archive_bytes: bytes.len(),
+    });
+    let syncing = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/p/dyn.echo/ping")
+                .header(header::AUTHORIZATION, format!("Bearer {sa_token}"))
+                .header("x-agistack-plugin-generation", "future-gen-999")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(syncing.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(syncing.headers().get(header::RETRY_AFTER).unwrap(), "2");
+    let syncing_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(syncing.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(syncing_json["code"], "PLUGIN_SYNCING");
 
     let _ = std::fs::remove_dir_all(&root);
 }

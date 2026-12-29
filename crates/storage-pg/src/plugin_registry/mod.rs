@@ -473,24 +473,26 @@ impl PgPluginRegistryStore {
             .map_err(|e| CoreError::Storage(format!("pg server_now_ms: {e}")))
     }
 
-    /// Count distinct other profiles within this `project_id` that still reference `plugin_id`
-    /// in either `plugin_desired_packages` or `plugin_desired_rows`.
+    /// Count distinct other `(project_id, profile_name)` scopes across the database that still
+    /// reference `plugin_id` in either `plugin_desired_packages` or `plugin_desired_rows`.
     ///
     /// Used by explicit cluster uninstall (Engineering Call #1) before purging shared
-    /// project-scoped plugin KV/secret records.
+    /// DB-wide `plugin_scoped_kv` and `plugin_encrypted_secrets` records.
     pub async fn count_other_profile_references(&self, plugin_id: &str) -> CoreResult<i64> {
         sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(DISTINCT profile_name)
+            "SELECT COUNT(*)
              FROM (
-                 SELECT profile_name FROM plugin_desired_packages
-                 WHERE project_id = $1 AND plugin_id = $2 AND profile_name <> $3
+                 SELECT project_id, profile_name FROM plugin_desired_packages
+                 WHERE plugin_id = $1
+                   AND NOT (project_id = $2 AND profile_name = $3)
                  UNION
-                 SELECT profile_name FROM plugin_desired_rows
-                 WHERE project_id = $1 AND plugin_id = $2 AND profile_name <> $3
+                 SELECT project_id, profile_name FROM plugin_desired_rows
+                 WHERE plugin_id = $1
+                   AND NOT (project_id = $2 AND profile_name = $3)
              ) refs",
         )
-        .bind(&self.project_id)
         .bind(plugin_id.trim())
+        .bind(&self.project_id)
         .bind(&self.profile_name)
         .fetch_one(&self.pool)
         .await

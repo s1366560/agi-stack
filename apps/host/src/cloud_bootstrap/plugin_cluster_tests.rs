@@ -45,10 +45,7 @@ fn management_mode_and_sync_config_env_parsers_validate_and_clamp() {
 
     let cfg = resolve_cluster_sync_config_from(Some("1"), Some("999999"), Some("1"), Some("1"));
     assert_eq!(cfg.periodic_reconcile_interval, Duration::from_secs(2));
-    assert_eq!(
-        cfg.data_plane_catchup_timeout,
-        Duration::from_millis(15_000)
-    );
+    assert_eq!(cfg.data_plane_catchup_timeout, Duration::from_millis(3_000));
     assert_eq!(cfg.heartbeat_interval, Duration::from_secs(2));
     assert_eq!(cfg.gc_interval, Duration::from_secs(10));
 }
@@ -201,11 +198,10 @@ async fn pg16_dual_host_plugin_sync_dropped_notify_cold_start_rollback_and_tampe
         .pm
         .enqueue_install_cluster(
             install_req(&pkg_v1),
-            None,
-            None,
-            None,
-            None,
-            Some("idem-v1".into()),
+            agistack_plugins::ClusterInstallOptions {
+                idempotency_key: Some("idem-v1".into()),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -245,11 +241,10 @@ async fn pg16_dual_host_plugin_sync_dropped_notify_cold_start_rollback_and_tampe
         .pm
         .enqueue_install_cluster(
             install_req(&pkg_v2),
-            None,
-            None,
-            None,
-            None,
-            Some("idem-v2".into()),
+            agistack_plugins::ClusterInstallOptions {
+                idempotency_key: Some("idem-v2".into()),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -428,11 +423,10 @@ async fn pg16_dual_host_plugin_sync_dropped_notify_cold_start_rollback_and_tampe
         .pm
         .enqueue_install_cluster(
             install_req(&pkg_v3),
-            None,
-            None,
-            None,
-            None,
-            Some("idem-v3".into()),
+            agistack_plugins::ClusterInstallOptions {
+                idempotency_key: Some("idem-v3".into()),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();

@@ -172,6 +172,23 @@ struct Entries {
     entries: String,
 }
 
+fn combo_entries_permitted(uri: &axum::http::Uri, access: &AssetAccess) -> bool {
+    let Ok(Query(query)) = Query::<Entries>::try_from_uri(uri) else {
+        return false;
+    };
+    let mut any = false;
+    for pair in query.entries.split(',') {
+        let Some((id, rev)) = pair.split_once('@') else {
+            return false;
+        };
+        if !access.permits(id, rev) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
 async fn combo(
     State(state): State<ApiState>,
     OriginalUri(uri): OriginalUri,
@@ -180,7 +197,9 @@ async fn combo(
     let access = AssetAccess::resolve(&state, &headers).await?;
     match combo_response(uri.clone(), &access, ordered(&state), None) {
         Ok(resp) => Ok(resp),
-        Err(StatusCode::NOT_FOUND) if state.plugin_manager.is_cluster_mode() => {
+        Err(StatusCode::NOT_FOUND)
+            if state.plugin_manager.is_cluster_mode() && combo_entries_permitted(&uri, &access) =>
+        {
             match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
                 agistack_plugins::CatchUpOutcome::Converged => {
                     combo_response(uri, &access, ordered(&state), None)

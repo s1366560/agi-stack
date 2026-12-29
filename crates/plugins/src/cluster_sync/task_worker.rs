@@ -24,7 +24,7 @@ use crate::lifecycle::install::{
     read_local_archive_bounded, resolve_local_source, LocalPluginSource, TempDirCleanup,
 };
 use crate::manager::PluginManager;
-use crate::manifest::verify_package_entries;
+use crate::manifest::{verify_package_entries, CompatibilityState, SemVer};
 use crate::market_download::download_remote_archive;
 
 pub(super) const MAX_COMMIT_RETRIES: usize = 4;
@@ -46,6 +46,9 @@ impl PluginManager {
         let Some(rt) = self.cluster_runtime() else {
             return Ok(());
         };
+        // Rely on `idx_plugin_tasks_active_plugin` (`plugin_id = '__cluster_bootstrap__'`)
+        // for single-flight active deduplication without permanently pinning a one-shot
+        // `idempotency_key` so explicit retries after transient failure can enqueue cleanly (I3).
         let _ = rt
             .backend
             .state
@@ -57,10 +60,7 @@ impl PluginManager {
                 batch_id: None,
                 plugin_id: "__cluster_bootstrap__".to_string(),
                 operation: ClusterTaskOperation::Bootstrap,
-                idempotency_key: Some(format!(
-                    "cluster-first-boot:{}:{}",
-                    rt.backend.project_id, self.profile_name
-                )),
+                idempotency_key: None,
                 expected_patch_revision: Some(0),
                 request_json: json!({ "default_plugins": default_plugins }),
             })
@@ -99,7 +99,10 @@ impl PluginManager {
         };
 
         // Spawn fenced lease renewer for the duration of this task.
+        // If `renew_task_lease` returns `Ok(false)` (lease preempted), signal `lease_lost_tx`
+        // so execution aborts immediately instead of racing with the successor worker (M3).
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let (lease_lost_tx, mut lease_lost_rx) = oneshot::channel::<()>();
         let renew_state = Arc::clone(&rt.backend.state);
         let renew_task_id = task.task_id.clone();
         let renew_replica = rt.backend.replica_id.clone();
@@ -110,12 +113,19 @@ impl PluginManager {
             let mut ticker = tokio::time::interval(renew_every);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await;
+            let mut lost_tx = Some(lease_lost_tx);
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
                         match renew_state.renew_task_lease(&renew_task_id, &renew_replica, renew_epoch, renew_ttl).await {
                             Ok(true) => {}
-                            Ok(false) | Err(_) => break,
+                            Ok(false) => {
+                                if let Some(tx) = lost_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                                break;
+                            }
+                            Err(_) => break,
                         }
                     }
                     _ = &mut stop_rx => break,
@@ -123,9 +133,30 @@ impl PluginManager {
             }
         });
 
-        let exec_res = self.execute_claimed_cluster_task(&task, &rt).await;
+        enum TaskOutcome {
+            LeasePreempted,
+            Finished(Result<(i64, serde_json::Value, String), String>),
+        }
+        let outcome = tokio::select! {
+            biased;
+            _ = &mut lease_lost_rx => TaskOutcome::LeasePreempted,
+            res = self.execute_claimed_cluster_task(&task, &rt) => TaskOutcome::Finished(res),
+        };
         let _ = stop_tx.send(());
         let _ = renewer.await;
+
+        let exec_res = match outcome {
+            TaskOutcome::LeasePreempted => {
+                tracing::warn!(
+                    task_id = %task.task_id,
+                    plugin_id = %task.plugin_id,
+                    epoch = task.lease_epoch,
+                    "aborted cluster task immediately after lease preemption"
+                );
+                return Ok(true);
+            }
+            TaskOutcome::Finished(res) => res,
+        };
 
         match exec_res {
             Ok((target_rev, result_json, summary)) => {
@@ -199,6 +230,30 @@ impl PluginManager {
                         error_message: Some(clean.clone()),
                     })
                     .await;
+                // [I3] Persist bootstrap failure on `plugin_cluster_head` while desired_revision == 0
+                // so replicas remain fail-closed (`503 degraded`) instead of marking ready with 0 plugins.
+                if task.operation == ClusterTaskOperation::Bootstrap {
+                    if let Ok(Some(updated_head)) = rt
+                        .backend
+                        .state
+                        .set_bootstrap_status(
+                            crate::cluster_backend::ClusterBootstrapStatus::Failed,
+                            json!({
+                                "error": clean,
+                                "task_id": task.task_id,
+                            }),
+                        )
+                        .await
+                    {
+                        let _ = self.reconcile_from_cluster_once().await;
+                        self.notify_cluster_hint(
+                            updated_head.desired_revision,
+                            updated_head.trust_generation.max(1),
+                            ClusterSyncHintKind::DesiredRevision,
+                        )
+                        .await;
+                    }
+                }
                 self.record_cluster_hub_log(
                     "error",
                     "task",
@@ -231,6 +286,16 @@ impl PluginManager {
         spec: &str,
         expected_sha256: Option<&str>,
     ) -> Result<VerifiedUploadPayload, String> {
+        self.stage_and_verify_spec_for_cluster_op(spec, expected_sha256, false)
+            .await
+    }
+
+    pub(super) async fn stage_and_verify_spec_for_cluster_op(
+        &self,
+        spec: &str,
+        expected_sha256: Option<&str>,
+        is_update: bool,
+    ) -> Result<VerifiedUploadPayload, String> {
         // Ensure local trusted_publishers.json reflects authoritative PG state before verification.
         let snap = self.cluster_load_snapshot().await?;
         let entries: Vec<agipkg::TrustedPublisherEntry> = snap
@@ -249,7 +314,9 @@ impl PluginManager {
         agipkg::TrustedPublisherStore::for_profile(&self.profile_dir).replace(&entries)?;
         let trusted_path = self.profile_dir.join("trusted_publishers.json");
 
-        let (archive_bytes, source_label) = self.fetch_archive_bytes_for_cluster(spec).await?;
+        let (archive_bytes, source_label) = self
+            .fetch_archive_bytes_for_cluster(spec, is_update)
+            .await?;
         if archive_bytes.is_empty() || archive_bytes.len() > MAX_CLUSTER_ARCHIVE_BYTES {
             return Err("plugin archive size out of bounds".into());
         }
@@ -310,6 +377,7 @@ impl PluginManager {
     async fn fetch_archive_bytes_for_cluster(
         &self,
         spec: &str,
+        is_update: bool,
     ) -> Result<(Vec<u8>, String), String> {
         let trimmed = spec.trim();
         if let Some(LocalPluginSource::Archive(path)) = resolve_local_source(trimmed)? {
@@ -318,14 +386,40 @@ impl PluginManager {
                 .map_err(|e| format!("read local archive failed: {e}"))??;
             return Ok((bytes, format!("local:{trimmed}")));
         }
-        if let Some(seed_dir) = self.seed_plugins_dir.read().ok().and_then(|g| g.clone()) {
-            let bare_id = trimmed.split('@').next().unwrap_or(trimmed);
-            if let Some(seed_path) = find_seed_archive(&seed_dir, bare_id) {
-                let bytes =
-                    tokio::task::spawn_blocking(move || read_local_archive_bounded(&seed_path))
+        let (bare_id, requested_ver) = match trimmed.split_once('@') {
+            Some((id, ver)) if !id.is_empty() && !ver.trim().is_empty() => (id, Some(ver.trim())),
+            _ => (trimmed, None),
+        };
+        // [I4] Only reuse `--seed-plugins-dir` when:
+        // - not an unpinned market Update (so `Update` never silently reinstalls an older seed), AND
+        // - if `spec` pinned `@<version>`, the seed archive's verified manifest version equals it.
+        if !(is_update && requested_ver.is_none()) {
+            if let Some(seed_dir) = self.seed_plugins_dir.read().ok().and_then(|g| g.clone()) {
+                let candidate_path = requested_ver
+                    .and_then(|v| {
+                        let exact = seed_dir.join(format!("{bare_id}-{v}.agipkg"));
+                        exact.is_file().then_some(exact)
+                    })
+                    .or_else(|| find_seed_archive(&seed_dir, bare_id));
+                if let Some(seed_path) = candidate_path {
+                    let expected_v = requested_ver.map(str::to_owned);
+                    let matched =
+                        tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, String> {
+                            let bytes = read_local_archive_bounded(&seed_path)?;
+                            if let Some(want) = expected_v.as_deref() {
+                                let verified = agipkg::verify(&bytes, None)?;
+                                if verified.manifest.version != want {
+                                    return Ok(None);
+                                }
+                            }
+                            Ok(Some(bytes))
+                        })
                         .await
                         .map_err(|e| format!("read seed archive failed: {e}"))??;
-                return Ok((bytes, "seed".to_string()));
+                    if let Some(bytes) = matched {
+                        return Ok((bytes, "seed".to_string()));
+                    }
+                }
             }
         }
         let host_snapshot = self.host_capabilities_snapshot();
@@ -391,6 +485,10 @@ impl PluginManager {
         task: &ClusterTaskRecord,
         rt: &super::ClusterPluginRuntime,
     ) -> Result<(i64, serde_json::Value, String), String> {
+        if self.external_plugins_disabled() {
+            return Err("external plugins disabled".into());
+        }
+        let is_update = task.operation == ClusterTaskOperation::Update;
         let spec = task
             .request_json
             .get("spec")
@@ -400,13 +498,46 @@ impl PluginManager {
             .request_json
             .get("expected_sha256")
             .and_then(|v| v.as_str());
+        let allow_incompatible = task
+            .request_json
+            .get("allow_incompatible")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let allow_downgrade = task
+            .request_json
+            .get("allow_downgrade")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let force = task
+            .request_json
+            .get("force")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
         let payload = self
-            .stage_and_verify_spec_for_cluster(spec, expected_sha)
+            .stage_and_verify_spec_for_cluster_op(spec, expected_sha, is_update)
             .await?;
         let plugin_id = payload.manifest.id.clone();
 
+        // [I4] Enforce exact target plugin_id on Update tasks.
+        if is_update && plugin_id != task.plugin_id {
+            return Err(format!(
+                "update archive plugin_id '{plugin_id}' does not match target '{}'",
+                task.plugin_id
+            ));
+        }
+        // [I4] Enforce host compatibility unless explicitly allowed or exempted.
+        let compat = self.evaluate_manifest_compat(&payload.manifest);
+        if compat.state == CompatibilityState::Incompatible && !allow_incompatible {
+            return Err(format!(
+                "plugin '{}' v{} is incompatible with host: {}",
+                plugin_id,
+                payload.manifest.version,
+                compat.reason.as_deref().unwrap_or("incompatible host API")
+            ));
+        }
+
         for _attempt in 0..MAX_COMMIT_RETRIES {
-            let activate = self.reserve_and_upload_artifact(&payload, rt).await?;
             let snap = self.cluster_load_snapshot().await?;
             if let Some(exp) = task.expected_patch_revision {
                 if snap.head.desired_revision != exp {
@@ -414,6 +545,40 @@ impl PluginManager {
                 }
             }
             let existing_pkg = snap.packages.iter().find(|p| p.plugin_id == plugin_id);
+            if let Some(old) = existing_pkg {
+                // [I4] Enforce downgrade & idempotent up-to-date guards matching local install.rs.
+                if old.current_archive_sha256 == payload.archive_sha256 && !force {
+                    let summary = format!(
+                        "'{}' v{} is already up to date",
+                        plugin_id, payload.manifest.version
+                    );
+                    return Ok((
+                        snap.head.desired_revision,
+                        json!({
+                            "plugin_id": plugin_id,
+                            "version": payload.manifest.version,
+                            "desired_revision": snap.head.desired_revision,
+                            "needs_reload": false,
+                        }),
+                        summary,
+                    ));
+                }
+                if !allow_downgrade {
+                    if let (Ok(target_sv), Ok(cur_sv)) = (
+                        SemVer::parse(&payload.manifest.version),
+                        SemVer::parse(&old.current_version),
+                    ) {
+                        if target_sv < cur_sv {
+                            return Err(format!(
+                                "version downgrade rejected for '{}': v{} -> v{} (pass allow_downgrade=true to roll back)",
+                                plugin_id, old.current_version, payload.manifest.version
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let activate = self.reserve_and_upload_artifact(&payload, rt).await?;
             let (prev_arch, prev_dir, prev_ver, inst_id, parallel_rev) = match existing_pkg {
                 Some(old) if old.current_archive_sha256 != payload.archive_sha256 => (
                     Some(old.current_archive_sha256.clone()),

@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::manager::PluginManager;
 
-pub(super) fn secret_scope<'a>(
+pub(crate) fn secret_scope<'a>(
     manifest: &'a PluginManifestV2,
     secret: &str,
 ) -> impl Iterator<Item = &'a str> {
@@ -59,30 +59,41 @@ pub(super) struct ConfigSecret<'a> {
 impl<'a> ConfigSecret<'a> {
     pub fn new(manager: &PluginManager, manifest: &'a PluginManifestV2, field: &str) -> Self {
         let scope: Vec<_> = secret_scope(manifest, field).collect();
-        let key = config_secret_key(field);
-        if scope.is_empty() {
-            return Self {
-                key,
-                legacy: None,
-                scope,
-            };
-        }
-        let digest = if let Some(cluster) = manager.cluster_backend() {
+        let legacy_key = config_secret_key(field);
+        if let Some(cluster) = manager.cluster_backend() {
+            // In cluster mode, every config secret (with or without x-secret-scope) is isolated
+            // under a logical `(project_id, profile_name, field)` Vault slot so sibling profiles
+            // or projects sharing one DB-wide encrypted Vault never overwrite or purge each other.
             let mut hasher = Sha256::new();
             hasher.update(cluster.project_id.as_bytes());
             hasher.update([0u8]);
             hasher.update(manager.profile_name.as_bytes());
             hasher.update([0u8]);
             hasher.update(field.as_bytes());
-            hasher.finalize()
-        } else {
-            Sha256::digest(json!([manager.profile_name, field]).to_string())
-        };
+            let digest = hasher.finalize();
+            return Self {
+                key: format!("__host_cfg_scope_{digest:x}"),
+                legacy: Some(legacy_key),
+                scope,
+            };
+        }
+        if scope.is_empty() {
+            return Self {
+                key: legacy_key,
+                legacy: None,
+                scope,
+            };
+        }
+        let digest = Sha256::digest(json!([manager.profile_name, field]).to_string());
         Self {
             key: format!("__host_cfg_scope_{digest:x}"),
-            legacy: Some(key),
+            legacy: Some(legacy_key),
             scope,
         }
+    }
+
+    pub fn is_unscoped(&self) -> bool {
+        self.scope.is_empty()
     }
 
     fn destination(&self, config: &Value) -> Option<Value> {
@@ -111,6 +122,17 @@ impl<'a> ConfigSecret<'a> {
 }
 
 impl PluginManager {
+    /// Scoped Vault keys owned strictly by this `(project_id, profile_name)`.
+    pub(crate) fn scoped_config_secret_keys(
+        &self,
+        manifest: &PluginManifestV2,
+    ) -> BTreeSet<String> {
+        collect_secret_field_names(manifest)
+            .iter()
+            .map(|field| ConfigSecret::new(self, manifest, field).key)
+            .collect()
+    }
+
     /// Cleanup and rollback also accept legacy slots written before upgrade.
     pub(crate) fn config_secret_keys(&self, manifest: &PluginManifestV2) -> BTreeSet<String> {
         collect_secret_field_names(manifest)

@@ -115,10 +115,13 @@ impl PgPluginRegistryStore {
             .await
             .map_err(|e| CoreError::Storage(format!("pg lock gc barrier: {e}")))?;
 
+        let ttl_ms = input.expires_at_ms.saturating_sub(input.now_ms);
         let row = sqlx::query(
             "INSERT INTO plugin_artifact_pins
                 (project_id, pin_id, pin_kind, required_gc_state, archive_sha256, holder_id, expires_at_ms, created_at_ms)
-             VALUES ($1, $2, 'backup_snapshot', 'active', $3, $4, $5, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
+             VALUES ($1, $2, 'backup_snapshot', 'active', $3, $4,
+                     (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + $5,
+                     (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
              ON CONFLICT (project_id, pin_id) DO UPDATE SET
                 pin_kind = EXCLUDED.pin_kind,
                 archive_sha256 = EXCLUDED.archive_sha256,
@@ -130,7 +133,7 @@ impl PgPluginRegistryStore {
         .bind(input.pin_id.trim())
         .bind(input.archive_sha256.as_deref())
         .bind(input.holder_id.trim())
-        .bind(input.expires_at_ms)
+        .bind(ttl_ms)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| {
@@ -175,6 +178,7 @@ impl PgPluginRegistryStore {
         input: &AcquirePinInput,
     ) -> CoreResult<PluginArtifactPinRecord> {
         Self::validate_pin_input(input)?;
+        let ttl_ms = input.expires_at_ms.saturating_sub(input.now_ms);
         if input.pin_kind == PluginPinKind::BackupSnapshot {
             let mut tx = self
                 .pool
@@ -209,7 +213,9 @@ impl PgPluginRegistryStore {
             let row = sqlx::query(
                 "INSERT INTO plugin_artifact_pins
                     (project_id, pin_id, pin_kind, required_gc_state, archive_sha256, holder_id, expires_at_ms, created_at_ms)
-                 VALUES ($1, $2, 'backup_snapshot', 'active', $3, $4, $5, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
+                 VALUES ($1, $2, 'backup_snapshot', 'active', $3, $4,
+                         (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + $5,
+                         (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
                  ON CONFLICT (project_id, pin_id) DO UPDATE SET
                     pin_kind = EXCLUDED.pin_kind,
                     archive_sha256 = EXCLUDED.archive_sha256,
@@ -221,7 +227,7 @@ impl PgPluginRegistryStore {
             .bind(input.pin_id.trim())
             .bind(input.archive_sha256.as_deref())
             .bind(input.holder_id.trim())
-            .bind(input.expires_at_ms)
+            .bind(ttl_ms)
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| {
@@ -243,7 +249,9 @@ impl PgPluginRegistryStore {
         let row = sqlx::query(
             "INSERT INTO plugin_artifact_pins
                 (project_id, pin_id, pin_kind, required_gc_state, archive_sha256, holder_id, expires_at_ms, created_at_ms)
-             VALUES ($1, $2, $3, 'active', $4, $5, $6, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
+             VALUES ($1, $2, $3, 'active', $4, $5,
+                     (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + $6,
+                     (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
              ON CONFLICT (project_id, pin_id) DO UPDATE SET
                 pin_kind = EXCLUDED.pin_kind,
                 archive_sha256 = EXCLUDED.archive_sha256,
@@ -256,7 +264,7 @@ impl PgPluginRegistryStore {
         .bind(input.pin_kind.as_str())
         .bind(input.archive_sha256.as_deref())
         .bind(input.holder_id.trim())
-        .bind(input.expires_at_ms)
+        .bind(ttl_ms)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| {

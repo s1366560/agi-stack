@@ -170,7 +170,17 @@ impl PgPluginRegistryStore {
                 sync_phase = EXCLUDED.sync_phase,
                 plugins_json = EXCLUDED.plugins_json,
                 last_error = EXCLUDED.last_error,
-                last_sync_ms = EXCLUDED.last_sync_ms,
+                last_sync_ms = CASE
+                    WHEN NOT $11 THEN 0
+                    WHEN plugin_replica_state.last_sync_ms = 0
+                      OR plugin_replica_state.boot_id IS DISTINCT FROM EXCLUDED.boot_id
+                      OR plugin_replica_state.applied_revision IS DISTINCT FROM EXCLUDED.applied_revision
+                      OR plugin_replica_state.applied_trust_generation IS DISTINCT FROM EXCLUDED.applied_trust_generation
+                      OR plugin_replica_state.sync_phase IS DISTINCT FROM EXCLUDED.sync_phase
+                      OR plugin_replica_state.plugins_json IS DISTINCT FROM EXCLUDED.plugins_json
+                    THEN EXCLUDED.last_sync_ms
+                    ELSE plugin_replica_state.last_sync_ms
+                END,
                 heartbeat_at_ms = EXCLUDED.heartbeat_at_ms,
                 lease_expires_at_ms = EXCLUDED.lease_expires_at_ms
              RETURNING *",

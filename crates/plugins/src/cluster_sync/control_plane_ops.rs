@@ -196,16 +196,17 @@ impl PluginManager {
         if !self.is_cluster_mode() {
             return self.replace_indexes(next);
         }
-        let saved = self.market.replace_indexes(next)?;
+        // [I7] Validate candidate indexes purely without mutating local disk/memory prior to PG commit.
+        let validated = self.market.validate_indexes(next)?;
         let snap = self.cluster_load_snapshot().await?;
-        let new_ids: BTreeSet<&str> = saved.iter().map(|i| i.id.as_str()).collect();
+        let new_ids: BTreeSet<&str> = validated.iter().map(|i| i.id.as_str()).collect();
         let delete_market_indexes: Vec<String> = snap
             .market_indexes
             .iter()
             .filter(|old| !new_ids.contains(old.index_id.as_str()))
             .map(|old| old.index_id.clone())
             .collect();
-        let upsert_market_indexes: Vec<ClusterMarketIndexRecord> = saved
+        let upsert_market_indexes: Vec<ClusterMarketIndexRecord> = validated
             .iter()
             .map(|i| ClusterMarketIndexRecord {
                 index_id: i.id.clone(),
@@ -231,7 +232,7 @@ impl PluginManager {
         };
         self.cluster_commit_and_sync(&mutation, ClusterSyncHintKind::DesiredRevision)
             .await?;
-        Ok(saved)
+        Ok(self.market.list_indexes())
     }
 
     pub async fn list_exemptions_cluster(&self) -> Result<Vec<CompatibilityExemption>, String> {
@@ -347,6 +348,64 @@ impl PluginManager {
             .collect())
     }
 
+    /// Cluster-aware retry for first-boot default plugin bootstrap (C2 & I3).
+    pub async fn retry_bootstrap_cluster(
+        self: &Arc<Self>,
+    ) -> Result<crate::lifecycle::first_boot::BootstrapState, String> {
+        self.ensure_writes_allowed()?;
+        let Some(rt) = self.cluster_runtime() else {
+            return Ok(self.start_bootstrap_retry());
+        };
+        if self.external_plugins_disabled() {
+            return Err("external plugins disabled".into());
+        }
+        let defaults = rt
+            .boot_default_plugins
+            .read()
+            .map(|v| v.clone())
+            .unwrap_or_default();
+        let snap = self.cluster_load_snapshot().await?;
+        if snap.head.desired_revision > 0
+            || snap.head.bootstrap_status
+                == crate::cluster_backend::ClusterBootstrapStatus::Completed
+        {
+            return Ok(crate::lifecycle::first_boot::BootstrapState {
+                completed: true,
+                status: crate::lifecycle::first_boot::BootstrapStatus::Completed,
+                requested_plugins: defaults,
+                updated_at_ms: now_millis(),
+                ..Default::default()
+            });
+        }
+        if defaults.is_empty() {
+            return Ok(crate::lifecycle::first_boot::BootstrapState {
+                completed: true,
+                status: crate::lifecycle::first_boot::BootstrapStatus::Completed,
+                skip_reason: Some("no default plugins configured".into()),
+                updated_at_ms: now_millis(),
+                ..Default::default()
+            });
+        }
+        if snap.head.bootstrap_status == crate::cluster_backend::ClusterBootstrapStatus::Failed {
+            let _ = rt
+                .backend
+                .state
+                .set_bootstrap_status(
+                    crate::cluster_backend::ClusterBootstrapStatus::Pending,
+                    json!({}),
+                )
+                .await;
+        }
+        self.enqueue_cluster_bootstrap_task(&defaults).await?;
+        Ok(crate::lifecycle::first_boot::BootstrapState {
+            completed: false,
+            status: crate::lifecycle::first_boot::BootstrapStatus::Running,
+            requested_plugins: defaults,
+            updated_at_ms: now_millis(),
+            ..Default::default()
+        })
+    }
+
     // --- Cluster Task Enqueue Endpoints (with Idempotency-Key & ActivePluginConflict) ---
 
     async fn enqueue_cluster_task_record(
@@ -395,24 +454,22 @@ impl PluginManager {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn enqueue_install_cluster(
         self: &Arc<Self>,
         req: PluginInstallRequest,
-        expected_sha256: Option<String>,
-        session_document_migration: Option<String>,
-        ui_module_migration: Option<String>,
-        allow_notifications: Option<bool>,
-        idempotency_key: Option<String>,
+        opts: ClusterInstallOptions,
     ) -> Result<PluginTaskSnapshot, String> {
         self.ensure_writes_allowed()?;
+        if self.external_plugins_disabled() {
+            return Err("external plugins disabled".into());
+        }
         if !self.is_cluster_mode() {
             return self.enqueue_install_with_notifications(
                 req,
-                expected_sha256,
-                session_document_migration,
-                ui_module_migration,
-                allow_notifications,
+                opts.expected_sha256,
+                opts.session_document_migration,
+                opts.ui_module_migration,
+                opts.allow_notifications,
             );
         }
         let spec = req.spec.trim().to_string();
@@ -423,40 +480,38 @@ impl PluginManager {
         self.enqueue_cluster_task_record(
             &plugin_id,
             ClusterTaskOperation::Install,
-            idempotency_key,
+            opts.idempotency_key,
             None,
             None,
             json!({
                 "spec": spec,
-                "expected_sha256": expected_sha256,
+                "expected_sha256": opts.expected_sha256,
                 "allow_incompatible": req.allow_incompatible,
             }),
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn enqueue_update_cluster(
         self: &Arc<Self>,
         plugin_id: &str,
         req: PluginUpdateRequest,
-        review: Option<PluginUpdateReviewDto>,
-        session_document_migration: Option<String>,
-        ui_module_migration: Option<String>,
-        allow_notifications: Option<bool>,
-        idempotency_key: Option<String>,
+        opts: ClusterUpdateOptions,
     ) -> Result<PluginTaskSnapshot, String> {
         self.ensure_writes_allowed()?;
+        if self.external_plugins_disabled() {
+            return Err("external plugins disabled".into());
+        }
         if !self.is_cluster_mode() {
-            return if let Some(review) = review {
+            return if let Some(review) = opts.review {
                 self.enqueue_confirmed_update(plugin_id, req, review)
             } else {
                 self.enqueue_update_with_notifications(
                     plugin_id,
                     req,
-                    session_document_migration,
-                    ui_module_migration,
-                    allow_notifications,
+                    opts.session_document_migration,
+                    opts.ui_module_migration,
+                    opts.allow_notifications,
                 )
             };
         }
@@ -472,18 +527,111 @@ impl PluginManager {
         self.enqueue_cluster_task_record(
             plugin_id,
             ClusterTaskOperation::Update,
-            idempotency_key,
+            opts.idempotency_key,
             None,
             None,
             json!({
                 "spec": spec,
                 "target_version": req.target_version,
                 "expected_sha256": req.expected_sha256,
+                "allow_incompatible": req.allow_incompatible,
                 "allow_downgrade": req.allow_downgrade,
                 "force": req.force,
             }),
         )
         .await
+    }
+
+    pub async fn enqueue_batch_update_cluster(
+        self: &Arc<Self>,
+        plugin_ids: Option<Vec<String>>,
+        idempotency_key: Option<String>,
+    ) -> Result<Vec<PluginTaskSnapshot>, String> {
+        self.ensure_writes_allowed()?;
+        if self.external_plugins_disabled() {
+            return Err("external plugins disabled".into());
+        }
+        if !self.is_cluster_mode() {
+            return self.enqueue_batch_update(plugin_ids).await;
+        }
+        let candidates = self.check_updates(false).await?;
+        let filter: Option<BTreeSet<String>> =
+            plugin_ids.map(|ids| ids.into_iter().map(|s| s.trim().to_owned()).collect());
+        let batch_id = format!(
+            "ubatch-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        );
+        let mut tasks = Vec::new();
+        for c in candidates {
+            if let Some(ref set) = filter {
+                if !set.contains(&c.plugin_id) {
+                    continue;
+                }
+            }
+            let spec = format!("{}@{}", c.plugin_id, c.latest_version);
+            let item_idem = idempotency_key
+                .as_ref()
+                .map(|k| format!("{k}:{}", c.plugin_id));
+            let snap = self
+                .enqueue_cluster_task_record(
+                    &c.plugin_id,
+                    ClusterTaskOperation::Update,
+                    item_idem,
+                    None,
+                    Some(batch_id.clone()),
+                    json!({
+                        "spec": spec,
+                        "target_version": c.latest_version,
+                    }),
+                )
+                .await?;
+            tasks.push(snap);
+        }
+        Ok(tasks)
+    }
+
+    pub async fn enqueue_confirmed_updates_cluster(
+        self: &Arc<Self>,
+        reviews: Vec<PluginUpdateReviewDto>,
+        idempotency_key: Option<String>,
+    ) -> Result<Vec<PluginTaskSnapshot>, String> {
+        self.ensure_writes_allowed()?;
+        if self.external_plugins_disabled() {
+            return Err("external plugins disabled".into());
+        }
+        if !self.is_cluster_mode() {
+            return self.enqueue_confirmed_updates(reviews).await;
+        }
+        if reviews.is_empty() {
+            return Err("expected a non-empty selection of distinct plugin updates".into());
+        }
+        let batch_id = format!(
+            "ubatch-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        );
+        let mut tasks = Vec::with_capacity(reviews.len());
+        for review in reviews {
+            let spec = format!("{}@{}", review.plugin_id, review.target_version);
+            let item_idem = idempotency_key
+                .as_ref()
+                .map(|k| format!("{k}:{}", review.plugin_id));
+            let snap = self
+                .enqueue_cluster_task_record(
+                    &review.plugin_id,
+                    ClusterTaskOperation::Update,
+                    item_idem,
+                    None,
+                    Some(batch_id.clone()),
+                    json!({
+                        "spec": spec,
+                        "target_version": review.target_version,
+                        "expected_sha256": review.expected_sha256,
+                    }),
+                )
+                .await?;
+            tasks.push(snap);
+        }
+        Ok(tasks)
     }
 
     pub async fn enqueue_rollback_cluster(
@@ -555,6 +703,9 @@ impl PluginManager {
         idempotency_key: Option<String>,
     ) -> Result<BatchInstallResult, String> {
         self.ensure_writes_allowed()?;
+        if self.external_plugins_disabled() {
+            return Err("external plugins disabled".into());
+        }
         if !self.is_cluster_mode() {
             return self
                 .enqueue_batch_install_with_notifications(
@@ -590,6 +741,26 @@ impl PluginManager {
             unresolved: Vec::new(),
         })
     }
+}
+
+/// Optional install arguments for [`PluginManager::enqueue_install_cluster`].
+#[derive(Debug, Clone, Default)]
+pub struct ClusterInstallOptions {
+    pub expected_sha256: Option<String>,
+    pub session_document_migration: Option<String>,
+    pub ui_module_migration: Option<String>,
+    pub allow_notifications: Option<bool>,
+    pub idempotency_key: Option<String>,
+}
+
+/// Optional update arguments for [`PluginManager::enqueue_update_cluster`].
+#[derive(Debug, Clone, Default)]
+pub struct ClusterUpdateOptions {
+    pub review: Option<PluginUpdateReviewDto>,
+    pub session_document_migration: Option<String>,
+    pub ui_module_migration: Option<String>,
+    pub allow_notifications: Option<bool>,
+    pub idempotency_key: Option<String>,
 }
 
 pub(crate) fn infer_cluster_plugin_id(spec: &str) -> String {

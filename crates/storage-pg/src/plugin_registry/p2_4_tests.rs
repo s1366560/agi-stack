@@ -421,3 +421,166 @@ async fn pg_live_p2_4_sync_broker_eager_reconnect_false_surfaces_disconnect_via_
         "expected disconnect signal Ok(None) or Err(_), got {recv:?}"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL PostgreSQL instance"]
+async fn pg_live_p2_4_skewed_clock_pins_cross_project_refs_and_heartbeat_last_sync_ms() {
+    let Some(store) = connect_live_store().await else {
+        return;
+    };
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let proj_a = format!("proj_p24_pin_a_{suffix}");
+    let proj_b = format!("proj_p24_pin_b_{suffix}");
+    let reg_a = store.plugin_registry(&proj_a, "cloud", None).unwrap();
+    let reg_b = store.plugin_registry(&proj_b, "cloud", None).unwrap();
+
+    let server_now = reg_a.server_now_ms().await.unwrap();
+    seed_active_artifact(&reg_a, "agistack.pin-skew", "1.0.0", SHA_1, "dir-pin-skew").await;
+    assert!(reg_a
+        .mark_gc_after(SHA_1, server_now - 5_000)
+        .await
+        .unwrap());
+
+    // [I1] Lagged caller clock (now_ms = 1_000, expires_at_ms = 61_000 -> TTL 60s) MUST anchor
+    // expires_at_ms to PG clock_timestamp() and freeze Stage 1 GC!
+    let barrier = reg_a
+        .acquire_backup_barrier(&AcquirePinInput {
+            pin_id: "bak-skew-1".into(),
+            pin_kind: PluginPinKind::BackupSnapshot,
+            archive_sha256: None,
+            holder_id: "skewed-worker".into(),
+            expires_at_ms: 61_000,
+            now_ms: 1_000,
+        })
+        .await
+        .expect("acquire skewed-clock backup barrier");
+    assert!(
+        barrier.pin.expires_at_ms >= server_now + 50_000,
+        "barrier expires_at_ms must anchor to PG clock_timestamp(), got {}",
+        barrier.pin.expires_at_ms
+    );
+    assert!(reg_a.has_active_backup_barrier(0).await.unwrap());
+    let frozen = reg_a
+        .stage_unreferenced_for_gc(StageGcOptions {
+            now_ms: 0,
+            staging_orphan_grace_ms: 60_000,
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert!(
+        frozen.is_empty(),
+        "skewed-clock barrier must freeze Stage 1 GC"
+    );
+    assert!(reg_a.release_pin("bak-skew-1").await.unwrap());
+
+    // Also verify acquire_pin(RollbackHold) anchors expires_at_ms to PG clock_timestamp().
+    let hold = reg_a
+        .acquire_pin(&AcquirePinInput {
+            pin_id: "hold-skew-1".into(),
+            pin_kind: PluginPinKind::RollbackHold,
+            archive_sha256: Some(SHA_1.into()),
+            holder_id: "skewed-worker".into(),
+            expires_at_ms: 61_000,
+            now_ms: 1_000,
+        })
+        .await
+        .expect("acquire skewed-clock rollback hold");
+    assert!(hold.expires_at_ms >= server_now + 50_000);
+    assert!(reg_a.release_pin("hold-skew-1").await.unwrap());
+
+    // [C4] Cross-project reference count counts another project's reference to the same plugin_id.
+    let shared_plugin = format!("agistack.crossproj.{suffix}");
+    seed_active_artifact(&reg_b, &shared_plugin, "1.0.0", SHA_2, "dir-cross-b").await;
+    reg_b
+        .commit_desired_mutation(&DesiredStateMutation {
+            expected_desired_revision: 0,
+            now_ms: server_now,
+            upsert_packages: vec![PluginDesiredPackageRecord {
+                plugin_id: shared_plugin.clone(),
+                installation_id: "inst-b".into(),
+                parallel_revision: 1,
+                current_archive_sha256: SHA_2.into(),
+                current_dir_sha256: "dir-cross-b".into(),
+                current_version: "1.0.0".into(),
+                previous_archive_sha256: None,
+                previous_dir_sha256: None,
+                previous_version: None,
+                source: "market".into(),
+                unavailable_optional_json: json!([]),
+                updated_at_ms: server_now,
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        reg_a
+            .count_other_profile_references(&shared_plugin)
+            .await
+            .unwrap()
+            >= 1,
+        "count_other_profile_references must count references across other projects"
+    );
+
+    // [M4] No-op heartbeat advances heartbeat_at_ms while preserving last_sync_ms; revision advance updates last_sync_ms.
+    let hb1 = reg_a
+        .upsert_replica_state(&UpsertReplicaStateInput {
+            replica_id: "pod-hb".into(),
+            boot_id: "boot-1".into(),
+            host_version: "0.3.0".into(),
+            applied_revision: 1,
+            applied_trust_generation: 1,
+            sync_phase: PluginSyncPhase::Synced,
+            plugins_json: json!([]),
+            last_error: None,
+            last_sync_ms: 1,
+            heartbeat_at_ms: 0,
+            lease_expires_at_ms: 30_000,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let hb2 = reg_a
+        .upsert_replica_state(&UpsertReplicaStateInput {
+            replica_id: "pod-hb".into(),
+            boot_id: "boot-1".into(),
+            host_version: "0.3.0".into(),
+            applied_revision: 1,
+            applied_trust_generation: 1,
+            sync_phase: PluginSyncPhase::Synced,
+            plugins_json: json!([]),
+            last_error: None,
+            last_sync_ms: 1,
+            heartbeat_at_ms: 0,
+            lease_expires_at_ms: 30_000,
+        })
+        .await
+        .unwrap();
+    assert!(hb2.heartbeat_at_ms > hb1.heartbeat_at_ms);
+    assert_eq!(
+        hb2.last_sync_ms, hb1.last_sync_ms,
+        "no-op heartbeat must preserve last_sync_ms"
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let hb3 = reg_a
+        .upsert_replica_state(&UpsertReplicaStateInput {
+            replica_id: "pod-hb".into(),
+            boot_id: "boot-1".into(),
+            host_version: "0.3.0".into(),
+            applied_revision: 2,
+            applied_trust_generation: 1,
+            sync_phase: PluginSyncPhase::Synced,
+            plugins_json: json!([]),
+            last_error: None,
+            last_sync_ms: 1,
+            heartbeat_at_ms: 0,
+            lease_expires_at_ms: 30_000,
+        })
+        .await
+        .unwrap();
+    assert!(
+        hb3.last_sync_ms > hb2.last_sync_ms,
+        "sync revision advance must advance last_sync_ms"
+    );
+}

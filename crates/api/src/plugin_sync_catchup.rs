@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 use crate::state::ApiState;
 
+const MIN_DATA_PLANE_CATCHUP: Duration = Duration::from_millis(200);
 const MAX_DATA_PLANE_CATCHUP: Duration = Duration::from_secs(3);
 const RETRY_AFTER_SECS: u64 = 2;
 
@@ -50,7 +51,7 @@ pub(crate) async fn try_data_plane_catchup(state: &ApiState) -> CatchUpOutcome {
     let timeout = backend
         .config
         .data_plane_catchup_timeout
-        .min(MAX_DATA_PLANE_CATCHUP);
+        .clamp(MIN_DATA_PLANE_CATCHUP, MAX_DATA_PLANE_CATCHUP);
     match state.plugin_manager.catch_up_for_data_plane(timeout).await {
         Ok(outcome) => outcome,
         Err(_) => CatchUpOutcome::Degraded,

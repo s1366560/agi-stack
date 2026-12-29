@@ -344,6 +344,7 @@ impl PluginManager {
         self: &Arc<Self>,
         reviews: Vec<Review>,
     ) -> Result<Vec<PluginTaskSnapshot>, String> {
+        self.ensure_writes_allowed()?;
         let ids: Vec<_> = reviews.iter().map(|r| r.plugin_id.clone()).collect();
         let candidates = self.selected_updates(&ids).await?;
         let mut pending = Vec::new();
