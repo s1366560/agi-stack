@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -248,7 +248,10 @@ test(
       ['plugin', 'check', join(REPO_ROOT, 'plugins', PLUGIN_ID), '--strict'],
       { encoding: 'utf8', timeout: 60000 },
     );
-    assert.match(strictCheck, /Checked agistack\.opensky@0\.1\.0/);
+    const sourceVersion = JSON.parse(
+      readFileSync(join(REPO_ROOT, 'plugins', PLUGIN_ID, 'ui/package.json'), 'utf8'),
+    ).version;
+    assert.equal(strictCheck.trim(), `Checked ${PLUGIN_ID}@${sourceVersion}`);
 
     // 2. Pack, sign, and verify the real agistack.opensky checkout (with compiled
     //    agistack-opensky-ui companion binary <= 9 MiB) plus V1 (0.1.0) and V2
@@ -267,7 +270,7 @@ test(
 
     const realPkg = kit.pack('opensky');
     const realManifest = readPackageManifest(realPkg);
-    assert.equal(realManifest.version, '0.1.0');
+    assert.equal(realManifest.version, sourceVersion);
     assert.equal(realManifest.ui?.native_companion?.program, 'agistack-opensky-ui');
     const hostTarget = hostProgramTarget();
     const realVariant = realManifest.ui?.native_companion?.program_variants?.[hostTarget];
