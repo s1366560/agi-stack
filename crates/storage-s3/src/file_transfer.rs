@@ -9,11 +9,16 @@ use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 
 use agistack_core::ports::{CoreError, CoreResult, ObjectStore};
 
-use crate::{gerr, is_not_found, S3ObjectStore};
+use crate::{gerr, is_not_found, S3ObjectStore, DEFAULT_STREAM_IDLE_TIMEOUT_MS};
 
 /// Threshold and part size (`16 MiB`) for S3 multipart file uploads.
 /// Exceeds S3's 5 MiB minimum part size while bounding in-flight RAM per part.
 pub const MULTIPART_PART_SIZE_BYTES: usize = 16 * 1024 * 1024;
+/// Objects larger than `16 MiB` stream via S3 Multipart Upload instead of single `PutObject`.
+pub const MULTIPART_THRESHOLD_BYTES: usize = MULTIPART_PART_SIZE_BYTES;
+/// Default per-chunk stream idle timeout (`60s`) for S3 downloads.
+pub const DEFAULT_STREAM_IDLE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(DEFAULT_STREAM_IDLE_TIMEOUT_MS);
 const MAX_MULTIPART_PARTS: i32 = 10_000;
 
 impl S3ObjectStore {
@@ -340,14 +345,24 @@ impl S3ObjectStore {
         let mut writer = BufWriter::new(file);
         let mut written: u64 = 0;
 
-        while let Some(chunk) = match out.body.try_next().await {
-            Ok(chunk) => chunk,
-            Err(e) => {
-                drop(writer);
-                let _ = fs::remove_file(dest);
-                return Err(gerr(e));
+        while let Some(chunk) =
+            match tokio::time::timeout(self.stream_idle_timeout, out.body.try_next()).await {
+                Ok(Ok(chunk)) => chunk,
+                Ok(Err(e)) => {
+                    drop(writer);
+                    let _ = fs::remove_file(dest);
+                    return Err(gerr(e));
+                }
+                Err(_) => {
+                    drop(writer);
+                    let _ = fs::remove_file(dest);
+                    return Err(CoreError::Storage(format!(
+                        "S3 object '{key}' stream idle timeout after {}ms",
+                        self.stream_idle_timeout.as_millis()
+                    )));
+                }
             }
-        } {
+        {
             let next_written = written.saturating_add(chunk.len() as u64);
             if next_written > max_bytes {
                 drop(writer);

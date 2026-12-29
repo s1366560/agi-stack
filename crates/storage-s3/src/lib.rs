@@ -5,6 +5,8 @@ pub mod attachment_store;
 pub mod config;
 mod file_transfer;
 pub mod plugin_artifact_store;
+#[cfg(test)]
+mod pr2c_tests;
 pub mod prepared_spill_objects;
 pub mod spill_store;
 
@@ -20,9 +22,11 @@ pub use config::{
     validate_bucket_name, validate_endpoint_url, validate_id, validate_key_prefix, S3Config,
     DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_OPERATION_TIMEOUT_MS,
     DEFAULT_PLUGIN_ARTIFACT_ATTEMPT_TIMEOUT_MS, DEFAULT_PLUGIN_ARTIFACT_MAX_RETRY_ATTEMPTS,
-    MAX_ALLOWED_RETRY_ATTEMPTS,
+    DEFAULT_STREAM_IDLE_TIMEOUT_MS, MAX_ALLOWED_RETRY_ATTEMPTS,
 };
-pub use file_transfer::MULTIPART_PART_SIZE_BYTES;
+pub use file_transfer::{
+    DEFAULT_STREAM_IDLE_TIMEOUT, MULTIPART_PART_SIZE_BYTES, MULTIPART_THRESHOLD_BYTES,
+};
 pub use plugin_artifact_store::{
     validate_archive_sha256, validate_storage_generation, PluginArtifactKey, PutPluginArtifact,
     S3PluginArtifactStore, StoredPluginArtifact, MAX_PLUGIN_ARTIFACT_BYTES,
@@ -85,9 +89,14 @@ pub async fn connect_with_config(cfg: &S3Config) -> CoreResult<S3ObjectStore> {
             })?;
     }
 
+    let stream_idle_timeout = std::time::Duration::from_millis(
+        cfg.stream_idle_timeout_ms
+            .unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
+    );
     Ok(S3ObjectStore {
         client,
         bucket: cfg.bucket.clone(),
+        stream_idle_timeout,
     })
 }
 
@@ -96,6 +105,7 @@ pub async fn connect_with_config(cfg: &S3Config) -> CoreResult<S3ObjectStore> {
 pub struct S3ObjectStore {
     client: Client,
     bucket: String,
+    stream_idle_timeout: std::time::Duration,
 }
 
 impl S3ObjectStore {
@@ -104,7 +114,13 @@ impl S3ObjectStore {
         Self {
             client,
             bucket: bucket.into(),
+            stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
         }
+    }
+
+    pub fn with_stream_idle_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.stream_idle_timeout = timeout;
+        self
     }
 
     pub fn bucket(&self) -> &str {
@@ -135,7 +151,18 @@ impl S3ObjectStore {
             )));
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = out.body.try_next().await.map_err(gerr)? {
+        while let Some(chunk) =
+            match tokio::time::timeout(self.stream_idle_timeout, out.body.try_next()).await {
+                Ok(Ok(chunk)) => chunk,
+                Ok(Err(e)) => return Err(gerr(e)),
+                Err(_) => {
+                    return Err(CoreError::Storage(format!(
+                        "S3 object '{key}' stream idle timeout after {}ms",
+                        self.stream_idle_timeout.as_millis()
+                    )));
+                }
+            }
+        {
             if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
                 return Err(CoreError::Storage(format!(
                     "S3 object '{key}' exceeded max_bytes limit ({max_bytes}) while streaming"
@@ -361,7 +388,9 @@ impl ObjectStore for S3ObjectStore {
             if out.is_truncated().unwrap_or(false) {
                 continuation = out.next_continuation_token().map(str::to_string);
                 if continuation.is_none() {
-                    break;
+                    return Err(CoreError::Storage(
+                        "S3 list response truncated without next_continuation_token".into(),
+                    ));
                 }
             } else {
                 break;

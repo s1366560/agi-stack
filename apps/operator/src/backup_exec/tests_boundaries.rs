@@ -477,7 +477,7 @@ async fn synthetic_multi_object_dataset_roundtrips_through_mutation_and_guarded_
         .expect("synthetic dataset guarded-purge restore succeeds");
     assert!(rs_summary.ok);
     assert_eq!(rs_summary.s3_object_count, Some(20));
-    assert_eq!(rs_summary.s3_purged_count, Some(21)); // 19 surviving + 2 orphans
+    assert_eq!(rs_summary.s3_purged_count, Some(2)); // 2 surplus orphans purged after upserting all 20 objects
     assert_eq!(pg.restore_calls.load(Ordering::SeqCst), 1);
 
     let mut expected_after = expected_dataset;

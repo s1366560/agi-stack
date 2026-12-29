@@ -136,6 +136,69 @@ pub async fn reconcile_cluster(
         }
     }
 
+    // 3b. Mid-upgrade retargeting: if the operator updates spec.image while an upgrade is active
+    //     (e.g. fixing a typoed image tag), immediately pivot without waiting for the rollout deadline.
+    if matches!(
+        status.upgrade_phase,
+        UpgradePhase::PreUpgradeBackup
+            | UpgradePhase::Migrating
+            | UpgradePhase::RollingOut
+            | UpgradePhase::Verifying
+    ) && status.active_restore_owner.is_none()
+        && status.target_image.as_deref() != Some(ctx.target_image.as_str())
+    {
+        let prev_phase = status.upgrade_phase;
+        let old_target = status
+            .target_image
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string());
+        status.active_migration_job = None;
+        status.active_pre_upgrade_backup = None;
+        upsert_condition(
+            &mut status.conditions,
+            condition_at(
+                CONDITION_ROLLOUT_VERIFYING,
+                "False",
+                "UpgradeRetargeted",
+                format!(
+                    "Retargeting upgrade from '{old_target}' to '{}'",
+                    ctx.target_image
+                ),
+                ctx.gen,
+                ctx.now,
+            ),
+        );
+        if status.current_image.as_deref() == Some(ctx.target_image.as_str()) {
+            status.target_image = None;
+            status.upgrade_phase = UpgradePhase::Idle;
+        } else {
+            status.target_image = Some(ctx.target_image.clone());
+            status.upgrade_phase = if prev_phase == UpgradePhase::PreUpgradeBackup
+                && cluster.spec.upgrade.backup_before_upgrade
+                && cluster.spec.backup.is_some()
+            {
+                UpgradePhase::PreUpgradeBackup
+            } else if cluster.spec.upgrade.run_migration_job {
+                UpgradePhase::Migrating
+            } else {
+                UpgradePhase::RollingOut
+            };
+        }
+        ctx.api
+            .emit_event(
+                &ctx.obj_ref,
+                K8sEventSpec::normal(
+                    "UpgradeRetargeted",
+                    "RetargetUpgrade",
+                    format!(
+                        "Target image changed mid-upgrade from '{old_target}' to '{}'; retargeting immediately",
+                        ctx.target_image
+                    ),
+                ),
+            )
+            .await?;
+    }
+
     // 4. Kick off initial install or upgrade from Idle when target image differs from current
     //    and no non-suspended restore holds active_restore_owner.
     if status.upgrade_phase == UpgradePhase::Idle

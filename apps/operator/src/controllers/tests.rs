@@ -40,6 +40,7 @@ pub fn sample_backup_dest() -> S3BackupDestination {
             secret_access_key_key: "secretAccessKey".to_string(),
             session_token_key: None,
         },
+        ca_bundle_config_map_ref: None,
     }
 }
 
@@ -97,6 +98,7 @@ pub fn sample_cluster(tag: &str) -> AgiStackCluster {
                         secret_access_key_key: "secretAccessKey".to_string(),
                         session_token_key: None,
                     },
+                    ca_bundle_config_map_ref: None,
                 },
                 neo4j: None,
             },
@@ -111,6 +113,9 @@ pub fn sample_cluster(tag: &str) -> AgiStackCluster {
                 schedule: None,
                 include_s3_artifacts: true,
                 retention: BackupRetentionSpec::default(),
+                failed_backups_history_limit: Some(3),
+                active_deadline_seconds: Some(3600),
+                time_zone: None,
             }),
             maintenance: None,
             ingress: Some(IngressSpec {
@@ -119,6 +124,7 @@ pub fn sample_cluster(tag: &str) -> AgiStackCluster {
                 hosts: vec!["agi.example.com".to_string()],
                 tls: Vec::new(),
                 annotations: Default::default(),
+                max_body_size: None,
             }),
             pdb: Some(PdbSpec::default()),
             network_policy: NetworkPolicySpec::default(),

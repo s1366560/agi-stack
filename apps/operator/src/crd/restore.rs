@@ -1,6 +1,6 @@
 //! `AgiStackRestore` (`agistack.io/v1alpha1`) custom resource definition and validation.
 
-use kube::CustomResource;
+use kube::{CustomResource, KubeSchema};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +17,7 @@ pub struct ExternalBackupSource {
     /// S3 location storing the backup archive and manifest.
     pub destination: S3BackupDestination,
     /// Object key pointing to the backup `manifest.json`.
+    #[schemars(length(min = 1))]
     pub manifest_key: String,
 }
 
@@ -60,7 +61,7 @@ impl ExternalBackupSource {
 }
 
 /// Desired state for a safe, mutually exclusive restore of an `AgiStackCluster`.
-#[derive(CustomResource, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(CustomResource, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, KubeSchema)]
 #[kube(
     group = "agistack.io",
     version = "v1alpha1",
@@ -77,8 +78,13 @@ impl ExternalBackupSource {
     printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#
 )]
 #[serde(rename_all = "camelCase")]
+#[x_kube(
+    validation = Rule::new("has(self.backupRef) != has(self.externalSource)").message("spec must specify exactly one of backupRef or externalSource"),
+    validation = Rule::new("!self.purgeS3PrefixBeforeRestore || self.restoreS3Artifacts").message("spec.purgeS3PrefixBeforeRestore cannot be enabled when restoreS3Artifacts is false")
+)]
 pub struct AgiStackRestoreSpec {
     /// Name of the target `AgiStackCluster` in the same namespace.
+    #[schemars(length(min = 1))]
     pub cluster_ref: String,
     /// Name of an existing `AgiStackBackup` CR in the same namespace (mutually exclusive with `externalSource`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,6 +115,7 @@ pub struct AgiStackRestoreSpec {
     pub tools_image: Option<String>,
     /// Maximum runtime in seconds for validation and restore Jobs (default `3600`).
     #[serde(default = "default_active_deadline_seconds")]
+    #[schemars(range(min = 1))]
     pub active_deadline_seconds: i64,
 }
 

@@ -45,6 +45,7 @@ fn sample_backup_destination(bucket: &str, prefix: Option<&str>) -> S3BackupDest
             secret_access_key_key: "secretAccessKey".into(),
             session_token_key: None,
         },
+        ca_bundle_config_map_ref: None,
     }
 }
 
@@ -448,6 +449,9 @@ fn cluster_spec_validates_cron_schedule_and_invariants() {
             max_backups: 7,
             max_age_days: Some(30),
         },
+        failed_backups_history_limit: Some(3),
+        active_deadline_seconds: Some(3600),
+        time_zone: None,
     });
     assert!(spec.validate().is_ok());
 

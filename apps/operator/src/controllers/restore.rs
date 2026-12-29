@@ -133,10 +133,7 @@ pub async fn reconcile_restore(
     // ResumingCluster, Verifying) do not require the source AgiStackBackup CR to still exist.
     let needs_source = match status.phase {
         RestorePhase::Pending | RestorePhase::Validating | RestorePhase::QuiescingCluster => true,
-        RestorePhase::Restoring => match status.restore_job_name.as_deref() {
-            Some(job_name) => api.get_job(&ns, job_name).await?.is_none(),
-            None => true,
-        },
+        RestorePhase::Restoring => status.restore_job_name.is_none(),
         RestorePhase::PostRestoreMigrate
         | RestorePhase::ResumingCluster
         | RestorePhase::Verifying

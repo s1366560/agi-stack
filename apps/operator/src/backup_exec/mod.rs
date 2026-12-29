@@ -7,6 +7,7 @@ pub mod pg_compat;
 pub mod pg_restore;
 pub mod pg_tools;
 pub mod restore_exec;
+mod s3_restore;
 pub mod s3_sync;
 #[cfg(test)]
 mod tests;
@@ -16,6 +17,8 @@ mod tests_boundaries;
 mod tests_connector;
 #[cfg(test)]
 mod tests_pg_atomic;
+#[cfg(test)]
+mod tests_pr2c;
 
 use std::fs;
 use std::future::Future;

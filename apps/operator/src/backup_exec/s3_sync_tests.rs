@@ -147,7 +147,7 @@ async fn backup_and_restore_s3_transfer_preserves_checksums_and_merge_semantics(
     .await
     .expect("guarded purge restore");
     assert_eq!(purge_outcome.restored_count, 2);
-    assert_eq!(purge_outcome.purged_count, 3);
+    assert_eq!(purge_outcome.purged_count, 1);
     let after_purge = source.snapshot();
     assert!(!after_purge.contains_key("prod-data/extra/keep-in-merge.txt"));
     assert_eq!(

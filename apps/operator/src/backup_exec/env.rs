@@ -29,6 +29,9 @@ const DEFAULT_S3_REGION: &str = "us-east-1";
 pub const ENV_S3_OPERATION_TIMEOUT_MS: &str = "AGISTACK_S3_OPERATION_TIMEOUT_MS";
 pub const DEFAULT_BACKUP_S3_OPERATION_TIMEOUT_MS: u64 = 300_000;
 const MIN_BACKUP_S3_OPERATION_TIMEOUT_MS: u64 = 1_000;
+pub const ENV_S3_MAX_RETRY_ATTEMPTS: &str = "AGISTACK_S3_MAX_RETRY_ATTEMPTS";
+pub const DEFAULT_BACKUP_S3_MAX_RETRY_ATTEMPTS: u32 = 3;
+pub const ENV_S3_STREAM_IDLE_TIMEOUT_MS: &str = "AGISTACK_S3_STREAM_IDLE_TIMEOUT_MS";
 pub const ENV_BACKUP_MAX_DUMP_BYTES: &str = "AGISTACK_BACKUP_MAX_DUMP_BYTES";
 pub const ENV_BACKUP_MAX_OBJECT_BYTES: &str = "AGISTACK_BACKUP_MAX_OBJECT_BYTES";
 
@@ -135,6 +138,33 @@ fn parse_operation_timeout_ms<F: Fn(&str) -> Option<String>>(lookup: &F) -> Resu
     )
 }
 
+fn parse_max_retry_attempts<F: Fn(&str) -> Option<String>>(lookup: &F) -> Result<u32, String> {
+    let parsed = parse_positive_u64_env(
+        lookup,
+        ENV_S3_MAX_RETRY_ATTEMPTS,
+        u64::from(DEFAULT_BACKUP_S3_MAX_RETRY_ATTEMPTS),
+        1,
+        u64::from(agistack_storage_s3::MAX_ALLOWED_RETRY_ATTEMPTS),
+    )?;
+    Ok(parsed as u32)
+}
+
+fn parse_optional_stream_idle_timeout_ms<F: Fn(&str) -> Option<String>>(
+    lookup: &F,
+) -> Result<Option<u64>, String> {
+    if optional_non_empty(lookup, ENV_S3_STREAM_IDLE_TIMEOUT_MS).is_none() {
+        return Ok(None);
+    }
+    parse_positive_u64_env(
+        lookup,
+        ENV_S3_STREAM_IDLE_TIMEOUT_MS,
+        agistack_storage_s3::DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+        100,
+        u64::MAX,
+    )
+    .map(Some)
+}
+
 fn parse_transfer_limits<F: Fn(&str) -> Option<String>>(
     lookup: &F,
 ) -> Result<(u64, usize), String> {
@@ -170,6 +200,8 @@ pub(crate) fn parse_s3_config<F: Fn(&str) -> Option<String>>(
     let ensure_bucket = parse_bool_env(lookup, keys.ensure_bucket, false)?;
     let session_token = optional_non_empty(lookup, keys.session_token);
     let operation_timeout_ms = parse_operation_timeout_ms(lookup)?;
+    let max_retry_attempts = parse_max_retry_attempts(lookup)?;
+    let stream_idle_timeout_ms = parse_optional_stream_idle_timeout_ms(lookup)?;
 
     let mut cfg = S3Config::new(bucket, region, access_key, secret_key);
     cfg.endpoint = endpoint;
@@ -178,6 +210,8 @@ pub(crate) fn parse_s3_config<F: Fn(&str) -> Option<String>>(
     cfg.ensure_bucket = ensure_bucket;
     cfg.session_token = session_token;
     cfg.operation_timeout_ms = operation_timeout_ms;
+    cfg.max_retry_attempts = Some(max_retry_attempts);
+    cfg.stream_idle_timeout_ms = stream_idle_timeout_ms;
     cfg.validate()
         .map_err(|err| format!("invalid S3 configuration ({}): {err}", keys.bucket))?;
     Ok(cfg)

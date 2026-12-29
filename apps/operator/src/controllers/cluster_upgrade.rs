@@ -43,8 +43,65 @@ pub(crate) async fn reconcile_failed_upgrade(
     } else {
         ClusterPhase::Failed
     };
+    let serving_previous = status.current_image.is_some()
+        && status.desired_replicas > 0
+        && status.ready_replicas >= status.desired_replicas;
+    let (ready_status, ready_reason, ready_msg) = if serving_previous {
+        (
+            "True",
+            "UpgradeFailedPreviousImageServing",
+            format!(
+                "Upgrade failed, but {}/{} replicas remain ready on previous image '{}'",
+                status.ready_replicas,
+                status.desired_replicas,
+                status.current_image.as_deref().unwrap_or("unknown")
+            ),
+        )
+    } else {
+        (
+            "False",
+            "UpgradeFailed",
+            format!(
+                "Upgrade failed ({}/{} replicas ready)",
+                status.ready_replicas, status.desired_replicas
+            ),
+        )
+    };
+    upsert_condition(
+        &mut status.conditions,
+        condition_at(
+            CONDITION_READY,
+            ready_status,
+            ready_reason,
+            ready_msg,
+            ctx.gen,
+            ctx.now,
+        ),
+    );
+
+    let next_wait = if status.active_restore_owner.is_none() {
+        reconcile_scheduled_backups(ctx, &mut status).await?
+    } else {
+        None
+    };
     ctx.api.update_cluster_status(ctx.cluster, status).await?;
-    Ok(ReconcileDecision::AwaitChange)
+
+    let has_schedule = ctx
+        .cluster
+        .spec
+        .backup
+        .as_ref()
+        .and_then(|b| b.schedule.as_ref())
+        .is_some();
+    if let Some(wait) = next_wait {
+        Ok(ReconcileDecision::RequeueAfter(
+            wait.clamp(REQUEUE_DEGRADED, REQUEUE_STEADY_DRIFT),
+        ))
+    } else if has_schedule {
+        Ok(ReconcileDecision::RequeueAfter(REQUEUE_STEADY_DRIFT))
+    } else {
+        Ok(ReconcileDecision::AwaitChange)
+    }
 }
 
 pub(crate) async fn reconcile_pre_upgrade_backup(
@@ -159,7 +216,7 @@ pub(crate) async fn reconcile_pre_upgrade_backup(
             tools_image: backup_cfg.tools_image.clone(),
             include_s3_artifacts: backup_cfg.include_s3_artifacts,
             delete_remote_on_delete: false,
-            active_deadline_seconds: 3600,
+            active_deadline_seconds: backup_cfg.effective_active_deadline_seconds(),
         },
         status: None,
     };
@@ -406,7 +463,7 @@ pub(crate) async fn reconcile_verifying(
         return complete_rollout_verification(ctx, status, ready, desired).await;
     }
 
-    if is_rollout_deadline_exceeded(ctx.cluster, &dep, status, ctx.now) {
+    if is_rollout_deadline_exceeded(ctx.cluster, &dep, status, ctx.now, gen_ok) {
         return handle_rollout_deadline_exceeded(ctx, status, desired).await;
     }
 
@@ -581,18 +638,21 @@ fn is_rollout_deadline_exceeded(
     deployment: &Deployment,
     status: &AgiStackClusterStatus,
     now: DateTime<Utc>,
+    gen_ok: bool,
 ) -> bool {
-    if let Some(conditions) = deployment
-        .status
-        .as_ref()
-        .and_then(|s| s.conditions.as_ref())
-    {
-        if conditions.iter().any(|c| {
-            c.type_ == "Progressing"
-                && c.status == "False"
-                && c.reason.as_deref() == Some("ProgressDeadlineExceeded")
-        }) {
-            return true;
+    if gen_ok {
+        if let Some(conditions) = deployment
+            .status
+            .as_ref()
+            .and_then(|s| s.conditions.as_ref())
+        {
+            if conditions.iter().any(|c| {
+                c.type_ == "Progressing"
+                    && c.status == "False"
+                    && c.reason.as_deref() == Some("ProgressDeadlineExceeded")
+            }) {
+                return true;
+            }
         }
     }
     let Some(verify_cond) = status

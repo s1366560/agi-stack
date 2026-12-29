@@ -7,19 +7,23 @@ use std::collections::BTreeMap;
 
 use k8s_openapi::api::batch::v1::{Job, JobSpec};
 use k8s_openapi::api::core::v1::{
-    Container, EmptyDirVolumeSource, EnvVar, PodSpec, PodTemplateSpec, Volume, VolumeMount,
+    Container, EnvVar, PodSpec, PodTemplateSpec, ResourceRequirements, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use kube::ResourceExt;
 
-use crate::crd::{AgiStackBackup, AgiStackCluster, AgiStackRestore, S3BackupDestination};
+use crate::crd::{
+    AgiStackBackup, AgiStackCluster, AgiStackRestore, ConfigMapKeyRef, S3BackupDestination,
+};
 
 use super::{
-    common_labels, controller_owner_refs, env_plain, env_secret, env_secret_key,
-    hardened_container_security_context, hardened_pod_security_context, image_pull_secrets,
-    push_source_s3_env, sanitize_k8s_label_value, trimmed_opt, APP_NAME_VALUE, COMPONENT_BACKUP,
+    common_labels, controller_owner_refs, empty_dir_with_limit, env_plain, env_secret,
+    env_secret_key, hardened_container_security_context, hardened_pod_security_context,
+    image_pull_secrets, push_source_s3_env, resource_requirements, s3_ca_bundle_mount,
+    s3_ca_bundle_volume, sanitize_k8s_label_value, trimmed_opt, APP_NAME_VALUE, COMPONENT_BACKUP,
     COMPONENT_CLEANUP, COMPONENT_MIGRATION, COMPONENT_RESTORE, COMPONENT_RESTORE_VALIDATE,
-    MANAGED_BY_VALUE, SCRATCH_TMP_PATH, TERMINATION_LOG_PATH,
+    DEFAULT_JOB_TTL_SECONDS_AFTER_FINISHED, ENV_SSL_CERT_FILE, MANAGED_BY_VALUE,
+    S3_CA_BUNDLE_FILE_PATH, SCRATCH_TMP_PATH, TERMINATION_LOG_PATH,
 };
 
 // Shared environment variable contract imported by `backup_exec` (`backup-exec` / `restore-exec` / `cleanup-exec`).
@@ -65,8 +69,53 @@ pub const ENV_TERMINATION_LOG_PATH: &str = "AGISTACK_TERMINATION_LOG_PATH";
 const VOLUME_TMP: &str = "tmp";
 const MAX_CLEANUP_JOB_DEADLINE_SECS: i64 = 600;
 
-/// Build the pre-rollout / post-restore PostgreSQL schema migration Job (`agistack-host migrate`).
+/// Build the pre-rollout PostgreSQL schema migration Job (`agistack-host migrate`) owned by `AgiStackCluster`.
 pub fn build_migration_job(cluster: &AgiStackCluster, target_image: &str, job_name: &str) -> Job {
+    build_migration_job_with_owner(
+        cluster,
+        cluster.namespace(),
+        common_labels(cluster, COMPONENT_MIGRATION),
+        BTreeMap::new(),
+        controller_owner_refs(cluster),
+        target_image,
+        job_name,
+    )
+}
+
+/// Build the post-restore PostgreSQL schema migration Job (`agistack-host migrate`) owned by `AgiStackRestore`.
+pub fn build_post_restore_migration_job(
+    cluster: &AgiStackCluster,
+    restore: &AgiStackRestore,
+    target_image: &str,
+    job_name: &str,
+) -> Job {
+    let restore_name = restore.name_any();
+    let mut labels = common_labels(cluster, COMPONENT_MIGRATION);
+    labels.insert(
+        "agistack.io/restore".to_string(),
+        sanitize_k8s_label_value(&restore_name),
+    );
+    let annotations = BTreeMap::from([("agistack.io/restore-name".to_string(), restore_name)]);
+    build_migration_job_with_owner(
+        cluster,
+        restore.namespace().or_else(|| cluster.namespace()),
+        labels,
+        annotations,
+        controller_owner_refs(restore),
+        target_image,
+        job_name,
+    )
+}
+
+fn build_migration_job_with_owner(
+    cluster: &AgiStackCluster,
+    namespace: Option<String>,
+    labels: BTreeMap<String, String>,
+    annotations: BTreeMap<String, String>,
+    owner_references: Option<Vec<OwnerReference>>,
+    target_image: &str,
+    job_name: &str,
+) -> Job {
     let timeout_secs = cluster
         .spec
         .upgrade
@@ -82,10 +131,10 @@ pub fn build_migration_job(cluster: &AgiStackCluster, target_image: &str, job_na
 
     build_hardened_job(HardenedJobSpec {
         job_name,
-        namespace: cluster.namespace(),
-        labels: common_labels(cluster, COMPONENT_MIGRATION),
-        annotations: BTreeMap::new(),
-        owner_references: controller_owner_refs(cluster),
+        namespace,
+        labels,
+        annotations,
+        owner_references,
         cluster: Some(cluster),
         container_name: "migrate",
         image: target_image.trim(),
@@ -93,6 +142,9 @@ pub fn build_migration_job(cluster: &AgiStackCluster, target_image: &str, job_na
         env,
         backoff_limit: cluster.spec.upgrade.migration_backoff_limit,
         active_deadline_seconds: i64::from(cluster.spec.upgrade.progress_deadline_seconds),
+        tmp_size_limit: "256Mi",
+        resources: resource_requirements("100m", "128Mi", "1", "512Mi"),
+        ca_bundle_ref: None,
     })
 }
 
@@ -145,6 +197,12 @@ pub fn build_backup_job(
         sanitize_k8s_label_value(&backup_name),
     );
     let annotations = BTreeMap::from([("agistack.io/backup-name".to_string(), backup_name)]);
+    let ca_bundle_ref = dest.ca_bundle_config_map_ref.as_ref().or(cluster
+        .spec
+        .storage
+        .s3
+        .ca_bundle_config_map_ref
+        .as_ref());
 
     build_hardened_job(HardenedJobSpec {
         job_name,
@@ -159,6 +217,9 @@ pub fn build_backup_job(
         env,
         backoff_limit: 0,
         active_deadline_seconds: backup.spec.active_deadline_seconds,
+        tmp_size_limit: "1Gi",
+        resources: resource_requirements("250m", "256Mi", "2", "1Gi"),
+        ca_bundle_ref,
     })
 }
 
@@ -241,6 +302,12 @@ pub fn build_restore_job(
         sanitize_k8s_label_value(&restore_name),
     );
     let annotations = BTreeMap::from([("agistack.io/restore-name".to_string(), restore_name)]);
+    let ca_bundle_ref = dest.ca_bundle_config_map_ref.as_ref().or(cluster
+        .spec
+        .storage
+        .s3
+        .ca_bundle_config_map_ref
+        .as_ref());
 
     let mut args = vec!["restore-exec".to_string()];
     if validate_only {
@@ -264,6 +331,9 @@ pub fn build_restore_job(
         env,
         backoff_limit: 0,
         active_deadline_seconds: restore.spec.active_deadline_seconds,
+        tmp_size_limit: "1Gi",
+        resources: resource_requirements("250m", "256Mi", "2", "1Gi"),
+        ca_bundle_ref,
     })
 }
 
@@ -312,6 +382,10 @@ pub fn build_cleanup_job(
         sanitize_k8s_label_value(&backup_name),
     );
     let annotations = BTreeMap::from([("agistack.io/backup-name".to_string(), backup_name)]);
+    let ca_bundle_ref = dest
+        .ca_bundle_config_map_ref
+        .as_ref()
+        .or_else(|| cluster.and_then(|c| c.spec.storage.s3.ca_bundle_config_map_ref.as_ref()));
 
     build_hardened_job(HardenedJobSpec {
         job_name,
@@ -331,6 +405,9 @@ pub fn build_cleanup_job(
             .spec
             .active_deadline_seconds
             .clamp(1, MAX_CLEANUP_JOB_DEADLINE_SECS),
+        tmp_size_limit: "256Mi",
+        resources: resource_requirements("100m", "128Mi", "1", "512Mi"),
+        ca_bundle_ref,
     })
 }
 
@@ -390,9 +467,12 @@ struct HardenedJobSpec<'a> {
     env: Vec<EnvVar>,
     backoff_limit: i32,
     active_deadline_seconds: i64,
+    tmp_size_limit: &'a str,
+    resources: ResourceRequirements,
+    ca_bundle_ref: Option<&'a ConfigMapKeyRef>,
 }
 
-fn build_hardened_job(spec: HardenedJobSpec<'_>) -> Job {
+fn build_hardened_job(mut spec: HardenedJobSpec<'_>) -> Job {
     let node_selector = spec
         .cluster
         .filter(|c| !c.spec.pod.node_selector.is_empty())
@@ -412,6 +492,23 @@ fn build_hardened_job(spec: HardenedJobSpec<'_>) -> Job {
         Some(spec.annotations)
     };
 
+    let mut volume_mounts = vec![VolumeMount {
+        name: VOLUME_TMP.to_string(),
+        mount_path: SCRATCH_TMP_PATH.to_string(),
+        ..Default::default()
+    }];
+    let mut volumes = vec![Volume {
+        name: VOLUME_TMP.to_string(),
+        empty_dir: Some(empty_dir_with_limit(spec.tmp_size_limit)),
+        ..Default::default()
+    }];
+    if let Some(ca_ref) = spec.ca_bundle_ref {
+        spec.env
+            .push(env_plain(ENV_SSL_CERT_FILE, S3_CA_BUNDLE_FILE_PATH));
+        volume_mounts.push(s3_ca_bundle_mount());
+        volumes.push(s3_ca_bundle_volume(ca_ref));
+    }
+
     Job {
         metadata: ObjectMeta {
             name: Some(spec.job_name.to_string()),
@@ -424,12 +521,14 @@ fn build_hardened_job(spec: HardenedJobSpec<'_>) -> Job {
         spec: Some(JobSpec {
             backoff_limit: Some(spec.backoff_limit),
             active_deadline_seconds: Some(spec.active_deadline_seconds),
+            ttl_seconds_after_finished: Some(DEFAULT_JOB_TTL_SECONDS_AFTER_FINISHED),
             template: PodTemplateSpec {
                 metadata: Some(ObjectMeta {
                     labels: Some(spec.labels),
                     ..Default::default()
                 }),
                 spec: Some(PodSpec {
+                    automount_service_account_token: Some(false),
                     restart_policy: Some("Never".to_string()),
                     service_account_name,
                     image_pull_secrets: pull_secrets,
@@ -442,21 +541,14 @@ fn build_hardened_job(spec: HardenedJobSpec<'_>) -> Job {
                         image_pull_policy: pull_policy,
                         args: Some(spec.args),
                         env: Some(spec.env),
+                        resources: Some(spec.resources),
                         security_context: Some(hardened_container_security_context()),
                         termination_message_path: Some(TERMINATION_LOG_PATH.to_string()),
                         termination_message_policy: Some("FallbackToLogsOnError".to_string()),
-                        volume_mounts: Some(vec![VolumeMount {
-                            name: VOLUME_TMP.to_string(),
-                            mount_path: SCRATCH_TMP_PATH.to_string(),
-                            ..Default::default()
-                        }]),
+                        volume_mounts: Some(volume_mounts),
                         ..Default::default()
                     }],
-                    volumes: Some(vec![Volume {
-                        name: VOLUME_TMP.to_string(),
-                        empty_dir: Some(EmptyDirVolumeSource::default()),
-                        ..Default::default()
-                    }]),
+                    volumes: Some(volumes),
                     ..Default::default()
                 }),
             },

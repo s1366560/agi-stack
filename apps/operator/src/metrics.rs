@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use axum::extract::State;
@@ -16,7 +16,7 @@ use serde_json::json;
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 /// Controller label values emitted in Prometheus reconcile/error counters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ControllerKind {
     Cluster,
     Backup,
@@ -45,6 +45,7 @@ pub struct OperatorMetrics {
     restore_errors: AtomicU64,
     leader: AtomicBool,
     shutting_down: AtomicBool,
+    unhealthy_reason: Mutex<Option<String>>,
 }
 
 impl Default for OperatorMetrics {
@@ -65,6 +66,7 @@ impl OperatorMetrics {
             restore_errors: AtomicU64::new(0),
             leader: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            unhealthy_reason: Mutex::new(None),
         }
     }
 
@@ -118,15 +120,40 @@ impl OperatorMetrics {
         self.shutting_down.load(Ordering::Acquire)
     }
 
+    /// Mark `/healthz` permanently unhealthy (HTTP 503) with a machine-readable reason.
+    pub fn mark_unhealthy(&self, reason: impl Into<String>) {
+        let mut guard = self
+            .unhealthy_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(reason.into());
+    }
+
+    /// Whether `/healthz` reports healthy (HTTP 200).
+    pub fn is_healthy(&self) -> bool {
+        self.unhealthy_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+    }
+
+    /// Machine-readable reason recorded when `/healthz` was flipped unhealthy.
+    pub fn unhealthy_reason(&self) -> Option<String> {
+        self.unhealthy_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Whether this replica is healthy and ready to serve probes/metrics (true for both leader
     /// and standby replicas until graceful shutdown or fatal lease loss).
     pub fn is_ready(&self) -> bool {
-        !self.is_shutting_down()
+        !self.is_shutting_down() && self.is_healthy()
     }
 
     /// Whether this replica currently holds leadership and is not shutting down.
     pub fn is_leader_ready(&self) -> bool {
-        self.is_leader() && !self.is_shutting_down()
+        self.is_leader() && self.is_ready()
     }
 
     pub fn uptime_seconds(&self) -> u64 {
@@ -207,7 +234,15 @@ impl OperatorMetrics {
     }
 }
 
-async fn healthz_handler() -> Response {
+async fn healthz_handler(State(metrics): State<Arc<OperatorMetrics>>) -> Response {
+    if let Some(reason) = metrics.unhealthy_reason() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(json!({ "status": "unhealthy", "reason": reason })),
+        )
+            .into_response();
+    }
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],

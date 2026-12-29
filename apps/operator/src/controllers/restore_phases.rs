@@ -6,7 +6,8 @@ use k8s_openapi::api::{batch::v1::Job, core::v1::Container};
 use kube::ResourceExt;
 
 use crate::builders::{
-    build_migration_job, build_restore_job, cluster_resource_name, RESTORE_ROLLOUT_ANNOTATION,
+    build_post_restore_migration_job, build_restore_job, cluster_resource_name,
+    RESTORE_ROLLOUT_ANNOTATION,
 };
 use crate::crd::{
     upsert_condition, AgiStackClusterStatus, AgiStackRestoreStatus, ClusterPhase, RestorePhase,
@@ -94,7 +95,11 @@ pub(crate) fn validation_matches(ctx: &RestoreCtx<'_>, job: &Job) -> bool {
             .eq(std::iter::once(p))
     }) && input
         .iter()
-        .filter(|e| e.name.starts_with("AGISTACK_BACKUP_S3_"))
+        .filter(|e| {
+            e.name.starts_with("AGISTACK_BACKUP_S3_")
+                || e.name.starts_with("AGISTACK_S3_")
+                || e.name == "SSL_CERT_FILE"
+        })
         .all(|e| params.contains(e))
 }
 
@@ -236,14 +241,20 @@ pub(crate) async fn reconcile_restoring(
     ctx: &RestoreCtx<'_>,
     mut status: AgiStackRestoreStatus,
 ) -> Result<ReconcileDecision, ControllerError> {
-    let restore_job_name = status.restore_job_name.clone().unwrap_or_else(|| {
-        make_k8s_name(
-            &format!("{}-restore", ctx.name),
-            &format!("restore:{}:{:?}", ctx.name, ctx.gen),
-        )
-    });
-    let Some(job) = ctx.api.get_job(&ctx.ns, &restore_job_name).await? else {
+    let Some(restore_job_name) = status.restore_job_name.clone() else {
         return start_restore_job(ctx, status).await;
+    };
+    let Some(job) = ctx.api.get_job(&ctx.ns, &restore_job_name).await? else {
+        return fail_restore(
+            ctx,
+            status,
+            "RestoreJobDeleted",
+            format!(
+                "Restore job '{restore_job_name}' was deleted before completion; refusing to auto-rerun restore {}",
+                fail_locked_suffix(ctx)
+            ),
+        )
+        .await;
     };
 
     if is_job_failed(&job) {
@@ -313,7 +324,12 @@ pub(crate) async fn reconcile_restoring(
             .and_then(|s| s.current_image.clone())
             .unwrap_or_else(|| ctx.cluster.spec.image.resolved_image());
         if ctx.api.get_job(&ctx.ns, &mig_job_name).await?.is_none() {
-            let job = build_migration_job(ctx.cluster, &target_image, &mig_job_name);
+            let job = build_post_restore_migration_job(
+                ctx.cluster,
+                ctx.restore,
+                &target_image,
+                &mig_job_name,
+            );
             ctx.api.create_job(&ctx.ns, &job).await?;
         }
         status.phase = RestorePhase::PostRestoreMigrate;
@@ -366,7 +382,12 @@ pub(crate) async fn reconcile_post_migrate(
             .as_ref()
             .and_then(|s| s.current_image.clone())
             .unwrap_or_else(|| ctx.cluster.spec.image.resolved_image());
-        let job = build_migration_job(ctx.cluster, &target_image, &mig_job_name);
+        let job = build_post_restore_migration_job(
+            ctx.cluster,
+            ctx.restore,
+            &target_image,
+            &mig_job_name,
+        );
         ctx.api.create_job(&ctx.ns, &job).await?;
         status.migration_job_name = Some(mig_job_name);
         ctx.api.update_restore_status(ctx.restore, status).await?;
@@ -404,18 +425,8 @@ pub(crate) async fn reconcile_post_migrate(
     transition_after_data_restore(ctx, status).await
 }
 
-fn compute_restore_rollout_token(
-    restore_name: &str,
-    restore_uid: Option<&str>,
-    current_token: Option<&str>,
-) -> String {
-    if current_token != Some(restore_name) {
-        return restore_name.to_string();
-    }
-    match restore_uid.map(str::trim).filter(|u| !u.is_empty()) {
-        Some(uid) => format!("{restore_name}-{uid}"),
-        None => format!("{restore_name}-retry"),
-    }
+fn compute_restore_rollout_token(restore_name: &str) -> String {
+    restore_name.to_string()
 }
 
 async fn transition_after_data_restore(
@@ -469,31 +480,33 @@ async fn transition_after_data_restore(
         return Ok(ReconcileDecision::RequeueAfter(REQUEUE_FAST));
     }
 
-    // Non-suspended restore: request a clean Deployment rolling restart so existing pods drop
-    // stale DB caches, while keeping `active_restore_owner` held until the rollout verifies.
-    let rollout_token = compute_restore_rollout_token(
-        &ctx.name,
-        ctx.restore.metadata.uid.as_deref(),
-        cluster_status.last_restore_rollout.as_deref(),
-    );
-    cluster_status.active_restore_owner = Some(ctx.name.clone());
-    cluster_status.last_restore_rollout = Some(rollout_token.clone());
-    ctx.api
-        .update_cluster_status(ctx.cluster, cluster_status)
-        .await?;
-    ctx.api
-        .emit_event(
-            &ctx.obj_ref,
-            K8sEventSpec::normal(
-                "RestoreRolloutRequested",
-                "RolloutCluster",
-                format!(
-                    "Requested post-restore Deployment rollout '{rollout_token}' on cluster '{}'",
-                    ctx.cluster.name_any()
+    // Non-suspended restore: request a deterministic Deployment rolling restart keyed by
+    // `restore_name` so transient status-conflict retries never trigger a double rolling restart,
+    // while keeping `active_restore_owner` held until the rollout verifies.
+    let rollout_token = compute_restore_rollout_token(&ctx.name);
+    let needs_cluster_update = cluster_status.active_restore_owner.as_deref()
+        != Some(ctx.name.as_str())
+        || cluster_status.last_restore_rollout.as_deref() != Some(rollout_token.as_str());
+    if needs_cluster_update {
+        cluster_status.active_restore_owner = Some(ctx.name.clone());
+        cluster_status.last_restore_rollout = Some(rollout_token.clone());
+        ctx.api
+            .update_cluster_status(ctx.cluster, cluster_status)
+            .await?;
+        ctx.api
+            .emit_event(
+                &ctx.obj_ref,
+                K8sEventSpec::normal(
+                    "RestoreRolloutRequested",
+                    "RolloutCluster",
+                    format!(
+                        "Requested post-restore Deployment rollout '{rollout_token}' on cluster '{}'",
+                        ctx.cluster.name_any()
+                    ),
                 ),
-            ),
-        )
-        .await?;
+            )
+            .await?;
+    }
 
     enter_verifying(ctx, status).await
 }

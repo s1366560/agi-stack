@@ -333,6 +333,7 @@ fn env_parsing_matches_job_builders_exactly() {
             secret_access_key_key: "sk".into(),
             session_token_key: Some("st".into()),
         },
+        ca_bundle_config_map_ref: None,
     };
     let backup = AgiStackBackup {
         metadata: ObjectMeta {

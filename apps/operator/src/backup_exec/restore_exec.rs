@@ -9,9 +9,8 @@ use super::manifest::{
 };
 use super::pg_tools::{PgConnectionConfig, PgToolRunner, SystemPgTools};
 use super::s3_sync::{
-    ensure_key_under_prefix, normalize_s3_prefix, restore_s3_objects,
-    validate_restore_purge_safety, verify_backup_s3_objects, ObjectTransferStore, S3RestoreOutcome,
-    S3RestoreParams,
+    ensure_key_under_prefix, normalize_s3_prefix, validate_restore_purge_safety,
+    verify_backup_s3_objects, ObjectTransferStore, S3RestoreOutcome, S3RestoreParams,
 };
 use super::{
     check_cancelled, create_private_scratch_dir, read_only_s3_config, record_failure_summary,
@@ -248,6 +247,7 @@ async fn run_restore_inner(
         ));
     }
 
+    let mut staged_s3 = None;
     if env.restore_s3_artifacts {
         let effective_max_object_bytes =
             env.max_object_bytes.min(backup_store.max_object_bytes()) as u64;
@@ -259,12 +259,27 @@ async fn run_restore_inner(
                 ));
             }
         }
-        run_cancellable(
-            cancel,
-            op,
-            verify_backup_s3_objects(backup_store, &manifest.s3_objects),
-        )
-        .await?;
+        if env.validate_only {
+            run_cancellable(
+                cancel,
+                op,
+                verify_backup_s3_objects(backup_store, &manifest.s3_objects),
+            )
+            .await?;
+        } else {
+            let staging_dir = scratch.path().join("s3-stage");
+            staged_s3 = run_cancellable(
+                cancel,
+                op,
+                super::s3_restore::stage_and_verify_backup_s3_objects(
+                    backup_store,
+                    &manifest.s3_objects,
+                    &staging_dir,
+                    super::s3_restore::DEFAULT_RESTORE_STAGING_BUDGET_BYTES,
+                ),
+            )
+            .await?;
+        }
     }
 
     if env.validate_only {
@@ -290,7 +305,7 @@ async fn run_restore_inner(
     }
 
     // Phase 2: All integrity & safety checks passed -> atomically restore PostgreSQL from verified
-    // scratch file, then connect & restore S3.
+    // scratch file, then connect & restore S3 (uploading from staged files without re-downloading).
     pg_runner
         .restore_cancellable(&pg_conn, &dump_path, scratch.path(), cancel)
         .await?;
@@ -322,7 +337,7 @@ async fn run_restore_inner(
         run_cancellable(
             cancel,
             op,
-            restore_s3_objects(
+            super::s3_restore::restore_s3_objects_with_staged(
                 src_store,
                 backup_store,
                 &S3RestoreParams {
@@ -334,6 +349,7 @@ async fn run_restore_inner(
                     manifest: &manifest,
                     purge_before_restore: env.purge_s3_prefix_before_restore,
                 },
+                staged_s3.as_ref(),
             ),
         )
         .await?

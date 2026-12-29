@@ -11,7 +11,7 @@ use agistack_operator::backup_exec::{
 };
 use agistack_operator::crd::{render_crd_files, render_crds_yaml};
 use agistack_operator::runtime::{
-    parse_run_args_with_lookup, run_operator, wait_for_shutdown_signal, OperatorRunConfig,
+    install_shutdown_signal, parse_run_args_with_lookup, run_operator, OperatorRunConfig,
     RunParseOutcome,
 };
 use tokio_util::sync::CancellationToken;
@@ -163,8 +163,10 @@ where
 {
     let cancel = CancellationToken::new();
     let sig_cancel = cancel.clone();
+    // Register SIGTERM handler eagerly before starting `run(cancel)` so early signals are never missed.
+    let signal = install_shutdown_signal();
     let sig_task = tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
+        signal.wait().await;
         tracing::warn!("termination signal received; cancelling active exec job");
         sig_cancel.cancel();
     });

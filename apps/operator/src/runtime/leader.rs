@@ -161,31 +161,107 @@ pub(crate) fn utc_to_micro_time(dt: DateTime<Utc>) -> MicroTime {
     MicroTime(ts)
 }
 
-pub(crate) fn micro_time_to_utc(mt: &MicroTime) -> Option<DateTime<Utc>> {
-    let secs = mt.0.as_second();
-    let nanos = u32::try_from(mt.0.subsec_nanosecond()).unwrap_or(0);
-    DateTime::<Utc>::from_timestamp(secs, nanos)
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ObservedLease {
+    holder_identity: String,
+    renew_time: Option<(i64, i32)>,
+    lease_transitions: Option<i32>,
+    observed_at: Instant,
 }
 
-/// Deterministic `coordination.k8s.io/v1 Lease` leader election state machine.
+/// Deterministic `coordination.k8s.io/v1 Lease` leader election state machine using local
+/// monotonic clock observation (client-go semantics) so cross-node NTP skew cannot trigger
+/// premature takeover or dual-leader split-brain.
 pub struct LeaseElector<P: LeasePort> {
     port: Arc<P>,
     config: LeaseConfig,
+    observed: std::sync::Mutex<Option<ObservedLease>>,
 }
 
 impl<P: LeasePort> LeaseElector<P> {
     pub fn new(port: Arc<P>, config: LeaseConfig) -> Self {
-        Self { port, config }
+        Self {
+            port,
+            config,
+            observed: std::sync::Mutex::new(None),
+        }
     }
 
     pub fn config(&self) -> &LeaseConfig {
         &self.config
     }
 
-    /// Attempt a single CAS-protected lease acquisition or renewal at timestamp `now`.
+    fn clear_observed(&self) {
+        let mut guard = self.observed.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
+    /// Evaluate whether a peer-held lease has expired strictly according to local monotonic time.
+    ///
+    /// Returns `Some(estimated_expires_at)` if the lease is still held by the peer, or `None`
+    /// once the observed `(holder_identity, renew_time, lease_transitions)` tuple has remained
+    /// unchanged for at least `effective_duration` on the local monotonic clock.
+    fn check_peer_lease_monotonic(
+        &self,
+        other_holder: &str,
+        spec: &LeaseSpec,
+        effective_duration_secs: i32,
+        now: DateTime<Utc>,
+        mono_now: Instant,
+    ) -> Option<DateTime<Utc>> {
+        let effective_duration =
+            Duration::from_secs(u64::try_from(effective_duration_secs).unwrap_or(15).max(1));
+        let renew_key = spec
+            .renew_time
+            .as_ref()
+            .or(spec.acquire_time.as_ref())
+            .map(|mt| (mt.0.as_second(), mt.0.subsec_nanosecond()));
+        let transitions = spec.lease_transitions;
+
+        let mut guard = self.observed.lock().unwrap_or_else(|e| e.into_inner());
+        let unchanged = guard.as_ref().is_some_and(|rec| {
+            rec.holder_identity == other_holder
+                && rec.renew_time == renew_key
+                && rec.lease_transitions == transitions
+        });
+        if unchanged {
+            let observed_at = guard.as_ref().expect("checked above").observed_at;
+            let elapsed = mono_now.saturating_duration_since(observed_at);
+            if elapsed >= effective_duration {
+                return None;
+            }
+            let remaining = effective_duration.saturating_sub(elapsed);
+            let remaining_chrono = ChronoDuration::from_std(remaining)
+                .unwrap_or_else(|_| ChronoDuration::seconds(i64::from(effective_duration_secs)));
+            return Some(now + remaining_chrono);
+        }
+
+        // First observation of this peer holder, or holder/renewTime/transitions advanced:
+        // start a fresh local monotonic lease duration window so clock skew never steals a live lease.
+        *guard = Some(ObservedLease {
+            holder_identity: other_holder.to_string(),
+            renew_time: renew_key,
+            lease_transitions: transitions,
+            observed_at: mono_now,
+        });
+        Some(now + ChronoDuration::seconds(i64::from(effective_duration_secs)))
+    }
+
+    /// Attempt a single CAS-protected lease acquisition or renewal at timestamp `now` using
+    /// `Instant::now()` as the local monotonic observation clock.
     pub async fn try_acquire_or_renew(
         &self,
         now: DateTime<Utc>,
+    ) -> Result<LeaseOutcome, LeaseError> {
+        self.try_acquire_or_renew_at(now, Instant::now()).await
+    }
+
+    /// Deterministic clock variant of [`Self::try_acquire_or_renew`] accepting an explicit local
+    /// monotonic `mono_now` instant.
+    pub async fn try_acquire_or_renew_at(
+        &self,
+        now: DateTime<Utc>,
+        mono_now: Instant,
     ) -> Result<LeaseOutcome, LeaseError> {
         let ns = &self.config.lease_namespace;
         let name = &self.config.lease_name;
@@ -209,6 +285,7 @@ impl<P: LeasePort> LeaseElector<P> {
                 }),
             };
             self.port.create_lease(ns, &lease).await?;
+            self.clear_observed();
             return Ok(LeaseOutcome::Acquired { transitions: 0 });
         };
 
@@ -231,6 +308,7 @@ impl<P: LeasePort> LeaseElector<P> {
             renewed.lease_transitions = Some(transitions);
             existing.spec = Some(renewed);
             self.port.replace_lease(ns, name, &existing).await?;
+            self.clear_observed();
             return Ok(LeaseOutcome::Renewed { transitions });
         }
 
@@ -239,24 +317,23 @@ impl<P: LeasePort> LeaseElector<P> {
                 .lease_duration_seconds
                 .filter(|&secs| secs > 0)
                 .unwrap_or(duration_secs);
-            let last_renew = spec
-                .renew_time
-                .as_ref()
-                .or(spec.acquire_time.as_ref())
-                .and_then(micro_time_to_utc);
-            if let Some(renew_at) = last_renew {
-                let expires_at = renew_at + ChronoDuration::seconds(i64::from(effective_duration));
-                if now < expires_at {
-                    return Ok(LeaseOutcome::HeldByOther {
-                        holder_id: other_holder.to_string(),
-                        expires_at,
-                    });
-                }
+            if let Some(expires_at) = self.check_peer_lease_monotonic(
+                other_holder,
+                &spec,
+                effective_duration,
+                now,
+                mono_now,
+            ) {
+                return Ok(LeaseOutcome::HeldByOther {
+                    holder_id: other_holder.to_string(),
+                    expires_at,
+                });
             }
         }
 
-        // Either the lease was voluntarily released (`holder_identity` empty) or its
-        // `renewTime + leaseDurationSeconds` has elapsed: acquire via CAS `replace`.
+        // Either the lease was voluntarily released (`holder_identity` empty) or the peer's
+        // observed tuple remained unchanged for >= `leaseDurationSeconds` on our local monotonic
+        // clock: acquire via CAS `replace`.
         let next_transitions = transitions.saturating_add(1);
         let mut taken = spec;
         taken.holder_identity = Some(self.config.holder_id.clone());
@@ -266,6 +343,7 @@ impl<P: LeasePort> LeaseElector<P> {
         taken.lease_transitions = Some(next_transitions);
         existing.spec = Some(taken);
         self.port.replace_lease(ns, name, &existing).await?;
+        self.clear_observed();
         Ok(LeaseOutcome::Acquired {
             transitions: next_transitions,
         })
@@ -431,7 +509,7 @@ impl<P: LeasePort> LeaseElector<P> {
             };
 
             match outcome {
-                Ok(Ok(LeaseOutcome::Renewed { .. } | LeaseOutcome::Acquired { .. })) => {
+                Ok(Ok(LeaseOutcome::Renewed { .. })) => {
                     last_renewed = attempt_started;
                     last_attempt_failed = false;
                     if last_renewed.elapsed() >= self.config.renew_deadline {
@@ -441,6 +519,15 @@ impl<P: LeasePort> LeaseElector<P> {
                             "leader lease renewal completed after renew deadline",
                         );
                     }
+                }
+                Ok(Ok(LeaseOutcome::Acquired { transitions })) => {
+                    return self.relinquish_on_loss(
+                        &metrics,
+                        &controller_cancel,
+                        &format!(
+                            "leader lease unexpectedly re-acquired during renewal (transitions={transitions}); another holder held or cleared the lease"
+                        ),
+                    );
                 }
                 Ok(Ok(LeaseOutcome::HeldByOther { holder_id, .. })) => {
                     return self.relinquish_on_loss(

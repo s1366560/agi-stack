@@ -4,6 +4,7 @@ pub mod backup;
 pub mod cluster;
 mod cluster_schedule;
 mod cluster_upgrade;
+pub mod event_dedup;
 #[cfg(test)]
 pub mod fake_k8s;
 pub mod k8s_port;
@@ -17,6 +18,8 @@ mod tests_active_restore;
 mod tests_backup_cleanup;
 #[cfg(test)]
 mod tests_cluster;
+#[cfg(test)]
+mod tests_pr2c_controllers;
 #[cfg(test)]
 mod tests_regressions;
 #[cfg(test)]

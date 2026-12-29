@@ -3,12 +3,12 @@
 use agistack_storage_s3::{validate_bucket_name, validate_endpoint_url, validate_key_prefix};
 use agistack_vault_auth::TenantRole;
 use k8s_openapi::api::core::v1::{EnvVar, ResourceRequirements};
-use kube::CustomResource;
+use kube::{CustomResource, KubeSchema};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub use super::cluster_ops::*;
-use super::{S3CredentialsSecretRef, SecretKeyRef};
+use super::{ConfigMapKeyRef, S3CredentialsSecretRef, SecretKeyRef};
 
 fn default_replicas() -> i32 {
     2
@@ -43,6 +43,7 @@ pub struct AgiStackClusterSpec {
     pub image: ImageSpec,
     /// Desired replica count (default `2`; omitted from Deployment SSA patch when HPA is active and not quiesced).
     #[serde(default = "default_replicas")]
+    #[schemars(range(min = 0))]
     pub replicas: i32,
     /// Authentication, shared encrypted vault, bootstrap admin, and CORS settings.
     pub auth: AuthSpec,
@@ -108,8 +109,13 @@ impl AgiStackClusterSpec {
         if let Some(ref ingress) = self.ingress {
             ingress.validate()?;
         }
+        let effective_replicas = if self.autoscaling.enabled {
+            self.autoscaling.min_replicas
+        } else {
+            self.replicas
+        };
         if let Some(ref pdb) = self.pdb {
-            pdb.validate()?;
+            pdb.validate_for_replicas(effective_replicas)?;
         }
         self.monitoring.validate()?;
         self.pod.validate()?;
@@ -118,9 +124,11 @@ impl AgiStackClusterSpec {
 }
 
 /// Container image reference and pull policy.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, KubeSchema)]
 #[serde(rename_all = "camelCase")]
+#[x_kube(validation = Rule::new("size(self.tag) > 0 || (has(self.digest) && size(self.digest) > 0)").message("spec.image must specify at least one of tag or digest"))]
 pub struct ImageSpec {
+    #[schemars(length(min = 1))]
     pub repository: String,
     #[serde(default)]
     pub tag: String,
@@ -264,10 +272,13 @@ pub struct PostgresStorageSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
     pub max_connections: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
     pub lease_pool_connections: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 100))]
     pub statement_timeout_ms: Option<u64>,
 }
 
@@ -299,6 +310,7 @@ impl PostgresStorageSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct S3StorageSpec {
+    #[schemars(length(min = 3, max = 63))]
     pub bucket: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
@@ -311,6 +323,9 @@ pub struct S3StorageSpec {
     #[serde(default)]
     pub ensure_bucket: bool,
     pub credentials_secret_ref: S3CredentialsSecretRef,
+    /// Optional ConfigMap key containing a custom PEM CA bundle for self-signed S3/MinIO TLS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_bundle_config_map_ref: Option<ConfigMapKeyRef>,
 }
 
 impl S3StorageSpec {
@@ -332,6 +347,9 @@ impl S3StorageSpec {
         }
         self.credentials_secret_ref
             .validate("spec.storage.s3.credentialsSecretRef")?;
+        if let Some(ref ca_ref) = self.ca_bundle_config_map_ref {
+            ca_ref.validate("spec.storage.s3.caBundleConfigMapRef")?;
+        }
         Ok(())
     }
 }
@@ -386,8 +404,9 @@ impl LlmSpec {
 }
 
 /// Plugin seed image, PVC, and bootstrap flags.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, KubeSchema)]
 #[serde(rename_all = "camelCase")]
+#[x_kube(validation = Rule::new("!(has(self.seedImage) && has(self.seedVolumeClaimName))").message("spec.plugins.seedImage and spec.plugins.seedVolumeClaimName are mutually exclusive"))]
 pub struct PluginsSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_image: Option<String>,

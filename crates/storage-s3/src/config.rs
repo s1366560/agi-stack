@@ -24,6 +24,8 @@ pub const DEFAULT_PLUGIN_ARTIFACT_ATTEMPT_TIMEOUT_MS: u64 = 15_000;
 /// and [`crate::S3PluginArtifactStore::connect_with_config`].
 pub const DEFAULT_PLUGIN_ARTIFACT_MAX_RETRY_ATTEMPTS: u32 = 3;
 pub const MAX_ALLOWED_RETRY_ATTEMPTS: u32 = 5;
+/// Default per-chunk stream idle timeout (`60s`) for S3 download streams.
+pub const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 60_000;
 const AWS_IPV6_IMDS: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
 
 /// Operator-supplied configuration for connecting to an S3 / MinIO bucket.
@@ -42,6 +44,7 @@ pub struct S3Config {
     pub operation_timeout_ms: u64,
     pub operation_attempt_timeout_ms: Option<u64>,
     pub max_retry_attempts: Option<u32>,
+    pub stream_idle_timeout_ms: Option<u64>,
 }
 
 impl fmt::Debug for S3Config {
@@ -66,6 +69,7 @@ impl fmt::Debug for S3Config {
                 &self.operation_attempt_timeout_ms,
             )
             .field("max_retry_attempts", &self.max_retry_attempts)
+            .field("stream_idle_timeout_ms", &self.stream_idle_timeout_ms)
             .finish()
     }
 }
@@ -91,6 +95,7 @@ impl S3Config {
             operation_timeout_ms: DEFAULT_OPERATION_TIMEOUT_MS,
             operation_attempt_timeout_ms: None,
             max_retry_attempts: None,
+            stream_idle_timeout_ms: None,
         }
     }
 
@@ -144,6 +149,13 @@ impl S3Config {
                 return Err(CoreError::Storage(
                     "S3 operation_attempt_timeout_ms must be between 100ms and operation_timeout_ms"
                         .into(),
+                ));
+            }
+        }
+        if let Some(idle_ms) = self.stream_idle_timeout_ms {
+            if idle_ms < 100 {
+                return Err(CoreError::Storage(
+                    "S3 stream_idle_timeout_ms must be at least 100ms".into(),
                 ));
             }
         }

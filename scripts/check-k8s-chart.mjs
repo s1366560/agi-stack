@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { checkDockerfilesWorkspaceMembers } from './lib/dockerfile-workspace.mjs';
+import { checkRbacRules } from './lib/k8s-rbac-check.mjs';
 
 const CHART_REL = 'charts/agistack-operator';
 const EXAMPLES_REL = 'deploy/examples';
@@ -32,6 +33,7 @@ const REQUIRED_TEMPLATES = [
   'pdb.yaml',
   'service.yaml',
   'servicemonitor.yaml',
+  'networkpolicy.yaml',
   'NOTES.txt',
 ];
 
@@ -47,6 +49,7 @@ const REQUIRED_VALUES_KEYS = [
   'service',
   'serviceMonitor',
   'pdb',
+  'networkPolicy',
   'podSecurityContext',
   'securityContext',
   'resources',
@@ -194,6 +197,20 @@ function checkChartYaml(repoRoot, failures) {
       failures.push(`${rel}: appVersion "${appVersion}" does not match Cargo.toml workspace version "${wsVersion}"`);
     }
   }
+  const kubeVersion = active.match(/^kubeVersion:\s*['"]?([^\s'"]+)['"]?\s*$/m)?.[1];
+  const kvMatch = kubeVersion?.match(/^>=(\d+)\.(\d+)\./);
+  if (!kvMatch || Number(kvMatch[1]) < 1 || (Number(kvMatch[1]) === 1 && Number(kvMatch[2]) < 29)) {
+    failures.push(`${rel}: kubeVersion must require Kubernetes >=1.29.0-0 (found '${kubeVersion ?? '<missing>'}')`);
+  }
+  if (/agi-demos/i.test(active)) {
+    failures.push(`${rel}: stale 'agi-demos' repository link detected; use https://github.com/s1366560/agi-stack`);
+  }
+  if (!/^home:\s*https:\/\/github\.com\/s1366560\/agi-stack\s*$/m.test(active)) {
+    failures.push(`${rel}: home must point to https://github.com/s1366560/agi-stack`);
+  }
+  if (!/^\s*-\s*https:\/\/github\.com\/s1366560\/agi-stack\s*$/m.test(active)) {
+    failures.push(`${rel}: sources must include https://github.com/s1366560/agi-stack`);
+  }
 }
 
 function checkValuesAndSchema(repoRoot, failures) {
@@ -301,116 +318,6 @@ function checkCrds(repoRoot, failures) {
   }
 }
 
-function parseRbacRules(content) {
-  const rules = [];
-  let current = null;
-  let section = null;
-  for (const rawLine of content.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('{{')) continue;
-    if (trimmed === '---') {
-      current = null;
-      section = null;
-      continue;
-    }
-    if (/^-\s*apiGroups:\s*$/.test(trimmed)) {
-      current = { apiGroups: [], resources: [], verbs: [] };
-      rules.push(current);
-      section = 'apiGroups';
-      continue;
-    }
-    if (!current) continue;
-    if (/^resources:\s*$/.test(trimmed)) {
-      section = 'resources';
-      continue;
-    }
-    if (/^verbs:\s*$/.test(trimmed)) {
-      section = 'verbs';
-      continue;
-    }
-    if (/^[a-zA-Z0-9_-]+:\s*/.test(trimmed)) {
-      current = null;
-      section = null;
-      continue;
-    }
-    const item = trimmed.match(/^-\s+(?:"([^"]*)"|'([^']*)'|([^\s#]+))/);
-    if (item && section) {
-      const value = item[1] ?? item[2] ?? item[3] ?? '';
-      current[section].push(value);
-    }
-  }
-  return rules;
-}
-
-const EXPECTED_MINIMAL_RBAC = new Map([
-  ['agistack.io|agistackclusters', ['get', 'list', 'watch']],
-  ['agistack.io|agistackrestores', ['get', 'list', 'watch']],
-  ['agistack.io|agistackbackups', ['create', 'delete', 'get', 'list', 'patch', 'watch']],
-  ['agistack.io|agistackclusters/status', ['get', 'patch', 'update']],
-  ['agistack.io|agistackbackups/status', ['get', 'patch', 'update']],
-  ['agistack.io|agistackrestores/status', ['get', 'patch', 'update']],
-  ['agistack.io|agistackclusters/finalizers', ['update']],
-  ['agistack.io|agistackbackups/finalizers', ['update']],
-  ['agistack.io|agistackrestores/finalizers', ['update']],
-  ['apps|deployments', ['create', 'get', 'list', 'patch', 'watch']],
-  ['|services', ['create', 'get', 'list', 'patch', 'watch']],
-  ['|pods', ['list']],
-  ['events.k8s.io|events', ['create', 'patch']],
-  ['batch|jobs', ['create', 'get', 'list', 'watch']],
-  ['networking.k8s.io|ingresses', ['create', 'delete', 'get', 'list', 'patch', 'watch']],
-  ['networking.k8s.io|networkpolicies', ['create', 'delete', 'get', 'list', 'patch', 'watch']],
-  ['autoscaling|horizontalpodautoscalers', ['create', 'delete', 'get', 'list', 'patch', 'watch']],
-  ['policy|poddisruptionbudgets', ['create', 'delete', 'get', 'list', 'patch', 'watch']],
-  ['monitoring.coreos.com|servicemonitors', ['create', 'delete', 'get', 'patch']],
-  ['coordination.k8s.io|leases', ['create', 'get', 'update']],
-]);
-
-function checkRbacRules(rel, content, failures) {
-  if (/^\s*-\s*['"]?\*['"]?\s*$/m.test(content)) {
-    failures.push(`${rel}: RBAC must not grant wildcard '*' resources or verbs`);
-  }
-  const rules = parseRbacRules(content);
-  const actual = new Map();
-  for (const rule of rules) {
-    for (const group of rule.apiGroups) {
-      for (const resource of rule.resources) {
-        const key = `${group}|${resource}`;
-        if (!actual.has(key)) actual.set(key, new Set());
-        for (const verb of rule.verbs) actual.get(key).add(verb);
-      }
-    }
-  }
-  if (actual.has('|events')) {
-    failures.push(`${rel}: unused core ""/events RBAC rule must be removed (use events.k8s.io/events)`);
-  }
-  for (const [key, verbs] of actual.entries()) {
-    if (key === '|secrets' || key.endsWith('|secrets')) {
-      failures.push(
-        `${rel}: operator RBAC must NEVER grant any verb on 'secrets' (found [${[...verbs].sort().join(', ')}]); use workload-namespace Jobs with secretKeyRef`,
-      );
-    }
-  }
-  for (const [key, expectedVerbs] of EXPECTED_MINIMAL_RBAC.entries()) {
-    const foundSet = actual.get(key);
-    const label = key.replace('|', '/') || key;
-    if (!foundSet) {
-      failures.push(`${rel}: missing required minimal RBAC rule for '${label}'`);
-      continue;
-    }
-    const found = [...foundSet].sort();
-    if (JSON.stringify(found) !== JSON.stringify(expectedVerbs)) {
-      failures.push(
-        `${rel}: RBAC for '${label}' must grant strictly [${expectedVerbs.join(', ')}], found [${found.join(', ')}]`,
-      );
-    }
-  }
-  for (const key of actual.keys()) {
-    if (!EXPECTED_MINIMAL_RBAC.has(key) && key !== '|events' && !key.endsWith('|secrets')) {
-      failures.push(`${rel}: unexpected extra RBAC resource '${key.replace('|', '/')}'`);
-    }
-  }
-}
-
 function checkTemplates(repoRoot, failures) {
   const tplDir = path.join(repoRoot, CHART_REL, 'templates');
   if (!existsSync(tplDir)) {
@@ -472,11 +379,23 @@ function checkTemplates(repoRoot, failures) {
       'kind: RoleBinding',
       'coordination.k8s.io',
       'leases',
+      'resourceNames:',
+      '.Values.leaderElection.leaseName',
       '.Values.watchNamespace',
       '.Values.leaderElection.enabled',
     ]) {
       if (!rbacRaw.includes(needle)) {
         failures.push(`${rbacRel}: missing '${needle}'`);
+      }
+    }
+  }
+
+  const npRel = `${CHART_REL}/templates/networkpolicy.yaml`;
+  const npRaw = readText(repoRoot, npRel, failures);
+  if (npRaw !== null) {
+    for (const needle of ['kind: NetworkPolicy', '.Values.networkPolicy.enabled', 'kube-dns']) {
+      if (!npRaw.includes(needle)) {
+        failures.push(`${npRel}: missing '${needle}'`);
       }
     }
   }

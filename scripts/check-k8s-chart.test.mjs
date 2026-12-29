@@ -307,8 +307,8 @@ test('rejects excess RBAC verbs on deployments, jobs, pods, leases, or core even
   writeFileSync(
     rbacPath,
     readFileSync(rbacPath, 'utf8').replace(
-      '    resources:\n      - leases\n    verbs:\n      - get\n      - create\n      - update',
-      '    resources:\n      - leases\n    verbs:\n      - get\n      - list\n      - watch\n      - create\n      - update\n      - patch',
+      '    verbs:\n      - get\n      - update',
+      '    verbs:\n      - get\n      - list\n      - watch\n      - update\n      - patch',
     ),
   );
 
@@ -316,6 +316,57 @@ test('rejects excess RBAC verbs on deployments, jobs, pods, leases, or core even
   assert.equal(result.ok, false);
   assert.ok(result.failures.some((f) => f.includes('apps/deployments')));
   assert.ok(result.failures.some((f) => f.includes('coordination.k8s.io/leases')));
+});
+
+test('rejects unscoped leases get/update without resourceNames or create combined with resourceNames', (t) => {
+  const root = cloneChartFixture(t);
+  const rbacPath = path.join(root, 'charts/agistack-operator/templates/rbac.yaml');
+  const original = readFileSync(rbacPath, 'utf8');
+  writeFileSync(
+    rbacPath,
+    original.replace(
+      '    resourceNames:\n      - {{ .Values.leaderElection.leaseName | quote }}\n',
+      '',
+    ),
+  );
+
+  const unscopedResult = checkK8sChart(root, { runHelm: false });
+  assert.equal(unscopedResult.ok, false);
+  assert.ok(
+    unscopedResult.failures.some((f) => f.includes('resourceNames')),
+    unscopedResult.failures.join('\n'),
+  );
+
+  writeFileSync(
+    rbacPath,
+    original.replace(
+      '    verbs:\n      - create',
+      '    resourceNames:\n      - {{ .Values.leaderElection.leaseName | quote }}\n    verbs:\n      - create',
+    ),
+  );
+  const createScopedResult = checkK8sChart(root, { runHelm: false });
+  assert.equal(createScopedResult.ok, false);
+  assert.ok(
+    createScopedResult.failures.some((f) => f.includes("'create' verb must be in a separate rule")),
+    createScopedResult.failures.join('\n'),
+  );
+});
+
+test('rejects Chart.yaml kubeVersion below 1.29 or stale agi-demos URLs', (t) => {
+  const root = cloneChartFixture(t);
+  const chartPath = path.join(root, 'charts/agistack-operator/Chart.yaml');
+  const original = readFileSync(chartPath, 'utf8');
+  writeFileSync(
+    chartPath,
+    original
+      .replace('kubeVersion: ">=1.29.0-0"', 'kubeVersion: ">=1.26.0-0"')
+      .replaceAll('agi-stack', 'agi-demos'),
+  );
+
+  const result = checkK8sChart(root, { runHelm: false });
+  assert.equal(result.ok, false);
+  assert.ok(result.failures.some((f) => f.includes('kubeVersion')), result.failures.join('\n'));
+  assert.ok(result.failures.some((f) => f.includes('agi-demos')), result.failures.join('\n'));
 });
 
 test('rejects AgiStack* examples using an invalid apiVersion', (t) => {

@@ -13,8 +13,15 @@ rules:
     resources:
       - leases
     verbs:
-      - get
       - create
+  - apiGroups:
+      - coordination.k8s.io
+    resources:
+      - leases
+    resourceNames:
+      - {{ .Values.leaderElection.leaseName | quote }}
+    verbs:
+      - get
       - update
 ---
 apiVersion: rbac.authorization.k8s.io/v1

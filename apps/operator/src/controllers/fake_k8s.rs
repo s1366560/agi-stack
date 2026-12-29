@@ -464,16 +464,32 @@ impl K8sApiPort for FakeK8sApiPort {
 
     async fn patch_backup_finalizers(
         &self,
-        ns: &str,
-        name: &str,
+        backup: &AgiStackBackup,
         finalizers: Vec<String>,
     ) -> Result<AgiStackBackup, ControllerError> {
         let mut st = self.lock();
-        let k = key(ns, name);
+        let ns = backup.namespace().unwrap_or_else(|| "default".to_string());
+        let name = backup.name_any();
+        let k = key(&ns, &name);
         let current = st
             .backups
             .get(&k)
             .ok_or_else(|| ControllerError::Api(format!("backup '{name}' not found")))?;
+        let observed_fin = backup.metadata.finalizers.as_deref().unwrap_or_default();
+        let current_fin = current.metadata.finalizers.as_deref().unwrap_or_default();
+        if !observed_fin.is_empty() {
+            if observed_fin != current_fin {
+                return Err(ControllerError::Conflict(format!(
+                    "finalizers modified concurrently on backup '{name}'"
+                )));
+            }
+        } else if let Some(ref obs_rv) = backup.metadata.resource_version {
+            if current.metadata.resource_version.as_deref() != Some(obs_rv.as_str()) {
+                return Err(ControllerError::Conflict(format!(
+                    "resourceVersion mismatch patching finalizers on backup '{name}'"
+                )));
+            }
+        }
         let mut updated = current.clone();
         updated.metadata.finalizers = (!finalizers.is_empty()).then_some(finalizers);
         updated.metadata.resource_version = Some(st.bump_rv());

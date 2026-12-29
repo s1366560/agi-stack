@@ -8,32 +8,37 @@ pub mod scaling;
 mod tests;
 #[cfg(test)]
 mod tests_net_jobs;
+#[cfg(test)]
+mod tests_pr2c_hardening;
 
 use std::collections::BTreeMap;
 
 use k8s_openapi::api::core::v1::{
-    Capabilities, EnvVar, EnvVarSource, LocalObjectReference, ObjectFieldSelector,
-    PodSecurityContext, SeccompProfile, SecretKeySelector, SecurityContext,
+    Capabilities, ConfigMapVolumeSource, EmptyDirVolumeSource, EnvVar, EnvVarSource, KeyToPath,
+    LocalObjectReference, ObjectFieldSelector, PodSecurityContext, ResourceRequirements,
+    SeccompProfile, SecretKeySelector, SecurityContext, Volume, VolumeMount,
 };
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
 use kube::{Resource, ResourceExt};
 
-use crate::crd::{AgiStackCluster, S3StorageSpec, SecretKeyRef};
+use crate::crd::{AgiStackCluster, ConfigMapKeyRef, S3StorageSpec, SecretKeyRef};
 
 pub use deployment::{build_deployment, DeploymentBuildOpts, RESTORE_ROLLOUT_ANNOTATION};
 pub use jobs::{
-    build_backup_job, build_cleanup_job, build_migration_job, build_restore_job, ENV_BACKUP_ID,
-    ENV_BACKUP_INCLUDE_S3, ENV_BACKUP_S3_ACCESS_KEY, ENV_BACKUP_S3_BUCKET, ENV_BACKUP_S3_ENDPOINT,
-    ENV_BACKUP_S3_ENSURE_BUCKET, ENV_BACKUP_S3_FORCE_PATH_STYLE, ENV_BACKUP_S3_PREFIX,
-    ENV_BACKUP_S3_REGION, ENV_BACKUP_S3_SECRET_KEY, ENV_BACKUP_S3_SESSION_TOKEN,
-    ENV_CLEANUP_PREFIX, ENV_CLUSTER_IMAGE, ENV_CLUSTER_NAME, ENV_CLUSTER_NAMESPACE,
-    ENV_DATABASE_URL, ENV_MIGRATE_TIMEOUT_SECS, ENV_RESTORE_IGNORE_S3_PREFIX_MISMATCH,
-    ENV_RESTORE_IGNORE_VAULT_KEY_MISMATCH, ENV_RESTORE_MANIFEST_KEY, ENV_RESTORE_NAME,
-    ENV_RESTORE_PURGE_S3_PREFIX, ENV_RESTORE_S3_ARTIFACTS, ENV_RESTORE_VALIDATE_ONLY,
-    ENV_SCRATCH_DIR, ENV_SOURCE_S3_ACCESS_KEY, ENV_SOURCE_S3_BUCKET, ENV_SOURCE_S3_ENDPOINT,
-    ENV_SOURCE_S3_ENSURE_BUCKET, ENV_SOURCE_S3_FORCE_PATH_STYLE, ENV_SOURCE_S3_KEY_PREFIX,
-    ENV_SOURCE_S3_REGION, ENV_SOURCE_S3_SECRET_KEY, ENV_SOURCE_S3_SESSION_TOKEN,
-    ENV_TERMINATION_LOG_PATH, ENV_VAULT_MASTER_KEY,
+    build_backup_job, build_cleanup_job, build_migration_job, build_post_restore_migration_job,
+    build_restore_job, ENV_BACKUP_ID, ENV_BACKUP_INCLUDE_S3, ENV_BACKUP_S3_ACCESS_KEY,
+    ENV_BACKUP_S3_BUCKET, ENV_BACKUP_S3_ENDPOINT, ENV_BACKUP_S3_ENSURE_BUCKET,
+    ENV_BACKUP_S3_FORCE_PATH_STYLE, ENV_BACKUP_S3_PREFIX, ENV_BACKUP_S3_REGION,
+    ENV_BACKUP_S3_SECRET_KEY, ENV_BACKUP_S3_SESSION_TOKEN, ENV_CLEANUP_PREFIX, ENV_CLUSTER_IMAGE,
+    ENV_CLUSTER_NAME, ENV_CLUSTER_NAMESPACE, ENV_DATABASE_URL, ENV_MIGRATE_TIMEOUT_SECS,
+    ENV_RESTORE_IGNORE_S3_PREFIX_MISMATCH, ENV_RESTORE_IGNORE_VAULT_KEY_MISMATCH,
+    ENV_RESTORE_MANIFEST_KEY, ENV_RESTORE_NAME, ENV_RESTORE_PURGE_S3_PREFIX,
+    ENV_RESTORE_S3_ARTIFACTS, ENV_RESTORE_VALIDATE_ONLY, ENV_SCRATCH_DIR, ENV_SOURCE_S3_ACCESS_KEY,
+    ENV_SOURCE_S3_BUCKET, ENV_SOURCE_S3_ENDPOINT, ENV_SOURCE_S3_ENSURE_BUCKET,
+    ENV_SOURCE_S3_FORCE_PATH_STYLE, ENV_SOURCE_S3_KEY_PREFIX, ENV_SOURCE_S3_REGION,
+    ENV_SOURCE_S3_SECRET_KEY, ENV_SOURCE_S3_SESSION_TOKEN, ENV_TERMINATION_LOG_PATH,
+    ENV_VAULT_MASTER_KEY,
 };
 pub use network::{build_ingress, build_network_policy, build_service, build_service_monitor};
 pub use scaling::{build_hpa, build_pdb};
@@ -59,6 +64,13 @@ pub const WORKSPACE_DIR_PATH: &str = "/var/lib/agistack/workspace";
 pub const SEED_PLUGINS_DIR_PATH: &str = "/var/lib/agistack/seed-plugins";
 pub const SCRATCH_TMP_PATH: &str = "/tmp";
 pub const TERMINATION_LOG_PATH: &str = "/dev/termination-log";
+pub const ENV_SSL_CERT_FILE: &str = "SSL_CERT_FILE";
+pub const S3_CA_BUNDLE_DIR_PATH: &str = "/etc/agistack/certs";
+pub const S3_CA_BUNDLE_FILE_PATH: &str = "/etc/agistack/certs/s3-ca.crt";
+pub const S3_CA_BUNDLE_VOLUME_NAME: &str = "s3-ca-bundle";
+pub const DIND_SOCKET_DIR_PATH: &str = "/var/run/docker";
+pub const DIND_SOCKET_HOST_URL: &str = "unix:///var/run/docker/docker.sock";
+pub const DEFAULT_JOB_TTL_SECONDS_AFTER_FINISHED: i32 = 86_400;
 
 fn is_valid_k8s_label_value(value: &str) -> bool {
     if value.is_empty() {
@@ -114,7 +126,7 @@ pub fn cluster_resource_name(cluster: &AgiStackCluster) -> String {
     cluster.name_any()
 }
 
-/// Immutable selector labels shared across Deployment, Service, PDB, NetworkPolicy, and ServiceMonitor.
+/// Immutable selector labels shared across Deployment, Service, PDB, and ServiceMonitor.
 pub fn selector_labels(cluster: &AgiStackCluster) -> BTreeMap<String, String> {
     BTreeMap::from([
         (
@@ -128,6 +140,21 @@ pub fn selector_labels(cluster: &AgiStackCluster) -> BTreeMap<String, String> {
         (
             "app.kubernetes.io/component".to_string(),
             COMPONENT_HOST.to_string(),
+        ),
+    ])
+}
+
+/// Cluster-wide pod selector labels matching BOTH the Host Deployment AND all cluster Jobs
+/// (migration, backup, restore, validate, cleanup) for NetworkPolicy governance.
+pub fn cluster_pods_selector_labels(cluster: &AgiStackCluster) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (
+            "app.kubernetes.io/name".to_string(),
+            APP_NAME_VALUE.to_string(),
+        ),
+        (
+            "app.kubernetes.io/instance".to_string(),
+            sanitize_k8s_label_value(&cluster.name_any()),
         ),
     ])
 }
@@ -180,13 +207,14 @@ pub fn hardened_pod_security_context() -> PodSecurityContext {
     }
 }
 
-/// Non-root container security context (`uid/gid 10001`, no privilege escalation, drop `ALL`, `RuntimeDefault`).
+/// Non-root container security context (`uid/gid 10001`, `readOnlyRootFilesystem`, no privilege escalation, drop `ALL`, `RuntimeDefault`).
 pub fn hardened_container_security_context() -> SecurityContext {
     SecurityContext {
         run_as_non_root: Some(true),
         run_as_user: Some(NON_ROOT_UID),
         run_as_group: Some(NON_ROOT_UID),
         allow_privilege_escalation: Some(false),
+        read_only_root_filesystem: Some(true),
         capabilities: Some(Capabilities {
             drop: Some(vec!["ALL".to_string()]),
             add: None,
@@ -195,6 +223,57 @@ pub fn hardened_container_security_context() -> SecurityContext {
             type_: "RuntimeDefault".to_string(),
             localhost_profile: None,
         }),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn empty_dir_with_limit(size_limit: &str) -> EmptyDirVolumeSource {
+    EmptyDirVolumeSource {
+        size_limit: Some(Quantity(size_limit.to_string())),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn resource_requirements(
+    req_cpu: &str,
+    req_mem: &str,
+    lim_cpu: &str,
+    lim_mem: &str,
+) -> ResourceRequirements {
+    ResourceRequirements {
+        requests: Some(BTreeMap::from([
+            ("cpu".to_string(), Quantity(req_cpu.to_string())),
+            ("memory".to_string(), Quantity(req_mem.to_string())),
+        ])),
+        limits: Some(BTreeMap::from([
+            ("cpu".to_string(), Quantity(lim_cpu.to_string())),
+            ("memory".to_string(), Quantity(lim_mem.to_string())),
+        ])),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn s3_ca_bundle_volume(cm_ref: &ConfigMapKeyRef) -> Volume {
+    Volume {
+        name: S3_CA_BUNDLE_VOLUME_NAME.to_string(),
+        config_map: Some(ConfigMapVolumeSource {
+            name: cm_ref.name.trim().to_string(),
+            items: Some(vec![KeyToPath {
+                key: cm_ref.key.trim().to_string(),
+                path: "s3-ca.crt".to_string(),
+                mode: Some(0o444),
+            }]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn s3_ca_bundle_mount() -> VolumeMount {
+    VolumeMount {
+        name: S3_CA_BUNDLE_VOLUME_NAME.to_string(),
+        mount_path: S3_CA_BUNDLE_DIR_PATH.to_string(),
+        read_only: Some(true),
         ..Default::default()
     }
 }

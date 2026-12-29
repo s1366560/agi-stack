@@ -95,15 +95,45 @@ pub fn upsert_condition(conditions: &mut Vec<Condition>, mut next: Condition) {
     }
 }
 
+fn default_ca_bundle_key() -> String {
+    "ca.crt".to_string()
+}
+
 /// Reference to a single key inside a Kubernetes Secret in the same namespace.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretKeyRef {
+    #[schemars(length(min = 1))]
     pub name: String,
+    #[schemars(length(min = 1))]
     pub key: String,
 }
 
 impl SecretKeyRef {
+    pub fn validate(&self, field: &str) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err(format!("{field}.name must be non-empty"));
+        }
+        if self.key.trim().is_empty() {
+            return Err(format!("{field}.key must be non-empty"));
+        }
+        Ok(())
+    }
+}
+
+/// Reference to a single key inside a Kubernetes ConfigMap in the same namespace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigMapKeyRef {
+    #[schemars(length(min = 1))]
+    pub name: String,
+    /// ConfigMap data key containing PEM-encoded CA certificates (default `ca.crt`).
+    #[serde(default = "default_ca_bundle_key")]
+    #[schemars(length(min = 1))]
+    pub key: String,
+}
+
+impl ConfigMapKeyRef {
     pub fn validate(&self, field: &str) -> Result<(), String> {
         if self.name.trim().is_empty() {
             return Err(format!("{field}.name must be non-empty"));
@@ -120,12 +150,15 @@ impl SecretKeyRef {
 #[serde(rename_all = "camelCase")]
 pub struct S3CredentialsSecretRef {
     /// Name of the Secret in the same namespace.
+    #[schemars(length(min = 1))]
     pub name: String,
     /// Key containing the S3 access key ID (default `accessKeyId`).
     #[serde(default = "default_s3_access_key_id_key")]
+    #[schemars(length(min = 1))]
     pub access_key_id_key: String,
     /// Key containing the S3 secret access key (default `secretAccessKey`).
     #[serde(default = "default_s3_secret_access_key_key")]
+    #[schemars(length(min = 1))]
     pub secret_access_key_key: String,
     /// Optional key containing a temporary S3 session token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,6 +191,7 @@ impl S3CredentialsSecretRef {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct S3BackupDestination {
+    #[schemars(length(min = 3, max = 63))]
     pub bucket: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
@@ -170,6 +204,9 @@ pub struct S3BackupDestination {
     #[serde(default)]
     pub ensure_bucket: bool,
     pub credentials_secret_ref: S3CredentialsSecretRef,
+    /// Optional ConfigMap key containing a custom PEM CA bundle for self-signed S3/MinIO TLS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_bundle_config_map_ref: Option<ConfigMapKeyRef>,
 }
 
 impl S3BackupDestination {
@@ -188,6 +225,9 @@ impl S3BackupDestination {
         }
         self.credentials_secret_ref
             .validate(&format!("{field}.credentialsSecretRef"))?;
+        if let Some(ref ca_ref) = self.ca_bundle_config_map_ref {
+            ca_ref.validate(&format!("{field}.caBundleConfigMapRef"))?;
+        }
         Ok(())
     }
 }

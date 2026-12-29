@@ -29,6 +29,7 @@ fn ingress_routes_only_http_port_8000_and_never_metrics_9090() {
         hosts: vec!["agi.example.com".into()],
         tls: Vec::new(),
         annotations: BTreeMap::new(),
+        max_body_size: None,
     });
     assert!(build_ingress(&cluster).is_none());
 
@@ -50,6 +51,7 @@ fn ingress_routes_only_http_port_8000_and_never_metrics_9090() {
             secret_name: Some("agi-tls".into()),
         }],
         annotations: user_ann,
+        max_body_size: None,
     });
 
     let ing = build_ingress(&cluster).expect("enabled Ingress");
@@ -111,6 +113,7 @@ fn ingress_routes_only_http_port_8000_and_never_metrics_9090() {
             "alb.ingress.kubernetes.io/scheme".into(),
             "internet-facing".into(),
         )]),
+        max_body_size: None,
     });
     let alb = build_ingress(&cluster).expect("ALB Ingress");
     let alb_ann = alb.metadata.annotations.as_ref().expect("ALB annotations");

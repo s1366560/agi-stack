@@ -2,13 +2,17 @@
 //! and `kube::runtime::Controller` loops for `AgiStackCluster`, `AgiStackBackup`, and
 //! `AgiStackRestore`.
 
+pub mod backoff;
 pub mod leader;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_leader_timing;
+#[cfg(test)]
+mod tests_pr2c;
 
 use std::fmt::Debug;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +31,7 @@ use kube::runtime::controller::{
 };
 use kube::runtime::reflector::ObjectRef;
 use kube::runtime::watcher;
-use kube::{Api, Client, Resource};
+use kube::{Api, Client, Resource, ResourceExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -38,6 +42,7 @@ use crate::controllers::{
 use crate::crd::{AgiStackBackup, AgiStackCluster, AgiStackRestore};
 use crate::metrics::{build_operator_http_router, ControllerKind, OperatorMetrics};
 
+pub use backoff::ObjectBackoffTracker;
 pub use leader::{
     KubeLeasePort, LeaderLoopExit, LeaseConfig, LeaseElector, LeaseError, LeaseOutcome, LeasePort,
     DEFAULT_LEASE_DURATION, DEFAULT_RENEW_DEADLINE, DEFAULT_RETRY_PERIOD,
@@ -50,6 +55,7 @@ pub const DEFAULT_LEASE_NAMESPACE: &str = "default";
 const CONTROLLER_DEBOUNCE: Duration = Duration::from_millis(250);
 const CONTROLLER_CONCURRENCY: u16 = 4;
 const LEASE_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const LEASE_LOSS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Parsed runtime configuration for `agistack-operator run`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,6 +207,7 @@ struct ReconcileContext {
     api: Arc<dyn K8sApiPort>,
     config: ControllerConfig,
     metrics: Arc<OperatorMetrics>,
+    backoff: Arc<ObjectBackoffTracker>,
 }
 
 pub(crate) fn decision_to_action(decision: ReconcileDecision) -> Action {
@@ -210,6 +217,7 @@ pub(crate) fn decision_to_action(decision: ReconcileDecision) -> Action {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn error_requeue_action(err: &ControllerError) -> Action {
     match err {
         ControllerError::Conflict(_) => Action::requeue(Duration::from_secs(2)),
@@ -220,12 +228,15 @@ pub(crate) fn error_requeue_action(err: &ControllerError) -> Action {
     }
 }
 
-fn controller_error_policy<K>(
-    _obj: Arc<K>,
+fn controller_error_policy_for<K: Resource>(
+    kind: ControllerKind,
+    obj: Arc<K>,
     err: &ControllerError,
-    _ctx: Arc<ReconcileContext>,
+    ctx: Arc<ReconcileContext>,
 ) -> Action {
-    error_requeue_action(err)
+    let ns = obj.namespace().unwrap_or_else(|| "default".to_string());
+    let name = obj.name_any();
+    Action::requeue(ctx.backoff.next_backoff(kind, &ns, &name, err))
 }
 
 async fn reconcile_cluster_entry(
@@ -233,8 +244,14 @@ async fn reconcile_cluster_entry(
     ctx: Arc<ReconcileContext>,
 ) -> Result<Action, ControllerError> {
     ctx.metrics.record_reconcile(ControllerKind::Cluster);
+    let ns = obj.namespace().unwrap_or_else(|| "default".to_string());
+    let name = obj.name_any();
     match reconcile_cluster(obj.as_ref(), ctx.api.as_ref(), &ctx.config, &Utc::now).await {
-        Ok(decision) => Ok(decision_to_action(decision)),
+        Ok(decision) => {
+            ctx.backoff
+                .record_success(ControllerKind::Cluster, &ns, &name);
+            Ok(decision_to_action(decision))
+        }
         Err(err) => {
             ctx.metrics.record_error(ControllerKind::Cluster);
             Err(err)
@@ -247,8 +264,14 @@ async fn reconcile_backup_entry(
     ctx: Arc<ReconcileContext>,
 ) -> Result<Action, ControllerError> {
     ctx.metrics.record_reconcile(ControllerKind::Backup);
+    let ns = obj.namespace().unwrap_or_else(|| "default".to_string());
+    let name = obj.name_any();
     match reconcile_backup(obj.as_ref(), ctx.api.as_ref(), &ctx.config, &Utc::now).await {
-        Ok(decision) => Ok(decision_to_action(decision)),
+        Ok(decision) => {
+            ctx.backoff
+                .record_success(ControllerKind::Backup, &ns, &name);
+            Ok(decision_to_action(decision))
+        }
         Err(err) => {
             ctx.metrics.record_error(ControllerKind::Backup);
             Err(err)
@@ -261,8 +284,14 @@ async fn reconcile_restore_entry(
     ctx: Arc<ReconcileContext>,
 ) -> Result<Action, ControllerError> {
     ctx.metrics.record_reconcile(ControllerKind::Restore);
+    let ns = obj.namespace().unwrap_or_else(|| "default".to_string());
+    let name = obj.name_any();
     match reconcile_restore(obj.as_ref(), ctx.api.as_ref(), &ctx.config, &Utc::now).await {
-        Ok(decision) => Ok(decision_to_action(decision)),
+        Ok(decision) => {
+            ctx.backoff
+                .record_success(ControllerKind::Restore, &ns, &name);
+            Ok(decision_to_action(decision))
+        }
         Err(err) => {
             ctx.metrics.record_error(ControllerKind::Restore);
             Err(err)
@@ -307,12 +336,38 @@ where
     }
 }
 
-/// Wait for `SIGTERM` or `SIGINT` so PID 1 operator and exec Job processes shut down cleanly.
-pub async fn wait_for_shutdown_signal() {
+/// Pre-registered OS termination signal handle (`SIGTERM` + `SIGINT`) so early termination
+/// signals arriving before controller/job tasks spawn are never missed.
+pub struct ShutdownSignal {
     #[cfg(unix)]
-    {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sigterm) => {
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+/// Eagerly register the `SIGTERM` handler on Unix before starting runtime/exec work.
+pub fn install_shutdown_signal() -> ShutdownSignal {
+    #[cfg(unix)]
+    let sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(sig) => Some(sig),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to install SIGTERM handler; falling back to SIGINT"
+            );
+            None
+        }
+    };
+    ShutdownSignal {
+        #[cfg(unix)]
+        sigterm,
+    }
+}
+
+impl ShutdownSignal {
+    /// Wait until `SIGTERM` or `SIGINT` fires.
+    pub async fn wait(mut self) {
+        #[cfg(unix)]
+        {
+            if let Some(ref mut sigterm) = self.sigterm {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {
                         tracing::info!("received SIGINT; initiating operator shutdown");
@@ -321,22 +376,17 @@ pub async fn wait_for_shutdown_signal() {
                         tracing::info!("received SIGTERM; initiating operator shutdown");
                     }
                 }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "failed to install SIGTERM handler; falling back to SIGINT"
-                );
-                let _ = tokio::signal::ctrl_c().await;
-                tracing::info!("received SIGINT; initiating operator shutdown");
+                return;
             }
         }
-    }
-    #[cfg(not(unix))]
-    {
         let _ = tokio::signal::ctrl_c().await;
         tracing::info!("received Ctrl-C; initiating operator shutdown");
     }
+}
+
+/// Wait for `SIGTERM` or `SIGINT` so PID 1 operator and exec Job processes shut down cleanly.
+pub async fn wait_for_shutdown_signal() {
+    install_shutdown_signal().wait().await;
 }
 
 pub(crate) fn owned_watcher_config() -> watcher::Config {
@@ -400,7 +450,7 @@ async fn run_controllers(
     })
     .run(
         reconcile_cluster_entry,
-        controller_error_policy,
+        |obj, err, ctx| controller_error_policy_for(ControllerKind::Cluster, obj, err, ctx),
         Arc::clone(&ctx),
     )
     .for_each(|res| async move {
@@ -422,7 +472,7 @@ async fn run_controllers(
     })
     .run(
         reconcile_backup_entry,
-        controller_error_policy,
+        |obj, err, ctx| controller_error_policy_for(ControllerKind::Backup, obj, err, ctx),
         Arc::clone(&ctx),
     )
     .for_each(|res| async move {
@@ -439,7 +489,11 @@ async fn run_controllers(
     .graceful_shutdown_on(async move {
         restore_cancel.cancelled().await;
     })
-    .run(reconcile_restore_entry, controller_error_policy, ctx)
+    .run(
+        reconcile_restore_entry,
+        |obj, err, ctx| controller_error_policy_for(ControllerKind::Restore, obj, err, ctx),
+        ctx,
+    )
     .for_each(|res| async move {
         log_controller_result("restore", res);
     });
@@ -447,11 +501,86 @@ async fn run_controllers(
     tokio::join!(cluster_loop, backup_loop, restore_loop);
 }
 
+/// Supervise active controller loops alongside the leader renewal task, enforcing a strict
+/// hard shutdown timeout on lease loss so stuck controllers cannot cause dual-leader split-brain.
+///
+/// Returns `Ok(false)` on normal shutdown, `Ok(true)` if leadership was lost and controllers
+/// stopped cleanly within `hard_shutdown_timeout`, or `Err(...)` if controllers failed to stop
+/// within `hard_shutdown_timeout` (marking `/healthz` unhealthy with HTTP 503).
+pub(crate) async fn supervise_controllers_with_leader<F>(
+    controllers_fut: F,
+    renew_task: Option<tokio::task::JoinHandle<LeaderLoopExit>>,
+    controller_cancel: CancellationToken,
+    renew_stop: CancellationToken,
+    metrics: &OperatorMetrics,
+    hard_shutdown_timeout: Duration,
+) -> Result<bool, String>
+where
+    F: Future<Output = ()>,
+{
+    let Some(mut renew_handle) = renew_task else {
+        controllers_fut.await;
+        metrics.set_leader(false);
+        renew_stop.cancel();
+        return Ok(false);
+    };
+
+    let mut controllers_fut = std::pin::pin!(controllers_fut);
+    tokio::select! {
+        () = &mut controllers_fut => {
+            metrics.set_leader(false);
+            renew_stop.cancel();
+            let lost = match renew_handle.await {
+                Ok(LeaderLoopExit::LostLeadership) => true,
+                Ok(LeaderLoopExit::ShutdownRequested) => false,
+                Err(err) => {
+                    tracing::error!(error = %err, "leader lease renew task terminated unexpectedly");
+                    true
+                }
+            };
+            Ok(lost)
+        }
+        renew_res = &mut renew_handle => {
+            metrics.set_leader(false);
+            let lost = match renew_res {
+                Ok(LeaderLoopExit::LostLeadership) => true,
+                Ok(LeaderLoopExit::ShutdownRequested) => false,
+                Err(err) => {
+                    tracing::error!(error = %err, "leader lease renew task terminated unexpectedly");
+                    true
+                }
+            };
+            if !lost {
+                controllers_fut.await;
+                return Ok(false);
+            }
+            metrics.mark_shutting_down();
+            controller_cancel.cancel();
+            match tokio::time::timeout(hard_shutdown_timeout, controllers_fut).await {
+                Ok(()) => Ok(true),
+                Err(_) => {
+                    metrics.mark_unhealthy("leader_lease_loss_shutdown_timeout");
+                    tracing::error!(
+                        timeout_secs = hard_shutdown_timeout.as_secs(),
+                        "controllers failed to terminate within hard shutdown timeout after leader lease loss; failing healthz and exiting"
+                    );
+                    Err(format!(
+                        "lost Kubernetes leader election lease and controllers exceeded {}s hard shutdown timeout",
+                        hard_shutdown_timeout.as_secs()
+                    ))
+                }
+            }
+        }
+    }
+}
+
 /// Execute the Kubernetes operator runtime until `SIGTERM`/`SIGINT` or leader lease loss.
 pub async fn run_operator(config: OperatorRunConfig) -> Result<(), String> {
     let metrics = Arc::new(OperatorMetrics::new());
     let shutdown = CancellationToken::new();
     let http_shutdown = CancellationToken::new();
+    // Register SIGTERM handler eagerly before binding listeners or starting controllers.
+    let shutdown_signal = install_shutdown_signal();
 
     let listener = TcpListener::bind(config.metrics_bind)
         .await
@@ -478,7 +607,7 @@ pub async fn run_operator(config: OperatorRunConfig) -> Result<(), String> {
         let metrics = Arc::clone(&metrics);
         let shutdown = shutdown.clone();
         async move {
-            wait_for_shutdown_signal().await;
+            shutdown_signal.wait().await;
             metrics.mark_shutting_down();
             metrics.set_leader(false);
             shutdown.cancel();
@@ -581,30 +710,23 @@ async fn run_operator_inner(
             default_backup_tools_image: config.default_backup_tools_image.clone(),
         },
         metrics: Arc::clone(&metrics),
+        backoff: Arc::new(ObjectBackoffTracker::new()),
     });
 
-    run_controllers(
-        client,
-        config.watch_namespace.as_deref(),
-        ctx,
+    let lost_leadership = supervise_controllers_with_leader(
+        run_controllers(
+            client,
+            config.watch_namespace.as_deref(),
+            ctx,
+            controller_cancel.clone(),
+        ),
+        renew_task,
         controller_cancel,
+        renew_stop,
+        &metrics,
+        LEASE_LOSS_SHUTDOWN_TIMEOUT,
     )
-    .await;
-
-    metrics.set_leader(false);
-    renew_stop.cancel();
-
-    let lost_leadership = match renew_task {
-        Some(handle) => match handle.await {
-            Ok(LeaderLoopExit::LostLeadership) => true,
-            Ok(LeaderLoopExit::ShutdownRequested) => false,
-            Err(err) => {
-                tracing::error!(error = %err, "leader lease renew task terminated unexpectedly");
-                true
-            }
-        },
-        None => false,
-    };
+    .await?;
 
     if !lost_leadership {
         release_lease_best_effort(elector_ref).await;

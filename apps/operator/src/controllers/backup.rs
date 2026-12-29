@@ -287,9 +287,7 @@ async fn ensure_cleanup_finalizer(
         return Ok(backup.clone());
     }
     finalizers.push(BACKUP_CLEANUP_FINALIZER.to_string());
-    ctx.api
-        .patch_backup_finalizers(&ctx.ns, &ctx.name, finalizers)
-        .await
+    ctx.api.patch_backup_finalizers(backup, finalizers).await
 }
 
 fn has_force_finalize_annotation(backup: &AgiStackBackup) -> bool {
@@ -332,17 +330,50 @@ fn detect_missing_secret_config_error(pods: &[Pod]) -> Option<String> {
     None
 }
 
+fn detect_blocked_cleanup_pod_error(pods: &[Pod]) -> Option<String> {
+    for pod in pods {
+        let Some(status) = pod.status.as_ref() else {
+            continue;
+        };
+        let all_statuses = status
+            .init_container_statuses
+            .iter()
+            .flatten()
+            .chain(status.container_statuses.iter().flatten());
+        for cs in all_statuses {
+            let Some(waiting) = cs.state.as_ref().and_then(|st| st.waiting.as_ref()) else {
+                continue;
+            };
+            let reason = waiting.reason.as_deref().unwrap_or("");
+            if matches!(
+                reason,
+                "ImagePullBackOff"
+                    | "ErrImagePull"
+                    | "CreateContainerConfigError"
+                    | "InvalidImageName"
+            ) {
+                let msg = waiting.message.as_deref().unwrap_or("").trim();
+                return Some(if msg.is_empty() {
+                    reason.to_string()
+                } else {
+                    format!("{reason}: {msg}")
+                });
+            }
+        }
+    }
+    None
+}
+
 async fn release_cleanup_finalizer(
     ctx: &BackupCtx<'_>,
+    backup: &AgiStackBackup,
     finalizers: Vec<String>,
 ) -> Result<ReconcileDecision, ControllerError> {
     let remaining: Vec<String> = finalizers
         .into_iter()
         .filter(|f| f != BACKUP_CLEANUP_FINALIZER)
         .collect();
-    ctx.api
-        .patch_backup_finalizers(&ctx.ns, &ctx.name, remaining)
-        .await?;
+    ctx.api.patch_backup_finalizers(backup, remaining).await?;
     Ok(ReconcileDecision::AwaitChange)
 }
 
@@ -369,11 +400,11 @@ async fn reconcile_backup_deletion(
                 ),
             )
             .await?;
-        return release_cleanup_finalizer(ctx, finalizers).await;
+        return release_cleanup_finalizer(ctx, backup, finalizers).await;
     }
 
     if !backup.spec.delete_remote_on_delete {
-        return release_cleanup_finalizer(ctx, finalizers).await;
+        return release_cleanup_finalizer(ctx, backup, finalizers).await;
     }
 
     let backup_job_name = backup
@@ -395,7 +426,7 @@ async fn reconcile_backup_deletion(
             .as_ref()
             .is_some_and(|s| s.job_name.is_some() || s.manifest_key.is_some());
     if !may_have_remote_objects {
-        return release_cleanup_finalizer(ctx, finalizers).await;
+        return release_cleanup_finalizer(ctx, backup, finalizers).await;
     }
 
     let Some(dest) = recorded_destination(backup) else {
@@ -409,7 +440,7 @@ async fn reconcile_backup_deletion(
                 ),
             )
             .await?;
-        return release_cleanup_finalizer(ctx, finalizers).await;
+        return release_cleanup_finalizer(ctx, backup, finalizers).await;
     };
 
     let prefix = match resolve_cleanup_prefix(dest, &ctx.name) {
@@ -425,7 +456,7 @@ async fn reconcile_backup_deletion(
                     ),
                 )
                 .await?;
-            return release_cleanup_finalizer(ctx, finalizers).await;
+            return release_cleanup_finalizer(ctx, backup, finalizers).await;
         }
     };
 
@@ -436,9 +467,10 @@ async fn reconcile_backup_deletion(
         .unwrap_or_else(|| make_k8s_name(&format!("cleanup-{}", ctx.name), &ctx.name));
 
     if let Some(cleanup_job) = ctx.api.get_job(&ctx.ns, &cleanup_job_name).await? {
+        let mut active_backup = backup.clone();
         if status.cleanup_job_name.is_none() {
             status.cleanup_job_name = Some(cleanup_job_name.clone());
-            ctx.api.update_backup_status(backup, status).await?;
+            active_backup = ctx.api.update_backup_status(backup, status).await?;
         }
         if is_job_succeeded(&cleanup_job) {
             let raw_term = ctx
@@ -458,7 +490,7 @@ async fn reconcile_backup_deletion(
                     ),
                 )
                 .await?;
-            return release_cleanup_finalizer(ctx, finalizers).await;
+            return release_cleanup_finalizer(ctx, &active_backup, finalizers).await;
         }
         if is_job_failed(&cleanup_job) {
             let raw_term = ctx
@@ -483,7 +515,7 @@ async fn reconcile_backup_deletion(
                         ),
                     )
                     .await?;
-                return release_cleanup_finalizer(ctx, finalizers).await;
+                return release_cleanup_finalizer(ctx, &active_backup, finalizers).await;
             }
             ctx.api
                 .emit_event(
@@ -514,7 +546,22 @@ async fn reconcile_backup_deletion(
                     ),
                 )
                 .await?;
-            return release_cleanup_finalizer(ctx, finalizers).await;
+            return release_cleanup_finalizer(ctx, &active_backup, finalizers).await;
+        }
+        if let Some(blocked_msg) = detect_blocked_cleanup_pod_error(&pods) {
+            ctx.api
+                .emit_event(
+                    &ctx.obj_ref,
+                    K8sEventSpec::warning(
+                        "RemoteCleanupBlocked",
+                        "CleanupRemoteBackup",
+                        format!(
+                            "Cleanup job '{cleanup_job_name}' pod is blocked ({blocked_msg}); fix the issue or annotate {FORCE_FINALIZE_ANNOTATION}=true to release finalizer"
+                        ),
+                    ),
+                )
+                .await?;
+            return Ok(ReconcileDecision::RequeueAfter(Duration::from_secs(30)));
         }
         return Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL));
     }

@@ -33,7 +33,7 @@ fn s(v: &str) -> String {
 
 /// In-memory Kubernetes Lease store enforcing `resourceVersion` optimistic concurrency.
 #[derive(Default)]
-struct FakeLeasePort {
+pub(super) struct FakeLeasePort {
     state: Mutex<FakeLeaseState>,
 }
 
@@ -44,11 +44,11 @@ struct FakeLeaseState {
 }
 
 impl FakeLeasePort {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::default()
     }
 
-    fn stored(&self, ns: &str, name: &str) -> Option<Lease> {
+    pub(super) fn stored(&self, ns: &str, name: &str) -> Option<Lease> {
         self.state
             .lock()
             .unwrap()
@@ -275,7 +275,7 @@ async fn lease_election_refuses_to_steal_live_lease_held_by_other() {
         outcome,
         LeaseOutcome::HeldByOther {
             holder_id: "pod-a".to_string(),
-            expires_at: t0() + ChronoDuration::seconds(15),
+            expires_at: now + ChronoDuration::seconds(15),
         }
     );
 
@@ -307,11 +307,19 @@ async fn lease_election_takes_over_expired_lease() {
         LeaseConfig::new("agistack-operator-leader", "op-ns", "pod-b"),
     );
 
-    pod_a.try_acquire_or_renew(t0()).await.unwrap();
+    let m0 = tokio::time::Instant::now();
+    pod_a.try_acquire_or_renew_at(t0(), m0).await.unwrap();
 
-    // 16s >= 15s lease duration => pod-b takes over the expired lease and increments transitions.
+    // First observation records local monotonic anchor without stealing.
+    let first_obs = pod_b.try_acquire_or_renew_at(t0(), m0).await.unwrap();
+    assert!(matches!(first_obs, LeaseOutcome::HeldByOther { .. }));
+
+    // 16s >= 15s local monotonic lease duration => pod-b takes over and increments transitions.
     let takeover_at = t0() + ChronoDuration::seconds(16);
-    let outcome = pod_b.try_acquire_or_renew(takeover_at).await.unwrap();
+    let outcome = pod_b
+        .try_acquire_or_renew_at(takeover_at, m0 + Duration::from_secs(16))
+        .await
+        .unwrap();
     assert_eq!(outcome, LeaseOutcome::Acquired { transitions: 1 });
 
     let stored = port
@@ -614,6 +622,7 @@ async fn controller_entry_wrappers_update_reconcile_and_error_metrics() {
         api: fake.clone(),
         config: ControllerConfig::default(),
         metrics: Arc::clone(&metrics),
+        backoff: Arc::new(super::ObjectBackoffTracker::new()),
     });
 
     // Cluster reconcile succeeds on valid minimal cluster -> reconciles=1, errors=0.
