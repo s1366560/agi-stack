@@ -374,3 +374,60 @@ async fn pg_tenant_governance_guard_enforces_api_sessions_and_monthly_tokens_d4(
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL or DATABASE_URL pointing to PostgreSQL"]
+async fn pg_host_platform_audit_sink_persists_redacted_events_and_escapes_like_queries() {
+    let Ok(url) = std::env::var("TEST_DATABASE_URL").or_else(|_| std::env::var("DATABASE_URL"))
+    else {
+        return;
+    };
+    let pg = PgStore::connect(&url, 4).await.expect("connect pg");
+    pg.migrate().await.expect("migrate pg");
+    let sink = PgHostPlatformAuditSink::from_pg(&pg);
+    let store = PgPlatformAuditStore::new(pg.pool().clone());
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let tid = format!("tenant-aud-{suffix}");
+    let exact_action = format!("auth.api_key_create_{suffix}");
+    let decoy_action = format!("auth.apiXkeyXcreateX{suffix}");
+
+    for action in [&exact_action, &decoy_action] {
+        sink.record(HostPlatformAuditEvent {
+            trace_id: format!("tr-{suffix}"),
+            actor_user_id: "usr-super".into(),
+            actor_role: "superadmin".into(),
+            actor_tenant_id: "default".into(),
+            target_tenant_id: Some(tid.clone()),
+            action: action.clone(),
+            resource_type: "api_key".into(),
+            resource_id: "key-1".into(),
+            access_kind: HostAuditAccessKind::Write,
+            outcome: HostAuditOutcome::Allowed,
+            reason: None,
+            summary: serde_json::json!({
+                "label": "ci-key",
+                "plaintext": "as_sk_NEVER_STORE",
+                "password": "NEVER_STORE_PASSWORD",
+            }),
+        })
+        .await
+        .unwrap();
+    }
+
+    let (rows, total) = store
+        .query(&agistack_saas_governance::AuditQueryFilter {
+            target_tenant_id: Some(tid),
+            action: Some(exact_action.clone()),
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].action, exact_action);
+    let serialized = serde_json::to_string(&rows[0].summary).unwrap();
+    assert!(!serialized.contains("as_sk_NEVER_STORE"));
+    assert!(!serialized.contains("NEVER_STORE_PASSWORD"));
+    assert!(serialized.contains("[REDACTED]"));
+}

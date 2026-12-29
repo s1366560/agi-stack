@@ -203,10 +203,24 @@ impl InMemoryPlatformAuthStore {
     }
 
     pub(crate) fn build_user_dto(g: &MemAuthState, u: &MemUser) -> AdminUserDto {
-        let memberships: Vec<AdminMembershipDto> = g
+        Self::build_user_dto_scoped(g, u, None)
+    }
+
+    pub(crate) fn build_user_dto_scoped(
+        g: &MemAuthState,
+        u: &MemUser,
+        tenant_filter: Option<&str>,
+    ) -> AdminUserDto {
+        let has_legacy_superadmin = g
             .memberships
             .iter()
-            .filter(|((_, uid), _)| uid == &u.id)
+            .any(|((_, uid), (role, _))| uid == &u.id && role == "superadmin");
+        let mut memberships: Vec<AdminMembershipDto> = g
+            .memberships
+            .iter()
+            .filter(|((tid, uid), _)| {
+                uid == &u.id && tenant_filter.is_none_or(|filter| tid == filter)
+            })
             .map(|((tid, uid), (role, created_at_ms))| AdminMembershipDto {
                 tenant_id: tid.clone(),
                 user_id: uid.clone(),
@@ -216,13 +230,15 @@ impl InMemoryPlatformAuthStore {
                 created_at_ms: *created_at_ms,
             })
             .collect();
+        memberships.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.tenant_id.cmp(&b.tenant_id))
+        });
         let platform_role = match g.platform_roles.get(&u.id) {
             Some(MemPlatformRoleState::Active(b)) => Some(b.role),
             Some(MemPlatformRoleState::Revoked) => None,
-            None => memberships
-                .iter()
-                .any(|m| m.role == "superadmin")
-                .then_some(PlatformRoleDto::PlatformSuperadmin),
+            None => has_legacy_superadmin.then_some(PlatformRoleDto::PlatformSuperadmin),
         };
         AdminUserDto {
             id: u.id.clone(),
@@ -465,11 +481,17 @@ impl PlatformAuthStore for InMemoryPlatformAuthStore {
             .state
             .read()
             .map_err(|_| GovernanceError::Storage("auth store lock poisoned".into()))?;
-        Ok(guard
+        let mut out: Vec<AdminTenantDto> = guard
             .tenants
             .values()
             .map(|t| Self::build_tenant_dto(&guard, t))
-            .collect())
+            .collect();
+        out.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(out)
     }
 
     async fn get_tenant(&self, tenant_id: &str) -> GovernanceResult<Option<AdminTenantDto>> {
@@ -550,7 +572,9 @@ impl PlatformAuthStore for InMemoryPlatformAuthStore {
                 t.status = st;
                 t.suspended_at_ms = match st {
                     AdminTenantStatus::Active => None,
-                    AdminTenantStatus::Suspended | AdminTenantStatus::Deprovisioning => Some(now),
+                    AdminTenantStatus::Suspended | AdminTenantStatus::Deprovisioning => {
+                        Some(t.suspended_at_ms.unwrap_or(now))
+                    }
                 };
             }
             t.updated_at_ms = now;

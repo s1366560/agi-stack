@@ -21,6 +21,8 @@ pub mod pg_external;
 pub mod pg_quota;
 mod pg_quota_counters;
 pub mod pg_retention;
+#[cfg(test)]
+mod pr2b_tests;
 pub mod quota;
 #[cfg(test)]
 mod tests;
@@ -39,9 +41,9 @@ pub use confirm::{
 };
 pub use error::{now_ms, GovernanceError, GovernanceResult};
 pub use external_resources::{
-    default_capabilities_for_kind, default_limitations_note, ExternalResourceStore,
-    InMemoryExternalResourceStore, RecordWebhookInput, UpsertProviderInput,
-    UpsertSandboxInstanceInput, WebhookRecordOutcome,
+    default_capabilities_for_kind, default_limitations_note, derive_provider_freshness,
+    ExternalResourceStore, InMemoryExternalResourceStore, RecordWebhookInput, UpsertProviderInput,
+    UpsertSandboxInstanceInput, WebhookRecordOutcome, PROVIDER_FRESHNESS_STALE_MS,
 };
 pub use mem_auth::InMemoryPlatformAuthStore;
 pub use pg_audit::PgPlatformAuditStore;

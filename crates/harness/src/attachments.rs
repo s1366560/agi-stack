@@ -50,11 +50,44 @@ pub trait AttachmentStorePort: Send + Sync {
 
     fn get_meta(&self, id: &str) -> CoreResult<Option<AttachmentMeta>>;
 
+    fn get_meta_for_tenant(
+        &self,
+        _tenant_id: &str,
+        id: &str,
+    ) -> CoreResult<Option<AttachmentMeta>> {
+        self.get_meta(id)
+    }
+
     fn read_bytes(&self, id: &str) -> CoreResult<Option<(AttachmentMeta, Vec<u8>)>>;
+
+    fn read_bytes_for_tenant(
+        &self,
+        _tenant_id: &str,
+        id: &str,
+    ) -> CoreResult<Option<(AttachmentMeta, Vec<u8>)>> {
+        self.read_bytes(id)
+    }
 
     fn list_for_session(&self, session_id: &str) -> CoreResult<Vec<AttachmentMeta>>;
 
+    fn list_for_session_for_tenant(
+        &self,
+        _tenant_id: &str,
+        session_id: &str,
+    ) -> CoreResult<Vec<AttachmentMeta>> {
+        self.list_for_session(session_id)
+    }
+
     fn exists_for_session(&self, session_id: &str, media_id: &str) -> CoreResult<bool>;
+
+    fn exists_for_session_for_tenant(
+        &self,
+        _tenant_id: &str,
+        session_id: &str,
+        media_id: &str,
+    ) -> CoreResult<bool> {
+        self.exists_for_session(session_id, media_id)
+    }
 }
 
 /// Real `ImageOffloadAuthority` validating local content-addressed blobs before

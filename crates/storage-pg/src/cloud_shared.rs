@@ -107,6 +107,22 @@ pub struct StoredPgAttachment {
     pub sha256: String,
     pub object_key: String,
     pub created_at_ms: i64,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+}
+
+fn decode_attachment_row(r: sqlx::postgres::PgRow) -> StoredPgAttachment {
+    StoredPgAttachment {
+        id: r.get("id"),
+        session_id: r.get("session_id"),
+        filename: r.get("filename"),
+        mime_type: r.get("mime_type"),
+        byte_size: r.get::<i64, _>("byte_size").max(0) as u64,
+        sha256: r.get("sha256"),
+        object_key: r.get("object_key"),
+        created_at_ms: r.get("created_at_ms"),
+        tenant_id: r.get("tenant_id"),
+    }
 }
 
 /// PostgreSQL metadata index for S3-backed content-addressed session attachments.
@@ -126,7 +142,7 @@ impl PgAttachmentMetadataStore {
         }
     }
 
-    /// Scope writes to an explicit tenant ID instead of deriving attribution solely from `session_headers`.
+    /// Scope reads and writes to an explicit tenant ID instead of unscoped project lookups.
     pub fn with_tenant(mut self, tenant_id: impl Into<String>) -> Self {
         let trimmed = tenant_id.into().trim().to_string();
         self.tenant_id = (!trimmed.is_empty()).then_some(trimmed);
@@ -139,7 +155,7 @@ impl PgAttachmentMetadataStore {
     }
 
     /// Insert attachment metadata with an explicit per-call `tenant_id` override
-    /// (falling back to unambiguous `session_headers` lookup when `None`).
+    /// (falling back to `record.tenant_id`, `self.tenant_id`, or unambiguous `session_headers`).
     pub async fn insert_for_tenant(
         &self,
         tenant_id: Option<&str>,
@@ -148,6 +164,13 @@ impl PgAttachmentMetadataStore {
         let clean_tenant = tenant_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                record
+                    .tenant_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .or(self.tenant_id.as_deref());
         sqlx::query(
             "INSERT INTO attachments
@@ -197,8 +220,11 @@ impl PgAttachmentMetadataStore {
     }
 
     pub async fn get_meta(&self, id: &str) -> CoreResult<Option<StoredPgAttachment>> {
+        if let Some(ref tid) = self.tenant_id {
+            return self.get_meta_for_tenant(tid, id).await;
+        }
         let row = sqlx::query(
-            "SELECT id, session_id, filename, mime_type, byte_size, sha256, object_key, created_at_ms
+            "SELECT id, session_id, filename, mime_type, byte_size, sha256, object_key, created_at_ms, tenant_id
              FROM attachments
              WHERE project_id = $1 AND id = $2",
         )
@@ -208,21 +234,54 @@ impl PgAttachmentMetadataStore {
         .await
         .map_err(|e| CoreError::Storage(format!("pg get attachment metadata: {e}")))?;
 
-        Ok(row.map(|r| StoredPgAttachment {
-            id: r.get("id"),
-            session_id: r.get("session_id"),
-            filename: r.get("filename"),
-            mime_type: r.get("mime_type"),
-            byte_size: r.get::<i64, _>("byte_size").max(0) as u64,
-            sha256: r.get("sha256"),
-            object_key: r.get("object_key"),
-            created_at_ms: r.get("created_at_ms"),
-        }))
+        Ok(row.map(decode_attachment_row))
+    }
+
+    pub async fn get_meta_for_tenant(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> CoreResult<Option<StoredPgAttachment>> {
+        let tid = tenant_id.trim();
+        let row = sqlx::query(
+            "SELECT id, session_id, filename, mime_type, byte_size, sha256, object_key, created_at_ms, tenant_id
+             FROM attachments
+             WHERE project_id = $1 AND id = $2
+               AND (
+                   attachments.tenant_id = $3
+                   OR (
+                       attachments.tenant_id IS NULL
+                       AND EXISTS (
+                           SELECT 1 FROM session_headers sh
+                           WHERE sh.project_id = attachments.project_id
+                             AND sh.session_id = attachments.session_id
+                             AND sh.tenant_id = $3
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM session_headers sh2
+                           WHERE sh2.project_id = attachments.project_id
+                             AND sh2.session_id = attachments.session_id
+                             AND sh2.tenant_id <> $3
+                       )
+                   )
+               )",
+        )
+        .bind(&self.project_id)
+        .bind(id)
+        .bind(tid)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(format!("pg get attachment metadata for tenant: {e}")))?;
+
+        Ok(row.map(decode_attachment_row))
     }
 
     pub async fn list_for_session(&self, session_id: &str) -> CoreResult<Vec<StoredPgAttachment>> {
+        if let Some(ref tid) = self.tenant_id {
+            return self.list_for_session_for_tenant(tid, session_id).await;
+        }
         let rows = sqlx::query(
-            "SELECT id, session_id, filename, mime_type, byte_size, sha256, object_key, created_at_ms
+            "SELECT id, session_id, filename, mime_type, byte_size, sha256, object_key, created_at_ms, tenant_id
              FROM attachments
              WHERE project_id = $1 AND session_id = $2
              ORDER BY created_at_ms DESC, id ASC",
@@ -233,22 +292,55 @@ impl PgAttachmentMetadataStore {
         .await
         .map_err(|e| CoreError::Storage(format!("pg list attachments: {e}")))?;
 
-        Ok(rows
-            .into_iter()
-            .map(|r| StoredPgAttachment {
-                id: r.get("id"),
-                session_id: r.get("session_id"),
-                filename: r.get("filename"),
-                mime_type: r.get("mime_type"),
-                byte_size: r.get::<i64, _>("byte_size").max(0) as u64,
-                sha256: r.get("sha256"),
-                object_key: r.get("object_key"),
-                created_at_ms: r.get("created_at_ms"),
-            })
-            .collect())
+        Ok(rows.into_iter().map(decode_attachment_row).collect())
+    }
+
+    pub async fn list_for_session_for_tenant(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+    ) -> CoreResult<Vec<StoredPgAttachment>> {
+        let tid = tenant_id.trim();
+        let rows = sqlx::query(
+            "SELECT id, session_id, filename, mime_type, byte_size, sha256, object_key, created_at_ms, tenant_id
+             FROM attachments
+             WHERE project_id = $1 AND session_id = $2
+               AND (
+                   attachments.tenant_id = $3
+                   OR (
+                       attachments.tenant_id IS NULL
+                       AND EXISTS (
+                           SELECT 1 FROM session_headers sh
+                           WHERE sh.project_id = attachments.project_id
+                             AND sh.session_id = attachments.session_id
+                             AND sh.tenant_id = $3
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM session_headers sh2
+                           WHERE sh2.project_id = attachments.project_id
+                             AND sh2.session_id = attachments.session_id
+                             AND sh2.tenant_id <> $3
+                       )
+                   )
+               )
+             ORDER BY created_at_ms DESC, id ASC",
+        )
+        .bind(&self.project_id)
+        .bind(session_id)
+        .bind(tid)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(format!("pg list attachments for tenant: {e}")))?;
+
+        Ok(rows.into_iter().map(decode_attachment_row).collect())
     }
 
     pub async fn exists_for_session(&self, session_id: &str, media_id: &str) -> CoreResult<bool> {
+        if let Some(ref tid) = self.tenant_id {
+            return self
+                .exists_for_session_for_tenant(tid, session_id, media_id)
+                .await;
+        }
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(
                 SELECT 1 FROM attachments
@@ -261,6 +353,47 @@ impl PgAttachmentMetadataStore {
         .fetch_one(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(format!("pg check attachment exists: {e}")))?;
+        Ok(exists)
+    }
+
+    pub async fn exists_for_session_for_tenant(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        media_id: &str,
+    ) -> CoreResult<bool> {
+        let tid = tenant_id.trim();
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM attachments
+                WHERE project_id = $1 AND session_id = $2 AND id = $3
+                  AND (
+                      attachments.tenant_id = $4
+                      OR (
+                          attachments.tenant_id IS NULL
+                          AND EXISTS (
+                              SELECT 1 FROM session_headers sh
+                              WHERE sh.project_id = attachments.project_id
+                                AND sh.session_id = attachments.session_id
+                                AND sh.tenant_id = $4
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1 FROM session_headers sh2
+                              WHERE sh2.project_id = attachments.project_id
+                                AND sh2.session_id = attachments.session_id
+                                AND sh2.tenant_id <> $4
+                          )
+                      )
+                  )
+             )",
+        )
+        .bind(&self.project_id)
+        .bind(session_id)
+        .bind(media_id)
+        .bind(tid)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(format!("pg check attachment exists for tenant: {e}")))?;
         Ok(exists)
     }
 }
@@ -277,6 +410,24 @@ pub struct StoredPgAuditRow {
     pub latency_ms: u64,
     pub payload_json: Value,
     pub created_at_ms: i64,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+}
+
+fn decode_audit_row(r: sqlx::postgres::PgRow) -> StoredPgAuditRow {
+    StoredPgAuditRow {
+        id: r.get("id"),
+        kind: r.get("kind"),
+        session_id: r.get("session_id"),
+        agent_id: r.get("agent_id"),
+        tool_name: r.get("tool_name"),
+        verdict: r.get("verdict"),
+        rationale: r.get("rationale"),
+        latency_ms: r.get::<i64, _>("latency_ms").max(0) as u64,
+        payload_json: r.get("payload_json"),
+        created_at_ms: r.get("created_at_ms"),
+        tenant_id: r.get("tenant_id"),
+    }
 }
 
 /// PostgreSQL runtime audit log shared across Cloud replicas.
@@ -295,10 +446,25 @@ impl PgAuditStore {
     }
 
     pub async fn insert(&self, row: &StoredPgAuditRow) -> CoreResult<()> {
+        let explicit_tenant = row
+            .tenant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         sqlx::query(
             "INSERT INTO runtime_audit_events
-                (id, project_id, kind, session_id, agent_id, tool_name, verdict, rationale, latency_ms, payload_json, created_at_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                (id, project_id, kind, session_id, agent_id, tool_name, verdict, rationale, latency_ms, payload_json, created_at_ms, tenant_id)
+             VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+                COALESCE(
+                    $12,
+                    (
+                        SELECT CASE WHEN COUNT(DISTINCT sh.tenant_id) = 1 THEN MIN(sh.tenant_id) END
+                        FROM session_headers sh
+                        WHERE sh.project_id = $2 AND $4::TEXT IS NOT NULL AND sh.session_id = $4
+                    )
+                )
+             )
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(&row.id)
@@ -312,6 +478,7 @@ impl PgAuditStore {
         .bind(row.latency_ms as i64)
         .bind(&row.payload_json)
         .bind(row.created_at_ms)
+        .bind(explicit_tenant)
         .execute(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(format!("pg insert audit event: {e}")))?;
@@ -321,7 +488,7 @@ impl PgAuditStore {
     pub async fn list_recent(&self, limit: usize) -> CoreResult<Vec<StoredPgAuditRow>> {
         let lim = i64::try_from(limit.max(1)).unwrap_or(100);
         let rows = sqlx::query(
-            "SELECT id, kind, session_id, agent_id, tool_name, verdict, rationale, latency_ms, payload_json, created_at_ms
+            "SELECT id, kind, session_id, agent_id, tool_name, verdict, rationale, latency_ms, payload_json, created_at_ms, tenant_id
              FROM runtime_audit_events
              WHERE project_id = $1
              ORDER BY created_at_ms DESC, id ASC
@@ -333,20 +500,49 @@ impl PgAuditStore {
         .await
         .map_err(|e| CoreError::Storage(format!("pg list audit events: {e}")))?;
 
-        Ok(rows
-            .into_iter()
-            .map(|r| StoredPgAuditRow {
-                id: r.get("id"),
-                kind: r.get("kind"),
-                session_id: r.get("session_id"),
-                agent_id: r.get("agent_id"),
-                tool_name: r.get("tool_name"),
-                verdict: r.get("verdict"),
-                rationale: r.get("rationale"),
-                latency_ms: r.get::<i64, _>("latency_ms").max(0) as u64,
-                payload_json: r.get("payload_json"),
-                created_at_ms: r.get("created_at_ms"),
-            })
-            .collect())
+        Ok(rows.into_iter().map(decode_audit_row).collect())
+    }
+
+    pub async fn list_recent_for_tenant(
+        &self,
+        tenant_id: &str,
+        limit: usize,
+    ) -> CoreResult<Vec<StoredPgAuditRow>> {
+        let tid = tenant_id.trim();
+        let lim = i64::try_from(limit.max(1)).unwrap_or(100);
+        let rows = sqlx::query(
+            "SELECT id, kind, session_id, agent_id, tool_name, verdict, rationale, latency_ms, payload_json, created_at_ms, tenant_id
+             FROM runtime_audit_events
+             WHERE project_id = $1
+               AND (
+                   runtime_audit_events.tenant_id = $2
+                   OR (
+                       runtime_audit_events.tenant_id IS NULL
+                       AND runtime_audit_events.session_id IS NOT NULL
+                       AND EXISTS (
+                           SELECT 1 FROM session_headers sh
+                           WHERE sh.project_id = runtime_audit_events.project_id
+                             AND sh.session_id = runtime_audit_events.session_id
+                             AND sh.tenant_id = $2
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM session_headers sh2
+                           WHERE sh2.project_id = runtime_audit_events.project_id
+                             AND sh2.session_id = runtime_audit_events.session_id
+                             AND sh2.tenant_id <> $2
+                       )
+                   )
+               )
+             ORDER BY created_at_ms DESC, id ASC
+             LIMIT $3",
+        )
+        .bind(&self.project_id)
+        .bind(tid)
+        .bind(lim)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(format!("pg list audit events for tenant: {e}")))?;
+
+        Ok(rows.into_iter().map(decode_audit_row).collect())
     }
 }

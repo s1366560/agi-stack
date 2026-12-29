@@ -22,8 +22,9 @@ use crate::cli::{HostCli, HostProfile};
 use crate::wiring::SqliteDurableInboxAdapter;
 
 pub use crate::storage_adapters::{
-    PgDurableInboxAdapter, PgSpillReservationAdapter, PgTenantMemoryResolver,
-    StaticTenantMemoryResolver, StorageBundle, TenantMemoryResolver,
+    PgDurableInboxAdapter, PgSpillReservationAdapter, PgTenantGraphResolver,
+    PgTenantMemoryResolver, StaticTenantGraphResolver, StaticTenantMemoryResolver, StorageBundle,
+    TenantGraphResolver, TenantMemoryResolver,
 };
 pub use crate::storage_plan::{
     resolve_cloud_storage_plan, sanitize_uri_for_log, CloudStorageEnvSnapshot, CloudStoragePlan,
@@ -208,6 +209,8 @@ fn sqlite_storage_bundle(sqlite: &SqliteStore, graph: Arc<dyn GraphStore>) -> St
         Arc::clone(&memories),
         vectors.clone(),
     ));
+    let graph_resolver: Arc<dyn TenantGraphResolver> =
+        Arc::new(StaticTenantGraphResolver::new(Arc::clone(&graph)));
     StorageBundle {
         plugin_documents: Arc::new(sqlite.plugin_documents()),
         session_documents: None,
@@ -216,6 +219,7 @@ fn sqlite_storage_bundle(sqlite: &SqliteStore, graph: Arc<dyn GraphStore>) -> St
         memories,
         memory_resolver,
         graph,
+        graph_resolver,
         vectors,
         spills: Arc::new(sqlite.spills()),
         projection_checkpoints: Some(Arc::new(sqlite.projection_checkpoints())),
@@ -286,8 +290,17 @@ pub fn open_storage(
             s3_key_prefix,
             remote_graph,
         } => {
-            let graph: Arc<dyn GraphStore> =
-                remote_graph.unwrap_or_else(|| Arc::new(pg.graph_store("default")));
+            let (graph, graph_resolver): (Arc<dyn GraphStore>, Arc<dyn TenantGraphResolver>) =
+                match remote_graph {
+                    Some(remote) => (
+                        Arc::clone(&remote),
+                        Arc::new(StaticTenantGraphResolver::new(remote)),
+                    ),
+                    None => (
+                        Arc::new(pg.graph_store("default")),
+                        Arc::new(PgTenantGraphResolver::new(pg.clone())),
+                    ),
+                };
             let reservation_ledger =
                 Arc::new(PgSpillReservationAdapter::new(pg.spill_reservations()));
             let spill_quota = Arc::new(crate::storage_adapters::PgSpillQuotaAdapter::new(&pg));
@@ -356,6 +369,7 @@ pub fn open_storage(
                 memories: Arc::clone(&pg_multi_mem) as Arc<dyn MemoryRepository>,
                 memory_resolver,
                 graph,
+                graph_resolver,
                 vectors: Some(pg_multi_mem as Arc<dyn VectorIndexPort>),
                 spills: Arc::new(s3_spills),
                 projection_checkpoints: Some(pg_checkpoints as Arc<dyn ProjectionCheckpointPort>),

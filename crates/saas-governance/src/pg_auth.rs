@@ -429,7 +429,7 @@ impl PlatformAuthStore for PgPlatformAuthStore {
                     (SELECT COUNT(*) FROM session_headers sh WHERE sh.tenant_id = t.id) AS session_count, \
                     b.cluster_namespace, b.cluster_name, b.isolation_mode, b.status AS binding_status, b.bound_at_ms \
              FROM tenants t LEFT JOIN tenant_cluster_bindings b ON b.tenant_id = t.id \
-             ORDER BY t.created_at_ms ASC",
+             ORDER BY t.created_at_ms ASC, t.id ASC",
         )
         .bind(now)
         .fetch_all(&self.pool)

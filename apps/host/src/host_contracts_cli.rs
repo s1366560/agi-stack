@@ -224,6 +224,7 @@ fn build_in_memory_kernel(profile: HostProfile) -> Result<HostKernel, String> {
         memories,
         memory_resolver: None,
         graph,
+        graph_resolver: None,
         vectors: None,
         embedder: None,
         image_resolver: None,

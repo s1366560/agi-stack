@@ -139,6 +139,7 @@ async fn boot_packaged_profile_inner(
         memories: Arc::new(sqlite.memories()),
         memory_resolver: None,
         graph: Arc::new(sqlite.graph()),
+        graph_resolver: None,
         vectors: None,
         embedder: None,
         image_resolver: None,

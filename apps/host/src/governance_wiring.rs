@@ -7,17 +7,22 @@
 
 use std::sync::Arc;
 
-use agistack_admin_contracts::{AdminTenantStatus, QuotaDimension, QuotaReservationState};
+use agistack_admin_contracts::{
+    AdminTenantStatus, PlatformAuditAccessKind, PlatformAuditOutcome, QuotaDimension,
+    QuotaReservationState,
+};
 use agistack_api::{
-    ApiQuotaDimension, GovernanceDenial, TenantGovernanceGuard, VerifiedPrincipalAccess,
+    ApiQuotaDimension, GovernanceDenial, HostAuditAccessKind, HostAuditOutcome,
+    HostPlatformAuditEvent, HostPlatformAuditSink, TenantGovernanceGuard, VerifiedPrincipalAccess,
 };
 use agistack_harness::runtime::{
     HarnessRuntime, ModelTokenUsageRecord, TurnQuotaLease, TurnQuotaPort, TurnQuotaRejection,
 };
 use agistack_runtime::PrincipalContext;
 use agistack_saas_governance::{
-    DataPlaneAccessVerdict, GovernanceError, PgPlatformAuthStore, PgQuotaLedger, PlatformAuthStore,
-    QuotaLedger, RecordUsageInput, ReserveOutcome, ReserveQuotaInput, DEFAULT_RESERVATION_TTL_MS,
+    DataPlaneAccessVerdict, GovernanceError, NewAuditEvent, PgPlatformAuditStore,
+    PgPlatformAuthStore, PgQuotaLedger, PlatformAuditStore, PlatformAuthStore, QuotaLedger,
+    RecordUsageInput, ReserveOutcome, ReserveQuotaInput, DEFAULT_RESERVATION_TTL_MS,
     DEFAULT_SHORT_RESERVATION_TTL_MS,
 };
 use agistack_storage_pg::PgStore;
@@ -425,6 +430,54 @@ impl TurnQuotaPort for PgTenantGovernanceGuard {
             .await
             .map(|_| ())
             .map_err(|err| Self::map_quota_error(&record.tenant_id, err))
+    }
+}
+
+/// PostgreSQL-backed durable [`HostPlatformAuditSink`] persisting Host API write audit
+/// records into `platform_audit_events` in Cloud PG mode.
+#[derive(Clone)]
+pub struct PgHostPlatformAuditSink {
+    store: PgPlatformAuditStore,
+}
+
+impl PgHostPlatformAuditSink {
+    pub fn from_pg(pg: &PgStore) -> Arc<dyn HostPlatformAuditSink> {
+        Arc::new(Self {
+            store: PgPlatformAuditStore::new(pg.pool().clone()),
+        })
+    }
+}
+
+#[async_trait]
+impl HostPlatformAuditSink for PgHostPlatformAuditSink {
+    async fn record(&self, event: HostPlatformAuditEvent) -> Result<(), String> {
+        let access_kind = match event.access_kind {
+            HostAuditAccessKind::Read => PlatformAuditAccessKind::Read,
+            HostAuditAccessKind::Write => PlatformAuditAccessKind::Write,
+        };
+        let outcome = match event.outcome {
+            HostAuditOutcome::Allowed => PlatformAuditOutcome::Allowed,
+            HostAuditOutcome::Denied => PlatformAuditOutcome::Denied,
+            HostAuditOutcome::Failed => PlatformAuditOutcome::Failed,
+        };
+        self.store
+            .record(NewAuditEvent {
+                trace_id: event.trace_id,
+                actor_user_id: event.actor_user_id,
+                actor_role: event.actor_role,
+                actor_tenant_id: event.actor_tenant_id,
+                target_tenant_id: event.target_tenant_id,
+                action: event.action,
+                resource_type: event.resource_type,
+                resource_id: event.resource_id,
+                access_kind,
+                outcome,
+                reason: event.reason,
+                summary: event.summary,
+            })
+            .await
+            .map(|_| ())
+            .map_err(|err| err.to_string())
     }
 }
 

@@ -3,6 +3,7 @@
 //! Extracted from `routes_host_admin.rs` to keep both modules compact and focused.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use agistack_runtime::{PrincipalContext, HOST_PERM_TENANTS_ADMIN};
 use agistack_vault_auth::{sign_session_token, AuthClaims, LoginError, TenantRole};
@@ -14,16 +15,21 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::contracts_device_auth::{
-    MintDeviceTokenRequest, MintDeviceTokenResponse, RevokeDeviceTokensResponse, RevokeKeyResponse,
-};
+use crate::contracts_device_auth::RevokeKeyResponse;
 use crate::contracts_host::{
     ApiKeySummaryDto, AuthLoginRequest, AuthLoginResponse, AuthOrganization,
     AuthOrganizationChoice, MintApiKeyRequest, MintApiKeyResponse, PrincipalDto,
 };
 use crate::login_rate_limit::LoginLimitError;
+use crate::platform_audit::{
+    outcome_and_reason_for_error, record_login_audit, resolve_trace_id, AuditWriteSpec,
+    AuditedPrincipal, HostAuditOutcome, LoginAuditActor, LoginAuditContext, RequestTraceId,
+};
 use crate::routes_host_admin::{bad_req, ensure_role_assignable, require_perm};
 use crate::state::{ApiState, AuthSessionId};
+
+#[path = "routes_host_device_auth.rs"]
+mod device_auth;
 
 pub fn host_auth_routes() -> Router<ApiState> {
     Router::new()
@@ -36,31 +42,55 @@ pub fn host_auth_routes() -> Router<ApiState> {
         )
         .route("/auth/api-keys", get(list_api_keys).post(create_api_key))
         .route("/auth/api-keys/{id}", delete(revoke_api_key))
-        .route("/auth/device-tokens", post(create_device_token))
-        .route("/auth/device-tokens/{id}", delete(revoke_device_token))
+        .route(
+            "/auth/device-tokens",
+            post(device_auth::create_device_token),
+        )
+        .route(
+            "/auth/device-tokens/{id}",
+            delete(device_auth::revoke_device_token),
+        )
         .route(
             "/auth/devices/{device_id}/tokens",
-            delete(revoke_tokens_for_device),
+            delete(device_auth::revoke_tokens_for_device),
         )
 }
 
 async fn auth_login(
     State(state): State<ApiState>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    trace: Option<Extension<RequestTraceId>>,
     Json(req): Json<AuthLoginRequest>,
 ) -> Response {
     let no_store = || [(header::CACHE_CONTROL, "no-store")];
+    let trace_id = resolve_trace_id(trace.as_ref().map(|Extension(t)| t.0.as_str()));
+    let client_ip = connect_info
+        .map(|Extension(ConnectInfo(addr))| addr.ip().to_string())
+        .unwrap_or_else(|| "unknown".into());
+    let email_norm = req.email.trim().to_ascii_lowercase();
+    let req_tenant = req.tenant_id.clone();
+    let pre_ctx = LoginAuditContext {
+        trace_id: &trace_id,
+        email_norm: &email_norm,
+        client_ip: &client_ip,
+        target_tenant_id: req_tenant.as_deref(),
+    };
+
     if req.email.trim().is_empty() || req.password.is_empty() {
+        record_login_audit(
+            &state,
+            &pre_ctx,
+            None,
+            HostAuditOutcome::Denied,
+            Some("email and password are required".into()),
+        )
+        .await;
         return (
             no_store(),
             bad_req("email and password are required".into()),
         )
             .into_response();
     }
-    let client_ip = connect_info
-        .map(|Extension(ConnectInfo(addr))| addr.ip().to_string())
-        .unwrap_or_else(|| "unknown".into());
-    let email_norm = req.email.trim().to_ascii_lowercase();
 
     let unavailable = || {
         (
@@ -76,6 +106,14 @@ async fn auth_login(
     let permit = match state.login_limiter.acquire(&client_ip, &email_norm) {
         Ok(permit) => permit,
         Err(LoginLimitError::RateLimited { retry_after_secs }) => {
+            record_login_audit(
+                &state,
+                &pre_ctx,
+                None,
+                HostAuditOutcome::Denied,
+                Some("too many login attempts".into()),
+            )
+            .await;
             let retry_val = retry_after_secs.max(1).to_string();
             let mut resp = (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -91,10 +129,20 @@ async fn auth_login(
             }
             return resp;
         }
-        Err(LoginLimitError::GlobalConcurrencyExhausted) => return unavailable(),
+        Err(LoginLimitError::GlobalConcurrencyExhausted) => {
+            record_login_audit(
+                &state,
+                &pre_ctx,
+                None,
+                HostAuditOutcome::Failed,
+                Some("login concurrency exhausted".into()),
+            )
+            .await;
+            return unavailable();
+        }
     };
 
-    let identity = state.identity;
+    let identity = Arc::clone(&state.identity);
     let result = match tokio::task::spawn_blocking(move || {
         let _permit = permit;
         identity.authenticate_user(&req.email, &req.password, req.tenant_id.as_deref())
@@ -102,7 +150,17 @@ async fn auth_login(
     .await
     {
         Ok(res) => res,
-        Err(_) => return unavailable(),
+        Err(_) => {
+            record_login_audit(
+                &state,
+                &pre_ctx,
+                None,
+                HostAuditOutcome::Failed,
+                Some("login worker unavailable".into()),
+            )
+            .await;
+            return unavailable();
+        }
     };
 
     let (user, tenant_id, role) = match result {
@@ -112,6 +170,14 @@ async fn auth_login(
         }
         Err(LoginError::Denied) => {
             state.login_limiter.record_email_failure(&email_norm);
+            record_login_audit(
+                &state,
+                &pre_ctx,
+                None,
+                HostAuditOutcome::Denied,
+                Some("invalid credentials".into()),
+            )
+            .await;
             return (
                 StatusCode::UNAUTHORIZED,
                 no_store(),
@@ -119,9 +185,27 @@ async fn auth_login(
             )
                 .into_response();
         }
-        Err(LoginError::Unavailable) => return unavailable(),
+        Err(LoginError::Unavailable) => {
+            record_login_audit(
+                &state,
+                &pre_ctx,
+                None,
+                HostAuditOutcome::Failed,
+                Some("login unavailable".into()),
+            )
+            .await;
+            return unavailable();
+        }
         Err(LoginError::OrganizationRequired(options)) => {
             state.login_limiter.clear_email_failures(&email_norm);
+            record_login_audit(
+                &state,
+                &pre_ctx,
+                None,
+                HostAuditOutcome::Denied,
+                Some("organization selection required".into()),
+            )
+            .await;
             let organizations = options
                 .into_iter()
                 .map(|(id, name)| AuthOrganization { id, name })
@@ -135,6 +219,12 @@ async fn auth_login(
         }
     };
 
+    let tenant_ctx = LoginAuditContext {
+        trace_id: &trace_id,
+        email_norm: &email_norm,
+        client_ip: &client_ip,
+        target_tenant_id: Some(&tenant_id),
+    };
     let mut effective_role = role.as_str().to_string();
     if state.require_auth {
         if let Some(ref guard) = state.governance_guard {
@@ -156,12 +246,16 @@ async fn auth_login(
                 }
                 Err(denial) => {
                     let (code, err_name, msg) = crate::governance::denial_parts(denial);
-                    return (
-                        code,
-                        no_store(),
-                        Json(json!({ "error": err_name, "message": msg })),
-                    )
-                        .into_response();
+                    let body = json!({ "error": err_name, "message": msg });
+                    let (outcome, reason) = outcome_and_reason_for_error(code, &body);
+                    let actor = LoginAuditActor {
+                        user_id: &user.id,
+                        role: &effective_role,
+                        tenant_id: &tenant_id,
+                        resource_id: &user.id,
+                    };
+                    record_login_audit(&state, &tenant_ctx, Some(actor), outcome, reason).await;
+                    return (code, no_store(), Json(body)).into_response();
                 }
             }
         }
@@ -180,7 +274,21 @@ async fn auth_login(
         issued_at_secs: now_secs,
         expires_at_secs: now_secs + 86_400,
     };
+    let actor = LoginAuditActor {
+        user_id: &user.id,
+        role: &effective_role,
+        tenant_id: &tenant_id,
+        resource_id: &claims.session_id,
+    };
     let Ok(token) = sign_session_token(&claims, &state.jwt_secret) else {
+        record_login_audit(
+            &state,
+            &tenant_ctx,
+            Some(actor),
+            HostAuditOutcome::Failed,
+            Some("session token signing failed".into()),
+        )
+        .await;
         return unavailable();
     };
     if let Some(ref guard) = state.governance_guard {
@@ -199,14 +307,20 @@ async fn auth_login(
             .await
         {
             let (code, err_name, msg) = crate::governance::denial_parts(denial);
-            return (
-                code,
-                no_store(),
-                Json(json!({ "error": err_name, "message": msg })),
-            )
-                .into_response();
+            let body = json!({ "error": err_name, "message": msg });
+            let (outcome, reason) = outcome_and_reason_for_error(code, &body);
+            record_login_audit(&state, &tenant_ctx, Some(actor), outcome, reason).await;
+            return (code, no_store(), Json(body)).into_response();
         }
     }
+    record_login_audit(
+        &state,
+        &tenant_ctx,
+        Some(actor),
+        HostAuditOutcome::Allowed,
+        None,
+    )
+    .await;
     (
         no_store(),
         Json(AuthLoginResponse {
@@ -222,34 +336,56 @@ async fn auth_login(
 
 async fn auth_logout(
     State(state): State<ApiState>,
-    Extension(principal): Extension<PrincipalContext>,
+    ctx: AuditedPrincipal,
     Extension(AuthSessionId(session_id)): Extension<AuthSessionId>,
     headers: HeaderMap,
 ) -> Result<axum::response::Response, (StatusCode, Json<Value>)> {
-    require_authenticated(&principal)?;
-    let revoked = match (session_id.as_deref(), state.governance_guard.as_ref()) {
-        (Some(sid), Some(guard)) => guard.revoke_login_session(sid).await.map_err(|denial| {
-            let (code, err_name, msg) = crate::governance::denial_parts(denial);
-            (code, Json(json!({ "error": err_name, "message": msg })))
-        })?,
-        _ => false,
-    };
-    let mut response = Json(json!({
-        "revoked": revoked,
-        "session_id": session_id,
-    }))
-    .into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if principal.auth_method == "jwt" {
-        if let Ok(cookies) = crate::client_tickets::revoke(&state, &headers, None) {
-            for cookie in cookies {
-                response.headers_mut().append(header::SET_COOKIE, cookie);
+    let principal = &ctx.principal;
+    let res = async {
+        require_authenticated(principal)?;
+        let revoked = match (session_id.as_deref(), state.governance_guard.as_ref()) {
+            (Some(sid), Some(guard)) => {
+                guard.revoke_login_session(sid).await.map_err(|denial| {
+                    let (code, err_name, msg) = crate::governance::denial_parts(denial);
+                    (code, Json(json!({ "error": err_name, "message": msg })))
+                })?
+            }
+            _ => false,
+        };
+        let mut response = Json(json!({
+            "revoked": revoked,
+            "session_id": session_id,
+        }))
+        .into_response();
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if principal.auth_method == "jwt" {
+            if let Ok(cookies) = crate::client_tickets::revoke(&state, &headers, None) {
+                for cookie in cookies {
+                    response.headers_mut().append(header::SET_COOKIE, cookie);
+                }
             }
         }
+        Ok(response)
     }
-    Ok(response)
+    .await;
+    let rid = session_id.as_deref().unwrap_or(&principal.user_id);
+    ctx.audit_write(
+        &state,
+        AuditWriteSpec {
+            target_tenant_id: Some(&principal.tenant_id),
+            action: "auth.logout",
+            resource_type: "auth_session",
+            resource_id: rid,
+            summary: json!({
+                "auth_method": principal.auth_method,
+                "has_session_id": session_id.is_some(),
+            }),
+        },
+        res,
+    )
+    .await
 }
 
 async fn auth_me(
@@ -275,132 +411,196 @@ async fn list_api_keys(
 
 async fn create_api_key(
     State(state): State<ApiState>,
-    Extension(principal): Extension<PrincipalContext>,
+    ctx: AuditedPrincipal,
     role_ext: Option<Extension<crate::state::CredentialRole>>,
     Json(req): Json<MintApiKeyRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    require_perm(&state, &principal, HOST_PERM_TENANTS_ADMIN)?;
-    let label = req.label.trim().to_string();
-    if label.is_empty() {
-        return Err(bad_req("api key label is required".into()));
-    }
-    let role = match req.role.as_deref() {
-        Some(raw) => {
-            TenantRole::parse(raw).ok_or_else(|| bad_req(format!("invalid role '{raw}'")))?
+    let principal = &ctx.principal;
+    let label_audit = req.label.trim().to_string();
+    let requested_role = req.role.clone();
+    let res: Result<MintApiKeyResponse, (StatusCode, Json<Value>)> = async {
+        require_perm(&state, principal, HOST_PERM_TENANTS_ADMIN)?;
+        let label = req.label.trim().to_string();
+        if label.is_empty() {
+            return Err(bad_req("api key label is required".into()));
         }
-        None => TenantRole::Member,
-    };
-    ensure_role_assignable(&principal, role)?;
-    if matches!(
-        principal.auth_method.as_str(),
-        "jwt" | "api_key" | "device_token"
-    ) {
-        let Some(max_role) = role_ext
-            .as_ref()
-            .and_then(|Extension(crate::state::CredentialRole(raw))| TenantRole::parse(raw))
-            .or_else(|| {
-                state
-                    .identity
-                    .get_membership_role(&principal.tenant_id, &principal.user_id)
-                    .ok()
-                    .flatten()
-            })
-        else {
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(json!({
-                    "error": "forbidden",
-                    "detail": "unable to verify caller tenant membership role"
-                })),
-            ));
+        let role = match req.role.as_deref() {
+            Some(raw) => {
+                TenantRole::parse(raw).ok_or_else(|| bad_req(format!("invalid role '{raw}'")))?
+            }
+            None => TenantRole::Member,
         };
-        if role > max_role {
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(json!({
-                    "error": "forbidden",
-                    "detail": format!(
-                        "cannot mint '{}' api key above caller's tenant membership role '{}'",
-                        role.as_str(),
-                        max_role.as_str()
-                    )
-                })),
-            ));
-        }
-    }
-    let quota_res_id = if let Some(ref guard) = state.governance_guard {
-        let idem = format!(
-            "api_key:{}:{}",
-            principal.tenant_id,
-            Uuid::new_v4().simple()
-        );
-        guard
-            .reserve_api_quota(
-                &principal.tenant_id,
-                crate::governance::ApiQuotaDimension::ApiKeys,
-                1,
-                &format!("api_key:{label}"),
-                &idem,
-            )
-            .await
-            .map_err(crate::governance::denial_to_json_err)?
-    } else {
-        None
-    };
-    let (summary, minted) = match state.identity.mint_tenant_api_key(
-        &principal.tenant_id,
-        &principal.user_id,
-        &label,
-        role,
-    ) {
-        Ok(res) => {
-            if let (Some(guard), Some(res_id)) = (&state.governance_guard, quota_res_id) {
-                let _ = guard.commit_api_quota(&res_id).await;
+        ensure_role_assignable(principal, role)?;
+        if matches!(
+            principal.auth_method.as_str(),
+            "jwt" | "api_key" | "device_token"
+        ) {
+            let Some(max_role) = role_ext
+                .as_ref()
+                .and_then(|Extension(crate::state::CredentialRole(raw))| TenantRole::parse(raw))
+                .or_else(|| {
+                    state
+                        .identity
+                        .get_membership_role(&principal.tenant_id, &principal.user_id)
+                        .ok()
+                        .flatten()
+                })
+            else {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": "forbidden",
+                        "detail": "unable to verify caller tenant membership role"
+                    })),
+                ));
+            };
+            if role > max_role {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": "forbidden",
+                        "detail": format!(
+                            "cannot mint '{}' api key above caller's tenant membership role '{}'",
+                            role.as_str(),
+                            max_role.as_str()
+                        )
+                    })),
+                ));
             }
-            res
         }
-        Err(err) => {
-            if let (Some(guard), Some(res_id)) = (&state.governance_guard, quota_res_id) {
-                guard.release_api_quota(&res_id).await;
+        let quota_res_id = if let Some(ref guard) = state.governance_guard {
+            let idem = format!(
+                "api_key:{}:{}",
+                principal.tenant_id,
+                Uuid::new_v4().simple()
+            );
+            guard
+                .reserve_api_quota(
+                    &principal.tenant_id,
+                    crate::governance::ApiQuotaDimension::ApiKeys,
+                    1,
+                    &format!("api_key:{label}"),
+                    &idem,
+                )
+                .await
+                .map_err(crate::governance::denial_to_json_err)?
+        } else {
+            None
+        };
+        let (summary, minted) = match state.identity.mint_tenant_api_key(
+            &principal.tenant_id,
+            &principal.user_id,
+            &label,
+            role,
+        ) {
+            Ok(res) => {
+                if let (Some(guard), Some(res_id)) = (&state.governance_guard, quota_res_id) {
+                    let _ = guard.commit_api_quota(&res_id).await;
+                }
+                res
             }
-            return Err(bad_req(err));
-        }
-    };
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(MintApiKeyResponse {
+            Err(err) => {
+                if let (Some(guard), Some(res_id)) = (&state.governance_guard, quota_res_id) {
+                    guard.release_api_quota(&res_id).await;
+                }
+                return Err(bad_req(err));
+            }
+        };
+        Ok(MintApiKeyResponse {
             key_id: summary.id,
             prefix: minted.key_prefix,
             plaintext_key: minted.plaintext_once,
             label,
             role: role.as_str().to_string(),
-        }),
-    ))
+        })
+    }
+    .await;
+    match res {
+        Ok(body) => {
+            ctx.record_write(
+                &state,
+                AuditWriteSpec {
+                    target_tenant_id: Some(&principal.tenant_id),
+                    action: "auth.api_key.create",
+                    resource_type: "api_key",
+                    resource_id: &body.key_id,
+                    summary: json!({
+                        "label": body.label,
+                        "role": body.role,
+                        "key_prefix": body.prefix,
+                    }),
+                },
+                HostAuditOutcome::Allowed,
+                None,
+            )
+            .await;
+            Ok(([(header::CACHE_CONTROL, "no-store")], Json(body)))
+        }
+        Err((status, body)) => {
+            let (outcome, reason) = outcome_and_reason_for_error(status, &body.0);
+            ctx.record_write(
+                &state,
+                AuditWriteSpec {
+                    target_tenant_id: Some(&principal.tenant_id),
+                    action: "auth.api_key.create",
+                    resource_type: "api_key",
+                    resource_id: if label_audit.is_empty() {
+                        "invalid"
+                    } else {
+                        &label_audit
+                    },
+                    summary: json!({ "label": label_audit, "requested_role": requested_role }),
+                },
+                outcome,
+                reason,
+            )
+            .await;
+            Err((status, body))
+        }
+    }
 }
 
 async fn revoke_api_key(
     State(state): State<ApiState>,
-    Extension(principal): Extension<PrincipalContext>,
+    ctx: AuditedPrincipal,
     Path(key_id): Path<String>,
 ) -> Result<Json<RevokeKeyResponse>, (StatusCode, Json<Value>)> {
-    require_perm(&state, &principal, HOST_PERM_TENANTS_ADMIN)?;
-    let revoked = state
-        .identity
-        .revoke_api_key(&principal.tenant_id, key_id.trim(), None)
-        .map_err(bad_req)?;
-    if !revoked {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "api key not found" })),
-        ));
-    }
-    Ok(Json(RevokeKeyResponse {
-        key_id: key_id.trim().to_string(),
-        revoked: true,
-    }))
+    let principal = &ctx.principal;
+    let clean_id = key_id.trim().to_string();
+    let res = (|| {
+        require_perm(&state, principal, HOST_PERM_TENANTS_ADMIN)?;
+        let revoked = state
+            .identity
+            .revoke_api_key(&principal.tenant_id, &clean_id, None)
+            .map_err(bad_req)?;
+        if !revoked {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "api key not found" })),
+            ));
+        }
+        Ok(Json(RevokeKeyResponse {
+            key_id: clean_id.clone(),
+            revoked: true,
+        }))
+    })();
+    ctx.audit_write(
+        &state,
+        AuditWriteSpec {
+            target_tenant_id: Some(&principal.tenant_id),
+            action: "auth.api_key.revoke",
+            resource_type: "api_key",
+            resource_id: &clean_id,
+            summary: json!({ "key_id": clean_id }),
+        },
+        res,
+    )
+    .await
 }
 
-fn require_authenticated(principal: &PrincipalContext) -> Result<(), (StatusCode, Json<Value>)> {
+pub(super) fn require_authenticated(
+    principal: &PrincipalContext,
+) -> Result<(), (StatusCode, Json<Value>)> {
     if principal.auth_method == "none" || principal.user_id.trim().is_empty() {
         return Err((
             StatusCode::UNAUTHORIZED,
@@ -408,165 +608,4 @@ fn require_authenticated(principal: &PrincipalContext) -> Result<(), (StatusCode
         ));
     }
     Ok(())
-}
-
-/// Mint a revocable, least-privilege `as_dev_` token bound to `(tenant_id, user_id, device_id)`.
-/// Regular `member` (and above) can mint for their own device; `viewer` is rejected (403);
-/// minted role is ALWAYS capped at `TenantRole::Member` (never `admin`/`owner`/`superadmin`).
-async fn create_device_token(
-    State(state): State<ApiState>,
-    Extension(principal): Extension<PrincipalContext>,
-    role_ext: Option<Extension<crate::state::CredentialRole>>,
-    Json(req): Json<MintDeviceTokenRequest>,
-) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
-    require_authenticated(&principal)?;
-    if principal.auth_method == "device_token" {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": "forbidden",
-                "detail": "device tokens cannot mint additional device tokens"
-            })),
-        ));
-    }
-    let caller_role = if matches!(principal.auth_method.as_str(), "jwt" | "api_key") {
-        role_ext
-            .as_ref()
-            .and_then(|Extension(crate::state::CredentialRole(raw))| TenantRole::parse(raw))
-            .or_else(|| {
-                state
-                    .identity
-                    .get_membership_role(&principal.tenant_id, &principal.user_id)
-                    .ok()
-                    .flatten()
-            })
-            .ok_or_else(|| {
-                (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({
-                        "error": "forbidden",
-                        "detail": "unable to verify caller tenant membership role"
-                    })),
-                )
-            })?
-    } else {
-        TenantRole::parse(&principal.role).ok_or_else(|| {
-            (
-                StatusCode::FORBIDDEN,
-                Json(json!({ "error": "forbidden", "detail": "unknown principal role" })),
-            )
-        })?
-    };
-    if caller_role < TenantRole::Member {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": "forbidden",
-                "detail": "viewer role cannot mint device tokens"
-            })),
-        ));
-    }
-
-    let device_id = req.device_id.trim().to_string();
-    let label = req
-        .device_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(device_id.as_str())
-        .to_string();
-    // Least-privilege cap: device tokens never carry tenant-admin/owner/superadmin privileges.
-    let device_role = TenantRole::Member;
-    let quota_res_id = if let Some(ref guard) = state.governance_guard {
-        let idem = format!(
-            "device_token:{}:{}",
-            principal.tenant_id,
-            Uuid::new_v4().simple()
-        );
-        guard
-            .reserve_api_quota(
-                &principal.tenant_id,
-                crate::governance::ApiQuotaDimension::ApiKeys,
-                1,
-                &format!("device_token:{device_id}"),
-                &idem,
-            )
-            .await
-            .map_err(crate::governance::denial_to_json_err)?
-    } else {
-        None
-    };
-    let (summary, minted) = match state.identity.mint_device_token(
-        &principal.tenant_id,
-        &principal.user_id,
-        &device_id,
-        &label,
-        device_role,
-    ) {
-        Ok(res) => {
-            if let (Some(guard), Some(res_id)) = (&state.governance_guard, quota_res_id) {
-                let _ = guard.commit_api_quota(&res_id).await;
-            }
-            res
-        }
-        Err(err) => {
-            if let (Some(guard), Some(res_id)) = (&state.governance_guard, quota_res_id) {
-                guard.release_api_quota(&res_id).await;
-            }
-            return Err(bad_req(err));
-        }
-    };
-
-    let body = MintDeviceTokenResponse {
-        key_id: summary.id,
-        device_id,
-        prefix: minted.key_prefix,
-        token: minted.plaintext_once,
-        role: device_role.as_str().to_string(),
-    };
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(body)))
-}
-
-async fn revoke_device_token(
-    State(state): State<ApiState>,
-    Extension(principal): Extension<PrincipalContext>,
-    Path(key_id): Path<String>,
-) -> Result<Json<RevokeKeyResponse>, (StatusCode, Json<Value>)> {
-    require_authenticated(&principal)?;
-    let is_tenant_admin = require_perm(&state, &principal, HOST_PERM_TENANTS_ADMIN).is_ok();
-    let caller_user_filter = (!is_tenant_admin).then_some(principal.user_id.as_str());
-    let revoked = state
-        .identity
-        .revoke_device_token(&principal.tenant_id, key_id.trim(), caller_user_filter)
-        .map_err(bad_req)?;
-    if !revoked {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "device token not found" })),
-        ));
-    }
-    Ok(Json(RevokeKeyResponse {
-        key_id: key_id.trim().to_string(),
-        revoked: true,
-    }))
-}
-
-async fn revoke_tokens_for_device(
-    State(state): State<ApiState>,
-    Extension(principal): Extension<PrincipalContext>,
-    Path(device_id): Path<String>,
-) -> Result<Json<RevokeDeviceTokensResponse>, (StatusCode, Json<Value>)> {
-    require_authenticated(&principal)?;
-    let clean_device = device_id.trim().to_string();
-    if clean_device.is_empty() {
-        return Err(bad_req("device_id must not be empty".into()));
-    }
-    let revoked_count = state
-        .identity
-        .revoke_device_tokens(&principal.tenant_id, &principal.user_id, &clean_device)
-        .map_err(bad_req)?;
-    Ok(Json(RevokeDeviceTokensResponse {
-        device_id: clean_device,
-        revoked_count,
-    }))
 }

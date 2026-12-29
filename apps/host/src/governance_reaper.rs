@@ -101,6 +101,9 @@ pub fn attach_cloud_pg_governance(
         .with_require_plugin_bootstrap_ready(!skip_first_boot)
         .with_governance_guard(crate::governance_wiring::PgTenantGovernanceGuard::from_pg(
             pg,
+        ))
+        .with_platform_audit(crate::governance_wiring::PgHostPlatformAuditSink::from_pg(
+            pg,
         ));
     let handle = spawn_governance_reaper(pg.clone(), shutdown.subscribe());
     (state, handle)

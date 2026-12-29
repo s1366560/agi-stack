@@ -16,6 +16,7 @@ pub mod login_rate_limit;
 pub mod metrics;
 pub mod network_policy;
 pub mod notification_preferences;
+pub mod platform_audit;
 mod plugin_events;
 mod recovery;
 pub mod routes;
@@ -33,6 +34,10 @@ pub use governance::{
 };
 pub use login_rate_limit::{LoginRateLimitConfig, LoginRateLimiter};
 pub use network_policy::HostNetworkPolicyManager;
+pub use platform_audit::{
+    redact_host_audit_json, HostAuditAccessKind, HostAuditOutcome, HostPlatformAuditEvent,
+    HostPlatformAuditSink, RequestTraceId,
+};
 pub use routes::build_router;
 pub use state::{
     ApiState, AuthSessionId, HostWsRegistry, PluginWsHandler, ReadinessCheck, ResolvedPrincipal,

@@ -332,6 +332,9 @@ async fn trace_layer(
             .headers_mut()
             .insert(HeaderName::from_static("x-trace-id"), val);
     }
+    request
+        .extensions_mut()
+        .insert(crate::platform_audit::RequestTraceId(trace_id.clone()));
 
     let mut response = crate::recovery::annotate(next.run(request).await, &trace_id).await;
     let latency_ms = started.elapsed().as_millis() as u64;

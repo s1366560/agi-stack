@@ -427,7 +427,13 @@ async fn pg_tenant_memory_resolver_produces_isolated_tenant_scoped_stores() {
     assert_eq!(pg.memories("tenant-b").tenant_scope(), Some("tenant-b"));
     assert_eq!(pg.multi_tenant_memories().tenant_scope(), None);
 
-    let resolver = PgTenantMemoryResolver::new(pg);
+    let resolver = PgTenantMemoryResolver::new(pg.clone());
     assert!(resolver.vectors_for_tenant("tenant-a").is_some());
     assert!(resolver.vectors_for_tenant("tenant-b").is_some());
+
+    assert_eq!(pg.graph_store("tenant-a").tenant_id(), "tenant-a");
+    assert_eq!(pg.graph_store("tenant-b").tenant_id(), "tenant-b");
+    let graph_resolver = PgTenantGraphResolver::new(pg);
+    let _ga = graph_resolver.graph_for_tenant("tenant-a");
+    let _gb = graph_resolver.graph_for_tenant("tenant-b");
 }

@@ -267,6 +267,8 @@ pub struct ApiState {
     pub deterministic_plugin_generations: bool,
     /// Optional authoritative SaaS tenant suspension and concurrency quota guard.
     pub governance_guard: Option<Arc<dyn crate::governance::TenantGovernanceGuard>>,
+    /// Optional durable platform audit sink wired in Cloud PostgreSQL mode (`PgPlatformAuditStore`).
+    pub platform_audit: Option<Arc<dyn crate::platform_audit::HostPlatformAuditSink>>,
     /// Periodic live authorization recheck interval for SSE streams and plugin WebSockets.
     pub(crate) stream_recheck_interval: std::time::Duration,
     /// In-memory sliding-window brute-force rate limiter and per-IP concurrency guard for `/auth/login`.
@@ -326,6 +328,7 @@ impl ApiState {
             metrics: Arc::new(HostMetrics::new()),
             deterministic_plugin_generations: false,
             governance_guard: None,
+            platform_audit: None,
             stream_recheck_interval: std::time::Duration::from_secs(15),
             login_limiter: Arc::new(crate::login_rate_limit::LoginRateLimiter::default()),
         }
@@ -344,6 +347,14 @@ impl ApiState {
         guard: Arc<dyn crate::governance::TenantGovernanceGuard>,
     ) -> Self {
         self.governance_guard = Some(guard);
+        self
+    }
+
+    pub fn with_platform_audit(
+        mut self,
+        sink: Arc<dyn crate::platform_audit::HostPlatformAuditSink>,
+    ) -> Self {
+        self.platform_audit = Some(sink);
         self
     }
 

@@ -24,19 +24,20 @@ use agistack_saas_governance::{
     ReserveOutcome, ReserveQuotaInput, DEFAULT_SHORT_RESERVATION_TTL_MS,
 };
 use agistack_storage_pg::{
-    PgAttachmentMetadataStore, PgAuditStore, PgDurableInboxStore, PgSpillReservation,
-    PgSpillReservationStore, PgSpillReserveOutcome, PgStore, PgWsTicketStore, StoredPgAttachment,
-    StoredPgAuditRow,
+    PgAttachmentMetadataStore, PgAuditStore, PgDurableInboxStore, PgStore, PgWsTicketStore,
+    StoredPgAttachment, StoredPgAuditRow,
 };
-use agistack_storage_s3::{
-    S3AttachmentBlobStore, SpillQuotaPort, SpillReservation, SpillReservationLedger,
-    SpillReservationOutcome,
-};
+use agistack_storage_s3::S3AttachmentBlobStore;
 use async_trait::async_trait;
 use base64::Engine;
 
+#[path = "storage_adapters_spill.rs"]
+mod spill;
+pub use spill::{PgSpillQuotaAdapter, PgSpillReservationAdapter};
+
 pub use agistack_memory_graph_contracts::storage::{
-    StaticTenantMemoryResolver, TenantMemoryResolver,
+    StaticTenantGraphResolver, StaticTenantMemoryResolver, TenantGraphResolver,
+    TenantMemoryResolver,
 };
 
 /// Execute an async PostgreSQL/S3 future from synchronous port traits cleanly without
@@ -242,6 +243,7 @@ impl PgS3AttachmentAdapter {
                     sha256,
                     object_key,
                     created_at_ms,
+                    tenant_id: Some(tenant_id.clone()),
                 };
                 meta_store
                     .insert_for_tenant(Some(tenant_id.as_str()), &record)
@@ -373,10 +375,18 @@ impl AttachmentStorePort for PgS3AttachmentAdapter {
         block_on_cloud_io(async move { Ok(meta_store.get_meta(&id).await?.map(Self::to_meta)) })
     }
 
+    fn get_meta_for_tenant(&self, tenant_id: &str, id: &str) -> CoreResult<Option<AttachmentMeta>> {
+        let (meta_store, tid, id) = (self.meta.clone(), tenant_id.to_string(), id.to_string());
+        block_on_cloud_io(async move {
+            Ok(meta_store
+                .get_meta_for_tenant(&tid, &id)
+                .await?
+                .map(Self::to_meta))
+        })
+    }
+
     fn read_bytes(&self, id: &str) -> CoreResult<Option<(AttachmentMeta, Vec<u8>)>> {
-        let meta_store = self.meta.clone();
-        let blob_store = self.blobs.clone();
-        let id = id.to_string();
+        let (meta_store, blob_store, id) = (self.meta.clone(), self.blobs.clone(), id.to_string());
         block_on_cloud_io(async move {
             let Some(meta) = meta_store.get_meta(&id).await? else {
                 return Ok(None);
@@ -391,12 +401,52 @@ impl AttachmentStorePort for PgS3AttachmentAdapter {
         })
     }
 
+    fn read_bytes_for_tenant(
+        &self,
+        tenant_id: &str,
+        id: &str,
+    ) -> CoreResult<Option<(AttachmentMeta, Vec<u8>)>> {
+        let (meta_store, blob_store) = (self.meta.clone(), self.blobs.clone());
+        let (tid, id) = (tenant_id.to_string(), id.to_string());
+        block_on_cloud_io(async move {
+            let Some(meta) = meta_store.get_meta_for_tenant(&tid, &id).await? else {
+                return Ok(None);
+            };
+            let Some(bytes) = blob_store.get_blob(&meta.object_key).await? else {
+                return Err(CoreError::Storage(format!(
+                    "S3 attachment blob missing for key '{}'",
+                    meta.object_key
+                )));
+            };
+            Ok(Some((Self::to_meta(meta), bytes)))
+        })
+    }
+
     fn list_for_session(&self, session_id: &str) -> CoreResult<Vec<AttachmentMeta>> {
-        let meta_store = self.meta.clone();
-        let session_id = session_id.to_string();
+        let (meta_store, sid) = (self.meta.clone(), session_id.to_string());
         block_on_cloud_io(async move {
             Ok(meta_store
-                .list_for_session(&session_id)
+                .list_for_session(&sid)
+                .await?
+                .into_iter()
+                .map(Self::to_meta)
+                .collect())
+        })
+    }
+
+    fn list_for_session_for_tenant(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+    ) -> CoreResult<Vec<AttachmentMeta>> {
+        let (meta_store, tid, sid) = (
+            self.meta.clone(),
+            tenant_id.to_string(),
+            session_id.to_string(),
+        );
+        block_on_cloud_io(async move {
+            Ok(meta_store
+                .list_for_session_for_tenant(&tid, &sid)
                 .await?
                 .into_iter()
                 .map(Self::to_meta)
@@ -405,12 +455,31 @@ impl AttachmentStorePort for PgS3AttachmentAdapter {
     }
 
     fn exists_for_session(&self, session_id: &str, media_id: &str) -> CoreResult<bool> {
-        let meta_store = self.meta.clone();
-        let session_id = session_id.to_string();
-        let media_id = media_id.to_string();
-        block_on_cloud_io(
-            async move { meta_store.exists_for_session(&session_id, &media_id).await },
-        )
+        let (meta_store, sid, mid) = (
+            self.meta.clone(),
+            session_id.to_string(),
+            media_id.to_string(),
+        );
+        block_on_cloud_io(async move { meta_store.exists_for_session(&sid, &mid).await })
+    }
+
+    fn exists_for_session_for_tenant(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        media_id: &str,
+    ) -> CoreResult<bool> {
+        let (meta_store, tid, sid, mid) = (
+            self.meta.clone(),
+            tenant_id.to_string(),
+            session_id.to_string(),
+            media_id.to_string(),
+        );
+        block_on_cloud_io(async move {
+            meta_store
+                .exists_for_session_for_tenant(&tid, &sid, &mid)
+                .await
+        })
     }
 }
 
@@ -439,6 +508,13 @@ impl PgAuditAdapter {
 impl AuditPersistencePort for PgAuditAdapter {
     fn save_audit_entry(&self, entry: &AuditEntry) -> CoreResult<()> {
         let store = self.store.clone();
+        let tenant_id = entry
+            .payload
+            .get("tenant_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let row = StoredPgAuditRow {
             id: entry.id.clone(),
             kind: entry.kind.clone(),
@@ -450,6 +526,7 @@ impl AuditPersistencePort for PgAuditAdapter {
             latency_ms: entry.latency_ms,
             payload_json: entry.payload.clone(),
             created_at_ms: entry.created_at_ms,
+            tenant_id,
         };
         block_on_cloud_io(async move { store.insert(&row).await })
     }
@@ -562,143 +639,20 @@ impl TenantMemoryResolver for PgTenantMemoryResolver {
     }
 }
 
-/// Bridge adapting `agistack-storage-pg`'s [`PgSpillReservationStore`] into
-/// `agistack-storage-s3`'s [`SpillReservationLedger`] without cross-crate coupling.
-pub struct PgSpillReservationAdapter {
-    inner: PgSpillReservationStore,
+/// Dynamic multi-tenant PostgreSQL resolver wiring each tenant to its own isolated `PgGraphStore`.
+pub struct PgTenantGraphResolver {
+    pg: PgStore,
 }
 
-impl PgSpillReservationAdapter {
-    pub fn new(inner: PgSpillReservationStore) -> Self {
-        Self { inner }
-    }
-}
-
-fn to_pg_reservation(r: &SpillReservation) -> PgSpillReservation {
-    PgSpillReservation {
-        tenant_id: r.tenant_id.clone(),
-        project_id: r.project_id.clone(),
-        session_id: r.session_id.clone(),
-        spill_id: r.spill_id.clone(),
-        object_key: r.object_key.clone(),
-        byte_len: r.byte_len,
-        sha256_hex: r.sha256_hex.clone(),
-        created_at_ms: r.created_at_ms,
+impl PgTenantGraphResolver {
+    pub fn new(pg: PgStore) -> Self {
+        Self { pg }
     }
 }
 
-fn from_pg_reservation(r: PgSpillReservation) -> SpillReservation {
-    SpillReservation {
-        tenant_id: r.tenant_id,
-        project_id: r.project_id,
-        session_id: r.session_id,
-        spill_id: r.spill_id,
-        object_key: r.object_key,
-        byte_len: r.byte_len,
-        sha256_hex: r.sha256_hex,
-        created_at_ms: r.created_at_ms,
-    }
-}
-
-#[async_trait]
-impl SpillReservationLedger for PgSpillReservationAdapter {
-    async fn reserve(&self, rec: &SpillReservation) -> CoreResult<SpillReservationOutcome> {
-        let pg_rec = to_pg_reservation(rec);
-        Ok(match self.inner.reserve(&pg_rec).await? {
-            PgSpillReserveOutcome::Reserved => SpillReservationOutcome::Reserved,
-            PgSpillReserveOutcome::AlreadyExists(existing) => {
-                SpillReservationOutcome::AlreadyExists(from_pg_reservation(existing))
-            }
-            PgSpillReserveOutcome::Conflict => SpillReservationOutcome::Conflict,
-        })
-    }
-
-    async fn lookup(
-        &self,
-        tenant_id: &str,
-        project_id: &str,
-        session_id: &str,
-        spill_id: &str,
-    ) -> CoreResult<Option<SpillReservation>> {
-        Ok(self
-            .inner
-            .lookup(tenant_id, project_id, session_id, spill_id)
-            .await?
-            .map(from_pg_reservation))
-    }
-
-    async fn delete(
-        &self,
-        tenant_id: &str,
-        project_id: &str,
-        session_id: &str,
-        spill_id: &str,
-    ) -> CoreResult<bool> {
-        self.inner
-            .delete(tenant_id, project_id, session_id, spill_id)
-            .await
-    }
-
-    async fn delete_for_session(
-        &self,
-        tenant_id: &str,
-        project_id: &str,
-        session_id: &str,
-    ) -> CoreResult<Vec<String>> {
-        self.inner
-            .delete_for_session(tenant_id, project_id, session_id)
-            .await
-    }
-}
-
-/// PostgreSQL-backed [`SpillQuotaPort`] enforcing `StorageBytes` quota on S3 spill uploads.
-#[derive(Clone)]
-pub struct PgSpillQuotaAdapter {
-    auth: PgPlatformAuthStore,
-    quota: PgQuotaLedger,
-}
-
-impl PgSpillQuotaAdapter {
-    pub fn new(pg: &PgStore) -> Self {
-        let pool = pg.pool().clone();
-        Self {
-            auth: PgPlatformAuthStore::new(pool.clone()),
-            quota: PgQuotaLedger::new(pool),
-        }
-    }
-}
-
-#[async_trait]
-impl SpillQuotaPort for PgSpillQuotaAdapter {
-    async fn reserve_storage_bytes(
-        &self,
-        tenant_id: &str,
-        byte_len: u64,
-        resource_ref: &str,
-        idempotency_key: &str,
-    ) -> CoreResult<Option<String>> {
-        ensure_storage_tenant_active(&self.auth, tenant_id).await?;
-        let res_id = reserve_storage_bytes_pg(
-            &self.quota,
-            tenant_id,
-            byte_len,
-            resource_ref,
-            idempotency_key,
-        )
-        .await?;
-        Ok(Some(res_id))
-    }
-
-    async fn commit_storage_reservation(&self, reservation_id: &str) -> CoreResult<()> {
-        self.quota
-            .commit_reservation(reservation_id)
-            .await
-            .map(|_| ())
-            .map_err(|e| CoreError::Storage(format!("spill quota commit failed: {e}")))
-    }
-
-    async fn release_storage_reservation(&self, reservation_id: &str) {
-        let _ = self.quota.release_reservation(reservation_id).await;
+impl TenantGraphResolver for PgTenantGraphResolver {
+    fn graph_for_tenant(&self, tenant_id: &str) -> Arc<dyn GraphStore> {
+        Arc::new(self.pg.graph_store(tenant_id))
     }
 }
 
@@ -710,6 +664,7 @@ pub struct StorageBundle {
     pub memories: Arc<dyn MemoryRepository>,
     pub memory_resolver: Arc<dyn TenantMemoryResolver>,
     pub graph: Arc<dyn GraphStore>,
+    pub graph_resolver: Arc<dyn TenantGraphResolver>,
     pub vectors: Option<Arc<dyn VectorIndexPort>>,
     pub spills: Arc<dyn SpillStorePort>,
     pub projection_checkpoints: Option<Arc<dyn ProjectionCheckpointPort>>,

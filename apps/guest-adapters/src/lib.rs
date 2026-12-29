@@ -17,7 +17,7 @@ pub use agistack_cloud_edge_contracts::{
     DeviceTunnelFrame, DeviceTunnelRelayPort, RelayedTunnelFrame,
 };
 use agistack_core::ports::session_document::SessionDocumentPort;
-use agistack_memory_graph_contracts::storage::TenantMemoryResolver;
+use agistack_memory_graph_contracts::storage::{TenantGraphResolver, TenantMemoryResolver};
 
 #[cfg(feature = "dev-workspace")]
 mod dev_workspace;
@@ -67,6 +67,7 @@ pub struct Resources {
     pub memories: Arc<dyn MemoryRepository>,
     pub memory_resolver: Option<Arc<dyn TenantMemoryResolver>>,
     pub graph: Arc<dyn GraphStore>,
+    pub graph_resolver: Option<Arc<dyn TenantGraphResolver>>,
     pub vectors: Option<Arc<dyn VectorIndexPort>>,
     pub embedder: Option<Arc<dyn EmbeddingPort>>,
     pub image_resolver: Option<Arc<dyn ImageBlobResolver>>,
@@ -279,16 +280,19 @@ impl Resources {
         }
         #[cfg(feature = "memory-graph")]
         kernel.register_guest_adapter(agistack_memory_graph_plugin::manifest(), move || {
-            let factory = agistack_memory_graph_plugin::MemoryGraphFactory::new(
+            let mut factory = agistack_memory_graph_plugin::MemoryGraphFactory::new(
                 self.memories,
                 self.graph,
                 self.vectors,
                 self.embedder,
             );
-            Arc::new(match self.memory_resolver {
-                Some(resolver) => factory.with_memory_resolver(resolver),
-                None => factory,
-            })
+            if let Some(resolver) = self.memory_resolver {
+                factory = factory.with_memory_resolver(resolver);
+            }
+            if let Some(graph_resolver) = self.graph_resolver {
+                factory = factory.with_graph_resolver(graph_resolver);
+            }
+            Arc::new(factory)
         })?;
         #[cfg(feature = "ptc-wasm")]
         kernel.register_guest_adapter(agistack_ptc_wasm_plugin::manifest(), move || {

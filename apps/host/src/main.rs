@@ -534,6 +534,7 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         memories: storage.memories,
         memory_resolver: Some(storage.memory_resolver),
         graph: storage.graph,
+        graph_resolver: Some(storage.graph_resolver),
         vectors: storage.vectors,
         embedder: Some(build_local_embedder(llm_allow_loopback)),
         image_resolver: Some(image_resolver),
