@@ -56,18 +56,9 @@ function timing(api, run) {
   });
 }
 
-function marketTiming(ci, market) {
-  if (!market.length) return null;
-  const last = jobs => Math.max(...jobs.map(job => job.end));
-  const result = { afterCiSeconds: Math.max(0, last(market) - last(ci)) / 1000 };
-  // Before the exporter became publish-only, GitHub recorded a single build step.
-  const fields = new Map([
-    ['Build agistack-host CLI and curated exporter', 'hostAndExporterSeconds'],
-    ['Build agistack-host CLI', 'hostSeconds'],
-    ['Build curated exporter', 'exporterSeconds'],
-    ['Generate and verify static market index', 'indexSeconds'],
-  ]);
-  for (const step of market.flatMap(job => job.steps)) {
+function stepSeconds(jobs, fields) {
+  const result = {};
+  for (const step of jobs.flatMap(job => job.steps)) {
     const field = fields.get(step.name);
     if (!field || step.conclusion !== 'success') continue;
     const elapsed = Date.parse(step.completed_at) - Date.parse(step.started_at);
@@ -75,6 +66,29 @@ function marketTiming(ci, market) {
   }
   return result;
 }
+
+function marketTiming(ci, market) {
+  if (!market.length) return null;
+  const last = jobs => Math.max(...jobs.map(job => job.end));
+  return {
+    afterCiSeconds: Math.max(0, last(market) - last(ci)) / 1000,
+    ...stepSeconds(market, new Map([
+      ['Build agistack-host CLI and curated exporter', 'hostAndExporterSeconds'],
+      ['Build agistack-host CLI', 'hostSeconds'],
+      ['Build curated exporter', 'exporterSeconds'],
+      ['Generate and verify static market index', 'indexSeconds'],
+    ])),
+  };
+}
+
+const rustSteps = new Map([
+  ['Check plugin dependencies and repeatable exports before running Rust tests', 'combinedSeconds'],
+  ['Compile workspace test binaries', 'compileSeconds'],
+  ['Verify repeatable TypeScript exports', 'exportSeconds'],
+  ['Verify repeatable TypeScript exports from workspace binaries', 'reusedExportSeconds'],
+  ['Run Rust tests with nextest', 'nextestSeconds'],
+  ['Run Rust documentation tests', 'docSeconds'],
+]);
 
 // Superseded heads can lose their PR association. Count by workflow run ID,
 // without assuming why the run was cancelled or applying the success limit.
@@ -122,9 +136,10 @@ function utc(input, endOfDay = false) {
   return date.toISOString().replace('.000Z', 'Z');
 }
 
-function successful(run, excluded) {
-  if (run.status === 'completed' && run.conclusion === 'success') return true;
-  const reason = run.conclusion ?? run.status;
+function includeRun(run, excluded, firstAttempt) {
+  const success = run.status === 'completed' && run.conclusion === 'success';
+  if (success && (!firstAttempt || run.run_attempt === 1)) return true;
+  const reason = success ? 'rerun' : run.conclusion ?? run.status;
   excluded[reason] = (excluded[reason] ?? 0) + 1;
   return false;
 }
@@ -152,9 +167,9 @@ export function report(options, api = github) {
     if (!pr || heads.has(run.head_sha) || prs.has(pr)) continue;
     heads.add(run.head_sha);
     prs.add(pr);
-    if (!successful(run, excluded.ci)) continue;
+    if (!includeRun(run, excluded.ci, options['first-attempt'])) continue;
     const [companion] = list(api, market + '&head_sha=' + run.head_sha, 'workflow_runs');
-    if (companion && !successful(companion, excluded.market)) continue;
+    if (companion && !includeRun(companion, excluded.market, options['first-attempt'])) continue;
     const ciJobs = timing(api, run);
     const marketJobs = companion ? timing(api, companion) : [];
     const jobs = [...ciJobs, ...marketJobs];
@@ -165,6 +180,7 @@ export function report(options, api = github) {
       ciAttempt: run.run_attempt, marketAttempt: companion?.run_attempt ?? null,
       ciStartDelaySeconds: startDelay(run, ciJobs),
       marketStartDelaySeconds: startDelay(companion, marketJobs),
+      rustTiming: stepSeconds(ciJobs, rustSteps),
       marketTiming: marketTiming(ciJobs, marketJobs),
       wallSeconds: span / 1000, runnerMinutes: Number((total / 60000).toFixed(2)),
       jobs: jobs.map(({ name, start, end, cargoCacheHit }) => ({
@@ -187,11 +203,12 @@ export function report(options, api = github) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const { values } = parseArgs({ options: {
     since: { type: 'string' }, until: { type: 'string' }, limit: { type: 'string' },
-    cancelled: { type: 'boolean' }, help: { type: 'boolean' },
+    cancelled: { type: 'boolean' }, 'first-attempt': { type: 'boolean' }, help: { type: 'boolean' },
   } });
   if (values.help) {
-    console.log('node scripts/ci-timings.mjs [--since UTC] [--until UTC] [--limit 10] [--cancelled]');
+    console.log('node scripts/ci-timings.mjs [--since UTC] [--until UTC] [--limit 10] [--first-attempt] [--cancelled]');
     console.log('Elapsed time starts with the first job. Runner minutes sum executed jobs before billing adjustments.');
+    console.log('--first-attempt excludes samples where CI or market checks were rerun.');
     console.log('--cancelled requires --since and --until. It counts first-attempt cancellations by workflow creation time, regardless of --limit.');
   } else {
     console.log(JSON.stringify(report(values), null, 2));

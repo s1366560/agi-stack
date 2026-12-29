@@ -217,6 +217,23 @@ test('all CI test suites cover 100% of their transitive local script/helper impo
   assert.equal(botE2eOnly.run_rust, false);
 });
 
+test('workspace build feeds repeatable exports and still runs nextest and doctests', () => {
+  const workflow = readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const steps = workflow.split('\n  rust:\n')[1].split('\n  rust-lint-wasm:\n')[0];
+  const standalone = steps.indexOf('node scripts/export-ts.mjs --check\n');
+  const compile = steps.indexOf('cargo nextest run --workspace --locked --no-run --cargo-message-format=json-render-diagnostics');
+  const reuse = steps.indexOf('node scripts/export-ts.mjs --check --cargo-artifacts "$RUNNER_TEMP/workspace-tests.jsonl"');
+  const run = steps.indexOf('cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast');
+  const docs = steps.indexOf('cargo test --workspace --locked --doc --quiet');
+  assert.ok(standalone >= 0 && standalone < compile && compile < reuse && reuse < run && run < docs);
+  assert.ok(steps.includes("REUSE_EXPORT_BINARIES: ${{ github.event_name == 'pull_request' && needs.plan.outputs.mode == 'full' && vars.CI_REUSE_EXPORT_BINARIES == 'true' }}"));
+  assert.ok(steps.slice(0, standalone).includes("env.REUSE_EXPORT_BINARIES != 'true'"));
+  assert.ok(steps.slice(compile, reuse).includes("env.REUSE_EXPORT_BINARIES == 'true'"));
+  assert.match(steps, /node scripts\/export-ts\.mjs --check --packages "\$EXPORT_TS_PACKAGES"/);
+  assert.match(steps, /cargo nextest run --locked --no-tests=pass --no-fail-fast .*"\${ARGS\[@\]}"/);
+  assert.match(steps, /cargo test --locked --doc --quiet "\${DOC_ARGS\[@\]}"/);
+});
+
 test('workflow contracts preserve fail-closed rust-lint-wasm gating, desktop_only scope, and Market schedule drift preflight', () => {
   const ciWorkflow = readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
   assert.match(ciWorkflow, /needs:\s*\[plan,\s*rust,\s*rust-lint-wasm,\s*bench\]/);

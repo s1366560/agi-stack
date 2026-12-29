@@ -263,13 +263,20 @@ test('publish-dispatch flags planned uiCompanionProgram release for 6-platform p
 
 test('6-platform workflow and Electron packaging keep agistack-opensky-ui inside .agipkg only', () => {
   const programsWf = readFileSync(path.join(REPO_ROOT, '.github/workflows/plugin-programs.yml'), 'utf8');
-  assert.match(programsWf, /plugins\/agistack\.opensky/);
-  assert.match(programsWf, /-p agistack-opensky-ui/);
+  const platforms = [...programsWf.matchAll(/platform: ([\w-]+) \}/g)].map(m => m[1]);
+  assert.deepEqual(platforms.sort(), [...MULTI_PLATFORM_TARGETS].sort());
+  assert.match(programsWf, /PROGRAMS: \$\{\{ needs\.select\.outputs\.programs \}\}/);
+  assert.match(programsWf, /for program in "\${programs\[@\]}"[\s\S]*?-p "\$program"[\s\S]*?cargo clippy .*-- -D warnings[\s\S]*?cargo build /);
+  assert.match(programsWf, /agistack-opensky-ui/);
   assert.match(programsWf, /9437184/);
-  assert.match(programsWf, /target\/\$\{\{\s*matrix\.target\s*\}\}\/release\/agistack-opensky-ui/);
+  assert.match(programsWf, /-C link-arg=\/Brepro/);
+  assert.match(programsWf, /name: mcp-\$\{\{ matrix\.platform \}\}/);
+  assert.match(programsWf, /path: \$\{\{ runner\.temp \}\}\/native-artifacts/);
 
   const marketWf = readFileSync(path.join(REPO_ROOT, '.github/workflows/plugin-market-index.yml'), 'utf8');
-  assert.match(marketWf, /for dir in plugins\/agistack\.browser plugins\/agistack\.lsp plugins\/agistack\.opensky;/);
+  assert.match(marketWf, /NATIVE_IDS: \$\{\{ needs\.programs\.outputs\.native_ids \}\}/);
+  assert.match(marketWf, /node scripts\/plugin-programs\.mjs "\$RUNNER_TEMP\/mcp-artifacts" --plugins "\$NATIVE_IDS"/);
+  assert.match(marketWf, /jq -r '\.\[\]' <<< "\$NATIVE_IDS"/);
 
   const electronBuilder = readFileSync(path.join(REPO_ROOT, 'apps/desktop/electron-builder.yml'), 'utf8');
   assert.doesNotMatch(electronBuilder, /agistack-opensky-ui/);
