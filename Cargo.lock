@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-browser-plugin"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "agistack-mcp",
  "agistack-mcp-contracts",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-llm-router"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "agistack-bot-contracts",
  "agistack-bot-protocol",
@@ -848,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-lsp-plugin"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "agistack-agent-runtime-contracts",
  "agistack-core",
@@ -1245,7 +1245,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-ptc-wasm-plugin"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "agistack-agent-runtime-contracts",
  "agistack-core",
@@ -1552,7 +1552,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-subagent-team-plugin"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "agistack-agent-runtime-contracts",
  "agistack-core",

@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "opensky-permission-sharing",
+  "summary": "Separate OpenSky permission checks, screen sharing and explicit task continuation",
+  "changes": [
+    {
+      "plugin_id": "agistack.opensky",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Check each permission silently, make sharing visible, retain explicit stops, invalidate pending frames and revalidate the original target before resuming"
+    }
+  ]
+}
