@@ -89,7 +89,7 @@ async fn desktop_permission_waits_across_restart_and_deduplicates_resume() {
     for pass in 0..2 {
         let model = Arc::new(DesktopModel(AtomicUsize::new(pass)));
         let (kernel, _pm, rt, sqlite, _factory) =
-            boot_stack(dir.path(), &db, model.clone(), false, "desktop").await;
+            boot_stack(dir.path(), &db, model.clone(), false, "desktop", None).await;
         kernel.attach_journal_port(Arc::new(sqlite.journal()));
         kernel.attach_identity_port(Arc::new(DesktopOwner));
         rt.register_dynamic_tool_provider("fixture", Arc::new(DesktopTools(counters.clone())));

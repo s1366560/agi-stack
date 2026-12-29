@@ -24,6 +24,7 @@ function batch() {
     const specs = PROGRAM_SPECS.filter(spec => 'agistack.' + spec.plugin === id);
     const programs = new Set(plugin.mcpPrograms.map(name => 'mcp/' + name));
     if (plugin.uiCompanionProgram) programs.add('companion/' + plugin.uiCompanionProgram);
+    if (plugin.desktopHelperProgram) programs.add('helper/' + plugin.desktopHelperProgram);
     if ((specs.length > 0) !== (NATIVE === 'true') || specs.length !== programs.size
         || specs.some(spec => !programs.has(spec.kind + '/' + spec.program))) {
       throw new Error('Native build plan mismatch for ' + id);
