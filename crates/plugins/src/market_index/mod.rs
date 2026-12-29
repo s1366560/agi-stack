@@ -496,51 +496,60 @@ async fn generate_at(
             record.latest_updated_at.as_deref(),
         );
 
-        // Apply optional legacy v1 cap (e.g. Desktop 0.2.0 baseline): Legacy v1
-        // exposes ONLY verified compatible versions (<= cap / explicit allowlist)
-        // so frozen 0.2.0 Details and Installed-tab updates never offer 0.4.0,
-        // while Contract-Aware v2 retains the complete immutable version history.
-        let (mut v1_value, v1_icon) = if let Some((compat_policy, cap_ver_str)) = policy
+        // Apply optional legacy v1 exclusion or cap (e.g. Desktop 0.2.0 baseline):
+        // - Brand-new plugins incompatible with Desktop 0.2.0 are excluded from Legacy v1
+        //   while remaining published in Contract-Aware v2.
+        // - Existing plugins with a compatible baseline expose ONLY verified compatible
+        //   versions (<= cap / explicit allowlist) in Legacy v1, while Contract-Aware v2
+        //   retains the complete immutable version history.
+        let excluded_from_v1 = policy
             .as_ref()
-            .and_then(|p| p.legacy_v1_caps.get(&id).map(|v| (p, v)))
-        {
-            let cap_ver = Version::parse(cap_ver_str)
-                .map_err(|_| format!("invalid legacy_v1_caps version '{cap_ver_str}' for {id}"))?;
-            let (mut capped_val, capped_icon) = record.summaries.remove(&cap_ver).ok_or_else(|| {
-                format!(
-                    "legacy_v1_caps requires {id}@{cap_ver_str}, which is missing from verified releases"
+            .is_some_and(|p| p.is_legacy_v1_excluded(&id));
+        if !excluded_from_v1 {
+            let (mut v1_value, v1_icon) = if let Some((compat_policy, cap_ver_str)) = policy
+                .as_ref()
+                .and_then(|p| p.legacy_v1_caps.get(&id).map(|v| (p, v)))
+            {
+                let cap_ver = Version::parse(cap_ver_str).map_err(|_| {
+                    format!("invalid legacy_v1_caps version '{cap_ver_str}' for {id}")
+                })?;
+                let (mut capped_val, capped_icon) =
+                    record.summaries.remove(&cap_ver).ok_or_else(|| {
+                        format!(
+                            "legacy_v1_caps requires {id}@{cap_ver_str}, which is missing from verified releases"
+                        )
+                    })?;
+                let v1_versions =
+                    compat_policy.filter_legacy_v1_versions(&id, &cap_ver, &record.versions)?;
+                let v1_updated_at = v1_versions
+                    .iter()
+                    .filter_map(|v| v.get("published_at").and_then(Value::as_str))
+                    .max()
+                    .map(str::to_owned);
+                apply_common(&mut capped_val, v1_versions, v1_updated_at.as_deref());
+                compat_policy.apply_legacy_v1_upgrade_note(
+                    &id,
+                    &cap_ver,
+                    &record.versions,
+                    &mut capped_val,
+                );
+                (capped_val, capped_icon)
+            } else {
+                (
+                    v2_value.clone(),
+                    v2_icon.as_ref().map(|icon| output::Icon {
+                        url: icon.url.clone(),
+                        bytes: icon.bytes.clone(),
+                    }),
                 )
-            })?;
-            let v1_versions =
-                compat_policy.filter_legacy_v1_versions(&id, &cap_ver, &record.versions)?;
-            let v1_updated_at = v1_versions
-                .iter()
-                .filter_map(|v| v.get("published_at").and_then(Value::as_str))
-                .max()
-                .map(str::to_owned);
-            apply_common(&mut capped_val, v1_versions, v1_updated_at.as_deref());
-            compat_policy.apply_legacy_v1_upgrade_note(
-                &id,
-                &cap_ver,
-                &record.versions,
-                &mut capped_val,
-            );
-            (capped_val, capped_icon)
-        } else {
-            (
-                v2_value.clone(),
-                v2_icon.as_ref().map(|icon| output::Icon {
-                    url: icon.url.clone(),
-                    bytes: icon.bytes.clone(),
-                }),
-            )
-        };
+            };
 
-        // Ensure top-level v1 entry has canonical fields.
-        let _ = &mut v1_value;
-        v1_entries.push(v1_value);
-        if let Some(icon) = v1_icon {
-            v1_icons.push(icon);
+            // Ensure top-level v1 entry has canonical fields.
+            let _ = &mut v1_value;
+            v1_entries.push(v1_value);
+            if let Some(icon) = v1_icon {
+                v1_icons.push(icon);
+            }
         }
         v2_entries.push(v2_value);
         if let Some(icon) = v2_icon {

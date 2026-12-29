@@ -318,6 +318,37 @@ export function evaluatePublisherGate({
     ?? (policy?.host_releases ?? [])[0]
     ?? null;
   const legacyCaps = policy?.legacy_v1_caps ?? {};
+  const legacyExcluded = new Set(Array.isArray(policy?.legacy_v1_excluded) ? policy.legacy_v1_excluded : []);
+  for (const excludedId of legacyExcluded) {
+    if (Object.prototype.hasOwnProperty.call(legacyCaps, excludedId)) {
+      blockers.push({
+        code: 'BLOCK_LEGACY_V1_POLICY_CONFLICT',
+        plugin_id: excludedId,
+        message: `${excludedId} cannot appear in both legacy_v1_caps and legacy_v1_excluded in market/host-compatibility.json`,
+      });
+    }
+    const existingV2 = v2ById.get(excludedId);
+    if (legacyBaseline && existingV2 && Array.isArray(existingV2.versions)) {
+      const hasLegacyCompatible = existingV2.versions.some((verEntry) => {
+        const c = verEntry?.contracts ?? {};
+        return baselineSupportsRequirements(legacyBaseline, {
+          hostApi: c.host_api ?? verEntry?.engine_range ?? null,
+          schemaVersion: c.schema_version ?? null,
+          requiredCapabilities: c.required_capabilities ?? [],
+          serviceContracts: c.service_contracts ?? {},
+          minHostVersion: c.min_host_version ?? null,
+          minClientVersion: c.min_client_version ?? null,
+        });
+      });
+      if (hasLegacyCompatible) {
+        blockers.push({
+          code: 'BLOCK_LEGACY_V1_EXCLUDED_EXISTING',
+          plugin_id: excludedId,
+          message: `${excludedId} already has published ${legacyBaseline.id}-compatible release(s); pin it with legacy_v1_caps instead of removing it via legacy_v1_excluded`,
+        });
+      }
+    }
+  }
 
   for (const plugin of inventory.officialPlugins) {
     const v2Pkg = v2ById.get(plugin.id) ?? null;
@@ -391,11 +422,13 @@ export function evaluatePublisherGate({
       })
       : true;
 
-    if (!legacySupported && !Object.prototype.hasOwnProperty.call(legacyCaps, plugin.id)) {
+    const protectedInLegacyV1 = Object.prototype.hasOwnProperty.call(legacyCaps, plugin.id)
+      || legacyExcluded.has(plugin.id);
+    if (!legacySupported && !protectedInLegacyV1) {
       blockers.push({
         code: 'BLOCK_LEGACY_V1_UNPROTECTED',
         plugin_id: plugin.id,
-        message: `${plugin.id}@${plugin.version} is incompatible with ${legacyBaseline.id} (schema=${audit.schemaVersion}, host_api=${String(audit.hostApi)}, capabilities=[${audit.requiredCapabilities.join(',')}], contracts=${JSON.stringify(audit.requiredContracts)}, min_client=${String(audit.minClientVersion)}) but has no legacy_v1_caps protection in market/host-compatibility.json`,
+        message: `${plugin.id}@${plugin.version} is incompatible with ${legacyBaseline.id} (schema=${audit.schemaVersion}, host_api=${String(audit.hostApi)}, capabilities=[${audit.requiredCapabilities.join(',')}], contracts=${JSON.stringify(audit.requiredContracts)}, min_client=${String(audit.minClientVersion)}) but has no legacy_v1_caps or legacy_v1_excluded protection in market/host-compatibility.json`,
       });
     }
 
