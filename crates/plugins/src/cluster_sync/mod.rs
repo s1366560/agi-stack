@@ -156,6 +156,15 @@ impl PluginManager {
         self.cluster_runtime().map(|rt| rt.readiness_snapshot())
     }
 
+    pub async fn aggregate_cluster_sync(
+        &self,
+    ) -> Result<crate::cluster_backend::ClusterSyncSummary, String> {
+        let rt = self
+            .cluster_runtime()
+            .ok_or_else(|| "cluster backend is not attached".to_string())?;
+        rt.backend.state.aggregate_cluster_sync().await
+    }
+
     /// Initialize `boot_desired_revision`, optionally contend for single-replica first-boot
     /// bootstrap, and spawn the 4 Cloud background workers (`ReplicaSyncWorker`,
     /// `ClusterTaskWorker`, `HeartbeatWorker`, and `S3GcWorker`).
@@ -340,6 +349,9 @@ pub(crate) fn cluster_task_to_snapshot(rec: &ClusterTaskRecord) -> PluginTaskSna
         created_at_ms: rec.created_at_ms,
         started_at_ms: rec.started_at_ms,
         finished_at_ms: rec.finished_at_ms,
+        target_desired_revision: rec
+            .target_desired_revision
+            .and_then(|v| u64::try_from(v).ok()),
     }
 }
 

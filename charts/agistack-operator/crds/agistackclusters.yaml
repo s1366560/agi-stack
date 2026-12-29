@@ -769,12 +769,20 @@ spec:
               plugins:
                 default:
                   disableExternalPlugins: false
+                  managementMode: Dynamic
                   skipDefaultPlugins: false
                 description: Plugin distribution and bootstrap controls.
                 properties:
                   disableExternalPlugins:
                     default: false
                     type: boolean
+                  managementMode:
+                    default: Dynamic
+                    description: Runtime plugin management governance policy for Cloud clusters (RFC 0001).
+                    enum:
+                    - Dynamic
+                    - DeclarativeOnly
+                    type: string
                   seedImage:
                     nullable: true
                     type: string

@@ -28,6 +28,7 @@ use super::{
 
 // Shared environment variable contract imported by `backup_exec` (`backup-exec` / `restore-exec` / `cleanup-exec`).
 pub const ENV_DATABASE_URL: &str = "DATABASE_URL";
+pub const ENV_PG_PROJECT_ID: &str = "AGISTACK_PG_PROJECT_ID";
 pub const ENV_MIGRATE_TIMEOUT_SECS: &str = "AGISTACK_MIGRATE_TIMEOUT_SECS";
 pub const ENV_VAULT_MASTER_KEY: &str = "AGISTACK_VAULT_MASTER_KEY";
 pub const ENV_CLUSTER_NAME: &str = "AGISTACK_CLUSTER_NAME";
@@ -186,6 +187,9 @@ pub fn build_backup_job(
             &cluster.spec.auth.vault_master_key_ref,
         ),
     ];
+    if let Some(project_id) = trimmed_opt(cluster.spec.storage.postgres.project_id.as_deref()) {
+        env.push(env_plain(ENV_PG_PROJECT_ID, project_id));
+    }
     push_source_s3_env(&mut env, &cluster.spec.storage.s3);
     push_backup_s3_env(&mut env, dest, dest.ensure_bucket);
     env.push(env_plain(ENV_SCRATCH_DIR, SCRATCH_TMP_PATH));
@@ -286,6 +290,9 @@ pub fn build_restore_job(
             &cluster.spec.auth.vault_master_key_ref,
         ),
     ];
+    if let Some(project_id) = trimmed_opt(cluster.spec.storage.postgres.project_id.as_deref()) {
+        env.push(env_plain(ENV_PG_PROJECT_ID, project_id));
+    }
     push_source_s3_env(&mut env, &cluster.spec.storage.s3);
     push_backup_s3_env(&mut env, dest, dest.ensure_bucket);
     env.push(env_plain(ENV_SCRATCH_DIR, SCRATCH_TMP_PATH));

@@ -112,6 +112,7 @@ async fn restore_fails_closed_on_s3_key_prefix_mismatch_unless_overridden() {
         cluster_image: "ghcr.io/s1366560/agistack-host:v1.0.0".into(),
         include_s3_artifacts: true,
         database_url: "postgres://agi:pw@pg-a:5432/agistack".into(),
+        pg_project_id: "default".into(),
         vault_master_key: Some(key.clone()),
         source_s3: Some(s3_cfg("bucket-a", Some("prod-a"))),
         backup_s3: s3_cfg("bucket-bk", Some("nightly")),
@@ -136,6 +137,7 @@ async fn restore_fails_closed_on_s3_key_prefix_mismatch_unless_overridden() {
         ignore_s3_prefix_mismatch: false,
         validate_only: true,
         database_url: "postgres://agi:pw@pg-b:5432/agistack".into(),
+        pg_project_id: "default".into(),
         vault_master_key: Some(key.clone()),
         source_s3: Some(s3_cfg("bucket-b", Some("prod-b"))),
         backup_s3: s3_cfg("bucket-bk", Some("nightly")),
@@ -305,7 +307,9 @@ async fn cancellation_kills_running_pg_subprocess_wipes_pgpass_and_writes_cancel
 
     let tmp = tempfile::tempdir().unwrap();
     let started_flag = tmp.path().join("pg-dump-started");
+    let released_flag = tmp.path().join("barrier-released");
     let fake_dump = tmp.path().join("slow-pg-dump.sh");
+    let fake_psql = tmp.path().join("fake-psql.sh");
     let term_log = tmp.path().join("cancel-term.json");
 
     let script = format!(
@@ -315,10 +319,17 @@ async fn cancellation_kills_running_pg_subprocess_wipes_pgpass_and_writes_cancel
     fs::write(&fake_dump, script).unwrap();
     fs::set_permissions(&fake_dump, fs::Permissions::from_mode(0o700)).unwrap();
 
+    let psql_script = format!(
+        "#!/bin/sh\nset -eu\ninput=\"$(cat)\"\ncase \"$input\" in\n  *DELETE*plugin_artifact_pins*)\n    touch \"{}\"\n    printf 'RELEASED=1\\n'\n    ;;\n  *)\n    printf 'ACQUIRED=0\\n'\n    ;;\nesac\n",
+        released_flag.display()
+    );
+    fs::write(&fake_psql, psql_script).unwrap();
+    fs::set_permissions(&fake_psql, fs::Permissions::from_mode(0o700)).unwrap();
+
     let tools = SystemPgTools {
         pg_dump_bin: fake_dump,
         pg_restore_bin: PathBuf::from("pg_restore"),
-        psql_bin: PathBuf::from("psql"),
+        psql_bin: fake_psql,
     };
     let backup_store = MemoryObjectTransferStore::default();
     let env = BackupExecEnv {
@@ -328,6 +339,7 @@ async fn cancellation_kills_running_pg_subprocess_wipes_pgpass_and_writes_cancel
         cluster_image: "ghcr.io/s1366560/agistack-host:v1.0.0".into(),
         include_s3_artifacts: false,
         database_url: "postgres://agi:secret_cancel_pw@pg:5432/agistack".into(),
+        pg_project_id: "default".into(),
         vault_master_key: None,
         source_s3: None,
         backup_s3: s3_cfg("backups", Some("nightly")),
@@ -363,6 +375,10 @@ async fn cancellation_kills_running_pg_subprocess_wipes_pgpass_and_writes_cancel
         "expected cancelled error, got: {err}"
     );
     assert!(!err.contains("secret_cancel_pw"));
+    assert!(
+        released_flag.exists(),
+        "backup_snapshot barrier pin must be released even when pg_dump is cancelled"
+    );
 
     // Verify no .pgpass file remains anywhere under scratch_dir and TerminationSummary is written.
     let mut stack = vec![tmp.path().to_path_buf()];

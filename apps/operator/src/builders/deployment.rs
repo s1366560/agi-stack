@@ -409,6 +409,11 @@ fn build_host_env(
         ));
     }
 
+    env.push(env_plain(
+        "AGISTACK_PLUGIN_MANAGEMENT_MODE",
+        cluster.spec.plugins.management_mode.env_value(),
+    ));
+
     push_sandbox_env(cluster, &mut env);
 
     if let Some(ref llm) = cluster.spec.llm {

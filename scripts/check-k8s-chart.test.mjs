@@ -543,3 +543,21 @@ test('rejects prometheusrule.yaml using clamp_min denominator or missing pg_pool
     result.failures.join('\n'),
   );
 });
+
+test('rejects AgiStackCluster CRD missing spec.plugins.managementMode Dynamic/DeclarativeOnly enum', (t) => {
+  const root = cloneChartFixture(t);
+  const crdPath = path.join(root, 'charts/agistack-operator/crds/agistackclusters.yaml');
+  const raw = readFileSync(crdPath, 'utf8');
+  writeFileSync(
+    crdPath,
+    raw.replace(/managementMode:/g, 'removedManagementMode:').replace(/DeclarativeOnly/g, 'RemovedMode'),
+  );
+
+  const result = checkK8sChart(root, { runHelm: false });
+  assert.equal(result.ok, false);
+  assert.ok(
+    result.failures.some((f) => f.includes('managementMode')),
+    result.failures.join('\n'),
+  );
+});
+

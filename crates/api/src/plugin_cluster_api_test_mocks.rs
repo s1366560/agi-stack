@@ -24,11 +24,13 @@ pub(super) struct MockStateInner {
     pub(super) rows: BTreeMap<String, ClusterDesiredRowRecord>,
     pub(super) publishers: BTreeMap<String, ClusterTrustedPublisherRecord>,
     pub(super) tasks: Vec<ClusterTaskRecord>,
+    pub(super) cluster_sync_result: Option<Result<ClusterSyncSummary, String>>,
 }
 
 pub(super) struct ApiMockState {
     pub(super) inner: Mutex<MockStateInner>,
     pub(super) get_head_calls: AtomicUsize,
+    pub(super) aggregate_calls: AtomicUsize,
 }
 
 impl ApiMockState {
@@ -53,13 +55,23 @@ impl ApiMockState {
                 rows: BTreeMap::new(),
                 publishers: BTreeMap::new(),
                 tasks: Vec::new(),
+                cluster_sync_result: None,
             }),
             get_head_calls: AtomicUsize::new(0),
+            aggregate_calls: AtomicUsize::new(0),
         })
     }
 
     pub(super) fn get_head_call_count(&self) -> usize {
         self.get_head_calls.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn aggregate_call_count(&self) -> usize {
+        self.aggregate_calls.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn set_cluster_sync_result(&self, res: Result<ClusterSyncSummary, String>) {
+        self.inner.lock().unwrap().cluster_sync_result = Some(res);
     }
 
     pub(super) fn seed_package(&self, p: SeedPackage<'_>) {
@@ -326,8 +338,13 @@ impl PluginClusterStateStore for ApiMockState {
         Ok(Vec::new())
     }
     async fn aggregate_cluster_sync(&self) -> Result<ClusterSyncSummary, String> {
+        self.aggregate_calls.fetch_add(1, Ordering::SeqCst);
+        let g = self.inner.lock().unwrap();
+        if let Some(ref res) = g.cluster_sync_result {
+            return res.clone();
+        }
         Ok(ClusterSyncSummary {
-            desired_revision: 0,
+            desired_revision: g.head.desired_revision,
             active_replicas: 1,
             synced_replicas: 1,
             syncing_replicas: 0,

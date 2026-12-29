@@ -103,6 +103,15 @@ export const pluginHubEn = {
   'plugin.diag.clear': 'Clear',
   'plugin.diag.original': 'Show original',
   'plugin.diag.translated': 'Show translation',
+  'plugin.cluster.synced': 'Synced across {synced}/{active} replicas · rev {rev}',
+  'plugin.cluster.syncing': 'Syncing across cluster: {synced}/{active} replicas ready · rev {rev}',
+  'plugin.cluster.partiallyReady': 'Partially ready: {synced}/{active} replicas converged after convergence timeout · rev {rev}',
+  'plugin.cluster.degraded': 'Cluster sync degraded: {degraded}/{active} replica(s) failed to converge · rev {rev}',
+  'plugin.cluster.unknown': 'Cluster sync status unavailable — write actions paused',
+  'plugin.cluster.declarativeOnly': 'Plugin management is locked to DeclarativeOnly mode by cluster policy',
+  'plugin.cluster.replicasSummary': 'Replica details ({count})',
+  'plugin.cluster.laggingReplicas': 'Lagging replicas: {replicas}',
+  'plugin.cluster.replicaRevision': 'rev {rev}',
 } as const;
 
 export const pluginHubZh = {
@@ -210,4 +219,13 @@ export const pluginHubZh = {
   'plugin.diag.clear': '清空',
   'plugin.diag.original': '查看原文',
   'plugin.diag.translated': '查看译文',
+  'plugin.cluster.synced': '集群已同步：{synced}/{active} 个副本已生效 · 修订 {rev}',
+  'plugin.cluster.syncing': '集群同步中：{synced}/{active} 个副本已就绪 · 修订 {rev}',
+  'plugin.cluster.partiallyReady': '部分就绪：超过收敛超时后仅 {synced}/{active} 个副本已收敛 · 修订 {rev}',
+  'plugin.cluster.degraded': '集群同步降级：{degraded}/{active} 个副本同步失败 · 修订 {rev}',
+  'plugin.cluster.unknown': '集群同步状态不可用 — 已暂停写操作',
+  'plugin.cluster.declarativeOnly': '集群策略已将插件管理锁定为 DeclarativeOnly 只读模式',
+  'plugin.cluster.replicasSummary': '副本详情（{count}）',
+  'plugin.cluster.laggingReplicas': '滞后副本：{replicas}',
+  'plugin.cluster.replicaRevision': '修订 {rev}',
 } satisfies Record<keyof typeof pluginHubEn, string>;

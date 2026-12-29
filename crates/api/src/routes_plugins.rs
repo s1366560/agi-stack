@@ -18,11 +18,12 @@ use crate::contracts_host::{
     format_ui_slot, UpdatePluginPermissionsRequest, UpdatePluginPermissionsResponse,
 };
 use crate::contracts_plugins::{
-    CompatibilityExemptionDto, PluginBatchToggleRequest, PluginConfigPatchRequest,
-    PluginConfigUpdateRequest, PluginConfigUpdateResponse, PluginDiagnosticsDto, PluginInspectDto,
-    PluginInspectRequest, PluginInstallRequestDto, PluginLogEntryDto, PluginOverviewDto,
-    PluginPatchRevision, PluginRowInsertRequest, PluginRowRemoveQuery, PluginTaskDto,
-    PluginToggleRequest, PluginToggleResponse, SetExemptionRequest,
+    resolve_cluster_sync, CompatibilityExemptionDto, PluginBatchToggleRequest,
+    PluginConfigPatchRequest, PluginConfigUpdateRequest, PluginConfigUpdateResponse,
+    PluginDiagnosticsDto, PluginInspectDto, PluginInspectRequest, PluginInstallRequestDto,
+    PluginLogEntryDto, PluginOverviewDto, PluginPatchRevision, PluginRowInsertRequest,
+    PluginRowRemoveQuery, PluginTaskDto, PluginToggleRequest, PluginToggleResponse,
+    SetExemptionRequest,
 };
 use crate::contracts_profile::PluginProfilePatchRequest;
 use crate::platform_audit::AuditedPrincipal;
@@ -182,12 +183,13 @@ async fn list_plugins_overview(
     require_plugin_admin(&state, &principal, HOST_PERM_PLUGINS_INSPECT)?;
     let pm = &state.plugin_manager;
     let (plugins, revision) = pm.list_plugins_versioned().await.map_err(config_error)?;
+    let cluster_sync = resolve_cluster_sync(pm).await;
     let tasks = pm
         .list_tasks_cluster()
         .await
         .map_err(bad_request)?
         .into_iter()
-        .map(Into::into)
+        .map(|t| PluginTaskDto::from(t).with_cluster_sync(cluster_sync.clone()))
         .collect();
     let pending_restarts = pm.pending_restarts().into_iter().map(Into::into).collect();
     let assembly = pm.ui_assembly().await;
@@ -211,6 +213,7 @@ async fn list_plugins_overview(
             pending_restarts,
             active_ui_slots,
             dependency_edges,
+            cluster_sync,
         },
     ))
 }
@@ -610,12 +613,18 @@ async fn list_plugin_tasks(
     Extension(principal): Extension<PrincipalContext>,
 ) -> Result<Json<Vec<PluginTaskDto>>, (StatusCode, Json<Value>)> {
     require_plugin_admin(&state, &principal, HOST_PERM_PLUGINS_INSPECT)?;
+    let cluster_sync = resolve_cluster_sync(&state.plugin_manager).await;
     let tasks = state
         .plugin_manager
         .list_tasks_cluster()
         .await
         .map_err(bad_request)?;
-    Ok(Json(tasks.into_iter().map(Into::into).collect()))
+    Ok(Json(
+        tasks
+            .into_iter()
+            .map(|t| PluginTaskDto::from(t).with_cluster_sync(cluster_sync.clone()))
+            .collect(),
+    ))
 }
 
 async fn get_plugin_task(
@@ -624,6 +633,7 @@ async fn get_plugin_task(
     Path(id): Path<String>,
 ) -> Result<Json<PluginTaskDto>, (StatusCode, Json<Value>)> {
     require_plugin_admin(&state, &principal, HOST_PERM_PLUGINS_INSPECT)?;
+    let cluster_sync = resolve_cluster_sync(&state.plugin_manager).await;
     let task = state
         .plugin_manager
         .get_task_cluster(&id)
@@ -635,7 +645,9 @@ async fn get_plugin_task(
                 Json(json!({ "error": format!("unknown task '{id}'") })),
             )
         })?;
-    Ok(Json(task.into()))
+    Ok(Json(
+        PluginTaskDto::from(task).with_cluster_sync(cluster_sync),
+    ))
 }
 
 async fn cancel_plugin_task(

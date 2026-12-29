@@ -13,6 +13,8 @@
 
 #[path = "plugin_cluster_api_auth_tests.rs"]
 mod auth_tests;
+#[path = "plugin_cluster_sync_dto_tests.rs"]
+mod cluster_sync_dto_tests;
 #[path = "plugin_cluster_api_test_mocks.rs"]
 mod mocks;
 

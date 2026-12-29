@@ -47,6 +47,11 @@ export const pluginTasksEn = {
   'plugin.ops.reloadPage': 'This page still uses the previous interface for {plugins}. Save your drafts and wait for active tasks to finish, then reload this page.',
   'plugin.ops.updateDesktop': 'This host cannot switch to the new plugin interface. Update the desktop app before retrying.',
   'plugin.ops.updateHost': 'This host cannot switch to the new plugin interface. Ask your administrator to update the host before retrying.',
+  'plugin.cluster.taskSynced': 'Synced ({synced}/{active})',
+  'plugin.cluster.taskSyncing': 'Committed · syncing ({synced}/{active})',
+  'plugin.cluster.taskPartiallyReady': 'Partially ready ({synced}/{active})',
+  'plugin.cluster.taskDegraded': 'Degraded ({degraded}/{active})',
+  'plugin.cluster.taskUnknown': 'Cluster status unknown',
 } as const;
 
 export const pluginTasksZh = {
@@ -98,4 +103,9 @@ export const pluginTasksZh = {
   'plugin.ops.reloadPage': '当前页面仍在使用 {plugins} 的旧界面。请先保存草稿，等运行中的任务结束后，再重新加载页面。',
   'plugin.ops.updateDesktop': '当前宿主无法切换到新版插件接口。请先更新桌面应用，再重试插件更新。',
   'plugin.ops.updateHost': '当前宿主无法切换到新版插件接口。请联系管理员升级宿主后再重试。',
+  'plugin.cluster.taskSynced': '已同步（{synced}/{active}）',
+  'plugin.cluster.taskSyncing': '已提交 · 同步中（{synced}/{active}）',
+  'plugin.cluster.taskPartiallyReady': '部分就绪（{synced}/{active}）',
+  'plugin.cluster.taskDegraded': '降级（{degraded}/{active}）',
+  'plugin.cluster.taskUnknown': '集群状态未知',
 } satisfies Record<keyof typeof pluginTasksEn, string>;

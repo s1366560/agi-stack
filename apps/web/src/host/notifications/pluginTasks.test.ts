@@ -219,3 +219,108 @@ it('drops a restart from a previous host when its entire task queue resets', () 
   run.beginRead('queue')([]);
   expect(store.read()).toMatchObject({ current: [], recent: [] });
 });
+
+it('suppresses false lost-task in cluster mode and defers pluginDone until globally synced', () => {
+  const store = new NotificationStore();
+  const panel = new PanelIssues(store, vi.fn()).for('plugins:tasks');
+  const run = new PluginTaskWatch(panel);
+  const syncing = {
+    desired_revision: 4,
+    active_replicas: 2,
+    synced_replicas: 1,
+    syncing_replicas: 1,
+    degraded_replicas: 0,
+    status: 'syncing',
+    management_mode: 'dynamic',
+    replicas: [
+      { replica_id: 'pod-a', applied_revision: 4, sync_phase: 'synced', last_sync_ms: 10 },
+      { replica_id: 'pod-b', applied_revision: 3, sync_phase: 'syncing', last_sync_ms: 10 },
+    ],
+  };
+  const synced = {
+    ...syncing,
+    synced_replicas: 2,
+    syncing_replicas: 0,
+    status: 'synced',
+    replicas: [
+      { replica_id: 'pod-a', applied_revision: 4, sync_phase: 'synced', last_sync_ms: 20 },
+      { replica_id: 'pod-b', applied_revision: 4, sync_phase: 'synced', last_sync_ms: 20 },
+    ],
+  };
+
+  // Establish cluster mode via initial snapshot.
+  run.observe([], true, undefined, syncing);
+  run.submitted([{ ...sample, id: 'ctask-1', status: 'running', cluster_sync: syncing }]);
+
+  // Cross-Pod snapshot momentarily misses task -> MUST NOT emit lost-task in cluster mode!
+  run.observe([], true, undefined, syncing);
+  expect(panel.read().has('lost-task')).toBe(false);
+  expect(store.read().current).toHaveLength(0);
+
+  // Task commits to PG (done, target_desired_revision=4) while cluster is still 1/2 syncing.
+  run.observe(
+    [{ ...sample, id: 'ctask-1', status: 'done', target_desired_revision: 4, cluster_sync: syncing }],
+    true,
+    undefined,
+    syncing,
+  );
+  expect(store.read().recent).toHaveLength(0);
+
+  // Subsequent poll observes 2/2 synced -> emits notice.pluginDone exactly once.
+  run.observe(
+    [{ ...sample, id: 'ctask-1', status: 'done', target_desired_revision: 4, cluster_sync: synced }],
+    true,
+    undefined,
+    synced,
+  );
+  expect(store.read().recent).toHaveLength(1);
+  expect(store.read().recent[0].title).toMatch(/completed/i);
+  expect(panel.read().has('lost-task')).toBe(false);
+});
+
+it('reports cluster degraded warning instead of pluginDone when a replica degrades during convergence', () => {
+  const store = new NotificationStore();
+  const panel = new PanelIssues(store, vi.fn()).for('plugins:tasks');
+  const run = new PluginTaskWatch(panel);
+  const syncing = {
+    desired_revision: 7,
+    active_replicas: 2,
+    synced_replicas: 1,
+    syncing_replicas: 1,
+    degraded_replicas: 0,
+    status: 'syncing',
+    management_mode: 'dynamic',
+    replicas: [
+      { replica_id: 'pod-a', applied_revision: 7, sync_phase: 'synced', last_sync_ms: 10 },
+      { replica_id: 'pod-b', applied_revision: 6, sync_phase: 'syncing', last_sync_ms: 10 },
+    ],
+  };
+  const degraded = {
+    ...syncing,
+    syncing_replicas: 0,
+    degraded_replicas: 1,
+    status: 'degraded',
+    replicas: [
+      { replica_id: 'pod-a', applied_revision: 7, sync_phase: 'synced', last_sync_ms: 10 },
+      {
+        replica_id: 'pod-b',
+        applied_revision: 6,
+        sync_phase: 'degraded',
+        last_sync_ms: 20,
+        last_error: 'tampered bytes',
+      },
+    ],
+  };
+
+  run.observe([], true, undefined, syncing);
+  run.submitted([{ ...sample, id: 'ctask-deg', status: 'running', cluster_sync: syncing }]);
+  run.observe(
+    [{ ...sample, id: 'ctask-deg', status: 'done', target_desired_revision: 7, cluster_sync: degraded }],
+    true,
+    undefined,
+    degraded,
+  );
+
+  expect(store.read().recent).toHaveLength(0);
+  expect(panel.read().has('cluster-degraded:ctask-deg')).toBe(true);
+});

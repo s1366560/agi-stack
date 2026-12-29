@@ -593,3 +593,82 @@ fn service_hpa_pdb_and_service_monitor_builders_follow_cluster_spec() {
     assert!(build_hpa(&cluster).is_none());
     assert!(build_pdb(&cluster).is_none());
 }
+
+#[test]
+fn deployment_injects_plugin_management_mode_and_jobs_inject_pg_project_id() {
+    use crate::crd::PluginManagementMode;
+
+    let mut cluster = base_cluster();
+    // 1. Default managementMode is Dynamic -> AGISTACK_PLUGIN_MANAGEMENT_MODE=dynamic
+    let dep_default = build_deployment(&cluster, DeploymentBuildOpts::default());
+    let host_default = &dep_default.spec.unwrap().template.spec.unwrap().containers[0];
+    assert_env_value(host_default, "AGISTACK_PLUGIN_MANAGEMENT_MODE", "dynamic");
+
+    // 2. DeclarativeOnly -> AGISTACK_PLUGIN_MANAGEMENT_MODE=declarative_only
+    cluster.spec.plugins.management_mode = PluginManagementMode::DeclarativeOnly;
+    cluster.spec.storage.postgres.project_id = Some("tenant_alpha-1".into());
+    let dep_decl = build_deployment(&cluster, DeploymentBuildOpts::default());
+    let host_decl = &dep_decl.spec.unwrap().template.spec.unwrap().containers[0];
+    assert_env_value(
+        host_decl,
+        "AGISTACK_PLUGIN_MANAGEMENT_MODE",
+        "declarative_only",
+    );
+
+    // 3. Backup and Restore jobs propagate AGISTACK_PG_PROJECT_ID when configured
+    let dest = sample_backup_dest();
+    let backup = AgiStackBackup {
+        metadata: ObjectMeta {
+            name: Some("bk-proj".into()),
+            namespace: Some("agistack".into()),
+            uid: Some("uid-bk-1".into()),
+            ..Default::default()
+        },
+        spec: AgiStackBackupSpec {
+            cluster_ref: "prod-agi".into(),
+            destination: Some(dest.clone()),
+            include_s3_artifacts: true,
+            delete_remote_on_delete: false,
+            tools_image: None,
+            active_deadline_seconds: 600,
+        },
+        status: None,
+    };
+    let bk_job = build_backup_job(&cluster, &backup, &dest, "b-proj-1", "op:v1");
+    let bk_container = &bk_job.spec.unwrap().template.spec.unwrap().containers[0];
+    assert_env_value(bk_container, ENV_PG_PROJECT_ID, "tenant_alpha-1");
+
+    let restore = AgiStackRestore {
+        metadata: ObjectMeta {
+            name: Some("rs-proj".into()),
+            namespace: Some("agistack".into()),
+            uid: Some("uid-rs-1".into()),
+            ..Default::default()
+        },
+        spec: AgiStackRestoreSpec {
+            cluster_ref: "prod-agi".into(),
+            backup_ref: Some("bk-proj".into()),
+            external_source: None,
+            restore_s3_artifacts: true,
+            purge_s3_prefix_before_restore: false,
+            ignore_vault_key_mismatch: false,
+            ignore_s3_prefix_mismatch: false,
+            suspend_cluster_during_restore: true,
+            run_post_restore_migration: true,
+            tools_image: None,
+            active_deadline_seconds: 600,
+        },
+        status: None,
+    };
+    let rs_job = build_restore_job(
+        &cluster,
+        &restore,
+        &dest,
+        "nightly/b-proj-1/manifest.json",
+        "op:v1",
+        false,
+        "rs-proj-job",
+    );
+    let rs_container = &rs_job.spec.unwrap().template.spec.unwrap().containers[0];
+    assert_env_value(rs_container, ENV_PG_PROJECT_ID, "tenant_alpha-1");
+}

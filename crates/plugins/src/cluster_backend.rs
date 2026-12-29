@@ -38,6 +38,13 @@ pub enum PluginManagementMode {
 }
 
 impl PluginManagementMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dynamic => "dynamic",
+            Self::DeclarativeOnly => "declarative_only",
+        }
+    }
+
     pub fn parse_env_value(raw: Option<&str>) -> Result<Self, String> {
         match raw.map(str::trim).filter(|s| !s.is_empty()) {
             None => Ok(Self::Dynamic),
@@ -130,6 +137,18 @@ pub enum ClusterSyncStatus {
     PartiallyReady,
     Degraded,
     Unknown,
+}
+
+impl ClusterSyncStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Synced => "synced",
+            Self::Syncing => "syncing",
+            Self::PartiallyReady => "partially_ready",
+            Self::Degraded => "degraded",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

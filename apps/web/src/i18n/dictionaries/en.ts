@@ -169,6 +169,7 @@ export const EN_DICTIONARY = {
   'plugin.error.downgradeRejected': 'Version downgrade was rejected because explicit downgrade confirmation was not provided.',
   'plugin.error.untrustedPackage': 'Package signature verification failed or the publisher is not trusted.',
   'plugin.error.packageNotFound': 'Requested plugin package or version could not be found in enabled market indexes.',
+  'plugin.error.declarativeOnly': 'Plugin changes are disabled because this cluster is locked to DeclarativeOnly mode.',
   'plugin.action.install': 'Install',
   'plugin.action.update': 'Update',
   'plugin.action.reinstall': 'Reinstall',

@@ -403,7 +403,24 @@ impl LlmSpec {
     }
 }
 
-/// Plugin seed image, PVC, and bootstrap flags.
+/// Runtime plugin management governance policy for Cloud clusters (RFC 0001).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum PluginManagementMode {
+    #[default]
+    Dynamic,
+    DeclarativeOnly,
+}
+
+impl PluginManagementMode {
+    pub const fn env_value(self) -> &'static str {
+        match self {
+            Self::Dynamic => "dynamic",
+            Self::DeclarativeOnly => "declarative_only",
+        }
+    }
+}
+
+/// Plugin seed image, PVC, governance mode, and bootstrap flags.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, KubeSchema)]
 #[serde(rename_all = "camelCase")]
 #[x_kube(validation = Rule::new("!(has(self.seedImage) && has(self.seedVolumeClaimName))").message("spec.plugins.seedImage and spec.plugins.seedVolumeClaimName are mutually exclusive"))]
@@ -416,6 +433,8 @@ pub struct PluginsSpec {
     pub skip_default_plugins: bool,
     #[serde(default)]
     pub disable_external_plugins: bool,
+    #[serde(default)]
+    pub management_mode: PluginManagementMode,
 }
 
 impl PluginsSpec {

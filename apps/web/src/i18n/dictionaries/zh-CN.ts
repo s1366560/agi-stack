@@ -170,6 +170,7 @@ export const ZH_CN_DICTIONARY: I18nDictionary = {
   'plugin.error.downgradeRejected': '降级请求被拒绝：未提供明确的降级确认。',
   'plugin.error.untrustedPackage': '插件包签名验证失败或发布者不受信任。',
   'plugin.error.packageNotFound': '在已启用的市场索引中未找到所请求的插件包或版本。',
+  'plugin.error.declarativeOnly': '集群已锁定为 DeclarativeOnly 只读治理模式，运行期插件变更已禁用。',
   'plugin.action.install': '安装',
   'plugin.action.update': '更新',
   'plugin.action.reinstall': '重新安装',

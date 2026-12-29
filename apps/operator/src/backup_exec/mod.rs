@@ -4,8 +4,10 @@ pub mod cleanup_exec;
 pub mod env;
 pub mod manifest;
 pub mod pg_compat;
+pub mod pg_conn;
 pub mod pg_restore;
 pub mod pg_tools;
+pub mod plugin_pins;
 pub mod restore_exec;
 mod s3_restore;
 pub mod s3_sync;
@@ -17,6 +19,8 @@ mod tests_boundaries;
 mod tests_connector;
 #[cfg(test)]
 mod tests_pg_atomic;
+#[cfg(test)]
+mod tests_plugin_pins;
 #[cfg(test)]
 mod tests_pr2c;
 
@@ -56,6 +60,12 @@ pub use pg_tools::{
     extract_required_extensions, filter_pg_restore_toc, filter_pg_restore_toc_with_installed,
     validate_pg_extension_name, PgConnectionConfig, PgToolRunner, SystemPgTools,
     PRE_RESTORE_CLEANUP_SQL,
+};
+pub use plugin_pins::{
+    gc_barrier_lock_key, validate_pg_project_id, verify_referenced_plugin_artifacts_in_backup,
+    PluginBackupBarrierAcquisition, ReferencedPluginArtifact, RestorePluginCleanupSummary,
+    DEFAULT_BACKUP_PIN_TTL_MS, DEFAULT_GC_DRAIN_POLL_INTERVAL, DEFAULT_GC_DRAIN_TIMEOUT,
+    DEFAULT_PG_PROJECT_ID,
 };
 pub use restore_exec::{
     run_restore_exec, run_restore_exec_with_cancel, run_restore_with_connector,
@@ -314,6 +324,48 @@ pub async fn run_backup_with_connector_cancellable(
     }
 }
 
+async fn wait_for_plugin_gc_drain(
+    pg_runner: &dyn PgToolRunner,
+    pg_conn: &PgConnectionConfig,
+    scratch_dir: &Path,
+    project_id: &str,
+    in_flight: &mut u64,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    if *in_flight == 0 {
+        return Ok(());
+    }
+    let timeout = pg_runner.plugin_gc_drain_timeout();
+    let poll_interval = pg_runner
+        .plugin_gc_drain_poll_interval()
+        .max(std::time::Duration::from_millis(1));
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        check_cancelled(cancel, "backup")?;
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "timed out waiting for {} in-flight plugin S3 GC deletion(s) to drain before pg_dump",
+                *in_flight
+            ));
+        }
+        let sleep_for = poll_interval.min(deadline.saturating_duration_since(now));
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err("backup cancelled by termination signal".into());
+            }
+            () = tokio::time::sleep(sleep_for) => {}
+        }
+        *in_flight = pg_runner
+            .count_in_flight_plugin_gc_deletions(pg_conn, scratch_dir, project_id, cancel)
+            .await?;
+        if *in_flight == 0 {
+            return Ok(());
+        }
+    }
+}
+
 async fn run_backup_inner(
     env: &BackupExecEnv,
     pg_runner: &dyn PgToolRunner,
@@ -332,92 +384,159 @@ async fn run_backup_inner(
     let scratch = create_private_scratch_dir(&env.scratch_dir, "agistack-backup-")?;
     let dump_path = scratch.path().join("postgres.dump");
 
-    pg_runner
-        .dump_cancellable(&pg_conn, &dump_path, scratch.path(), cancel)
-        .await?;
-    check_cancelled(cancel, "backup")?;
-    let (postgres_dump_sha256, postgres_dump_bytes) = sha256_file_hex(&dump_path)?;
-    if postgres_dump_bytes == 0 {
-        return Err("pg_dump produced an empty 0-byte dump file".into());
-    }
-    let effective_max_dump_bytes = env.max_dump_bytes.min(backup_store.max_dump_bytes());
-    if postgres_dump_bytes > effective_max_dump_bytes {
-        return Err(format!(
-            "PostgreSQL dump size {postgres_dump_bytes} bytes exceeds backup/restore limit ({effective_max_dump_bytes} bytes); refusing to publish unrestorable backup (raise AGISTACK_BACKUP_MAX_DUMP_BYTES on both backup and restore if larger dumps are required)"
-        ));
-    }
-    let postgres_dump_key = format!("{backup_root}/postgres.dump");
-    backup_store
-        .put_file_cancellable(
-            &postgres_dump_key,
-            &dump_path,
-            Some("application/octet-stream"),
+    let barrier = pg_runner
+        .acquire_plugin_backup_barrier(
+            &pg_conn,
+            scratch.path(),
+            &env.pg_project_id,
+            &env.backup_id,
+            DEFAULT_BACKUP_PIN_TTL_MS,
             cancel,
         )
         .await?;
+    let barrier_acquired = matches!(barrier, PluginBackupBarrierAcquisition::Acquired { .. });
 
-    let s3_source_prefix = match env.source_s3.as_ref() {
-        Some(src) => normalize_s3_prefix(src.key_prefix.as_deref())?,
-        None => None,
-    };
-    let s3_objects = if env.include_s3_artifacts {
-        let src_store = source_store.ok_or_else(|| {
-            "source S3 transfer store is required when includeS3Artifacts is true".to_string()
-        })?;
+    let body_res: Result<TerminationSummary, String> = async {
+        if let PluginBackupBarrierAcquisition::Acquired {
+            mut in_flight_gc_deletions,
+        } = barrier
+        {
+            wait_for_plugin_gc_drain(
+                pg_runner,
+                &pg_conn,
+                scratch.path(),
+                &env.pg_project_id,
+                &mut in_flight_gc_deletions,
+                cancel,
+            )
+            .await?;
+        }
+
+        pg_runner
+            .dump_cancellable(&pg_conn, &dump_path, scratch.path(), cancel)
+            .await?;
+        check_cancelled(cancel, "backup")?;
+        let (postgres_dump_sha256, postgres_dump_bytes) = sha256_file_hex(&dump_path)?;
+        if postgres_dump_bytes == 0 {
+            return Err("pg_dump produced an empty 0-byte dump file".into());
+        }
+        let effective_max_dump_bytes = env.max_dump_bytes.min(backup_store.max_dump_bytes());
+        if postgres_dump_bytes > effective_max_dump_bytes {
+            return Err(format!(
+                "PostgreSQL dump size {postgres_dump_bytes} bytes exceeds backup/restore limit ({effective_max_dump_bytes} bytes); refusing to publish unrestorable backup (raise AGISTACK_BACKUP_MAX_DUMP_BYTES on both backup and restore if larger dumps are required)"
+            ));
+        }
+        let postgres_dump_key = format!("{backup_root}/postgres.dump");
+        backup_store
+            .put_file_cancellable(
+                &postgres_dump_key,
+                &dump_path,
+                Some("application/octet-stream"),
+                cancel,
+            )
+            .await?;
+
+        let s3_source_prefix = match env.source_s3.as_ref() {
+            Some(src) => normalize_s3_prefix(src.key_prefix.as_deref())?,
+            None => None,
+        };
+        let s3_objects = if env.include_s3_artifacts {
+            let src_store = source_store.ok_or_else(|| {
+                "source S3 transfer store is required when includeS3Artifacts is true".to_string()
+            })?;
+            run_cancellable(
+                cancel,
+                "backup",
+                backup_s3_objects(
+                    src_store,
+                    backup_store,
+                    s3_source_prefix.as_deref(),
+                    &backup_root,
+                ),
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
+
+        if env.include_s3_artifacts && barrier_acquired {
+            let referenced = pg_runner
+                .list_referenced_plugin_artifacts(
+                    &pg_conn,
+                    scratch.path(),
+                    &env.pg_project_id,
+                    cancel,
+                )
+                .await?;
+            verify_referenced_plugin_artifacts_in_backup(
+                &referenced,
+                &s3_objects,
+                s3_source_prefix.as_deref(),
+            )?;
+        }
+
+        let manifest = BackupManifest {
+            backup_id: env.backup_id.clone(),
+            cluster_name: env.cluster_name.clone(),
+            cluster_namespace: env.cluster_namespace.clone(),
+            agistack_image: env.cluster_image.clone(),
+            created_at: Utc::now().to_rfc3339(),
+            postgres_dump_key,
+            postgres_dump_sha256: postgres_dump_sha256.clone(),
+            postgres_dump_bytes,
+            s3_source_prefix,
+            s3_objects,
+            vault_key_fingerprint: vault_key_fingerprint.clone(),
+        };
+        manifest.validate_structure()?;
+
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|err| format!("failed to serialize backup manifest: {err}"))?;
+        let manifest_key = format!("{backup_root}/manifest.json");
         run_cancellable(
             cancel,
             "backup",
-            backup_s3_objects(
-                src_store,
-                backup_store,
-                s3_source_prefix.as_deref(),
-                &backup_root,
-            ),
+            backup_store.put_bytes(&manifest_key, manifest_bytes, Some("application/json")),
         )
-        .await?
-    } else {
-        Vec::new()
-    };
+        .await?;
 
-    let manifest = BackupManifest {
-        backup_id: env.backup_id.clone(),
-        cluster_name: env.cluster_name.clone(),
-        cluster_namespace: env.cluster_namespace.clone(),
-        agistack_image: env.cluster_image.clone(),
-        created_at: Utc::now().to_rfc3339(),
-        postgres_dump_key,
-        postgres_dump_sha256: postgres_dump_sha256.clone(),
-        postgres_dump_bytes,
-        s3_source_prefix,
-        s3_objects,
-        vault_key_fingerprint: vault_key_fingerprint.clone(),
-    };
-    manifest.validate_structure()?;
+        Ok(TerminationSummary {
+            operation: "backup".to_string(),
+            ok: true,
+            backup_id: Some(env.backup_id.clone()),
+            manifest_key: Some(manifest_key),
+            postgres_dump_sha256: Some(postgres_dump_sha256),
+            postgres_dump_bytes: Some(postgres_dump_bytes),
+            s3_object_count: Some(manifest.s3_objects.len() as u64),
+            s3_purged_count: None,
+            vault_key_fingerprint,
+            cluster_image: Some(env.cluster_image.clone()),
+            validate_only: None,
+            message: Some("backup completed".to_string()),
+        })
+    }
+    .await;
 
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
-        .map_err(|err| format!("failed to serialize backup manifest: {err}"))?;
-    let manifest_key = format!("{backup_root}/manifest.json");
-    run_cancellable(
-        cancel,
-        "backup",
-        backup_store.put_bytes(&manifest_key, manifest_bytes, Some("application/json")),
-    )
-    .await?;
+    if barrier_acquired {
+        if let Err(release_err) = pg_runner
+            .release_plugin_backup_barrier(
+                &pg_conn,
+                scratch.path(),
+                &env.pg_project_id,
+                &env.backup_id,
+            )
+            .await
+        {
+            tracing::warn!(
+                backup_id = %env.backup_id,
+                project_id = %env.pg_project_id,
+                error = %release_err,
+                "failed to release plugin backup_snapshot barrier pin; TTL will expire it automatically"
+            );
+        }
+    }
 
-    Ok(TerminationSummary {
-        operation: "backup".to_string(),
-        ok: true,
-        backup_id: Some(env.backup_id.clone()),
-        manifest_key: Some(manifest_key),
-        postgres_dump_sha256: Some(postgres_dump_sha256),
-        postgres_dump_bytes: Some(postgres_dump_bytes),
-        s3_object_count: Some(manifest.s3_objects.len() as u64),
-        s3_purged_count: None,
-        vault_key_fingerprint,
-        cluster_image: Some(env.cluster_image.clone()),
-        validate_only: None,
-        message: Some("backup completed".to_string()),
-    })
+    body_res
 }
 
 /// Execute backup workflow against injected PostgreSQL and S3 adapters (used by tests).

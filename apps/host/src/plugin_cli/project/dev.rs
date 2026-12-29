@@ -274,6 +274,8 @@ mod tests {
             created_at_ms: 0,
             started_at_ms: None,
             finished_at_ms: None,
+            target_desired_revision: None,
+            cluster_sync: None,
         }
     }
     #[test]

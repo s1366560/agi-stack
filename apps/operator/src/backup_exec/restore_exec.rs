@@ -305,10 +305,30 @@ async fn run_restore_inner(
     }
 
     // Phase 2: All integrity & safety checks passed -> atomically restore PostgreSQL from verified
-    // scratch file, then connect & restore S3 (uploading from staged files without re-downloading).
+    // scratch file, clean stale cluster plugin registry runtime state, then connect & restore S3.
     pg_runner
         .restore_cancellable(&pg_conn, &dump_path, scratch.path(), cancel)
         .await?;
+
+    let cleanup_reason = format!("interrupted by AgiStackRestore {}", env.restore_name.trim());
+    let plugin_cleanup = pg_runner
+        .cleanup_plugin_registry_after_restore(
+            &pg_conn,
+            scratch.path(),
+            &env.pg_project_id,
+            &cleanup_reason,
+            cancel,
+        )
+        .await?;
+    if plugin_cleanup.installed {
+        tracing::info!(
+            project_id = %env.pg_project_id,
+            cleared_replicas = plugin_cleanup.cleared_replicas,
+            cleared_backup_pins = plugin_cleanup.cleared_backup_pins,
+            failed_interrupted_tasks = plugin_cleanup.failed_interrupted_tasks,
+            "completed post-restore plugin registry cleanup"
+        );
+    }
 
     let s3_outcome = if env.restore_s3_artifacts {
         let src_cfg = env.source_s3.as_ref().ok_or_else(|| {

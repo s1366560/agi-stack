@@ -111,6 +111,7 @@ kubectl -n agistack get agib -w
 ```
 
 - **Streaming Transfer Limits**: `backup-exec` and `restore-exec` stream PostgreSQL dumps to/from S3 via bounded multipart transfers (`AGISTACK_BACKUP_MAX_DUMP_BYTES`, default `8 GiB`) and enforce symmetric per-object caps (`AGISTACK_BACKUP_MAX_OBJECT_BYTES`, default `512 MiB`) before publishing `manifest.json`, preventing unrestorable backups from succeeding or triggering retention cleanup of older restorable backups.
+- **Plugin Artifact Backup Barrier & Completeness Gate**: When `plugin_artifact_pins` (migration `0016+`) is installed, `backup-exec` acquires a project-scoped `backup_snapshot` barrier pin under the per-project FNV-1a advisory lock (`AGISTACK_PG_PROJECT_ID`, inherited from `spec.storage.postgres.projectId`, defaulting to `default`) and waits up to 30 seconds for in-flight `plugin_s3_gc_queue` S3 deletions to drain before running `pg_dump`. Before writing `manifest.json`, `backup-exec` verifies that every plugin artifact referenced by `plugin_desired_packages.{current,previous}_archive_sha256` or active `plugin_artifact_pins.archive_sha256` was copied into the backup with a matching SHA-256 digest, failing closed if any artifact is missing or mismatched. The `backup_snapshot` pin is always released on completion, failure, or cancellation.
 
 Note: Optional external Neo4j graph databases are not backed up by `AgiStackBackup`; back up Neo4j out of band with native Neo4j/AuraDB tooling.
 
@@ -128,6 +129,7 @@ The restore state machine enforces safety invariants:
 - **Mutual Exclusion**: Waits in `Pending` if an upgrade is active, and blocks new upgrades while `status.maintenanceOwner` is set.
 - **Pre-Mutation Validation**: Runs `agistack-operator restore-exec --validate-only` before scaling pods down to verify every SHA-256 checksum and confirm `vaultKeyFingerprint` matches the target cluster's `AGISTACK_VAULT_MASTER_KEY` (override only intentionally with `ignoreVaultKeyMismatch: true`).
 - **Quiesce Before Mutate**: When `suspendClusterDuringRestore: true` (default), pauses HPA and scales the Deployment to `0` until `readyReplicas == 0` before running `pg_restore` and S3 artifact restore. When a PostgreSQL 17+ backup runner client restores a compatible backup into a PostgreSQL 16 (or older) server, `restore-exec` detects the client and target `server_version_num` and streams TOC-filtered SQL through `psql -v ON_ERROR_STOP=1`, stripping only the single generated `SET transaction_timeout = 0;` statement in the `pg_restore` session preamble and passing all post-preamble DDL, multiline metadata, function bodies, `COPY` rows, and `\restrict`/`\unrestrict` guards through untouched. This is not general major-version SQL downgrading: any server-incompatible DDL or runtime error still fails closed and keeps the cluster in `Maintenance`.
+- **Post-Restore Plugin Registry Cleanup**: Strictly in Phase 2 after PostgreSQL restore succeeds (never during `--validate-only`), `restore-exec` atomically deletes stale `plugin_replica_state` rows and leftover `backup_snapshot` pins for the target `AGISTACK_PG_PROJECT_ID`, clears stale `plugin_s3_gc_queue` worker leases, and transitions any interrupted `running` `plugin_tasks` to `failed` before replicas scale back up.
 - **Safe S3 Merge Default**: `purgeS3PrefixBeforeRestore` defaults to `false` (upsert/merge). Setting `true` is rejected unless `spec.storage.s3.keyPrefix` is non-empty and strictly disjoint from the backup destination prefix.
 - **Cross-Cluster Disaster Recovery**: Omit `spec.backupRef` and set `spec.externalSource` (`destination` + `manifestKey`) to restore directly from S3 into a newly provisioned cluster.
 
@@ -154,7 +156,16 @@ The cluster controller records the token in `status.acknowledgedResumeToken`, cl
 - **Operator Metrics (`:8081/metrics`)**: Exposes `agistack_operator_reconciles_total`, `agistack_operator_reconcile_errors_total`, `agistack_operator_leader`, and `agistack_operator_uptime_seconds`.
 - **NetworkPolicy**: Set `spec.networkPolicy.enabled: true`. Default `egressMode: RestrictedPublicHttps` allows DNS (53) and public HTTPS (443) while blocking RFC 1918 ranges, link-local ranges, and cloud IMDS (`169.254.169.254/32`), plus any explicit `extraEgressRules` (for PostgreSQL, S3/MinIO, or CubeSandbox). Use `egressMode: DenyAllExceptExtra` for air-gapped clusters.
 
-## Air-Gapped Seed Plugins
+## Multi-Replica Plugin Governance & Air-Gapped Seed Plugins
+
+### Plugin Management Mode (`spec.plugins.managementMode`)
+
+Control runtime plugin mutations per cluster via `AgiStackCluster.spec.plugins.managementMode` (injected into Host pods as `AGISTACK_PLUGIN_MANAGEMENT_MODE`):
+
+- **`Dynamic` (default)**: Platform `superadmin` users can install, upgrade, rollback, toggle, configure, and uninstall signed plugins via the Host API/Web UI. Desired state persists in PostgreSQL (`0016+`) and immutable `.agipkg` artifacts persist in S3, converging across all replicas via `LISTEN`/`NOTIFY` plus periodic reconciliation.
+- **`DeclarativeOnly`**: Locks the cluster against runtime plugin mutations. All mutating plugin endpoints return HTTP `403` with `code: "PLUGIN_MANAGEMENT_DECLARATIVE_ONLY"` (even for `superadmin`), and the Web Plugin Hub displays a read-only governance banner with write buttons paused. Replicas continue to bootstrap and synchronize verified seed/desired state strictly before `/ready` returns `200`.
+
+### Air-Gapped Seed Plugins
 
 By default, fresh pods bootstrap signed plugins before `GET /ready` returns `200` (paired with a 180-second `startupProbe`). For air-gapped or deterministic multi-replica clusters without outbound internet access:
 
@@ -168,14 +179,16 @@ The operator mounts the seed directory read-only at `/var/lib/agistack/seed-plug
 
 Before rolling out the Host, run the migration Job from the target image. Pods with `AGISTACK_SKIP_AUTO_MIGRATE=1` require PostgreSQL migration `0017` or later. Each replica verifies the publisher and package locally. Fresh installations of the same signed bootstrap package in one project then share an installation ID through PostgreSQL. A browser can acquire a UI lease on one replica and fetch its modules on another without sticky sessions.
 
-Keep the signed packages identical across replicas. After rolling out fresh pods, reopen panels with leases issued by older installations. Existing installations on persistent volumes retain their local IDs. Interactive package changes are not distributed between replicas.
+Keep the signed packages identical across replicas. After rolling out fresh pods, reopen panels with leases issued by older installations. Existing installations on persistent volumes retain their local IDs.
 
 Uninstalling a shared installation retires its ID and invalidates leases that pin it, including dependent panels. A subsequent bootstrap of the same package gets a new ID. PostgreSQL removes plugin KV records and, when enabled, shared vault records only when the last seed for that plugin is retired across all projects in the database. If a database commit is interrupted after local removal, the Host retries that retirement on the next profile update or restart with the same data directory. Replacing an ephemeral volume discards its pending retry.
 
 ## Developer Validation Commands
 
 ```bash
-make build-operator   # Build agistack-operator binary
-make generate-crds    # Regenerate charts/agistack-operator/crds/*.yaml from Rust CRDs
-make test-k8s         # Run byte-for-byte CRD parity, example validation, chart checks, and helm lint/template matrix
+make build-operator              # Build agistack-operator binary
+make generate-crds               # Regenerate charts/agistack-operator/crds/*.yaml from Rust CRDs
+make test-k8s                    # Run byte-for-byte CRD parity, example validation, chart checks, and helm lint/template matrix
+./scripts/test-k8s-kind.sh       # End-to-end operator lifecycle Kind walkthrough
+./scripts/test-k8s-kind-plugins.sh # Disposable Kind dual-replica plugin persistence, sync, backup pins, and DeclarativeOnly E2E
 ```

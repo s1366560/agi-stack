@@ -328,6 +328,16 @@ function checkCrds(repoRoot, failures) {
     if (!/^\s+status:\s*\{\s*\}\s*$/m.test(active)) {
       failures.push(`${rel}: CRD must enable status subresource`);
     }
+    if (file === 'agistackclusters.yaml') {
+      const hasManagementMode = /^\s+managementMode:\s*$/m.test(active);
+      const hasDynamic = /^\s+-\s+Dynamic\s*$/m.test(active);
+      const hasDeclarativeOnly = /^\s+-\s+DeclarativeOnly\s*$/m.test(active);
+      if (!hasManagementMode || !hasDynamic || !hasDeclarativeOnly) {
+        failures.push(
+          `${rel}: CRD must declare spec.plugins.managementMode enum with Dynamic and DeclarativeOnly`,
+        );
+      }
+    }
   }
 }
 

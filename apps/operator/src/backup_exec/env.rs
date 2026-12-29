@@ -10,17 +10,18 @@ use crate::builders::{
     ENV_BACKUP_S3_ENDPOINT, ENV_BACKUP_S3_ENSURE_BUCKET, ENV_BACKUP_S3_FORCE_PATH_STYLE,
     ENV_BACKUP_S3_PREFIX, ENV_BACKUP_S3_REGION, ENV_BACKUP_S3_SECRET_KEY,
     ENV_BACKUP_S3_SESSION_TOKEN, ENV_CLUSTER_IMAGE, ENV_CLUSTER_NAME, ENV_CLUSTER_NAMESPACE,
-    ENV_DATABASE_URL, ENV_RESTORE_IGNORE_S3_PREFIX_MISMATCH, ENV_RESTORE_IGNORE_VAULT_KEY_MISMATCH,
-    ENV_RESTORE_MANIFEST_KEY, ENV_RESTORE_NAME, ENV_RESTORE_PURGE_S3_PREFIX,
-    ENV_RESTORE_S3_ARTIFACTS, ENV_RESTORE_VALIDATE_ONLY, ENV_SCRATCH_DIR, ENV_SOURCE_S3_ACCESS_KEY,
-    ENV_SOURCE_S3_BUCKET, ENV_SOURCE_S3_ENDPOINT, ENV_SOURCE_S3_ENSURE_BUCKET,
-    ENV_SOURCE_S3_FORCE_PATH_STYLE, ENV_SOURCE_S3_KEY_PREFIX, ENV_SOURCE_S3_REGION,
-    ENV_SOURCE_S3_SECRET_KEY, ENV_SOURCE_S3_SESSION_TOKEN, ENV_TERMINATION_LOG_PATH,
-    ENV_VAULT_MASTER_KEY, SCRATCH_TMP_PATH, TERMINATION_LOG_PATH,
+    ENV_DATABASE_URL, ENV_PG_PROJECT_ID, ENV_RESTORE_IGNORE_S3_PREFIX_MISMATCH,
+    ENV_RESTORE_IGNORE_VAULT_KEY_MISMATCH, ENV_RESTORE_MANIFEST_KEY, ENV_RESTORE_NAME,
+    ENV_RESTORE_PURGE_S3_PREFIX, ENV_RESTORE_S3_ARTIFACTS, ENV_RESTORE_VALIDATE_ONLY,
+    ENV_SCRATCH_DIR, ENV_SOURCE_S3_ACCESS_KEY, ENV_SOURCE_S3_BUCKET, ENV_SOURCE_S3_ENDPOINT,
+    ENV_SOURCE_S3_ENSURE_BUCKET, ENV_SOURCE_S3_FORCE_PATH_STYLE, ENV_SOURCE_S3_KEY_PREFIX,
+    ENV_SOURCE_S3_REGION, ENV_SOURCE_S3_SECRET_KEY, ENV_SOURCE_S3_SESSION_TOKEN,
+    ENV_TERMINATION_LOG_PATH, ENV_VAULT_MASTER_KEY, SCRATCH_TMP_PATH, TERMINATION_LOG_PATH,
 };
 
 use super::manifest::{compute_vault_key_fingerprint, validate_relative_object_key};
 use super::pg_tools::PgConnectionConfig;
+use super::plugin_pins::{validate_pg_project_id, DEFAULT_PG_PROJECT_ID};
 use super::s3_sync::{
     backup_root_prefix, ensure_key_under_prefix, normalize_s3_prefix, validate_backup_s3_prefixes,
 };
@@ -226,6 +227,7 @@ pub struct BackupExecEnv {
     pub cluster_image: String,
     pub include_s3_artifacts: bool,
     pub database_url: String,
+    pub pg_project_id: String,
     pub vault_master_key: Option<String>,
     pub source_s3: Option<S3Config>,
     pub backup_s3: S3Config,
@@ -244,6 +246,7 @@ impl fmt::Debug for BackupExecEnv {
             .field("cluster_image", &self.cluster_image)
             .field("include_s3_artifacts", &self.include_s3_artifacts)
             .field("database_url", &"[REDACTED]")
+            .field("pg_project_id", &self.pg_project_id)
             .field(
                 "vault_master_key",
                 &self.vault_master_key.as_ref().map(|_| "[REDACTED]"),
@@ -273,6 +276,8 @@ impl BackupExecEnv {
         let cluster_image = require_non_empty(&lookup, ENV_CLUSTER_IMAGE)?;
         let include_s3_artifacts = parse_bool_env(&lookup, ENV_BACKUP_INCLUDE_S3, true)?;
         let database_url = require_non_empty(&lookup, ENV_DATABASE_URL)?;
+        let pg_project_id = optional_non_empty(&lookup, ENV_PG_PROJECT_ID)
+            .unwrap_or_else(|| DEFAULT_PG_PROJECT_ID.to_string());
         let vault_master_key = optional_non_empty(&lookup, ENV_VAULT_MASTER_KEY);
         let backup_s3 = parse_s3_config(&lookup, &BACKUP_S3_ENV_KEYS)?;
         let source_s3 = if include_s3_artifacts
@@ -299,6 +304,7 @@ impl BackupExecEnv {
             cluster_image,
             include_s3_artifacts,
             database_url,
+            pg_project_id,
             vault_master_key,
             source_s3,
             backup_s3,
@@ -325,6 +331,7 @@ impl BackupExecEnv {
         if self.max_object_bytes == 0 {
             return Err(format!("{ENV_BACKUP_MAX_OBJECT_BYTES} must be >= 1 byte"));
         }
+        validate_pg_project_id(&self.pg_project_id)?;
         let _ = backup_root_prefix(self.backup_s3.key_prefix.as_deref(), &self.backup_id)?;
         let _ = PgConnectionConfig::parse_database_url(&self.database_url)?;
         if let Some(ref key) = self.vault_master_key {
@@ -400,6 +407,7 @@ pub struct RestoreExecEnv {
     pub ignore_s3_prefix_mismatch: bool,
     pub validate_only: bool,
     pub database_url: String,
+    pub pg_project_id: String,
     pub vault_master_key: Option<String>,
     pub source_s3: Option<S3Config>,
     pub backup_s3: S3Config,
@@ -425,6 +433,7 @@ impl fmt::Debug for RestoreExecEnv {
             .field("ignore_s3_prefix_mismatch", &self.ignore_s3_prefix_mismatch)
             .field("validate_only", &self.validate_only)
             .field("database_url", &"[REDACTED]")
+            .field("pg_project_id", &self.pg_project_id)
             .field(
                 "vault_master_key",
                 &self.vault_master_key.as_ref().map(|_| "[REDACTED]"),
@@ -464,6 +473,8 @@ impl RestoreExecEnv {
         let env_validate_only = parse_bool_env(&lookup, ENV_RESTORE_VALIDATE_ONLY, false)?;
         let validate_only = cli_validate_only || env_validate_only;
         let database_url = require_non_empty(&lookup, ENV_DATABASE_URL)?;
+        let pg_project_id = optional_non_empty(&lookup, ENV_PG_PROJECT_ID)
+            .unwrap_or_else(|| DEFAULT_PG_PROJECT_ID.to_string());
         let vault_master_key = optional_non_empty(&lookup, ENV_VAULT_MASTER_KEY);
         let backup_s3 = parse_s3_config(&lookup, &BACKUP_S3_ENV_KEYS)?;
         let source_s3 = if restore_s3_artifacts
@@ -494,6 +505,7 @@ impl RestoreExecEnv {
             ignore_s3_prefix_mismatch,
             validate_only,
             database_url,
+            pg_project_id,
             vault_master_key,
             source_s3,
             backup_s3,
@@ -520,6 +532,7 @@ impl RestoreExecEnv {
         if self.max_object_bytes == 0 {
             return Err(format!("{ENV_BACKUP_MAX_OBJECT_BYTES} must be >= 1 byte"));
         }
+        validate_pg_project_id(&self.pg_project_id)?;
         validate_relative_object_key(&self.manifest_key, ENV_RESTORE_MANIFEST_KEY)?;
         ensure_key_under_prefix(
             &self.manifest_key,
