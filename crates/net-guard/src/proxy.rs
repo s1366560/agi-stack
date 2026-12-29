@@ -16,14 +16,13 @@ pub(crate) fn system_proxy_applies(url: &Url) -> bool {
 }
 
 fn is_valid_proxy_url(raw: &str) -> bool {
-    if raw.chars().any(char::is_control) {
+    if raw.is_empty()
+        || raw.trim() != raw
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return false;
     }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return false;
-    }
-    let Ok(parsed) = Url::parse(trimmed) else {
+    let Ok(parsed) = Url::parse(raw) else {
         return false;
     };
     if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
@@ -363,6 +362,13 @@ mod tests {
                 ])
             ),
             "REQUEST_METHOD presence must disable system proxy matching"
+        );
+        assert!(
+            !system_proxy_applies_with_env(
+                &http,
+                env_from(&[("HTTP_PROXY", " http://proxy.corp:8080 ")])
+            ),
+            "leading/trailing whitespace in HTTP_PROXY must be rejected to match hyper-util parse_env_uri"
         );
         // Valid uppercase var wins over empty/malformed lowercase var.
         assert!(system_proxy_applies_with_env(
