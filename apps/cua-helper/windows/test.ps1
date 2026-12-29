@@ -4,6 +4,10 @@ $helper = [System.IO.Path]::GetFullPath((Join-Path $BuildDir 'agistack-cua-helpe
 $fixture = [System.IO.Path]::GetFullPath((Join-Path $BuildDir 'Fixture.exe'))
 & "$PSScriptRoot\build.ps1" -Output $helper
 & "$PSScriptRoot\build.ps1" -Output $fixture -Fixture
+$windowTests = [System.IO.Path]::GetFullPath((Join-Path $BuildDir 'WindowTests.exe'))
+& "$PSScriptRoot\build.ps1" -Output $windowTests -WindowTests
+& $windowTests
+if ($LASTEXITCODE -ne 0) { throw 'Window identity checks failed.' }
 
 function Start-FixtureProcess([string]$Path, [string]$Arguments) {
     $config = New-Object System.Diagnostics.ProcessStartInfo
@@ -154,6 +158,7 @@ try {
     if ($window.Count -ne 1) { throw 'Expected one fixture window.' }
     $session.windowId = $window[0].windowId
     Invoke-CuaFixture 'getState' @{windowId = 'wrong'} 'invalid_window'
+    Invoke-CuaFixture 'getInputCapabilities' @{windowId = 'wrong'} 'invalid_window'
     if (-not (Invoke-CuaFixture 'getState' @{maxElements = 1}).truncated) { throw 'Missing truncation.' }
     $snapshot = Invoke-CuaFixture 'getState' @{details = $true}
     $preview = @($snapshot.elements | Where-Object { $_.title -ceq 'Document preview' -and $_.role -eq 'ControlType.Document' })

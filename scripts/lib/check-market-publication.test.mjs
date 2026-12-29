@@ -164,6 +164,9 @@ test('policy-aware dual-index gate verifies capped Legacy v1, complete v2, atomi
       );
     }
   }
+  if (Array.isArray(stagePolicyObj.legacy_v1_excluded)) {
+    stagePolicyObj.legacy_v1_excluded = stagePolicyObj.legacy_v1_excluded.filter((id) => stagedIds.has(id));
+  }
   stagePolicyObj.package_overrides['agistack.bot@0.3.6'].expected_sha256 = sha256Of(join(dist, 'agistack.bot-0.3.6.agipkg'));
   stagePolicyObj.package_overrides['agistack.bot@0.3.7'].expected_sha256 = sha256Of(join(dist, 'agistack.bot-0.3.7.agipkg'));
   const policyPath = join(stage, 'host-compatibility.json');
@@ -258,6 +261,24 @@ test('policy-aware dual-index gate verifies capped Legacy v1, complete v2, atomi
   probeV1.versions[0].contracts = { schema_version: '2.0', host_api: '>=9.0.0' };
   probeV2.versions[0].contracts = { schema_version: '2.0', host_api: '>=9.0.0' };
   assert.doesNotThrow(() => checkDualIndexPublication({ v1: v1OnToolLeak, v2: v2OnToolLeak, policy, releases }));
+
+  // Negative 6d: legacy_v1_excluded omits a brand-new desktop-0.2.0-incompatible package from v1
+  // while keeping it in v2, fails closed if leaked into v1, and rejects overlap with legacy_v1_caps.
+  const excludedPolicy = structuredClone(policy);
+  excludedPolicy.legacy_v1_excluded = ['agistack.probe'];
+  const v1WithoutProbe = structuredClone(v1);
+  v1WithoutProbe.packages = v1WithoutProbe.packages.filter((p) => p.id !== 'agistack.probe');
+  assert.doesNotThrow(() => checkDualIndexPublication({ v1: v1WithoutProbe, v2: v2OnToolLeak, policy: excludedPolicy, releases }));
+  assert.throws(
+    () => checkDualIndexPublication({ v1, v2: v2OnToolLeak, policy: excludedPolicy, releases }),
+    /leaked excluded package agistack\.probe/i,
+  );
+  const conflictPolicy = structuredClone(policy);
+  conflictPolicy.legacy_v1_excluded = ['agistack.bot'];
+  assert.throws(
+    () => checkDualIndexPublication({ v1: v1WithoutProbe, v2, policy: conflictPolicy, releases }),
+    /cannot appear in both legacy_v1_caps and legacy_v1_excluded/i,
+  );
 
   // Negative 7: Missing v2 contract metadata on agistack.bot@0.4.0 must fail closed.
   const v2NoContracts = structuredClone(v2);

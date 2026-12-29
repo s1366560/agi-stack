@@ -11,7 +11,7 @@
 | 签名包 E2E | 把测试加入对应的 `test-plugin-*` 目标。Catalog 覆盖目录、首装和 Profile，Sessions 覆盖会话和数据，Automation 覆盖 Bot 和调度，Tools E2E 覆盖工作区、进程和 MCP。仅 Tools E2E 安装 clangd。按实测耗时平衡分组，迁移后检查用例没有丢失或重复。 |
 | Web 与 Electron | 先运行架构检查。安装依赖时跳过不需要的 Electron 二进制下载。工作区类型检查只跑一次，随后执行 `make test-web`、`make test-desktop` 和 `make ci-web-bundle`，保留 JS gzip 总量小于 512000 字节的限制。纯 Desktop 改动（`frontend_scope=desktop_only`）仅运行 `@agistack/desktop` 类型检查与 `make test-desktop`。独立 Web 构建仍需类型检查。 |
 
-保留原有检查名称。`rust-check` 汇总 `rust`、`rust-lint-wasm` 和 `bench`，`tools-check` 汇总 `tools-rust` 和 `tools-e2e`。两个汇总作业都要在上游失败时运行，并依据 `plan` 的输出逐项要求执行作业为 `success`、未触发作业为 `skipped`，避免规划失败、取消或非授权跳过被当作通过。`signed-catalog`、`signed-sessions`、`signed-automation` 共享 `&signed-steps` 锚点并保留各自原检查名称。
+保留原有检查名称。`rust-check` 汇总 `rust`、`rust-lint-wasm` 和 `bench`，`tools-check` 汇总 `tools-rust` 和 `tools-e2e`。两个只执行 Bash 的汇总作业使用 `ubuntu-slim`，都要在上游失败时运行，并依据 `plan` 的输出逐项要求执行作业为 `success`、未触发作业为 `skipped`，避免规划失败、取消或非授权跳过被当作通过。`signed-catalog`、`signed-sessions`、`signed-automation` 共享 `&signed-steps` 锚点并保留各自原检查名称。
 
 ## PR 增量规划与全量兜底
 
@@ -33,8 +33,10 @@ CI 的 `plan` 作业运行[插件规划器](../scripts/ci-plugin-plan.mjs)，在
 - 插件清单、后端、UI、随包资源及共享依赖按[发布依赖图](../scripts/plugin-governance/dependency-graph.mjs)选择消费者。只改测试、仓库文档或版本声明可跳过打包。比如只改 `plugins/agistack.plan-todo/ui/src` 的业务代码，通常只打包 `agistack.plan-todo`。
 - 跨平台程序按[原生程序清单](../scripts/plugin-programs.mjs)选择。改动 `apps/lsp-mcp` 源码会构建 LSP 的 Linux、macOS 和 Windows 两种架构，跳过 Browser 和 OpenSky。新增原生程序时同步登记清单和依赖图。缺少任一平台、架构不符或体积超限都会失败。
 - 差异不可用、插件删除、无法解析依赖或公共打包工具变更时保守地选择全部官方插件。PR 标签 `ci:full`、提交消息 `[ci full]` 或手动运行完整 CI 也会选择全部。发布计划随 PR 合入时，只有通过验证且能匹配市场工作流路径过滤的发布目标交给市场构建，其余变更继续检查。
-- 在 Actions 选择 [Build plugin packages](../.github/workflows/plugin-build.yml) → Run workflow。输入单个完整 ID、逗号分隔的多个 ID（如 `agistack.plan-todo,agistack.browser`）或 `all`。仅接受仓库中有清单的官方插件。每个插件独立打包，最多四个并行。失败会保留在运行结果中，其他打包任务可以继续。下载对应的 `unsigned-<插件 ID>` 制品，保留三天。
-- 预览作业只有读取权限，使用同一次运行的 Host 和插件宿主，未启用共享构建时单独构建这两个程序。只有 Wasm 模块需要安装 wasm32 工具链，只有带 UI 或 JavaScript 后端的插件需要安装工作区 JS 依赖。未签名包仅供检查。官方发布仍通过 `.changesets/`、统一 Release PR 和市场签名验证流程，不能直接发布预览包。
+- 在 Actions 选择 [Build plugin packages](../.github/workflows/plugin-build.yml) → Run workflow。输入单个完整 ID、逗号分隔的多个 ID（如 `agistack.plan-todo,agistack.browser`）或 `all`。仅接受仓库中有清单的官方插件。每个插件独立生成 `unsigned-<插件 ID>` 制品，保留三天。
+- 普通插件在 Host 就绪后直接打包，只有原生插件等待六平台编译成功。两组使用同一次运行的 Host 和插件宿主。没有签名套件或关闭 Host 共享时，预览作业通过 [plugin-cli.yml](../.github/workflows/plugin-cli.yml) 单独构建一次这两个程序，签名测试的构建方式不变。
+- [打包工作流](../.github/workflows/plugin-pack.yml)默认每组最多并行运行四批。同一轮 CI 计划有签名测试时，普通插件最多同时运行两批，减少与签名测试同时申请的 Runner 数量。普通批次在 Host 就绪后即可调度。手动构建、原生批次和未选中签名测试的 CI 维持默认上限。每批至多六个插件，共用一次检出、工具链和依赖安装。仅在批内存在 Wasm 模块时安装 wasm32 工具链，存在 UI 或 JavaScript 后端时安装工作区 JS 依赖。批内逐个严格打包到独立目录。失败的插件会标记错误，其余插件继续打包和上传，整批最终报错。调整 `MAX_BATCH_SIZE` 时同步更新上传步骤和工作流测试。
+- 预览作业只有读取权限。未签名包仅供检查。官方发布仍通过 `.changesets/`、统一 Release PR 和市场签名验证流程，不能直接发布预览包。
 
 本地可用以下命令查看手动选择和上一次提交的打包范围。命令只输出构建计划。
 
@@ -51,6 +53,7 @@ node scripts/ci-plugin-plan.mjs --event=push --before="$(git rev-parse HEAD^1)"
 
 - 同一次运行由 `plugin-host` 编译 Host、独立插件宿主 `agistack-plugin-host`、Browser、CUA、LSP 三个 MCP 和 OpenSky UI。只对传输副本移除调试信息，归档保留可执行权限。签名测试恢复到同一目录并检查六个文件的执行权限，成功后才用 `make -o plugin-test-host`。默认共享构建失败时必须报错。
 - 对照实验可将仓库变量 `CI_SHARE_PLUGIN_HOST` 设为 `false`，让每组在自己的 Runner 上构建。比较时计入共享构建、上传、下载、缓存写回与等待 Runner 的时间。实验后恢复原设置。共享与独立构建使用不同的 Cargo 缓存，签名套件中只由 Catalog 写回官方 Guest 缓存（`signed-guests` -> `target/plugin-wasm`），并由 Sessions 在主分支写回离线升级夹具共享的默认 release profile 缓存（`signed-guests-staged` -> `target/plugin-wasm-staged`）。
+- 四组签名测试默认每组并发运行两个测试文件。在至少有四个可用 CPU 的 CI Runner 上，Catalog 和 Tools E2E 各使用三个测试进程。[三进程试跑](https://github.com/s1366560/agi-stack/actions/runs/52458604261)中 Sessions 和 Automation 的测试步骤耗时增加，这两组保留两个进程。Catalog 的 OpenSky 升级测试也会创建独立的临时工作区，因此启用共享 Host 时，四组均恢复 `signed-guests-staged` 编译缓存。只有主分支的 Sessions 作业写入该缓存。
 - [工具链构建器](../apps/host/src/plugin_cli/project/toolchain.rs)在非工作区插件显式设置 `AGISTACK_PLUGIN_WASM_TARGET_DIR` 时复用共享 wasm32 target 目录，并通过 `cargo rustc -- --remap-path-prefix=<dir>=/plugin` 仅重映射最终 `cdylib` 路径，使跨临时目录编译的升级夹具共享完全一致的依赖 `CARGO_ENCODED_RUSTFLAGS` 且保持产物字节级可复现；工作区官方插件与未显式设置的外部用户构建保持原有行为不变。
 - [签名助手](../tests/e2e/lib/signed_packages.mjs)只在单个作业的新临时目录 `AGISTACK_E2E_UNSIGNED_CACHE` 里共享官方源码 `pack(id)` 的未签名归档，并用按插件粒度的跨进程锁避免并发 worker 重复冷编译同一官方插件，同时提供有界并发 `packAll` 加速全目录打包。每个发布者复制后独立签名和验签。自定义目录、修改后的测试包和预构建输入各自打包。不要在发布者之间共享私钥、信任配置、已签名副本或可变 Profile。
 - 普通源码 `plugin pack` 已执行严格检查。保留 [CLI 负例](../apps/host/tests/plugin_cli.rs)，避免每次打包前再执行一遍 `plugin check --strict`。单独测试检查命令以及 `--prebuilt` 输入时，分别遵循各自的校验流程。
@@ -86,6 +89,8 @@ node --test scripts/ci-impact.test.mjs scripts/export-ts.test.mjs scripts/ci-tim
 `make -n` 只展示命令。实际运行受影响的目标，例如 `make test-plugin-tools` 同时覆盖原生测试和 Tools E2E。`make ci` 覆盖本地平台检查、编译基准和 Web 构建，四组签名测试另跑 `make test-plugin-packages`。修改工作流后查看 GitHub 上真实的作业依赖、失败传播和执行耗时。
 
 ## 判断是否提效
+
+[统计脚本](../scripts/ci-timings.mjs)的 `jobs[].queueSeconds` 按每个作业从创建到启动的时间计算，包含 GitHub 调度延迟。缺失时间、时间倒置或重跑时返回 `null`。多个作业会同时排队，不能将排队时间相加当作 PR 总等待。对比签名测试时，分别检查 Host 完成时间、各作业排队时间与实际执行时间。
 
 比较首次通过的 PR 时使用 `--first-attempt`。主 CI 或对应市场检查有重跑时，脚本排除该 PR，不回退到旧提交。取消用量仍按整个时间窗口汇总。
 

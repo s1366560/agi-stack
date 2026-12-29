@@ -52,6 +52,8 @@ pub struct HostCompatibilityPolicy {
     #[serde(default)]
     pub legacy_v1_caps: BTreeMap<String, String>,
     #[serde(default)]
+    pub legacy_v1_excluded: Vec<String>,
+    #[serde(default)]
     pub legacy_v1_allowed_versions: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub legacy_v1_upgrade_notes: BTreeMap<String, BTreeMap<String, String>>,
@@ -60,6 +62,10 @@ pub struct HostCompatibilityPolicy {
 }
 
 impl HostCompatibilityPolicy {
+    pub fn is_legacy_v1_excluded(&self, plugin_id: &str) -> bool {
+        self.legacy_v1_excluded.iter().any(|id| id == plugin_id)
+    }
+
     pub fn load(path: &Path) -> Result<Self, String> {
         let bytes = read_file(path, MAX_POLICY_BYTES)?;
         let policy: Self = serde_json::from_slice(&bytes)
@@ -69,6 +75,25 @@ impl HostCompatibilityPolicy {
                 "unsupported compatibility policy schema_version {}, expected 1",
                 policy.schema_version
             ));
+        }
+        let mut seen_excluded = BTreeSet::new();
+        for plugin_id in &policy.legacy_v1_excluded {
+            if plugin_id.trim().is_empty() {
+                return Err("legacy_v1_excluded entries must be non-empty plugin IDs".into());
+            }
+            if !seen_excluded.insert(plugin_id.as_str()) {
+                return Err(format!(
+                    "duplicate legacy_v1_excluded entry for '{plugin_id}'"
+                ));
+            }
+            if policy.legacy_v1_caps.contains_key(plugin_id)
+                || policy.legacy_v1_allowed_versions.contains_key(plugin_id)
+                || policy.legacy_v1_upgrade_notes.contains_key(plugin_id)
+            {
+                return Err(format!(
+                    "plugin '{plugin_id}' cannot appear in both legacy_v1_excluded and legacy_v1_caps/allowed_versions/upgrade_notes"
+                ));
+            }
         }
         for (plugin_id, allowed) in &policy.legacy_v1_allowed_versions {
             if !policy.legacy_v1_caps.contains_key(plugin_id) {
@@ -494,5 +519,141 @@ pub fn parse_market_index_any(
         };
         let items = parse_dsh_v1_index(payload, index_id, base_url)?;
         Ok((items, host_releases))
+    }
+}
+
+#[cfg(test)]
+mod excluded_tests {
+    use super::*;
+    use crate::market_index::{generate_market_index_with_options, IndexGenOptions};
+    use serde_json::json;
+
+    #[test]
+    fn repo_policy_loads_desktop_041_and_validates_legacy_v1_excluded_conflicts() {
+        let repo_policy_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../market/host-compatibility.json");
+        let policy = HostCompatibilityPolicy::load(&repo_policy_path).unwrap();
+        assert!(policy.host_releases.iter().any(|r| r.id == "desktop-0.4.1"));
+        assert!(policy.is_legacy_v1_excluded("agistack.opensky"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let conflict = tmp.path().join("conflict.json");
+        std::fs::write(
+            &conflict,
+            json!({
+                "schema_version": 1,
+                "legacy_v1_caps": { "agistack.bot": "0.3.7" },
+                "legacy_v1_excluded": ["agistack.bot"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err = HostCompatibilityPolicy::load(&conflict).unwrap_err();
+        assert!(err.contains("legacy_v1_excluded"), "{err}");
+
+        let dup = tmp.path().join("dup.json");
+        std::fs::write(
+            &dup,
+            json!({
+                "schema_version": 1,
+                "legacy_v1_excluded": ["agistack.opensky", "agistack.opensky"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err = HostCompatibilityPolicy::load(&dup).unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn dual_index_omits_legacy_v1_excluded_plugin_from_v1_and_keeps_in_v2() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = tmp.path().join("market.key");
+        crate::agipkg::keygen(&key).unwrap();
+        let pub_key = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+        std::fs::write(
+            tmp.path().join("trusted-publishers.json"),
+            json!([pub_key.trim()]).to_string(),
+        )
+        .unwrap();
+        let mut sources = Vec::new();
+        for (id, ver) in [("agistack.keep", "0.1.0"), ("agistack.newonly", "0.1.0")] {
+            let stage = tmp.path().join(format!("stage-{id}"));
+            std::fs::create_dir_all(&stage).unwrap();
+            let mut manifest = agistack_runtime::PluginManifestV2::new(
+                id,
+                id,
+                ver,
+                agistack_runtime::PluginRuntimeKind::Declarative,
+            );
+            manifest.schema_version = "2.2".into();
+            manifest.description = "test".into();
+            manifest.compatibility.host_api = Some("^0.2.0".into());
+            std::fs::write(
+                stage.join("agistack-plugin.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            let filename = format!("{id}-{ver}.agipkg");
+            let pkg = tmp.path().join(&filename);
+            crate::agipkg::pack(&stage, &pkg).unwrap();
+            crate::agipkg::sign(&pkg, &key).unwrap();
+            sources.push(json!({
+                "kind": "package",
+                "path": filename,
+                "url": format!("https://example.test/{filename}")
+            }));
+        }
+        let input = tmp.path().join("sources.yaml");
+        std::fs::write(
+            &input,
+            json!({
+                "trusted_keys": "trusted-publishers.json",
+                "sources": sources
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let policy_path = tmp.path().join("policy.json");
+        std::fs::write(
+            &policy_path,
+            json!({
+                "schema_version": 1,
+                "legacy_v1_excluded": ["agistack.newonly"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let v1_out = tmp.path().join("site/index.json");
+        let v2_out = tmp.path().join("site/v2/index.json");
+        generate_market_index_with_options(
+            &input,
+            &v1_out,
+            &IndexGenOptions {
+                title: "Test".into(),
+                v2_output: Some(v2_out.clone()),
+                compatibility_policy: Some(policy_path),
+                include_prerelease: true,
+                sign_key: None,
+            },
+        )
+        .await
+        .unwrap();
+        let v1: Value = serde_json::from_slice(&std::fs::read(&v1_out).unwrap()).unwrap();
+        let v2: Value = serde_json::from_slice(&std::fs::read(&v2_out).unwrap()).unwrap();
+        let v1_ids: Vec<&str> = v1["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["id"].as_str())
+            .collect();
+        let v2_ids: Vec<&str> = v2["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["id"].as_str())
+            .collect();
+        assert_eq!(v1_ids, vec!["agistack.keep"]);
+        assert_eq!(v2_ids, vec!["agistack.keep", "agistack.newonly"]);
     }
 }

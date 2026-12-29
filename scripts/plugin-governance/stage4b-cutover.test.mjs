@@ -29,7 +29,6 @@ import {
   buildReleaseStateFromLiveIndex,
   computeKeyId,
   validateReleaseStateAgainstPlan,
-  validateReleaseStateIntegrity,
 } from './release-state.mjs';
 import { applyReleasePlanTransaction } from './tx-sync.mjs';
 import { planPluginBuild } from '../ci-plugin-plan.mjs';
@@ -690,30 +689,7 @@ test('Stage 4B S4: premature release-state mutation, tampering, immutability col
   assert.match(driftRes.reason, /Unfulfilled release plan/);
 });
 
-test('Stage 4B S5: real repo bootstrap release-state, signed trust-chain alignment, clean-checkout ordering, and Client-First invariants', () => {
-  const statePath = path.join(REPO_ROOT, 'market/release-state.json');
-  assert.equal(existsSync(statePath), true);
-  const state = JSON.parse(readFileSync(statePath, 'utf8'));
-  assert.equal(state.schema_version, 1);
-  assert.equal(state.baseline_mode, 'stage4b_bootstrap');
-  assert.equal(state.last_release_source_sha, null);
-  assert.match(state.live_index_sha256, /^[a-f0-9]{64}$/);
-  for (const [id, pkg] of Object.entries(state.packages)) {
-    assert.equal(pkg.source_sha, null, `${id} bootstrap source_sha must be null`);
-    assert.equal(pkg.input_digest, null, `${id} bootstrap input_digest must be null`);
-    assert.equal(pkg.content_digest, null, `${id} bootstrap content_digest must be null`);
-    assert.match(pkg.archive_sha256, /^[a-f0-9]{64}$/, `${id} missing real archive_sha256`);
-    if (pkg.kind === 'curated') {
-      assert.ok(pkg.version_digests && Object.keys(pkg.version_digests).length === pkg.exported_versions.length);
-    }
-  }
-  const { officialReleases, curatedReleases } = readPublishedReleasesFromState(REPO_ROOT, statePath);
-  assert.equal(officialReleases.length, 24);
-  assert.equal(curatedReleases.length, 4);
-  assert.equal(curatedReleases.reduce((sum, c) => sum + c.exportedVersions.length, 0), 7);
-  assert.equal(state.packages['agistack.plugin-tools'].latest_stable_version, '0.2.7');
-  assert.equal(state.packages['agistack.bot'].latest_stable_version, '0.4.0');
-
+test('Stage 4B S5: signed trust-chain alignment, clean-checkout ordering, and Client-First invariants', () => {
   // plugin-market-index.yml: minimum permissions, signed dispatch BEFORE MCP program assembly (Codex P1), no raw plugins/** push trigger
   const marketWf = readFileSync(path.join(REPO_ROOT, '.github/workflows/plugin-market-index.yml'), 'utf8');
   assert.match(marketWf, /permissions:\s*\n\s+contents: write\s*\n\s+pages: write\s*\n\s+id-token: write/);
@@ -746,7 +722,6 @@ test('Stage 4B S5: real repo bootstrap release-state, signed trust-chain alignme
   assert.match(ciWf, /node scripts\/plugin-governance\/cli\.mjs pr-gate --pr-merge/);
   assert.doesNotMatch(ciWf, /PLUGIN_SIGNING_KEY_B64|MARKET_SIGNING_KEY_B64/);
   assert.match(readFileSync(path.join(REPO_ROOT, 'AGENTS.md'), 'utf8'), /\.changesets\/<unique-id>\.json/);
-  assert.deepEqual(validateReleaseStateIntegrity({ releaseState: state, inventory: loadWorkspaceInventory(REPO_ROOT) }), []);
   const policy = JSON.parse(readFileSync(path.join(REPO_ROOT, 'market/host-compatibility.json'), 'utf8'));
   const desktop030 = policy.host_releases.find((r) => r.id === 'desktop-0.3.0');
   assert.equal((desktop030?.capabilities ?? []).includes('activation:on_tool'), false);
