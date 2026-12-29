@@ -14,6 +14,10 @@ test(
   async (t) => {
     const url = await startModel(t, tmpdir());
     const failures = [];
+    for (const phase of ['start', 'readback']) {
+      const { decision } = await infer(url, '', phase, editorRequest('', phase));
+      if (decision.action !== 'observe') failures.push({ phase, decision });
+    }
     for (const { kind, seed, prompt, code, word } of editorTasks()) {
       const { decision } = await infer(url, seed, 'act', editorRequest(seed, 'act', prompt));
       t.diagnostic(JSON.stringify({ kind, seed, code, word, decision }));
@@ -22,7 +26,12 @@ test(
       if (result.receipt !== seed) failures.push({ seed, result });
     }
     const doc = 'Blue Bay Order 5676';
-    const { decision: appended } = await infer(url, doc, 'act', editorRequest(doc, 'act', appendPrompt('90')));
+    const { decision: appended } = await infer(
+      url,
+      doc,
+      'act',
+      editorRequest(doc, 'act', appendPrompt('90')),
+    );
     if (appended.action !== 'type' || appended.code !== '90') failures.push({ doc, appended });
     // Regression for extra whitespace in an unbounded Qwen transcription.
     for (const sample of [

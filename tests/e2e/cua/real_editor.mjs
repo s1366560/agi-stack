@@ -93,8 +93,7 @@ export function editorRequest(tree, phase, prompt) {
     : report
       ? 'Report the complete document as {"action":"report","receipt":"..."} preserving all spaces, letters and digits. Document:\n' +
         tree
-      : 'Observe the authorized editor window to read the document' +
-        (phase === 'readback' ? ' after your edit.' : '.');
+      : 'Observe the authorized editor window to read the document.';
   return {
     model: 'cua-local',
     stream: false,

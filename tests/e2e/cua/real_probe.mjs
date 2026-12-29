@@ -95,7 +95,17 @@ test(
           const view = await call('getState', { details: true });
           const visible = view.elements?.some((e) => e.value === sample);
           if (!windows) assert.ok(caps.limitations.some((item) => item.includes('TextEdit')));
-          if (which === 'text') console.log('Probe capabilities', JSON.stringify(caps), 'visible', visible);
+          if (which === 'text') {
+            console.log('Probe capabilities', JSON.stringify(caps), 'visible', visible);
+            console.log(
+              'Document structure',
+              JSON.stringify(
+                view.elements
+                  .filter((e) => e.value)
+                  .map((e) => [e.role, e.value?.length, e.value === sample]),
+              ),
+            );
+          }
           if (!visible)
             console.log(
               'Probe missing document',
