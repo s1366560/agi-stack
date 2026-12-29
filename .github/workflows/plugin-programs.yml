@@ -9,13 +9,17 @@ on:
       reuse_published:
         type: boolean
         default: false
-      changed_only:
-        type: boolean
-        default: false
+      native_ids:
+        description: JSON array of native plugin IDs from the CI plan. Omit to build all.
+        type: string
+        default: ""
     outputs:
       source:
         description: Build from native artifacts, use existing signed assets, or skip unrelated plugins
         value: ${{ jobs.select.outputs.source }}
+      native_ids:
+        description: JSON array of the selected native plugin IDs in build order
+        value: ${{ jobs.select.outputs.native_ids }}
 
 permissions:
   contents: read
@@ -25,13 +29,13 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       source: ${{ steps.choose.outputs.source }}
+      native_ids: ${{ steps.choose.outputs.native_ids }}
+      programs: ${{ steps.choose.outputs.programs }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-          fetch-depth: ${{ inputs.changed_only && 2 || 1 }}
       - uses: actions/setup-node@v7
-        if: ${{ inputs.changed_only || inputs.reuse_published }}
         with:
           node-version-file: .node-version
           package-manager-cache: false
@@ -40,32 +44,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PLUGIN_DIR: ${{ inputs.plugin_dir }}
           REUSE: ${{ inputs.reuse_published }}
-          CHANGED_ONLY: ${{ inputs.changed_only }}
-          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          NATIVE_IDS: ${{ inputs.native_ids }}
         run: |
           set -euo pipefail
-          programs=(plugins/agistack.browser plugins/agistack.lsp plugins/agistack.opensky)
-          source=build
+          args=()
           if [[ -n "$PLUGIN_DIR" ]]; then
-            source=skip
-            for dir in "${programs[@]}"; do
-              if [[ "$(realpath "$PLUGIN_DIR")" == "$(realpath "$dir")" ]]; then
-                source=build
-              fi
-            done
-          elif [[ "$CHANGED_ONLY" == true ]]; then
-            COMMIT_MSG="$(git log -1 --pretty=%B HEAD^2 2>/dev/null || git log -1 --pretty=%B HEAD 2>/dev/null || true)"
-            if [[ "$(node scripts/ci-impact.mjs --event="$GITHUB_EVENT_NAME" --pr-merge --labels="$PR_LABELS" --commit-message="$COMMIT_MSG" --market-programs)" == "skip" ]]; then
-              source=skip
-            else
-              source=build
-            fi
+            args=(--plugin-dir "$PLUGIN_DIR")
           elif [[ "$REUSE" == true ]]; then
             # Reuse verified published MCP/companion releases strictly via the signed Stage 4B dispatcher
             # (cryptographically verifying v2/index.json + v2/index.json.sig against
             # market/trusted-publishers.json and checking GitHub Releases). Any fetch, signature,
             # or dispatch failure fails closed to source=build.
-            source=build
             LIVE_V2_DIR="$RUNNER_TEMP/programs-live-v2"
             GH_RELEASES="$RUNNER_TEMP/programs-gh-releases.json"
             DISPATCH="$RUNNER_TEMP/programs-dispatch.json"
@@ -81,12 +70,12 @@ jobs:
                 --policy market/host-compatibility.json \
                 --github-releases "$GH_RELEASES" \
                 --out "$DISPATCH"; then
-              if [[ "$(jq -r '.status' "$DISPATCH")" == "READY" && "$(jq -r '.needs_mcp_build' "$DISPATCH")" == "false" ]]; then
-                source=published
-              fi
+              args=(--dispatch "$DISPATCH")
             fi
+          elif [[ -n "$NATIVE_IDS" ]]; then
+            args=(--plugins "$NATIVE_IDS")
           fi
-          echo "source=$source" >> "$GITHUB_OUTPUT"
+          node scripts/plugin-programs.mjs --select "${args[@]}" >> "$GITHUB_OUTPUT"
 
   compile:
     needs: select
@@ -118,6 +107,7 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          PROGRAMS: ${{ needs.select.outputs.programs }}
         run: |
           set -euo pipefail
           exe_ext=""
@@ -125,23 +115,29 @@ jobs:
             export RUSTFLAGS="-C link-arg=/Brepro"
             exe_ext=".exe"
           fi
-          args=(--locked --release --bins --target "$TARGET" -p agistack-browser-mcp -p agistack-lsp-mcp -p agistack-opensky-ui)
-          cargo clippy "${args[@]}" -- -D warnings
-          cargo build "${args[@]}"
-          ui_bin="target/${TARGET}/release/agistack-opensky-ui${exe_ext}"
-          test -f "$ui_bin"
-          ui_bytes="$(wc -c < "$ui_bin" | tr -d '[:space:]')"
-          echo "agistack-opensky-ui (${TARGET}): ${ui_bytes} bytes (limit 9437184)"
-          if (( ui_bytes <= 0 || ui_bytes > 9437184 )); then
-            echo "ERROR: ${ui_bin} is ${ui_bytes} bytes; must be 1..=9437184 (<= 9 MiB)" >&2
-            exit 1
-          fi
+          read -r -a programs <<< "$PROGRAMS"
+          test "${#programs[@]}" -gt 0
+          mkdir "$RUNNER_TEMP/native-artifacts"
+          # One package per invocation keeps features independent of the other selected programs.
+          for program in "${programs[@]}"; do
+            args=(--locked --release --bins --target "$TARGET" -p "$program")
+            cargo clippy "${args[@]}" -- -D warnings
+            cargo build "${args[@]}"
+            bin="target/${TARGET}/release/${program}${exe_ext}"
+            test -s "$bin"
+            if [[ "$program" == agistack-opensky-ui ]]; then
+              ui_bytes="$(wc -c < "$bin" | tr -d '[:space:]')"
+              echo "agistack-opensky-ui (${TARGET}): ${ui_bytes} bytes (limit 9437184)"
+              if (( ui_bytes > 9437184 )); then
+                echo "ERROR: ${bin} exceeds the 9 MiB companion budget" >&2
+                exit 1
+              fi
+            fi
+            cp "$bin" "$RUNNER_TEMP/native-artifacts/"
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: mcp-${{ matrix.platform }}
-          path: |
-            target/${{ matrix.target }}/release/agistack-browser-mcp${{ runner.os == 'Windows' && '.exe' || '' }}
-            target/${{ matrix.target }}/release/agistack-lsp-mcp${{ runner.os == 'Windows' && '.exe' || '' }}
-            target/${{ matrix.target }}/release/agistack-opensky-ui${{ runner.os == 'Windows' && '.exe' || '' }}
+          path: ${{ runner.temp }}/native-artifacts
           if-no-files-found: error
           retention-days: 3

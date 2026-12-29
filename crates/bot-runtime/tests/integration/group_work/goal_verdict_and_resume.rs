@@ -418,6 +418,7 @@ async fn resuming_paused_idle_goal_enqueues_single_admin_check_without_duplicate
     ports.push_llm(Ok(json!({
         "arguments": {"action": "answer", "text": "Check ran after resume", "verified": true, "verification": "ok"}
     })));
+    let before_resume = rt.status(&c.owner).await.unwrap().revision;
     rt.mutate_room_goal(
         &c,
         BotGroupGoalCommand {
@@ -428,17 +429,34 @@ async fn resuming_paused_idle_goal_enqueues_single_admin_check_without_duplicate
     )
     .await
     .unwrap();
+    // The pause becomes visible while the Admin is still reviewing. Finish its
+    // answer before queuing Part B's replies, counting only checks from this resume.
     wait_until(|| {
         let rt = rt.clone();
         let key = c.owner.clone();
         let rid = room.id.clone();
+        let conv = room_conv.clone();
+        let admin_id = admin.id.clone();
         Box::pin(async move {
-            let snap = rt.snapshot(&key, 0).await.unwrap();
-            snap.rooms
+            let snap = rt.snapshot(&key, before_resume).await.unwrap();
+            let mut checks = snap
+                .tasks
                 .iter()
-                .find(|r| r.id == rid)
-                .and_then(|r| r.goal.as_ref())
-                .is_some_and(|g| g.status == BotGoalStatus::Paused)
+                .filter(|t| t.conversation_id == conv && t.bot_id == admin_id);
+            let check = checks
+                .next()
+                .expect("idle resume must enqueue an Admin check");
+            assert!(
+                checks.next().is_none(),
+                "idle resume enqueued duplicate Admin checks"
+            );
+            check.state == BotState::Completed
+                && snap
+                    .rooms
+                    .iter()
+                    .find(|r| r.id == rid)
+                    .and_then(|r| r.goal.as_ref())
+                    .is_some_and(|g| g.status == BotGoalStatus::Paused)
         })
     })
     .await;
