@@ -8,7 +8,8 @@ pub use market::{
     MarketPackSummaryDto, MarketPluginResolutionDto, MarketPluginSummaryDto,
     MarketSearchResponseDto, MarketVersionDto, PluginBatchInstallRequest,
     PluginBatchInstallResponseDto, PluginBatchUpdateRequest, PluginInstallPlanRequest,
-    PluginReleaseDto, PluginUpdateCandidateDto, PluginUpdatePreviewRequest, PluginUpdateRequestDto,
+    PluginReleaseDto, PluginUpdateCandidateDto, PluginUpdatePreviewBatchDto,
+    PluginUpdatePreviewErrorDto, PluginUpdatePreviewRequest, PluginUpdateRequestDto,
     ResolvedVersionCompatibilityDto, TrustedPublisherDto,
 };
 
@@ -532,12 +533,12 @@ impl From<PluginInstallRequestDto> for PluginInstallRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(
-    export,
-    export_to = "../../../packages/plugin-contracts/src/generated/"
-)]
+#[ts(export, export_to = "../../../packages/plugin-contracts/src/generated/")]
 pub struct PluginTaskDto {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub group_id: Option<String>,
     pub kind: String,
     pub plugin_id: String,
     pub spec: String,
@@ -560,6 +561,7 @@ impl From<PluginTaskSnapshot> for PluginTaskDto {
     fn from(t: PluginTaskSnapshot) -> Self {
         Self {
             id: t.id,
+            group_id: t.group_id,
             kind: format_task_kind(t.kind).to_string(),
             plugin_id: t.plugin_id,
             spec: t.spec,

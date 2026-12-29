@@ -2,6 +2,7 @@
 //! routines for [`PluginManager`].
 
 mod approval;
+mod batch_group;
 mod intent;
 mod missing;
 pub(super) mod parallel;
@@ -286,11 +287,6 @@ impl PluginManager {
         };
         let result = self.finalize_staged_install(&ctx, &staging_dir, meta).await;
         staging_guard.cleanup_now();
-        if result.is_ok() {
-            if let Some(approval) = &options.approval {
-                approval.committed();
-            }
-        }
         result
     }
 
@@ -572,6 +568,9 @@ impl PluginManager {
             let recovery = self.recover_policy_change().await;
             drop(serial);
             let (notify, result) = publication?;
+            if let Some(approval) = &options.approval {
+                approval.committed();
+            }
             if let Some(old) = &repair {
                 self.note_guest_repair(&old.id);
             }
@@ -769,6 +768,9 @@ impl PluginManager {
             })
             .await?;
         quiescence.published();
+        if let Some(approval) = &options.approval {
+            approval.committed();
+        }
         drop(serial);
         notify.await;
         Ok(result)

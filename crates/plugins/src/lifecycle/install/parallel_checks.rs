@@ -15,7 +15,7 @@ pub(super) const CONTRACT_CHANGED: &str =
     "cannot change session binding contract or stream interface during replacement";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ReplacementMode {
+pub(crate) enum ReplacementMode {
     Normal,
     /// Forward upgrade from a `host.service.*` stream adapter to a standalone
     /// `WasmModule` backed by generic Host ports.
@@ -165,7 +165,7 @@ fn is_valid_shrinking_rollback(
         && all_added_permissions_approved(before, next, approved)
 }
 
-pub(super) fn classify_replacement(
+pub(crate) fn classify_replacement(
     before: &PluginManifestV2,
     next: &PluginManifestV2,
     approved: &[&str],
@@ -241,7 +241,7 @@ pub(super) fn classify_replacement(
 
 // A provider may keep its callers running only when every existing
 // required edge still resolves to that provider under the new version.
-pub(super) fn validate_consumers(
+pub(crate) fn validate_consumers(
     old: &PluginManifestV2,
     next: &PluginManifestV2,
     active: &[PluginManifestV2],
@@ -267,7 +267,7 @@ pub(super) fn validate_consumers(
     Ok(())
 }
 
-pub(super) fn check_dependencies<'a>(
+pub(crate) fn check_dependencies<'a>(
     m: &'a PluginManifestV2,
     all: &'a [PluginManifestV2],
     visiting: &mut BTreeSet<&'a str>,

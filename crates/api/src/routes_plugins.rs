@@ -56,6 +56,10 @@ pub fn plugin_api_routes() -> Router<ApiState> {
             "/plugins/updates/preview",
             post(market::preview_plugin_updates),
         )
+        .route(
+            "/plugins/updates/preview-batch",
+            post(market::preview_plugin_updates_batch),
+        )
         .route("/plugins/updates/apply", post(market::apply_plugin_updates))
         .route(
             "/plugins/publishers",

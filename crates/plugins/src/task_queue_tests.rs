@@ -297,3 +297,66 @@ fn runtime_shutdown_with_in_flight_and_pending_jobs_never_wedges_worker() {
         assert_eq!(*order.lock().unwrap(), vec!["drop-2", "drop-3"]);
     });
 }
+
+#[tokio::test]
+async fn linked_group_tasks_transition_and_cancel_atomically() {
+    let q = PluginTaskQueue::new();
+    let started = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    let started_c = Arc::clone(&started);
+    let gate_c = Arc::clone(&gate);
+
+    let g1 = PreparedTask::new_group(
+        PluginTaskKind::Update,
+        "pgroup-1",
+        vec![
+            ("demo.provider".into(), "demo.provider@2.0.0".into()),
+            ("demo.consumer".into(), "demo.consumer@2.0.0".into()),
+        ],
+        move |ctx| async move {
+            ctx.report(50, "committing", Some("group step".into()));
+            started_c.notify_one();
+            gate_c.notified().await;
+            Ok(TaskCompletion {
+                summary_line: Some("group done".into()),
+                ..Default::default()
+            })
+        },
+    );
+    let g2 = PreparedTask::new_group(
+        PluginTaskKind::Update,
+        "pgroup-2",
+        vec![
+            ("demo.other_a".into(), "demo.other_a@2.0.0".into()),
+            ("demo.other_b".into(), "demo.other_b@2.0.0".into()),
+        ],
+        |_| async { Ok(TaskCompletion::default()) },
+    );
+
+    let snaps = q.enqueue_batch(vec![g1, g2]).unwrap();
+    assert_eq!(snaps.len(), 4);
+    assert_eq!(snaps[0].group_id.as_deref(), Some("pgroup-1"));
+    assert_eq!(snaps[1].group_id.as_deref(), Some("pgroup-1"));
+    assert_eq!(snaps[2].group_id.as_deref(), Some("pgroup-2"));
+    assert_eq!(snaps[3].group_id.as_deref(), Some("pgroup-2"));
+
+    started.notified().await;
+    // Both members of g1 received progress 50 simultaneously.
+    assert_eq!(q.get(&snaps[0].id).unwrap().progress, 50);
+    assert_eq!(q.get(&snaps[1].id).unwrap().progress, 50);
+
+    // Cancelling one pending sibling in g2 cancels BOTH siblings of g2.
+    let c = q.cancel(&snaps[2].id).unwrap();
+    assert_eq!(c.status, PluginTaskStatus::Cancelled);
+    assert_eq!(
+        q.get(&snaps[3].id).unwrap().status,
+        PluginTaskStatus::Cancelled
+    );
+
+    gate.notify_one();
+    let d0 = q.wait_for(&snaps[0].id, 3_000).await.unwrap();
+    let d1 = q.wait_for(&snaps[1].id, 3_000).await.unwrap();
+    assert_eq!(d0.status, PluginTaskStatus::Done);
+    assert_eq!(d1.status, PluginTaskStatus::Done);
+}
+

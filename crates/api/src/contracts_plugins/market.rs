@@ -747,3 +747,46 @@ impl From<agistack_plugins::fiber_bridge::PluginReleaseView> for PluginReleaseDt
         }
     }
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(
+    export,
+    export_to = "../../../packages/plugin-contracts/src/generated/"
+)]
+pub struct PluginUpdatePreviewErrorDto {
+    pub plugin_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_version: Option<String>,
+    pub error: String,
+}
+
+impl From<agistack_plugins::PluginUpdatePreviewError> for PluginUpdatePreviewErrorDto {
+    fn from(e: agistack_plugins::PluginUpdatePreviewError) -> Self {
+        Self {
+            plugin_id: e.plugin_id,
+            target_version: e.target_version,
+            error: e.error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(
+    export,
+    export_to = "../../../packages/plugin-contracts/src/generated/"
+)]
+pub struct PluginUpdatePreviewBatchDto {
+    #[ts(type = "Array<import('./PluginUpdateReviewDto').PluginUpdateReviewDto>")]
+    pub reviews: Vec<PluginUpdateReviewDto>,
+    pub errors: Vec<PluginUpdatePreviewErrorDto>,
+}
+
+impl From<agistack_plugins::PluginUpdatePreviewBatch> for PluginUpdatePreviewBatchDto {
+    fn from(b: agistack_plugins::PluginUpdatePreviewBatch) -> Self {
+        Self {
+            reviews: b.reviews,
+            errors: b.errors.into_iter().map(Into::into).collect(),
+        }
+    }
+}
