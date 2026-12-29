@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-agent-runtime"
-version = "0.3.14"
+version = "0.4.0"
 dependencies = [
  "agistack-adapters-mem",
  "agistack-agent-runtime-contracts",
@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-bot"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "agistack-bot-contracts",
  "agistack-bot-protocol",
@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-bot-acp"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "agistack-bot-bridge",
  "agistack-core",
@@ -247,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-bot-agent-bridge"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agistack-bot-bridge",
  "agistack-plugin-sdk",
@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-browser-plugin"
-version = "0.3.10"
+version = "0.4.0"
 dependencies = [
  "agistack-mcp",
  "agistack-mcp-contracts",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-cloud-edge"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "agistack-cloud-edge-contracts",
  "agistack-contracts",
@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-cloud-sandbox"
-version = "0.2.5"
+version = "0.3.0"
 dependencies = [
  "agistack-cloud-sandbox-contracts",
  "agistack-harness",
@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-cua-plugin"
-version = "0.3.9"
+version = "0.4.0"
 dependencies = [
  "agistack-adapters-cua",
  "agistack-agent-runtime-contracts",
@@ -479,7 +479,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-deliverables"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agistack-agent-runtime-contracts",
  "agistack-core",
@@ -549,7 +549,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-dev-workspace"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agistack-agent-runtime-contracts",
  "agistack-contracts",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-llm-router"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "agistack-bot-contracts",
  "agistack-bot-protocol",
@@ -831,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-lsp-plugin"
-version = "0.3.6"
+version = "0.4.0"
 dependencies = [
  "agistack-agent-runtime-contracts",
  "agistack-core",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-mcp-plugin"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "agistack-agent-runtime-contracts",
  "agistack-automation-control",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-memory-graph-plugin"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agistack-agent-runtime-contracts",
  "agistack-core",
@@ -933,7 +933,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-observability"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agistack-observability-contracts",
  "agistack-plugin-sdk",
@@ -1054,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-orchestration-plugin"
-version = "0.3.8"
+version = "0.4.0"
 dependencies = [
  "agistack-agent-runtime-contracts",
  "agistack-core",
@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-plan-todo"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "agistack-agent-runtime-contracts",
  "agistack-core",
@@ -1148,7 +1148,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-plugin-tools"
-version = "0.2.7"
+version = "0.3.0"
 dependencies = [
  "agistack-plugin-abi",
  "agistack-plugin-sdk",
@@ -1228,7 +1228,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-ptc-wasm-plugin"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "agistack-agent-runtime-contracts",
  "agistack-core",
@@ -1241,7 +1241,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-rightbar"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "agistack-plugin-sdk",
 ]
@@ -1368,7 +1368,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-skills-rules-plugin"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "agistack-agent-runtime-contracts",
  "agistack-core",
@@ -1535,7 +1535,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-subagent-team-plugin"
-version = "0.3.10"
+version = "0.4.0"
 dependencies = [
  "agistack-agent-runtime-contracts",
  "agistack-core",
@@ -1570,7 +1570,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-tools-workspace"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "agistack-bot-contracts",
  "agistack-bot-protocol",
@@ -1634,7 +1634,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-workflows-plugin"
-version = "0.3.8"
+version = "0.4.0"
 dependencies = [
  "agistack-agent-runtime-contracts",
  "agistack-core",
