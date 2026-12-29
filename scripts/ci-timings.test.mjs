@@ -244,3 +244,65 @@ test('isolates market time beyond CI and separates legacy builds from read-only 
   assert.deepEqual(legacy.marketTiming, { afterCiSeconds: 0, hostAndExporterSeconds: 300, indexSeconds: 60 });
   assert.equal(ciOnly.marketTiming, null);
 });
+
+test('contention counts active main runs once per push and measures PR queues at job creation', () => {
+  const push = id => ({ ...run(id), event: 'push', head_branch: 'main', created_at: time(0) });
+  const pr = id => ({ ...run(id), event: 'pull_request', created_at: time(0) });
+  const queued = (created, start, end) => ({ ...job(start, end), created_at: time(created) });
+  const result = report({ contention: true, since: time(0), until: time(12) }, path => {
+    if (path.includes('ci.yml')) {
+      assert.match(decodeURIComponent(path), /runs\?created=1970-01-01T00:00:00Z\.\.1970-01-01T00:12:00Z/);
+      return runs([push(1), { ...push(2), conclusion: 'failure' }, pr(3), pr(4), pr(4),
+        { ...push(5), head_branch: 'other' }, { ...push(6), event: 'workflow_dispatch' },
+        { ...pr(7), run_attempt: 2 }, { ...pr(8), conclusion: 'cancelled' },
+        { ...pr(9), status: 'in_progress', conclusion: null }]);
+    }
+    if (path.includes('/1/attempts/1/jobs')) return jobs(job(1, 4), job(2, 5), { conclusion: 'skipped' });
+    if (path.includes('/2/attempts/1/jobs')) return jobs(
+      { ...job(3, 4), runner_id: 2 }, { ...job(5, 7), runner_id: 3, conclusion: 'failure' },
+    );
+    if (path.includes('/3/attempts/1/jobs')) return jobs(queued(0, 1, 6), queued(2, 4, 6), queued(3, 6, 8));
+    if (path.includes('/4/attempts/1/jobs')) return jobs(queued(4, 4, 5), queued(5, 6, 8), job(7, 8));
+    assert.fail(path);
+  });
+  assert.deepEqual(result.runs, { main: 2, pr: 2 });
+  assert.deepEqual(result.excluded, { rerun: 1, cancelled: 1, in_progress: 1 });
+  assert.deepEqual(result.peakRunners, { main: 3, pr: 3, all: 4 });
+  assert.deepEqual(result.peakRuns, { main: 2, pr: 2 });
+  assert.deepEqual(result.mainStartDelaySeconds, { count: 2, p50: 120, p90: 180 });
+  assert.deepEqual(result.prQueueSecondsByActiveMainRuns, {
+    0: { count: 1, p50: 60, p90: 60 },
+    1: { count: 3, p50: 60, p90: 120 },
+    '2+': { count: 1, p50: 180, p90: 180 },
+  });
+});
+
+test('contention requires a bounded window, excludes retries and handles empty samples', () => {
+  const noApi = () => assert.fail('Unexpected API call');
+  assert.throws(() => report({ contention: true }, noApi), /--since and --until/);
+  const options = { contention: true, since: time(0), until: time(1) };
+  for (const flag of ['limit', 'cancelled', 'first-attempt']) {
+    assert.throws(() => report({ ...options, [flag]: 1 }, noApi), /--contention/);
+  }
+  const empty = report(options, () => runs([]));
+  assert.deepEqual(empty.mainStartDelaySeconds, { count: 0 });
+  assert.deepEqual(empty.prQueueSecondsByActiveMainRuns[0], { count: 0 });
+  assert.equal(empty.peakRunners.all, 0);
+});
+
+test('failed matrix placeholders and unavailable main delays do not inflate contention', () => {
+  const options = { contention: true, since: time(0), until: time(12) };
+  const push = id => ({ ...run(id, String(id), 'failure'), event: 'push', head_branch: 'main' });
+  const result = report(options, path => {
+    if (path.includes('ci.yml')) return runs([push(1), { ...push(2), created_at: time(4) }, push(3)]);
+    if (path.includes('/3/attempts/1/jobs')) return jobs();
+    return jobs(
+      { ...job(2, 3), conclusion: 'failure', runner_id: 1 },
+      { ...job(1, 6), conclusion: 'cancelled', runner_id: null, steps: [] },
+      { conclusion: 'cancelled', started_at: null, runner_id: null, steps: [] },
+    );
+  });
+  assert.equal(result.peakRunners.main, 2);
+  assert.equal(result.excluded.no_jobs, 1);
+  assert.deepEqual(result.mainStartDelaySeconds, { count: 0 });
+});

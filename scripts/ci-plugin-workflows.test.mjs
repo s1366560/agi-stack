@@ -34,6 +34,26 @@ test('the always-running CI planner starts native compilation beside the shared 
   assert.doesNotMatch(market, /changed_only:/);
 });
 
+test('only full automatic CI limits native compilation to four of the six platforms at once', () => {
+  const programs = workflow('plugin-programs');
+  assert.match(programs, /max_parallel:\s+type: number\s+default: 6/);
+  const compile = job(programs, 'compile');
+  assert.match(compile, /strategy:\s+max-parallel: \$\{\{ inputs\.max_parallel \}\}/);
+  assert.deepEqual([...compile.matchAll(/platform: ([\w-]+) \}/g)].map(m => m[1]), [
+    'macos-x86_64', 'windows-aarch64', 'windows-x86_64', 'macos-aarch64', 'linux-x86_64', 'linux-aarch64',
+  ]);
+  const ci = workflow('ci');
+  assert.match(ci, /push:\s+branches: \[main\]/);
+  assert.ok(job(ci, 'plugin-programs').includes(
+    "max_parallel: ${{ needs.plan.outputs.mode == 'full' && (github.event_name == 'push' || github.event_name == 'pull_request') && 4 || 6 }}",
+  ));
+  for (const name of ['plugin-build', 'plugin-market-index', 'plugin-release']) {
+    const caller = job(workflow(name), name === 'plugin-build' ? 'plugin-programs' : 'programs');
+    assert.match(caller, /uses: .*plugin-programs\.yml/);
+    assert.doesNotMatch(caller, /max_parallel/);
+  }
+});
+
 test('portable builds need only the plan and host while native packs require successful compilation', () => {
   for (const name of ['ci', 'plugin-build']) {
     const wf = workflow(name);
