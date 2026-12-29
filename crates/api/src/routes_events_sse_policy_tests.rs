@@ -621,4 +621,3 @@ async fn sse_gates_host_plugin_task_to_superadmin_and_excludes_ui_stream() {
     drop(ui_body);
     let _ = std::fs::remove_dir_all(&dir);
 }
-

@@ -223,9 +223,7 @@ impl PluginManifestV2 {
                 || !tool.input_schema.is_object()
                 || !tool_names.insert(tool.name.as_str())
             {
-                return Err(
-                    "process tools require distinct names and object input schemas".into(),
-                );
+                return Err("process tools require distinct names and object input schemas".into());
             }
             let topic = format!("tools.invoke.{}", tool.name);
             if !grants.iter().any(|g| g == "event:intercept:tools.catalog")

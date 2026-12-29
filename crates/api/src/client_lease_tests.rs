@@ -497,8 +497,12 @@ async fn admin_reclaim_unblocks_parallel_upgrade_and_enforces_superadmin_rbac() 
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
 
     // Non-superadmin cannot inspect blocking UI leases -> 403.
-    let blocking_denied =
-        fetch(&app, &format!("{BASE}/blocking?plugin_id={PANEL}"), &member_jwt).await;
+    let blocking_denied = fetch(
+        &app,
+        &format!("{BASE}/blocking?plugin_id={PANEL}"),
+        &member_jwt,
+    )
+    .await;
     assert_eq!(blocking_denied.status(), StatusCode::FORBIDDEN);
 
     // Superadmin inspects redacted blocking UI leases -> 200 with zero owner/session PII.
@@ -574,7 +578,11 @@ async fn renew_batch_renews_valid_and_reports_missing_leases_with_cookies() {
         .iter()
         .map(|v| v.to_str().unwrap().to_string())
         .collect();
-    assert_eq!(set_cookies.len(), 1, "expected 1 session cookie: {set_cookies:?}");
+    assert_eq!(
+        set_cookies.len(),
+        1,
+        "expected 1 session cookie: {set_cookies:?}"
+    );
     assert!(
         set_cookies[0].starts_with("agistack_lease_session="),
         "got: {}",

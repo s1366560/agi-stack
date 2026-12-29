@@ -56,7 +56,11 @@ impl ScopedHostApi {
             return Err(denied());
         }
         let bound = self.journal(permission)?.for_principal(principal)?;
-        Ok((bound, principal.tenant_id.clone(), principal.user_id.clone()))
+        Ok((
+            bound,
+            principal.tenant_id.clone(),
+            principal.user_id.clone(),
+        ))
     }
 }
 

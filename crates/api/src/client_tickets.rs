@@ -561,4 +561,3 @@ impl AssetAccess {
             .is_none_or(|rows| rows.get(id).is_some_and(|allowed| allowed == revision))
     }
 }
-

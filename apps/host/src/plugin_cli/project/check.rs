@@ -171,10 +171,9 @@ fn permissions(m: &PluginManifestV2, strict: bool) -> Result<(), String> {
     // The program executor calls a fresh, single-invocation topic supplied by
     // the tool pipeline. It never needs a wildcard over tools.invoke.
     if needed.contains("event:handle:tools.invoke.run_code")
-        && m.permissions
-            .required
-            .iter()
-            .any(|g| g == "event:request:host.service.ptc-wasm" || g == "event:request:host.ptc.eval")
+        && m.permissions.required.iter().any(|g| {
+            g == "event:request:host.service.ptc-wasm" || g == "event:request:host.ptc.eval"
+        })
     {
         needed.insert("event:request:ptc.callback.*".into());
     }

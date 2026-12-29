@@ -414,7 +414,8 @@ impl MemoryGraphAuthority {
                 let principal_recheck = principal.clone();
                 let write_perm = format!("{plugin}:write");
                 let authorized = move || {
-                    if mounted_on_start && kernel_recheck.active_manifest(&plugin_recheck).is_none() {
+                    if mounted_on_start && kernel_recheck.active_manifest(&plugin_recheck).is_none()
+                    {
                         return false;
                     }
                     if perm_recheck
@@ -493,7 +494,9 @@ impl MemoryGraphAuthority {
                 };
                 let existing = match lookup_repo.find_by_id(trimmed).await {
                     Ok(Some(m)) => m,
-                    Ok(None) => return Ok(err_response(404, format!("memory '{trimmed}' not found"))),
+                    Ok(None) => {
+                        return Ok(err_response(404, format!("memory '{trimmed}' not found")))
+                    }
                     Err(e) => return Ok(err_response(500, e.to_string())),
                 };
                 if !is_project_authorized(&principal, &existing.project_id) {
@@ -637,7 +640,12 @@ mod tests {
                 DeclaredPermission {
                     id: "agistack.memory-graph:read".into(),
                     description: String::new(),
-                    default_roles: vec!["owner".into(), "admin".into(), "member".into(), "viewer".into()],
+                    default_roles: vec![
+                        "owner".into(),
+                        "admin".into(),
+                        "member".into(),
+                        "viewer".into(),
+                    ],
                 },
                 DeclaredPermission {
                     id: "agistack.memory-graph:write".into(),
@@ -729,7 +737,10 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(matches!(tool_list_err, RuntimeError::PermissionDenied { .. }));
+        assert!(matches!(
+            tool_list_err,
+            RuntimeError::PermissionDenied { .. }
+        ));
 
         let upsert = kernel
             .events()
@@ -771,7 +782,9 @@ mod tests {
                 .await
         });
         started.notified().await;
-        kernel.permissions().set_plugin_grants("agistack.memory-graph", []);
+        kernel
+            .permissions()
+            .set_plugin_grants("agistack.memory-graph", []);
         release.notify_one();
         let outcome = save_task.await.unwrap().unwrap();
         assert_eq!(outcome["status"], json!(200));

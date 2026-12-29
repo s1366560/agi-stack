@@ -772,4 +772,3 @@ async fn process_v2_worker_handles_kind_1_2_3_and_storage_journal_host_calls() {
         assert!(worker.await.unwrap().is_err());
     }
 }
-

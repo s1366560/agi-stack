@@ -391,10 +391,22 @@ async fn observer_receives_all_state_transitions_without_holding_lock() {
     assert_eq!(done.status, PluginTaskStatus::Done);
 
     let events = seen.lock().unwrap().clone();
-    assert!(events.contains(&(PluginTaskStatus::Pending, 0)), "{events:?}");
-    assert!(events.contains(&(PluginTaskStatus::Running, 0)), "{events:?}");
-    assert!(events.contains(&(PluginTaskStatus::Running, 42)), "{events:?}");
-    assert!(events.contains(&(PluginTaskStatus::Done, 100)), "{events:?}");
+    assert!(
+        events.contains(&(PluginTaskStatus::Pending, 0)),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&(PluginTaskStatus::Running, 0)),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&(PluginTaskStatus::Running, 42)),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&(PluginTaskStatus::Done, 100)),
+        "{events:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -473,6 +485,3 @@ async fn batch_conflicts_reject_every_task_before_the_worker_can_start() {
         PluginTaskStatus::Done
     );
 }
-
-
-

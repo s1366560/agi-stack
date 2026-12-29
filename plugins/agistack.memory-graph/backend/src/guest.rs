@@ -53,7 +53,11 @@ fn unwrap_port_http(reply: Value, fallback_error: &str) -> PluginHttpResponse {
     error_response(status, detail)
 }
 
-fn map_port_err_http(err: PluginError, fallback_status: u16, fallback_msg: &str) -> PluginHttpResponse {
+fn map_port_err_http(
+    err: PluginError,
+    fallback_status: u16,
+    fallback_msg: &str,
+) -> PluginHttpResponse {
     if err.code == "permission_denied" {
         return error_response(403, err.message);
     }
@@ -92,9 +96,7 @@ struct PreparedMemory {
 fn prepare_memory(input: Value) -> Option<PreparedMemory> {
     let value = crate::policy::dispatch("memory.prepare", input)?;
     let body: CreateMemoryRequest = serde_json::from_value(value.clone()).ok()?;
-    if body.title.trim().is_empty()
-        || body.content.trim().is_empty()
-        || !body.project_id.is_empty()
+    if body.title.trim().is_empty() || body.content.trim().is_empty() || !body.project_id.is_empty()
     {
         return None;
     }
@@ -143,7 +145,12 @@ fn parse_optional_string(
 }
 
 fn validate_memory_search_args(args: &Value) -> Result<(String, usize), PluginError> {
-    let reject = |msg: String| PluginError::new("tool_rejected", format!("invalid memory_search args: {msg}"));
+    let reject = |msg: String| {
+        PluginError::new(
+            "tool_rejected",
+            format!("invalid memory_search args: {msg}"),
+        )
+    };
     let obj = args
         .as_object()
         .ok_or_else(|| reject("expected JSON object".into()))?;
@@ -162,7 +169,8 @@ fn validate_memory_search_args(args: &Value) -> Result<(String, usize), PluginEr
 }
 
 fn validate_graph_query_args(args: &Value) -> Result<(String, usize, usize), PluginError> {
-    let reject = |msg: String| PluginError::new("tool_rejected", format!("invalid graph_query args: {msg}"));
+    let reject =
+        |msg: String| PluginError::new("tool_rejected", format!("invalid graph_query args: {msg}"));
     let obj = args
         .as_object()
         .ok_or_else(|| reject("expected JSON object".into()))?;
@@ -191,7 +199,9 @@ struct GraphUpsertValidated {
 }
 
 fn validate_graph_upsert_args(args: &Value) -> Result<GraphUpsertValidated, PluginError> {
-    let reject = |msg: String| PluginError::new("tool_rejected", format!("invalid graph_upsert args: {msg}"));
+    let reject = |msg: String| {
+        PluginError::new("tool_rejected", format!("invalid graph_upsert args: {msg}"))
+    };
     let obj = args
         .as_object()
         .ok_or_else(|| reject("expected JSON object".into()))?;
@@ -356,13 +366,11 @@ impl AgiStackPlugin for MemoryGraphGuest {
         let path = req.relative_path.trim_end_matches('/');
         match (req.method.as_str(), path) {
             ("GET", "/memories") => {
-                let raw_limit = req
-                    .query
-                    .get("limit")
-                    .and_then(|s| s.parse::<usize>().ok());
-                let Some(limit) = crate::policy::dispatch("memory.list", json!({ "limit": raw_limit }))
-                    .and_then(|v| v["limit"].as_u64())
-                    .filter(|n| (1..=500).contains(n))
+                let raw_limit = req.query.get("limit").and_then(|s| s.parse::<usize>().ok());
+                let Some(limit) =
+                    crate::policy::dispatch("memory.list", json!({ "limit": raw_limit }))
+                        .and_then(|v| v["limit"].as_u64())
+                        .filter(|n| (1..=500).contains(n))
                 else {
                     return Ok(error_response(503, "memory policy unavailable"));
                 };
@@ -401,8 +409,8 @@ impl AgiStackPlugin for MemoryGraphGuest {
                 })) else {
                     return Ok(error_response(503, "memory write unavailable"));
                 };
-                let req_project = (!body.project_id.trim().is_empty())
-                    .then_some(body.project_id.as_str());
+                let req_project =
+                    (!body.project_id.trim().is_empty()).then_some(body.project_id.as_str());
                 match host
                     .events_request_to(
                         "host",

@@ -532,4 +532,3 @@ fn shared_module_lru_caches_on_shared_engine_and_evicts_oldest() {
     newest[..8].copy_from_slice(&((SHARED_MODULE_LRU_CAP + 3) as u64).to_le_bytes());
     assert!(lru.get(&(newest, checked)).is_some());
 }
-

@@ -760,5 +760,3 @@ async fn renew_ui_leases_batch_uses_single_transaction_and_blocking_summary_coun
     assert_eq!(blocking[0].renderer_leases, 1);
     assert!(blocking[0].oldest_idle_ms.is_some());
 }
-
-

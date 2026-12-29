@@ -510,8 +510,16 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     let embedder = Some(build_local_embedder(llm_allow_loopback));
     let id_port: Arc<dyn agistack_runtime::ScopedIdentityPort> = current_identity;
     let ptc_port_ref: Arc<dyn agistack_core::agent::ptc::PtcRuntimePort> = ptc_runtime.clone();
-    session_document::register(&plugin_manager, storage.plugin_documents.clone(), Some(Arc::clone(&id_port)))?;
-    ptc_port::register(plugin_manager.kernel(), ptc_port_ref, Some(Arc::clone(&id_port)))?;
+    session_document::register(
+        &plugin_manager,
+        storage.plugin_documents.clone(),
+        Some(Arc::clone(&id_port)),
+    )?;
+    ptc_port::register(
+        plugin_manager.kernel(),
+        ptc_port_ref,
+        Some(Arc::clone(&id_port)),
+    )?;
     memory_graph_port::register(
         plugin_manager.kernel(),
         Arc::clone(&storage.memory_resolver),
@@ -772,19 +780,7 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     desktop_control::shutdown_desktop_companion(desktop_port.as_ref()).await;
-    if desktop_watchdog
-        .as_ref()
-        .is_some_and(desktop_watchdog::ParentDeathWatchdog::is_triggered)
-    {
-        if tokio::time::timeout(std::time::Duration::from_secs(1), kernel.dispose())
-            .await
-            .is_err()
-        {
-            tracing::warn!("desktop shutdown kernel disposal cap (1s) reached; exiting");
-        }
-    } else {
-        kernel.dispose().await;
-    }
+    desktop_watchdog::dispose_kernel_bounded(&kernel, desktop_watchdog.as_ref()).await;
     Ok(())
 }
 

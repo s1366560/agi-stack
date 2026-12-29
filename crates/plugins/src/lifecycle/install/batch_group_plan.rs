@@ -319,7 +319,12 @@ mod tests {
         let consumer = BatchNode {
             id: "demo.consumer".into(),
             order: 0,
-            current: manifest("demo.consumer", "1.0.0", &[], &[("capability:alpha", Some("^1.0"))]),
+            current: manifest(
+                "demo.consumer",
+                "1.0.0",
+                &[],
+                &[("capability:alpha", Some("^1.0"))],
+            ),
             candidate: Some(manifest(
                 "demo.consumer",
                 "1.1.0",
@@ -331,7 +336,12 @@ mod tests {
             id: "demo.provider".into(),
             order: 1,
             current: manifest("demo.provider", "1.0.0", &["capability:alpha"], &[]),
-            candidate: Some(manifest("demo.provider", "1.2.0", &["capability:alpha"], &[])),
+            candidate: Some(manifest(
+                "demo.provider",
+                "1.2.0",
+                &["capability:alpha"],
+                &[],
+            )),
         };
         let plan = plan_update_batch(&[consumer, provider]);
         assert_eq!(
@@ -348,7 +358,12 @@ mod tests {
         let consumer = BatchNode {
             id: "demo.consumer".into(),
             order: 0,
-            current: manifest("demo.consumer", "1.0.0", &[], &[("capability:alpha", Some("^1.0"))]),
+            current: manifest(
+                "demo.consumer",
+                "1.0.0",
+                &[],
+                &[("capability:alpha", Some("^1.0"))],
+            ),
             candidate: Some(manifest(
                 "demo.consumer",
                 "2.0.0",
@@ -360,7 +375,12 @@ mod tests {
             id: "demo.provider".into(),
             order: 1,
             current: manifest("demo.provider", "1.0.0", &["capability:alpha"], &[]),
-            candidate: Some(manifest("demo.provider", "2.0.0", &["capability:alpha"], &[])),
+            candidate: Some(manifest(
+                "demo.provider",
+                "2.0.0",
+                &["capability:alpha"],
+                &[],
+            )),
         };
         let plan = plan_update_batch(&[consumer, provider]);
         assert_eq!(

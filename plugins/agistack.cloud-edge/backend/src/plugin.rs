@@ -65,11 +65,7 @@ impl PluginFactory for CloudEdgeFactory {
         m
     }
 
-    fn legacy_guest_contract(
-        &self,
-        profile: &str,
-        base_version: &str,
-    ) -> Option<PluginManifestV2> {
+    fn legacy_guest_contract(&self, profile: &str, base_version: &str) -> Option<PluginManifestV2> {
         legacy_service_manifest(profile, base_version)
     }
 

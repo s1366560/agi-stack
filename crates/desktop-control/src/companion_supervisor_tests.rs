@@ -766,8 +766,7 @@ async fn pre_welcome_handoff_keeps_v1_alive_when_v2_handshake_fails() {
         "V1 companion must remain live when V2 fails Hello"
     );
     let emitted_false = h.aux_bridge.recorded_calls().iter().any(|c| {
-        c.method == "companion.lifecycle"
-            && c.params.get("companion_alive") == Some(&json!(false))
+        c.method == "companion.lifecycle" && c.params.get("companion_alive") == Some(&json!(false))
     });
     assert!(
         !emitted_false,
@@ -776,4 +775,3 @@ async fn pre_welcome_handoff_keeps_v1_alive_when_v2_handshake_fails() {
 
     h.supervisor.shutdown().await;
 }
-

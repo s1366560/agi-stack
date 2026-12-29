@@ -188,7 +188,10 @@ async fn check_principal_permission_reflects_live_rbac() {
     );
     let code = WasmModuleHost::compile(&bytes, m).unwrap();
     let kernel = HostKernel::new("cloud");
-    kernel.mount_plugin(Arc::new(code), None, None).await.unwrap();
+    kernel
+        .mount_plugin(Arc::new(code), None, None)
+        .await
+        .unwrap();
 
     let admin = test_user("t1", "u-admin", "admin");
     let viewer = test_user("t1", "u-viewer", "viewer");
@@ -220,7 +223,10 @@ async fn standalone_wasm_preserves_session_tool_and_denies_session_tool_journal(
     );
     let kernel = HostKernel::new("cloud");
     let code = WasmModuleHost::compile(&forward_bytes, m.clone()).unwrap();
-    kernel.mount_plugin(Arc::new(code), None, None).await.unwrap();
+    kernel
+        .mount_plugin(Arc::new(code), None, None)
+        .await
+        .unwrap();
     kernel
         .events()
         .handle(
@@ -265,7 +271,10 @@ async fn standalone_wasm_preserves_session_tool_and_denies_session_tool_journal(
         "call $call_host",
     );
     let code2 = WasmModuleHost::compile(&append_bytes, m.clone()).unwrap();
-    kernel2.mount_plugin(Arc::new(code2), None, None).await.unwrap();
+    kernel2
+        .mount_plugin(Arc::new(code2), None, None)
+        .await
+        .unwrap();
 
     let human_ok = kernel2
         .events()
@@ -302,7 +311,10 @@ async fn standalone_wasm_preserves_session_tool_and_denies_session_tool_journal(
         "call $call_host",
     );
     let code3 = WasmModuleHost::compile(&forged_bytes, m).unwrap();
-    kernel3.mount_plugin(Arc::new(code3), None, None).await.unwrap();
+    kernel3
+        .mount_plugin(Arc::new(code3), None, None)
+        .await
+        .unwrap();
     assert!(kernel3
         .events()
         .request(EventEnvelope::new("test.run", "host", &admin, json!({})))
@@ -327,7 +339,10 @@ async fn tool_rejected_only_allowed_when_zero_host_calls_made() {
     );
     let kernel = HostKernel::new("cloud");
     let code = WasmModuleHost::compile(&zero_call_bytes, m.clone()).unwrap();
-    kernel.mount_plugin(Arc::new(code), None, None).await.unwrap();
+    kernel
+        .mount_plugin(Arc::new(code), None, None)
+        .await
+        .unwrap();
 
     let caller = test_user("t1", "u1", "member");
     let disc = kernel.events().request_snapshot(&caller);
@@ -354,7 +369,10 @@ async fn tool_rejected_only_allowed_when_zero_host_calls_made() {
     );
     let kernel2 = HostKernel::new("cloud");
     let code2 = WasmModuleHost::compile(&one_call_bytes, m).unwrap();
-    kernel2.mount_plugin(Arc::new(code2), None, None).await.unwrap();
+    kernel2
+        .mount_plugin(Arc::new(code2), None, None)
+        .await
+        .unwrap();
     let disc2 = kernel2.events().request_snapshot(&caller);
     let err2 = disc2
         .request_to(
@@ -389,7 +407,10 @@ async fn wall_budget_pauses_during_async_host_rpc_but_still_traps_cpu_loops() {
     );
     let kernel = HostKernel::new("cloud");
     let code = WasmModuleHost::compile_with_limits(&rpc_bytes, m.clone(), limits).unwrap();
-    kernel.mount_plugin(Arc::new(code), None, None).await.unwrap();
+    kernel
+        .mount_plugin(Arc::new(code), None, None)
+        .await
+        .unwrap();
     kernel
         .events()
         .handle(
@@ -423,7 +444,10 @@ async fn wall_budget_pauses_during_async_host_rpc_but_still_traps_cpu_loops() {
     );
     let kernel2 = HostKernel::new("cloud");
     let code2 = WasmModuleHost::compile_with_limits(&loop_bytes, m, limits).unwrap();
-    kernel2.mount_plugin(Arc::new(code2), None, None).await.unwrap();
+    kernel2
+        .mount_plugin(Arc::new(code2), None, None)
+        .await
+        .unwrap();
     let start = std::time::Instant::now();
     let err = kernel2
         .events()

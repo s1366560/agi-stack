@@ -398,7 +398,9 @@ pub async fn stream_events(
                 if !pats.iter().any(|p| topic_matches(p, &env.topic)) {
                     return;
                 }
-                if !is_superadmin && (env.topic.starts_with("wire.") || env.topic == "host.plugin.task") {
+                if !is_superadmin
+                    && (env.topic.starts_with("wire.") || env.topic == "host.plugin.task")
+                {
                     return;
                 }
                 if let Err(mpsc::error::TrySendError::Full(_)) = tx_inner.try_send(env) {

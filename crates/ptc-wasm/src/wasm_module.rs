@@ -1,11 +1,11 @@
 //! Compiled wasm32 guest adapter. The host supplies a trusted manifest and
 //! caller. Guest bytes can neither select a grant set nor invent a caller.
+#[cfg(test)]
+mod abi_v1_tests;
 mod host_ops;
 mod instance;
 mod portable;
 mod session;
-#[cfg(test)]
-mod abi_v1_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 mod worker;
@@ -59,9 +59,9 @@ pub(super) fn map_guest_event_error(
 ) -> RuntimeError {
     if let Some(g) = err.downcast_ref::<GuestCallError>() {
         return match g.code.as_str() {
-            "conflict" => {
-                RuntimeError::Other("conflict: operation identifier reused with different arguments".into())
-            }
+            "conflict" => RuntimeError::Other(
+                "conflict: operation identifier reused with different arguments".into(),
+            ),
             "permission_denied" => RuntimeError::PermissionDenied {
                 plugin: host.plugin_id().to_owned(),
                 capability: env.topic.clone(),
@@ -542,7 +542,8 @@ impl ZeroPrivilegePlugin for WasmModuleHost {
                         if instance.code.artifact.is_some() {
                             return instance.session_route(req.principal, &request).await;
                         }
-                        let journal_caller = instance.host.journal_caller_from_route(&req.principal);
+                        let journal_caller =
+                            instance.host.journal_caller_from_route(&req.principal);
                         match instance
                             .invoke::<_, abi::PluginHttpResponse>(
                                 req.principal,

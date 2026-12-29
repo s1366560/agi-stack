@@ -467,7 +467,8 @@ impl PluginTaskQueue {
                             }
                         }
                         (
-                            requested_snap.ok_or_else(|| format!("unknown plugin task '{task_id}'")),
+                            requested_snap
+                                .ok_or_else(|| format!("unknown plugin task '{task_id}'")),
                             cancelled_snaps,
                         )
                     }
@@ -492,7 +493,10 @@ impl PluginTaskQueue {
                                 updated_snaps.push(entry.snapshot.clone());
                             }
                         }
-                        (Ok(guard.active_tasks[task_id].snapshot.clone()), updated_snaps)
+                        (
+                            Ok(guard.active_tasks[task_id].snapshot.clone()),
+                            updated_snaps,
+                        )
                     }
                     _ => (Ok(guard.active_tasks[task_id].snapshot.clone()), Vec::new()),
                 }
@@ -718,4 +722,3 @@ async fn run_worker_loop(mut worker_guard: WorkerRunningGuard) {
 #[cfg(test)]
 #[path = "task_queue_tests.rs"]
 mod tests;
-

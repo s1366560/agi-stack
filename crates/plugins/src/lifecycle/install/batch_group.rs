@@ -55,7 +55,10 @@ impl PluginManager {
         self: &Arc<Self>,
         members: Vec<GroupUpdateSpec>,
     ) -> Result<PreparedTask, String> {
-        let group_id = format!("pgroup-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let group_id = format!(
+            "pgroup-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
         let task_members: Vec<(String, String)> = members
             .iter()
             .map(|m| {
@@ -171,7 +174,11 @@ impl PluginManager {
             });
         }
 
-        ctx.report(45, "preparing", Some("Validating atomic group under lock".into()));
+        ctx.report(
+            45,
+            "preparing",
+            Some("Validating atomic group under lock".into()),
+        );
         let serial = self.lock_install_profile(true).await?;
         ctx.check_cancelled()?;
         if self.external_plugins_disabled() {
@@ -221,7 +228,10 @@ impl PluginManager {
                     "plugin '{}' v{} is incompatible: {}",
                     item.manifest.id,
                     item.manifest.version,
-                    compat.reason.as_deref().unwrap_or("engine constraint mismatch")
+                    compat
+                        .reason
+                        .as_deref()
+                        .unwrap_or("engine constraint mismatch")
                 ));
             }
             let intent = self
@@ -266,7 +276,8 @@ impl PluginManager {
             };
             self.store_artifact(&item.staging_dir, &item.sha256)?;
             let package = self.open_artifact_cached(id, &record)?;
-            if item.manifest != package.manifest || package.package_binding != item.package_binding {
+            if item.manifest != package.manifest || package.package_binding != item.package_binding
+            {
                 return Err("package or publisher changed during staging".into());
             }
             let same = current.as_ref().is_some_and(|r| r.sha256 == item.sha256);
@@ -279,18 +290,18 @@ impl PluginManager {
                 self.collect_unselected(id, Some(&item.sha256));
                 return Err(GROUP_BUSY.into());
             }
-            let session_busy =
-                if let Some(r) = evicted.filter(|_| agistack_runtime::session_module(&item.manifest))
-                {
-                    self.kernel
-                        .session_artifacts()
-                        .map_err(|e| e.to_string())?
-                        .in_use(id, &r.sha256)
-                        .await
-                        .map_err(|e| e.to_string())?
-                } else {
-                    false
-                };
+            let session_busy = if let Some(r) =
+                evicted.filter(|_| agistack_runtime::session_module(&item.manifest))
+            {
+                self.kernel
+                    .session_artifacts()
+                    .map_err(|e| e.to_string())?
+                    .in_use(id, &r.sha256)
+                    .await
+                    .map_err(|e| e.to_string())?
+            } else {
+                false
+            };
             let pinned = match evicted {
                 Some(old) => self
                     .kernel
@@ -306,7 +317,8 @@ impl PluginManager {
             }
             if prior.is_some() {
                 if let Some(old) = self.disk_package_for(id) {
-                    let mode = classify_replacement(&old.manifest, &item.manifest, &approved, false)?;
+                    let mode =
+                        classify_replacement(&old.manifest, &item.manifest, &approved, false)?;
                     if matches!(mode, ReplacementMode::StreamToStandalone)
                         && self.kernel.has_retired_executions(id)
                     {
@@ -388,7 +400,11 @@ impl PluginManager {
             }
         }
 
-        ctx.report(70, "committing", Some("Committing atomic dependency group".into()));
+        ctx.report(
+            70,
+            "committing",
+            Some("Committing atomic dependency group".into()),
+        );
         let change = self.stage_lifecycle(prepared.iter().map(|m| m.id.as_str()))?;
         for member in &prepared {
             if member.retain && member.was_active && member.intent.enabled {

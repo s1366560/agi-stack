@@ -533,7 +533,10 @@ impl From<PluginInstallRequestDto> for PluginInstallRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../packages/plugin-contracts/src/generated/")]
+#[ts(
+    export,
+    export_to = "../../../packages/plugin-contracts/src/generated/"
+)]
 pub struct PluginTaskDto {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

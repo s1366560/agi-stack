@@ -320,4 +320,3 @@ impl PluginManager {
         Ok(report)
     }
 }
-

@@ -252,6 +252,10 @@ mod tests {
         // Removing settings_view fails forward upgrade.
         let mut dropped_settings = after.clone();
         dropped_settings.settings_view = None;
-        assert!(!compatible_ui_upgrade(&before, &dropped_settings, &["ui:view"]));
+        assert!(!compatible_ui_upgrade(
+            &before,
+            &dropped_settings,
+            &["ui:view"]
+        ));
     }
 }

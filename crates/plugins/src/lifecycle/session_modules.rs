@@ -60,12 +60,24 @@ impl PluginManager {
             && old.routes == next.routes
             && old.events == next.events;
         let forward_additive = super::ui_contract::compatible_ui_upgrade(&old.ui, &next.ui, &[])
-            && super::install::parallel::parallel_checks::additive_routes(&old.routes, &next.routes)
-            && super::install::parallel::parallel_checks::additive_events(&old.events, &next.events);
+            && super::install::parallel::parallel_checks::additive_routes(
+                &old.routes,
+                &next.routes,
+            )
+            && super::install::parallel::parallel_checks::additive_events(
+                &old.events,
+                &next.events,
+            );
         let shrinking_rollback = !same_surface
             && super::ui_contract::compatible_ui_upgrade(&next.ui, &old.ui, &["ui:view"])
-            && super::install::parallel::parallel_checks::additive_routes(&next.routes, &old.routes)
-            && super::install::parallel::parallel_checks::additive_events(&next.events, &old.events);
+            && super::install::parallel::parallel_checks::additive_routes(
+                &next.routes,
+                &old.routes,
+            )
+            && super::install::parallel::parallel_checks::additive_events(
+                &next.events,
+                &old.events,
+            );
         let same_grants = old.permissions.same_backend_permissions(&next.permissions);
         if !(retained || (session_module(old) && session_module(next)))
             || (!same_grants && !isolated)

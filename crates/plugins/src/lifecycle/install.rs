@@ -358,13 +358,8 @@ impl PluginManager {
             Some("Evaluating SemVer & platform compatibility".into()),
         );
         let sha256 = compute_dir_sha256(staging_dir)?;
-        let mut pre_staged_guard = self.prestage_parallel_artifact(
-            staging_dir,
-            &manifest,
-            &trust,
-            source_label,
-            &sha256,
-        )?;
+        let mut pre_staged_guard =
+            self.prestage_parallel_artifact(staging_dir, &manifest, &trust, source_label, &sha256)?;
         // Parallel releases use their signed execution lease and drain in place.
         // A serial install must first park its users outside the profile lock.
         let guard = if manifest.runtime.parallel {

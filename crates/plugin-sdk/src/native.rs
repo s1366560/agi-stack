@@ -175,10 +175,12 @@ impl GuestHostApi {
             .is_ok())
     }
 
-    fn require_journal_caller(&self) -> Result<&agistack_runtime::journal::JournalCaller, PluginError> {
-        self.journal_caller.as_ref().ok_or_else(|| {
-            PluginError::new("permission_denied", "journal authority unavailable")
-        })
+    fn require_journal_caller(
+        &self,
+    ) -> Result<&agistack_runtime::journal::JournalCaller, PluginError> {
+        self.journal_caller
+            .as_ref()
+            .ok_or_else(|| PluginError::new("permission_denied", "journal authority unavailable"))
     }
 
     pub async fn journal_load(

@@ -42,8 +42,7 @@ impl NativeSurfaceSupervisor {
         cancel_if_seq_changed: Option<u64>,
     ) -> Result<PreparedCompanion, String> {
         let listener = self.ensure_listener()?;
-        let nonce =
-            generate_nonce_hex().map_err(|e| format!("nonce generation failed: {e}"))?;
+        let nonce = generate_nonce_hex().map_err(|e| format!("nonce generation failed: {e}"))?;
         let bootstrap = BootstrapConfig {
             protocol_version: PROTOCOL_VERSION,
             endpoint: listener.endpoint().to_owned(),

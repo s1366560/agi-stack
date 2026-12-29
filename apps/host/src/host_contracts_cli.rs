@@ -580,9 +580,9 @@ mod tests {
                 );
             }
             let has_legacy = |svc: &str, ver: &str| {
-                exported.service_contracts[svc]
-                    .iter()
-                    .any(|s| s.contract_version == ver && s.legacy_versions.iter().any(|v| v == ver))
+                exported.service_contracts[svc].iter().any(|s| {
+                    s.contract_version == ver && s.legacy_versions.iter().any(|v| v == ver)
+                })
             };
             assert!(has_legacy("cloud-edge", "0.2.0"));
             assert!(has_legacy("cloud-edge", "0.2.1"));

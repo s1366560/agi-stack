@@ -396,10 +396,17 @@ mod tests {
         let kernel = HostKernel::new("test");
         let committed = Arc::new(AtomicUsize::new(0));
         let published = Arc::new(AtomicBool::new(false));
-        let manifest = PluginManifestV2::new("demo.hook", "Hook", "1.0.0", PluginRuntimeKind::NativeModule);
+        let manifest = PluginManifestV2::new(
+            "demo.hook",
+            "Hook",
+            "1.0.0",
+            PluginRuntimeKind::NativeModule,
+        );
 
         // Rollback case: on_committed must NOT run.
-        let batch = kernel.defer_lifecycle(std::iter::once("demo.hook")).unwrap();
+        let batch = kernel
+            .defer_lifecycle(std::iter::once("demo.hook"))
+            .unwrap();
         let plugin = Arc::new(HookPlugin {
             manifest: manifest.clone(),
             committed: Arc::clone(&committed),
@@ -417,7 +424,9 @@ mod tests {
         assert!(!published.load(Ordering::SeqCst));
 
         // Commit case: on_committed runs synchronously BEFORE polling notify; on_published runs only after polling notify.
-        let batch = kernel.defer_lifecycle(std::iter::once("demo.hook")).unwrap();
+        let batch = kernel
+            .defer_lifecycle(std::iter::once("demo.hook"))
+            .unwrap();
         let plugin = Arc::new(HookPlugin {
             manifest,
             committed: Arc::clone(&committed),
@@ -494,4 +503,3 @@ mod tests {
         assert_eq!(kernel.retired_generations("demo.gen"), 0);
     }
 }
-

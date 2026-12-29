@@ -64,7 +64,12 @@ impl ProcessPreflight {
         }
     }
 
-    pub(crate) fn matches(&self, manifest: &PluginManifestV2, bytes: &[u8], config: &Value) -> bool {
+    pub(crate) fn matches(
+        &self,
+        manifest: &PluginManifestV2,
+        bytes: &[u8],
+        config: &Value,
+    ) -> bool {
         self.bytes_sha256 == crate::market_download::sha256_hex(bytes)
             && self.manifest_digest == digest_json(manifest)
             && self.config_digest == digest_json(config)
