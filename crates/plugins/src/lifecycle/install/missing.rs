@@ -1,21 +1,25 @@
 use super::*;
 
 impl PluginManager {
-    pub(crate) fn enqueue_missing_at_digest(
+    /// Explicit startup archives and default packages are Cloud bootstrap
+    /// inputs. Runtime market-pack installs are also install-only but must not
+    /// inherit the bootstrap installation's lease authority.
+    pub(crate) fn enqueue_bootstrap_package(
         self: &Arc<Self>,
         req: PluginInstallRequest,
+        pinned_remote: Option<crate::ResolvedRemotePackage>,
         expected_sha256: Option<String>,
     ) -> Result<PluginTaskSnapshot, String> {
-        self.enqueue_missing_with_notifications(req, None, expected_sha256, None)
-    }
-
-    pub(crate) fn enqueue_default_remote(
-        self: &Arc<Self>,
-        req: PluginInstallRequest,
-        remote: crate::ResolvedRemotePackage,
-        expected_sha256: Option<String>,
-    ) -> Result<PluginTaskSnapshot, String> {
-        self.enqueue_missing_with_notifications(req, Some(remote), expected_sha256, None)
+        self.enqueue_install_with_options(
+            req,
+            expected_sha256,
+            UpdateExecutionOptions {
+                only_missing: true,
+                bootstrap: true,
+                pinned_remote,
+                ..Default::default()
+            },
+        )
     }
 
     pub(crate) fn enqueue_missing_with_notifications(

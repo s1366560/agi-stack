@@ -198,7 +198,7 @@ impl UiLeases {
         }
     }
 
-    fn backend(&self) -> Result<Option<Arc<dyn super::UiLeaseBackend>>, String> {
+    pub(crate) fn backend(&self) -> Result<Option<Arc<dyn super::UiLeaseBackend>>, String> {
         self.backend
             .read()
             .map(|guard| guard.clone())

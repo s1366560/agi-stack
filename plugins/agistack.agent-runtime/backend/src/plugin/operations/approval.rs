@@ -5,9 +5,7 @@ use agistack_harness::runtime::{
 };
 use agistack_plugin_sdk::native::SessionSender;
 
-use super::{
-    parse_approval_decision, status, FailureInfo, InputFence, Operations, Record, Status, Store,
-};
+use super::{parse_approval_decision, status, InputFence, Operations, Record, Status, Store};
 
 pub(super) struct ApprovalResolution<'a> {
     pub sid: &'a str,
@@ -148,13 +146,7 @@ impl Operations {
                 .await
                 .unwrap_or(Status::Unknown),
             Ok(None) => Status::Rejected,
-            Err(err) if super::super::auth::model_unavailable(&err) => {
-                record.receipt.message_id = None;
-                record.receipt.failure =
-                    Some(FailureInfo::model_unavailable().operation(&record.receipt.operation_id));
-                Status::Failed
-            }
-            Err(_) => Status::Unknown,
+            Err(err) => record.dispatch_error(&err),
         }
     }
 }

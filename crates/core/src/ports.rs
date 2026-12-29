@@ -67,6 +67,9 @@ pub enum CoreError {
     Checkpoint(String),
     #[error("plan error: {0}")]
     Plan(String),
+    /// A top-level turn was refused its first slot, before accepting input.
+    #[error("harness error: QUOTA_EXCEEDED: {0}")]
+    TurnQuotaExceeded(String),
     #[error("harness error: {0}")]
     Harness(String),
     #[error("event stream error: {0}")]

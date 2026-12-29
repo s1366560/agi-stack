@@ -1,6 +1,6 @@
 //! HTTP and WebSocket commands share one canonical input and CAS namespace.
 //! Legacy requests omit operation_id and retain their original response shape.
-use super::super::{events, policy};
+use super::super::{auth, events, policy};
 use super::{error, Command, Operations, Status, Store};
 use agistack_contracts::recovery::{EffectStatus, FailureDomain, FailureInfo, OperationReceipt};
 use agistack_harness::event_contracts::{
@@ -59,18 +59,13 @@ fn response(result: RuntimeResult<OperationReceipt>, operation_id: Option<&str>)
 }
 
 fn write_response(result: RuntimeResult<OperationReceipt>, operation_id: Option<&str>) -> Response {
-    if let Ok(receipt) = &result {
-        if receipt.status == Status::Failed
-            && receipt.failure.as_ref().is_some_and(|f| {
-                f.code == "MODEL_UNAVAILABLE"
-                    && f.domain == FailureDomain::Model
-                    && f.effect == EffectStatus::None
-            })
-        {
-            let mut body = json!(receipt);
-            body["error"] = json!("MODEL_UNAVAILABLE");
-            return Response::json(503, &body).with_header("Cache-Control", "no-store");
-        }
+    if let Some(response) = result
+        .as_ref()
+        .ok()
+        .filter(|r| r.status == Status::Failed)
+        .and_then(|r| auth::admission_http_error(r.failure.as_ref()?, Some(r)))
+    {
+        return response;
     }
     response(result, operation_id)
 }
@@ -182,6 +177,17 @@ impl Operations {
                     let receipt = ops.submit(store, input).await?;
                     if receipt.status == Status::Rejected {
                         return Err(error("STALE_OPERATION"));
+                    }
+                    // The WS transport already translates this rejection to a
+                    // correlated terminal error. The failed receipt stays queryable.
+                    if receipt.status == Status::Failed
+                        && receipt.failure.as_ref().is_some_and(|f| {
+                            f.domain == FailureDomain::Permission
+                                && f.code == "QUOTA_EXCEEDED"
+                                && f.effect == EffectStatus::None
+                        })
+                    {
+                        return Err(error("QUOTA_EXCEEDED"));
                     }
                     serde_json::to_value(receipt).map_err(|_| error("OPERATION_STORAGE"))
                 }

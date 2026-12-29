@@ -156,16 +156,10 @@ impl EventContext {
                 )
                 .await;
             }
-            "running" if !text.trim().is_empty() => {
-                self.emit(
-                    "progress",
-                    BotEventPayload::TaskProgress {
-                        text,
-                        progress_code: None,
-                        announce: false,
-                    },
-                )
-                .await;
+            "running" => {
+                if let Some(payload) = running_progress(value) {
+                    self.emit("progress", payload).await;
+                }
             }
             _ => {}
         }
@@ -230,4 +224,45 @@ fn parse_changes(value: &Value) -> Option<Vec<BotFileChange>> {
         .get("changes")
         .and_then(|v| serde_json::from_value::<Vec<BotFileChange>>(v.clone()).ok())
         .filter(|v| !v.is_empty())
+}
+
+/// Map a `running` watch value to `TaskProgress`, keeping the optional
+/// structural progress code supplied by the bridge.
+fn running_progress(value: &Value) -> Option<BotEventPayload> {
+    let text = value["text"].as_str().unwrap_or_default();
+    (!text.trim().is_empty()).then(|| BotEventPayload::TaskProgress {
+        text: text.to_string(),
+        progress_code: value["progress_code"].as_str().map(String::from),
+        announce: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn running_progress_forwards_code_and_skips_blank_text() {
+        let v = crate::progress_update("Finished read", Some("peer_tool_finished"));
+        match running_progress(&v) {
+            Some(BotEventPayload::TaskProgress {
+                text,
+                progress_code,
+                announce,
+            }) => {
+                assert_eq!(text, "Finished read");
+                assert_eq!(progress_code.as_deref(), Some("peer_tool_finished"));
+                assert!(!announce);
+            }
+            other => panic!("unexpected payload {other:?}"),
+        }
+        match running_progress(&crate::update("running", "plain")) {
+            Some(BotEventPayload::TaskProgress { progress_code, .. }) => {
+                assert_eq!(progress_code, None)
+            }
+            other => panic!("unexpected payload {other:?}"),
+        }
+        assert!(running_progress(&json!({"status":"running","text":"  "})).is_none());
+    }
 }

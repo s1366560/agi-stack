@@ -334,6 +334,10 @@ struct Job {
     room_goal_check: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cross_room_goal_rooms: Vec<String>,
+    /// A peer milestone arrived while this coordinator's Observe was running.
+    /// One follow-up Observe runs after it, never one per milestone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    observe_requested: bool,
 }
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 enum Phase {
@@ -749,6 +753,7 @@ impl Job {
             room_post_request: false,
             room_goal_check: false,
             cross_room_goal_rooms: vec![],
+            observe_requested: false,
         }
     }
 }

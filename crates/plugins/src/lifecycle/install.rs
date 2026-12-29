@@ -40,6 +40,7 @@ struct UpdateExecutionOptions {
     session_document_migration: Option<String>,
     ui_module_migration: Option<String>,
     only_missing: bool,
+    bootstrap: bool,
     pinned_remote: Option<crate::ResolvedRemotePackage>,
     preferred_index_id: Option<String>,
     allow_downgrade: bool,
@@ -510,8 +511,27 @@ impl PluginManager {
         }
         ctx.check_cancelled()?;
 
+        // The archive, publisher and compatibility have been checked. Claim
+        // before any publication locks, never from a lease read transaction.
+        let seed_installation = if options.bootstrap && self.profile_name == "cloud" {
+            self.ui_leases
+                .backend()?
+                .map(|backend| {
+                    if !trust.portable || !trust.trusted || trust.signer_key_id.is_none() {
+                        return Err("shared bootstrap requires a trusted signed package".into());
+                    }
+                    backend.claim_seed_installation(&manifest.id, &sha256)
+                })
+                .transpose()?
+        } else {
+            None
+        };
+
+        let seed_installation =
+            seed_installation.map(|id| crate::log_store::SeedInstallation { id, revision: 0 });
         if manifest.runtime.parallel {
             let pending = parallel::Candidate {
+                seed_installation,
                 repair: repair.as_ref(),
                 rollback: options.expected_release.is_some(),
                 manifest,
@@ -630,6 +650,13 @@ impl PluginManager {
                             r.previous_version.clone()
                         }
                     });
+                    let seed_installation = seed_installation.or_else(|| {
+                        let seed = previous_entry?.seed_installation.as_ref()?;
+                        Some(crate::log_store::SeedInstallation {
+                            id: seed.id.clone(),
+                            revision: tx.next.revision,
+                        })
+                    });
                     next.packages.insert(
                         manifest.id.clone(),
                         InstalledVersionRecord {
@@ -641,6 +668,7 @@ impl PluginManager {
                             updated_at_ms: now,
                             sha256,
                             package_trust: Some(trust),
+                            seed_installation,
                         },
                     );
                     if let Err(error) = publication.publish(tx, next) {
