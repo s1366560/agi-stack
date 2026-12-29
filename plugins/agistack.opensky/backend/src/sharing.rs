@@ -103,8 +103,27 @@ pub(crate) fn usable(value: &Value) -> bool {
 }
 
 impl OpenskyState {
+    pub(crate) fn has_sharing_controls(&self) -> bool {
+        let manifest = self.host().manifest();
+        manifest
+            .routes
+            .iter()
+            .any(|r| r.path == "/sharing" && r.method == "POST")
+            && manifest
+                .events
+                .handles
+                .iter()
+                .any(|e| e.topic == "opensky.sharing.check")
+    }
+
     pub(crate) async fn restore_sharing(&self) {
         let _guard = self.sharing.update.lock().await;
+        if !self.has_sharing_controls() {
+            // An older UI cannot disclose or stop sharing. Don't overwrite
+            // the user's preference while that UI is mounted.
+            self.sharing.set_preference(false);
+            return;
+        }
         if self.sharing.gate.borrow().preference.is_some() {
             return;
         }
@@ -126,6 +145,9 @@ impl OpenskyState {
     ) -> Result<(), String> {
         if !self.host().is_current() || self.host().runtime_profile() != "desktop" {
             return Err("Screen sharing requires an active desktop session".into());
+        }
+        if enabled && !self.has_sharing_controls() {
+            return Err("Update OpenSky to enable screen sharing".into());
         }
         let _guard = self.sharing.update.lock().await;
         if !enabled {

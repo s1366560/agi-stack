@@ -173,7 +173,7 @@ impl ZeroPrivilegePlugin for OpenskyPlugin {
             return Ok(());
         }
 
-        {
+        if state.has_sharing_controls() {
             let st = Arc::clone(&state);
             host.events_handle(
                 "opensky.sharing.check",
@@ -485,6 +485,30 @@ pub struct OpenskyFactory {
 }
 
 impl OpenskyFactory {
+    /// A pre-contract guest cannot display sharing controls. Keep its
+    /// original authorization surface for upgrades and rollback.
+    pub fn service_contracts() -> Vec<agistack_runtime::ServiceContractSpec> {
+        use agistack_runtime::ServiceContractSpec;
+        let current = crate::manifest();
+        let mut old = current.clone();
+        old.version = "0.1.0".into();
+        old.permissions.required.retain(|grant| {
+            !matches!(
+                grant.as_str(),
+                "route:register:/sharing" | "event:handle:opensky.sharing.check"
+            )
+        });
+        old.routes.retain(|route| route.path != "/sharing");
+        old.events
+            .handles
+            .retain(|e| e.topic != "opensky.sharing.check");
+        vec![
+            ServiceContractSpec::from_manifest("opensky", "1.0.0", current),
+            ServiceContractSpec::from_manifest("opensky", "0.1.0", old)
+                .with_legacy_versions(["0.1.0"]),
+        ]
+    }
+
     pub fn new() -> Self {
         Self { image_store: None }
     }

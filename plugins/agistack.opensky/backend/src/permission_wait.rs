@@ -62,7 +62,10 @@ pub(crate) async fn pause(
             "Desktop permission required. Could not preserve the original target for resumption.",
         )
     };
-    if env.source_plugin != AGENT_RUNTIME_PLUGIN_ID || !state.host().is_current() {
+    if env.source_plugin != AGENT_RUNTIME_PLUGIN_ID
+        || !state.host().is_current()
+        || !state.has_sharing_controls()
+    {
         return Err(unavailable());
     }
     let prefix = wait_prefix(session_id, &env.payload["permission_id"]).ok_or_else(unavailable)?;

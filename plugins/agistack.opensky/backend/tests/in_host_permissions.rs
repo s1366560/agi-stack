@@ -299,3 +299,93 @@ async fn agent_preflight_is_read_only_and_confirm_rejects_a_replaced_target() {
     assert_eq!(check(true, id).await.unwrap()["ready"], false);
     assert!(h.driver.recorded_actions().is_empty());
 }
+
+#[tokio::test]
+async fn legacy_opensky_without_sharing_controls_stays_off_until_upgraded() {
+    use agistack_opensky_plugin::OpenskyFactory;
+    use agistack_runtime::{
+        scoped_api::service::GuestServiceGate, PluginManifestV2, PrincipalContext, RuntimeResult,
+        ScopedHostApi, ZeroPrivilegePlugin,
+    };
+
+    struct Legacy(PluginManifestV2);
+
+    #[async_trait::async_trait]
+    impl GuestServiceGate for Legacy {
+        async fn select(&self, _: PrincipalContext, op: &str) -> RuntimeResult<String> {
+            assert!(self.0.permissions.required.iter().any(|cap| cap == op));
+            Ok("opensky".into())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ZeroPrivilegePlugin for Legacy {
+        fn manifest(&self) -> PluginManifestV2 {
+            self.0.clone()
+        }
+
+        async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
+            host.activate_guest_service(Arc::new(Self(self.manifest())))
+                .await
+        }
+    }
+
+    let h = setup_opensky(None, &[]).await;
+    let kernel = &h.kernel;
+    let status = || call_route(kernel, "GET", "/status", None);
+    kernel
+        .unload_plugin("agistack.opensky", false)
+        .await
+        .unwrap();
+    let contracts = OpenskyFactory::service_contracts();
+    let mut legacy = contracts
+        .iter()
+        .find(|s| s.contract_version == "0.1.0")
+        .unwrap()
+        .manifest
+        .clone();
+    kernel
+        .register_guest_adapter_with_contracts(
+            agistack_opensky_plugin::manifest(),
+            contracts,
+            || Arc::new(OpenskyFactory::new()),
+        )
+        .unwrap();
+    kernel.preflight_guest_service(&legacy).unwrap();
+    let mut unknown = legacy.clone();
+    unknown.version = "0.1.1".into();
+    assert!(kernel.preflight_guest_service(&unknown).is_err());
+    let mut widened = legacy.clone();
+    widened
+        .permissions
+        .required
+        .push("route:register:/sharing".into());
+    assert!(kernel.preflight_guest_service(&widened).is_err());
+    kernel
+        .mount_plugin(Arc::new(Legacy(legacy.clone())), None, None)
+        .await
+        .unwrap();
+    legacy.permissions.required.sort_unstable();
+    assert_eq!(
+        kernel.permissions().plugin_grants(&legacy.id),
+        legacy.permissions.required
+    );
+    let _ = call_route(kernel, "GET", "/permissions", None).await;
+    assert_eq!(
+        support::parse_json::<Value>(&status().await)["sharing"],
+        "stopped"
+    );
+    kernel
+        .unload_plugin("agistack.opensky", false)
+        .await
+        .unwrap();
+    kernel
+        .mount_plugin(Arc::new(OpenskyPlugin::new()), None, None)
+        .await
+        .unwrap();
+    let _ = call_route(kernel, "GET", "/permissions", None).await;
+    assert_eq!(
+        support::parse_json::<Value>(&status().await)["sharing"],
+        "ready"
+    );
+}

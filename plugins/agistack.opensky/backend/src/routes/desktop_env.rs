@@ -463,7 +463,7 @@ fn build_permissions_snapshot(diag_data: &Value) -> Value {
 }
 
 fn register_permission_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> RuntimeResult<()> {
-    {
+    if state.has_sharing_controls() {
         let st = Arc::clone(&state);
         host.routes_register(
             "POST",

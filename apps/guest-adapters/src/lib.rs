@@ -181,19 +181,25 @@ impl Resources {
             let attachments = (self.runtime_profile == "desktop")
                 .then(|| self.harness.attachments().cloned())
                 .flatten();
-            kernel.register_guest_adapter(agistack_opensky_plugin::manifest(), move || {
-                let mut opensky = OpenskyFactory::new();
-                if let Some(attachments) = attachments {
-                    let save: OpenskyImageStore = Arc::new(move |session, mime, bytes, epoch| {
-                        let filename = agistack_harness::runtime::capture_filename(epoch, mime);
-                        attachments
-                            .save_bytes(session, &filename, mime, bytes)
-                            .map(|meta| meta.id)
-                    });
-                    opensky = opensky.with_image_store(Some(save));
-                }
-                Arc::new(opensky)
-            })?;
+            kernel.register_guest_adapter_with_contracts(
+                agistack_opensky_plugin::manifest(),
+                OpenskyFactory::service_contracts(),
+                move || {
+                    let mut opensky = OpenskyFactory::new();
+                    if let Some(attachments) = attachments {
+                        let save: OpenskyImageStore =
+                            Arc::new(move |session, mime, bytes, epoch| {
+                                let filename =
+                                    agistack_harness::runtime::capture_filename(epoch, mime);
+                                attachments
+                                    .save_bytes(session, &filename, mime, bytes)
+                                    .map(|meta| meta.id)
+                            });
+                        opensky = opensky.with_image_store(Some(save));
+                    }
+                    Arc::new(opensky)
+                },
+            )?;
         }
         #[cfg(feature = "bot")]
         kernel.register_guest_adapter_with_contracts(
@@ -410,15 +416,15 @@ fn service_versions(
     )];
     for version in versions {
         if let Some(previous) = legacy(profile, version) {
-            // Version 0.4.0 used the original desktop service contracts.
-            let contract = match (service, *version) {
-                ("cua" | "agent-runtime", "0.4.0") => "1.0.0",
-                _ => *version,
-            };
-            result.push(
-                ServiceContractSpec::from_manifest(service, contract, previous)
+            // 0.4.0 and 0.4.1 have the same original desktop authorization surface.
+            result.push(match (service, *version) {
+                ("cua" | "agent-runtime", "0.4.0") => {
+                    ServiceContractSpec::from_manifest(service, "1.0.0", previous)
+                        .with_legacy_versions(["0.4.0", "0.4.1"])
+                }
+                _ => ServiceContractSpec::from_manifest(service, *version, previous)
                     .with_legacy_versions([*version]),
-            );
+            });
         }
     }
     result

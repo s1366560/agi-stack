@@ -309,7 +309,7 @@ pub fn legacy_service_manifest(profile: &str, base_version: &str) -> Option<Plug
             "event:request:cua.permission.check" | "event:request:opensky.sharing.check"
         )
     });
-    if base_version == "0.4.0" {
+    if matches!(base_version, "0.4.0" | "0.4.1") {
         return Some(contract);
     }
     contract

@@ -620,9 +620,11 @@ impl CuaFactory {
 }
 
 pub fn legacy_service_manifest(_profile: &str, version: &str) -> Option<PluginManifestV2> {
-    // These parallel releases predate runtime skills. The kernel compares
-    // the entire authorization surface and mounts the original grants.
-    if !matches!(version, "0.3.2" | "0.3.3" | "0.3.4" | "0.3.9" | "0.4.0") {
+    // Both 0.4 releases predate the packaged helper and permission checks.
+    if !matches!(
+        version,
+        "0.3.2" | "0.3.3" | "0.3.4" | "0.3.9" | "0.4.0" | "0.4.1"
+    ) {
         return None;
     }
     let mut previous = crate::manifest();
@@ -636,7 +638,7 @@ pub fn legacy_service_manifest(_profile: &str, version: &str) -> Option<PluginMa
         .permissions
         .required
         .retain(|s| s != "event:handle:cua.permission.check");
-    if version == "0.4.0" {
+    if matches!(version, "0.4.0" | "0.4.1") {
         return Some(previous);
     }
     previous
