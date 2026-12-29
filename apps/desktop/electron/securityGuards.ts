@@ -117,14 +117,6 @@ export function stripHeaderCaseInsensitive(
   return cleaned;
 }
 
-export const FLOATING_BAR_IPC_CHANNELS = Object.freeze([
-  'surface:bar-resize',
-  'surface:bar-hide',
-  'surface:focus-main',
-] as const);
-
-export type FloatingBarIpcChannel = (typeof FLOATING_BAR_IPC_CHANNELS)[number];
-
 export function shouldInjectIpcSecret(
   details: BeforeSendHeadersLike,
   trustedWindows: MainWindowLike | readonly (MainWindowLike | null | undefined)[] | null,
@@ -225,14 +217,6 @@ export function assertTrustedIpcSender(
   trustedOrigins: ReadonlySet<string>,
 ): void {
   assertPinnedWindowIpcSender(event, mainWin, trustedOrigins, '');
-}
-
-export function assertFloatingBarIpcSender(
-  event: IpcSenderEventLike,
-  barWin: MainWindowLike | null,
-  trustedOrigins: ReadonlySet<string>,
-): void {
-  assertPinnedWindowIpcSender(event, barWin, trustedOrigins, 'floating bar ');
 }
 
 export function isTrustedNavigationUrl(
@@ -540,6 +524,56 @@ export function validateRevealPath(
   platform: NodeJS.Platform = process.platform,
 ): string | null {
   return resolveAllowedWorkspacePath(rawPath, allowedWorkspaceRoots, extraAllowedRoots, platform);
+}
+
+const SAFE_PLUGIN_ID_RE = /^[A-Za-z0-9._-]+$/;
+
+/**
+ * Validates that `rawPath` resolves to an existing regular file strictly
+ * inside `<dataDir>/plugins/<pluginId>/` with zero symlink or traversal escape.
+ */
+export function validatePluginDataFilePath(
+  rawPluginId: unknown,
+  rawPath: unknown,
+  dataDir: string,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  if (typeof rawPluginId !== 'string' || typeof rawPath !== 'string') return null;
+  const pluginId = rawPluginId.trim();
+  const target = rawPath.trim();
+  if (
+    !pluginId ||
+    pluginId.length > 128 ||
+    pluginId === '.' ||
+    pluginId === '..' ||
+    !SAFE_PLUGIN_ID_RE.test(pluginId) ||
+    !target ||
+    /[\0\r\n]/.test(target)
+  ) {
+    return null;
+  }
+  const realDataDir = canonicalizeDirectory(dataDir);
+  if (!realDataDir) return null;
+  const realPluginsDir = canonicalizeDirectory(path.join(realDataDir, 'plugins'));
+  if (!realPluginsDir || !isPathWithinRoot(realPluginsDir, realDataDir, platform)) return null;
+  const realPluginRoot = canonicalizeDirectory(path.join(realPluginsDir, pluginId));
+  if (
+    !realPluginRoot ||
+    realPluginRoot === realPluginsDir ||
+    !isPathWithinRoot(realPluginRoot, realPluginsDir, platform)
+  ) {
+    return null;
+  }
+  let realTarget: string;
+  let stat: fs.Stats;
+  try {
+    realTarget = fs.realpathSync(target);
+    stat = fs.statSync(realTarget);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile() || realTarget === realPluginRoot) return null;
+  return isPathWithinRoot(realTarget, realPluginRoot, platform) ? realTarget : null;
 }
 
 export function validateOpenInAppPath(

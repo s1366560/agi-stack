@@ -13,6 +13,7 @@ on:
       - crates/plugins/src/program.rs
       - crates/plugins/src/market_index/**
       - scripts/plugin-programs.mjs
+      - scripts/plugin-programs.test.mjs
       - scripts/lib/plugin-programs.test.mjs
       - .github/workflows/plugin-programs.yml
       - .github/workflows/plugin-release.yml
@@ -25,16 +26,20 @@ on:
   pull_request:
     paths:
       - apps/*-mcp/**
+      - apps/opensky-ui/**
       - apps/host/src/plugin_cli/**
       - crates/adapters-browser/**
       - crates/adapters-cua/**
+      - crates/desktop-surface-protocol/**
       - crates/lsp/**
       - crates/plugins/src/program.rs
       - crates/plugins/src/market_index/**
       - plugins/agistack.browser/**
       - plugins/agistack.cua/**
       - plugins/agistack.lsp/**
+      - plugins/agistack.opensky/**
       - scripts/plugin-programs.mjs
+      - scripts/plugin-programs.test.mjs
       - scripts/lib/plugin-programs.test.mjs
       - .github/workflows/plugin-programs.yml
       - .github/workflows/plugin-release.yml
@@ -177,7 +182,7 @@ jobs:
         run: cargo build --locked -p agistack-plugins --example export_curated
 
       - name: Test publication checks and Client-First governance gates
-        run: node --test scripts/lib/check-market-publication.test.mjs scripts/check-market-drift.test.mjs scripts/lib/plugin-programs.test.mjs scripts/plugin-governance/*.test.mjs
+        run: node --test scripts/lib/check-market-publication.test.mjs scripts/check-market-drift.test.mjs scripts/plugin-programs.test.mjs scripts/lib/plugin-programs.test.mjs scripts/plugin-governance/*.test.mjs
 
       - name: Run Client-First contract and runtime-feature publisher gate
         env:
@@ -202,8 +207,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          # Must run on the clean source checkout BEFORE assembling generated MCP binaries
-          # into plugins/agistack.{browser,lsp}/programs so content_digest matches the plan.
+          # Must run on the clean source checkout BEFORE assembling generated native binaries
+          # into plugins/agistack.{browser,lsp,opensky}/programs so content_digest matches the plan.
           if [ "$PUBLISH" = true ]; then
             GH_RELEASES="$RUNNER_TEMP/gh-releases.json"
             rm -f "$GH_RELEASES" "$RUNNER_TEMP/dispatch.json"
@@ -236,7 +241,7 @@ jobs:
           set -euo pipefail
           node scripts/plugin-programs.mjs "$RUNNER_TEMP/mcp-artifacts"
           # pack performs a strict source build. Sign these exact archives when publishing.
-          for dir in plugins/agistack.browser plugins/agistack.lsp; do
+          for dir in plugins/agistack.browser plugins/agistack.lsp plugins/agistack.opensky; do
             ./target/debug/agistack-host plugin pack "$dir" --out-dir "$RUNNER_TEMP/program-check"
           done
 

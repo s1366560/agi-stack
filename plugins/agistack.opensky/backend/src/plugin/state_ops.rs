@@ -326,6 +326,7 @@ impl OpenskyState {
                         .data
                         .get("output_path")
                         .and_then(Value::as_str)
+                        .filter(|p| crate::recordings::is_supported_recording_path(p))
                         .map(str::to_owned);
                     self.complete_recording(
                         &principal.tenant_id,
@@ -335,6 +336,8 @@ impl OpenskyState {
                         Some("completed"),
                         true,
                     );
+                    crate::recordings::persist_recording_by_id(self, &principal.tenant_id, &rec_id)
+                        .await;
                 }
                 _ => {
                     self.complete_recording(
@@ -381,6 +384,8 @@ impl OpenskyState {
                 },
             )
             .await;
+        crate::hud::publish_hud_state(self, principal).await;
+        crate::hud::publish_hud_transcript(self, principal, "assistant", "", true, true).await;
         cancel_active_desktop_session(self, principal).await;
         self.sync_hotkeys_now().await;
 
@@ -448,6 +453,7 @@ impl OpenskyState {
                         .data
                         .get("output_path")
                         .and_then(Value::as_str)
+                        .filter(|p| crate::recordings::is_supported_recording_path(p))
                         .map(str::to_owned);
                     self.complete_recording(
                         &tid,
@@ -457,6 +463,7 @@ impl OpenskyState {
                         Some("completed"),
                         true,
                     );
+                    crate::recordings::persist_recording_by_id(self, &tid, &rec_id).await;
                 }
                 _ => {
                     self.complete_recording(&tid, &rec_id, now_ms(), None, Some("stopped"), true);
@@ -496,10 +503,54 @@ impl OpenskyState {
                 },
             )
             .await;
+        crate::hud::publish_hud_state(self, principal).await;
+        crate::hud::publish_hud_transcript(self, principal, "assistant", "", true, true).await;
         crate::agent_turn::cancel_all_desktop_sessions(self, principal).await;
         self.sync_hotkeys_now().await;
 
         self.emit_sse_global(OpenskyStreamEvent::BadgesUpdated { badges: Vec::new() });
         self.broadcast_global_status();
+    }
+
+    /// Builds a generic [`DesktopSurfaceRequest::PublishHudState`] snapshot from
+    /// the current tenant/runtime state without holding locks across `.await`.
+    pub(crate) fn build_hud_state_request_with_mute(
+        &self,
+        tenant_id: &str,
+        voice_muted_override: Option<bool>,
+    ) -> DesktopSurfaceRequest {
+        let voice_active = self.voice.is_active_for_tenant(tenant_id);
+        let voice_muted =
+            voice_muted_override.unwrap_or_else(|| self.voice.is_muted_for_tenant(tenant_id));
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let raw_mode = if st.active_workflows.contains_key(tenant_id) {
+            "acting"
+        } else if st.lessons.contains_key(tenant_id) {
+            "learning"
+        } else if voice_active && st.mode == "idle" {
+            "listening"
+        } else {
+            st.mode.as_str()
+        };
+        let mode = crate::hud::normalize_hud_mode(raw_mode);
+        let locale = if st.locale.trim().is_empty() {
+            "auto".to_string()
+        } else {
+            st.locale.clone()
+        };
+        let hotkey = (!st.hotkey.trim().is_empty()).then(|| st.hotkey.clone());
+        DesktopSurfaceRequest::PublishHudState {
+            mode: mode.to_string(),
+            voice_active,
+            voice_muted,
+            realtime_available: st.realtime_bound,
+            model_available: st.model_bound,
+            window_locked: st.window_locked,
+            locked_window_title: st.locked_window_title.clone(),
+            locale,
+            hotkey,
+            show_overlay_marks: st.show_overlay_marks,
+            status_label: crate::hud::status_label_for_mode(mode, voice_muted),
+        }
     }
 }

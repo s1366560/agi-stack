@@ -1,9 +1,12 @@
-//! Signed, target-specific stdio programs. Only the CLI looks for build
-//! outputs. Installation never resolves a signed entry via PATH or settings.
-use agistack_runtime::{PluginManifestV2, PluginRuntimeKind};
+//! Signed, target-specific stdio and native companion programs. Only the CLI looks for
+//! build outputs. Installation never resolves a signed entry via PATH or settings.
+use agistack_runtime::{
+    is_valid_companion_program_name, is_valid_program_target, PluginManifestV2,
+    PluginNativeCompanionSpec, PluginRuntimeKind, ProgramVariantSpec, NATIVE_COMPANION_MAX_BYTES,
+};
 use ring::digest;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,29 +14,50 @@ use std::path::{Path, PathBuf};
 // Preserve the existing archive limits, including for unstripped debug binaries.
 const CHUNK: usize = 12 * 1024 * 1024;
 const LIMIT: u64 = 48 * 1024 * 1024;
+pub const COMPANION_LIMIT: u64 = NATIVE_COMPANION_MAX_BYTES;
 
-pub(crate) struct Program {
+#[derive(Debug)]
+pub struct Program {
     pub path: PathBuf,
     pub sha256: String,
     _root: tempfile::TempDir,
 }
 
-fn err(e: impl std::fmt::Display) -> String {
-    format!("MCP program: {e}")
+struct StagePolicy<'a> {
+    dev_sibling_suffix: &'a str,
+    limit: u64,
+    label: &'a str,
 }
+
+struct StagedVariant {
+    size: u64,
+    sha256: String,
+    chunks: u32,
+}
+
+struct ResolveSpec<'a> {
+    name: &'a str,
+    platform: &'a str,
+    size: usize,
+    sha256: &'a str,
+    declared_chunks: Option<u32>,
+    limit: u64,
+    prefix: &'a str,
+    label: &'a str,
+}
+
+fn err(label: &str, e: impl std::fmt::Display) -> String {
+    format!("{label} program: {e}")
+}
+
 fn target() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
+
 fn valid_target(key: &str) -> bool {
-    key.len() <= 64
-        && key.split_once('-').is_some_and(|(os, arch)| {
-            [os, arch].iter().all(|v| {
-                !v.is_empty()
-                    && v.bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-            })
-        })
+    is_valid_program_target(key)
 }
+
 fn filename(name: &str, platform: &str) -> String {
     if platform.starts_with("windows-") {
         format!("{name}.exe")
@@ -41,18 +65,23 @@ fn filename(name: &str, platform: &str) -> String {
         name.into()
     }
 }
+
 fn part_path(name: &str, platform: &str, index: usize) -> String {
     format!("backend/programs/{platform}/{name}/{index}.part")
+}
+
+fn checked_program_name<'a>(name: &'a str, label: &str) -> Result<&'a str, String> {
+    if !is_valid_companion_program_name(name) {
+        return Err(format!("invalid signed {label} program declaration"));
+    }
+    Ok(name)
 }
 
 fn checked_name(raw: &Value) -> Result<&str, String> {
     let name = raw["program"]
         .as_str()
         .ok_or("missing signed MCP program")?;
-    if !(1..=96).contains(&name.len())
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    if !is_valid_companion_program_name(name)
         || raw["sidecar_bin"] != name
         || raw["transport"] != "stdio"
         || ["command", "program_sha256", "url"]
@@ -69,7 +98,7 @@ pub(crate) fn check_transport(m: &PluginManifestV2) -> Result<(), String> {
     if signed && m.runtime.mcp_servers.is_empty() {
         return Err("missing signed MCP program".into());
     }
-    let mut programs = std::collections::BTreeSet::new();
+    let mut programs = BTreeSet::new();
     for raw in &m.runtime.mcp_servers {
         if !signed {
             if raw.get("program").is_some()
@@ -84,40 +113,64 @@ pub(crate) fn check_transport(m: &PluginManifestV2) -> Result<(), String> {
             return Err("duplicate MCP program".into());
         }
     }
+    if let Some(companion) = &m.ui.native_companion {
+        let name = checked_program_name(&companion.program, "native companion")?;
+        if !m.supports_portable_runtime()
+            || !m.runtime.parallel
+            || m.compatibility.platforms.as_slice() != ["desktop"]
+            || !m
+                .permissions
+                .required
+                .iter()
+                .any(|p| p == "desktop:surface")
+        {
+            return Err(
+                "ui.native_companion requires Schema 2.1+, platforms=[\"desktop\"], parallel=true, and desktop:surface"
+                    .into(),
+            );
+        }
+        if !programs.insert(name) {
+            return Err(
+                "duplicate program name between mcp_servers and ui.native_companion".into(),
+            );
+        }
+    }
     Ok(())
 }
 
-/// A publisher may supply multiple targets under programs/<os>-<arch>/. For
-/// first party builds the matching sibling of the CLI is the local variant.
-/// The lookup is limited to conventional MCP siblings and never searches PATH.
-pub fn stage_program(source: &Path, stage: &Path, raw: &mut Value) -> Result<(), String> {
-    let name = checked_name(raw)?;
-    if raw.get("program_variants").is_some() {
-        return Err("program_variants is generated".into());
-    }
+fn stage_named_program(
+    source: &Path,
+    stage: &Path,
+    name: &str,
+    policy: &StagePolicy<'_>,
+) -> Result<BTreeMap<String, StagedVariant>, String> {
     let supplied = source.join("programs");
     let mut candidates = BTreeMap::new();
-    if supplied.try_exists().map_err(err)? {
-        if !supplied.symlink_metadata().map_err(err)?.is_dir() {
+    if supplied.try_exists().map_err(|e| err(policy.label, e))? {
+        if !supplied
+            .symlink_metadata()
+            .map_err(|e| err(policy.label, e))?
+            .is_dir()
+        {
             return Err("invalid programs directory".into());
         }
-        for dir in fs::read_dir(&supplied).map_err(err)? {
-            let dir = dir.map_err(err)?;
+        for dir in fs::read_dir(&supplied).map_err(|e| err(policy.label, e))? {
+            let dir = dir.map_err(|e| err(policy.label, e))?;
             let key = dir
                 .file_name()
                 .into_string()
                 .map_err(|_| "invalid program target")?;
-            if !valid_target(&key) || !dir.file_type().map_err(err)?.is_dir() {
-                return Err("invalid MCP program target".into());
+            if !valid_target(&key) || !dir.file_type().map_err(|e| err(policy.label, e))?.is_dir() {
+                return Err(format!("invalid {} program target", policy.label));
             }
             let binary = dir.path().join(filename(name, &key));
-            if binary.try_exists().map_err(err)? {
+            if binary.try_exists().map_err(|e| err(policy.label, e))? {
                 candidates.insert(key, binary);
             }
         }
-    } else if name.starts_with("agistack-") && name.ends_with("-mcp") {
+    } else if name.starts_with("agistack-") && name.ends_with(policy.dev_sibling_suffix) {
         let bin = std::env::current_exe()
-            .map_err(err)?
+            .map_err(|e| err(policy.label, e))?
             .with_file_name(filename(name, &target()));
         candidates.insert(target(), bin);
     }
@@ -127,10 +180,15 @@ pub fn stage_program(source: &Path, stage: &Path, raw: &mut Value) -> Result<(),
     let mut rows = BTreeMap::new();
     let mut remaining = crate::archive::MAX_ARCHIVE_TOTAL_BYTES;
     for (platform, path) in candidates {
-        let limit = LIMIT.min(remaining);
+        let limit = policy.limit.min(remaining);
         let bytes = crate::agipkg::read_file(&path, limit).map_err(|reason| {
-            if path.symlink_metadata().is_ok_and(|s| s.is_file() && s.len() > limit) {
-                return format!("{name} for {platform} exceeds {limit} bytes; strip debug symbols before packing");
+            if path
+                .symlink_metadata()
+                .is_ok_and(|s| s.is_file() && s.len() > limit)
+            {
+                return format!(
+                    "{name} for {platform} exceeds {limit} bytes; strip debug symbols before packing"
+                );
             }
             format!(
                 "build {name} for {platform} before packing, or supply programs/<os>-<arch>/{name}: {reason}"
@@ -142,36 +200,173 @@ pub fn stage_program(source: &Path, stage: &Path, raw: &mut Value) -> Result<(),
         remaining -= bytes.len() as u64;
         for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
             let part = stage.join(part_path(name, &platform, i));
-            fs::create_dir_all(part.parent().ok_or("missing staging directory")?).map_err(err)?;
+            fs::create_dir_all(part.parent().ok_or("missing staging directory")?)
+                .map_err(|e| err(policy.label, e))?;
             fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(part)
-                .map_err(err)?
+                .map_err(|e| err(policy.label, e))?
                 .write_all(chunk)
-                .map_err(err)?;
+                .map_err(|e| err(policy.label, e))?;
         }
+        let chunks = u32::try_from(bytes.len().div_ceil(CHUNK))
+            .map_err(|_| "program chunk count overflow")?;
         rows.insert(
             platform,
-            json!({"bytes":bytes.len(),"sha256":crate::agipkg::sha256(&bytes)}),
+            StagedVariant {
+                size: bytes.len() as u64,
+                sha256: crate::agipkg::sha256(&bytes),
+                chunks,
+            },
         );
     }
+    Ok(rows)
+}
+
+/// A publisher may supply multiple targets under programs/<os>-<arch>/. For
+/// first party builds the matching sibling of the CLI is the local variant.
+/// The lookup is limited to conventional MCP siblings and never searches PATH.
+pub fn stage_program(source: &Path, stage: &Path, raw: &mut Value) -> Result<(), String> {
+    let name = checked_name(raw)?;
+    if raw.get("program_variants").is_some() {
+        return Err("program_variants is generated".into());
+    }
+    let staged = stage_named_program(
+        source,
+        stage,
+        name,
+        &StagePolicy {
+            dev_sibling_suffix: "-mcp",
+            limit: LIMIT,
+            label: "MCP",
+        },
+    )?;
+    let rows: BTreeMap<String, Value> = staged
+        .into_iter()
+        .map(|(platform, variant)| {
+            (
+                platform,
+                json!({ "bytes": variant.size, "sha256": variant.sha256 }),
+            )
+        })
+        .collect();
     raw["program_variants"] = json!(rows);
     Ok(())
 }
 
-fn checked_size(row: &Value) -> Result<usize, String> {
+/// Stage signed multi-platform binaries for `[ui.native_companion]`, enforcing the
+/// 9 MiB per-platform cap and preserving the 64 MiB archive budget.
+pub fn stage_native_companion(
+    source: &Path,
+    stage: &Path,
+    companion: &mut PluginNativeCompanionSpec,
+) -> Result<(), String> {
+    let name = checked_program_name(&companion.program, "native companion")?.to_owned();
+    if !companion.program_variants.is_empty() {
+        return Err("program_variants is generated".into());
+    }
+    let staged = stage_named_program(
+        source,
+        stage,
+        &name,
+        &StagePolicy {
+            dev_sibling_suffix: "-ui",
+            limit: COMPANION_LIMIT,
+            label: "native companion",
+        },
+    )?;
+    companion.program_variants = staged
+        .into_iter()
+        .map(|(platform, variant)| {
+            (
+                platform,
+                ProgramVariantSpec {
+                    sha256: variant.sha256,
+                    size: variant.size,
+                    chunks: variant.chunks,
+                },
+            )
+        })
+        .collect();
+    Ok(())
+}
+
+fn checked_mcp_row(row: &Value) -> Result<(usize, &str, Option<u32>), String> {
     let size = row["bytes"]
         .as_u64()
         .filter(|n| (1..=LIMIT).contains(n))
         .ok_or("invalid MCP program size")?;
-    if !row["sha256"]
+    let sha256 = row["sha256"]
         .as_str()
-        .is_some_and(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        return Err("invalid MCP program digest".into());
+        .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("invalid MCP program digest")?;
+    Ok((size as usize, sha256, None))
+}
+
+fn checked_companion_variant(
+    variant: &ProgramVariantSpec,
+) -> Result<(usize, &str, Option<u32>), String> {
+    if !(1..=COMPANION_LIMIT).contains(&variant.size) {
+        return Err("invalid native companion program size".into());
     }
-    Ok(size as usize)
+    if variant.sha256.len() != 64
+        || !variant
+            .sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("invalid native companion program digest".into());
+    }
+    Ok((variant.size as usize, &variant.sha256, Some(variant.chunks)))
+}
+
+fn validate_named_program<'a, I>(
+    name: &str,
+    variants: I,
+    per_platform_limit: u64,
+    label: &str,
+    files: &BTreeMap<String, Vec<u8>>,
+    total_bytes: &mut u64,
+) -> Result<(), String>
+where
+    I: IntoIterator<Item = (&'a str, Result<(usize, &'a str, Option<u32>), String>)>,
+{
+    let mut count = 0usize;
+    for (platform, parsed) in variants {
+        count += 1;
+        if !valid_target(platform) {
+            return Err(format!("invalid {label} program target"));
+        }
+        let (size, sha256, declared_chunks) = parsed?;
+        if !(1..=per_platform_limit).contains(&(size as u64)) {
+            return Err(format!("invalid {label} program size"));
+        }
+        let num_chunks = size.div_ceil(CHUNK);
+        if declared_chunks.is_some_and(|chunks| chunks as usize != num_chunks) {
+            return Err(format!("invalid {label} program chunk count"));
+        }
+        *total_bytes = total_bytes.saturating_add(size as u64);
+        if *total_bytes > crate::archive::MAX_ARCHIVE_TOTAL_BYTES {
+            return Err(format!("{label} programs exceed archive size limit"));
+        }
+        let mut hash = digest::Context::new(&digest::SHA256);
+        for i in 0..num_chunks {
+            let part = part_path(name, platform, i);
+            let bytes = files.get(&part).ok_or("missing program fragment")?;
+            hash.update(bytes);
+            if bytes.len() != CHUNK.min(size - i * CHUNK) {
+                return Err("missing or invalid program fragment".into());
+            }
+        }
+        if sha256 != crate::agipkg::digest_hex(hash.finish()) {
+            return Err(format!("signed {label} program digest mismatch"));
+        }
+    }
+    if count == 0 {
+        return Err(format!("missing signed {label} program variants"));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate(
@@ -179,35 +374,104 @@ pub(crate) fn validate(
     files: &BTreeMap<String, Vec<u8>>,
 ) -> Result<(), String> {
     check_transport(m)?;
-    if m.runtime.kind != PluginRuntimeKind::Mcp || !m.runtime.parallel {
-        return Ok(());
-    }
-    for raw in &m.runtime.mcp_servers {
-        let name = checked_name(raw)?;
-        let variants = raw["program_variants"]
-            .as_object()
-            .filter(|v| !v.is_empty())
-            .ok_or("missing signed MCP program variants")?;
-        for (platform, row) in variants {
-            if !valid_target(platform) {
-                return Err("invalid MCP program target".into());
-            }
-            let size = checked_size(row)?;
-            let mut hash = digest::Context::new(&digest::SHA256);
-            for i in 0..size.div_ceil(CHUNK) {
-                let part = part_path(name, platform, i);
-                let bytes = files.get(&part).ok_or("missing program fragment")?;
-                hash.update(bytes);
-                if bytes.len() != CHUNK.min(size - i * CHUNK) {
-                    return Err("missing or invalid program fragment".into());
-                }
-            }
-            if row["sha256"] != crate::agipkg::digest_hex(hash.finish()) {
-                return Err("signed MCP program digest mismatch".into());
-            }
+    let mut total_bytes = 0u64;
+    if m.runtime.kind == PluginRuntimeKind::Mcp && m.runtime.parallel {
+        for raw in &m.runtime.mcp_servers {
+            let name = checked_name(raw)?;
+            let variants = raw["program_variants"]
+                .as_object()
+                .filter(|v| !v.is_empty())
+                .ok_or("missing signed MCP program variants")?;
+            validate_named_program(
+                name,
+                variants
+                    .iter()
+                    .map(|(platform, row)| (platform.as_str(), checked_mcp_row(row))),
+                LIMIT,
+                "MCP",
+                files,
+                &mut total_bytes,
+            )?;
         }
     }
+    if let Some(companion) = &m.ui.native_companion {
+        let name = checked_program_name(&companion.program, "native companion")?;
+        validate_named_program(
+            name,
+            companion
+                .program_variants
+                .iter()
+                .map(|(platform, variant)| (platform.as_str(), checked_companion_variant(variant))),
+            COMPANION_LIMIT,
+            "native companion",
+            files,
+            &mut total_bytes,
+        )?;
+    }
     Ok(())
+}
+
+fn resolve_named_program(root: &Path, spec: &ResolveSpec<'_>) -> Result<Program, String> {
+    if !valid_target(spec.platform) {
+        return Err(format!("invalid {} program target", spec.label));
+    }
+    if !(1..=spec.limit).contains(&(spec.size as u64)) {
+        return Err(format!("invalid {} program size", spec.label));
+    }
+    let num_chunks = spec.size.div_ceil(CHUNK);
+    if spec
+        .declared_chunks
+        .is_some_and(|chunks| chunks as usize != num_chunks)
+    {
+        return Err(format!("invalid {} program chunk count", spec.label));
+    }
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let private = builder
+        .prefix(spec.prefix)
+        .tempdir()
+        .map_err(|e| err(spec.label, e))?;
+    let path = private.path().join(filename(spec.name, spec.platform));
+    let mut output = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| err(spec.label, e))?;
+    let mut hash = digest::Context::new(&digest::SHA256);
+    let base = root.canonicalize().map_err(|e| err(spec.label, e))?;
+    for i in 0..num_chunks {
+        let part = base.join(part_path(spec.name, spec.platform, i));
+        if part.canonicalize().map_err(|e| err(spec.label, e))? != part {
+            return Err(format!("unsafe {} program path", spec.label));
+        }
+        let len = CHUNK.min(spec.size - i * CHUNK);
+        let chunk = crate::agipkg::read_file(&part, len as u64)?;
+        if chunk.len() != len {
+            return Err(format!("truncated {} program", spec.label));
+        }
+        hash.update(&chunk);
+        output.write_all(&chunk).map_err(|e| err(spec.label, e))?;
+    }
+    let sha256 = crate::agipkg::digest_hex(hash.finish());
+    if spec.sha256 != sha256 {
+        return Err(format!("signed {} program digest mismatch", spec.label));
+    }
+    drop(output);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o500))
+            .map_err(|e| err(spec.label, e))?;
+    }
+    Ok(Program {
+        path,
+        sha256,
+        _root: private,
+    })
 }
 
 /// Read exactly the signed fragments into a private, instance-owned file.
@@ -221,50 +485,50 @@ pub(crate) fn resolve(root: &Path, raw: &Value) -> Result<Option<Program>, Strin
     let row = raw["program_variants"]
         .get(&platform)
         .ok_or("MCP program unavailable on this target")?;
-    let size = checked_size(row)?;
-    let mut builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o700));
-    }
-    let private = builder.prefix("agistack-stdio-").tempdir().map_err(err)?;
-    let path = private.path().join(filename(name, &platform));
-    let mut output = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&path)
-        .map_err(err)?;
-    let mut hash = digest::Context::new(&digest::SHA256);
-    let base = root.canonicalize().map_err(err)?;
-    for i in 0..size.div_ceil(CHUNK) {
-        let part = base.join(part_path(name, &platform, i));
-        if part.canonicalize().map_err(err)? != part {
-            return Err("unsafe MCP program path".into());
-        }
-        let len = CHUNK.min(size - i * CHUNK);
-        let chunk = crate::agipkg::read_file(&part, len as u64)?;
-        if chunk.len() != len {
-            return Err("truncated MCP program".into());
-        }
-        hash.update(&chunk);
-        output.write_all(&chunk).map_err(err)?;
-    }
-    let sha256 = crate::agipkg::digest_hex(hash.finish());
-    if row["sha256"] != sha256 {
-        return Err("signed MCP program digest mismatch".into());
-    }
-    drop(output);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).map_err(err)?;
-    }
-    Ok(Some(Program {
-        path,
-        sha256,
-        _root: private,
-    }))
+    let (size, sha256, declared_chunks) = checked_mcp_row(row)?;
+    resolve_named_program(
+        root,
+        &ResolveSpec {
+            name,
+            platform: &platform,
+            size,
+            sha256,
+            declared_chunks,
+            limit: LIMIT,
+            prefix: "agistack-stdio-",
+            label: "MCP",
+        },
+    )
+    .map(Some)
+}
+
+/// Materialize and verify the signed native companion binary for the current OS/arch
+/// into an instance-owned `0o700` directory with `0o500` executable permissions.
+pub fn resolve_native_companion(
+    root: &Path,
+    companion: &PluginNativeCompanionSpec,
+) -> Result<Option<Program>, String> {
+    let name = checked_program_name(&companion.program, "native companion")?;
+    let platform = target();
+    let variant = companion
+        .program_variants
+        .get(&platform)
+        .ok_or("native companion program unavailable on this target")?;
+    let (size, sha256, declared_chunks) = checked_companion_variant(variant)?;
+    resolve_named_program(
+        root,
+        &ResolveSpec {
+            name,
+            platform: &platform,
+            size,
+            sha256,
+            declared_chunks,
+            limit: COMPANION_LIMIT,
+            prefix: "agistack-companion-",
+            label: "native companion",
+        },
+    )
+    .map(Some)
 }
 
 #[cfg(test)]
@@ -341,5 +605,90 @@ mod tests {
         }
         m.runtime.mcp_servers[0]["program"] = json!("../untrusted");
         assert!(crate::manifest::check_package_transport(&m).is_err());
+    }
+
+    #[test]
+    fn native_companion_stage_validate_resolve_and_reject_over_9mib() {
+        let stage = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let platform = target();
+        let file = source
+            .path()
+            .join("programs")
+            .join(&platform)
+            .join(filename("agistack-opensky-ui", &platform));
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"synthetic companion binary").unwrap();
+
+        let mut companion = agistack_runtime::PluginNativeCompanionSpec {
+            program: "agistack-opensky-ui".into(),
+            program_variants: BTreeMap::new(),
+        };
+        stage_native_companion(source.path(), stage.path(), &mut companion).unwrap();
+        let variant = companion.program_variants.get(&platform).unwrap();
+        assert_eq!(variant.size, b"synthetic companion binary".len() as u64);
+        assert_eq!(variant.chunks, 1);
+        assert_eq!(
+            variant.sha256,
+            crate::agipkg::sha256(b"synthetic companion binary")
+        );
+
+        let resolved = resolve_native_companion(stage.path(), &companion)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.sha256, variant.sha256);
+        assert_eq!(
+            fs::read(&resolved.path).unwrap(),
+            b"synthetic companion binary"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&resolved.path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o500);
+        }
+
+        let part = part_path("agistack-opensky-ui", &platform, 0);
+        let mut manifest = PluginManifestV2::new(
+            "example.desktop",
+            "Example Desktop",
+            "1.0.0",
+            PluginRuntimeKind::WasmModule,
+        );
+        manifest.schema_version = agistack_runtime::PLUGIN_SCHEMA_VERSION_V2_1.into();
+        manifest.compatibility.platforms = vec!["desktop".into()];
+        manifest.runtime.parallel = true;
+        manifest.runtime.entry = Some("backend/plugin.wasm".into());
+        manifest.permissions.required = vec!["desktop:surface".into()];
+        manifest.ui.native_companion = Some(companion.clone());
+        let mut files = BTreeMap::from([(part.clone(), b"synthetic companion binary".to_vec())]);
+        validate(&manifest, &files).unwrap();
+        files.insert(part.clone(), b"tampered companion binary".to_vec());
+        assert!(validate(&manifest, &files).is_err());
+
+        // Over 9 MiB companion binary must fail with the 9 MiB companion size limit before staging.
+        let oversize_stage = tempfile::tempdir().unwrap();
+        let oversize_source = tempfile::tempdir().unwrap();
+        let oversize_file = oversize_source
+            .path()
+            .join("programs")
+            .join(&platform)
+            .join(filename("agistack-opensky-ui", &platform));
+        fs::create_dir_all(oversize_file.parent().unwrap()).unwrap();
+        fs::File::create(&oversize_file)
+            .unwrap()
+            .set_len(COMPANION_LIMIT + 1)
+            .unwrap();
+        let mut fresh = agistack_runtime::PluginNativeCompanionSpec {
+            program: "agistack-opensky-ui".into(),
+            program_variants: BTreeMap::new(),
+        };
+        let err = stage_native_companion(oversize_source.path(), oversize_stage.path(), &mut fresh)
+            .unwrap_err();
+        assert!(
+            err.contains(&format!("exceeds {COMPANION_LIMIT} bytes")),
+            "{err}"
+        );
+        assert_eq!(fs::read_dir(oversize_stage.path()).unwrap().count(), 0);
     }
 }

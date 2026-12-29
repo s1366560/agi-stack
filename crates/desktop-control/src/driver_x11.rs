@@ -1,49 +1,79 @@
-//! Linux X11 / Wayland native desktop driver.
-//!
-//! Strictly invokes fixed absolute executable paths with `env_clear()` and
-//! allowlisted session environment variables — NEVER spawns `sh -c` or any shell.
+//! Native Linux X11 desktop driver powered by pure-Rust `x11rb` and async `zbus`
+//! AT-SPI2 (zero per-call `xdotool`/`xprop`/`import`/`xrandr`/`wmctrl`/`xclip`
+//! subprocess spawning).
 
-use std::path::Path;
-use std::sync::Mutex as StdMutex;
-use std::time::Duration;
+#[path = "driver_x11_capture.rs"]
+pub mod capture;
+#[path = "driver_x11_clipboard.rs"]
+pub mod clipboard;
+#[path = "driver_x11_composite.rs"]
+pub mod composite;
+#[path = "driver_x11_input.rs"]
+pub mod input;
+#[path = "driver_x11_ops.rs"]
+mod ops;
+#[path = "driver_x11_windows.rs"]
+pub mod windows;
+#[path = "driver_x11_xi2.rs"]
+pub mod xi2;
+
+use std::sync::{Arc, Mutex as StdMutex};
 
 use agistack_runtime::DesktopMouseButton;
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use base64::Engine as _;
 use serde_json::{json, Value};
 
+use crate::atspi::AtspiClient;
 use crate::clipboard::ClipboardSnapshot;
 use crate::driver::{
-    spawn_allowlisted_app, AppLaunchAllowlist, CapturedFrame, ControlBounds, CursorPoint,
-    DesktopControlNode, DesktopNativeDriver, DisplayInfo, DriverCapabilities, DriverDiagnostics,
+    spawn_allowlisted_app, AppLaunchAllowlist, CapturedFrame, CursorPoint, DesktopControlNode,
+    DesktopNativeDriver, DisplayInfo, DriverCapabilities, DriverDiagnostics,
     ForegroundWindowIdentity, HardwareActivityCounters, WindowInfo, WindowLockState,
 };
-use crate::process_guard::{run_clean_command_output, run_clean_command_with_stdin};
+use crate::hud_exclusion::HudExclusionRegistry;
+use crate::protected_entry::ProtectedEntryState;
 
-const XDOTOOL_BIN: &str = "/usr/bin/xdotool";
-const XCLIP_BIN: &str = "/usr/bin/xclip";
-const XRANDR_BIN: &str = "/usr/bin/xrandr";
-const WMCTRL_BIN: &str = "/usr/bin/wmctrl";
-const XPROP_BIN: &str = "/usr/bin/xprop";
-const IMPORT_BIN: &str = "/usr/bin/import";
-const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_secs(2);
+use self::input::x11_keysym_for_key_token;
+#[cfg(target_os = "linux")]
+use self::ops::X11NativeRuntime;
+#[cfg(target_os = "linux")]
+use self::windows::parse_x11_window_id_u32;
+pub use self::windows::{build_x11_import_args, resolve_x11_capture_window};
+use self::xi2::Xi2SharedCounters;
+
+#[cfg(test)]
+#[async_trait]
+pub(crate) trait X11TestInputSink: Send + Sync {
+    async fn mouse_move(&self, x: f64, y: f64) -> Result<(), String>;
+    async fn button_down(&self, btn: u8) -> Result<(), String>;
+    async fn button_up(&self, btn: u8) -> Result<(), String>;
+    async fn button_click(&self, btn: u8, clicks: u8) -> Result<(), String>;
+    async fn key_down(&self, token: &str) -> Result<(), String>;
+    async fn key_up(&self, token: &str) -> Result<(), String>;
+}
 
 struct X11State {
     locked_window_id: Option<String>,
     held_modifiers: Vec<String>,
-    held_buttons: Vec<String>,
+    held_keycodes: Vec<u8>,
+    held_buttons: Vec<u8>,
     last_cursor: CursorPoint,
-    /// `(written_text, uuid_ownership_marker)` for single-owner `xclip` correlation.
     clipboard_ownership: Option<(String, String)>,
     allowlist: AppLaunchAllowlist,
 }
 
-/// Linux native driver operating over X11 fixed-path utilities with `env_clear()`.
+/// Native Linux X11 desktop driver backed by `x11rb` and async `zbus` AT-SPI2.
 pub struct X11DesktopDriver {
     state: StdMutex<X11State>,
+    hud_exclusion: StdMutex<Option<Arc<HudExclusionRegistry>>>,
+    xi2_counters: Arc<Xi2SharedCounters>,
+    atspi: AtspiClient,
+    #[cfg(target_os = "linux")]
+    runtime: Arc<StdMutex<Option<Arc<X11NativeRuntime>>>>,
+    #[cfg(target_os = "linux")]
+    runtime_init: Arc<StdMutex<()>>,
     #[cfg(test)]
-    xdotool_bin_override: Option<std::path::PathBuf>,
+    test_input_sink: Option<Arc<dyn X11TestInputSink>>,
 }
 
 impl Default for X11DesktopDriver {
@@ -62,78 +92,56 @@ impl X11DesktopDriver {
             state: StdMutex::new(X11State {
                 locked_window_id: None,
                 held_modifiers: Vec::new(),
+                held_keycodes: Vec::new(),
                 held_buttons: Vec::new(),
                 last_cursor: CursorPoint::default(),
                 clipboard_ownership: None,
                 allowlist,
             }),
+            hud_exclusion: StdMutex::new(None),
+            xi2_counters: Arc::new(Xi2SharedCounters::new()),
+            atspi: AtspiClient::new(),
+            #[cfg(target_os = "linux")]
+            runtime: Arc::new(StdMutex::new(None)),
+            #[cfg(target_os = "linux")]
+            runtime_init: Arc::new(StdMutex::new(())),
             #[cfg(test)]
-            xdotool_bin_override: None,
+            test_input_sink: None,
         }
     }
 
     #[cfg(test)]
-    fn with_xdotool_override(path: std::path::PathBuf) -> Self {
+    pub(crate) fn with_test_input_sink(sink: Arc<dyn X11TestInputSink>) -> Self {
         let mut drv = Self::new();
-        drv.xdotool_bin_override = Some(path);
+        drv.test_input_sink = Some(sink);
         drv
     }
 
-    async fn run_xdotool(&self, args: &[&str]) -> Result<Vec<u8>, String> {
-        #[cfg(test)]
-        if let Some(ref custom) = self.xdotool_bin_override {
-            let bin = custom.to_string_lossy();
-            return Self::run_fixed_tool(&bin, args).await;
-        }
-        Self::run_fixed_tool(XDOTOOL_BIN, args).await
+    /// Exposes the shared XI 2.1 physical activity counters for diagnostics and
+    /// deterministic takeover verification.
+    pub fn xi2_counters(&self) -> &Arc<Xi2SharedCounters> {
+        &self.xi2_counters
     }
 
-    fn can_run_xdotool(&self) -> bool {
-        #[cfg(test)]
-        if let Some(ref custom) = self.xdotool_bin_override {
-            return custom.is_file();
-        }
-        Path::new(XDOTOOL_BIN).is_file() && Self::has_display()
+    pub(super) fn has_display() -> bool {
+        std::env::var_os("DISPLAY").is_some()
     }
 
-    fn has_display() -> bool {
-        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+    pub(super) fn excluded_window_ids(&self) -> Vec<u64> {
+        self.hud_exclusion
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|reg| reg.window_ids())
+            .unwrap_or_default()
     }
 
-    async fn run_fixed_tool(bin: &str, args: &[&str]) -> Result<Vec<u8>, String> {
-        let path = Path::new(bin);
-        if !path.is_file() {
-            return Err(format!("required desktop helper '{bin}' is not installed"));
-        }
-        let output = run_clean_command_output(path, args).await?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(format!("'{bin}' exited with error: {stderr}"));
-        }
-        Ok(output.stdout)
-    }
-
-    /// Writes `stdin_bytes` to a fixed-path tool with stdout/stderr redirected
-    /// to `Stdio::null()` and bounded wait timeout so daemon-forking tools like
-    /// `xclip -selection clipboard -i` never hang on inherited pipes.
-    async fn run_fixed_tool_with_stdin(
-        bin: &str,
-        args: &[&str],
-        stdin_bytes: &[u8],
-    ) -> Result<(), String> {
-        let path = Path::new(bin);
-        if !path.is_file() {
-            return Err(format!("required desktop helper '{bin}' is not installed"));
-        }
-        run_clean_command_with_stdin(path, args, stdin_bytes, CLIPBOARD_CMD_TIMEOUT).await
-    }
-
-    fn record_clipboard_ownership(&self, text: &str, marker: Option<&str>) {
+    pub(super) fn record_clipboard_ownership(&self, text: &str, marker: Option<&str>) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.clipboard_ownership = marker.map(|m| (text.to_string(), m.to_string()));
     }
 
-    fn resolve_clipboard_ownership(&self, live_text: Option<&str>) -> Option<String> {
+    pub(super) fn resolve_clipboard_ownership(&self, live_text: Option<&str>) -> Option<String> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let matched = correlate_clipboard_marker(live_text, st.clipboard_ownership.as_ref());
         if matched.is_none() {
@@ -142,48 +150,22 @@ impl X11DesktopDriver {
         matched
     }
 
-    fn set_button_held(&self, btn: &str, held: bool) {
+    pub(super) fn set_button_held(&self, btn: u8, held: bool) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if held {
-            if !st.held_buttons.iter().any(|b| b == btn) {
-                st.held_buttons.push(btn.to_string());
+            if !st.held_buttons.contains(&btn) {
+                st.held_buttons.push(btn);
             }
         } else {
-            st.held_buttons.retain(|b| b != btn);
+            st.held_buttons.retain(|&b| b != btn);
         }
     }
 
-    fn x11_button(button: DesktopMouseButton) -> &'static str {
-        match button {
-            DesktopMouseButton::Left => "1",
-            DesktopMouseButton::Middle => "2",
-            DesktopMouseButton::Right => "3",
-        }
-    }
-
-    fn sanitize_key_token(token: &str) -> Result<String, String> {
-        let trimmed = token.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > 32
-            || !trimmed
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Err(format!("invalid key token '{token}'"));
-        }
-        let mapped = match trimmed.to_ascii_lowercase().as_str() {
-            "control" | "ctrl" => "Control_L",
-            "shift" => "Shift_L",
-            "alt" | "option" => "Alt_L",
-            "meta" | "super" | "command" | "cmd" => "Super_L",
-            "enter" | "return" => "Return",
-            "esc" | "escape" => "Escape",
-            "space" => "space",
-            "tab" => "Tab",
-            "backspace" => "BackSpace",
-            _ => trimmed,
-        };
-        Ok(mapped.to_string())
+    #[cfg(target_os = "linux")]
+    fn resolve_target_pid_for_window(window_id: Option<&str>) -> Option<u32> {
+        let win = window_id.and_then(parse_x11_window_id_u32)?;
+        let (conn, _) = x11rb::rust_connection::RustConnection::connect(None).ok()?;
+        windows::window_pid_native(&conn, win)
     }
 }
 
@@ -209,17 +191,36 @@ impl DesktopNativeDriver for X11DesktopDriver {
         "x11"
     }
 
-    async fn mouse_move(&self, x: f64, y: f64) -> Result<(), String> {
-        if !x.is_finite() || !y.is_finite() {
-            return Err("mouse_move coordinates must be finite".into());
+    fn attach_hud_exclusion(&self, registry: Arc<HudExclusionRegistry>) {
+        let mut guard = self.hud_exclusion.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(registry);
+    }
+
+    async fn protected_entry_state(&self) -> ProtectedEntryState {
+        if !self.atspi.endpoint_likely_available() {
+            return ProtectedEntryState::Unavailable;
         }
-        let xs = (x.round() as i64).to_string();
-        let ys = (y.round() as i64).to_string();
-        self.run_xdotool(&["mousemove", "--sync", "--", &xs, &ys])
-            .await?;
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.last_cursor = CursorPoint { x, y };
-        Ok(())
+        #[cfg(target_os = "linux")]
+        let active_pid = if Self::has_display() {
+            tokio::task::spawn_blocking(|| {
+                let (conn, screen) = x11rb::rust_connection::RustConnection::connect(None).ok()?;
+                windows::active_window_pid_native(&conn, screen)
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let active_pid = None;
+        self.atspi
+            .focused_protected_entry_state_for_pid(active_pid)
+            .await
+    }
+
+    async fn mouse_move(&self, x: f64, y: f64) -> Result<(), String> {
+        self.native_mouse_move(x, y).await
     }
 
     async fn mouse_click(
@@ -230,8 +231,9 @@ impl DesktopNativeDriver for X11DesktopDriver {
         clicks: u8,
         modifiers: &[String],
     ) -> Result<(), String> {
-        self.mouse_move(x, y).await?;
-        self.mouse_click_in_place(button, clicks, modifiers).await
+        self.native_mouse_move(x, y).await?;
+        self.native_mouse_click_in_place(button, clicks, modifiers)
+            .await
     }
 
     async fn mouse_click_in_place(
@@ -240,44 +242,8 @@ impl DesktopNativeDriver for X11DesktopDriver {
         clicks: u8,
         modifiers: &[String],
     ) -> Result<(), String> {
-        let repeat = clicks.clamp(1, 3).to_string();
-        let btn = Self::x11_button(button);
-        let mapped_mods = modifiers
-            .iter()
-            .map(|m| Self::sanitize_key_token(m))
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut pressed: Vec<String> = Vec::with_capacity(mapped_mods.len());
-        for m in &mapped_mods {
-            if let Err(err) = self.run_xdotool(&["keydown", "--", m]).await {
-                for held in pressed.iter().rev() {
-                    let _ = self.run_xdotool(&["keyup", "--", held]).await;
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.held_modifiers.retain(|existing| existing != held);
-                }
-                return Err(err);
-            }
-            {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if !st.held_modifiers.contains(m) {
-                    st.held_modifiers.push(m.clone());
-                }
-            }
-            pressed.push(m.clone());
-        }
-        self.set_button_held(btn, true);
-        let click_res = self
-            .run_xdotool(&["click", "--repeat", &repeat, "--", btn])
-            .await;
-        if click_res.is_ok() {
-            self.set_button_held(btn, false);
-        }
-        for m in pressed.iter().rev() {
-            let _ = self.run_xdotool(&["keyup", "--", m]).await;
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.held_modifiers.retain(|existing| existing != m);
-        }
-        click_res.map(|_| ())
+        self.native_mouse_click_in_place(button, clicks, modifiers)
+            .await
     }
 
     async fn mouse_drag(
@@ -289,27 +255,15 @@ impl DesktopNativeDriver for X11DesktopDriver {
         button: DesktopMouseButton,
         _duration_ms: Option<u64>,
     ) -> Result<(), String> {
-        let btn = Self::x11_button(button);
-        self.mouse_move(from_x, from_y).await?;
-        self.set_button_held(btn, true);
-        if let Err(err) = self.run_xdotool(&["mousedown", "--", btn]).await {
-            self.set_button_held(btn, false);
-            return Err(err);
-        }
-        let move_res = self.mouse_move(to_x, to_y).await;
-        let up_res = self.run_xdotool(&["mouseup", "--", btn]).await;
-        if up_res.is_ok() {
-            self.set_button_held(btn, false);
-        }
-        move_res?;
-        up_res.map(|_| ())
+        self.native_mouse_drag(from_x, from_y, to_x, to_y, button)
+            .await
     }
 
     async fn mouse_scroll(&self, x: f64, y: f64, delta_x: f64, delta_y: f64) -> Result<(), String> {
         if !delta_x.is_finite() || !delta_y.is_finite() {
             return Err("scroll deltas must be finite".into());
         }
-        self.mouse_move(x, y).await?;
+        self.native_mouse_move(x, y).await?;
         self.mouse_scroll_in_place(delta_x, delta_y).await
     }
 
@@ -317,124 +271,102 @@ impl DesktopNativeDriver for X11DesktopDriver {
         if !delta_x.is_finite() || !delta_y.is_finite() {
             return Err("scroll deltas must be finite".into());
         }
-        if delta_y.abs() >= 0.5 {
-            let btn = if delta_y > 0.0 { "5" } else { "4" };
-            let steps = (delta_y.abs().round() as u32).clamp(1, 20).to_string();
-            Self::run_fixed_tool(XDOTOOL_BIN, &["click", "--repeat", &steps, "--", btn]).await?;
+        #[cfg(target_os = "linux")]
+        {
+            self.run_blocking(move |rt| {
+                let eng = rt.input.lock().unwrap_or_else(|e| e.into_inner());
+                if delta_y.abs() >= 0.5 {
+                    let btn = if delta_y > 0.0 { 5 } else { 4 };
+                    eng.mouse_wheel(btn, delta_y.abs().round() as u32)?;
+                }
+                if delta_x.abs() >= 0.5 {
+                    let btn = if delta_x > 0.0 { 7 } else { 6 };
+                    eng.mouse_wheel(btn, delta_x.abs().round() as u32)?;
+                }
+                Ok(())
+            })
+            .await
         }
-        if delta_x.abs() >= 0.5 {
-            let btn = if delta_x > 0.0 { "7" } else { "6" };
-            let steps = (delta_x.abs().round() as u32).clamp(1, 20).to_string();
-            Self::run_fixed_tool(XDOTOOL_BIN, &["click", "--repeat", &steps, "--", btn]).await?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err("X11 native driver is only supported on Linux".into())
         }
-        Ok(())
     }
 
     async fn type_text(&self, text: &str) -> Result<(), String> {
         if text.is_empty() {
             return Ok(());
         }
-        Self::run_fixed_tool(XDOTOOL_BIN, &["type", "--delay", "1", "--", text])
+        #[cfg(target_os = "linux")]
+        {
+            let owned = text.to_string();
+            self.run_blocking(move |rt| {
+                let eng = rt.input.lock().unwrap_or_else(|e| e.into_inner());
+                eng.type_text(&owned)
+            })
             .await
-            .map(|_| ())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err("X11 native driver is only supported on Linux".into())
+        }
     }
 
     async fn key_press(&self, key: &str, modifiers: &[String]) -> Result<(), String> {
-        let mut parts = Vec::with_capacity(modifiers.len() + 1);
+        let mut chord = Vec::with_capacity(modifiers.len() + 1);
         for m in modifiers {
-            parts.push(Self::sanitize_key_token(m)?);
+            let _ = x11_keysym_for_key_token(m)?;
+            chord.push(m.clone());
         }
-        parts.push(Self::sanitize_key_token(key)?);
-        let chord = parts.join("+");
-        Self::run_fixed_tool(XDOTOOL_BIN, &["key", "--", &chord])
+        let _ = x11_keysym_for_key_token(key)?;
+        chord.push(key.to_string());
+        #[cfg(target_os = "linux")]
+        {
+            self.run_blocking(move |rt| {
+                let eng = rt.input.lock().unwrap_or_else(|e| e.into_inner());
+                eng.press_chord(&chord)
+            })
             .await
-            .map(|_| ())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = chord;
+            Err("X11 native driver is only supported on Linux".into())
+        }
     }
 
     async fn key_combo(&self, keys: &[String]) -> Result<(), String> {
         if keys.is_empty() {
             return Err("key_combo requires at least one key".into());
         }
-        let mapped = keys
-            .iter()
-            .map(|k| Self::sanitize_key_token(k))
-            .collect::<Result<Vec<_>, _>>()?;
-        let chord = mapped.join("+");
-        Self::run_fixed_tool(XDOTOOL_BIN, &["key", "--", &chord])
+        for k in keys {
+            let _ = x11_keysym_for_key_token(k)?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let chord = keys.to_vec();
+            self.run_blocking(move |rt| {
+                let eng = rt.input.lock().unwrap_or_else(|e| e.into_inner());
+                eng.press_chord(&chord)
+            })
             .await
-            .map(|_| ())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err("X11 native driver is only supported on Linux".into())
+        }
     }
 
     async fn release_all_modifiers(&self) -> Result<(), String> {
-        let (buttons_to_release, mods_to_release) = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let buttons = std::mem::take(&mut st.held_buttons);
-            let mut mods = std::mem::take(&mut st.held_modifiers);
-            for default_mod in ["Shift_L", "Control_L", "Alt_L", "Super_L"] {
-                if !mods.iter().any(|m| m == default_mod) {
-                    mods.push(default_mod.to_string());
-                }
-            }
-            (buttons, mods)
-        };
-        if self.can_run_xdotool() {
-            for btn in buttons_to_release.into_iter().rev() {
-                let _ = self.run_xdotool(&["mouseup", "--", &btn]).await;
-            }
-            for modifier in mods_to_release {
-                let _ = self.run_xdotool(&["keyup", "--", &modifier]).await;
-            }
-        }
-        Ok(())
+        self.native_release_all_modifiers().await
     }
 
     async fn hardware_activity_counters(&self) -> Result<HardwareActivityCounters, String> {
-        if Path::new(XDOTOOL_BIN).is_file() && Self::has_display() {
-            if let Ok(raw) =
-                Self::run_fixed_tool(XDOTOOL_BIN, &["getmouselocation", "--shell"]).await
-            {
-                let text = String::from_utf8_lossy(&raw);
-                let mut x = None;
-                let mut y = None;
-                for line in text.lines() {
-                    if let Some(v) = line.strip_prefix("X=") {
-                        x = v.trim().parse::<f64>().ok();
-                    } else if let Some(v) = line.strip_prefix("Y=") {
-                        y = v.trim().parse::<f64>().ok();
-                    }
-                }
-                if let (Some(cx), Some(cy)) = (x, y) {
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.last_cursor = CursorPoint { x: cx, y: cy };
-                }
-            }
-        }
-        let cursor = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_cursor;
-        Ok(HardwareActivityCounters {
-            mouse_events: 0,
-            key_events: 0,
-            cursor,
-        })
+        self.native_hardware_activity_counters().await
     }
 
     async fn clipboard_read_snapshot(&self) -> Result<ClipboardSnapshot, String> {
-        let text = tokio::time::timeout(
-            CLIPBOARD_CMD_TIMEOUT,
-            Self::run_fixed_tool(XCLIP_BIN, &["-selection", "clipboard", "-o"]),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .map(|b| String::from_utf8_lossy(&b).to_string());
-        let ownership_marker = self.resolve_clipboard_ownership(text.as_deref());
-        Ok(ClipboardSnapshot {
-            text,
-            ownership_marker,
-        })
+        self.native_clipboard_read_snapshot().await
     }
 
     async fn clipboard_write_with_marker(
@@ -442,160 +374,179 @@ impl DesktopNativeDriver for X11DesktopDriver {
         text: &str,
         marker: Option<&str>,
     ) -> Result<(), String> {
-        // Write plain UTF-8 clipboard payload once (a second xclip invocation would
-        // evict the first selection owner and wipe out the pasted text).
-        Self::run_fixed_tool_with_stdin(
-            XCLIP_BIN,
-            &["-selection", "clipboard", "-i"],
-            text.as_bytes(),
-        )
-        .await?;
-        self.record_clipboard_ownership(text, marker);
-        Ok(())
+        #[cfg(target_os = "linux")]
+        {
+            let owned = text.to_string();
+            self.run_blocking(move |rt| {
+                let mut clip_guard = rt.clipboard.lock().unwrap_or_else(|e| e.into_inner());
+                if clip_guard.is_none() {
+                    *clip_guard = Some(clipboard::X11ClipboardEngine::start()?);
+                }
+                clip_guard.as_ref().unwrap().write_text(&owned)
+            })
+            .await?;
+            self.record_clipboard_ownership(text, marker);
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (text, marker);
+            Err("X11 native driver is only supported on Linux".into())
+        }
     }
 
     async fn clipboard_clear(&self) -> Result<(), String> {
         self.record_clipboard_ownership("", None);
-        Self::run_fixed_tool_with_stdin(XCLIP_BIN, &["-selection", "clipboard", "-i"], b"").await
+        #[cfg(target_os = "linux")]
+        {
+            self.run_blocking(|rt| {
+                let mut clip_guard = rt.clipboard.lock().unwrap_or_else(|e| e.into_inner());
+                if clip_guard.is_none() {
+                    *clip_guard = Some(clipboard::X11ClipboardEngine::start()?);
+                }
+                clip_guard.as_ref().unwrap().clear()
+            })
+            .await
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err("X11 native driver is only supported on Linux".into())
+        }
     }
 
     async fn capabilities(&self) -> Result<DriverCapabilities, String> {
-        let has_display = Self::has_display();
+        #[cfg(target_os = "linux")]
+        let x11_ready = Self::has_display() && self.run_blocking(|_rt| Ok(())).await.is_ok();
+        #[cfg(not(target_os = "linux"))]
+        let x11_ready = false;
+        let accessibility_available = self.atspi.probe_available().await;
         Ok(DriverCapabilities {
             platform: "linux".into(),
             driver_kind: "x11".into(),
-            input_available: has_display && Path::new(XDOTOOL_BIN).is_file(),
-            accessibility_available: false,
-            capture_available: has_display && Path::new(IMPORT_BIN).is_file(),
+            input_available: x11_ready,
+            accessibility_available,
+            capture_available: x11_ready,
             window_lock_supported: true,
             app_launcher_supported: true,
         })
     }
 
     async fn list_displays(&self) -> Result<Vec<DisplayInfo>, String> {
-        if !Self::has_display() || !Path::new(XRANDR_BIN).is_file() {
-            return Ok(Vec::new());
-        }
-        let raw = Self::run_fixed_tool(XRANDR_BIN, &["--query"]).await?;
-        let text = String::from_utf8_lossy(&raw);
-        let mut displays = Vec::new();
-        for line in text.lines() {
-            if !line.contains(" connected") {
-                continue;
+        #[cfg(target_os = "linux")]
+        {
+            if !Self::has_display() {
+                return Ok(Vec::new());
             }
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            let Some(name) = parts.first() else {
-                continue;
-            };
-            let primary = parts.contains(&"primary");
-            let geom = parts
-                .iter()
-                .find(|p| p.contains('x') && p.contains('+'))
-                .copied();
-            if let Some(geom) = geom {
-                if let Some((w, h, x, y)) = parse_xrandr_geometry(geom) {
-                    displays.push(DisplayInfo {
-                        id: (*name).to_string(),
-                        name: (*name).to_string(),
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                        scale_factor: 1.0,
-                        primary,
-                    });
-                }
-            }
+            tokio::task::spawn_blocking(|| {
+                let (conn, screen) = x11rb::rust_connection::RustConnection::connect(None)
+                    .map_err(|e| format!("X11 display query connect failed: {e}"))?;
+                windows::list_displays_native(&conn, screen)
+            })
+            .await
+            .map_err(|e| format!("X11 display query worker failed: {e}"))?
         }
-        Ok(displays)
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Vec::new())
+        }
     }
 
-    async fn list_windows(&self, _include_minimized: bool) -> Result<Vec<WindowInfo>, String> {
-        if !Self::has_display() || !Path::new(WMCTRL_BIN).is_file() {
-            return Ok(Vec::new());
-        }
-        let raw = Self::run_fixed_tool(WMCTRL_BIN, &["-lGp"]).await?;
-        let text = String::from_utf8_lossy(&raw);
-        let mut out = Vec::new();
-        for line in text.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 8 {
-                continue;
+    async fn list_windows(&self, include_minimized: bool) -> Result<Vec<WindowInfo>, String> {
+        #[cfg(target_os = "linux")]
+        {
+            if !Self::has_display() {
+                return Ok(Vec::new());
             }
-            let parse_f = |i: usize| parts[i].parse::<f64>().unwrap_or(0.0);
-            out.push(WindowInfo {
-                id: parts[0].to_string(),
-                title: parts[8..].join(" "),
-                app_id: parts[7].to_string(),
-                pid: parts[2].parse::<u32>().unwrap_or(0),
-                bounds: ControlBounds {
-                    x: parse_f(3),
-                    y: parse_f(4),
-                    width: parse_f(5),
-                    height: parse_f(6),
-                },
-                minimized: false,
-                display_id: None,
-            });
+            let excluded = self.excluded_window_ids();
+            tokio::task::spawn_blocking(move || {
+                let (conn, screen) = x11rb::rust_connection::RustConnection::connect(None)
+                    .map_err(|e| format!("X11 window query connect failed: {e}"))?;
+                windows::list_windows_native(&conn, screen, include_minimized, &excluded)
+            })
+            .await
+            .map_err(|e| format!("X11 window query worker failed: {e}"))?
         }
-        Ok(out)
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = include_minimized;
+            Ok(Vec::new())
+        }
     }
 
     async fn active_controls(
         &self,
-        _window_id: Option<&str>,
-        _max_depth: Option<u32>,
+        window_id: Option<&str>,
+        max_depth: Option<u32>,
     ) -> Result<Vec<DesktopControlNode>, String> {
-        Ok(Vec::new())
+        #[cfg(target_os = "linux")]
+        let target_pid = if let Some(wid) = window_id {
+            let wid_owned = wid.to_string();
+            tokio::task::spawn_blocking(move || {
+                Self::resolve_target_pid_for_window(Some(&wid_owned))
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let target_pid = None;
+        self.atspi
+            .active_controls(window_id, target_pid, max_depth)
+            .await
     }
 
     async fn background_controls(
         &self,
-        _window_id: &str,
-        _max_depth: Option<u32>,
+        window_id: &str,
+        max_depth: Option<u32>,
     ) -> Result<Vec<DesktopControlNode>, String> {
-        Ok(Vec::new())
+        #[cfg(target_os = "linux")]
+        let target_pid = {
+            let wid_owned = window_id.to_string();
+            tokio::task::spawn_blocking(move || {
+                Self::resolve_target_pid_for_window(Some(&wid_owned))
+            })
+            .await
+            .ok()
+            .flatten()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let target_pid = None;
+        self.atspi
+            .background_controls(window_id, target_pid, max_depth)
+            .await
     }
 
     async fn foreground_identity(&self) -> Result<ForegroundWindowIdentity, String> {
-        if !Self::has_display() || !Path::new(XDOTOOL_BIN).is_file() {
-            return Err("X11 display or xdotool unavailable".into());
+        #[cfg(target_os = "linux")]
+        {
+            if !Self::has_display() {
+                return Err("X11 DISPLAY unavailable".into());
+            }
+            tokio::task::spawn_blocking(|| {
+                let (conn, screen) = x11rb::rust_connection::RustConnection::connect(None)
+                    .map_err(|e| format!("X11 foreground connect failed: {e}"))?;
+                windows::foreground_identity_native(&conn, screen)
+            })
+            .await
+            .map_err(|e| format!("X11 foreground worker failed: {e}"))?
         }
-        let win_id = String::from_utf8_lossy(
-            &Self::run_fixed_tool(XDOTOOL_BIN, &["getactivewindow"]).await?,
-        )
-        .trim()
-        .to_string();
-        let pid = Self::run_fixed_tool(XDOTOOL_BIN, &["getwindowpid", "--", &win_id])
-            .await
-            .ok()
-            .and_then(|b| String::from_utf8_lossy(&b).trim().parse::<u32>().ok())
-            .unwrap_or(0);
-        let title = Self::run_fixed_tool(XDOTOOL_BIN, &["getwindowname", "--", &win_id])
-            .await
-            .ok()
-            .map(|b| String::from_utf8_lossy(&b).trim().to_string())
-            .unwrap_or_default();
-        let app_id = if Path::new(XPROP_BIN).is_file() {
-            Self::run_fixed_tool(XPROP_BIN, &["-id", &win_id, "WM_CLASS"])
-                .await
-                .ok()
-                .map(|b| String::from_utf8_lossy(&b).trim().to_string())
-                .unwrap_or_else(|| "x11.window".into())
-        } else {
-            "x11.window".into()
-        };
-        Ok(ForegroundWindowIdentity::new(win_id, app_id, title, pid))
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err("X11 native driver is only supported on Linux".into())
+        }
     }
 
     async fn direct_invoke(
         &self,
-        _control_id: &str,
-        _action: &str,
+        control_id: &str,
+        action: &str,
         _window_id: Option<&str>,
-        _value: Option<Value>,
+        value: Option<Value>,
     ) -> Result<Value, String> {
-        Err("AT-SPI direct control invoke is unavailable on this X11 host".into())
+        self.atspi.direct_invoke(control_id, action, value).await
     }
 
     async fn set_window_lock(&self, window_id: Option<&str>) -> Result<WindowLockState, String> {
@@ -622,39 +573,11 @@ impl DesktopNativeDriver for X11DesktopDriver {
         &self,
         display_id: Option<&str>,
         window_id: Option<&str>,
-        _max_width: Option<u32>,
+        max_width: Option<u32>,
         format: Option<&str>,
     ) -> Result<CapturedFrame, String> {
-        let locked_window_id = {
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .locked_window_id
-                .clone()
-        };
-        let effective_window_id =
-            resolve_x11_capture_window(locked_window_id.as_deref(), window_id)?;
-        let args = build_x11_import_args(display_id, effective_window_id.as_deref(), format)?;
-
-        if !Self::has_display() || !Path::new(IMPORT_BIN).is_file() {
-            return Err("X11 screen capture helper unavailable".into());
-        }
-        let use_jpeg = matches!(
-            format.map(str::to_ascii_lowercase).as_deref(),
-            Some("jpeg" | "jpg")
-        );
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let bytes = Self::run_fixed_tool(IMPORT_BIN, &arg_refs).await?;
-        let img = image::load_from_memory(&bytes)
-            .map_err(|e| format!("failed to decode captured X11 frame: {e}"))?;
-        Ok(CapturedFrame {
-            mime_type: if use_jpeg { "image/jpeg" } else { "image/png" }.into(),
-            width: img.width(),
-            height: img.height(),
-            data_base64: BASE64_STANDARD.encode(bytes),
-            display_id: display_id.map(str::to_owned),
-            window_id: effective_window_id,
-        })
+        self.native_capture_frame(display_id, window_id, max_width, format)
+            .await
     }
 
     async fn launch_app(&self, app_id: &str, args: &[String]) -> Result<Value, String> {
@@ -672,121 +595,41 @@ impl DesktopNativeDriver for X11DesktopDriver {
     }
 
     async fn diagnostics(&self) -> Result<DriverDiagnostics, String> {
-        let displays = self.list_displays().await.unwrap_or_default();
-        let (locked_window_id, held_modifiers) = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.locked_window_id.clone(), st.held_modifiers.clone())
-        };
-        Ok(DriverDiagnostics {
-            platform: "linux".into(),
-            driver_kind: "x11".into(),
-            display_count: displays.len(),
-            locked_window_id,
-            held_modifiers,
-            permissions: json!({
-                "display_env": Self::has_display(),
-                "xdotool": Path::new(XDOTOOL_BIN).is_file(),
-                "xclip": Path::new(XCLIP_BIN).is_file(),
-                "xrandr": Path::new(XRANDR_BIN).is_file(),
-                "wmctrl": Path::new(WMCTRL_BIN).is_file(),
-                "import": Path::new(IMPORT_BIN).is_file(),
-            }),
-            notes: vec!["Linux X11 fixed-path driver (env_clear, zero shell)".into()],
-        })
+        self.native_diagnostics().await
     }
 }
 
-fn parse_xrandr_geometry(geom: &str) -> Option<(u32, u32, i32, i32)> {
-    let (size, rest) = geom.split_once('+')?;
-    let (w_str, h_str) = size.split_once('x')?;
-    let (x_str, y_str) = rest.split_once('+')?;
-    Some((
-        w_str.parse().ok()?,
-        h_str.parse().ok()?,
-        x_str.parse().ok()?,
-        y_str.parse().ok()?,
-    ))
-}
+#[cfg(all(test, target_os = "linux"))]
+pub(super) async fn lock_xvfb_display() -> tokio::sync::MutexGuard<'static, ()> {
+    use std::sync::OnceLock;
+    use x11rb::rust_connection::RustConnection;
 
-/// Resolves the effective capture window against any active window lock on X11.
-pub fn resolve_x11_capture_window(
-    locked_window_id: Option<&str>,
-    requested_window_id: Option<&str>,
-) -> Result<Option<String>, String> {
-    let locked = locked_window_id.map(str::trim).filter(|s| !s.is_empty());
-    let requested = match requested_window_id {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err("invalid empty X11 window_id".into());
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static KEEPALIVE: OnceLock<Option<RustConnection>> = OnceLock::new();
+
+    let guard = LOCK.lock().await;
+    if std::env::var_os("DISPLAY").is_some() {
+        let _ = KEEPALIVE.get_or_init(|| {
+            for _ in 0..5 {
+                if let Ok((conn, _)) = RustConnection::connect(None) {
+                    return Some(conn);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            Some(trimmed)
-        }
-        None => None,
-    };
-    match (locked, requested) {
-        (Some(lock_id), Some(req_id)) if req_id != lock_id => Err(format!(
-            "window_lock_violation: requested X11 capture window '{req_id}' does not match locked window '{lock_id}'"
-        )),
-        (Some(lock_id), _) => Ok(Some(lock_id.to_owned())),
-        (None, Some(req_id)) => Ok(Some(req_id.to_owned())),
-        (None, None) => Ok(None),
+            None
+        });
     }
-}
-
-fn canonicalize_x11_window_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') {
-        return None;
-    }
-    if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        let val = u64::from_str_radix(hex, 16).ok()?;
-        return (val > 0).then(|| format!("0x{val:x}"));
-    }
-    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let val = trimmed.parse::<u64>().ok()?;
-    (val > 0).then(|| val.to_string())
-}
-
-/// Builds strict `/usr/bin/import` arguments honoring window and display scope
-/// (positive numeric/hex window IDs only; non-numeric IDs and bare `display_id` fail closed).
-pub fn build_x11_import_args(
-    display_id: Option<&str>,
-    effective_window_id: Option<&str>,
-    format: Option<&str>,
-) -> Result<Vec<String>, String> {
-    let out_arg = if matches!(
-        format.map(str::to_ascii_lowercase).as_deref(),
-        Some("jpeg" | "jpg")
-    ) {
-        "jpeg:-"
-    } else {
-        "png:-"
-    };
-    if let Some(raw_wid) = effective_window_id {
-        let wid = canonicalize_x11_window_id(raw_wid).ok_or_else(|| {
-            "X11 native import requires numeric/hex window_id; delegate to scoped bridge"
-                .to_string()
-        })?;
-        return Ok(vec!["-window".into(), wid, out_arg.into()]);
-    }
-    if let Some(raw_did) = display_id {
-        if raw_did.trim().is_empty() {
-            return Err("invalid empty X11 display_id".into());
-        }
-        return Err("X11 native import cannot scope capture to display_id without a window target; delegate to scoped bridge".into());
-    }
-    Ok(vec!["-window".into(), "root".into(), out_arg.into()])
+    guard
 }
 
 #[cfg(test)]
 #[path = "driver_x11_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "driver_x11_native_tests.rs"]
+mod native_tests;
+
+#[cfg(test)]
+#[path = "driver_x11_review_tests.rs"]
+mod review_tests;

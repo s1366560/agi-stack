@@ -206,6 +206,7 @@ fn register_window_lock_routes(
                             Ok(r) if r.ok => {
                                 st.set_window_lock(None, None);
                                 st.broadcast_status_for_tenant(&req.principal.tenant_id);
+                                crate::hud::publish_hud_state(&st, &req.principal).await;
                                 return PluginHttpResponse::ok_json(&json!({
                                     "window_locked": false,
                                     "window_id": Value::Null,
@@ -249,6 +250,7 @@ fn register_window_lock_routes(
                         Ok(r) if r.ok => {
                             st.set_window_lock(Some(target_id.clone()), title.clone());
                             st.broadcast_status_for_tenant(&req.principal.tenant_id);
+                            crate::hud::publish_hud_state(&st, &req.principal).await;
                             PluginHttpResponse::ok_json(&json!({
                                 "window_locked": true,
                                 "window_id": target_id,
@@ -284,7 +286,9 @@ fn register_recording_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> 
                     if let Some(resp) = require_perm(&api, &req.principal, PERM_USE) {
                         return resp;
                     }
-                    PluginHttpResponse::ok_json(&st.list_recordings(&req.principal.tenant_id))
+                    let entries =
+                        crate::recordings::list_managed_recordings(&st, &req.principal).await;
+                    PluginHttpResponse::ok_json(&entries)
                 }
             }),
         )?;
@@ -317,9 +321,19 @@ fn register_recording_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> 
                             .await
                             {
                                 Ok((rec_id, output_path, data)) => {
+                                    let mime_type = data
+                                        .get("mime_type")
+                                        .and_then(Value::as_str)
+                                        .or_else(|| {
+                                            output_path.as_deref().and_then(
+                                                crate::recordings::recording_mime_type_for_path,
+                                            )
+                                        })
+                                        .unwrap_or("video/mp4");
                                     PluginHttpResponse::ok_json(&json!({
                                         "stopped": true,
                                         "recording_id": rec_id,
+                                        "mime_type": mime_type,
                                         "output_path": output_path,
                                         "data": data,
                                     }))
@@ -346,7 +360,12 @@ fn register_recording_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> 
                             {
                                 Ok(dto) => PluginHttpResponse::ok_json(&dto),
                                 Err((status, msg)) => {
-                                    err_resp(status, "RECORDING_UNAVAILABLE", &msg)
+                                    let code = if msg.contains("recording_encoder_unavailable") {
+                                        "recording_encoder_unavailable"
+                                    } else {
+                                        "RECORDING_UNAVAILABLE"
+                                    };
+                                    err_resp(status, code, &msg)
                                 }
                             }
                         }
@@ -532,17 +551,43 @@ fn register_permission_routes(host: &ScopedHostApi) -> RuntimeResult<()> {
                         Err(e) => return err_resp(400, "INVALID_BODY", &e),
                     };
                     let target = body.permission.as_deref().unwrap_or("accessibility");
-                    if !matches!(target, "accessibility" | "screen" | "microphone") {
+                    if !matches!(
+                        target,
+                        "accessibility" | "screen" | "microphone" | "automation"
+                    ) {
                         return err_resp(
                             400,
                             "INVALID_PERMISSION",
-                            "permission must be 'accessibility', 'screen', or 'microphone'",
+                            "permission must be 'accessibility', 'screen', 'microphone', or 'automation'",
                         );
                     }
+                    let guidance = format!(
+                        "Open OS Privacy Settings to grant '{target}' access for AGI Stack."
+                    );
+                    let opened = match api
+                        .desktop_inspect_call(
+                            &req.principal,
+                            DesktopInspectRequest::OpenPermissionSettings {
+                                permission: target.to_string(),
+                            },
+                        )
+                        .await
+                    {
+                        Ok(r) if r.ok => r
+                            .data
+                            .get("opened")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        Ok(_) => false,
+                        Err(agistack_runtime::RuntimeError::PermissionDenied { reason, .. }) => {
+                            return err_resp(403, "PERMISSION_DENIED", &reason);
+                        }
+                        Err(_) => false,
+                    };
                     PluginHttpResponse::ok_json(&json!({
-                        "opened": false,
+                        "opened": opened,
                         "permission": target,
-                        "guidance": format!("Open OS Privacy Settings to grant '{target}' access for AGI Stack."),
+                        "guidance": guidance,
                     }))
                 }
             }),

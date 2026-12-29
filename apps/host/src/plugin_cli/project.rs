@@ -208,6 +208,9 @@ pub(super) fn build_checked(
         PluginRuntimeKind::Declarative | PluginRuntimeKind::Mcp => {}
         PluginRuntimeKind::NativeModule => return Err("native_module is not a guest target".into()),
     }
+    if let Some(companion) = manifest.ui.native_companion.as_mut() {
+        agistack_plugins::program::stage_native_companion(&dir, &stage, companion)?;
+    }
     if manifest.assets.ui_dir.is_some() {
         toolchain::node(&dir, &stage, &manifest, "ui")?;
     }

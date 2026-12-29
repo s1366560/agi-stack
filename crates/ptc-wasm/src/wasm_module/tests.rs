@@ -122,6 +122,61 @@ async fn activation_checks_manifest_and_does_not_expose_caller_or_unbounded_memo
     }
 }
 
+#[test]
+fn check_manifest_allows_packaged_native_companion_variants_and_rejects_forgery() {
+    use agistack_runtime::{PluginNativeCompanionSpec, ProgramVariantSpec};
+    use std::collections::BTreeMap;
+
+    let mut guest_manifest = manifest();
+    guest_manifest.schema_version = agistack_runtime::PLUGIN_SCHEMA_VERSION_V2_1.into();
+    guest_manifest.compatibility.platforms = vec!["desktop".into()];
+    guest_manifest.runtime.parallel = true;
+    guest_manifest.permissions.required = vec!["desktop:surface".into()];
+    guest_manifest.ui.native_companion = Some(PluginNativeCompanionSpec {
+        program: "agistack-opensky-ui".into(),
+        program_variants: BTreeMap::new(),
+    });
+
+    let mut packaged = guest_manifest.clone();
+    packaged
+        .ui
+        .native_companion
+        .as_mut()
+        .unwrap()
+        .program_variants
+        .insert(
+            "linux-x86_64".into(),
+            ProgramVariantSpec {
+                sha256: "a".repeat(64),
+                size: 4096,
+                chunks: 1,
+            },
+        );
+
+    let guest_bytes = serde_json::to_vec(&guest_manifest).unwrap();
+    super::instance::check_manifest(&guest_bytes, &packaged, None)
+        .expect("packaged program_variants must match guest source manifest");
+
+    // Guest forging program_variants must fail closed.
+    let forged_bytes = serde_json::to_vec(&packaged).unwrap();
+    let forged_err = super::instance::check_manifest(&forged_bytes, &packaged, None).unwrap_err();
+    assert!(forged_err.to_string().contains("manifest mismatch"));
+
+    // Guest declaring a different companion program name must fail closed.
+    let mut wrong_program = guest_manifest.clone();
+    wrong_program.ui.native_companion.as_mut().unwrap().program = "agistack-other-ui".into();
+    let wrong_bytes = serde_json::to_vec(&wrong_program).unwrap();
+    let wrong_err = super::instance::check_manifest(&wrong_bytes, &packaged, None).unwrap_err();
+    assert!(wrong_err.to_string().contains("manifest mismatch"));
+
+    // Guest omitting native_companion when packaged manifest declares it must fail closed.
+    let mut omitted = guest_manifest;
+    omitted.ui.native_companion = None;
+    let omitted_bytes = serde_json::to_vec(&omitted).unwrap();
+    let omitted_err = super::instance::check_manifest(&omitted_bytes, &packaged, None).unwrap_err();
+    assert!(omitted_err.to_string().contains("manifest mismatch"));
+}
+
 #[tokio::test]
 async fn engine_interrupts_runaway_wasm_by_fuel_and_wall_clock() {
     let bytes = fixture("(loop $forever br $forever)", "i64.const 0", Value::Null);

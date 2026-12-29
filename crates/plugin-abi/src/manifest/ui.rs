@@ -1,10 +1,17 @@
 //! Portable UI declarations shared by native and sandboxed plugins.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod sidebar;
 pub use sidebar::*;
+
+/// Maximum uncompressed size per platform binary for `[ui.native_companion]` (9 MiB).
+pub const NATIVE_COMPANION_MAX_BYTES: u64 = 9 * 1024 * 1024;
+/// Chunk size used to slice signed native binaries inside `.agipkg` archives (12 MiB).
+pub const NATIVE_COMPANION_CHUNK_BYTES: u64 = 12 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -166,6 +173,53 @@ pub struct PluginUiCommandSpec {
     pub event_topic: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(
+    test,
+    ts(
+        export,
+        export_to = "../../../packages/plugin-contracts/src/generated/"
+    )
+)]
+pub struct ProgramVariantSpec {
+    pub sha256: String,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub size: u64,
+    pub chunks: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(
+    test,
+    ts(
+        export,
+        export_to = "../../../packages/plugin-contracts/src/generated/"
+    )
+)]
+pub struct PluginNativeCompanionSpec {
+    pub program: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(
+        test,
+        ts(as = "Option<BTreeMap<String, ProgramVariantSpec>>", optional)
+    )]
+    pub program_variants: BTreeMap<String, ProgramVariantSpec>,
+}
+
+fn deserialize_native_companion<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PluginNativeCompanionSpec>, D::Error> {
+    let fields = BTreeMap::<String, Value>::deserialize(deserializer)?;
+    let values = serde::de::value::MapDeserializer::new(fields.into_iter());
+    PluginNativeCompanionSpec::deserialize(values)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(
@@ -190,6 +244,13 @@ pub struct PluginUiSpec {
     )]
     #[cfg_attr(test, ts(optional))]
     pub notifications: Option<super::PluginNotificationSpec>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_native_companion",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(test, ts(optional))]
+    pub native_companion: Option<PluginNativeCompanionSpec>,
     #[serde(default)]
     pub views: Vec<PluginUiViewSpec>,
     #[serde(default)]
@@ -224,18 +285,93 @@ pub fn canonical_ui_path(path: &str) -> bool {
         })
 }
 
+pub fn is_valid_companion_program_name(name: &str) -> bool {
+    (1..=96).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn is_valid_program_target(key: &str) -> bool {
+    key.len() <= 64
+        && key.split_once('-').is_some_and(|(os, arch)| {
+            [os, arch].iter().all(|v| {
+                !v.is_empty()
+                    && v.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            })
+        })
+}
+
+impl super::PluginManifestV2 {
+    pub(super) fn validate_native_companion(&self) -> Result<(), String> {
+        let Some(companion) = &self.ui.native_companion else {
+            return Ok(());
+        };
+        if !self.supports_portable_runtime() {
+            return Err("ui.native_companion requires Schema 2.1+".into());
+        }
+        if self.compatibility.platforms.as_slice() != ["desktop"] {
+            return Err(
+                "ui.native_companion requires compatibility.platforms = [\"desktop\"]".into(),
+            );
+        }
+        if !self.runtime.parallel {
+            return Err("ui.native_companion requires runtime.parallel = true".into());
+        }
+        if !self
+            .permissions
+            .required
+            .iter()
+            .any(|p| p == "desktop:surface")
+        {
+            return Err(
+                "ui.native_companion requires permissions.required to include desktop:surface"
+                    .into(),
+            );
+        }
+        if !is_valid_companion_program_name(&companion.program) {
+            return Err("invalid ui.native_companion.program name".into());
+        }
+        for (platform, variant) in &companion.program_variants {
+            if !is_valid_program_target(platform) {
+                return Err("invalid ui.native_companion program target".into());
+            }
+            if !(1..=NATIVE_COMPANION_MAX_BYTES).contains(&variant.size) {
+                return Err("invalid ui.native_companion variant size".into());
+            }
+            if variant.sha256.len() != 64
+                || !variant
+                    .sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err("invalid ui.native_companion variant digest".into());
+            }
+            let expected_chunks = variant.size.div_ceil(NATIVE_COMPANION_CHUNK_BYTES) as u32;
+            if variant.chunks != expected_chunks {
+                return Err("invalid ui.native_companion chunk count".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 impl PluginUiSpec {
     pub fn sandboxed(&self) -> bool {
         self.isolation.as_deref() == Some("sandbox")
     }
 
-    /// Only host presentation policy may differ between pinned UI revisions.
+    /// Only host presentation policy and signed companion binary digests may differ
+    /// between pinned UI revisions.
     pub fn same_entries(&self, other: &Self) -> bool {
         self.slots == other.slots
             && self.views == other.views
             && self.commands == other.commands
             && self.external_imports == other.external_imports
             && self.settings_view == other.settings_view
+            && self.native_companion.as_ref().map(|c| &c.program)
+                == other.native_companion.as_ref().map(|c| &c.program)
     }
 
     pub(super) fn validate_slots(&self, owner: &str, extended: bool) -> Result<(), String> {

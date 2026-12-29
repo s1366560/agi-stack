@@ -11,6 +11,7 @@ use agistack_runtime::DesktopMouseButton;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+use crate::atspi::AtspiClient;
 use crate::clipboard::{paste_preserving_clipboard, ClipboardBackend, ClipboardSnapshot};
 use crate::driver::{
     AppLaunchAllowlist, CapturedFrame, CursorPoint, DesktopControlNode, DesktopNativeDriver,
@@ -18,6 +19,8 @@ use crate::driver::{
     HardwareActivityCounters, WindowInfo, WindowLockState,
 };
 use crate::linux_detect::{EnvSnapshot, LinuxCommandRunner, SystemLinuxCommandRunner};
+use crate::linux_evdev::EvdevPhysicalMonitor;
+use crate::protected_entry::ProtectedEntryState;
 
 #[path = "driver_gnome_wayland_portal.rs"]
 mod portal;
@@ -39,6 +42,10 @@ const BTN_LEFT: i32 = 0x110;
 const BTN_RIGHT: i32 = 0x111;
 const BTN_MIDDLE: i32 = 0x112;
 const DEFAULT_WATCHDOG_POLL: Duration = Duration::from_secs(5);
+
+/// Machine-readable reason prefix returned when GNOME Wayland actuation is
+/// gated because `org.freedesktop.portal.RemoteDesktop` is unavailable.
+pub const GNOME_WAYLAND_ACTUATION_GATED: &str = "gnome_wayland_actuation_gated";
 
 /// Linux GNOME Wayland desktop driver.
 pub struct GnomeWaylandDriver {
@@ -67,11 +74,31 @@ impl GnomeWaylandDriver {
         clock: Arc<dyn MonotonicClock>,
         watchdog_poll: Duration,
     ) -> Self {
+        Self::with_full_backends(
+            data_dir,
+            backend,
+            clock,
+            watchdog_poll,
+            AtspiClient::new(),
+            Arc::new(EvdevPhysicalMonitor::from_env()),
+        )
+    }
+
+    pub fn with_full_backends(
+        data_dir: PathBuf,
+        backend: Arc<dyn GnomePortalBackend>,
+        clock: Arc<dyn MonotonicClock>,
+        watchdog_poll: Duration,
+        atspi: AtspiClient,
+        evdev: Arc<EvdevPhysicalMonitor>,
+    ) -> Self {
         Self {
             inner: Arc::new(GnomeInner {
                 token_store: RestoreTokenStore::new(data_dir),
                 backend,
                 clock,
+                atspi,
+                evdev,
                 idle_timeout_ms: GNOME_IDLE_DISCONNECT_TIMEOUT.as_millis() as u64,
                 watchdog_poll,
                 session_op_lock: tokio::sync::Mutex::new(()),
@@ -109,6 +136,16 @@ impl GnomeWaylandDriver {
     pub async fn check_and_disconnect_if_idle(&self) -> Result<bool, String> {
         let _guard = self.inner.session_op_lock.lock().await;
         self.inner.check_and_disconnect_locked().await
+    }
+
+    async fn require_remote_desktop(&self, op: &str) -> Result<(), String> {
+        if self.inner.backend.supports_remote_desktop().await {
+            Ok(())
+        } else {
+            Err(format!(
+                "{GNOME_WAYLAND_ACTUATION_GATED}: GNOME Wayland '{op}' actuation is gated while RemoteDesktop portal is unavailable"
+            ))
+        }
     }
 
     fn button_code(button: DesktopMouseButton) -> i32 {
@@ -190,7 +227,26 @@ impl DesktopNativeDriver for GnomeWaylandDriver {
         "gnome-wayland"
     }
 
+    async fn protected_entry_state(&self) -> ProtectedEntryState {
+        if !self.inner.atspi.endpoint_likely_available() {
+            return ProtectedEntryState::Unavailable;
+        }
+        let active_pid = self
+            .inner
+            .backend
+            .foreground_identity()
+            .await
+            .ok()
+            .map(|fg| fg.pid)
+            .filter(|&pid| pid > 0);
+        self.inner
+            .atspi
+            .focused_protected_entry_state_for_pid(active_pid)
+            .await
+    }
+
     async fn mouse_move(&self, x: f64, y: f64) -> Result<(), String> {
+        self.require_remote_desktop("mouse_move").await?;
         if !x.is_finite() || !y.is_finite() {
             return Err("mouse_move coordinates must be finite".into());
         }
@@ -206,6 +262,7 @@ impl DesktopNativeDriver for GnomeWaylandDriver {
         clicks: u8,
         modifiers: &[String],
     ) -> Result<(), String> {
+        self.require_remote_desktop("mouse_click").await?;
         if !x.is_finite() || !y.is_finite() {
             return Err("mouse_click coordinates must be finite".into());
         }
@@ -221,6 +278,7 @@ impl DesktopNativeDriver for GnomeWaylandDriver {
         clicks: u8,
         modifiers: &[String],
     ) -> Result<(), String> {
+        self.require_remote_desktop("mouse_click_in_place").await?;
         let lease = self.inner.ensure_session_lease().await?;
         self.click_in_place_on_session(&lease.session, button, clicks, modifiers)
             .await
@@ -235,6 +293,7 @@ impl DesktopNativeDriver for GnomeWaylandDriver {
         button: DesktopMouseButton,
         _duration_ms: Option<u64>,
     ) -> Result<(), String> {
+        self.require_remote_desktop("mouse_drag").await?;
         if !from_x.is_finite() || !from_y.is_finite() || !to_x.is_finite() || !to_y.is_finite() {
             return Err("mouse_drag coordinates must be finite".into());
         }
@@ -257,6 +316,7 @@ impl DesktopNativeDriver for GnomeWaylandDriver {
     }
 
     async fn mouse_scroll(&self, x: f64, y: f64, delta_x: f64, delta_y: f64) -> Result<(), String> {
+        self.require_remote_desktop("mouse_scroll").await?;
         if !x.is_finite() || !y.is_finite() || !delta_x.is_finite() || !delta_y.is_finite() {
             return Err("scroll coordinates and deltas must be finite".into());
         }
@@ -269,6 +329,7 @@ impl DesktopNativeDriver for GnomeWaylandDriver {
     }
 
     async fn mouse_scroll_in_place(&self, delta_x: f64, delta_y: f64) -> Result<(), String> {
+        self.require_remote_desktop("mouse_scroll_in_place").await?;
         if !delta_x.is_finite() || !delta_y.is_finite() {
             return Err("scroll deltas must be finite".into());
         }
@@ -280,6 +341,7 @@ impl DesktopNativeDriver for GnomeWaylandDriver {
     }
 
     async fn type_text(&self, text: &str) -> Result<(), String> {
+        self.require_remote_desktop("type_text").await?;
         if text.is_empty() {
             return Ok(());
         }
@@ -321,12 +383,14 @@ impl DesktopNativeDriver for GnomeWaylandDriver {
     }
 
     async fn key_press(&self, key: &str, modifiers: &[String]) -> Result<(), String> {
+        self.require_remote_desktop("key_press").await?;
         let mut chord = modifiers.to_vec();
         chord.push(key.to_string());
         self.key_combo(&chord).await
     }
 
     async fn key_combo(&self, keys: &[String]) -> Result<(), String> {
+        self.require_remote_desktop("key_combo").await?;
         if keys.is_empty() {
             return Err("key_combo requires at least one key".into());
         }
@@ -362,6 +426,9 @@ impl DesktopNativeDriver for GnomeWaylandDriver {
             }
             (buttons, syms)
         };
+        if !self.inner.backend.supports_remote_desktop().await {
+            return Ok(());
+        }
         if let Some(lease) = self.inner.try_acquire_existing_lease().await {
             for code in buttons_to_release.into_iter().rev() {
                 let _ = self
@@ -388,11 +455,7 @@ impl DesktopNativeDriver for GnomeWaylandDriver {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .last_cursor;
-        Ok(HardwareActivityCounters {
-            mouse_events: 0,
-            key_events: 0,
-            cursor,
-        })
+        Ok(self.inner.evdev.hardware_counters(cursor))
     }
 
     async fn clipboard_read_snapshot(&self) -> Result<ClipboardSnapshot, String> {
@@ -421,11 +484,12 @@ impl DesktopNativeDriver for GnomeWaylandDriver {
 
     async fn capabilities(&self) -> Result<DriverCapabilities, String> {
         let caps = self.inner.backend.portal_capabilities().await;
+        let accessibility_available = self.inner.atspi.probe_available().await;
         Ok(DriverCapabilities {
             platform: "linux".into(),
             driver_kind: "gnome-wayland".into(),
             input_available: caps.remote_desktop,
-            accessibility_available: false,
+            accessibility_available,
             capture_available: caps.screen_cast && caps.pipewire_capture,
             window_lock_supported: true,
             app_launcher_supported: true,
@@ -442,18 +506,35 @@ impl DesktopNativeDriver for GnomeWaylandDriver {
 
     async fn active_controls(
         &self,
-        _window_id: Option<&str>,
-        _max_depth: Option<u32>,
+        window_id: Option<&str>,
+        max_depth: Option<u32>,
     ) -> Result<Vec<DesktopControlNode>, String> {
-        Ok(Vec::new())
+        let target_pid = if window_id.is_none() {
+            self.inner
+                .backend
+                .foreground_identity()
+                .await
+                .ok()
+                .map(|fg| fg.pid)
+                .filter(|&pid| pid > 0)
+        } else {
+            None
+        };
+        self.inner
+            .atspi
+            .active_controls(window_id, target_pid, max_depth)
+            .await
     }
 
     async fn background_controls(
         &self,
-        _window_id: &str,
-        _max_depth: Option<u32>,
+        window_id: &str,
+        max_depth: Option<u32>,
     ) -> Result<Vec<DesktopControlNode>, String> {
-        Ok(Vec::new())
+        self.inner
+            .atspi
+            .background_controls(window_id, None, max_depth)
+            .await
     }
 
     async fn foreground_identity(&self) -> Result<ForegroundWindowIdentity, String> {
@@ -465,14 +546,17 @@ impl DesktopNativeDriver for GnomeWaylandDriver {
         control_id: &str,
         action: &str,
         _window_id: Option<&str>,
-        _value: Option<Value>,
+        value: Option<Value>,
     ) -> Result<Value, String> {
         if action.eq_ignore_ascii_case("open") {
             if let Some(app_id) = control_id.strip_prefix("app:") {
                 return self.launch_app(app_id, &[]).await;
             }
         }
-        Err("AT-SPI direct control invoke is unavailable on this GNOME Wayland host".into())
+        self.inner
+            .atspi
+            .direct_invoke(control_id, action, value)
+            .await
     }
 
     async fn set_window_lock(&self, window_id: Option<&str>) -> Result<WindowLockState, String> {
@@ -531,6 +615,8 @@ impl DesktopNativeDriver for GnomeWaylandDriver {
     async fn diagnostics(&self) -> Result<DriverDiagnostics, String> {
         let displays = self.list_displays().await.unwrap_or_default();
         let caps = self.inner.backend.portal_capabilities().await;
+        let atspi_available = self.inner.atspi.probe_available().await;
+        let evdev_snap = self.inner.evdev.snapshot();
         let (
             locked_window_id,
             held_modifiers,
@@ -565,6 +651,10 @@ impl DesktopNativeDriver for GnomeWaylandDriver {
                 "screen_cast_portal": caps.screen_cast,
                 "pipewire_capture": caps.pipewire_capture,
                 "mutter_idle_monitor": caps.idle_monitor,
+                "atspi_available": atspi_available,
+                "evdev_monitor_active": evdev_snap.active_devices > 0,
+                "evdev_physical_devices": evdev_snap.active_devices,
+                "evdev_escape_presses": evdev_snap.escape_presses,
                 "session_active": session_active,
                 "in_flight_ops": in_flight_ops,
                 "last_mutter_idle_ms": mutter_idle,
@@ -582,183 +672,5 @@ impl DesktopNativeDriver for GnomeWaylandDriver {
 mod tests;
 
 #[cfg(test)]
-mod drag_cancel_tests {
-    use tokio::sync::Notify;
-
-    use super::*;
-    use crate::arbiter::DesktopHardwareArbiter;
-    use crate::driver::ValidatedAppLaunch;
-
-    struct DragCancelPortalBackend {
-        motion_count: StdMutex<usize>,
-        second_motion_entered: Arc<Notify>,
-        second_motion_release: Arc<Notify>,
-        button_events: StdMutex<Vec<(i32, bool)>>,
-    }
-
-    #[async_trait]
-    impl GnomePortalBackend for DragCancelPortalBackend {
-        async fn portal_capabilities(&self) -> GnomePortalCapabilities {
-            GnomePortalCapabilities {
-                remote_desktop: true,
-                screen_cast: true,
-                pipewire_capture: true,
-                idle_monitor: true,
-            }
-        }
-        async fn open_session(
-            &self,
-            _restore_token: Option<&str>,
-        ) -> Result<GnomePortalSessionInfo, String> {
-            Ok(GnomePortalSessionInfo {
-                session_handle: "/session/drag-1".into(),
-                pipewire_node_id: Some(7),
-                stream_width: 1920,
-                stream_height: 1080,
-                restore_token: None,
-            })
-        }
-        async fn close_session(&self, _session_handle: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn notify_pointer_motion_absolute(
-            &self,
-            _session_handle: &str,
-            _stream_node_id: u32,
-            _x: f64,
-            _y: f64,
-        ) -> Result<(), String> {
-            let count = {
-                let mut g = self.motion_count.lock().unwrap();
-                *g += 1;
-                *g
-            };
-            if count == 2 {
-                self.second_motion_entered.notify_one();
-                self.second_motion_release.notified().await;
-            }
-            Ok(())
-        }
-        async fn notify_pointer_button(
-            &self,
-            _session_handle: &str,
-            button_code: i32,
-            pressed: bool,
-        ) -> Result<(), String> {
-            self.button_events
-                .lock()
-                .unwrap()
-                .push((button_code, pressed));
-            Ok(())
-        }
-        async fn notify_pointer_axis(
-            &self,
-            _session_handle: &str,
-            _dx: f64,
-            _dy: f64,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        async fn notify_keyboard_keysym(
-            &self,
-            _session_handle: &str,
-            _keysym: u32,
-            _pressed: bool,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        async fn mutter_idle_time_ms(&self) -> Result<u64, String> {
-            Ok(0)
-        }
-        async fn active_xkb_layout(&self) -> Result<XkbLayoutInfo, String> {
-            Ok(XkbLayoutInfo::xkb("us"))
-        }
-        async fn capture_pipewire_frame(
-            &self,
-            _node_id: u32,
-            _display_id: Option<&str>,
-            _window_id: Option<&str>,
-            _format: Option<&str>,
-        ) -> Result<CapturedFrame, String> {
-            Err("unused".into())
-        }
-        async fn list_displays(&self) -> Result<Vec<DisplayInfo>, String> {
-            Ok(Vec::new())
-        }
-        async fn list_windows(&self, _include_minimized: bool) -> Result<Vec<WindowInfo>, String> {
-            Ok(Vec::new())
-        }
-        async fn foreground_identity(&self) -> Result<ForegroundWindowIdentity, String> {
-            Err("unused".into())
-        }
-        async fn clipboard_read(&self) -> Result<Option<String>, String> {
-            Ok(None)
-        }
-        async fn clipboard_write(&self, _text: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn clipboard_clear(&self) -> Result<(), String> {
-            Ok(())
-        }
-        fn spawn_allowlisted(&self, _validated: &ValidatedAppLaunch) -> Result<u32, String> {
-            Ok(1)
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn gnome_wayland_cancelled_drag_releases_pressed_pointer_button_before_unlock() {
-        let data_dir =
-            std::env::temp_dir().join(format!("agistack-gnome-drag-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let backend = Arc::new(DragCancelPortalBackend {
-            motion_count: StdMutex::new(0),
-            second_motion_entered: Arc::clone(&entered),
-            second_motion_release: Arc::clone(&release),
-            button_events: StdMutex::new(Vec::new()),
-        });
-        let driver = Arc::new(GnomeWaylandDriver::with_backend_and_clock(
-            data_dir.clone(),
-            Arc::clone(&backend) as Arc<dyn GnomePortalBackend>,
-            Arc::new(SystemMonotonicClock::new()),
-        ));
-        let arbiter = Arc::new(DesktopHardwareArbiter::new());
-
-        let drv_op = Arc::clone(&driver);
-        let drv_rel = Arc::clone(&driver);
-        let arb_task = Arc::clone(&arbiter);
-        let handle = tokio::spawn(async move {
-            arb_task
-                .run_with_epoch_guard(
-                    move |_epoch| async move {
-                        drv_op
-                            .mouse_drag(10.0, 10.0, 200.0, 200.0, DesktopMouseButton::Left, None)
-                            .await
-                    },
-                    move || async move {
-                        let _ = drv_rel.release_all_modifiers().await;
-                    },
-                )
-                .await
-        });
-
-        tokio::time::timeout(Duration::from_secs(5), entered.notified())
-            .await
-            .expect("drag should enter second motion after button press");
-        arbiter.bump_epoch();
-        let res = tokio::time::timeout(Duration::from_secs(5), handle)
-            .await
-            .expect("cancelled drag should return promptly")
-            .unwrap();
-        assert!(res.is_err());
-
-        let events = backend.button_events.lock().unwrap().clone();
-        assert_eq!(
-            events,
-            vec![(BTN_LEFT, true), (BTN_LEFT, false)],
-            "cancelled drag must release pressed pointer button before unlocking arbiter"
-        );
-        let _ = std::fs::remove_dir_all(&data_dir);
-    }
-}
+#[path = "driver_gnome_wayland_pipewire_tests.rs"]
+mod pipewire_tests;

@@ -1,26 +1,3 @@
-.opensky-bar-shell {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  width: 100%;
-  padding: 10px 12px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-control);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-composer);
-  color: var(--text-primary);
-  font-size: var(--font-size-text);
-}
-
-.opensky-bar-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: nowrap;
-}
-
-.opensky-bar-brand,
-.opensky-bar-actions,
 .opensky-header-actions,
 .opensky-row-actions,
 .opensky-row-title,
@@ -36,26 +13,7 @@
   flex-wrap: wrap;
 }
 
-.opensky-bar-brand {
-  flex-shrink: 0;
-}
-
-.opensky-bar-form {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.opensky-bar-input {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.opensky-bar-strip,
-.opensky-reply-panel,
-.opensky-bar-notice {
+.opensky-reply-panel {
   display: flex;
   align-items: center;
   justify-content: space-between;

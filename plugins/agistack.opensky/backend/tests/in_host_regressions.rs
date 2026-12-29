@@ -553,7 +553,7 @@ async fn rbac_enforced_on_command_learn_and_multi_tenant_isolation_holds() {
 #[tokio::test]
 async fn emergency_stop_halts_active_recording_and_persists_managed_artifact() {
     let h = setup_opensky(None, &[]).await;
-    let webm = recording_mock::install_mock_recording_bridge(&h.bridge, 3000);
+    let mp4 = recording_mock::configure_mock_native_recorder(&h.recorder, 3000);
 
     let started = call_route(
         &h.kernel,
@@ -567,8 +567,8 @@ async fn emergency_stop_halts_active_recording_and_persists_managed_artifact() {
         parse_json(&call_route(&h.kernel, "GET", "/status", None).await);
     assert!(status_recording.recording_active);
 
-    // Emergency stop (`POST /command` "/stop") MUST issue capture.record_stop, clear recording_active,
-    // and finalize the managed artifact path in `GET /recordings`.
+    // Emergency stop (`POST /command` "/stop") MUST stop the native recorder, clear recording_active,
+    // and finalize the managed `.mp4` artifact path in `GET /recordings` with zero Electron RPCs.
     let stopped = call_route(
         &h.kernel,
         "POST",
@@ -580,18 +580,22 @@ async fn emergency_stop_halts_active_recording_and_persists_managed_artifact() {
     let status_after: OpenskyStatusDto =
         parse_json(&call_route(&h.kernel, "GET", "/status", None).await);
     assert!(!status_after.recording_active);
-    assert!(h
-        .bridge
-        .recorded_calls()
-        .iter()
-        .any(|c| c.method == "capture.record_stop"));
+    assert_eq!(h.recorder.stop_count(), 1);
+    assert!(
+        !h.bridge
+            .recorded_calls()
+            .iter()
+            .any(|c| c.method == "capture.record_start" || c.method == "capture.record_stop"),
+        "native recording must never invoke Electron capture.record_* RPCs"
+    );
 
     let list: Vec<agistack_opensky_contracts::OpenskyRecordingDto> =
         parse_json(&call_route(&h.kernel, "GET", "/recordings", None).await);
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].status, "completed");
     let saved = list[0].output_path.as_deref().expect("saved output_path");
-    assert_eq!(std::fs::read(saved).expect("read saved webm"), webm);
+    assert!(saved.ends_with(".mp4"), "expected .mp4 path, got {saved}");
+    assert_eq!(std::fs::read(saved).expect("read saved mp4"), mp4);
 }
 
 #[tokio::test]

@@ -200,6 +200,13 @@ impl PluginManager {
         if !desktop_revoked.is_empty() {
             self.revoke_desktop_leases_if_applicable(&desktop_revoked)
                 .await;
+            for id in &desktop_revoked {
+                if self.manifest_has_native_companion(id)
+                    && !self.runtime().plugin_registry().is_active(id)
+                {
+                    self.notify_companion_disabled(id).await;
+                }
+            }
         }
         drop(serial);
         notify.await;

@@ -1,41 +1,45 @@
-//! Host-managed mono PCM16 audio capture streaming and hard approval mute lock
-//! for [`DesktopControlPort`].
+//! Host-managed native Rust mono PCM16 audio capture streaming, topology-aware
+//! [`PlaybackEchoGate`], and hard approval mute lock for [`DesktopControlPort`].
 //!
-//! Security invariant (Review Focus #2):
-//! Whenever ANY Approval Window is open (`ConsentTokenRegistry::audio_muted() == true`),
-//! Host unconditionally drops ALL inbound mic PCM16 frames BEFORE they can reach
-//! any plugin `DesktopAudioStream` channel or `llm:realtime` session. Each queued
-//! frame is tagged with `ConsentTokenRegistry::audio_mute_epoch()`, and
-//! `HostDesktopAudioStream::next_frame()` discards any pre-buffered frame whose
-//! epoch no longer matches the current mute epoch so pre-approval audio can never
-//! flush after an Approval Window closes.
+//! Security invariants (Review Focus #2 & #5):
+//! 1. Whenever ANY Approval Window is open (`ConsentTokenRegistry::audio_muted() == true`),
+//!    Host unconditionally drops ALL inbound native mic PCM16 frames BEFORE they
+//!    can reach any plugin `DesktopAudioStream` channel or `llm:realtime` session.
+//!    Each queued frame is tagged with `ConsentTokenRegistry::audio_mute_epoch()`,
+//!    and `HostDesktopAudioStream::next_frame()` discards any pre-buffered frame
+//!    whose epoch no longer matches the current mute epoch.
+//! 2. Under [`AudioOutputTopology::SharedSpeaker`], [`PlaybackEchoGate`] gates
+//!    speaker bleed during active TTS playback and its `250 ms` decay tail,
+//!    while [`AudioOutputTopology::Headphones`] stays full-duplex and
+//!    `StopPlayback` / `DesktopEpoch` bumps release the gate immediately.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
 
 use agistack_runtime::{
     DesktopAudioFrame, DesktopAudioOpenRequest, DesktopAudioRequest, DesktopAudioResponse,
     DesktopAudioStream, DesktopLeaseScope, RuntimeError, RuntimeResult,
 };
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use base64::Engine as _;
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::bridge_client::{
-    SurfaceBridgeNotification, SurfaceBridgeTransport, BRIDGE_DISCONNECTED_METHOD,
-};
+use crate::arbiter::DesktopHardwareArbiter;
+use crate::bridge_client::{SurfaceBridgeNotification, SurfaceBridgeTransport};
 use crate::consent::ConsentTokenRegistry;
+use crate::native_audio_in::{DefaultNativeAudioBackend, NativeAudioBackend, NativeMicHandle};
+use crate::native_audio_out::NativeSpeakerHandle;
+use crate::playback_echo::{
+    compute_pcm16_rms, monotonic_now_ms, AudioOutputTopology, AudioTopologyConfig, PlaybackEchoGate,
+};
 use crate::port::audio_playback::PlaybackHubState;
 use crate::port::DesktopControlPort;
 
 const AUDIO_STREAM_CHANNEL_CAPACITY: usize = 64;
 const MAX_AUDIO_FRAME_BYTES: usize = 64 * 1024;
-const MAX_AUDIO_BASE64_LEN: usize = MAX_AUDIO_FRAME_BYTES.div_ceil(3) * 4 + 16;
 const MIN_AUDIO_FRAME_MS: u16 = 10;
 const MAX_AUDIO_FRAME_MS: u16 = 100;
 const DEFAULT_AUDIO_FRAME_MS: u16 = 20;
@@ -45,39 +49,25 @@ type AudioDispatchTarget = (String, String, AudioFrameTx);
 
 struct ActiveAudioEntry {
     scope: DesktopLeaseScope,
+    desktop_epoch: u64,
     tx: AudioFrameTx,
+    handle: Option<Box<dyn NativeMicHandle>>,
 }
 
-/// Computes normalized root-mean-square energy `[0.0, 1.0]` for little-endian PCM16 audio.
-pub(crate) fn compute_pcm16_rms(pcm_le: &[u8]) -> f32 {
-    let sample_count = pcm_le.len() / 2;
-    if sample_count == 0 {
-        return 0.0;
-    }
-    let mut sum_sq: f64 = 0.0;
-    for &[lo, hi] in pcm_le.as_chunks::<2>().0 {
-        let sample = i16::from_le_bytes([lo, hi]);
-        let norm = f64::from(sample) / 32_768.0;
-        sum_sq += norm * norm;
-    }
-    (sum_sq / (sample_count as f64)).sqrt().clamp(0.0, 1.0) as f32
-}
-
-/// Host-owned router delivering bounded PCM16 mic frames to active plugin streams
-/// strictly behind the [`ConsentTokenRegistry::audio_muted`] + `audio_mute_epoch`
-/// drop gate and single-owner lease isolation.
+/// Host-owned native audio router delivering bounded PCM16 mic frames to active
+/// plugin streams behind `ConsentTokenRegistry::audio_muted()`, `audio_mute_epoch`,
+/// [`PlaybackEchoGate`], and single-owner lease isolation.
 pub(crate) struct AudioStreamHub {
+    pub(crate) arbiter: Arc<DesktopHardwareArbiter>,
+    backend: StdMutex<Arc<dyn NativeAudioBackend>>,
+    pub(crate) echo_gate: Arc<PlaybackEchoGate>,
+    topology_overridden: AtomicBool,
     streams: StdMutex<HashMap<String, ActiveAudioEntry>>,
     soft_muted_plugins: StdMutex<HashMap<String, bool>>,
     pub(crate) playback_owner: StdMutex<PlaybackHubState>,
-    disconnect_epoch_gate: StdMutex<u64>,
+    pub(crate) speaker: StdMutex<Option<Arc<dyn NativeSpeakerHandle>>>,
+    pub(crate) speaker_open_lock: StdMutex<()>,
     pump_task: StdMutex<Option<JoinHandle<()>>>,
-}
-
-impl Default for AudioStreamHub {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl Drop for AudioStreamHub {
@@ -90,44 +80,87 @@ impl Drop for AudioStreamHub {
         {
             handle.abort();
         }
+        let handles: Vec<Box<dyn NativeMicHandle>> = {
+            let mut guard = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .drain()
+                .filter_map(|(_, entry)| entry.handle)
+                .collect()
+        };
+        for handle in handles {
+            handle.stop();
+        }
+        if let Some(speaker) = self
+            .speaker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            speaker.flush();
+        }
     }
 }
 
 impl AudioStreamHub {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(
+        arbiter: Arc<DesktopHardwareArbiter>,
+        backend: Arc<dyn NativeAudioBackend>,
+        topology: AudioTopologyConfig,
+    ) -> Self {
         Self {
+            arbiter,
+            backend: StdMutex::new(backend),
+            echo_gate: Arc::new(PlaybackEchoGate::new(topology)),
+            topology_overridden: AtomicBool::new(false),
             streams: StdMutex::new(HashMap::new()),
             soft_muted_plugins: StdMutex::new(HashMap::new()),
             playback_owner: StdMutex::new(PlaybackHubState::default()),
-            disconnect_epoch_gate: StdMutex::new(0),
+            speaker: StdMutex::new(None),
+            speaker_open_lock: StdMutex::new(()),
             pump_task: StdMutex::new(None),
         }
     }
 
-    /// Clears all session-bound mic streams and playback ownership after bridge loss.
-    pub(crate) fn clear_all_for_disconnect(&self) {
-        let drained: Vec<ActiveAudioEntry> = {
-            let mut guard = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-            guard.drain().map(|(_, entry)| entry).collect()
-        };
-        drop(drained);
-        let _ = self.take_any_playback_owner();
+    pub(crate) fn with_default_backend(arbiter: Arc<DesktopHardwareArbiter>) -> Self {
+        Self::new(
+            arbiter,
+            Arc::new(DefaultNativeAudioBackend::new()),
+            AudioTopologyConfig::default(),
+        )
     }
 
-    /// Synchronizes host audio state with the bridge's monotonic disconnect epoch.
-    /// Clears session-bound mic streams and playback ownership at most once per
-    /// disconnect epoch so delayed notifications cannot clobber post-reconnect owners.
-    pub(crate) fn sync_bridge_disconnect_epoch(&self, epoch: u64) -> bool {
-        let mut last = self
-            .disconnect_epoch_gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if epoch <= *last {
-            return false;
+    pub(crate) fn set_backend(&self, backend: Arc<dyn NativeAudioBackend>) {
+        if !self.topology_overridden.load(Ordering::Acquire) {
+            self.echo_gate
+                .set_topology(backend.detect_output_topology());
         }
-        self.clear_all_for_disconnect();
-        *last = epoch;
-        true
+        *self.backend.lock().unwrap_or_else(|e| e.into_inner()) = backend;
+        if let Some(old_speaker) = self
+            .speaker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            old_speaker.flush();
+        }
+    }
+
+    pub(crate) fn set_topology_config(&self, config: AudioTopologyConfig) {
+        self.topology_overridden.store(true, Ordering::Release);
+        self.echo_gate.set_config(config);
+    }
+
+    pub(crate) fn backend(&self) -> Arc<dyn NativeAudioBackend> {
+        Arc::clone(&self.backend.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(crate) fn effective_topology(&self) -> AudioOutputTopology {
+        if !self.topology_overridden.load(Ordering::Acquire) {
+            let detected = self.backend().detect_output_topology();
+            self.echo_gate.set_topology(detected);
+            return detected;
+        }
+        self.echo_gate.config().topology
     }
 
     pub(crate) fn is_plugin_soft_muted(&self, plugin_id: &str) -> bool {
@@ -157,78 +190,168 @@ impl AudioStreamHub {
 
     /// Atomically checks single-owner lease exclusivity, removes any prior stream(s)
     /// owned by the *same* `(plugin_id, generation)`, and registers the new stream.
-    /// Rejects fail-closed if another plugin or generation holds an active stream.
+    /// Returns any replaced native mic handles so callers stop them outside locks.
     pub(crate) fn register_exclusive(
         &self,
         session_id: String,
         scope: DesktopLeaseScope,
-        tx: mpsc::Sender<(u64, DesktopAudioFrame)>,
-    ) -> Result<Vec<(String, DesktopLeaseScope)>, String> {
+        tx: AudioFrameTx,
+    ) -> Result<Vec<Box<dyn NativeMicHandle>>, String> {
         let mut guard = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, entry| !entry.tx.is_closed());
+        let mut stale_handles = Vec::new();
+        guard.retain(|_, entry| {
+            if entry.tx.is_closed() {
+                if let Some(h) = entry.handle.take() {
+                    stale_handles.push(h);
+                }
+                false
+            } else {
+                true
+            }
+        });
         for entry in guard.values() {
             if entry.scope.plugin_id != scope.plugin_id
                 || entry.scope.generation != scope.generation
             {
-                return Err(format!(
+                let err = format!(
                     "desktop audio capture stream is already owned by {}:{}",
                     entry.scope.plugin_id, entry.scope.generation
-                ));
+                );
+                drop(guard);
+                for h in stale_handles {
+                    h.stop();
+                }
+                return Err(err);
             }
         }
-        let replaced: Vec<(String, DesktopLeaseScope)> =
-            guard.drain().map(|(id, entry)| (id, entry.scope)).collect();
-        guard.insert(session_id, ActiveAudioEntry { scope, tx });
-        Ok(replaced)
+        for (_, entry) in guard.drain() {
+            if let Some(h) = entry.handle {
+                stale_handles.push(h);
+            }
+        }
+        guard.insert(
+            session_id,
+            ActiveAudioEntry {
+                scope,
+                desktop_epoch: self.arbiter.current_epoch(),
+                tx,
+                handle: None,
+            },
+        );
+        Ok(stale_handles)
     }
 
-    pub(crate) fn remove(&self, session_id: &str) -> bool {
-        self.streams
+    /// Attaches a newly opened [`NativeMicHandle`] to an existing `session_id`.
+    /// If the session was already removed/cancelled while opening, stops the
+    /// handle immediately outside the lock and returns `false`.
+    pub(crate) fn attach_mic_handle(
+        &self,
+        session_id: &str,
+        handle: Box<dyn NativeMicHandle>,
+    ) -> bool {
+        let orphan = {
+            let mut guard = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(session_id) {
+                entry.handle.replace(handle)
+            } else {
+                Some(handle)
+            }
+        };
+        if let Some(extra) = orphan {
+            extra.stop();
+            let still_present = self
+                .streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(session_id);
+            return still_present;
+        }
+        true
+    }
+
+    pub(crate) fn remove_and_stop(&self, session_id: &str) -> bool {
+        let removed = self
+            .streams
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(session_id)
-            .is_some()
-    }
-
-    pub(crate) fn clear_generation(
-        &self,
-        plugin_id: &str,
-        generation: u64,
-    ) -> Vec<(String, DesktopLeaseScope)> {
-        let mut guard = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-        let removed: Vec<(String, DesktopLeaseScope)> = guard
-            .iter()
-            .filter(|(_, entry)| {
-                entry.scope.plugin_id == plugin_id && entry.scope.generation == generation
-            })
-            .map(|(id, entry)| (id.clone(), entry.scope.clone()))
-            .collect();
-        for (id, _) in &removed {
-            guard.remove(id);
+            .remove(session_id);
+        let Some(entry) = removed else {
+            return false;
+        };
+        if let Some(handle) = entry.handle {
+            handle.stop();
         }
-        removed
+        true
     }
 
-    pub(crate) fn clear_plugin(&self, plugin_id: &str) -> Vec<(String, DesktopLeaseScope)> {
+    pub(crate) fn stop_mic_generation(&self, plugin_id: &str, generation: u64) {
+        let handles: Vec<Box<dyn NativeMicHandle>> = {
+            let mut guard = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<String> = guard
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.scope.plugin_id == plugin_id && entry.scope.generation == generation
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| guard.remove(&id).and_then(|entry| entry.handle))
+                .collect()
+        };
+        for handle in handles {
+            handle.stop();
+        }
+    }
+
+    pub(crate) fn stop_mic_plugin(&self, plugin_id: &str) {
         self.soft_muted_plugins
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(plugin_id);
-        let mut guard = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-        let removed: Vec<(String, DesktopLeaseScope)> = guard
-            .iter()
-            .filter(|(_, entry)| entry.scope.plugin_id == plugin_id)
-            .map(|(id, entry)| (id.clone(), entry.scope.clone()))
-            .collect();
-        for (id, _) in &removed {
-            guard.remove(id);
+        let handles: Vec<Box<dyn NativeMicHandle>> = {
+            let mut guard = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<String> = guard
+                .iter()
+                .filter(|(_, entry)| entry.scope.plugin_id == plugin_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| guard.remove(&id).and_then(|entry| entry.handle))
+                .collect()
+        };
+        for handle in handles {
+            handle.stop();
         }
-        removed
     }
 
-    /// Hard Host mute gate: drops all inbound mic PCM16 frames whenever any Approval
-    /// Window is open (`consent.audio_muted() == true`), tags surviving frames with
-    /// `consent.audio_mute_epoch()`, and enforces per-plugin soft mute isolation.
+    /// Terminates active mic streams and flushes playback on emergency stop/crash.
+    /// When `epoch` is `Some(cutoff)`, only sessions started before `cutoff` stop.
+    pub(crate) fn emergency_stop_audio(&self, epoch: Option<u64>) {
+        let mut handles = Vec::new();
+        {
+            let mut guard = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, e| {
+                if epoch.is_some_and(|cutoff| e.desktop_epoch >= cutoff) {
+                    return true;
+                }
+                if let Some(h) = e.handle.take() {
+                    handles.push(h);
+                }
+                false
+            });
+        }
+        handles.into_iter().for_each(|h| h.stop());
+        match epoch {
+            Some(cutoff) => self.flush_playback_for_epoch_change(cutoff),
+            None => self.stop_and_flush_all_playback(),
+        }
+    }
+
+    /// Hard Host mute + echo gate: drops all inbound mic PCM16 frames whenever
+    /// any Approval Window is open (`consent.audio_muted() == true`), applies
+    /// [`PlaybackEchoGate`] under [`AudioOutputTopology::SharedSpeaker`], tags
+    /// surviving frames with `consent.audio_mute_epoch()`, and enforces per-plugin
+    /// soft mute isolation.
     pub(crate) fn dispatch_inbound_pcm_frame(
         &self,
         consent: &ConsentTokenRegistry,
@@ -250,7 +373,18 @@ impl AudioStreamHub {
             return 0;
         }
 
+        // Synchronously flush playback + echo gate if DesktopEpoch bumped since playback started.
+        self.sync_desktop_epoch();
+
+        let _ = self.effective_topology();
         let rms = compute_pcm16_rms(&pcm_le);
+        if self
+            .echo_gate
+            .should_gate_mic_frame(rms, monotonic_now_ms())
+        {
+            return 0;
+        }
+
         let targets: Vec<AudioDispatchTarget> = {
             let guard = self.streams.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(sid) = session_id {
@@ -290,7 +424,6 @@ impl AudioStreamHub {
         let mut closed_ids = Vec::new();
 
         for (id, plugin_id, tx) in targets {
-            // Re-check hard consent mute, mute epoch, and per-plugin soft mute immediately before send.
             if consent.audio_muted() || consent.audio_mute_epoch() != mute_epoch {
                 break;
             }
@@ -309,157 +442,103 @@ impl AudioStreamHub {
         }
 
         if !closed_ids.is_empty() {
-            let mut guard = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-            for id in closed_ids {
-                guard.remove(&id);
+            let mut stopped = Vec::new();
+            {
+                let mut guard = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+                for id in closed_ids {
+                    if let Some(entry) = guard.remove(&id) {
+                        if let Some(h) = entry.handle {
+                            stopped.push(h);
+                        }
+                    }
+                }
+            }
+            if !stopped.is_empty() {
+                // Never call `NativeMicHandle::stop()` synchronously on the
+                // capture callback thread (would deadlock macOS CoreAudio
+                // IOProc or self-join `"agistack-linux-mic"` on Linux).
+                let _ = std::thread::Builder::new()
+                    .name("agistack-mic-stop".into())
+                    .spawn(move || {
+                        for h in stopped {
+                            h.stop();
+                        }
+                    });
             }
         }
         delivered
     }
 
-    /// Processes an inbound bridge notification and returns any active mic capture
-    /// sessions and playback owner that must be stopped immediately on Electron.
-    pub(crate) fn handle_bridge_notification(
-        &self,
-        consent: &ConsentTokenRegistry,
-        notif: &SurfaceBridgeNotification,
-    ) -> (Vec<(String, DesktopLeaseScope)>, Option<DesktopLeaseScope>) {
-        match notif.method.as_str() {
-            "capture.audio_frame" => {
-                // Fast-path drop BEFORE base64 decoding while any Approval Window is open.
-                if consent.audio_muted() {
-                    return (Vec::new(), None);
-                }
-                // Fail-closed: require an explicit non-empty session_id; never broadcast to all streams.
-                let Some(session_id) = notif
-                    .params
-                    .get("session_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return (Vec::new(), None);
-                };
-                let Some(sample_rate_hz) = notif
-                    .params
-                    .get("sample_rate_hz")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
-                else {
-                    return (Vec::new(), None);
-                };
-                let Some(pcm_b64) = notif.params.get("pcm_base64").and_then(Value::as_str) else {
-                    return (Vec::new(), None);
-                };
-                let clean = pcm_b64.trim();
-                if clean.is_empty() || clean.len() > MAX_AUDIO_BASE64_LEN {
-                    return (Vec::new(), None);
-                }
-                let Ok(pcm_le) = BASE64_STANDARD.decode(clean) else {
-                    return (Vec::new(), None);
-                };
-                let _ = self.dispatch_inbound_pcm_frame(
-                    consent,
-                    Some(session_id),
-                    sample_rate_hz,
-                    pcm_le,
-                );
-                (Vec::new(), None)
-            }
-            "capture.audio_stopped" => {
-                if let Some(sid) = notif.params.get("session_id").and_then(Value::as_str) {
-                    self.remove(sid);
-                }
-                (Vec::new(), None)
-            }
-            "capture.audio_playback_drained" => {
-                let _ = self.handle_playback_drained_notification(&notif.params);
-                (Vec::new(), None)
-            }
-            BRIDGE_DISCONNECTED_METHOD => {
-                if let Some(epoch) = notif.params.get("disconnect_epoch").and_then(Value::as_u64) {
-                    self.sync_bridge_disconnect_epoch(epoch);
-                } else {
-                    self.clear_all_for_disconnect();
-                }
-                (Vec::new(), None)
-            }
-            "epoch.bump" => {
-                let reason = notif.params.get("reason").and_then(Value::as_str);
-                if matches!(
-                    reason,
-                    Some("escape_hotkey" | "tray_stop" | "host_disconnect")
-                ) {
-                    let sessions = {
-                        let mut guard = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.drain().map(|(id, entry)| (id, entry.scope)).collect()
-                    };
-                    let playback = self.take_any_playback_owner();
-                    return (sessions, playback);
-                }
-                (Vec::new(), None)
-            }
-            _ => (Vec::new(), None),
+    pub(crate) fn is_emergency_epoch_bump(notif: &SurfaceBridgeNotification) -> bool {
+        if notif.method != "epoch.bump" {
+            return false;
         }
+        let reason = notif
+            .params
+            .get("reason")
+            .and_then(serde_json::Value::as_str);
+        matches!(
+            reason,
+            Some(
+                "escape_hotkey"
+                    | "tray_stop"
+                    | "host_disconnect"
+                    | "pill_stop"
+                    | "double_escape"
+                    | "companion_crashed"
+            )
+        )
     }
 
-    pub(crate) fn ensure_pump(
-        self: &Arc<Self>,
-        bridge: &Arc<dyn SurfaceBridgeTransport>,
-        consent: &Arc<ConsentTokenRegistry>,
-    ) {
+    /// Starts a single background watcher observing BOTH `arbiter.subscribe_epoch()`
+    /// (to flush speaker playback & release [`PlaybackEchoGate`] immediately on any
+    /// `DesktopEpoch` bump) and `bridge.subscribe_notifications()` (for emergency
+    /// `epoch.bump` reasons that also terminate active mic capture).
+    pub(crate) fn ensure_pump(self: &Arc<Self>, bridge: &Arc<dyn SurfaceBridgeTransport>) {
         let mut guard = self.pump_task.lock().unwrap_or_else(|e| e.into_inner());
         if guard.as_ref().is_some_and(|h| !h.is_finished()) {
             return;
         }
-        let mut rx = bridge.subscribe_notifications();
+        let mut bridge_rx = bridge.subscribe_notifications();
+        let mut epoch_rx = self.arbiter.subscribe_epoch();
+        let _ = *epoch_rx.borrow_and_update();
         let hub = Arc::clone(self);
-        let bridge = Arc::clone(bridge);
-        let consent = Arc::clone(consent);
         let task = tokio::spawn(async move {
+            let mut bridge_open = true;
             loop {
-                match rx.recv().await {
-                    Ok(notif) => {
-                        let (to_stop, stop_playback) =
-                            hub.handle_bridge_notification(&consent, &notif);
-                        if bridge.is_connected() {
-                            for (session_id, scope) in to_stop {
-                                let b = Arc::clone(&bridge);
-                                tokio::spawn(async move {
-                                    let _ = b
-                                        .request(
-                                            "capture.audio_stop",
-                                            Some(&scope),
-                                            json!({ "session_id": session_id }),
-                                        )
-                                        .await;
-                                });
+                tokio::select! {
+                    biased;
+                    changed = epoch_rx.changed() => {
+                        match changed {
+                            Ok(()) => {
+                                let new_epoch = *epoch_rx.borrow_and_update();
+                                let hub_bg = Arc::clone(&hub);
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    hub_bg.flush_playback_for_epoch_change(new_epoch);
+                                })
+                                .await;
                             }
-                            if let Some(scope) = stop_playback {
-                                let b = Arc::clone(&bridge);
-                                tokio::spawn(async move {
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_secs(2),
-                                        b.request(
-                                            "capture.audio_stop_playback",
-                                            Some(&scope),
-                                            json!({}),
-                                        ),
-                                    )
+                            Err(_) => break,
+                        }
+                    }
+                    msg = bridge_rx.recv(), if bridge_open => {
+                        match msg {
+                            Ok(notif) => {
+                                if Self::is_emergency_epoch_bump(&notif) {
+                                    let notif_epoch = notif
+                                        .params
+                                        .get("epoch")
+                                        .and_then(serde_json::Value::as_u64);
+                                    let hub_bg = Arc::clone(&hub);
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        hub_bg.emergency_stop_audio(notif_epoch);
+                                    })
                                     .await;
-                                });
+                                }
                             }
+                            Err(RecvError::Lagged(_)) => continue,
+                            Err(RecvError::Closed) => bridge_open = false,
                         }
-                    }
-                    Err(RecvError::Lagged(_)) => {
-                        let epoch = bridge.disconnect_epoch();
-                        if !hub.sync_bridge_disconnect_epoch(epoch) && !bridge.is_connected() {
-                            hub.clear_all_for_disconnect();
-                        }
-                    }
-                    Err(RecvError::Closed) => {
-                        hub.clear_all_for_disconnect();
-                        break;
                     }
                 }
             }
@@ -473,7 +552,6 @@ struct HostDesktopAudioStream {
     scope: DesktopLeaseScope,
     hub: Arc<AudioStreamHub>,
     consent: Arc<ConsentTokenRegistry>,
-    bridge: Arc<dyn SurfaceBridgeTransport>,
     rx: mpsc::Receiver<(u64, DesktopAudioFrame)>,
     closed: bool,
 }
@@ -484,24 +562,10 @@ impl Drop for HostDesktopAudioStream {
             return;
         }
         self.closed = true;
-        self.hub.remove(&self.session_id);
+        // Stop and unregister BEFORE closing `rx` so an in-flight capture
+        // callback cannot observe `TrySendError::Closed` and race stop.
+        self.hub.remove_and_stop(&self.session_id);
         self.rx.close();
-        if self.bridge.is_connected() {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let bridge = Arc::clone(&self.bridge);
-                let scope = self.scope.clone();
-                let session_id = self.session_id.clone();
-                handle.spawn(async move {
-                    let _ = bridge
-                        .request(
-                            "capture.audio_stop",
-                            Some(&scope),
-                            json!({ "session_id": session_id }),
-                        )
-                        .await;
-                });
-            }
-        }
     }
 }
 
@@ -527,25 +591,16 @@ impl DesktopAudioStream for HostDesktopAudioStream {
             return Ok(());
         }
         self.closed = true;
-        self.hub.remove(&self.session_id);
+        self.hub.remove_and_stop(&self.session_id);
         self.rx.close();
-        if self.bridge.is_connected() {
-            let _ = self
-                .bridge
-                .request(
-                    "capture.audio_stop",
-                    Some(&self.scope),
-                    json!({ "session_id": self.session_id }),
-                )
-                .await;
-        }
         Ok(())
     }
 }
 
 impl DesktopControlPort {
     /// Injects an inbound PCM16 audio frame through the exact Host approval mute
-    /// gate (`ConsentTokenRegistry::audio_muted()` + `audio_mute_epoch()`) for tests.
+    /// gate (`ConsentTokenRegistry::audio_muted()` + `audio_mute_epoch()`) and
+    /// [`PlaybackEchoGate`] for deterministic tests.
     pub fn inject_inbound_audio_frame(
         &self,
         session_id: Option<&str>,
@@ -562,17 +617,20 @@ impl DesktopControlPort {
         request: DesktopAudioRequest,
     ) -> RuntimeResult<DesktopAudioResponse> {
         self.arbiter.register_lease(&scope);
-        self.audio
-            .sync_bridge_disconnect_epoch(self.bridge.disconnect_epoch());
         let soft_muted = self.audio.is_plugin_soft_muted(&scope.plugin_id);
         match request {
-            DesktopAudioRequest::QueryMuteState => Ok(DesktopAudioResponse::ok(json!({
-                "muted": self.consent.audio_muted() || soft_muted,
-                "consent_muted": self.consent.audio_muted(),
-                "soft_muted": soft_muted,
-                "active_streams": self.audio.active_count(),
-                "playback_active": self.audio.is_playback_active(),
-            }))),
+            DesktopAudioRequest::QueryMuteState => {
+                self.audio.sync_desktop_epoch();
+                Ok(DesktopAudioResponse::ok(json!({
+                    "muted": self.consent.audio_muted() || soft_muted,
+                    "consent_muted": self.consent.audio_muted(),
+                    "soft_muted": soft_muted,
+                    "active_streams": self.audio.active_count(),
+                    "playback_active": self.audio.is_playback_active(),
+                    "audio_topology": self.audio.effective_topology(),
+                    "echo_suppressed_frames": self.audio.echo_gate.suppressed_count(),
+                })))
+            }
             DesktopAudioRequest::SetMuted { muted } => {
                 self.audio.set_plugin_soft_muted(&scope.plugin_id, muted);
                 Ok(DesktopAudioResponse::ok(json!({
@@ -581,23 +639,29 @@ impl DesktopControlPort {
                     "soft_muted": muted,
                 })))
             }
-            DesktopAudioRequest::QueryDevices => Ok(DesktopAudioResponse::ok(json!({
-                "input": [{
-                    "id": "default",
-                    "name": "System Default Microphone",
-                    "channels": 1,
-                    "sample_rates_hz": [16_000, 24_000],
-                }],
-                "output": [{
-                    "id": "default",
-                    "name": "System Default Speaker",
-                    "channels": 1,
-                    "sample_rates_hz": [8_000, 16_000, 24_000, 48_000],
-                }],
-                "active_streams": self.audio.active_count(),
-                "playback_active": self.audio.is_playback_active(),
-                "bridge_connected": self.bridge.is_connected(),
-            }))),
+            DesktopAudioRequest::QueryDevices => {
+                self.audio.sync_desktop_epoch();
+                Ok(DesktopAudioResponse::ok(json!({
+                    "input": [{
+                        "id": "default",
+                        "name": "System Default Microphone",
+                        "channels": 1,
+                        "sample_rates_hz": [16_000, 24_000],
+                    }],
+                    "output": [{
+                        "id": "default",
+                        "name": "System Default Speaker",
+                        "channels": 1,
+                        "sample_rates_hz": [8_000, 16_000, 24_000, 48_000],
+                    }],
+                    "active_streams": self.audio.active_count(),
+                    "playback_active": self.audio.is_playback_active(),
+                    "audio_topology": self.audio.effective_topology(),
+                    "echo_suppressed_frames": self.audio.echo_gate.suppressed_count(),
+                    "native_audio": true,
+                    "bridge_connected": self.bridge.is_connected(),
+                })))
+            }
             DesktopAudioRequest::PlayPcm {
                 sample_rate_hz,
                 channels,
@@ -616,8 +680,6 @@ impl DesktopControlPort {
         request: DesktopAudioOpenRequest,
     ) -> RuntimeResult<Box<dyn DesktopAudioStream>> {
         self.arbiter.register_lease(&scope);
-        self.audio
-            .sync_bridge_disconnect_epoch(self.bridge.disconnect_epoch());
         if request.channels != 1 {
             return Err(RuntimeError::Other(
                 "only mono (channels = 1) PCM16 audio capture is supported".into(),
@@ -635,22 +697,13 @@ impl DesktopControlPort {
                 .frame_ms
                 .clamp(MIN_AUDIO_FRAME_MS, MAX_AUDIO_FRAME_MS)
         };
-        if !self.bridge.is_connected() {
-            return Err(RuntimeError::Other(
-                "desktop surface bridge is not connected for audio capture".into(),
-            ));
-        }
-        let conn_epoch = self.bridge.disconnect_epoch();
 
-        // Start bridge notification pump BEFORE opening capture so no initial frame is missed.
-        self.audio.ensure_pump(&self.bridge, &self.consent);
+        self.audio.ensure_pump(&self.bridge);
 
         struct PendingAudioStartGuard {
             armed: bool,
             session_id: String,
-            scope: DesktopLeaseScope,
             hub: Arc<AudioStreamHub>,
-            bridge: Arc<dyn SurfaceBridgeTransport>,
         }
 
         impl PendingAudioStartGuard {
@@ -664,25 +717,7 @@ impl DesktopControlPort {
                 if !self.armed {
                     return;
                 }
-                self.hub.remove(&self.session_id);
-                if self.bridge.is_connected() {
-                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                        let bridge = Arc::clone(&self.bridge);
-                        let scope = self.scope.clone();
-                        let session_id = self.session_id.clone();
-                        handle.spawn(async move {
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(2),
-                                bridge.request(
-                                    "capture.audio_stop",
-                                    Some(&scope),
-                                    json!({ "session_id": session_id }),
-                                ),
-                            )
-                            .await;
-                        });
-                    }
-                }
+                self.hub.remove_and_stop(&self.session_id);
             }
         }
 
@@ -696,65 +731,54 @@ impl DesktopControlPort {
         let mut pending_guard = PendingAudioStartGuard {
             armed: true,
             session_id: session_id.clone(),
-            scope: scope.clone(),
             hub: Arc::clone(&self.audio),
-            bridge: Arc::clone(&self.bridge),
         };
 
-        if !replaced.is_empty() {
-            self.stop_audio_sessions_on_bridge(replaced).await;
-            let mid_epoch = self.bridge.disconnect_epoch();
-            if mid_epoch != conn_epoch || !self.bridge.is_connected() {
-                self.audio.sync_bridge_disconnect_epoch(mid_epoch);
-                self.audio.remove(&session_id);
+        for handle in replaced {
+            handle.stop();
+        }
+
+        let hub_weak = Arc::downgrade(&self.audio);
+        let consent_for_cb = Arc::clone(&self.consent);
+        let sid_for_cb = session_id.clone();
+        let rate = request.sample_rate_hz;
+        let on_frame: Box<dyn Fn(Vec<u8>) + Send + Sync> = Box::new(move |pcm_le| {
+            if let Some(hub) = hub_weak.upgrade() {
+                let _ = hub.dispatch_inbound_pcm_frame(
+                    &consent_for_cb,
+                    Some(&sid_for_cb),
+                    rate,
+                    pcm_le,
+                );
+            }
+        });
+
+        let backend = self.audio.backend();
+        let hub_for_open = Arc::clone(&self.audio);
+        let sid_for_open = session_id.clone();
+        let open_res = tokio::task::spawn_blocking(move || {
+            let handle = backend.open_mic(rate, u32::from(frame_ms), on_frame)?;
+            if !hub_for_open.attach_mic_handle(&sid_for_open, handle) {
+                return Err("audio capture stream cancelled before open completed".into());
+            }
+            Ok::<(), String>(())
+        })
+        .await;
+
+        match open_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                self.audio.remove_and_stop(&session_id);
                 pending_guard.disarm();
-                return Err(RuntimeError::Other(
-                    "desktop surface bridge disconnected while replacing audio capture".into(),
-                ));
+                return Err(RuntimeError::Other(err));
             }
-        }
-
-        let start_res = self
-            .bridge
-            .request(
-                "capture.audio_start",
-                Some(&scope),
-                json!({
-                    "session_id": session_id,
-                    "sample_rate_hz": request.sample_rate_hz,
-                    "channels": 1,
-                    "frame_ms": frame_ms,
-                }),
-            )
-            .await;
-
-        if let Err(err) = start_res {
-            self.audio.remove(&session_id);
-            pending_guard.disarm();
-            return Err(RuntimeError::Other(format!(
-                "failed to start hidden capture audio stream: {err}"
-            )));
-        }
-
-        let cur_conn_epoch = self.bridge.disconnect_epoch();
-        if cur_conn_epoch != conn_epoch || !self.bridge.is_connected() {
-            self.audio.sync_bridge_disconnect_epoch(cur_conn_epoch);
-            self.audio.remove(&session_id);
-            if self.bridge.is_connected() {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    self.bridge.request(
-                        "capture.audio_stop",
-                        Some(&scope),
-                        json!({ "session_id": session_id }),
-                    ),
-                )
-                .await;
+            Err(join_err) => {
+                self.audio.remove_and_stop(&session_id);
+                pending_guard.disarm();
+                return Err(RuntimeError::Other(format!(
+                    "native audio capture open task failed: {join_err}"
+                )));
             }
-            pending_guard.disarm();
-            return Err(RuntimeError::Other(
-                "desktop surface bridge disconnected while starting audio capture".into(),
-            ));
         }
 
         pending_guard.disarm();
@@ -763,28 +787,8 @@ impl DesktopControlPort {
             scope,
             hub: Arc::clone(&self.audio),
             consent: Arc::clone(&self.consent),
-            bridge: Arc::clone(&self.bridge),
             rx,
             closed: false,
         }))
-    }
-
-    pub(crate) async fn stop_audio_sessions_on_bridge(
-        &self,
-        sessions: Vec<(String, DesktopLeaseScope)>,
-    ) {
-        if sessions.is_empty() || !self.bridge.is_connected() {
-            return;
-        }
-        for (session_id, scope) in sessions {
-            let _ = self
-                .bridge
-                .request(
-                    "capture.audio_stop",
-                    Some(&scope),
-                    json!({ "session_id": session_id }),
-                )
-                .await;
-        }
     }
 }

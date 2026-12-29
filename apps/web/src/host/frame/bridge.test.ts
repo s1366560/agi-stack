@@ -130,3 +130,57 @@ it('only focuses the originating tab once after a user opens its notification',(
   expect(focus.mock.calls).toEqual([[]]);
   frame.close();
 });
+
+it('only bridges revealPluginFile for views with an active user gesture and bounded path', async () => {
+  const revealPluginFile = vi.fn(async () => true);
+  let activeGesture = false;
+  const openBridge = (surface: 'views' | 'settings' | 'slot') => {
+    const lifecycle = new AbortController();
+    const port = { close: vi.fn() } as unknown as MessagePort;
+    const send = vi.fn();
+    connectFrame(
+      {
+        surface,
+        name: 'workbench',
+        props: () => ({}),
+        send,
+        width: vi.fn(),
+        fail: vi.fn(),
+        gesture: () => activeGesture,
+        sdk: { pluginId: 'demo', ui: { revealPluginFile } } as unknown as PluginUiSdk,
+      },
+      port,
+      lifecycle.signal,
+    );
+    const req = (id: number, ...args: unknown[]) =>
+      port.onmessage!(new MessageEvent('message', { data: { id, method: 'revealPluginFile', args } }));
+    return { close: () => lifecycle.abort(), req, send };
+  };
+
+  const viewFrame = openBridge('views');
+  const slotFrame = openBridge('slot');
+
+  // Without user gesture -> denied fail-closed.
+  viewFrame.req(1, '/tmp/data/plugins/demo/recordings/rec-1.mp4');
+  await waitFor(() => expect(viewFrame.send).toHaveBeenCalledWith({ id: 1, result: false }));
+  expect(revealPluginFile).not.toHaveBeenCalled();
+
+  // With gesture on non-view surface -> denied fail-closed.
+  activeGesture = true;
+  slotFrame.req(2, '/tmp/data/plugins/demo/recordings/rec-1.mp4');
+  await waitFor(() => expect(slotFrame.send).toHaveBeenCalledWith({ id: 2, result: false }));
+  expect(revealPluginFile).not.toHaveBeenCalled();
+
+  // With gesture + invalid path (control char) -> denied fail-closed.
+  viewFrame.req(3, '/tmp/bad\0path.mp4');
+  await waitFor(() => expect(viewFrame.send).toHaveBeenCalledWith({ id: 3, result: false }));
+  expect(revealPluginFile).not.toHaveBeenCalled();
+
+  // With gesture + valid path on views -> delegates to Host-bound sdk.ui.revealPluginFile.
+  viewFrame.req(4, '/tmp/data/plugins/demo/recordings/rec-1.mp4');
+  await waitFor(() => expect(viewFrame.send).toHaveBeenCalledWith({ id: 4, result: true }));
+  expect(revealPluginFile).toHaveBeenCalledWith('/tmp/data/plugins/demo/recordings/rec-1.mp4');
+
+  viewFrame.close();
+  slotFrame.close();
+});

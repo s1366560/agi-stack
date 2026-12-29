@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
   E2E_TEST_OWNER,
+  MARKET_PROGRAM_CRATE_DIRS,
+  PLUGIN_COMPANION_CRATES,
   SIGNED_SUITE_NAMES,
   WASM_CORE_CRATES,
   WASM_GUEST_CRATES,
@@ -49,7 +51,7 @@ const RUST_METADATA_SCRIPT_PATTERNS = [
   /^scripts\/plugin-workspace(?:\.test)?\.mjs$/,
   /^scripts\/export-ts(?:\.test)?\.mjs$/,
   /^scripts\/plugin-governance\.test\.mjs$/,
-  /^scripts\/plugin-governance\/(?!policy-parity\.test\.mjs$|client-first(?:-regression)?\.test\.mjs$|contract-continuity\.test\.mjs$|publisher-gate(?:-releases)?\.test\.mjs$).+\.mjs$/,
+  /^scripts\/plugin-governance\/(?!policy-parity\.test\.mjs$|client-first(?:-regression)?\.test\.mjs$|companion-graph\.test\.mjs$|contract-continuity\.test\.mjs$|publisher-gate(?:-releases)?\.test\.mjs$).+\.mjs$/,
   /^scripts\/desktop-update-manifest\.mjs$/,
   /^tests\/e2e\/lib\/(?:static_audit|source_parsers)\.mjs$/,
 ];
@@ -260,7 +262,7 @@ export function planCiImpact({
         runWebFrontend = true;
         generatedDirsTouched.add(`plugins/${pluginId}/contracts/src/generated`);
       }
-      if (pluginId === 'agistack.browser' || pluginId === 'agistack.lsp') {
+      if (pluginId === 'agistack.browser' || pluginId === 'agistack.lsp' || pluginId === 'agistack.opensky') {
         runMarketPrograms = true;
       }
     }
@@ -356,7 +358,11 @@ export function planCiImpact({
       ) {
         signedSuites.add('catalog');
       }
-      if (file === 'scripts/plugin-programs.mjs' || file === 'scripts/lib/plugin-programs.test.mjs') {
+      if (
+        file === 'scripts/plugin-programs.mjs'
+        || file === 'scripts/plugin-programs.test.mjs'
+        || file === 'scripts/lib/plugin-programs.test.mjs'
+      ) {
         runMarketPrograms = true;
       }
       if (file === 'scripts/plugin-workspace.mjs') {
@@ -445,6 +451,14 @@ export function planCiImpact({
     const match = dir.match(/^plugins\/(agistack\.[^/]+)\//);
     if (match) directPlugins.add(match[1]);
   }
+  // Propagate native UI companion crate closures (e.g. apps/opensky-ui -> crates/desktop-surface-protocol)
+  // to their owning plugin so PLUGIN_E2E_SUITES activates the required signed E2E suites.
+  for (const [companionDir, pluginId] of Object.entries(PLUGIN_COMPANION_CRATES)) {
+    const companionClosure = forwardClosure(graph, [companionDir], { includeDev: false });
+    if (anyInSet(directCrates, companionClosure)) {
+      directPlugins.add(pluginId);
+    }
+  }
 
   const { suites: pluginSuites, unmappedPlugins } = affectedE2eSuitesForPlugins(directPlugins);
   if (unmappedPlugins.length > 0) {
@@ -475,7 +489,7 @@ export function planCiImpact({
   const browserMcpClosure = forwardClosure(graph, ['apps/browser-mcp'], { includeDev: false });
   const cuaMcpClosure = forwardClosure(graph, ['apps/cua-mcp'], { includeDev: false });
   const lspMcpClosure = forwardClosure(graph, ['apps/lsp-mcp'], { includeDev: false });
-  const marketProgramsClosure = forwardClosure(graph, ['apps/browser-mcp', 'apps/lsp-mcp'], { includeDev: false });
+  const marketProgramsClosure = forwardClosure(graph, MARKET_PROGRAM_CRATE_DIRS, { includeDev: false });
   const operatorClosure = forwardClosure(graph, ['apps/operator'], { includeDev: true });
   const wasmCoreDirs = WASM_CORE_CRATES.map((n) => graph.byName.get(n)).filter(Boolean);
   const wasmCoreClosure = forwardClosure(graph, wasmCoreDirs, { includeDev: false });

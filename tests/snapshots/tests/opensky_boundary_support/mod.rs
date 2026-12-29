@@ -3,6 +3,7 @@
 //! gated SurfaceBridge double, DesktopBoundaryHarness, scripted AgentRuntime
 //! model, in-memory attachment store, and fake workspace shell-tool plugin.
 
+pub mod companion;
 pub mod plugins;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -153,10 +154,6 @@ impl SurfaceBridgeTransport for ControlledSurfaceBridge {
                 "after_dom_hash": "dom-after",
                 "after_pixel_hash": "pix-after",
             })),
-            "capture.audio_start" => Ok(json!({
-                "ok": true,
-                "session_id": params.get("session_id").cloned().unwrap_or_else(|| json!("audio-1")),
-            })),
             "capture.permissions" => Ok(json!({
                 "platform": "darwin",
                 "accessibility": true,
@@ -189,20 +186,26 @@ pub struct DesktopPortFixture {
     pub consent: Arc<ConsentTokenRegistry>,
     pub driver: Arc<FakeDesktopDriver>,
     pub bridge: Arc<ControlledSurfaceBridge>,
+    pub audio: Arc<agistack_desktop_control::FakeNativeAudioBackend>,
 }
 
-/// Builds a `DesktopControlPort` wired to `FakeDesktopDriver` and `ControlledSurfaceBridge`.
+/// Builds a `DesktopControlPort` wired to `FakeDesktopDriver`, `ControlledSurfaceBridge`,
+/// and `FakeNativeAudioBackend`.
 pub fn build_desktop_port(data_dir: PathBuf) -> DesktopPortFixture {
     let arbiter = Arc::new(DesktopHardwareArbiter::new());
     let consent = Arc::new(ConsentTokenRegistry::new());
     let driver = Arc::new(FakeDesktopDriver::new());
     let bridge = Arc::new(ControlledSurfaceBridge::new());
+    let audio = Arc::new(agistack_desktop_control::FakeNativeAudioBackend::new());
     let port = Arc::new(
         DesktopControlPort::new(
             Arc::clone(&arbiter),
             Arc::clone(&consent),
             Arc::clone(&driver) as Arc<dyn DesktopNativeDriver>,
             Arc::clone(&bridge) as Arc<dyn SurfaceBridgeTransport>,
+        )
+        .with_audio_backend(
+            Arc::clone(&audio) as Arc<dyn agistack_desktop_control::NativeAudioBackend>
         )
         .with_data_dir(data_dir),
     );
@@ -212,6 +215,7 @@ pub fn build_desktop_port(data_dir: PathBuf) -> DesktopPortFixture {
         consent,
         driver,
         bridge,
+        audio,
     }
 }
 

@@ -29,6 +29,23 @@ use crate::voice_loop::{
 
 const VOICE_STOP_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
+pub(crate) const VOICE_STARTUP_CANCELLED_MSG: &str =
+    "voice session startup cancelled by stop, model rebind, or plugin disposal";
+
+pub(crate) fn is_voice_startup_cancelled(status: u16, msg: &str) -> bool {
+    status == 409 && msg == VOICE_STARTUP_CANCELLED_MSG
+}
+
+/// Pre-captured cancellation fence taken before spawning async voice startup so
+/// an intervening stop, emergency stop, or realtime rebind invalidates startup
+/// even if it runs before the spawned task acquires `lifecycle_lock`.
+pub(crate) struct VoiceStartFence {
+    startup_cancel_rx: watch::Receiver<u64>,
+    startup_seq: u64,
+    cancel_epoch: u64,
+    rebind_epoch: u64,
+}
+
 const SETUP_GUIDANCE_HINT: &str = "Open Settings -> Models -> Realtime Multimodal Model and select Gemini Live or OpenAI Realtime with a saved Vault API key.";
 const SETUP_GUIDANCE_MESSAGE: &str = "No Realtime multimodal model is configured. Configure Gemini Live or OpenAI Realtime in Settings -> Models -> Realtime Multimodal Model.";
 
@@ -40,6 +57,7 @@ struct ActiveVoiceSession {
     model: String,
     sample_rate_hz: u32,
     state: String,
+    muted: bool,
     last_rms: f32,
     cmd_tx: mpsc::Sender<VoiceLoopCommand>,
     abort_handle: AbortHandle,
@@ -98,12 +116,47 @@ impl LiveVoiceController {
         self.rebind_epoch.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn capture_start_fence(&self, state: &OpenskyState) -> VoiceStartFence {
+        let mut startup_cancel_rx = self.startup_cancel_tx.subscribe();
+        let startup_seq = *startup_cancel_rx.borrow_and_update();
+        VoiceStartFence {
+            startup_cancel_rx,
+            startup_seq,
+            cancel_epoch: state.cancel_epoch(),
+            rebind_epoch: self.rebind_epoch(),
+        }
+    }
+
+    fn fence_invalidated(&self, state: &OpenskyState, fence: &VoiceStartFence) -> bool {
+        !state.host().is_current()
+            || state.cancel_epoch() != fence.cancel_epoch
+            || self.rebind_epoch() != fence.rebind_epoch
+            || *fence.startup_cancel_rx.borrow() != fence.startup_seq
+    }
+
     pub fn is_active_for_tenant(&self, tenant_id: &str) -> bool {
         self.active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|s| s.tenant_id == tenant_id)
+    }
+
+    pub fn is_muted_for_tenant(&self, tenant_id: &str) -> bool {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|s| s.tenant_id == tenant_id && s.muted)
+    }
+
+    pub(crate) fn session_state(&self, session_id: &str) -> Option<String> {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|s| s.session_id == session_id)
+            .map(|s| s.state.clone())
     }
 
     pub fn status(&self, state: &OpenskyState, tenant_id: &str) -> OpenskyVoiceStatusDto {
@@ -117,6 +170,7 @@ impl LiveVoiceController {
                         s.model.clone(),
                         s.sample_rate_hz,
                         s.state.clone(),
+                        s.muted,
                         s.last_rms,
                     ))
                 } else {
@@ -125,7 +179,7 @@ impl LiveVoiceController {
             })
         };
 
-        if let Some((provider, model, sample_rate_hz, voice_state, rms)) = active_snap {
+        if let Some((provider, model, sample_rate_hz, voice_state, muted, rms)) = active_snap {
             return OpenskyVoiceStatusDto {
                 active: true,
                 state: voice_state,
@@ -134,8 +188,8 @@ impl LiveVoiceController {
                 provider: Some(provider),
                 model: Some(model),
                 sample_rate_hz: Some(sample_rate_hz),
-                muted: false,
-                rms,
+                muted,
+                rms: if muted { 0.0 } else { rms },
                 message: "Live voice session active.".into(),
                 setup_hint: None,
             };
@@ -165,6 +219,16 @@ impl LiveVoiceController {
         principal: &PrincipalContext,
         req: OpenskyVoiceActionRequest,
     ) -> Result<OpenskyVoiceStatusDto, (u16, String)> {
+        self.start_with_fence(state, principal, req, None).await
+    }
+
+    pub(crate) async fn start_with_fence(
+        &self,
+        state: &Arc<OpenskyState>,
+        principal: &PrincipalContext,
+        req: OpenskyVoiceActionRequest,
+        pre_fence: Option<VoiceStartFence>,
+    ) -> Result<OpenskyVoiceStatusDto, (u16, String)> {
         let host = state.host();
         if host.runtime_profile() != "desktop" {
             return Err((
@@ -175,6 +239,12 @@ impl LiveVoiceController {
 
         // Serialize lifecycle transitions (start / stop / rebind / dispose) to eliminate TOCTOU races.
         let _lifecycle = self.lifecycle_lock.lock().await;
+
+        if let Some(ref fence) = pre_fence {
+            if self.fence_invalidated(state, fence) {
+                return Err((409, VOICE_STARTUP_CANCELLED_MSG.into()));
+            }
+        }
 
         let locked_window_id = state.locked_window_id();
         let enforce_window_only = req.window_only.unwrap_or(false)
@@ -192,7 +262,18 @@ impl LiveVoiceController {
             Ok(Some(_)) => {}
             Ok(None) => {
                 state.sync_realtime_binding(false, None);
-                return Ok(unconfigured_voice_status());
+                let dto = unconfigured_voice_status();
+                crate::hud::publish_hud_note(
+                    state,
+                    principal,
+                    "trouble",
+                    Some("realtime_not_configured"),
+                    &dto.message,
+                    false,
+                )
+                .await;
+                crate::hud::publish_hud_state(state, principal).await;
+                return Ok(dto);
             }
             Err(err @ RuntimeError::PermissionDenied { .. }) => {
                 return Err((403, format!("permission_denied: {err}")));
@@ -220,18 +301,31 @@ impl LiveVoiceController {
                 .await;
         }
 
-        // Snapshot epochs & startup cancel sequence BEFORE re-inspecting binding so any
-        // concurrent rebind/stop/disposal during or after binding lookup is guaranteed visible.
-        let mut startup_cancel_rx = self.startup_cancel_tx.subscribe();
-        let startup_seq = *startup_cancel_rx.borrow_and_update();
-        let start_cancel_epoch = state.cancel_epoch();
-        let start_rebind_epoch = self.rebind_epoch();
+        // Reuse the pre-spawn fence if provided, otherwise snapshot epochs & startup cancel
+        // sequence BEFORE re-inspecting binding so concurrent stop/rebind/disposal is visible.
+        let VoiceStartFence {
+            mut startup_cancel_rx,
+            startup_seq,
+            cancel_epoch: start_cancel_epoch,
+            rebind_epoch: start_rebind_epoch,
+        } = pre_fence.unwrap_or_else(|| self.capture_start_fence(state));
 
         let (provider, model, broker) = match inspect_realtime_binding(host) {
             Ok(Some(found)) => found,
             Ok(None) => {
                 state.sync_realtime_binding(false, None);
-                return Ok(unconfigured_voice_status());
+                let dto = unconfigured_voice_status();
+                crate::hud::publish_hud_note(
+                    state,
+                    principal,
+                    "trouble",
+                    Some("realtime_not_configured"),
+                    &dto.message,
+                    false,
+                )
+                .await;
+                crate::hud::publish_hud_state(state, principal).await;
+                return Ok(dto);
             }
             Err(err @ RuntimeError::PermissionDenied { .. }) => {
                 return Err((403, format!("permission_denied: {err}")));
@@ -267,10 +361,7 @@ impl LiveVoiceController {
                 || *rx.borrow() != startup_seq
         };
         if startup_invalidated(&startup_cancel_rx) {
-            return Err((
-                409,
-                "voice session startup cancelled by stop, model rebind, or plugin disposal".into(),
-            ));
+            return Err((409, VOICE_STARTUP_CANCELLED_MSG.into()));
         }
 
         async fn wait_for_startup_cancel(rx: &mut watch::Receiver<u64>, seq: u64) {
@@ -280,10 +371,7 @@ impl LiveVoiceController {
         let mut rt_session = tokio::select! {
             biased;
             () = wait_for_startup_cancel(&mut startup_cancel_rx, startup_seq) => {
-                return Err((
-                    409,
-                    "voice session startup cancelled by stop, model rebind, or plugin disposal".into(),
-                ));
+                return Err((409, VOICE_STARTUP_CANCELLED_MSG.into()));
             }
             res = broker.open_session(session_config.clone()) => {
                 res.map_err(|err| (503, format!("realtime_session_open_failed: {err}")))?
@@ -292,20 +380,14 @@ impl LiveVoiceController {
 
         if startup_invalidated(&startup_cancel_rx) {
             let _ = rt_session.close().await;
-            return Err((
-                409,
-                "voice session startup cancelled by stop, model rebind, or plugin disposal".into(),
-            ));
+            return Err((409, VOICE_STARTUP_CANCELLED_MSG.into()));
         }
 
         let mut audio_stream = tokio::select! {
             biased;
             () = wait_for_startup_cancel(&mut startup_cancel_rx, startup_seq) => {
                 let _ = rt_session.close().await;
-                return Err((
-                    409,
-                    "voice session startup cancelled by stop, model rebind, or plugin disposal".into(),
-                ));
+                return Err((409, VOICE_STARTUP_CANCELLED_MSG.into()));
             }
             res = host.desktop_open_audio_stream(
                 principal,
@@ -328,21 +410,22 @@ impl LiveVoiceController {
         if startup_invalidated(&startup_cancel_rx) {
             let _ = audio_stream.close().await;
             let _ = rt_session.close().await;
-            return Err((
-                409,
-                "voice session startup cancelled by stop, model rebind, or plugin disposal".into(),
-            ));
+            return Err((409, VOICE_STARTUP_CANCELLED_MSG.into()));
         }
+
+        let _ = host
+            .desktop_audio_call(
+                principal,
+                agistack_runtime::DesktopAudioRequest::SetMuted { muted: false },
+            )
+            .await;
 
         let escape_guard = state.enter_active_escape_scope().await;
         if startup_invalidated(&startup_cancel_rx) {
             escape_guard.release().await;
             let _ = audio_stream.close().await;
             let _ = rt_session.close().await;
-            return Err((
-                409,
-                "voice session startup cancelled by stop, model rebind, or plugin disposal".into(),
-            ));
+            return Err((409, VOICE_STARTUP_CANCELLED_MSG.into()));
         }
 
         let session_id = format!("voice-{}", uuid::Uuid::new_v4().simple());
@@ -387,6 +470,7 @@ impl LiveVoiceController {
                 model: model.clone(),
                 sample_rate_hz,
                 state: "listening".into(),
+                muted: false,
                 last_rms: 0.0,
                 cmd_tx,
                 abort_handle: handle.abort_handle(),
@@ -405,6 +489,7 @@ impl LiveVoiceController {
             },
         );
         state.broadcast_status_for_tenant(&principal.tenant_id);
+        crate::hud::publish_hud_state(state, principal).await;
 
         Ok(OpenskyVoiceStatusDto {
             active: true,
@@ -419,6 +504,81 @@ impl LiveVoiceController {
             message: format!("Listening with {provider}/{model} ({sample_rate_hz} Hz)."),
             setup_hint: None,
         })
+    }
+
+    pub async fn set_muted_for_tenant(
+        &self,
+        state: &OpenskyState,
+        principal: &PrincipalContext,
+        muted: bool,
+    ) -> Result<OpenskyVoiceStatusDto, (u16, String)> {
+        let is_owner = {
+            let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .is_some_and(|s| s.tenant_id == principal.tenant_id)
+        };
+        if !is_owner {
+            return Err((404, "no active live voice session for this tenant".into()));
+        }
+
+        let resp = state
+            .host()
+            .desktop_audio_call(
+                principal,
+                agistack_runtime::DesktopAudioRequest::SetMuted { muted },
+            )
+            .await
+            .map_err(|err| (503, format!("desktop_audio_mute_failed: {err}")))?;
+        if !resp.ok {
+            return Err((
+                503,
+                resp.error
+                    .unwrap_or_else(|| "desktop audio mute failed".into()),
+            ));
+        }
+
+        let effective_muted = resp
+            .data
+            .get("muted")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(muted);
+
+        let reported_rms = {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(sess) = guard
+                .as_mut()
+                .filter(|s| s.tenant_id == principal.tenant_id)
+            else {
+                return Err((404, "no active live voice session for this tenant".into()));
+            };
+            sess.muted = muted;
+            if effective_muted {
+                sess.last_rms = 0.0;
+                0.0
+            } else {
+                sess.last_rms
+            }
+        };
+
+        state.emit_sse_for_tenant(
+            &principal.tenant_id,
+            OpenskyStreamEvent::VoiceLevel {
+                rms: reported_rms,
+                active: true,
+                muted: effective_muted,
+                timestamp_ms: now_ms(),
+            },
+        );
+        state.broadcast_status_for_tenant(&principal.tenant_id);
+        crate::hud::publish_hud_audio_level(state, principal, reported_rms, effective_muted).await;
+        crate::hud::publish_hud_state_with_mute(state, principal, Some(effective_muted)).await;
+        let mut dto = self.status(state, &principal.tenant_id);
+        dto.muted = effective_muted;
+        if effective_muted {
+            dto.rms = 0.0;
+        }
+        Ok(dto)
     }
 
     pub async fn interrupt_for_tenant(
@@ -519,11 +679,19 @@ impl LiveVoiceController {
                     agistack_runtime::DesktopAudioRequest::StopPlayback,
                 )
                 .await;
-            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.as_ref().is_some_and(|s| s.session_id == session_id) {
-                *guard = None;
+            let _ = state
+                .host()
+                .desktop_audio_call(
+                    principal,
+                    agistack_runtime::DesktopAudioRequest::SetMuted { muted: false },
+                )
+                .await;
+            {
+                let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|s| s.session_id == session_id) {
+                    *guard = None;
+                }
             }
-            drop(guard);
             state.set_activity(false, "idle");
             let tid = principal.tenant_id.as_str();
             state.emit_sse_for_tenant(
@@ -536,6 +704,8 @@ impl LiveVoiceController {
                 },
             );
             state.broadcast_status_for_tenant(tid);
+            crate::hud::publish_hud_audio_level(state, principal, 0.0, false).await;
+            crate::hud::publish_hud_state(state, principal).await;
         }
     }
 

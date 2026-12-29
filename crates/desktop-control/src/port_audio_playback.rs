@@ -1,44 +1,50 @@
-//! Host-managed mono PCM16 speaker playback bridge forwarding, single-owner
-//! lease isolation, generation-scoped drain matching, and Approval-Window
-//! silence enforcement for [`DesktopControlPort`].
+//! Host-managed persistent native Rust mono PCM16 speaker playback, single-owner
+//! lease isolation, [`PlaybackEchoGate`] tracking, `DesktopEpoch` flush, and
+//! Approval-Window silence enforcement for [`DesktopControlPort`].
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use agistack_runtime::{DesktopAudioResponse, DesktopLeaseScope, RuntimeResult};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
-use serde_json::{json, Value};
+use serde_json::json;
 
-use crate::bridge_client::SurfaceBridgeTransport;
 use crate::consent::ConsentTokenRegistry;
+use crate::native_audio_out::NativeSpeakerHandle;
+use crate::playback_echo::monotonic_now_ms;
 use crate::port::audio::AudioStreamHub;
 use crate::port::DesktopControlPort;
 
 pub(crate) const MAX_PLAYBACK_PCM_BYTES: usize = 128 * 1024;
 pub(crate) const MAX_PLAYBACK_BASE64_LEN: usize = MAX_PLAYBACK_PCM_BYTES.div_ceil(3) * 4 + 16;
-const PLAYBACK_RPC_TIMEOUT: Duration = Duration::from_secs(3);
-const PLAYBACK_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Upper bound on cumulative estimated playback drain horizon (matches the ~4 s
+/// native speaker buffer cap plus safety margin).
+const MAX_PLAYBACK_DRAIN_HORIZON_MS: u64 = 4_500;
 
 #[derive(Debug, Default)]
 pub(crate) struct PlaybackHubState {
     pub(crate) next_epoch: u64,
+    pub(crate) next_generation: u64,
     pub(crate) owner: Option<PlaybackOwnerState>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct PlaybackOwnerState {
     pub(crate) epoch: u64,
+    pub(crate) desktop_epoch: u64,
+    pub(crate) generation: u64,
     pub(crate) scope: DesktopLeaseScope,
-    pub(crate) bridge_generation: Option<u64>,
-    pub(crate) pending_drained_gen: Option<u64>,
     pub(crate) confirmed_accepted: bool,
     pub(crate) in_flight_plays: usize,
+    /// Monotonic millisecond timestamp when queued PCM chunks are estimated to
+    /// finish playing (before the configured post-playback decay tail).
+    pub(crate) estimated_end_ms: u64,
 }
 
 pub(crate) enum ClaimPlaybackOutcome {
     MutedByConsent,
-    Claimed { epoch: u64 },
+    Claimed { epoch: u64, generation: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,69 +54,217 @@ pub(crate) enum FinishPlayOutcome {
     RevokedSuperseded,
 }
 
+enum CheckedSpeakerWrite {
+    Written,
+    MutedByConsent,
+    EpochBumped,
+}
+
 fn same_owner(a: &DesktopLeaseScope, b: &DesktopLeaseScope) -> bool {
     a.plugin_id == b.plugin_id && a.generation == b.generation
 }
 
+fn pcm16_duration_ms(byte_len: usize, sample_rate_hz: u32) -> u64 {
+    let samples = (byte_len / 2) as u64;
+    if samples == 0 {
+        return 0;
+    }
+    samples
+        .saturating_mul(1_000)
+        .div_ceil(u64::from(sample_rate_hz.max(1)))
+}
+
 impl AudioStreamHub {
+    /// Clears `hub.owner` once all accepted chunks and post-playback decay tail
+    /// have naturally drained with no in-flight writes remaining.
+    fn expire_drained_owner_locked(&self, hub: &mut PlaybackHubState, now_ms: u64) {
+        let grace_ms = self.echo_gate.config().tail_ms;
+        if hub.owner.as_ref().is_some_and(|owner| {
+            owner.in_flight_plays == 0
+                && owner.confirmed_accepted
+                && now_ms >= owner.estimated_end_ms.saturating_add(grace_ms)
+        }) {
+            hub.owner = None;
+        }
+    }
+
     pub(crate) fn is_playback_active(&self) -> bool {
-        self.playback_owner
+        let mut hub = self
+            .playback_owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.expire_drained_owner_locked(&mut hub, monotonic_now_ms());
+        hub.owner.is_some()
+    }
+
+    /// Flushes the persistent native speaker handle (without destroying the handle
+    /// unless the platform handle closes itself on flush) and immediately clears
+    /// [`PlaybackEchoGate`] so microphone capture resumes with zero lag.
+    pub(crate) fn flush_speaker_and_echo_gate(&self) {
+        let speaker = self
+            .speaker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(handle) = speaker {
+            handle.flush();
+        }
+        self.echo_gate.flush_now(monotonic_now_ms());
+    }
+
+    /// Clears any active playback owner, flushes the persistent native speaker,
+    /// and clears [`PlaybackEchoGate`].
+    pub(crate) fn stop_and_flush_all_playback(&self) {
+        let had_owner = self
+            .playback_owner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .owner
-            .is_some()
+            .take()
+            .is_some();
+        let has_speaker = self
+            .speaker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if had_owner || has_speaker {
+            self.flush_speaker_and_echo_gate();
+        } else {
+            self.echo_gate.flush_now(monotonic_now_ms());
+        }
+    }
+
+    /// Flushes playback and releases [`PlaybackEchoGate`] only when `current_desktop_epoch`
+    /// has strictly advanced past the active playback owner's recorded epoch.
+    /// Out-of-order stale epoch notifications leave newer-epoch playback and echo gating intact.
+    pub(crate) fn flush_playback_for_epoch_change(&self, current_desktop_epoch: u64) {
+        enum EpochFlushAction {
+            FlushSpeakerAndGate,
+            FlushGateOnly,
+            SkipStaleOrNewer,
+        }
+        let action = {
+            let mut hub = self
+                .playback_owner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match hub.owner.as_ref() {
+                Some(owner) if owner.desktop_epoch < current_desktop_epoch => {
+                    hub.owner = None;
+                    EpochFlushAction::FlushSpeakerAndGate
+                }
+                Some(_) => EpochFlushAction::SkipStaleOrNewer,
+                None if self.arbiter.current_epoch() > current_desktop_epoch => {
+                    EpochFlushAction::SkipStaleOrNewer
+                }
+                None => EpochFlushAction::FlushGateOnly,
+            }
+        };
+        match action {
+            EpochFlushAction::FlushSpeakerAndGate => self.flush_speaker_and_echo_gate(),
+            EpochFlushAction::FlushGateOnly => self.echo_gate.flush_now(monotonic_now_ms()),
+            EpochFlushAction::SkipStaleOrNewer => {}
+        }
+    }
+
+    /// Synchronously reconciles active playback against `arbiter.current_epoch()`.
+    pub(crate) fn sync_desktop_epoch(&self) {
+        let current = self.arbiter.current_epoch();
+        let stale = {
+            let mut hub = self
+                .playback_owner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if hub
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.desktop_epoch < current)
+            {
+                hub.owner = None;
+                true
+            } else {
+                false
+            }
+        };
+        if stale {
+            self.flush_speaker_and_echo_gate();
+        }
     }
 
     /// Atomically checks Approval-Window mute state and single-owner playback
     /// exclusivity inside `playback_owner`'s mutex, strictly linearizing claims
-    /// against `consent_request()`'s `acquire_audio_mute() -> take_any_playback_owner()`.
+    /// against `consent_request()`'s `acquire_audio_mute() -> stop_and_flush_all_playback()`.
     pub(crate) fn claim_playback_owner(
         &self,
         scope: &DesktopLeaseScope,
         consent: &ConsentTokenRegistry,
         mute_epoch: u64,
+        desktop_epoch: u64,
     ) -> Result<ClaimPlaybackOutcome, String> {
-        let mut hub = self
-            .playback_owner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if consent.audio_muted() || consent.audio_mute_epoch() != mute_epoch {
-            return Ok(ClaimPlaybackOutcome::MutedByConsent);
-        }
-        if let Some(existing) = hub.owner.as_mut() {
-            if !same_owner(&existing.scope, scope) {
-                return Err(format!(
-                    "desktop audio playback is already owned by {}:{}",
-                    existing.scope.plugin_id, existing.scope.generation
-                ));
+        let now_ms = monotonic_now_ms();
+        let mut flush_stale = false;
+        let outcome = {
+            let mut hub = self
+                .playback_owner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if consent.audio_muted() || consent.audio_mute_epoch() != mute_epoch {
+                return Ok(ClaimPlaybackOutcome::MutedByConsent);
             }
-            existing.in_flight_plays = existing.in_flight_plays.saturating_add(1);
-            return Ok(ClaimPlaybackOutcome::Claimed {
-                epoch: existing.epoch,
-            });
+            if hub
+                .owner
+                .as_ref()
+                .is_some_and(|existing| existing.desktop_epoch < desktop_epoch)
+            {
+                hub.owner = None;
+                flush_stale = true;
+            }
+            self.expire_drained_owner_locked(&mut hub, now_ms);
+            let hub = &mut *hub;
+            if let Some(existing) = hub.owner.as_mut() {
+                if !same_owner(&existing.scope, scope) {
+                    return Err(format!(
+                        "desktop audio playback is already owned by {}:{}",
+                        existing.scope.plugin_id, existing.scope.generation
+                    ));
+                }
+                existing.in_flight_plays = existing.in_flight_plays.saturating_add(1);
+                hub.next_generation = hub.next_generation.saturating_add(1);
+                existing.generation = hub.next_generation;
+                Ok(ClaimPlaybackOutcome::Claimed {
+                    epoch: existing.epoch,
+                    generation: existing.generation,
+                })
+            } else {
+                hub.next_epoch = hub.next_epoch.saturating_add(1);
+                hub.next_generation = hub.next_generation.saturating_add(1);
+                let epoch = hub.next_epoch;
+                let generation = hub.next_generation;
+                hub.owner = Some(PlaybackOwnerState {
+                    epoch,
+                    desktop_epoch,
+                    generation,
+                    scope: scope.clone(),
+                    confirmed_accepted: false,
+                    in_flight_plays: 1,
+                    estimated_end_ms: now_ms,
+                });
+                Ok(ClaimPlaybackOutcome::Claimed { epoch, generation })
+            }
+        };
+        if flush_stale {
+            self.flush_speaker_and_echo_gate();
         }
-        hub.next_epoch = hub.next_epoch.saturating_add(1);
-        let epoch = hub.next_epoch;
-        hub.owner = Some(PlaybackOwnerState {
-            epoch,
-            scope: scope.clone(),
-            bridge_generation: None,
-            pending_drained_gen: None,
-            confirmed_accepted: false,
-            in_flight_plays: 1,
-        });
-        Ok(ClaimPlaybackOutcome::Claimed { epoch })
+        outcome
     }
 
-    /// Finalizes a completed `capture.audio_play` RPC, tracking Electron's
-    /// monotonic playback generation and detecting mid-flight ownership
-    /// revocation (`escape_hotkey`, `tray_stop`, `StopPlayback`, release/revoke).
     pub(crate) fn finish_play_pcm_ok(
         &self,
         scope: &DesktopLeaseScope,
         claim_epoch: u64,
-        bridge_gen: Option<u64>,
         accepted: bool,
+        duration_ms: u64,
+        now_ms: u64,
     ) -> FinishPlayOutcome {
         let mut hub = self
             .playback_owner
@@ -123,23 +277,11 @@ impl AudioStreamHub {
                 existing.in_flight_plays = existing.in_flight_plays.saturating_sub(1);
                 if accepted {
                     existing.confirmed_accepted = true;
-                    if let Some(gen) = bridge_gen {
-                        existing.bridge_generation =
-                            Some(existing.bridge_generation.map_or(gen, |cur| cur.max(gen)));
-                    }
-                    if existing
-                        .pending_drained_gen
-                        .zip(existing.bridge_generation)
-                        .is_some_and(|(drained_gen, cur_gen)| cur_gen > drained_gen)
-                    {
-                        existing.pending_drained_gen = None;
-                    }
-                }
-                let drained = existing
-                    .pending_drained_gen
-                    .zip(existing.bridge_generation)
-                    .is_some_and(|(drained_gen, cur_gen)| drained_gen >= cur_gen);
-                if existing.in_flight_plays == 0 && (drained || !existing.confirmed_accepted) {
+                    let start_ms = existing.estimated_end_ms.max(now_ms);
+                    let max_end_ms = now_ms.saturating_add(MAX_PLAYBACK_DRAIN_HORIZON_MS);
+                    existing.estimated_end_ms =
+                        start_ms.saturating_add(duration_ms).min(max_end_ms);
+                } else if existing.in_flight_plays == 0 && !existing.confirmed_accepted {
                     hub.owner = None;
                 }
                 FinishPlayOutcome::Active
@@ -149,10 +291,10 @@ impl AudioStreamHub {
         }
     }
 
-    /// Finalizes an errored, timed-out, consent-muted, or cancelled `PlayPcm` call.
-    /// Returns `true` when the caller should issue a bridge stop for `scope` (never
-    /// returning `true` if the same `(plugin_id, generation)` has already advanced
-    /// to a newer `claim_epoch`).
+    /// Finalizes an errored, consent-muted, or cancelled `PlayPcm` call.
+    /// Returns `true` when the caller should flush speaker playback (never
+    /// returning `true` if the same `(plugin_id, generation)` has already
+    /// advanced to a newer `claim_epoch`).
     pub(crate) fn finish_play_pcm_abort(
         &self,
         scope: &DesktopLeaseScope,
@@ -168,14 +310,7 @@ impl AudioStreamHub {
                 if existing.epoch == claim_epoch && same_owner(&existing.scope, scope) =>
             {
                 existing.in_flight_plays = existing.in_flight_plays.saturating_sub(1);
-                let drained_while_inflight = existing
-                    .pending_drained_gen
-                    .zip(existing.bridge_generation)
-                    .is_some_and(|(drained_gen, cur_gen)| drained_gen >= cur_gen);
-                if force_clear
-                    || (existing.in_flight_plays == 0
-                        && (!existing.confirmed_accepted || drained_while_inflight))
-                {
+                if force_clear || (existing.in_flight_plays == 0 && !existing.confirmed_accepted) {
                     hub.owner = None;
                 }
                 force_clear
@@ -185,62 +320,17 @@ impl AudioStreamHub {
         }
     }
 
-    /// Clears `playback_owner` ONLY when no `PlayPcm` RPC is in flight and the
-    /// Electron notification's `(generation, plugin_id, lease_generation)` matches
-    /// the current owner's active playback generation. If a `PlayPcm` RPC is still
-    /// in flight (including before `bridge_generation` is populated on the first
-    /// chunk), records the maximum `pending_drained_gen` so `finish_play_pcm_ok`
-    /// and `finish_play_pcm_abort` reconcile ownership cleanly once in-flight RPCs settle.
-    pub(crate) fn handle_playback_drained_notification(&self, params: &Value) -> bool {
-        let Some(notif_gen) = params.get("generation").and_then(Value::as_u64) else {
-            return false;
-        };
-        let Some(notif_plugin_id) = params.get("plugin_id").and_then(Value::as_str) else {
-            return false;
-        };
-        let Some(notif_lease_gen) = params.get("lease_generation").and_then(Value::as_u64) else {
-            return false;
-        };
-        let mut hub = self
-            .playback_owner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(state) = hub.owner.as_mut() else {
-            return false;
-        };
-        if state.scope.plugin_id != notif_plugin_id || state.scope.generation != notif_lease_gen {
-            return false;
-        }
-        if state
-            .bridge_generation
-            .is_some_and(|cur_gen| notif_gen < cur_gen)
-        {
-            return false;
-        }
-        if state.in_flight_plays > 0 {
-            state.pending_drained_gen = Some(
-                state
-                    .pending_drained_gen
-                    .map_or(notif_gen, |cur| cur.max(notif_gen)),
-            );
-            return false;
-        }
-        if state.bridge_generation != Some(notif_gen) {
-            return false;
-        }
-        hub.owner = None;
-        true
-    }
-
     /// Enforces owner match on `StopPlayback`, clearing ownership if owned by `scope`.
     pub(crate) fn clear_playback_owner_for_scope(
         &self,
         scope: &DesktopLeaseScope,
     ) -> Result<bool, String> {
+        self.sync_desktop_epoch();
         let mut hub = self
             .playback_owner
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.expire_drained_owner_locked(&mut hub, monotonic_now_ms());
         match hub.owner.as_ref() {
             Some(existing) if !same_owner(&existing.scope, scope) => Err(format!(
                 "desktop audio playback is owned by {}:{}",
@@ -254,47 +344,125 @@ impl AudioStreamHub {
         }
     }
 
-    pub(crate) fn clear_playback_generation(
+    pub(crate) fn stop_playback_generation(&self, plugin_id: &str, generation: u64) {
+        let cleared = {
+            let mut hub = self
+                .playback_owner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if hub.owner.as_ref().is_some_and(|cur| {
+                cur.scope.plugin_id == plugin_id && cur.scope.generation == generation
+            }) {
+                hub.owner = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            self.flush_speaker_and_echo_gate();
+        }
+    }
+
+    pub(crate) fn stop_playback_plugin(&self, plugin_id: &str) {
+        let cleared = {
+            let mut hub = self
+                .playback_owner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if hub
+                .owner
+                .as_ref()
+                .is_some_and(|cur| cur.scope.plugin_id == plugin_id)
+            {
+                hub.owner = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            self.flush_speaker_and_echo_gate();
+        }
+    }
+
+    fn ensure_persistent_speaker(
         &self,
-        plugin_id: &str,
-        generation: u64,
-    ) -> Option<DesktopLeaseScope> {
-        let mut hub = self
-            .playback_owner
+        sample_rate_hz: u32,
+    ) -> Result<Arc<dyn NativeSpeakerHandle>, String> {
+        let existing = {
+            let guard = self.speaker.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .filter(|h| h.sample_rate_hz() == sample_rate_hz && h.is_open())
+                .cloned()
+        };
+        if let Some(handle) = existing {
+            return Ok(handle);
+        }
+
+        let _open_guard = self
+            .speaker_open_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if hub.owner.as_ref().is_some_and(|cur| {
-            cur.scope.plugin_id == plugin_id && cur.scope.generation == generation
-        }) {
-            hub.owner.take().map(|state| state.scope)
-        } else {
-            None
+        let rechecked = {
+            let guard = self.speaker.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .filter(|h| h.sample_rate_hz() == sample_rate_hz && h.is_open())
+                .cloned()
+        };
+        if let Some(handle) = rechecked {
+            return Ok(handle);
         }
-    }
 
-    pub(crate) fn clear_playback_plugin(&self, plugin_id: &str) -> Option<DesktopLeaseScope> {
-        let mut hub = self
-            .playback_owner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if hub
-            .owner
-            .as_ref()
-            .is_some_and(|cur| cur.scope.plugin_id == plugin_id)
-        {
-            hub.owner.take().map(|state| state.scope)
-        } else {
-            None
-        }
-    }
-
-    pub(crate) fn take_any_playback_owner(&self) -> Option<DesktopLeaseScope> {
-        self.playback_owner
+        let opened: Arc<dyn NativeSpeakerHandle> =
+            Arc::from(self.backend().open_speaker(sample_rate_hz)?);
+        let previous = self
+            .speaker
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .owner
-            .take()
-            .map(|state| state.scope)
+            .replace(Arc::clone(&opened));
+        if let Some(old) = previous {
+            old.flush();
+        }
+        Ok(opened)
+    }
+
+    /// Acquires/reuses the persistent [`NativeSpeakerHandle`], re-verifies
+    /// `AudioMuteGuard` and `DesktopEpoch` immediately before recording in
+    /// [`PlaybackEchoGate`] and writing PCM so a concurrent approval dialog or
+    /// epoch bump never leaks audio bytes to hardware.
+    fn write_persistent_speaker_checked(
+        &self,
+        consent: &ConsentTokenRegistry,
+        mute_epoch: u64,
+        desktop_epoch: u64,
+        sample_rate_hz: u32,
+        pcm_le: &[u8],
+    ) -> Result<CheckedSpeakerWrite, String> {
+        if consent.audio_muted() || consent.audio_mute_epoch() != mute_epoch {
+            return Ok(CheckedSpeakerWrite::MutedByConsent);
+        }
+        if self.arbiter.current_epoch() != desktop_epoch {
+            return Ok(CheckedSpeakerWrite::EpochBumped);
+        }
+
+        let handle = self.ensure_persistent_speaker(sample_rate_hz)?;
+
+        // Re-check immediately before touching echo_gate or speaker hardware
+        // (guards against mute/epoch changes while opening or switching devices).
+        if consent.audio_muted() || consent.audio_mute_epoch() != mute_epoch {
+            return Ok(CheckedSpeakerWrite::MutedByConsent);
+        }
+        if self.arbiter.current_epoch() != desktop_epoch {
+            return Ok(CheckedSpeakerWrite::EpochBumped);
+        }
+
+        self.echo_gate
+            .record_playback_chunk_at_rate(pcm_le, sample_rate_hz, monotonic_now_ms());
+        handle.write_pcm(pcm_le)?;
+        Ok(CheckedSpeakerWrite::Written)
     }
 }
 
@@ -303,7 +471,6 @@ struct PendingPlayPcmGuard {
     claim_epoch: u64,
     scope: DesktopLeaseScope,
     hub: Arc<AudioStreamHub>,
-    bridge: Arc<dyn SurfaceBridgeTransport>,
 }
 
 impl PendingPlayPcmGuard {
@@ -320,18 +487,8 @@ impl Drop for PendingPlayPcmGuard {
         let should_stop = self
             .hub
             .finish_play_pcm_abort(&self.scope, self.claim_epoch, true);
-        if should_stop && self.bridge.is_connected() {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let bridge = Arc::clone(&self.bridge);
-                let scope = self.scope.clone();
-                handle.spawn(async move {
-                    let _ = tokio::time::timeout(
-                        PLAYBACK_STOP_TIMEOUT,
-                        bridge.request("capture.audio_stop_playback", Some(&scope), json!({})),
-                    )
-                    .await;
-                });
-            }
+        if should_stop {
+            self.hub.flush_speaker_and_echo_gate();
         }
     }
 }
@@ -368,92 +525,56 @@ impl DesktopControlPort {
             ));
         }
 
-        // Capture mute epoch BEFORE locking playback_owner so claim_playback_owner
-        // strictly linearizes with consent_request()'s acquire_audio_mute() +
-        // take_any_playback_owner() without any pre-claim TOCTOU window.
+        // Capture mute & desktop epochs BEFORE locking playback_owner so claims
+        // linearize strictly against consent_request() and DesktopEpoch bumps.
         let mute_epoch = self.consent.audio_mute_epoch();
-        let claim_epoch = match self
-            .audio
-            .claim_playback_owner(&scope, &self.consent, mute_epoch)
-        {
-            Ok(ClaimPlaybackOutcome::MutedByConsent) => {
-                return Ok(DesktopAudioResponse::ok(json!({
-                    "accepted": false,
-                    "muted_by_consent": true,
-                    "sample_rate_hz": sample_rate_hz,
-                    "channels": channels,
-                })));
-            }
-            Ok(ClaimPlaybackOutcome::Claimed { epoch }) => epoch,
-            Err(err) => return Ok(DesktopAudioResponse::err(err)),
-        };
+        let desktop_epoch = self.arbiter.current_epoch();
+        let (claim_epoch, playback_gen) =
+            match self
+                .audio
+                .claim_playback_owner(&scope, &self.consent, mute_epoch, desktop_epoch)
+            {
+                Ok(ClaimPlaybackOutcome::MutedByConsent) => {
+                    return Ok(DesktopAudioResponse::ok(json!({
+                        "accepted": false,
+                        "muted_by_consent": true,
+                        "sample_rate_hz": sample_rate_hz,
+                        "channels": channels,
+                    })));
+                }
+                Ok(ClaimPlaybackOutcome::Claimed { epoch, generation }) => (epoch, generation),
+                Err(err) => return Ok(DesktopAudioResponse::err(err)),
+            };
 
-        if !self.bridge.is_connected() {
-            let _ = self.audio.finish_play_pcm_abort(&scope, claim_epoch, false);
-            return Ok(DesktopAudioResponse::err(
-                "desktop_surface_bridge_disconnected",
-            ));
-        }
-        let conn_epoch = self.bridge.disconnect_epoch();
-
-        // Arm cancel-safety guard BEFORE awaiting bridge RPC so dropping the
-        // future mid-flight releases ownership and silences Electron playback.
+        // Arm cancel-safety guard BEFORE awaiting blocking write so dropping
+        // the future mid-flight releases ownership and flushes speaker output.
         let mut pending_guard = PendingPlayPcmGuard {
             armed: true,
             claim_epoch,
             scope: scope.clone(),
             hub: Arc::clone(&self.audio),
-            bridge: Arc::clone(&self.bridge),
         };
 
-        // Ensure bridge notification pump is running so `capture.audio_playback_drained`
-        // and `epoch.bump` notifications are handled even when mic capture is not open.
-        self.audio.ensure_pump(&self.bridge, &self.consent);
+        self.audio.ensure_pump(&self.bridge);
 
-        let rpc_res = tokio::time::timeout(
-            PLAYBACK_RPC_TIMEOUT,
-            self.bridge.request(
-                "capture.audio_play",
-                Some(&scope),
-                json!({
-                    "sample_rate_hz": sample_rate_hz,
-                    "channels": 1,
-                    "pcm_base64": clean,
-                }),
-            ),
-        )
-        .await;
-
-        let bridge_data = match rpc_res {
-            Ok(Ok(data)) => data,
-            Ok(Err(err)) => {
-                let _ = self.audio.finish_play_pcm_abort(&scope, claim_epoch, false);
-                pending_guard.disarm();
-                return Ok(DesktopAudioResponse::err(err));
-            }
-            Err(_) => {
-                let should_stop = self.audio.finish_play_pcm_abort(&scope, claim_epoch, true);
-                if should_stop {
-                    self.stop_playback_on_bridge(Some(scope)).await;
-                }
-                pending_guard.disarm();
-                return Ok(DesktopAudioResponse::err("audio_playback_bridge_timeout"));
-            }
-        };
-
-        let accepted = bridge_data
-            .get("accepted")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-
-        // If the bridge session dropped before we finalized this RPC response, invalidate
-        // session-bound playback state and silence any accepted reconnected playback.
-        let cur_conn_epoch = self.bridge.disconnect_epoch();
-        if cur_conn_epoch != conn_epoch {
-            self.audio.sync_bridge_disconnect_epoch(cur_conn_epoch);
+        // Pre-write TOCTOU check BEFORE scheduling blocking speaker write.
+        if self.consent.audio_muted() || self.consent.audio_mute_epoch() != mute_epoch {
             let should_stop = self.audio.finish_play_pcm_abort(&scope, claim_epoch, true);
-            if accepted && should_stop && self.bridge.is_connected() {
-                self.stop_playback_on_bridge(Some(scope)).await;
+            if should_stop {
+                self.audio.flush_speaker_and_echo_gate();
+            }
+            pending_guard.disarm();
+            return Ok(DesktopAudioResponse::ok(json!({
+                "accepted": false,
+                "muted_by_consent": true,
+                "sample_rate_hz": sample_rate_hz,
+                "channels": channels,
+            })));
+        }
+        if self.arbiter.current_epoch() != desktop_epoch {
+            let should_stop = self.audio.finish_play_pcm_abort(&scope, claim_epoch, true);
+            if should_stop {
+                self.audio.flush_speaker_and_echo_gate();
             }
             pending_guard.disarm();
             return Ok(DesktopAudioResponse::ok(json!({
@@ -464,12 +585,75 @@ impl DesktopControlPort {
             })));
         }
 
-        // Defense-in-depth: if an Approval Window opened while capture.audio_play was in flight,
-        // stop speaker playback immediately and report consent suppression.
+        let byte_length = decoded.len();
+        let chunk_duration_ms = pcm16_duration_ms(byte_length, sample_rate_hz);
+        let hub_for_write = Arc::clone(&self.audio);
+        let consent_for_write = Arc::clone(&self.consent);
+        let write_res = tokio::task::spawn_blocking(move || {
+            hub_for_write.write_persistent_speaker_checked(
+                &consent_for_write,
+                mute_epoch,
+                desktop_epoch,
+                sample_rate_hz,
+                &decoded,
+            )
+        })
+        .await;
+
+        match write_res {
+            Ok(Ok(CheckedSpeakerWrite::Written)) => {}
+            Ok(Ok(CheckedSpeakerWrite::MutedByConsent)) => {
+                let should_stop = self.audio.finish_play_pcm_abort(&scope, claim_epoch, true);
+                if should_stop {
+                    self.audio.flush_speaker_and_echo_gate();
+                }
+                pending_guard.disarm();
+                return Ok(DesktopAudioResponse::ok(json!({
+                    "accepted": false,
+                    "muted_by_consent": true,
+                    "sample_rate_hz": sample_rate_hz,
+                    "channels": channels,
+                })));
+            }
+            Ok(Ok(CheckedSpeakerWrite::EpochBumped)) => {
+                let should_stop = self.audio.finish_play_pcm_abort(&scope, claim_epoch, true);
+                if should_stop {
+                    self.audio.flush_speaker_and_echo_gate();
+                }
+                pending_guard.disarm();
+                return Ok(DesktopAudioResponse::ok(json!({
+                    "accepted": false,
+                    "stopped": true,
+                    "sample_rate_hz": sample_rate_hz,
+                    "channels": channels,
+                })));
+            }
+            Ok(Err(err)) => {
+                let _ = self.audio.finish_play_pcm_abort(&scope, claim_epoch, false);
+                if !self.audio.is_playback_active() {
+                    self.audio.echo_gate.flush_now(monotonic_now_ms());
+                }
+                pending_guard.disarm();
+                return Ok(DesktopAudioResponse::err(err));
+            }
+            Err(join_err) => {
+                let should_stop = self.audio.finish_play_pcm_abort(&scope, claim_epoch, true);
+                if should_stop {
+                    self.audio.flush_speaker_and_echo_gate();
+                }
+                pending_guard.disarm();
+                return Ok(DesktopAudioResponse::err(format!(
+                    "native_audio_playback_task_failed: {join_err}"
+                )));
+            }
+        }
+
+        // Post-write defense-in-depth: if an Approval Window opened or epoch bumped
+        // while writing PCM, flush speaker output immediately and report suppression.
         if self.consent.audio_muted() || self.consent.audio_mute_epoch() != mute_epoch {
             let should_stop = self.audio.finish_play_pcm_abort(&scope, claim_epoch, true);
             if should_stop {
-                self.stop_playback_on_bridge(Some(scope)).await;
+                self.audio.flush_speaker_and_echo_gate();
             }
             pending_guard.disarm();
             return Ok(DesktopAudioResponse::ok(json!({
@@ -480,18 +664,32 @@ impl DesktopControlPort {
             })));
         }
 
-        let bridge_gen = bridge_data.get("generation").and_then(Value::as_u64);
-        match self
-            .audio
-            .finish_play_pcm_ok(&scope, claim_epoch, bridge_gen, accepted)
-        {
+        if self.arbiter.current_epoch() != desktop_epoch {
+            let should_stop = self.audio.finish_play_pcm_abort(&scope, claim_epoch, true);
+            if should_stop {
+                self.audio.flush_speaker_and_echo_gate();
+            }
+            pending_guard.disarm();
+            return Ok(DesktopAudioResponse::ok(json!({
+                "accepted": false,
+                "stopped": true,
+                "sample_rate_hz": sample_rate_hz,
+                "channels": channels,
+            })));
+        }
+
+        match self.audio.finish_play_pcm_ok(
+            &scope,
+            claim_epoch,
+            true,
+            chunk_duration_ms,
+            monotonic_now_ms(),
+        ) {
             FinishPlayOutcome::Active => {
                 pending_guard.disarm();
             }
             FinishPlayOutcome::RevokedNeedsStop => {
-                if accepted {
-                    self.stop_playback_on_bridge(Some(scope)).await;
-                }
+                self.audio.flush_speaker_and_echo_gate();
                 pending_guard.disarm();
                 return Ok(DesktopAudioResponse::ok(json!({
                     "accepted": false,
@@ -511,15 +709,13 @@ impl DesktopControlPort {
             }
         }
 
-        let mut payload = match bridge_data {
-            Value::Object(map) => map,
-            _ => serde_json::Map::new(),
-        };
-        payload.insert("accepted".into(), json!(accepted));
-        payload.insert("sample_rate_hz".into(), json!(sample_rate_hz));
-        payload.insert("channels".into(), json!(channels));
-        payload.insert("byte_length".into(), json!(decoded.len()));
-        Ok(DesktopAudioResponse::ok(Value::Object(payload)))
+        Ok(DesktopAudioResponse::ok(json!({
+            "accepted": true,
+            "sample_rate_hz": sample_rate_hz,
+            "channels": channels,
+            "byte_length": byte_length,
+            "generation": playback_gen,
+        })))
     }
 
     pub(crate) async fn execute_stop_playback(
@@ -530,29 +726,10 @@ impl DesktopControlPort {
             Ok(flag) => flag,
             Err(err) => return Ok(DesktopAudioResponse::err(err)),
         };
-        self.stop_playback_on_bridge(Some(scope)).await;
+        self.audio.flush_speaker_and_echo_gate();
         Ok(DesktopAudioResponse::ok(json!({
             "stopped": true,
             "was_active": was_active,
         })))
     }
-
-    pub(crate) async fn stop_playback_on_bridge(&self, scope: Option<DesktopLeaseScope>) {
-        let Some(scope) = scope else {
-            return;
-        };
-        if !self.bridge.is_connected() {
-            return;
-        }
-        let _ = tokio::time::timeout(
-            PLAYBACK_STOP_TIMEOUT,
-            self.bridge
-                .request("capture.audio_stop_playback", Some(&scope), json!({})),
-        )
-        .await;
-    }
 }
-
-#[cfg(test)]
-#[path = "port_audio_playback_drain_tests.rs"]
-mod drain_tests;

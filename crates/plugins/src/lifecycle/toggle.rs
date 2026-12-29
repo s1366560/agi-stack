@@ -181,9 +181,32 @@ impl PluginManager {
             }
             self.revoke_desktop_leases_if_applicable(&desktop_revoked)
                 .await;
+            if was_active {
+                for id in &result.affected_plugins {
+                    if self.manifest_has_native_companion(id) {
+                        self.notify_companion_disabled(id).await;
+                    }
+                }
+            }
         }
         drop(serial);
         notify.await;
+        if enabled {
+            for id in &result.affected_plugins {
+                if self.manifest_has_native_companion(id) {
+                    if let Err(err) = self.notify_companion_activated_if_applicable(id).await {
+                        self.logs.record(
+                            "warn",
+                            "lifecycle",
+                            Some(id),
+                            None,
+                            format!("Native companion activation failed on enable: {err}"),
+                            json!({}),
+                        );
+                    }
+                }
+            }
+        }
         Ok(result)
     }
 

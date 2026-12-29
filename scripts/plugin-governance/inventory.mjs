@@ -79,6 +79,7 @@ export function extractCuratedPlugins(repoRoot) {
       hostApiRange: /\bengine_range:\s*"([^"]+)"/.exec(body)?.[1] ?? null,
       dependencies: [],
       mcpPrograms: [],
+      uiCompanionProgram: null,
       hasUi: body.includes('ui/index.html'),
       dir: 'crates/plugins/src/builtin_catalog.rs',
       backendPackageName: null,
@@ -139,6 +140,10 @@ function loadOfficialPlugin(repoRoot, pluginDirName) {
   const mcpPrograms = mcpServers
     .map((srv) => srv?.program)
     .filter((p) => typeof p === 'string' && p.length > 0);
+  const rawCompanionProgram = manifest.ui?.native_companion?.program;
+  const uiCompanionProgram = typeof rawCompanionProgram === 'string' && rawCompanionProgram.length > 0
+    ? rawCompanionProgram
+    : null;
   const rawDeps = Array.isArray(manifest.dependencies) ? manifest.dependencies : [];
   const dependencies = rawDeps.map((dep) => (typeof dep === 'string'
     ? { target: dep, optional: false, version_range: null }
@@ -177,6 +182,7 @@ function loadOfficialPlugin(repoRoot, pluginDirName) {
     requiredCapabilities: contractSummary.requiredCapabilities,
     dependencies,
     mcpPrograms,
+    uiCompanionProgram,
     hasUi: manifest.assets?.ui_dir === 'ui',
     dir: relDir,
     backendPackageName: backendCargo?.package?.name ?? null,

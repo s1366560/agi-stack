@@ -83,6 +83,8 @@ contextBridge.exposeInMainWorld('agistackDesktop', {
     ipcRenderer.invoke('desktop:pick-workspace-folders'),
   revealPath: (targetPath: string): Promise<boolean> =>
     ipcRenderer.invoke('desktop:reveal-path', targetPath),
+  revealPluginFile: (pluginId: string, targetPath: string): Promise<boolean> =>
+    ipcRenderer.invoke('desktop:reveal-plugin-file', pluginId, targetPath),
   // Opens a validated workspace file with the OS default application only;
   // explicit non-empty appName targets are unsupported and fail closed (false).
   openPathInApp: (targetPath: string, appName?: string): Promise<boolean> =>

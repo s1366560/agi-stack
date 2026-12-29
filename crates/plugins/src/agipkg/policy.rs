@@ -152,6 +152,17 @@ impl PluginManager {
                 }
             }
         }
+        if let Some(companion) = &manifest.ui.native_companion {
+            if !companion.program_variants.is_empty() {
+                let target = crate::compat_resolver::current_host_os_arch();
+                if !companion.program_variants.contains_key(&target) {
+                    return Err(format!(
+                        "ERR_UNSUPPORTED_ENVIRONMENT: plugin '{}' v{} does not ship a signed native companion program for target '{target}'",
+                        manifest.id, manifest.version
+                    ));
+                }
+            }
+        }
         self.kernel
             .record_verified_package_contracts(&manifest, &contracts)
             .map_err(|error| {
