@@ -1,4 +1,4 @@
-import { desktopOnly } from './pluginRequirements';
+import { incompatibleProfile } from './pluginRequirements';
 import React, { useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, ExternalLink, Eye, Puzzle, RotateCcw, Star } from 'lucide-react';
 
@@ -95,6 +95,7 @@ export function PluginMarketTab({
   const local = indexId === localIndex?.id;
   const onlineIndexes = indexes.filter(i => i.kind !== 'local_dir' && i.enabled);
   const [refreshing, setRefreshing] = useState(false);
+  const [showSystem, setShowSystem] = useState(false);
   const filtered = !!query.trim() || category !== 'all' || kind !== 'all' || (!local && !!indexId) || updatesOnly;
   const resetSearch = () => {
     search.onQueryChange('');
@@ -186,6 +187,17 @@ export function PluginMarketTab({
 
   const totalPages = market ? Math.max(1, Math.ceil(market.total / Math.max(1, market.page_size))) : 1;
 
+  const allItems = market?.items ?? [];
+  const isHiddenSystemItem = (item: MarketPluginSummaryDto) => {
+    if (item.installed || item.update_available) return false;
+    return item.listed_by_default === false || incompatibleProfile(item.platforms, profile) !== null;
+  };
+  const filteringBySystem = !showSystem && !query.trim() && !updatesOnly;
+  const visibleItems = filteringBySystem ? allItems.filter(item => !isHiddenSystemItem(item)) : allItems;
+  const hiddenSystemCount = allItems.length - visibleItems.length;
+  const hasSystemItems = allItems.some(isHiddenSystemItem);
+  const displayTotal = market ? Math.max(0, market.total - hiddenSystemCount) : 0;
+
   return (
     <div className="plugin-market">
       {localIndex && onIndexIdChange && (
@@ -273,8 +285,20 @@ export function PluginMarketTab({
         <div className="market-results-heading">
           <Puzzle size={15} aria-hidden />
           <span role="status" aria-busy={loading}>
-            {market.total ? t('plugin.marketResults', { count: market.total }) : t(local ? 'plugin.localNoMatch' : 'plugin.noMatches')}
+            {displayTotal ? t('plugin.marketResults', { count: displayTotal }) : t(local ? 'plugin.localNoMatch' : 'plugin.noMatches')}
           </span>
+          {(hiddenSystemCount > 0 || (showSystem && hasSystemItems && !query.trim() && !updatesOnly)) && (
+            <button
+              type="button"
+              className="btn ghost sm"
+              data-testid="market-show-system"
+              onClick={() => setShowSystem((v) => !v)}
+            >
+              {showSystem
+                ? t('plugin.marketHideSystem')
+                : t('plugin.marketShowSystem', { count: hiddenSystemCount })}
+            </button>
+          )}
           {(filtered || sort !== 'relevance') && (
             <button type="button" className="btn ghost sm" onClick={resetSearch}>
               <RotateCcw size={13} aria-hidden />
@@ -284,14 +308,14 @@ export function PluginMarketTab({
         </div>
       )}
       <div className="panel-grid" data-testid="plugin-market-grid">
-        {(market?.items ?? []).map((item) => {
+        {visibleItems.map((item) => {
           const compatState = item.compatibility?.state ?? 'compatible';
           const resolution = item.resolution;
           const resStatus = resolution?.status;
           const upgradeVersion = resolution?.latest_visible_requires_upgrade_version;
           const minRequired = resolution?.min_client_version ?? resolution?.min_host_version;
-          const desktop = desktopOnly(item.platforms,profile);
-          const cardBlocked = desktop ||
+          const profileBlock = incompatibleProfile(item.platforms, profile);
+          const cardBlocked = profileBlock !== null ||
             resStatus === 'upgrade_required' ||
             resStatus === 'update_requires_upgrade' ||
             resStatus === 'unsupported_or_unknown';
@@ -429,11 +453,15 @@ export function PluginMarketTab({
                     data-testid={`market-install-${item.id}`}
                     disabled
                   >
-                    {desktop ? t('plugin.review.desktop') : resStatus === 'unsupported_or_unknown'
-                      ? t('plugin.marketUnsupported')
-                      : minRequired
-                        ? t('plugin.marketUpgradeRequired', { minVersion: minRequired })
-                        : t('plugin.marketUpgradeNoticeGeneric', { version: upgradeVersion ?? item.version })}
+                    {profileBlock === 'desktop'
+                      ? t('plugin.review.desktop')
+                      : profileBlock === 'cloud'
+                        ? t('plugin.review.cloud')
+                        : resStatus === 'unsupported_or_unknown'
+                          ? t('plugin.marketUnsupported')
+                          : minRequired
+                            ? t('plugin.marketUpgradeRequired', { minVersion: minRequired })
+                            : t('plugin.marketUpgradeNoticeGeneric', { version: upgradeVersion ?? item.version })}
                   </button>
                 ) : item.installed && item.update_available ? (
                   <button

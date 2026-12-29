@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { desktopOnly, missingDependencies } from './pluginRequirements';
+import { cloudOnly, desktopOnly, incompatibleProfile, missingDependencies } from './pluginRequirements';
 import { sampleInspection, sampleOverview } from './PluginsPanel.fixtures';
 
 it('matches required IDs and capabilities independently from platform and engine constraints',()=>{
@@ -11,4 +11,10 @@ it('matches required IDs and capabilities independently from platform and engine
   expect(desktopOnly(['desktop'],'desktop')).toBe(false);
   expect(desktopOnly(['desktop','cloud'],'cloud')).toBe(false);
   expect(desktopOnly(['linux'],'cloud')).toBe(false);
+  expect(cloudOnly(['cloud'],'desktop')).toBe(true);
+  expect(cloudOnly(['cloud'],'cloud')).toBe(false);
+  expect(cloudOnly(['cloud','desktop'],'desktop')).toBe(false);
+  expect(incompatibleProfile(['desktop'],'cloud')).toBe('desktop');
+  expect(incompatibleProfile(['cloud'],'desktop')).toBe('cloud');
+  expect(incompatibleProfile(['*'],'desktop')).toBeNull();
 });

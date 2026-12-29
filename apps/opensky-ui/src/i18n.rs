@@ -135,6 +135,12 @@ impl UiStrings {
     }
 }
 
+pub const APPROVAL_HOTKEY_HINT: &str = if cfg!(target_os = "macos") {
+    "⌘⇧↵"
+} else {
+    "Ctrl+Shift+Enter"
+};
+
 pub const EN_STRINGS: UiStrings = UiStrings {
     app_title: "Opensky",
     status_ready: "Ready",
@@ -186,7 +192,7 @@ pub const EN_STRINGS: UiStrings = UiStrings {
     approval_deny: "Deny",
     approval_scroll_hint: "Scroll to bottom to enable Allow",
     approval_settling: "Verifying safety delay...",
-    approval_hotkey_hint: "Ctrl+Shift+Enter",
+    approval_hotkey_hint: APPROVAL_HOTKEY_HINT,
 };
 
 pub const ZH_CN_STRINGS: UiStrings = UiStrings {
@@ -240,7 +246,7 @@ pub const ZH_CN_STRINGS: UiStrings = UiStrings {
     approval_deny: "拒绝",
     approval_scroll_hint: "请滚动到底部以启用允许按钮",
     approval_settling: "正在等待安全确认延迟...",
-    approval_hotkey_hint: "Ctrl+Shift+Enter",
+    approval_hotkey_hint: APPROVAL_HOTKEY_HINT,
 };
 
 pub const ZH_TW_STRINGS: UiStrings = UiStrings {
@@ -294,7 +300,7 @@ pub const ZH_TW_STRINGS: UiStrings = UiStrings {
     approval_deny: "拒絕",
     approval_scroll_hint: "請捲動到底部以啟用允許按鈕",
     approval_settling: "正在等待安全確認延遲...",
-    approval_hotkey_hint: "Ctrl+Shift+Enter",
+    approval_hotkey_hint: APPROVAL_HOTKEY_HINT,
 };
 
 pub const KO_STRINGS: UiStrings = UiStrings {
@@ -348,7 +354,7 @@ pub const KO_STRINGS: UiStrings = UiStrings {
     approval_deny: "거부",
     approval_scroll_hint: "허용을 활성화하려면 아래로 스크롤하세요",
     approval_settling: "안전 확인 대기 중...",
-    approval_hotkey_hint: "Ctrl+Shift+Enter",
+    approval_hotkey_hint: APPROVAL_HOTKEY_HINT,
 };
 
 #[cfg(test)]
@@ -371,5 +377,8 @@ mod tests {
         assert_eq!(strings_for("zh-TW").standby_enable_now, "一鍵啟用");
         assert_eq!(strings_for("ko").emergency_stop, "긴급 중지");
         assert_eq!(Locale::ZhCn.code(), "zh-CN");
+        for tag in ["en", "zh-CN", "zh-TW", "ko"] {
+            assert_eq!(strings_for(tag).approval_hotkey_hint, APPROVAL_HOTKEY_HINT);
+        }
     }
 }

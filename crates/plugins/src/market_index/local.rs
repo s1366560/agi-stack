@@ -97,6 +97,7 @@ fn inspect(root: &Path, path: PathBuf) -> Result<(Version, Release), String> {
         installed: false,
         installed_version: None,
         update_available: false,
+        listed_by_default: manifest.listed_by_default,
         compatibility: None,
         resolution: None,
     };

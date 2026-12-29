@@ -13,6 +13,7 @@ import { translateWorkflows } from './locale';
 import type { WorkflowsI18nKey, WorkflowsTranslator } from './locale';
 
 import { useWorkflowRuns, withActiveRuns, cancellable as CANCELLABLE_RUN_STATUSES } from './useWorkflowRuns';
+import { extractWorkflowInputFields, WorkflowInputFields } from './WorkflowInputFields';
 
 export function WorkflowPanel() {
   const sdk = useWorkflowSdk();
@@ -541,17 +542,26 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
         </form>}
       </details>}
       {canRun && workflows.length > 0 && (
-        <label className="form-label">
-          {tr('workflows.inputLabel')}
-          <input
-            className="text-input mono"
-            aria-label={tr('workflows.inputLabel')}
-            placeholder={tr('workflows.inputPlaceholder')}
-            value={input}
+        <>
+          <WorkflowInputFields
+            fields={extractWorkflowInputFields(workflows)}
+            rawJson={input}
             disabled={busy}
-            onChange={(event) => setInput(event.target.value)}
+            heading={tr('workflows.structuredInputs')}
+            onChangeJson={setInput}
           />
-        </label>
+          <label className="form-label">
+            {tr('workflows.inputLabel')}
+            <input
+              className="text-input mono"
+              aria-label={tr('workflows.inputLabel')}
+              placeholder={tr('workflows.inputPlaceholder')}
+              value={input}
+              disabled={busy}
+              onChange={(event) => setInput(event.target.value)}
+            />
+          </label>
+        </>
       )}
 
       {workflows.length === 0 ? listState === 'ready' && (

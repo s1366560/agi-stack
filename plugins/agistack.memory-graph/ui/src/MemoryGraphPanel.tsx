@@ -1,4 +1,4 @@
-import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Brain, Network, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
 import { useI18n, useLocalDraft, usePluginScope } from '@agistack/plugin-ui-sdk';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
@@ -75,6 +75,8 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
   const [showGraph,setShowGraph]=useState(false);
   const [reviewOpen,setReviewOpen]=useState<boolean>();
   const [query, setQuery] = useState('');
+  const composingRef = useRef(false);
+  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const note = useLocalDraft(sdk, 'new-memory:' + owner);
   const [pendingDelete, setPendingDelete] = useState<MemoryItemDto | null>(null);
   const [busy, setBusy] = useState<Mutation | null>(null);
@@ -127,6 +129,32 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
     setCreating(undefined);
     setShowGraph(false);
   }, [sdk, owner]);
+
+  const submitSearchNow = useCallback(
+    (term: string) => {
+      if (searchTimerRef.current !== null) {
+        clearTimeout(searchTimerRef.current);
+        searchTimerRef.current = null;
+      }
+      void reads.search(term);
+    },
+    [reads.search],
+  );
+
+  useEffect(() => {
+    if (denied || checking || composingRef.current) return;
+    if (query === reads.submitted.current) return;
+    searchTimerRef.current = setTimeout(() => {
+      searchTimerRef.current = null;
+      void reads.search(query);
+    }, 220);
+    return () => {
+      if (searchTimerRef.current !== null) {
+        clearTimeout(searchTimerRef.current);
+        searchTimerRef.current = null;
+      }
+    };
+  }, [query, denied, checking, reads.search, reads.submitted]);
 
   async function check() {
     if (checking || busy) return;
@@ -296,9 +324,16 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
             disabled={denied || checking}
             placeholder={tr('memory.searchPlaceholder')}
             value={query}
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={(e) => {
+              composingRef.current = false;
+              setQuery(e.currentTarget.value);
+            }}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.nativeEvent.isComposing) void reads.search(query);
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) submitSearchNow(query);
             }}
           />
         </div>
@@ -306,7 +341,7 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
           type="button"
           className="btn"
           disabled={denied || checking}
-          onClick={() => void reads.search(query)}
+          onClick={() => submitSearchNow(query)}
         >
           <Search size={13} />
           {tr('memory.search')}

@@ -5,7 +5,7 @@ version = "0.3.8"
 description = "Run JavaScript in QuickJS on Wasmtime and call only tools authorized for the session."
 category = "runtime"
 keywords = ["ptc", "wasm", "quickjs", "run_code", "sandbox"]
-listed_by_default = true
+listed_by_default = false
 dependencies = []
 provides = [
     "capability:ptc-wasm",

@@ -4,6 +4,7 @@ import { PluginSdkProvider } from '@agistack/plugin-ui-sdk';
 import { ConfirmDialog, ResizeHandle } from '@agistack/ui-primitives';
 
 import { BackgroundFailure } from './notifications/NotificationCenter';
+import { useDeveloperMode } from './developerMode';
 import { groupCanvasViews } from '@/host/layout/navGroups';
 import { ViewIcon } from '@/host/layout/ViewIcon';
 import { localizeViewTitle } from '@/host/layout/viewLabels';
@@ -58,6 +59,7 @@ export function NavSidebar({
   onDragLeft,
 }: NavSidebarProps): React.JSX.Element {
   const { t } = useI18n();
+  const developerMode = useDeveloperMode();
   const [confirmSignOut, setConfirmSignOut] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const asideRef = useRef<HTMLElement>(null);
@@ -242,29 +244,33 @@ export function NavSidebar({
             <span>{t('shell.settings')}</span>
           </button>
         </div>
-        <div className="sidebar-footer-meta">
-          {profile === 'cloud' && (
-            <button
-              className="btn ghost icon-only"
-              type="button"
-              data-testid="host-sign-out"
-              aria-label={t('auth.signOut')}
-              title={t('auth.signOut')}
-              disabled={signingOut}
-              onClick={() => setConfirmSignOut(true)}
-            >
-              <LogOut size={14} />
-            </button>
-          )}
-          <span className="sidebar-status-inline">
-            <span className={`status-dot ${isOnline ? 'ok' : 'warn'}`} />
-            <span>
-              {isOnline ? t('shell.online') : t('shell.offline')} ·{' '}
-              {t('shell.activePlugins', { count: assembly.active_plugins.length })}
-            </span>
-          </span>
-          <span className="mono">{profile}</span>
-        </div>
+        {(profile === 'cloud' || !isOnline || developerMode) && (
+          <div className="sidebar-footer-meta">
+            {profile === 'cloud' && (
+              <button
+                className="btn ghost icon-only"
+                type="button"
+                data-testid="host-sign-out"
+                aria-label={t('auth.signOut')}
+                title={t('auth.signOut')}
+                disabled={signingOut}
+                onClick={() => setConfirmSignOut(true)}
+              >
+                <LogOut size={14} />
+              </button>
+            )}
+            {(!isOnline || developerMode) && (
+              <span className="sidebar-status-inline">
+                <span className={`status-dot ${isOnline ? 'ok' : 'warn'}`} />
+                <span>
+                  {isOnline ? t('shell.online') : t('shell.offline')}
+                  {developerMode && ` · ${t('shell.activePlugins', { count: assembly.active_plugins.length })}`}
+                </span>
+              </span>
+            )}
+            {developerMode && <span className="mono">{profile}</span>}
+          </div>
+        )}
       </div>
 
       {!showLeftDrawer && (

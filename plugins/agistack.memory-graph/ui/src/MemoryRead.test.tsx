@@ -241,3 +241,27 @@ it('restores only editable memory fields after reauthorization, never writes on 
   await screen.findByText('Memory saved.');
   expect(stored.size).toBe(0);
 });
+
+it('triggers debounced live search 220ms after typing without requiring Enter', async () => {
+  vi.useFakeTimers();
+  try {
+    const fetch = vi.fn(async (path: string) => {
+      if (path.startsWith('/graph')) return graph;
+      return [item(path.includes('q=rust') ? 'Rust hit' : 'Initial')];
+    });
+    const { sdk } = createTestUiSdk('agistack.memory-graph', { fetch });
+    render(<MemoryGraphPanel sdk={sdk} />);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(screen.getByText('Initial')).toBeVisible();
+
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'rust' } });
+    // Before 220ms debounce elapses, search has not fired yet.
+    expect(fetch.mock.calls.some(([p]) => p.includes('q=rust'))).toBe(false);
+
+    await act(() => vi.advanceTimersByTimeAsync(250));
+    expect(fetch.mock.calls.some(([p]) => p.includes('q=rust'))).toBe(true);
+    expect(screen.getByText('Rust hit')).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
+});

@@ -346,8 +346,20 @@ fn evdev_us_ascii(code: u32, shift: bool) -> Option<char> {
             let shifted = b"!@#$%^&*()"[(code - 2) as usize];
             (if shift { shifted } else { unshifted }) as char
         }
-        12 => if shift { '_' } else { '-' },
-        13 => if shift { '+' } else { '=' },
+        12 => {
+            if shift {
+                '_'
+            } else {
+                '-'
+            }
+        }
+        13 => {
+            if shift {
+                '+'
+            } else {
+                '='
+            }
+        }
         16..=25 => {
             let base = b"qwertyuiop"[(code - 16) as usize] as char;
             if shift {
@@ -356,8 +368,20 @@ fn evdev_us_ascii(code: u32, shift: bool) -> Option<char> {
                 base
             }
         }
-        26 => if shift { '{' } else { '[' },
-        27 => if shift { '}' } else { ']' },
+        26 => {
+            if shift {
+                '{'
+            } else {
+                '['
+            }
+        }
+        27 => {
+            if shift {
+                '}'
+            } else {
+                ']'
+            }
+        }
         30..=38 => {
             let base = b"asdfghjkl"[(code - 30) as usize] as char;
             if shift {
@@ -366,10 +390,34 @@ fn evdev_us_ascii(code: u32, shift: bool) -> Option<char> {
                 base
             }
         }
-        39 => if shift { ':' } else { ';' },
-        40 => if shift { '"' } else { '\'' },
-        41 => if shift { '~' } else { '`' },
-        43 => if shift { '|' } else { '\\' },
+        39 => {
+            if shift {
+                ':'
+            } else {
+                ';'
+            }
+        }
+        40 => {
+            if shift {
+                '"'
+            } else {
+                '\''
+            }
+        }
+        41 => {
+            if shift {
+                '~'
+            } else {
+                '`'
+            }
+        }
+        43 => {
+            if shift {
+                '|'
+            } else {
+                '\\'
+            }
+        }
         44..=50 => {
             let base = b"zxcvbnm"[(code - 44) as usize] as char;
             if shift {
@@ -378,9 +426,27 @@ fn evdev_us_ascii(code: u32, shift: bool) -> Option<char> {
                 base
             }
         }
-        51 => if shift { '<' } else { ',' },
-        52 => if shift { '>' } else { '.' },
-        53 => if shift { '?' } else { '/' },
+        51 => {
+            if shift {
+                '<'
+            } else {
+                ','
+            }
+        }
+        52 => {
+            if shift {
+                '>'
+            } else {
+                '.'
+            }
+        }
+        53 => {
+            if shift {
+                '?'
+            } else {
+                '/'
+            }
+        }
         57 => ' ',
         _ => return None,
     };

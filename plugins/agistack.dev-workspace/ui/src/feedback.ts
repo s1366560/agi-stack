@@ -40,6 +40,18 @@ const en = {
   remote: 'Connection unconfirmed. Check the MCP server list.',
   connected: 'Workspace connected.',
   rescan: 'Rescan unconfirmed. Check the rules and skills list.',
+  execdAdvancedTitle: 'Mount remote execd workspace (advanced)',
+  execdSubtitle: 'Manage connected workspaces in MCP Servers.',
+  execdMountName: 'Mount name',
+  execdMountPlaceholder: 'Mount name (e.g. devbox)',
+  execdTransportMode: 'Execd transport mode',
+  execdTargetLabel: 'Execd target',
+  execdTargetDocker: 'Container ID or name',
+  execdTargetSsh: 'user@host',
+  execdWorkspaceRoot: 'Execd workspace root',
+  execdWorkspacePlaceholder: 'Workspace path (e.g. /workspace)',
+  execdMountAction: 'Mount',
+  execdModeLocal: 'Local',
 };
 
 const zh: typeof en = {
@@ -81,6 +93,18 @@ const zh: typeof en = {
   remote: '尚未确认连接，请检查 MCP 服务器列表。',
   connected: '工作区已连接。',
   rescan: '尚未确认工作区是否已重新扫描，请检查规则和技能列表。',
+  execdAdvancedTitle: '挂载远程 execd 工作区（高级）',
+  execdSubtitle: '已连接的工作区可在 MCP 服务器中管理。',
+  execdMountName: '挂载名称',
+  execdMountPlaceholder: '挂载名称（例如 devbox）',
+  execdTransportMode: '传输方式',
+  execdTargetLabel: '连接目标',
+  execdTargetDocker: '容器 ID 或名称',
+  execdTargetSsh: 'user@host',
+  execdWorkspaceRoot: '工作区路径',
+  execdWorkspacePlaceholder: '工作区路径（例如 /workspace）',
+  execdMountAction: '挂载',
+  execdModeLocal: '本地',
 };
 
 export const useFeedbackCopy = () => useI18n().locale.startsWith('zh') ? zh : en;

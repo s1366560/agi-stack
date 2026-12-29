@@ -217,6 +217,10 @@ pub fn parse_dsh_v1_index(
             installed: false,
             installed_version: None,
             update_available: false,
+            listed_by_default: p
+                .get("listed_by_default")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
             compatibility: None,
             resolution: None,
         });
@@ -442,6 +446,10 @@ pub fn parse_dsh_hub_catalog(
             installed: false,
             installed_version: None,
             update_available: false,
+            listed_by_default: o
+                .get("listed_by_default")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
             compatibility: None,
             resolution: None,
         });

@@ -80,4 +80,42 @@ describe('NavSidebar sign-out confirmation', () => {
     await act(async () => { finish(); });
     expect(screen.queryByRole('dialog')).toBeNull();
   });
+
+  it('hides duplicate healthy online/profile footer metadata on desktop until offline or Developer Mode', async () => {
+    const { developerModeRuntime } = await import('./developerMode');
+    developerModeRuntime.resetDefaults();
+    try {
+      const renderSidebar = (isOnline: boolean) => (
+        <NavSidebar
+          assembly={minimalAssembly}
+          canvasViews={[]}
+          activeViewId="chat"
+          settingsOpen={false}
+          rightIsFullscreen={false}
+          showLeftDrawer={false}
+          isOnline={isOnline}
+          profile="desktop"
+          sidebarWidgets={[]}
+          hostContext={hostContext}
+          makeSdk={() => ({}) as PluginUiSdk}
+          onCollapse={vi.fn()}
+          onSelectView={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onDragLeft={vi.fn()}
+        />
+      );
+      const view = render(renderSidebar(true));
+      expect(screen.queryByText('desktop')).toBeNull();
+      expect(screen.queryByText(/online/i)).toBeNull();
+
+      view.rerender(renderSidebar(false));
+      expect(screen.getByText(/offline/i)).toBeVisible();
+
+      view.rerender(renderSidebar(true));
+      act(() => developerModeRuntime.setEnabled(true));
+      expect(screen.getByText('desktop')).toBeVisible();
+    } finally {
+      developerModeRuntime.resetDefaults();
+    }
+  });
 });

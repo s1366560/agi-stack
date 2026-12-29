@@ -31,3 +31,5 @@ export type { MarkdownBodyProps } from './MarkdownBody';
 export { MathText } from './MarkdownMath';
 export { ResizeHandle } from './ResizeHandle';
 export { AttachmentUrlProvider, useAttachmentUrl } from './attachments';
+export { formatShortcut, isMacPlatform } from './shortcuts';
+export type { PlatformNavigatorLike } from './shortcuts';

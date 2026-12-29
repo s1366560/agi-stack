@@ -148,6 +148,15 @@ export function TerminalDockTab({ sessionId = null, tab, selected, onSelect, sdk
       setItems(current);
       setError(undefined);
       if (!current.some(item=>item.terminal_id === terminalId && item.alive)) setOffline(false);
+      // In standalone Terminal view (outside docked tab persistence), attach directly
+      // when exactly one live shell exists for this session so users don't pick a 1-item dropdown.
+      if (!tab && !terminalId) {
+        const alive = current.filter(item => item.alive);
+        if (alive.length === 1) {
+          setBound(alive[0].terminal_id);
+          onSelect?.(alive[0].terminal_id);
+        }
+      }
     }).catch(() => {
       if (serial.current === request) setError(previous => previous ?? 'terminal');
     });
@@ -246,8 +255,22 @@ export function TerminalDockTab({ sessionId = null, tab, selected, onSelect, sdk
       <TerminalScreen key={active.terminal_id} terminalId={active.terminal_id} sessionId={sessionId}
         focusRequested={focusRequested} onExit={markExited} onOffline={setOffline} />
     </Suspense> : !error && <div className="pty-feedback" role="status">
-      {!items ? t('common.loading') : active ? t('terminal.exited') :
-        terminalId ? t('terminal.missing') : t('terminal.choose')}
+      <span>
+        {!items ? t('common.loading') : active ? t('terminal.exited') :
+          terminalId ? t('terminal.missing') : t('terminal.choose')}
+      </span>
+      {items && items.length === 0 && !terminalId && canChoose && (
+        <button
+          className="btn primary sm"
+          type="button"
+          disabled={busy}
+          data-testid="terminal-empty-create"
+          style={{ marginLeft: 8 }}
+          onClick={() => void mutate()}
+        >
+          <Plus size={13} />{t('terminal.new')}
+        </button>
+      )}
     </div>}
   </div>;
 }

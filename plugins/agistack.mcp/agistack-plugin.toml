@@ -44,6 +44,7 @@ required = [
     "route:register:/execd/mount",
     "secret:self",
     "ui:view",
+    "ui:command",
     "ui:client_module",
 ]
 optional = []
@@ -170,7 +171,6 @@ secret_fields = []
 [ui]
 isolation = "sandbox"
 slots = []
-commands = []
 external_imports = []
 
 [[ui.views]]
@@ -183,6 +183,17 @@ order = 65
 chrome = "standard"
 renderer = "client_module"
 entry = "ui/client.mjs"
+
+[[ui.commands]]
+id = "open-mcp"
+title = "Open MCP Servers"
+keywords = [
+    "mcp",
+    "servers",
+    "tools",
+    "integrations",
+]
+view_id = "agistack.mcp:mcp"
 
 [assets]
 ui_dir = "ui"

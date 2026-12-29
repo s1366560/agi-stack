@@ -749,3 +749,39 @@ it('does not fetch records, publish or mount an editor after losing read access'
   expect(publishNotice).not.toHaveBeenCalled();
   expect(screen.queryByRole('button')).toBeNull();
 });
+
+it('extracts {{input.*}} placeholders into structured form fields synced with JSON input', async () => {
+  const sent: unknown[] = [];
+  const fetch = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path.includes('/run')) {
+      sent.push(JSON.parse(String(init?.body)));
+      return { run_id: 'r-1', workflow_id: 'deploy', session_id: 's', status: 'completed', steps: [] };
+    }
+    return [
+      {
+        id: 'deploy',
+        name: 'Deploy Release',
+        description: 'Ship {{input.env}}',
+        step_count: 1,
+        steps: [{ kind: 'agent_prompt', prompt: 'Deploy {{input.branch}} to {{input.env}}' }],
+      },
+    ];
+  });
+  const scope = workflowTestSdk({ fetch, scope: { sessionId: 's' } });
+  render(
+    <WorkflowProvider sdk={scope.sdk} hostRuntime={hostRuntime}>
+      <WorkflowPanel />
+    </WorkflowProvider>,
+  );
+
+  const envField = await screen.findByTestId('workflow-input-field-env');
+  const branchField = screen.getByTestId('workflow-input-field-branch');
+  fireEvent.change(envField, { target: { value: 'staging' } });
+  fireEvent.change(branchField, { target: { value: 'main' } });
+  expect(screen.getByLabelText('Workflow input (JSON)')).toHaveValue('{"env":"staging","branch":"main"}');
+
+  fireEvent.click(screen.getByRole('button', { name: 'Run' }));
+  await waitFor(() => {
+    expect(sent).toEqual([{ session_id: 's', input: { env: 'staging', branch: 'main' } }]);
+  });
+});

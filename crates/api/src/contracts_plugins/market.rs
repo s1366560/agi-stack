@@ -470,6 +470,9 @@ pub struct MarketPluginSummaryDto {
     pub installed: bool,
     pub installed_version: Option<String>,
     pub update_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub listed_by_default: Option<bool>,
     pub compatibility: Option<CompatibilityReportDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -502,6 +505,7 @@ impl From<MarketPluginSummary> for MarketPluginSummaryDto {
             installed: s.installed,
             installed_version: s.installed_version,
             update_available: s.update_available,
+            listed_by_default: Some(s.listed_by_default),
             compatibility: s.compatibility.map(Into::into),
             resolution: s.resolution.map(Into::into),
         }

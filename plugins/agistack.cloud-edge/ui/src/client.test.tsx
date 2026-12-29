@@ -576,3 +576,26 @@ it('preserves token on same-origin URL edit and provides an inline refresh butto
   await waitFor(() => expect(screen.queryByTestId('edge-error-refresh')).toBeNull());
 });
 
+it('stops 5s idle polling on an unpaired disconnected desktop host', async () => {
+  vi.useFakeTimers();
+  const { sdk, fetch } = fixture((url) => {
+    if (url === '/cloud/status') {
+      return {
+        runtime_profile: 'desktop',
+        device_id: 'me',
+        connected: false,
+        cloud_url: null,
+        tunnel_state: 'disconnected',
+      };
+    }
+    if (url === '/devices') return { devices: [] };
+    return { session_id: 'chat', target: { mode: 'local' } };
+  });
+  render(<ExecutionTargetSelector sdk={sdk} />);
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  const initialCalls = fetch.mock.calls.length;
+  expect(initialCalls).toBeGreaterThan(0);
+  await act(() => vi.advanceTimersByTimeAsync(15000));
+  expect(fetch).toHaveBeenCalledTimes(initialCalls);
+});
+

@@ -104,6 +104,7 @@ export const en = {
   'workflows.confirmCancelRun': 'Cancel run {runId}? Subsequent steps will stop immediately and cannot be resumed.',
   'workflows.keepRunning': 'Keep running',
   'workflows.confirmCancelBtn': 'Confirm cancel',
+  'workflows.structuredInputs': 'Input parameters',
 } as const;
 
 export type WorkflowsI18nKey = keyof typeof en;
@@ -218,6 +219,7 @@ export const zhCN: Record<WorkflowsI18nKey, string> = {
   'workflows.confirmCancelRun': '确认取消运行 {runId}？后续步骤将立即停止且无法恢复。',
   'workflows.keepRunning': '继续运行',
   'workflows.confirmCancelBtn': '确认取消',
+  'workflows.structuredInputs': '输入参数',
 };
 
 const DICTIONARIES: Readonly<Record<string, Readonly<Record<WorkflowsI18nKey, string>>>> = {

@@ -157,7 +157,7 @@ export async function exerciseSettings(page, app) {
   await chat(page).getByTestId('composer-plus-btn').click({timeout:5000});
   const options = chat(page).getByLabel('Agent preset for subsequent messages');
   await options.waitFor({timeout:5000});
-  assert.equal(await options.locator('option').count(), 3, 'Host default and two discoverable presets');
+  assert.equal(await options.locator('option').count(), 2, 'Host default and primary discoverable preset');
   await exerciseModeMenu(page);
   await page.keyboard.press('Escape');
   await chat(page).getByTestId('plus-command-popover').waitFor({state:'detached'});

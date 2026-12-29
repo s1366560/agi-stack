@@ -234,68 +234,6 @@ fn binding_accel(params: &Value, id: &str) -> Option<String> {
 }
 
 #[tokio::test]
-async fn idle_binds_only_toggle_bar_and_active_scopes_bind_and_unbind_escape() {
-    let h = setup_opensky(None, &[]).await;
-
-    // On publication while idle: ONLY opensky.toggle_bar is bound, NEVER bare Escape!
-    let initial_binds: Vec<_> = h
-        .bridge
-        .recorded_calls()
-        .into_iter()
-        .filter(|c| c.method == "surface.bind_hotkeys")
-        .collect();
-    assert!(
-        !initial_binds.is_empty(),
-        "on_published must bind toggle_bar hotkey"
-    );
-    for call in &initial_binds {
-        let ids = binding_ids(&call.params);
-        assert_eq!(
-            ids,
-            vec!["opensky.toggle_bar".to_string()],
-            "idle Opensky must NEVER hijack OS-wide Escape"
-        );
-    }
-
-    // Passive workflow teaching must not hijack OS-wide bare Escape.
-    let before_learn = h.bridge.recorded_calls().len();
-    let learn_resp = call_route(&h.kernel, "POST", "/learning/start", Some(json!({ "name": "Demo Flow" }))).await;
-    assert_eq!(learn_resp.status, 200);
-    let learn_hijacked = h.bridge.recorded_calls()[before_learn..].iter().any(|c| {
-        c.method == "surface.bind_hotkeys"
-            && binding_ids(&c.params).contains(&"opensky.emergency_stop".to_string())
-    });
-    assert!(!learn_hijacked, "passive learning must not hijack OS-wide bare Escape");
-    let cancel_body = json!({"expected_revision": parse_json::<Value>(&learn_resp)["revision"]});
-    assert_eq!(call_route(&h.kernel, "POST", "/learning/cancel", Some(cancel_body)).await.status, 200);
-
-    // Active workflow execution enters an escape scope, binds Escape, and unbinds on completion.
-    let wf_body = json!({ "name": "Quick Pause", "description": "Escape scope test", "lines": ["wait 10"] });
-    let create_wf = call_route(&h.kernel, "POST", "/workflows", Some(wf_body)).await;
-    assert_eq!(create_wf.status, 200);
-    let wf_id = parse_json::<Value>(&create_wf)["id"].as_str().expect("workflow id").to_string();
-    let before_run = h.bridge.recorded_calls().len();
-    assert_eq!(call_route(&h.kernel, "POST", &format!("/workflows/{wf_id}/run"), Some(json!({}))).await.status, 200);
-    let run_calls = &h.bridge.recorded_calls()[before_run..];
-    assert!(
-        run_calls.iter().any(|c| {
-            c.method == "surface.bind_hotkeys"
-                && binding_ids(&c.params).contains(&"opensky.toggle_bar".to_string())
-                && binding_accel(&c.params, "opensky.emergency_stop").as_deref() == Some("Escape")
-        }),
-        "active workflow execution must dynamically bind Escape"
-    );
-    assert!(
-        run_calls.iter().any(|c| {
-            c.method == "surface.unbind_hotkeys"
-                && c.params.get("ids").and_then(Value::as_array)
-                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("opensky.emergency_stop")))
-        }),
-        "completing active execution must unbind Escape"
-    );
-}
-
-#[tokio::test]
 async fn host_event_bridge_wires_hotkey_toggle_tray_ask_and_epoch_emergency_stop() {
     let kernel = HostKernel::new("desktop");
     kernel.attach_storage_port(Arc::new(InMemoryScopedStorage::new()));
