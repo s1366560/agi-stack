@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Activity, CheckCircle2, Plus, Trash2 } from 'lucide-react';
+import { ConfirmDialog } from '@agistack/ui-primitives';
 
 import { auditLine, exemptionReason } from './pluginAudit';
 import { PluginProcessDiagnostics } from './PluginProcessDiagnostics';
@@ -12,6 +13,13 @@ import type { MarketIndexConfigDto } from '@/generated/MarketIndexConfigDto';
 import type { PluginDiagnosticsDto } from '@/generated/PluginDiagnosticsDto';
 import type { InstalledPluginDto } from '@/generated/InstalledPluginDto';
 import type { PluginLogEntryDto } from '@/generated/PluginLogEntryDto';
+
+interface PendingDiagnosticAction {
+  title: string;
+  description: string;
+  confirmLabel: string;
+  onConfirm: () => Promise<void>;
+}
 
 function profileLabel(t: PluginTranslate, profile: string) {
   switch (profile) {
@@ -64,6 +72,7 @@ export function PluginDiagnosticsTab({
 }): React.JSX.Element {
   const { t, locale } = useI18n();
   const [editing, setEditing] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingDiagnosticAction | null>(null);
   async function run(id: string, label: string, request: () => Promise<void>) {
     if (editing) return;
     setEditing(true);
@@ -226,7 +235,17 @@ export function PluginDiagnosticsTab({
                     className="btn ghost sm"
                     disabled={!canEditIndexes || editing}
                     aria-label={t('plugin.diag.removeIndex', { name })}
-                    onClick={() => void run('indexes', t('plugin.marketIndexes'), () => onSaveIndexes(indexes.filter((x) => x.id !== idx.id)))}
+                    onClick={() =>
+                      setPendingConfirm({
+                        title: t('plugin.diag.confirmRemoveIndexTitle'),
+                        description: t('plugin.diag.confirmRemoveIndexDesc', { name }),
+                        confirmLabel: t('plugin.diag.removeIndex', { name }),
+                        onConfirm: () =>
+                          run('indexes', t('plugin.marketIndexes'), () =>
+                            onSaveIndexes(indexes.filter((x) => x.id !== idx.id)),
+                          ),
+                      })
+                    }
                   >
                     <Trash2 size={12} />
                   </button>
@@ -310,7 +329,17 @@ export function PluginDiagnosticsTab({
                   className="btn ghost sm"
                   aria-label={t('plugin.diag.removePublisher', { id: pub.key_id })}
                   disabled={editing}
-                  onClick={() => void run('remove:' + pub.key_id, t('plugin.publisherKey'), () => onRemovePublisher(pub.key_id))}
+                  onClick={() =>
+                    setPendingConfirm({
+                      title: t('plugin.diag.confirmRemovePublisherTitle'),
+                      description: t('plugin.diag.confirmRemovePublisherDesc', { id: pub.key_id }),
+                      confirmLabel: t('plugin.diag.removePublisher', { id: pub.key_id }),
+                      onConfirm: () =>
+                        run('remove:' + pub.key_id, t('plugin.publisherKey'), () =>
+                          onRemovePublisher(pub.key_id),
+                        ),
+                    })
+                  }
                 >
                   <Trash2 size={12} />
                 </button>
@@ -364,7 +393,17 @@ export function PluginDiagnosticsTab({
                 type="button"
                 className="btn ghost sm"
                 disabled={editing}
-                onClick={() => void run('revoke:' + ex.plugin_id, t('plugin.diag.revoke'), () => onRevokeExemption(ex.plugin_id))}
+                onClick={() =>
+                  setPendingConfirm({
+                    title: t('plugin.diag.confirmRevokeTitle'),
+                    description: t('plugin.diag.confirmRevokeDesc', { id: ex.plugin_id }),
+                    confirmLabel: t('plugin.diag.revoke'),
+                    onConfirm: () =>
+                      run('revoke:' + ex.plugin_id, t('plugin.diag.revoke'), () =>
+                        onRevokeExemption(ex.plugin_id),
+                      ),
+                  })
+                }
               >
                 {t('plugin.diag.revoke')}
               </button>
@@ -381,8 +420,19 @@ export function PluginDiagnosticsTab({
               {t(original ? 'plugin.diag.translated' : 'plugin.diag.original')}
             </button>
           )}
-          <button type="button" className="btn ghost sm" disabled={editing}
-            onClick={() => void run('logs', t('plugin.diag.clear'), onClearLogs)}>
+          <button
+            type="button"
+            className="btn ghost sm"
+            disabled={editing || logs.length === 0}
+            onClick={() =>
+              setPendingConfirm({
+                title: t('plugin.diag.confirmClearLogsTitle'),
+                description: t('plugin.diag.confirmClearLogsDesc', { count: logs.length }),
+                confirmLabel: t('plugin.diag.clear'),
+                onConfirm: () => run('logs', t('plugin.diag.clear'), onClearLogs),
+              })
+            }
+          >
             {t('plugin.diag.clear')}
           </button>
         </div>
@@ -398,6 +448,22 @@ export function PluginDiagnosticsTab({
           </div>
         )}
       </div>
+
+      <ConfirmDialog
+        open={pendingConfirm !== null}
+        destructive
+        busy={editing}
+        title={pendingConfirm?.title ?? ''}
+        description={pendingConfirm?.description ?? ''}
+        confirmLabel={pendingConfirm?.confirmLabel ?? ''}
+        cancelLabel={t('plugin.diag.cancel')}
+        onCancel={() => setPendingConfirm(null)}
+        onConfirm={() => {
+          const action = pendingConfirm;
+          setPendingConfirm(null);
+          if (action) void action.onConfirm();
+        }}
+      />
     </div>
   );
 }

@@ -149,6 +149,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
   const [runId, setRunId] = useState('');
   const [restoring, setRestoring] = useState(false);
   const [error, setError] = useState<WorkflowsI18nKey | null>(null);
+  const [pendingCancelRun, setPendingCancelRun] = useState<WorkflowRunDto | null>(null);
 
   const runs = useWorkflowRuns(sdk, activeSessionId, generation, setError);
   const {recent:recentRuns,selected:lastRun,setSelected:setLastRun,loading:loadingRuns,load:loadRunsHistory} = runs;
@@ -184,6 +185,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
     setInput('');
     setRunId('');
     setRestoring(false);
+    setPendingCancelRun(null);
     runs.reset();
     void load();
     if (sdk.ui.SessionRecords && activeSessionId) void loadRunsHistory();
@@ -435,7 +437,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                   type="button"
                   className="btn sm danger"
                   disabled={runs.pending.has('stop:'+run.run_id)}
-                  onClick={() => void runs.cancel(run)}
+                  onClick={() => setPendingCancelRun(run)}
                 >
                   {runs.pending.has('stop:'+run.run_id)
                     ? tr('workflows.cancelling')
@@ -626,7 +628,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                   type="button"
                   className="btn sm danger"
                   disabled={runs.pending.has('stop:'+lastRun.run_id)}
-                  onClick={() => void runs.cancel(lastRun)}
+                  onClick={() => setPendingCancelRun(lastRun)}
                 >
                   <Square size={11} />
                   {runs.pending.has('stop:'+lastRun.run_id)
@@ -719,6 +721,40 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
               </span>
             </div>
           ))}
+        </div>
+      )}
+
+      {pendingCancelRun && (
+        <div
+          role="alertdialog"
+          aria-modal="false"
+          className="sub-card"
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setPendingCancelRun(null);
+          }}
+        >
+          <span>{tr('workflows.confirmCancelRun', { runId: pendingCancelRun.run_id })}</span>
+          <div style={{ display: 'inline-flex', gap: 6 }}>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => setPendingCancelRun(null)}
+            >
+              {tr('workflows.keepRunning')}
+            </button>
+            <button
+              type="button"
+              className="btn sm danger"
+              onClick={() => {
+                const target = pendingCancelRun;
+                setPendingCancelRun(null);
+                void runs.cancel(target);
+              }}
+            >
+              {tr('workflows.confirmCancelBtn')}
+            </button>
+          </div>
         </div>
       )}
 

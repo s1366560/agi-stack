@@ -227,6 +227,8 @@ export const panelsEn = {
   'bot.goal.resume': 'Resume',
   'bot.goal.stop': 'Stop',
   'bot.goal.clear': 'Clear',
+  'bot.goal.clearConfirmTitle': 'Clear group goal?',
+  'bot.goal.clearConfirmDesc': 'Remove "{title}" and its stage tracker from this group.',
   'bot.goal.stopRoom': 'Stop room',
   'bot.goal.commandRequiresAdmin': 'Group goal (/goal) is only available in groups with an active Admin.',
 } as const;
@@ -460,6 +462,8 @@ export const panelsZh: Record<keyof typeof panelsEn, string> = {
   'bot.goal.resume': '继续',
   'bot.goal.stop': '停止',
   'bot.goal.clear': '清除',
+  'bot.goal.clearConfirmTitle': '确认清除群目标？',
+  'bot.goal.clearConfirmDesc': '将从当前群聊中移除目标“{title}”及其阶段进度。',
   'bot.goal.stopRoom': '停止全群',
   'bot.goal.commandRequiresAdmin': '群目标（/goal）仅支持在拥有有效管理员的群聊中使用。',
 };

@@ -173,4 +173,106 @@ describe('ModelSelector', () => {
     } else await screen.findByText(/different model/i);
     expect(writes).toBe(1);
   });
+
+  it('switches to another model within the active provider from the inline popover', async () => {
+    const requests: unknown[] = [];
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/catalog/providers/deepseek')) {
+        return jsonRes({
+          provider: {
+            id: 'deepseek',
+            name: 'DeepSeek',
+            default_model_id: 'deepseek-chat',
+            configured: true,
+            active: true,
+          },
+          models: [
+            { id: 'deepseek-chat', provider_id: 'deepseek', name: 'DeepSeek Chat', context_limit: 128000 },
+            { id: 'deepseek-reasoner', provider_id: 'deepseek', name: 'DeepSeek Reasoner', context_limit: 64000 },
+          ],
+        });
+      }
+      if (url.endsWith('/catalog')) {
+        return jsonRes({
+          providers: [
+            { id: 'deepseek', name: 'DeepSeek', default_model_id: 'deepseek-chat', configured: true, active: true },
+            { id: 'openai', name: 'OpenAI', default_model_id: 'gpt-4o', configured: true, active: false },
+          ],
+        });
+      }
+      if (url.endsWith('/configure')) {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        requests.push(body);
+        return jsonRes({
+          ok: true,
+          provider_id: 'deepseek',
+          provider_name: 'DeepSeek',
+          model_id: body.model,
+          model_name: 'DeepSeek Reasoner',
+          base_url: 'https://api.deepseek.com',
+          llm_intelligence: true,
+        });
+      }
+      return jsonRes({
+        ...activeDeepSeekStatus,
+        can_configure: true,
+        configured_providers: ['deepseek', 'openai'],
+        ...(requests.length > 0 ? { model: 'deepseek-reasoner', model_name: 'DeepSeek Reasoner' } : {}),
+      });
+    });
+    globalThis.fetch = fetch;
+
+    render(<ModelSelector llmSdk={testSdk('llm-router')} />);
+    const trigger = await screen.findByRole('button', { name: /Global model.*DeepSeek Chat/ });
+    fireEvent.click(trigger);
+
+    const reasoner = await screen.findByRole('option', { name: /DeepSeek Reasoner/ });
+    await waitFor(() => expect(reasoner).toBeEnabled());
+    fireEvent.click(reasoner);
+
+    await waitFor(() => {
+      expect(requests).toEqual([
+        {
+          provider_id: 'deepseek',
+          api_key: null,
+          base_url: null,
+          model: 'deepseek-reasoner',
+          activate: true,
+        },
+      ]);
+      expect(screen.queryByTestId('composer-model-popover')).toBeNull();
+    });
+    expect(trigger).toHaveTextContent('DeepSeek Reasoner');
+  });
+
+  it('filters models when the active provider exposes many models', async () => {
+    const models = Array.from({ length: 8 }, (_, idx) => ({
+      id: idx === 0 ? 'deepseek-chat' : `deepseek-v${idx}`,
+      provider_id: 'deepseek',
+      name: idx === 0 ? 'DeepSeek Chat' : `DeepSeek V${idx}`,
+      context_limit: 128000,
+    }));
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/catalog/providers/deepseek')) {
+        return jsonRes({ provider: { id: 'deepseek', name: 'DeepSeek' }, models });
+      }
+      if (url.endsWith('/catalog')) {
+        return jsonRes({
+          providers: [{ id: 'deepseek', name: 'DeepSeek', default_model_id: 'deepseek-chat', configured: true, active: true }],
+        });
+      }
+      return jsonRes({ ...activeDeepSeekStatus, can_configure: true });
+    });
+
+    render(<ModelSelector llmSdk={testSdk('llm-router')} />);
+    fireEvent.click(await screen.findByRole('button', { name: /Global model.*DeepSeek Chat/ }));
+
+    const search = await screen.findByTestId('composer-model-search');
+    fireEvent.change(search, { target: { value: 'v7' } });
+    expect(screen.getByRole('option', { name: /DeepSeek V7/ })).toBeVisible();
+    expect(screen.queryByRole('option', { name: /DeepSeek V2/ })).toBeNull();
+  });
 });
+

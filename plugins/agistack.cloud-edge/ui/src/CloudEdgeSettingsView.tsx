@@ -21,6 +21,15 @@ function endpoint(value: string | null | undefined): string {
   }
 }
 
+function urlOrigin(value: string): string | null {
+  try {
+    const parsed = new URL(value.trim());
+    return parsed.origin && parsed.origin !== 'null' ? parsed.origin : null;
+  } catch {
+    return null;
+  }
+}
+
 const fieldStyle = { display: 'grid', gap: 4 } as const;
 
 /**
@@ -189,10 +198,28 @@ export function CloudEdgeSettingsView({
       </div>
 
       {error && (
-        <div role="alert" className="pill err">
-          {error === 'write'
-            ? tr('cloudEdge.statusWriteUnconfirmed')
-            : tr('cloudEdge.statusLoadFailed')}
+        <div
+          role="alert"
+          className="pill err"
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}
+        >
+          <span>
+            {error === 'write'
+              ? tr('cloudEdge.statusWriteUnconfirmed')
+              : tr('cloudEdge.statusLoadFailed')}
+          </span>
+          <button
+            type="button"
+            className="btn sm"
+            data-testid="edge-error-refresh"
+            disabled={busy || loading}
+            onClick={() => {
+              setLoading(true);
+              void loadStatus();
+            }}
+          >
+            <RefreshCw size={12} /> {tr('cloudEdge.checkStatus')}
+          </button>
         </div>
       )}
 
@@ -292,9 +319,14 @@ export function CloudEdgeSettingsView({
                       disabled={busy}
                       value={cloudUrl}
                       onChange={(e) => {
-                        setCloudUrl(e.target.value);
-                        setToken('');
-                        setPassword('');
+                        const next = e.target.value;
+                        const prevOrigin = urlOrigin(cloudUrl);
+                        const nextOrigin = urlOrigin(next);
+                        setCloudUrl(next);
+                        if (prevOrigin === null || prevOrigin !== nextOrigin) {
+                          setToken('');
+                          setPassword('');
+                        }
                       }}
                       placeholder={tr('cloudEdge.cloudUrlPlaceholder')}
                     />

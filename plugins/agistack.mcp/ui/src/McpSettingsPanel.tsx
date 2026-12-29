@@ -207,9 +207,19 @@ export function McpSettingsPanel({ sdk, resources }: {
   const local = mcpTransport === 'stdio';
   const destination = (local ? mcpCommand : mcpUrl).trim();
   const invalidAddress = destination && (local ? !!protocol(destination) : protocol(destination) !== mcpTransport);
+  function urlOrigin(raw: string): string | null {
+    try {
+      const parsed = new URL(raw.trim());
+      return parsed.origin && parsed.origin !== 'null' ? parsed.origin : null;
+    } catch {
+      return null;
+    }
+  }
   function editDestination(value:string) {
     const inferred = protocol(value);
-    setMcpToken('');
+    const nextTransport = inferred && transports.includes(inferred) ? inferred : mcpTransport;
+    const sameOrigin = !local && nextTransport === mcpTransport && urlOrigin(mcpUrl) !== null && urlOrigin(mcpUrl) === urlOrigin(value);
+    if (!sameOrigin) setMcpToken('');
     if (inferred && transports.includes(inferred)) {
       if (inferred !== mcpTransport) update(mcpName, inferred);
       setMcpUrl(value);

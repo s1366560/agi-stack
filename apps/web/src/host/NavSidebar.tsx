@@ -1,7 +1,7 @@
-import React, { Suspense, useLayoutEffect, useMemo, useRef } from 'react';
+import React, { Suspense, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Boxes, LogOut, PanelLeft, Settings, Workflow } from 'lucide-react';
 import { PluginSdkProvider } from '@agistack/plugin-ui-sdk';
-import { ResizeHandle } from '@agistack/ui-primitives';
+import { ConfirmDialog, ResizeHandle } from '@agistack/ui-primitives';
 
 import { BackgroundFailure } from './notifications/NotificationCenter';
 import { groupCanvasViews } from '@/host/layout/navGroups';
@@ -58,11 +58,26 @@ export function NavSidebar({
   onDragLeft,
 }: NavSidebarProps): React.JSX.Element {
   const { t } = useI18n();
+  const [confirmSignOut, setConfirmSignOut] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
   const asideRef = useRef<HTMLElement>(null);
   const collapseBtnRef = useRef<HTMLButtonElement>(null);
   const restoreRef = useRef(onRestoreFocus);
   restoreRef.current = onRestoreFocus;
   const navSections = useMemo(() => groupCanvasViews(canvasViews, workflows), [canvasViews, workflows]);
+
+  const handleConfirmSignOut = async (): Promise<void> => {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await signOut();
+      setConfirmSignOut(false);
+    } catch {
+      setConfirmSignOut(false);
+    } finally {
+      setSigningOut(false);
+    }
+  };
 
   useLayoutEffect(() => {
     if (!showLeftDrawer) return;
@@ -235,7 +250,8 @@ export function NavSidebar({
               data-testid="host-sign-out"
               aria-label={t('auth.signOut')}
               title={t('auth.signOut')}
-              onClick={() => void signOut().catch(() => {})}
+              disabled={signingOut}
+              onClick={() => setConfirmSignOut(true)}
             >
               <LogOut size={14} />
             </button>
@@ -254,6 +270,18 @@ export function NavSidebar({
       {!showLeftDrawer && (
         <ResizeHandle side="left" label={t('shell.resizeSidebar')} onDragDelta={onDragLeft} />
       )}
+
+      <ConfirmDialog
+        open={confirmSignOut}
+        destructive
+        busy={signingOut}
+        title={t('auth.signOutConfirmTitle')}
+        description={t('auth.signOutConfirmDesc')}
+        confirmLabel={signingOut ? t('auth.signingOut') : t('auth.signOut')}
+        cancelLabel={t('common.cancel')}
+        onCancel={() => { if (!signingOut) setConfirmSignOut(false); }}
+        onConfirm={() => void handleConfirmSignOut()}
+      />
     </aside>
   );
 }

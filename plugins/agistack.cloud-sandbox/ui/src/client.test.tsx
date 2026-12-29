@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 import type { PluginSettingsViewProps } from '@agistack/plugin-ui-sdk';
 import { CloudSandboxSettingsView } from './client';
@@ -331,3 +331,19 @@ it('retains the requested durability when a successful write reads back as tempo
   expect(storage.value).toBe('durable_volume');
   page.unmount();
 });
+
+it('shows idle timeout for cubesandbox and provides inline refresh inside write-error alerts', async () => {
+  const page = sandboxStorage('ephemeral_local_dev');
+  const timeout = await screen.findByLabelText('Idle Timeout (seconds)');
+  expect((timeout as HTMLInputElement).value).toBe('600');
+  fireEvent.change(timeout, { target: { value: '900' } });
+  expect((timeout as HTMLInputElement).value).toBe('900');
+  page.configure.mockRejectedValueOnce(new Error('network timeout'));
+  fireEvent.click(screen.getByRole('button', { name: /Apply/ }));
+  const alert = await screen.findByRole('alert');
+  const inlineRefresh = within(alert).getByTestId('sandbox-error-refresh');
+  fireEvent.click(inlineRefresh);
+  await waitFor(() => expect(screen.queryByTestId('sandbox-error-refresh')).toBeNull());
+  page.unmount();
+});
+

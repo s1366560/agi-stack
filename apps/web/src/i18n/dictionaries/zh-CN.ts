@@ -104,6 +104,9 @@ export const ZH_CN_DICTIONARY: I18nDictionary = {
   'auth.temporary': '刷新或关闭此页面后，需要重新登录。',
   'auth.loadFailed': '工作区加载失败，请检查与主机的连接后重试。',
   'auth.signOut': '退出登录',
+  'auth.signingOut': '正在退出…',
+  'auth.signOutConfirmTitle': '确认退出登录？',
+  'auth.signOutConfirmDesc': '退出后需要重新登录才能访问当前云端工作区。',
   'auth.retry': '重试',
   'rightbar.usePublished': '在此窗口使用已发布的布局',
 

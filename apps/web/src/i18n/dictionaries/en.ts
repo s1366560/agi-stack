@@ -103,6 +103,9 @@ export const EN_DICTIONARY = {
   'auth.temporary': 'Refreshing or closing this page ends your sign-in.',
   'auth.loadFailed': 'Could not load the workspace. Check the connection to the host and try again.',
   'auth.signOut': 'Sign out',
+  'auth.signingOut': 'Signing out…',
+  'auth.signOutConfirmTitle': 'Sign out?',
+  'auth.signOutConfirmDesc': 'You will need to sign in again to access this cloud workspace.',
   'auth.retry': 'Retry',
   'rightbar.usePublished': 'Use the published layout in this window',
 

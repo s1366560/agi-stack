@@ -377,7 +377,14 @@ test('open_main_and_quit_app_rpc_from_companion_recreate_or_quit_cleanly', async
     plugin_id: 'agistack.opensky',
   });
   assert.equal(openSettings.result.ok, true);
-  assert.equal(openSettings.result.hash, '#/settings/general');
+  assert.equal(openSettings.result.hash, '#/settings/section%3Aagistack.opensky');
+  assert.equal(openedViews.at(-1)?.hash, '#/settings/section%3Aagistack.opensky');
+
+  const openGeneralSettings = await call('window.open_view', {
+    target: 'settings',
+  });
+  assert.equal(openGeneralSettings.result.ok, true);
+  assert.equal(openGeneralSettings.result.hash, '#/settings/general');
   assert.equal(openedViews.at(-1)?.hash, '#/settings/general');
 
   // 3. Invalid targets or traversal plugin IDs fail closed.

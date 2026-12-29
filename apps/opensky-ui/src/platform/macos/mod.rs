@@ -23,6 +23,7 @@ use crate::platform::{SurfaceBackend, SurfaceEvent};
 use crate::render::approval::RenderedApproval;
 use crate::render::panel::RenderedPanel;
 use crate::render::pill::RenderedPill;
+use crate::render::Rect;
 use crate::state::UiState;
 
 use self::appkit::{
@@ -44,6 +45,7 @@ struct MainThreadSurfaces {
     overlays: HashMap<String, MacPanel>,
     hotkeys: MacHotkeyManager,
     displays: Vec<MacDisplay>,
+    panel_input_rect: Rect,
 }
 
 impl MainThreadSurfaces {
@@ -157,6 +159,7 @@ impl MacosBackend {
                 ime,
                 hotkeys,
                 displays,
+                panel_input_rect: Rect::default(),
             };
             let rects: Vec<DisplayRect> =
                 surfaces.displays.iter().map(|d| d.rect.clone()).collect();
@@ -312,6 +315,7 @@ impl SurfaceBackend for MacosBackend {
                     let primary = surfaces.primary_display();
                     let frame = top_center_safe_frame(&primary, lw, lh, 68.0);
                     let was_visible = surfaces.panel.visible;
+                    surfaces.panel_input_rect = input_rect;
                     surfaces.panel.present(&pixmap, frame);
                     let scale = primary.rect.scale_factor.max(1.0);
                     let local_y = lh - f64::from(input_rect.y + input_rect.height) / scale;
@@ -499,7 +503,11 @@ fn handle_macos_panel_event(
 
         match role {
             WindowRole::Pill => Some((SurfaceEvent::PillClick { x: px_x, y: px_y }, true, false)),
-            WindowRole::Panel => Some((SurfaceEvent::PanelClick { x: px_x, y: px_y }, false, true)),
+            WindowRole::Panel => Some((
+                SurfaceEvent::PanelClick { x: px_x, y: px_y },
+                false,
+                surfaces.panel_input_rect.contains(px_x, px_y),
+            )),
             WindowRole::Approval => Some((
                 SurfaceEvent::ApprovalClick { x: px_x, y: px_y },
                 true,

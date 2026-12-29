@@ -300,6 +300,11 @@ it('loads workflow run history via GET /runs and cancels active runs via POST /r
   expect(await screen.findByText(/run-hist-1/)).toBeInTheDocument();
 
   fireEvent.click(screen.getByRole('button', { name: 'Cancel run' }));
+  expect(fetch).not.toHaveBeenCalledWith('/runs/run-hist-1/cancel?session_id=sid', { method: 'POST' });
+  fireEvent.click(screen.getByRole('button', { name: 'Keep running' }));
+  expect(fetch).not.toHaveBeenCalledWith('/runs/run-hist-1/cancel?session_id=sid', { method: 'POST' });
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel run' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Confirm cancel' }));
   expect(await screen.findByText('cancelled')).toBeInTheDocument();
   expect(fetch).toHaveBeenCalledWith('/runs/run-hist-1/cancel?session_id=sid', { method: 'POST' });
 });
@@ -490,8 +495,10 @@ it('stops two independent runs, waits for each receipt and rejects a stale histo
   render(<WorkflowProvider sdk={sdk} hostRuntime={hostRuntime}><WorkflowPanel/></WorkflowProvider>);
   fireEvent.click(await screen.findByRole('button',{name:'Run'}));
   fireEvent.click(await screen.findByRole('button',{name:'Cancel run'}));
+  fireEvent.click(screen.getByRole('button',{name:'Confirm cancel'}));
   fireEvent.click(screen.getByRole('button',{name:'Load history'}));
   fireEvent.click(await screen.findByRole('button',{name:'Cancel run'}));
+  fireEvent.click(screen.getByRole('button',{name:'Confirm cancel'}));
   expect(screen.queryByText('cancelled')).toBeNull();
   fireEvent.click(screen.getByRole('button',{name:'Load history'}));
   await act(async()=>finishB(run('B','cancelled')));
@@ -520,6 +527,7 @@ it('retains cancellation for older active runs when many newer records complete'
   fireEvent.click(screen.getByRole('button',{name:'Run'}));
   await screen.findByText(/latest/);
   fireEvent.click(screen.getByRole('button',{name:'Cancel run'}));
+  fireEvent.click(screen.getByRole('button',{name:'Confirm cancel'}));
   expect(await screen.findByText('cancelled')).toBeInTheDocument();
   expect(fetch).toHaveBeenCalledWith('/runs/old/cancel?session_id=sid',{method:'POST'});
 });

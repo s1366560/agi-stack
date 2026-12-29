@@ -257,54 +257,41 @@ async fn idle_binds_only_toggle_bar_and_active_scopes_bind_and_unbind_escape() {
         );
     }
 
-    // Starting a learning session enters an active escape scope -> binds Escape.
+    // Passive workflow teaching must not hijack OS-wide bare Escape.
     let before_learn = h.bridge.recorded_calls().len();
-    let learn_resp = call_route(
-        &h.kernel,
-        "POST",
-        "/learning/start",
-        Some(json!({ "name": "Demo Flow" })),
-    )
-    .await;
+    let learn_resp = call_route(&h.kernel, "POST", "/learning/start", Some(json!({ "name": "Demo Flow" }))).await;
     assert_eq!(learn_resp.status, 200);
+    let learn_hijacked = h.bridge.recorded_calls()[before_learn..].iter().any(|c| {
+        c.method == "surface.bind_hotkeys"
+            && binding_ids(&c.params).contains(&"opensky.emergency_stop".to_string())
+    });
+    assert!(!learn_hijacked, "passive learning must not hijack OS-wide bare Escape");
+    let cancel_body = json!({"expected_revision": parse_json::<Value>(&learn_resp)["revision"]});
+    assert_eq!(call_route(&h.kernel, "POST", "/learning/cancel", Some(cancel_body)).await.status, 200);
 
-    let learn_binds: Vec<_> = h.bridge.recorded_calls()[before_learn..]
-        .iter()
-        .filter(|c| c.method == "surface.bind_hotkeys")
-        .cloned()
-        .collect();
+    // Active workflow execution enters an escape scope, binds Escape, and unbinds on completion.
+    let wf_body = json!({ "name": "Quick Pause", "description": "Escape scope test", "lines": ["wait 10"] });
+    let create_wf = call_route(&h.kernel, "POST", "/workflows", Some(wf_body)).await;
+    assert_eq!(create_wf.status, 200);
+    let wf_id = parse_json::<Value>(&create_wf)["id"].as_str().expect("workflow id").to_string();
+    let before_run = h.bridge.recorded_calls().len();
+    assert_eq!(call_route(&h.kernel, "POST", &format!("/workflows/{wf_id}/run"), Some(json!({}))).await.status, 200);
+    let run_calls = &h.bridge.recorded_calls()[before_run..];
     assert!(
-        learn_binds.iter().any(|c| {
-            let ids = binding_ids(&c.params);
-            ids.contains(&"opensky.toggle_bar".to_string())
-                && ids.contains(&"opensky.emergency_stop".to_string())
+        run_calls.iter().any(|c| {
+            c.method == "surface.bind_hotkeys"
+                && binding_ids(&c.params).contains(&"opensky.toggle_bar".to_string())
                 && binding_accel(&c.params, "opensky.emergency_stop").as_deref() == Some("Escape")
         }),
-        "active learning scope must dynamically bind Escape"
+        "active workflow execution must dynamically bind Escape"
     );
-
-    // Cancelling the learning session returns to idle -> unbinds opensky.emergency_stop!
-    let before_cancel = h.bridge.recorded_calls().len();
-    let reviewed = json!({"expected_revision": parse_json::<Value>(&learn_resp)["revision"]});
-    let cancel_resp = call_route(&h.kernel, "POST", "/learning/cancel", Some(reviewed)).await;
-    assert_eq!(cancel_resp.status, 200);
-
-    let unbind_calls: Vec<_> = h.bridge.recorded_calls()[before_cancel..]
-        .iter()
-        .filter(|c| c.method == "surface.unbind_hotkeys")
-        .cloned()
-        .collect();
     assert!(
-        unbind_calls.iter().any(|c| {
-            c.params
-                .get("ids")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| {
-                    arr.iter()
-                        .any(|v| v.as_str() == Some("opensky.emergency_stop"))
-                })
+        run_calls.iter().any(|c| {
+            c.method == "surface.unbind_hotkeys"
+                && c.params.get("ids").and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("opensky.emergency_stop")))
         }),
-        "returning to idle must unbind Escape"
+        "completing active execution must unbind Escape"
     );
 }
 

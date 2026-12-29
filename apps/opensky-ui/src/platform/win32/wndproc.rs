@@ -77,6 +77,7 @@ pub struct WndProcState {
     pub pill_mask: RoundedHitMask,
     pub panel_mask: RoundedHitMask,
     pub approval_mask: RoundedHitMask,
+    pub panel_input_rect: crate::render::Rect,
     pub main_hotkey_id: String,
     pub approval_open: bool,
     pub high_surrogate: Option<u16>,
@@ -185,19 +186,7 @@ pub unsafe extern "system" fn opensky_wndproc(
 ) -> LRESULT {
     match msg {
         WM_OPENSKY_WAKE => 0,
-        WM_MOUSEACTIVATE => {
-            let is_panel = WNDPROC_STATE.with(|cell| {
-                cell.try_borrow()
-                    .ok()
-                    .and_then(|guard| guard.as_ref().map(|s| hwnd == s.panel))
-                    .unwrap_or(false)
-            });
-            if is_panel {
-                MA_ACTIVATE as LRESULT
-            } else {
-                MA_NOACTIVATE as LRESULT
-            }
-        }
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_NCHITTEST => {
             let mut pt = POINT {
                 x: i32::from(lp as i16),
@@ -226,7 +215,7 @@ pub unsafe extern "system" fn opensky_wndproc(
                             state.emit(SurfaceEvent::PillClick { x, y });
                         } else if hwnd == state.panel {
                             state.emit(SurfaceEvent::PanelClick { x, y });
-                            return true;
+                            return state.panel_input_rect.contains(x, y);
                         } else if hwnd == state.approval {
                             state.emit(SurfaceEvent::ApprovalClick { x, y });
                         }

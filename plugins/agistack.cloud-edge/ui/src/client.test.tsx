@@ -553,3 +553,26 @@ it('requires a device choice with multiple destinations and hides records withou
   expect(denied.fetch).not.toHaveBeenCalled();
   expect(fetch.mock.calls.some(([,init]) => init?.method === 'POST')).toBe(false);
 });
+
+it('preserves token on same-origin URL edit and provides an inline refresh button inside error alerts', async () => {
+  let failWrite = true;
+  const { settings } = fixture((url, init) => {
+    if (url === '/cloud/status') return { ...bound, connected: false, cloud_url: null };
+    if (init?.method === 'POST' && failWrite) throw Error('timeout');
+    return { ...bound, connected: true, cloud_url: 'https://cloud.example.test' };
+  });
+  render(<CloudEdgeSettingsView {...settings} />);
+  const urlInput = await screen.findByTestId('edge-url');
+  const tokenInput = screen.getByTestId('edge-token');
+  fireEvent.change(urlInput, { target: { value: 'https://cloud.example.test/a' } });
+  fireEvent.change(tokenInput, { target: { value: 'tok-same-origin' } });
+  fireEvent.change(urlInput, { target: { value: 'https://cloud.example.test/b' } });
+  expect(tokenInput).toHaveValue('tok-same-origin');
+  fireEvent.click(screen.getByRole('button', { name: 'Connect to Cloud' }));
+  const alert = await screen.findByRole('alert');
+  const inlineRefresh = within(alert).getByTestId('edge-error-refresh');
+  failWrite = false;
+  fireEvent.click(inlineRefresh);
+  await waitFor(() => expect(screen.queryByTestId('edge-error-refresh')).toBeNull());
+});
+

@@ -348,3 +348,24 @@ it('does not expose a previous server after losing permission to read the list',
   expect(screen.queryByText('private-docs')).toBeNull();
   expect(screen.queryByRole('button',{name:'Delete configuration'})).toBeNull();
 });
+
+it('preserves bearer token on same-origin URL path edits while clearing on origin or protocol change', async () => {
+  const fetch = vi.fn(async (path: string) =>
+    path === '/capabilities'
+      ? { can_manage: true, transports: ['stdio', 'http', 'ws'], execd_modes: [] }
+      : [],
+  );
+  const { sdk } = createTestUiSdk('agistack.mcp', { fetch });
+  render(<McpSettingsPanel sdk={sdk} />);
+  await addConnection();
+  fireEvent.change(screen.getByLabelText('MCP transport'), { target: { value: 'http' } });
+  const url = screen.getByLabelText('MCP URL');
+  const token = screen.getByLabelText('MCP bearer token');
+  fireEvent.change(url, { target: { value: 'https://example.test/mcp' } });
+  fireEvent.change(token, { target: { value: 'keep-me-same-origin' } });
+  fireEvent.change(url, { target: { value: 'https://example.test/mcp/v2' } });
+  expect(token).toHaveValue('keep-me-same-origin');
+  fireEvent.change(url, { target: { value: 'https://other.test/mcp/v2' } });
+  expect(token).toHaveValue('');
+});
+

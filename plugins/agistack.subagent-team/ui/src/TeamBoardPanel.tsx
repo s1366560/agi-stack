@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Eye, GitBranch, ShieldCheck, X } from 'lucide-react';
 import { useI18n, usePluginScope } from '@agistack/plugin-ui-sdk';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
@@ -40,6 +40,13 @@ export function TeamBoardPanel({
     translateTeam(key, activeLocale, t, params);
 
   const [filter, setFilter] = useState<DagFilter>(blocked ? 'blocked' : 'all');
+  const prevBlockedRef = useRef(blocked);
+  useEffect(() => {
+    if (!prevBlockedRef.current && blocked) {
+      setFilter('blocked');
+    }
+    prevBlockedRef.current = blocked;
+  }, [blocked]);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const tasks = useMemo(() => boardTasks(rawTasks), [rawTasks]);
 
@@ -305,7 +312,7 @@ export function TeamBoardView({ sdk }: { sdk: PluginUiSdk }) {
         </div>
       )}
       <TeamBoardPanel
-        key={JSON.stringify([sessionId, blocked])}
+        key={`board:${sessionId ?? 'none'}`}
         blocked={blocked}
         controls={sessionId ? { sdk, sid:sessionId } : undefined}
         zh={zh}
