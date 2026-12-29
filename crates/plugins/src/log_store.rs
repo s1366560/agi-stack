@@ -313,6 +313,16 @@ pub struct InstalledVersionRecord {
     pub sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_trust: Option<crate::agipkg::PackageTrust>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_installation: Option<SeedInstallation>,
+}
+
+/// A Cloud bootstrap starts at a common UI revision regardless of the local
+/// install order. Serial updates retain the identity for eventual retirement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeedInstallation {
+    pub id: String,
+    pub revision: u64,
 }
 
 /// The default remains in packages for compatibility with existing readers.

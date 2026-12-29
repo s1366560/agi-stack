@@ -13,6 +13,23 @@ pub type UiLeaseTxnFn<'a> = &'a mut (dyn FnMut(BTreeMap<String, Value>) -> Resul
 /// Optional distributed persistence backend for multi-replica Cloud deployments
 /// (e.g. PostgreSQL `client_ui_leases`).
 pub trait UiLeaseBackend: Send + Sync {
+    /// Join an independently verified Cloud bootstrap installation. This is
+    /// never called for interactive installs, replacements or untrusted code.
+    fn claim_seed_installation(&self, _id: &str, _artifact: &str) -> Result<String, String> {
+        Err("shared bootstrap installations unsupported".into())
+    }
+
+    /// Fence only this installation. Run the local publication inside the
+    /// retirement transaction, rolling back revocation if publication fails.
+    fn retire_seed_installation(
+        &self,
+        _id: &str,
+        _installation: &str,
+        _publish: Box<dyn FnOnce() -> Result<(), String> + Send + '_>,
+    ) -> Result<(), String> {
+        Err("shared bootstrap retirement unsupported".into())
+    }
+
     /// Load every persisted UI lease row keyed by `lease_id`.
     fn load_all(&self) -> Result<BTreeMap<String, Value>, String>;
 

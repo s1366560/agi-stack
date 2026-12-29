@@ -166,6 +166,10 @@ By default, fresh pods bootstrap signed plugins before `GET /ready` returns `200
 
 The operator mounts the seed directory read-only at `/var/lib/agistack/seed-plugins` and sets `AGISTACK_SEED_PLUGINS_DIR` so every replica boots deterministically from identical verified packages.
 
+Before rolling out the Host, run the migration Job from the target image. Pods with `AGISTACK_SKIP_AUTO_MIGRATE=1` require PostgreSQL migration `0017` or later. Each replica verifies the publisher and package locally. Fresh installations of the same signed bootstrap package in one project then share an installation ID through PostgreSQL. A browser can acquire a UI lease on one replica and fetch its modules on another without sticky sessions.
+
+Keep the signed packages identical across replicas. Uninstalling a shared installation retires its ID and invalidates leases that pin it, including dependent panels. A subsequent bootstrap of the same package gets a new ID. For an upgrade from independently generated local IDs, reopen old panels after the rollout to acquire fresh leases. This mechanism does not distribute interactive package changes between replicas.
+
 ## Developer Validation Commands
 
 ```bash

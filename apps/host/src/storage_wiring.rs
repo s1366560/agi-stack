@@ -159,14 +159,15 @@ pub async fn prepare_cloud_storage(
                 std::env::var("AGISTACK_SKIP_AUTO_MIGRATE").ok().as_deref(),
             );
             if skip_auto_migrate {
-                tokio::time::timeout(PG_BOOT_HARD_TIMEOUT, pg.verify_migrations_present())
+                // Cross-replica UI lease reads require the seed installation table.
+                tokio::time::timeout(PG_BOOT_HARD_TIMEOUT, pg.verify_min_migration_version(17))
                     .await
                     .map_err(|_| {
                         "cloud PostgreSQL schema verification timed out after 10s".to_string()
                     })?
                     .map_err(|err| {
                         format!(
-                            "AGISTACK_SKIP_AUTO_MIGRATE=1 failed: schema migrations not present (run `agistack-host migrate` first): {err}"
+                            "AGISTACK_SKIP_AUTO_MIGRATE=1 failed: schema migrations missing or outdated (run `agistack-host migrate` first): {err}"
                         )
                     })?;
                 tracing::info!(

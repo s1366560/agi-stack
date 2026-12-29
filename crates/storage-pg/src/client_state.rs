@@ -2,6 +2,8 @@
 //! (`client_asset_tickets`) and UI panel/session leases (`client_ui_leases`)
 //! (`0013_cloud_multi_replica_state.sql`).
 
+mod seed;
+
 use std::collections::BTreeSet;
 
 use agistack_core::ports::{CoreError, CoreResult};
@@ -11,7 +13,7 @@ use sqlx::{PgPool, Row};
 
 use crate::{
     plugin_registry::artifacts::{lock_active_artifacts_for_admission, ArtifactAdmissionError},
-    sql_util::{advisory_lock_key, normalize_project},
+    sql_util::normalize_project,
 };
 
 /// Persisted browser ES module cookie ticket (`client_asset_tickets`).
@@ -278,6 +280,31 @@ pub struct PgUiLeaseStore {
     project_id: String,
 }
 
+// A rolling-upgrade peer may replay a lease after its installation retired.
+// Filter it from every view in the same statement as the indexed read. Keep
+// old rows without seed pins readable and leave hidden rows untouched.
+macro_rules! visible_ui_leases {
+    ($suffix:literal) => {
+        concat!(
+            "SELECT lease_id, owner_tenant, owner_user, plugin_id, payload_json, expires_at_ms
+             FROM client_ui_leases AS l
+             WHERE l.project_id = $1 AND NOT EXISTS (
+                 SELECT 1 FROM jsonb_each(
+                     CASE WHEN jsonb_typeof(l.payload_json -> 'pins') = 'object'
+                          THEN l.payload_json -> 'pins' ELSE '{}'::jsonb END
+                 ) AS pin(plugin, data)
+                 WHERE pin.data ->> 'installation' LIKE 'seed:%'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM plugin_seed_installations AS s
+                       WHERE s.project_id = l.project_id AND s.plugin_id = pin.plugin
+                         AND s.installation_id = pin.data ->> 'installation'
+                   )
+             ) ",
+            $suffix
+        )
+    };
+}
+
 impl PgUiLeaseStore {
     pub fn new(pool: PgPool, project_id: &str) -> Self {
         Self {
@@ -296,15 +323,14 @@ impl PgUiLeaseStore {
                 "ui lease id and plugin_id cannot be empty".into(),
             ));
         }
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| CoreError::Storage(format!("pg upsert ui lease tx: {e}")))?;
-        let pins = extract_ui_lease_pins(std::iter::once(row));
-        lock_active_artifacts_for_admission(&mut tx, &self.project_id, &pins)
-            .await
-            .map_err(|e| map_ui_lease_admission_err("pg upsert ui lease", e))?;
+        let mut tx = self.locked_lease_tx().await?;
+        admit_ui_lease_pins(
+            &mut tx,
+            &self.project_id,
+            std::iter::once(row),
+            "pg upsert ui lease",
+        )
+        .await?;
         sqlx::query(
             "INSERT INTO client_ui_leases
                 (lease_id, project_id, owner_tenant, owner_user, plugin_id, payload_json, expires_at_ms)
@@ -337,11 +363,9 @@ impl PgUiLeaseStore {
         if clean_id.is_empty() {
             return Ok(None);
         }
-        let row = sqlx::query(
-            "SELECT lease_id, owner_tenant, owner_user, plugin_id, payload_json, expires_at_ms
-             FROM client_ui_leases
-             WHERE project_id = $1 AND lease_id = $2 AND expires_at_ms > $3",
-        )
+        let row = sqlx::query(visible_ui_leases!(
+            "AND lease_id = $2 AND expires_at_ms > $3"
+        ))
         .bind(&self.project_id)
         .bind(clean_id)
         .bind(now_ms)
@@ -352,12 +376,9 @@ impl PgUiLeaseStore {
     }
 
     pub async fn load_active(&self, now_ms: i64) -> CoreResult<Vec<PgUiLeaseRow>> {
-        let rows = sqlx::query(
-            "SELECT lease_id, owner_tenant, owner_user, plugin_id, payload_json, expires_at_ms
-             FROM client_ui_leases
-             WHERE project_id = $1 AND expires_at_ms > $2
-             ORDER BY lease_id ASC",
-        )
+        let rows = sqlx::query(visible_ui_leases!(
+            "AND expires_at_ms > $2 ORDER BY lease_id ASC"
+        ))
         .bind(&self.project_id)
         .bind(now_ms)
         .fetch_all(&self.pool)
@@ -367,16 +388,11 @@ impl PgUiLeaseStore {
     }
 
     pub async fn load_all(&self) -> CoreResult<Vec<PgUiLeaseRow>> {
-        let rows = sqlx::query(
-            "SELECT lease_id, owner_tenant, owner_user, plugin_id, payload_json, expires_at_ms
-             FROM client_ui_leases
-             WHERE project_id = $1
-             ORDER BY lease_id ASC",
-        )
-        .bind(&self.project_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| CoreError::Storage(format!("pg load all ui leases: {e}")))?;
+        let rows = sqlx::query(visible_ui_leases!("ORDER BY lease_id ASC"))
+            .bind(&self.project_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| CoreError::Storage(format!("pg load all ui leases: {e}")))?;
         Ok(rows.iter().map(map_ui_lease).collect())
     }
 
@@ -405,23 +421,14 @@ impl PgUiLeaseStore {
                 ));
             }
         }
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| CoreError::Storage(format!("pg replace_all ui leases tx: {e}")))?;
-
-        let lock_key = advisory_lock_key("client_ui_leases", &self.project_id);
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(lock_key)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| CoreError::Storage(format!("pg replace_all ui leases lock: {e}")))?;
-
-        let pins = extract_ui_lease_pins(rows.iter());
-        lock_active_artifacts_for_admission(&mut tx, &self.project_id, &pins)
-            .await
-            .map_err(|e| map_ui_lease_admission_err("pg replace_all ui leases", e))?;
+        let mut tx = self.locked_lease_tx().await?;
+        admit_ui_lease_pins(
+            &mut tx,
+            &self.project_id,
+            rows.iter(),
+            "pg replace_all ui leases",
+        )
+        .await?;
 
         sqlx::query("DELETE FROM client_ui_leases WHERE project_id = $1")
             .bind(&self.project_id)
@@ -468,29 +475,13 @@ impl PgUiLeaseStore {
     where
         F: FnOnce(Vec<PgUiLeaseRow>) -> CoreResult<(Option<Vec<PgUiLeaseRow>>, R)>,
     {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| CoreError::Storage(format!("pg transact ui leases tx: {e}")))?;
+        let mut tx = self.locked_lease_tx().await?;
 
-        let lock_key = advisory_lock_key("client_ui_leases", &self.project_id);
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(lock_key)
-            .execute(&mut *tx)
+        let raw_rows = sqlx::query(visible_ui_leases!("ORDER BY lease_id ASC"))
+            .bind(&self.project_id)
+            .fetch_all(&mut *tx)
             .await
-            .map_err(|e| CoreError::Storage(format!("pg transact ui leases lock: {e}")))?;
-
-        let raw_rows = sqlx::query(
-            "SELECT lease_id, owner_tenant, owner_user, plugin_id, payload_json, expires_at_ms
-             FROM client_ui_leases
-             WHERE project_id = $1
-             ORDER BY lease_id ASC",
-        )
-        .bind(&self.project_id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| CoreError::Storage(format!("pg transact ui leases select: {e}")))?;
+            .map_err(|e| CoreError::Storage(format!("pg transact ui leases select: {e}")))?;
 
         let current: Vec<PgUiLeaseRow> = raw_rows.iter().map(map_ui_lease).collect();
         let current_by_id: std::collections::BTreeMap<String, PgUiLeaseRow> = current
@@ -515,10 +506,13 @@ impl PgUiLeaseStore {
             .iter()
             .filter(|row| current_by_id.get(row.lease_id.trim()) != Some(*row))
             .collect();
-        let pins = extract_ui_lease_pins(changed_rows.iter().copied());
-        lock_active_artifacts_for_admission(&mut tx, &self.project_id, &pins)
-            .await
-            .map_err(|e| map_ui_lease_admission_err("pg transact ui leases", e))?;
+        admit_ui_lease_pins(
+            &mut tx,
+            &self.project_id,
+            changed_rows.iter().copied(),
+            "pg transact ui leases",
+        )
+        .await?;
 
         let next_ids: std::collections::HashSet<&str> =
             updated.iter().map(|r| r.lease_id.trim()).collect();
@@ -608,13 +602,24 @@ fn map_asset_ticket(row: &sqlx::postgres::PgRow) -> PgAssetTicketRow {
     }
 }
 
-fn extract_ui_lease_pins<'a>(
+async fn admit_ui_lease_pins<'a>(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    project_id: &str,
     rows: impl IntoIterator<Item = &'a PgUiLeaseRow>,
-) -> Vec<(&'a str, &'a str)> {
+    context: &str,
+) -> CoreResult<()> {
     let mut pins = Vec::new();
+    let mut seeds = Vec::new();
     for row in rows {
         if let Some(pin_map) = row.payload_json.get("pins").and_then(Value::as_object) {
             for (plugin_id, pin_val) in pin_map {
+                if let Some(id) = pin_val
+                    .get("installation")
+                    .and_then(Value::as_str)
+                    .filter(|id| id.starts_with("seed:"))
+                {
+                    seeds.push((plugin_id.as_str(), id));
+                }
                 if let Some(artifact) = pin_val.get("artifact").and_then(Value::as_str) {
                     if !artifact.is_empty() {
                         pins.push((plugin_id.as_str(), artifact));
@@ -623,7 +628,10 @@ fn extract_ui_lease_pins<'a>(
             }
         }
     }
-    pins
+    seed::admit_seed_pins(tx, project_id, &seeds).await?;
+    lock_active_artifacts_for_admission(tx, project_id, &pins)
+        .await
+        .map_err(|e| map_ui_lease_admission_err(context, e))
 }
 
 fn map_ui_lease_admission_err(context: &str, err: ArtifactAdmissionError) -> CoreError {

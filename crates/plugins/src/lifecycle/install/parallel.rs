@@ -13,6 +13,7 @@ use crate::log_store::ParallelRelease;
 use crate::market_packs::provides;
 
 pub(super) struct Candidate<'a> {
+    pub seed_installation: Option<crate::log_store::SeedInstallation>,
     pub rollback: bool,
     pub repair: Option<&'a PluginManifestV2>,
     pub manifest: PluginManifestV2,
@@ -148,6 +149,7 @@ impl PluginManager {
         candidate: Candidate<'_>,
     ) -> Result<(impl Future<Output = ()> + Send + 'static, TaskCompletion), String> {
         let Candidate {
+            seed_installation,
             rollback,
             repair,
             manifest,
@@ -208,6 +210,7 @@ impl PluginManager {
             updated_at_ms: now,
             sha256: sha256.clone(),
             package_trust: Some(trust),
+            seed_installation,
         };
         ctx.report(60, "preparing", Some("Verifying immutable release".into()));
         if intent.enabled {
@@ -273,6 +276,8 @@ impl PluginManager {
             revision: tx.next.revision,
             installation: prior
                 .map(|p| p.installation.clone())
+                .or_else(|| record.seed_installation.as_ref().map(|s| s.id.clone()))
+                .or_else(|| current?.seed_installation.as_ref().map(|s| s.id.clone()))
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             previous: if same {
                 previous.cloned()

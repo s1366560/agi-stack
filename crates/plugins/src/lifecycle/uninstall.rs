@@ -85,8 +85,14 @@ impl PluginManager {
             .read()
             .map_err(|_| "package ledger unavailable")?
             .clone();
-        next.packages.remove(plugin_id);
-        next.parallel.remove(plugin_id);
+        let record = next.packages.remove(plugin_id);
+        let seed = next
+            .parallel
+            .remove(plugin_id)
+            .map(|release| release.installation)
+            .or_else(|| record.and_then(|r| r.seed_installation.map(|s| s.id)))
+            .filter(|id| id.starts_with("seed:"));
+        let mut retirement_error = None;
         let publication = change
             .view()
             .run(async {
@@ -121,11 +127,39 @@ impl PluginManager {
                             "plugin_manager/parallel_slots_busy: policy run in progress".into()
                         );
                     }
-                    leases = self.stage_ui_revocation([plugin_id])?;
-                    let mut publication = self.lock_install_publication()?;
-                    publication.publish(tx, next)?;
-                    publication.packages.remove(plugin_id);
-                    Ok::<_, String>(())
+                    let publish = || {
+                        let mut publication = self.lock_install_publication()?;
+                        publication.publish(tx, next)?;
+                        publication.packages.remove(plugin_id);
+                        Ok::<_, String>(())
+                    };
+                    if let Some(installation) = &seed {
+                        // A stale replica must never revoke a successor's leases.
+                        let backend = self
+                            .ui_leases
+                            .backend()?
+                            .ok_or("shared seed backend unavailable")?;
+                        let mut published = false;
+                        let result = backend.retire_seed_installation(
+                            plugin_id,
+                            installation,
+                            Box::new(|| {
+                                publish()?;
+                                published = true;
+                                Ok(())
+                            }),
+                        );
+                        if !published {
+                            result?;
+                            return Err("shared seed retirement omitted publication".into());
+                        }
+                        // Never restore old files after a successful local commit.
+                        retirement_error = result.err();
+                        Ok(())
+                    } else {
+                        leases = self.stage_ui_revocation([plugin_id])?;
+                        publish()
+                    }
                 })();
                 if let Err(error) = commit {
                     if staged {
@@ -187,6 +221,9 @@ impl PluginManager {
         drop(serial);
         notify.await;
         recovery?;
+        if let Some(error) = retirement_error {
+            return Err(error);
+        }
         Ok(result)
     }
 }

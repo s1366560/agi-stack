@@ -102,13 +102,14 @@ impl PluginManager {
             ));
         }
         for (spec, id, digest) in ordered {
-            let task = self.enqueue_missing_at_digest(
+            let task = self.enqueue_bootstrap_package(
                 PluginInstallRequest {
                     spec,
                     accept_risk: false,
                     allow_incompatible: false,
                     risk_reason: None,
                 },
+                None,
                 Some(digest),
             )?;
             let done = self
