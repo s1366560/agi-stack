@@ -19,6 +19,16 @@ make dev-desktop LOCAL_MARKET=1
 3. 在设备页手动派发任务，核对任务编号、目标设备和结果。要取消执行，请等设备确认取消。已完成的任务应保留原结果。要移除设备记录，先在设备上断开，再移除离线记录。
 4. 单独验证本地执行时，桌面选择本地，Web 选择云端。两者均表示在当前宿主执行。选择指定设备时，即使选中本机，也会经过云端派发。
 
+## 核对桌面本地会话
+
+新建桌面会话默认在本机执行。切回「本地」并确认保存后，后续消息也由桌面端处理。会话的命令、Git 工作树和文件操作使用本机已授权的工作区。安装云沙箱插件、切换提供方或触发 Docker 降级都不会改变本地会话的执行位置。
+
+「设置 → 工作区 → 工作区与沙箱工具」中的「Bot 终端沙箱」只影响采用客户端沙箱的 Bot 终端。Docker 镜像供容器终端使用。本地会话仍遵守命令的文件访问范围、联网限制和审批策略。需要系统隔离时，如果本机缺少可用的隔离机制，命令会报错，不会自动改用容器。
+
+在本地会话中让智能体用 `bash` 运行 `uname -s && pwd -P`，核对工具结果中的系统名、工作目录和 `sandbox_backend`。默认隔离策略下，macOS 应返回 `Darwin` 和 `macos_seatbelt`，还可用 `sw_vers -productVersion` 核对系统版本。Linux 应返回 `Linux` 和 `linux_bubblewrap` 或 `linux_landlock`。工作目录应与所选工作区的实际路径一致。
+
+桌面 Host 的 `GET /api/v1/p/agistack.tools-workspace/status` 返回普通会话的执行策略，`sandbox_backend` 和 `enforced_backend` 均为 `local`。云沙箱设置页只报告云沙箱提供方的状态。
+
 ## 结果核对
 
 - 操作使用原始 `operation_id`。普通回执只包含状态与关联标识。聊天界面仅在完成后按原会话、操作、任务、会话创建时间和版本读取正文。远端正文不会写进发起端的聊天历史或恢复队列。
@@ -35,7 +45,7 @@ make test-plugin-sessions
 cargo test --locked -p agistack-cloud-edge --lib
 ```
 
-[签名双端用例](../tests/e2e/plugin_cloud_edge.mjs)使用两个独立模型服务，验证真实 Host、登录、隧道、三条跨端执行路径、回执、工具、取消、拒绝策略和重连。CI 使用受控模型，避免依赖付费接口。配置专用的 `TEST_DATABASE_URL` 以及 `AGISTACK_MINIO_FIXTURE_ENDPOINT`、`AGISTACK_MINIO_FIXTURE_ACCESS` 和 `AGISTACK_MINIO_FIXTURE_SECRET` 后，还会运行 PostgreSQL 和 MinIO 用例。
+[签名包用例](../tests/e2e/plugin_cloud_edge.mjs)覆盖两个场景。桌面用例启用云沙箱并保存 Docker 偏好，切回本地后重启，核对工作区文件、命令后端和云沙箱请求数。双端用例使用两个独立模型服务，验证真实 Host、登录、隧道、三条跨端执行路径、回执、工具、取消、拒绝策略和重连。CI 使用受控模型，避免依赖付费接口。配置专用的 `TEST_DATABASE_URL` 以及 `AGISTACK_MINIO_FIXTURE_ENDPOINT`、`AGISTACK_MINIO_FIXTURE_ACCESS` 和 `AGISTACK_MINIO_FIXTURE_SECRET` 后，还会运行 PostgreSQL 和 MinIO 用例。
 
 ### 本机双进程验证
 

@@ -9,19 +9,14 @@ import './styles.css';
 import { lookupObservabilityMessage } from './locale';
 import type { ObservabilityMessageKey } from './locale';
 
-function distillationOutcome(result: DistillSessionResponse, zh: boolean) {
+function distillationOutcome(result: DistillSessionResponse,
+  tr: (key: ObservabilityMessageKey, params?: Record<string, string | number>) => string) {
   const warning = result.index_failures
-    ? zh
-      ? `${result.index_failures} 项索引更新失败。`
-      : `${result.index_failures} index update${result.index_failures === 1 ? '' : 's'} failed. `
+    ? tr(result.index_failures === 1 ? 'obs.indexFailure' : 'obs.indexFailures', { count: result.index_failures })
     : '';
   const text = result.skipped
-    ? zh
-      ? '已跳过本次提炼。'
-      : 'Distillation skipped.'
-    : zh
-      ? `已保存 ${result.memories_saved} 条记忆，更新 ${result.graph_edges_upserted} 条图谱关系（${result.latency_ms} 毫秒）。`
-      : `Saved ${result.memories_saved} memories, upserted ${result.graph_edges_upserted} graph facts (${result.latency_ms}ms)`;
+    ? tr('obs.distillSkippedShort')
+    : tr('obs.distillSummary', { memories: result.memories_saved, edges: result.graph_edges_upserted, ms: result.latency_ms });
   return warning + text;
 }
 
@@ -40,7 +35,6 @@ export function ObservabilityPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Ele
     usePluginScope(sdk);
   const i18n = useI18n();
   const activeLocale = scopeLocale || i18n.locale;
-  const zh = activeLocale.startsWith('zh');
   const tr = useCallback(
     (key: ObservabilityMessageKey, params?: Record<string, string | number>): string => {
       const hostVal = i18n.t(key, params);
@@ -261,9 +255,7 @@ export function ObservabilityPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Ele
           )}
           {distillError && (
             <div role="alert" className="pill err">
-              {zh
-                ? '未能确认提炼结果。请先刷新并核对记忆和审计记录。'
-                : 'Distillation could not be confirmed. Refresh and check memories and audit records before trying again.'}
+              {tr('obs.distillUnconfirmed')}
             </div>
           )}
           {distillResult && distillResult.session_id === activeSessionId && (
@@ -275,7 +267,7 @@ export function ObservabilityPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Ele
               }
               style={{ alignSelf: 'flex-start' }}
             >
-              {distillationOutcome(distillResult, zh)}
+              {distillationOutcome(distillResult, tr)}
             </div>
           )}
         </div>

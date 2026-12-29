@@ -602,21 +602,32 @@ impl SubagentCoordinator {
             armed: true,
         };
         let wait = await_settled_watch(settled_rx, ctx.active_parent_cancel.as_ref());
-        let settled = match deadline {
-            None => wait.await?,
-            Some(until) => match tokio::time::timeout_at(until, wait).await {
-                Ok(result) => result?,
-                Err(_) => {
-                    // Only the watch expires. The child has a durable identity
-                    // and keeps its own cancellation, limits and settlement.
-                    drop_guard.armed = false;
-                    return Ok(active_spawn_outcome(
-                        child_session_id,
-                        path,
-                        ctx.resolved_preset,
-                    ));
+        let settled_opt = crate::runtime::turn_quota::await_with_parent_yield(
+            &parent_session_id,
+            Some(&caller_tenant),
+            ctx.active_parent_cancel.as_ref(),
+            async {
+                match deadline {
+                    None => wait.await.map(Some),
+                    Some(until) => match tokio::time::timeout_at(until, wait).await {
+                        Ok(result) => result.map(Some),
+                        Err(_) => {
+                            // Only the watch expires. The child has a durable identity
+                            // and keeps its own cancellation, limits and settlement.
+                            drop_guard.armed = false;
+                            Ok(None)
+                        }
+                    },
                 }
             },
+        )
+        .await?;
+        let Some(settled) = settled_opt else {
+            return Ok(active_spawn_outcome(
+                child_session_id,
+                path,
+                ctx.resolved_preset,
+            ));
         };
         drop_guard.armed = false;
         let (turn, steps_executed) = outcome_rx.await.unwrap_or((1, 0));
@@ -739,40 +750,6 @@ impl SubagentCoordinator {
             guard.remove_child_entries_for_root(root_id, cid);
         }
         child_ids.len().max(1)
-    }
-
-    /// Prune finished `JoinHandle` entries and any settled trees whose root is not in `active_roots`.
-    pub(crate) fn prune_idle_trees(
-        &self,
-        active_roots: &std::collections::BTreeSet<String>,
-    ) -> usize {
-        let Ok(mut guard) = self.state.lock() else {
-            return 0;
-        };
-        guard.join_handles.retain(|_, handle| !handle.is_finished());
-        let removable: Vec<String> = guard
-            .trees
-            .iter()
-            .filter(|(root_id, managed)| {
-                !active_roots.contains(root_id.as_str())
-                    && managed
-                        .tree
-                        .summaries()
-                        .iter()
-                        .all(|rec| rec.status != SubagentStatus::Active)
-            })
-            .map(|(root_id, _)| root_id.clone())
-            .collect();
-        let mut pruned = 0usize;
-        for root_id in removable {
-            if let Some(managed) = guard.trees.remove(&root_id) {
-                for rec in managed.tree.summaries() {
-                    guard.remove_child_entries_for_root(&root_id, &rec.child_session_id);
-                }
-                pruned += 1;
-            }
-        }
-        pruned
     }
 }
 

@@ -158,7 +158,7 @@ export async function installSignedPluginAndWait(host, fixture, { auth } = {}) {
 
 // Tenant owners cannot publish arbitrary platform events. Exercise real guest
 // grants and request-bound tenant propagation through a signed test plugin.
-export async function installTenantPublisher(host, adminAuth, topics) {
+export async function installTenantPublisher(host, adminAuth, topics, kit) {
   const id = 'e2e.tenant-events';
   const dirs = await createEphemeralDirs('agistack-tenant-events-');
   try {
@@ -180,7 +180,9 @@ export async function installTenantPublisher(host, adminAuth, topics) {
         return { status: 200, body: result };
       }
     `);
-    const task = await installSignedPluginAndWait(host, root, { auth: adminAuth });
+    const task = kit
+      ? await kit.installCustom(host, id, root, adminAuth)
+      : await installSignedPluginAndWait(host, root, { auth: adminAuth });
     assert.equal(task.status, 'done', task.error);
   } finally {
     await dirs.cleanup();

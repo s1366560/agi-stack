@@ -37,7 +37,6 @@ function CloudSandboxEditor({
   const { t, locale } = useI18n();
   const { locale: scopeLocale, capabilityGeneration } = usePluginScope(sdk);
   const effectiveLocale = scopeLocale || locale;
-  const zh = effectiveLocale.startsWith('zh');
   const tr = (key: CloudSandboxI18nKey, params?: Record<string, string | number>) =>
     translateCloudSandbox(key, effectiveLocale, t, params);
 
@@ -53,6 +52,7 @@ function CloudSandboxEditor({
   const keyVersion = useRef(0);
   const [activeProvider, setActiveProvider] = useState('cubesandbox');
   const [lifecycle, setLifecycle] = useState('per_session');
+  const [persistenceMode, setPersistenceMode] = useState('ephemeral_local_dev');
   const [idleTimeout, setIdleTimeout] = useState(600);
   const [allowInternet, setAllowInternet] = useState(false);
   const [cubeApiUrl, setCubeApiUrl] = useState('http://127.0.0.1:3000');
@@ -112,6 +112,7 @@ function CloudSandboxEditor({
       if (edited.current === version) {
         setActiveProvider(st.active_provider);
         setLifecycle(st.lifecycle);
+        setPersistenceMode(st.persistence_mode || 'ephemeral_local_dev');
         setIdleTimeout(Number(st.idle_timeout_secs));
         setAllowInternet(st.allow_internet_access);
         setCubeApiUrl(st.cubesandbox_api_url);
@@ -166,6 +167,7 @@ function CloudSandboxEditor({
     edited.current++;
     if (typeof data.activeProvider === 'string') setActiveProvider(data.activeProvider);
     if (typeof data.lifecycle === 'string') setLifecycle(data.lifecycle);
+    if (typeof data.persistenceMode === 'string') setPersistenceMode(data.persistenceMode);
     if (typeof data.idleTimeout === 'number') setIdleTimeout(data.idleTimeout);
     if (typeof data.allowInternet === 'boolean') setAllowInternet(data.allowInternet);
     if (typeof data.cubeApiUrl === 'string') setCubeApiUrl(data.cubeApiUrl);
@@ -210,7 +212,8 @@ function CloudSandboxEditor({
   const hasEdits = edited.current > 0 || !!cubeApiKey.trim();
   const configuration = (): ConfigureCloudSandboxRequest => ({
     active_provider: activeProvider,
-    lifecycle,
+    lifecycle: persistenceMode === 'durable_volume' ? 'per_session' : lifecycle,
+    persistence_mode: persistenceMode,
     idle_timeout_secs: idleTimeout,
     allow_internet_access: allowInternet,
     cubesandbox_api_url: cubeApiUrl,
@@ -329,21 +332,15 @@ function CloudSandboxEditor({
       {error && (
         <div role="alert" className="pill err">
           {error === 'write'
-            ? zh
-              ? '尚未确认沙箱更改结果，请刷新并核对当前状态。'
-              : 'Sandbox change unconfirmed. Refresh to check the current state.'
+            ? tr('cloudSandbox.changeUnconfirmed')
             : error === 'test'
-              ? zh
-                ? '连接测试未完成，请检查服务配置。'
-                : 'Could not test the connection. Check the provider settings.'
-              : zh
-                ? '无法读取沙箱状态，请刷新后重试。'
-                : 'Could not load sandbox status. Refresh to try again.'}
+              ? tr('cloudSandbox.checkFailed')
+              : tr('cloudSandbox.loadFailed')}
         </div>
       )}
 
       {(!status || !form.ready) && !error && <span role="status">
-        {zh ? '正在读取沙箱配置…' : 'Loading sandbox settings…'}
+        {tr('cloudSandbox.loading')}
       </span>}
       {status && form.ready && <>
         <section
@@ -356,7 +353,7 @@ function CloudSandboxEditor({
             borderRadius: 8,
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
             <strong>{tr('cloudSandbox.healthCardTitle')}</strong>
             <span className={status.degraded ? 'pill warn' : 'pill ok'}>
               {status.degraded
@@ -383,6 +380,14 @@ function CloudSandboxEditor({
                   : tr('cloudSandbox.fallbackDisabled')}
               </strong>
             </span>
+            <span>
+              {tr('cloudSandbox.persistenceStatusLabel')}:{' '}
+              <strong>
+                {status.durable_workspace_supported
+                  ? tr('cloudSandbox.persistenceDurableBadge')
+                  : tr('cloudSandbox.persistenceEphemeralBadge')}
+              </strong>
+            </span>
           </div>
           {status.degraded && (
             <div
@@ -407,19 +412,18 @@ function CloudSandboxEditor({
           )}
         </section>
       {comparison && <div role="alert" style={{overflowWrap:'anywhere'}}>
-        <strong>{zh ? '配置已变更，旧草稿仅供对照。' : 'Configuration changed. Your previous draft is read-only.'}</strong>
+        <strong>{tr('cloudSandbox.draftReadOnly')}</strong>
         <dl>
           {(Object.keys(draftLabels) as DraftField[]).map(field => {
             const value = comparison[field];
             if (value === undefined) return null;
-            const display = typeof value === 'boolean' ? value ? (zh ? '是' : 'Yes') : (zh ? '否' : 'No') : value;
-            return <div key={field}><dt>{tr(draftLabels[field])}</dt><dd>{display === '' ? (zh ? '空白' : 'Blank') : display}</dd></div>;
+            const display = typeof value === 'boolean' ? value ? tr('cloudSandbox.yes') : tr('cloudSandbox.no') : value;
+            return <div key={field}><dt>{tr(draftLabels[field])}</dt><dd>{display === '' ? tr('cloudSandbox.blank') : display}</dd></div>;
           })}
         </dl>
-        <p>{zh ? '下方是当前配置。开始修改时，新草稿会替换旧草稿。'
-          : 'The current configuration is shown below. Your first change will replace the old draft.'}</p>
+        <p>{tr('cloudSandbox.draftReplaced')}</p>
         {reviewing && <button type="button" className="btn" disabled={locked} onClick={()=>setStartFresh(true)}>
-          {zh ? '编辑当前配置' : 'Edit current configuration'}
+          {tr('cloudSandbox.editCurrent')}
         </button>}
       </div>}
 
@@ -451,11 +455,31 @@ function CloudSandboxEditor({
           <span>{tr('cloudSandbox.lifecycleLabel')}</span>
           <select
             className="select-input"
-            value={lifecycle}
-            onChange={(e) => { change('lifecycle',e.target.value); setLifecycle(e.target.value); }}
+            value={persistenceMode === 'durable_volume' ? 'per_session' : lifecycle}
+            disabled={persistenceMode === 'durable_volume'}
+            onChange={(e) => { change('lifecycle', e.target.value); setLifecycle(e.target.value); }}
           >
             <option value="per_session">{tr('cloudSandbox.lifecyclePerSession')}</option>
             <option value="ephemeral">{tr('cloudSandbox.lifecycleEphemeral')}</option>
+          </select>
+        </label>
+
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 4, gridColumn: '1 / -1' }}>
+          <span>{tr('cloudSandbox.persistenceModeLabel')}</span>
+          <select
+            className="select-input"
+            value={persistenceMode}
+            onChange={(e) => {
+              const nextMode = e.target.value;
+              change('persistenceMode', nextMode);
+              setPersistenceMode(nextMode);
+              if (nextMode === 'durable_volume') {
+                setLifecycle('per_session');
+              }
+            }}
+          >
+            <option value="ephemeral_local_dev">{tr('cloudSandbox.persistenceEphemeral')}</option>
+            <option value="durable_volume">{tr('cloudSandbox.persistenceDurable')}</option>
           </select>
         </label>
       </div>
@@ -509,7 +533,7 @@ function CloudSandboxEditor({
               className="text-input"
               value={cubeApiKey}
               onChange={(e) => { keyVersion.current++; invalidateTest(); setClearKey(false); setCubeApiKey(e.target.value); }}
-              placeholder={changedEndpoint ? (zh ? '输入新地址的密钥' : 'Enter a key for the new endpoint') : tr('cloudSandbox.cubeApiKeyPlaceholder')}
+              placeholder={changedEndpoint ? tr('cloudSandbox.newEndpointKey') : tr('cloudSandbox.cubeApiKeyPlaceholder')}
             />
           </label>
           <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -575,19 +599,17 @@ function CloudSandboxEditor({
 
       </fieldset>
       {invalidNumbers && <span role="alert">
-        {zh ? '代理端口需在 1 至 65535 之间，空闲超时需在 30 至 86400 秒之间。'
-          : 'Use port 1–65535 and an idle timeout of 30–86400 seconds.'}
+        {tr('cloudSandbox.invalidLimits')}
       </span>}
       {changedEndpoint && !cubeApiKey.trim() && <div>
-        <span>{zh ? '地址已更改。请输入新密钥，旧密钥不会发送到新地址。'
-          : 'Endpoint changed. Enter a new key. The saved key stays with the original endpoint.'}</span>
+        <span>{tr('cloudSandbox.endpointChanged')}</span>
         <label style={{display:'block'}}>
           <input type="checkbox" checked={clearKey} onChange={e => {
             keyVersion.current++;
             invalidateTest();
             setClearKey(e.target.checked);
           }}/>
-          {zh ? '新地址无需密钥，应用时删除旧密钥' : 'Use no key for this endpoint and delete the old key on apply'}
+          {tr('cloudSandbox.removeOldKey')}
         </label>
       </div>}
       <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
@@ -609,7 +631,7 @@ function CloudSandboxEditor({
         </button>
         {hasEdits && <button type="button" className="btn" disabled={locked || needsKey || invalidNumbers}
           onClick={() => void handleTest(true)}>
-          {testing === 'draft' ? tr('cloudSandbox.testing') : zh ? '测试待保存配置' : 'Test unsaved configuration'}
+          {testing === 'draft' ? tr('cloudSandbox.testing') : tr('cloudSandbox.testDraft')}
         </button>}
         {testResult && (
           <span
@@ -621,16 +643,12 @@ function CloudSandboxEditor({
             ) : (
               <XCircle size={14} style={{ color: 'var(--danger-text)' }} />
             )}
-            {testResult.draft ? (zh ? '待保存配置' : 'Unsaved') : (zh ? '当前配置' : 'Current')}
+            {testResult.draft ? tr('cloudSandbox.draft') : tr('cloudSandbox.current')}
             {' · '}{testResult.provider_id}{' · '}{testResult.target}{' · '}
             {testResult.healthy
-              ? zh
-                ? '连接正常'
-                : 'Connected'
-              : zh
-                ? '连接失败'
-                : 'Connection failed'}
-            {testResult.provider_id === 'docker' && (zh ? '（仅检查 Docker 守护进程）' : ' (daemon only)')}
+              ? tr('cloudSandbox.connected')
+              : tr('cloudSandbox.connectionFailed')}
+            {testResult.provider_id === 'docker' && tr('cloudSandbox.daemonOnly')}
             {Number.isFinite(latencyMs) && ` (${latencyMs}ms)`}
           </span>
         )}

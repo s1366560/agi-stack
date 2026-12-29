@@ -1,3 +1,4 @@
+import { translateLocal } from './locale';
 import React from 'react';
 import { GitBranch, X } from 'lucide-react';
 
@@ -21,7 +22,6 @@ export function ChatStatusCards({
   onSelectSession,
 }: ChatStatusCardsProps): React.JSX.Element {
   const { t, locale } = useI18n();
-  const zh = locale.startsWith('zh');
   const sessions = useSessionStore(s => s.sessions);
   const summaries = useSessionStore(s => s.sessionSummaries);
   const name = React.useMemo(() => sessionNames(lineage ?
@@ -43,14 +43,14 @@ export function ChatStatusCards({
           </div>
           {!lineage ? (
             <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-              {zh ? '正在读取会话分支…' : 'Loading session lineage…'}
+              {translateLocal('lineage.loading', locale, t)}
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12.5 }}>
               <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-                <span style={{ color: 'var(--text-muted)' }}>{zh ? '上级会话' : 'Ancestors'}</span>
+                <span style={{ color: 'var(--text-muted)' }}>{translateLocal('lineage.ancestors', locale, t)}</span>
                 {lineage.ancestors.length === 0 ? (
-                  <span className="mono">{zh ? '原始会话' : 'Root session'}</span>
+                  <span className="mono">{translateLocal('lineage.root', locale, t)}</span>
                 ) : (
                   lineage.ancestors.map((anc) => (
                     <button
@@ -66,9 +66,9 @@ export function ChatStatusCards({
                 )}
               </div>
               <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-                <span style={{ color: 'var(--text-muted)' }}>{zh ? '分支会话' : 'Branches'}</span>
+                <span style={{ color: 'var(--text-muted)' }}>{translateLocal('lineage.branches', locale, t)}</span>
                 {lineage.children.length === 0 ? (
-                  <span className="mono">{zh ? '无' : 'None'}</span>
+                  <span className="mono">{translateLocal('lineage.none', locale, t)}</span>
                 ) : (
                   lineage.children.map((ch) => (
                     <button

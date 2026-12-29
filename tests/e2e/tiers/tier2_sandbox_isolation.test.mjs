@@ -34,6 +34,7 @@ import {
   connectRawWsExpectRejection,
   connectTicketWs,
 } from '../lib/ws_client.mjs';
+import { configureCloudSandboxTurns } from './cloud_sandbox_fixtures.mjs';
 
 const sharedKit = createLazySignedKit();
 after(() => sharedKit.cleanup());
@@ -59,6 +60,19 @@ function readSandboxProviderFamily(familyPrefix) {
     .join('\n');
 }
 
+async function startCloudSandboxCase(t, dirs, cleanup) {
+  const { host, adminAuth: auth } = await ensureHostWithPlugins(t, {
+    profile: 'cloud',
+    plugins: ['llm-router', 'agent-runtime', 'tools-workspace', 'cloud-sandbox'],
+    dataDir: dirs.dataDir,
+    workspaceDir: dirs.workspaceDir,
+    kit: sharedKit,
+    cleanup,
+  });
+  const mockLlm = await configureCloudSandboxTurns(host, auth, cleanup);
+  return { host, auth, mockLlm };
+}
+
 test('T2-PSEC-07: User Decision #4 F1.5a/d CubeSandbox Unavailable (503) & Transport closed-port trigger live fallback to hardened Docker, never os_local', async (t) => {
   const cleanup = registerCleanup(t);
   const dirs = await createEphemeralDirs('agistack-cube503-t2-');
@@ -66,19 +80,9 @@ test('T2-PSEC-07: User Decision #4 F1.5a/d CubeSandbox Unavailable (503) & Trans
   const cubeMock = await startMockCubeSandboxServer({ mode: 'unavailable_503' });
   cleanup.add(() => cubeMock.close());
 
-  const { host, mockLlm } = await ensureHostWithPlugins(t, {
-    profile: 'desktop',
-    plugins: ['llm-router', 'agent-runtime', 'tools-workspace', 'cloud-sandbox'],
-    withMockLlm: true,
-    dataDir: dirs.dataDir,
-    workspaceDir: dirs.workspaceDir,
-    kit: sharedKit,
-    cleanup,
-  });
-
-  await host.json('PUT', '/api/v1/p/agistack.agent-runtime/permissions', { json: { preset: 'full_access' } });
+  const { host, auth, mockLlm } = await startCloudSandboxCase(t, dirs, cleanup);
   const cfg = await host.json('POST', '/api/v1/p/agistack.cloud-sandbox/configure', {
-    json: {
+    auth, json: {
       active_provider: 'cubesandbox',
       cubesandbox_api_url: cubeMock.url,
       cubesandbox_proxy_node_ip: cubeMock.proxyNodeIp,
@@ -89,13 +93,13 @@ test('T2-PSEC-07: User Decision #4 F1.5a/d CubeSandbox Unavailable (503) & Trans
 
   // Case A: Live HTTP 503 (Unavailable) during bash tool execution -> degrades to docker, NEVER os_local
   const sentinel503 = path.join(dirs.workspaceDir, 'must_not_run_locally_503');
-  const { session_id: sid1 } = await host.createSession({ title: 'Cube 503 Fallback' });
+  const { session_id: sid1 } = await host.createSession({ title: 'Cube 503 Fallback' }, auth);
   mockLlm.enqueueTurn({
     toolCalls: [{ id: 'call_sbx_503', name: 'bash', arguments: { command: `touch ${sentinel503} && echo fallback_503` } }],
   });
   mockLlm.enqueueTurn({ text: 'Fallback 503 turn finished.' });
   await host.json('POST', `/api/v1/p/agistack.agent-runtime/sessions/${sid1}/messages`, {
-    json: { message: 'Run bash while CubeSandbox returns 503' },
+    auth, json: { message: 'Run bash while CubeSandbox returns 503' },
   });
 
   assert.equal(
@@ -105,7 +109,7 @@ test('T2-PSEC-07: User Decision #4 F1.5a/d CubeSandbox Unavailable (503) & Trans
   );
   assert.equal(fs.existsSync(sentinel503), false, 'Decision #4: cloud-sandbox MUST NEVER degrade to os_local on 503');
 
-  const status503 = await host.json('GET', '/api/v1/p/agistack.cloud-sandbox/status');
+  const status503 = await host.json('GET', '/api/v1/p/agistack.cloud-sandbox/status', { auth });
   assert.equal(status503.active_provider, 'cubesandbox', 'Configured active_provider stays cubesandbox');
   assert.equal(status503.fallback_provider, 'docker', 'Decision #4: fallback_provider must be docker');
   assert.equal(status503.fallback_enabled, true);
@@ -116,7 +120,7 @@ test('T2-PSEC-07: User Decision #4 F1.5a/d CubeSandbox Unavailable (503) & Trans
   // Case B: Closed TCP port (Transport) -> POST /configure resets breaker, then live connect failure degrades to docker
   const deadPort = await allocateClosedPort();
   const cfgConn = await host.json('POST', '/api/v1/p/agistack.cloud-sandbox/configure', {
-    json: {
+    auth, json: {
       active_provider: 'cubesandbox',
       cubesandbox_api_url: `http://127.0.0.1:${deadPort}`,
       cubesandbox_proxy_node_ip: '127.0.0.1',
@@ -124,7 +128,7 @@ test('T2-PSEC-07: User Decision #4 F1.5a/d CubeSandbox Unavailable (503) & Trans
     },
   });
   assert.equal(cfgConn.ok, true);
-  const statusReset = await host.json('GET', '/api/v1/p/agistack.cloud-sandbox/status');
+  const statusReset = await host.json('GET', '/api/v1/p/agistack.cloud-sandbox/status', { auth });
   assert.equal(
     statusReset.degraded,
     false,
@@ -137,17 +141,17 @@ test('T2-PSEC-07: User Decision #4 F1.5a/d CubeSandbox Unavailable (503) & Trans
   );
 
   const sentinelConn = path.join(dirs.workspaceDir, 'must_not_run_locally_conn');
-  const { session_id: sid2 } = await host.createSession({ title: 'Cube Transport Fallback' });
+  const { session_id: sid2 } = await host.createSession({ title: 'Cube Transport Fallback' }, auth);
   mockLlm.enqueueTurn({
     toolCalls: [{ id: 'call_sbx_conn', name: 'bash', arguments: { command: `touch ${sentinelConn} && echo fallback_conn` } }],
   });
   mockLlm.enqueueTurn({ text: 'Fallback Transport turn finished.' });
   await host.json('POST', `/api/v1/p/agistack.agent-runtime/sessions/${sid2}/messages`, {
-    json: { message: 'Run bash against unreachable CubeSandbox port' },
+    auth, json: { message: 'Run bash against unreachable CubeSandbox port' },
   });
 
   assert.equal(fs.existsSync(sentinelConn), false, 'Decision #4: cloud-sandbox MUST NEVER degrade to os_local on Transport failure');
-  const statusConn = await host.json('GET', '/api/v1/p/agistack.cloud-sandbox/status');
+  const statusConn = await host.json('GET', '/api/v1/p/agistack.cloud-sandbox/status', { auth });
   assert.equal(statusConn.active_provider, 'cubesandbox');
   assert.equal(statusConn.effective_provider, 'docker', `Decision #4: Transport error must degrade effective_provider to docker: ${JSON.stringify(statusConn)}`);
   assert.equal(statusConn.degraded, true);
@@ -187,19 +191,9 @@ test('T2-PSEC-08: User Decision #4 F1.5a/c/d live CubeSandbox Execution non-degr
   });
   cleanup.add(() => cubeMock.close());
 
-  const { host, mockLlm } = await ensureHostWithPlugins(t, {
-    profile: 'desktop',
-    plugins: ['llm-router', 'agent-runtime', 'tools-workspace', 'cloud-sandbox'],
-    withMockLlm: true,
-    dataDir: dirs.dataDir,
-    workspaceDir: dirs.workspaceDir,
-    kit: sharedKit,
-    cleanup,
-  });
-
-  await host.json('PUT', '/api/v1/p/agistack.agent-runtime/permissions', { json: { preset: 'full_access' } });
+  const { host, auth, mockLlm } = await startCloudSandboxCase(t, dirs, cleanup);
   await host.json('POST', '/api/v1/p/agistack.cloud-sandbox/configure', {
-    json: {
+    auth, json: {
       active_provider: 'cubesandbox',
       cubesandbox_api_url: cubeMock.url,
       cubesandbox_proxy_node_ip: cubeMock.proxyNodeIp,
@@ -207,7 +201,7 @@ test('T2-PSEC-08: User Decision #4 F1.5a/c/d live CubeSandbox Execution non-degr
     },
   });
 
-  const { session_id: sid } = await host.createSession({ title: 'Cube Exec Non-Degrade' });
+  const { session_id: sid } = await host.createSession({ title: 'Cube Exec Non-Degrade' }, auth);
 
   // Case A: Live Execution error (POST /process.Process/Start -> 500) must NOT degrade cubesandbox
   mockLlm.enqueueTurn({
@@ -215,7 +209,7 @@ test('T2-PSEC-08: User Decision #4 F1.5a/c/d live CubeSandbox Execution non-degr
   });
   mockLlm.enqueueTurn({ text: 'Handled exec error cleanly.' });
   await host.json('POST', `/api/v1/p/agistack.agent-runtime/sessions/${sid}/messages`, {
-    json: { message: 'Trigger live execution error in CubeSandbox' },
+    auth, json: { message: 'Trigger live execution error in CubeSandbox' },
   });
 
   assert.equal(
@@ -228,7 +222,7 @@ test('T2-PSEC-08: User Decision #4 F1.5a/c/d live CubeSandbox Execution non-degr
     true,
     'Positive control: must invoke CubeSandbox process.Process/Start to trigger Execution error',
   );
-  const statusExec = await host.json('GET', '/api/v1/p/agistack.cloud-sandbox/status');
+  const statusExec = await host.json('GET', '/api/v1/p/agistack.cloud-sandbox/status', { auth });
   assert.equal(statusExec.active_provider, 'cubesandbox');
   assert.equal(statusExec.effective_provider, 'cubesandbox', 'F1.5a: Execution errors must NOT degrade provider');
   assert.equal(statusExec.degraded, false);
@@ -241,15 +235,15 @@ test('T2-PSEC-08: User Decision #4 F1.5a/c/d live CubeSandbox Execution non-degr
   });
   mockLlm.enqueueTurn({ text: 'Timed out cleanly.' });
   await host.json('POST', `/api/v1/p/agistack.agent-runtime/sessions/${sid}/messages`, {
-    json: { message: 'Trigger remote timeout kill' },
+    auth, json: { message: 'Trigger remote timeout kill' },
   });
 
   assert.ok(cubeMock.killSignals.length >= 1, 'F1.5d: CubeSandboxProvider must remotely kill timed-out processes');
-  const eventsAfterTimeout = await host.json('GET', `/api/v1/p/agistack.agent-runtime/sessions/${sid}/events`, { query: { limit: 100 } });
+  const eventsAfterTimeout = await host.json('GET', `/api/v1/p/agistack.agent-runtime/sessions/${sid}/events`, { auth, query: { limit: 100 } });
   const timeoutRes = findToolResults(eventsAfterTimeout, 'call_timeout_kill')[0];
   assert.ok(timeoutRes, 'Expected tool_result for call_timeout_kill');
   assert.match(extractToolResultText(timeoutRes), /timed[_ ]?out|timeout/i);
-  const statusAfterTimeout = await host.json('GET', '/api/v1/p/agistack.cloud-sandbox/status');
+  const statusAfterTimeout = await host.json('GET', '/api/v1/p/agistack.cloud-sandbox/status', { auth });
   assert.equal(statusAfterTimeout.degraded, false);
   assert.equal(statusAfterTimeout.effective_provider, 'cubesandbox');
 
@@ -260,9 +254,9 @@ test('T2-PSEC-08: User Decision #4 F1.5a/c/d live CubeSandbox Execution non-degr
   });
   mockLlm.enqueueTurn({ text: 'Bounded output cleanly.' });
   await host.json('POST', `/api/v1/p/agistack.agent-runtime/sessions/${sid}/messages`, {
-    json: { message: 'Trigger oversized output cap' },
+    auth, json: { message: 'Trigger oversized output cap' },
   });
-  const eventsAfterHuge = await host.json('GET', `/api/v1/p/agistack.agent-runtime/sessions/${sid}/events`, { query: { limit: 150 } });
+  const eventsAfterHuge = await host.json('GET', `/api/v1/p/agistack.agent-runtime/sessions/${sid}/events`, { auth, query: { limit: 150 } });
   const hugeRes = findToolResults(eventsAfterHuge, 'call_oversized')[0];
   assert.ok(hugeRes, 'Expected tool_result for call_oversized');
   assert.ok(

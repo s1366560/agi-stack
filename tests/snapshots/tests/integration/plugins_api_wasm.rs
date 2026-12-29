@@ -108,6 +108,34 @@ async fn install_json_tools(pm: &PluginManager, app: &axum::Router) {
 }
 
 #[tokio::test]
+async fn snapshot_missing_local_archive_fails_in_queue_with_the_same_error_as_inspection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (pm, app) = open_desktop(tmp.path()).await;
+    let missing = tmp.path().join("not-installed.agipkg");
+    let spec = missing.to_str().unwrap();
+    let error = pm.inspect_spec(spec).await.unwrap_err();
+    assert_eq!(
+        error,
+        "unable to resolve plugin spec: expected a local directory or archive"
+    );
+    let (status, task) = send_json(
+        &app,
+        "POST",
+        "/api/v1/plugins/install",
+        Some(json!({ "spec": spec })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let result = pm
+        .tasks()
+        .wait_for(task["id"].as_str().unwrap(), 30_000)
+        .await
+        .unwrap();
+    assert_eq!(result.status, agistack_plugins::PluginTaskStatus::Failed);
+    assert_eq!(result.error, Some(error));
+}
+
+#[tokio::test]
 async fn zero_privilege_wasm_plugin_full_http_route_ui_asset_and_lifecycle_roundtrip() {
     let tmp = tempfile::tempdir().unwrap();
     let (pm, app) = open_desktop(tmp.path()).await;

@@ -1,4 +1,15 @@
 export const en = {
+  'memory.saveUnconfirmed': 'Save could not be confirmed. Refresh the list before saving again.',
+  'memory.deleteUnconfirmed': 'Deletion could not be confirmed. Refresh the list before deleting again.',
+  'memory.distillUnconfirmed': 'Distillation could not be confirmed. Refresh and check memories and graph facts before trying again.',
+  'memory.savedIndexFailed': 'Memory saved. The vector index could not be updated.',
+  'memory.savedNewerChange': 'Memory saved. A newer change superseded this index update.',
+  'memory.saved': 'Memory saved.',
+  'memory.notFound': 'Memory not found.',
+  'memory.deleted': 'Memory deleted.',
+  'memory.distillSkippedShort': 'Distillation skipped.',
+  'memory.distillSummary': 'Distilled {memories} memories & {edges} graph facts ({ms}ms).',
+  'memory.indexFailures': ' {count} vector index updates failed.',
   'memory.loading': 'Loading memories…',
   'memory.searching': 'Searching memories…',
   'memory.loadingGraph': 'Loading graph…',
@@ -43,6 +54,17 @@ export const en = {
 } as const;
 
 export const zhCN: Record<keyof typeof en, string> = {
+  'memory.saveUnconfirmed': '未能确认是否已保存。请先刷新记忆列表。',
+  'memory.deleteUnconfirmed': '未能确认是否已删除。请先刷新记忆列表。',
+  'memory.distillUnconfirmed': '未能确认提炼结果。请先刷新并核对记忆和图谱。',
+  'memory.savedIndexFailed': '记忆已保存，但向量索引更新失败。',
+  'memory.savedNewerChange': '记忆已保存。新的更改已取代本次索引更新。',
+  'memory.saved': '记忆已保存。',
+  'memory.notFound': '未找到这条记忆。',
+  'memory.deleted': '记忆已删除。',
+  'memory.distillSkippedShort': '已跳过本次提炼。',
+  'memory.distillSummary': '已提炼 {memories} 条记忆和 {edges} 条图谱关系（{ms} 毫秒）。',
+  'memory.indexFailures': '{count} 项向量索引更新失败。',
   'memory.loading': '正在读取记忆…',
   'memory.searching': '正在搜索记忆…',
   'memory.loadingGraph': '正在读取知识图谱…',

@@ -217,6 +217,7 @@ fn build_in_memory_kernel(profile: HostProfile) -> Result<HostKernel, String> {
         runtime_profile: profile.as_str().to_owned(),
         workspace_root: PathBuf::from("."),
         data_dir: PathBuf::from("."),
+        desktop_arbiter: None,
         harness,
         models_registry,
         ptc_runtime,
@@ -486,6 +487,9 @@ mod tests {
         assert!(exported
             .capabilities
             .contains(&CAP_EXECUTION_PROCESS.to_owned()));
+        assert!(exported
+            .capabilities
+            .contains(&"activation:on_tool".to_owned()));
         assert_eq!(exported.host_binary_sha256.len(), 64);
         assert_eq!(exported.host_binary_size, 28);
         assert_eq!(

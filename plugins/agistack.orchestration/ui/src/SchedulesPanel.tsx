@@ -39,7 +39,6 @@ export function SchedulesPanel({
   const { t, locale: i18nLocale } = useI18n();
   const { sessionId, locale: scopeLocale, capabilityGeneration } = usePluginScope(sdk);
   const activeLocale = scopeLocale || i18nLocale;
-  const zh = activeLocale.startsWith('zh');
   const tr = (key: OrchestrationI18nKey, params?: Record<string, string | number>) =>
     translateOrchestration(key, activeLocale, t, params);
   const principal = sdk.auth.getPrincipal();
@@ -59,7 +58,7 @@ export function SchedulesPanel({
   const [jobs, setJobs] = useState<BackgroundJobItem[]>([]);
   const [goal, setGoal] = useState<SessionGoalItem | null>(null);
   const [loadingAux, setLoadingAux] = useState(false);
-  const [auxError, setAuxError] = useState<string | null>(null);
+  const [auxError, setAuxError] = useState<OrchestrationI18nKey | null>(null);
   const load = useCallback(
     async (result: 'created' | 'cancelled' | 'unchanged' | null = null) => {
       const ticket = ++generation.current;
@@ -102,11 +101,11 @@ export function SchedulesPanel({
     } catch {
       if (ticket !== auxRequest.current) return;
       setJobs([]);
-      setAuxError(zh ? '无法读取后台任务列表。' : 'Could not load background jobs.');
+      setAuxError('orchestration.loadJobsFailed');
     } finally {
       if (ticket === auxRequest.current) setLoadingAux(false);
     }
-  }, [routes, sessionId, zh]);
+  }, [routes, sessionId]);
 
   const loadGoal = useCallback(async () => {
     const ticket = ++auxRequest.current;
@@ -124,11 +123,11 @@ export function SchedulesPanel({
     } catch {
       if (ticket !== auxRequest.current) return;
       setGoal(null);
-      setAuxError(zh ? '无法读取当前会话目标。' : 'Could not load the active session goal.');
+      setAuxError('orchestration.loadGoalFailed');
     } finally {
       if (ticket === auxRequest.current) setLoadingAux(false);
     }
-  }, [routes, sessionId, zh]);
+  }, [routes, sessionId]);
 
   useLayoutEffect(() => {
     setLoadingAux(false);
@@ -199,19 +198,17 @@ export function SchedulesPanel({
 
   return (
     <div className="panel-stack">
-      <ScheduleIssues zh={zh} />
+      <ScheduleIssues locale={activeLocale} tr={tr} />
       {feedback && (
         <div className="card-title">
           <span role="status">
             {
               {
-                load: zh ? '无法读取调度列表。' : 'Could not load schedules.',
-                unknown: zh
-                  ? '操作结果待核实，请先检查调度列表。'
-                  : 'The change was not confirmed. Check schedules before trying again.',
-                created: zh ? '已创建调度。' : 'Schedule created.',
-                cancelled: zh ? '已取消调度。' : 'Schedule cancelled.',
-                unchanged: zh ? '该调度已不再生效。' : 'This schedule is no longer active.',
+                load: tr('orchestration.loadSchedulesFailed'),
+                unknown: tr('orchestration.changeUnconfirmed'),
+                created: tr('orchestration.created'),
+                cancelled: tr('orchestration.cancelled'),
+                unchanged: tr('orchestration.inactive'),
               }[feedback]
             }
           </span>
@@ -225,14 +222,14 @@ export function SchedulesPanel({
                 void load();
               }}
             >
-              {zh ? '检查调度列表' : 'Check schedules'}
+              {tr('orchestration.checkSchedules')}
             </button>
           )}
         </div>
       )}
       {auxError && (
         <div role="alert">
-          <span className="pill err">{auxError}</span>
+          <span className="pill err">{tr(auxError)}</span>
         </div>
       )}
 
@@ -283,13 +280,13 @@ export function SchedulesPanel({
                 })}
               </span>
             </div>
-            <ScheduleEditor key={owner} access={access} sdk={sdk} scope={scope} sessionId={sessionId} zh={zh} tr={tr}
+            <ScheduleEditor key={owner} access={access} sdk={sdk} scope={scope} sessionId={sessionId} locale={activeLocale} tr={tr}
               visible={tab === 'schedules'} locked={locked} onCreate={handleCreate}/>
           </section>
       </div>
       {tab === 'schedules' && (
         <>
-          <OccurrenceReview sdk={sdk} />
+          <OccurrenceReview sdk={sdk} locale={activeLocale} tr={tr} />
 
           {schedules.length === 0 ? (
             <div className="empty-state">{tr('orchestration.emptySchedules')}</div>
@@ -316,7 +313,7 @@ export function SchedulesPanel({
                       </span>
                       <span style={{ color: 'var(--text-primary)' }}>
                         {s.next_fire_at_ms !== null
-                          ? new Date(s.next_fire_at_ms).toLocaleString(zh ? 'zh-CN' : 'en', {timeZoneName:'short'})
+                          ? new Date(s.next_fire_at_ms).toLocaleString(activeLocale, {timeZoneName:'short'})
                           : '-'}
                       </span>
                     </div>

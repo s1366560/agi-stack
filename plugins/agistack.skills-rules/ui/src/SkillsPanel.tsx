@@ -95,9 +95,8 @@ function Panel({
 }: PanelProps & {
   workspace: NonNullable<ReturnType<typeof useSkillWorkspace>>;
 }) {
-  const { owner, issue, skillsRevision, report, text, zh } = workspace;
+  const { owner, issue, skillsRevision, report, text, locale } = workspace;
   const routes = owner.sdk.routes;
-  const locale = zh ? 'zh-CN' : 'en';
   const tr = useMemo(() => createSkillsT(locale), [locale]);
   const [skills, setSkills] = useState<SkillSummaryDto[]>([]);
   const [rules, setRules] = useState<ProjectRuleDto[]>([]);
@@ -202,11 +201,9 @@ function Panel({
     ]);
     if (!data || !owner.active) return;
     const { sk, rl } = data;
-    setStatus(
-      zh
-        ? `工作区已重新扫描，找到 ${sk.length} 项技能${workflows == null ? '' : '、' + workflows + ' 个工作流'}、${rl.length} 项项目规则。`
-        : `Workspace rescanned: ${sk.length} skills, ${workflows == null ? '' : workflows + ' workflows, '}${rl.length} project rules.`,
-    );
+    setStatus(workflows == null
+      ? tr('rescanWithoutWorkflows', { skills: sk.length, rules: rl.length })
+      : tr('rescanDone', { skills: sk.length, workflows, rules: rl.length }));
   };
 
   const handleToggleSkill = (name: string, enabled: boolean) => {
@@ -227,11 +224,7 @@ function Panel({
             : s,
         ),
       );
-      setStatus(
-        zh
-          ? `技能“${name}”已${updated.enabled ? '启用' : '停用'}。`
-          : `Skill "${name}" ${updated.enabled ? 'enabled' : 'disabled'}.`,
-      );
+      setStatus(tr(updated.enabled ? 'skills.toggledEnabled' : 'skills.toggledDisabled', { name }));
     });
   };
 
@@ -369,7 +362,7 @@ function Panel({
               }}
             >
               <Plus size={12} />
-              {!creating && form.edited ? (zh ? '继续新建技能' : 'Resume new skill') : tr('newSkill')}
+              {!creating && form.edited ? tr('resumeNew') : tr('newSkill')}
             </button>
           </div>
         </div>
@@ -460,20 +453,20 @@ function Panel({
             />
             <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
               {form.edited && !createBusy && (discarding === form.revision ? (
-                <div role="alertdialog" aria-label={zh ? '放弃新技能草稿' : 'Discard new skill draft'}>
-                  <span>{zh ? '将删除尚未保存的名称和正文。' : 'The unsaved name and body will be lost.'}</span>
+                <div role="alertdialog" aria-label={tr('discardNewDraft')}>
+                  <span>{tr('discardNewWarning')}</span>
                   <button type="button" className="btn sm" autoFocus onClick={() => setDiscarding(undefined)}>
-                    {zh ? '继续编辑' : 'Keep editing'}
+                    {tr('keepEditing')}
                   </button>
                   <button type="button" className="btn sm" onClick={() => {
                     form.clear(form.revision);
                     setDiscarding(undefined);
                     setCreating(false);
-                  }}>{zh ? '确认放弃' : 'Confirm discard'}</button>
+                  }}>{tr('confirmDiscard')}</button>
                 </div>
               ) : (
                 <button type="button" className="btn sm" onClick={() => setDiscarding(form.revision)}>
-                  {zh ? '放弃草稿' : 'Discard draft'}
+                  {tr('discardDraft')}
                 </button>
               ))}
               <button type="button" className="btn sm" onClick={() => setCreating(false)}>

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use agistack_core::ports::{EmbeddingPort, GraphStore, MemoryRepository, VectorIndexPort};
 use agistack_core::SandboxMode;
+use agistack_desktop_control::DesktopHardwareArbiter;
 use agistack_harness::{HarnessRuntime, StatePersistencePort};
 use agistack_llm::{ImageBlobResolver, ModelsDevRegistry};
 use agistack_orchestration_contracts::SchedulePersistencePort;
@@ -59,6 +60,7 @@ pub struct Resources {
     pub runtime_profile: String,
     pub workspace_root: PathBuf,
     pub data_dir: PathBuf,
+    pub desktop_arbiter: Option<Arc<DesktopHardwareArbiter>>,
     pub harness: Arc<HarnessRuntime>,
     pub models_registry: Arc<ModelsDevRegistry>,
     pub ptc_runtime: Arc<WasmtimePtcRuntime>,
@@ -126,7 +128,7 @@ impl Resources {
         {
             let image = self.default_docker_image.clone();
             let policy = self.docker_hardening.clone();
-            kernel.register_guest_adapter(agistack_cloud_sandbox::manifest(), move || {
+            register_cloud_sandbox_adapter(kernel, move || {
                 Arc::new(agistack_cloud_sandbox::CloudSandboxFactory::new(
                     image, policy,
                 ))
@@ -137,6 +139,7 @@ impl Resources {
             use agistack_cua_plugin::{CuaFactory, CuaImageStore};
             let path = self.data_dir.join("cua_permissions.json");
             let ptc = self.ptc_runtime.clone();
+            let arbiter = self.desktop_arbiter.clone();
             let attachments = (self.runtime_profile == "desktop")
                 .then(|| self.harness.attachments().cloned())
                 .flatten();
@@ -151,7 +154,9 @@ impl Resources {
                     agistack_cua_plugin::legacy_service_manifest,
                 ),
                 move || {
-                    let mut cua = CuaFactory::new(path, ptc).with_device(load_device());
+                    let mut cua = CuaFactory::new(path, ptc)
+                        .with_device(load_device())
+                        .with_hardware_arbiter(arbiter);
                     if let Some(attachments) = attachments {
                         // Only expose the write operation. The host assigns the attachment ID.
                         let save: CuaImageStore = Arc::new(move |session, mime, bytes| {
@@ -169,6 +174,29 @@ impl Resources {
                     Arc::new(cua)
                 },
             )?;
+        }
+        #[cfg(feature = "opensky")]
+        {
+            use agistack_opensky_plugin::{OpenskyFactory, OpenskyImageStore};
+            let attachments = (self.runtime_profile == "desktop")
+                .then(|| self.harness.attachments().cloned())
+                .flatten();
+            kernel.register_guest_adapter(agistack_opensky_plugin::manifest(), move || {
+                let mut opensky = OpenskyFactory::new();
+                if let Some(attachments) = attachments {
+                    let save: OpenskyImageStore = Arc::new(move |session, mime, bytes| {
+                        let filename = match mime {
+                            "image/jpeg" => "opensky-screenshot.jpg",
+                            _ => "opensky-screenshot.png",
+                        };
+                        attachments
+                            .save_bytes(session, filename, mime, bytes)
+                            .map(|meta| meta.id)
+                    });
+                    opensky = opensky.with_image_store(Some(save));
+                }
+                Arc::new(opensky)
+            })?;
         }
         #[cfg(feature = "bot")]
         kernel.register_guest_adapter_with_contracts(
@@ -334,7 +362,7 @@ impl Resources {
             },
         )?;
         #[cfg(feature = "llm-router")]
-        kernel.register_guest_adapter(agistack_llm_router::manifest(), move || {
+        register_llm_router_adapter(kernel, move || {
             Arc::new(agistack_llm_router::LlmRouterFactory::new(
                 self.models_registry,
                 self.image_resolver,
@@ -482,5 +510,216 @@ mod bot_contract_tests {
             .required
             .push("sandbox:exec".into());
         assert!(kernel.retains_policy(&tampered_038).is_err());
+    }
+}
+
+/// Build the independent `cloud-sandbox` service contract revisions supported by
+/// this Host binary from declaration metadata alone (without forcing the lazy
+/// runtime adapter loader):
+/// - `0.2.6`: Stage 2B CubeSandbox-native `durable_volume` persistence mode,
+///   `RuntimeTransitionGuard`, and extended status/capabilities fields.
+/// - `0.2.5`: Legacy pre-contract compatibility revision so already-published
+///   `agistack.cloud-sandbox@0.2.5` packages remain loadable for rollback continuity.
+#[cfg(feature = "cloud-sandbox")]
+fn cloud_sandbox_service_contracts() -> Vec<agistack_runtime::ServiceContractSpec> {
+    let current = agistack_cloud_sandbox::manifest();
+    let mut legacy_025 = current.clone();
+    legacy_025.version = "0.2.5".into();
+    if let Some(defaults) = legacy_025.settings.defaults.as_object_mut() {
+        defaults.remove("persistence_mode");
+    }
+    vec![
+        agistack_runtime::ServiceContractSpec::from_manifest("cloud-sandbox", "0.2.6", current),
+        agistack_runtime::ServiceContractSpec::from_manifest("cloud-sandbox", "0.2.5", legacy_025)
+            .with_legacy_versions(["0.2.5"]),
+    ]
+}
+
+#[cfg(feature = "cloud-sandbox")]
+fn register_cloud_sandbox_adapter(
+    kernel: &HostKernel,
+    load: impl FnOnce() -> Arc<dyn agistack_runtime::PluginFactory> + Send + Sync + 'static,
+) -> RuntimeResult<()> {
+    kernel.register_guest_adapter_with_contracts(
+        agistack_cloud_sandbox::manifest(),
+        cloud_sandbox_service_contracts(),
+        load,
+    )
+}
+
+#[cfg(all(test, feature = "cloud-sandbox"))]
+mod cloud_sandbox_contract_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn host_kernel_advertises_cloud_sandbox_026_and_legacy_025_lazily() {
+        let kernel = HostKernel::new("desktop");
+        let loads = Arc::new(AtomicUsize::new(0));
+        let loads_cb = loads.clone();
+        register_cloud_sandbox_adapter(&kernel, move || {
+            loads_cb.fetch_add(1, Ordering::SeqCst);
+            Arc::new(agistack_cloud_sandbox::CloudSandboxFactory::new(
+                "agistack/execd:latest",
+                DockerHardeningPolicy::default(),
+            ))
+        })
+        .unwrap();
+
+        let summaries = kernel.service_contract_summaries();
+        let versions: Vec<&str> = summaries["cloud-sandbox"]
+            .iter()
+            .map(|s| s.contract_version.as_str())
+            .collect();
+        assert_eq!(versions, vec!["0.2.6", "0.2.5"]);
+        assert_eq!(summaries["cloud-sandbox"][1].legacy_versions, vec!["0.2.5"]);
+
+        // New Stage 2B plugin declaring cloud-sandbox = "^0.2.6" passes lazily.
+        let current = agistack_cloud_sandbox::manifest();
+        let mut req_026 = agistack_runtime::CompatibilityContracts::default();
+        req_026
+            .service_contracts
+            .insert("cloud-sandbox".into(), "^0.2.6".into());
+        kernel
+            .preflight_guest_service_with_contracts(&current, &req_026)
+            .unwrap();
+
+        // Published legacy 0.2.5 plugin without explicit service_contracts still passes lazily.
+        let mut legacy_025 = current.clone();
+        legacy_025.version = "0.2.5".into();
+        if let Some(defaults) = legacy_025.settings.defaults.as_object_mut() {
+            defaults.remove("persistence_mode");
+        }
+        kernel.preflight_guest_service(&legacy_025).unwrap();
+
+        // Higher contract requirement fails closed; tampered permissions fail closed.
+        let mut req_027 = agistack_runtime::CompatibilityContracts::default();
+        req_027
+            .service_contracts
+            .insert("cloud-sandbox".into(), "^0.2.7".into());
+        assert!(kernel
+            .preflight_guest_service_with_contracts(&current, &req_027)
+            .is_err());
+
+        let mut tampered = current.clone();
+        tampered.permissions.required.push("sandbox:exec".into());
+        assert!(kernel
+            .preflight_guest_service_with_contracts(&tampered, &req_026)
+            .is_err());
+        assert_eq!(loads.load(Ordering::SeqCst), 0);
+
+        // Verify a 0.2.5-only Host (e.g. Desktop v0.3.0) rejects the ^0.2.6 plugin fail-closed.
+        let legacy_host = HostKernel::new("desktop");
+        legacy_host
+            .register_guest_adapter(legacy_025, || {
+                Arc::new(agistack_cloud_sandbox::CloudSandboxFactory::new(
+                    "agistack/execd:latest",
+                    DockerHardeningPolicy::default(),
+                ))
+            })
+            .unwrap();
+        assert!(legacy_host
+            .preflight_guest_service_with_contracts(&current, &req_026)
+            .is_err());
+    }
+}
+
+/// Build the independent `llm-router` service contract revisions supported by
+/// this Host binary from declaration metadata alone:
+/// - `0.3.8`: Optional Realtime multimodal model slot routes (`GET`/`POST /realtime`)
+///   and `llm.realtime.rebound` event publication.
+/// - `0.3.7`: Legacy pre-realtime compatibility revision so already-published
+///   `agistack.llm-router@0.3.7` packages remain loadable for rollback continuity.
+#[cfg(feature = "llm-router")]
+fn llm_router_service_contracts() -> Vec<agistack_runtime::ServiceContractSpec> {
+    let current = agistack_llm_router::manifest();
+    let mut legacy_037 = current.clone();
+    legacy_037.version = "0.3.7".into();
+    legacy_037.permissions.required.retain(|cap| {
+        cap != "event:publish:llm.realtime.rebound" && cap != "route:register:/realtime"
+    });
+    legacy_037
+        .events
+        .publishes
+        .retain(|ev| ev.topic != "llm.realtime.rebound");
+    legacy_037.routes.retain(|r| r.path != "/realtime");
+    vec![
+        agistack_runtime::ServiceContractSpec::from_manifest("llm-router", "0.3.8", current),
+        agistack_runtime::ServiceContractSpec::from_manifest("llm-router", "0.3.7", legacy_037)
+            .with_legacy_versions(["0.3.7"]),
+    ]
+}
+
+#[cfg(feature = "llm-router")]
+fn register_llm_router_adapter(
+    kernel: &HostKernel,
+    load: impl FnOnce() -> Arc<dyn agistack_runtime::PluginFactory> + Send + Sync + 'static,
+) -> RuntimeResult<()> {
+    kernel.register_guest_adapter_with_contracts(
+        agistack_llm_router::manifest(),
+        llm_router_service_contracts(),
+        load,
+    )
+}
+
+#[cfg(all(test, feature = "llm-router"))]
+mod llm_router_contract_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn host_kernel_advertises_llm_router_038_and_legacy_037_lazily() {
+        let kernel = HostKernel::new("desktop");
+        let loads = Arc::new(AtomicUsize::new(0));
+        let loads_cb = loads.clone();
+        register_llm_router_adapter(&kernel, move || {
+            loads_cb.fetch_add(1, Ordering::SeqCst);
+            Arc::new(agistack_llm_router::LlmRouterFactory::new(
+                Arc::new(ModelsDevRegistry::new(None, None)),
+                None,
+                "local".into(),
+                "echo".into(),
+                String::new(),
+            ))
+        })
+        .unwrap();
+
+        let summaries = kernel.service_contract_summaries();
+        let versions: Vec<&str> = summaries["llm-router"]
+            .iter()
+            .map(|s| s.contract_version.as_str())
+            .collect();
+        assert_eq!(versions, vec!["0.3.8", "0.3.7"]);
+        assert_eq!(summaries["llm-router"][1].legacy_versions, vec!["0.3.7"]);
+
+        let current = agistack_llm_router::manifest();
+        let mut req_038 = agistack_runtime::CompatibilityContracts::default();
+        req_038
+            .service_contracts
+            .insert("llm-router".into(), "^0.3.8".into());
+        kernel
+            .preflight_guest_service_with_contracts(&current, &req_038)
+            .unwrap();
+
+        let mut legacy_037 = current.clone();
+        legacy_037.version = "0.3.7".into();
+        legacy_037.permissions.required.retain(|cap| {
+            cap != "event:publish:llm.realtime.rebound" && cap != "route:register:/realtime"
+        });
+        legacy_037
+            .events
+            .publishes
+            .retain(|ev| ev.topic != "llm.realtime.rebound");
+        legacy_037.routes.retain(|r| r.path != "/realtime");
+        kernel.preflight_guest_service(&legacy_037).unwrap();
+
+        let mut req_039 = agistack_runtime::CompatibilityContracts::default();
+        req_039
+            .service_contracts
+            .insert("llm-router".into(), "^0.3.9".into());
+        assert!(kernel
+            .preflight_guest_service_with_contracts(&current, &req_039)
+            .is_err());
+        assert_eq!(loads.load(Ordering::SeqCst), 0);
     }
 }

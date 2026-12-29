@@ -35,6 +35,12 @@ export const hostAdminEn = {
   'settings.plugin.agistack.tools-workspace': 'Workspace & Sandbox Tools',
   'settings.plugin.agistack.workflows': 'Declarative Workflows',
 
+  'settings.desktop.backend.label': 'Bot terminal sandbox',
+  'settings.desktop.backend.help': 'Applies to Bot terminals that use the client sandbox. Local chats run on this computer.',
+  'settings.desktop.docker_image.label': 'Bot terminal Docker image',
+  'settings.desktop.docker_image.help': 'Choose an image containing agistack-execd for Bot terminals that run in Docker.',
+  'settings.desktop.cloudSandbox': 'These settings and status indicators apply only to cloud sandboxes. Local chats run on this computer.',
+
   // General settings typography stepper labels
   'settings.typography.decreaseText': 'Decrease text size',
   'settings.typography.increaseText': 'Increase text size',
@@ -153,6 +159,12 @@ export const hostAdminZh = {
   'settings.plugin.agistack.subagent-team': '子智能体与团队看板',
   'settings.plugin.agistack.tools-workspace': '工作区与沙箱工具',
   'settings.plugin.agistack.workflows': '声明式工作流',
+
+  'settings.desktop.backend.label': 'Bot 终端沙箱',
+  'settings.desktop.backend.help': '仅影响采用客户端沙箱的 Bot 终端。本地会话始终在本机运行。',
+  'settings.desktop.docker_image.label': 'Bot 终端 Docker 镜像',
+  'settings.desktop.docker_image.help': '为在 Docker 中运行的 Bot 终端选择包含 agistack-execd 的镜像。',
+  'settings.desktop.cloudSandbox': '此页的设置和状态仅适用于云沙箱。本地会话始终在本机运行。',
 
   // General settings typography stepper labels
   'settings.typography.decreaseText': '减小正文字号',

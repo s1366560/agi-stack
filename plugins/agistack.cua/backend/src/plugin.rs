@@ -154,6 +154,7 @@ pub struct CuaPlugin {
     ptc_runtime: Arc<WasmtimePtcRuntime>,
     override_provider: Option<Arc<dyn CuaProvider>>,
     image_store: Option<CuaImageStore>,
+    hardware_arbiter: Option<Arc<agistack_adapters_cua::DesktopHardwareArbiter>>,
 }
 
 impl CuaPlugin {
@@ -164,7 +165,21 @@ impl CuaPlugin {
             ptc_runtime,
             override_provider: None,
             image_store: None,
+            hardware_arbiter: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_hardware_arbiter(
+        mut self,
+        arbiter: Option<Arc<agistack_adapters_cua::DesktopHardwareArbiter>>,
+    ) -> Self {
+        self.hardware_arbiter = arbiter;
+        self
+    }
+
+    pub async fn active_cua_client(&self) -> Option<Arc<CuaClient>> {
+        self.desktop.active_client().await
     }
 
     pub fn with_provider_for_tests(
@@ -177,6 +192,7 @@ impl CuaPlugin {
             ptc_runtime,
             override_provider: Some(provider),
             image_store: None,
+            hardware_arbiter: None,
         }
     }
 
@@ -538,6 +554,7 @@ pub struct CuaFactory {
     permissions_path: PathBuf,
     ptc_runtime: Arc<WasmtimePtcRuntime>,
     image_store: Option<CuaImageStore>,
+    hardware_arbiter: Option<Arc<agistack_adapters_cua::DesktopHardwareArbiter>>,
 }
 
 impl CuaFactory {
@@ -547,6 +564,7 @@ impl CuaFactory {
             permissions_path,
             ptc_runtime,
             image_store: None,
+            hardware_arbiter: None,
         }
     }
 
@@ -560,6 +578,19 @@ impl CuaFactory {
     pub fn with_image_store(mut self, store: Option<CuaImageStore>) -> Self {
         self.image_store = store;
         self
+    }
+
+    #[must_use]
+    pub fn with_hardware_arbiter(
+        mut self,
+        arbiter: Option<Arc<agistack_adapters_cua::DesktopHardwareArbiter>>,
+    ) -> Self {
+        self.hardware_arbiter = arbiter;
+        self
+    }
+
+    pub async fn active_cua_client(&self) -> Option<Arc<CuaClient>> {
+        self.desktop.active_client().await
     }
 }
 
@@ -619,6 +650,7 @@ impl PluginFactory for CuaFactory {
             CuaPlugin::new(self.permissions_path.clone(), Arc::clone(&self.ptc_runtime));
         plugin.desktop = self.desktop.clone();
         plugin.image_store = self.image_store.clone();
+        plugin.hardware_arbiter = self.hardware_arbiter.clone();
         Arc::new(plugin)
     }
 }

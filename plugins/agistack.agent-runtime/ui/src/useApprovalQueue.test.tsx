@@ -32,7 +32,7 @@ async function setup(state='completed',withAttachment=false,planned=false,checkM
     const plan=planned ? {session,version,state:approved===undefined?'pending_approval':approved?'approved':'rejected',
        approved,dispatch:approved===undefined?undefined:'dispatched',operation:'plan-id'} : undefined;
     queue=useApprovalQueue({sdk,session,created:10,turn,turnState,connected,preset:null,plan,approvals:planned?[]:approvals,pending:[],
-      resolving:false,draft,canQueue:true,take,restore,attachments:[],zh:false,checkModel});
+      resolving:false,draft,canQueue:true,take,restore,attachments:[],locale:'en',checkModel});
     return queue.notice;
   }
   const view=render(<View/>);

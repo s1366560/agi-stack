@@ -11,6 +11,7 @@ use crate::runtime::subagent_coordinator::{CoordinatorState, SubagentCoordinator
 use crate::runtime::subagent_storage::{await_settled_watch, settled_event_from_record};
 use crate::runtime::HarnessRuntime;
 use crate::session_ops::normalize_tenant_id;
+use crate::subagent_tools::{SubagentSpawnOutcome, SubagentSpawnRequest};
 
 impl SubagentCoordinator {
     pub fn list_for_session(&self, session_id: &str) -> Vec<SubagentRecordSummary> {
@@ -136,7 +137,15 @@ impl SubagentCoordinator {
 
         match rx_or_settled {
             Ok(settled) => Ok(settled),
-            Err(rx) => await_settled_watch(rx, cancel).await,
+            Err(rx) => {
+                crate::runtime::turn_quota::await_with_parent_yield(
+                    caller_session_id,
+                    expected_tenant,
+                    cancel,
+                    await_settled_watch(rx, cancel),
+                )
+                .await
+            }
         }
     }
 
@@ -488,5 +497,111 @@ impl HarnessRuntime {
         self.subagents
             .cancel_subagent_for_tenant(self, caller_session_id, target, expected_tenant, None)
             .await
+    }
+
+    pub async fn spawn_subagent_turn(
+        self: &std::sync::Arc<Self>,
+        parent_session_id: &str,
+        prompt: &str,
+        preset_id: Option<&str>,
+        next_depth: u32,
+    ) -> CoreResult<SubagentSpawnOutcome> {
+        let req = SubagentSpawnRequest::simple(
+            parent_session_id,
+            prompt,
+            preset_id.map(str::to_string),
+            next_depth,
+        );
+        self.spawn_subagent_managed(req, None).await
+    }
+
+    pub async fn spawn_subagent_turn_for_tenant(
+        self: &std::sync::Arc<Self>,
+        parent_session_id: &str,
+        expected_tenant: &str,
+        prompt: &str,
+        preset_id: Option<&str>,
+        next_depth: u32,
+    ) -> CoreResult<SubagentSpawnOutcome> {
+        let req = SubagentSpawnRequest::simple(
+            parent_session_id,
+            prompt,
+            preset_id.map(str::to_string),
+            next_depth,
+        );
+        self.spawn_subagent_managed(req, Some(expected_tenant))
+            .await
+    }
+
+    pub async fn spawn_subagent_managed(
+        self: &std::sync::Arc<Self>,
+        req: SubagentSpawnRequest,
+        expected_tenant: Option<&str>,
+    ) -> CoreResult<SubagentSpawnOutcome> {
+        self.subagents
+            .spawn_managed(self, req, expected_tenant)
+            .await
+    }
+
+    pub fn list_subagents(&self, session_id: &str) -> Vec<SubagentRecordSummary> {
+        self.subagents.list_for_session(session_id)
+    }
+
+    pub fn list_subagents_for_tenant(
+        &self,
+        session_id: &str,
+        expected_tenant: Option<&str>,
+    ) -> Vec<SubagentRecordSummary> {
+        self.subagents
+            .list_for_session_for_tenant(session_id, expected_tenant)
+    }
+
+    pub fn subagent_depth(&self, session_id: &str) -> u32 {
+        self.subagents.depth_for_session(session_id)
+    }
+
+    pub fn subagent_depth_for_tenant(
+        &self,
+        session_id: &str,
+        expected_tenant: Option<&str>,
+    ) -> u32 {
+        self.subagents
+            .depth_for_session_for_tenant(session_id, expected_tenant)
+    }
+}
+
+impl SubagentCoordinator {
+    /// Prune finished `JoinHandle` entries and any settled trees whose root is not in `active_roots`.
+    pub(crate) fn prune_idle_trees(
+        &self,
+        active_roots: &std::collections::BTreeSet<String>,
+    ) -> usize {
+        let Ok(mut guard) = self.state.lock() else {
+            return 0;
+        };
+        guard.join_handles.retain(|_, handle| !handle.is_finished());
+        let removable: Vec<String> = guard
+            .trees
+            .iter()
+            .filter(|(root_id, managed)| {
+                !active_roots.contains(root_id.as_str())
+                    && managed
+                        .tree
+                        .summaries()
+                        .iter()
+                        .all(|rec| rec.status != SubagentStatus::Active)
+            })
+            .map(|(root_id, _)| root_id.clone())
+            .collect();
+        let mut pruned = 0usize;
+        for root_id in removable {
+            if let Some(managed) = guard.trees.remove(&root_id) {
+                for rec in managed.tree.summaries() {
+                    guard.remove_child_entries_for_root(&root_id, &rec.child_session_id);
+                }
+                pruned += 1;
+            }
+        }
+        pruned
     }
 }

@@ -10,7 +10,7 @@ import { GateSummary, useWorkflowDraft } from './WorkflowDraft';
 import { AgentStep, boundStep } from './AgentStep';
 import { useWorkflowReport, useWorkflowSdk } from './WorkflowProvider';
 import { translateWorkflows } from './locale';
-import type { WorkflowsI18nKey } from './locale';
+import type { WorkflowsI18nKey, WorkflowsTranslator } from './locale';
 
 import { useWorkflowRuns, withActiveRuns, cancellable as CANCELLABLE_RUN_STATUSES } from './useWorkflowRuns';
 
@@ -18,54 +18,52 @@ export function WorkflowPanel() {
   const sdk = useWorkflowSdk();
   const report = useWorkflowReport();
   if (!sdk) return null;
-  if (report?.snapshot?.revoked) {
-    const zh = sdk.scope.getSnapshot().locale.startsWith('zh');
-    return (
-      <div className="card-title">
-        <span role="status">
-          {zh
-            ? '当前会话的工作流记录不可用。'
-            : 'Workflow records are unavailable for this session.'}
-        </span>
-        <button type="button" className="btn sm" onClick={report.refresh}>
-          {zh ? '重新检查' : 'Check again'}
-        </button>
-      </div>
-    );
-  }
+  if (report?.snapshot?.revoked) return <RecordsUnavailable sdk={sdk} refresh={report.refresh} />;
   return <WorkflowEditor sdk={sdk} />;
 }
 
-function statusLabel(status: string, zh: boolean) {
-  const states: Record<string, string> = {
-    completed: '已完成',
-    failed: '失败',
-    interrupted: '已中断',
-    resumable: '可恢复',
-    cancelled: '已取消',
-    rejected: '已拒绝',
-    approved: '已批准',
-    awaiting_approval: '等待批准',
-    running: '运行中',
+function RecordsUnavailable({ sdk, refresh }: { sdk: PluginUiSdk; refresh: () => void }) {
+  const { t } = useI18n();
+  const { locale } = usePluginScope(sdk);
+  const tr: WorkflowsTranslator = (key, params) => translateWorkflows(key, locale, t, params);
+  return (
+    <div className="card-title">
+      <span role="status">{tr('workflows.recordsUnavailable')}</span>
+      <button type="button" className="btn sm" onClick={refresh}>
+        {tr('workflows.checkAgain')}
+      </button>
+    </div>
+  );
+}
+
+function statusLabel(status: string, tr: WorkflowsTranslator) {
+  const states: Record<string, WorkflowsI18nKey> = {
+    completed: 'workflows.status.completed',
+    failed: 'workflows.status.failed',
+    interrupted: 'workflows.status.interrupted',
+    resumable: 'workflows.status.resumable',
+    cancelled: 'workflows.status.cancelled',
+    rejected: 'workflows.status.rejected',
+    approved: 'workflows.status.approved',
+    awaiting_approval: 'workflows.status.awaiting_approval',
+    running: 'workflows.status.running',
   };
-  return Object.hasOwn(states, status) ? (zh ? states[status] : status) : zh ? '状态未知' : 'Unknown';
+  return tr(Object.hasOwn(states, status) ? states[status] : 'workflows.status.unknown');
 }
 
 function GateOutput({
   step,
   busy,
   decide,
-  zh,
   tr,
 }: {
   step: WorkflowRunDto['steps'][number];
   busy: boolean;
   decide?: (call: string, approve: boolean) => void;
-  zh: boolean;
-  tr: (key: WorkflowsI18nKey) => string;
+  tr: WorkflowsTranslator;
 }) {
   if (!['completed', 'approved', 'awaiting_approval', 'rejected'].includes(step.status)) {
-    return <>{zh ? '请检查此步骤的执行记录。' : 'Check the execution record for this step.'}</>;
+    return <>{tr('workflows.checkStepRecord')}</>;
   }
   if (step.kind !== 'approval_gate') return <>{step.output}</>;
   try {
@@ -126,7 +124,6 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
   } = usePluginScope(sdk);
   const { t, locale: i18nLocale } = useI18n();
   const activeLocale = scopeLocale || i18nLocale;
-  const zh = activeLocale.startsWith('zh');
   const tr = useCallback(
     (key: WorkflowsI18nKey, params?: Record<string, string | number>) =>
       translateWorkflows(key, activeLocale, t, params),
@@ -146,9 +143,9 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
   const [input, setInput] = useState('');
   const [runId, setRunId] = useState('');
   const [restoring, setRestoring] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<WorkflowsI18nKey | null>(null);
 
-  const runs = useWorkflowRuns(sdk, activeSessionId, generation, zh, setError, tr('workflows.cancelFailed'));
+  const runs = useWorkflowRuns(sdk, activeSessionId, generation, setError);
   const {recent:recentRuns,selected:lastRun,setSelected:setLastRun,loading:loadingRuns,load:loadRunsHistory} = runs;
   const busy = registering;
   const deciding = lastRun ? runs.pending.has('run:'+lastRun.run_id) || runs.pending.has('stop:'+lastRun.run_id) : false;
@@ -167,8 +164,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
       setWorkflows(wfs);
     } catch {
       if (ticket === generation.current) {
-        const chinese = sdk.scope.getSnapshot().locale.startsWith('zh');
-        setError(chinese ? '无法读取工作流列表。' : 'Could not load workflows.');
+        setError('workflows.loadFailed');
       }
     }
   }, [workflowRoutes, activeSessionId, sdk]);
@@ -208,9 +204,8 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
           kind: 'approval_gate',
           id: 'gate-1',
           prompt: before
-            ? (zh ? `批准执行“${wfName.trim()}”？` : `Approve running "${wfName.trim()}"?`)
-            : (zh ? '验收已执行的结果？拒绝不会撤销之前的操作。' :
-              'Accept the result? Rejection cannot undo earlier steps.'),
+            ? tr('workflows.approveRunning', { name: wfName.trim() })
+            : tr('workflows.acceptResult'),
         };
         if (before) steps.unshift(gate);
         else steps.push(gate);
@@ -233,11 +228,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
     } catch {
       if (ticket === generation.current) {
         setRegistering(false);
-        setError(
-          zh
-            ? '注册结果待核实，请先检查工作流列表。'
-            : 'Registration was not confirmed. Check the workflow list before trying again.',
-        );
+        setError('workflows.registrationUnconfirmed');
       }
     }
   };
@@ -272,7 +263,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
     } catch {
       if (ticket === generation.current) {
         void report?.refresh();
-        setError(tr('workflows.loadRunFailed'));
+        setError('workflows.loadRunFailed');
       }
     } finally {
       if (ticket === generation.current) setRestoring(false);
@@ -297,7 +288,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
     try {
       payload = request ?? { session_id: sid, input: readInput(input, tr('workflows.inputInvalid')) };
     } catch {
-      setError(tr('workflows.inputInvalid'));
+      setError('workflows.inputInvalid');
       return;
     }
     const continued = request?.decision?.run_id ?? request?.resume_run_id;
@@ -331,15 +322,11 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
           if (order === runs.order.current) setLastRun(prev=>prev?.status==='cancelled' ? prev : null);
           setError(
             request.resume_run_id
-              ? tr('workflows.resumeUnconfirmed')
-              : tr('workflows.decisionUnconfirmed'),
+              ? 'workflows.resumeUnconfirmed'
+              : 'workflows.decisionUnconfirmed',
           );
         } else {
-          setError(
-            zh
-              ? '运行结果待核实，重新执行前请检查运行记录。'
-              : 'The run was not confirmed. Check its execution record before starting another run.',
-          );
+          setError('workflows.runUnconfirmed');
         }
       }
     } finally {
@@ -363,34 +350,30 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
     <section className="card">
       {error ? (
         <div className="card-title">
-          <span role="status">{error}</span>
+          <span role="status">{tr(error)}</span>
           <button type="button" className="btn sm" disabled={busy} onClick={() => void load()}>
-            {zh ? '检查工作流列表' : 'Check workflows'}
+            {tr('workflows.checkWorkflows')}
           </button>
         </div>
       ) : (
-        registered && <span role="status">{zh ? '工作流已注册。' : 'Workflow registered.'}</span>
+        registered && <span role="status">{tr('workflows.registered')}</span>
       )}
       {report?.snapshot && (report.snapshot.unavailable || remaining.length > 0) && (
         <div className="workflow-issues">
           <div className="card-title">
             <span role="status">
               {report.snapshot.unavailable
-                ? zh
-                  ? '暂时无法检查运行记录。'
-                  : 'Could not check workflow runs.'
-                : zh
-                  ? '近期失败或中断的运行'
-                  : 'Recent failed or interrupted runs'}
+                ? tr('workflows.checkRunsFailed')
+                : tr('workflows.recentFailures')}
             </span>
             <button className="btn sm" type="button" disabled={busy} onClick={report.refresh}>
-              {zh ? '重新检查' : 'Check again'}
+              {tr('workflows.checkAgain')}
             </button>
           </div>
           {remaining.map((row) => (
             <div className="worktree-row" key={row.run_id}>
               <span className="mono">
-                {row.run_id} · {statusLabel(row.status, zh)}
+                {row.run_id} · {statusLabel(row.status, tr)}
               </span>
               <button
                 type="button"
@@ -398,7 +381,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                 disabled={busy}
                 onClick={() => void restore(row.run_id)}
               >
-                {zh ? '查看详情' : 'View details'}
+                {tr('workflows.viewDetails')}
               </button>
             </div>
           ))}
@@ -449,7 +432,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
           required
         />
         <small className="card-subtitle">
-          {zh ? '引用嵌套输入字段，例如' : 'Reference nested input values with'}{' '}
+          {tr('workflows.inputReference')}{' '}
           <code>{'{{input.project.name}}'}</code>.
         </small>
         <label
@@ -467,13 +450,13 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
           <span>{tr('workflows.addGate')}</span>
         </label>
         {wfGate !== 'none' && <label>
-          {zh ? '审批顺序' : 'Approval order'}
+          {tr('workflows.approvalOrder')}
           <select className="select-input" value={wfGate} onChange={e=>
             registration.change({gate:e.target.value === 'after' ? 'after' : 'before'})}>
-            <option value="before">{zh ? '先批准，再执行' : 'Approve before running'}</option>
-            <option value="after">{zh ? '先执行，再验收结果' : 'Review results after running'}</option>
+            <option value="before">{tr('workflows.approveBefore')}</option>
+            <option value="after">{tr('workflows.reviewAfter')}</option>
           </select>
-          {wfGate==='after' && <small>{zh ? '拒绝不会撤销已执行操作' : 'Rejection cannot undo earlier steps.'}</small>}
+          {wfGate==='after' && <small>{tr('workflows.rejectHint')}</small>}
         </label>}
         <button type="submit" className="btn primary" disabled={busy || !registration.ready}>
           <Plus size={14} />
@@ -534,7 +517,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                 <span className="pill">{tr('workflows.stepsCount', { count: wf.step_count })}</span>
               </div>
               <div className="card-subtitle">{wf.description}</div>
-              <GateSummary workflow={wf} zh={zh}/>
+              <GateSummary workflow={wf} tr={tr}/>
               <div
                 style={{
                   display: 'flex',
@@ -597,19 +580,16 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                 </button>
               )}
               <span className={lastRun.status === 'completed' ? 'pill ok' : 'pill warn'}>
-                {statusLabel(lastRun.status, zh)}
+                {statusLabel(lastRun.status, tr)}
               </span>
             </div>
           </div>
           {lastRun.status === 'cancelled' && <p role="status">
-            {zh ? '后续步骤已停止。已发出的操作可能仍在执行，请核对原会话。'
-              : 'Further steps stopped. Check the original session for operations already dispatched.'}
+            {tr('workflows.cancelledHint')}
           </p>}
           {lastRun.status === 'resumable' && !bound && (
             <p role="status">
-              {zh
-                ? '旧步骤没有可核对的操作编号，请先检查原会话的执行结果。'
-                : 'This step has no verified operation ID. Check the original session before proceeding.'}
+              {tr('workflows.missingOperation')}
             </p>
           )}
           {bound && ['running', 'resumable'].includes(lastRun.status) && (
@@ -624,7 +604,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                 })
               }
             >
-              {retry ? (zh ? '继续' : 'Resume') : zh ? '核对原步骤' : 'Check original step'}
+              {retry ? tr('workflows.resumeStep') : tr('workflows.checkOriginalStep')}
             </button>
           )}
           {lastRun.status === 'interrupted' && (
@@ -640,7 +620,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                       : 'var(--warning-text)',
                 }}
               >
-                [{statusLabel(st.status, zh)}]
+                [{statusLabel(st.status, tr)}]
               </span>{' '}
               <span style={{ color: 'var(--text-primary)' }}>{st.step_id}</span>{' '}
               <span style={{ color: 'var(--text-muted)' }}>({st.kind}):</span>{' '}
@@ -649,6 +629,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                   <AgentStep
                     key={JSON.stringify([lastRun.run_id, steps[idx]])}
                     data={steps[idx]}
+                    tr={tr}
                     session={lastRun.session_id}
                     busy={deciding}
                     submit={(intervention) =>
@@ -663,7 +644,6 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                   <GateOutput
                     step={st}
                     busy={deciding}
-                    zh={zh}
                     tr={tr}
                     decide={
                       lastRun.status === 'awaiting_approval'
@@ -719,7 +699,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                 </button>
               )}
               <span className={run.status === 'completed' ? 'pill ok' : 'pill warn'}>
-                {statusLabel(run.status, zh)}
+                {statusLabel(run.status, tr)}
               </span>
             </div>
           ))}

@@ -35,6 +35,7 @@ export const WASM_GUEST_CRATES = Object.freeze([
   'agistack-dev-workspace',
   'agistack-llm-router',
   'agistack-agent-runtime',
+  'agistack-opensky-plugin',
 ]);
 
 export const SIGNED_SUITE_NAMES = Object.freeze([
@@ -50,6 +51,7 @@ export const SIGNED_SUITE_FILES = Object.freeze({
     'tests/e2e/plugin_local_market.mjs',
     'tests/e2e/plugin_first_boot.mjs',
     'tests/e2e/plugin_profiles.mjs',
+    'tests/e2e/plugin_opensky_upgrade.mjs',
     'tests/e2e/tiers/tier2_core_store.test.mjs',
   ]),
   'tools-e2e': Object.freeze([
@@ -101,6 +103,7 @@ export const PLUGIN_E2E_SUITES = Object.freeze({
   'agistack.mcp': Object.freeze(['catalog', 'tools-e2e']),
   'agistack.memory-graph': Object.freeze(['catalog', 'tools-e2e', 'sessions']),
   'agistack.observability': Object.freeze(['catalog']),
+  'agistack.opensky': Object.freeze(['catalog']),
   'agistack.orchestration': Object.freeze(['catalog', 'sessions', 'automation']),
   'agistack.plan-todo': Object.freeze(['catalog', 'tools-e2e', 'sessions', 'automation']),
   'agistack.plugin-tools': Object.freeze(['catalog']),

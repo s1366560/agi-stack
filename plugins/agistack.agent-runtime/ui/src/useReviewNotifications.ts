@@ -57,7 +57,7 @@ export function useReviewNotifications(
   sdk:PluginUiSdk, host:HostRuntimeBridgeApi, selection:MutableRefObject<number>,
   select:Select, older:Load,
 ) {
-  const zh = useI18n().locale === 'zh-CN';
+  const { locale } = useI18n();
   const [state, set] = useState<ReviewState>();
   // Session scoped plugins change the host action objects as they mount. They
   // do not change the authority or lifetime of this page provider's inbox.
@@ -65,7 +65,7 @@ export function useReviewNotifications(
   useLayoutEffect(() => { navigation.current = {host, select, older}; }, [host, select, older]);
   useLayoutEffect(() => {
     let mounted = true;
-    const inbox = new ReviewInbox(sdk, zh, async (item, current) => {
+    const inbox = new ReviewInbox(sdk, locale, async (item, current) => {
       const {host, select} = navigation.current;
       if (!mounted || host.isViewActive?.() === false) return false;
       host.navigate('agistack.agent-runtime:chat');
@@ -144,7 +144,7 @@ export function useReviewNotifications(
       document.removeEventListener('visibilitychange',online);
       inbox.dispose();
     };
-  },[sdk,zh,selection]);
+  },[sdk,locale,selection]);
   return state;
 }
 

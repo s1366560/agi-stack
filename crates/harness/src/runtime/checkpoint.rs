@@ -32,6 +32,38 @@ pub struct ResumeCheckpoint<'a> {
 }
 
 impl ResumeCheckpoint<'_> {
+    /// Reads any [`super::TurnExecutionOverrides`] persisted in the matching parent
+    /// `operation.bound.v1` record so resumed turns preserve their original prompt,
+    /// tool narrowing, and step cap and pass policy-digest verification.
+    pub(super) fn persisted_overrides(
+        &self,
+        session: &SessionLog,
+    ) -> CoreResult<Option<super::TurnExecutionOverrides>> {
+        let Some(previous) = session.iter_events().rev().find_map(|e| match &e.payload {
+            Event::PluginCustom {
+                plugin_id,
+                event_type,
+                payload,
+            } if plugin_id == agistack_agent_runtime_contracts::AGENT_RUNTIME_PLUGIN_ID
+                && event_type == "operation.bound.v1" =>
+            {
+                Some(payload)
+            }
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        if previous["message"] != self.parent_message || previous["turn"] != self.turn {
+            return Ok(None);
+        }
+        match previous.get("overrides") {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => serde_json::from_value::<super::TurnExecutionOverrides>(value.clone())
+                .map(Some)
+                .map_err(|_| CoreError::Storage("stale checkpoint".into())),
+        }
+    }
+
     /// The operation journal reserves one successor. Only this comparison
     /// against the leased log authorizes it to enter the model loop.
     pub(super) fn remaining_steps(

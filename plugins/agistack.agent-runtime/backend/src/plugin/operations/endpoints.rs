@@ -452,7 +452,13 @@ impl Operations {
                                 }
                             }
                         }
-                        if !matches!(cmd, Command::SendMessage { .. }) {
+                        let spawn_durable = matches!(&cmd, Command::SendMessage { .. })
+                            || matches!(
+                                &cmd,
+                                Command::ResolveApproval { decision, .. }
+                                    if decision.trim().eq_ignore_ascii_case("answer")
+                            );
+                        if !spawn_durable {
                             return ops.submit(store, cmd).await;
                         }
                         // An HTTP disconnect is not a stop request. Like host.ws,

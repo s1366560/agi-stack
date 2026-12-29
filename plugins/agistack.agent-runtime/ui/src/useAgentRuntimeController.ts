@@ -1,3 +1,4 @@
+import { translateLocal } from './locale';
 import type { AgentModel } from './useAgentModel';
 import { sessionTitle } from '@agistack/plugin-ui-sdk/session-names';
 import { useWorkspaceDraft, type LocalSession, type UploadStaged } from './useWorkspaceDraft';
@@ -77,7 +78,6 @@ export function useAgentRuntimeController(
   hostRuntime: HostRuntimeBridgeApi,
 ): AgentRuntimeActions {
   const locale = useI18n().locale;
-  const zh = locale === 'zh-CN';
   const { workspace, workspaceRevision, applyDraftMode, createSocket, restoreStage, defaultWorkspaceRoot, refreshByTool, onResume } = useAgentPorts();
   const {session, start, edit, restore, create, finish, sending} = useWorkspaceDraft(workspace,workspaceRevision);
   const wsRef = useRef<SessionSocket | null>(null);
@@ -560,10 +560,10 @@ export function useAgentRuntimeController(
           updateSessionTitle(sessionId, title);
         }
       } catch {
-        if (epoch === getSessionStoreResetEpoch()) hostRuntime.notify(zh ? '未能重命名会话。' : 'Could not rename the session.');
+        if (epoch === getSessionStoreResetEpoch()) hostRuntime.notify(translateLocal('session.renameFailed', locale));
       }
     },
-    [client, hostRuntime, zh, updateSessionTitle],
+    [client, hostRuntime, locale, updateSessionTitle],
   );
 
   const handleUpdateSessionMeta = useCallback(
@@ -573,10 +573,10 @@ export function useAgentRuntimeController(
         await client.updateSessionMeta(sessionId, update);
         if (epoch === getSessionStoreResetEpoch()) updateSessionMetaLocal(sessionId, update);
       } catch {
-        if (epoch === getSessionStoreResetEpoch()) hostRuntime.notify(zh ? '未能更新会话。' : 'Could not update the session.');
+        if (epoch === getSessionStoreResetEpoch()) hostRuntime.notify(translateLocal('session.updateFailed', locale));
       }
     },
-    [client, hostRuntime, zh, updateSessionMetaLocal],
+    [client, hostRuntime, locale, updateSessionMetaLocal],
   );
 
   const handleDeleteSession = useCallback(
@@ -592,10 +592,10 @@ export function useAgentRuntimeController(
         if (wasActive && next) await selectAndHydrate(next);
         else if (wasActive && workspace?.draft) beginDraft();
       } catch {
-        if (epoch === getSessionStoreResetEpoch()) hostRuntime.notify(zh ? '未能删除会话。' : 'Could not delete the session.');
+        if (epoch === getSessionStoreResetEpoch()) hostRuntime.notify(translateLocal('session.deleteFailed', locale));
       }
     },
-    [client, hostRuntime, zh, invalidateSessionPagination, removeSessionLocal, selectAndHydrate, workspace, beginDraft],
+    [client, hostRuntime, locale, invalidateSessionPagination, removeSessionLocal, selectAndHydrate, workspace, beginDraft],
   );
 
   const handleSendMessage = useCallback(
@@ -623,7 +623,7 @@ export function useAgentRuntimeController(
           }
           finish(sid);
         } catch {
-          if (epoch === getSessionStoreResetEpoch()) hostRuntime.notify(zh ? '未能启动会话，草稿已保留。' : 'Could not start the session. Your draft is still here.');
+          if (epoch === getSessionStoreResetEpoch()) hostRuntime.notify(translateLocal('session.startFailed', locale));
           return false;
         } finally {
           sending.current.delete(session.id);
@@ -655,7 +655,7 @@ export function useAgentRuntimeController(
       return sent;
     },
     [
-      activeSessionId, session, sending, create, finish, workspace, applyDraftMode, hostRuntime, zh, setSessionSummaries,
+      activeSessionId, session, sending, create, finish, workspace, applyDraftMode, hostRuntime, locale, setSessionSummaries,
       send,
       addSession,
       client,
@@ -675,7 +675,7 @@ export function useAgentRuntimeController(
     [activeSessionId, send],
   );
 
-  const handleCancel = useStopTurn(activeSessionId,client,send,hostRuntime,zh,preventRetry);
+  const handleCancel = useStopTurn(activeSessionId,client,send,hostRuntime,locale,preventRetry);
 
   const handleFork = useCallback(async (atSeq?: number): Promise<void> => {
     if (!activeSessionId) return;
@@ -739,7 +739,7 @@ export function useAgentRuntimeController(
           if (outcome.message) hostRuntime.notify(outcome.message);
           return outcome;
         }
-        hostRuntime.notify(zh ? '审批结果尚未确认，请核对回执。' : 'Approval outcome unknown. Check the receipt.');
+        hostRuntime.notify(translateLocal('hitl.receiptUnknown', locale));
         return { status: 'unconfirmed' };
       } finally {
         if (epoch === getSessionStoreResetEpoch()) {
@@ -748,7 +748,7 @@ export function useAgentRuntimeController(
         }
       }
     },
-    [activeSessionId, clearApprovalResolving, owner, client, hostRuntime, locale, zh, markApprovalResolving, refreshApprovals, refreshSummaries],
+    [activeSessionId, clearApprovalResolving, owner, client, hostRuntime, locale, markApprovalResolving, refreshApprovals, refreshSummaries],
   );
 
   return useMemo(

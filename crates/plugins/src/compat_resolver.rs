@@ -152,6 +152,13 @@ pub fn extract_version_contracts_from_manifest(
     {
         required_capabilities.push("execution:process".to_owned());
     }
+    if manifest.runtime.is_on_tool()
+        && !required_capabilities
+            .iter()
+            .any(|cap| cap == "activation:on_tool")
+    {
+        required_capabilities.push("activation:on_tool".to_owned());
+    }
 
     let mut program_targets = BTreeSet::new();
     let mut no_common_program_target = false;

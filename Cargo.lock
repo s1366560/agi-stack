@@ -78,6 +78,7 @@ dependencies = [
  "agistack-automation-control",
  "agistack-core",
  "agistack-cua-contracts",
+ "agistack-desktop-control",
  "async-trait",
  "getrandom 0.2.17",
  "hmac 0.12.1",
@@ -115,6 +116,7 @@ dependencies = [
 name = "agistack-agent-runtime"
 version = "0.3.14"
 dependencies = [
+ "agistack-adapters-mem",
  "agistack-agent-runtime-contracts",
  "agistack-contracts",
  "agistack-core",
@@ -122,6 +124,7 @@ dependencies = [
  "agistack-harness",
  "agistack-llm-router-contracts",
  "agistack-plugin-sdk",
+ "agistack-runtime",
  "agistack-workspace-policy",
  "async-trait",
  "base64 0.22.1",
@@ -499,6 +502,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "agistack-desktop-control"
+version = "0.2.0"
+dependencies = [
+ "agistack-runtime",
+ "async-trait",
+ "base64 0.22.1",
+ "futures",
+ "getrandom 0.2.17",
+ "image",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tokio",
+ "tokio-tungstenite 0.24.0",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "agistack-dev-workspace"
 version = "0.3.6"
 dependencies = [
@@ -557,6 +580,7 @@ dependencies = [
  "agistack-cloud-sandbox",
  "agistack-core",
  "agistack-cua-plugin",
+ "agistack-desktop-control",
  "agistack-dev-workspace",
  "agistack-dev-workspace-contracts",
  "agistack-harness",
@@ -565,6 +589,7 @@ dependencies = [
  "agistack-mcp-plugin",
  "agistack-memory-graph-contracts",
  "agistack-memory-graph-plugin",
+ "agistack-opensky-plugin",
  "agistack-orchestration-contracts",
  "agistack-orchestration-plugin",
  "agistack-plan-todo",
@@ -605,6 +630,7 @@ dependencies = [
  "agistack-workflows-contracts",
  "agistack-workspace-policy",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "futures",
  "libc",
@@ -625,6 +651,7 @@ dependencies = [
 name = "agistack-host"
 version = "0.2.0"
 dependencies = [
+ "agistack-admin-contracts",
  "agistack-agent-runtime",
  "agistack-agent-runtime-contracts",
  "agistack-api",
@@ -641,6 +668,7 @@ dependencies = [
  "agistack-cua-plugin",
  "agistack-deliverables",
  "agistack-deliverables-contracts",
+ "agistack-desktop-control",
  "agistack-dev-workspace",
  "agistack-dev-workspace-contracts",
  "agistack-guest-adapters",
@@ -661,6 +689,7 @@ dependencies = [
  "agistack-ptc-wasm",
  "agistack-ptc-wasm-plugin",
  "agistack-runtime",
+ "agistack-saas-governance",
  "agistack-sandbox-docker",
  "agistack-sandbox-local",
  "agistack-sandbox-provider",
@@ -704,6 +733,7 @@ dependencies = [
  "agistack-core",
  "agistack-net-guard",
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "futures",
  "rustls 0.23.48",
@@ -728,6 +758,7 @@ dependencies = [
  "agistack-llm-router-contracts",
  "agistack-net-guard",
  "agistack-plugin-sdk",
+ "agistack-runtime",
  "async-trait",
  "serde",
  "serde_json",
@@ -742,6 +773,7 @@ name = "agistack-llm-router-contracts"
 version = "0.2.0"
 dependencies = [
  "agistack-core",
+ "agistack-llm",
  "serde",
  "serde_json",
  "ts-rs",
@@ -891,6 +923,42 @@ dependencies = [
  "serde",
  "serde_json",
  "ts-rs",
+]
+
+[[package]]
+name = "agistack-opensky-contracts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "ts-rs",
+]
+
+[[package]]
+name = "agistack-opensky-plugin"
+version = "0.1.0"
+dependencies = [
+ "agistack-agent-runtime-contracts",
+ "agistack-core",
+ "agistack-desktop-control",
+ "agistack-llm",
+ "agistack-llm-router-contracts",
+ "agistack-opensky-contracts",
+ "agistack-plugin-sdk",
+ "agistack-runtime",
+ "agistack-skills-rules-contracts",
+ "async-trait",
+ "base64 0.22.1",
+ "futures",
+ "getrandom 0.2.17",
+ "image",
+ "jsonschema",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "toml",
+ "uuid",
 ]
 
 [[package]]
@@ -1277,17 +1345,25 @@ dependencies = [
 name = "agistack-snapshots"
 version = "0.2.0"
 dependencies = [
+ "agistack-adapters-cua",
+ "agistack-adapters-mem",
+ "agistack-agent-runtime",
+ "agistack-agent-runtime-contracts",
  "agistack-api",
  "agistack-core",
  "agistack-deliverables",
  "agistack-deliverables-contracts",
+ "agistack-desktop-control",
  "agistack-dev-workspace",
+ "agistack-dev-workspace-contracts",
  "agistack-guest-adapters",
  "agistack-harness",
  "agistack-llm",
  "agistack-lsp-plugin",
  "agistack-mcp",
  "agistack-mcp-plugin",
+ "agistack-opensky-contracts",
+ "agistack-opensky-plugin",
  "agistack-orchestration-contracts",
  "agistack-orchestration-plugin",
  "agistack-plan-todo",

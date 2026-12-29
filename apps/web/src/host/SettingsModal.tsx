@@ -5,7 +5,7 @@ import { ConfirmDialog } from '@agistack/ui-primitives';
 import { GeneralSettingsPane } from '@/host/settings/GeneralSettingsPane';
 import type { NotificationPreferences } from '@/host/notifications/preferences';
 import { NotificationSettingsPane } from '@/host/settings/NotificationSettingsPane';
-import { canOpen, categoryOf, common, searchResult, targetOf, type Access } from '@/host/settings/catalog';
+import { canOpen, categoryOf, common, desktopSettings, searchResult, targetOf, type Access } from '@/host/settings/catalog';
 import { orderedSections, settingsLocation, type useSettingsNavigation } from './settings/navigation';
 import { localizeSectionName } from '@/host/layout/viewLabels';
 import { UnifiedSettingsAssembler, type UnifiedSettingsAssemblerProps } from '@/host/UnifiedSettingsAssembler';
@@ -44,7 +44,7 @@ export function SettingsModal(props: Props) {
   return <SettingsDialog key={JSON.stringify([p?.tenant_id, p?.project_id, p?.user_id])} {...props} />;
 }
 
-function SettingsDialog({ initialCategory = 'general', initialTarget, inactiveSection, sections, generations, principal, identity, feedback, notificationPreferences,
+function SettingsDialog({ initialCategory = 'general', initialTarget, inactiveSection: inactive, sections, generations, principal, identity, feedback, notificationPreferences,
   navigation, pendingView, access = {}, profile = 'local', onClose, onNavigateView, onNotify, onRefreshAssembly, makeSdk }: Props) {
   const { t, locale } = useI18n();
   const ref = useRef<HTMLDialogElement>(null);
@@ -127,7 +127,9 @@ function SettingsDialog({ initialCategory = 'general', initialTarget, inactiveSe
 
   const [query, setQuery] = useState('');
   const term = query.trim().toLowerCase();
-  const catalog = orderedSections(sections);
+  const display = (section: Section) => profile === 'desktop' ? desktopSettings(section, locale, t) : section;
+  const catalog = orderedSections(sections.map(display));
+  const inactiveSection = inactive && display(inactive);
   if (inactiveSection && access.can_manage_plugins && !sections.some(s => s.plugin_id === inactiveSection.plugin_id)) {
     catalog.push(inactiveSection);
   }
@@ -255,6 +257,8 @@ function SettingsDialog({ initialCategory = 'general', initialTarget, inactiveSe
                   onClick={() => choose(category, s)}>{label(s)}</button>)}
               </div>}
               {selected === inactiveSection && <p>{t('settings.inactive')}</p>}
+              {profile === 'desktop' && selected.plugin_id === 'agistack.cloud-sandbox' &&
+                <p className="settings-row-desc">{t('settings.desktop.cloudSandbox')}</p>}
               <UnifiedSettingsAssembler key={generations?.[selected.plugin_id]} section={selected} principal={principal} makeSdk={makeSdk}
                 inactive={selected === inactiveSection} canManageConfig={!!access.can_manage_plugins}
                 initialTarget={selection.target} onClose={close} registerCloseGuard={registerCloseGuard}

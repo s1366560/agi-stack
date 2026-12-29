@@ -1,5 +1,6 @@
 import { useLocalDraft, type PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { WorkflowSummaryDto } from '@agistack/workflows-contracts/generated/WorkflowSummaryDto';
+import type { WorkflowsTranslator } from './locale';
 
 type Gate = 'none' | 'before' | 'after';
 type Form = {id:string; name:string; prompt:string; gate:Gate};
@@ -23,12 +24,11 @@ export function useWorkflowDraft(sdk:PluginUiSdk, session:string|null) {
   return {form,change,ready:draft.ready,clear:()=>draft.clear(draft.revision)};
 }
 
-export function GateSummary({workflow,zh}:{workflow:WorkflowSummaryDto;zh:boolean}) {
+export function GateSummary({workflow,tr}:{workflow:WorkflowSummaryDto;tr:WorkflowsTranslator}) {
   const gate = workflow.steps?.findIndex(s=>s.kind==='approval_gate') ?? -1;
   if (gate<0) return null;
   return <small className="card-subtitle">
-    {gate===0 ? (zh ? '批准后才执行' : 'Approval before execution')
-      : (zh ? `第 ${gate + 1} 步审批，拒绝不会撤销之前的操作` :
-        `Approval at step ${gate + 1}. Rejection cannot undo earlier steps.`)}
+    {gate === 0 ? tr('workflows.approvalBeforeExecution')
+      : tr('workflows.approvalAtStep', { step: gate + 1 })}
   </small>;
 }

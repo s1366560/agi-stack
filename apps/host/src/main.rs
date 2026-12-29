@@ -16,7 +16,9 @@ mod adapters;
 mod auth_bootstrap;
 mod cli;
 mod cloud_bootstrap;
+mod desktop_control;
 mod desktop_watchdog;
+mod governance_wiring;
 mod headless;
 mod host_contracts_cli;
 mod identity_adapter;
@@ -45,7 +47,7 @@ use agistack_harness::{HarnessConfig, HarnessRuntime, PermissionPreset, PresetCa
 use agistack_llm::{ImageBlobResolver, ModelsDevRegistry};
 use agistack_plugins::{PluginBootstrapOptions, PluginManager};
 use agistack_ptc_wasm::WasmtimePtcRuntime;
-use agistack_runtime::HostKernel;
+use agistack_runtime::{HostKernel, ScopedSandboxPort};
 use agistack_sandbox_docker::DockerContainerRuntime;
 use agistack_storage_sqlite::SqliteStore;
 use agistack_tools_builtin::BuiltinToolsHost;
@@ -184,6 +186,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             None
         };
+    let desktop_surface_bridge = desktop_control::take_desktop_surface_bridge_env();
 
     let root = cli.workspace.canonicalize()?;
     cli.workspace =
@@ -317,7 +320,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    kernel.attach_sandbox_port(Arc::new(HostScopedSandboxAdapter::with_config_and_kernel(
+    let sandbox = Arc::new(HostScopedSandboxAdapter::with_config_and_kernel(
         HostSandboxConfig {
             endpoint_sources: plugins::DUPLEX_ENDPOINT_SOURCES,
             default_workspace_root: cli.workspace.clone(),
@@ -329,7 +332,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             docker_hardening: resolved_sandbox.docker_hardening.clone(),
         },
         kernel.clone(),
-    )));
+    ));
+    kernel.attach_sandbox_port(sandbox.clone());
     if let (Some(pg), Some(cipher)) = (&cloud_pg, shared_vault_cipher) {
         let adapter = Arc::new(PgScopedSecretAdapter::new(pg.secret_store(), cipher));
         tracing::info!(
@@ -352,6 +356,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &cloud_bootstrap::CubeSandboxEnvConfig::from_process_env(),
     )
     .await;
+    let desktop_arbiter = desktop_control::attach(&cli, &kernel, desktop_surface_bridge);
 
     // 4. Hydrate initial plugin defaults (lossless migration from legacy SQLite rows if present).
     let local_attachments = Arc::new(SqliteAttachmentAdapter(sqlite.attachments()));
@@ -433,7 +438,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let is_cloud_profile = cli.profile == HostProfile::Cloud;
-    let fs_kernel = kernel.clone();
     let mut builder = HarnessRuntime::new(
         harness_cfg,
         Arc::clone(&storage.sessions),
@@ -442,11 +446,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_event_bus(kernel.events().clone())
     .with_file_commit_observer(
         Arc::new(agistack_tools_builtin::FileCommitObserver),
-        Arc::new(move || {
-            fs_kernel
-                .active_sandbox_provider_metadata()
-                .is_none_or(|m| !m.remote_fs_enabled)
-        }),
+        Arc::new(move || !sandbox.uses_remote_fs(None)),
     )
     .with_model_stream({
         let kernel = kernel.clone();
@@ -485,6 +485,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(durable_inbox) = storage.durable_inbox {
         builder = builder.with_durable_inbox(durable_inbox);
     }
+    let builder = governance_wiring::maybe_attach_turn_quota(builder, cloud_pg.as_ref());
     let harness = builder.into_arc();
     let boot_context_limit = boot_catalog
         .provider(&provider_name)
@@ -525,6 +526,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         runtime_profile: cli.profile.as_str().to_string(),
         workspace_root: cli.workspace.clone(),
         data_dir: cli.data_dir.clone(),
+        desktop_arbiter,
         harness,
         models_registry,
         ptc_runtime,
@@ -551,7 +553,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         default_model: model_name,
         default_base_url: initial_base_url,
         default_permission_preset: initial_perm_preset.as_str().to_string(),
-        default_sandbox_backend: resolved_sandbox.backend.as_str().to_string(),
+        default_sandbox_backend: resolved_sandbox.configured_backend.as_str().to_string(),
         default_sandbox_mode: resolved_sandbox.sandbox_mode,
         default_allow_network: resolved_sandbox.allow_network,
         default_timeout_ms: resolved_sandbox.timeout_ms,
@@ -685,10 +687,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(readiness) = storage.readiness_check {
                 state = state.with_readiness_check(readiness);
             }
-            if cloud_pg.is_some() {
+            if let Some(ref pg) = cloud_pg {
                 state = state
                     .with_deterministic_plugin_generations(true)
-                    .with_require_plugin_bootstrap_ready(!skip_first_boot);
+                    .with_require_plugin_bootstrap_ready(!skip_first_boot)
+                    .with_governance_guard(governance_wiring::PgTenantGovernanceGuard::from_pg(pg));
             }
             state.project_id = project_id;
             if let Some(policy) = cloud_network_policy {

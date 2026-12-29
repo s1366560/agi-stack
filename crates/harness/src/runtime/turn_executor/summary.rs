@@ -1,4 +1,5 @@
 use super::*;
+use agistack_core::agent::session::ContentBlock;
 
 /// Only race the remote computation. CompactionStart/End and the durable
 /// surface replacement must always be allowed to finish their transactions.

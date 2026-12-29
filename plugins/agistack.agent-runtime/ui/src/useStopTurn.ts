@@ -1,3 +1,4 @@
+import { translateLocal } from './locale';
 import { useCallback,useEffect,useRef } from 'react';
 import type { HostRuntimeBridgeApi, LocalOperation } from '@agistack/plugin-ui-sdk';
 import type { SessionEventDto } from '@agistack/plugin-contracts/generated/SessionEventDto';
@@ -16,7 +17,7 @@ export function boundTurn(events:readonly SessionEventDto[],id:string) {
 }
 
 export function useStopTurn(session:string|null,client:AgentRuntimeClient,
-  send:(sid:string,op:LocalOperation)=>Promise<boolean>,host:HostRuntimeBridgeApi,zh:boolean,
+  send:(sid:string,op:LocalOperation)=>Promise<boolean>,host:HostRuntimeBridgeApi,locale:string,
   preventRetry:(sid:string,id:string)=>void) {
   const waiting=useRef(new Map<string,()=>void>()).current;
   const cancelling=useRef(new Set<string>()).current;
@@ -30,7 +31,7 @@ export function useStopTurn(session:string|null,client:AgentRuntimeClient,
     const created=state().sessionSummaries[session]?.created_at_ms;
     const key=JSON.stringify([session,created,id,expectedTurn]);
     if (waiting.has(key)) return;
-    const unknown=()=>host.notify(zh?'停止尚未确认，请核对原任务。':'Stop not confirmed. Check the original task.');
+    const unknown=()=>host.notify(translateLocal('stop.unconfirmed', locale));
     const current=()=>epoch===getSessionStoreResetEpoch() &&
       (!created || state().sessionSummaries[session]?.created_at_ms===created);
     const submit=async (turn:number)=>{
@@ -44,7 +45,7 @@ export function useStopTurn(session:string|null,client:AgentRuntimeClient,
       } catch { if (current()) unknown(); }
       finally { cancelling.delete(target); }
     };
-    host.notify(zh?'正在停止…':'Stopping…');
+    host.notify(translateLocal('stop.stopping', locale));
     if (!id) {
       const turn=expectedTurn ?? state().streamingBySession[session]?.turn ?? snapshot?.current_turn;
       if (!turn) return unknown();
@@ -67,7 +68,7 @@ export function useStopTurn(session:string|null,client:AgentRuntimeClient,
       if (turn===undefined) return;
       dispose();
       if (turn) void submit(turn);
-      else host.notify(zh?'该轮已结束。':'That turn already ended.');
+      else host.notify(translateLocal('stop.ended', locale));
     };
     const check=()=>observe(state().eventsBySession[session]??[]);
     const unsubscribe=useSessionStore.subscribe(check);
@@ -79,5 +80,5 @@ export function useStopTurn(session:string|null,client:AgentRuntimeClient,
     },1500);
     waiting.set(key,dispose);
     check();
-  },[session,client,send,host,zh,waiting,cancelling,preventRetry]);
+  },[session,client,send,host,locale,waiting,cancelling,preventRetry]);
 }

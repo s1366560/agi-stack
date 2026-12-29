@@ -21,7 +21,8 @@ export function candidates() {
   const cloudIds = new Set(['agistack.cloud-edge', 'agistack.cloud-sandbox']);
   const targets = parallel.filter(row => !cloudIds.has(row.id));
   const cloud = parallel.filter(row => cloudIds.has(row.id));
-  assert.equal(targets.length, 20);
+  const hasPublishedOpensky = sources.some(row => row.id === 'agistack.opensky');
+  assert.equal(targets.length, hasPublishedOpensky ? 21 : 20);
   assert.equal(cloud.length, cloudIds.size);
   return { sources, targets, cloud };
 }
@@ -31,6 +32,7 @@ export function candidates() {
 export function baseVersion(id) {
   if (id === 'agistack.cloud-edge') return '0.2.6';
   if (id === 'agistack.cloud-sandbox') return '0.2.3';
+  if (id === 'agistack.opensky') return '0.1.0';
   if (id === 'agistack.cua') return '0.3.2';
   if (id === 'agistack.rightbar' || id === 'agistack.plugin-tools') return '0.2.3';
   return '0.3.0';
@@ -51,7 +53,7 @@ export async function loadTargets(targets, load) {
     const rejected = first !== base ? await load(id, first) : undefined;
     const original = await load(id, base);
     if (rejected) assert.equal(rejected.signer, original.signer, id);
-    if ((rejected || id === 'agistack.cloud-sandbox') && version === base) {
+    if ((rejected || id === 'agistack.cloud-sandbox' || id === 'agistack.opensky') && version === base) {
       pairs.set(id, { original, rejected });
       continue;
     }

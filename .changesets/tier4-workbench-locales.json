@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "id": "tier4-workbench-locales",
+  "summary": "Use plugin dictionaries for English and Chinese workbench messages and refresh the device list on cloud events.",
+  "changes": [
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Localize chat, review, delivery and retry messages with typed translation keys."
+    },
+    {
+      "plugin_id": "agistack.bot",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Use the existing workspace formatter and remove the unused inline language selector."
+    },
+    {
+      "plugin_id": "agistack.cloud-edge",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Localize target labels and refresh authorized device and task lists when the host reports changes."
+    },
+    {
+      "plugin_id": "agistack.cloud-sandbox",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Localize draft recovery, validation, connection checks and provider status in the settings editor."
+    },
+    {
+      "plugin_id": "agistack.cua",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Use translated strings for application decisions, access errors and permission counts."
+    },
+    {
+      "plugin_id": "agistack.mcp",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Localize argument editing, validation and preview counts."
+    },
+    {
+      "plugin_id": "agistack.memory-graph",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Localize save, delete, indexing and distillation outcomes."
+    },
+    {
+      "plugin_id": "agistack.observability",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Localize distillation feedback and index errors."
+    },
+    {
+      "plugin_id": "agistack.orchestration",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Localize schedule editing, execution notices and time validation."
+    },
+    {
+      "plugin_id": "agistack.skills-rules",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Localize skill draft recovery, discard confirmation and workspace rescan feedback."
+    },
+    {
+      "plugin_id": "agistack.subagent-team",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Localize blocked task and subagent notices with the active locale."
+    },
+    {
+      "plugin_id": "agistack.workflows",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Use workflow message dictionaries for run controls, editor prompts and action outcomes."
+    }
+  ]
+}

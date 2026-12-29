@@ -1,3 +1,4 @@
+import { translateLocal } from './locale';
 import type { OperationReceipt } from '@agistack/plugin-contracts/generated/OperationReceipt';
 import type { PendingToolReview } from '@agistack/plugin-contracts/generated/PendingToolReview';
 import type { PendingToolReviewPage } from '@agistack/plugin-contracts/generated/PendingToolReviewPage';
@@ -39,12 +40,12 @@ export class ReviewInbox {
 
   constructor(
     private readonly sdk: PluginUiSdk,
-    private readonly zh: boolean,
+    private readonly locale: string,
     private readonly jump: Jump,
     private readonly changed: (receipt?: OperationReceipt) => void,
     private readonly selection = () => 0,
   ) {
-    this.date = new Intl.DateTimeFormat(zh ? 'zh-CN' : 'en', {
+    this.date = new Intl.DateTimeFormat(locale, {
       month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',
     });
     this.detach = sdk.ui?.onPendingNotice?.((id,revision)=>this.openPending(id,revision));
@@ -75,18 +76,18 @@ export class ReviewInbox {
   private publish(entry: Entry) {
     if (this.detach) return;
     const { item, id, failed } = entry;
-    const { zh } = this;
     const started = this.date.format(item.session_created_at_ms);
     this.sdk.ui?.publishNotice?.({
       id, sessionId: item.session_id, viewId: 'agistack.agent-runtime:chat',
       kind:'action_required', reason:'tool_outcome_unknown',
       suppressWhenVisible: !failed && this.here(item),
-      context: zh ? started + ' 创建的会话' : 'Chat started ' + started,
-      title: zh ? '工具执行结果未确认' : 'Tool outcome unconfirmed',
-      detail: failed ? (zh ? '暂时无法定位，请重试' : 'Could not open the record. Try again.')
-        : zh ? `第 ${item.turn} 轮 · 步骤 ${item.step} · 记录 ${item.seq}`
-          : `Turn ${item.turn} · Step ${item.step} · Record ${item.seq}`,
-      action: {id:'open_record',label: zh ? '查看记录' : 'View record', run: () => this.open(entry)},
+      context: translateLocal('toolReview.started', this.locale, undefined, { started }),
+      title: translateLocal('toolReview.unknown', this.locale),
+      detail: failed ? translateLocal('toolReview.openFailed', this.locale)
+        : translateLocal('toolReview.record', this.locale, undefined, {
+            turn: item.turn, step: item.step, seq: item.seq,
+          }),
+      action: {id:'open_record',label: translateLocal('toolReview.viewRecord', this.locale), run: () => this.open(entry)},
     });
   }
 
@@ -293,9 +294,9 @@ export class ReviewInbox {
       if (status(err) === 401 || status(err) === 403) this.forget();
       this.sdk.ui?.publishNotice?.({
         id: incomplete,
-        title: this.zh ? '待核实操作检查未完成' : 'Pending tool check incomplete',
-        detail: this.zh ? '可在原会话查看执行记录' : 'Records are still available in the original chat.',
-        action: {label:this.zh ? '重新检查' : 'Check again', run:() => this.scan()},
+        title: translateLocal('toolReview.incomplete', this.locale),
+        detail: translateLocal('toolReview.incompleteDetail', this.locale),
+        action: {label:translateLocal('chat.checkAgain', this.locale), run:() => this.scan()},
       });
     }
   };

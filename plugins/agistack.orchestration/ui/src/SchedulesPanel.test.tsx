@@ -7,6 +7,21 @@ import { SchedulesPanel } from './SchedulesPanel';
 
 afterEach(cleanup);
 
+it('updates the editor, validation and occurrence review together on a locale change', async () => {
+  const fetch = vi.fn(async () => []);
+  const scope = createTestUiSdk('agistack.orchestration', { fetch, scope: { locale: 'en' } });
+  render(<SchedulesPanel sdk={scope.sdk} />);
+  fireEvent.change(screen.getByLabelText('Schedule time or interval'), { target: { value: '30' } });
+  expect(await screen.findByText('Enter a whole number of seconds from 60 to 4294967295.')).toBeVisible();
+  const requests = fetch.mock.calls.length;
+
+  await act(async () => scope.setScope({ locale: 'zh-CN' }));
+  expect(screen.getByLabelText('调度时间或间隔')).toHaveValue('30');
+  expect(screen.getByText('请输入 60 至 4294967295 之间的整数秒。')).toBeVisible();
+  expect(screen.getByRole('button', { name: '核对待处理的定时运行' })).toBeVisible();
+  expect(fetch).toHaveBeenCalledTimes(requests);
+});
+
 const preview = (body?: BodyInit | null) => {
   const request = JSON.parse(String(body));
   return {

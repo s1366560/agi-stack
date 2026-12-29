@@ -60,7 +60,6 @@ function ReviewRow({review, tool, busy, revision, sessionId, multiple, submit}: 
   submit: (body: AgentToolReviewRequest) => Promise<boolean>;
 }) {
   const { t, locale } = useI18n();
-  const zh = locale === 'zh-CN';
   const tr = (key: Parameters<typeof translateLocal>[0]) => translateLocal(key, locale, t);
   const focus = useReviewFocus();
   const submission = useRef<AgentToolReviewRequest | undefined>(undefined);
@@ -89,7 +88,7 @@ function ReviewRow({review, tool, busy, revision, sessionId, multiple, submit}: 
   }
   const title = [
     tool?.name ?? review.call_id,
-    ...('seq' in review ? [zh ? '步骤 ' + review.step : 'Step ' + review.step, '#' + review.seq] : []),
+    ...('seq' in review ? [translateLocal('toolReview.step', locale, t, { step: review.step }), '#' + review.seq] : []),
   ].join(' · ');
   const isPending = pending(review);
 
@@ -100,7 +99,7 @@ function ReviewRow({review, tool, busy, revision, sessionId, multiple, submit}: 
     {isPending && <p role="status">{tr('toolReview.statusUnconfirmed')}</p>}
     {(tool || isPending) && <div className="turn-error-actions">
       {tool && <button type="button" className="btn ghost sm" onClick={() => focus?.reveal(tool)}>
-        {zh ? '查看执行记录' : 'View execution'}</button>}
+        {tr('toolReview.viewExecution')}</button>}
       {isPending && <button className="btn ghost sm" type="button" onClick={() => void stopTracking()}>
         {tr('toolReview.stopTracking')}</button>}
     </div>}
@@ -114,7 +113,6 @@ export function ToolReview(props: Props) {
 
 function OperationReview({sessionId, operationId, routes, receipt: external, onReceipt}: Props) {
   const { t, locale } = useI18n();
-  const zh = locale === 'zh-CN';
   const tr = (key: Parameters<typeof translateLocal>[0]) => translateLocal(key, locale, t);
   const focus = useReviewFocus();
   const tools = focus?.tools.filter(item => item.reviewOperationId === operationId);
@@ -167,7 +165,7 @@ function OperationReview({sessionId, operationId, routes, receipt: external, onR
 
   const label = !rows.length || count ? tr('toolReview.inspectStatus')
     : rows.some(r => r.review.outcome) ? tr('toolReview.historicalRecord')
-    : (zh ? '已停止跟进' : 'Tracking stopped');
+    : tr('toolReview.stopped');
   const mismatch = !!receipt && (!rows.length || (tools && tools.length !== rows.length));
   return <div className="tool-review" data-expanded={expanded}>
     <button type="button" className="btn ghost sm" aria-expanded={expanded} disabled={busy}
@@ -180,10 +178,10 @@ function OperationReview({sessionId, operationId, routes, receipt: external, onR
     </button>
     <div className="tool-review-body" hidden={!expanded}>
       {(error || mismatch) && <div role="alert">
-        {error === 'stale' ? (zh ? '记录已更新，请核对后再操作。' : 'Record updated. Check before trying again.')
-          : (zh ? '无法核对最新记录。' : 'Could not verify the latest record.')}
+        {error === 'stale' ? tr('toolReview.stale')
+          : tr('toolReview.verifyFailed')}
         <button type="button" className="btn ghost sm" disabled={busy} onClick={() => void update()}>
-          {zh ? '重新查询' : 'Check again'}</button>
+          {tr('toolReview.checkAgain')}</button>
       </div>}
       {count > 0 && <p>{tr('toolReview.nextStepHint')}</p>}
       {rows.map(row => <ReviewRow key={JSON.stringify([row.review.call_id, sequence(row.review)])}

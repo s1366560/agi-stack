@@ -59,9 +59,8 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
   const { locale: scopeLocale } = usePluginScope(sdk);
   const { t, locale: i18nLocale } = useI18n();
   const locale = scopeLocale || i18nLocale || 'en';
-  const zh = locale.startsWith('zh');
-  const tr = (key: CuaI18nKey, params?: Record<string, string | number>) =>
-    translateCua(key, locale, t, params);
+  const tr = useCallback((key: CuaI18nKey, params?: Record<string, string | number>) =>
+    translateCua(key, locale, t, params), [locale, t]);
 
   const [status, setStatus] = useState<CuaStatusDto | null>(null);
   const [sysPerms, setSysPerms] = useState<CuaSystemPermissionStateDto | null>(null);
@@ -90,11 +89,11 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
     sdk.ui?.publishNotice?.({
       id, viewId, suppressWhenVisible:true,
       title:kind === 'read'
-        ? zh ? '未能读取电脑操作权限。' : 'Could not load computer use permissions.'
-        : zh ? '尚未确认电脑操作权限更改。' : 'Computer use permission change unconfirmed.',
-      action:{ id: 'open_record', label:zh ? '核对权限' : 'Check permissions', run:() => sdk.ui.navigate(viewId)},
+        ? tr('cua.permissionsLoadFailed')
+        : tr('cua.changeUnconfirmed'),
+      action:{ id: 'open_record', label:tr('cua.checkPermissions'), run:() => sdk.ui.navigate(viewId)},
     });
-  }, [reportIssue,sdk,zh]);
+  }, [reportIssue, sdk, tr]);
   const helperSupportsInput = sysPerms?.helper_available && sysPerms.supports_system_input === true;
   const canToggleInput = sysInput?.supported && sysInput.writable &&
     (!sysInput.blocked || helperSupportsInput) && busyAction === null;
@@ -113,7 +112,7 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
     }, () => {
       if (!latest()) return;
       setSysPerms(null);
-      setSysError(zh ? '无法读取系统权限。' : 'Could not load system permissions.');
+      setSysError(tr('cua.systemLoadFailed'));
       return false;
     });
     const applications = fetchSavedApplications(sdk).then(res => {
@@ -123,7 +122,7 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
     }, () => {
       if (appRead.current !== current) return;
       setApps(null);
-      setAppsError(zh ? '无法读取应用授权列表。' : 'Could not load application permissions.');
+      setAppsError(tr('cua.appsLoadFailed'));
       return false;
     });
     const input = fetchSystemInputConfig(sdk).then(res => {
@@ -133,7 +132,7 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
     }, () => {
       if (!latest()) return;
       setSysInput(null);
-      setInputError(zh ? '无法读取系统输入策略。' : 'Could not load the system input policy.');
+      setInputError(tr('cua.inputLoadFailed'));
       return false;
     });
     void Promise.all([system,applications,input]).then(outcomes => {
@@ -148,7 +147,7 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
     });
     void fetchCuaStatus(sdk).then(value => { if (latest()) setStatus(value); }).catch(() => null);
     void fetchApplicationIcons(sdk).then(value => { if (latest()) setIcons(value); }).catch(() => {});
-  }, [sdk, zh, report]);
+  }, [sdk, tr, report]);
 
   useEffect(() => {
     refreshAll();
@@ -176,7 +175,7 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
       refreshAll();
     } catch {
       report('write',true);
-      setActionError(zh ? '尚未确认系统输入策略是否更改，请刷新后核对。' : 'Input policy change unconfirmed. Refresh to check the current policy.');
+      setActionError(tr('cua.inputUnconfirmed'));
     } finally {
       setBusyAction(null);
     }
@@ -193,7 +192,7 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
       setSysError(null);
     } catch {
       report('write',true);
-      setSysError(zh ? '尚未确认系统权限请求结果，请刷新后核对。' : 'Permission request unconfirmed. Refresh to check system permissions.');
+      setSysError(tr('cua.requestUnconfirmed'));
     } finally {
       setBusyAction(null);
     }
@@ -207,7 +206,7 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
     try {
       await openSystemPermissionSettings(sdk, permission, locale || 'en');
     } catch {
-      setActionError(zh ? '无法打开系统设置，请在系统设置中检查权限。' : 'Could not open system settings. Check permissions there.');
+      setActionError(tr('cua.settingsOpenFailed'));
     } finally {
       setBusyAction(null);
     }
@@ -239,7 +238,7 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
       appRead.current++;
       setApps(updated);
       setAppsError(null);
-      setNotice(zh ? '应用授权已保存。' : 'Application permission saved.');
+      setNotice(tr('cua.appSaveFailed'));
       if (request.from_catalog) void fetchApplicationIcons(sdk).then(setIcons, () => {});
     } finally {
       setBusyAction(null);
@@ -260,7 +259,7 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
       refreshAll();
     } catch {
       report('write',true);
-      setActionError(zh ? '尚未确认应用授权是否更改，请刷新列表后核对。' : 'Application permission change unconfirmed. Refresh the list to check.');
+      setActionError(tr('cua.appChangeFailed'));
     } finally {
       setBusyAction(null);
     }
@@ -323,7 +322,7 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
           <div className="cua-warning-banner" data-testid="cua-helper-warning">
             <AlertTriangle size={14} />
             <div>
-              {sysPerms.helper_error && <div>{zh ? '桌面辅助进程不可用。' : 'The desktop helper is unavailable.'}</div>}
+              {sysPerms.helper_error && <div>{tr('cua.helperConnectionFailed')}</div>}
               {sysPerms.recovery_guidance && (
                 <div className="cua-muted">
                   {platform === 'unsupported'
@@ -460,9 +459,7 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
 
         {apps?.persistence_available && savedRows.length > 0 && (
           <p className="cua-muted">
-            {zh
-              ? `已允许 ${apps.grants.length} · 已拒绝 ${apps.refusals.length}`
-              : `${apps.grants.length} allowed · ${apps.refusals.length} denied`}
+            {tr('cua.decisionCount', { allowed: apps.grants.length, denied: apps.refusals.length })}
           </p>
         )}
 

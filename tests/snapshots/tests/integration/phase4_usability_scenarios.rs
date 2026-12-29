@@ -29,7 +29,7 @@ use agistack_plan_todo_contracts::{ExecutionMode, PlanStatus, TodoItem, TodoStat
 use agistack_runtime::{Context, SettingsNamespaceSpec};
 use agistack_skills_rules_plugin::{ProjectRulesCatalog, SkillCatalog};
 use agistack_storage_sqlite::{SqliteAttachmentStore, SqliteStore};
-use agistack_tools_builtin::BuiltinToolsHost;
+use agistack_tools_builtin::{BuiltinToolsHost, SandboxBackendMode};
 use agistack_workflows_contracts::{WorkflowDefinition, WorkflowStep};
 use agistack_workflows_plugin::WorkflowService;
 use async_trait::async_trait;
@@ -646,6 +646,8 @@ async fn snapshot_26_sandbox_allow_network_volatile_propagation_to_builtin_bash(
     );
 
     let tools_ref = Arc::clone(&builtin);
+    let session = builtin.clone_with_sandbox_backend(SandboxBackendMode::Local);
+    builtin.set_sandbox_backend(SandboxBackendMode::Docker);
     sandbox_cell.subscribe(runtime.effects(), move |val| {
         if let Some(allow_net) = val.get("allow_network").and_then(Value::as_bool) {
             tools_ref.set_allow_network(allow_net);
@@ -658,9 +660,12 @@ async fn snapshot_26_sandbox_allow_network_volatile_propagation_to_builtin_bash(
         .update("sandbox", json!({ "allow_network": true }))
         .unwrap();
     assert!(builtin.allow_network());
+    assert!(session.allow_network());
+    assert_eq!(session.sandbox_backend(), SandboxBackendMode::Local);
+    assert_eq!(builtin.sandbox_backend(), SandboxBackendMode::Docker);
 
-    // Execute real bash command through BuiltinToolsHost after live propagation
-    let output = builtin
+    // The session keeps its backend while sharing live network policy.
+    let output = session
         .call("bash", r#"{"command":"printf 'net-toggle-ok'"}"#)
         .await
         .unwrap();
@@ -672,6 +677,7 @@ async fn snapshot_26_sandbox_allow_network_volatile_propagation_to_builtin_bash(
         .update("sandbox", json!({ "allow_network": false }))
         .unwrap();
     assert!(!builtin.allow_network());
+    assert!(!session.allow_network());
 
     runtime.dispose().await;
 }

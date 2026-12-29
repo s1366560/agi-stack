@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { WorkflowRunDto as Run } from '@agistack/workflows-contracts/generated/WorkflowRunDto';
+import type { WorkflowsI18nKey } from './locale';
 import { useWorkflowReport } from './WorkflowProvider';
 
 export const cancellable = new Set(['running','awaiting_approval','resumable']);
@@ -14,7 +15,7 @@ export function withActiveRuns(rows:Run[], limit:number) {
 }
 
 export function useWorkflowRuns(sdk:PluginUiSdk, session:string|null, generation:RefObject<number>,
-  zh:boolean, setError:(error:string|null)=>void, cancelFailed:string) {
+  setError:(error:WorkflowsI18nKey|null)=>void) {
   const report = useWorkflowReport();
   const [recent,setRecent] = useState<Run[]>([]);
   const [selected,setSelected] = useState<Run|null>(null);
@@ -68,7 +69,7 @@ export function useWorkflowRuns(sdk:PluginUiSdk, session:string|null, generation
       setRecent(prev=>[...prev.filter(p=>cancellable.has(p.status) && !rows.some(r=>r.run_id===p.run_id)),...rows]);
       setSelected(prev=>rows.find(r=>r.run_id===prev?.run_id) ?? prev);
     } catch {
-      if (ticket===generation.current) setError(zh?'无法加载工作流运行历史。':'Could not load workflow run history.');
+      if (ticket===generation.current) setError('workflows.historyFailed');
     } finally {
       if (ticket===generation.current) setLoading(false);
     }
@@ -86,7 +87,7 @@ export function useWorkflowRuns(sdk:PluginUiSdk, session:string|null, generation
          result.workflow_id!==run.workflow_id || result.status!=='cancelled') throw new Error();
       observe(result);
     } catch {
-      if (ticket===generation.current) setError(cancelFailed);
+      if (ticket===generation.current) setError('workflows.cancelFailed');
     } finally {
       if (ticket===generation.current) release(key);
     }
@@ -112,7 +113,7 @@ export function useWorkflowRuns(sdk:PluginUiSdk, session:string|null, generation
         observe(result);
         if (result.status==='running') schedule(run);
       } catch {
-        if (live && ticket===generation.current) setError(zh?'运行状态待核实，请刷新历史记录。':'Run status unconfirmed. Reload history.');
+        if (live && ticket===generation.current) setError('workflows.statusUnconfirmed');
       }
     };
     const schedule=(run:Run)=>{

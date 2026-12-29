@@ -182,6 +182,7 @@ test('apps/desktop/build/entitlements.mac.plist and docs/desktop-signing.md accu
     'com.apple.security.cs.allow-jit',
     'com.apple.security.cs.allow-unsigned-executable-memory',
     'com.apple.security.cs.disable-library-validation',
+    'com.apple.security.device.audio-input',
   ];
   // App Sandbox network entitlements retained as non-sandbox no-op declarations pending human review.
   const appSandboxNetworkKeys = [
@@ -198,13 +199,22 @@ test('apps/desktop/build/entitlements.mac.plist and docs/desktop-signing.md accu
     'Developer ID build must not claim App Sandbox unless explicitly enabled and reviewed',
   );
 
-  // Confirm packaged electron-builder.yml does not declare undocumented macOS TCC usage descriptions.
+  // Confirm packaged electron-builder.yml declares NSMicrophoneUsageDescription for consented audio capture
+  // and does not declare undocumented macOS TCC usage descriptions.
   const { yaml } = loadBuilderTools();
   const builderConfig = yaml.load(fs.readFileSync(path.join(desktopDir, 'electron-builder.yml'), 'utf8'));
   const extendInfo = builderConfig?.mac?.extendInfo ?? {};
+  assert.equal(
+    typeof extendInfo.NSMicrophoneUsageDescription,
+    'string',
+    'electron-builder.yml must declare NSMicrophoneUsageDescription for macOS audio capture',
+  );
+  assert.ok(
+    extendInfo.NSMicrophoneUsageDescription.trim().length > 0,
+    'NSMicrophoneUsageDescription must be non-empty',
+  );
   for (const tccKey of [
     'NSCameraUsageDescription',
-    'NSMicrophoneUsageDescription',
     'NSScreenCaptureUsageDescription',
     'NSAppleEventsUsageDescription',
   ]) {
@@ -217,6 +227,8 @@ test('apps/desktop/build/entitlements.mac.plist and docs/desktop-signing.md accu
   assert.match(signingDoc, /Packaged OS Permissions & Entitlements Inventory/);
   assert.match(signingDoc, /com\.apple\.security\.cs\.allow-jit/);
   assert.match(signingDoc, /com\.apple\.security\.cs\.disable-library-validation/);
+  assert.match(signingDoc, /com\.apple\.security\.device\.audio-input/);
+  assert.match(signingDoc, /NSMicrophoneUsageDescription/);
   assert.match(signingDoc, /com\.apple\.security\.network\.client/);
   assert.match(signingDoc, /com\.apple\.security\.app-sandbox/);
   assert.match(signingDoc, /clipboard-sanitized-write/);

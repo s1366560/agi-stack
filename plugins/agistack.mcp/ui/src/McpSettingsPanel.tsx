@@ -329,7 +329,7 @@ export function McpSettingsPanel({ sdk, resources }: {
               <div className="form-row">
                 <span className="form-label">{tr('mcp.argsLabel')}</span>
                 <ArgumentEditor value={mcpArgs} change={setMcpArgs} disabled={mcpBusy}
-                  label={tr('mcp.argsAria')} zh={i18n.locale.startsWith('zh')} />
+                  label={tr('mcp.argsAria')} tr={tr} />
               </div>
             </>
           ) : (

@@ -37,6 +37,7 @@ import { download } from './media';
 import { useI18n } from '@agistack/plugin-ui-sdk';
 import { sessionNames } from '@agistack/plugin-ui-sdk/session-names';
 import { translateLocal } from './locale';
+import { isZeroBasedHistory, projectDisplayTimelineTurns } from './sessionApprovalProjection';
 import {
   sessionPreset,
   useSessionStore,
@@ -188,14 +189,14 @@ export function ChatWorkbench({
     () => new Set(Object.keys(resolvingApprovals)),
     [resolvingApprovals],
   );
-  const askUserUi = useAskUserUiState(
-    activeSessionId,
-    approvals,
-    resolvingIds,
-    events.length,
-    locale,
-    onResolveApproval,
-  );
+  const lastEventSeq = events.length > 0 ? events[events.length - 1].seq : -1;
+  const askUserUi = useAskUserUiState(activeSessionId, approvals, resolvingIds, events.length, locale, onResolveApproval, {
+    lastSeq: lastEventSeq,
+    snapshotEventCount: snapshot?.event_count,
+    lastTurnEndReason: snapshot?.last_turn_end_reason,
+    pendingHitlCalls: snapshot?.pending_hitl_calls,
+    isZeroBased: isZeroBasedHistory(events, hasMoreEvents),
+  });
   const effectiveApprovals = askUserUi.visibleApprovals;
   const unresolvedHitlCalls = useMemo(
     () => (snapshot?.pending_hitl_calls ?? []).filter((cid) => !resolvingIds.has(cid)),
@@ -227,6 +228,13 @@ export function ChatWorkbench({
         resolvingApprovals,
       ),
     [activeSessionId, events, resolvingApprovals, snapshot, streaming, turnPendingInputs],
+  );
+  const displayProjection = useMemo(
+    () => projectDisplayTimelineTurns(
+      timelineTurns, snapshot, events, hasMoreEvents,
+      isStreaming || hasResolvingApprovals || effectiveApprovals.length > 0,
+    ),
+    [effectiveApprovals.length, events, hasMoreEvents, hasResolvingApprovals, isStreaming, snapshot, timelineTurns],
   );
 
   const toolReviews = useVisibleReviews(reviewInbox, activeSessionId, timelineTurns, routes);
@@ -363,7 +371,7 @@ export function ChatWorkbench({
     checkModel, modelReady, canQueue:modelReady && !sending && !uploading && !missing.length && !failed.length && !original &&
       !unavailablePreset && (!!text || !!stagedAttachments.length) && !stagedAttachments.some(a=>a.id.startsWith('local-')),
     draft:{text:draft,staged:stagedAttachments}, take:takeDraft, restore:restoreDraft, ready:editorRevision>0,
-    attachments:sessionAttachments, zh:locale.startsWith('zh'),
+    attachments:sessionAttachments, locale,
   });
   const submit = () => {
     if (!canSubmit) return;
@@ -392,7 +400,7 @@ export function ChatWorkbench({
   };
 
   const retries=useRetryTurn(sdk,activeSessionId,activeSummary?.created_at_ms,currentTurn,selectedPresetId,
-    blocked || !modelReady || isTurnActivelyRunning || unavailablePreset,locale.startsWith('zh'),checkModel);
+    blocked || !modelReady || isTurnActivelyRunning || unavailablePreset,locale,checkModel);
 
   const handleEditPrompt = (prompt: string, ids?: readonly string[]): void => {
     editCopy(prompt,ids);
@@ -466,23 +474,14 @@ export function ChatWorkbench({
       props={{ sessionId: activeSessionId, isStreaming: isTurnActivelyRunning }}
     >
       <div className={`composer-takeover-stack ${isWelcomeEmpty ? 'centered' : ''}`}>
-        {askUserUi.receiptNotice && (
-          <div
-            className="hitl-feedback-row hitl-receipt-notice"
-            data-testid="hitl-question-receipt"
-          >
-            <p className="hitl-feedback info" role="status">
-              {askUserUi.receiptNotice.text}
-            </p>
-            <button
-              type="button"
-              className="btn ghost sm"
-              onClick={askUserUi.dismissReceiptNotice}
-            >
-              {locale === 'zh-CN' ? '关闭提示' : 'Dismiss'}
+        {askUserUi.receiptNotices.map((notice) => (
+          <div key={`${notice.callId}:${notice.createdAtMs}`} className="hitl-feedback-row hitl-receipt-notice" data-testid="hitl-question-receipt">
+            <p className="hitl-feedback info" role="status">{notice.text}</p>
+            <button type="button" className="btn ghost sm" onClick={() => askUserUi.dismissReceiptNotice(notice)}>
+              {translateLocal('chat.dismissNotice', locale, t)}
             </button>
           </div>
-        )}
+        ))}
         {needsReview && activeSessionId && !unresolvedHitlCalls.length && operationId && !lastTurn?.uncertainTool ? (
           <SupervisionPanel
             key={reviewKey}
@@ -503,21 +502,15 @@ export function ChatWorkbench({
                   key={`${activeSessionId ?? ap.session_id}:${ap.call_id}:${ap.created_at_ms}`}
                   approval={ap}
                   drafts={sdk.drafts}
-                  busy={Boolean(resolvingApprovals[ap.call_id]) || (isAsk && askUserUi.isBusy(ap.call_id))}
-                  draft={isAsk ? askUserUi.draftFor(ap.call_id) : undefined}
-                  onDraftChange={isAsk ? (v) => askUserUi.setDraftFor(ap.call_id, v) : undefined}
-                  feedback={isAsk ? askUserUi.feedbackFor(ap.call_id) : undefined}
-                  onFeedbackChange={
-                    isAsk ? (next) => askUserUi.setFeedbackFor(ap.call_id, next) : undefined
-                  }
-                  onDismiss={
-                    isAsk && askUserUi.canDismiss(ap.call_id)
-                      ? () => askUserUi.dismiss(ap.call_id)
-                      : undefined
-                  }
+                  busy={Boolean(resolvingApprovals[ap.call_id]) || (isAsk && askUserUi.isBusy(ap))}
+                  draft={isAsk ? askUserUi.draftFor(ap) : undefined}
+                  onDraftChange={isAsk ? (v) => askUserUi.setDraftFor(ap, v) : undefined}
+                  feedback={isAsk ? askUserUi.feedbackFor(ap) : undefined}
+                  onFeedbackChange={isAsk ? (next) => askUserUi.setFeedbackFor(ap, next) : undefined}
+                  onDismiss={isAsk && askUserUi.canDismiss(ap) ? () => askUserUi.dismiss(ap) : undefined}
                   onResolve={async (_callId, decision, text) => {
                     const result = await askUserUi.resolveApproval(ap, decision, text);
-                    queue.decided(ap,decision,result);
+                    queue.decided(ap, decision, result);
                     return result;
                   }}
                 />
@@ -557,12 +550,12 @@ export function ChatWorkbench({
         ) : null}
         {cleared?.scope === scope && !draft && (
           <div className="hitl-actions" role="status">
-            {locale.startsWith('zh') ? '已清空文字' : 'Text cleared'}
+            {translateLocal('composer.cleared', locale, t)}
             <button type="button" className="btn sm" onClick={() => {
               setDraft(cleared.text);
               setCleared(undefined);
               textareaRef.current?.focus();
-            }}>{locale.startsWith('zh') ? '撤销' : 'Undo'}</button>
+            }}>{translateLocal('composer.undo', locale, t)}</button>
           </div>
         )}
         {retries.notice}
@@ -694,10 +687,11 @@ export function ChatWorkbench({
                     data-testid="agent-timeline"
                   >
                     {timelineTurns.map((turn, idx) => {
+                      const displayTurn = displayProjection.viewTurns[idx] ?? turn;
                       const boundId = operationFor(turn);
                       return <TimelineTurnView
                         key={`turn-${turn.turn}`}
-                        turn={turn}
+                        turn={displayTurn}
                         reviewTarget={toolReviews.target?.turn === turn.turn ? toolReviews.target : undefined}
                         reviewPending={turn.uncertainTool ? toolReviews.reviewPending(turn) : undefined}
                         toolReview={turn.uncertainTool && activeSessionId
@@ -758,7 +752,7 @@ export function ChatWorkbench({
               </div>
 
               <TurnNavigator
-                turns={timelineTurns}
+                turns={displayProjection.navigatorTurns}
                 activeTurn={activeTurn}
                 onJumpToTurn={scrollToTurn}
               />
