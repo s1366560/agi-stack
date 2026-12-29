@@ -21,6 +21,25 @@ pub(crate) use legacy::legacy_document;
 #[cfg(test)]
 mod tests;
 
+pub(crate) type LegacyDocumentPort =
+    Option<Arc<dyn agistack_core::ports::session_document::SessionDocumentPort>>;
+
+pub(crate) fn legacy_plan_pair(
+    #[allow(unused_variables)] store: Arc<dyn SessionDocumentStore>,
+) -> (LegacyDocumentPort, LegacyDocumentPort) {
+    #[cfg(feature = "legacy-plans")]
+    {
+        (
+            Some(legacy_document(store.clone(), "plans")),
+            Some(legacy_document(store, "todos")),
+        )
+    }
+    #[cfg(not(feature = "legacy-plans"))]
+    {
+        (None, None)
+    }
+}
+
 const CAPABILITY: &str = "event:request:host.session.document";
 
 #[derive(Deserialize)]

@@ -11,7 +11,7 @@ use agistack_plugin_sdk::native::{
 };
 use async_trait::async_trait;
 use lifecycle::Owner;
-pub use lifecycle::{activate, shared_factory};
+pub use lifecycle::{activate, legacy_bridge_contract, shared_factory};
 pub use receipts::Receipts;
 use serde::Deserialize;
 use serde_json::{json, Value};

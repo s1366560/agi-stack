@@ -521,6 +521,45 @@ mod tests {
                 assert!(summary.fingerprint.starts_with("sha256:"));
                 assert_eq!(summary.fingerprint.len(), 7 + 64);
             }
+            for service in [
+                "cloud-edge",
+                "opensky",
+                "bot-acp",
+                "bot-agent-bridge",
+                "workflows",
+                "memory-graph",
+                "ptc-wasm",
+                "skills-rules",
+                "tools-workspace",
+                "dev-workspace",
+            ] {
+                let specs = exported
+                    .service_contracts
+                    .get(service)
+                    .unwrap_or_else(|| panic!("missing service contract summary for {service}"));
+                assert_eq!(
+                    specs.first().map(|s| s.contract_version.as_str()),
+                    Some("1.0.0"),
+                    "service {service} must advertise decoupled 1.0.0 contract"
+                );
+            }
+            let has_legacy = |svc: &str, ver: &str| {
+                exported.service_contracts[svc]
+                    .iter()
+                    .any(|s| s.contract_version == ver && s.legacy_versions.iter().any(|v| v == ver))
+            };
+            assert!(has_legacy("cloud-edge", "0.2.0"));
+            assert!(has_legacy("cloud-edge", "0.2.1"));
+            assert!(has_legacy("bot-acp", "0.2.1"));
+            assert!(has_legacy("bot-acp", "0.2.2"));
+            assert!(has_legacy("bot-agent-bridge", "0.2.1"));
+            assert!(has_legacy("bot-agent-bridge", "0.2.2"));
+            assert!(has_legacy("workflows", "0.2.1"));
+            assert!(has_legacy("workflows", "0.3.1"));
+            assert!(has_legacy("skills-rules", "0.3.0"));
+            assert!(has_legacy("skills-rules", "0.3.4"));
+            assert!(has_legacy("dev-workspace", "0.2.2"));
+            assert!(has_legacy("dev-workspace", "0.2.3"));
         }
     }
 

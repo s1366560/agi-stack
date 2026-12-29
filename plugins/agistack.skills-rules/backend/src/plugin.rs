@@ -728,9 +728,13 @@ impl SkillsRulesFactory {
     }
 }
 
+pub fn legacy_service_manifest(_profile: &str, version: &str) -> Option<PluginManifestV2> {
+    legacy::contract(version)
+}
+
 impl PluginFactory for SkillsRulesFactory {
-    fn legacy_guest_contract(&self, _: &str, version: &str) -> Option<PluginManifestV2> {
-        legacy::contract(version)
+    fn legacy_guest_contract(&self, profile: &str, version: &str) -> Option<PluginManifestV2> {
+        legacy_service_manifest(profile, version)
     }
 
     fn guest_contract(&self) -> PluginManifestV2 {

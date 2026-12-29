@@ -311,12 +311,19 @@
   "legacy_v1_caps": {
     "agistack.agent-runtime": "0.3.14",
     "agistack.bot": "0.3.7",
+    "agistack.bot-acp": "0.3.6",
+    "agistack.bot-agent-bridge": "0.3.7",
+    "agistack.cloud-edge": "0.2.12",
     "agistack.cloud-sandbox": "0.2.5",
     "agistack.cua": "0.3.9",
+    "agistack.dev-workspace": "0.3.7",
     "agistack.llm-router": "0.3.7",
     "agistack.mcp": "0.3.5",
     "agistack.orchestration": "0.3.8",
-    "agistack.plugin-tools": "0.2.7"
+    "agistack.plugin-tools": "0.2.7",
+    "agistack.skills-rules": "0.3.9",
+    "agistack.tools-workspace": "0.3.6",
+    "agistack.workflows": "0.4.0"
   },
   "legacy_v1_excluded": [
     "agistack.opensky"
@@ -336,6 +343,18 @@
       "en": "Newer release v0.4.0 requires a newer AGI Stack Desktop/Host supporting Bot contract v2.1 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.7.",
       "zh-CN": "新版本 v0.4.0 需要支持 Bot v2.1 契约的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.7）。"
     },
+    "agistack.bot-acp": {
+      "en": "Newer releases require a newer AGI Stack Desktop/Host supporting bot-acp contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.6.",
+      "zh-CN": "新版本需要支持 bot-acp v1.0 契约的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.6）。"
+    },
+    "agistack.bot-agent-bridge": {
+      "en": "Newer releases require a newer AGI Stack Desktop/Host supporting bot-agent-bridge contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.7.",
+      "zh-CN": "新版本需要支持 bot-agent-bridge v1.0 契约的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.7）。"
+    },
+    "agistack.cloud-edge": {
+      "en": "Newer releases require a newer AGI Stack Desktop/Host supporting cloud-edge contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.2.12.",
+      "zh-CN": "新版本需要支持 cloud-edge v1.0 契约的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.2.12）。"
+    },
     "agistack.cloud-sandbox": {
       "en": "Newer release v0.3.0 requires AGI Stack Desktop/Host v0.4.0 supporting cloud-sandbox contract v0.2.6 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.2.5.",
       "zh-CN": "新版本 v0.3.0 需要支持 cloud-sandbox v0.2.6 契约的 AGI Stack Desktop/Host v0.4.0（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.2.5）。"
@@ -343,6 +362,10 @@
     "agistack.cua": {
       "en": "Newer release v0.4.0 requires AGI Stack Desktop/Host v0.4.0 supporting cua contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.9.",
       "zh-CN": "新版本 v0.4.0 需要支持 cua v1.0 契约的 AGI Stack Desktop/Host v0.4.0（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.9）。"
+    },
+    "agistack.dev-workspace": {
+      "en": "Newer releases require a newer AGI Stack Desktop/Host supporting dev-workspace contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.7.",
+      "zh-CN": "新版本需要支持 dev-workspace v1.0 契约的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.7）。"
     },
     "agistack.llm-router": {
       "en": "Newer release v0.4.0 requires AGI Stack Desktop/Host v0.4.0 supporting llm-router contract v0.3.8 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.7.",
@@ -359,6 +382,18 @@
     "agistack.plugin-tools": {
       "en": "Newer release v0.3.0 requires AGI Stack Desktop/Host v0.4.0 supporting Schema 2.2 on_tool activation (incompatible with v0.2.0); this client shows verified compatible versions up to v0.2.7.",
       "zh-CN": "新版本 v0.3.0 需要支持 Schema 2.2 on_tool 激活能力的 AGI Stack Desktop/Host v0.4.0（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.2.7）。"
+    },
+    "agistack.skills-rules": {
+      "en": "Newer releases require a newer AGI Stack Desktop/Host supporting skills-rules contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.9.",
+      "zh-CN": "新版本需要支持 skills-rules v1.0 契约的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.9）。"
+    },
+    "agistack.tools-workspace": {
+      "en": "Newer releases require a newer AGI Stack Desktop/Host supporting tools-workspace contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.6.",
+      "zh-CN": "新版本需要支持 tools-workspace v1.0 契约的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.6）。"
+    },
+    "agistack.workflows": {
+      "en": "Newer releases require a newer AGI Stack Desktop/Host supporting workflows contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.4.0.",
+      "zh-CN": "新版本需要支持 workflows v1.0 契约的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.4.0）。"
     }
   },
   "package_overrides": {

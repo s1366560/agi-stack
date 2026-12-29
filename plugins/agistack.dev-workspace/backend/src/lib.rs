@@ -16,7 +16,7 @@ pub use agistack_dev_workspace_contracts::sync as workspace_sync;
 #[cfg(feature = "in-host")]
 pub use agistack_dev_workspace_contracts::{validated_folders, WorkspaceFolderPort};
 #[cfg(feature = "in-host")]
-pub use desktop::{DevWorkspaceFactory, DevWorkspacePlugin};
+pub use desktop::{legacy_service_manifest, DevWorkspaceFactory, DevWorkspacePlugin};
 #[cfg(feature = "in-host")]
 pub use ports::{DesktopPort, TerminalPort};
 #[cfg(feature = "in-host")]

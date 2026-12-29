@@ -521,6 +521,8 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         plugin_manager.market().enable_local_dir(dir)?;
     }
     let sweeper_harness = Arc::clone(&harness);
+    let (legacy_plans, legacy_todos) =
+        crate::session_document::legacy_plan_pair(storage.plugin_documents);
     agistack_guest_adapters::Resources {
         runtime_profile: cli.profile.as_str().to_string(),
         workspace_root: cli.workspace.clone(),
@@ -535,20 +537,8 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         vectors: storage.vectors,
         embedder: Some(build_local_embedder(llm_allow_loopback)),
         image_resolver: Some(image_resolver),
-        #[cfg(feature = "legacy-plans")]
-        legacy_plans: Some(crate::session_document::legacy_document(
-            storage.plugin_documents.clone(),
-            "plans",
-        )),
-        #[cfg(not(feature = "legacy-plans"))]
-        legacy_plans: None,
-        #[cfg(feature = "legacy-plans")]
-        legacy_todos: Some(crate::session_document::legacy_document(
-            storage.plugin_documents,
-            "todos",
-        )),
-        #[cfg(not(feature = "legacy-plans"))]
-        legacy_todos: None,
+        legacy_plans,
+        legacy_todos,
         session_documents: storage.session_documents,
         state_persistence: Arc::new(SqliteStateAdapter(state_store)),
         schedule_ledger: Arc::new(crate::wiring::schedule::ScheduleJournal::new(

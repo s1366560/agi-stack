@@ -11,6 +11,9 @@ provides = ["capability:dev-workspace", "capability:terminals"]
 host_api = "^0.2.0"
 platforms = ["*"]
 
+[compatibility.service_contracts]
+dev-workspace = "^1.0.0"
+
 [runtime]
 kind = "wasm_module"
 parallel = true
