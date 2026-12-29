@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { MemoryGraphPanel } from './MemoryGraphPanel';
 import { memoryTestSdk } from './memoryTestSdk';
@@ -41,5 +41,6 @@ it('shows the authorized model and destination before sending one explicit comma
   expect(execute).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByRole('button',{name:'Distill Active Session'}));
   await screen.findByText(/Distilled 1 memories/);
-  expect(execute.mock.calls.map(([key])=>key)).toEqual(['memory.model','memory.submit','memory.model']);
+  await waitFor(()=>expect(execute.mock.calls.map(([key])=>key)).toEqual(['memory.model','memory.submit','memory.model']));
+  await screen.findByText(/demo.*agent/);
 });
