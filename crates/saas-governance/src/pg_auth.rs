@@ -78,6 +78,7 @@ impl PgPlatformAuthStore {
         tenant_id: &str,
         session_id: Option<&str>,
         auth_method: &str,
+        credential_role: Option<&str>,
     ) -> GovernanceResult<DataPlaneAccessVerdict> {
         let is_jwt = auth_method == "jwt";
         let now = now_ms();
@@ -151,12 +152,17 @@ impl PgPlatformAuthStore {
         let binding_exists = row.get::<Option<String>, _>("binding_user_id").is_some();
         let platform_role: Option<String> = row.get("platform_role");
         let platform_revoked_at_ms: Option<i64> = row.get("platform_revoked_at_ms");
-        let is_platform_superadmin = if binding_exists {
+        let user_is_platform_superadmin = if binding_exists {
             platform_revoked_at_ms.is_none()
                 && platform_role.as_deref() == Some(PlatformRoleDto::PlatformSuperadmin.as_str())
         } else {
             membership_role.eq_ignore_ascii_case("superadmin")
         };
+        let is_platform_superadmin = crate::auth_store::effective_credential_superadmin(
+            user_is_platform_superadmin,
+            auth_method,
+            credential_role,
+        );
 
         if tenant_status != AdminTenantStatus::Active && !is_platform_superadmin {
             return Ok(DataPlaneAccessVerdict::TenantSuspended(format!(

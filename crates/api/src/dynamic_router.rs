@@ -167,16 +167,16 @@ pub async fn dispatch_plugin_ws(
                 Ok(r) => r,
                 Err(resp) => return resp,
             };
-        if matched.info.auth != RouteAuthMode::Public {
-            if let Some(resp) = crate::governance::enforce_principal_governance(
-                &state,
-                &mut resolved.principal,
-                resolved.session_id.as_deref(),
-            )
-            .await
-            {
-                return resp;
-            }
+        // Always enforce governance on explicitly attached credentials even for `Public` routes
+        // (anonymous `auth_method == "none"` principals pass through unchanged).
+        if let Some(resp) = crate::governance::enforce_principal_governance(
+            &state,
+            &mut resolved.principal,
+            resolved.session_id.as_deref(),
+        )
+        .await
+        {
+            return resp;
         }
         if let Some(perm) = &matched.info.permission {
             if let Err(reason) = state
@@ -284,16 +284,14 @@ pub async fn dispatch_plugin_ws(
             Err(resp) => return resp,
         };
 
-    if matched.auth != RouteAuthMode::Public {
-        if let Some(resp) = crate::governance::enforce_principal_governance(
-            &state,
-            &mut resolved.principal,
-            resolved.session_id.as_deref(),
-        )
-        .await
-        {
-            return resp;
-        }
+    if let Some(resp) = crate::governance::enforce_principal_governance(
+        &state,
+        &mut resolved.principal,
+        resolved.session_id.as_deref(),
+    )
+    .await
+    {
+        return resp;
     }
 
     if let Some(perm) = &matched.permission {
@@ -432,18 +430,17 @@ async fn dispatch_plugin_route_inner(
         Err(resp) => return resp,
     };
 
-    // Enforce governance and apply D-3 effective superadmin promotion/downgrade BEFORE
-    // evaluating plugin permissions or platform-superadmin route gates.
-    if matched.info.auth != RouteAuthMode::Public {
-        if let Some(resp) = crate::governance::enforce_principal_governance(
-            &state,
-            &mut resolved.principal,
-            resolved.session_id.as_deref(),
-        )
-        .await
-        {
-            return resp;
-        }
+    // Always enforce governance on explicitly attached credentials even for `Public` routes
+    // (anonymous `auth_method == "none"` principals pass through unchanged), and apply D-3
+    // promotion/downgrade BEFORE evaluating plugin permissions or superadmin route gates.
+    if let Some(resp) = crate::governance::enforce_principal_governance(
+        &state,
+        &mut resolved.principal,
+        resolved.session_id.as_deref(),
+    )
+    .await
+    {
+        return resp;
     }
 
     let principal = resolved.principal;

@@ -124,6 +124,7 @@ impl TenantGovernanceGuard for PgTenantGovernanceGuard {
                 &principal.tenant_id,
                 session_id,
                 &principal.auth_method,
+                Some(principal.role.as_str()),
             )
             .await
         {
@@ -417,6 +418,32 @@ mod tests {
             .await
             .unwrap();
         assert!(ok.is_platform_superadmin);
+
+        // 2b. Active superadmin's delegated member API key and device token stay non-superadmin.
+        let delegated_key = PrincipalContext {
+            role: "member".into(),
+            auth_method: "api_key".into(),
+            ..principal.clone()
+        };
+        assert!(
+            !guard
+                .verify_principal_access(&delegated_key, None)
+                .await
+                .unwrap()
+                .is_platform_superadmin
+        );
+        let delegated_dev = PrincipalContext {
+            role: "member".into(),
+            auth_method: "device_token".into(),
+            ..principal.clone()
+        };
+        assert!(
+            !guard
+                .verify_principal_access(&delegated_dev, None)
+                .await
+                .unwrap()
+                .is_platform_superadmin
+        );
 
         // 3. Granting then revoking platform_role_bindings creates tombstone -> removes superadmin bypass.
         guard

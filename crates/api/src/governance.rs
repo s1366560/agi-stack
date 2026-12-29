@@ -92,6 +92,10 @@ pub(crate) async fn check_principal_governance(
         return Ok(());
     };
     let access = guard.verify_principal_access(principal, session_id).await?;
+    let effective_superadmin = access.is_platform_superadmin
+        && (principal.auth_method == "jwt"
+            || (principal.auth_method != "device_token"
+                && principal.role.eq_ignore_ascii_case("superadmin")));
     let member_perms = state
         .kernel
         .permissions()
@@ -101,7 +105,7 @@ pub(crate) async fn check_principal_governance(
         .permissions()
         .default_permissions_for_role("superadmin");
     principal.apply_effective_platform_superadmin(
-        access.is_platform_superadmin,
+        effective_superadmin,
         member_perms,
         superadmin_perms,
     );
@@ -172,3 +176,7 @@ pub(crate) mod governance_pr1a_auth_tests;
 #[cfg(test)]
 #[path = "governance_pr1a_streams_tests.rs"]
 mod governance_pr1a_streams_tests;
+
+#[cfg(test)]
+#[path = "governance_pr1a_hardening_tests.rs"]
+mod governance_pr1a_hardening_tests;

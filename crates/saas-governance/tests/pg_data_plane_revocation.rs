@@ -174,36 +174,60 @@ async fn pg_verify_data_plane_access_revocation_d3_roles_and_unknown_status_fail
         .unwrap();
 
     assert_eq!(
-        auth.verify_data_plane_access(&member.id, "tenant-alpha", Some("auth-m-1"), "jwt")
-            .await
-            .unwrap(),
+        auth.verify_data_plane_access(
+            &member.id,
+            "tenant-alpha",
+            Some("auth-m-1"),
+            "jwt",
+            Some("member")
+        )
+        .await
+        .unwrap(),
         DataPlaneAccessVerdict::Allowed {
             is_platform_superadmin: false
         }
     );
     assert!(matches!(
-        auth.verify_data_plane_access(&member.id, "tenant-alpha", Some("auth-m-exp"), "jwt")
+        auth.verify_data_plane_access(
+            &member.id,
+            "tenant-alpha",
+            Some("auth-m-exp"),
+            "jwt",
+            Some("member")
+        )
+        .await
+        .unwrap(),
+        DataPlaneAccessVerdict::SessionRevoked(_)
+    ));
+    assert!(matches!(
+        auth.verify_data_plane_access(&member.id, "tenant-alpha", None, "jwt", Some("member"))
             .await
             .unwrap(),
         DataPlaneAccessVerdict::SessionRevoked(_)
     ));
     assert!(matches!(
-        auth.verify_data_plane_access(&member.id, "tenant-alpha", None, "jwt")
-            .await
-            .unwrap(),
-        DataPlaneAccessVerdict::SessionRevoked(_)
-    ));
-    assert!(matches!(
-        auth.verify_data_plane_access(&member.id, "tenant-alpha", Some("auth-unknown"), "jwt")
-            .await
-            .unwrap(),
+        auth.verify_data_plane_access(
+            &member.id,
+            "tenant-alpha",
+            Some("auth-unknown"),
+            "jwt",
+            Some("member")
+        )
+        .await
+        .unwrap(),
         DataPlaneAccessVerdict::SessionRevoked(_)
     ));
     assert!(auth.revoke_session("auth-m-1").await.unwrap());
     assert!(matches!(
-        auth.verify_data_plane_access(&member.id, "tenant-alpha", Some("auth-m-1"), "jwt")
-            .await
-            .unwrap(),
+        auth.verify_data_plane_access(
+            &member.id,
+            "tenant-alpha",
+            Some("auth-m-1"),
+            "jwt",
+            Some("member")
+        )
+        .await
+        .unwrap(),
         DataPlaneAccessVerdict::SessionRevoked(_)
     ));
 
@@ -218,9 +242,15 @@ async fn pg_verify_data_plane_access_revocation_d3_roles_and_unknown_status_fail
     .await
     .unwrap();
     assert_eq!(
-        auth.verify_data_plane_access(&boot_super.id, "tenant-alpha", Some("auth-boot"), "jwt")
-            .await
-            .unwrap(),
+        auth.verify_data_plane_access(
+            &boot_super.id,
+            "tenant-alpha",
+            Some("auth-boot"),
+            "jwt",
+            Some("superadmin")
+        )
+        .await
+        .unwrap(),
         DataPlaneAccessVerdict::Allowed {
             is_platform_superadmin: true
         }
@@ -228,9 +258,15 @@ async fn pg_verify_data_plane_access_revocation_d3_roles_and_unknown_status_fail
     // Revoke legacy bootstrap superadmin -> tombstone overrides memberships.role='superadmin'.
     assert!(auth.revoke_platform_role(&boot_super.id).await.unwrap());
     assert_eq!(
-        auth.verify_data_plane_access(&boot_super.id, "tenant-alpha", Some("auth-boot"), "jwt")
-            .await
-            .unwrap(),
+        auth.verify_data_plane_access(
+            &boot_super.id,
+            "tenant-alpha",
+            Some("auth-boot"),
+            "jwt",
+            Some("superadmin")
+        )
+        .await
+        .unwrap(),
         DataPlaneAccessVerdict::Allowed {
             is_platform_superadmin: false
         }
@@ -278,21 +314,80 @@ async fn pg_verify_data_plane_access_revocation_d3_roles_and_unknown_status_fail
     assert!(!auth.is_session_active("auth-boot").await.unwrap());
     assert!(auth.is_session_active("auth-b-1").await.unwrap());
 
-    // Mint fresh sessions / use api_key to test suspended-tenant Data Plane bypass rules.
+    // Mint a fresh JWT session for promoted PlatformSuperadmin to test suspended-tenant bypass.
+    auth.create_session_with_id(
+        "auth-prom-susp",
+        &promoted.id,
+        "tenant-alpha",
+        "hash-prom",
+        exp,
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        auth.verify_data_plane_access(&promoted.id, "tenant-alpha", None, "api_key")
-            .await
-            .unwrap(),
+        auth.verify_data_plane_access(
+            &promoted.id,
+            "tenant-alpha",
+            Some("auth-prom-susp"),
+            "jwt",
+            Some("member")
+        )
+        .await
+        .unwrap(),
         DataPlaneAccessVerdict::Allowed {
             is_platform_superadmin: true
         }
     );
+    // Superadmin's explicit `superadmin` API key retains bypass; delegated `member`/`viewer`
+    // API keys and `device_token`s MUST be rejected with TenantSuspended.
+    assert_eq!(
+        auth.verify_data_plane_access(
+            &promoted.id,
+            "tenant-alpha",
+            None,
+            "api_key",
+            Some("superadmin")
+        )
+        .await
+        .unwrap(),
+        DataPlaneAccessVerdict::Allowed {
+            is_platform_superadmin: true
+        }
+    );
+    for (method, role) in [
+        ("api_key", "member"),
+        ("api_key", "viewer"),
+        ("device_token", "member"),
+        ("device_token", "superadmin"),
+    ] {
+        assert!(
+            matches!(
+                auth.verify_data_plane_access(
+                    &promoted.id,
+                    "tenant-alpha",
+                    None,
+                    method,
+                    Some(role)
+                )
+                .await
+                .unwrap(),
+                DataPlaneAccessVerdict::TenantSuspended(_)
+            ),
+            "expected TenantSuspended for promoted SA delegated {method}/{role}"
+        );
+    }
     for denied_uid in [&boot_super.id, &operator.id, &auditor.id, &member.id] {
         assert!(
             matches!(
-                auth.verify_data_plane_access(denied_uid, "tenant-alpha", None, "api_key")
-                    .await
-                    .unwrap(),
+                auth.verify_data_plane_access(
+                    denied_uid,
+                    "tenant-alpha",
+                    None,
+                    "api_key",
+                    Some("superadmin")
+                )
+                .await
+                .unwrap(),
                 DataPlaneAccessVerdict::TenantSuspended(_)
             ),
             "expected TenantSuspended for user {denied_uid}"
@@ -304,9 +399,15 @@ async fn pg_verify_data_plane_access_revocation_d3_roles_and_unknown_status_fail
         .await
         .unwrap();
     assert!(matches!(
-        auth.verify_data_plane_access(&promoted.id, "tenant-alpha", None, "api_key")
-            .await
-            .unwrap(),
+        auth.verify_data_plane_access(
+            &promoted.id,
+            "tenant-alpha",
+            None,
+            "api_key",
+            Some("superadmin")
+        )
+        .await
+        .unwrap(),
         DataPlaneAccessVerdict::UserInactive(_)
     ));
 
@@ -316,8 +417,14 @@ async fn pg_verify_data_plane_access_revocation_d3_roles_and_unknown_status_fail
         .await
         .unwrap();
     assert!(matches!(
-        auth.verify_data_plane_access(&beta_user.id, "tenant-beta", Some("auth-b-1"), "jwt")
-            .await,
+        auth.verify_data_plane_access(
+            &beta_user.id,
+            "tenant-beta",
+            Some("auth-b-1"),
+            "jwt",
+            Some("member")
+        )
+        .await,
         Err(GovernanceError::Storage(_))
     ));
     assert!(matches!(

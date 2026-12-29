@@ -25,40 +25,19 @@ use axum::http::{header, Request, StatusCode};
 use axum::routing::get;
 use axum::Router;
 use futures::{SinkExt, StreamExt};
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tower::ServiceExt;
 
-use crate::governance::governance_pr1a_auth_tests::MockGovernanceGuard;
+use crate::governance::governance_pr1a_auth_tests::{json_body, login, MockGovernanceGuard};
 use crate::governance::TenantGovernanceGuard;
 use crate::tests::NoopWasmJsExecutor;
 use crate::ws::handle_socket_with_session_and_ping_interval;
 use crate::{build_router, ApiState};
 
-async fn json_body(resp: axum::response::Response) -> Value {
-    let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
-        .await
-        .unwrap();
-    serde_json::from_slice(&bytes).unwrap()
-}
-
 async fn login_token(app: &Router, email: &str, password: &str, tenant: &str) -> String {
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/auth/login")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({ "email": email, "password": password, "tenant_id": tenant })
-                        .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let resp = login(app, email, password, tenant).await;
     assert_eq!(resp.status(), StatusCode::OK);
     json_body(resp).await["token"].as_str().unwrap().to_string()
 }
@@ -712,25 +691,55 @@ async fn live_sse_plugin_sse_and_plugin_ws_terminate_after_mid_stream_suspension
         .expect("plugin SSE must close on recheck tick after session revoke");
     assert!(next_p.is_none(), "expected EOF on plugin SSE after revoke");
 
-    // 3. Live plugin WS /api/v1/p/demo.ws/ws/echo closes on periodic tick AND inbound frame after revoke.
+    // 3. Live plugin WS /api/v1/p/demo.ws/ws/echo closes on periodic tick after suspension
+    //    AND closes promptly when a superadmin caller loses superadmin privilege mid-connection.
+    let (super_user, _) = state
+        .identity
+        .create_user(
+            "super@acme.test",
+            "Super",
+            "Pass1234!",
+            "acme",
+            TenantRole::Superadmin,
+        )
+        .unwrap();
     let tok_ws = login_token(&app, "owner@acme.test", "Pass1234!", "acme").await;
+    let tok_sa = login_token(&app, "super@acme.test", "Pass1234!", "acme").await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
 
-    let ws_req = tokio_tungstenite::tungstenite::http::Request::builder()
-        .uri(format!("ws://{addr}/api/v1/p/demo.ws/ws/echo"))
-        .header("Host", addr.to_string())
-        .header("Connection", "Upgrade")
-        .header("Upgrade", "websocket")
-        .header("Sec-WebSocket-Version", "13")
-        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
-        .header("Authorization", format!("Bearer {tok_ws}"))
-        .body(())
+    let ws_req = |tok: &str| {
+        tokio_tungstenite::tungstenite::http::Request::builder()
+            .uri(format!("ws://{addr}/api/v1/p/demo.ws/ws/echo"))
+            .header("Host", addr.to_string())
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Authorization", format!("Bearer {tok}"))
+            .body(())
+            .unwrap()
+    };
+    async fn expect_ws_closed<S>(ws: &mut S, label: &str)
+    where
+        S: futures::Stream<Item = Result<WsMsg, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), ws.next()).await {
+                Ok(Some(Ok(WsMsg::Close(_)))) | Ok(None) => return,
+                Ok(Some(Ok(_))) => continue,
+                _ => break,
+            }
+        }
+        panic!("{label}");
+    }
+    let (mut pws, _) = tokio_tungstenite::connect_async(ws_req(&tok_ws))
+        .await
         .unwrap();
-    let (mut pws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
     pws.send(WsMsg::Text("hello".into())).await.unwrap();
     let echo = tokio::time::timeout(Duration::from_secs(2), pws.next())
         .await
@@ -748,22 +757,38 @@ async fn live_sse_plugin_sse_and_plugin_ws_terminate_after_mid_stream_suspension
         .unwrap()
         .suspended_tenants
         .insert("acme".into());
-    let mut pws_closed = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout(Duration::from_millis(500), pws.next()).await {
-            Ok(Some(Ok(WsMsg::Close(_)))) | Ok(None) => {
-                pws_closed = true;
-                break;
-            }
-            Ok(Some(Ok(_))) => continue,
-            _ => break,
-        }
-    }
-    assert!(
-        pws_closed,
-        "live plugin WS must close promptly on periodic tick after tenant suspension"
-    );
+    expect_ws_closed(
+        &mut pws,
+        "live plugin WS must close promptly on periodic tick after tenant suspension",
+    )
+    .await;
+
+    // 4. Superadmin plugin WS disconnects promptly when superadmin is revoked mid-connection
+    //    even while tenant and session remain active and route requires no superadmin permission.
+    guard.state.write().unwrap().suspended_tenants.clear();
+    let (mut sa_ws, _) = tokio_tungstenite::connect_async(ws_req(&tok_sa))
+        .await
+        .unwrap();
+    sa_ws.send(WsMsg::Text("admin".into())).await.unwrap();
+    let sa_echo = tokio::time::timeout(Duration::from_secs(2), sa_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_eq!(sa_echo, "echo:admin");
+    guard
+        .state
+        .write()
+        .unwrap()
+        .platform_superadmin_overrides
+        .insert(super_user.id.clone(), false);
+    expect_ws_closed(
+        &mut sa_ws,
+        "live plugin WS started as superadmin must close after mid-connection superadmin revocation",
+    )
+    .await;
 
     server.abort();
     state.kernel.dispose().await;

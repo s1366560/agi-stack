@@ -218,6 +218,7 @@ async fn list_api_keys(
 async fn create_api_key(
     State(state): State<ApiState>,
     Extension(principal): Extension<PrincipalContext>,
+    role_ext: Option<Extension<crate::state::CredentialRole>>,
     Json(req): Json<MintApiKeyRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
     require_perm(&state, &principal, HOST_PERM_TENANTS_ADMIN)?;
@@ -232,6 +233,36 @@ async fn create_api_key(
         None => TenantRole::Member,
     };
     ensure_role_assignable(&principal, role)?;
+    if matches!(
+        principal.auth_method.as_str(),
+        "jwt" | "api_key" | "device_token"
+    ) {
+        let max_mintable_role = role_ext
+            .as_ref()
+            .and_then(|Extension(crate::state::CredentialRole(raw))| TenantRole::parse(raw))
+            .or_else(|| {
+                state
+                    .identity
+                    .get_membership_role(&principal.tenant_id, &principal.user_id)
+                    .ok()
+                    .flatten()
+            });
+        if let Some(max_role) = max_mintable_role {
+            if role > max_role {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": "forbidden",
+                        "detail": format!(
+                            "cannot mint '{}' api key above caller's tenant membership role '{}'",
+                            role.as_str(),
+                            max_role.as_str()
+                        )
+                    })),
+                ));
+            }
+        }
+    }
     let (summary, minted) = state
         .identity
         .mint_tenant_api_key(&principal.tenant_id, &principal.user_id, &label, role)

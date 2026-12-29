@@ -43,6 +43,26 @@ pub enum DataPlaneAccessVerdict {
     UserInactive(String),
 }
 
+/// Resolve whether a presented credential may exercise Data Plane `PlatformSuperadmin`
+/// privilege (including suspended-tenant bypass). Full user sessions (`jwt`, `login`)
+/// inherit the user's authoritative D-3 binding; least-privilege `device_token`s NEVER
+/// escalate; `api_key`s retain superadmin authority strictly when explicitly minted with
+/// role `superadmin` AND the user's D-3 binding is still active.
+pub(crate) fn effective_credential_superadmin(
+    user_is_platform_superadmin: bool,
+    auth_method: &str,
+    credential_role: Option<&str>,
+) -> bool {
+    if !user_is_platform_superadmin {
+        return false;
+    }
+    match auth_method {
+        "jwt" | "login" => true,
+        "device_token" => false,
+        _ => credential_role.is_some_and(|r| r.eq_ignore_ascii_case("superadmin")),
+    }
+}
+
 /// Shared identity, tenant lifecycle, session revocation, and cluster-binding port.
 #[async_trait]
 pub trait PlatformAuthStore: Send + Sync {

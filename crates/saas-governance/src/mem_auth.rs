@@ -110,6 +110,7 @@ impl InMemoryPlatformAuthStore {
         tenant_id: &str,
         session_id: Option<&str>,
         auth_method: &str,
+        credential_role: Option<&str>,
     ) -> GovernanceResult<DataPlaneAccessVerdict> {
         let guard = self
             .state
@@ -155,9 +156,14 @@ impl InMemoryPlatformAuthStore {
                 ));
             }
         }
-        let is_platform_superadmin = matches!(
+        let user_is_platform_superadmin = matches!(
             Self::effective_platform_role(&guard, user_id, role),
             Some(PlatformRoleDto::PlatformSuperadmin)
+        );
+        let is_platform_superadmin = crate::auth_store::effective_credential_superadmin(
+            user_is_platform_superadmin,
+            auth_method,
+            credential_role,
         );
         if tenant.status != AdminTenantStatus::Active && !is_platform_superadmin {
             return Ok(DataPlaneAccessVerdict::TenantSuspended(format!(

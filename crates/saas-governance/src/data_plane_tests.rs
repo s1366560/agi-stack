@@ -104,28 +104,103 @@ async fn in_memory_verify_data_plane_access_enforces_sessions_active_and_d3_role
         .unwrap();
 
     assert_eq!(
-        auth.verify_data_plane_access(&member.id, "tenant-alpha", Some("sid-m"), "jwt")
-            .await
-            .unwrap(),
+        auth.verify_data_plane_access(
+            &member.id,
+            "tenant-alpha",
+            Some("sid-m"),
+            "jwt",
+            Some("member")
+        )
+        .await
+        .unwrap(),
         DataPlaneAccessVerdict::Allowed {
             is_platform_superadmin: false
         }
     );
     assert_eq!(
-        auth.verify_data_plane_access(&boot_super.id, "tenant-alpha", Some("sid-s"), "jwt")
-            .await
-            .unwrap(),
+        auth.verify_data_plane_access(
+            &boot_super.id,
+            "tenant-alpha",
+            Some("sid-s"),
+            "jwt",
+            Some("superadmin")
+        )
+        .await
+        .unwrap(),
+        DataPlaneAccessVerdict::Allowed {
+            is_platform_superadmin: true
+        }
+    );
+    // Delegated member API key or device_token owned by a superadmin NEVER escalates.
+    assert_eq!(
+        auth.verify_data_plane_access(
+            &boot_super.id,
+            "tenant-alpha",
+            None,
+            "api_key",
+            Some("member")
+        )
+        .await
+        .unwrap(),
+        DataPlaneAccessVerdict::Allowed {
+            is_platform_superadmin: false
+        }
+    );
+    assert_eq!(
+        auth.verify_data_plane_access(
+            &boot_super.id,
+            "tenant-alpha",
+            None,
+            "device_token",
+            Some("member")
+        )
+        .await
+        .unwrap(),
+        DataPlaneAccessVerdict::Allowed {
+            is_platform_superadmin: false
+        }
+    );
+    assert_eq!(
+        auth.verify_data_plane_access(
+            &boot_super.id,
+            "tenant-alpha",
+            None,
+            "api_key",
+            Some("superadmin")
+        )
+        .await
+        .unwrap(),
         DataPlaneAccessVerdict::Allowed {
             is_platform_superadmin: true
         }
     );
 
-    // Revoking bootstrap superadmin tombstones them to non-superadmin.
+    // Revoking bootstrap superadmin tombstones them to non-superadmin (even for superadmin API keys).
     assert!(auth.revoke_platform_role(&boot_super.id).await.unwrap());
     assert_eq!(
-        auth.verify_data_plane_access(&boot_super.id, "tenant-alpha", Some("sid-s"), "jwt")
-            .await
-            .unwrap(),
+        auth.verify_data_plane_access(
+            &boot_super.id,
+            "tenant-alpha",
+            Some("sid-s"),
+            "jwt",
+            Some("superadmin")
+        )
+        .await
+        .unwrap(),
+        DataPlaneAccessVerdict::Allowed {
+            is_platform_superadmin: false
+        }
+    );
+    assert_eq!(
+        auth.verify_data_plane_access(
+            &boot_super.id,
+            "tenant-alpha",
+            None,
+            "api_key",
+            Some("superadmin")
+        )
+        .await
+        .unwrap(),
         DataPlaneAccessVerdict::Allowed {
             is_platform_superadmin: false
         }
@@ -141,15 +216,22 @@ async fn in_memory_verify_data_plane_access_enforces_sessions_active_and_d3_role
     .await
     .unwrap();
     assert_eq!(
-        auth.verify_data_plane_access(&member.id, "tenant-alpha", Some("sid-m"), "jwt")
-            .await
-            .unwrap(),
+        auth.verify_data_plane_access(
+            &member.id,
+            "tenant-alpha",
+            Some("sid-m"),
+            "jwt",
+            Some("member")
+        )
+        .await
+        .unwrap(),
         DataPlaneAccessVerdict::Allowed {
             is_platform_superadmin: false
         }
     );
 
-    // Promoting member to PlatformSuperadmin grants superadmin on Data Plane.
+    // Promoting member to PlatformSuperadmin grants superadmin on full JWT session,
+    // but NOT on delegated member API keys or device tokens.
     auth.set_platform_role(
         &member.id,
         PlatformRoleDto::PlatformSuperadmin,
@@ -159,20 +241,54 @@ async fn in_memory_verify_data_plane_access_enforces_sessions_active_and_d3_role
     .await
     .unwrap();
     assert_eq!(
-        auth.verify_data_plane_access(&member.id, "tenant-alpha", Some("sid-m"), "jwt")
+        auth.verify_data_plane_access(
+            &member.id,
+            "tenant-alpha",
+            Some("sid-m"),
+            "jwt",
+            Some("member")
+        )
+        .await
+        .unwrap(),
+        DataPlaneAccessVerdict::Allowed {
+            is_platform_superadmin: true
+        }
+    );
+    assert_eq!(
+        auth.verify_data_plane_access(&member.id, "tenant-alpha", None, "api_key", Some("member"))
             .await
             .unwrap(),
         DataPlaneAccessVerdict::Allowed {
-            is_platform_superadmin: true
+            is_platform_superadmin: false
+        }
+    );
+    assert_eq!(
+        auth.verify_data_plane_access(
+            &member.id,
+            "tenant-alpha",
+            None,
+            "device_token",
+            Some("member")
+        )
+        .await
+        .unwrap(),
+        DataPlaneAccessVerdict::Allowed {
+            is_platform_superadmin: false
         }
     );
 
     // Revoking session blocks JWT immediately.
     assert!(auth.revoke_session("sid-m").await.unwrap());
     assert!(matches!(
-        auth.verify_data_plane_access(&member.id, "tenant-alpha", Some("sid-m"), "jwt")
-            .await
-            .unwrap(),
+        auth.verify_data_plane_access(
+            &member.id,
+            "tenant-alpha",
+            Some("sid-m"),
+            "jwt",
+            Some("member")
+        )
+        .await
+        .unwrap(),
         DataPlaneAccessVerdict::SessionRevoked(_)
     ));
 
@@ -181,7 +297,7 @@ async fn in_memory_verify_data_plane_access_enforces_sessions_active_and_d3_role
         .await
         .unwrap();
     assert!(matches!(
-        auth.verify_data_plane_access(&member.id, "tenant-alpha", None, "api_key")
+        auth.verify_data_plane_access(&member.id, "tenant-alpha", None, "api_key", Some("member"))
             .await
             .unwrap(),
         DataPlaneAccessVerdict::UserInactive(_)

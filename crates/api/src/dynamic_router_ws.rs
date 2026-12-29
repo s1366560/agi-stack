@@ -21,8 +21,9 @@ async fn verify_live_plugin_ws_access(
     resolved: &mut ResolvedPrincipal,
     auth_mode: RouteAuthMode,
     required_permission: Option<&str>,
+    started_as_superadmin: bool,
 ) -> bool {
-    if auth_mode == RouteAuthMode::Public {
+    if auth_mode == RouteAuthMode::Public && resolved.principal.auth_method == "none" {
         return true;
     }
     if !state
@@ -50,6 +51,9 @@ async fn verify_live_plugin_ws_access(
     .await
     .is_err()
     {
+        return false;
+    }
+    if started_as_superadmin && !resolved.principal.is_platform_superadmin() {
         return false;
     }
     if let Some(perm) = required_permission {
@@ -90,6 +94,7 @@ pub(crate) async fn bridge_axum_socket_to_scoped_ws(
     } = params;
     let auth_mode = matched.info.auth;
     let required_perm = matched.info.permission.clone();
+    let started_as_superadmin = resolved.principal.is_platform_superadmin();
     let ((mut transport_sink, mut transport_stream), (plugin_sink, plugin_stream)) =
         ws_channel_pair(DEFAULT_WS_CHANNEL_CAPACITY);
     let session = PluginWsSession {
@@ -169,6 +174,7 @@ pub(crate) async fn bridge_axum_socket_to_scoped_ws(
                         &mut resolved,
                         auth_mode,
                         required_perm.as_deref(),
+                        started_as_superadmin,
                     )
                     .await
                     {
@@ -185,6 +191,7 @@ pub(crate) async fn bridge_axum_socket_to_scoped_ws(
                                 &mut resolved,
                                 auth_mode,
                                 required_perm.as_deref(),
+                                started_as_superadmin,
                             )
                             .await
                             {
@@ -200,6 +207,7 @@ pub(crate) async fn bridge_axum_socket_to_scoped_ws(
                                 &mut resolved,
                                 auth_mode,
                                 required_perm.as_deref(),
+                                started_as_superadmin,
                             )
                             .await
                             {

@@ -119,10 +119,15 @@ impl TenantGovernanceGuard for MockGovernanceGuard {
                 ));
             }
         }
-        let is_platform_superadmin = match g.platform_superadmin_overrides.get(&principal.user_id) {
-            Some(&val) => val,
-            None => principal.role == "superadmin",
-        };
+        let user_is_platform_superadmin =
+            match g.platform_superadmin_overrides.get(&principal.user_id) {
+                Some(&val) => val,
+                None => principal.role == "superadmin",
+            };
+        let is_platform_superadmin = user_is_platform_superadmin
+            && (matches!(principal.auth_method.as_str(), "jwt" | "login")
+                || (principal.auth_method != "device_token"
+                    && principal.role.eq_ignore_ascii_case("superadmin")));
         if g.suspended_tenants.contains(&principal.tenant_id) && !is_platform_superadmin {
             return Err(GovernanceDenial::TenantSuspended(format!(
                 "tenant '{}' is suspended",
@@ -183,7 +188,7 @@ impl SandboxStubPlugin {
     }
 }
 
-struct SandboxStubFactory;
+pub(crate) struct SandboxStubFactory;
 
 impl PluginFactory for SandboxStubFactory {
     fn manifest(&self) -> PluginManifestV2 {
@@ -195,14 +200,14 @@ impl PluginFactory for SandboxStubFactory {
     }
 }
 
-async fn json_body(resp: axum::response::Response) -> Value {
+pub(crate) async fn json_body(resp: axum::response::Response) -> Value {
     let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
         .await
         .unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
 
-async fn login(
+pub(crate) async fn login(
     app: &axum::Router,
     email: &str,
     password: &str,
