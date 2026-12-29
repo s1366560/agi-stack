@@ -210,6 +210,23 @@ impl PluginManager {
         }
         drop(serial);
         notify.await;
+        if let Ok(ref res) = result {
+            if res.reloaded
+                && self.manifest_has_native_companion(plugin_id)
+                && self.runtime().plugin_registry().is_active(plugin_id)
+            {
+                if let Err(err) = self.notify_companion_activated_if_applicable(plugin_id).await {
+                    self.logs.record(
+                        "error",
+                        "lifecycle",
+                        Some(plugin_id),
+                        None,
+                        format!("Native companion activation failed after permission reload: {err}"),
+                        json!({}),
+                    );
+                }
+            }
+        }
         if notification_only {
             self.kernel.notify_ui_changed().await;
         }

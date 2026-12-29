@@ -154,30 +154,58 @@ impl PluginManager {
         package_dir: Option<&Path>,
         enabled: bool,
         was_active: bool,
-    ) {
-        if manifest.ui.native_companion.is_none() {
-            return;
-        }
+    ) -> Option<String> {
+        manifest.ui.native_companion.as_ref()?;
         if enabled {
             if let Some(dir) = package_dir {
                 if let Err(err) = self
                     .notify_companion_activated_for_package(plugin_id, manifest, dir)
                     .await
                 {
+                    let msg = format!("Native companion activation failed after publish: {err}");
                     self.logs.record(
-                        "warn",
+                        "error",
                         "lifecycle",
                         Some(plugin_id),
                         None,
-                        format!("Native companion activation failed after publish: {err}"),
+                        msg.clone(),
                         json!({}),
                     );
+                    return Some(msg);
                 }
             }
         } else if was_active {
             self.notify_companion_disabled(plugin_id).await;
         }
+        None
     }
+
+    pub(crate) async fn apply_companion_publish_notice(
+        &self,
+        notice: PostPublishCompanionNotice,
+        result: &mut crate::task_queue::TaskCompletion,
+    ) {
+        if let Some(warn) = self
+            .notify_companion_after_parallel_publish(
+                &notice.manifest.id,
+                &notice.manifest,
+                notice.dir.as_deref(),
+                notice.enabled,
+                notice.was_active,
+            )
+            .await
+        {
+            let base = result.summary_line.take().unwrap_or_default();
+            result.summary_line = Some(format!("{base} (warning: {warn})"));
+        }
+    }
+}
+
+pub(crate) struct PostPublishCompanionNotice {
+    pub manifest: PluginManifestV2,
+    pub dir: Option<std::path::PathBuf>,
+    pub enabled: bool,
+    pub was_active: bool,
 }
 
 #[cfg(test)]

@@ -729,3 +729,51 @@ async fn request_quit_standby_and_request_quit_app_emit_aux_bridge_lifecycle_eve
 
     h.supervisor.shutdown().await;
 }
+
+#[tokio::test]
+async fn pre_welcome_handoff_keeps_v1_alive_when_v2_handshake_fails() {
+    let h = build_harness(fast_test_config());
+    h.supervisor
+        .on_plugin_activated(
+            "demo.handoff",
+            1,
+            PathBuf::from("/fake/bin/v1"),
+            "sha-v1".into(),
+            "en".into(),
+        )
+        .await
+        .unwrap();
+    let v1 = h.spawner.next_client(Duration::from_secs(2)).await;
+    let _ = v1.recv(Duration::from_secs(2)).await;
+    assert!(h.supervisor.is_connected());
+
+    // Queue V2 to hang before Hello: Pre-Welcome Handoff must fail and leave V1 running!
+    h.spawner.enqueue_behavior(SpawnBehavior::HangBeforeHello);
+    let err = h
+        .supervisor
+        .on_plugin_activated(
+            "demo.handoff",
+            2,
+            PathBuf::from("/fake/bin/v2-broken"),
+            "sha-v2-broken".into(),
+            "en".into(),
+        )
+        .await
+        .expect_err("broken V2 must fail pre-Welcome handoff");
+    assert!(!err.is_empty());
+    assert!(
+        h.supervisor.is_connected(),
+        "V1 companion must remain live when V2 fails Hello"
+    );
+    let emitted_false = h.aux_bridge.recorded_calls().iter().any(|c| {
+        c.method == "companion.lifecycle"
+            && c.params.get("companion_alive") == Some(&json!(false))
+    });
+    assert!(
+        !emitted_false,
+        "failed V2 pre-Welcome handoff must NOT emit companion_alive=false"
+    );
+
+    h.supervisor.shutdown().await;
+}
+

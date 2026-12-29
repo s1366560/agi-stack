@@ -36,6 +36,8 @@ const BUSY: &str =
     "plugin_manager/parallel_slots_busy: prepared, waiting for previous tasks or panels to finish";
 const STALE: &str = "plugin_manager/revision_conflict";
 
+use crate::lifecycle::companion::PostPublishCompanionNotice;
+
 impl PluginManager {
     pub(super) fn check_release_transition(
         &self,
@@ -153,7 +155,14 @@ impl PluginManager {
         ctx: &TaskContext,
         tx: PatchTransaction,
         candidate: Candidate<'_>,
-    ) -> Result<(impl Future<Output = ()> + Send + 'static, TaskCompletion), String> {
+    ) -> Result<
+        (
+            impl Future<Output = ()> + Send + 'static,
+            Option<PostPublishCompanionNotice>,
+            TaskCompletion,
+        ),
+        String,
+    > {
         let Candidate {
             seed_installation,
             rollback,
@@ -490,14 +499,6 @@ impl PluginManager {
         };
         self.artifact_cache.invalidate_plugin(id);
         self.collect_unselected(id, None);
-        self.notify_companion_after_parallel_publish(
-            id,
-            &manifest,
-            companion_dir.as_deref(),
-            intent.enabled,
-            was_active,
-        )
-        .await;
         let summary = format!(
             "Installed '{}' v{} ({})",
             id,
@@ -512,8 +513,17 @@ impl PluginManager {
             summary.clone(),
             json!({"version":manifest.version,"artifact":sha256,"unavailable_optional":missing}),
         );
+        let companion_notice = manifest.ui.native_companion.is_some().then(|| {
+            PostPublishCompanionNotice {
+                manifest: manifest.clone(),
+                dir: companion_dir,
+                enabled: intent.enabled,
+                was_active,
+            }
+        });
         Ok((
             notify,
+            companion_notice,
             TaskCompletion {
                 needs_restart: false,
                 needs_reload: false,

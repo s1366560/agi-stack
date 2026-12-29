@@ -51,7 +51,10 @@ export interface StartElectronAuxBridgeDeps {
   readonly platform?: NodeJS.Platform;
   readonly onOpenView?: (view: AuxOpenViewTarget) => void;
   readonly startBridgeFn?: typeof startSurfaceBridge;
+  readonly orphanQuitGraceMs?: number;
 }
+
+const DEFAULT_ORPHAN_QUIT_GRACE_MS = 5_000;
 
 /**
  * Keeps Electron + agistack-host + native companion alive in the background
@@ -68,7 +71,7 @@ export function shouldKeepResidentOnWindowClose(
 /**
  * Zero-orphan invariant: on Windows/Linux, if the native companion exits while
  * mainWindow is already closed/destroyed (and app is not already quitting),
- * Electron must quit immediately rather than remaining a windowless, trayless orphan.
+ * Electron must quit rather than remaining a windowless, trayless orphan.
  */
 export function shouldQuitOnCompanionExit(opts: {
   readonly platform: NodeJS.Platform;
@@ -129,9 +132,12 @@ export async function startElectronAuxBridge(
   const getTrustedOrigins = deps.getTrustedOrigins ?? (() => new Set<string>());
   const isAppQuitting = deps.isAppQuitting ?? (() => false);
   const canQuitHeadless = deps.canQuitHeadless ?? (() => true);
+  const orphanQuitGraceMs = Math.max(0, deps.orphanQuitGraceMs ?? DEFAULT_ORPHAN_QUIT_GRACE_MS);
 
   let bridgeRef: SurfaceBridgeServer | null = null;
   let companionAlive = false;
+  let companionReplacing = false;
+  let orphanQuitTimer: ReturnType<typeof setTimeout> | null = null;
   let closing = false;
   let quitTriggered = false;
 
@@ -140,25 +146,47 @@ export async function startElectronAuxBridge(
     return !win || win.isDestroyed();
   };
 
+  const clearOrphanQuitTimer = (): void => {
+    if (orphanQuitTimer !== null) {
+      clearTimeout(orphanQuitTimer);
+      orphanQuitTimer = null;
+    }
+  };
+
   const triggerQuitOnce = (): void => {
+    clearOrphanQuitTimer();
     if (quitTriggered || isAppQuitting()) return;
     quitTriggered = true;
     deps.quitApp();
   };
 
+  const canQuitOrphanNow = (): boolean =>
+    !closing &&
+    !companionReplacing &&
+    canQuitHeadless() &&
+    shouldQuitOnCompanionExit({
+      platform,
+      mainWindowClosed: isMainWindowClosed(),
+      appQuitting: isAppQuitting(),
+      companionAlive,
+    });
+
   const maybeQuitHeadlessOrphan = (): void => {
-    if (
-      !closing &&
-      canQuitHeadless() &&
-      shouldQuitOnCompanionExit({
-        platform,
-        mainWindowClosed: isMainWindowClosed(),
-        appQuitting: isAppQuitting(),
-        companionAlive,
-      })
-    ) {
-      triggerQuitOnce();
+    if (!canQuitOrphanNow()) {
+      clearOrphanQuitTimer();
+      return;
     }
+    if (orphanQuitGraceMs === 0) {
+      triggerQuitOnce();
+      return;
+    }
+    if (orphanQuitTimer !== null) return;
+    orphanQuitTimer = setTimeout(() => {
+      orphanQuitTimer = null;
+      if (canQuitOrphanNow()) {
+        triggerQuitOnce();
+      }
+    }, orphanQuitGraceMs);
   };
 
   const isolatedBrowser = createElectronIsolatedBrowserController(electronMod, {
@@ -192,8 +220,21 @@ export async function startElectronAuxBridge(
           if (typeof params.companion_alive !== 'boolean') {
             throw new Error('companion.lifecycle requires boolean companion_alive');
           }
+          if (
+            params.companion_replacing !== undefined &&
+            typeof params.companion_replacing !== 'boolean'
+          ) {
+            throw new Error('companion.lifecycle companion_replacing must be boolean');
+          }
           companionAlive = params.companion_alive;
-          if (!companionAlive) {
+          if (typeof params.companion_replacing === 'boolean') {
+            companionReplacing = params.companion_replacing;
+          } else if (companionAlive) {
+            companionReplacing = false;
+          }
+          if (companionAlive || companionReplacing) {
+            clearOrphanQuitTimer();
+          } else {
             maybeQuitHeadlessOrphan();
           }
           return { ok: true, companion_alive: companionAlive };
@@ -226,6 +267,7 @@ export async function startElectronAuxBridge(
       onTeardown: () => {
         const wasAlive = companionAlive;
         companionAlive = false;
+        companionReplacing = false;
         void isolatedBrowser.destroy();
         if (wasAlive) {
           maybeQuitHeadlessOrphan();
@@ -237,6 +279,7 @@ export async function startElectronAuxBridge(
     attachIsolatedBrowserToBridge(bridge, isolatedBrowser);
   } catch (err) {
     closing = true;
+    clearOrphanQuitTimer();
     await Promise.allSettled([
       isolatedBrowser.destroy(),
       ...(bridgeRef ? [bridgeRef.close()] : []),
@@ -252,7 +295,9 @@ export async function startElectronAuxBridge(
     close: async () => {
       if (closing) return;
       closing = true;
+      clearOrphanQuitTimer();
       companionAlive = false;
+      companionReplacing = false;
       await Promise.allSettled([isolatedBrowser.destroy()]);
       await bridge.close();
     },

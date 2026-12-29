@@ -28,7 +28,212 @@ use crate::companion_supervisor_state::{
 const MIN_CONSENT_TIMEOUT_MS: u64 = 1_000;
 const MAX_CONSENT_TIMEOUT_MS: u64 = 120_000;
 
+struct PreparedCompanion {
+    process: Arc<dyn crate::companion_process::CompanionProcessHandle>,
+    stream: agistack_desktop_surface_protocol::SurfaceIpcStream,
+    capabilities: agistack_desktop_surface_protocol::UiSurfaceCapabilities,
+}
+
 impl NativeSurfaceSupervisor {
+    async fn spawn_and_await_hello(
+        self: &Arc<Self>,
+        spec: &CompanionProgramSpec,
+        initial_enabled: bool,
+        cancel_if_seq_changed: Option<u64>,
+    ) -> Result<PreparedCompanion, String> {
+        let listener = self.ensure_listener()?;
+        let nonce =
+            generate_nonce_hex().map_err(|e| format!("nonce generation failed: {e}"))?;
+        let bootstrap = BootstrapConfig {
+            protocol_version: PROTOCOL_VERSION,
+            endpoint: listener.endpoint().to_owned(),
+            nonce: nonce.clone(),
+            plugin_id: spec.plugin_id.clone(),
+            locale: spec.locale.clone(),
+            initial_enabled,
+        };
+        let process = self
+            .spawner
+            .spawn(CompanionSpawnRequest {
+                plugin_id: spec.plugin_id.clone(),
+                generation: spec.generation,
+                program_path: spec.program_path.clone(),
+                program_sha256: spec.program_sha256.clone(),
+                bootstrap,
+            })
+            .await?;
+
+        let deadline = tokio::time::Instant::now() + self.config.handshake_timeout;
+        let mut saw_bad_nonce = false;
+        let (stream, capabilities) = loop {
+            let cancel = self.shutdown_notify.notified();
+            tokio::pin!(cancel);
+            cancel.as_mut().enable();
+            if cancel_if_seq_changed
+                .is_some_and(|seq| self.recovery_abort_seq.load(Ordering::SeqCst) != seq)
+            {
+                let _ = process.terminate().await;
+                return Err("companion_recovery_cancelled".into());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                let _ = process.terminate().await;
+                return Err(handshake_timeout_err(saw_bad_nonce));
+            }
+            tokio::select! {
+                biased;
+                _ = &mut cancel, if cancel_if_seq_changed.is_some() => {
+                    if cancel_if_seq_changed
+                        .is_some_and(|seq| self.recovery_abort_seq.load(Ordering::SeqCst) != seq)
+                    {
+                        let _ = process.terminate().await;
+                        return Err("companion_recovery_cancelled".into());
+                    }
+                }
+                exit = process.wait_exit() => {
+                    return Err(if saw_bad_nonce {
+                        "companion_auth_failed: rejected invalid handshake nonce".into()
+                    } else {
+                        format!("companion_exited_during_handshake: {exit:?}")
+                    });
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    let _ = process.terminate().await;
+                    return Err(handshake_timeout_err(saw_bad_nonce));
+                }
+                accepted = listener.accept() => {
+                    let Ok(mut candidate) = accepted else { continue; };
+                    let first = tokio::time::timeout(
+                        remaining.min(Duration::from_secs(2)),
+                        read_frame_optional::<_, UiToHostMessage>(&mut candidate),
+                    )
+                    .await;
+                    match first {
+                        Ok(Ok(Some(UiToHostMessage::Hello {
+                            protocol_version,
+                            nonce: peer_nonce,
+                            capabilities,
+                            ..
+                        }))) if protocol_version == PROTOCOL_VERSION
+                            && verify_nonce_constant_time(&nonce, &peer_nonce) =>
+                        {
+                            break (candidate, capabilities);
+                        }
+                        Ok(Ok(Some(UiToHostMessage::Hello { .. }))) => {
+                            saw_bad_nonce = true;
+                            tracing::warn!(
+                                plugin_id = %spec.plugin_id,
+                                "rejected native companion Hello with invalid nonce or protocol version"
+                            );
+                            drop(candidate);
+                        }
+                        _ => drop(candidate),
+                    }
+                }
+            }
+        };
+
+        Ok(PreparedCompanion {
+            process,
+            stream,
+            capabilities,
+        })
+    }
+
+    async fn finish_welcome_and_attach(
+        self: &Arc<Self>,
+        prepared: PreparedCompanion,
+        spec: CompanionProgramSpec,
+        initial_enabled: bool,
+    ) -> Result<(), String> {
+        let PreparedCompanion {
+            process,
+            mut stream,
+            capabilities,
+        } = prepared;
+        let snapshot = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.enabled = initial_enabled;
+            st.active_program = Some(spec.clone());
+            if initial_enabled {
+                update_snapshot_active(&mut st, &spec)
+            } else {
+                build_standby_snapshot(&mut st, &spec.plugin_id)
+            }
+        };
+
+        let welcome = HostToUiMessage::Welcome {
+            host_pid: std::process::id(),
+            epoch: self.arbiter.current_epoch(),
+            snapshot,
+        };
+        if let Err(err) = write_frame(&mut stream, &welcome).await {
+            let _ = process.terminate().await;
+            return Err(format!("failed sending Welcome to companion: {err}"));
+        }
+
+        let (reader, writer) = tokio::io::split(stream);
+        let queue = CoalescingOutboundQueue::new(OUTBOUND_QUEUE_CAPACITY);
+        let outbound = queue.sender();
+        let session_id = self.next_session_id.fetch_add(1, Ordering::SeqCst) + 1;
+
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_session = Some(ActiveCompanionSession {
+                session_id,
+                outbound,
+                process: Arc::clone(&process),
+                capabilities,
+                expected_shutdown: false,
+                reader_abort: None,
+                writer_abort: None,
+                watcher_abort: None,
+            });
+        }
+
+        let (reader_done_tx, reader_done_rx) = oneshot::channel();
+        let writer_handle = tokio::spawn(run_writer_loop(writer, queue)).abort_handle();
+        let reader_handle = tokio::spawn(run_reader_loop(
+            Arc::clone(self),
+            session_id,
+            reader,
+            reader_done_tx,
+        ))
+        .abort_handle();
+        let watcher_handle = tokio::spawn(run_session_watcher(
+            Arc::clone(self),
+            session_id,
+            process,
+            reader_done_rx,
+        ))
+        .abort_handle();
+
+        let still_live = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(session) = st
+                .active_session
+                .as_mut()
+                .filter(|s| s.session_id == session_id)
+            {
+                session.writer_abort = Some(writer_handle);
+                session.reader_abort = Some(reader_handle);
+                session.watcher_abort = Some(watcher_handle);
+                true
+            } else {
+                // Session disconnected before handles were backfilled; abort I/O loops
+                // so neither `run_writer_loop` nor its socket FD can leak.
+                writer_handle.abort();
+                reader_handle.abort();
+                false
+            }
+        };
+
+        if still_live {
+            self.notify_aux_lifecycle(true).await;
+        }
+        Ok(())
+    }
+
     pub(crate) fn spawn_and_handshake<'a>(
         self: &'a Arc<Self>,
         spec: CompanionProgramSpec,
@@ -36,180 +241,38 @@ impl NativeSurfaceSupervisor {
         cancel_if_seq_changed: Option<u64>,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
-            let listener = self.ensure_listener()?;
-            let nonce =
-                generate_nonce_hex().map_err(|e| format!("nonce generation failed: {e}"))?;
-            let bootstrap = BootstrapConfig {
-                protocol_version: PROTOCOL_VERSION,
-                endpoint: listener.endpoint().to_owned(),
-                nonce: nonce.clone(),
-                plugin_id: spec.plugin_id.clone(),
-                locale: spec.locale.clone(),
-                initial_enabled,
-            };
-            let process = self
-                .spawner
-                .spawn(CompanionSpawnRequest {
-                    plugin_id: spec.plugin_id.clone(),
-                    generation: spec.generation,
-                    program_path: spec.program_path.clone(),
-                    program_sha256: spec.program_sha256.clone(),
-                    bootstrap,
-                })
+            let prepared = self
+                .spawn_and_await_hello(&spec, initial_enabled, cancel_if_seq_changed)
                 .await?;
-
-            let deadline = tokio::time::Instant::now() + self.config.handshake_timeout;
-            let mut saw_bad_nonce = false;
-            let (mut stream, capabilities) = loop {
-                let cancel = self.shutdown_notify.notified();
-                tokio::pin!(cancel);
-                cancel.as_mut().enable();
-                if cancel_if_seq_changed
-                    .is_some_and(|seq| self.recovery_abort_seq.load(Ordering::SeqCst) != seq)
-                {
-                    let _ = process.terminate().await;
-                    return Err("companion_recovery_cancelled".into());
-                }
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    let _ = process.terminate().await;
-                    return Err(handshake_timeout_err(saw_bad_nonce));
-                }
-                tokio::select! {
-                    biased;
-                    _ = &mut cancel, if cancel_if_seq_changed.is_some() => {
-                        if cancel_if_seq_changed
-                            .is_some_and(|seq| self.recovery_abort_seq.load(Ordering::SeqCst) != seq)
-                        {
-                            let _ = process.terminate().await;
-                            return Err("companion_recovery_cancelled".into());
-                        }
-                    }
-                    exit = process.wait_exit() => {
-                        return Err(if saw_bad_nonce {
-                            "companion_auth_failed: rejected invalid handshake nonce".into()
-                        } else {
-                            format!("companion_exited_during_handshake: {exit:?}")
-                        });
-                    }
-                    _ = tokio::time::sleep_until(deadline) => {
-                        let _ = process.terminate().await;
-                        return Err(handshake_timeout_err(saw_bad_nonce));
-                    }
-                    accepted = listener.accept() => {
-                        let Ok(mut candidate) = accepted else { continue; };
-                        let first = tokio::time::timeout(
-                            remaining.min(Duration::from_secs(2)),
-                            read_frame_optional::<_, UiToHostMessage>(&mut candidate),
-                        )
-                        .await;
-                        match first {
-                            Ok(Ok(Some(UiToHostMessage::Hello {
-                                protocol_version,
-                                nonce: peer_nonce,
-                                capabilities,
-                                ..
-                            }))) if protocol_version == PROTOCOL_VERSION
-                                && verify_nonce_constant_time(&nonce, &peer_nonce) =>
-                            {
-                                break (candidate, capabilities);
-                            }
-                            Ok(Ok(Some(UiToHostMessage::Hello { .. }))) => {
-                                saw_bad_nonce = true;
-                                tracing::warn!(
-                                    plugin_id = %spec.plugin_id,
-                                    "rejected native companion Hello with invalid nonce or protocol version"
-                                );
-                                drop(candidate);
-                            }
-                            _ => drop(candidate),
-                        }
-                    }
-                }
-            };
-
-            let snapshot = {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.enabled = initial_enabled;
-                st.active_program = Some(spec.clone());
-                if initial_enabled {
-                    update_snapshot_active(&mut st, &spec)
-                } else {
-                    build_standby_snapshot(&mut st, &spec.plugin_id)
-                }
-            };
-
-            let welcome = HostToUiMessage::Welcome {
-                host_pid: std::process::id(),
-                epoch: self.arbiter.current_epoch(),
-                snapshot,
-            };
-            if let Err(err) = write_frame(&mut stream, &welcome).await {
-                let _ = process.terminate().await;
-                return Err(format!("failed sending Welcome to companion: {err}"));
-            }
-
-            let (reader, writer) = tokio::io::split(stream);
-            let queue = CoalescingOutboundQueue::new(OUTBOUND_QUEUE_CAPACITY);
-            let outbound = queue.sender();
-            let session_id = self.next_session_id.fetch_add(1, Ordering::SeqCst) + 1;
-
-            {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.active_session = Some(ActiveCompanionSession {
-                    session_id,
-                    outbound,
-                    process: Arc::clone(&process),
-                    capabilities,
-                    expected_shutdown: false,
-                    reader_abort: None,
-                    writer_abort: None,
-                    watcher_abort: None,
-                });
-            }
-
-            let (reader_done_tx, reader_done_rx) = oneshot::channel();
-            let writer_handle = tokio::spawn(run_writer_loop(writer, queue)).abort_handle();
-            let reader_handle = tokio::spawn(run_reader_loop(
-                Arc::clone(self),
-                session_id,
-                reader,
-                reader_done_tx,
-            ))
-            .abort_handle();
-            let watcher_handle = tokio::spawn(run_session_watcher(
-                Arc::clone(self),
-                session_id,
-                process,
-                reader_done_rx,
-            ))
-            .abort_handle();
-
-            let still_live = {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(session) = st
-                    .active_session
-                    .as_mut()
-                    .filter(|s| s.session_id == session_id)
-                {
-                    session.writer_abort = Some(writer_handle);
-                    session.reader_abort = Some(reader_handle);
-                    session.watcher_abort = Some(watcher_handle);
-                    true
-                } else {
-                    // Session disconnected before handles were backfilled; abort I/O loops
-                    // so neither `run_writer_loop` nor its socket FD can leak.
-                    writer_handle.abort();
-                    reader_handle.abort();
-                    false
-                }
-            };
-
-            if still_live {
-                self.notify_aux_lifecycle(true).await;
-            }
-            Ok(())
+            self.finish_welcome_and_attach(prepared, spec, initial_enabled)
+                .await
         })
+    }
+
+    /// Pre-Welcome Handoff: spawn V2 and verify its nonce-authenticated `Hello`
+    /// while V1 stays live (V2 has not bound OS hotkeys or tray yet). If V2 fails
+    /// to start or handshake, V1 remains untouched with zero downtime. Once V2
+    /// `Hello` succeeds, synchronously tear down V1 to release Win32/X11 hotkeys,
+    /// then deliver `Welcome` to V2.
+    pub(crate) async fn replace_with_pre_welcome_handoff(
+        self: &Arc<Self>,
+        spec: CompanionProgramSpec,
+        initial_enabled: bool,
+    ) -> Result<(), String> {
+        let prepared = self
+            .spawn_and_await_hello(&spec, initial_enabled, None)
+            .await?;
+        self.notify_aux_replacing(true).await;
+        self.teardown_session(Some(ShutdownReason::Replaced)).await;
+        self.hud_exclusion.clear();
+        if let Err(err) = self
+            .finish_welcome_and_attach(prepared, spec, initial_enabled)
+            .await
+        {
+            self.notify_aux_lifecycle(false).await;
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub(crate) async fn teardown_session(&self, reason: Option<ShutdownReason>) {
@@ -252,7 +315,28 @@ impl NativeSurfaceSupervisor {
             self.aux_bridge.request(
                 "companion.lifecycle",
                 None,
-                json!({ "companion_alive": companion_alive }),
+                json!({
+                    "companion_alive": companion_alive,
+                    "companion_replacing": false,
+                }),
+            ),
+        )
+        .await;
+    }
+
+    pub(crate) async fn notify_aux_replacing(&self, replacing: bool) {
+        if !self.aux_bridge.is_connected() {
+            return;
+        }
+        let _ = tokio::time::timeout(
+            AUX_BRIDGE_NOTIFY_TIMEOUT,
+            self.aux_bridge.request(
+                "companion.lifecycle",
+                None,
+                json!({
+                    "companion_alive": true,
+                    "companion_replacing": replacing,
+                }),
             ),
         )
         .await;

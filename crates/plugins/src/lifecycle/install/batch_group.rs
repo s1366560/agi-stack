@@ -508,21 +508,31 @@ impl PluginManager {
         );
         drop(serial);
         notify.await;
+        let mut warnings = Vec::new();
         for member in &prepared {
-            self.notify_companion_after_parallel_publish(
-                &member.id,
-                &member.manifest,
-                member.companion_dir.as_deref(),
-                member.intent.enabled,
-                member.was_active,
-            )
-            .await;
+            if let Some(warn) = self
+                .notify_companion_after_parallel_publish(
+                    &member.id,
+                    &member.manifest,
+                    member.companion_dir.as_deref(),
+                    member.intent.enabled,
+                    member.was_active,
+                )
+                .await
+            {
+                warnings.push(warn);
+            }
         }
         recovery?;
+        let final_summary = if warnings.is_empty() {
+            summary
+        } else {
+            format!("{summary} (warning: {})", warnings.join("; "))
+        };
         Ok(TaskCompletion {
             needs_restart: false,
             needs_reload: false,
-            summary_line: Some(summary),
+            summary_line: Some(final_summary),
         })
     }
 }

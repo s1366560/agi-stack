@@ -567,7 +567,7 @@ impl PluginManager {
             }
             let recovery = self.recover_policy_change().await;
             drop(serial);
-            let (notify, result) = publication?;
+            let (notify, companion_notice, mut result) = publication?;
             if let Some(approval) = &options.approval {
                 approval.committed();
             }
@@ -575,6 +575,10 @@ impl PluginManager {
                 self.note_guest_repair(&old.id);
             }
             notify.await;
+            if let Some(notice) = companion_notice {
+                self.apply_companion_publish_notice(notice, &mut result)
+                    .await;
+            }
             recovery?;
             return Ok(result);
         }
@@ -773,6 +777,19 @@ impl PluginManager {
         }
         drop(serial);
         notify.await;
+        let mut result = result;
+        if manifest.ui.native_companion.is_some() {
+            self.apply_companion_publish_notice(
+                crate::lifecycle::companion::PostPublishCompanionNotice {
+                    manifest,
+                    dir: Some(target_dir),
+                    enabled: intent.enabled,
+                    was_active,
+                },
+                &mut result,
+            )
+            .await;
+        }
         Ok(result)
     }
 }

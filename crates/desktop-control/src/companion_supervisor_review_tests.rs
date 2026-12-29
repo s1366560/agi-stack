@@ -288,6 +288,12 @@ async fn failed_immediate_replace_notifies_aux_and_disable_after_exhausted_resta
         err.contains("companion_auth_failed"),
         "unexpected err: {err}"
     );
+    // Part A: With Pre-Welcome Handoff, a bad-nonce V2 fails BEFORE V1 is torn down,
+    // keeping V1 live and avoiding spurious companion_alive=false notifications.
+    assert!(
+        h1.supervisor.is_connected(),
+        "V1 companion must stay connected when V2 fails Pre-Welcome Hello"
+    );
     let lifecycle_calls: Vec<bool> = h1
         .aux_bridge
         .recorded_calls()
@@ -297,8 +303,8 @@ async fn failed_immediate_replace_notifies_aux_and_disable_after_exhausted_resta
         .collect();
     assert_eq!(
         lifecycle_calls.last(),
-        Some(&false),
-        "failed ImmediateReplace must notify aux_bridge companion_alive=false: {lifecycle_calls:?}"
+        Some(&true),
+        "failed Pre-Welcome ImmediateReplace must keep V1 live without emitting companion_alive=false: {lifecycle_calls:?}"
     );
     h1.supervisor.shutdown().await;
 

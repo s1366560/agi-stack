@@ -118,11 +118,17 @@ fn dispatch_ui_message(sup: &Arc<NativeSurfaceSupervisor>, session_id: u64, msg:
             handles,
             capture_exclusion,
         } => {
-            let enabled = sup.state.lock().unwrap_or_else(|e| e.into_inner()).enabled;
-            if enabled {
-                sup.hud_exclusion.update(handles, capture_exclusion);
-            } else {
-                sup.hud_exclusion.clear();
+            let active_enabled = {
+                let st = sup.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_session
+                    .as_ref()
+                    .is_some_and(|s| s.session_id == session_id)
+                    .then_some(st.enabled)
+            };
+            match active_enabled {
+                Some(true) => sup.hud_exclusion.update(handles, capture_exclusion),
+                Some(false) => sup.hud_exclusion.clear(),
+                None => {}
             }
         }
 

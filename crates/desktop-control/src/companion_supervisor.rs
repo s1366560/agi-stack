@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use agistack_desktop_surface_protocol::{HostToUiMessage, ShutdownReason, SurfaceIpcListener};
+use agistack_desktop_surface_protocol::{HostToUiMessage, SurfaceIpcListener};
 use async_trait::async_trait;
 use tokio::sync::{broadcast, Mutex as AsyncMutex, Notify};
 
@@ -352,15 +352,7 @@ impl NativeSurfaceSupervisor {
 
         match action {
             Action::ReuseLiveSession | Action::DeferSwapForOpenApproval => Ok(()),
-            Action::ImmediateReplace => {
-                self.teardown_session(Some(ShutdownReason::Replaced)).await;
-                self.hud_exclusion.clear();
-                if let Err(err) = self.spawn_and_handshake(spec, true, None).await {
-                    self.notify_aux_lifecycle(false).await;
-                    return Err(err);
-                }
-                Ok(())
-            }
+            Action::ImmediateReplace => self.replace_with_pre_welcome_handoff(spec, true).await,
             Action::FreshClaim => {
                 if let Err(err) = self.spawn_and_handshake(spec, true, None).await {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -407,11 +399,11 @@ impl NativeSurfaceSupervisor {
         };
 
         if let Some((next_spec, enabled)) = replacement {
-            self.teardown_session(Some(ShutdownReason::Replaced)).await;
-            self.hud_exclusion.clear();
-            if let Err(err) = self.spawn_and_handshake(next_spec, enabled, None).await {
+            if let Err(err) = self
+                .replace_with_pre_welcome_handoff(next_spec, enabled)
+                .await
+            {
                 tracing::warn!(plugin_id, generation, error = %err, "deferred companion swap failed");
-                self.notify_aux_lifecycle(false).await;
             }
         }
     }
