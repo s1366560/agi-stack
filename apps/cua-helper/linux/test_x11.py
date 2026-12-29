@@ -64,7 +64,9 @@ def fixture():
     window.set_decorated(False)
     window.set_default_size(440, 300)
     window.set_focus_on_map(False)
-    window.move(60, 55)
+    # Weston 14 reports (32, 32) to GTK for frameless XWayland clients.
+    # Place the real X window there too so both sources agree on its bounds.
+    window.move(32, 32)
     window.add_events(Gdk.EventMask.ALL_EVENTS_MASK)
     layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
     entry = Gtk.Entry()
