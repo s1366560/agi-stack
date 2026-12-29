@@ -191,11 +191,22 @@ fn spawn_network_policy_refresh_worker_with_interval(
                 break;
             }
             if listener.is_none() {
-                match store.subscribe_channel(NETWORK_POLICY_NOTIFY_CHANNEL).await {
+                let sub_res = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    res = store.subscribe_channel(NETWORK_POLICY_NOTIFY_CHANNEL) => res,
+                };
+                match sub_res {
                     Ok(next) => {
                         listener = Some(next);
-                        if attempt > 0 {
-                            let _ = manager.refresh_from_backend(&profile).await;
+                        // Unconditionally refresh right after establishing LISTEN (including boot
+                        // attempt 0) so updates committed during boot-to-LISTEN or disconnect
+                        // windows are never missed.
+                        if let Err(err) = manager.refresh_from_backend(&profile).await {
+                            tracing::warn!(
+                                error = %err,
+                                "post-LISTEN network policy refresh failed"
+                            );
                         }
                         attempt = 0;
                     }
@@ -229,15 +240,28 @@ fn spawn_network_policy_refresh_worker_with_interval(
                         tracing::warn!(error = %err, "periodic network policy refresh failed");
                     }
                 }
-                notif = active.recv() => {
+                notif = active.try_recv() => {
                     match notif {
-                        Ok(_msg) => {
+                        Ok(Some(_msg)) => {
                             attempt = 0;
                             if let Err(err) = manager.refresh_from_backend(&profile).await {
                                 tracing::warn!(
                                     error = %err,
                                     "network policy NOTIFY refresh failed"
                                 );
+                            }
+                        }
+                        Ok(None) => {
+                            tracing::warn!(
+                                "network policy PG LISTEN connection lost; dropping listener and reconnecting"
+                            );
+                            listener = None;
+                            let delay = pg_listen_reconnect_backoff(attempt, &replica_id);
+                            attempt = attempt.saturating_add(1);
+                            tokio::select! {
+                                biased;
+                                _ = shutdown.cancelled() => break,
+                                _ = tokio::time::sleep(delay) => {}
                             }
                         }
                         Err(err) => {

@@ -123,12 +123,14 @@ impl CubeHttpClientPool {
         max_response_bytes: usize,
         apply_total_timeout: bool,
     ) -> SandboxProviderResult<(reqwest::Client, url::Url)> {
+        // Capture the revision BEFORE reading global policy so a concurrent update
+        // cannot cache a client built from an older policy under a newer revision key.
+        let rev = global_policy_revision();
         let mut policy = cube_net_guard_policy(raw_url, scope, timeout, max_response_bytes);
         if let Some(ct) = connect_timeout_override {
             policy = policy.with_connect_timeout(ct);
         }
         let validated_url = validate_url_static(raw_url, &policy).map_err(map_net_guard_err)?;
-        let rev = global_policy_revision();
         let key = PooledClientKey {
             scope: scope.clone(),
             global_policy_rev: rev,

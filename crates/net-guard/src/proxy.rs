@@ -32,12 +32,12 @@ fn is_valid_proxy_url(raw: &str) -> bool {
     parsed.host_str().is_some_and(|h| !h.trim().is_empty())
 }
 
-fn first_valid_proxy(vars: &[&str], get_env: &impl Fn(&str) -> Option<String>) -> Option<String> {
+/// Mirror `hyper-util`'s `get_first_env`: check uppercase BEFORE lowercase and stop at the
+/// FIRST present key even if its value is empty (`""`) or malformed.
+fn get_first_env(vars: &[&str], get_env: &impl Fn(&str) -> Option<String>) -> Option<String> {
     for var in vars {
         if let Some(val) = get_env(var) {
-            if is_valid_proxy_url(&val) {
-                return Some(val.trim().to_string());
-            }
+            return Some(val);
         }
     }
     None
@@ -47,23 +47,32 @@ pub(crate) fn system_proxy_applies_with_env(
     url: &Url,
     get_env: impl Fn(&str) -> Option<String>,
 ) -> bool {
-    let scheme_vars: &[&str] = match url.scheme() {
-        "http" | "ws" => &["http_proxy", "HTTP_PROXY"],
-        "https" | "wss" => &["https_proxy", "HTTPS_PROXY"],
-        _ => return false,
-    };
-
-    let matched_proxy = first_valid_proxy(scheme_vars, &get_env)
-        .or_else(|| first_valid_proxy(&["all_proxy", "ALL_PROXY"], &get_env));
-    if matched_proxy.is_none() {
+    // Match hyper-util / CGI HTTP_PROXY mitigation: never use system proxy when REQUEST_METHOD is set.
+    if get_env("REQUEST_METHOD").is_some() {
         return false;
     }
 
-    let no_proxy = get_env("no_proxy")
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| get_env("NO_PROXY").filter(|v| !v.trim().is_empty()));
-    if let Some(raw_no_proxy) = no_proxy {
-        if matches_no_proxy(url, &raw_no_proxy) {
+    let scheme_vars: &[&str] = match url.scheme() {
+        "http" | "ws" => &["HTTP_PROXY", "http_proxy"],
+        "https" | "wss" => &["HTTPS_PROXY", "https_proxy"],
+        _ => return false,
+    };
+
+    let scheme_val = get_first_env(scheme_vars, &get_env);
+    let scheme_valid = scheme_val.as_deref().is_some_and(is_valid_proxy_url);
+    let matched_proxy = if scheme_valid {
+        true
+    } else {
+        get_first_env(&["ALL_PROXY", "all_proxy"], &get_env)
+            .as_deref()
+            .is_some_and(is_valid_proxy_url)
+    };
+    if !matched_proxy {
+        return false;
+    }
+
+    if let Some(raw_no_proxy) = get_first_env(&["NO_PROXY", "no_proxy"], &get_env) {
+        if !raw_no_proxy.trim().is_empty() && matches_no_proxy(url, &raw_no_proxy) {
             return false;
         }
     }
@@ -315,17 +324,50 @@ mod tests {
             );
         }
 
-        // Empty or invalid lowercase var must not shadow valid uppercase var.
+        // Uppercase var takes strict precedence and stops lookup even when empty or malformed
+        // (matching hyper-util Matcher::from_env()).
+        assert!(
+            !system_proxy_applies_with_env(
+                &http,
+                env_from(&[("HTTP_PROXY", ""), ("http_proxy", "http://proxy.corp:8080")])
+            ),
+            "empty HTTP_PROXY must NOT fall through to http_proxy"
+        );
+        assert!(
+            !system_proxy_applies_with_env(
+                &http,
+                env_from(&[
+                    ("HTTP_PROXY", "invalid"),
+                    ("http_proxy", "http://proxy.corp:8080")
+                ])
+            ),
+            "malformed HTTP_PROXY must NOT fall through to http_proxy"
+        );
+        assert!(
+            !system_proxy_applies_with_env(
+                &http,
+                env_from(&[
+                    ("HTTP_PROXY", "http://proxy.corp:8080"),
+                    ("NO_PROXY", "*"),
+                    ("no_proxy", "unrelated.test"),
+                ])
+            ),
+            "NO_PROXY must take precedence over lowercase no_proxy"
+        );
+        assert!(
+            !system_proxy_applies_with_env(
+                &http,
+                env_from(&[
+                    ("REQUEST_METHOD", "GET"),
+                    ("HTTP_PROXY", "http://proxy.corp:8080"),
+                ])
+            ),
+            "REQUEST_METHOD presence must disable system proxy matching"
+        );
+        // Valid uppercase var wins over empty/malformed lowercase var.
         assert!(system_proxy_applies_with_env(
             &http,
             env_from(&[("http_proxy", ""), ("HTTP_PROXY", "http://proxy.corp:8080")])
-        ));
-        assert!(system_proxy_applies_with_env(
-            &http,
-            env_from(&[
-                ("http_proxy", "not-a-url"),
-                ("HTTP_PROXY", "http://proxy.corp:8080")
-            ])
         ));
         // Invalid scheme-specific var falls back to valid ALL_PROXY (matching hyper-util).
         assert!(system_proxy_applies_with_env(

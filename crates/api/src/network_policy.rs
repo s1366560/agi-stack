@@ -196,7 +196,7 @@ impl HostNetworkPolicyManager {
         };
         policy.normalize_and_validate()?;
         let mut guard = self.state.lock().await;
-        if guard.revision == revision && guard.policy == policy {
+        if revision < guard.revision || (revision == guard.revision && guard.policy == policy) {
             return Ok(false);
         }
         set_global_policy(policy.clone());
@@ -704,6 +704,23 @@ mod tests {
             assert_eq!(global_policy_config().mode, NetworkPolicyMode::Custom);
             // Second refresh with no change returns false.
             assert!(!replica_c.refresh_from_backend("cloud").await.unwrap());
+
+            // Stale backend snapshot (revision 0 < local revision 1) must NEVER regress
+            // local state.revision or process global_policy_config().
+            cas.rows
+                .lock()
+                .unwrap()
+                .insert("cloud".into(), (0, GlobalNetworkPolicyConfig::strict()));
+            assert!(
+                !replica_c.refresh_from_backend("cloud").await.unwrap(),
+                "stale revision snapshot must be ignored monotonically"
+            );
+            assert_eq!(replica_c.get("cloud", true).await.revision, 1);
+            assert_eq!(global_policy_config().mode, NetworkPolicyMode::Custom);
+            assert_eq!(
+                global_policy_config().blocked_hosts,
+                vec!["blocked.peer.test".to_string()]
+            );
         })
         .await;
     }

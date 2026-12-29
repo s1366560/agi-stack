@@ -52,8 +52,8 @@ pub use secret_store::PgSecretStore;
 pub use session_store::{PgSessionLease, PgSessionSearchHit, PgSessionStore};
 pub use spill_reservations::{PgSpillReservation, PgSpillReservationStore, PgSpillReserveOutcome};
 pub use tunnel_broker::{
-    is_critical_control_frame, should_journal_envelope, PgDeviceTunnelBroker, TunnelBrokerEnvelope,
-    TunnelBrokerHint, TunnelBrokerMessage, DEFAULT_TUNNEL_JOURNAL_TTL_MS,
+    is_critical_control_frame, should_journal_envelope, PgDeviceTunnelBroker, ResolvedTunnelFrame,
+    TunnelBrokerEnvelope, TunnelBrokerHint, TunnelBrokerMessage, DEFAULT_TUNNEL_JOURNAL_TTL_MS,
     DEVICE_TUNNEL_JOURNAL_NAMESPACE, DEVICE_TUNNEL_JOURNAL_TENANT, DEVICE_TUNNEL_NOTIFY_CHANNEL,
     MAX_PG_NOTIFY_PAYLOAD_BYTES, MAX_TUNNEL_HINT_PAYLOAD_BYTES,
 };

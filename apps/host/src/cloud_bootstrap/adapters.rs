@@ -1,7 +1,7 @@
 //! PostgreSQL multi-replica Cloud adapters for readiness checks, client asset
 //! tickets, UI panel/session leases, and cross-replica device tunnel relaying.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use agistack_api::client_tickets::{AssetTicketBackend, StoredAssetTicket};
 use agistack_guest_adapters::{DeviceTunnelFrame, DeviceTunnelRelayPort, RelayedTunnelFrame};
@@ -9,7 +9,7 @@ use agistack_plugins::UiLeaseBackend;
 use agistack_runtime::{RuntimeError, RuntimeResult};
 use agistack_storage_pg::{
     PgAssetTicketRow, PgAssetTicketStore, PgDeviceTunnelBroker, PgUiLeaseRow, PgUiLeaseStore,
-    TunnelBrokerEnvelope,
+    ResolvedTunnelFrame, TunnelBrokerEnvelope,
 };
 use agistack_vault_auth::AuthClaims;
 use async_trait::async_trait;
@@ -286,12 +286,55 @@ fn decode_relayed_envelope(env: TunnelBrokerEnvelope) -> Option<RelayedTunnelFra
     })
 }
 
-async fn forward_envelopes(
-    envelopes: Vec<TunnelBrokerEnvelope>,
+const MAX_SEEN_JOURNAL_KEYS: usize = 2_048;
+
+/// Bounded per-replica FIFO deduplication set preventing duplicate delivery of
+/// non-destructively read tunnel journal entries across `NOTIFY` and reconnect recovery.
+struct SeenJournalKeys {
+    cap: usize,
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl SeenJournalKeys {
+    fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            cap,
+            order: VecDeque::with_capacity(cap),
+            set: HashSet::with_capacity(cap),
+        }
+    }
+
+    /// Returns `true` if `key` has not been seen before (and records it); `false` if duplicate.
+    fn mark_if_unseen(&mut self, key: &str) -> bool {
+        if self.set.contains(key) {
+            return false;
+        }
+        if self.order.len() >= self.cap {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            }
+        }
+        let owned = key.to_string();
+        self.set.insert(owned.clone());
+        self.order.push_back(owned);
+        true
+    }
+}
+
+async fn forward_resolved_frames(
+    frames: Vec<ResolvedTunnelFrame>,
+    seen: &mut SeenJournalKeys,
     tx: &mpsc::Sender<RelayedTunnelFrame>,
 ) -> bool {
-    for env in envelopes {
-        let Some(relayed) = decode_relayed_envelope(env) else {
+    for resolved in frames {
+        if let Some(ref key) = resolved.journal_key {
+            if !seen.mark_if_unseen(key) {
+                continue;
+            }
+        }
+        let Some(relayed) = decode_relayed_envelope(resolved.envelope) else {
             continue;
         };
         if tx.send(relayed).await.is_err() {
@@ -345,6 +388,7 @@ impl DeviceTunnelRelayPort for PgDeviceTunnelRelayAdapter {
         tokio::spawn(async move {
             let mut listener = Some(initial_listener);
             let mut reconnect_attempt: u32 = 0;
+            let mut seen = SeenJournalKeys::new(MAX_SEEN_JOURNAL_KEYS);
 
             loop {
                 if tx.is_closed() {
@@ -359,13 +403,18 @@ impl DeviceTunnelRelayPort for PgDeviceTunnelRelayAdapter {
                         _ = tx.closed() => break,
                         _ = tokio::time::sleep(delay) => {}
                     }
-                    match broker.subscribe().await {
+                    let sub_res = tokio::select! {
+                        biased;
+                        _ = tx.closed() => break,
+                        res = broker.subscribe() => res,
+                    };
+                    match sub_res {
                         Ok(next_listener) => {
                             listener = Some(next_listener);
                             reconnect_attempt = 0;
                             match broker.recover_pending_journal(128).await {
                                 Ok(recovered) if !recovered.is_empty() => {
-                                    if !forward_envelopes(recovered, &tx).await {
+                                    if !forward_resolved_frames(recovered, &mut seen, &tx).await {
                                         break;
                                     }
                                 }
@@ -393,16 +442,14 @@ impl DeviceTunnelRelayPort for PgDeviceTunnelRelayAdapter {
                 tokio::select! {
                     biased;
                     _ = tx.closed() => break,
-                    notification = active.recv() => {
+                    notification = active.try_recv() => {
                         match notification {
-                            Ok(notif) => {
+                            Ok(Some(notif)) => {
                                 reconnect_attempt = 0;
                                 match broker.resolve_notification(notif.payload()).await {
-                                    Ok(Some(env)) => {
-                                        if let Some(relayed) = decode_relayed_envelope(env) {
-                                            if tx.send(relayed).await.is_err() {
-                                                break;
-                                            }
+                                    Ok(Some(resolved)) => {
+                                        if !forward_resolved_frames(vec![resolved], &mut seen, &tx).await {
+                                            break;
                                         }
                                     }
                                     Ok(None) => {}
@@ -413,6 +460,12 @@ impl DeviceTunnelRelayPort for PgDeviceTunnelRelayAdapter {
                                         );
                                     }
                                 }
+                            }
+                            Ok(None) => {
+                                tracing::warn!(
+                                    "device tunnel PG LISTEN connection lost; dropping listener and reconnecting"
+                                );
+                                listener = None;
                             }
                             Err(err) => {
                                 tracing::warn!(
@@ -444,11 +497,12 @@ async fn drive_reconnect_loop<L, ConnectFn, ConnectFut, RecvFn, RecvFut, Recover
     ConnectFn: FnMut() -> ConnectFut,
     ConnectFut: std::future::Future<Output = Result<L, String>>,
     RecvFn: FnMut(&mut L) -> RecvFut,
-    RecvFut: std::future::Future<Output = Result<Option<TunnelBrokerEnvelope>, String>>,
+    RecvFut: std::future::Future<Output = Result<Option<ResolvedTunnelFrame>, String>>,
     RecoverFn: FnMut() -> RecoverFut,
-    RecoverFut: std::future::Future<Output = Result<Vec<TunnelBrokerEnvelope>, String>>,
+    RecoverFut: std::future::Future<Output = Result<Vec<ResolvedTunnelFrame>, String>>,
 {
     let mut attempt: u32 = 0;
+    let mut seen = SeenJournalKeys::new(MAX_SEEN_JOURNAL_KEYS);
     loop {
         if tx.is_closed() {
             break;
@@ -461,11 +515,16 @@ async fn drive_reconnect_loop<L, ConnectFn, ConnectFut, RecvFn, RecvFut, Recover
                 _ = tx.closed() => break,
                 _ = tokio::time::sleep(delay) => {}
             }
-            if let Ok(next) = connect().await {
+            let next_res = tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                res = connect() => res,
+            };
+            if let Ok(next) = next_res {
                 listener = Some(next);
                 attempt = 0;
                 if let Ok(recovered) = recover().await {
-                    if !forward_envelopes(recovered, &tx).await {
+                    if !forward_resolved_frames(recovered, &mut seen, &tx).await {
                         break;
                     }
                 }
@@ -478,18 +537,13 @@ async fn drive_reconnect_loop<L, ConnectFn, ConnectFut, RecvFn, RecvFut, Recover
             _ = tx.closed() => break,
             res = recv(active) => {
                 match res {
-                    Ok(Some(env)) => {
+                    Ok(Some(resolved)) => {
                         attempt = 0;
-                        if let Some(relayed) = decode_relayed_envelope(env) {
-                            if tx.send(relayed).await.is_err() {
-                                break;
-                            }
+                        if !forward_resolved_frames(vec![resolved], &mut seen, &tx).await {
+                            break;
                         }
                     }
-                    Ok(None) => {
-                        attempt = 0;
-                    }
-                    Err(_) => {
+                    Ok(None) | Err(_) => {
                         listener = None;
                     }
                 }
@@ -506,18 +560,52 @@ mod tunnel_reconnect_tests {
 
     use super::*;
 
+    fn sample_cancel(journal_key: Option<&str>, task_id: &str) -> ResolvedTunnelFrame {
+        ResolvedTunnelFrame {
+            journal_key: journal_key.map(str::to_string),
+            envelope: TunnelBrokerEnvelope {
+                origin_replica_id: "replica-peer".into(),
+                tenant_id: "t1".into(),
+                user_id: "u1".into(),
+                target_device_id: "dev-1".into(),
+                frame: serde_json::json!({
+                    "type": "task_cancel",
+                    "task_id": task_id,
+                }),
+            },
+        }
+    }
+
+    #[test]
+    fn seen_journal_keys_deduplicates_and_evicts_oldest_at_capacity() {
+        let mut seen = SeenJournalKeys::new(3);
+        assert!(seen.mark_if_unseen("k1"));
+        assert!(!seen.mark_if_unseen("k1"));
+        assert!(seen.mark_if_unseen("k2"));
+        assert!(seen.mark_if_unseen("k3"));
+        // Inserting k4 evicts k1 while retaining k2 and k3.
+        assert!(seen.mark_if_unseen("k4"));
+        assert!(!seen.mark_if_unseen("k2"));
+        assert!(!seen.mark_if_unseen("k3"));
+        assert!(!seen.mark_if_unseen("k4"));
+        assert!(seen.mark_if_unseen("k1"));
+    }
+
     #[tokio::test]
-    async fn tunnel_reconnect_loop_never_polls_dead_listener_recovers_journal_and_exits_on_close() {
+    async fn tunnel_reconnect_handles_ok_none_disconnect_dedupes_journal_and_cancels_stalled_connect(
+    ) {
         let (tx, mut rx) = mpsc::channel(16);
         let dead_polls = Arc::new(AtomicUsize::new(0));
         let connect_attempts = Arc::new(AtomicUsize::new(0));
         let dead_polls_c = Arc::clone(&dead_polls);
         let connect_attempts_c = Arc::clone(&connect_attempts);
 
-        // Listener state: (id, failed_once)
+        // Listener state: (id, step)
+        // id=0 delivers k-live then disconnects via Ok(None) (try_recv connection lost).
+        // id=3 delivers nothing further and sleeps so we can verify recovery deduplication.
         let handle = tokio::spawn(async move {
             drive_reconnect_loop(
-                Some((0usize, false)),
+                Some((0usize, 0usize)),
                 tx,
                 |attempt| Duration::from_millis(5u64.saturating_mul(u64::from(attempt) + 1)),
                 move || {
@@ -526,23 +614,25 @@ mod tunnel_reconnect_tests {
                         if n < 2 {
                             Err("transient pg disconnect".to_string())
                         } else {
-                            Ok((n + 1, false))
+                            Ok((n + 1, 0))
                         }
                     }
                 },
                 move |state| {
                     let dead_polls = Arc::clone(&dead_polls_c);
                     let id = state.0;
-                    let already_failed = state.1;
-                    if id == 0 {
-                        state.1 = true;
-                    }
+                    let step = state.1;
+                    state.1 += 1;
                     async move {
                         if id == 0 {
-                            if already_failed {
-                                dead_polls.fetch_add(1, Ordering::SeqCst);
+                            match step {
+                                0 => Ok(Some(sample_cancel(Some("k-live"), "ctask-live-1"))),
+                                1 => Ok(None), // PgListener::try_recv() connection-lost signal
+                                _ => {
+                                    dead_polls.fetch_add(1, Ordering::SeqCst);
+                                    Err("polled dead listener".to_string())
+                                }
                             }
-                            Err("connection reset".to_string())
                         } else {
                             tokio::time::sleep(Duration::from_secs(30)).await;
                             Ok(None)
@@ -550,42 +640,67 @@ mod tunnel_reconnect_tests {
                     }
                 },
                 || async {
-                    Ok(vec![TunnelBrokerEnvelope {
-                        origin_replica_id: "replica-peer".into(),
-                        tenant_id: "t1".into(),
-                        user_id: "u1".into(),
-                        target_device_id: "dev-1".into(),
-                        frame: serde_json::json!({
-                            "type": "task_cancel",
-                            "task_id": "ctask-recovered-1"
-                        }),
-                    }])
+                    // Journal still contains k-live (non-destructive!) plus new k-recovered.
+                    Ok(vec![
+                        sample_cancel(Some("k-live"), "ctask-live-1"),
+                        sample_cancel(Some("k-recovered"), "ctask-recovered-2"),
+                    ])
                 },
             )
             .await;
         });
 
-        let recovered = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
-            .expect("recovered frame must arrive after transient reconnect failures")
+            .expect("live frame arrives")
             .expect("channel open");
-        assert_eq!(recovered.target_device_id, "dev-1");
         assert!(matches!(
-            recovered.frame,
-            DeviceTunnelFrame::TaskCancel { ref task_id } if task_id == "ctask-recovered-1"
+            first.frame,
+            DeviceTunnelFrame::TaskCancel { ref task_id } if task_id == "ctask-live-1"
         ));
-        assert_eq!(
-            dead_polls.load(Ordering::SeqCst),
-            0,
-            "broken listener must never be polled again after error"
+
+        let second = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("recovered unseen frame arrives after Ok(None) disconnect")
+            .expect("channel open");
+        assert!(
+            matches!(
+                second.frame,
+                DeviceTunnelFrame::TaskCancel { ref task_id } if task_id == "ctask-recovered-2"
+            ),
+            "duplicate k-live must be suppressed on reconnect; got {:?}",
+            second.frame
         );
+        assert_eq!(dead_polls.load(Ordering::SeqCst), 0);
         assert_eq!(connect_attempts.load(Ordering::SeqCst), 3);
 
-        // Dropping receiver must immediately exit the reconnect loop.
         drop(rx);
         tokio::time::timeout(Duration::from_secs(2), handle)
             .await
             .expect("loop exits promptly when receiver closes")
+            .expect("task join ok");
+
+        // Verify a stalled connect() future is aborted immediately when tx closes.
+        let (tx2, rx2) = mpsc::channel(4);
+        let stalled_handle = tokio::spawn(async move {
+            drive_reconnect_loop::<usize, _, _, _, _, _, _>(
+                None,
+                tx2,
+                |_| Duration::from_millis(1),
+                || async {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    Ok(1)
+                },
+                |_| async { Ok(None) },
+                || async { Ok(Vec::new()) },
+            )
+            .await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(rx2);
+        tokio::time::timeout(Duration::from_secs(1), stalled_handle)
+            .await
+            .expect("stalled subscribe/connect must exit promptly on shutdown")
             .expect("task join ok");
     }
 }

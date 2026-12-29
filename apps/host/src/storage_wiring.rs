@@ -218,6 +218,7 @@ pub async fn prepare_cloud_storage(
                 })?
                 .map_err(|err| format!("cloud PostgreSQL auto-migrate connection failed: {err}"))?;
                 let migrate_res = tokio::time::timeout(migrate_timeout, migrate_pg.migrate()).await;
+                migrate_pg.lease_pool().close().await;
                 migrate_pg.pool().close().await;
                 migrate_res
                     .map_err(|_| {

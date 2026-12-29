@@ -137,11 +137,13 @@ impl PgScopedStorage {
         Ok(PgKvCasOutcome::Committed)
     }
 
-    /// Open a dedicated PostgreSQL `LISTEN` connection subscribed to `channel`.
+    /// Open a dedicated PostgreSQL `LISTEN` connection subscribed to `channel` with
+    /// `eager_reconnect(false)` so disconnect events surface via `PgListener::try_recv()`.
     pub async fn subscribe_channel(&self, channel: &str) -> CoreResult<PgListener> {
         let mut listener = PgListener::connect_with(&self.pool)
             .await
             .map_err(|e| CoreError::Storage(format!("pg LISTEN connect: {e}")))?;
+        listener.eager_reconnect(false);
         listener
             .listen(channel)
             .await

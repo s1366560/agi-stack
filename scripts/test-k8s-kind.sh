@@ -310,15 +310,15 @@ apply_forward_migration_fk_table() {
   local pg_pod
   pg_pod="$(kubectl -n "${WORKLOAD_NS}" get pods -l app.kubernetes.io/name=agistack-dev-postgres -o jsonpath='{.items[0].metadata.name}')"
   [[ -n "${pg_pod}" ]] || die "failed to locate postgres pod for cross-migration DDL"
-  log "Applying forward-migration table with FK referencing platform_users before restore"
+  log "Applying forward-migration table with FK referencing users(id) before restore"
   kubectl -n "${WORKLOAD_NS}" exec "${pg_pod}" -- psql -v ON_ERROR_STOP=1 -U agistack -d agistack -c "
     CREATE TABLE IF NOT EXISTS _e2e_vnext_forward_fk (
       id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL REFERENCES platform_users(user_id) ON DELETE RESTRICT,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     INSERT INTO _e2e_vnext_forward_fk (id, user_id)
-    SELECT 'vnext-row-1', user_id FROM platform_users LIMIT 1
+    SELECT 'vnext-row-1', id FROM users LIMIT 1
     ON CONFLICT (id) DO NOTHING;
   "
 }
@@ -361,7 +361,7 @@ verify_nginx_ingress_large_upload() {
   local auth_token="$1"
   log "Enabling NGINX Ingress on AgiStackCluster and verifying proxy-body-size: 64m annotation"
   kubectl -n "${WORKLOAD_NS}" patch agistackcluster agistack-dev --type=merge \
-    -p '{"spec":{"ingress":{"enabled":true,"className":"nginx","host":"agistack.local"}}}'
+    -p '{"spec":{"ingress":{"enabled":true,"className":"nginx","hosts":["agistack.local"]}}}'
   wait_for_jsonpath "${WORKLOAD_NS}" ingress/agistack-dev '{.metadata.annotations.nginx\.ingress\.kubernetes\.io/proxy-body-size}' '64m' 60
 
   if [[ "${ENABLE_INGRESS_NGINX:-0}" == "1" ]] && ! kubectl get namespace ingress-nginx >/dev/null 2>&1; then

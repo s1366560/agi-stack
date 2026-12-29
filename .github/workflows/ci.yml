@@ -631,7 +631,7 @@ jobs:
       - name: Run PostgreSQL 16 storage, governance, operator restore, and host integration suites
         run: |
           set -euo pipefail
-          cargo test --locked -p agistack-storage-pg --lib tunnel_broker::tests::pg16_tunnel_broker_journals_oversized_frames_delivers_hint_and_recovers_on_reconnect -- --ignored --nocapture
+          cargo test --locked -p agistack-storage-pg --lib tunnel_broker::tests::pg16_tunnel_broker -- --ignored --nocapture
           cargo test --locked -p agistack-storage-pg --test integration -- --ignored
           cargo test --locked -p agistack-saas-governance --test pg_governance_parity --test pg_data_plane_revocation --test pg_p3_parity --test pg_pr2a_hardening --test pg_pr2b_parity -- --ignored
           cargo test --locked -p agistack-operator --test pg_restore_docker -- --ignored

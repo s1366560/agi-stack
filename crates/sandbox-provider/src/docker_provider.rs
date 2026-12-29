@@ -128,6 +128,11 @@ impl DockerCloudSandboxProvider {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) async fn has_cached_docker_runtime(&self) -> bool {
+        self.docker_runtime.lock().await.is_some()
+    }
+
     pub fn config(&self) -> DockerCloudSandboxConfig {
         self.config
             .read()
@@ -231,28 +236,63 @@ impl DockerCloudSandboxProvider {
         Ok((container_spec, volume))
     }
 
-    async fn connect_runtime(&self) -> SandboxProviderResult<DockerContainerRuntime> {
-        let cfg = self.config();
-        let cached = { self.docker_runtime.lock().await.clone() };
-        if let Some(rt) = cached {
-            return Ok(rt.with_hardening(cfg.hardening));
-        }
-        let connected = {
-            #[cfg(unix)]
-            if let Some(sock) = self.socket_override.as_deref() {
-                DockerContainerRuntime::connect_unix(sock).await
-            } else {
-                DockerContainerRuntime::connect().await
+    async fn connect_runtime_fresh(
+        &self,
+        timeout: Option<std::time::Duration>,
+    ) -> SandboxProviderResult<DockerContainerRuntime> {
+        let connected = match timeout {
+            Some(limit) => {
+                #[cfg(unix)]
+                if let Some(sock) = self.socket_override.as_deref() {
+                    match tokio::time::timeout(limit, DockerContainerRuntime::connect_unix(sock))
+                        .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => {
+                            return Err(SandboxProviderError::Unavailable(
+                                "docker".into(),
+                                format!(
+                                    "docker daemon connect timed out after {}ms",
+                                    limit.as_millis()
+                                ),
+                            ));
+                        }
+                    }
+                } else {
+                    DockerContainerRuntime::connect_with_timeout(limit).await
+                }
+                #[cfg(not(unix))]
+                {
+                    DockerContainerRuntime::connect_with_timeout(limit).await
+                }
             }
-            #[cfg(not(unix))]
-            {
-                DockerContainerRuntime::connect().await
+            None => {
+                #[cfg(unix)]
+                if let Some(sock) = self.socket_override.as_deref() {
+                    DockerContainerRuntime::connect_unix(sock).await
+                } else {
+                    DockerContainerRuntime::connect().await
+                }
+                #[cfg(not(unix))]
+                {
+                    DockerContainerRuntime::connect().await
+                }
             }
         };
         let rt = connected.map_err(|e| {
             SandboxProviderError::Unavailable("docker".into(), format!("docker daemon error: {e}"))
         })?;
         *self.docker_runtime.lock().await = Some(rt.clone());
+        Ok(rt)
+    }
+
+    async fn connect_runtime(&self) -> SandboxProviderResult<DockerContainerRuntime> {
+        let cfg = self.config();
+        let cached = { self.docker_runtime.lock().await.clone() };
+        if let Some(rt) = cached {
+            return Ok(rt.with_hardening(cfg.hardening));
+        }
+        let rt = self.connect_runtime_fresh(None).await?;
         Ok(rt.with_hardening(cfg.hardening))
     }
 
@@ -397,12 +437,29 @@ impl CloudSandboxProvider for DockerCloudSandboxProvider {
     }
 
     async fn health_check(&self) -> SandboxProviderResult<ProviderHealth> {
+        const DOCKER_HEALTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
         let cfg = self.config();
         let started = now_ms();
-        let res = self.connect_runtime().await;
+        let cached = { self.docker_runtime.lock().await.clone() };
+        let res = match cached {
+            Some(rt) => match rt.ping_with_timeout(DOCKER_HEALTH_TIMEOUT).await {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    *self.docker_runtime.lock().await = None;
+                    Err(SandboxProviderError::Unavailable(
+                        "docker".into(),
+                        format!("docker daemon error: {e}"),
+                    ))
+                }
+            },
+            None => self
+                .connect_runtime_fresh(Some(DOCKER_HEALTH_TIMEOUT))
+                .await
+                .map(|_| ()),
+        };
         let latency_ms = now_ms().saturating_sub(started);
         match res {
-            Ok(_) => Ok(ProviderHealth {
+            Ok(()) => Ok(ProviderHealth {
                 provider_id: "docker".into(),
                 healthy: true,
                 latency_ms,

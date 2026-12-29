@@ -294,24 +294,37 @@ impl PgDeviceTunnelBroker {
             .map_err(|e| CoreError::Storage(format!("pg NOTIFY device tunnel: {e}")))?;
         Ok(())
     }
+}
 
-    /// Atomically read and delete a journaled control-frame envelope from `plugin_scoped_kv`.
-    /// Returns `Ok(None)` if the entry was already consumed or has expired.
-    pub async fn consume_journal_entry(
+/// Resolved peer frame from a live `NOTIFY` payload or durable journal recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTunnelFrame {
+    /// Durable journal key in `plugin_scoped_kv` when the frame was journaled (`None` for inline frames).
+    pub journal_key: Option<String>,
+    pub envelope: TunnelBrokerEnvelope,
+}
+
+impl PgDeviceTunnelBroker {
+    /// Non-destructively read a journaled control-frame envelope from `plugin_scoped_kv`.
+    ///
+    /// Reading is intentionally non-destructive so in >= 3-replica deployments a non-owner
+    /// replica cannot delete a journal entry before the actual owner replica reads it.
+    /// Expired entries are cleaned up by [`Self::prune_expired_journal`], and confirmed owners
+    /// may explicitly remove delivered keys via [`Self::delete_journal_entry`].
+    pub async fn read_journal_entry(
         &self,
         journal_key: &str,
     ) -> CoreResult<Option<TunnelBrokerEnvelope>> {
         let row: Option<(Value,)> = sqlx::query_as(
-            "DELETE FROM plugin_scoped_kv
-             WHERE tenant_id = $1 AND plugin_id = $2 AND key = $3
-             RETURNING value_json",
+            "SELECT value_json FROM plugin_scoped_kv
+             WHERE tenant_id = $1 AND plugin_id = $2 AND key = $3",
         )
         .bind(DEVICE_TUNNEL_JOURNAL_TENANT)
         .bind(DEVICE_TUNNEL_JOURNAL_NAMESPACE)
         .bind(journal_key)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| CoreError::Storage(format!("pg tunnel journal consume: {e}")))?;
+        .map_err(|e| CoreError::Storage(format!("pg tunnel journal read: {e}")))?;
         let Some((val,)) = row else {
             return Ok(None);
         };
@@ -323,47 +336,70 @@ impl PgDeviceTunnelBroker {
         Ok(Some(entry.envelope))
     }
 
+    /// Explicitly delete a journal entry once local delivery has been confirmed by the owner replica.
+    pub async fn delete_journal_entry(&self, journal_key: &str) -> CoreResult<bool> {
+        let res = sqlx::query(
+            "DELETE FROM plugin_scoped_kv
+             WHERE tenant_id = $1 AND plugin_id = $2 AND key = $3",
+        )
+        .bind(DEVICE_TUNNEL_JOURNAL_TENANT)
+        .bind(DEVICE_TUNNEL_JOURNAL_NAMESPACE)
+        .bind(journal_key)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(format!("pg tunnel journal delete: {e}")))?;
+        Ok(res.rows_affected() > 0)
+    }
+
     /// Decode a raw `NOTIFY` payload (supporting both inline envelopes and durable journal hints),
-    /// suppressing self-originated traffic and consuming peer journal entries atomically.
+    /// suppressing self-originated traffic and reading peer journal entries non-destructively.
     pub async fn resolve_notification(
         &self,
         raw_payload: &str,
-    ) -> CoreResult<Option<TunnelBrokerEnvelope>> {
+    ) -> CoreResult<Option<ResolvedTunnelFrame>> {
         match TunnelBrokerMessage::decode(raw_payload)? {
-            TunnelBrokerMessage::Inline(env) => Ok(self.is_from_peer(&env).then_some(env)),
+            TunnelBrokerMessage::Inline(envelope) => {
+                Ok(self.is_from_peer(&envelope).then_some(ResolvedTunnelFrame {
+                    journal_key: None,
+                    envelope,
+                }))
+            }
             TunnelBrokerMessage::JournalHint(hint) => {
                 if hint.origin_replica_id == self.replica_id {
                     return Ok(None);
                 }
-                self.consume_journal_entry(&hint.journal_key).await
+                let Some(envelope) = self.read_journal_entry(&hint.journal_key).await? else {
+                    return Ok(None);
+                };
+                Ok(self.is_from_peer(&envelope).then_some(ResolvedTunnelFrame {
+                    journal_key: Some(hint.journal_key),
+                    envelope,
+                }))
             }
         }
     }
 
-    /// Recover and atomically consume pending unexpired peer journal entries after a `LISTEN`
+    /// Non-destructively recover pending unexpired peer journal entries after a `LISTEN`
     /// reconnect, ordered chronologically by journal key.
+    ///
+    /// Callers MUST deduplicate observed `journal_key` values per replica so a reconnect
+    /// does not re-deliver already-processed frames while keeping entries intact for other
+    /// replicas in >= 3-replica clusters until TTL pruning or confirmed owner deletion.
     pub async fn recover_pending_journal(
         &self,
         max_entries: usize,
-    ) -> CoreResult<Vec<TunnelBrokerEnvelope>> {
+    ) -> CoreResult<Vec<ResolvedTunnelFrame>> {
         let now_ms = now_epoch_ms();
         self.prune_expired_journal(now_ms).await;
         let limit = max_entries.clamp(1, 512) as i64;
         let rows = sqlx::query(
-            "WITH claimed AS (
-                 SELECT key
-                 FROM plugin_scoped_kv
-                 WHERE tenant_id = $1
-                   AND plugin_id = $2
-                   AND COALESCE(value_json->'envelope'->>'origin_replica_id', '') <> $3
-                 ORDER BY key ASC
-                 LIMIT $4
-                 FOR UPDATE SKIP LOCKED
-             )
-             DELETE FROM plugin_scoped_kv p
-             USING claimed c
-             WHERE p.tenant_id = $1 AND p.plugin_id = $2 AND p.key = c.key
-             RETURNING p.key, p.value_json",
+            "SELECT key, value_json
+             FROM plugin_scoped_kv
+             WHERE tenant_id = $1
+               AND plugin_id = $2
+               AND COALESCE(value_json->'envelope'->>'origin_replica_id', '') <> $3
+             ORDER BY key ASC
+             LIMIT $4",
         )
         .bind(DEVICE_TUNNEL_JOURNAL_TENANT)
         .bind(DEVICE_TUNNEL_JOURNAL_NAMESPACE)
@@ -373,7 +409,7 @@ impl PgDeviceTunnelBroker {
         .await
         .map_err(|e| CoreError::Storage(format!("pg tunnel journal recover: {e}")))?;
 
-        let mut keyed: Vec<(String, TunnelBrokerEnvelope)> = Vec::with_capacity(rows.len());
+        let mut recovered: Vec<ResolvedTunnelFrame> = Vec::with_capacity(rows.len());
         for row in rows {
             let key: String = row.get("key");
             let val: Value = row.get("value_json");
@@ -381,18 +417,24 @@ impl PgDeviceTunnelBroker {
                 continue;
             };
             if entry.expires_at_ms >= now_ms && self.is_from_peer(&entry.envelope) {
-                keyed.push((key, entry.envelope));
+                recovered.push(ResolvedTunnelFrame {
+                    journal_key: Some(key),
+                    envelope: entry.envelope,
+                });
             }
         }
-        keyed.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(keyed.into_iter().map(|(_, env)| env).collect())
+        recovered.sort_by(|a, b| a.journal_key.cmp(&b.journal_key));
+        Ok(recovered)
     }
 
-    /// Open a dedicated PostgreSQL `LISTEN` connection subscribed to the device tunnel channel.
+    /// Open a dedicated PostgreSQL `LISTEN` connection subscribed to the device tunnel channel
+    /// with `eager_reconnect(false)` so disconnect events surface explicitly to callers via
+    /// `PgListener::try_recv()`.
     pub async fn subscribe(&self) -> CoreResult<PgListener> {
         let mut listener = PgListener::connect_with(&self.pool)
             .await
             .map_err(|e| CoreError::Storage(format!("pg LISTEN connect: {e}")))?;
+        listener.eager_reconnect(false);
         listener
             .listen(&self.channel)
             .await
@@ -515,12 +557,20 @@ mod tests {
         ));
     }
 
+    async fn pg16_tunnel_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await
+    }
+
     #[tokio::test]
     #[ignore = "requires TEST_DATABASE_URL pointing to PostgreSQL 16"]
     async fn pg16_tunnel_broker_journals_oversized_frames_delivers_hint_and_recovers_on_reconnect()
     {
         use std::time::Duration;
 
+        let _guard = pg16_tunnel_test_guard().await;
         let Ok(url) = std::env::var("TEST_DATABASE_URL").or_else(|_| std::env::var("DATABASE_URL"))
         else {
             return;
@@ -552,35 +602,42 @@ mod tests {
             .await
             .expect("notify oversized frame");
 
-        let notif = tokio::time::timeout(Duration::from_secs(5), listener_b.recv())
+        let notif = tokio::time::timeout(Duration::from_secs(5), listener_b.try_recv())
             .await
             .expect("notify timeout")
-            .expect("notify ok");
+            .expect("notify ok")
+            .expect("listener connected");
         assert!(
             notif.payload().len() < MAX_TUNNEL_HINT_PAYLOAD_BYTES,
             "NOTIFY hint must stay < 512 bytes, got {}",
             notif.payload().len()
         );
-        // Self-echo suppression on Replica A ignores its own hint without consuming it.
+        // Self-echo suppression on Replica A ignores its own hint without touching the journal.
         assert!(broker_a
             .resolve_notification(notif.payload())
             .await
             .expect("resolve a")
             .is_none());
-        // Replica B resolves & consumes the full > 16 KiB envelope.
+        // Replica B resolves the full > 16 KiB envelope non-destructively, then deletes on confirmed delivery.
         let resolved = broker_b
             .resolve_notification(notif.payload())
             .await
             .expect("resolve b")
             .expect("expected peer envelope");
-        assert_eq!(resolved.origin_replica_id, "replica-a");
-        assert_eq!(resolved.target_device_id, "dev-1");
-        assert_eq!(resolved.frame, dispatch_frame);
+        assert_eq!(resolved.envelope.origin_replica_id, "replica-a");
+        assert_eq!(resolved.envelope.target_device_id, "dev-1");
+        assert_eq!(resolved.envelope.frame, dispatch_frame);
+        let jkey = resolved
+            .journal_key
+            .expect("oversized frame has journal_key");
+        assert_eq!(broker_b.pending_journal_count().await.unwrap(), 1);
+        assert!(broker_b.delete_journal_entry(&jkey).await.unwrap());
         assert_eq!(broker_b.pending_journal_count().await.unwrap(), 0);
 
         // 2. Reconnect recovery: drop Replica B listener, publish a critical control frame +
-        //    an expired entry while disconnected, then verify recover_pending_journal returns
-        //    ONLY the unexpired peer frame and cleans up the table.
+        //    an expired entry while disconnected, then verify recover_pending_journal prunes the
+        //    expired row, returns ONLY the unexpired peer frame non-destructively, and allows
+        //    explicit owner deletion.
         drop(listener_b);
         let expired_env = TunnelBrokerEnvelope {
             origin_replica_id: "replica-a".into(),
@@ -610,7 +667,11 @@ mod tests {
             .await
             .expect("recover pending journal");
         assert_eq!(recovered.len(), 1);
-        assert_eq!(recovered[0].frame, cancel_frame);
+        assert_eq!(recovered[0].envelope.frame, cancel_frame);
+        // Expired entry was pruned while unexpired entry remains until TTL or owner ack.
+        assert_eq!(broker_b.pending_journal_count().await.unwrap(), 1);
+        let rec_key = recovered[0].journal_key.as_deref().expect("recovered key");
+        assert!(broker_b.delete_journal_entry(rec_key).await.unwrap());
         assert_eq!(broker_b.pending_journal_count().await.unwrap(), 0);
 
         // 3. Small non-critical frame stays inline for backwards compatibility.
@@ -620,10 +681,11 @@ mod tests {
             .notify_device("t1", "u1", "dev-1", hb_frame.clone())
             .await
             .expect("notify small inline");
-        let notif2 = tokio::time::timeout(Duration::from_secs(5), listener_b2.recv())
+        let notif2 = tokio::time::timeout(Duration::from_secs(5), listener_b2.try_recv())
             .await
             .expect("notify2 timeout")
-            .expect("notify2 ok");
+            .expect("notify2 ok")
+            .expect("listener2 connected");
         assert!(matches!(
             TunnelBrokerMessage::decode(notif2.payload()).unwrap(),
             TunnelBrokerMessage::Inline(_)
@@ -633,6 +695,83 @@ mod tests {
             .await
             .expect("resolve inline")
             .expect("peer inline");
-        assert_eq!(resolved2.frame, hb_frame);
+        assert!(resolved2.journal_key.is_none());
+        assert_eq!(resolved2.envelope.frame, hb_frame);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL pointing to PostgreSQL 16"]
+    async fn pg16_tunnel_broker_three_replicas_non_owner_never_steals_journal_frame() {
+        use std::time::Duration;
+
+        let _guard = pg16_tunnel_test_guard().await;
+        let Ok(url) = std::env::var("TEST_DATABASE_URL").or_else(|_| std::env::var("DATABASE_URL"))
+        else {
+            return;
+        };
+        let store = crate::PgStore::connect(&url, 6).await.expect("connect pg");
+        store.migrate().await.expect("migrate pg");
+        let _ = sqlx::query("DELETE FROM plugin_scoped_kv WHERE tenant_id = $1 AND plugin_id = $2")
+            .bind(DEVICE_TUNNEL_JOURNAL_TENANT)
+            .bind(DEVICE_TUNNEL_JOURNAL_NAMESPACE)
+            .execute(store.pool())
+            .await;
+
+        let broker_a = PgDeviceTunnelBroker::new(store.pool().clone(), "replica-a");
+        let broker_b = PgDeviceTunnelBroker::new(store.pool().clone(), "replica-b");
+        let broker_c = PgDeviceTunnelBroker::new(store.pool().clone(), "replica-c");
+
+        let mut listener_b = broker_b.subscribe().await.expect("subscribe b");
+        let mut listener_c = broker_c.subscribe().await.expect("subscribe c");
+
+        let payload = "X".repeat(20 * 1024);
+        let dispatch_frame = json!({
+            "type": "task_dispatch",
+            "task_id": "ctask-3replica-1",
+            "prompt": payload,
+        });
+        broker_a
+            .notify_device("t1", "u1", "dev-1", dispatch_frame.clone())
+            .await
+            .expect("publish >16KiB frame from replica-a");
+
+        // Non-owner Replica C receives NOTIFY, resolves it, AND runs reconnect recovery FIRST.
+        let notif_c = tokio::time::timeout(Duration::from_secs(5), listener_c.try_recv())
+            .await
+            .expect("notify c timeout")
+            .expect("notify c ok")
+            .expect("listener c connected");
+        let resolved_c = broker_c
+            .resolve_notification(notif_c.payload())
+            .await
+            .expect("resolve c")
+            .expect("c reads frame non-destructively");
+        assert_eq!(resolved_c.envelope.frame, dispatch_frame);
+        let recovered_c = broker_c
+            .recover_pending_journal(32)
+            .await
+            .expect("recover c");
+        assert_eq!(recovered_c.len(), 1);
+
+        // Owner Replica B MUST STILL receive the complete >16KiB frame without stealing/loss!
+        let notif_b = tokio::time::timeout(Duration::from_secs(5), listener_b.try_recv())
+            .await
+            .expect("notify b timeout")
+            .expect("notify b ok")
+            .expect("listener b connected");
+        let resolved_b = broker_b
+            .resolve_notification(notif_b.payload())
+            .await
+            .expect("resolve b")
+            .expect(
+                "owner replica-b MUST still read full journal frame after replica-c read+recovered",
+            );
+        assert_eq!(resolved_b.envelope.origin_replica_id, "replica-a");
+        assert_eq!(resolved_b.envelope.target_device_id, "dev-1");
+        assert_eq!(resolved_b.envelope.frame, dispatch_frame);
+
+        let key = resolved_b.journal_key.expect("journal key present");
+        assert!(broker_b.delete_journal_entry(&key).await.unwrap());
+        assert_eq!(broker_b.pending_journal_count().await.unwrap(), 0);
     }
 }

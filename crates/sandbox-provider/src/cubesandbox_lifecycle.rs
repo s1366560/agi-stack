@@ -262,11 +262,15 @@ impl CubeSandboxProvider {
                 break;
             }
             let remaining = deadline.saturating_duration_since(now);
-            let probe_timeout = std::time::Duration::from_secs(2)
-                .min(remaining)
-                .max(std::time::Duration::from_millis(50));
-            let (client, url) =
-                self.prepare_request(&health_url, scope, probe_timeout, MAX_CUBE_JSON_BYTES)?;
+            // Fixed per-probe client timeout prevents churning CubeHttpClientPool keys as
+            // `remaining` shrinks; the outer `tokio::time::timeout(remaining, ...)` enforces
+            // the exact wall-clock deadline.
+            let (client, url) = self.prepare_request(
+                &health_url,
+                scope,
+                std::time::Duration::from_secs(2),
+                MAX_CUBE_JSON_BYTES,
+            )?;
             if let Ok(Ok(resp)) =
                 tokio::time::timeout(remaining, client.get(url).headers(headers.clone()).send())
                     .await
