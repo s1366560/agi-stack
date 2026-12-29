@@ -9,8 +9,8 @@ pub use assembly::{PluginAssetResponse, PERM_UI_CLIENT_MODULE};
 pub use lease_backend::{UiLeaseBackend, UiLeaseTxnFn};
 pub(crate) use leases::UiLeases;
 pub use leases::{
-    ResolvedUiLeaseTarget, UiLeaseError, UiLeaseOwner, UiLeaseReclaimReport, UiLeaseRequest,
-    UiLeaseSnapshot, MAX_LEASES_PER_TENANT,
+    ResolvedUiLeaseTarget, UiLeaseBlockingSummary, UiLeaseError, UiLeaseOwner,
+    UiLeaseReclaimReport, UiLeaseRequest, UiLeaseSnapshot, MAX_LEASES_PER_TENANT,
 };
 pub(crate) use modules::ClientAssetIndex;
 pub use modules::ClientModules;

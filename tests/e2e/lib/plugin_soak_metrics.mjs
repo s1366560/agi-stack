@@ -133,9 +133,8 @@ export async function monitor(browser, page, hostPid) {
     ]);
     if(error) throw error;
     const owned=workers.filter(name=>name?.startsWith('notes-')).sort();
-    for (const item of active) issued.add('agistack_modules_'+item.lease);
-    const tickets=(await page.context().cookies()).filter(c=>c.name.startsWith('agistack_modules_'));
-    const panelCookies=tickets.filter(c=>issued.has(c.name)).length;
+    const tickets=(await page.context().cookies()).filter(c=>c.name==='agistack_lease_session' || c.name.startsWith('agistack_modules_'));
+    const panelCookies=tickets.length;
     assert.deepEqual(owned,active.map(a=>'notes-'+a.version).sort(),'orphaned or missing Worker');
     assert.ok(ui.exactListeners,'listener must belong to an open panel');
     // The floating window owns a body. Only the docked tab renders a title slot.

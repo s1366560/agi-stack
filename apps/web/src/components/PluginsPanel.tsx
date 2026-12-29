@@ -735,7 +735,10 @@ export function PluginsPanel({
           tasks={tasks}
           profile={profile ?? diagnostics?.profile}
           panel={panel}
+          canManage={manage}
+          pageUpdates={pageUpdates}
           pendingRestarts={overview?.pending_restarts ?? []}
+          onRetryTask={(task) => task.kind === 'update' ? handleUpdate(task.plugin_id) : handleInstall({ spec: task.spec, allow_incompatible: false, accept_risk: false, risk_reason: null })}
           onCancelTask={async (taskId) => {
             try {
               await hostApiClient.cancelPluginTask(taskId);

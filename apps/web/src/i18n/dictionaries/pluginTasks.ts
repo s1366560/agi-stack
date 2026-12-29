@@ -47,6 +47,13 @@ export const pluginTasksEn = {
   'plugin.ops.reloadPage': 'This page still uses the previous interface for {plugins}. Save your drafts and wait for active tasks to finish, then reload this page.',
   'plugin.ops.updateDesktop': 'This host cannot switch to the new plugin interface. Update the desktop app before retrying.',
   'plugin.ops.updateHost': 'This host cannot switch to the new plugin interface. Ask your administrator to update the host before retrying.',
+  'plugin.ops.blockingSummary': 'Blocking leases: {previous} previous-version, {current} current-version ({durable} panel, {renderer} window). Oldest idle: {idle}.',
+  'plugin.ops.blockingRetired': 'Previous background executions are still draining.',
+  'plugin.ops.reloadNow': 'Reload this window',
+  'plugin.ops.reclaimAndRetry': 'Reclaim idle leases & retry',
+  'plugin.ops.reclaiming': 'Reclaiming idle leases...',
+  'plugin.ops.reclaimedSummary': 'Reclaimed {count} lease(s). Retrying update...',
+  'plugin.ops.reclaimNone': 'No idle leases could be reclaimed yet. Wait for active panels or tasks to finish.',
 } as const;
 
 export const pluginTasksZh = {
@@ -98,4 +105,11 @@ export const pluginTasksZh = {
   'plugin.ops.reloadPage': '当前页面仍在使用 {plugins} 的旧界面。请先保存草稿，等运行中的任务结束后，再重新加载页面。',
   'plugin.ops.updateDesktop': '当前宿主无法切换到新版插件接口。请先更新桌面应用，再重试插件更新。',
   'plugin.ops.updateHost': '当前宿主无法切换到新版插件接口。请联系管理员升级宿主后再重试。',
+  'plugin.ops.blockingSummary': '占用租约：旧版本 {previous} 个、当前版本 {current} 个（面板 {durable} 个，窗口 {renderer} 个）。最长空闲：{idle}。',
+  'plugin.ops.blockingRetired': '旧版本后台执行仍在排空中。',
+  'plugin.ops.reloadNow': '重新加载此窗口',
+  'plugin.ops.reclaimAndRetry': '回收空闲租约并重试',
+  'plugin.ops.reclaiming': '正在回收空闲租约...',
+  'plugin.ops.reclaimedSummary': '已回收 {count} 个租约，正在重试更新...',
+  'plugin.ops.reclaimNone': '暂无可回收的空闲租约，请等待活跃面板或任务结束。',
 } satisfies Record<keyof typeof pluginTasksEn, string>;

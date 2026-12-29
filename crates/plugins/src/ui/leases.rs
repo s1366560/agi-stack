@@ -33,7 +33,7 @@ mod revocation;
 #[cfg(all(test, unix))]
 mod revocation_tests;
 mod session;
-pub use reclaim::UiLeaseReclaimReport;
+pub use reclaim::{UiLeaseBlockingSummary, UiLeaseReclaimReport};
 #[cfg(all(test, unix))]
 mod test_support;
 pub use session::UiLeaseRequest;
@@ -688,28 +688,6 @@ impl PluginManager {
                 row.last_active_at_ms = now;
                 let snapshot = self.lease_snapshot(key, row).ok_or(UiLeaseError::Missing)?;
                 Ok((true, snapshot))
-            },
-        )
-    }
-
-    pub async fn release_ui_leases(
-        &self,
-        owner: &UiLeaseOwner,
-        key: Option<&str>,
-    ) -> Result<(), UiLeaseError> {
-        let _guard = self.lock_lease_profile().await?;
-        self.ui_leases.mutate_synced(
-            || UiLeaseError::Unavailable,
-            |rows, _| {
-                let before = rows.len();
-                rows.retain(|id, row| &row.owner != owner || key.is_some_and(|k| k != id));
-                if rows.len() != before {
-                    Ok((true, ()))
-                } else if key.is_some() {
-                    Err(UiLeaseError::Missing)
-                } else {
-                    Ok((false, ()))
-                }
             },
         )
     }

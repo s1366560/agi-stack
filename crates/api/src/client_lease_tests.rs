@@ -202,7 +202,14 @@ async fn leased_modules_survive_same_version_replacement_ticket_rotation_and_res
             .await
             .contains("blue")
     );
-    assert_eq!(fetch(&app, &chunk, &ticket_b).await.status(), 401);
+    // Same-session `agistack_lease_session` cookie serves all active leases owned by this session,
+    // while `ui_lease_asset` still strictly enforces each lease's pinned revision.
+    assert_eq!(fetch(&app, &chunk, &ticket_b).await.status(), 200);
+    let mismatched_rev = chunk.replace(
+        old["graph"]["plugins"][0]["rev"].as_str().unwrap(),
+        new["graph"]["plugins"][0]["rev"].as_str().unwrap(),
+    );
+    assert_eq!(fetch(&app, &mismatched_rev, &ticket_b).await.status(), 404);
     let combo = format!(
         "/api/v1/plugins/leases/{key}/combo.mjs?entries={PANEL}@{}",
         old["graph"]["plugins"][0]["rev"].as_str().unwrap()
@@ -243,13 +250,12 @@ async fn leased_modules_survive_same_version_replacement_ticket_rotation_and_res
     .await;
     let closed = manage(&app, &jwt, "DELETE", &format!("/{key}"), json!({})).await;
     assert_eq!(closed.status(), 204);
-    let expired = closed.headers()[header::SET_COOKIE].to_str().unwrap();
-    assert!(expired.starts_with(&format!("agistack_modules_{key}=; Max-Age=0;")));
-    assert!(expired.contains("Path=/api/v1/plugins/; HttpOnly; SameSite=Strict"));
-    assert_eq!(fetch(&app, &chunk, &after).await.status(), 401);
+    // Sibling lease `other` is still active in this session, so `agistack_lease_session`
+    // remains valid for `other` while closed lease `key` is immediately rejected (404).
+    assert_eq!(fetch(&app, &chunk, &after).await.status(), 404);
     assert_eq!(
         fetch(&app, &chunk, &cookie(&renewed_again)).await.status(),
-        401
+        404
     );
     assert_eq!(fetch(&app, &chunk, &jwt).await.status(), 404);
     assert_eq!(fetch(&app, current, &cookie(&other)).await.status(), 200);
@@ -262,6 +268,23 @@ async fn leased_modules_survive_same_version_replacement_ticket_rotation_and_res
             .await
             .contains("blue")
     );
+    // Closing the final lease in this session revokes and expires `agistack_lease_session`.
+    let closed_last = manage(
+        &app,
+        &jwt,
+        "DELETE",
+        &format!("/{}", new["lease_id"].as_str().unwrap()),
+        json!({}),
+    )
+    .await;
+    assert_eq!(closed_last.status(), 204);
+    let expired = closed_last.headers()[header::SET_COOKIE].to_str().unwrap();
+    assert!(
+        expired.starts_with("agistack_lease_session=; Max-Age=0;"),
+        "expected expired agistack_lease_session cookie, got: {expired}"
+    );
+    assert!(expired.contains("Path=/api/v1/plugins/; HttpOnly; SameSite=Strict"));
+    assert_eq!(fetch(&app, current, &cookie(&other)).await.status(), 401);
     restarted.kernel.dispose().await;
     fs::remove_dir_all(dir).unwrap();
 }
@@ -473,6 +496,26 @@ async fn admin_reclaim_unblocks_parallel_upgrade_and_enforces_superadmin_rbac() 
     .await;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
 
+    // Non-superadmin cannot inspect blocking UI leases -> 403.
+    let blocking_denied =
+        fetch(&app, &format!("{BASE}/blocking?plugin_id={PANEL}"), &member_jwt).await;
+    assert_eq!(blocking_denied.status(), StatusCode::FORBIDDEN);
+
+    // Superadmin inspects redacted blocking UI leases -> 200 with zero owner/session PII.
+    let blocking_ok = fetch(&app, &format!("{BASE}/blocking?plugin_id={PANEL}"), &sa_jwt).await;
+    assert_eq!(blocking_ok.status(), StatusCode::OK);
+    let blocking_rows = parse(blocking_ok).await;
+    let blocking_arr = blocking_rows.as_array().unwrap();
+    assert_eq!(blocking_arr.len(), 1);
+    assert_eq!(blocking_arr[0]["plugin_id"], PANEL);
+    assert_eq!(blocking_arr[0]["previous_artifact_leases"], 1);
+    assert_eq!(blocking_arr[0]["current_artifact_leases"], 0);
+    assert_eq!(blocking_arr[0]["durable_leases"], 1);
+    assert!(blocking_arr[0]["oldest_idle_ms"].is_u64());
+    let serialized = serde_json::to_string(&blocking_arr[0]).unwrap();
+    assert!(!serialized.contains("owner"));
+    assert!(!serialized.contains("session_id"));
+
     // Superadmin reclaims idle lease -> 200 with reclaimed_idle == 1, remaining == 0.
     let ok = manage(
         &app,
@@ -525,8 +568,19 @@ async fn renew_batch_renews_valid_and_reports_missing_leases_with_cookies() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
-    let set_cookies: Vec<_> = resp.headers().get_all(header::SET_COOKIE).iter().collect();
-    assert_eq!(set_cookies.len(), 2);
+    let set_cookies: Vec<_> = resp
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .collect();
+    assert_eq!(set_cookies.len(), 1, "expected 1 session cookie: {set_cookies:?}");
+    assert!(
+        set_cookies[0].starts_with("agistack_lease_session="),
+        "got: {}",
+        set_cookies[0]
+    );
+    let session_cookie = set_cookies[0].split(';').next().unwrap().to_string();
     let body = parse(resp).await;
     let results = body["results"].as_array().unwrap();
     assert_eq!(results.len(), 3);
@@ -538,6 +592,52 @@ async fn renew_batch_renews_valid_and_reports_missing_leases_with_cookies() {
     assert_eq!(results[2]["lease_id"], "missing-lease");
     assert_eq!(results[2]["status"], 404);
     assert!(results[2]["lease"].is_null());
+
+    // Single agistack_lease_session cookie serves both leases' pinned modules.
+    assert_eq!(
+        fetch(&app, lease_a["entry"].as_str().unwrap(), &session_cookie)
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        fetch(&app, lease_b["entry"].as_str().unwrap(), &session_cookie)
+            .await
+            .status(),
+        200
+    );
+
+    // Rolling-upgrade read fallback: a legacy per-lease `agistack_modules_{lease_id}` cookie still works.
+    let mut auth_headers = axum::http::HeaderMap::new();
+    auth_headers.insert(header::AUTHORIZATION, jwt.parse().unwrap());
+    let plugin_entry = &results[0]["lease"]["graph"]["plugins"][0];
+    let graph_a = crate::contracts_host::ClientBootGraphDto {
+        plugins: vec![crate::contracts_host::ClientBootPluginDto {
+            sandbox: Some(true),
+            version: plugin_entry["version"].as_str().map(str::to_owned),
+            plugin_id: plugin_entry["plugin_id"].as_str().unwrap().to_owned(),
+            rev: plugin_entry["rev"].as_str().unwrap().to_owned(),
+            config: json!({}),
+            entries: vec![lease_a["entry"].as_str().unwrap().to_owned()],
+            external_imports: Vec::new(),
+        }],
+    };
+    let legacy_header =
+        crate::client_tickets::issue_for(&state, &auth_headers, &graph_a, Some(&id_a)).unwrap();
+    let legacy_cookie = legacy_header
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(legacy_cookie.starts_with(&format!("agistack_modules_{id_a}=")));
+    assert_eq!(
+        fetch(&app, lease_a["entry"].as_str().unwrap(), &legacy_cookie)
+            .await
+            .status(),
+        200
+    );
 
     state.kernel.dispose().await;
     fs::remove_dir_all(dir).unwrap();
