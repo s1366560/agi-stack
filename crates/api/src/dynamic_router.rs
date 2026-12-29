@@ -160,7 +160,23 @@ pub async fn dispatch_plugin_ws(
     let full_path = format!("/api/v1/p/{plugin_id}/ws{relative}");
 
     // 1. Primary path: wasm32-clean `ScopedWsPort` (`HostKernel::ws_routes`).
-    if let Some(matched) = state.kernel.ws_routes().match_ws(&plugin_id, &relative) {
+    let mut matched_scoped_ws = state.kernel.ws_routes().match_ws(&plugin_id, &relative);
+    if matched_scoped_ws.is_none()
+        && state.ws_registry.match_ws(&plugin_id, &relative).is_none()
+        && state.plugin_manager.is_cluster_mode()
+    {
+        match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
+            agistack_plugins::CatchUpOutcome::Converged => {
+                matched_scoped_ws = state.kernel.ws_routes().match_ws(&plugin_id, &relative);
+            }
+            agistack_plugins::CatchUpOutcome::TimedOut
+            | agistack_plugins::CatchUpOutcome::Degraded => {
+                return crate::plugin_sync_catchup::plugin_syncing_503_response();
+            }
+            agistack_plugins::CatchUpOutcome::AlreadyCurrent => {}
+        }
+    }
+    if let Some(matched) = matched_scoped_ws {
         let mut resolved =
             match authenticate_ws_for_mode(&state, &headers, &query, matched.info.auth, &full_path)
             {
@@ -370,11 +386,28 @@ async fn dispatch_plugin_route_inner(
     body: Body,
 ) -> Response {
     let method_str = method.as_str().to_ascii_uppercase();
-    let Some(matched) = state
-        .kernel
-        .routes()
-        .match_route(&plugin_id, &method_str, &relative_path)
-    else {
+    let mut matched_opt =
+        state
+            .kernel
+            .routes()
+            .match_route(&plugin_id, &method_str, &relative_path);
+    if matched_opt.is_none() && state.plugin_manager.is_cluster_mode() {
+        match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
+            agistack_plugins::CatchUpOutcome::Converged => {
+                matched_opt =
+                    state
+                        .kernel
+                        .routes()
+                        .match_route(&plugin_id, &method_str, &relative_path);
+            }
+            agistack_plugins::CatchUpOutcome::TimedOut
+            | agistack_plugins::CatchUpOutcome::Degraded => {
+                return crate::plugin_sync_catchup::plugin_syncing_503_response();
+            }
+            agistack_plugins::CatchUpOutcome::AlreadyCurrent => {}
+        }
+    }
+    let Some(matched) = matched_opt else {
         // Authenticate before revealing plugin/route existence to unauthenticated callers.
         match authenticate_http_for_mode(
             &state,

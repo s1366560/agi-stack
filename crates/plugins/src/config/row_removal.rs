@@ -38,6 +38,10 @@ struct ProfileUndo {
 
 impl PluginManager {
     fn removal_owner(&self) -> Result<String, String> {
+        if self.is_cluster_mode() {
+            let digest = Sha256::digest(self.logical_scope_bytes());
+            return Ok(format!("_profile_{digest:x}"));
+        }
         let profile = self
             .profile_dir
             .canonicalize()

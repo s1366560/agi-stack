@@ -371,6 +371,7 @@ impl PluginManager {
         &self,
         next: Vec<MarketIndexConfig>,
     ) -> Result<Vec<MarketIndexConfig>, String> {
+        self.ensure_writes_allowed()?;
         let saved = self.market.replace_indexes(next)?;
         self.logs.record(
             "info",
@@ -412,6 +413,7 @@ impl PluginManager {
         public_key_ed25519: &str,
         label: Option<String>,
     ) -> Result<agipkg::TrustedPublisherEntry, String> {
+        self.ensure_writes_allowed()?;
         let entry = agipkg::TrustedPublisherStore::for_profile(&self.profile_dir)
             .add(public_key_ed25519, label)?;
         self.artifact_cache.bump_trust_store_generation();
@@ -427,6 +429,7 @@ impl PluginManager {
     }
 
     pub fn remove_trusted_publisher(&self, key_id: &str) -> Result<bool, String> {
+        self.ensure_writes_allowed()?;
         let removed =
             agipkg::TrustedPublisherStore::for_profile(&self.profile_dir).remove(key_id)?;
         if removed {
@@ -585,6 +588,7 @@ impl PluginManager {
         accept_risk: bool,
         reason: &str,
     ) -> Result<CompatibilityExemption, String> {
+        self.ensure_writes_allowed()?;
         if !accept_risk {
             return Err(
                 "granting a compatibility exemption strictly requires accept_risk=true".into(),
@@ -624,6 +628,7 @@ impl PluginManager {
     }
 
     pub fn revoke_exemption(&self, plugin_id: &str) -> Result<bool, String> {
+        self.ensure_writes_allowed()?;
         let removed = if let Ok(mut guard) = self.compatibility.write() {
             let existed = guard.exemptions.remove(plugin_id).is_some();
             if existed {

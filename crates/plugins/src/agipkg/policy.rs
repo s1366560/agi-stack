@@ -91,7 +91,7 @@ pub(crate) fn copy_source(source: &Path, stage: &Path) -> Result<(), String> {
 
 /// Keep legacy import compatibility, but a renamed signed package must still
 /// have a unique, canonical TAR representation (no duplicate or hidden files).
-pub(crate) fn extract(bytes: &[u8], dest: &Path, portable: bool) -> Result<(), String> {
+pub fn extract(bytes: &[u8], dest: &Path, portable: bool) -> Result<(), String> {
     if portable {
         return codec::materialize(&super::verify(bytes, None)?.files, dest);
     }

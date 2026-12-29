@@ -5,6 +5,8 @@ pub mod agipkg;
 pub mod archive;
 pub mod builtin_catalog;
 pub mod client_slots;
+pub mod cluster_backend;
+pub mod cluster_sync;
 pub mod compat;
 pub mod compat_resolver;
 #[cfg(test)]
@@ -26,6 +28,22 @@ pub mod market_download;
 mod market_index;
 pub mod program;
 pub use agipkg::{TrustedPublisherEntry, TrustedPublisherStore};
+pub use cluster_backend::{
+    ClusterArtifactGcState, ClusterArtifactRecord, ClusterBootstrapStatus, ClusterCommitOutcome,
+    ClusterCompatExemptionRecord, ClusterDesiredMutation, ClusterDesiredPackageRecord,
+    ClusterDesiredRowRecord, ClusterDesiredSnapshot, ClusterEnqueueTaskInput,
+    ClusterEnqueueTaskOutcome, ClusterFinishTaskInput, ClusterHeadRecord, ClusterHubLogRecord,
+    ClusterMarketIndexRecord, ClusterNewHubLog, ClusterPluginBackend, ClusterReplicaReadiness,
+    ClusterReplicaStateRecord, ClusterReserveArtifactInput, ClusterReserveArtifactOutcome,
+    ClusterRowSource, ClusterS3GcQueueEntry, ClusterStageGcOptions, ClusterSyncConfig,
+    ClusterSyncHintEnvelope, ClusterSyncHintKind, ClusterSyncPhase, ClusterSyncStatus,
+    ClusterSyncSummary, ClusterTaskOperation, ClusterTaskRecord, ClusterTaskStatus,
+    ClusterTrustedPublisherRecord, ClusterUpsertReplicaStateInput, NetworkPolicyHintCallback,
+    PluginArtifactBlobStore, PluginClusterStateStore, PluginManagementMode, PluginSyncHintBroker,
+    SyncBrokerEvent, SyncHintStream, ERR_ACTIVE_TASK_CONFLICT, ERR_DECLARATIVE_ONLY,
+    ERR_PLUGIN_SYNCING, ERR_REVISION_CONFLICT,
+};
+pub use cluster_sync::{CatchUpOutcome, ClusterPluginRuntime, ClusterWorkerHandles};
 pub use market_index::{
     generate_market_index, generate_market_index_with_options, push_oci_package,
     verify_market_index, IndexGenOptions, VerifiedMarketIndex,
@@ -47,7 +65,7 @@ pub use compat_resolver::{
     ResolvedVersionCompatibility, VersionVisibilityState,
 };
 pub use config::patch::{BundleSelection, BundleToggle};
-pub use diagnostics::{IndexHealthCheck, PluginDiagnosticsReport};
+pub use diagnostics::{compute_dir_sha256, IndexHealthCheck, PluginDiagnosticsReport};
 pub use fiber_bridge::{
     InstalledPluginView, PluginConfigUpdateResult, PluginExecutionView, PluginInspectResult,
     PluginInstallRequest, PluginPermissionsUpdateResult, PluginToggleResult, PluginUpdateCandidate,

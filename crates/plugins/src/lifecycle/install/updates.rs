@@ -75,6 +75,7 @@ impl PluginManager {
         update_req: PluginUpdateRequest,
         mut options: UpdateExecutionOptions,
     ) -> Result<PreparedTask, String> {
+        self.ensure_writes_allowed()?;
         if self.external_plugins_disabled() {
             return Err("external plugins disabled".into());
         }

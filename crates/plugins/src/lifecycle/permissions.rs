@@ -34,6 +34,12 @@ impl PluginManager {
         grants: Vec<String>,
         expected_patch_revision: Option<u64>,
     ) -> Result<PluginPermissionsUpdateResult, String> {
+        self.ensure_writes_allowed()?;
+        if self.is_cluster_mode() {
+            return self
+                .cluster_update_plugin_permissions(plugin_id, grants, expected_patch_revision)
+                .await;
+        }
         let serial = self.lock_profile().await?;
         let mut tx = self.begin_patch(expected_patch_revision)?;
         let manifest = self

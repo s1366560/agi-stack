@@ -67,7 +67,17 @@ impl<'a> ConfigSecret<'a> {
                 scope,
             };
         }
-        let digest = Sha256::digest(json!([manager.profile_name, field]).to_string());
+        let digest = if let Some(cluster) = manager.cluster_backend() {
+            let mut hasher = Sha256::new();
+            hasher.update(cluster.project_id.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(manager.profile_name.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(field.as_bytes());
+            hasher.finalize()
+        } else {
+            Sha256::digest(json!([manager.profile_name, field]).to_string())
+        };
         Self {
             key: format!("__host_cfg_scope_{digest:x}"),
             legacy: Some(key),

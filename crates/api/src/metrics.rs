@@ -269,15 +269,27 @@ pub(crate) struct ReadinessReport {
 
 pub(crate) async fn evaluate_readiness(state: &ApiState) -> ReadinessReport {
     let draining = state.is_draining();
-    let (plugins, plugins_ok) = if !state.require_plugin_bootstrap_ready {
-        ("ready", true)
-    } else {
-        match state.plugin_manager.bootstrap_state().status {
-            BootstrapStatus::Completed => ("ready", true),
-            BootstrapStatus::Idle | BootstrapStatus::Running => ("bootstrapping", false),
-            BootstrapStatus::Failed => ("degraded", false),
-        }
-    };
+    let (plugins, plugins_ok) =
+        if let Some(cluster_ready) = state.plugin_manager.cluster_readiness() {
+            if cluster_ready.is_ready() {
+                let label = if cluster_ready.degraded {
+                    "degraded"
+                } else {
+                    "ready"
+                };
+                (label, true)
+            } else {
+                (cluster_ready.phase.as_str(), false)
+            }
+        } else if !state.require_plugin_bootstrap_ready {
+            ("ready", true)
+        } else {
+            match state.plugin_manager.bootstrap_state().status {
+                BootstrapStatus::Completed => ("ready", true),
+                BootstrapStatus::Idle | BootstrapStatus::Running => ("bootstrapping", false),
+                BootstrapStatus::Failed => ("degraded", false),
+            }
+        };
 
     if draining {
         state.metrics.update_cached_ready(false);

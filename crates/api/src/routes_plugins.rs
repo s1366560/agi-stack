@@ -7,7 +7,7 @@ use agistack_runtime::{
     HOST_PERM_PLUGINS_MANAGE,
 };
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -26,6 +26,7 @@ use crate::contracts_plugins::{
 };
 use crate::contracts_profile::PluginProfilePatchRequest;
 use crate::platform_audit::AuditedPrincipal;
+use crate::plugin_sync_catchup::{extract_idempotency_key, map_cluster_write_error};
 use crate::state::ApiState;
 
 #[path = "routes_plugins_assets.rs"]
@@ -168,6 +169,9 @@ pub(crate) fn require_plugin_admin(
 }
 
 pub(super) fn bad_request(msg: String) -> (StatusCode, Json<Value>) {
+    if let Some(mapped) = map_cluster_write_error(&msg) {
+        return mapped;
+    }
     (StatusCode::BAD_REQUEST, Json(json!({ "error": msg })))
 }
 
@@ -178,7 +182,13 @@ async fn list_plugins_overview(
     require_plugin_admin(&state, &principal, HOST_PERM_PLUGINS_INSPECT)?;
     let pm = &state.plugin_manager;
     let (plugins, revision) = pm.list_plugins_versioned().await.map_err(config_error)?;
-    let tasks = pm.tasks().list().into_iter().map(Into::into).collect();
+    let tasks = pm
+        .list_tasks_cluster()
+        .await
+        .map_err(bad_request)?
+        .into_iter()
+        .map(Into::into)
+        .collect();
     let pending_restarts = pm.pending_restarts().into_iter().map(Into::into).collect();
     let assembly = pm.ui_assembly().await;
     let active_ui_slots = assembly
@@ -222,6 +232,7 @@ async fn inspect_plugin(
 async fn install_plugin(
     State(state): State<ApiState>,
     ctx: AuditedPrincipal,
+    headers: HeaderMap,
     Json(mut req): Json<PluginInstallRequestDto>,
 ) -> Result<Json<PluginTaskDto>, (StatusCode, Json<Value>)> {
     let spec_id = crate::platform_audit::sanitize_audit_url(&req.spec);
@@ -231,7 +242,8 @@ async fn install_plugin(
         "allow_incompatible": req.allow_incompatible,
         "has_expected_sha256": req.expected_sha256.is_some(),
     });
-    let res = (|| {
+    let idem = extract_idempotency_key(&headers);
+    let res = async {
         require_plugin_admin(&state, &ctx.principal, HOST_PERM_PLUGINS_MANAGE)?;
         let expected_sha256 = req.expected_sha256.take();
         let migration = req.session_document_migration.take();
@@ -242,16 +254,19 @@ async fn install_plugin(
         }
         let task = state
             .plugin_manager
-            .enqueue_install_with_notifications(
+            .enqueue_install_cluster(
                 req.into(),
                 expected_sha256,
                 migration,
                 ui,
                 allow_notifications,
+                idem,
             )
+            .await
             .map_err(bad_request)?;
         Ok(Json(task.into()))
-    })();
+    }
+    .await;
     ctx.audit_plugin(&state, "plugin.install", &spec_id, summary, res)
         .await
 }
@@ -407,6 +422,9 @@ fn lifecycle_error(message: String) -> (StatusCode, Json<Value>) {
 
 fn config_error(message: String) -> (StatusCode, Json<Value>) {
     use agistack_contracts::recovery::{FailureDomain, FailureInfo};
+    if let Some(mapped) = map_cluster_write_error(&message) {
+        return mapped;
+    }
     if message == PATCH_CONFLICT {
         let failure = FailureInfo::new(FailureDomain::Configuration, "PATCH_REVISION_CONFLICT");
         return (
@@ -561,16 +579,20 @@ async fn update_plugin_permissions(
 async fn uninstall_plugin(
     State(state): State<ApiState>,
     ctx: AuditedPrincipal,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<PluginTaskDto>, (StatusCode, Json<Value>)> {
-    let res = (|| {
+    let idem = extract_idempotency_key(&headers);
+    let res = async {
         require_plugin_admin(&state, &ctx.principal, HOST_PERM_PLUGINS_MANAGE)?;
         let task = state
             .plugin_manager
-            .enqueue_uninstall(&id)
+            .enqueue_uninstall_cluster(&id, idem)
+            .await
             .map_err(bad_request)?;
         Ok(Json(task.into()))
-    })();
+    }
+    .await;
     ctx.audit_plugin(
         &state,
         "plugin.uninstall",
@@ -586,15 +608,12 @@ async fn list_plugin_tasks(
     Extension(principal): Extension<PrincipalContext>,
 ) -> Result<Json<Vec<PluginTaskDto>>, (StatusCode, Json<Value>)> {
     require_plugin_admin(&state, &principal, HOST_PERM_PLUGINS_INSPECT)?;
-    Ok(Json(
-        state
-            .plugin_manager
-            .tasks()
-            .list()
-            .into_iter()
-            .map(Into::into)
-            .collect(),
-    ))
+    let tasks = state
+        .plugin_manager
+        .list_tasks_cluster()
+        .await
+        .map_err(bad_request)?;
+    Ok(Json(tasks.into_iter().map(Into::into).collect()))
 }
 
 async fn get_plugin_task(
@@ -603,12 +622,17 @@ async fn get_plugin_task(
     Path(id): Path<String>,
 ) -> Result<Json<PluginTaskDto>, (StatusCode, Json<Value>)> {
     require_plugin_admin(&state, &principal, HOST_PERM_PLUGINS_INSPECT)?;
-    let task = state.plugin_manager.tasks().get(&id).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": format!("unknown task '{id}'") })),
-        )
-    })?;
+    let task = state
+        .plugin_manager
+        .get_task_cluster(&id)
+        .await
+        .map_err(bad_request)?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("unknown task '{id}'") })),
+            )
+        })?;
     Ok(Json(task.into()))
 }
 
@@ -617,15 +641,16 @@ async fn cancel_plugin_task(
     ctx: AuditedPrincipal,
     Path(id): Path<String>,
 ) -> Result<Json<PluginTaskDto>, (StatusCode, Json<Value>)> {
-    let res = (|| {
+    let res = async {
         require_plugin_admin(&state, &ctx.principal, HOST_PERM_PLUGINS_MANAGE)?;
         let task = state
             .plugin_manager
-            .tasks()
-            .cancel(&id)
+            .cancel_task_cluster(&id)
+            .await
             .map_err(bad_request)?;
         Ok(Json(task.into()))
-    })();
+    }
+    .await;
     ctx.audit_plugin(
         &state,
         "plugin.task.cancel",
@@ -641,14 +666,12 @@ async fn list_exemptions(
     Extension(principal): Extension<PrincipalContext>,
 ) -> Result<Json<Vec<CompatibilityExemptionDto>>, (StatusCode, Json<Value>)> {
     require_plugin_admin(&state, &principal, HOST_PERM_PLUGINS_INSPECT)?;
-    Ok(Json(
-        state
-            .plugin_manager
-            .list_exemptions()
-            .into_iter()
-            .map(Into::into)
-            .collect(),
-    ))
+    let list = state
+        .plugin_manager
+        .list_exemptions_cluster()
+        .await
+        .map_err(bad_request)?;
+    Ok(Json(list.into_iter().map(Into::into).collect()))
 }
 
 async fn set_exemption(
@@ -661,19 +684,21 @@ async fn set_exemption(
         "allowed_version": req.allowed_version,
         "accept_risk": req.accept_risk,
     });
-    let res = (|| {
+    let res = async {
         require_plugin_admin(&state, &ctx.principal, HOST_PERM_PLUGINS_MANAGE)?;
         let ex = state
             .plugin_manager
-            .set_exemption(
+            .set_exemption_cluster(
                 &req.plugin_id,
                 &req.allowed_version,
                 req.accept_risk,
                 &req.reason,
             )
+            .await
             .map_err(bad_request)?;
         Ok(Json(ex.into()))
-    })();
+    }
+    .await;
     ctx.audit_plugin(&state, "plugin.exemption.set", &req.plugin_id, summary, res)
         .await
 }
@@ -683,14 +708,16 @@ async fn revoke_exemption(
     ctx: AuditedPrincipal,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let res = (|| {
+    let res = async {
         require_plugin_admin(&state, &ctx.principal, HOST_PERM_PLUGINS_MANAGE)?;
         let removed = state
             .plugin_manager
-            .revoke_exemption(&id)
+            .revoke_exemption_cluster(&id)
+            .await
             .map_err(bad_request)?;
         Ok(Json(json!({ "plugin_id": id, "revoked": removed })))
-    })();
+    }
+    .await;
     ctx.audit_plugin(
         &state,
         "plugin.exemption.revoke",
@@ -719,12 +746,16 @@ async fn query_logs(
     Query(p): Query<LogParams>,
 ) -> Result<Json<Vec<PluginLogEntryDto>>, (StatusCode, Json<Value>)> {
     require_plugin_admin(&state, &principal, HOST_PERM_PLUGINS_INSPECT)?;
-    let entries = state.plugin_manager.query_logs(&PluginLogQuery {
-        category: p.category,
-        level: p.level,
-        plugin_id: p.plugin_id,
-        limit: p.limit.unwrap_or(200),
-    });
+    let entries = state
+        .plugin_manager
+        .query_logs_cluster(&PluginLogQuery {
+            category: p.category,
+            level: p.level,
+            plugin_id: p.plugin_id,
+            limit: p.limit.unwrap_or(200),
+        })
+        .await
+        .map_err(bad_request)?;
     Ok(Json(entries.into_iter().map(Into::into).collect()))
 }
 

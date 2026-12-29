@@ -44,8 +44,8 @@ pub use identity_store::{
 };
 pub use memory_store::{PgMemoryStore, DEFAULT_MAX_VECTOR_CANDIDATES};
 pub use plugin_registry::{
-    PgPluginRegistryStore, PgPluginSyncBroker, PluginSyncHintEnvelope, PluginSyncHintKind,
-    MIN_PLUGIN_REGISTRY_MIGRATION_VERSION, PLUGIN_SYNC_NOTIFY_CHANNEL,
+    PgPluginRegistryStore, PgPluginSyncBroker, PgPluginSyncListener, PluginSyncHintEnvelope,
+    PluginSyncHintKind, MIN_PLUGIN_REGISTRY_MIGRATION_VERSION, PLUGIN_SYNC_NOTIFY_CHANNEL,
 };
 pub use scoped_kv::{PgKvCasOutcome, PgKvCasRequest, PgScopedStorage};
 pub use secret_store::PgSecretStore;

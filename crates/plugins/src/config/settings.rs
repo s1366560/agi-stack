@@ -15,7 +15,7 @@ use crate::manager::PluginManager;
 
 // A saved policy can equal today's factory default. Keep that explicit choice
 // across upgrades even when set_config would otherwise prune the entire row.
-pub(super) fn preserve_explicit(schema: Option<&Value>, persisted: &Value, defaults: &mut Value) {
+pub(crate) fn preserve_explicit(schema: Option<&Value>, persisted: &Value, defaults: &mut Value) {
     let Some(properties) = schema
         .and_then(|s| s.get("properties"))
         .and_then(Value::as_object)
@@ -40,7 +40,7 @@ pub(crate) enum SecretVaultOp {
 }
 
 impl SecretVaultOp {
-    pub(super) fn parts(&self) -> (&str, Option<&str>) {
+    pub(crate) fn parts(&self) -> (&str, Option<&str>) {
         match self {
             Self::Set(key, value) => (key, Some(value)),
             Self::Delete(key) => (key, None),
@@ -133,7 +133,7 @@ impl PluginManager {
 
     /// Do not apply a replacement package's field or secret policy to a
     /// still-running instance. Its cell must be redacted by its own manifest.
-    pub(super) fn editable_manifest(&self, plugin_id: &str) -> Result<PluginManifestV2, String> {
+    pub(crate) fn editable_manifest(&self, plugin_id: &str) -> Result<PluginManifestV2, String> {
         let manifest = self
             .manifest_for(plugin_id)
             .ok_or_else(|| format!("plugin '{plugin_id}' not found"))?;
@@ -176,6 +176,17 @@ impl PluginManager {
         expected_revision: Option<u64>,
         expected_patch_revision: Option<u64>,
     ) -> Result<PluginConfigUpdateResult, String> {
+        self.ensure_writes_allowed()?;
+        if self.is_cluster_mode() {
+            return self
+                .cluster_update_plugin_config(
+                    plugin_id,
+                    next_config,
+                    expected_revision,
+                    expected_patch_revision,
+                )
+                .await;
+        }
         let _serial = self.lock_profile().await?;
         let tx = self.begin_patch(expected_patch_revision)?;
         let manifest = self.editable_manifest(plugin_id)?;

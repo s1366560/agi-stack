@@ -38,11 +38,27 @@ pub(super) async fn mint_plugin_asset_ticket(
         )
             .into_response();
     }
-    let active = state
+    let mut active = state
         .kernel
         .active_manifests()
         .iter()
         .any(|manifest| manifest.id == id);
+    if !active && state.plugin_manager.is_cluster_mode() {
+        match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
+            agistack_plugins::CatchUpOutcome::Converged => {
+                active = state
+                    .kernel
+                    .active_manifests()
+                    .iter()
+                    .any(|manifest| manifest.id == id);
+            }
+            agistack_plugins::CatchUpOutcome::TimedOut
+            | agistack_plugins::CatchUpOutcome::Degraded => {
+                return crate::plugin_sync_catchup::plugin_syncing_503_response();
+            }
+            agistack_plugins::CatchUpOutcome::AlreadyCurrent => {}
+        }
+    }
     if !active {
         return (
             StatusCode::NOT_FOUND,
@@ -87,15 +103,43 @@ pub(super) async fn serve_plugin_asset(
     if let Err(resp) = crate::client_tickets::resolve_sandbox_asset(&state, &headers, &id).await {
         return resp;
     }
-    match state.plugin_manager.read_plugin_asset_with_meta(&id, &path) {
+    let mut asset_res = state.plugin_manager.read_plugin_asset_with_meta(&id, &path);
+    let rev_owned = query.rev.clone();
+    let needs_catchup = match (&asset_res, rev_owned.as_deref()) {
+        (Err(_), _) => true,
+        (Ok(a), Some(rev)) => {
+            rev != a.sha256_hex
+                && !state
+                    .plugin_manager
+                    .client_modules(&id)
+                    .is_some_and(|m| m.revision == rev)
+        }
+        (Ok(_), None) => false,
+    };
+    if needs_catchup && state.plugin_manager.is_cluster_mode() {
+        match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
+            agistack_plugins::CatchUpOutcome::Converged => {
+                asset_res = state.plugin_manager.read_plugin_asset_with_meta(&id, &path);
+            }
+            agistack_plugins::CatchUpOutcome::TimedOut
+            | agistack_plugins::CatchUpOutcome::Degraded => {
+                return crate::plugin_sync_catchup::plugin_syncing_503_response();
+            }
+            agistack_plugins::CatchUpOutcome::AlreadyCurrent => {}
+        }
+    }
+    match asset_res {
         Ok(asset) if asset.is_granted_client_module_entry => {
-            let rev_matches = query.rev.as_deref().is_some_and(|rev| {
-                rev == asset.sha256_hex
-                    || state
-                        .plugin_manager
-                        .client_modules(&id)
-                        .is_some_and(|modules| modules.revision == rev)
-            });
+            let rev_matches = match rev_owned.as_deref() {
+                Some(rev) => {
+                    rev == asset.sha256_hex
+                        || state
+                            .plugin_manager
+                            .client_modules(&id)
+                            .is_some_and(|modules| modules.revision == rev)
+                }
+                None => false,
+            };
             let cache_ctrl = if rev_matches {
                 HeaderValue::from_static("private, max-age=31536000, immutable")
             } else {

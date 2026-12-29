@@ -134,10 +134,15 @@ impl PgPluginSyncBroker {
     }
 
     /// Open a dedicated `LISTEN` connection subscribed to `agistack_plugin_sync`.
+    ///
+    /// Disables `eager_reconnect` so callers polling `try_recv()` observe connection drops
+    /// immediately (`Ok(None)` / `Err(_)`) and trigger an unconditional full PostgreSQL reconcile
+    /// after reconnecting, preventing missed `NOTIFY` hints across failover windows.
     pub async fn subscribe(&self) -> CoreResult<PgListener> {
         let mut listener = PgListener::connect_with(&self.pool)
             .await
             .map_err(|e| CoreError::Storage(format!("pg LISTEN connect: {e}")))?;
+        listener.eager_reconnect(false);
         listener
             .listen(&self.channel)
             .await
@@ -145,8 +150,52 @@ impl PgPluginSyncBroker {
         Ok(listener)
     }
 
+    /// Open a typed hint stream over `agistack_plugin_sync` without exposing `sqlx` types.
+    pub async fn subscribe_hints(&self) -> CoreResult<PgPluginSyncListener> {
+        Ok(PgPluginSyncListener {
+            inner: self.subscribe().await?,
+        })
+    }
+
     /// Returns `true` if `envelope` originated from a peer replica rather than self.
     pub fn is_from_peer(&self, envelope: &PluginSyncHintEnvelope) -> bool {
         envelope.origin_replica_id != self.replica_id
+    }
+}
+
+/// Typed `LISTEN` stream wrapper over [`PgListener`] with `eager_reconnect(false)` enforced.
+pub struct PgPluginSyncListener {
+    inner: PgListener,
+}
+
+impl PgPluginSyncListener {
+    /// Await the next valid hint envelope.
+    ///
+    /// Returns `Ok(None)` when PostgreSQL drops the `LISTEN` connection (`try_recv() == Ok(None)`)
+    /// or `Err` on stream failure so callers always drop the listener, backoff, reconnect, and
+    /// run an unconditional full PostgreSQL reconcile.
+    pub async fn next_hint(&mut self) -> CoreResult<Option<PluginSyncHintEnvelope>> {
+        loop {
+            match self.inner.try_recv().await {
+                Ok(Some(notification)) => {
+                    match PluginSyncHintEnvelope::decode(notification.payload()) {
+                        Ok(env) => return Ok(Some(env)),
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                channel = %notification.channel(),
+                                "ignoring malformed agistack_plugin_sync NOTIFY payload"
+                            );
+                        }
+                    }
+                }
+                Ok(None) => return Ok(None),
+                Err(err) => {
+                    return Err(CoreError::Storage(format!(
+                        "pg LISTEN plugin sync stream error: {err}"
+                    )));
+                }
+            }
+        }
     }
 }

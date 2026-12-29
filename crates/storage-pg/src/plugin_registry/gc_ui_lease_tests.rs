@@ -80,6 +80,9 @@ async fn pg_live_0016_gc_respects_ui_lease_dependency_pins_and_expiry() {
     let dir_dep_v1 = format!("dir-dep-v1-{suffix}");
     let dir_dep_v0 = format!("dir-dep-v0-{suffix}");
 
+    let now = reg_a.server_now_ms().await.unwrap();
+    let gc_due_ms = now - 1_000;
+
     // Seed GC-eligible active artifacts in proj_a:
     // - root plugin artifact pinned as the lease root
     // - dependency artifact v1 pinned inside payload_json.pins under the root lease
@@ -90,7 +93,7 @@ async fn pg_live_0016_gc_respects_ui_lease_dependency_pins_and_expiry() {
         "1.0.0",
         SHA_ROOT_V1,
         &dir_root_v1,
-        2_000,
+        gc_due_ms,
     )
     .await;
     seed_active_gc_eligible_artifact(
@@ -99,7 +102,7 @@ async fn pg_live_0016_gc_respects_ui_lease_dependency_pins_and_expiry() {
         "1.1.0",
         SHA_DEP_V1,
         &dir_dep_v1,
-        2_000,
+        gc_due_ms,
     )
     .await;
     seed_active_gc_eligible_artifact(
@@ -108,7 +111,7 @@ async fn pg_live_0016_gc_respects_ui_lease_dependency_pins_and_expiry() {
         "1.0.0",
         SHA_DEP_V0,
         &dir_dep_v0,
-        2_000,
+        gc_due_ms,
     )
     .await;
 
@@ -119,14 +122,14 @@ async fn pg_live_0016_gc_respects_ui_lease_dependency_pins_and_expiry() {
         "1.1.0",
         SHA_DEP_V1,
         &dir_dep_v1,
-        2_000,
+        gc_due_ms,
     )
     .await;
 
     // Seed a live UI lease in proj_a rooted at agistack.root-ui whose payload_json.pins holds
     // both agistack.root-ui and transitive dependency agistack.dep@dir_dep_v1 (matching
     // encode_pg_ui_lease_rows + pin_ui_graph).
-    let lease_expires_ms = 5_000;
+    let lease_expires_ms = reg_a.server_now_ms().await.unwrap() + 300;
     let lease_payload = json!({
         "owner": {
             "account": "user-1",
@@ -138,7 +141,7 @@ async fn pg_live_0016_gc_respects_ui_lease_dependency_pins_and_expiry() {
         "entry": "panel.js",
         "generation": "gen-1",
         "expires_at_ms": lease_expires_ms,
-        "last_active_at_ms": 2_500,
+        "last_active_at_ms": now,
         "pins": {
             "agistack.root-ui": {
                 "artifact": dir_root_v1,
@@ -168,13 +171,13 @@ async fn pg_live_0016_gc_respects_ui_lease_dependency_pins_and_expiry() {
         .await
         .expect("upsert live root ui lease");
 
-    // 1. While the lease is live at now_ms = 3_000:
+    // 1. While the lease is live under PG clock_timestamp():
     //    - agistack.root-ui (SHA_ROOT_V1) MUST remain protected
     //    - dependency agistack.dep@dir_dep_v1 (SHA_DEP_V1) MUST remain protected
     //    - unpinned older agistack.dep@dir_dep_v0 (SHA_DEP_V0) IS eligible and staged
     let staged_live = reg_a
         .stage_unreferenced_for_gc(StageGcOptions {
-            now_ms: 3_000,
+            now_ms: now,
             staging_orphan_grace_ms: 1_000,
             limit: 10,
         })
@@ -211,7 +214,7 @@ async fn pg_live_0016_gc_respects_ui_lease_dependency_pins_and_expiry() {
     // 2. proj_b has no live UI lease, so its identical SHA_DEP_V1 artifact is staged normally.
     let staged_b = reg_b
         .stage_unreferenced_for_gc(StageGcOptions {
-            now_ms: 3_000,
+            now_ms: now,
             staging_orphan_grace_ms: 1_000,
             limit: 10,
         })
@@ -220,11 +223,12 @@ async fn pg_live_0016_gc_respects_ui_lease_dependency_pins_and_expiry() {
     assert_eq!(staged_b.len(), 1);
     assert_eq!(staged_b[0].archive_sha256, SHA_DEP_V1);
 
-    // 3. Once proj_a's UI lease expires (now_ms = 6_000 > 5_000), both pinned artifacts
+    // 3. Once proj_a's UI lease expires under real PG clock_timestamp(), both pinned artifacts
     //    become eligible for normal GC staging.
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
     let staged_expired = reg_a
         .stage_unreferenced_for_gc(StageGcOptions {
-            now_ms: 6_000,
+            now_ms: now,
             staging_orphan_grace_ms: 1_000,
             limit: 10,
         })
@@ -241,13 +245,14 @@ async fn pg_live_0016_gc_respects_ui_lease_dependency_pins_and_expiry() {
 
     // 4. Fail-closed invariant: a live lease with missing/malformed `pins` payload in proj_c
     //    must block GC until the lease expires (matching has_pin_synced fail-closed semantics).
+    let now_c = reg_c.server_now_ms().await.unwrap();
     seed_active_gc_eligible_artifact(
         &reg_c,
         "agistack.dep",
         "1.1.0",
         SHA_DEP_V1,
         &dir_dep_v1,
-        2_000,
+        now_c - 1_000,
     )
     .await;
     store
@@ -259,14 +264,14 @@ async fn pg_live_0016_gc_respects_ui_lease_dependency_pins_and_expiry() {
             owner_user: "user-1".into(),
             plugin_id: "agistack.root-ui".into(),
             payload_json: json!({"plugin_id": "agistack.root-ui"}),
-            expires_at_ms: 5_000,
+            expires_at_ms: now_c + 250,
         })
         .await
         .expect("upsert malformed lease");
     assert!(
         reg_c
             .stage_unreferenced_for_gc(StageGcOptions {
-                now_ms: 3_000,
+                now_ms: now_c,
                 staging_orphan_grace_ms: 1_000,
                 limit: 10,
             })
@@ -275,9 +280,10 @@ async fn pg_live_0016_gc_respects_ui_lease_dependency_pins_and_expiry() {
             .is_empty(),
         "malformed live UI lease payload must fail closed and block GC staging"
     );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let staged_c_after_expiry = reg_c
         .stage_unreferenced_for_gc(StageGcOptions {
-            now_ms: 6_000,
+            now_ms: now_c,
             staging_orphan_grace_ms: 1_000,
             limit: 10,
         })

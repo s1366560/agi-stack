@@ -4,6 +4,7 @@
 
 mod adapters;
 mod network_policy_sync;
+mod plugin_cluster;
 mod readiness;
 
 use std::future::Future;
@@ -24,6 +25,9 @@ use crate::desktop_watchdog::{self, ParentDeathWatchdog};
 pub use adapters::{PgAssetTicketAdapter, PgDeviceTunnelRelayAdapter, PgUiLeaseAdapter};
 pub use network_policy_sync::{
     init_cloud_network_policy, pg_listen_reconnect_backoff, spawn_network_policy_refresh_worker,
+};
+pub use plugin_cluster::{
+    attach_cloud_plugin_cluster, start_plugins_for_profile, CloudPluginClusterAttach,
 };
 pub use readiness::{resolve_s3_readiness_ttl, CachedS3ReadinessProbe, CloudReadinessCheck};
 
@@ -353,6 +357,13 @@ pub(crate) async fn run_decoupled_drain(
 ) {
     trigger.await;
     state.mark_draining();
+    if state.plugin_manager.is_cluster_mode() {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            state.plugin_manager.mark_cluster_draining(),
+        )
+        .await;
+    }
     if !pre_drain.is_zero() {
         tracing::info!(
             pre_drain_ms = pre_drain.as_millis() as u64,

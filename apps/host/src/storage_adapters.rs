@@ -679,4 +679,6 @@ pub struct StorageBundle {
     pub tunnel_relay: Option<Arc<dyn agistack_guest_adapters::DeviceTunnelRelayPort>>,
     pub sandbox_quota: Option<Arc<dyn agistack_sandbox_provider::SandboxQuotaPort>>,
     pub readiness_check: Option<Arc<dyn agistack_api::state::ReadinessCheck>>,
+    pub plugin_artifact_store: Option<agistack_storage_s3::S3PluginArtifactStore>,
+    pub s3_key_prefix: Option<String>,
 }

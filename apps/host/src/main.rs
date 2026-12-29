@@ -581,6 +581,18 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         docker_hardening: resolved_sandbox.docker_hardening,
     }
     .bind(plugin_manager.kernel())?;
+    cloud_bootstrap::attach_cloud_plugin_cluster(
+        &plugin_manager,
+        cloud_bootstrap::CloudPluginClusterAttach {
+            profile: cli.profile,
+            cloud_pg: cloud_pg.as_ref(),
+            s3_artifacts: storage.plugin_artifact_store,
+            s3_key_prefix: storage.s3_key_prefix,
+            project_id: &project_id,
+            replica_id: &replica_id,
+            network_policy: cloud_network_policy.clone(),
+        },
+    )?;
     if cli.disable_external_plugins {
         tracing::warn!(
             "Safe Mode active (--disable-external-plugins): external disk-installed plugins will not be activated on boot"
@@ -607,33 +619,9 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    if !cli.disable_external_plugins {
-        plugin_manager
-            .provision_missing(&cli.plugin_packages)
-            .await?;
-    }
     let skip_first_boot = cli.skip_default_plugins;
-    match cli.profile {
-        _ if !cli.plugin_packages.is_empty() && !skip_first_boot => {
-            plugin_manager.use_explicit_packages()
-        }
-        HostProfile::Headless | HostProfile::Acp => {
-            plugin_manager
-                .provision_default_plugins(
-                    &profile_cfg.default_plugins,
-                    cli.seed_plugins_dir.as_deref(),
-                    skip_first_boot,
-                )
-                .await;
-        }
-        HostProfile::Desktop | HostProfile::Cloud => {
-            plugin_manager.start_default_plugins(
-                &profile_cfg.default_plugins,
-                cli.seed_plugins_dir.as_deref(),
-                skip_first_boot,
-            );
-        }
-    }
+    let cluster_plugin_workers =
+        cloud_bootstrap::start_plugins_for_profile(&plugin_manager, &cli, &profile_cfg).await?;
 
     // 7. Serve selected runtime profile purely over HostKernel / HostEventBus.
     match cli.profile {
@@ -775,6 +763,9 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if let Some(workers) = cluster_plugin_workers {
+        workers.abort_all();
+    }
     desktop_control::shutdown_desktop_companion(desktop_port.as_ref()).await;
     let watchdog_triggered = desktop_watchdog
         .as_ref()

@@ -19,6 +19,7 @@ pub mod network_policy;
 pub mod notification_preferences;
 pub mod platform_audit;
 mod plugin_events;
+mod plugin_sync_catchup;
 mod recovery;
 pub mod routes;
 pub mod routes_events_sse;
@@ -422,6 +423,8 @@ mod tests {
 
 #[cfg(test)]
 mod auth_pr1b_tests;
+#[cfg(test)]
+mod plugin_cluster_api_tests;
 #[cfg(test)]
 mod pr3a_observability_drain_tests;
 #[cfg(test)]

@@ -77,6 +77,7 @@ impl PluginManager {
         expected_sha256: Option<String>,
         options: UpdateExecutionOptions,
     ) -> Result<PluginTaskSnapshot, String> {
+        self.ensure_writes_allowed()?;
         if self.external_plugins_disabled() {
             return Err("external plugins disabled".into());
         }
@@ -124,6 +125,7 @@ impl PluginManager {
         self: &Arc<Self>,
         plugin_id: &str,
     ) -> Result<PluginTaskSnapshot, String> {
+        self.ensure_writes_allowed()?;
         let pid = plugin_id.trim().to_string();
         if self.has_instances(&pid) {
             return Err("plugin_manager/row_conflict".into());

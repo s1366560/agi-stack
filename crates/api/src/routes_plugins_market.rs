@@ -6,7 +6,7 @@ use agistack_runtime::{
     HOST_PERM_PLUGINS_MANAGE,
 };
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -18,12 +18,14 @@ use crate::contracts_plugins::{
     PluginUpdatePreviewRequest, PluginUpdateRequestDto, TrustedPublisherDto,
 };
 use crate::platform_audit::AuditedPrincipal;
+use crate::plugin_sync_catchup::extract_idempotency_key;
 use crate::routes_plugins::{bad_request, require_plugin_admin};
 use crate::state::ApiState;
 
 pub(super) async fn update_plugin(
     State(state): State<ApiState>,
     ctx: AuditedPrincipal,
+    headers: HeaderMap,
     Path(id): Path<String>,
     body: Option<Json<PluginUpdateRequestDto>>,
 ) -> Result<Json<PluginTaskDto>, (StatusCode, Json<Value>)> {
@@ -33,7 +35,8 @@ pub(super) async fn update_plugin(
         "target_version": req.target_version,
         "has_approved_review": req.approved_review.is_some(),
     });
-    let res = (|| {
+    let idem = extract_idempotency_key(&headers);
+    let res = async {
         require_plugin_admin(&state, &ctx.principal, HOST_PERM_PLUGINS_MANAGE)?;
         let migration = req.session_document_migration.take();
         let ui = req.ui_module_migration.take();
@@ -48,7 +51,7 @@ pub(super) async fn update_plugin(
         {
             require_plugin_admin(&state, &ctx.principal, HOST_PERM_PERMISSIONS_MANAGE)?;
         }
-        let task = if let Some(mut review) = req.approved_review.take() {
+        let review = if let Some(mut review) = req.approved_review.take() {
             if let Some(allow) = allow_notifications {
                 if review.allow_notifications.is_some() {
                     return Err(bad_request("duplicate notification selection".into()));
@@ -65,21 +68,26 @@ pub(super) async fn update_plugin(
                     "update does not match the reviewed release".into(),
                 ));
             }
-            state
-                .plugin_manager
-                .enqueue_confirmed_update(&id, req.into(), review)
+            Some(review)
         } else {
-            state.plugin_manager.enqueue_update_with_notifications(
+            None
+        };
+        let task = state
+            .plugin_manager
+            .enqueue_update_cluster(
                 &id,
                 req.into(),
+                review,
                 migration,
                 ui,
                 allow_notifications,
+                idem,
             )
-        }
-        .map_err(bad_request)?;
+            .await
+            .map_err(bad_request)?;
         Ok(Json(task.into()))
-    })();
+    }
+    .await;
     ctx.audit_plugin(&state, "plugin.update", &id, summary, res)
         .await
 }
@@ -164,7 +172,8 @@ pub(super) async fn list_trusted_publishers(
     require_plugin_admin(&state, &principal, HOST_PERM_PLUGINS_INSPECT)?;
     let list = state
         .plugin_manager
-        .list_trusted_publishers()
+        .list_trusted_publishers_cluster()
+        .await
         .map_err(bad_request)?;
     Ok(Json(list.into_iter().map(Into::into).collect()))
 }
@@ -175,14 +184,16 @@ pub(super) async fn add_trusted_publisher(
     Json(req): Json<AddTrustedPublisherRequest>,
 ) -> Result<Json<TrustedPublisherDto>, (StatusCode, Json<Value>)> {
     let label_for_audit = req.label.clone();
-    let res = (|| {
+    let res = async {
         require_plugin_admin(&state, &ctx.principal, HOST_PERM_PLUGINS_MANAGE)?;
         let entry = state
             .plugin_manager
-            .add_trusted_publisher(&req.public_key_ed25519, req.label)
+            .add_trusted_publisher_cluster(&req.public_key_ed25519, req.label)
+            .await
             .map_err(bad_request)?;
         Ok(Json(TrustedPublisherDto::from(entry)))
-    })();
+    }
+    .await;
     let rid = match &res {
         Ok(Json(dto)) => dto.key_id.clone(),
         Err(_) => label_for_audit
@@ -204,14 +215,16 @@ pub(super) async fn remove_trusted_publisher(
     ctx: AuditedPrincipal,
     Path(key_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let res = (|| {
+    let res = async {
         require_plugin_admin(&state, &ctx.principal, HOST_PERM_PLUGINS_MANAGE)?;
         let removed = state
             .plugin_manager
-            .remove_trusted_publisher(&key_id)
+            .remove_trusted_publisher_cluster(&key_id)
+            .await
             .map_err(bad_request)?;
         Ok(Json(json!({ "key_id": key_id, "removed": removed })))
-    })();
+    }
+    .await;
     ctx.audit_plugin(
         &state,
         "plugin.publisher.remove",
@@ -227,14 +240,12 @@ pub(super) async fn list_market_indexes(
     Extension(principal): Extension<PrincipalContext>,
 ) -> Result<Json<Vec<MarketIndexConfigDto>>, (StatusCode, Json<Value>)> {
     require_plugin_admin(&state, &principal, HOST_PERM_PLUGINS_INSPECT)?;
-    Ok(Json(
-        state
-            .plugin_manager
-            .list_indexes()
-            .into_iter()
-            .map(Into::into)
-            .collect(),
-    ))
+    let list = state
+        .plugin_manager
+        .list_indexes_cluster()
+        .await
+        .map_err(bad_request)?;
+    Ok(Json(list.into_iter().map(Into::into).collect()))
 }
 
 pub(super) async fn replace_market_indexes(
@@ -243,15 +254,17 @@ pub(super) async fn replace_market_indexes(
     Json(next): Json<Vec<MarketIndexConfigDto>>,
 ) -> Result<Json<Vec<MarketIndexConfigDto>>, (StatusCode, Json<Value>)> {
     let count = next.len();
-    let res = (|| {
+    let res = async {
         require_plugin_admin(&state, &ctx.principal, HOST_PERM_PLUGINS_MANAGE)?;
         let parsed: Result<Vec<_>, _> = next.into_iter().map(TryInto::try_into).collect();
         let saved = state
             .plugin_manager
-            .replace_indexes(parsed.map_err(bad_request)?)
+            .replace_indexes_cluster(parsed.map_err(bad_request)?)
+            .await
             .map_err(bad_request)?;
         Ok(Json(saved.into_iter().map(Into::into).collect()))
-    })();
+    }
+    .await;
     ctx.audit_plugin(
         &state,
         "plugin.market.indexes.replace",
@@ -401,6 +414,7 @@ pub(super) async fn plan_market_install(
 pub(super) async fn install_plugin_batch(
     State(state): State<ApiState>,
     ctx: AuditedPrincipal,
+    headers: HeaderMap,
     Json(req): Json<crate::contracts_plugins::PluginBatchInstallRequest>,
 ) -> Result<Json<crate::contracts_plugins::PluginBatchInstallResponseDto>, (StatusCode, Json<Value>)>
 {
@@ -409,6 +423,7 @@ pub(super) async fn install_plugin_batch(
         "accept_risk": req.accept_risk,
         "accept_compat_exception": req.accept_compat_exception,
     });
+    let idem = extract_idempotency_key(&headers);
     let res = async {
         require_plugin_admin(&state, &ctx.principal, HOST_PERM_PLUGINS_MANAGE)?;
         let notification_grants = req.notification_grants.as_deref().unwrap_or_default();
@@ -417,12 +432,13 @@ pub(super) async fn install_plugin_batch(
         }
         let result = state
             .plugin_manager
-            .enqueue_batch_install_with_notifications(
+            .enqueue_batch_install_cluster(
                 &req.specs,
                 req.accept_risk,
                 req.accept_compat_exception,
                 &req.plan_sha256,
                 notification_grants,
+                idem,
             )
             .await
             .map_err(bad_request)?;
@@ -484,28 +500,31 @@ fn rollback_approval(body: &[u8]) -> Result<PluginUpdateReviewDto, (StatusCode, 
 pub(super) async fn rollback(
     State(state): State<ApiState>,
     ctx: AuditedPrincipal,
+    headers: HeaderMap,
     Path((id, revision)): Path<(String, u64)>,
     body: axum::body::Bytes,
 ) -> Result<Json<PluginTaskDto>, (StatusCode, Json<Value>)> {
     let summary = json!({ "plugin_id": id, "revision": revision });
-    let res = (|| {
+    let idem = extract_idempotency_key(&headers);
+    let res = async {
         require_plugin_admin(&state, &ctx.principal, HOST_PERM_PLUGINS_MANAGE)?;
-        let task = if plain_rollback(&body) {
-            state.plugin_manager.enqueue_rollback(&id, revision)
+        let review = if plain_rollback(&body) {
+            None
         } else {
-            let review = rollback_approval(&body)?;
-            if review.requires_consent() {
+            let r = rollback_approval(&body)?;
+            if r.requires_consent() {
                 require_plugin_admin(&state, &ctx.principal, HOST_PERM_PERMISSIONS_MANAGE)?;
             }
-            // enqueue_confirmed_rollback matches every field against the retained
-            // package and current grants, including a claim of no additional access.
-            state
-                .plugin_manager
-                .enqueue_confirmed_rollback(&id, revision, review)
-        }
-        .map_err(bad_request)?;
+            Some(r)
+        };
+        let task = state
+            .plugin_manager
+            .enqueue_rollback_cluster(&id, revision, review, idem)
+            .await
+            .map_err(bad_request)?;
         Ok(Json(task.into()))
-    })();
+    }
+    .await;
     ctx.audit_plugin(&state, "plugin.rollback", &id, summary, res)
         .await
 }

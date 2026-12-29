@@ -433,8 +433,12 @@ pub struct PgPoolStats {
 /// without executing any live external readiness queries.
 pub(crate) fn render_host_prometheus(state: &ApiState) -> String {
     let plugins_status = state.plugin_manager.bootstrap_state().status;
-    let plugins_ok =
-        !state.require_plugin_bootstrap_ready || plugins_status == BootstrapStatus::Completed;
+    let cluster_ready = state.plugin_manager.cluster_readiness();
+    let plugins_ok = if let Some(ref cr) = cluster_ready {
+        cr.is_ready()
+    } else {
+        !state.require_plugin_bootstrap_ready || plugins_status == BootstrapStatus::Completed
+    };
     let external_ok = if state.readiness_check.is_some() {
         state.metrics.cached_ready()
     } else {
@@ -447,8 +451,12 @@ pub(crate) fn render_host_prometheus(state: &ApiState) -> String {
     let active_plugins = state.kernel.active_manifests().len();
     let uptime_secs = state.metrics.uptime_seconds();
     let plugin_sync_degraded = u8::from(
-        plugins_status == BootstrapStatus::Failed || state.metrics.is_plugin_sync_degraded(),
+        plugins_status == BootstrapStatus::Failed
+            || state.metrics.is_plugin_sync_degraded()
+            || cluster_ready.as_ref().is_some_and(|r| r.degraded),
     );
+    let plugin_sync_lag_revisions = cluster_ready.as_ref().map_or(0, |r| r.lag_revisions());
+    let plugin_sync_catchup_total = cluster_ready.as_ref().map_or(0, |r| r.catchup_total);
 
     let mut body = String::with_capacity(4096);
     let _ = writeln!(
@@ -668,13 +676,33 @@ pub(crate) fn render_host_prometheus(state: &ApiState) -> String {
         }
     }
 
-    // 7. Plugin sync / bootstrap degraded gauge.
+    // 7. Plugin sync / bootstrap degraded gauge, revision lag gauge, and catch-up counter.
     let _ = writeln!(
         body,
         "# HELP agistack_plugin_sync_degraded Whether plugin bootstrap or multi-replica plugin sync is degraded (1 = degraded, 0 = healthy)."
     );
     let _ = writeln!(body, "# TYPE agistack_plugin_sync_degraded gauge");
     let _ = writeln!(body, "agistack_plugin_sync_degraded {plugin_sync_degraded}");
+
+    let _ = writeln!(
+        body,
+        "# HELP agistack_plugin_sync_lag_revisions Number of desired plugin revisions this replica is behind PostgreSQL head."
+    );
+    let _ = writeln!(body, "# TYPE agistack_plugin_sync_lag_revisions gauge");
+    let _ = writeln!(
+        body,
+        "agistack_plugin_sync_lag_revisions {plugin_sync_lag_revisions}"
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP agistack_plugin_sync_catchup_total Total single-flight data-plane plugin catch-up passes executed on this replica."
+    );
+    let _ = writeln!(body, "# TYPE agistack_plugin_sync_catchup_total counter");
+    let _ = writeln!(
+        body,
+        "agistack_plugin_sync_catchup_total {plugin_sync_catchup_total}"
+    );
 
     body
 }

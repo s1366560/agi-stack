@@ -128,6 +128,7 @@ pub enum PreconnectedCloudStorage {
         pg: PgStore,
         pg_project_id: String,
         s3_obj: S3ObjectStore,
+        s3_plugin_artifacts: Box<agistack_storage_s3::S3PluginArtifactStore>,
         s3_bucket: String,
         s3_key_prefix: Option<String>,
         remote_graph: Option<Arc<dyn GraphStore>>,
@@ -230,11 +231,21 @@ pub async fn prepare_cloud_storage(
             let s3_obj = connect_with_config(&s3_config)
                 .await
                 .map_err(|err| format!("cloud S3 spill storage connection failed: {err}"))?;
+            let s3_plugin_artifacts =
+                agistack_storage_s3::S3PluginArtifactStore::connect_with_config(
+                    &s3_config,
+                    &pg_project_id,
+                )
+                .await
+                .map_err(|err| {
+                    format!("cloud S3 plugin artifact storage connection failed: {err}")
+                })?;
 
             Ok(Some(PreconnectedCloudStorage::PostgresAndS3 {
                 pg,
                 pg_project_id,
                 s3_obj,
+                s3_plugin_artifacts: Box::new(s3_plugin_artifacts),
                 s3_bucket: s3_config.bucket.clone(),
                 s3_key_prefix: s3_config.key_prefix.clone(),
                 remote_graph,
@@ -275,6 +286,8 @@ fn sqlite_storage_bundle(sqlite: &SqliteStore, graph: Arc<dyn GraphStore>) -> St
         tunnel_relay: None,
         sandbox_quota: None,
         readiness_check: None,
+        plugin_artifact_store: None,
+        s3_key_prefix: None,
     }
 }
 
@@ -340,6 +353,7 @@ pub fn open_storage_with_metrics(
             pg,
             pg_project_id,
             s3_obj,
+            s3_plugin_artifacts,
             s3_bucket,
             s3_key_prefix,
             remote_graph,
@@ -423,7 +437,7 @@ pub fn open_storage_with_metrics(
                 project_id = %pg_project_id,
                 s3_bucket = %s3_bucket,
                 replica_id = %replica_id,
-                "connected cloud PostgreSQL (multi-tenant + lease fencing + checkpoints + graph + vectors + durable inbox + scoped kv + audit + ws/asset tickets + ui leases + tunnel relay) and S3 spill/attachment store"
+                "connected cloud PostgreSQL (multi-tenant + lease fencing + checkpoints + graph + vectors + durable inbox + scoped kv + audit + ws/asset tickets + ui leases + tunnel relay) and S3 spill/attachment/plugin-artifact store"
             );
 
             Ok(StorageBundle {
@@ -449,6 +463,8 @@ pub fn open_storage_with_metrics(
                 tunnel_relay: Some(pg_tunnel_relay),
                 sandbox_quota: Some(pg_sandbox_quota),
                 readiness_check: Some(cloud_readiness),
+                plugin_artifact_store: Some(*s3_plugin_artifacts),
+                s3_key_prefix,
             })
         }
     }

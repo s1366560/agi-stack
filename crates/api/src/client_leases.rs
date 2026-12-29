@@ -438,11 +438,26 @@ async fn module(
     if !access.permits(&id, &rev) {
         return Err(StatusCode::NOT_FOUND.into_response());
     }
-    let (mime, data) = state
+    let mut asset = state
         .plugin_manager
         .ui_lease_asset(&owner, &key, &id, &rev, &path)
-        .await
-        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+        .await;
+    if asset.is_none() && state.plugin_manager.is_cluster_mode() {
+        match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
+            agistack_plugins::CatchUpOutcome::Converged => {
+                asset = state
+                    .plugin_manager
+                    .ui_lease_asset(&owner, &key, &id, &rev, &path)
+                    .await;
+            }
+            agistack_plugins::CatchUpOutcome::TimedOut
+            | agistack_plugins::CatchUpOutcome::Degraded => {
+                return Err(crate::plugin_sync_catchup::plugin_syncing_503_response());
+            }
+            agistack_plugins::CatchUpOutcome::AlreadyCurrent => {}
+        }
+    }
+    let (mime, data) = asset.ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
     Ok(module_response(mime, data))
 }
 
@@ -453,10 +468,42 @@ async fn combo(
     headers: HeaderMap,
 ) -> Result<Response, Response> {
     let (access, owner) = AssetAccess::leased(&state, &headers, &key).await?;
-    let row = state
-        .plugin_manager
-        .ui_lease(&owner, &key, None)
-        .await
-        .map_err(|err| status(err).into_response())?;
-    combo_response(uri, access, row.modules, Some(&key)).map_err(IntoResponse::into_response)
+    let mut row_res = state.plugin_manager.ui_lease(&owner, &key, None).await;
+    if matches!(row_res, Err(UiLeaseError::Missing)) && state.plugin_manager.is_cluster_mode() {
+        match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
+            agistack_plugins::CatchUpOutcome::Converged => {
+                row_res = state.plugin_manager.ui_lease(&owner, &key, None).await;
+            }
+            agistack_plugins::CatchUpOutcome::TimedOut
+            | agistack_plugins::CatchUpOutcome::Degraded => {
+                return Err(crate::plugin_sync_catchup::plugin_syncing_503_response());
+            }
+            agistack_plugins::CatchUpOutcome::AlreadyCurrent => {}
+        }
+    }
+    let row = row_res.map_err(|err| status(err).into_response())?;
+    match combo_response(uri.clone(), &access, row.modules, Some(&key)) {
+        Ok(resp) => Ok(resp),
+        Err(StatusCode::NOT_FOUND) if state.plugin_manager.is_cluster_mode() => {
+            match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
+                agistack_plugins::CatchUpOutcome::Converged => {
+                    let row2 = state
+                        .plugin_manager
+                        .ui_lease(&owner, &key, None)
+                        .await
+                        .map_err(|err| status(err).into_response())?;
+                    combo_response(uri, &access, row2.modules, Some(&key))
+                        .map_err(IntoResponse::into_response)
+                }
+                agistack_plugins::CatchUpOutcome::TimedOut
+                | agistack_plugins::CatchUpOutcome::Degraded => {
+                    Err(crate::plugin_sync_catchup::plugin_syncing_503_response())
+                }
+                agistack_plugins::CatchUpOutcome::AlreadyCurrent => {
+                    Err(StatusCode::NOT_FOUND.into_response())
+                }
+            }
+        }
+        Err(code) => Err(code.into_response()),
+    }
 }
