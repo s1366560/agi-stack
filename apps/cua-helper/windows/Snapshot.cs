@@ -58,6 +58,27 @@ namespace AgiStack.Cua
             return Pattern<ValuePattern>(ValuePattern.Pattern);
         }
 
+        // Notepad and multiline editors can expose only TextPattern. Limit
+        // that read to text controls without embedded UI. Reading arbitrary
+        // Document ranges could cross a redacted child or a foreign provider.
+        private string DocumentPreview()
+        {
+            var info = Element.Current;
+            if (info.IsPassword || (info.ControlType != ControlType.Document &&
+                info.ControlType != ControlType.Edit)) return null;
+            string name = info.ClassName ?? "";
+            if (!String.Equals(name, "Edit", StringComparison.OrdinalIgnoreCase) &&
+                !String.Equals(name, "RichTextBox", StringComparison.OrdinalIgnoreCase) &&
+                !name.StartsWith("RichEdit", StringComparison.OrdinalIgnoreCase)) return null;
+            var text = Pattern<TextPattern>(TextPattern.Pattern);
+            if (text == null) return null;
+            var range = text.DocumentRange;
+            var children = range.GetChildren();
+            if (children == null || children.Length != 0) return null;
+            // Include one extra UTF-16 unit to distinguish exactly 256 from truncated.
+            return range.GetText(257);
+        }
+
         private string[] AccessKeys()
         {
             return new[] { Element.Current.AccessKey, Element.Current.AcceleratorKey }
@@ -110,7 +131,8 @@ namespace AgiStack.Cua
             if (parent != null) row["parentId"] = parent;
             if (actions.Contains("AccessKey")) row["accessKeys"] = AccessKeys();
             Clip(row, "title", Element.Current.Name);
-            if (field != null && !Element.Current.IsPassword) Clip(row, "value", field.Current.Value);
+            if (!Element.Current.IsPassword)
+                Clip(row, "value", field != null ? field.Current.Value : DocumentPreview());
             var selection = Pattern<SelectionItemPattern>(SelectionItemPattern.Pattern);
             if (selection != null) row["selected"] = selection.Current.IsSelected;
             var scroll = Pattern<ScrollPattern>(ScrollPattern.Pattern);

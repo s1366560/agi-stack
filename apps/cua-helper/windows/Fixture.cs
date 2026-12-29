@@ -36,6 +36,12 @@ internal static class Fixture
         AutomationProperties.SetName(input, "Test field");
         var password = new PasswordBox { Password = "synthetic-sentinel" };
         AutomationProperties.SetName(password, "synthetic-sentinel");
+        // A Document exposes TextPattern. Never infer ValuePattern writes from it.
+        var document = new RichTextBox { IsReadOnly = true, Height = 36 };
+        document.Document.Blocks.Clear();
+        document.Document.Blocks.Add(new System.Windows.Documents.Paragraph(
+            new System.Windows.Documents.Run(new string('X', 300))));
+        AutomationProperties.SetName(document, "Document preview");
         var submit = new Button { Content = "Apply" };
         AutomationProperties.SetName(submit, "Apply");
         int count = 0;
@@ -44,6 +50,7 @@ internal static class Fixture
         stack.Children.Add(input);
         stack.Children.Add(password);
         stack.Children.Add(submit);
+        stack.Children.Add(document);
         window.Content = stack;
         // UI Automation only needs a visible HWND with a loaded control
         // tree. A remote session can defer the first compositor frame.

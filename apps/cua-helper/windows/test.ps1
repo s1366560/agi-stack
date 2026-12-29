@@ -155,6 +155,10 @@ try {
     $session.windowId = $window[0].windowId
     Invoke-CuaFixture 'getState' @{windowId = 'wrong'} 'invalid_window'
     if (-not (Invoke-CuaFixture 'getState' @{maxElements = 1}).truncated) { throw 'Missing truncation.' }
+    $snapshot = Invoke-CuaFixture 'getState' @{details = $true}
+    $preview = @($snapshot.elements | Where-Object { $_.title -ceq 'Document preview' -and $_.role -eq 'ControlType.Document' })
+    if ($preview.Count -ne 1 -or $preview[0].canSetValue -or -not $preview[0].valueTruncated -or
+        $preview[0].value -cne ('X' * 256)) { throw 'Expected a bounded, read-only document preview.' }
     $old = Get-FixtureElement 'Apply' 'ControlType.Button'
     $field = Get-FixtureElement 'Test field' 'ControlType.Edit'
     Invoke-CuaFixture 'invoke' $old 'stale_element'
