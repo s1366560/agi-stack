@@ -239,6 +239,31 @@ pub fn update(status: &str, text: &str) -> Value {
     json!({"status":status,"text":text})
 }
 
+/// Running progress with an optional structural code (for example
+/// `peer_tool_finished`). The code is a wake signal only; the coordinator
+/// model still decides what the progress means.
+pub fn progress_update(text: &str, code: Option<&str>) -> Value {
+    let mut value = update("running", text);
+    if let (Some(code), Some("running")) = (code, value["status"].as_str()) {
+        value["progress_code"] = json!(code);
+    }
+    value
+}
+
+#[test]
+fn progress_update_carries_code_only_within_limits() {
+    let v = progress_update("Finished read", Some("peer_tool_finished"));
+    assert_eq!(v["status"], "running");
+    assert_eq!(v["progress_code"], "peer_tool_finished");
+    assert!(progress_update("Running read", None)
+        .get("progress_code")
+        .is_none());
+    let big = "x".repeat(MAX_BYTES + 1);
+    let v = progress_update(&big, Some("peer_message"));
+    assert_eq!(v["status"], "unknown");
+    assert!(v.get("progress_code").is_none());
+}
+
 /// Preserve an unresolved owner decision on transports without a supervision
 /// command. No approval ID or replay permission may be synthesized here.
 pub fn intervention(code: Option<&str>, external: bool) -> Value {
