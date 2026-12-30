@@ -52,3 +52,11 @@ agistack-host plugin verify "$release" --trusted-keys "$TRUSTED_KEYS"
 统一发布计划为外层包分配独立版本。任一组件发布新版本时，计划会同时安排外层包更新。发布工作流使用计划选定的已签名组件。复用旧组件时按受信 v2 索引核验原归档摘要。所有待发布制品通过检查后，工作流才开始上传。
 
 市场只在 v2 索引提供外层包。发布前仍须有满足能力要求的已发布客户端，旧版客户端继续获取独立组件。详情见[插件版本治理](plugin-version-governance.md)。
+
+### 复用组件在 v2 索引中缺失时
+
+合包发布会停止，保留原发布计划。GitHub Release 的文件名和本地发布记录都不能替代线上签名索引。请先单独修复索引。
+
+1. 根据计划中的组件 ID 和版本，从对应 GitHub Release 下载原始 `.agipkg`。运行 `agistack-host plugin verify <原归档> --trusted-keys market/trusted-publishers.json`，将输出的标签、签名者和 SHA-256 与 `market/release-state.json` 中同一版本的受信发布记录逐项比对。缺少记录、制品损坏或任何一项不符时，暂停发布并查明原因。不要重签同一版本或手改摘要。
+2. 使用无待发布项的受信主线版本单独运行 [Plugin Market Index](../.github/workflows/plugin-market-index.yml)。有待发布计划时，可重跑计划合入前、仍适用的主线索引任务。确认调度结果为 `INDEX_ONLY_REUSE_PUBLISHED` 或 `PLAN_ALREADY_FULFILLED_INDEX_ONLY`，`publish_targets` 为空。工作流从原始签名制品重建索引，验签后部署到 Pages。只读预览不会部署。若无法保证保留所有已发布版本，停止修复。
+3. 重新下载线上 `v2/index.json` 和同目录的 `index.json.sig`，运行 `agistack-host plugin index-verify v2/index.json --trusted-keys market/trusted-publishers.json`。确认组件版本唯一且摘要和签名者与原记录一致，再重跑合包发布。若发现版本漂移，重新制定发布计划。

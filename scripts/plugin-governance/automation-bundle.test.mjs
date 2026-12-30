@@ -26,6 +26,20 @@ test('no implicit latest version or file fallback for incomplete, ambiguous or u
   assert.throws(() => resolveAutomationInputs(dispatch, { packages: [...index.packages, ...index.packages] }));
 });
 
+test('index repair hints cannot substitute for a unique signed automation component digest', () => {
+  const candidate = { ...dispatch, index_repair_targets: [b.tag] };
+  const pkg = index.packages[0];
+  for (const packages of [
+    [], [pkg, { id: b.plugin_id, versions: [] }],
+    [{ ...pkg, versions: [...pkg.versions, ...pkg.versions] }],
+    [{ ...pkg, versions: [{ version: '1.2.1', sha256 }] }],
+    [{ ...pkg, versions: [{ version: b.version }] }],
+    [{ ...pkg, versions: [{ version: b.version, sha256: 'invalid' }] }],
+  ]) {
+    assert.throws(() => resolveAutomationInputs(candidate, { packages }), /Repair the signed v2 index separately/);
+  }
+});
+
 test('an envelope waits for both signed components to pass the client gate', () => {
   const items = [AUTOMATIONS, ...COMPONENTS].map((plugin_id) => ({
     plugin_id, action: 'publish', to_version: '1.2.0', from_version: '1.1.0',
