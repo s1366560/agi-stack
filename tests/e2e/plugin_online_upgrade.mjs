@@ -3,7 +3,8 @@
 // index specs, with all compatibility, authorization and trust checks enabled.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readdirSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import test from 'node:test';
 import { createEphemeralDirs, randomSecret } from './lib/env.mjs';
 import { startHost } from './lib/host_process.mjs';
@@ -88,3 +89,121 @@ for (const target of [router, agent]) {
     for (const profile of ['desktop', 'cloud']) await t.test(profile, child => run(child, profile, packages));
   });
 }
+
+// The first public bundle needs the v2 catalog. Pin both sides of this migration
+// so that future releases cannot silently turn the upgrade into a reinstall.
+test('live automation bundle adopts independent releases and resumes their pending approval', { timeout: 600000 }, async t => {
+  const dirs = await createEphemeralDirs('online-automation-');
+  const { rootDir, dataDir, workspaceDir } = dirs;
+  const options = {
+    profile: 'desktop', dataDir, workspaceDir, skipDefaultPlugins: true,
+    env: onlineProfileEnv('desktop', rootDir), bootTimeoutMs: 90000,
+  };
+  let host;
+  try {
+    const catalog = await verifiedIndex(rootDir, { fullCatalog: true });
+    const scheduler = 'agistack.orchestration';
+    const workflows = 'agistack.workflows';
+    const bundle = 'agistack.automations';
+    const control = '/api/v1/plugins';
+    const session_id = 'public-automation-upgrade';
+    const schedules = '/api/v1/p/' + scheduler + '/schedules';
+    const flows = '/api/v1/p/' + workflows + '/workflows';
+    const runs = '/api/v1/p/' + workflows + '/runs?session_id=' + session_id;
+    const config = control + '/' + scheduler + '/config';
+    const get = path => host.json('GET', path);
+    const post = (path, json) => host.json('POST', path, { json });
+    const toggle = enabled => post(control + '/' + scheduler + '/toggle', { enabled, cascade: false });
+    const history = async () => ({
+      schedules: await get(schedules + '?scope=' + session_id),
+      definitions: await get(flows + '?session_id=' + session_id),
+      runs: await get(runs),
+    });
+    const ledger = () => JSON.parse(readFileSync(join(dataDir, 'profiles', 'desktop', 'installed-versions.json'), 'utf8'));
+    const rows = async () => new Map((await get(control)).plugins.map(row => [row.id, row]));
+    const release = (id, version) => {
+      const entry = catalog.find(pkg => pkg.id === id)?.versions.find(v => v.version === version);
+      assert.ok(entry?.signer_key_id, id + '@' + version);
+      return { id, version, spec: id + '@' + version, signer: entry.signer_key_id };
+    };
+
+    host = await startHost(options);
+    const api = publicHost({ t, host, profile: 'desktop', dataDir });
+    for (const pkg of [
+      release(router, '0.4.2'), release(agent, '0.5.0'), release('agistack.ptc-wasm', '0.3.9'),
+      release(scheduler, '0.4.2'), release(workflows, '0.5.1'),
+    ]) {
+      await api.install(pkg, { allowNotifications: pkg.id === workflows });
+      await api.installed(pkg);
+    }
+    await host.createSession({ session_id, title: 'Automation upgrade' });
+    await post(flows, { id: 'result', name: 'Result', steps: [{ kind: 'ptc_script', id: 'calculate', source: 'return 42;' }] });
+    const done = await post(flows + '/result/run', { session_id });
+    assert.equal(done.status, 'completed');
+    assert.equal(JSON.parse(done.steps[0].output), 42);
+    await post(flows, { id: 'gate', name: 'Review', steps: [{ kind: 'approval_gate', id: 'review', prompt: 'Continue?' }] });
+    const pending = await post(flows + '/gate/run', { session_id });
+    assert.equal(pending.status, 'awaiting_approval');
+    const scheduled = await post(schedules, {
+      scope_id: session_id, title: 'Tomorrow', kind: 'after', after_seconds: 86400, prompt: 'Reminder',
+    });
+    await host.json('PUT', config, { json: { config: { poll_interval_secs: 17 } } });
+    const original = await history();
+    assert.equal(original.schedules[0].id, scheduled.id);
+    assert.equal(original.runs.length, 2);
+    await toggle(false);
+    const before = await rows();
+    const previous = ledger();
+    assert.equal(before.get(scheduler).enabled, false);
+    assert.equal(before.get(scheduler).permissions_granted.includes('ui:notify'), false);
+    assert.equal(before.get(workflows).permissions_granted.includes('ui:notify'), true);
+
+    const envelope = release(bundle, '0.1.0');
+    await api.install(envelope);
+    const check = async () => {
+      const current = await rows();
+      const { packages, parallel } = ledger();
+      assert.equal(packages[bundle].source, 'market:agistack-github');
+      assert.equal(packages[bundle].version, envelope.version);
+      assert.deepEqual(current.get(bundle).permissions_granted, []);
+      for (const [id, version] of [[scheduler, '0.5.0'], [workflows, '0.6.0']]) {
+        const row = current.get(id);
+        assert.equal(row.version, version);
+        assert.equal(row.source, 'component:' + bundle);
+        assert.equal(row.enabled, before.get(id).enabled);
+        assert.deepEqual(row.permissions_granted.toSorted(), before.get(id).permissions_granted.toSorted());
+        assert.equal(parallel[id].installation, previous.parallel[id].installation);
+        assert.equal(parallel[id].revision, parallel[bundle].revision);
+        assert.deepEqual(parallel[id].previous, previous.packages[id]);
+      }
+      for (const id of [bundle, scheduler, workflows]) {
+        const trust = packages[id].package_trust;
+        assert.ok(trust.trusted && !trust.risk_accepted);
+        assert.equal(trust.signer_key_id, envelope.signer);
+      }
+      assert.deepEqual(await get(config), { poll_interval_secs: 17 });
+      assert.deepEqual(await get(runs), original.runs);
+    };
+    await check();
+    await host.stop({ keepDirs: true });
+    host = await startHost(options);
+    await check();
+    await toggle(true);
+    assert.deepEqual(await history(), original);
+    const { approval_call_id } = JSON.parse(pending.steps[0].output);
+    assert.ok(approval_call_id);
+    const approved = await post(flows + '/gate/run', {
+      session_id, decision: { run_id: pending.run_id, approval_call_id, approve: true },
+    });
+    assert.equal(approved.run_id, pending.run_id);
+    assert.equal(approved.status, 'completed');
+    const final = await history();
+    assert.equal(final.runs.length, 2);
+    assert.deepEqual(final.runs.find(r => r.run_id === done.run_id), done);
+    assert.deepEqual(final.runs.find(r => r.run_id === pending.run_id), approved);
+    assert.deepEqual(final.schedules, original.schedules);
+  } finally {
+    await host?.stop();
+    await dirs.cleanup();
+  }
+});

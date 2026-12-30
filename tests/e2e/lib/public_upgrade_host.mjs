@@ -187,9 +187,11 @@ export function publicHost({ t, host, auth, profile, dataDir }) {
     }
   }
 
-  async function install(pkg) {
+  async function install(pkg, { allowNotifications = false } = {}) {
     const checked = await inspect(pkg);
-    await change(plugins + '/install', { spec: pkg.spec, ...checked });
+    await change(plugins + '/install', {
+      spec: pkg.spec, ...checked, ...(allowNotifications ? { allow_notifications: true } : {}),
+    });
     installedDigests.set(pkg.spec, checked.expected_sha256);
   }
   const update = async (pkg, rejection) => change(plugins + '/' + pkg.id + '/update',
