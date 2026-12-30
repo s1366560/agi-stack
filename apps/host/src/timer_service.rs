@@ -242,12 +242,15 @@ impl HostTimerService {
                 return Ok(());
             }
         }
-        Err(RuntimeError::Other(
-            "timer session index contention".into(),
-        ))
+        Err(RuntimeError::Other("timer session index contention".into()))
     }
 
-    async fn clear_owner_timers(&self, plugin: &str, tenant: &str, user: &str) -> RuntimeResult<()> {
+    async fn clear_owner_timers(
+        &self,
+        plugin: &str,
+        tenant: &str,
+        user: &str,
+    ) -> RuntimeResult<()> {
         let scope = make_scope(plugin, tenant, user);
         for _ in 0..MAX_CAS_RETRIES {
             let Some((rev, raw)) = self.journal.load(scope.clone()).await? else {
@@ -340,8 +343,8 @@ impl HostTimerService {
                 rec.clone()
             };
             let due = compute_book_due(&book, now);
-            let body = serde_json::to_string(&book)
-                .map_err(|e| RuntimeError::Other(e.to_string()))?;
+            let body =
+                serde_json::to_string(&book).map_err(|e| RuntimeError::Other(e.to_string()))?;
             let committed = self
                 .journal
                 .compare_and_append(
@@ -413,8 +416,8 @@ impl HostTimerService {
                 }
             }
             let due = compute_book_due(&book, now);
-            let body = serde_json::to_string(&book)
-                .map_err(|e| RuntimeError::Other(e.to_string()))?;
+            let body =
+                serde_json::to_string(&book).map_err(|e| RuntimeError::Other(e.to_string()))?;
             let committed = self
                 .journal
                 .compare_and_append(
@@ -473,7 +476,14 @@ impl HostTimerService {
             Err(_) => Err(()),
         };
         let _ = self
-            .settle_claimed(&plugin, &tenant, &user, &record.timer_id, &lease_id, outcome)
+            .settle_claimed(
+                &plugin,
+                &tenant,
+                &user,
+                &record.timer_id,
+                &lease_id,
+                outcome,
+            )
             .await;
     }
 
@@ -506,7 +516,9 @@ impl HostTimerService {
                     let Some(owner) = self.resolve_live_owner(&key.tenant, &key.user) else {
                         // User revoked or deleted: purge all pending timers permanently.
                         if self.identity.is_some() {
-                            let _ = self.clear_owner_timers(&plugin, &key.tenant, &key.user).await;
+                            let _ = self
+                                .clear_owner_timers(&plugin, &key.tenant, &key.user)
+                                .await;
                         }
                         continue;
                     };
@@ -515,8 +527,9 @@ impl HostTimerService {
                         else {
                             return Ok(dispatched);
                         };
-                        let Some((record, lease_id)) =
-                            self.try_claim_one(&plugin, &key.tenant, &key.user, now).await?
+                        let Some((record, lease_id)) = self
+                            .try_claim_one(&plugin, &key.tenant, &key.user, now)
+                            .await?
                         else {
                             break;
                         };
@@ -575,8 +588,8 @@ impl ScopedTimerPort for HostTimerService {
                 },
             );
             let due = compute_book_due(&book, now);
-            let body = serde_json::to_string(&book)
-                .map_err(|e| RuntimeError::Other(e.to_string()))?;
+            let body =
+                serde_json::to_string(&book).map_err(|e| RuntimeError::Other(e.to_string()))?;
             let committed = self
                 .journal
                 .compare_and_append(
@@ -615,8 +628,8 @@ impl ScopedTimerPort for HostTimerService {
                 return Ok(false);
             }
             let due = compute_book_due(&book, now);
-            let body = serde_json::to_string(&book)
-                .map_err(|e| RuntimeError::Other(e.to_string()))?;
+            let body =
+                serde_json::to_string(&book).map_err(|e| RuntimeError::Other(e.to_string()))?;
             let committed = self
                 .journal
                 .compare_and_append(
@@ -664,8 +677,8 @@ impl ScopedTimerPort for HostTimerService {
                     break;
                 }
                 let due = compute_book_due(&book, now);
-                let body = serde_json::to_string(&book)
-                    .map_err(|e| RuntimeError::Other(e.to_string()))?;
+                let body =
+                    serde_json::to_string(&book).map_err(|e| RuntimeError::Other(e.to_string()))?;
                 let committed = self
                     .journal
                     .compare_and_append(

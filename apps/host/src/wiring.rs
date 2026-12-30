@@ -11,21 +11,26 @@ use agistack_harness::{
     StatePersistencePort, DURABLE_INBOX_KEY_PREFIX,
 };
 use agistack_llm::ImageBlobResolver;
-use agistack_orchestration_contracts::{ManagedSchedule, SchedulePersistencePort, SessionGoal};
+use agistack_orchestration_contracts::SessionGoal;
+#[cfg(test)]
+use agistack_orchestration_contracts::{ManagedSchedule, SchedulePersistencePort};
 use agistack_plan_todo_contracts::{
     ExecutionMode, PersistedPlanState, PlanDocument, PlanStatus, TodoItem,
 };
+#[cfg(test)]
 use agistack_schedule::ScheduleSpec;
 use agistack_storage_sqlite::{
-    SqliteAttachmentStore, SqliteScheduleStore, SqliteStateStore, StoredAttachment, StoredAuditRow,
-    StoredDeliverableRow, StoredGoalRow, StoredPlanRow, StoredScheduleRow, StoredWorkflowRow,
-    StoredWorkflowRunRow,
+    SqliteAttachmentStore, SqliteStateStore, StoredAttachment, StoredAuditRow,
+    StoredDeliverableRow, StoredGoalRow, StoredPlanRow, StoredWorkflowRow, StoredWorkflowRunRow,
 };
+#[cfg(test)]
+use agistack_storage_sqlite::{SqliteScheduleStore, StoredScheduleRow};
 use agistack_workflows_contracts::{WorkflowDefinition, WorkflowRunResult};
 use base64::Engine;
 
 use crate::cli::HostProfile;
 pub use crate::wiring_llm::*;
+#[cfg(test)]
 pub mod schedule;
 
 const CLOUD_PROFILE_YAML: &str = include_str!("../../../profiles/cloud.yaml");
@@ -47,14 +52,17 @@ pub fn load_runtime_profile(profile: HostProfile) -> Result<RuntimeProfileConfig
 }
 
 /// Bridges `SqliteScheduleStore` into `agistack_orchestration_contracts::SchedulePersistencePort`.
+#[cfg(test)]
 pub struct SqliteScheduleAdapter(pub SqliteScheduleStore);
 
+#[cfg(test)]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PersistedSchedulePayload {
     prompt: String,
     spec: ScheduleSpec,
 }
 
+#[cfg(test)]
 impl SchedulePersistencePort for SqliteScheduleAdapter {
     fn save_schedule(&self, record: &ManagedSchedule) -> CoreResult<()> {
         let now_ms = chrono::Utc::now().timestamp_millis();

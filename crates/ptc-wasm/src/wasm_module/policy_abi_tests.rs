@@ -10,8 +10,7 @@ use agistack_runtime::journal::{
 };
 use agistack_runtime::{
     EventEnvelope, HostKernel, PluginManifestV2, PluginRouteSpec, PluginRuntimeKind,
-    PolicyRetentionSpec, PrincipalContext, RouteAuthMode, SessionModule,
-    SHARED_CATALOG_CAPABILITY,
+    PolicyRetentionSpec, PrincipalContext, RouteAuthMode, SessionModule, SHARED_CATALOG_CAPABILITY,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex as StdMutex;
@@ -249,11 +248,13 @@ fn policy_manifest(id: &str) -> PluginManifestV2 {
         "route:register:/workflows".into(),
         "event:handle:demo.policy".into(),
     ];
-    m.permissions.declares.push(agistack_runtime::DeclaredPermission {
-        id: "demo.policy:write".into(),
-        description: "write".into(),
-        default_roles: vec!["owner".into(), "member".into()],
-    });
+    m.permissions
+        .declares
+        .push(agistack_runtime::DeclaredPermission {
+            id: "demo.policy:write".into(),
+            description: "write".into(),
+            default_roles: vec!["owner".into(), "member".into()],
+        });
     m.routes.push(PluginRouteSpec {
         method: "GET".into(),
         path: "/workflows".into(),
@@ -304,7 +305,10 @@ async fn shared_catalog_enforces_superadmin_write_conflict_and_cross_tenant_read
     let f1 = kernel.mount_plugin(plugin, None, None).await.unwrap();
 
     let env_super = EventEnvelope::new("demo.catalog", "host", &superadmin, json!({}));
-    assert_eq!(kernel.events().request(env_super.clone()).await.unwrap(), Value::Null);
+    assert_eq!(
+        kernel.events().request(env_super.clone()).await.unwrap(),
+        Value::Null
+    );
 
     // Duplicate create_if_absent fails with conflict.
     let dup = kernel.events().request(env_super).await;
@@ -369,7 +373,10 @@ async fn forged_checkpoint_artifact_is_rejected_and_valid_admit_policy_succeeds(
         None,
     )
     .unwrap();
-    let f1 = kernel.mount_plugin(Arc::new(forged_mod), None, None).await.unwrap();
+    let f1 = kernel
+        .mount_plugin(Arc::new(forged_mod), None, None)
+        .await
+        .unwrap();
     let env = EventEnvelope::new("demo.policy", "host", &owner, json!({}));
     let err = kernel.events().request(env).await;
     assert!(matches!(err, Err(RuntimeError::PermissionDenied { .. })));
@@ -406,7 +413,10 @@ async fn forged_checkpoint_artifact_is_rejected_and_valid_admit_policy_succeeds(
         None,
     )
     .unwrap();
-    let f2 = kernel.mount_plugin(Arc::new(valid_mod), None, None).await.unwrap();
+    let f2 = kernel
+        .mount_plugin(Arc::new(valid_mod), None, None)
+        .await
+        .unwrap();
     let env = EventEnvelope::new("demo.policy", "host", &owner, json!({}));
     let res = kernel.events().request(env).await.unwrap();
     assert_eq!(res["committed"], true);
@@ -416,7 +426,8 @@ async fn forged_checkpoint_artifact_is_rejected_and_valid_admit_policy_succeeds(
 }
 
 #[tokio::test]
-async fn dual_slot_policy_route_dispatches_without_session_id_and_eval_pinned_policy_forbids_imports() {
+async fn dual_slot_policy_route_dispatches_without_session_id_and_eval_pinned_policy_forbids_imports(
+) {
     let kernel = HostKernel::new("desktop");
     let owner = PrincipalContext::local_desktop();
     let m = policy_manifest("demo.dual");
@@ -439,7 +450,10 @@ async fn dual_slot_policy_route_dispatches_without_session_id_and_eval_pinned_po
         }),
     )
     .unwrap();
-    let f1 = kernel.mount_plugin(Arc::new(pair), None, None).await.unwrap();
+    let f1 = kernel
+        .mount_plugin(Arc::new(pair), None, None)
+        .await
+        .unwrap();
 
     // Non-session_module HTTP route works without any session_id query/path param!
     let route_match = kernel
@@ -484,7 +498,10 @@ async fn dual_slot_policy_route_dispatches_without_session_id_and_eval_pinned_po
         }),
     )
     .unwrap();
-    let f2 = kernel.mount_plugin(Arc::new(pair2), None, None).await.unwrap();
+    let f2 = kernel
+        .mount_plugin(Arc::new(pair2), None, None)
+        .await
+        .unwrap();
     let ev2 = EventEnvelope::new("demo.policy", "host", &owner, json!({}));
     assert!(kernel.events().request(ev2).await.is_err());
     f2.dispose().await;

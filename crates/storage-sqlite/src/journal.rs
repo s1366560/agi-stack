@@ -108,7 +108,8 @@ impl ScopedJournalPort for SqliteJournal {
                 let tx = db
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(db_error)?;
-                let ok = policy::prepare(&tx, &plugin, &spec, &retire, install.as_deref(), &ticket)?;
+                let ok =
+                    policy::prepare(&tx, &plugin, &spec, &retire, install.as_deref(), &ticket)?;
                 if ok {
                     tx.commit().map_err(db_error)?;
                 }

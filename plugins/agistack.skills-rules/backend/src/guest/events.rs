@@ -1,7 +1,7 @@
 //! EventBus interceptors, tool invocation, interval watcher, and dynamic
 //! runtime/provider registration handlers for standalone `agistack.skills-rules`.
-use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use agistack_agent_runtime_contracts::{
     tool_invoke_topic, TOPIC_PROMPT_ASSEMBLE, TOPIC_TOOLS_CATALOG,
@@ -24,11 +24,11 @@ use agistack_skills_rules_contracts::{
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use super::detail::load_fresh_definition;
 use super::ports::{
     fs_roots, FsTarget, HOST_PLUGIN_ASSETS, HOST_WORKSPACE_FS, NS_RUNTIME_SKILLS,
     NS_SKILL_PROVIDERS,
 };
-use super::detail::load_fresh_definition;
 use super::rules::scan_rules;
 use super::scanner::materialize_skills;
 
@@ -36,17 +36,11 @@ const SKILLS_PLUGIN_ID: &str = "agistack.skills-rules";
 const TOPIC_AGENT_PRE_STEP: &str = "agent.pre_step";
 const TOPIC_SKILLS_WATCHER_TICK: &str = "skills.watcher.tick";
 
-thread_local! {
-    static MSG_SEQ: Cell<u64> = const { Cell::new(1) };
-}
+static MSG_SEQ: AtomicU64 = AtomicU64::new(1);
 
 async fn next_msg_id(host: &GuestHostApi, prefix: &str) -> String {
     let now = host.clock_now_ms().await.unwrap_or(0);
-    let seq = MSG_SEQ.with(|c| {
-        let n = c.get();
-        c.set(n.wrapping_add(1));
-        n
-    });
+    let seq = MSG_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("{prefix}-{now}-{seq}")
 }
 
@@ -157,10 +151,7 @@ async fn on_prompt_assemble(
 }
 
 fn on_tools_catalog(mut env: EventEnvelope) -> Value {
-    let mut tools = env.payload["tools"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let mut tools = env.payload["tools"].as_array().cloned().unwrap_or_default();
     let entries = crate::policy::catalog();
     if let Some(def) = entries.get(SKILL_TOOL) {
         if let (Some(description), Some(schema)) =
@@ -204,7 +195,10 @@ async fn on_invoke_skill(env: EventEnvelope, host: &GuestHostApi) -> Result<Valu
     )
     .await;
     let rec = view.skills.get(name).ok_or_else(|| {
-        PluginError::new("not_found", format!("SKILL_NOT_FOUND: unknown skill '{name}'"))
+        PluginError::new(
+            "not_found",
+            format!("SKILL_NOT_FOUND: unknown skill '{name}'"),
+        )
     })?;
     let def = load_fresh_definition(host, rec, true, false)
         .await
@@ -262,14 +256,19 @@ async fn on_pre_step_post(
     let compacted_active = string_list(&env.payload["active_skills_compacted"]);
 
     let target = FsTarget::session_call();
-    let (ws_target, ws_roots, is_primary, is_cloud) = match fs_roots(host, &target, Vec::new()).await
-    {
-        Ok(r) => (Some(target), r.roots, r.is_primary_active, r.is_cloud),
-        Err(_) => {
-            let profile = host.runtime_profile().await.unwrap_or_default();
-            (None, Vec::new(), false, profile.eq_ignore_ascii_case("cloud"))
-        }
-    };
+    let (ws_target, ws_roots, is_primary, is_cloud) =
+        match fs_roots(host, &target, Vec::new()).await {
+            Ok(r) => (Some(target), r.roots, r.is_primary_active, r.is_cloud),
+            Err(_) => {
+                let profile = host.runtime_profile().await.unwrap_or_default();
+                (
+                    None,
+                    Vec::new(),
+                    false,
+                    profile.eq_ignore_ascii_case("cloud"),
+                )
+            }
+        };
     let view = materialize_skills(host, ws_target.as_ref(), &ws_roots, is_primary, is_cloud).await;
 
     let mut messages = env.payload["messages"]
@@ -310,7 +309,9 @@ async fn on_pre_step_post(
         let prev_meta = injected_history
             .get(SKILL_CATALOG_PRODUCER)
             .and_then(|v| v.get("metadata"));
-        let prev_digest = prev_meta.and_then(|m| m.get("digest")).and_then(Value::as_str);
+        let prev_digest = prev_meta
+            .and_then(|m| m.get("digest"))
+            .and_then(Value::as_str);
         let prev_incomplete = prev_meta
             .and_then(|m| m.get("incomplete"))
             .and_then(Value::as_bool)
@@ -484,10 +485,7 @@ async fn on_watcher_tick(host: &GuestHostApi) -> Result<Value, PluginError> {
         .await?;
     if reply["changed"].as_bool().unwrap_or(false) {
         let _ = host
-            .events_publish(
-                TOPIC_SKILLS_CHANGED,
-                json!({ "reason": "fs_watch" }),
-            )
+            .events_publish(TOPIC_SKILLS_CHANGED, json!({ "reason": "fs_watch" }))
             .await;
     }
     Ok(json!({ "changed": reply["changed"].as_bool().unwrap_or(false) }))
@@ -527,7 +525,10 @@ async fn on_file_mutated(env: EventEnvelope, host: &GuestHostApi) -> Result<Valu
     Ok(Value::Null)
 }
 
-async fn on_register_runtime(env: EventEnvelope, host: &GuestHostApi) -> Result<Value, PluginError> {
+async fn on_register_runtime(
+    env: EventEnvelope,
+    host: &GuestHostApi,
+) -> Result<Value, PluginError> {
     let owner = env.source_plugin.trim().to_owned();
     if owner.is_empty() {
         return Err(PluginError::new("invalid_request", "missing source plugin"));
@@ -700,7 +701,10 @@ async fn on_compat_mount(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(env.source_plugin.as_str());
     if owner.is_empty() || (!env.source_plugin.is_empty() && env.source_plugin != owner) {
-        return Err(PluginError::new("permission_denied", "invalid package owner"));
+        return Err(PluginError::new(
+            "permission_denied",
+            "invalid package owner",
+        ));
     }
     let dir = env.payload["dir"]
         .as_str()
@@ -733,7 +737,10 @@ async fn on_compat_unmount(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(env.source_plugin.as_str());
     if owner.is_empty() || (!env.source_plugin.is_empty() && env.source_plugin != owner) {
-        return Err(PluginError::new("permission_denied", "invalid package owner"));
+        return Err(PluginError::new(
+            "permission_denied",
+            "invalid package owner",
+        ));
     }
     let reply = host
         .events_request(

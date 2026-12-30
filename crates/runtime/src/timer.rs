@@ -224,7 +224,9 @@ impl ScopedHostApi {
         topic: &str,
     ) -> RuntimeResult<Value> {
         if !self.is_current() {
-            return Err(RuntimeError::Other("plugin instance is no longer active".into()));
+            return Err(RuntimeError::Other(
+                "plugin instance is no longer active".into(),
+            ));
         }
         if !self
             .manifest

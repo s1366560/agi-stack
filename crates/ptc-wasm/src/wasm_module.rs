@@ -2,11 +2,11 @@
 //! caller. Guest bytes can neither select a grant set nor invent a caller.
 #[cfg(test)]
 mod abi_v1_tests;
-#[cfg(test)]
-mod policy_abi_tests;
 mod host_ops;
 mod instance;
 mod intervals;
+#[cfg(test)]
+mod policy_abi_tests;
 mod portable;
 mod session;
 #[cfg(test)]
@@ -98,42 +98,7 @@ pub struct WasmModuleLimits {
 
 const SHARED_MODULE_LRU_CAP: usize = 64;
 
-type ModuleCacheKey = ([u8; 32], WasmModuleLimits);
-
-struct SharedModuleLru {
-    entries: std::collections::VecDeque<(ModuleCacheKey, Module)>,
-}
-
-impl SharedModuleLru {
-    fn new() -> Self {
-        Self {
-            entries: std::collections::VecDeque::with_capacity(SHARED_MODULE_LRU_CAP),
-        }
-    }
-
-    fn get(&mut self, key: &ModuleCacheKey) -> Option<Module> {
-        let pos = self.entries.iter().position(|(k, _)| k == key)?;
-        let entry = self.entries.remove(pos)?;
-        let module = entry.1.clone();
-        self.entries.push_back(entry);
-        Some(module)
-    }
-
-    fn insert(&mut self, key: ModuleCacheKey, module: Module) {
-        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
-            self.entries.remove(pos);
-        } else if self.entries.len() >= SHARED_MODULE_LRU_CAP {
-            self.entries.pop_front();
-        }
-        self.entries.push_back((key, module));
-    }
-}
-
-fn shared_module_cache() -> &'static std::sync::Mutex<SharedModuleLru> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<SharedModuleLru>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(SharedModuleLru::new()))
-}
+use instance::shared_module_cache;
 
 impl Default for WasmModuleLimits {
     fn default() -> Self {
@@ -166,6 +131,8 @@ pub struct WasmModuleHost {
     module_digest: String,
     previous: Option<Arc<Self>>,
     module: Module,
+    prelinked: Arc<instance::Prelinked>,
+    checked_manifest: Arc<std::sync::OnceLock<Box<[u8]>>>,
     manifest: PluginManifestV2,
     limits: WasmModuleLimits,
 }
@@ -332,8 +299,11 @@ impl WasmModuleHost {
             Some(ExternType::Memory(ty)) if !ty.is_shared() && !ty.is_64() => {}
             _ => return Err(Error::msg("guest requires private wasm32 memory")),
         }
+        let prelinked = Arc::new(instance::Prelinked::new(&module)?);
         Ok(Self {
             module,
+            prelinked,
+            checked_manifest: Arc::new(std::sync::OnceLock::new()),
             artifact: None,
             module_digest: format!("{:x}", Sha256::digest(bytes)),
             previous: None,
@@ -420,17 +390,13 @@ impl Mount {
                     .try_acquire()
                     .map_err(|_| Error::msg("session guest busy"))?;
                 let mut guest = self.code.start(settings).await?;
-                let result = guest
-                    .invoke(
-                        &self.host,
-                        principal,
-                        journal_caller,
-                        self.policy_host(),
-                        pure_no_imports,
-                        kind,
-                        request,
-                    )
-                    .await;
+                let ctx = instance::LocalImportContext {
+                    host: self.host.clone(),
+                    principal,
+                    journal_caller,
+                    policy: self.policy_host(),
+                };
+                let result = guest.invoke(ctx, pure_no_imports, kind, request).await;
                 guest.dispose().await;
                 return result;
             };
@@ -457,17 +423,13 @@ impl Mount {
                 Some(guest) => guest,
                 None => self.code.start(settings).await?,
             };
-            let value = guest
-                .invoke(
-                    &self.host,
-                    principal,
-                    journal_caller,
-                    self.policy_host(),
-                    pure_no_imports,
-                    kind,
-                    request,
-                )
-                .await?;
+            let ctx = instance::LocalImportContext {
+                host: self.host.clone(),
+                principal,
+                journal_caller,
+                policy: self.policy_host(),
+            };
+            let value = guest.invoke(ctx, pure_no_imports, kind, request).await?;
             let overflow = if self.host.effects().state() == EffectState::Active {
                 let mut pool = self.pool.lock().await;
                 if pool.len() < MAX_POOLED_GUESTS {
@@ -668,9 +630,13 @@ impl agistack_runtime::scoped_api::service::GuestServiceGate for Mount {
         let request = abi::EventEnvelope::from(event);
         let invoke = async {
             let mut guest = code.start(code.guest_config(&self.host)).await?;
-            let output: Value = guest
-                .invoke(&self.host, principal, JournalCaller::none(), None, true, 3, &request)
-                .await?;
+            let ctx = instance::LocalImportContext {
+                host: self.host.clone(),
+                principal,
+                journal_caller: JournalCaller::none(),
+                policy: None,
+            };
+            let output: Value = guest.invoke(ctx, true, 3, &request).await?;
             guest.dispose().await;
             Result::<Value>::Ok(output)
         };

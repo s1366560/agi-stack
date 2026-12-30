@@ -114,6 +114,9 @@ fn engine_with_ticker(mut config: Config) -> Result<Engine, String> {
     }
     if cfg!(debug_assertions) {
         config.cranelift_opt_level(wasmtime::OptLevel::None);
+        config.async_stack_size(4 * 1024 * 1024);
+    } else {
+        config.async_stack_size(2 * 1024 * 1024);
     }
     config.consume_fuel(true);
     config.epoch_interruption(true);

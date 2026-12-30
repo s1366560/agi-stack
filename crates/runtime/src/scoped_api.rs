@@ -64,6 +64,10 @@ impl ScopedHostApi {
         self.kernel.context().label()
     }
 
+    pub fn boot_id(&self) -> String {
+        self.kernel.boot_id()
+    }
+
     pub fn manifest(&self) -> &PluginManifestV2 {
         &self.manifest
     }

@@ -166,11 +166,7 @@ fn prepare_cache_dir_unix(abs: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn validate_existing_ancestors_unix(
-    start: &Path,
-    euid: u32,
-    egid: u32,
-) -> Result<(), String> {
+fn validate_existing_ancestors_unix(start: &Path, euid: u32, egid: u32) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
 
     for (depth, ancestor) in start.ancestors().enumerate() {
@@ -250,7 +246,10 @@ mod tests {
         fs::create_dir_all(&wide_leaf).unwrap();
         fs::set_permissions(&wide_leaf, fs::Permissions::from_mode(0o777)).unwrap();
         let err = prepare_cache_dir(&wide_leaf).unwrap_err();
-        assert!(err.contains("insecure permissions"), "unexpected error: {err}");
+        assert!(
+            err.contains("insecure permissions"),
+            "unexpected error: {err}"
+        );
 
         // Non-sticky world-writable parent must be rejected.
         let wide_parent = tmp.path().join("wide-parent");
@@ -289,7 +288,11 @@ mod tests {
 
         // Confirm Wasmtime wrote at least one cached artifact into the private cache dir.
         let has_files = walk_has_files(&dir);
-        assert!(has_files, "expected Wasmtime disk cache files in {}", dir.display());
+        assert!(
+            has_files,
+            "expected Wasmtime disk cache files in {}",
+            dir.display()
+        );
 
         // A brand-new Engine pointed at the same cache directory loads cleanly.
         let engine_b = make_engine();

@@ -7,9 +7,7 @@ use agistack_plugin_abi::{
     AbiJournalPageQuery,
 };
 
-use super::{
-    denied, JournalBatch, JournalEntry, JournalQuery, ScopedJournal, JOURNAL_CAPABILITY,
-};
+use super::{denied, JournalBatch, JournalEntry, JournalQuery, ScopedJournal, JOURNAL_CAPABILITY};
 use crate::{EventEnvelope, PrincipalContext, RuntimeError, RuntimeResult, ScopedHostApi};
 
 /// Non-serializable Host-side proof of the authenticated caller eligible for
@@ -216,12 +214,14 @@ impl ScopedJournal {
                     ctx.previous_artifact,
                 )?;
                 if batch.admit_policy {
-                    let artifact = ctx
-                        .current_artifact
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            RuntimeError::Other("signed artifact required for policy admission".into())
-                        })?;
+                    let artifact =
+                        ctx.current_artifact
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                RuntimeError::Other(
+                                    "signed artifact required for policy admission".into(),
+                                )
+                            })?;
                     _admission_guard = Some(ctx.host.admit_policy_run()?);
                     Some((project, artifact.to_owned()))
                 } else {

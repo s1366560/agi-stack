@@ -514,7 +514,12 @@ async fn ui_commands_are_authorized_per_instance_and_settings_use_the_same_revis
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-async fn fetch_with_etag(app: &Router, path: &str, credentials: &str, if_none_match: &str) -> Response {
+async fn fetch_with_etag(
+    app: &Router,
+    path: &str,
+    credentials: &str,
+    if_none_match: &str,
+) -> Response {
     let mut request = Request::builder()
         .uri(path)
         .header(header::IF_NONE_MATCH, if_none_match);

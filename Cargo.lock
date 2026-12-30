@@ -637,7 +637,6 @@ dependencies = [
  "agistack-memory-graph-plugin",
  "agistack-opensky-plugin",
  "agistack-orchestration-contracts",
- "agistack-orchestration-plugin",
  "agistack-ptc-wasm",
  "agistack-ptc-wasm-plugin",
  "agistack-runtime",

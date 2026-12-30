@@ -249,9 +249,7 @@ impl GuestHostApi {
         Ok(reply.as_u64().unwrap_or(0) as usize)
     }
 
-    pub async fn timer_list(
-        &self,
-    ) -> Result<Vec<agistack_plugin_abi::AbiTimerEntry>, PluginError> {
+    pub async fn timer_list(&self) -> Result<Vec<agistack_plugin_abi::AbiTimerEntry>, PluginError> {
         self.require_active()?;
         let reply = host_call("timer_list", serde_json::json!({}))?;
         serde_json::from_value(reply)
@@ -284,7 +282,10 @@ impl GuestHostApi {
             serde_json::json!({ "prefix": prefix }),
         )?;
         serde_json::from_value(reply).map_err(|_| {
-            PluginError::new("shared_catalog_list", "invalid shared catalog keys from host")
+            PluginError::new(
+                "shared_catalog_list",
+                "invalid shared catalog keys from host",
+            )
         })
     }
 
@@ -321,9 +322,8 @@ impl GuestHostApi {
     ) -> Result<agistack_plugin_abi::AbiHostRuntimeInfo, PluginError> {
         self.require_active()?;
         let reply = host_call("host_runtime_info", serde_json::json!({}))?;
-        serde_json::from_value(reply).map_err(|_| {
-            PluginError::new("host_runtime_info", "invalid runtime info from host")
-        })
+        serde_json::from_value(reply)
+            .map_err(|_| PluginError::new("host_runtime_info", "invalid runtime info from host"))
     }
 
     pub async fn eval_pinned_policy(

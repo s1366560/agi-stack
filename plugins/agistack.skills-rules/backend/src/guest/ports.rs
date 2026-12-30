@@ -279,10 +279,7 @@ pub(super) async fn fs_read_text(
         .map_err(|e| PluginError::new("invalid_reply", format!("invalid read_text reply: {e}")))
 }
 
-pub(super) async fn assets_list_mounts(
-    host: &GuestHostApi,
-    kind: &str,
-) -> Vec<AssetMount> {
+pub(super) async fn assets_list_mounts(host: &GuestHostApi, kind: &str) -> Vec<AssetMount> {
     let Ok(reply) = host
         .events_request(
             HOST_PLUGIN_ASSETS,

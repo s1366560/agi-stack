@@ -22,12 +22,7 @@ impl ZeroPrivilegePlugin for TestFsPlugin {
 }
 
 fn fs_plugin_manifest() -> PluginManifestV2 {
-    let mut m = PluginManifestV2::new(
-        "demo.fs",
-        "Demo FS",
-        "0.1.0",
-        PluginRuntimeKind::WasmModule,
-    );
+    let mut m = PluginManifestV2::new("demo.fs", "Demo FS", "0.1.0", PluginRuntimeKind::WasmModule);
     m.schema_version = agistack_runtime::PLUGIN_SCHEMA_VERSION_V2_1.into();
     m.runtime.entry = Some("backend/plugin.wasm".into());
     m.permissions.required = vec![CAP_WORKSPACE_FS.to_owned()];
@@ -79,7 +74,11 @@ async fn cloud_user_home_returns_empty_and_non_superadmin_writes_are_denied() {
 
     // user_home unconditionally returns [] on Cloud.
     let home_roots = api
-        .events_request(&superadmin, HOST_WORKSPACE_FS, json!({ "op": "roots", "scope": "user_home" }))
+        .events_request(
+            &superadmin,
+            HOST_WORKSPACE_FS,
+            json!({ "op": "roots", "scope": "user_home" }),
+        )
         .await
         .unwrap();
     assert_eq!(home_roots["roots"].as_array().unwrap().len(), 0);
@@ -110,7 +109,10 @@ async fn cloud_user_home_returns_empty_and_non_superadmin_writes_are_denied() {
             }),
         )
         .await;
-    assert!(matches!(write_denied, Err(RuntimeError::PermissionDenied { .. })));
+    assert!(matches!(
+        write_denied,
+        Err(RuntimeError::PermissionDenied { .. })
+    ));
 
     // Superadmin write on Cloud succeeds.
     let write_ok = api
@@ -229,10 +231,17 @@ async fn write_atomic_cas_and_fingerprint_diff_detect_changes() {
     let owner = PrincipalContext::local_desktop();
 
     let roots = api
-        .events_request(&owner, HOST_WORKSPACE_FS, json!({ "op": "roots", "scope": "active_workspace" }))
+        .events_request(
+            &owner,
+            HOST_WORKSPACE_FS,
+            json!({ "op": "roots", "scope": "active_workspace" }),
+        )
         .await
         .unwrap();
-    let token = roots["roots"][0]["workspace_token"].as_str().unwrap().to_owned();
+    let token = roots["roots"][0]["workspace_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     // Wrong workspace token returns 409 conflict.
     let bad_tok = api

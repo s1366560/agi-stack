@@ -33,8 +33,8 @@ mod session_artifact;
 pub mod timer;
 pub mod upgrade;
 pub use plugin_assets::{
-    PluginAssetKind, PluginAssetMountPort, CAP_HOST_PORT_PLUGIN_ASSETS,
-    CAP_HOST_PORT_WORKSPACE_FS, HOST_PLUGIN_ASSETS, HOST_WORKSPACE_FS,
+    PluginAssetKind, PluginAssetMountPort, CAP_HOST_PORT_PLUGIN_ASSETS, CAP_HOST_PORT_WORKSPACE_FS,
+    HOST_PLUGIN_ASSETS, HOST_WORKSPACE_FS,
 };
 pub use session_artifact::{
     current_session_artifact, current_session_invocation, resume_operation_id, session_module,
@@ -43,8 +43,7 @@ pub use session_artifact::{
     SESSION_DOCUMENT,
 };
 pub use timer::{
-    ScopedTimerPort, CAP_HOST_PORT_TASK, CAP_WASM_ABI_INTERVAL_V1, CAP_WASM_ABI_TIMER_V1,
-    HOST_TASK,
+    ScopedTimerPort, CAP_HOST_PORT_TASK, CAP_WASM_ABI_INTERVAL_V1, CAP_WASM_ABI_TIMER_V1, HOST_TASK,
 };
 pub mod volatile;
 pub mod waterfall;

@@ -228,7 +228,9 @@ impl TaskAuthority {
         let plugin_owned = plugin.to_owned();
         let _ = self.kernel.on_activation_dispose(plugin, act_id, move || {
             if let Ok(mut guard) = table.lock() {
-                guard.registered_activations.remove(&(plugin_owned.clone(), act_id));
+                guard
+                    .registered_activations
+                    .remove(&(plugin_owned.clone(), act_id));
                 let doomed: Vec<(String, String)> = guard
                     .tasks
                     .iter()
@@ -291,11 +293,8 @@ impl TaskAuthority {
                             "conflict: task '{task_id}' is already active"
                         )));
                     }
-                    let active_for_plugin = guard
-                        .tasks
-                        .keys()
-                        .filter(|(p, _)| p == &plugin)
-                        .count();
+                    let active_for_plugin =
+                        guard.tasks.keys().filter(|(p, _)| p == &plugin).count();
                     if active_for_plugin >= MAX_ACTIVE_TASKS_PER_PLUGIN {
                         return Err(RuntimeError::Other(format!(
                             "too many active host tasks (max {MAX_ACTIVE_TASKS_PER_PLUGIN})"

@@ -8,7 +8,6 @@ use agistack_core::SandboxMode;
 use agistack_desktop_control::DesktopHardwareArbiter;
 use agistack_harness::{HarnessRuntime, StatePersistencePort};
 use agistack_llm::{ImageBlobResolver, ModelsDevRegistry};
-use agistack_orchestration_contracts::SchedulePersistencePort;
 use agistack_ptc_wasm::WasmtimePtcRuntime;
 use agistack_runtime::{HostKernel, RuntimeResult};
 use agistack_sandbox_docker::DockerHardeningPolicy;
@@ -64,8 +63,6 @@ pub struct Resources {
     pub image_resolver: Option<Arc<dyn ImageBlobResolver>>,
     pub session_documents: Option<SessionDocuments>,
     pub state_persistence: Arc<dyn StatePersistencePort>,
-    pub schedule_ledger: Arc<dyn agistack_runtime::journal::AggregateLedger>,
-    pub schedule_persistence: Arc<dyn SchedulePersistencePort>,
     pub tunnel_relay: Option<Arc<dyn DeviceTunnelRelayPort>>,
     pub default_provider: String,
     pub default_model: String,
@@ -231,39 +228,6 @@ impl Resources {
             ),
             || Arc::new(agistack_bot_agent_bridge::shared_factory()),
         )?;
-        #[cfg(feature = "orchestration")]
-        {
-            let goals = self
-                .session_documents
-                .as_ref()
-                .map(|docs| docs.goals.clone());
-            let storage = self.state_persistence.clone();
-            kernel.register_guest_adapter_with_contracts(
-                agistack_orchestration_plugin::manifest(),
-                service_versions(
-                    "orchestration",
-                    agistack_orchestration_plugin::manifest(),
-                    &self.runtime_profile,
-                    &[
-                        "0.2.1", "0.2.2", "0.3.0", "0.3.1", "0.3.2", "0.3.3", "0.3.4", "0.3.5",
-                        "0.3.6", "0.3.7", "0.3.8",
-                    ],
-                    agistack_orchestration_plugin::legacy_service_manifest,
-                ),
-                move || {
-                    use agistack_orchestration_plugin::OrchestrationFactory;
-                    let scheduler = Some(self.schedule_persistence);
-                    let factory = match goals {
-                        Some(port) => OrchestrationFactory::with_documents(port, scheduler),
-                        None => OrchestrationFactory::new(
-                            Some(agistack_harness::state_ports::goal_storage(storage)),
-                            scheduler,
-                        ),
-                    };
-                    Arc::new(factory.with_ledger(self.schedule_ledger))
-                },
-            )?;
-        }
         #[cfg(feature = "workflows")]
         {
             let root = self.workspace_root.clone();
@@ -435,7 +399,6 @@ impl Resources {
     feature = "cua",
     feature = "dev-workspace",
     feature = "mcp",
-    feature = "orchestration",
     feature = "workflows"
 ))]
 fn service_versions(

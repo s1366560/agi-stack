@@ -77,8 +77,7 @@ impl Drop for Ticket<'_> {
 
 impl Client {
     pub(super) fn launch(pool: &Arc<Pool>, tenant: String) -> Arc<Self> {
-        let (outbound, rx) =
-            mpsc::channel(agistack_plugin_host_protocol::MAX_WORKER_IN_FLIGHT * 3);
+        let (outbound, rx) = mpsc::channel(agistack_plugin_host_protocol::MAX_WORKER_IN_FLIGHT * 3);
         let client = Arc::new(Self {
             pending: Mutex::default(),
             outbound,
@@ -129,7 +128,10 @@ impl Client {
             .await;
     }
 
-    pub(super) async fn admit(&self, allow_isolation: bool) -> Result<SemaphorePermit<'_>, AdmitError> {
+    pub(super) async fn admit(
+        &self,
+        allow_isolation: bool,
+    ) -> Result<SemaphorePermit<'_>, AdmitError> {
         let _queue = match self.waiting.try_acquire() {
             Ok(permit) => permit,
             Err(TryAcquireError::Closed) if self.ever_ready.load(Ordering::Acquire) => {
@@ -337,7 +339,7 @@ impl Client {
                     let result = tokio::select! {
                         biased;
                         _=closed.wait_for(|s|*s!=Status::Ready)=>return InvokeOutcome::Unavailable,
-                        reply=callback(host, principal, journal_caller, call)=>reply,
+                        reply=Box::pin(callback(host, principal, journal_caller, call))=>reply,
                     };
                     if self
                         .outbound
@@ -393,6 +395,77 @@ async fn callback(
     call: HostCall,
 ) -> Result<Value, abi::PluginError> {
     match call {
+        call @ (HostCall::EventsRequest { .. }
+        | HostCall::EventsRequestTo { .. }
+        | HostCall::EventsRequestCapabilityBound { .. }
+        | HostCall::EventsRequestBound { .. }
+        | HostCall::EventsPublish { .. }) => Box::pin(callback_events(host, principal, call)).await,
+        call @ (HostCall::StorageGet { .. }
+        | HostCall::StorageSet { .. }
+        | HostCall::StorageDelete { .. }
+        | HostCall::StorageDeleteMany { .. }
+        | HostCall::StorageList { .. }
+        | HostCall::StorageAppendOnce { .. }) => {
+            Box::pin(callback_storage(host, principal, call)).await
+        }
+        call @ (HostCall::JournalLoad { .. }
+        | HostCall::JournalPage { .. }
+        | HostCall::JournalCompareAndAppend { .. }
+        | HostCall::TimerArm { .. }
+        | HostCall::TimerCancel { .. }
+        | HostCall::TimerCancelBySession { .. }
+        | HostCall::TimerList
+        | HostCall::TimerMintId) => {
+            Box::pin(callback_journal_timer(
+                host,
+                principal,
+                journal_caller,
+                call,
+            ))
+            .await
+        }
+        call @ (HostCall::SharedCatalogGet { .. }
+        | HostCall::SharedCatalogList { .. }
+        | HostCall::SharedCatalogCreateIfAbsent { .. }
+        | HostCall::SharedCatalogPut { .. }
+        | HostCall::SharedCatalogDelete { .. }) => {
+            Box::pin(callback_catalog(host, principal, call)).await
+        }
+        HostCall::RuntimeProfile => Ok(Value::String(host.runtime_profile().to_owned())),
+        HostCall::ClockNowMs => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            Ok(json!(now))
+        }
+        HostCall::CheckPrincipalPermission { permission } => {
+            let allowed = host
+                .check_principal_permission(principal, &permission)
+                .is_ok();
+            Ok(Value::Bool(allowed))
+        }
+        HostCall::HostRuntimeInfo => Ok(json!(abi::AbiHostRuntimeInfo {
+            profile: host.runtime_profile().to_owned(),
+            shared_scheduling: host.journal_shared_scheduling(),
+            project_id: host.journal_project_id(),
+            artifact: None,
+            boot_id: Some(host.boot_id()),
+        })),
+        HostCall::EvalPinnedPolicy { .. } => Err(abi::PluginError::new(
+            "eval_pinned_policy",
+            "pinned policy evaluation requires in-process wasm_module",
+        )),
+    }
+}
+
+#[inline(never)]
+async fn callback_events(
+    host: &ScopedHostApi,
+    principal: &PrincipalContext,
+    call: HostCall,
+) -> Result<Value, abi::PluginError> {
+    match call {
         HostCall::EventsRequest { topic, payload } => host
             .events_request(principal, topic, payload)
             .await
@@ -428,6 +501,17 @@ async fn callback(
             .await
             .map(|_| Value::Null)
             .map_err(|e| map_host_err("event_publish", e)),
+        _ => unreachable!(),
+    }
+}
+
+#[inline(never)]
+async fn callback_storage(
+    host: &ScopedHostApi,
+    principal: &PrincipalContext,
+    call: HostCall,
+) -> Result<Value, abi::PluginError> {
+    match call {
         HostCall::StorageGet { key } => host
             .storage_get(&principal.tenant_id, &key)
             .await
@@ -470,20 +554,18 @@ async fn callback(
             .storage_append_once(&principal.tenant_id, &prefix, &item, value)
             .await
             .map_err(|e| map_host_err("storage_append_once", e)),
-        HostCall::RuntimeProfile => Ok(Value::String(host.runtime_profile().to_owned())),
-        HostCall::ClockNowMs => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as i64;
-            Ok(json!(now))
-        }
-        HostCall::CheckPrincipalPermission { permission } => {
-            let allowed = host
-                .check_principal_permission(principal, &permission)
-                .is_ok();
-            Ok(Value::Bool(allowed))
-        }
+        _ => unreachable!(),
+    }
+}
+
+#[inline(never)]
+async fn callback_journal_timer(
+    host: &ScopedHostApi,
+    principal: &PrincipalContext,
+    journal_caller: &JournalCaller,
+    call: HostCall,
+) -> Result<Value, abi::PluginError> {
+    match call {
         HostCall::JournalLoad { permission } => {
             let (journal, tenant, user) = host
                 .bind_journal_caller(&permission, journal_caller)
@@ -544,6 +626,17 @@ async fn callback(
             .await
             .map(Value::String)
             .map_err(|e| map_host_err("timer_mint_id", e)),
+        _ => unreachable!(),
+    }
+}
+
+#[inline(never)]
+async fn callback_catalog(
+    host: &ScopedHostApi,
+    principal: &PrincipalContext,
+    call: HostCall,
+) -> Result<Value, abi::PluginError> {
+    match call {
         HostCall::SharedCatalogGet { key } => host
             .shared_catalog_get(principal, &key)
             .await
@@ -575,15 +668,6 @@ async fn callback(
             .await
             .map(Value::Bool)
             .map_err(|e| map_host_err("shared_catalog_delete", e)),
-        HostCall::HostRuntimeInfo => Ok(json!(abi::AbiHostRuntimeInfo {
-            profile: host.runtime_profile().to_owned(),
-            shared_scheduling: host.journal_shared_scheduling(),
-            project_id: host.journal_project_id(),
-            artifact: None,
-        })),
-        HostCall::EvalPinnedPolicy { .. } => Err(abi::PluginError::new(
-            "eval_pinned_policy",
-            "pinned policy evaluation requires in-process wasm_module",
-        )),
+        _ => unreachable!(),
     }
 }

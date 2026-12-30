@@ -372,7 +372,10 @@ mod tests {
             "5-2 * * * *",
             "0 0 1 FOO *",
         ] {
-            assert!(bad.parse::<CronExpr>().is_err(), "expected error for '{bad}'");
+            assert!(
+                bad.parse::<CronExpr>().is_err(),
+                "expected error for '{bad}'"
+            );
         }
         // Feb 31 parses syntactically in Vixie cron, but has no valid calendar candidate
         let impossible: CronExpr = "0 0 31 2 *".parse().unwrap();

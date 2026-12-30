@@ -115,14 +115,14 @@ pub(super) fn referenced(
 
     // Track the latest entry per (tenant, owner, channel, project) and the max
     // seq per (tenant, owner, channel) to mirror PG's pre-project suppression.
+    type PolicyChannelKey = (String, String, String, Option<String>);
     let mut max_seq_by_channel: BTreeMap<(String, String, String), i64> = BTreeMap::new();
-    let mut latest: BTreeMap<(String, String, String, Option<String>), (i64, serde_json::Value)> =
-        BTreeMap::new();
+    let mut latest: BTreeMap<PolicyChannelKey, (i64, serde_json::Value)> = BTreeMap::new();
 
     for row in rows {
         let (tenant, owner, channel, seq, raw_body) = row.map_err(db_error)?;
-        let parsed: serde_json::Value =
-            serde_json::from_str(&raw_body).map_err(|_| invalid("invalid policy retention record"))?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw_body)
+            .map_err(|_| invalid("invalid policy retention record"))?;
         let chan_key = (tenant.clone(), owner.clone(), channel.clone());
         max_seq_by_channel
             .entry(chan_key)
@@ -145,15 +145,16 @@ pub(super) fn referenced(
     }
 
     for ((tenant, owner, channel, entry_proj), (seq, row)) in latest {
-        if entry_proj.is_none() {
-            if max_seq_by_channel
+        if entry_proj.is_none()
+            && max_seq_by_channel
                 .get(&(tenant, owner, channel.clone()))
                 .is_some_and(|max| *max > seq)
-            {
-                continue;
-            }
+        {
+            continue;
         }
-        if channel.is_empty() || row.get("run_id").and_then(serde_json::Value::as_str) != Some(channel.as_str()) {
+        if channel.is_empty()
+            || row.get("run_id").and_then(serde_json::Value::as_str) != Some(channel.as_str())
+        {
             return Err(invalid("invalid policy retention record"));
         }
         let Some(cp) = row.get("checkpoint") else {

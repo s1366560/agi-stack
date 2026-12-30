@@ -282,7 +282,10 @@ async fn brokered_provider_verifies_declared_topics_queries_and_cleans_up_on_dis
             }),
         )
         .await;
-    assert!(matches!(bad_reg, Err(RuntimeError::PermissionDenied { .. })));
+    assert!(matches!(
+        bad_reg,
+        Err(RuntimeError::PermissionDenied { .. })
+    ));
 
     // Valid declared topics register cleanly and broker list/load queries.
     let ok_reg = reader_api

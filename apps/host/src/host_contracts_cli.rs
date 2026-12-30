@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::cli::HostProfile;
-use crate::wiring::{SqliteScheduleAdapter, SqliteStateAdapter};
+use crate::wiring::SqliteStateAdapter;
 
 pub const HOST_CONTRACTS_EXPORT_SCHEMA_VERSION: &str = "1.0";
 const CAP_EXECUTION_PROCESS: &str = "execution:process";
@@ -247,11 +247,6 @@ fn build_in_memory_kernel(profile: HostProfile) -> Result<HostKernel, String> {
         image_resolver: None,
         session_documents: None,
         state_persistence: Arc::new(SqliteStateAdapter(state_store)),
-        schedule_ledger: Arc::new(crate::wiring::schedule::ScheduleJournal::new(
-            journal,
-            "default".to_owned(),
-        )),
-        schedule_persistence: Arc::new(SqliteScheduleAdapter(sqlite.schedules())),
         tunnel_relay: None,
         default_provider: "local".to_owned(),
         default_model: "echo".to_owned(),

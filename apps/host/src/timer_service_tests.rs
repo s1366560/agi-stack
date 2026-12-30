@@ -1,7 +1,5 @@
 use super::*;
-use agistack_runtime::{
-    EventHandleSpec, PluginManifestV2, PluginRuntimeKind, ZeroPrivilegePlugin,
-};
+use agistack_runtime::{EventHandleSpec, PluginManifestV2, PluginRuntimeKind, ZeroPrivilegePlugin};
 use agistack_storage_sqlite::SqliteStore;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -102,12 +100,22 @@ async fn per_timer_leases_allow_concurrent_replicas_and_fence_stale_settle() {
     let kernel1 = HostKernel::new("cloud");
     kernel1.attach_journal_port(Arc::clone(&journal));
     kernel1.attach_identity_port(identity.clone());
-    let svc1 = HostTimerService::with_lease_ms(&kernel1, Arc::clone(&journal), Some(identity.clone()), 60_000);
+    let svc1 = HostTimerService::with_lease_ms(
+        &kernel1,
+        Arc::clone(&journal),
+        Some(identity.clone()),
+        60_000,
+    );
 
     let kernel2 = HostKernel::new("cloud");
     kernel2.attach_journal_port(Arc::clone(&journal));
     kernel2.attach_identity_port(identity.clone());
-    let svc2 = HostTimerService::with_lease_ms(&kernel2, Arc::clone(&journal), Some(identity.clone()), 60_000);
+    let svc2 = HostTimerService::with_lease_ms(
+        &kernel2,
+        Arc::clone(&journal),
+        Some(identity.clone()),
+        60_000,
+    );
 
     let api1_slot = Arc::new(Mutex::new(None));
     let api2_slot = Arc::new(Mutex::new(None));
@@ -299,7 +307,10 @@ async fn cancel_by_session_enforces_agent_runtime_origin_and_clears_across_owner
     .unwrap();
 
     // Direct route caller or forged source plugin MUST be rejected fail-closed.
-    assert!(api.timer_cancel_by_session(&alice_caller, "sess-42").await.is_err());
+    assert!(api
+        .timer_cancel_by_session(&alice_caller, "sess-42")
+        .await
+        .is_err());
     let forged = EventEnvelope::new(
         "agent.session.deleted",
         "demo.attacker",
@@ -307,7 +318,10 @@ async fn cancel_by_session_enforces_agent_runtime_origin_and_clears_across_owner
         json!({ "session_id": "sess-42" }),
     );
     let forged_caller = api.journal_caller_from_event(&forged);
-    assert!(api.timer_cancel_by_session(&forged_caller, "sess-42").await.is_err());
+    assert!(api
+        .timer_cancel_by_session(&forged_caller, "sess-42")
+        .await
+        .is_err());
 
     // Legitimate agent.session.deleted from agistack.agent-runtime cancels across both owners!
     let valid_env = EventEnvelope::new(
@@ -318,8 +332,14 @@ async fn cancel_by_session_enforces_agent_runtime_origin_and_clears_across_owner
     );
     let valid_caller = api.journal_caller_from_event(&valid_env);
     // Mismatched session_id must still fail.
-    assert!(api.timer_cancel_by_session(&valid_caller, "sess-99").await.is_err());
-    let removed = api.timer_cancel_by_session(&valid_caller, "sess-42").await.unwrap();
+    assert!(api
+        .timer_cancel_by_session(&valid_caller, "sess-99")
+        .await
+        .is_err());
+    let removed = api
+        .timer_cancel_by_session(&valid_caller, "sess-42")
+        .await
+        .unwrap();
     assert_eq!(removed, 2);
 
     let alice_left = api.timer_list(&alice_caller).await.unwrap();

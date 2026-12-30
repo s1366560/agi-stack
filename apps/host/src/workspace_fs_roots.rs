@@ -117,9 +117,7 @@ impl WorkspaceFsAuthority {
                 &attested_env,
                 available,
                 is_cloud,
-                binding_pair
-                    .as_ref()
-                    .map(|b| (sid.as_str(), b.as_ref())),
+                binding_pair.as_ref().map(|b| (sid.as_str(), b.as_ref())),
             )
         })
         .await
@@ -286,7 +284,10 @@ impl WorkspaceFsAuthority {
         }
     }
 
-    pub(super) fn validate_check_roots(&self, raw: &[String]) -> Result<Vec<PathBuf>, (u16, String)> {
+    pub(super) fn validate_check_roots(
+        &self,
+        raw: &[String],
+    ) -> Result<Vec<PathBuf>, (u16, String)> {
         let mut out = Vec::with_capacity(raw.len());
         for entry in raw {
             let trimmed = entry.trim();

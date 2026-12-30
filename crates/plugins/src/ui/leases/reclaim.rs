@@ -332,44 +332,41 @@ impl PluginManager {
         evicted_sha: &str,
         min_idle_ms: u64,
     ) -> Result<usize, String> {
-        let _leases_lock = crate::config::transaction::lock_file(
-            &self.profile_dir.join("ui-leases.lock"),
-        )?;
-        let (reclaimed_expired, reclaimed_idle, remaining) = self
-            .ui_leases
-            .mutate_raw_synced(
-                || "ui leases unavailable".to_string(),
-                |rows| {
-                    let now = now_ms().map_err(|_| "system clock unavailable".to_string())?;
-                    let mut reclaimed_expired = 0usize;
-                    let mut reclaimed_idle = 0usize;
-                    rows.retain(|_, row| {
-                        if row.expires_at_ms <= now {
-                            reclaimed_expired += 1;
+        let _leases_lock =
+            crate::config::transaction::lock_file(&self.profile_dir.join("ui-leases.lock"))?;
+        let (reclaimed_expired, reclaimed_idle, remaining) = self.ui_leases.mutate_raw_synced(
+            || "ui leases unavailable".to_string(),
+            |rows| {
+                let now = now_ms().map_err(|_| "system clock unavailable".to_string())?;
+                let mut reclaimed_expired = 0usize;
+                let mut reclaimed_idle = 0usize;
+                rows.retain(|_, row| {
+                    if row.expires_at_ms <= now {
+                        reclaimed_expired += 1;
+                        return false;
+                    }
+                    if row.session.is_none()
+                        && row
+                            .pins
+                            .get(plugin_id)
+                            .is_some_and(|pin| pin.artifact == evicted_sha)
+                    {
+                        let last_active = if row.last_active_at_ms > 0 {
+                            row.last_active_at_ms
+                        } else {
+                            row.expires_at_ms.saturating_sub(TTL_MS)
+                        };
+                        if now.saturating_sub(last_active) >= min_idle_ms {
+                            reclaimed_idle += 1;
                             return false;
                         }
-                        if row.session.is_none()
-                            && row
-                                .pins
-                                .get(plugin_id)
-                                .is_some_and(|pin| pin.artifact == evicted_sha)
-                        {
-                            let last_active = if row.last_active_at_ms > 0 {
-                                row.last_active_at_ms
-                            } else {
-                                row.expires_at_ms.saturating_sub(TTL_MS)
-                            };
-                            if now.saturating_sub(last_active) >= min_idle_ms {
-                                reclaimed_idle += 1;
-                                return false;
-                            }
-                        }
-                        true
-                    });
-                    let dirty = reclaimed_expired > 0 || reclaimed_idle > 0;
-                    Ok((dirty, (reclaimed_expired, reclaimed_idle, rows.len())))
-                },
-            )?;
+                    }
+                    true
+                });
+                let dirty = reclaimed_expired > 0 || reclaimed_idle > 0;
+                Ok((dirty, (reclaimed_expired, reclaimed_idle, rows.len())))
+            },
+        )?;
         let total = reclaimed_expired + reclaimed_idle;
         if total > 0 {
             self.logs.record(

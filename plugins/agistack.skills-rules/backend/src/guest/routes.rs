@@ -249,10 +249,7 @@ async fn post_skills(req: PluginHttpRequest, host: &GuestHostApi) -> PluginHttpR
         return error_response(400, "invalid SKILL.md frontmatter");
     };
     if parsed.name != name {
-        return error_response(
-            400,
-            "frontmatter name does not match requested skill name",
-        );
+        return error_response(400, "frontmatter name does not match requested skill name");
     }
     if scope.reply.roots.is_empty() {
         return error_response(400, "no workspace folder available to save skill");

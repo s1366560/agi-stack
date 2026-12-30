@@ -170,10 +170,7 @@ fn fingerprint_conditional_track_b_fields_preserve_legacy_digests() {
     let mut post_phase = base.clone();
     post_phase.events.intercepts[0].phase = crate::InterceptPhase::Post;
     assert_ne!(base_fp, authorization_contract_fingerprint(&post_phase));
-    assert!(!crate::host_capabilities::canonical_non_permission_surface_eq(
-        &base,
-        &post_phase
-    ));
+    assert!(!crate::host_capabilities::canonical_non_permission_surface_eq(&base, &post_phase));
 
     // Non-empty runtime.intervals mutates fingerprint and non-permission surface.
     let mut with_interval = base.clone();
@@ -186,10 +183,7 @@ fn fingerprint_conditional_track_b_fields_preserve_legacy_digests() {
             interval_ms: 1000,
         });
     assert_ne!(base_fp, authorization_contract_fingerprint(&with_interval));
-    assert!(!crate::host_capabilities::canonical_non_permission_surface_eq(
-        &base,
-        &with_interval
-    ));
+    assert!(!crate::host_capabilities::canonical_non_permission_surface_eq(&base, &with_interval));
 
     // Present runtime.policy_retention mutates fingerprint and non-permission surface.
     let mut with_retention = base.clone();
@@ -199,10 +193,7 @@ fn fingerprint_conditional_track_b_fields_preserve_legacy_digests() {
         terminal_states: vec!["completed".into()],
     });
     assert_ne!(base_fp, authorization_contract_fingerprint(&with_retention));
-    assert!(!crate::host_capabilities::canonical_non_permission_surface_eq(
-        &base,
-        &with_retention
-    ));
+    assert!(!crate::host_capabilities::canonical_non_permission_surface_eq(&base, &with_retention));
 }
 
 #[test]

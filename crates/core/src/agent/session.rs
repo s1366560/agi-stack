@@ -2,10 +2,10 @@
 //! Model-visible iff logged: every input that reaches a model call must first be
 //! appended as an immutable [`SessionEventEnvelope`] with contiguous `seq`.
 //! `derive_messages()` projects model history purely from the active surface.
-use std::collections::{BTreeMap, BTreeSet};
-use async_trait::async_trait;
 pub use crate::agent::session_types::*;
 use crate::ports::{CoreError, CoreResult};
+use async_trait::async_trait;
+use std::collections::{BTreeMap, BTreeSet};
 mod event_journal;
 #[cfg(test)]
 mod shared_prefix_tests;

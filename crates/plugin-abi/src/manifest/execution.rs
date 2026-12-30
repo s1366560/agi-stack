@@ -176,12 +176,8 @@ impl PluginManifestV2 {
         if intervals.is_empty() {
             return Ok(());
         }
-        if !self.supports_portable_runtime()
-            || self.runtime.kind != PluginRuntimeKind::WasmModule
-        {
-            return Err(
-                "runtime.intervals requires a Schema 2.1+ wasm_module manifest".into(),
-            );
+        if !self.supports_portable_runtime() || self.runtime.kind != PluginRuntimeKind::WasmModule {
+            return Err("runtime.intervals requires a Schema 2.1+ wasm_module manifest".into());
         }
         if intervals.len() > 4 {
             return Err("runtime.intervals supports at most 4 declared intervals".into());

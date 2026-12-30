@@ -64,7 +64,10 @@ pub(crate) fn parse_safe_rel_segments(rel_path: &str) -> Result<Vec<String>, (u1
         return Ok(Vec::new());
     }
     if trimmed.starts_with('/') || trimmed.contains('\0') {
-        return Err((400, "relative path must not be absolute or contain NUL".into()));
+        return Err((
+            400,
+            "relative path must not be absolute or contain NUL".into(),
+        ));
     }
     let mut out = Vec::new();
     for comp in Path::new(&trimmed).components() {
@@ -145,10 +148,8 @@ pub(crate) fn list_dir_entries(
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
-            if policy == SymlinkPolicy::Reject {
-                continue;
-            }
+        if meta.file_type().is_symlink() && policy == SymlinkPolicy::Reject {
+            continue;
         }
         let Ok(canon) = fs::canonicalize(&path) else {
             continue;
@@ -495,7 +496,12 @@ pub(crate) fn compute_dirs_fingerprint(
                     }
                     let exists = p.is_dir();
                     let mtime = file_mtime_nanos(p);
-                    records.push((format!("missing:{}:{rel}:{}", root.display(), p.display()), mtime, 0, exists));
+                    records.push((
+                        format!("missing:{}:{rel}:{}", root.display(), p.display()),
+                        mtime,
+                        0,
+                        exists,
+                    ));
                     if exists {
                         break;
                     }
@@ -527,7 +533,12 @@ pub(crate) fn compute_dirs_fingerprint(
                     }
                 } else if path.is_file() {
                     let (mtime, len) = file_stat(&path);
-                    records.push((format!("{}:{rel}/{name}", root.display()), mtime, len, false));
+                    records.push((
+                        format!("{}:{rel}/{name}", root.display()),
+                        mtime,
+                        len,
+                        false,
+                    ));
                     file_count += 1;
                 }
             }

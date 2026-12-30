@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use agistack_plugin_sdk::GuestHostApi;
 use agistack_skill_core::{
     is_valid_skill_name, parse_skill_markdown_with_fallback, ranks, validate_candidate,
-    validate_definition, SkillCandidate, SkillDefinition, SkillInvocationPolicy,
-    SkillResourceBase, SkillSummary as CoreSkillSummary,
+    validate_definition, SkillCandidate, SkillDefinition, SkillInvocationPolicy, SkillResourceBase,
+    SkillSummary as CoreSkillSummary,
 };
 use agistack_skills_rules_contracts::{
     SkillInvocationPolicyDto, SkillResourceBaseDto, SkillSummaryDto,
@@ -91,9 +91,9 @@ pub(super) fn base_to_dto(base: Option<&SkillResourceBase>) -> Option<SkillResou
                 host: host.clone(),
             })
         }
-        Some(SkillResourceBase::Url { url }) => Some(SkillResourceBaseDto::Url {
-            url: url.clone(),
-        }),
+        Some(SkillResourceBase::Url { url }) => {
+            Some(SkillResourceBaseDto::Url { url: url.clone() })
+        }
         Some(SkillResourceBase::Opaque { description }) => Some(SkillResourceBaseDto::Opaque {
             description: description.clone(),
         }),
@@ -140,7 +140,11 @@ pub(super) async fn materialize_skills(
             for (rel_dir, base_rank, editable_dir) in [
                 (".agistack/skills", ranks::PROJECT_AGISTACK, false),
                 (".dsh/skills", ranks::PROJECT_DSH, false),
-                (".agents/skills", ranks::PROJECT_AGENTS, idx == 0 && is_primary_active),
+                (
+                    ".agents/skills",
+                    ranks::PROJECT_AGENTS,
+                    idx == 0 && is_primary_active,
+                ),
             ] {
                 let cfg = ScanTarget {
                     scope: &scope,
@@ -149,8 +153,16 @@ pub(super) async fn materialize_skills(
                     skip_system: false,
                     editable_dir,
                 };
-                scan_fs_dir(host, target, root.root_index, rel_dir, &cfg, &mut candidates, &mut scan)
-                    .await;
+                scan_fs_dir(
+                    host,
+                    target,
+                    root.root_index,
+                    rel_dir,
+                    &cfg,
+                    &mut candidates,
+                    &mut scan,
+                )
+                .await;
                 provider_order += 1;
             }
         }
@@ -263,7 +275,11 @@ pub(super) async fn materialize_skills(
     }
 
     // 4. Mounted plugin directories (350) via host.plugin_assets.
-    for (m_idx, mount) in assets_list_mounts(host, "skills").await.into_iter().enumerate() {
+    for (m_idx, mount) in assets_list_mounts(host, "skills")
+        .await
+        .into_iter()
+        .enumerate()
+    {
         scan_asset_mount(
             host,
             &mount.mount_id,
@@ -563,7 +579,8 @@ fn push_parsed_skill(
     out: &mut Vec<LoadedSkill>,
     scan: &mut ScanReport,
 ) {
-    let Ok(parsed) = parse_skill_markdown_with_fallback(input.raw, Some(input.fallback_name)) else {
+    let Ok(parsed) = parse_skill_markdown_with_fallback(input.raw, Some(input.fallback_name))
+    else {
         scan.invalid_frontmatter += 1;
         return;
     };

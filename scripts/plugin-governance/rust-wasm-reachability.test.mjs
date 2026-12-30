@@ -229,7 +229,13 @@ test('real workspace: all 23 wasm_module plugins resolve complete=true with exac
 
   const orch = byId.get('agistack.orchestration');
   assert.deepEqual([...orch.reachableRsFiles].sort(), [
-    'plugins/agistack.orchestration/backend/src/guest.rs',
+    'plugins/agistack.orchestration/backend/src/guest/events.rs',
+    'plugins/agistack.orchestration/backend/src/guest/goals_jobs.rs',
+    'plugins/agistack.orchestration/backend/src/guest/mod.rs',
+    'plugins/agistack.orchestration/backend/src/guest/planning.rs',
+    'plugins/agistack.orchestration/backend/src/guest/routes.rs',
+    'plugins/agistack.orchestration/backend/src/guest/state.rs',
+    'plugins/agistack.orchestration/backend/src/guest/timer.rs',
     'plugins/agistack.orchestration/backend/src/lib.rs',
     'plugins/agistack.orchestration/backend/src/policy.rs',
   ]);

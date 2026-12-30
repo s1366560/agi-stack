@@ -103,7 +103,7 @@ async fn boot_packaged_profile_inner(
     use crate::adapters::SqliteScopedStorageAdapter;
     use crate::mock_model::LocalEchoModel;
 
-    use crate::wiring::{load_runtime_profile, SqliteScheduleAdapter, SqliteStateAdapter};
+    use crate::wiring::{load_runtime_profile, SqliteStateAdapter};
 
     let ws = dir.join("workspace");
     std::fs::create_dir_all(&ws).unwrap();
@@ -169,11 +169,6 @@ async fn boot_packaged_profile_inner(
         image_resolver: None,
         session_documents: None,
         state_persistence: Arc::new(SqliteStateAdapter(sqlite.state())),
-        schedule_ledger: Arc::new(crate::wiring::schedule::ScheduleJournal::new(
-            Arc::new(sqlite.journal()),
-            harness.session_project_id().to_owned(),
-        )),
-        schedule_persistence: Arc::new(SqliteScheduleAdapter(sqlite.schedules())),
         tunnel_relay: None,
         default_provider: "local".to_string(),
         default_model: "echo".to_string(),

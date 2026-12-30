@@ -226,7 +226,11 @@ async fn spawn_cancel_and_fan_out_enforce_bounds_and_deterministic_order() {
     assert_eq!(spawned["spawned"], true);
 
     let cancel_res = api
-        .events_request(&owner, HOST_TASK, json!({ "op": "cancel", "task_id": "bg-1" }))
+        .events_request(
+            &owner,
+            HOST_TASK,
+            json!({ "op": "cancel", "task_id": "bg-1" }),
+        )
         .await
         .unwrap();
     assert_eq!(cancel_res["cancelled"], true);

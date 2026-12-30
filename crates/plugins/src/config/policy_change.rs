@@ -129,7 +129,9 @@ impl PluginManager {
             if let Some(current) = ledger.packages.get(&intent.plugin) {
                 if let Some(pair) = ledger.parallel.get(&intent.plugin) {
                     for record in std::iter::once(current).chain(pair.previous.as_ref()) {
-                        let state = self.open_artifact(&intent.plugin, record).map_err(pending)?;
+                        let state = self
+                            .open_artifact(&intent.plugin, record)
+                            .map_err(pending)?;
                         if installed_manifest.is_none() {
                             installed_manifest = Some(state.manifest);
                         }
@@ -174,7 +176,9 @@ impl PluginManager {
 mod tests {
     use super::*;
     use agistack_runtime::{
-        journal::{DueKey, JournalBatch, JournalEntry, JournalQuery, JournalRetention, JournalScope},
+        journal::{
+            DueKey, JournalBatch, JournalEntry, JournalQuery, JournalRetention, JournalScope,
+        },
         HostKernel, PolicyRetentionSpec, RuntimeResult, ScopedJournalPort,
     };
     use std::sync::{Arc, Mutex};
@@ -223,7 +227,11 @@ mod tests {
         async fn due(&self, _: &str, _: i64, _: Option<DueKey>) -> RuntimeResult<Vec<DueKey>> {
             Ok(Vec::new())
         }
-        async fn compare_and_append(&self, _: JournalScope, _: JournalBatch) -> RuntimeResult<bool> {
+        async fn compare_and_append(
+            &self,
+            _: JournalScope,
+            _: JournalBatch,
+        ) -> RuntimeResult<bool> {
             Ok(true)
         }
     }
@@ -260,7 +268,13 @@ mod tests {
         assert!(kernel.guest_service_contracts().is_empty());
 
         let prepared = pm
-            .prepare_policy_change(&manifest, &["a".repeat(64)], Some(&"b".repeat(64)), &tx, &next_ledger)
+            .prepare_policy_change(
+                &manifest,
+                &["a".repeat(64)],
+                Some(&"b".repeat(64)),
+                &tx,
+                &next_ledger,
+            )
             .await
             .unwrap();
         assert!(prepared);

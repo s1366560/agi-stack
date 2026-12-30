@@ -114,7 +114,9 @@ impl PluginAssetMountPort for PluginAssetsRegistry {
             .canonicalize()
             .map_err(|_| RuntimeError::Other("plugin asset directory unavailable".into()))?;
         if !canon.is_dir() {
-            return Err(RuntimeError::Other("plugin asset path is not a directory".into()));
+            return Err(RuntimeError::Other(
+                "plugin asset path is not a directory".into(),
+            ));
         }
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mount_id = format!("mnt-{seq}");
@@ -582,13 +584,10 @@ impl PluginAssetsRegistry {
                         "invalid dynamic provider registration".into(),
                     ));
                 }
-                let owner_handles = self
-                    .kernel
-                    .active_manifest(&owner_plugin)
-                    .is_some_and(|m| {
-                        m.events.handles.iter().any(|h| h.topic == list_topic)
-                            && m.events.handles.iter().any(|h| h.topic == load_topic)
-                    });
+                let owner_handles = self.kernel.active_manifest(&owner_plugin).is_some_and(|m| {
+                    m.events.handles.iter().any(|h| h.topic == list_topic)
+                        && m.events.handles.iter().any(|h| h.topic == load_topic)
+                });
                 if !owner_handles {
                     return Err(RuntimeError::PermissionDenied {
                         plugin: owner_plugin,
@@ -684,7 +683,10 @@ impl PluginAssetsRegistry {
                         .state
                         .lock()
                         .map_err(|_| RuntimeError::Other("plugin assets lock poisoned".into()))?;
-                    guard.providers.get(&(namespace, provider_key.clone())).cloned()
+                    guard
+                        .providers
+                        .get(&(namespace, provider_key.clone()))
+                        .cloned()
                 }
                 .ok_or_else(|| {
                     RuntimeError::Other(format!("provider '{provider_key}' unavailable"))

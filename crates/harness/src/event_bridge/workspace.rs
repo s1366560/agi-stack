@@ -91,6 +91,103 @@ pub async fn resolve_tool_roots(
     .await
 }
 
+/// Query static prompt sections from all active plugins intercepting `prompt.assemble`.
+pub async fn collect_event_bus_prompt_sections(
+    bus: &super::HostEventBus,
+    session_id: &str,
+    principal: &super::PrincipalContext,
+    phase: &str,
+    turn: u32,
+    step: u32,
+) -> Vec<String> {
+    collect_scoped_prompt_sections(bus, session_id, principal, phase, turn, step, (None, None))
+        .await
+}
+
+pub async fn collect_scoped_prompt_sections(
+    bus: &super::HostEventBus,
+    session_id: &str,
+    principal: &super::PrincipalContext,
+    phase: &str,
+    turn: u32,
+    step: u32,
+    (root, digest): (Option<&str>, Option<&str>),
+) -> Vec<String> {
+    collect_bound_prompt_sections(
+        bus,
+        session_id,
+        principal,
+        phase,
+        turn,
+        step,
+        (root, digest, None),
+    )
+    .await
+}
+
+pub(crate) async fn collect_bound_prompt_sections(
+    bus: &super::HostEventBus,
+    session_id: &str,
+    principal: &super::PrincipalContext,
+    phase: &str,
+    turn: u32,
+    step: u32,
+    (root, digest, binding): (
+        Option<&str>,
+        Option<&str>,
+        Option<&Arc<SessionWorkspaceBinding>>,
+    ),
+) -> Vec<String> {
+    let mut payload = serde_json::json!({
+        "session_id": session_id,
+        "phase": phase,
+        "turn": turn,
+        "step": step,
+        "sections": [],
+    });
+    if let Some(path) = root {
+        payload["workspace_root"] = serde_json::json!(path);
+    }
+    if let Some(digest) = digest {
+        payload["workspace_snapshot"] = serde_json::json!(digest);
+    }
+    let scope = agistack_runtime::ScopePath::for_session(&principal.tenant_id, session_id);
+    let sections = bus.run_intercept_resilient_in(
+        &scope,
+        EventEnvelope::new(
+            super::TOPIC_PROMPT_ASSEMBLE,
+            agistack_agent_runtime_contracts::AGENT_RUNTIME_PLUGIN_ID,
+            principal,
+            payload,
+        ),
+        Arc::new(|env| Box::pin(async move { Ok(env.payload) })),
+    );
+    let res = with_binding(
+        session_id,
+        binding,
+        root,
+        digest,
+        super::TOPIC_PROMPT_ASSEMBLE,
+        sections,
+    )
+    .await
+    .unwrap_or_else(|_| serde_json::json!({ "sections": [] }));
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    if let Some(arr) = res.get("sections").and_then(serde_json::Value::as_array) {
+        for s in arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim))
+            .filter(|s| !s.is_empty())
+        {
+            if seen.insert(s.to_string()) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -86,7 +86,10 @@ pub struct HostKernel {
     pub(crate) settings_default_overlays: Arc<RwLock<BTreeMap<String, Value>>>,
     pub(crate) host_capabilities: Arc<RwLock<BTreeSet<String>>>,
     pub(crate) verified_package_contracts: VerifiedContractsMap,
+    boot_id: Arc<RwLock<String>>,
 }
+
+static NEXT_KERNEL_BOOT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) type VerifiedContractsMap =
     Arc<RwLock<BTreeMap<(String, String, String), crate::CompatibilityContracts>>>;
@@ -149,6 +152,19 @@ impl HostKernel {
                 crate::CAP_WASM_ABI_POLICY_RETENTION_V1.to_owned(),
             ]))),
             verified_package_contracts: Arc::new(RwLock::new(BTreeMap::new())),
+            boot_id: Arc::new(RwLock::new(format!(
+                "kernel-{}",
+                NEXT_KERNEL_BOOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ))),
+        }
+    }
+
+    pub fn boot_id(&self) -> String {
+        self.boot_id.read().map(|g| g.clone()).unwrap_or_default()
+    }
+    pub fn set_boot_id(&self, id: impl Into<String>) {
+        if let Ok(mut g) = self.boot_id.write() {
+            *g = id.into();
         }
     }
 

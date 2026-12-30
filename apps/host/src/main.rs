@@ -75,7 +75,7 @@ use crate::sandbox_wiring::{initial_tool_permission, resolve_sandbox_config};
 use crate::storage_wiring::{open_storage, prepare_cloud_storage};
 use crate::wiring::{
     build_local_embedder, load_runtime_profile, SqliteAttachmentAdapter, SqliteAuditAdapter,
-    SqliteScheduleAdapter, SqliteStateAdapter,
+    SqliteStateAdapter,
 };
 
 const BUILTIN_PRESETS_YAML: &str = include_str!("../../../profiles/presets/builtins.yaml");
@@ -84,7 +84,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(res) = desktop_control::maybe_run_windows_uia_helper() {
         return res;
     }
+    let stack = if cfg!(debug_assertions) {
+        8 * 1024 * 1024
+    } else {
+        4 * 1024 * 1024
+    };
     tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(stack)
         .enable_all()
         .build()?
         .block_on(run_main())
@@ -290,6 +296,7 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 3. Construct Pure Zero-Privilege HostKernel and attach scoped Host Ports.
     let kernel = HostKernel::new(cli.profile.as_str());
+    kernel.set_boot_id(uuid::Uuid::new_v4().to_string());
     let emit_permits = Arc::new(tokio::sync::Semaphore::new(256));
     kernel.events().set_emit_spawner(move |future| {
         let permits = Arc::clone(&emit_permits);
@@ -306,7 +313,9 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         .events()
         .set_audit_clock(move || start.elapsed().as_millis() as u64);
     kernel.attach_journal_port(journal.clone());
-    if journal.shared_scheduling() { kernel.set_journal_project_id(project_id.clone()); }
+    if journal.shared_scheduling() {
+        kernel.set_journal_project_id(project_id.clone());
+    }
     let current_identity = Arc::new(HostIdentity {
         desktop: cli.profile == HostProfile::Desktop,
         identity: Arc::clone(&identity),
@@ -559,11 +568,6 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         image_resolver: Some(image_resolver),
         session_documents: storage.session_documents,
         state_persistence: Arc::new(SqliteStateAdapter(state_store)),
-        schedule_ledger: Arc::new(crate::wiring::schedule::ScheduleJournal::new(
-            journal,
-            project_id.clone(),
-        )),
-        schedule_persistence: Arc::new(SqliteScheduleAdapter(sqlite.schedules())),
         tunnel_relay: storage.tunnel_relay,
         default_provider: provider_name,
         default_model: model_name,
