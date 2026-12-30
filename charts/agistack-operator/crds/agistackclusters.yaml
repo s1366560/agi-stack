@@ -52,8 +52,10 @@ spec:
                         description: Reference to a single key inside a Kubernetes Secret in the same namespace.
                         properties:
                           key:
+                            minLength: 1
                             type: string
                           name:
+                            minLength: 1
                             type: string
                         required:
                         - key
@@ -77,8 +79,10 @@ spec:
                     description: Reference to a single key inside a Kubernetes Secret in the same namespace.
                     properties:
                       key:
+                        minLength: 1
                         type: string
                       name:
+                        minLength: 1
                         type: string
                     required:
                     - key
@@ -88,8 +92,10 @@ spec:
                     description: Reference to a single key inside a Kubernetes Secret in the same namespace.
                     properties:
                       key:
+                        minLength: 1
                         type: string
                       name:
+                        minLength: 1
                         type: string
                     required:
                     - key
@@ -115,52 +121,90 @@ spec:
                   maxReplicas:
                     default: 10
                     format: int32
+                    minimum: 1.0
                     type: integer
                   minReplicas:
                     default: 2
                     format: int32
+                    minimum: 1.0
                     type: integer
                   scaleDownStabilizationSeconds:
                     default: 300
                     format: int32
+                    minimum: 0.0
                     type: integer
                   targetActiveWsPerPod:
                     format: int32
+                    minimum: 1.0
                     nullable: true
                     type: integer
                   targetCpuUtilizationPercentage:
                     default: 70
                     format: int32
+                    maximum: 100.0
+                    minimum: 1.0
                     nullable: true
                     type: integer
                   targetMemoryUtilizationPercentage:
                     default: 80
                     format: int32
+                    maximum: 100.0
+                    minimum: 1.0
                     nullable: true
                     type: integer
                 type: object
+                x-kubernetes-validations:
+                - message: spec.autoscaling.maxReplicas must be >= minReplicas
+                  rule: '!self.enabled || self.maxReplicas >= self.minReplicas'
               backup:
                 description: Optional backup destination, cron schedule, and retention policy.
                 nullable: true
                 properties:
+                  activeDeadlineSeconds:
+                    default: 3600
+                    description: Active deadline in seconds applied to scheduled and pre-upgrade backup Jobs (default `3600`).
+                    format: int64
+                    minimum: 1.0
+                    nullable: true
+                    type: integer
                   destination:
                     description: S3-compatible bucket and prefix target for backups.
                     properties:
                       bucket:
+                        maxLength: 63
+                        minLength: 3
                         type: string
+                      caBundleConfigMapRef:
+                        description: Optional ConfigMap key containing a custom PEM CA bundle for self-signed S3/MinIO TLS.
+                        nullable: true
+                        properties:
+                          key:
+                            default: ca.crt
+                            description: ConfigMap data key containing PEM-encoded CA certificates (default `ca.crt`).
+                            minLength: 1
+                            type: string
+                          name:
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
                       credentialsSecretRef:
                         description: Reference to a Kubernetes Secret storing S3 access credentials.
                         properties:
                           accessKeyIdKey:
                             default: accessKeyId
                             description: Key containing the S3 access key ID (default `accessKeyId`).
+                            minLength: 1
                             type: string
                           name:
                             description: Name of the Secret in the same namespace.
+                            minLength: 1
                             type: string
                           secretAccessKeyKey:
                             default: secretAccessKey
                             description: Key containing the S3 secret access key (default `secretAccessKey`).
+                            minLength: 1
                             type: string
                           sessionTokenKey:
                             description: Optional key containing a temporary S3 session token.
@@ -188,6 +232,13 @@ spec:
                     - bucket
                     - credentialsSecretRef
                     type: object
+                  failedBackupsHistoryLimit:
+                    default: 3
+                    description: Maximum number of `Failed` scheduled `AgiStackBackup` CRs retained before oldest-first pruning (default `3`).
+                    format: int32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
                   includeS3Artifacts:
                     default: true
                     type: boolean
@@ -198,14 +249,20 @@ spec:
                     properties:
                       maxAgeDays:
                         format: int32
+                        minimum: 1.0
                         nullable: true
                         type: integer
                       maxBackups:
                         default: 7
                         format: int32
+                        minimum: 0.0
                         type: integer
                     type: object
                   schedule:
+                    nullable: true
+                    type: string
+                  timeZone:
+                    description: Optional IANA time zone name (e.g., `UTC`, `America/New_York`) for evaluating `schedule`.
                     nullable: true
                     type: string
                   toolsImage:
@@ -228,6 +285,7 @@ spec:
                       type: string
                     type: array
                   repository:
+                    minLength: 1
                     type: string
                   tag:
                     default: ''
@@ -235,6 +293,9 @@ spec:
                 required:
                 - repository
                 type: object
+                x-kubernetes-validations:
+                - message: spec.image must specify at least one of tag or digest
+                  rule: size(self.tag) > 0 || (has(self.digest) && size(self.digest) > 0)
               ingress:
                 description: Optional Kubernetes Ingress routing exclusively to HTTP port `8000`.
                 nullable: true
@@ -253,6 +314,10 @@ spec:
                     items:
                       type: string
                     type: array
+                  maxBodySize:
+                    description: Optional NGINX `proxy-body-size` override (defaults to `"64m"` when ingress class is NGINX).
+                    nullable: true
+                    type: string
                   tls:
                     items:
                       description: IngressTLS describes the transport layer security associated with an ingress.
@@ -376,6 +441,8 @@ spec:
                   metricsPort:
                     default: 9090
                     format: int32
+                    maximum: 65535.0
+                    minimum: 1.0
                     type: integer
                   serviceMonitor:
                     default:
@@ -394,15 +461,80 @@ spec:
                         type: string
                     type: object
                 type: object
+                x-kubernetes-validations:
+                - message: spec.monitoring.metricsPort cannot collide with main HTTP port 8000
+                  rule: self.metricsPort != 8000
               networkPolicy:
                 default:
                   egressMode: RestrictedPublicHttps
                   enabled: false
                 description: NetworkPolicy settings (disabled by default; defaults to `RestrictedPublicHttps` blocking IMDS).
                 properties:
+                  dnsNamespaceSelector:
+                    description: Optional namespace selector for cluster DNS pods (defaults to `kubernetes.io/metadata.name=kube-system`).
+                    nullable: true
+                    properties:
+                      matchExpressions:
+                        description: matchExpressions is a list of label selector requirements. The requirements are ANDed.
+                        items:
+                          description: A label selector requirement is a selector that contains values, a key, and an operator that relates the key and values.
+                          properties:
+                            key:
+                              description: key is the label key that the selector applies to.
+                              type: string
+                            operator:
+                              description: operator represents a key's relationship to a set of values. Valid operators are In, NotIn, Exists and DoesNotExist.
+                              type: string
+                            values:
+                              description: values is an array of string values. If the operator is In or NotIn, the values array must be non-empty. If the operator is Exists or DoesNotExist, the values array must be empty. This array is replaced during a strategic merge patch.
+                              items:
+                                type: string
+                              type: array
+                          required:
+                          - key
+                          - operator
+                          type: object
+                        type: array
+                      matchLabels:
+                        additionalProperties:
+                          type: string
+                        description: matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels map is equivalent to an element of matchExpressions, whose key field is "key", the operator is "In", and the values array contains only "value". The requirements are ANDed.
+                        type: object
+                    type: object
+                  dnsPodSelector:
+                    description: Optional pod selector for cluster DNS pods (defaults to `k8s-app=kube-dns`).
+                    nullable: true
+                    properties:
+                      matchExpressions:
+                        description: matchExpressions is a list of label selector requirements. The requirements are ANDed.
+                        items:
+                          description: A label selector requirement is a selector that contains values, a key, and an operator that relates the key and values.
+                          properties:
+                            key:
+                              description: key is the label key that the selector applies to.
+                              type: string
+                            operator:
+                              description: operator represents a key's relationship to a set of values. Valid operators are In, NotIn, Exists and DoesNotExist.
+                              type: string
+                            values:
+                              description: values is an array of string values. If the operator is In or NotIn, the values array must be non-empty. If the operator is Exists or DoesNotExist, the values array must be empty. This array is replaced during a strategic merge patch.
+                              items:
+                                type: string
+                              type: array
+                          required:
+                          - key
+                          - operator
+                          type: object
+                        type: array
+                      matchLabels:
+                        additionalProperties:
+                          type: string
+                        description: matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels map is equivalent to an element of matchExpressions, whose key field is "key", the operator is "In", and the values array contains only "value". The requirements are ANDed.
+                        type: object
+                    type: object
                   egressMode:
                     default: RestrictedPublicHttps
-                    description: NetworkPolicy egress posture for `agistack-host` pods.
+                    description: NetworkPolicy egress posture for `agistack-host` and Job pods.
                     enum:
                     - RestrictedPublicHttps
                     - DenyAllExceptExtra
@@ -631,15 +763,26 @@ spec:
                     nullable: true
                     x-kubernetes-int-or-string: true
                 type: object
+                x-kubernetes-validations:
+                - message: spec.pdb cannot specify both minAvailable and maxUnavailable
+                  rule: '!(has(self.minAvailable) && has(self.maxUnavailable))'
               plugins:
                 default:
                   disableExternalPlugins: false
+                  managementMode: Dynamic
                   skipDefaultPlugins: false
                 description: Plugin distribution and bootstrap controls.
                 properties:
                   disableExternalPlugins:
                     default: false
                     type: boolean
+                  managementMode:
+                    default: Dynamic
+                    description: Runtime plugin management governance policy for Cloud clusters (RFC 0001).
+                    enum:
+                    - Dynamic
+                    - DeclarativeOnly
+                    type: string
                   seedImage:
                     nullable: true
                     type: string
@@ -650,6 +793,9 @@ spec:
                     default: false
                     type: boolean
                 type: object
+                x-kubernetes-validations:
+                - message: spec.plugins.seedImage and spec.plugins.seedVolumeClaimName are mutually exclusive
+                  rule: '!(has(self.seedImage) && has(self.seedVolumeClaimName))'
               pod:
                 default:
                   preDrainSeconds: 5
@@ -1169,6 +1315,7 @@ spec:
                   preDrainSeconds:
                     default: 5
                     format: int64
+                    minimum: 0.0
                     type: integer
                   resources:
                     description: ResourceRequirements describes the compute resource requirements.
@@ -1213,6 +1360,7 @@ spec:
                   terminationGracePeriodSeconds:
                     default: 45
                     format: int64
+                    minimum: 1.0
                     type: integer
                   tolerations:
                     items:
@@ -1318,10 +1466,14 @@ spec:
                       type: object
                     type: array
                 type: object
+                x-kubernetes-validations:
+                - message: spec.pod.preDrainSeconds * 2 must be strictly less than terminationGracePeriodSeconds
+                  rule: self.preDrainSeconds * 2 < self.terminationGracePeriodSeconds
               replicas:
                 default: 2
                 description: Desired replica count (default `2`; omitted from Deployment SSA patch when HPA is active and not quiesced).
                 format: int32
+                minimum: 0.0
                 type: integer
               sandbox:
                 default:
@@ -1337,8 +1489,10 @@ spec:
                         nullable: true
                         properties:
                           key:
+                            minLength: 1
                             type: string
                           name:
+                            minLength: 1
                             type: string
                         required:
                         - key
@@ -1346,7 +1500,22 @@ spec:
                         type: object
                       apiUrl:
                         type: string
+                      defaultVolumeDriver:
+                        description: Optional default external volume driver (Host defaults to `juicefs` when omitted).
+                        maxLength: 64
+                        minLength: 1
+                        nullable: true
+                        pattern: ^[a-z0-9_-]{1,64}$
+                        type: string
                       domain:
+                        nullable: true
+                        type: string
+                      persistenceMode:
+                        description: Optional workspace persistence policy seeded as `AGISTACK_SANDBOX_PERSISTENCE_MODE`.
+                        enum:
+                        - DurableVolume
+                        - EphemeralLocalDev
+                        - null
                         nullable: true
                         type: string
                       proxyNodeIp:
@@ -1358,6 +1527,10 @@ spec:
                         minimum: 0.0
                         nullable: true
                         type: integer
+                      requireDurableWorkspace:
+                        default: false
+                        description: When true, fails closed on startup and runtime config changes unless durable CubeSandbox workspaces are active.
+                        type: boolean
                       syncSecretsOnBoot:
                         default: false
                         type: boolean
@@ -1367,6 +1540,9 @@ spec:
                     required:
                     - apiUrl
                     type: object
+                    x-kubernetes-validations:
+                    - message: spec.sandbox.cubeSandbox.requireDurableWorkspace cannot be true when persistenceMode is EphemeralLocalDev
+                      rule: '!(self.requireDurableWorkspace && has(self.persistenceMode) && self.persistenceMode == ''EphemeralLocalDev'')'
                   dind:
                     description: Opt-in Docker-in-Docker sidecar settings when `sandbox.mode == DinD`.
                     nullable: true
@@ -1420,6 +1596,9 @@ spec:
                     - DinD
                     type: string
                 type: object
+                x-kubernetes-validations:
+                - message: spec.sandbox.cubeSandbox.requireDurableWorkspace cannot be true when spec.sandbox.mode is DinD
+                  rule: '!(self.mode == ''DinD'' && has(self.cubeSandbox) && self.cubeSandbox.requireDurableWorkspace)'
               storage:
                 description: External PostgreSQL, S3-compatible object storage, and optional Neo4j bindings.
                 properties:
@@ -1431,8 +1610,10 @@ spec:
                         description: Reference to a single key inside a Kubernetes Secret in the same namespace.
                         properties:
                           key:
+                            minLength: 1
                             type: string
                           name:
+                            minLength: 1
                             type: string
                         required:
                         - key
@@ -1452,12 +1633,12 @@ spec:
                     properties:
                       leasePoolConnections:
                         format: uint32
-                        minimum: 0.0
+                        minimum: 1.0
                         nullable: true
                         type: integer
                       maxConnections:
                         format: uint32
-                        minimum: 0.0
+                        minimum: 1.0
                         nullable: true
                         type: integer
                       projectId:
@@ -1465,15 +1646,17 @@ spec:
                         type: string
                       statementTimeoutMs:
                         format: uint64
-                        minimum: 0.0
+                        minimum: 100.0
                         nullable: true
                         type: integer
                       urlSecretRef:
                         description: Reference to a single key inside a Kubernetes Secret in the same namespace.
                         properties:
                           key:
+                            minLength: 1
                             type: string
                           name:
+                            minLength: 1
                             type: string
                         required:
                         - key
@@ -1486,20 +1669,40 @@ spec:
                     description: S3-compatible object storage settings for artifacts and spill data.
                     properties:
                       bucket:
+                        maxLength: 63
+                        minLength: 3
                         type: string
+                      caBundleConfigMapRef:
+                        description: Optional ConfigMap key containing a custom PEM CA bundle for self-signed S3/MinIO TLS.
+                        nullable: true
+                        properties:
+                          key:
+                            default: ca.crt
+                            description: ConfigMap data key containing PEM-encoded CA certificates (default `ca.crt`).
+                            minLength: 1
+                            type: string
+                          name:
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        type: object
                       credentialsSecretRef:
                         description: Reference to a Kubernetes Secret storing S3 access credentials.
                         properties:
                           accessKeyIdKey:
                             default: accessKeyId
                             description: Key containing the S3 access key ID (default `accessKeyId`).
+                            minLength: 1
                             type: string
                           name:
                             description: Name of the Secret in the same namespace.
+                            minLength: 1
                             type: string
                           secretAccessKeyKey:
                             default: secretAccessKey
                             description: Key containing the S3 secret access key (default `secretAccessKey`).
+                            minLength: 1
                             type: string
                           sessionTokenKey:
                             description: Optional key containing a temporary S3 session token.
@@ -1549,10 +1752,12 @@ spec:
                   migrationBackoffLimit:
                     default: 2
                     format: int32
+                    minimum: 0.0
                     type: integer
                   progressDeadlineSeconds:
                     default: 600
                     format: int32
+                    minimum: 30.0
                     type: integer
                   runMigrationJob:
                     default: true
@@ -1574,6 +1779,9 @@ spec:
                 nullable: true
                 type: string
               activePreUpgradeBackup:
+                nullable: true
+                type: string
+              activeRestoreOwner:
                 nullable: true
                 type: string
               conditions:
@@ -1615,6 +1823,9 @@ spec:
                 default: 0
                 format: int32
                 type: integer
+              lastRestoreRollout:
+                nullable: true
+                type: string
               lastScheduledBackupTime:
                 nullable: true
                 type: string

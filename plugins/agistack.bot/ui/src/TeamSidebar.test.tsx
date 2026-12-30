@@ -561,7 +561,7 @@ describe('HeaderIsland connection, approval, member work, and memory notice pods
     // MemberWorkPod lists active work and exposes Stop control
     fireEvent.click(screen.getByRole('button', { name: /1 member working/i }));
     expect(screen.getByText('Indexing workspace')).toBeVisible();
-    fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Stop task' }));
     expect(control).toHaveBeenCalledWith({
       action: 'cancel',
       task_id: 'work-1',

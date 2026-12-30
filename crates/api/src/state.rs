@@ -25,9 +25,59 @@ pub trait ReadinessCheck: Send + Sync {
     async fn check(&self) -> Result<(), String>;
 }
 
+/// Authenticated JWT session identifier carried as an Axum request extension alongside
+/// [`PrincipalContext`] without altering `PrincipalContext`'s cross-plugin struct layout.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuthSessionId(pub Option<String>);
+
+/// Original membership/credential role captured before D-3 platform-superadmin overrides
+/// so subsequent membership liveness checks compare against the credential's membership role.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialRole(pub String);
+
+/// Resolved principal together with its optional JWT `session_id` and original credential role.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResolvedPrincipal {
+    #[serde(flatten)]
+    pub principal: PrincipalContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_role: Option<String>,
+}
+
+impl ResolvedPrincipal {
+    pub fn without_session(principal: PrincipalContext) -> Self {
+        Self {
+            principal,
+            session_id: None,
+            credential_role: None,
+        }
+    }
+
+    pub fn with_session(
+        principal: PrincipalContext,
+        session_id: Option<String>,
+        credential_role: Option<String>,
+    ) -> Self {
+        Self {
+            principal,
+            session_id,
+            credential_role,
+        }
+    }
+}
+
 /// Result of authenticating a WebSocket upgrade request via one-time `?ticket=` or headers.
 pub enum WsAuthOutcome {
     Authenticated(PrincipalContext),
+    InvalidTicket,
+    Unauthenticated,
+}
+
+/// Session-aware result of authenticating a WebSocket/SSE upgrade request.
+pub(crate) enum WsAuthSessionOutcome {
+    Authenticated(ResolvedPrincipal),
     InvalidTicket,
     Unauthenticated,
 }
@@ -194,8 +244,12 @@ pub struct ApiState {
     /// When true in cloud mode, enforces signed HMAC session tokens or `as_sk_` API keys.
     pub require_auth: bool,
     pub jwt_secret: Vec<u8>,
-    /// Allowed CORS origins (from profile config). Empty restricts to local loopback origins.
+    /// Allowed CORS origins (from profile config). Empty restricts to local loopback origins
+    /// unless `secure_transport` is enabled in non-loopback Cloud mode (which fails closed).
     pub cors_origins: Vec<String>,
+    /// True in non-loopback Cloud deployments behind TLS termination; controls HSTS,
+    /// fail-closed CORS (no localhost fallback / no wildcard), and unconditional Cookie `Secure`.
+    pub secure_transport: bool,
     /// Guards one-time registration of the Host `cloud_edge.device.changed` revocation subscriber.
     pub(crate) device_revoke_hook_attached: Arc<AtomicBool>,
     /// Process-wide graceful shutdown signal closed on SIGTERM/SIGINT so WS and SSE streams drain cleanly.
@@ -213,6 +267,12 @@ pub struct ApiState {
     pub deterministic_plugin_generations: bool,
     /// Optional authoritative SaaS tenant suspension and concurrency quota guard.
     pub governance_guard: Option<Arc<dyn crate::governance::TenantGovernanceGuard>>,
+    /// Optional durable platform audit sink wired in Cloud PostgreSQL mode (`PgPlatformAuditStore`).
+    pub platform_audit: Option<Arc<dyn crate::platform_audit::HostPlatformAuditSink>>,
+    /// Periodic live authorization recheck interval for SSE streams and plugin WebSockets.
+    pub(crate) stream_recheck_interval: std::time::Duration,
+    /// In-memory sliding-window brute-force rate limiter and per-IP concurrency guard for `/auth/login`.
+    pub login_limiter: Arc<crate::login_rate_limit::LoginRateLimiter>,
 }
 
 fn ephemeral_csprng_secret() -> Vec<u8> {
@@ -259,6 +319,7 @@ impl ApiState {
             require_auth: false,
             jwt_secret: ephemeral_csprng_secret(),
             cors_origins: Vec::new(),
+            secure_transport: false,
             device_revoke_hook_attached: Arc::new(AtomicBool::new(false)),
             shutdown: ShutdownSignal::new(),
             draining: Arc::new(AtomicBool::new(false)),
@@ -267,7 +328,23 @@ impl ApiState {
             metrics: Arc::new(HostMetrics::new()),
             deterministic_plugin_generations: false,
             governance_guard: None,
+            platform_audit: None,
+            stream_recheck_interval: std::time::Duration::from_secs(15),
+            login_limiter: Arc::new(crate::login_rate_limit::LoginRateLimiter::default()),
         }
+    }
+
+    pub fn with_metrics(mut self, metrics: Arc<HostMetrics>) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    pub fn with_login_rate_limiter(
+        mut self,
+        limiter: Arc<crate::login_rate_limit::LoginRateLimiter>,
+    ) -> Self {
+        self.login_limiter = limiter;
+        self
     }
 
     pub fn with_governance_guard(
@@ -278,13 +355,36 @@ impl ApiState {
         self
     }
 
+    pub fn with_platform_audit(
+        mut self,
+        sink: Arc<dyn crate::platform_audit::HostPlatformAuditSink>,
+    ) -> Self {
+        self.platform_audit = Some(sink);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_stream_recheck_interval(mut self, interval: std::time::Duration) -> Self {
+        self.stream_recheck_interval = interval;
+        self
+    }
+
     pub fn with_shutdown_token(mut self, shutdown: ShutdownSignal) -> Self {
         self.shutdown = shutdown;
         self
     }
 
     pub fn with_readiness_check(mut self, check: Arc<dyn ReadinessCheck>) -> Self {
+        self.metrics.update_cached_ready(false);
         self.readiness_check = Some(check);
+        self
+    }
+
+    pub fn with_pg_pool_stats_provider(
+        self,
+        provider: crate::metrics::PgPoolStatsProvider,
+    ) -> Self {
+        self.metrics.set_pg_pool_stats_provider(provider);
         self
     }
 
@@ -295,10 +395,76 @@ impl ApiState {
 
     pub fn mark_draining(&self) {
         self.draining.store(true, Ordering::Release);
+        self.metrics.update_cached_ready(false);
     }
 
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::Acquire)
+    }
+
+    /// Classify an authentication rejection into low-cardinality `(method, reason)` labels
+    /// strictly on 401 failure paths (never called for anonymous Public/Optional routes).
+    pub(crate) fn classify_auth_failure(
+        &self,
+        auth_header: Option<&str>,
+        ipc_header: Option<&str>,
+        api_key_header: Option<&str>,
+        query_ticket: Option<&str>,
+    ) -> (
+        crate::metrics::AuthMethodLabel,
+        crate::metrics::AuthFailureReason,
+    ) {
+        use crate::metrics::{AuthFailureReason, AuthMethodLabel};
+
+        if let Some(raw_ticket) = query_ticket {
+            let reason = if raw_ticket.trim().is_empty() {
+                AuthFailureReason::Missing
+            } else {
+                AuthFailureReason::InvalidCredentials
+            };
+            return (AuthMethodLabel::Unknown, reason);
+        }
+
+        let bearer = auth_header
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ipc = ipc_header.map(str::trim).filter(|s| !s.is_empty());
+        let api_key = api_key_header.map(str::trim).filter(|s| !s.is_empty());
+
+        if self.ipc_secret.is_some() {
+            let reason = if bearer.is_none() && ipc.is_none() {
+                AuthFailureReason::Missing
+            } else {
+                AuthFailureReason::InvalidCredentials
+            };
+            return (AuthMethodLabel::Ipc, reason);
+        }
+
+        let Some(token) = bearer.or(api_key) else {
+            return (AuthMethodLabel::Unknown, AuthFailureReason::Missing);
+        };
+        if token.starts_with("as_sk_") {
+            (
+                AuthMethodLabel::ApiKey,
+                AuthFailureReason::InvalidCredentials,
+            )
+        } else if token.starts_with("as_dev_") {
+            (
+                AuthMethodLabel::DeviceToken,
+                AuthFailureReason::InvalidCredentials,
+            )
+        } else {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let reason = match verify_session_token(token, &self.jwt_secret, now_secs) {
+                Err(agistack_vault_auth::AuthError::Expired) => AuthFailureReason::Expired,
+                _ => AuthFailureReason::InvalidCredentials,
+            };
+            (AuthMethodLabel::Jwt, reason)
+        }
     }
 
     pub fn with_ws_registry(mut self, ws_registry: HostWsRegistry) -> Self {
@@ -344,10 +510,26 @@ impl ApiState {
         self
     }
 
+    pub fn with_secure_transport(mut self, enabled: bool) -> Self {
+        self.secure_transport = enabled;
+        self
+    }
+
     /// Recheck membership when accepting a credential or consuming a ticket.
     /// API keys and device tokens can delegate a role below the user's current role.
     /// Sessions require a fresh login after a role change in either direction.
     pub(crate) fn has_current_membership(&self, principal: &PrincipalContext) -> bool {
+        self.has_current_membership_for_role(principal, None)
+    }
+
+    /// Same as [`Self::has_current_membership`], comparing against `credential_role` when
+    /// provided so D-3 `platform_role_bindings` promotion/downgrade does not falsely fail
+    /// membership equality checks.
+    pub(crate) fn has_current_membership_for_role(
+        &self,
+        principal: &PrincipalContext,
+        credential_role: Option<&str>,
+    ) -> bool {
         if !matches!(
             principal.auth_method.as_str(),
             "jwt" | "api_key" | "device_token"
@@ -360,7 +542,8 @@ impl ApiState {
         else {
             return false;
         };
-        let Some(role) = TenantRole::parse(&principal.role) else {
+        let role_raw = credential_role.unwrap_or(principal.role.as_str());
+        let Some(role) = TenantRole::parse(role_raw) else {
             return false;
         };
         if matches!(principal.auth_method.as_str(), "api_key" | "device_token") {
@@ -370,15 +553,24 @@ impl ApiState {
         }
     }
 
-    fn authenticated_member(&self, mut principal: PrincipalContext) -> Option<PrincipalContext> {
+    fn authenticated_member(
+        &self,
+        mut principal: PrincipalContext,
+        session_id: Option<String>,
+    ) -> Option<ResolvedPrincipal> {
         if !self.has_current_membership(&principal) {
             return None;
         }
+        let credential_role = principal.role.clone();
         principal.permissions = self
             .kernel
             .permissions()
             .effective_permissions_for_role(&principal.role);
-        Some(principal)
+        Some(ResolvedPrincipal::with_session(
+            principal,
+            session_id,
+            Some(credential_role),
+        ))
     }
 
     /// Resolve authenticated [`PrincipalContext`] from Desktop IPC secret, Cloud JWT,
@@ -392,6 +584,19 @@ impl ApiState {
         api_key_header: Option<&str>,
         path: &str,
     ) -> Option<PrincipalContext> {
+        self.resolve_principal_with_session(auth_header, ipc_header, api_key_header, path)
+            .map(|r| r.principal)
+    }
+
+    /// Resolve authenticated [`ResolvedPrincipal`] (principal + optional JWT `session_id` +
+    /// original credential role).
+    pub fn resolve_principal_with_session(
+        &self,
+        auth_header: Option<&str>,
+        ipc_header: Option<&str>,
+        api_key_header: Option<&str>,
+        path: &str,
+    ) -> Option<ResolvedPrincipal> {
         let bearer = auth_header
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::trim);
@@ -403,7 +608,9 @@ impl ApiState {
                     .map(str::trim)
                     .is_some_and(|v| constant_time_str_eq(v, expected));
             return if valid {
-                Some(PrincipalContext::local_desktop())
+                Some(ResolvedPrincipal::without_session(
+                    PrincipalContext::local_desktop(),
+                ))
             } else {
                 None
             };
@@ -417,28 +624,34 @@ impl ApiState {
         if let Some(token) = candidate {
             if token.starts_with("as_sk_") {
                 if let Some(verified) = self.identity.verify_api_key(token) {
-                    return self.authenticated_member(PrincipalContext {
-                        tenant_id: verified.tenant_id,
-                        user_id: verified.user_id,
-                        email: String::new(),
-                        role: verified.role.as_str().into(),
-                        permissions: Default::default(),
-                        auth_method: "api_key".into(),
-                    });
+                    return self.authenticated_member(
+                        PrincipalContext {
+                            tenant_id: verified.tenant_id,
+                            user_id: verified.user_id,
+                            email: String::new(),
+                            role: verified.role.as_str().into(),
+                            permissions: Default::default(),
+                            auth_method: "api_key".into(),
+                        },
+                        None,
+                    );
                 }
                 if self.require_auth {
                     return None;
                 }
             } else if token.starts_with("as_dev_") {
                 if let Some(verified) = self.identity.verify_device_token(token) {
-                    return self.authenticated_member(PrincipalContext {
-                        tenant_id: verified.tenant_id,
-                        user_id: verified.user_id,
-                        email: String::new(),
-                        role: verified.role.as_str().into(),
-                        permissions: Default::default(),
-                        auth_method: "device_token".into(),
-                    });
+                    return self.authenticated_member(
+                        PrincipalContext {
+                            tenant_id: verified.tenant_id,
+                            user_id: verified.user_id,
+                            email: String::new(),
+                            role: verified.role.as_str().into(),
+                            permissions: Default::default(),
+                            auth_method: "device_token".into(),
+                        },
+                        None,
+                    );
                 }
                 if self.require_auth {
                     return None;
@@ -449,14 +662,17 @@ impl ApiState {
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
                 if let Ok(claims) = verify_session_token(token, &self.jwt_secret, now_secs) {
-                    return self.authenticated_member(PrincipalContext {
-                        tenant_id: claims.tenant_id,
-                        user_id: claims.user_id,
-                        email: claims.email,
-                        role: claims.role.as_str().into(),
-                        permissions: Default::default(),
-                        auth_method: "jwt".into(),
-                    });
+                    return self.authenticated_member(
+                        PrincipalContext {
+                            tenant_id: claims.tenant_id,
+                            user_id: claims.user_id,
+                            email: claims.email,
+                            role: claims.role.as_str().into(),
+                            permissions: Default::default(),
+                            auth_method: "jwt".into(),
+                        },
+                        Some(claims.session_id),
+                    );
                 }
                 if self.require_auth {
                     return None;
@@ -471,7 +687,9 @@ impl ApiState {
             || path == "/profile"
             || path == "/api/v1/profile"
         {
-            return Some(PrincipalContext::anonymous("default"));
+            return Some(ResolvedPrincipal::without_session(
+                PrincipalContext::anonymous("default"),
+            ));
         }
 
         if self.require_auth {
@@ -480,10 +698,10 @@ impl ApiState {
 
         // Preserve local development permissions without attesting that
         // this unauthenticated request passed Desktop's one-shot IPC check.
-        Some(PrincipalContext {
+        Some(ResolvedPrincipal::without_session(PrincipalContext {
             auth_method: "local_dev".into(),
             ..PrincipalContext::local_desktop()
-        })
+        }))
     }
 
     /// Resolve a WebSocket upgrade principal from a single-use `?ticket=` query parameter
@@ -500,19 +718,42 @@ impl ApiState {
         query_ticket: Option<&str>,
         path: &str,
     ) -> WsAuthOutcome {
+        match self.resolve_ws_principal_with_session(
+            auth_header,
+            ipc_header,
+            api_key_header,
+            query_ticket,
+            path,
+        ) {
+            WsAuthSessionOutcome::Authenticated(r) => WsAuthOutcome::Authenticated(r.principal),
+            WsAuthSessionOutcome::InvalidTicket => WsAuthOutcome::InvalidTicket,
+            WsAuthSessionOutcome::Unauthenticated => WsAuthOutcome::Unauthenticated,
+        }
+    }
+
+    /// Session-aware variant of [`Self::resolve_ws_principal`].
+    pub(crate) fn resolve_ws_principal_with_session(
+        &self,
+        auth_header: Option<&str>,
+        ipc_header: Option<&str>,
+        api_key_header: Option<&str>,
+        query_ticket: Option<&str>,
+        path: &str,
+    ) -> WsAuthSessionOutcome {
         if let Some(raw_ticket) = query_ticket {
             return match self
                 .ws_tickets
-                .consume(raw_ticket.trim())
-                .filter(|p| self.has_current_membership(p))
-            {
-                Some(principal) => WsAuthOutcome::Authenticated(principal),
-                None => WsAuthOutcome::InvalidTicket,
+                .consume_with_session(raw_ticket.trim())
+                .filter(|r| {
+                    self.has_current_membership_for_role(&r.principal, r.credential_role.as_deref())
+                }) {
+                Some(resolved) => WsAuthSessionOutcome::Authenticated(resolved),
+                None => WsAuthSessionOutcome::InvalidTicket,
             };
         }
-        match self.resolve_principal(auth_header, ipc_header, api_key_header, path) {
-            Some(principal) => WsAuthOutcome::Authenticated(principal),
-            None => WsAuthOutcome::Unauthenticated,
+        match self.resolve_principal_with_session(auth_header, ipc_header, api_key_header, path) {
+            Some(resolved) => WsAuthSessionOutcome::Authenticated(resolved),
+            None => WsAuthSessionOutcome::Unauthenticated,
         }
     }
 }

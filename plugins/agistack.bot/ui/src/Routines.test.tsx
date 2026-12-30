@@ -17,7 +17,7 @@ const routine: BotRoutine = {
   next_run_at: null, exhausted: false, last_error: '',
 };
 
-function setup(items: BotRoutine[] = [], runs: BotRun[] = []) {
+function setup(items: BotRoutine[] = [], runs: BotRun[] = [], conflict?: BotRoutine) {
   const { sdk } = createTestUiSdk('agistack.bot');
   const inspect = vi.fn();
   const refresh = vi.fn();
@@ -36,6 +36,10 @@ function setup(items: BotRoutine[] = [], runs: BotRun[] = []) {
       case '/routines/save': {
         const saved = JSON.parse(String(init?.body));
         writes.push(saved);
+        if (conflict && writes.length === 1) {
+          items = [conflict];
+          throw Object.assign(new Error('private remote error'), { status: 409 });
+        }
         items = [{ ...saved, id: 'new', version: 1 }];
         return items[0];
       }
@@ -72,6 +76,28 @@ describe('Personal Bot routines', () => {
     expect(writes).toMatchObject([{name:'Progress notes',report:true, enabled:false,conversation_id:'bot:host',
       schedule:{kind:'weekly', weekdays:[1,3],time_zone:'Asia/Shanghai'}}]);
     expect(refresh).toHaveBeenCalledOnce();
+  });
+
+  it('keeps local edits on version conflict and requires review before retrying against the latest routine', async () => {
+    const latest = { ...routine, version: 5, name: 'Team update', objective: 'Server focus', enabled: true };
+    const { writes } = setup([routine], [], latest);
+    fireEvent.click(await screen.findByRole('button', {name:/Routines/}));
+    const view = within(await screen.findByRole('dialog'));
+    fireEvent.click(await view.findByText('Edit'));
+    fireEvent.change(view.getByLabelText('Name'), { target: { value: 'Local draft' } });
+    fireEvent.click(view.getByText('Save'));
+    await view.findByText('Team update');
+    expect(view.getByLabelText('Name')).toHaveValue('Local draft');
+    expect(view.getByText('Save')).toBeDisabled();
+    expect(writes).toHaveLength(1);
+    fireEvent.click(view.getByText('Apply my edits to the latest version'));
+    expect(view.getByLabelText('Name')).toHaveValue('Local draft');
+    expect(view.getByLabelText('Report focus (optional)')).toHaveValue('Server focus');
+    expect(view.getByLabelText('Enable on save')).toBeChecked();
+    expect(writes).toHaveLength(1);
+    fireEvent.click(view.getByText('Save'));
+    await view.findByText('Local draft');
+    expect(writes[1]).toMatchObject({ name: 'Local draft', objective: 'Server focus', version: 5, enabled: true });
   });
 
   it('controls a versioned routine and opens its actual run, isolated by conversation', async () => {

@@ -595,6 +595,14 @@ async fn run_prompt_via_bus(
 
     turn_effects.dispose().await;
     let empty = text_stream.lock().await.take() == Some(false);
+    // An old provider can still list a previous approval when it stops
+    // for an unrelated reason. Never reissue that card or its partial text.
+    if let Some(reply) = result.as_ref().ok().filter(|v| !v["pause_code"].is_null()) {
+        if let Some(id) = id {
+            send_turn_result(&tx, id, Some(&sid), reply).await;
+        }
+        return;
+    }
     if let Some(text) = result
         .as_ref()
         .ok()
@@ -653,19 +661,23 @@ async fn send_turn_result(
     session: Option<&str>,
     reply: &Value,
 ) {
+    // Both prompts and resolution requests can receive a legacy stop.
+    if !reply["pause_code"].is_null() {
+        send_error(
+            tx,
+            id,
+            -32000,
+            "Agent turn ended without a valid approval request.",
+        )
+        .await;
+        return;
+    }
     let Some(reason) = reply["reason"].as_str().filter(|s| !s.trim().is_empty()) else {
         send_error(tx, id, -32000, UNCONFIRMED).await;
         return;
     };
-    let pending = matches!(
-        reason,
-        "awaiting_human" | "awaiting_user" | "loop_paused" | "supervisor_unavailable"
-    ) || matches!(
-        reply["pause_code"].as_str(),
-        Some("LOOP_PAUSED" | "SUPERVISOR_UNAVAILABLE")
-    );
+    let pending = matches!(reason, "awaiting_human" | "awaiting_user");
     let mut result = json!({
-        "pauseCode": reply.get("pause_code"),
         "stopReason": reason,
         "turn": reply["turn"].as_u64().unwrap_or(0),
         "text": if pending { None } else { reply.get("final_text") },

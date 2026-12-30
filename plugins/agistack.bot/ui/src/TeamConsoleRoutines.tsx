@@ -22,7 +22,7 @@ export function ConsoleRoutinesPanel({
   sdk, data, client, onOpenRoutines, onSelectConversation, onClose,
 }: RoutinesPanelProps): JSX.Element {
   const { bt } = useBotI18n();
-  const { targets, items, loading, edit, editing, busy, post, error, setError, reload } =
+  const { targets, items, loading, edit, editing, busy, post, error, setError, reload, conflict } =
     useRoutines({ sdk, data, client, refresh: client.refresh });
   const initial = targets.length === 1 ? targets[0].key : '';
   function openInChat(id: string) {
@@ -50,7 +50,7 @@ export function ConsoleRoutinesPanel({
     {error && <div className="bot-banner" role="alert">{error}
       {!editing && <button className="btn sm" onClick={reload}>{bt('bot.common.retry')}</button>}
     </div>}
-    {editing ? <RoutineEditor initial={editing} selectTarget targets={targets} busy={busy}
+    {editing ? <RoutineEditor initial={editing} conflict={conflict} selectTarget targets={targets} busy={busy}
       save={item => void post(item)} back={() => edit(null)} />
       : loading ? <p role="status" className="bot-empty">{bt('bot.console.routinesLoading')}</p>
       : !items.length ? <EmptyState icon={<CalendarClock size={24} />}

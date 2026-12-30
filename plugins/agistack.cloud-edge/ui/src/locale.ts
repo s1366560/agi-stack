@@ -1,4 +1,10 @@
 export const en = {
+  'cloudEdge.organization': 'Organization',
+  'cloudEdge.chooseOrganization': 'Choose an organization',
+  'cloudEdge.loginRejected': 'Check your email, password or organization and try again.',
+  'cloudEdge.loginNetwork': 'Could not reach the host. Check your connection and try again.',
+  'cloudEdge.loginService': 'Sign-in is currently unavailable. Try again later.',
+  'cloudEdge.dispatchTo': 'Dispatch to {name}',
   'cloudEdge.notLocal': 'Not local',
   'cloudEdge.remoteShort': 'Remote',
   'cloudEdge.noSync': 'No sync',
@@ -108,8 +114,6 @@ export const en = {
   'cloudEdge.taskIssue': 'Open this task on the target device for details. Use the task ID above to find its record.',
   'cloudEdge.checking': 'Outcome unconfirmed',
   'cloudEdge.unconfirmed': 'The device has not confirmed the outcome. We will check the original receipt. Do not send the task again.',
-  'cloudEdge.supervisor': 'Supervision is unavailable. When it recovers, open the session on the target device and request a new review.',
-  'cloudEdge.paused': 'Execution paused. Review progress on the target device and choose whether to continue.',
   'cloudEdge.human': 'Your input is needed. Reply in the session on the target device.',
   'cloudEdge.approval': 'Review the action and approve or deny it on the target device.',
   'cloudEdge.remoteSession': 'Remote session',
@@ -121,6 +125,12 @@ export const en = {
 export type CloudEdgeI18nKey = keyof typeof en;
 
 export const zhCN: Record<CloudEdgeI18nKey, string> = {
+  'cloudEdge.organization': '组织',
+  'cloudEdge.chooseOrganization': '选择要连接的组织',
+  'cloudEdge.loginRejected': '请检查邮箱、密码和组织后重试。',
+  'cloudEdge.loginNetwork': '无法连接云端，请检查网络后重试。',
+  'cloudEdge.loginService': '登录服务暂不可用，请稍后重试。',
+  'cloudEdge.dispatchTo': '派发到 {name}',
   'cloudEdge.notLocal': '非本地',
   'cloudEdge.remoteShort': '远程设备',
   'cloudEdge.noSync': '不同步',
@@ -228,8 +238,6 @@ export const zhCN: Record<CloudEdgeI18nKey, string> = {
   'cloudEdge.taskIssue': '请在目标设备查看详情，可用上方任务编号定位记录。',
   'cloudEdge.checking': '结果待核实',
   'cloudEdge.unconfirmed': '设备尚未确认结果。系统会自动核对原回执，请勿重复派发。',
-  'cloudEdge.supervisor': '监督服务暂时不可用。恢复后请在目标设备打开会话，重新评估。',
-  'cloudEdge.paused': '运行已暂停。请在目标设备查看进度，决定是否继续。',
   'cloudEdge.human': '需要你补充信息。请在目标设备的会话中回复。',
   'cloudEdge.approval': '请在目标设备核对这项操作，选择允许或拒绝。',
   'cloudEdge.remoteSession': '远程会话',

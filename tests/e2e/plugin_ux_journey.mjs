@@ -7,6 +7,7 @@ import test from 'node:test';
 import { randomSecret, REPO_ROOT } from './lib/env.mjs';
 import { botSurfaces, chat, clickGuestControl, guest } from './lib/plugin_frames.mjs';
 import { startCloudWithSuperadmin } from './lib/scenario_helpers.mjs';
+import { seedPendingView } from './lib/pending_frame.mjs';
 import { signedPackages } from './lib/signed_packages.mjs';
 
 const { chromium } = createRequire(join(REPO_ROOT, 'apps/web/package.json'))('playwright-core');
@@ -98,7 +99,11 @@ async function previewAcrossLayouts(page) {
   const preview = chat(page).getByTestId('echo-preview');
   for (const width of [1440, 1280, 1100, 390]) {
     await page.setViewportSize({ width, height: 860 });
-    await clickGuestControl(chat(page).getByRole('button', { name: '试用回显' }));
+    const diagnostics = chat(page).locator('.model-notice details');
+    if (await diagnostics.getAttribute('open') === null) {
+      await clickGuestControl(diagnostics.getByText('连接测试', {exact:true}));
+    }
+    await clickGuestControl(diagnostics.getByRole('button', { name: '试用回显' }));
     await preview.waitFor();
     assert.equal(await preview.innerText(), draft);
     const box = await preview.boundingBox();
@@ -121,20 +126,22 @@ async function reviewRecords(page) {
   await schedules.getByText('暂无已注册的定时计划。').waitFor();
   assert.equal(await schedules.locator('.schedule-editor').count(), 0);
   await capture(page, '06-schedules');
-  const tab = name => schedules.getByRole('tab', { name, exact: true });
+  const tabs = page.getByRole('tablist', { name: '定时任务与工作流' });
+  const tab = name => tabs.getByRole('tab', { name, exact: true });
   await tab('后台任务').click();
   await page.waitForURL(url => url.hash === '#/automations/schedules/jobs');
   await tab('会话目标').click();
   await page.waitForURL(url => url.hash === '#/automations/schedules/goals');
   await page.goBack();
-  await schedules.getByRole('tab', { name: '后台任务', selected: true }).waitFor();
+  await tabs.getByRole('tab', { name: '后台任务', selected: true }).waitFor();
   await page.goForward();
-  await schedules.getByRole('tab', { name: '会话目标', selected: true }).waitFor();
+  await tabs.getByRole('tab', { name: '会话目标', selected: true }).waitFor();
   await schedules.getByText('当前会话尚未设置目标。').waitFor();
   assert.equal(await page.locator('iframe[data-slot="orchestration.workflows"]:visible').count(), 0);
   await capture(page, '07-goal');
 
-  await page.getByTestId('nav-view-host:workflows').click();
+  await tab('工作流').click();
+  await page.waitForURL(url => url.hash === '#/automations/workflows');
   await guest(page, 'agistack.workflows', 'orchestration.workflows').getByText('当前工作区暂无可用的工作流。').waitFor();
   await nav(page, 'mcp:mcp');
   const mcp = guest(page, 'agistack.mcp');
@@ -218,7 +225,8 @@ test('Cloud preview, full sidebar searches and read-only reviews preserve the dr
   await reader.finish();
 
   // Keep the outage active through background reconnects until a real click retries it.
-  const pending = url => url.pathname === '/api/v1/p/agistack.agent-runtime/operations/pending-notices';
+  const source = await seedPendingView(kit, host, adminAuth, {empty:true});
+  const pending = url => url.pathname === source;
   const owner = await open(browser, host.url, adminEmail, adminPassword, async page => {
     await page.route(pending, async route => {
       if (await page.evaluate(() => window.retryClicked === true)) return route.continue();

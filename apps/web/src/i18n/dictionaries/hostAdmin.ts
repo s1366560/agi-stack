@@ -33,6 +33,11 @@ export const hostAdminEn = {
   'inspector.confirmPublish': 'Confirm publication',
   'inspector.confirmTopic': 'Publish to {topic}? Subscribers may act immediately.',
 
+  'shell.destinationUnavailable': 'This view is unavailable. Check the plugin and its permissions.',
+  'shell.automationsCenter': 'Schedules & workflows',
+  'shell.jobs': 'Background Jobs',
+  'shell.sessionUnavailable': 'This conversation could not be opened. Check your access or connection.',
+  'shell.goals': 'Session Goal',
   // Semantic landmarks & sidebar
   'shell.primarySidebar': 'Primary navigation',
   'shell.pluginViewsNav': 'Assembled plugin views',
@@ -207,6 +212,11 @@ export const hostAdminZh = {
   'inspector.confirmPublish': '确认发布',
   'inspector.confirmTopic': '发布至 {topic}？订阅方可能立即执行操作。',
 
+  'shell.destinationUnavailable': '此页面暂不可用，请检查插件状态和权限。',
+  'shell.automationsCenter': '定时任务与工作流',
+  'shell.jobs': '后台任务',
+  'shell.sessionUnavailable': '无法打开此对话，请检查访问权限和连接。',
+  'shell.goals': '会话目标',
   // Semantic landmarks & sidebar
   'shell.primarySidebar': '主导航栏',
   'shell.pluginViewsNav': '已装配插件视图',
@@ -224,7 +234,7 @@ export const hostAdminZh = {
   'shell.view.agistack.mcp:mcp': 'MCP 服务',
   'shell.view.agistack.memory-graph:memory': '记忆与图谱',
   'shell.view.agistack.observability:observability': '可观测性',
-  'shell.view.agistack.orchestration:schedules': '定时与任务',
+  'shell.view.agistack.orchestration:schedules': '定时计划',
   'shell.view.agistack.skills-rules:skills': '技能与规则',
   'shell.view.agistack.subagent-team:team': '团队协作',
 

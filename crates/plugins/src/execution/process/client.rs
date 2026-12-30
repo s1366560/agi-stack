@@ -457,6 +457,13 @@ async fn callback(
             "eval_pinned_policy",
             "pinned policy evaluation requires in-process wasm_module",
         )),
+        HostCall::SandboxUsesRemoteFs { session_id } => Ok(Value::Bool(
+            host.sandbox_uses_remote_fs(session_id.as_deref()),
+        )),
+        HostCall::SandboxFsReadFile { session_id, path } => {
+            host.guest_sandbox_fs_read_file(principal, session_id.as_deref(), &path)
+                .await
+        }
     }
 }
 

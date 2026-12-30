@@ -17,7 +17,7 @@
 ## 切换时序
 
 1. [候选准备](../../crates/runtime/src/scoped_api/service.rs)检查受信任服务契约、权限、依赖和接口。[Wasm 加载器](../../crates/ptc-wasm/src/wasm_module.rs)验证签名包中的清单和导出。准备期间只在私有注册表中登记处理器和候选模型。工作区订阅缺少必需授权会立即失败。共享状态更新和后台任务等待[发布完成](../../crates/runtime/src/host_api/lifecycle.rs)。
-2. HTTP、[WebSocket 写命令](../../crates/api/src/ws/commands.rs)和会话执行在[同一个准入点](../../crates/runtime/src/event_bus/execution.rs)选择处理器和模型。一个长期连接可以提交多个回合。配置变更或下一次发布不会替换已接收回合的[模型、监督器、上下文上限和压缩策略](../../crates/harness/src/runtime/model.rs)。旧代仍须同时通过原授权和实时授权。
+2. HTTP、[WebSocket 写命令](../../crates/api/src/ws/commands.rs)和会话执行在[同一个准入点](../../crates/runtime/src/event_bus/execution.rs)选择处理器和模型。一个长期连接可以提交多个回合。配置变更或下一次发布不会替换已接收回合的[模型、上下文上限和压缩策略](../../crates/harness/src/runtime/model.rs)。旧代仍须同时通过原授权和实时授权。
 3. 一次模型调用分成一条请求及逐个处理的流事件。网络等待期间不占用 Wasm 执行槽。策略没有宿主调用权限，跨执行不复用含对话的线性内存。默认每次 Wasm 调用的内存上限为 16 MiB，燃料上限为一亿，墙钟上限为 5 秒，单帧上限为 4 MiB。这些限制独立于模型网络超时。
 4. [单一事件分发器](../../plugins/agistack.agent-runtime/backend/src/plugin/wire.rs)为同一 Harness 维护一个订阅。旧执行和新执行通过同一出口送达各自的会话订阅者。分发超时或落后时按当前归属重建投影，连接重建后用 `after_seq` 回放持久事件。已丢失的临时文本增量不能从会话日志逐帧还原。
 5. 每个文档分别持有模型和 Agent 页面租约。同页切换会话保留控件，刷新或另开页面取得当前版本。上传、导出和预览继续按当前主体校验。凭据不放进 URL。撤权或无法续约到期后卸载旧 Provider。页面租约只保持 UI 资源和接口可用，不能指定业务版本或越过会话授权。

@@ -34,8 +34,14 @@ const grantChanges = new Map([
     removed: [],
   }],
   ['agistack.browser', {
-    from:'0.3.0', to:'0.3.9', added:['ui:client_module', 'ui:slot:rightbar.tab.body'], removed:[],
+    from:'0.3.0', to:'0.4.2', removed:[],
+    added:['ui:client_module', 'ui:slot:rightbar.tab.body', 'event:request:mcp.server.automation', 'route:register:/automation'],
   }],
+  ['agistack.mcp', {from:'0.3.5', to:'0.4.2', added:['event:handle:mcp.server.automation'], removed:[]}],
+  ['agistack.opensky', {
+    from:'0.1.0', to:'0.2.0', added:['event:handle:opensky.sharing.check', 'route:register:/sharing'], removed:[],
+  }],
+  ['agistack.subagent-team', {from:'0.3.0', to:'0.5.1', added:['route:register:/control'], removed:[]}],
   ['agistack.orchestration', {from:'0.3.0', added:['storage:journal:self'], removed:[]}],
   ['agistack.workflows', {from:'0.3.0', added:['storage:journal:self'], removed:[]}],
   ['agistack.rightbar', {from:'0.2.3', added:['route:register:/layout'], removed:[]}],
@@ -67,13 +73,16 @@ const grantChanges = new Map([
 
 function grantsFor(id, from, to) {
   const change = grantChanges.get(id);
+  if (id === 'agistack.browser' && from === '0.3.0' && to === '0.3.9') {
+    return {added:['ui:client_module', 'ui:slot:rightbar.tab.body'], removed:[]};
+  }
   if (id !== 'agistack.skills-rules') {
     return change?.from === from && (!change.to || change.to === to) ? change : undefined;
   }
 
   // Published 0.3.0–0.3.3 use the two-tool contract. 0.3.4 unifies the
   // tools, and 0.3.5 adds the settings view without changing tools again.
-  const settings = ['0.3.5', '0.3.6'].includes(to);
+  const settings = ['0.3.5', '0.3.6'].includes(to) || (from === '0.3.0' && to === '0.5.0');
   if (from === '0.3.4' && settings) return { added: ['ui:view'], removed: [] };
   if (!['0.3.0', '0.3.1', '0.3.2', '0.3.3'].includes(from)) return undefined;
   if (to === '0.3.4') return change;
@@ -94,7 +103,8 @@ function checkReview(review, from, target, digest, permissions) {
 
 function approvedGrantChange(pkg, report) {
   const packagedCua = pkg.id === 'agistack.cua' && pkg.desktopHelper === 'agistack-cua-helper';
-  const expected = packagedCua && report.installed_version === '0.3.7'
+  const expected = packagedCua && (report.installed_version === '0.3.7'
+    || (report.installed_version === '0.3.9' && pkg.version === '0.5.0'))
     ? {added: ['route:register:/automation', 'route:register:/access/catalog', 'event:handle:cua.permission.check'], removed: []}
     : grantsFor(pkg.id, report.installed_version, pkg.version);
   if (!expected) return {};
@@ -187,16 +197,20 @@ export function publicHost({ t, host, auth, profile, dataDir }) {
     }
   }
 
-  async function install(pkg) {
+  async function install(pkg, { allowNotifications = false } = {}) {
     const checked = await inspect(pkg);
-    await change(plugins + '/install', { spec: pkg.spec, ...checked });
+    await change(plugins + '/install', {
+      spec: pkg.spec, ...checked, ...(allowNotifications ? { allow_notifications: true } : {}),
+    });
     installedDigests.set(pkg.spec, checked.expected_sha256);
   }
   const update = async (pkg, rejection) => change(plugins + '/' + pkg.id + '/update',
     { target_version: pkg.version, ...await inspect(pkg, true) }, rejection);
-  async function rollback(id, revision, pair) {
+  const assertBusy = (id, revision) => change(plugins + '/' + id + '/rollback/' + revision,
+    undefined, /^plugin_manager\/parallel_slots_busy:/);
+  async function rollback(id, revision, pair, rejection) {
     const path = plugins + '/' + id + '/rollback/' + revision;
-    if (!pair) return change(path);
+    if (!pair) return change(path, undefined, rejection);
     const { original, updated, next } = pair;
     const removed = grantsFor(id, original.version, updated.version)?.removed;
     if (!removed?.length) return change(path);
@@ -295,7 +309,7 @@ export function publicHost({ t, host, auth, profile, dataDir }) {
     assert.equal(sha256(Buffer.from(await response.arrayBuffer())), digest);
   }
 
-  return { get, post, inspect, install, update, rollback, installed, siblings, acquire, running };
+  return { get, post, inspect, install, update, rollback, assertBusy, installed, siblings, acquire, running };
 }
 
 export async function exerciseRelease(t, ctx, { original, updated }, probe, segmented = false) {
@@ -315,7 +329,7 @@ export async function exerciseRelease(t, ctx, { original, updated }, probe, segm
   assert.notEqual(next.artifact, before.artifact);
   assert.deepEqual(await siblings(id), stable);
   const newer = await pause('during-' + name, segmented);
-  const b = await acquire(updated, await probe?.('updated'));
+  let b = await acquire(updated, await probe?.('updated'));
   if (a) {
     assert.notEqual(a.generation, b.generation);
     await a.renew();
@@ -323,6 +337,22 @@ export async function exerciseRelease(t, ctx, { original, updated }, probe, segm
   await old.pending();
   await newer.pending();
 
+  // Removing routes or events requires a quiescent previous generation.
+  // A busy rollback must leave the live version, leases and streams intact.
+  const shrinking = ['agistack.browser', 'agistack.cua', 'agistack.mcp', 'agistack.memory-graph',
+    'agistack.opensky', 'agistack.subagent-team'].includes(id);
+  if (shrinking) {
+    await api.assertBusy(id, next.revision);
+    assert.deepEqual(await installed(updated), next);
+    assert.deepEqual(await siblings(id), stable);
+    await a?.renew();
+    await b?.renew();
+    await old.pending();
+    await newer.pending();
+    await b?.close();
+    b = undefined;
+    await old.finish();
+  }
   await rollback(id, next.revision, { original, updated, next });
   const back = await installed(original);
   assert.ok(BigInt(back.revision) > BigInt(next.revision));
@@ -333,12 +363,12 @@ export async function exerciseRelease(t, ctx, { original, updated }, probe, segm
   await b?.renew();
   const restored = await acquire(original, await probe?.('rollback'));
   await (await pause('after-' + name)).finish();
-  await old.pending();
+  if (!shrinking) await old.pending();
   await newer.pending();
   await newer.finish();
-  await old.finish();
+  if (!shrinking) await old.finish();
   for (const page of [a, b, restored]) await page?.close();
   api.running();
   t.diagnostic(id + ' ' + original.version + ' -> ' + updated.version + ' -> ' + original.version +
-    ', three complete streams, unchanged siblings' + (a ? ', both signed UI leases retained' : ''));
+    ', three complete streams, unchanged siblings' + (shrinking ? ', busy rollback preserved state until drain' : a ? ', both signed UI leases retained' : ''));
 }

@@ -15,6 +15,10 @@ async fn catalog(
     env: &EventEnvelope,
     bot: bool,
 ) -> RuntimeResult<Vec<Value>> {
+    let allow_stdio = !host.runtime_profile().eq_ignore_ascii_case("cloud");
+    if let Err(err) = instance.managed.sync_from_config_store(allow_stdio).await {
+        tracing::warn!(error = %err, "failed to sync shared MCP servers before tool discovery");
+    }
     let mut sources = vec![instance.managed.clone()];
     sources.extend(
         instance
@@ -235,7 +239,7 @@ async fn invoke(
         Err(agistack_core::ports::CoreError::ToolObservation(reason)) => {
             return Err(bot_ports::error(&reason))
         }
-        Err(_) if bot => return Ok(json!({"outcome_unknown":true})),
+        Err(_) if bot => return Err(bot_ports::error("MCP tool call failed")),
         Err(e) => return Err(RuntimeError::Other(e.to_string())),
     };
     if bot {

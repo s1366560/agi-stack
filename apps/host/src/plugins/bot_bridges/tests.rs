@@ -458,7 +458,7 @@ for line in sys.stdin:
     for (phase, expected) in [
         ("new", "failed"),
         ("prompt", "unknown"),
-        ("paused", "waiting_intervention"),
+        ("paused", "failed"),
         ("closed", "unknown"),
         ("empty", "unknown"),
         ("plan", "failed"),
@@ -503,7 +503,8 @@ for line in sys.stdin:
         let result = poll(&k, ACP, target, expected).await;
         assert!(!result.to_string().contains("sensitive peer detail"));
         if phase == "paused" {
-            assert_eq!(result["code"], "SUPERVISOR_UNAVAILABLE");
+            assert_eq!(result["retryable"], false);
+            assert_eq!(result["side_effects_possible"], true);
             assert!(result["approval_id"].is_null());
         }
         if matches!(phase, "dns" | "timeout") {
@@ -792,5 +793,5 @@ async fn waiting_permission_obeys_endpoint_timeout_and_live_revocation() {
 #[path = "tests_parallel.rs"]
 mod parallel;
 
-#[path = "supervision_tests.rs"]
-mod supervision;
+#[path = "missing_approval_tests.rs"]
+mod missing_approval;

@@ -137,10 +137,10 @@ pub(super) async fn drive(
     let mut response = tokio::select! {
         biased;
         _ = stop.changed() => client.cancel().await,
-        _ = revoked(&host,&p) => update("unknown","ACP authorization revoked. Verify the outcome before retrying."),
+        _ = revoked(&host,&p) => update("unknown","ACP authorization revoked."),
         _ = tokio::time::sleep_until(until) => {
             let _ = client.cancel().await;
-            update("unknown","ACP timed out. Check the outcome before retrying.")
+            update("unknown","ACP timed out.")
         },
         result = client.run(&cwd,&req.message,&mut worker) => match result {
             Ok(v) => v,
@@ -327,10 +327,7 @@ impl Client {
         .await;
         match receipt {
             Ok(Ok(status)) => status,
-            _ => update(
-                "unknown",
-                "ACP cancellation was not confirmed. Verify the outcome before retrying.",
-            ),
+            _ => update("unknown", "ACP cancellation was not confirmed."),
         }
     }
 
@@ -381,10 +378,7 @@ impl Client {
         .await?;
         let result = self.response(id, worker).await?;
         match result["stopReason"].as_str() {
-            Some("awaiting_human" | "awaitinghuman") => Ok(agistack_bot_bridge::intervention(
-                result["pauseCode"].as_str(),
-                true,
-            )),
+            Some("awaiting_human" | "awaitinghuman") => Ok(agistack_bot_bridge::missing_approval()),
             Some("end_turn" | "completed") => self.prompt_receipt(&result).await,
             Some("cancelled" | "aborted") => Ok(update("cancelled", "Agent cancelled the turn")),
             Some("max_tokens" | "max_turn_requests" | "refusal" | "error" | "maxsteps") => Ok(
@@ -506,7 +500,6 @@ impl Client {
                     if self.agistack
                         && agi::paused(&frame, self.prompt_id)
                         && self.approvals.detached()
-                        && frame["result"]["pauseCode"].is_null()
                     {
                         id = self.resume_agi()?;
                     } else {
@@ -536,7 +529,9 @@ async fn decision(
     // stream, preserving the approval card until a choice or an actual EOF.
     let response = loop {
         tokio::select! {
-            command=worker.commands.recv()=>break command,
+            // A terminal frame may already be buffered alongside the
+            // approval note. It invalidates a concurrently arriving answer.
+            biased;
             frame=client.read()=>{
                 let frame=frame?;
                 if client.agistack && client.approvals.inline_ack(&frame) {
@@ -559,7 +554,8 @@ async fn decision(
                     if client.answer.len()+delta.len()>MAX_BYTES {return Err(invalid());}
                     client.answer.push_str(delta);
                 }
-            }
+            },
+            command=worker.commands.recv()=>break command,
         }
     };
     match response {

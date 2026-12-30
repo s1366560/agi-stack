@@ -362,7 +362,6 @@ impl Account {
                         acceptance: String::new(),
                         constraints: Vec::new(),
                         status: BotGoalStatus::Drafting,
-                        waiting_user: false,
                         current_stage: 0,
                         stages: Vec::new(),
                         summary: None,
@@ -396,7 +395,6 @@ impl Account {
                     goal.stages = validated;
                 }
                 goal.status = BotGoalStatus::Drafting;
-                goal.waiting_user = false;
                 goal.current_stage = 0;
                 goal.updated_at = ts;
                 updated_room.goal = Some(goal);
@@ -442,7 +440,6 @@ impl Account {
                     stage.rework_note = None;
                 }
                 goal.status = BotGoalStatus::Active;
-                goal.waiting_user = false;
                 goal.current_stage = 0;
                 goal.summary = None;
                 goal.evidence = None;
@@ -477,7 +474,6 @@ impl Account {
                     goal.current_stage = (idx + 1) as u32;
                     goal.stages[idx + 1].status = BotGoalStageStatus::Active;
                 }
-                goal.waiting_user = false;
                 goal.updated_at = ts;
                 updated_room.goal = Some(goal);
             }
@@ -515,7 +511,6 @@ impl Account {
                 }
                 goal.current_stage = last as u32;
                 goal.status = BotGoalStatus::Complete;
-                goal.waiting_user = false;
                 goal.summary = Some(summary);
                 goal.evidence = Some(evidence);
                 goal.updated_at = ts;
@@ -538,7 +533,6 @@ impl Account {
                 goal.stages[idx].status = BotGoalStageStatus::Active;
                 goal.stages[idx].rework_note = Some(note);
                 goal.stages[idx].evidence = None;
-                goal.waiting_user = false;
                 goal.updated_at = ts;
                 updated_room.goal = Some(goal);
             }
@@ -622,7 +616,6 @@ impl Account {
                 if !changed {
                     return Err("nothing to revise on group goal".into());
                 }
-                goal.waiting_user = false;
                 goal.updated_at = ts;
                 updated_room.goal = Some(goal);
             }
@@ -633,7 +626,6 @@ impl Account {
                     .filter(|g| g.status == BotGoalStatus::Active)
                     .ok_or("Only an active group goal can be paused.")?;
                 goal.status = BotGoalStatus::Paused;
-                goal.waiting_user = false;
                 goal.updated_at = ts;
                 updated_room.goal = Some(goal);
             }
@@ -644,7 +636,6 @@ impl Account {
                     .filter(|g| g.status == BotGoalStatus::Paused)
                     .ok_or("Only a paused group goal can be resumed.")?;
                 goal.status = BotGoalStatus::Active;
-                goal.waiting_user = false;
                 goal.updated_at = ts;
                 updated_room.goal = Some(goal);
             }
@@ -673,7 +664,6 @@ impl Account {
                     }
                 }
                 goal.status = BotGoalStatus::Stopped;
-                goal.waiting_user = false;
                 goal.updated_at = ts;
                 archive_past_goal(&mut updated_room, goal.clone());
                 notify_finished = Some(goal.clone());
@@ -696,8 +686,6 @@ impl Account {
         updated_room.version += 1;
         let result = updated_room.goal.clone();
         self.rooms.insert(room_id.clone(), updated_room);
-        self.room_goal_stagnant.remove(&room_id);
-        self.room_goal_review.remove(&room_id);
         self.tick();
 
         if matches!(

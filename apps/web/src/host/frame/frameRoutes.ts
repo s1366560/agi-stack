@@ -119,7 +119,7 @@ export function frameError(error:unknown, operationPath?:unknown) {
   const {status,failure} = (error ?? {}) as {status?:unknown;failure?:Partial<FailureInfo>};
   const code = failure?.code;
   const delay = failure?.retry_after_ms;
-  // Give a review its correlation id only when the caller already supplied it.
+  // Return the operation ID only when the caller already supplied it.
   const operation = typeof operationPath === 'string'
     ? /^\/operations\/([A-Za-z0-9_-]{1,128})(?:\/review)?(?:\?|$)/.exec(operationPath)?.[1] : undefined;
   return {error:true,status:typeof status === 'number' ? status : 0,

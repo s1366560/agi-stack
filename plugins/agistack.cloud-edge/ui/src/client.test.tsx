@@ -182,7 +182,7 @@ it('holds the typed prompt and retry identity until dispatch is confirmed', asyn
   render(<DevicesAndTasksView {...view} />);
   await screen.findByRole('option', { name: /Laptop/ });
   const field = screen.getByRole('textbox');
-  const button = screen.getByRole('button', { name: 'Dispatch Task' });
+  const button = screen.getByRole('button', { name: 'Dispatch to Laptop' });
   fireEvent.change(field, { target: { value: 'Test' } });
   fireEvent.click(button);
   await screen.findByRole('alert');
@@ -423,24 +423,24 @@ it('shows an inline alert when a selected remote device becomes unavailable', as
 });
 
 it('explains remote pauses in place and checks only the original unconfirmed receipt', async () => {
-  const rows = ['SUPERVISOR_UNAVAILABLE','LOOP_PAUSED','AWAITING_HUMAN','private data','AGENT_COMPLETION_UNCONFIRMED'].map((error, index) =>
-    ({ ...task, status: index === 4 ? 'running' : 'waiting_intervention', task_id:'r'+index,
+  const rows = ['AWAITING_HUMAN','private data','AGENT_COMPLETION_UNCONFIRMED'].map((error, index) =>
+    ({ ...task, status: index === 2 ? 'running' : 'waiting_intervention', task_id:'r'+index,
        remote_session_id:'chat'+index, idempotency_key:'key'+index, error }));
   const {view, fetch} = fixture(url => {
     if (url === '/cloud/status') return bound;
     if (url === '/devices') return { devices:[desktop] };
-    if (url === '/tasks/r4') return {...rows[4], status:'completed', error:null, final_text:'Done'};
+    if (url === '/tasks/r2') return {...rows[2], status:'completed', error:null, final_text:'Done'};
     return { tasks: rows };
   }, ['*'], 'zh-CN');
   render(<DevicesAndTasksView {...view} />);
   expect(await screen.findByText('Done')).toBeVisible();
-  for (const text of [/监督服务暂时不可用/, /运行已暂停/, /需要你补充信息/, /chat2/]) {
+  for (const text of [/需要你补充信息/, /chat0/]) {
     expect(screen.getByText(text)).toBeVisible();
   }
   expect(screen.queryByText(/private data/)).toBeNull();
   await act(async () => { fireEvent.click(screen.getByTestId('edge-refresh')); });
   expect(screen.getByText('Done')).toBeVisible();
-  expect(fetch.mock.calls.filter(([path]) => path.startsWith('/tasks/'))).toEqual([['/tasks/r4']]);
+  expect(fetch.mock.calls.filter(([path]) => path.startsWith('/tasks/'))).toEqual([['/tasks/r2']]);
   expect(fetch.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
 });
 
@@ -599,3 +599,70 @@ it('stops 5s idle polling on an unpaired disconnected desktop host', async () =>
   expect(fetch).toHaveBeenCalledTimes(initialCalls);
 });
 
+it('offers verified organizations only after sign-in and resubmits the selected identifier', async () => {
+  const choices = [{ id: 'one', name: 'Design' }, { id: 'two', name: 'Design' }];
+  const requests: unknown[] = [];
+  const endpoint = 'https://example.test';
+  const { settings } = fixture((url, init) => {
+    if (url === '/cloud/status') return { ...bound, connected: false };
+    const body = JSON.parse(String(init?.body));
+    expect(url).toBe('/cloud/connect?interactive=true');
+    requests.push([body.email, body.tenant_id, Boolean(body.password)]);
+    return !body.tenant_id ? { organizations: choices } : { login_issue: 'rejected' };
+  });
+  render(<CloudEdgeSettingsView {...settings} />);
+  fireEvent.change(await screen.findByLabelText('Cloud Host URL'), { target: {value:endpoint} });
+  fireEvent.click(screen.getByRole('tab', {name:'Email & Password'}));
+  fireEvent.change(screen.getByLabelText('Account Email'), {target:{value:'member@example.test'}});
+  fireEvent.change(screen.getByLabelText('Account Password'), {target:{value:'fixture'}});
+  expect(screen.queryByRole('combobox')).toBeNull();
+  const connect = screen.getByTestId('edge-connect');
+  fireEvent.click(connect);
+  const select = await screen.findByRole('combobox', {name:'Organization'});
+  expect(select).toHaveValue('');
+  expect(connect).toBeDisabled();
+  expect(screen.getByRole('option', {name:/Design.*two/})).toBeVisible();
+  fireEvent.change(select,{target:{value:'two'}});
+  fireEvent.click(connect);
+  expect(await screen.findByRole('alert')).toHaveTextContent(/email, password or organization/);
+  expect(screen.getByLabelText('Account Password')).toHaveValue('');
+  expect(screen.queryByRole('combobox')).toBeNull();
+  expect(requests).toEqual([['member@example.test',null,true],['member@example.test','two',true]]);
+});
+
+it('keeps credentials only for a retry at the same endpoint, clearing them on identity changes', async () => {
+  const { settings } = fixture(url => url === '/cloud/status' ? { ...bound, connected:false } : { login_issue:'network' });
+  render(<CloudEdgeSettingsView {...settings} />);
+  const url = await screen.findByLabelText('Cloud Host URL');
+  fireEvent.change(url, {target:{value:'https://example.test'}});
+  fireEvent.click(screen.getByRole('tab',{name:'Email & Password'}));
+  fireEvent.change(screen.getByLabelText('Account Email'), {target:{value:'member@example.test'}});
+  const password = screen.getByLabelText('Account Password');
+  fireEvent.change(password, {target:{value:'fixture'}});
+  fireEvent.click(screen.getByTestId('edge-connect'));
+  expect(await screen.findByRole('alert')).toHaveTextContent(/connection/i);
+  expect(password).toHaveValue('fixture');
+  expect(screen.getByTestId('edge-connect')).toBeEnabled();
+  fireEvent.change(url, {target:{value:'https://other.test'}});
+  expect(password).toHaveValue('');
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+it('never chooses between several remote destinations and does not retarget a lost explicit choice', async () => {
+  let devices = [desktop, {...desktop,device_id:'another',device_name:'Studio'}];
+  const { view } = fixture(url => url === '/cloud/status' ? bound :
+    url === '/devices' ? { devices } : { tasks: [] });
+  render(<DevicesAndTasksView {...view} />);
+  await screen.findByRole('option',{name:/Studio/});
+  const device = screen.getByTestId('edge-device');
+  fireEvent.change(screen.getByTestId('edge-prompt'),{target:{value:'Study'}});
+  expect(device).toHaveValue('');
+  expect(screen.getByTestId('edge-dispatch')).toBeDisabled();
+  fireEvent.change(device,{target:{value:'another'}});
+  expect(screen.getByTestId('edge-dispatch')).toHaveTextContent('Studio');
+  devices = [desktop];
+  fireEvent.click(screen.getByTestId('edge-refresh'));
+  await waitFor(()=> expect(device).toHaveValue(''));
+  expect(screen.getByTestId('edge-dispatch')).toBeDisabled();
+  expect(screen.getByTestId('edge-prompt')).toHaveValue('Study');
+});

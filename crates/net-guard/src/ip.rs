@@ -55,7 +55,11 @@ pub fn validate_hostname(domain: &str, policy: &NetGuardPolicy) -> Result<(), Ne
     if !policy.allow_special_ips
         && (normalized == "metadata.google.internal"
             || normalized == "metadata.goog"
+            || normalized.ends_with(".metadata.goog")
             || normalized == "instance-data"
+            || normalized.ends_with(".instance-data")
+            || normalized == "metadata.azure.com"
+            || normalized.ends_with(".metadata.azure.com")
             || normalized.ends_with(".internal"))
     {
         return Err(NetGuardError::BlockedHost {
@@ -539,6 +543,27 @@ mod tests {
             assert!(
                 err.to_string().starts_with("SSRF_DENIED: "),
                 "expected SSRF_DENIED for {bad_url}, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_host_suffixes_and_azure_metadata_are_blocked() {
+        let policy = NetGuardPolicy::strict().with_allow_loopback(true);
+        for blocked_host in [
+            "sub.metadata.goog",
+            "deep.sub.metadata.goog.",
+            "foo.instance-data",
+            "169.254.169.254.instance-data.",
+            "metadata.azure.com",
+            "metadata.azure.com.",
+            "sub.metadata.azure.com",
+            "sub.metadata.azure.com.",
+        ] {
+            let err = validate_hostname(blocked_host, &policy).unwrap_err();
+            assert!(
+                err.to_string().starts_with("SSRF_DENIED: "),
+                "expected SSRF_DENIED for metadata host '{blocked_host}', got {err}"
             );
         }
     }

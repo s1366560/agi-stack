@@ -73,6 +73,8 @@ def decide(context):
         return {"action": "tool", "tool": "write", "text": "Write the approved test file.",
                 "arguments": {"path": "approval.txt", "content": "checked"}}
     if context["review"]:
+        if request == "disconnect":
+            return {"action": "fail", "text": "Delegation failed"}
         if request == "review tables":
             assert "14% to 16%" in updates
             return answer("Verified 84/600 = 14%, 128/800 = 16%. Up 2 percentage points.")
@@ -248,6 +250,26 @@ def exercise_sync(c, peer, intro):
     assert any(r["task"]["task_id"] == intro["task_id"] for r in runs)
 
 
+def exercise_disconnect(c, model):
+    broken = c.send("disconnect")
+    lost = c.wait(broken, "acp:fixture", "failed")
+    # A worker push and the original dispatch poll can race to report the loss.
+    assert lost["failure"]["code"] in ("DELEGATION_FAILED", "DELEGATION_ORPHANED")
+    assert lost["side_effects_possible"] and "tracking_stopped" not in lost
+    for action in ("resolve", "stop_tracking"):
+        try:
+            c.api("control", {"action": action, "task_id": lost["task_id"],
+                              "expected_revision": lost["revision"]})
+            raise AssertionError("retired control was accepted")
+        except urllib.error.HTTPError as err:
+            assert err.code == 400
+    c.wait(broken, c.bot, "failed")
+    assert model.calls.count(("disconnect", False)) == 1
+    assert model.calls.count(("disconnect", True)) == 1
+    deliveries = c.api("deliveries?conversation_id=" + c.bot)
+    assert all(delivery["task_id"] != broken for delivery in deliveries)
+
+
 def exercise(c, model, workspace, hold):
     targets = c.api("capabilities")["targets"]
     assert {"agent:default", "acp:fixture", "acp:host"}.issubset(targets)
@@ -304,20 +326,10 @@ def exercise(c, model, workspace, hold):
     c.api("control", {"task_id": cancelled, "action": "cancel"})
     c.wait(cancelled, "acp:fixture", "cancelled")
     c.wait(cancelled, c.bot, "cancelled")
-    broken = c.send("disconnect")
-    lost = c.wait(broken, "acp:fixture", "unknown")
-    assert lost["failure"]["code"] == "OUTCOME_UNKNOWN"
-    legacy = {"action": "resolve", "task_id": lost["task_id"], "text": "未执行"}
-    c.api("control", legacy)
-    still_unknown = c.wait(broken, "acp:fixture", "unknown")
-    assert still_unknown["outcome"] == "uncertain"
-    c.api("control", {"action": "stop_tracking", "task_id": lost["task_id"],
-                      "expected_revision": still_unknown["revision"]})
-    assert c.wait(broken, "acp:fixture", "unknown")["tracking_stopped"]
+    exercise_disconnect(c, model)
     assert (workspace / "cancel-observed").exists(), "ACP cancellation did not reach the child"
     assert model.calls.count(("multi", False)) == model.calls.count(("multi", True)) == 1
     assert model.calls.count(("internal", False)) == 1
-    assert model.calls.count(("disconnect", False)) == 1
     print("Concurrent delivery, delegated approval, cancellation and disconnect passed", flush=True)
 
     c.api("plugins/agistack.agent-runtime/toggle", {"enabled": False, "cascade": True})

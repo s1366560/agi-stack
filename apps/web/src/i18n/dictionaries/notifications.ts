@@ -3,7 +3,6 @@ import { notificationPreferencesEn, notificationPreferencesZh } from './notifica
 export const noticeEn = {
   ...notificationPreferencesEn,
   'notice.pendingTitle': 'Check the original record',
-  'notice.reason.agistack.agent-runtime.tool_outcome_unknown': 'Tool outcome unconfirmed',
   'notice.pendingWaiting': 'Open the plugin to review this record.',
   'notice.openRecord': 'View record',
   'notice.pendingRecord': 'Record {number}',
@@ -43,6 +42,7 @@ export const noticeEn = {
   'notice.runFailed': 'An agent run failed.',
   'notice.pluginRestart': 'Restart the app to finish plugin changes.',
   'notice.pluginDone': 'Plugin task completed',
+  'notice.pluginClusterDegraded': 'Plugin change committed, but one or more cluster replicas are degraded.',
   'notice.pluginCancelled': 'Plugin task cancelled',
   'notice.pluginEnabled': 'Plugin enabled',
   'notice.pluginDisabled': 'Plugin disabled',
@@ -110,7 +110,6 @@ export const noticeEn = {
 export const noticeZh: typeof noticeEn = {
   ...notificationPreferencesZh,
   'notice.pendingTitle': '请核实原始记录',
-  'notice.reason.agistack.agent-runtime.tool_outcome_unknown': '工具执行结果待核实',
   'notice.pendingWaiting': '请打开插件后查看记录。',
   'notice.openRecord': '查看记录',
   'notice.pendingRecord': '记录 {number}',
@@ -150,6 +149,7 @@ export const noticeZh: typeof noticeEn = {
   'notice.runFailed': '智能体运行失败。',
   'notice.pluginRestart': '重启应用以完成插件更改。',
   'notice.pluginDone': '插件任务已完成',
+  'notice.pluginClusterDegraded': '插件变更已提交，但部分集群副本处于降级状态。',
   'notice.pluginCancelled': '插件任务已取消',
   'notice.pluginEnabled': '已启用插件',
   'notice.pluginDisabled': '已停用插件',

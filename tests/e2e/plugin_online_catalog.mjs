@@ -20,7 +20,7 @@ const opensky = 'agistack.opensky';
 const processIds = new Set(['browser', 'lsp', 'dev-workspace', 'mcp', 'cua', 'rightbar', 'tools-workspace']
   .map(name => 'agistack.' + name));
 
-async function exercise(t, ctx, { original, updated }) {
+async function exercise(t, ctx, { original, updated, blocked }) {
   const { host, auth, api: { get, post } } = ctx;
   const { id } = original;
   const name = id.slice('agistack.'.length);
@@ -29,6 +29,31 @@ async function exercise(t, ctx, { original, updated }) {
   const probe = await (processIds.has(id) ? processProbe : businessProbe)({
     ...ctx, get, post, id, sessionId, original, updated,
   });
+  if (blocked) {
+    const { api, auth, mock, gates, sockets } = ctx;
+    const stable = await api.siblings(id);
+    await probe('original');
+    const page = await api.acquire(original, sessionId);
+    const turn = await heldTurns({ host, auth, get, mock, gates, sockets })('preserved-' + name);
+    const incompatible = /cannot change session binding contract or stream interface during replacement/;
+    if (blocked === 'update') {
+      const before = await api.installed(original);
+      await api.update(updated, incompatible);
+      assert.deepEqual(await api.installed(original), before);
+    } else {
+      await api.update(updated);
+      const next = await api.installed(updated);
+      await api.rollback(id, next.revision, undefined, incompatible);
+      assert.deepEqual(await api.installed(updated), next);
+    }
+    assert.deepEqual(await api.siblings(id), stable);
+    await page.renew();
+    await turn.pending();
+    await turn.finish();
+    await page.close();
+    await probe('preserved');
+    return;
+  }
   if (!updated) {
     await probe('original');
     const page = await ctx.api.acquire(original, sessionId);
@@ -42,7 +67,7 @@ async function exercise(t, ctx, { original, updated }) {
   await exerciseRelease(t, ctx, { original, updated }, probe);
 }
 
-async function restricted(t, ctx, { original, updated }) {
+async function restricted(t, ctx, { original, updated, cloudUpdate }) {
   const { host, auth, mock, api, gates, sockets } = ctx;
   const { get, post, inspect, installed, update, rollback, siblings } = api;
   const { id } = original;
@@ -60,6 +85,10 @@ async function restricted(t, ctx, { original, updated }) {
     }
     assert.ok(!(await get('/api/v1/plugins')).plugins.some(p => p.id === id));
   } else {
+    if (cloudUpdate) {
+      await inspect(updated, false, 'incompatible');
+      updated = cloudUpdate;
+    }
     const reason = id === 'agistack.browser' ? 'permission_denied' : 'workspace_unavailable';
     const toggle = enabled => post('/api/v1/plugins/' + id + '/toggle', { enabled, cascade: false });
     const status = '/api/v1/p/' + id + '/status';
@@ -128,11 +157,11 @@ async function run(t, profile, catalog) {
     const order = new Set([...first, ...catalog.keys()]);
     for (const id of order) {
       if (profile === 'cloud' && (id === workspace || id === opensky)) continue;
-      const { original, rejected } = catalog.get(id);
-      if (rejected) {
+      const { original, rejected = [] } = catalog.get(id);
+      for (const obsolete of rejected) {
         const service = id.slice('agistack.'.length);
-        await assert.rejects(api.inspect(rejected), new RegExp('incompatible guest service contract: ' + service));
-        t.diagnostic('Rejected obsolete service contract for ' + rejected.spec);
+        await assert.rejects(api.inspect(obsolete), new RegExp('incompatible guest service contract: ' + service));
+        t.diagnostic('Rejected obsolete service contract for ' + obsolete.spec);
       }
       await api.install(original);
       await api.installed(original);
@@ -142,7 +171,8 @@ async function run(t, profile, catalog) {
     for (const [id, pair] of catalog) {
       if (id === router || id === agent) continue;
       const blocked = profile === 'cloud' && [workspace, opensky, 'agistack.browser', 'agistack.lsp'].includes(id);
-      const label = blocked ? 'Cloud restriction ' : pair.updated ? 'Upgrade and rollback ' : 'Single release ';
+      const label = pair.blocked ? 'Rejected ' + pair.blocked + ' ' :
+        blocked ? 'Cloud restriction ' : pair.updated ? 'Upgrade and rollback ' : 'Single release ';
       await t.test(label + id, async child => {
         const ctx = { host, auth, api, profile, mock, processes, workspaceDir, gates, sockets };
         try {
@@ -154,7 +184,7 @@ async function run(t, profile, catalog) {
         }
       });
       // Do not allow a failed switch to change the starting point for a later test.
-      if ((id !== workspace && id !== opensky) || !blocked) await api.installed(pair.original);
+      if ((id !== workspace && id !== opensky) || !blocked) await api.installed(pair.blocked === 'rollback' ? pair.updated : pair.original);
     }
   } finally {
     await host?.stop();
@@ -174,6 +204,13 @@ test('public Cloud Edge and Cloud Sandbox releases', { timeout: 300000 }, async 
 
 test('public catalog upgrades one signed plugin at a time', { timeout: 1800000 }, async t => {
   const catalog = await signedCatalog();
+  for (const profile of ['desktop', 'cloud']) {
+    await t.test(profile, child => run(child, profile, catalog));
+  }
+});
+
+test('public catalog rejects incompatible transitions without losing live state', { timeout: 300000 }, async t => {
+  const catalog = await signedCatalog({ incompatibleTransitions: true });
   for (const profile of ['desktop', 'cloud']) {
     await t.test(profile, child => run(child, profile, catalog));
   }

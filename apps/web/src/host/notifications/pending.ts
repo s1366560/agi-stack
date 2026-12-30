@@ -234,6 +234,10 @@ export function usePendingNotifications(assembly: UiAssemblyDto, principal: Prin
       if (!version || !assembly.active_plugins.includes(id) || !policy.pending_source ||
           !policy.types.includes('action_required') || !policy.actions.includes('open_record') ||
           !policy.reasons.length || !principalPermission(principal,id+':read')) continue;
+      // Older signed Agent manifests still advertise the retired tool outcome
+      // inbox. Its host route is gone, so retrying can never recover records.
+      if (id === 'agistack.agent-runtime' && policy.pending_source === '/operations/pending-notices' &&
+          policy.reasons.length === 1 && policy.reasons[0] === 'tool_outcome_unknown') continue;
       const views = assembly.sandbox_plugins?.includes(id)
         ? assembly.views.filter(view => view.plugin_id === id).map(view => view.full_view_id) : [];
       // Ordinary notification consent is independent of this read authority.

@@ -667,6 +667,7 @@ async fn connect_exchanges_explicit_jwt_rejects_viewer_403_and_falls_back_only_o
         .connect(
             &PrincipalContext::local_desktop(),
             ConnectCloudRequest {
+                tenant_id: None,
                 cloud_url: format!("http://{addr}"),
                 token: Some("eyJ1c2VyIjoiYSJ9.c2lnbmF0dXJl".into()),
                 email: None,
@@ -692,6 +693,7 @@ async fn connect_exchanges_explicit_jwt_rejects_viewer_403_and_falls_back_only_o
             .connect(
                 &PrincipalContext::local_desktop(),
                 ConnectCloudRequest {
+                    tenant_id: None,
                     cloud_url: format!("http://{addr}"),
                     token: Some(existing.into()),
                     email: None,
@@ -711,6 +713,7 @@ async fn connect_exchanges_explicit_jwt_rejects_viewer_403_and_falls_back_only_o
         .connect(
             &PrincipalContext::local_desktop(),
             ConnectCloudRequest {
+                tenant_id: None,
                 cloud_url: format!("http://{addr}"),
                 token: None,
                 email: Some("viewer@acme.io".into()),
@@ -727,6 +730,7 @@ async fn connect_exchanges_explicit_jwt_rejects_viewer_403_and_falls_back_only_o
         .connect(
             &PrincipalContext::local_desktop(),
             ConnectCloudRequest {
+                tenant_id: None,
                 cloud_url: format!("http://{addr}"),
                 token: Some("eyJ1c2VyIjoidmlld2VyIn0.c2lnbmF0dXJl".into()),
                 email: None,
@@ -745,6 +749,7 @@ async fn connect_exchanges_explicit_jwt_rejects_viewer_403_and_falls_back_only_o
         .connect(
             &PrincipalContext::local_desktop(),
             ConnectCloudRequest {
+                tenant_id: None,
                 cloud_url: format!("http://{addr}"),
                 token: Some("eyJ1c2VyIjoiYSJ9.c2lnbmF0dXJl".into()),
                 email: None,

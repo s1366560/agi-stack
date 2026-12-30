@@ -15,6 +15,11 @@ mod bot;
 #[cfg(feature = "in-host")]
 mod execd_transport;
 #[cfg(feature = "in-host")]
+pub use agistack_mcp::{
+    decode_config_store_value, encode_config_store_value, DiskMcpServerConfig, McpConfigStore,
+    McpError, PersistedMcpServerConfig,
+};
+#[cfg(feature = "in-host")]
 pub use execd_transport::{
     build_execd_mcp_config, resolve_local_execd_binary, ExecdMountSpec, ExecdTransportMode,
 };

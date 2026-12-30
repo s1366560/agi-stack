@@ -5,7 +5,6 @@ import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { ScheduleDto } from '@agistack/orchestration-contracts/generated/ScheduleDto';
 import { translateOrchestration } from './locale';
 import type { OrchestrationI18nKey } from './locale';
-import { OccurrenceReview } from './OccurrenceReview';
 import { ScheduleIssues } from './SchedulesProvider';
 
 import { SessionRecords } from './SessionRecords';
@@ -29,7 +28,7 @@ export function SchedulesPanel({
 }: {
   sdk: PluginUiSdk;
   children?: React.ReactNode;
-  params?: { scheduleTab?: OrchestrationTab };
+  params?: { scheduleTab?: OrchestrationTab; combinedTabs?: boolean };
 }) {
   const { routes } = sdk;
   const { t, locale: i18nLocale } = useI18n();
@@ -202,7 +201,7 @@ export function SchedulesPanel({
           )}
         </div>
       )}
-      <div className="segmented-control" role="tablist">
+      {!params?.combinedTabs && <div className="segmented-control" role="tablist">
         <button
           type="button"
           role="tab"
@@ -233,7 +232,7 @@ export function SchedulesPanel({
           <Target size={13} />
           {tr('orchestration.tab.goals')}
         </button>
-      </div>
+      </div>}
 
       {editable && <div className={tab === 'schedules' ? 'card' : undefined} hidden={tab !== 'schedules'}>
             {tab === 'schedules' && <div className="card-title">
@@ -254,7 +253,6 @@ export function SchedulesPanel({
       {tab === 'schedules' && (
         <>
           {!editable && <span className="pill">{tr('orchestration.readOnly')}</span>}
-          <OccurrenceReview key={access} sdk={sdk} editable={editable} locale={activeLocale} tr={tr} />
 
           {!hasList && feedback !== 'load' && <div role="status">{tr('orchestration.loading')}</div>}
           {hasList && (schedules.length === 0 ? (

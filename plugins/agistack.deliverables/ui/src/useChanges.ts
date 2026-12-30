@@ -40,12 +40,14 @@ export function useChanges(sdk: PluginUiSdk, revision?: number, tab?:RightbarTab
   const commit = (action:string, version?:string) =>
     sdk.commands.execute<boolean>('file.review',{epoch:shared?.epoch, action, version}).catch(() => false);
   const autoInspect = workspaceRevision !== undefined || folderCount > 0;
-  const { id, items, failed, report, refreshDeliverables, active: artifactsActive } = useDeliverables();
+  const { id, items, phase, report, refreshDeliverables, loadHistory, active: artifactsActive } = useDeliverables();
+  const failed = phase === 'failed' || phase === 'historyFailed';
   const [changes, setChanges] = useState<WorkspaceChangeDto[]>([]);
   const reviewed = useRef<WorkspaceChangeDto[]>([]);
-  const canRevert = (file: WorkspaceChangeDto) =>
+  const versioned = (file: WorkspaceChangeDto) =>
     Number.isSafeInteger(file.revision) && (workspaceRevision === undefined || file.revision === workspaceRevision) &&
     typeof file.file_version === 'string' && !!file.file_version.trim() && (folderCount <= 1 || !!file.folder_root);
+  const canRevert = (file:WorkspaceChangeDto) => file.can_revert === true && versioned(file);
   const [localKey, setLocalKey] = useState<string | null>(null);
   const [clipboard, setClipboard] = useState<'copy'|'copied'>();
   const selected = shared?.version && changes.find(c => c.file_version === shared.version);
@@ -105,7 +107,6 @@ export function useChanges(sdk: PluginUiSdk, revision?: number, tab?:RightbarTab
     const request = new AbortController();
     current.current = request;
     setInspection('loading');
-    if (!conflicted && sessionId) void refreshDeliverables(sessionId);
     if (!autoInspect) {
       setInspection('unavailable');
       return;
@@ -113,7 +114,9 @@ export function useChanges(sdk: PluginUiSdk, revision?: number, tab?:RightbarTab
     try {
       const next = await inspectChanges(sdk, request.signal, sessionId);
       if (request.signal.aborted) return;
-      if (!Array.isArray(next)) throw Error('Missing review');
+      if (!Array.isArray(next) || next.some(file => !file || typeof file.path !== 'string' || !file.path ||
+        (file.revision !== undefined && workspaceRevision !== undefined && file.revision !== workspaceRevision)) ||
+        new Set(next.map(changeKey)).size !== next.length) throw Error('Invalid workspace snapshot');
       reviewed.current = next;
       setIssue(conflicted ? {owner:sdk,scope,kind:'changed'} : undefined);
       setChanges(next);
@@ -127,13 +130,17 @@ export function useChanges(sdk: PluginUiSdk, revision?: number, tab?:RightbarTab
       setIssue(old => old?.scope === scope && old.kind === 'revert' ? old : {owner:sdk,scope,kind:'changes'});
       setInspection('failed');
     }
-  }, [sessionId, refreshDeliverables, sdk, scope, autoInspect]);
+  }, [sessionId, sdk, scope, autoInspect, workspaceRevision]);
+
+  useEffect(() => {
+    if (sessionId) void refreshDeliverables(sessionId);
+  }, [sessionId,refreshDeliverables]);
 
   useEffect(() => {
     setChanges([]);
     void load();
     return () => current.current?.abort();
-  }, [load, shared?.epoch, workspaceRevision, workspaceGeneration, revision, autoInspect, sessionId, refreshDeliverables]);
+  }, [load, shared?.epoch, workspaceGeneration, revision]);
 
   async function refresh() {
     if (await load() && sharedIssue) await commit('checked');
@@ -215,16 +222,11 @@ export function useChanges(sdk: PluginUiSdk, revision?: number, tab?:RightbarTab
     }
   }
 
-  // The interactive views render the failure set by revert. Keep the
-  // original rejecting promise available to SDK callers.
-  const requestRevert = (file:WorkspaceChangeDto) => revert(file).catch(() => undefined);
-
   return {
-    requestRevert, canRevert, failure, copy, changes, scope,
+    versioned, canRevert, failure, copy, changes, scope, sessionId, refreshDeliverables, loadHistory,
     writable: shared?.writable !== false, copyFile, clipboard, resultMsg,
-    loadingArtifacts: artifactsActive && !!sessionId && id !== sessionId,
-    failedArtifacts: id === sessionId && failed,
-    retryArtifacts: () => sessionId && refreshDeliverables(sessionId), selectedKey, setSelectedKey, busyKey, load:refresh, inspection, revert,
+    deliveryPhase: id === sessionId ? phase : artifactsActive && sessionId ? 'loading' : 'idle',
+    selectedKey, setSelectedKey, sharedVersion: shared?.version, busyKey, load:refresh, inspection, revert,
     deliverables: id === sessionId ? items : [], isMultiFolder: folderCount > 1,
   };
 }

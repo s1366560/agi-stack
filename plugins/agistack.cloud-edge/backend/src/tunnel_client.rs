@@ -348,7 +348,9 @@ impl CloudEdgeClient {
                     .saved_receipt(&device_receipts::key(scope, &task_id), &task_id)
                     .await
                 {
-                    let _ = out_tx.try_send(frame);
+                    if let Err(err) = out_tx.try_send(frame) {
+                        tracing::warn!(task_id = %task_id, error = %err, "dropped receipt query reply frame");
+                    }
                 }
             }
             DeviceTunnelFrame::TaskDispatch {
@@ -402,14 +404,17 @@ impl CloudEdgeClient {
                 arguments,
             } => {
                 if !self.allow_remote_dispatch() {
-                    let _ = out_tx.try_send(DeviceTunnelFrame::ToolInvokeResult {
+                    let req_id = request_id.clone();
+                    if let Err(err) = out_tx.try_send(DeviceTunnelFrame::ToolInvokeResult {
                         request_id,
                         ok: false,
                         output: String::new(),
                         error: Some(
                             "remote tool invocation is disabled by local device policy".into(),
                         ),
-                    });
+                    }) {
+                        tracing::warn!(request_id = %req_id, error = %err, "dropped disabled-policy tool invoke reply");
+                    }
                     return;
                 }
                 let trimmed = tool_name.trim();
@@ -418,12 +423,15 @@ impl CloudEdgeClient {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
                 {
-                    let _ = out_tx.try_send(DeviceTunnelFrame::ToolInvokeResult {
+                    let req_id = request_id.clone();
+                    if let Err(err) = out_tx.try_send(DeviceTunnelFrame::ToolInvokeResult {
                         request_id,
                         ok: false,
                         output: String::new(),
                         error: Some("invalid remote tool name".into()),
-                    });
+                    }) {
+                        tracing::warn!(request_id = %req_id, error = %err, "dropped invalid-tool-name reply");
+                    }
                     return;
                 }
                 let client = Arc::clone(self);

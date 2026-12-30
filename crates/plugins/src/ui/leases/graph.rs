@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::fiber_bridge::InstalledPackageState;
-use crate::ui::{UiAssemblySlot, UiAssemblyView};
+use crate::ui::{ClientModules, UiAssemblySlot, UiAssemblyView};
+use crate::UiAssemblySnapshot;
 
 pub(super) struct ResolvedGraph {
     pub(super) modules: Vec<(String, ClientModules)>,

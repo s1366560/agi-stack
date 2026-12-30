@@ -405,6 +405,14 @@ async fn default_agent_can_run_past_the_legacy_step_limits() {
         .unwrap(),
     ))
     .with_tool_provider(Arc::new(EchoToolHost));
+    for id in ["builtin:workspace-supervisor", "workspace-supervisor"] {
+        assert!(harness.presets().get(id).is_none());
+        assert!(harness
+            .send_message("steps", "count", Some(id))
+            .await
+            .is_err());
+    }
+    assert_eq!(model.0.load(Ordering::Relaxed), 0);
     let result = harness.send_message("steps", "count", None).await.unwrap();
     assert_eq!(result.reason, TurnEndReason::Completed);
     assert_eq!(model.0.load(Ordering::Relaxed), 34);

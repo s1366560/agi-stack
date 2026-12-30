@@ -3,6 +3,7 @@
 // manifests + Ed25519 signatures, SHA256SUMS.txt, and signed host-contracts.json).
 // Never treats PR CI green, draft releases, partial platform sets, or beta
 // releases (for stable plugins) as release readiness.
+import { AUTOMATIONS, COMPONENTS } from './automation-bundle.mjs';
 import {
   UNIFIED_MANIFEST_NAMES,
   parseManifestYaml,
@@ -590,7 +591,11 @@ export function evaluatePluginsClientReadiness({
       if (item.action !== 'publish') continue;
       const plugin = inventory.byId.get(item.plugin_id);
       if (!plugin) continue;
-      let deferredByDep = null;
+      // Release contents must follow the exact two selected components.
+      // An older reusable archive cannot satisfy the new envelope.
+      let deferredByDep = item.plugin_id === AUTOMATIONS
+        ? COMPONENTS.find((id) => deferredPluginIds.has(id))
+        : null;
       for (const dep of plugin.dependencies ?? []) {
         if (!deferredPluginIds.has(dep.target)) continue;
         const depItem = byId.get(dep.target);

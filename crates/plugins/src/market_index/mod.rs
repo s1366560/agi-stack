@@ -515,9 +515,12 @@ async fn generate_at(
         // - Existing plugins with a compatible baseline expose ONLY verified compatible
         //   versions (<= cap / explicit allowlist) in Legacy v1, while Contract-Aware v2
         //   retains the complete immutable version history.
-        let excluded_from_v1 = policy
-            .as_ref()
-            .is_some_and(|p| p.is_legacy_v1_excluded(&id));
+        // Unconfigured private indexes also cannot offer an envelope to
+        // clients without the mandatory component installer.
+        let excluded_from_v1 = id == crate::agipkg::automations::ID
+            || policy
+                .as_ref()
+                .is_some_and(|p| p.is_legacy_v1_excluded(&id));
         if !excluded_from_v1 {
             let (mut v1_value, v1_icon) = if let Some((compat_policy, cap_ver_str)) = policy
                 .as_ref()
@@ -569,7 +572,8 @@ async fn generate_at(
             v2_icons.push(icon);
         }
     }
-    if v1_entries.is_empty() {
+    let package_count = v2_entries.len();
+    if v1_entries.is_empty() && (options.v2_output.is_none() || v2_entries.is_empty()) {
         return Err("empty plugin market".into());
     }
     let generated_at = timestamp.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -598,5 +602,5 @@ async fn generate_at(
             output::sign_index(v2_path, key)?;
         }
     }
-    Ok(v1_entries.len())
+    Ok(package_count)
 }

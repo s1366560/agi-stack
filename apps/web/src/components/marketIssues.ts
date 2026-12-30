@@ -25,13 +25,21 @@ export function marketIssue(error: unknown): { key: I18nKey; detail?: string } |
   let raw = error;
   if (error instanceof HttpError) {
     try {
-      const parsed = JSON.parse(error.bodyText) as { error?: unknown; message?: unknown; failure?: { message?: unknown } };
-      raw = parsed?.error ?? parsed?.message ?? parsed?.failure?.message;
+      const parsed = JSON.parse(error.bodyText) as {
+        error?: unknown;
+        code?: unknown;
+        message?: unknown;
+        failure?: { message?: unknown };
+      };
+      raw = parsed?.code ?? parsed?.error ?? parsed?.message ?? parsed?.failure?.message;
     } catch {
       return;
     }
   }
   if (typeof raw !== 'string') return;
+  if (/\bPLUGIN_MANAGEMENT_DECLARATIVE_ONLY\b/i.test(raw)) {
+    return { key: 'plugin.error.declarativeOnly' };
+  }
   const match = /\b(MARKET_[A-Z_]+):\s*(\S*)/.exec(raw);
   const key = match && reasons.get(match[1]);
   if (match && key) {

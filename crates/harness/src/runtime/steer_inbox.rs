@@ -271,7 +271,7 @@ impl HarnessRuntime {
                             now_ms,
                         )?;
                     }
-                    super::SupervisionPause::discard_stopped_operations(&mut session, now_ms)?;
+                    super::stopped_turn::discard_steering(&mut session, now_ms)?;
                     self.flush_and_broadcast(
                         slot,
                         &session,
@@ -568,7 +568,7 @@ impl HarnessRuntime {
         let Ok(session) = self.load_session(session_id).await else {
             return;
         };
-        if super::SupervisionPause::blocks_idle_wakeup(&session) {
+        if super::stopped_turn::retired_pause(&session) {
             return;
         }
         let has_in_mem_next_step = live_slot
@@ -720,7 +720,7 @@ impl HarnessRuntime {
 
                 if session.events().len() > prev_len {
                     let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
-                    super::SupervisionPause::discard_stopped_operations(&mut session, now)?;
+                    super::stopped_turn::discard_steering(&mut session, now)?;
                     let expected_tenant = tenant_scoped_write.then_some(active_tenant.as_str());
                     let (lease_guard, fenced_p) = self
                         .acquire_turn_lease_and_persistence(&session_id, expected_tenant)

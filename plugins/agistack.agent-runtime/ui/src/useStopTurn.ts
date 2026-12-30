@@ -4,11 +4,11 @@ import type { HostRuntimeBridgeApi, LocalOperation } from '@agistack/plugin-ui-s
 import type { SessionEventDto } from '@agistack/plugin-contracts/generated/SessionEventDto';
 import type { AgentRuntimeClient } from './agentRuntimeClient';
 import { getSessionStoreResetEpoch,useSessionStore } from './sessionStore';
-import { reviewHistory } from './supervision';
+import { operationBindings } from './operationPath';
 
 const state=useSessionStore.getState;
 export function boundTurn(events:readonly SessionEventDto[],id:string) {
-  const {bindings}=reviewHistory(events);
+  const bindings=operationBindings(events);
   const turn=[...bindings].find(([,op])=>op===id)?.[0];
   if (!turn) return undefined;
   if ([...bindings.keys()].some(n=>n>turn) || events.some(({payload:p})=>

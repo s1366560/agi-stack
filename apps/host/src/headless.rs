@@ -13,20 +13,9 @@ fn write_reply(reply: &Value, single: bool, mut output: impl Write) -> std::io::
     let reason = reply["reason"].as_str().unwrap_or_default();
     let session = reply["session_id"].as_str().unwrap_or("unknown");
     let turn = reply["turn"].as_u64().unwrap_or_default();
-    let pause = reply["pause_code"].as_str().unwrap_or_default();
-    if matches!(
-        reason,
-        "awaiting_human" | "awaiting_user" | "loop_paused" | "supervisor_unavailable"
-    ) || matches!(pause, "SUPERVISOR_UNAVAILABLE" | "LOOP_PAUSED")
-    {
+    if matches!(reason, "awaiting_human" | "awaiting_user") {
         // A pending response can contain unreviewed tool arguments or user input.
-        let next = match (reason, pause) {
-            ("supervisor_unavailable", _) | (_, "SUPERVISOR_UNAVAILABLE") =>
-                "Check supervisor availability before continuing this session.",
-            ("loop_paused", _) | (_, "LOOP_PAUSED") =>
-                "Review the paused loop and its latest activity before continuing this session.",
-            _ => "Review the pending request in this session. In ACP use session/load, then session/resolve_approval with the matching callId and your decision.",
-        };
+        let next = "Review the pending request in this session. In ACP use session/load, then session/resolve_approval with the matching callId and your decision.";
         return Err(std::io::Error::other(format!(
             "Session {session:?}, turn {turn} is paused. {next} Do not resubmit the prompt."
         )));
@@ -153,12 +142,7 @@ mod tests {
 
     #[test]
     fn pending_turn_yields_an_actionable_error_without_echoing_tool_inputs() {
-        for reason in [
-            "awaiting_human",
-            "awaiting_user",
-            "loop_paused",
-            "supervisor_unavailable",
-        ] {
+        for reason in ["awaiting_human", "awaiting_user"] {
             let reply = json!({"reason": reason, "session_id": "job-a", "turn": 19,
                 "raw_arguments": "sensitive example", "final_text": "sensitive summary"});
             for single in [true, false] {
@@ -167,6 +151,7 @@ mod tests {
                     .unwrap_err()
                     .to_string();
                 assert!(message.contains("job-a") && message.contains("turn 19"));
+                assert!(message.contains("session/resolve_approval"));
                 assert!(!message.contains("sensitive"));
                 assert!(output.is_empty());
             }
@@ -206,25 +191,6 @@ mod tests {
             }
             result.unwrap();
             assert_eq!(output, b"ok\n");
-        }
-    }
-
-    #[test]
-    fn supervisor_and_approval_pauses_offer_different_recovery_steps() {
-        for (code, hint) in [
-            ("SUPERVISOR_UNAVAILABLE", "supervisor"),
-            ("LOOP_PAUSED", "paused loop"),
-            ("", "session/resolve_approval"),
-        ] {
-            let mut output = Vec::new();
-            let reply = json!({"reason":"awaiting_human","session_id":"job-a","turn":3,"pause_code":code,"final_text":"private-fixture"});
-            let msg = write_reply(&reply, true, &mut output)
-                .unwrap_err()
-                .to_string();
-            assert!(
-                msg.contains(hint) && msg.contains("job-a") && !msg.contains("private-fixture")
-            );
-            assert!(output.is_empty());
         }
     }
 }

@@ -9,10 +9,12 @@ The AGI Stack Kubernetes Operator (`agistack-operator`) provides declarative Day
   - No sticky sessions are required behind Kubernetes Services, Ingress, ALB, or Gateway API.
   - `GET /health` serves zero-I/O liveness checks; `GET /ready` gates on graceful drain state, default plugin bootstrap completion, and PostgreSQL connectivity; internal Prometheus metrics run on an isolated port (`--metrics-bind 0.0.0.0:9090`) that is never exposed by Ingress.
 - **Rust `kube-rs` Operator (`apps/operator`)**:
-  - Manages three namespaced CRDs under `agistack.io/v1alpha1`:
+  - Manages five namespaced CRDs under `agistack.io/v1alpha1`:
     - `AgiStackCluster` (`agic`): Reconciles Deployment, ClusterIP Service (`8000` + `9090`), Ingress (`8000` only), HorizontalPodAutoscaler, PodDisruptionBudget, NetworkPolicy, ServiceMonitor, serialized migration Jobs, and scheduled backup retention.
     - `AgiStackBackup` (`agib`): Runs `agistack-operator backup-exec` inside a `batch/v1 Job` (`pg_dump --format=custom --no-owner --no-privileges`, S3 artifact copy, SHA-256 checksums, one-way `vaultKeyFingerprint`, and `manifest.json`), with finalizer-managed S3 cleanup for retention-pruned backups.
     - `AgiStackRestore` (`agir`): Validates manifest checksums and `vaultKeyFingerprint`, acquires a mutual-exclusion maintenance lock on the target `AgiStackCluster`, quiesces HPA and scales replicas to `0`, restores PostgreSQL (filtering `EXTENSION` TOC lines for managed non-superuser databases) and S3 artifacts, runs post-restore migrations, and resumes serving only after readiness checks pass.
+    - `AgiStackAdminPortal` (`agiap`): Reconciles the independent SaaS Admin Portal (`agistack-admin-api` + bundled or split `admin-web` UI) as a non-privileged Deployment, ClusterIP Service (`8080` + internal metrics `:9091`), optional Ingress (`8080` only), PDB, default-enabled NetworkPolicy, and opt-in ServiceMonitor.
+    - `AgiStackCubeSandbox` (`agics`): Registers externally operated CubeSandbox deployments (`mode: External`) or reconciles ONLY stateless control-plane Deployments and ClusterIP Services (`api`, `master`, `proxy`) in `mode: OperatorManaged` with `computeEnabled: false` (Decision D-1).
   - Supports active-passive HA via `coordination.k8s.io/v1 Lease` leader election and exposes `:8081/healthz` (process liveness), `:8081/readyz` (200 for healthy leader and standby replicas so HA rollouts, PDBs, and Prometheus scraping work cleanly; 503 during shutdown or lease loss), `:8081/leaderz` (200 strictly on the active leader replica; 503 on standby or during shutdown), and `:8081/metrics`.
 
 ## Installing the Operator via Helm
@@ -111,6 +113,7 @@ kubectl -n agistack get agib -w
 ```
 
 - **Streaming Transfer Limits**: `backup-exec` and `restore-exec` stream PostgreSQL dumps to/from S3 via bounded multipart transfers (`AGISTACK_BACKUP_MAX_DUMP_BYTES`, default `8 GiB`) and enforce symmetric per-object caps (`AGISTACK_BACKUP_MAX_OBJECT_BYTES`, default `512 MiB`) before publishing `manifest.json`, preventing unrestorable backups from succeeding or triggering retention cleanup of older restorable backups.
+- **Plugin Artifact Backup Barrier & Completeness Gate**: When `plugin_artifact_pins` (migration `0016+`) is installed, `backup-exec` acquires a project-scoped `backup_snapshot` barrier pin under the per-project FNV-1a advisory lock (`AGISTACK_PG_PROJECT_ID`, inherited from `spec.storage.postgres.projectId`, defaulting to `default`) and waits up to 30 seconds for in-flight `plugin_s3_gc_queue` S3 deletions to drain before running `pg_dump`. Before writing `manifest.json`, `backup-exec` verifies that every plugin artifact referenced by `plugin_desired_packages.{current,previous}_archive_sha256` or active `plugin_artifact_pins.archive_sha256` was copied into the backup with a matching SHA-256 digest, failing closed if any artifact is missing or mismatched. The `backup_snapshot` pin is always released on completion, failure, or cancellation.
 
 Note: Optional external Neo4j graph databases are not backed up by `AgiStackBackup`; back up Neo4j out of band with native Neo4j/AuraDB tooling.
 
@@ -128,6 +131,7 @@ The restore state machine enforces safety invariants:
 - **Mutual Exclusion**: Waits in `Pending` if an upgrade is active, and blocks new upgrades while `status.maintenanceOwner` is set.
 - **Pre-Mutation Validation**: Runs `agistack-operator restore-exec --validate-only` before scaling pods down to verify every SHA-256 checksum and confirm `vaultKeyFingerprint` matches the target cluster's `AGISTACK_VAULT_MASTER_KEY` (override only intentionally with `ignoreVaultKeyMismatch: true`).
 - **Quiesce Before Mutate**: When `suspendClusterDuringRestore: true` (default), pauses HPA and scales the Deployment to `0` until `readyReplicas == 0` before running `pg_restore` and S3 artifact restore. When a PostgreSQL 17+ backup runner client restores a compatible backup into a PostgreSQL 16 (or older) server, `restore-exec` detects the client and target `server_version_num` and streams TOC-filtered SQL through `psql -v ON_ERROR_STOP=1`, stripping only the single generated `SET transaction_timeout = 0;` statement in the `pg_restore` session preamble and passing all post-preamble DDL, multiline metadata, function bodies, `COPY` rows, and `\restrict`/`\unrestrict` guards through untouched. This is not general major-version SQL downgrading: any server-incompatible DDL or runtime error still fails closed and keeps the cluster in `Maintenance`.
+- **Post-Restore Plugin Registry Cleanup**: Strictly in Phase 2 after PostgreSQL restore succeeds (never during `--validate-only`), `restore-exec` atomically deletes stale `plugin_replica_state` rows and leftover `backup_snapshot` pins for the target `AGISTACK_PG_PROJECT_ID`, clears stale `plugin_s3_gc_queue` worker leases, and transitions any interrupted `running` `plugin_tasks` to `failed` before replicas scale back up.
 - **Safe S3 Merge Default**: `purgeS3PrefixBeforeRestore` defaults to `false` (upsert/merge). Setting `true` is rejected unless `spec.storage.s3.keyPrefix` is non-empty and strictly disjoint from the backup destination prefix.
 - **Cross-Cluster Disaster Recovery**: Omit `spec.backupRef` and set `spec.externalSource` (`destination` + `manifestKey`) to restore directly from S3 into a newly provisioned cluster.
 
@@ -154,7 +158,16 @@ The cluster controller records the token in `status.acknowledgedResumeToken`, cl
 - **Operator Metrics (`:8081/metrics`)**: Exposes `agistack_operator_reconciles_total`, `agistack_operator_reconcile_errors_total`, `agistack_operator_leader`, and `agistack_operator_uptime_seconds`.
 - **NetworkPolicy**: Set `spec.networkPolicy.enabled: true`. Default `egressMode: RestrictedPublicHttps` allows DNS (53) and public HTTPS (443) while blocking RFC 1918 ranges, link-local ranges, and cloud IMDS (`169.254.169.254/32`), plus any explicit `extraEgressRules` (for PostgreSQL, S3/MinIO, or CubeSandbox). Use `egressMode: DenyAllExceptExtra` for air-gapped clusters.
 
-## Air-Gapped Seed Plugins
+## Multi-Replica Plugin Governance & Air-Gapped Seed Plugins
+
+### Plugin Management Mode (`spec.plugins.managementMode`)
+
+Control runtime plugin mutations per cluster via `AgiStackCluster.spec.plugins.managementMode` (injected into Host pods as `AGISTACK_PLUGIN_MANAGEMENT_MODE`):
+
+- **`Dynamic` (default)**: Platform `superadmin` users can install, upgrade, rollback, toggle, configure, and uninstall signed plugins via the Host API/Web UI. Desired state persists in PostgreSQL (`0016+`) and immutable `.agipkg` artifacts persist in S3, converging across all replicas via `LISTEN`/`NOTIFY` plus periodic reconciliation.
+- **`DeclarativeOnly`**: Locks the cluster against runtime plugin mutations. All mutating plugin endpoints return HTTP `403` with `code: "PLUGIN_MANAGEMENT_DECLARATIVE_ONLY"` (even for `superadmin`), and the Web Plugin Hub displays a read-only governance banner with write buttons paused. Replicas continue to bootstrap and synchronize verified seed/desired state strictly before `/ready` returns `200`.
+
+### Air-Gapped Seed Plugins
 
 By default, fresh pods bootstrap signed plugins before `GET /ready` returns `200` (paired with a 180-second `startupProbe`). For air-gapped or deterministic multi-replica clusters without outbound internet access:
 
@@ -168,14 +181,68 @@ The operator mounts the seed directory read-only at `/var/lib/agistack/seed-plug
 
 Before rolling out the Host, run the migration Job from the target image. Pods with `AGISTACK_SKIP_AUTO_MIGRATE=1` require PostgreSQL migration `0017` or later. Each replica verifies the publisher and package locally. Fresh installations of the same signed bootstrap package in one project then share an installation ID through PostgreSQL. A browser can acquire a UI lease on one replica and fetch its modules on another without sticky sessions.
 
-Keep the signed packages identical across replicas. After rolling out fresh pods, reopen panels with leases issued by older installations. Existing installations on persistent volumes retain their local IDs. Interactive package changes are not distributed between replicas.
+Keep the signed packages identical across replicas. After rolling out fresh pods, reopen panels with leases issued by older installations. Existing installations on persistent volumes retain their local IDs.
 
 Uninstalling a shared installation retires its ID and invalidates leases that pin it, including dependent panels. A subsequent bootstrap of the same package gets a new ID. PostgreSQL removes plugin KV records and, when enabled, shared vault records only when the last seed for that plugin is retired across all projects in the database. If a database commit is interrupted after local removal, the Host retries that retirement on the next profile update or restart with the same data directory. Replacing an ephemeral volume discards its pending retry.
+
+## CubeSandbox Durable Workspaces (RFC 0002)
+
+When `spec.sandbox.mode` is `CubeSandbox`, optional fields under `spec.sandbox.cubeSandbox` configure multi-replica durable workspace persistence without expanding Operator RBAC or container privileges (`runAsNonRoot: true`, `cap_drop: ["ALL"]`):
+
+- `persistenceMode` (`DurableVolume` | `EphemeralLocalDev`, optional): Emits `AGISTACK_SANDBOX_PERSISTENCE_MODE` (`durable_volume` or `ephemeral_local_dev`). When omitted in Cloud PG+S3 mode, the Host defaults to `durable_volume`.
+- `defaultVolumeDriver` (`string`, optional, 1-64 lowercase ASCII `[a-z0-9_-]`): Emits `AGISTACK_CUBESANDBOX_VOLUME_DRIVER`. When omitted, the Host defaults to `juicefs`.
+- `requireDurableWorkspace` (`bool`, default `false`): Emits `AGISTACK_REQUIRE_DURABLE_WORKSPACE=1` when `true`. The Host fails closed on startup and runtime `POST /api/v1/p/agistack.cloud-sandbox/configure` calls unless durable CubeSandbox workspaces are active and fallback downgrade to Docker/DinD is disabled.
+
+CRD schema validation (both Kubernetes CEL rules and Rust Operator validation) rejects contradictory configurations:
+- `spec.sandbox.cubeSandbox.requireDurableWorkspace == true` with `persistenceMode == EphemeralLocalDev`
+- `spec.sandbox.mode == DinD` with `spec.sandbox.cubeSandbox.requireDurableWorkspace == true`
+
+Tenant-scoped workspace lifecycle, separated VM snapshots (`covers_external_volume = false`) vs external volume versions, safe 3-phase deletion, and audited platform-superadmin `reconciling` recovery are served exclusively by the scoped `agistack.cloud-sandbox` plugin under `/api/v1/p/agistack.cloud-sandbox/workspaces*`.
+
+### Verification Scope & Physical Linux KVM Boundary
+
+Local and CI test suites verify PostgreSQL 16 fencing/leases/GC (`agistack-storage-pg`, `agistack-host`), AES-256-GCM Vault secret storage, CRD/Helm parity (`make test-k8s`), scoped plugin API/UI behavior, and loopback TCP CubeAPI + `envd` wire protocols (`WS-V1` through `WS-V5`).
+
+The following physical data-plane layers are **Unverified-Linux-KVM** in local/CI environments and require verification on a real Linux KVM cluster running CubeSandbox `v0.9.1+` with JuiceFS and Cubestor:
+- Linux KVM / QEMU MicroVM boot and `virtiofs` external volume passthrough
+- `/dev/fuse`, `juicefs mount --subdir`, and `juicefs umount --flush` writeback behavior on host Cubelet nodes
+- Real `cubestorcli sync` remote upload timing and cross-node VM snapshot migration
+
+## SaaS Admin Portal (`AgiStackAdminPortal`)
+
+Deploy the independent SaaS Admin Portal (`apps/admin-api` + `apps/admin-web`) via [admin-portal.yaml](../deploy/examples/admin-portal.yaml):
+
+```bash
+kubectl apply -n agistack-admin -f deploy/examples/admin-portal.yaml
+kubectl -n agistack-admin get agiap -w
+```
+
+Security invariants enforced by the `AgiStackAdminPortal` reconciler:
+- Every container runs non-root (`UID/GID 10001`), `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`, with bounded `/tmp` `emptyDir` storage.
+- `automountServiceAccountToken` defaults to `false` and is enabled ONLY when `spec.operatorControl.enabled: true` AND an explicit non-default `spec.operatorControl.serviceAccountName` is configured (CRD CEL and Rust validation reject `serviceAccountName: default`).
+- All credentials (`SECRET_KEY`, `DATABASE_URL`, optional `AGISTACK_VAULT_MASTER_KEY`, optional `AGISTACK_BOOTSTRAP_ADMIN_PASSWORD`) are injected exclusively through Kubernetes `secretKeyRef` environment variables — never CLI flags or plaintext spec values.
+- Internal metrics (`spec.monitoring.metricsPort`, default `9091`, validated in `1024..=65535` and `!= 8080`) are never exposed via Ingress; `NetworkPolicy` is enabled by default with strict egress restricted to cluster DNS, in-cluster Host/Operator metrics, and configured rules.
+
+## CubeSandbox Deployment & Registration (`AgiStackCubeSandbox`, Decision D-1)
+
+`AgiStackCubeSandbox` (`agics`) enforces **Decision D-1** to keep `agistack-operator` strictly stateless and zero-privilege:
+
+- **`mode: External`** ([cubesandbox-external.yaml](../deploy/examples/cubesandbox-external.yaml)): Registers an externally operated CubeSandbox deployment (`externalApiUrl`, `domain`, optional `apiKeySecretRef` and `webhookReceiverUrl`) and populates `.status` (`apiEndpoint`, `proxyEndpoint`, `webhookConfigured`, optional read-only compute node annotations) while creating **zero** child workloads.
+- **`mode: OperatorManaged` with `computeEnabled: false`** ([cubesandbox-stateless.yaml](../deploy/examples/cubesandbox-stateless.yaml)): Reconciles ONLY the stateless, non-privileged control-plane Deployments and ClusterIP Services (`<name>-api` on `:3000`, `<name>-master` on `:8081`, `<name>-proxy` on `:8080`) plus optional `NetworkPolicy`.
+- **Fail-Closed Compute Boundary**: Setting `mode: OperatorManaged` with `computeEnabled: true` is rejected at **three layers** — Kubernetes CRD CEL `x-kubernetes-validations`, Rust `validate()`, and `reconcile_cubesandbox` (`phase: Invalid`, `Ready=False (ComputeNodesUnsupported)`, zero child workloads created). Privileged Linux KVM / FUSE compute nodes MUST be deployed independently via infrastructure automation or the upstream CubeSandbox Helm chart.
+
+## Zero-Privilege Helm RBAC
+
+The Helm chart (`charts/agistack-operator/templates/_helpers.tpl`) grants least-privilege RBAC strictly covering `agistack.io` CRDs (`agistackclusters`, `agistackbackups`, `agistackrestores`, `agistackadminportals`, `agistackcubesandboxes`, their `/status`, and their `/finalizers`) and stateless workload/network primitives (`deployments`, `services`, `pods` list-only, `events.k8s.io/events`, `jobs`, `ingresses`, `networkpolicies`, `horizontalpodautoscalers`, `poddisruptionbudgets`, opt-in `servicemonitors`, and scoped `coordination.k8s.io/leases`).
+
+CI chart validation (`scripts/lib/k8s-rbac-check.mjs`, `make test-k8s`) explicitly forbids wildcard `*` rules and any verb on `secrets`, `daemonsets`, `statefulsets`, `configmaps`, `persistentvolumeclaims`, or `nodes`.
 
 ## Developer Validation Commands
 
 ```bash
-make build-operator   # Build agistack-operator binary
-make generate-crds    # Regenerate charts/agistack-operator/crds/*.yaml from Rust CRDs
-make test-k8s         # Run byte-for-byte CRD parity, example validation, chart checks, and helm lint/template matrix
+make build-operator              # Build agistack-operator binary
+make generate-crds               # Regenerate charts/agistack-operator/crds/*.yaml from Rust CRDs
+make test-k8s                    # Run byte-for-byte CRD parity, example validation, chart checks, and helm lint/template matrix
+./scripts/test-k8s-kind.sh       # End-to-end operator lifecycle Kind walkthrough
+./scripts/test-k8s-kind-plugins.sh # Disposable Kind dual-replica plugin persistence, sync, backup pins, and DeclarativeOnly E2E
 ```

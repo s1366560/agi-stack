@@ -1,3 +1,6 @@
+import type { CloudConnectResponse } from '@agistack/cloud-edge-contracts/generated/CloudConnectResponse';
+import type { CloudLoginIssue } from '@agistack/cloud-edge-contracts/generated/CloudLoginIssue';
+import type { CloudOrganizationDto } from '@agistack/cloud-edge-contracts/generated/CloudOrganizationDto';
 import type { CloudConnectionStatusDto as CloudStatus } from '@agistack/cloud-edge-contracts/generated/CloudConnectionStatusDto';
 import type { ConnectCloudRequest } from '@agistack/cloud-edge-contracts/generated/ConnectCloudRequest';
 import type { PluginSettingsViewProps } from '@agistack/plugin-ui-sdk';
@@ -57,6 +60,21 @@ export function CloudEdgeSettingsView({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [token, setToken] = useState('');
+  const [organizations, setOrganizations] = useState<CloudOrganizationDto[]>([]);
+  const [organization, setOrganization] = useState('');
+  const [loginIssue, setLoginIssue] = useState<CloudLoginIssue>();
+  function clearChallenge() {
+    setOrganizations([]);
+    setOrganization('');
+    setLoginIssue(undefined);
+  }
+  function changeMode(mode: 'token' | 'account') {
+    if (mode === authMode) return;
+    clearChallenge();
+    setPassword('');
+    setToken('');
+    setAuthMode(mode);
+  }
   const [allowRemoteDispatch, setAllowRemoteDispatch] = useState<boolean>(
     section?.value?.allow_remote_dispatch !== false,
   );
@@ -107,7 +125,7 @@ export function CloudEdgeSettingsView({
   );
 
   const hasCredentials =
-    authMode === 'token' ? Boolean(token.trim()) : Boolean(email.trim() && password);
+    authMode === 'token' ? Boolean(token.trim()) : Boolean(email.trim() && password && (!organizations.length || organization));
 
   async function update(connect: boolean) {
     const url = endpoint(cloudUrl);
@@ -121,24 +139,51 @@ export function CloudEdgeSettingsView({
       token: authMode === 'token' ? token.trim() : null,
       email: authMode === 'account' ? email.trim() : null,
       password: authMode === 'account' ? password : null,
+      tenant_id: authMode === 'account' ? organization || null : null,
     };
     setToken('');
-    setPassword('');
+    setLoginIssue(undefined);
     try {
       const result = connect
-        ? await sdk.routes.fetch<CloudStatus>('/cloud/connect', post(body))
+        ? await sdk.routes.fetch<CloudConnectResponse>(
+          body.email ? '/cloud/connect?interactive=true' : '/cloud/connect', post(body),
+        )
         : await sdk.routes.fetch<CloudStatus>('/cloud/disconnect', { method: 'POST' });
       if (request !== generation.current) return;
+      if ('organizations' in result && body.email && !body.tenant_id) {
+        const choices = result.organizations;
+        if (!Array.isArray(choices) || choices.length < 2 ||
+          !choices.every(org => org?.id?.trim() && org.name?.trim()) ||
+          new Set(choices.map(org => org.id.toLowerCase())).size !== choices.length) {
+          throw Error('Invalid organization challenge');
+        }
+        setOrganizations(choices);
+        setOrganization('');
+        return;
+      }
+      if ('login_issue' in result && body.email) {
+        if (result.login_issue === 'rejected') {
+          setPassword('');
+          clearChallenge();
+        }
+        setLoginIssue(result.login_issue);
+        return;
+      }
       if (
-        typeof result?.connected !== 'boolean' ||
+        !('connected' in result) || typeof result.connected !== 'boolean' ||
+        (body.tenant_id && result.tenant_id?.toLowerCase() !== body.tenant_id.toLowerCase()) ||
         (connect ? endpoint(result.cloud_url) !== url : result.connected || result.cloud_url)
       ) {
         throw Error('Connection change unconfirmed');
       }
+      clearChallenge();
+      setPassword('');
       setStatus(result);
       await loadStatus();
     } catch {
       if (request !== generation.current) return;
+      clearChallenge();
+      setPassword('');
       reportIssue?.('write', true);
       setError('write');
     } finally {
@@ -322,6 +367,7 @@ export function CloudEdgeSettingsView({
                         const next = e.target.value;
                         const prevOrigin = urlOrigin(cloudUrl);
                         const nextOrigin = urlOrigin(next);
+                        if (endpoint(cloudUrl) !== endpoint(next)) clearChallenge();
                         setCloudUrl(next);
                         if (prevOrigin === null || prevOrigin !== nextOrigin) {
                           setToken('');
@@ -355,7 +401,7 @@ export function CloudEdgeSettingsView({
                       aria-selected={authMode === 'token'}
                       className={authMode === 'token' ? 'active' : ''}
                       disabled={busy}
-                      onClick={() => setAuthMode('token')}
+                      onClick={() => changeMode('token')}
                     >
                       {tr('cloudEdge.authModeToken')}
                     </button>
@@ -365,7 +411,7 @@ export function CloudEdgeSettingsView({
                       aria-selected={authMode === 'account'}
                       className={authMode === 'account' ? 'active' : ''}
                       disabled={busy}
-                      onClick={() => setAuthMode('account')}
+                      onClick={() => changeMode('account')}
                     >
                       {tr('cloudEdge.authModeAccount')}
                     </button>
@@ -394,7 +440,7 @@ export function CloudEdgeSettingsView({
                           className="text-input"
                           disabled={busy}
                           value={email}
-                          onChange={(e) => setEmail(e.target.value)}
+                          onChange={(e) => { clearChallenge(); setPassword(''); setEmail(e.target.value); }}
                           placeholder={tr('cloudEdge.emailPlaceholder')}
                         />
                       </label>
@@ -406,10 +452,30 @@ export function CloudEdgeSettingsView({
                           autoComplete="off"
                           disabled={busy}
                           value={password}
-                          onChange={(e) => setPassword(e.target.value)}
+                          onChange={(e) => { clearChallenge(); setPassword(e.target.value); }}
                           placeholder={tr('cloudEdge.passwordPlaceholder')}
                         />
                       </label>
+                      {organizations.length > 0 && (
+                        <label style={fieldStyle}>
+                          <span>{tr('cloudEdge.organization')}</span>
+                          <select
+                            className="select-input"
+                            disabled={busy}
+                            aria-label={tr('cloudEdge.organization')}
+                            value={organization}
+                            onChange={e => { setLoginIssue(undefined); setOrganization(e.target.value); }}
+                          >
+                            <option value="">{tr('cloudEdge.chooseOrganization')}</option>
+                            {organizations.map(org => <option key={org.id} value={org.id}>
+                              {organizations.some(other => other.id !== org.id && other.name === org.name)
+                                ? org.name + ' (' + org.id + ')' : org.name}
+                            </option>)}
+                          </select>
+                        </label>
+                      )}
+                      {loginIssue && <div role="alert">{tr(loginIssue === 'network' ? 'cloudEdge.loginNetwork'
+                        : loginIssue === 'rejected' ? 'cloudEdge.loginRejected' : 'cloudEdge.loginService')}</div>}
                     </>
                   )}
 

@@ -44,8 +44,10 @@ agistack-core = { path = "../../crates/core" }
 agistack-desktop-control = { path = "../../crates/desktop-control" }
 agistack-harness = { path = "../../crates/harness" }
 agistack-llm = { path = "../../crates/llm" }
+agistack-mcp = { path = "../../crates/mcp" }
 agistack-ptc-wasm = { path = "../../crates/ptc-wasm" }
 agistack-runtime = { path = "../../crates/runtime" }
 agistack-sandbox-docker = { path = "../../crates/sandbox-docker" }
+agistack-sandbox-provider = { path = "../../crates/sandbox-provider" }
 async-trait.workspace = true
 tokio.workspace = true

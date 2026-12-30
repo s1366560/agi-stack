@@ -95,6 +95,9 @@ impl ZeroPrivilegePlugin for MockAgentRuntimePlugin {
             TOPIC_AGENT_CMD_APPROVAL,
             Arc::new(|env| {
                 Box::pin(async move {
+                    if env.payload["call_id"] == "retired" {
+                        return Ok(json!({"turn":2,"reason":"awaiting_human","pause_code":"SUPERVISOR_UNAVAILABLE","final_text":"private-fixture"}));
+                    }
                     if env.payload["call_id"] == "pending" {
                         return Ok(json!({"turn":2,"reason":"awaiting_human","final_text":"private-fixture"}));
                     }
@@ -155,6 +158,10 @@ impl ZeroPrivilegePlugin for MockAgentRuntimePlugin {
                 let host_pub = h_send.clone();
                 Box::pin(async move {
                     let sid = env.payload["session_id"].as_str().unwrap_or("").to_string();
+                    if sid == "s-retired" {
+                        // The old provider also lists a well-formed tool approval.
+                        return Ok(json!({"turn":1,"reason":"awaiting_human","pause_code":"LOOP_PAUSED","final_text":"private-fixture"}));
+                    }
                     let p = PrincipalContext::system();
                     let _ = host_pub
                         .events_publish(
@@ -254,6 +261,8 @@ async fn acp_via_kernel_routes_all_seven_methods_and_wire_updates_over_event_bus
         json!({"jsonrpc":"2.0","id":15,"method":"session/resolve_approval","params":{"sessionId":"s-bus","callId":"pending"}}),
         json!({"jsonrpc":"2.0","id":16,"method":"session/resolve_approval","params":{"sessionId":"s-bus","decision":"deny"}}),
         json!({"jsonrpc":"2.0","id":17,"method":"private-fixture"}),
+        json!({"jsonrpc":"2.0","id":18,"method":"session/prompt","params":{"sessionId":"s-retired","prompt":"hi"}}),
+        json!({"jsonrpc":"2.0","id":19,"method":"session/resolve_approval","params":{"sessionId":"s-bus","callId":"retired","decision":"approve_once"}}),
     ];
     for req in &requests {
         writer
@@ -285,9 +294,14 @@ async fn acp_via_kernel_routes_all_seven_methods_and_wire_updates_over_event_bus
         && v["result"]["stopReason"] == "awaiting_human"
         && v["result"]["text"].is_null()
         && v["result"]["turn"] == 2));
-    assert!(lines
+    for failed_id in [14, 18, 19] {
+        assert!(lines
+            .iter()
+            .any(|v| v["id"] == failed_id && v["error"]["code"] == -32000));
+    }
+    assert!(!lines
         .iter()
-        .any(|v| v["id"] == 14 && v["error"]["code"] == -32000));
+        .any(|v| v["params"]["sessionId"] == "s-retired"));
     for invalid_id in [8, 9, 10, 11, 12, 15, 16] {
         assert!(lines
             .iter()

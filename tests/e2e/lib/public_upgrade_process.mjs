@@ -7,7 +7,7 @@ import { waitUntil } from './env.mjs';
 import { startMockBrowserBridgeServer } from './mcp_stdio.mjs';
 import { processFixtures } from './process_fixtures.mjs';
 import { recordingDesktop } from './recording_desktop.mjs';
-import { extractToolResultText, findToolResults } from './scenario_helpers.mjs';
+import { approveFixtureTools, extractToolResultText, findToolResults } from './scenario_helpers.mjs';
 import { connectRawWs } from './ws_client.mjs';
 
 const api = '/api/v1/p/agistack.';
@@ -46,7 +46,7 @@ export async function prepareProcesses({ profile, dataDir, workspaceDir, env, t 
   return peers;
 }
 
-function modelTool({ mock, get, post, id, sessionId }) {
+function modelTool({ host, auth, mock, get, post, id, sessionId }) {
   const session = api + 'agent-runtime/sessions/' + sessionId;
   return async (stage, name, args, gate) => {
     const call = id.slice('agistack.'.length) + '-' + stage;
@@ -55,7 +55,10 @@ function modelTool({ mock, get, post, id, sessionId }) {
     if (!gate) finish();
     const turn = post(session + '/messages', { message: 'Probe ' + call });
     const verify = async () => {
-      const result = await turn;
+      const [result] = await Promise.all([
+        turn,
+        name === 'cua' ? approveFixtureTools(host, sessionId, [[call, name]], { auth }) : undefined,
+      ]);
       assert.equal(result.reason, 'completed', call);
       const calls = findToolResults(await get(session + '/events'), call);
       assert.equal(calls.length, 1, call);

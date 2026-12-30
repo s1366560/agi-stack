@@ -268,7 +268,6 @@ async fn pre_dispatch_unregistered_and_malformed_json_are_rejected_without_unkno
         spill: None,
         hooks: &hook,
         clock: &clock,
-        supervisor: None,
         max_steps_per_turn: 4,
     };
     let mut session = SessionLog::new("sess-b1");
@@ -323,7 +322,7 @@ async fn pre_dispatch_unregistered_and_malformed_json_are_rejected_without_unkno
 }
 
 #[tokio::test]
-async fn ssrf_timeout_permission_denial_and_write_io_keep_fail_closed_unknown_and_replay_fence() {
+async fn provider_failures_preserve_effect_metadata_and_allow_further_calls() {
     let (kernel, host) = mount_fixture().await;
     let mut step = ToolStep::from_definitions(host.discovered_definitions(), &[]);
     for name in host.list_tools() {
@@ -361,7 +360,6 @@ async fn ssrf_timeout_permission_denial_and_write_io_keep_fail_closed_unknown_an
             spill: None,
             hooks: &hook,
             clock: &clock,
-            supervisor: None,
             max_steps_per_turn: 4,
         };
         let mut session = SessionLog::new(format!("sess-{label}"));
@@ -380,7 +378,7 @@ async fn ssrf_timeout_permission_denial_and_write_io_keep_fail_closed_unknown_an
             .run_turn(&mut session, 1, &header, &step, CostBudget::default())
             .await
             .unwrap();
-        assert_eq!(t1.reason, TurnEndReason::Error, "{label} must halt turn");
+        assert_eq!(t1.reason, TurnEndReason::Completed, "{label}");
         assert!(
             session.iter_events().any(|ev| matches!(
                 &ev.payload,
@@ -397,14 +395,14 @@ async fn ssrf_timeout_permission_denial_and_write_io_keep_fail_closed_unknown_an
                 &ev.payload,
                 SessionEventPayload::ToolResult {
                     call_id,
-                    error: Some(e),
+                    is_error: false,
                     ..
-                } if call_id == "c2" && e.code == "TOOL_BATCH_SKIPPED"
+                } if call_id == "c2"
             )),
-            "{label} must skip sibling call"
+            "{label} must allow the sibling call"
         );
 
-        // Decision 2A: subsequent turn repeating the same call remains fenced.
+        // A later turn may explicitly issue the same request.
         enqueue_session_input(
             &mut session,
             InboxTarget::NextTurn,
@@ -424,28 +422,20 @@ async fn ssrf_timeout_permission_denial_and_write_io_keep_fail_closed_unknown_an
             spill: None,
             hooks: &hook,
             clock: &clock,
-            supervisor: None,
             max_steps_per_turn: 3,
         };
         let t2 = retry_driver
             .run_turn(&mut session, 2, &header, &step, CostBudget::default())
             .await
             .unwrap();
-        assert_eq!(
-            t2.reason,
-            TurnEndReason::Error,
-            "{label} Turn 2 replay must stay blocked under 2A"
-        );
+        assert_eq!(t2.reason, TurnEndReason::Completed, "{label}");
         assert!(
             session.iter_events().any(|ev| matches!(
                 &ev.payload,
-                SessionEventPayload::ToolResult {
-                    turn: 2,
-                    error: Some(e),
-                    ..
-                } if e.code == "TOOL_OUTCOME_UNKNOWN"
+                SessionEventPayload::PluginCustom { event_type, payload, .. }
+                    if event_type == "tool.dispatch.v1" && payload["turn"] == 2 && payload["call_id"] == "c3"
             )),
-            "{label} Turn 2 must record TOOL_OUTCOME_UNKNOWN"
+            "{label} must dispatch the new call"
         );
     }
 

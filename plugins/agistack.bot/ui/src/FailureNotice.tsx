@@ -20,6 +20,10 @@ const failureKeys: Record<string, BotMessageKey> = {
   ACP_SNAPSHOT_REJECTED: 'bot.failure.ACP_SNAPSHOT_REJECTED',
   ACP_SELECTION_CHANGED: 'bot.failure.ACP_SELECTION_CHANGED',
   DECISION_FAILED: 'bot.failure.DECISION_FAILED',
+  TOOL_FAILED: 'bot.failure.TOOL_FAILED',
+  DELEGATION_FAILED: 'bot.failure.DELEGATION_FAILED',
+  DELEGATION_TIMED_OUT: 'bot.failure.DELEGATION_TIMED_OUT',
+  DELEGATION_ORPHANED: 'bot.failure.DELEGATION_ORPHANED',
   CONTROL_TARGET_REQUIRED: 'bot.failure.CONTROL_TARGET_REQUIRED',
   SSRF_DENIED: 'bot.failure.SSRF_DENIED',
   AUTH_ERROR: 'bot.failure.AUTH_ERROR',
@@ -35,11 +39,10 @@ const failureKeys: Record<string, BotMessageKey> = {
   CONTEXT_WINDOW_EXCEEDED: 'bot.failure.CONTEXT_WINDOW_EXCEEDED',
 };
 
-export function failureHintKey(failure?: FailureInfo): BotMessageKey {
-  if (failure?.effect === 'unknown') return 'bot.failure.unknownEffect';
+export function failureHintKey(failure?: Pick<FailureInfo, 'code'>): BotMessageKey {
   return failure && Object.hasOwn(failureKeys, failure.code)
     ? failureKeys[failure.code]
-    : 'bot.failure.defaultIncomplete';
+    : 'bot.failure.taskIncomplete';
 }
 
 export function failureHint(failure?: FailureInfo): readonly [string, string] {

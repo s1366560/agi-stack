@@ -6,32 +6,38 @@ use k8s_openapi::api::apps::v1::{
     Deployment, DeploymentSpec, DeploymentStrategy, RollingUpdateDeployment,
 };
 use k8s_openapi::api::core::v1::{
-    Container, ContainerPort, EmptyDirVolumeSource, EnvFromSource, EnvVar, ExecAction,
-    HTTPGetAction, Lifecycle, LifecycleHandler, PersistentVolumeClaimVolumeSource,
-    PodSecurityContext, PodSpec, PodTemplateSpec, Probe, SecretEnvSource, SecurityContext, Volume,
-    VolumeMount,
+    Container, ContainerPort, EnvFromSource, EnvVar, ExecAction, Lifecycle, LifecycleHandler,
+    PersistentVolumeClaimVolumeSource, PodSecurityContext, PodSpec, PodTemplateSpec, Probe,
+    SecretEnvSource, SecurityContext, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::ResourceExt;
 
-use crate::crd::{AgiStackCluster, SandboxMode};
+use crate::crd::{AgiStackCluster, ConfigMapKeyRef, SandboxMode};
 
 use super::{
-    cluster_resource_name, common_labels, controller_owner_refs, env_field_ref, env_plain,
-    env_secret, hardened_container_security_context, hardened_pod_security_context,
-    image_pull_secrets, push_source_s3_env, selector_labels, trimmed_opt, COMPONENT_HOST,
-    DATA_DIR_PATH, HTTP_PORT, HTTP_PORT_NAME, METRICS_PORT_NAME, NON_ROOT_UID,
-    SEED_PLUGINS_DIR_PATH, WEB_DIST_PATH, WORKSPACE_DIR_PATH,
+    cluster_resource_name, common_labels, controller_owner_refs, empty_dir_with_limit,
+    env_field_ref, env_plain, env_secret, hardened_container_security_context,
+    hardened_pod_security_context, http_probe, image_pull_secrets, push_source_s3_env,
+    resource_requirements, s3_ca_bundle_mount, s3_ca_bundle_volume, selector_labels, trimmed_opt,
+    COMPONENT_HOST, DATA_DIR_PATH, DIND_SOCKET_DIR_PATH, DIND_SOCKET_HOST_URL, ENV_SSL_CERT_FILE,
+    HTTP_PORT, HTTP_PORT_NAME, METRICS_PORT_NAME, NON_ROOT_UID, S3_CA_BUNDLE_FILE_PATH,
+    SCRATCH_TMP_PATH, SEED_PLUGINS_DIR_PATH, WEB_DIST_PATH, WORKSPACE_DIR_PATH,
 };
 
 const VOLUME_DATA: &str = "data";
 const VOLUME_WORKSPACE: &str = "workspace";
+const VOLUME_TMP: &str = "tmp";
 const VOLUME_SEED_PLUGINS: &str = "seed-plugins";
 const VOLUME_DIND_STORAGE: &str = "dind-storage";
+const VOLUME_DIND_SOCKET: &str = "dind-socket";
 const HOST_CONTAINER_NAME: &str = "agistack-host";
 const SEED_INIT_CONTAINER_NAME: &str = "seed-plugins";
 const DIND_CONTAINER_NAME: &str = "dind";
+
+/// Pod-template annotation stamped after a non-suspended restore to trigger a clean rolling restart.
+pub const RESTORE_ROLLOUT_ANNOTATION: &str = "agistack.io/restore-rollout";
 
 /// Runtime overrides supplied by the cluster/restore controllers when rendering a `Deployment`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -42,6 +48,8 @@ pub struct DeploymentBuildOpts {
     pub quiesced: bool,
     /// When `true`, sets `AGISTACK_SKIP_AUTO_MIGRATE=1` because migrations ran in a dedicated Job.
     pub skip_auto_migrate: bool,
+    /// Optional restore rollout token stamped onto `spec.template.metadata.annotations`.
+    pub restore_rollout_annotation: Option<String>,
 }
 
 /// Build the deterministic `apps/v1 Deployment` for `cluster`.
@@ -62,8 +70,15 @@ pub fn build_deployment(cluster: &AgiStackCluster, opts: DeploymentBuildOpts) ->
     let seed_pvc = trimmed_opt(cluster.spec.plugins.seed_volume_claim_name.as_deref());
     let has_seed_plugins = seed_image.is_some() || seed_pvc.is_some();
     let is_dind = cluster.spec.sandbox.mode == SandboxMode::DinD;
+    let s3_ca_ref = cluster.spec.storage.s3.ca_bundle_config_map_ref.as_ref();
 
-    let containers = vec![build_host_container(cluster, &opts, has_seed_plugins)];
+    let containers = vec![build_host_container(
+        cluster,
+        &opts,
+        has_seed_plugins,
+        is_dind,
+        s3_ca_ref.is_some(),
+    )];
 
     let mut init_list = Vec::new();
     if let Some(img) = seed_image.as_deref() {
@@ -78,7 +93,12 @@ pub fn build_deployment(cluster: &AgiStackCluster, opts: DeploymentBuildOpts) ->
         Some(init_list)
     };
 
-    let volumes = build_pod_volumes(seed_image.is_some(), seed_pvc.as_deref(), is_dind);
+    let volumes = build_pod_volumes(
+        seed_image.is_some(),
+        seed_pvc.as_deref(),
+        is_dind,
+        s3_ca_ref,
+    );
 
     let pod_security_context = if is_dind {
         // Keep shared fsGroup for non-root host volumes; per-container securityContexts enforce
@@ -91,10 +111,14 @@ pub fn build_deployment(cluster: &AgiStackCluster, opts: DeploymentBuildOpts) ->
         hardened_pod_security_context()
     };
 
-    let pod_annotations = if cluster.spec.pod.pod_annotations.is_empty() {
+    let mut merged_pod_annotations = cluster.spec.pod.pod_annotations.clone();
+    if let Some(rollout) = trimmed_opt(opts.restore_rollout_annotation.as_deref()) {
+        merged_pod_annotations.insert(RESTORE_ROLLOUT_ANNOTATION.to_string(), rollout);
+    }
+    let pod_annotations = if merged_pod_annotations.is_empty() {
         None
     } else {
-        Some(cluster.spec.pod.pod_annotations.clone())
+        Some(merged_pod_annotations)
     };
     let node_selector = if cluster.spec.pod.node_selector.is_empty() {
         None
@@ -141,6 +165,7 @@ pub fn build_deployment(cluster: &AgiStackCluster, opts: DeploymentBuildOpts) ->
                     ..Default::default()
                 }),
                 spec: Some(PodSpec {
+                    automount_service_account_token: Some(false),
                     service_account_name: trimmed_opt(
                         cluster.spec.pod.service_account_name.as_deref(),
                     ),
@@ -169,6 +194,8 @@ fn build_host_container(
     cluster: &AgiStackCluster,
     opts: &DeploymentBuildOpts,
     has_seed_plugins: bool,
+    is_dind: bool,
+    has_s3_ca: bool,
 ) -> Container {
     let image = trimmed_opt(opts.image_override.as_deref())
         .unwrap_or_else(|| cluster.spec.image.resolved_image());
@@ -192,7 +219,7 @@ fn build_host_container(
         args.push("--disable-external-plugins".to_string());
     }
 
-    let env = build_host_env(cluster, opts, has_seed_plugins);
+    let env = build_host_env(cluster, opts, has_seed_plugins, has_s3_ca);
     let env_from = build_llm_env_from(cluster);
 
     let mut volume_mounts = vec![
@@ -206,6 +233,11 @@ fn build_host_container(
             mount_path: WORKSPACE_DIR_PATH.to_string(),
             ..Default::default()
         },
+        VolumeMount {
+            name: VOLUME_TMP.to_string(),
+            mount_path: SCRATCH_TMP_PATH.to_string(),
+            ..Default::default()
+        },
     ];
     if has_seed_plugins {
         volume_mounts.push(VolumeMount {
@@ -214,6 +246,16 @@ fn build_host_container(
             read_only: Some(true),
             ..Default::default()
         });
+    }
+    if is_dind {
+        volume_mounts.push(VolumeMount {
+            name: VOLUME_DIND_SOCKET.to_string(),
+            mount_path: DIND_SOCKET_DIR_PATH.to_string(),
+            ..Default::default()
+        });
+    }
+    if has_s3_ca {
+        volume_mounts.push(s3_ca_bundle_mount());
     }
 
     let lifecycle = if cluster.spec.pod.pre_drain_seconds > 0 {
@@ -233,6 +275,13 @@ fn build_host_container(
     } else {
         None
     };
+
+    let resources = cluster
+        .spec
+        .pod
+        .resources
+        .clone()
+        .unwrap_or_else(|| resource_requirements("250m", "512Mi", "2", "2Gi"));
 
     Container {
         name: HOST_CONTAINER_NAME.to_string(),
@@ -255,7 +304,7 @@ fn build_host_container(
         ]),
         env: Some(env),
         env_from,
-        resources: cluster.spec.pod.resources.clone(),
+        resources: Some(resources),
         security_context: Some(hardened_container_security_context()),
         liveness_probe: Some(http_probe("/health", HTTP_PORT, 15, 3, 3)),
         readiness_probe: Some(http_probe("/ready", HTTP_PORT, 5, 3, 3)),
@@ -285,6 +334,7 @@ fn build_host_env(
     cluster: &AgiStackCluster,
     opts: &DeploymentBuildOpts,
     has_seed_plugins: bool,
+    has_s3_ca: bool,
 ) -> Vec<EnvVar> {
     let drain_cap_secs = compute_shutdown_drain_cap_secs(
         cluster.spec.pod.termination_grace_period_seconds,
@@ -348,12 +398,21 @@ fn build_host_env(
 
     push_storage_env(cluster, &mut env);
 
+    if has_s3_ca {
+        env.push(env_plain(ENV_SSL_CERT_FILE, S3_CA_BUNDLE_FILE_PATH));
+    }
+
     if has_seed_plugins {
         env.push(env_plain(
             "AGISTACK_SEED_PLUGINS_DIR",
             SEED_PLUGINS_DIR_PATH,
         ));
     }
+
+    env.push(env_plain(
+        "AGISTACK_PLUGIN_MANAGEMENT_MODE",
+        cluster.spec.plugins.management_mode.env_value(),
+    ));
 
     push_sandbox_env(cluster, &mut env);
 
@@ -441,12 +500,24 @@ fn push_sandbox_env(cluster: &AgiStackCluster, env: &mut Vec<EnvVar>) {
                 if cube.sync_secrets_on_boot {
                     env.push(env_plain("AGISTACK_SANDBOX_SYNC_SECRETS", "1"));
                 }
+                if let Some(mode) = cube.persistence_mode {
+                    env.push(env_plain(
+                        "AGISTACK_SANDBOX_PERSISTENCE_MODE",
+                        mode.env_value(),
+                    ));
+                }
+                if let Some(driver) = trimmed_opt(cube.default_volume_driver.as_deref()) {
+                    env.push(env_plain("AGISTACK_CUBESANDBOX_VOLUME_DRIVER", driver));
+                }
+                if cube.require_durable_workspace {
+                    env.push(env_plain("AGISTACK_REQUIRE_DURABLE_WORKSPACE", "1"));
+                }
             }
         }
         SandboxMode::DinD => {
             env.push(env_plain("AGISTACK_SANDBOX_ACTIVE_PROVIDER", "docker"));
             env.push(env_plain("AGISTACK_SANDBOX_FALLBACK_ENABLED", "false"));
-            env.push(env_plain("DOCKER_HOST", "tcp://127.0.0.1:2375"));
+            env.push(env_plain("DOCKER_HOST", DIND_SOCKET_HOST_URL));
             env.push(env_plain("AGISTACK_REQUIRE_DOCKER_ON_BOOT", "1"));
         }
     }
@@ -484,6 +555,7 @@ fn build_seed_init_container(cluster: &AgiStackCluster, seed_image: &str) -> Con
             "-c".to_string(),
             format!("cp -R /seed-plugins/. {SEED_PLUGINS_DIR_PATH}/"),
         ]),
+        resources: Some(resource_requirements("50m", "64Mi", "500m", "256Mi")),
         security_context: Some(hardened_container_security_context()),
         volume_mounts: Some(vec![VolumeMount {
             name: VOLUME_SEED_PLUGINS.to_string(),
@@ -497,6 +569,9 @@ fn build_seed_init_container(cluster: &AgiStackCluster, seed_image: &str) -> Con
 
 fn build_dind_sidecar(cluster: &AgiStackCluster) -> Container {
     let dind = cluster.spec.sandbox.dind.clone().unwrap_or_default();
+    let resources = dind
+        .resources
+        .unwrap_or_else(|| resource_requirements("250m", "512Mi", "2", "2Gi"));
     Container {
         name: DIND_CONTAINER_NAME.to_string(),
         image: Some(dind.image),
@@ -504,11 +579,12 @@ fn build_dind_sidecar(cluster: &AgiStackCluster) -> Container {
         restart_policy: Some("Always".to_string()),
         args: Some(vec![
             "dockerd".to_string(),
-            "--host=tcp://127.0.0.1:2375".to_string(),
-            "--host=unix:///var/run/docker.sock".to_string(),
+            format!("--host={DIND_SOCKET_HOST_URL}"),
+            "--exec-root=/var/run/docker-exec".to_string(),
+            format!("--group={NON_ROOT_UID}"),
         ]),
         env: Some(vec![env_plain("DOCKER_TLS_CERTDIR", "")]),
-        resources: dind.resources,
+        resources: Some(resources),
         security_context: Some(SecurityContext {
             privileged: Some(true),
             run_as_non_root: Some(false),
@@ -521,7 +597,7 @@ fn build_dind_sidecar(cluster: &AgiStackCluster) -> Container {
                 command: Some(vec![
                     "docker".to_string(),
                     "-H".to_string(),
-                    "tcp://127.0.0.1:2375".to_string(),
+                    DIND_SOCKET_HOST_URL.to_string(),
                     "info".to_string(),
                 ]),
             }),
@@ -530,32 +606,49 @@ fn build_dind_sidecar(cluster: &AgiStackCluster) -> Container {
             failure_threshold: Some(30),
             ..Default::default()
         }),
-        volume_mounts: Some(vec![VolumeMount {
-            name: VOLUME_DIND_STORAGE.to_string(),
-            mount_path: "/var/lib/docker".to_string(),
-            ..Default::default()
-        }]),
+        volume_mounts: Some(vec![
+            VolumeMount {
+                name: VOLUME_DIND_STORAGE.to_string(),
+                mount_path: "/var/lib/docker".to_string(),
+                ..Default::default()
+            },
+            VolumeMount {
+                name: VOLUME_DIND_SOCKET.to_string(),
+                mount_path: DIND_SOCKET_DIR_PATH.to_string(),
+                ..Default::default()
+            },
+        ]),
         ..Default::default()
     }
 }
 
-fn build_pod_volumes(has_seed_image: bool, seed_pvc: Option<&str>, is_dind: bool) -> Vec<Volume> {
+fn build_pod_volumes(
+    has_seed_image: bool,
+    seed_pvc: Option<&str>,
+    is_dind: bool,
+    s3_ca_ref: Option<&ConfigMapKeyRef>,
+) -> Vec<Volume> {
     let mut volumes = vec![
         Volume {
             name: VOLUME_DATA.to_string(),
-            empty_dir: Some(EmptyDirVolumeSource::default()),
+            empty_dir: Some(empty_dir_with_limit("256Mi")),
             ..Default::default()
         },
         Volume {
             name: VOLUME_WORKSPACE.to_string(),
-            empty_dir: Some(EmptyDirVolumeSource::default()),
+            empty_dir: Some(empty_dir_with_limit("1Gi")),
+            ..Default::default()
+        },
+        Volume {
+            name: VOLUME_TMP.to_string(),
+            empty_dir: Some(empty_dir_with_limit("256Mi")),
             ..Default::default()
         },
     ];
     if has_seed_image {
         volumes.push(Volume {
             name: VOLUME_SEED_PLUGINS.to_string(),
-            empty_dir: Some(EmptyDirVolumeSource::default()),
+            empty_dir: Some(empty_dir_with_limit("512Mi")),
             ..Default::default()
         });
     } else if let Some(claim_name) = seed_pvc {
@@ -571,30 +664,17 @@ fn build_pod_volumes(has_seed_image: bool, seed_pvc: Option<&str>, is_dind: bool
     if is_dind {
         volumes.push(Volume {
             name: VOLUME_DIND_STORAGE.to_string(),
-            empty_dir: Some(EmptyDirVolumeSource::default()),
+            empty_dir: Some(empty_dir_with_limit("10Gi")),
+            ..Default::default()
+        });
+        volumes.push(Volume {
+            name: VOLUME_DIND_SOCKET.to_string(),
+            empty_dir: Some(empty_dir_with_limit("16Mi")),
             ..Default::default()
         });
     }
-    volumes
-}
-
-fn http_probe(
-    path: &str,
-    port: i32,
-    period_seconds: i32,
-    timeout_seconds: i32,
-    failure_threshold: i32,
-) -> Probe {
-    Probe {
-        http_get: Some(HTTPGetAction {
-            path: Some(path.to_string()),
-            port: IntOrString::Int(port),
-            scheme: Some("HTTP".to_string()),
-            ..Default::default()
-        }),
-        period_seconds: Some(period_seconds),
-        timeout_seconds: Some(timeout_seconds),
-        failure_threshold: Some(failure_threshold),
-        ..Default::default()
+    if let Some(ca_ref) = s3_ca_ref {
+        volumes.push(s3_ca_bundle_volume(ca_ref));
     }
+    volumes
 }

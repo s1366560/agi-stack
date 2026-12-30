@@ -238,7 +238,9 @@ impl PreparedSpillObjects {
     }
 
     /// Delete all objects strictly under `{self.prefix}/` (trailing slash prevents
-    /// prefix collision such as `sess-1` matching `sess-10`).
+    /// prefix collision such as `sess-1` matching `sess-10`), streaming `ListObjectsV2`
+    /// pages and issuing batched `DeleteObjects` (`<= 1000` keys per page) without
+    /// buffering unbounded key lists in memory.
     pub async fn delete_all_in_scope(&self) -> CoreResult<usize> {
         let session_prefix = format!("{}/", self.prefix);
         let mut deleted = 0usize;
@@ -266,18 +268,29 @@ impl PreparedSpillObjects {
                 }
                 Err(_) => return Err(failure("spill object list unavailable")),
             };
+
+            let mut page_keys = Vec::with_capacity(out.contents().len());
             for obj in out.contents() {
                 if let Some(key) = obj.key() {
-                    if key.starts_with(&session_prefix) {
-                        self.delete_key(key).await?;
-                        deleted += 1;
+                    if !key.starts_with(&session_prefix) {
+                        return Err(failure(
+                            "refused to delete S3 spill key outside session scope",
+                        ));
                     }
+                    page_keys.push(key.to_string());
                 }
             }
+            if !page_keys.is_empty() {
+                let page_deleted = self.backend.delete_objects_batch(&page_keys).await?;
+                deleted = deleted.saturating_add(page_deleted as usize);
+            }
+
             if out.is_truncated().unwrap_or(false) {
                 continuation = out.next_continuation_token().map(str::to_string);
                 if continuation.is_none() {
-                    break;
+                    return Err(failure(
+                        "spill object list truncated without next_continuation_token",
+                    ));
                 }
             } else {
                 break;

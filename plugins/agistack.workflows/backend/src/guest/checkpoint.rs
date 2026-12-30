@@ -4,8 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agistack_workflows_contracts::{
-    WorkflowDecision, WorkflowDefinition, WorkflowIntervention, WorkflowRunDto, WorkflowStep,
-    WorkflowStepOutcome,
+    WorkflowDecision, WorkflowDefinition, WorkflowRunDto, WorkflowStep, WorkflowStepOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -382,32 +381,9 @@ pub(super) fn has_unconfirmed_ptc(run: &WorkflowRunRecord) -> bool {
     run.steps.iter().any(|s| s.status == "unconfirmed")
 }
 
-pub(super) fn validate_resume_request(
-    current: &WorkflowRunRecord,
-    intervention: Option<&WorkflowIntervention>,
-) -> Result<(), &'static str> {
+pub(super) fn validate_resume_request(current: &WorkflowRunRecord) -> Result<(), &'static str> {
     let stale = "approval unavailable or stale";
     let markers: Vec<_> = current.steps.iter().filter_map(operation_marker).collect();
-    if let Some(request) = intervention {
-        if !request.supervision.is_object()
-            || request.supervision["session_id"] != current.session_id
-            || markers
-                .iter()
-                .filter(|m| {
-                    m["current_operation_id"]
-                        .as_str()
-                        .or(m["operation_id"].as_str())
-                        == Some(request.operation_id.as_str())
-                        && m["revision"].is_u64()
-                        && m["revision"] == request.supervision["expected_revision"]
-                        && m["status"] == "awaiting_user"
-                })
-                .count()
-                != 1
-        {
-            return Err(stale);
-        }
-    }
     let expected = current
         .steps
         .iter()

@@ -8,6 +8,7 @@
 //! - [`MockCloudSandboxProvider`]: deterministic isolated tempdir provider for tests
 
 pub mod cubesandbox;
+mod cubesandbox_client;
 mod cubesandbox_config;
 mod cubesandbox_http;
 mod cubesandbox_parse;
@@ -15,14 +16,21 @@ pub mod docker_provider;
 pub mod mock_provider;
 pub mod provider;
 pub mod provider_workspace;
+pub mod quota_port;
+mod session_coordinated;
+mod session_coordinated_reconnect;
 mod session_durable;
 mod session_fallback;
 mod session_lifecycle;
 pub mod session_manager;
 mod session_transition;
+mod session_workspace_ops;
+mod session_workspace_snapshots;
 pub mod workspace_reconcile;
+pub mod workspace_store_port;
 
 pub use cubesandbox::{CubeSandboxConfig, CubeSandboxProvider};
+pub use cubesandbox_config::{default_envd_ready_timeout_ms, DEFAULT_ENVD_READY_TIMEOUT_MS};
 pub use docker_provider::{DockerCloudSandboxConfig, DockerCloudSandboxProvider};
 pub use mock_provider::MockCloudSandboxProvider;
 pub use provider::{
@@ -39,18 +47,36 @@ pub use provider_workspace::{
     VolumeMountSpec, WorkspacePersistenceMode, MAX_VM_SNAPSHOT_NAME_LEN, MAX_VOLUME_ID_LEN,
     MAX_VOLUME_PRIVATE_DATA_BYTES,
 };
+pub use quota_port::{
+    SandboxInstanceRecord, SandboxQuotaLease, SandboxQuotaPort, SandboxQuotaReserveRequest,
+    DEFAULT_SANDBOX_MEMORY_MB, DEFAULT_SANDBOX_QUOTA_TTL_MS, DEFAULT_SANDBOX_VCPU_MILLIS,
+};
 pub use session_manager::{
     BoundCloudSandboxHandle, DegradationCallback, DegradationEvent, SandboxFallbackStatus,
     SandboxLifecycleMode, SessionSandboxConfig, SessionSandboxLease, SessionSandboxManager,
     DEFAULT_FALLBACK_COOLDOWN_MS,
 };
 pub use session_transition::{RuntimeManagerSnapshot, RuntimeTransitionGuard};
+pub use session_workspace_ops::{
+    DeleteCoordinatedWorkspaceOutcome, RecoverReconcilingWorkspaceOutcome,
+};
+pub use session_workspace_snapshots::{
+    CreateCoordinatedSnapshotOutcome, RecordCoordinatedVolumeVersionSpec,
+};
 pub use workspace_reconcile::{
     apply_workspace_create_metadata, reconcile_readonly_create_intent_stateful,
     reconcile_workspace_attachments, reconcile_workspace_attachments_stateful, PendingCreateIntent,
     ReadOnlyIntentReconcileRequest, ReconcileClearReason, ReconcileProgress,
     WorkspaceReconcileOutcome, WorkspaceReconcileRequest, META_ACCESS_MODE, META_CREATE_INTENT_ID,
     META_LEASE_EPOCH, META_PROJECT_ID, META_TENANT_ID, META_VOLUME_ID, META_WORKSPACE_ID,
+};
+pub use workspace_store_port::{
+    CommitSandboxAttachSpec, CompleteReconcileSpec, CreateWorkspaceSpec, MarkReconcilingSpec,
+    PersistenceStatusUpdate, ReconcilingWorkspaceRecord, SandboxTokenSecretPort,
+    UpdateActiveSandboxStateSpec, WorkspaceActorContext, WorkspaceCoordinationPort,
+    WorkspaceLeaseAcquireResult, WorkspaceLeaseGrant, WorkspaceRecord, WorkspaceSessionBinding,
+    WorkspaceVmSnapshotRecord, WorkspaceVolumeGcRecord, WorkspaceVolumeVersionRecord,
+    DEFAULT_WORKSPACE_LEASE_TTL_MS,
 };
 
 #[cfg(test)]
@@ -310,6 +336,8 @@ mod tests {
                             provider: None,
                             content_base64: Some(b64.clone()),
                             recursive: false,
+                            no_auto_provision: false,
+                            max_bytes: None,
                         },
                     )
                     .await
@@ -326,6 +354,8 @@ mod tests {
                             provider: None,
                             content_base64: None,
                             recursive: false,
+                            no_auto_provision: false,
+                            max_bytes: None,
                         },
                     )
                     .await
@@ -376,6 +406,8 @@ mod tests {
                     provider: None,
                     content_base64: Some(b64),
                     recursive: false,
+                    no_auto_provision: false,
+                    max_bytes: None,
                 },
             )
             .await

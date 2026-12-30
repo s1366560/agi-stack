@@ -461,7 +461,7 @@ test('T1-PCONT-08: Durable HITL approval suspends awaiting_human across restart 
   const snap = await restarted.json('GET', `/api/v1/p/agistack.agent-runtime/sessions/${sid}`);
   assert.ok((snap.total_usage?.input_tokens || snap.total_usage?.prompt_tokens || 0) > 0, 'Expected tracked token usage');
 
-  const doomLoopSrc = readRustNonTestFile(path.join(REPO_ROOT, 'crates/core/src/agent/doom_loop.rs'));
-  assert.match(doomLoopSrc, /\bmax_cost_micros\b/, 'F2.2d: CostBudget in doom_loop.rs must define max_cost_micros');
-  assert.match(doomLoopSrc, /\bmax_wall_ms\b/, 'F2.2d: CostBudget in doom_loop.rs must define max_wall_ms');
+  const budgetSrc = readRustNonTestFile(path.join(REPO_ROOT, 'crates/core/src/agent/budget.rs'));
+  assert.match(budgetSrc, /\bmax_cost_micros\b/, 'F2.2d: CostBudget in budget.rs must define max_cost_micros');
+  assert.match(budgetSrc, /\bmax_wall_ms\b/, 'F2.2d: CostBudget in budget.rs must define max_wall_ms');
 });

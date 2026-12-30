@@ -3,12 +3,12 @@
 use agistack_storage_s3::{validate_bucket_name, validate_endpoint_url, validate_key_prefix};
 use agistack_vault_auth::TenantRole;
 use k8s_openapi::api::core::v1::{EnvVar, ResourceRequirements};
-use kube::CustomResource;
+use kube::{CustomResource, KubeSchema};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub use super::cluster_ops::*;
-use super::{S3CredentialsSecretRef, SecretKeyRef};
+use super::{ConfigMapKeyRef, S3CredentialsSecretRef, SecretKeyRef};
 
 fn default_replicas() -> i32 {
     2
@@ -43,6 +43,7 @@ pub struct AgiStackClusterSpec {
     pub image: ImageSpec,
     /// Desired replica count (default `2`; omitted from Deployment SSA patch when HPA is active and not quiesced).
     #[serde(default = "default_replicas")]
+    #[schemars(range(min = 0))]
     pub replicas: i32,
     /// Authentication, shared encrypted vault, bootstrap admin, and CORS settings.
     pub auth: AuthSpec,
@@ -108,8 +109,13 @@ impl AgiStackClusterSpec {
         if let Some(ref ingress) = self.ingress {
             ingress.validate()?;
         }
+        let effective_replicas = if self.autoscaling.enabled {
+            self.autoscaling.min_replicas
+        } else {
+            self.replicas
+        };
         if let Some(ref pdb) = self.pdb {
-            pdb.validate()?;
+            pdb.validate_for_replicas(effective_replicas)?;
         }
         self.monitoring.validate()?;
         self.pod.validate()?;
@@ -118,9 +124,11 @@ impl AgiStackClusterSpec {
 }
 
 /// Container image reference and pull policy.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, KubeSchema)]
 #[serde(rename_all = "camelCase")]
+#[x_kube(validation = Rule::new("size(self.tag) > 0 || (has(self.digest) && size(self.digest) > 0)").message("spec.image must specify at least one of tag or digest"))]
 pub struct ImageSpec {
+    #[schemars(length(min = 1))]
     pub repository: String,
     #[serde(default)]
     pub tag: String,
@@ -264,10 +272,13 @@ pub struct PostgresStorageSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
     pub max_connections: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
     pub lease_pool_connections: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 100))]
     pub statement_timeout_ms: Option<u64>,
 }
 
@@ -299,6 +310,7 @@ impl PostgresStorageSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct S3StorageSpec {
+    #[schemars(length(min = 3, max = 63))]
     pub bucket: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
@@ -311,6 +323,9 @@ pub struct S3StorageSpec {
     #[serde(default)]
     pub ensure_bucket: bool,
     pub credentials_secret_ref: S3CredentialsSecretRef,
+    /// Optional ConfigMap key containing a custom PEM CA bundle for self-signed S3/MinIO TLS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_bundle_config_map_ref: Option<ConfigMapKeyRef>,
 }
 
 impl S3StorageSpec {
@@ -332,6 +347,9 @@ impl S3StorageSpec {
         }
         self.credentials_secret_ref
             .validate("spec.storage.s3.credentialsSecretRef")?;
+        if let Some(ref ca_ref) = self.ca_bundle_config_map_ref {
+            ca_ref.validate("spec.storage.s3.caBundleConfigMapRef")?;
+        }
         Ok(())
     }
 }
@@ -385,9 +403,27 @@ impl LlmSpec {
     }
 }
 
-/// Plugin seed image, PVC, and bootstrap flags.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// Runtime plugin management governance policy for Cloud clusters (RFC 0001).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum PluginManagementMode {
+    #[default]
+    Dynamic,
+    DeclarativeOnly,
+}
+
+impl PluginManagementMode {
+    pub const fn env_value(self) -> &'static str {
+        match self {
+            Self::Dynamic => "dynamic",
+            Self::DeclarativeOnly => "declarative_only",
+        }
+    }
+}
+
+/// Plugin seed image, PVC, governance mode, and bootstrap flags.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, KubeSchema)]
 #[serde(rename_all = "camelCase")]
+#[x_kube(validation = Rule::new("!(has(self.seedImage) && has(self.seedVolumeClaimName))").message("spec.plugins.seedImage and spec.plugins.seedVolumeClaimName are mutually exclusive"))]
 pub struct PluginsSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_image: Option<String>,
@@ -397,6 +433,8 @@ pub struct PluginsSpec {
     pub skip_default_plugins: bool,
     #[serde(default)]
     pub disable_external_plugins: bool,
+    #[serde(default)]
+    pub management_mode: PluginManagementMode,
 }
 
 impl PluginsSpec {
@@ -446,9 +484,26 @@ pub enum SandboxMode {
     DinD,
 }
 
+/// Declarative workspace persistence mode for CubeSandbox clusters (RFC 0002 Stage 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum CubeSandboxPersistenceMode {
+    DurableVolume,
+    EphemeralLocalDev,
+}
+
+impl CubeSandboxPersistenceMode {
+    pub const fn env_value(self) -> &'static str {
+        match self {
+            Self::DurableVolume => "durable_volume",
+            Self::EphemeralLocalDev => "ephemeral_local_dev",
+        }
+    }
+}
+
 /// Cloud sandbox configuration.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, KubeSchema)]
 #[serde(rename_all = "camelCase")]
+#[x_kube(validation = Rule::new("!(self.mode == 'DinD' && has(self.cubeSandbox) && self.cubeSandbox.requireDurableWorkspace)").message("spec.sandbox.cubeSandbox.requireDurableWorkspace cannot be true when spec.sandbox.mode is DinD"))]
 pub struct SandboxSpec {
     #[serde(default)]
     pub mode: SandboxMode,
@@ -462,6 +517,12 @@ impl SandboxSpec {
     pub fn validate(&self) -> Result<(), String> {
         if let Some(ref cube) = self.cube_sandbox {
             cube.validate()?;
+            if self.mode == SandboxMode::DinD && cube.require_durable_workspace {
+                return Err(
+                    "spec.sandbox.cubeSandbox.requireDurableWorkspace cannot be true when spec.sandbox.mode is DinD"
+                        .into(),
+                );
+            }
         }
         if let Some(ref dind) = self.dind {
             dind.validate()?;
@@ -471,8 +532,9 @@ impl SandboxSpec {
 }
 
 /// Declarative CubeSandbox defaults seeded into `agistack.cloud-sandbox` on pod boot.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, KubeSchema)]
 #[serde(rename_all = "camelCase")]
+#[x_kube(validation = Rule::new("!(self.requireDurableWorkspace && has(self.persistenceMode) && self.persistenceMode == 'EphemeralLocalDev')").message("spec.sandbox.cubeSandbox.requireDurableWorkspace cannot be true when persistenceMode is EphemeralLocalDev"))]
 pub struct CubeSandboxSpec {
     pub api_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -487,6 +549,16 @@ pub struct CubeSandboxSpec {
     pub api_key_secret_ref: Option<SecretKeyRef>,
     #[serde(default)]
     pub sync_secrets_on_boot: bool,
+    /// Optional workspace persistence policy seeded as `AGISTACK_SANDBOX_PERSISTENCE_MODE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistence_mode: Option<CubeSandboxPersistenceMode>,
+    /// Optional default external volume driver (Host defaults to `juicefs` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 64), regex(pattern = r"^[a-z0-9_-]{1,64}$"))]
+    pub default_volume_driver: Option<String>,
+    /// When true, fails closed on startup and runtime config changes unless durable CubeSandbox workspaces are active.
+    #[serde(default)]
+    pub require_durable_workspace: bool,
 }
 
 impl CubeSandboxSpec {
@@ -502,6 +574,27 @@ impl CubeSandboxSpec {
         }
         if let Some(ref key_ref) = self.api_key_secret_ref {
             key_ref.validate("spec.sandbox.cubeSandbox.apiKeySecretRef")?;
+        }
+        if let Some(ref raw_driver) = self.default_volume_driver {
+            let driver = raw_driver.trim();
+            let valid = !driver.is_empty()
+                && driver.len() <= 64
+                && driver.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                });
+            if !valid {
+                return Err(format!(
+                    "spec.sandbox.cubeSandbox.defaultVolumeDriver '{raw_driver}' must be 1..=64 ASCII lowercase alphanumeric, '-', or '_' characters"
+                ));
+            }
+        }
+        if self.require_durable_workspace
+            && self.persistence_mode == Some(CubeSandboxPersistenceMode::EphemeralLocalDev)
+        {
+            return Err(
+                "spec.sandbox.cubeSandbox.requireDurableWorkspace cannot be true when persistenceMode is EphemeralLocalDev"
+                    .into(),
+            );
         }
         Ok(())
     }

@@ -4,6 +4,7 @@ use agistack_cloud_edge_contracts::DeviceTunnelFrame;
 use tokio::sync::mpsc;
 
 use super::*;
+use crate::task_dispatcher::retired_hold;
 
 const UNCONFIRMED: &str = "AGENT_COMPLETION_UNCONFIRMED";
 
@@ -44,14 +45,16 @@ fn result_frame(id: &str, sid: &str, v: &serde_json::Value) -> Option<DeviceTunn
             task_id,
             final_text: v["final_text"].as_str()?.to_string(),
         }),
+        "awaiting_user" if v["failure"]["code"].as_str().is_some_and(retired_hold) => {
+            Some(DeviceTunnelFrame::TaskFailed {
+                task_id,
+                error: "AGENT_FAILED".into(),
+            })
+        }
         "awaiting_user" => Some(DeviceTunnelFrame::TaskPaused {
             task_id,
             remote_session_id: sid.into(),
-            code: v["failure"]["code"]
-                .as_str()
-                .filter(|c| matches!(*c, "SUPERVISOR_UNAVAILABLE" | "LOOP_PAUSED"))
-                .unwrap_or("AWAITING_HUMAN")
-                .into(),
+            code: "AWAITING_HUMAN".into(),
         }),
         "cancelled" => Some(DeviceTunnelFrame::TaskFailed {
             task_id,
@@ -108,6 +111,16 @@ impl CloudEdgeClient {
         let frame: DeviceTunnelFrame = serde_json::from_value(value)
             .map_err(|_| RuntimeError::Other("invalid device receipt".into()))?;
         match &frame {
+            DeviceTunnelFrame::TaskPaused {
+                task_id,
+                remote_session_id,
+                code,
+            } if task_id == id && remote_session_id == sid && retired_hold(code) => {
+                Ok(Some(DeviceTunnelFrame::TaskFailed {
+                    task_id: task_id.clone(),
+                    error: "AGENT_FAILED".into(),
+                }))
+            }
             DeviceTunnelFrame::TaskPaused {
                 task_id,
                 remote_session_id,
@@ -180,7 +193,9 @@ impl CloudEdgeClient {
             return;
         };
         if !pending(&frame) {
-            let _ = out_tx.try_send(frame);
+            if let Err(err) = out_tx.try_send(frame) {
+                tracing::warn!(task_id = %id, error = %err, "dropped non-pending cancel receipt frame");
+            }
             return;
         }
 
@@ -220,7 +235,9 @@ impl CloudEdgeClient {
             }
         }
         if let Ok(Some(result)) = self.saved_receipt(&key, id).await {
-            let _ = out_tx.try_send(result);
+            if let Err(err) = out_tx.try_send(result) {
+                tracing::warn!(task_id = %id, error = %err, "dropped post-cancel receipt frame");
+            }
         }
     }
 
@@ -230,6 +247,7 @@ impl CloudEdgeClient {
         task_id: String,
         out_tx: mpsc::Sender<DeviceTunnelFrame>,
     ) {
+        let tid = task_id.clone();
         let frame = DeviceTunnelFrame::TaskFailed {
             task_id,
             error: "remote task dispatch is disabled by local device policy".into(),
@@ -240,7 +258,9 @@ impl CloudEdgeClient {
             .await
             .is_ok()
         {
-            let _ = out_tx.try_send(frame);
+            if let Err(err) = out_tx.try_send(frame) {
+                tracing::warn!(task_id = %tid, error = %err, "dropped disabled-policy rejection frame");
+            }
         }
     }
 
@@ -286,7 +306,9 @@ impl CloudEdgeClient {
         let guard = self.receipt_lock.lock().await;
         match self.saved_receipt(&key, &task_id).await {
             Ok(Some(frame)) => {
-                let _ = out_tx.try_send(frame);
+                if let Err(err) = out_tx.try_send(frame) {
+                    tracing::warn!(task_id = %task_id, error = %err, "dropped cached receipt replay frame");
+                }
                 return;
             }
             Err(_) => return,
@@ -322,7 +344,9 @@ impl CloudEdgeClient {
             relays.insert(remote_session_id.clone(), (task_id.clone(), out_tx.clone()));
         }
         drop(guard);
-        let _ = out_tx.try_send(ack);
+        if let Err(err) = out_tx.try_send(ack) {
+            tracing::warn!(task_id = %task_id, error = %err, "dropped task ack frame");
+        }
         let exec_principal = self.inbound_execution_principal();
         let client = Arc::clone(self);
         tokio::spawn(async move {

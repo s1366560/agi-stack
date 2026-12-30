@@ -1,4 +1,4 @@
-.PHONY: help init build build-operator generate-crds dev dev-web dev-desktop headless plugin-seeds plugin-local test test-rust test-scripts-node test-k8s test-web test-desktop test-quickjs test-plugin-cli test-plugin-process-native test-plugin-packages test-plugin-clients test-plugin-desktop-dual test-plugin-desktop-public test-plugin-cloud-public test-plugin-standalone test-plugin-history test-plugin-soak test-plugin-delivery lint fmt wasm export-ts check-export-ts check-workspace check-plugins check-arch bench ci ci-plan clean disk-usage
+.PHONY: help init build build-operator build-admin generate-crds dev dev-web dev-admin dev-desktop headless plugin-seeds plugin-local test test-rust test-scripts-node test-k8s test-web test-admin test-admin-e2e test-desktop test-quickjs test-plugin-cli test-plugin-process-native test-plugin-packages test-plugin-clients test-plugin-desktop-dual test-plugin-desktop-public test-plugin-cloud-public test-plugin-standalone test-plugin-history test-plugin-soak test-plugin-delivery lint fmt wasm export-ts check-export-ts check-workspace check-plugins check-arch bench ci ci-plan clean disk-usage
 
 # The Host resolves the worker alongside its own executable, including CLI checks.
 HOST_PACKAGES := -p agistack-host -p agistack-plugin-host
@@ -10,10 +10,12 @@ help:
 	@echo "AGI Stack Unified Rust Workspace"
 	@echo "  make build        - Build the Host, plugin worker, sidecars, web and desktop apps"
 	@echo "  make build-operator - Build the Kubernetes agistack-operator binary"
+	@echo "  make build-admin  - Build agistack-admin-api and the @agistack/admin-web SPA"
 	@echo "  make generate-crds  - Regenerate charts/agistack-operator/crds/*.yaml from Rust CRDs"
 	@echo "  make dev          - Start agistack-host --profile cloud on :8000"
 	@echo "  make dev DEV_MARKET_FAKE_DNS=1 - Trust synthetic DNS for the official market on loopback Cloud"
 	@echo "  make dev-web      - Start Vite dev server on :3000 (proxying :8000)"
+	@echo "  make dev-admin    - Start Vite dev server for @agistack/admin-web on :3001 (proxying :8080)"
 	@echo "  make dev-desktop  - Build Rust host + web bundle and launch Electron shell"
 	@echo "  make cua-helper  - Build the native Computer Use helper for this platform"
 	@echo "  make test-cua-linux - Test the AT-SPI helper and MCP with an isolated D-Bus fixture"
@@ -29,6 +31,8 @@ help:
 	@echo "  make test         - Run all Rust tests (including ts-rs export), Web, Desktop and QuickJS tests"
 	@echo "  make test-scripts-node - Run pure-Node script and governance unit tests without Cargo"
 	@echo "  make test-k8s     - Validate operator CRD parity, Helm chart, examples, and helm lint/template matrix"
+	@echo "  make test-admin   - Run agistack-admin-api Rust tests and @agistack/admin-web typecheck, tests, and build"
+	@echo "  make test-admin-e2e - Run live dual-tenant isolation E2E against PostgreSQL (requires TEST_DATABASE_URL)"
 	@echo "  make test-desktop - Run Electron desktop shell and release script tests"
 	@echo "  make test-plugin-cli - Build, sign and install external projects with the CLI"
 	@echo "  make test-plugin-process-native - Swap signed debug and release programs on Unix"
@@ -63,6 +67,10 @@ build: check-workspace cua-helper
 build-operator: check-workspace
 	cargo build -p agistack-operator
 
+build-admin: check-workspace
+	cargo build --locked -p agistack-admin-api
+	pnpm --filter @agistack/admin-web build
+
 generate-crds:
 	cargo run -p agistack-operator -- crds --out-dir charts/agistack-operator/crds
 
@@ -82,6 +90,9 @@ endif
 
 dev-web:
 	pnpm --filter @agistack/web dev
+
+dev-admin:
+	pnpm --filter @agistack/admin-web dev
 
 CUA_HELPER := $(or $(CARGO_TARGET_DIR),target)/debug/agistack-cua-helper$(if $(filter Windows_NT,$(OS)),.exe)
 ifeq ($(CUA),1)
@@ -147,6 +158,18 @@ test-k8s:
 test-web:
 	pnpm --filter @agistack/web test
 
+test-admin:
+	cargo test --locked -p agistack-admin-contracts -p agistack-admin-api
+	pnpm --filter @agistack/admin-web typecheck
+	pnpm --filter @agistack/admin-web test
+	pnpm --filter @agistack/admin-web build
+
+test-admin-e2e:
+	@test -n "$$TEST_DATABASE_URL" || { echo "Set TEST_DATABASE_URL=postgres://... to run live dual-tenant Admin Portal E2E"; exit 1; }
+	cargo build --locked -p agistack-host -p agistack-admin-api
+	pnpm --filter @agistack/admin-web build
+	node --test tests/e2e/admin_portal_isolation.mjs
+
 test-desktop:
 	pnpm --filter @agistack/desktop test && node --test scripts/desktop-update-manifest.test.mjs scripts/desktop-host-contracts.test.mjs scripts/desktop-stage-resources.test.mjs scripts/desktop-stage-resources-cli.test.mjs scripts/desktop-verify-os-signature.test.mjs scripts/desktop-mac-notarize-dmg.test.mjs
 
@@ -195,7 +218,7 @@ test-plugin-automation: plugin-test-host
 
 test-plugin-clients: plugin-test-host plugin-test-web
 	pnpm --filter @agistack/desktop build
-	node --test --test-concurrency=1 apps/web/scripts/plugin-browser.mjs tests/e2e/plugin_ui_upgrade.mjs tests/e2e/plugin_local_market_ui.mjs tests/e2e/plugin_first_boot_ui.mjs tests/e2e/plugin_rightbar.mjs tests/e2e/plugin_parallel_ui.mjs tests/e2e/plugin_plan_upgrade_ui.mjs tests/e2e/plugin_stream_upgrade_ui.mjs tests/e2e/plugin_supervision_ui.mjs tests/e2e/plugin_workspace_upgrade_ui.mjs tests/e2e/plugin_records_upgrade_ui.mjs tests/e2e/plugin_automation_records_ui.mjs tests/e2e/plugin_bot_upgrade_ui.mjs tests/e2e/plugin_bot_desktop_upgrade.mjs tests/e2e/plugin_bot_task_center.mjs tests/e2e/plugin_desktop_lease_pressure.mjs tests/e2e/plugin_signed_ui.mjs tests/e2e/plugin_notifications.mjs tests/e2e/plugin_ux_journey.mjs apps/desktop/tests/isolatedRestart.mjs
+	node --test --test-concurrency=1 apps/web/scripts/plugin-browser.mjs tests/e2e/plugin_ui_upgrade.mjs tests/e2e/plugin_local_market_ui.mjs tests/e2e/plugin_first_boot_ui.mjs tests/e2e/plugin_rightbar.mjs tests/e2e/plugin_parallel_ui.mjs tests/e2e/plugin_plan_upgrade_ui.mjs tests/e2e/plugin_stream_upgrade_ui.mjs tests/e2e/plugin_long_turn_ui.mjs tests/e2e/plugin_workspace_upgrade_ui.mjs tests/e2e/plugin_records_upgrade_ui.mjs tests/e2e/plugin_automation_records_ui.mjs tests/e2e/plugin_bot_upgrade_ui.mjs tests/e2e/plugin_bot_desktop_upgrade.mjs tests/e2e/plugin_bot_task_center.mjs tests/e2e/plugin_desktop_lease_pressure.mjs tests/e2e/plugin_signed_ui.mjs tests/e2e/plugin_notifications.mjs tests/e2e/plugin_ux_journey.mjs apps/desktop/tests/isolatedRestart.mjs
 
 test-plugin-desktop-dual: plugin-test-host
 	pnpm --filter @agistack/desktop build
@@ -281,7 +304,7 @@ disk-usage:
 	du -sh target node_modules crates apps 2>/dev/null || true
 
 clean:
-	rm -rf apps/web/dist apps/desktop/dist .agistack-data
+	rm -rf apps/web/dist apps/admin-web/dist apps/desktop/dist .agistack-data
 
 .PHONY: cua-helper test-cua-linux test-cua-linux-fixtures test-cua-windows test-cua-macos test-cua-vision test-cua-apps test-cua-deepseek
 cua-helper:

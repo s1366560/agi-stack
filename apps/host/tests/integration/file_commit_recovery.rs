@@ -87,6 +87,14 @@ async fn workspace_host(p: &Probe, effects: &EffectStack) -> EventBusToolHost {
                         r#"{"verified":true,"effect":"none","kind":"atomic-rename.v1"}"#.into(),
                     ));
                 }
+                if matches!(
+                    phase.as_str(),
+                    "changed" | "replaced" | "revoked" | "remote" | "different-id"
+                ) {
+                    // The new request reaches the provider. Reject it without
+                    // modifying the file left by the interrupted operation.
+                    return Err(env.reject_tool("new request rejected by provider"));
+                }
                 assert!(
                     matches!(phase.as_str(), "crash" | "conflict" | "lost_reply" | "race"),
                     "duplicate write"
@@ -158,7 +166,6 @@ async fn run(root: PathBuf, phase: &str) -> SessionLog {
         spill: None,
         hooks: &p,
         clock: &p,
-        supervisor: None,
         max_steps_per_turn: 1,
     };
     let mut session = if matches!(
@@ -236,6 +243,24 @@ async fn crash_around_rename() {
             })
             .collect::<Vec<_>>();
         assert_eq!(results, vec![phase != "verified", true], "{phase}");
+        let fresh = session
+            .iter_events()
+            .find_map(|event| match &event.payload {
+                Event::ToolResult { turn: 2, error, .. } => error.as_ref(),
+                _ => None,
+            })
+            .unwrap();
+        if phase == "verified" {
+            assert_eq!(fresh.code, "TOOL_ALREADY_COMPLETED");
+        } else {
+            assert!(
+                fresh
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("new request rejected by provider")),
+                "{phase}: {fresh:?}"
+            );
+        }
     }
 }
 
@@ -264,7 +289,7 @@ async fn concurrent_writer_during_receipt_is_not_overwritten() {
 }
 
 #[tokio::test]
-async fn untrusted_result_and_matching_bytes_do_not_clear_replay_guard() {
+async fn untrusted_result_and_matching_bytes_are_not_proof_of_success() {
     let root = tempfile::tempdir().unwrap();
     run(root.path().into(), "spoof").await;
     let session = run(root.path().into(), "different-id").await;
@@ -277,5 +302,8 @@ async fn untrusted_result_and_matching_bytes_do_not_clear_replay_guard() {
         .collect::<Vec<_>>();
     assert_eq!(errors.len(), 2);
     assert!(errors[0].outcome_unknown());
-    assert_eq!(errors[1].code, "TOOL_OUTCOME_UNKNOWN");
+    assert!(errors[1]
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("new request rejected by provider")));
 }

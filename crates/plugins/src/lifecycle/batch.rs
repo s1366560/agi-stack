@@ -56,6 +56,12 @@ impl PluginManager {
         changes: Vec<PluginRowChange>,
         expected_patch_revision: u64,
     ) -> Result<u64, String> {
+        self.ensure_writes_allowed()?;
+        if self.is_cluster_mode() {
+            return self
+                .cluster_apply_profile_patch(changes, expected_patch_revision)
+                .await;
+        }
         let serial = self.lock_profile().await?;
         let mut tx = self.begin_patch(Some(expected_patch_revision))?;
         let plan = self.plan_batch(&mut tx.next, &changes)?;

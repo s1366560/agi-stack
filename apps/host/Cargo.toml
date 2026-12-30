@@ -13,6 +13,7 @@ path = "src/main.rs"
 [features]
 default = ["native-ports"]
 native-ports = ["agistack-guest-adapters/current"]
+otel = []
 
 [dependencies]
 agistack-guest-adapters = { path = "../guest-adapters" }

@@ -238,26 +238,8 @@ impl Operations {
                     principal: req.principal.clone(),
                     journal,
                 };
-                match (id, req.query_param("view"), req.query_param("session_id")) {
-                    ("pending", Some("tool-reviews"), None) | ("pending-notices", None, None) => {
-                        match ops
-                            .pending(&store, req.query_param("cursor"), req.query_param("limit"))
-                            .await
-                        {
-                            Ok(page) if id == "pending-notices" => {
-                                Response::ok_json(&super::pending::notices(page))
-                                    .with_header("Cache-Control", "no-store")
-                            }
-                            Ok(page) => {
-                                Response::ok_json(&page).with_header("Cache-Control", "no-store")
-                            }
-                            Err(err) => response(Err(err), None),
-                        }
-                    }
-                    (_, Some("pending-notice"), Some(sid)) => {
-                        response(ops.pending_record(&store, sid, id).await, Some(id))
-                    }
-                    (_, None, Some(sid)) => match ops.query(&store, sid, id).await {
+                match (req.query_param("view"), req.query_param("session_id")) {
+                    (None, Some(sid)) => match ops.query(&store, sid, id).await {
                         Ok(receipt)
                             if req.query_param("include_final_text") == Some("true")
                                 && receipt.status == Status::Completed
@@ -293,31 +275,13 @@ impl Operations {
                             principal: req.principal.clone(),
                             journal: journal?,
                         };
-                        if req.body.len() > 32 * 1024 {
-                            return Err(error("INVALID_OPERATION"));
-                        }
                         match req.query_param("action") {
-                            Some("supervision_retry") => {
-                                let input =
-                                    req.json_body().map_err(|_| error("INVALID_OPERATION"))?;
-                                Box::pin(ops.retry_supervision(&store, id, input)).await
-                            }
-                            Some("supervision") => {
-                                let input =
-                                    req.json_body().map_err(|_| error("INVALID_OPERATION"))?;
-                                ops.supervise(&store, id, input).await
-                            }
                             Some("resume") if req.body.len() <= 4096 => {
                                 let input =
                                     req.json_body().map_err(|_| error("INVALID_OPERATION"))?;
                                 ops.resume(&store, id, input).await
                             }
-                            None => {
-                                let input =
-                                    req.json_body().map_err(|_| error("INVALID_OPERATION"))?;
-                                ops.review(&store, id, input).await
-                            }
-                            Some(_) => Err(error("INVALID_OPERATION")),
+                            _ => Err(error("INVALID_OPERATION")),
                         }
                     }
                     .await,

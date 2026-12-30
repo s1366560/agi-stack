@@ -10,6 +10,9 @@ use agistack_storage_s3::{validate_id, S3Config};
 
 use crate::cli::HostCli;
 
+pub const DEFAULT_CLOUD_S3_ATTEMPT_TIMEOUT_MS: u64 = 10_000;
+pub const DEFAULT_CLOUD_S3_MAX_RETRY_ATTEMPTS: u32 = 3;
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct CloudStorageEnvSnapshot {
     pub storage_backend_override: Option<String>,
@@ -24,6 +27,9 @@ pub struct CloudStorageEnvSnapshot {
     pub s3_key_prefix: Option<String>,
     pub s3_force_path_style: Option<bool>,
     pub s3_ensure_bucket: bool,
+    pub s3_operation_timeout_ms: Option<u64>,
+    pub s3_operation_attempt_timeout_ms: Option<u64>,
+    pub s3_max_retry_attempts: Option<u32>,
     pub neo4j_uri: Option<String>,
     pub neo4j_user: Option<String>,
     pub neo4j_password: Option<String>,
@@ -48,6 +54,12 @@ impl fmt::Debug for CloudStorageEnvSnapshot {
             .field("s3_key_prefix", &self.s3_key_prefix)
             .field("s3_force_path_style", &self.s3_force_path_style)
             .field("s3_ensure_bucket", &self.s3_ensure_bucket)
+            .field("s3_operation_timeout_ms", &self.s3_operation_timeout_ms)
+            .field(
+                "s3_operation_attempt_timeout_ms",
+                &self.s3_operation_attempt_timeout_ms,
+            )
+            .field("s3_max_retry_attempts", &self.s3_max_retry_attempts)
             .field("neo4j_uri", &redacted_opt(&self.neo4j_uri))
             .field("neo4j_user", &self.neo4j_user)
             .field("neo4j_password", &redacted_opt(&self.neo4j_password))
@@ -68,6 +80,14 @@ fn parse_bool_env(name: &str) -> Option<bool> {
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
     })
+}
+
+fn parse_u64_env(name: &str) -> Option<u64> {
+    non_empty_env(name).and_then(|v| v.parse::<u64>().ok())
+}
+
+fn parse_u32_env(name: &str) -> Option<u32> {
+    non_empty_env(name).and_then(|v| v.parse::<u32>().ok())
 }
 
 impl CloudStorageEnvSnapshot {
@@ -134,6 +154,14 @@ impl CloudStorageEnvSnapshot {
             s3_ensure_bucket: parse_bool_env("AGISTACK_S3_ENSURE_BUCKET")
                 .or_else(|| parse_bool_env("S3_ENSURE_BUCKET"))
                 .unwrap_or(false),
+            s3_operation_timeout_ms: parse_u64_env("AGISTACK_S3_OPERATION_TIMEOUT_MS")
+                .or_else(|| parse_u64_env("S3_OPERATION_TIMEOUT_MS")),
+            s3_operation_attempt_timeout_ms: parse_u64_env(
+                "AGISTACK_S3_OPERATION_ATTEMPT_TIMEOUT_MS",
+            )
+            .or_else(|| parse_u64_env("S3_OPERATION_ATTEMPT_TIMEOUT_MS")),
+            s3_max_retry_attempts: parse_u32_env("AGISTACK_S3_MAX_RETRY_ATTEMPTS")
+                .or_else(|| parse_u32_env("S3_MAX_RETRY_ATTEMPTS")),
             neo4j_uri: non_empty_env("NEO4J_URI"),
             neo4j_user: non_empty_env("NEO4J_USER"),
             neo4j_password: std::env::var("NEO4J_PASSWORD").ok(),
@@ -420,6 +448,18 @@ fn build_validated_s3_config(env: &CloudStorageEnvSnapshot) -> Result<S3Config, 
         .s3_force_path_style
         .unwrap_or_else(|| env.s3_endpoint.is_some());
     cfg.ensure_bucket = env.s3_ensure_bucket;
+    if let Some(op_ms) = env.s3_operation_timeout_ms {
+        cfg.operation_timeout_ms = op_ms;
+    }
+    cfg.operation_attempt_timeout_ms = Some(
+        env.s3_operation_attempt_timeout_ms
+            .unwrap_or(DEFAULT_CLOUD_S3_ATTEMPT_TIMEOUT_MS)
+            .min(cfg.operation_timeout_ms),
+    );
+    cfg.max_retry_attempts = Some(
+        env.s3_max_retry_attempts
+            .unwrap_or(DEFAULT_CLOUD_S3_MAX_RETRY_ATTEMPTS),
+    );
     cfg.validate()
         .map_err(|err| format!("invalid S3 spill storage configuration: {err}"))?;
     Ok(cfg)

@@ -48,10 +48,7 @@ fn result(status: &str, reason: &str, text: &str) -> Value {
         "failed" if reason != "completed" => {
             update("failed", if text.is_empty() { reason } else { text })
         }
-        _ => update(
-            "unknown",
-            "The result is uncertain. Check the outcome before retrying.",
-        ),
+        _ => update("unknown", "The Agent did not return a complete result."),
     }
 }
 
@@ -61,7 +58,6 @@ fn replay(events: &[Value]) -> Value {
     let mut answer = String::new();
     let mut end = "";
     let mut interrupted = false;
-    let mut pause = None;
     for event in events {
         let payload = &event["payload"];
         match payload["type"].as_str() {
@@ -69,17 +65,6 @@ fn replay(events: &[Value]) -> Value {
                 answer.clear();
                 end = "";
                 interrupted = false;
-                pause = None;
-            }
-            Some("plugin_custom")
-                if payload["data"]["plugin_id"] == "agistack.agent-runtime"
-                    && payload["data"]["event_type"] == "supervisor.review.v1" =>
-            {
-                pause = match payload["data"]["payload"]["decision"].as_str() {
-                    Some("paused") => Some("LOOP_PAUSED"),
-                    Some("unavailable") => Some("SUPERVISOR_UNAVAILABLE"),
-                    _ => None,
-                }
             }
             Some("assistant_attempt") => interrupted = true,
             Some("assistant_message") => {
@@ -97,13 +82,10 @@ fn replay(events: &[Value]) -> Value {
         }
     }
     if end == "awaiting_human" {
-        return agistack_bot_bridge::intervention(pause, false);
+        return agistack_bot_bridge::missing_approval();
     }
     if interrupted && end == "completed" {
-        return update(
-            "unknown",
-            "The Agent response was interrupted. Verify the outcome.",
-        );
+        return update("unknown", "The Agent response was interrupted.");
     }
     let status = crate::policy::process(
         "bridge.finish",
@@ -206,7 +188,7 @@ pub(super) async fn drive(
         }
     }
     // A set cancellation flag is not a terminal event. Recover the durable
-    // turn if it raced our stop, otherwise require explicit reconciliation.
+    // turn if it raced our stop, otherwise report a failed delegation.
     if let Ok(answer) = tokio::time::timeout(
         Duration::from_millis(350),
         recover(&host, &principal, &sid, req.run_id.as_deref()),
@@ -218,9 +200,9 @@ pub(super) async fn drive(
         }
     }
     let detail = if cancelled {
-        "The Agent did not confirm cancellation. Verify the outcome."
+        "The Agent did not confirm cancellation."
     } else {
-        "The Agent timed out. Check the outcome before retrying."
+        "The Agent timed out."
     };
     update("unknown", detail)
 }
@@ -345,10 +327,10 @@ async fn run_turn(
             .unwrap_or(Value::Null);
             return result(status.as_str().unwrap_or_default(), reason, text);
         }
-        if let Some(code @ ("SUPERVISOR_UNAVAILABLE" | "LOOP_PAUSED")) =
-            reply["pause_code"].as_str()
-        {
-            return agistack_bot_bridge::intervention(Some(code), false);
+        // A separate pause reason is not an approval, even if an older peer
+        // retained a typed request in its session snapshot.
+        if !reply["pause_code"].is_null() {
+            return agistack_bot_bridge::missing_approval();
         }
         // Older providers instead end the turn and require a second request
         // to resume it. Do not send a new user message for either protocol.

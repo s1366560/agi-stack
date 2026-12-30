@@ -1,7 +1,7 @@
 import { useId, useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
 import { useBotI18n, type BotMessageKey } from './i18n';
-import type { routineTargets } from './useRoutines';
+import type { routineTargets, useRoutines } from './useRoutines';
 import type { BotRoutine } from '@agistack/bot-contracts/generated/BotRoutine';
 import type { BotSchedule } from '@agistack/bot-contracts/generated/BotSchedule';
 
@@ -105,7 +105,18 @@ export function ScheduleFields({ value, report, change }: {
   </>;
 }
 
-export function RoutineEditor({ initial, save, back, busy, targets, selectTarget }: {
+function applyRoutineEdits(base: BotRoutine, draft: BotRoutine, latest: BotRoutine): BotRoutine {
+  return {
+    ...latest,
+    name: draft.name === base.name ? latest.name : draft.name,
+    objective: draft.objective === base.objective ? latest.objective : draft.objective,
+    enabled: draft.enabled === base.enabled ? latest.enabled : draft.enabled,
+    schedule: JSON.stringify(draft.schedule) === JSON.stringify(base.schedule) ? latest.schedule : draft.schedule,
+  };
+}
+
+export function RoutineEditor({ initial, save, back, busy, targets, selectTarget, conflict }: {
+  conflict?: ReturnType<typeof useRoutines>['conflict'];
   targets: ReturnType<typeof routineTargets>; selectTarget?: boolean;
   initial: BotRoutine; save: (item: BotRoutine) => void; back: () => void; busy: boolean;
 }) {
@@ -113,12 +124,13 @@ export function RoutineEditor({ initial, save, back, busy, targets, selectTarget
   const [value, setValue] = useState(initial);
   const target = targets.find(option => option.key === value.conversation_id);
   const rule = value.schedule;
-  const details = rule.kind === 'interval' ? bt('bot.routines.intervalMinutes', { count: rule.minutes })
+  const latest = conflict?.latest;
+  const details = (rule: BotSchedule) => rule.kind === 'interval' ? bt('bot.routines.intervalMinutes', { count: rule.minutes })
     : [rule.kind === 'weekly' ? rule.weekdays.map(day => bt(weekdayKeys[day - 1])).join(', ')
       : rule.kind === 'monthly' ? bt('bot.routines.monthlyDay', { day: rule.day })
       : rule.kind === 'once' ? rule.date : rule.kind === 'cron' ? rule.expression : '',
       'time' in rule ? rule.time : '', rule.time_zone].filter(Boolean).join(' · ');
-  const valid = target && value.name.trim() && (value.report || value.objective.trim())
+  const valid = !conflict && target && value.name.trim() && (value.report || value.objective.trim())
     && (!value.report || rule.kind === 'daily' || rule.kind === 'weekly')
     && (rule.kind !== 'weekly' || rule.weekdays.length > 0);
   return <form className="bot-stack bot-form bot-routine-form" inert={busy} onSubmit={e => {
@@ -155,9 +167,23 @@ export function RoutineEditor({ initial, save, back, busy, targets, selectTarget
       {bt('bot.routines.enableOnSave')}
     </label>
     {target && <output className="bot-text" aria-label={bt('bot.routines.preview')}>
-      {target.label} · {bt(scheduleKindKeys[rule.kind])} · {details} · {bt(value.enabled ? 'bot.routines.enabled' : 'bot.routines.paused')}
+      {target.label} · {bt(scheduleKindKeys[rule.kind])} · {details(rule)} · {bt(value.enabled ? 'bot.routines.enabled' : 'bot.routines.paused')}
     </output>}
     <p>{bt('bot.routines.hostHint')}</p>
+    {conflict && <div className="bot-banner bot-stack" role="alert">
+      <span>{bt('bot.routines.conflict')}</span>
+      {conflict.loading ? <span>{bt('bot.console.routinesLoading')}</span>
+        : !latest ? <button className="btn sm" type="button" onClick={conflict.retry}>{bt('bot.common.retry')}</button>
+        : <>
+          <strong>{latest.name}</strong>
+          <span>{bt(scheduleKindKeys[latest.schedule.kind])} · {details(latest.schedule)} · {bt(latest.enabled ? 'bot.routines.enabled' : 'bot.routines.paused')}</span>
+          {latest.objective && <span>{latest.objective}</span>}
+          <button type="button" className="btn sm" onClick={() => {
+            setValue(applyRoutineEdits(initial, value, latest));
+            conflict.apply(latest);
+          }}>{bt('bot.routines.reapply')}</button>
+        </>}
+    </div>}
     <div className="bot-row bot-routine-actions">
       <button type="button" className="btn ghost" disabled={busy} onClick={back}>{bt('bot.common.cancel')}</button>
       <button type="submit" className="btn primary" disabled={!valid || busy}>{bt('bot.common.save')}</button>

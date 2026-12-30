@@ -206,6 +206,8 @@ async fn mid_session_dual_failure_on_exec_and_fs_op_combines_primary_and_fallbac
             provider: None,
             content_base64: None,
             recursive: false,
+            no_auto_provision: false,
+            max_bytes: None,
         },
     )
     .await
@@ -247,6 +249,8 @@ async fn mid_session_dual_failure_on_exec_and_fs_op_combines_primary_and_fallbac
                 provider: None,
                 content_base64: None,
                 recursive: false,
+                no_auto_provision: false,
+                max_bytes: None,
             },
         )
         .await
@@ -363,4 +367,128 @@ async fn ephemeral_cancel_mid_destroy_now_still_triggers_drop_cleanup() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(provider.destroy_calls.load(Ordering::SeqCst) >= 1);
+}
+
+#[tokio::test]
+async fn no_auto_provision_read_never_creates_sandbox_and_mock_provider_enforces_max_bytes() {
+    // 1. NEW-C1(c): `no_auto_provision = true` on a non-existent session returns NotFound
+    //    with ZERO `create_sandbox` calls!
+    let provider = Arc::new(ScriptedProvider::new("cubesandbox"));
+    let reg = SandboxProviderRegistry::new();
+    reg.register(Arc::clone(&provider) as Arc<dyn CloudSandboxProvider>);
+    let mgr = SessionSandboxManager::new(
+        reg,
+        Arc::clone(&provider) as Arc<dyn CloudSandboxProvider>,
+        SessionSandboxConfig {
+            lifecycle: SandboxLifecycleMode::PerSession,
+            fallback_enabled: false,
+            ..Default::default()
+        },
+    );
+    let err = mgr
+        .fs_op_for_session(
+            "t1",
+            Some("ghost-session"),
+            SandboxFsRequest {
+                op: SandboxFsOp::ReadFile,
+                path: "reports/a.md".into(),
+                session_id: Some("ghost-session".into()),
+                sandbox_id: None,
+                provider: None,
+                content_base64: None,
+                recursive: false,
+                no_auto_provision: true,
+                max_bytes: Some(768 * 1024),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SandboxProviderError::NotFound(_)),
+        "expected NotFound for non-existent session under no_auto_provision, got {err:?}"
+    );
+    assert_eq!(
+        provider.create_calls.load(Ordering::SeqCst),
+        0,
+        "no_auto_provision read MUST NEVER auto-provision a sandbox"
+    );
+
+    // 2. NEW-I3: MockCloudSandboxProvider enforces `max_bytes` cap on ReadFile.
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Arc::new(crate::MockCloudSandboxProvider::with_id(
+        "mock-cap",
+        "Mock Cap",
+        dir.path().to_path_buf(),
+    ));
+    let reg2 = SandboxProviderRegistry::new();
+    reg2.register(Arc::clone(&mock) as Arc<dyn CloudSandboxProvider>);
+    let mgr2 = SessionSandboxManager::new(
+        reg2,
+        Arc::clone(&mock) as Arc<dyn CloudSandboxProvider>,
+        SessionSandboxConfig::default(),
+    );
+    let payload = vec![b'x'; 256];
+    mgr2.fs_op_for_session(
+        "t1",
+        Some("s-cap"),
+        SandboxFsRequest {
+            op: SandboxFsOp::WriteFile,
+            path: "big.bin".into(),
+            session_id: Some("s-cap".into()),
+            sandbox_id: None,
+            provider: None,
+            content_base64: Some(base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                &payload,
+            )),
+            recursive: false,
+            no_auto_provision: false,
+            max_bytes: None,
+        },
+    )
+    .await
+    .unwrap();
+    let too_big = mgr2
+        .fs_op_for_session(
+            "t1",
+            Some("s-cap"),
+            SandboxFsRequest {
+                op: SandboxFsOp::ReadFile,
+                path: "big.bin".into(),
+                session_id: Some("s-cap".into()),
+                sandbox_id: None,
+                provider: None,
+                content_base64: None,
+                recursive: false,
+                no_auto_provision: true,
+                max_bytes: Some(128),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        too_big.to_string().contains("max_bytes"),
+        "expected max_bytes rejection, got {too_big}"
+    );
+    // Exact fit (256 bytes) succeeds under no_auto_provision!
+    let exact = mgr2
+        .fs_op_for_session(
+            "t1",
+            Some("s-cap"),
+            SandboxFsRequest {
+                op: SandboxFsOp::ReadFile,
+                path: "big.bin".into(),
+                session_id: Some("s-cap".into()),
+                sandbox_id: None,
+                provider: None,
+                content_base64: None,
+                recursive: false,
+                no_auto_provision: true,
+                max_bytes: Some(256),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(exact.ok);
+    assert_eq!(exact.size_bytes, 256);
 }

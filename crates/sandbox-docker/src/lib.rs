@@ -62,6 +62,47 @@ pub struct DockerHardeningPolicy {
     pub no_new_privileges: bool,
     pub pids_limit: i64,
     pub bind_loopback_only: bool,
+    /// Optional dedicated Docker egress network name used when `allow_network == true`
+    /// (configured via `AGISTACK_DOCKER_EGRESS_NETWORK`). Falls back to `"bridge"` when unset;
+    /// `"none"` is always enforced when `allow_network == false`.
+    #[serde(default)]
+    pub egress_network: Option<String>,
+}
+
+/// Environment variable selecting a dedicated Docker egress network for networked sandboxes.
+pub const DOCKER_EGRESS_NETWORK_ENV: &str = "AGISTACK_DOCKER_EGRESS_NETWORK";
+
+/// Read `AGISTACK_DOCKER_EGRESS_NETWORK`, returning `None` when unset or blank.
+pub fn resolve_docker_egress_network() -> Option<String> {
+    std::env::var(DOCKER_EGRESS_NETWORK_ENV)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+pub(crate) fn validate_docker_egress_network(raw: &str) -> CoreResult<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(CoreError::Container(
+            "docker egress_network must be 1..=128 characters".into(),
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("host")
+        || trimmed.to_ascii_lowercase().starts_with("container:")
+    {
+        return Err(CoreError::Container(format!(
+            "docker egress_network '{trimmed}' is disallowed (host/container network namespaces are forbidden)"
+        )));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(CoreError::Container(format!(
+            "docker egress_network '{trimmed}' contains invalid characters (expected [A-Za-z0-9._-])"
+        )));
+    }
+    Ok(trimmed)
 }
 
 impl Default for DockerHardeningPolicy {
@@ -71,6 +112,7 @@ impl Default for DockerHardeningPolicy {
             no_new_privileges: true,
             pids_limit: DEFAULT_PIDS_LIMIT,
             bind_loopback_only: true,
+            egress_network: None,
         }
     }
 }
@@ -82,6 +124,12 @@ impl DockerHardeningPolicy {
                 "docker pids_limit {} out of bounds (expected 16..=65536)",
                 self.pids_limit
             )));
+        }
+        if let Some(ref net) = self.egress_network {
+            let trimmed = net.trim();
+            if !trimmed.is_empty() {
+                validate_docker_egress_network(trimmed)?;
+            }
         }
         Ok(())
     }
@@ -175,6 +223,42 @@ impl DockerContainerRuntime {
             image_pull_policy,
             hardening: DockerHardeningPolicy::default(),
         })
+    }
+
+    /// Connect to the local Docker daemon with an explicit ping timeout.
+    pub async fn connect_with_timeout(timeout: std::time::Duration) -> CoreResult<Self> {
+        let docker = Docker::connect_with_local_defaults().map_err(gerr)?;
+        let rt = Self {
+            docker,
+            image_pull_policy: ImagePullPolicy::Never,
+            hardening: DockerHardeningPolicy::default(),
+        };
+        rt.ping_with_timeout(timeout).await?;
+        Ok(rt)
+    }
+
+    /// Construct a client targeting an explicit HTTP Docker endpoint without an initial ping.
+    /// Useful for deterministic availability/timeout tests against local mock listeners.
+    pub fn from_http_endpoint(addr: &str, timeout_secs: u64) -> CoreResult<Self> {
+        let docker = Docker::connect_with_http(addr, timeout_secs, bollard::API_DEFAULT_VERSION)
+            .map_err(gerr)?;
+        Ok(Self {
+            docker,
+            image_pull_policy: ImagePullPolicy::Never,
+            hardening: DockerHardeningPolicy::default(),
+        })
+    }
+
+    /// Verify daemon liveness with a strict wall-clock deadline.
+    pub async fn ping_with_timeout(&self, timeout: std::time::Duration) -> CoreResult<()> {
+        match tokio::time::timeout(timeout, self.docker.ping()).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(err)) => Err(gerr(err)),
+            Err(_) => Err(CoreError::Container(format!(
+                "docker daemon ping timed out after {}ms",
+                timeout.as_millis()
+            ))),
+        }
     }
 
     /// Connect directly to an explicit Unix domain socket path without mutating process-wide

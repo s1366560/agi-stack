@@ -78,8 +78,12 @@ it('does not present a failed route lookup as an empty list and retries without 
   const publish = vi.spyOn(hostApiClient,'publishEvent');
   render(<HostEventRouteInspector access={{can_inspect_routes:true, can_publish_events:true}} destination={{field:'routes'}}/>);
   expect(await screen.findByText('Plugin Routes (Unavailable)')).toHaveFocus();
-  fireEvent.click(screen.getByText('Retry'));
+  const retry = await screen.findByRole('button', { name: 'Retry' });
+  expect(retry).toBeEnabled();
+  expect(routes).toHaveBeenCalledTimes(1);
+  fireEvent.click(retry);
   await screen.findByText('Plugin Routes (0)');
+  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
   expect(routes).toHaveBeenCalledTimes(2);
   expect(publish).not.toHaveBeenCalled();
 });

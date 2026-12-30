@@ -119,7 +119,7 @@ pub(super) fn register(
                     } else {
                         None
                     };
-                    let result = if desktop {
+                    let mut result = if desktop {
                         match directed(
                             &scoped,
                             principal,
@@ -136,6 +136,18 @@ pub(super) fn register(
                     } else {
                         fixed.review(&scoped, principal, file).await
                     };
+                    if let ReviewResponse::Changes(items) = &mut result {
+                        let allowed = scoped
+                            .check_principal_permission(principal, "agistack.deliverables:write")
+                            .is_ok()
+                            && scoped
+                                .require_capability(&principal.tenant_id, "route:register:/revert")
+                                .is_ok();
+                        for item in items {
+                            item.can_revert =
+                                Some(allowed && (!desktop || item.can_revert == Some(true)));
+                        }
+                    }
                     respond(result)
                 }
             }),

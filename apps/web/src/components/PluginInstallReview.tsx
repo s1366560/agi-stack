@@ -78,6 +78,7 @@ export function PluginInstallReview({
   profile,
   mode = 'install',
   canManageGrants = false,
+  writesPaused = false,
   installedPlugins,
   onInstall,
   onUpdate,
@@ -90,6 +91,7 @@ export function PluginInstallReview({
   profile: string | undefined;
   mode?: ReviewMode;
   canManageGrants?: boolean;
+  writesPaused?: boolean;
   installedPlugins?: readonly InstalledPluginDto[];
   onInstall: InstallPlugin;
   onUpdate?: UpdatePlugin;
@@ -166,6 +168,7 @@ export function PluginInstallReview({
   const missing=missingDependencies(report,installedPlugins);
   const profileBlock=incompatibleProfile(report.platforms,profile);
   const blocked =
+    writesPaused ||
     busy || running || profileBlock !== null || missing.length>0 ||
     missingDigest ||
     (review && !matchesReport) ||
@@ -234,7 +237,12 @@ export function PluginInstallReview({
           {t('plugin.entryInvalid')}
         </div>
       )}
-      {!report.installed && (
+      {report.id === 'agistack.automations' && <section className="panel-stack">
+        <strong>{t('plugin.bundle.help')}</strong>
+        <span>{t('plugin.bundle.install')}</span>
+        {report.readme_markdown && <pre className="mono plugin-detail-readme">{report.readme_markdown}</pre>}
+      </section>}
+      {!report.installed && report.id !== 'agistack.automations' && (
         <div
           style={{ display: 'grid', gap: 6, fontSize: 12 }}
           data-testid="install-permissions-summary"

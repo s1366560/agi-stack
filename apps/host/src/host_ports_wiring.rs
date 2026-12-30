@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use agistack_core::agent::ptc::PtcRuntimePort;
 use agistack_core::ports::session_document::SessionDocumentStore;
-use agistack_core::ports::{EmbeddingPort, GraphStore};
-use agistack_memory_graph_contracts::storage::TenantMemoryResolver;
+use agistack_core::ports::EmbeddingPort;
+use agistack_memory_graph_contracts::storage::{TenantGraphResolver, TenantMemoryResolver};
 use agistack_plugins::PluginManager;
 use agistack_runtime::{RuntimeResult, ScopedIdentityPort, ScopedJournalPort};
 
@@ -15,7 +15,7 @@ pub(crate) struct HostPortInputs {
     pub plugin_documents: Arc<dyn SessionDocumentStore>,
     pub ptc_runtime: Arc<dyn PtcRuntimePort>,
     pub memory_resolver: Arc<dyn TenantMemoryResolver>,
-    pub graph: Arc<dyn GraphStore>,
+    pub graph_resolver: Arc<dyn TenantGraphResolver>,
     pub embedder: Option<Arc<dyn EmbeddingPort>>,
     pub journal: Arc<dyn ScopedJournalPort>,
     pub default_workspace_root: PathBuf,
@@ -34,10 +34,10 @@ pub(crate) fn register_all(
         inputs.identity.clone(),
     )?;
     crate::ptc_port::register(kernel, inputs.ptc_runtime, inputs.identity.clone())?;
-    crate::memory_graph_port::register(
+    crate::memory_graph_port::register_with_graph_resolver(
         kernel,
         inputs.memory_resolver,
-        inputs.graph,
+        inputs.graph_resolver,
         inputs.embedder,
         inputs.identity.clone(),
     )?;

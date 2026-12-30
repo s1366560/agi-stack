@@ -22,8 +22,9 @@ use crate::cli::{HostCli, HostProfile};
 use crate::wiring::SqliteDurableInboxAdapter;
 
 pub use crate::storage_adapters::{
-    PgDurableInboxAdapter, PgSpillReservationAdapter, PgTenantMemoryResolver,
-    StaticTenantMemoryResolver, StorageBundle, TenantMemoryResolver,
+    PgDurableInboxAdapter, PgSpillReservationAdapter, PgTenantGraphResolver,
+    PgTenantMemoryResolver, StaticTenantGraphResolver, StaticTenantMemoryResolver, StorageBundle,
+    TenantGraphResolver, TenantMemoryResolver,
 };
 pub use crate::storage_plan::{
     resolve_cloud_storage_plan, sanitize_uri_for_log, CloudStorageEnvSnapshot, CloudStoragePlan,
@@ -32,7 +33,26 @@ pub use crate::storage_plan::{
 
 const PG_CONNECT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 const PG_BOOT_HARD_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_AUTO_MIGRATE_TIMEOUT_SECS: u64 = 120;
 const NEO4J_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) fn resolve_auto_migrate_timeout(raw: Option<&str>) -> Duration {
+    let secs = raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_AUTO_MIGRATE_TIMEOUT_SECS)
+        .clamp(10, 1800);
+    Duration::from_secs(secs)
+}
+
+pub(crate) fn build_auto_migrate_pg_pool_config() -> PgPoolConfig {
+    PgPoolConfig {
+        max_connections: 4,
+        lease_max_connections: 2,
+        acquire_timeout: Duration::from_secs(15),
+        statement_timeout_ms: None,
+        ..PgPoolConfig::default()
+    }
+}
 
 fn resolve_pg_pool_config() -> PgPoolConfig {
     let max_connections = std::env::var("AGISTACK_PG_MAX_CONNECTIONS")
@@ -108,6 +128,7 @@ pub enum PreconnectedCloudStorage {
         pg: PgStore,
         pg_project_id: String,
         s3_obj: S3ObjectStore,
+        s3_plugin_artifacts: Box<agistack_storage_s3::S3PluginArtifactStore>,
         s3_bucket: String,
         s3_key_prefix: Option<String>,
         remote_graph: Option<Arc<dyn GraphStore>>,
@@ -159,8 +180,13 @@ pub async fn prepare_cloud_storage(
                 std::env::var("AGISTACK_SKIP_AUTO_MIGRATE").ok().as_deref(),
             );
             if skip_auto_migrate {
-                // Cross-replica UI lease reads require the seed installation table.
-                tokio::time::timeout(PG_BOOT_HARD_TIMEOUT, pg.verify_min_migration_version(17))
+                // Verify required governance and multi-replica schema migrations are present.
+                tokio::time::timeout(
+                    PG_BOOT_HARD_TIMEOUT,
+                    pg.verify_min_migration_version(
+                        agistack_storage_pg::MIN_REQUIRED_MIGRATION_VERSION,
+                    ),
+                )
                     .await
                     .map_err(|_| {
                         "cloud PostgreSQL schema verification timed out after 10s".to_string()
@@ -174,20 +200,52 @@ pub async fn prepare_cloud_storage(
                     "AGISTACK_SKIP_AUTO_MIGRATE=1: verified PostgreSQL schema migrations present"
                 );
             } else {
-                tokio::time::timeout(PG_BOOT_HARD_TIMEOUT, pg.migrate())
-                    .await
-                    .map_err(|_| "cloud PostgreSQL migration timed out after 10s".to_string())?
+                let migrate_timeout = resolve_auto_migrate_timeout(
+                    std::env::var("AGISTACK_AUTO_MIGRATE_TIMEOUT_SECS")
+                        .ok()
+                        .as_deref(),
+                );
+                let migrate_secs = migrate_timeout.as_secs();
+                let migrate_pool_cfg = build_auto_migrate_pg_pool_config();
+                let migrate_pg = tokio::time::timeout(
+                    migrate_timeout,
+                    PgStore::connect_with_pool_config(&database_url, &migrate_pool_cfg),
+                )
+                .await
+                .map_err(|_| {
+                    format!(
+                        "cloud PostgreSQL auto-migrate connection timed out after {migrate_secs}s"
+                    )
+                })?
+                .map_err(|err| format!("cloud PostgreSQL auto-migrate connection failed: {err}"))?;
+                let migrate_res = tokio::time::timeout(migrate_timeout, migrate_pg.migrate()).await;
+                migrate_pg.lease_pool().close().await;
+                migrate_pg.pool().close().await;
+                migrate_res
+                    .map_err(|_| {
+                        format!("cloud PostgreSQL migration timed out after {migrate_secs}s")
+                    })?
                     .map_err(|err| format!("cloud PostgreSQL migration failed: {err}"))?;
             }
 
             let s3_obj = connect_with_config(&s3_config)
                 .await
                 .map_err(|err| format!("cloud S3 spill storage connection failed: {err}"))?;
+            let s3_plugin_artifacts =
+                agistack_storage_s3::S3PluginArtifactStore::connect_with_config(
+                    &s3_config,
+                    &pg_project_id,
+                )
+                .await
+                .map_err(|err| {
+                    format!("cloud S3 plugin artifact storage connection failed: {err}")
+                })?;
 
             Ok(Some(PreconnectedCloudStorage::PostgresAndS3 {
                 pg,
                 pg_project_id,
                 s3_obj,
+                s3_plugin_artifacts: Box::new(s3_plugin_artifacts),
                 s3_bucket: s3_config.bucket.clone(),
                 s3_key_prefix: s3_config.key_prefix.clone(),
                 remote_graph,
@@ -201,12 +259,14 @@ fn sqlite_storage_bundle(sqlite: &SqliteStore, graph: Arc<dyn GraphStore>) -> St
     let vectors: Option<Arc<dyn VectorIndexPort>> = Some(Arc::new(sqlite.vectors()));
     let memory_resolver: Arc<dyn TenantMemoryResolver> =
         Arc::new(StaticTenantMemoryResolver::new(memories, vectors));
+    let graph_resolver: Arc<dyn TenantGraphResolver> =
+        Arc::new(StaticTenantGraphResolver::new(graph));
     StorageBundle {
         plugin_documents: Arc::new(sqlite.plugin_documents()),
         sessions: Arc::new(sqlite.sessions()),
         session_leases: None,
         memory_resolver,
-        graph,
+        graph_resolver,
         spills: Arc::new(sqlite.spills()),
         projection_checkpoints: Some(Arc::new(sqlite.projection_checkpoints())),
         durable_inbox: Some(Arc::new(SqliteDurableInboxAdapter(sqlite.state()))),
@@ -218,7 +278,11 @@ fn sqlite_storage_bundle(sqlite: &SqliteStore, graph: Arc<dyn GraphStore>) -> St
         asset_ticket_backend: None,
         ui_lease_backend: None,
         tunnel_relay: None,
+        sandbox_quota: None,
+        workspace_coordinator: None,
         readiness_check: None,
+        plugin_artifact_store: None,
+        s3_key_prefix: None,
     }
 }
 
@@ -247,11 +311,25 @@ pub(crate) async fn protect_legacy_plans(
 
 /// Finalize the active [`StorageBundle`] from pre-validated/pre-connected Cloud handles
 /// (or local SQLite for Desktop / Headless / ACP profiles).
+#[cfg(test)]
 pub fn open_storage(
     cli: &HostCli,
     preconnected: Option<PreconnectedCloudStorage>,
     sqlite: &SqliteStore,
     shared_vault: bool,
+) -> Result<StorageBundle, Box<dyn std::error::Error>> {
+    open_storage_with_cloud_ports(cli, preconnected, sqlite, shared_vault, None, None)
+}
+
+/// Finalize the active [`StorageBundle`] and optionally wire shared [`HostMetrics`]
+/// into sandbox quota adapters and [`ScopedSecretPort`] into [`PgWorkspaceCoordinator`].
+pub fn open_storage_with_cloud_ports(
+    cli: &HostCli,
+    preconnected: Option<PreconnectedCloudStorage>,
+    sqlite: &SqliteStore,
+    shared_vault: bool,
+    metrics: Option<Arc<agistack_api::metrics::HostMetrics>>,
+    secret_port: Option<Arc<dyn agistack_runtime::ScopedSecretPort>>,
 ) -> Result<StorageBundle, Box<dyn std::error::Error>> {
     let Some(cloud) = preconnected else {
         return Ok(sqlite_storage_bundle(sqlite, Arc::new(sqlite.graph())));
@@ -271,21 +349,27 @@ pub fn open_storage(
             pg,
             pg_project_id,
             s3_obj,
+            s3_plugin_artifacts,
             s3_bucket,
             s3_key_prefix,
             remote_graph,
         } => {
-            let graph: Arc<dyn GraphStore> =
-                remote_graph.unwrap_or_else(|| Arc::new(pg.graph_store("default")));
+            let graph_resolver: Arc<dyn TenantGraphResolver> = match remote_graph {
+                Some(remote) => Arc::new(StaticTenantGraphResolver::new(remote)),
+                None => Arc::new(PgTenantGraphResolver::new(pg.clone())),
+            };
             let reservation_ledger =
                 Arc::new(PgSpillReservationAdapter::new(pg.spill_reservations()));
+            let spill_quota = Arc::new(crate::storage_adapters::PgSpillQuotaAdapter::new(&pg));
+            let s3_for_readiness = s3_obj.clone();
             let s3_attachment_blobs = agistack_storage_s3::S3AttachmentBlobStore::new(
                 Arc::new(s3_obj.clone()),
                 s3_key_prefix.as_deref(),
             )?;
             let s3_spills = S3SpillStore::new(s3_obj, "default", &pg_project_id, "default")?
                 .with_key_prefix(s3_key_prefix.as_deref())?
-                .with_ledger(reservation_ledger);
+                .with_ledger(reservation_ledger)
+                .with_quota(spill_quota);
 
             let plugin_documents = Arc::new(pg.plugin_documents(&pg_project_id));
             let pg_sessions = Arc::new(pg.multi_tenant_sessions(&pg_project_id));
@@ -293,10 +377,13 @@ pub fn open_storage(
             let pg_durable_inbox =
                 Arc::new(PgDurableInboxAdapter::new(pg.durable_inbox(&pg_project_id)));
             let pg_scoped_storage = Arc::new(pg.scoped_storage());
-            let pg_s3_attachments = Arc::new(crate::storage_adapters::PgS3AttachmentAdapter::new(
-                pg.attachments(&pg_project_id),
-                s3_attachment_blobs,
-            ));
+            let pg_s3_attachments = Arc::new(
+                crate::storage_adapters::PgS3AttachmentAdapter::new(
+                    pg.attachments(&pg_project_id),
+                    s3_attachment_blobs,
+                )
+                .with_quota(&pg),
+            );
             let pg_audit = Arc::new(crate::storage_adapters::PgAuditAdapter::new(
                 pg.audit_store(&pg_project_id),
             ));
@@ -314,7 +401,26 @@ pub fn open_storage(
                 Arc::new(crate::cloud_bootstrap::PgDeviceTunnelRelayAdapter::new(
                     pg.tunnel_broker(replica_id.clone()),
                 ));
-            let pg_readiness = Arc::new(crate::cloud_bootstrap::PgReadinessCheck::new(pg.clone()));
+            let pg_sandbox_quota =
+                crate::sandbox_quota_wiring::PgSandboxQuotaAdapter::from_pg_with_metrics(
+                    &pg, metrics,
+                );
+            let workspace_coordinator = secret_port.map(|secrets| {
+                Arc::new(crate::workspace_coordinator::PgWorkspaceCoordinator::new(
+                    pg.workspace_store(),
+                    secrets,
+                    replica_id.clone(),
+                    pg_project_id.clone(),
+                )) as Arc<dyn agistack_sandbox_provider::WorkspaceCoordinationPort>
+            });
+            let s3_probe = crate::cloud_bootstrap::CachedS3ReadinessProbe::for_s3(
+                s3_for_readiness,
+                crate::cloud_bootstrap::resolve_s3_readiness_ttl(),
+            );
+            let cloud_readiness = Arc::new(crate::cloud_bootstrap::CloudReadinessCheck::new(
+                pg.clone(),
+                Some(s3_probe),
+            ));
             let memory_resolver: Arc<dyn TenantMemoryResolver> =
                 Arc::new(PgTenantMemoryResolver::new(pg));
 
@@ -322,7 +428,8 @@ pub fn open_storage(
                 project_id = %pg_project_id,
                 s3_bucket = %s3_bucket,
                 replica_id = %replica_id,
-                "connected cloud PostgreSQL (multi-tenant + lease fencing + checkpoints + graph + vectors + durable inbox + scoped kv + audit + ws/asset tickets + ui leases + tunnel relay) and S3 spill/attachment store"
+                workspace_coordinator_enabled = workspace_coordinator.is_some(),
+                "connected cloud PostgreSQL (multi-tenant + lease fencing + workspaces + checkpoints + graph + vectors + durable inbox + scoped kv + audit + ws/asset tickets + ui leases + tunnel relay) and S3 spill/attachment/plugin-artifact store"
             );
 
             Ok(StorageBundle {
@@ -330,7 +437,7 @@ pub fn open_storage(
                 sessions: Arc::clone(&pg_sessions) as Arc<dyn SessionPersistencePort>,
                 session_leases: Some(pg_sessions as Arc<dyn SessionLeasePort>),
                 memory_resolver,
-                graph,
+                graph_resolver,
                 spills: Arc::new(s3_spills),
                 projection_checkpoints: Some(pg_checkpoints as Arc<dyn ProjectionCheckpointPort>),
                 durable_inbox: Some(pg_durable_inbox),
@@ -342,7 +449,11 @@ pub fn open_storage(
                 asset_ticket_backend: Some(pg_asset_tickets),
                 ui_lease_backend: Some(pg_ui_leases),
                 tunnel_relay: Some(pg_tunnel_relay),
-                readiness_check: Some(pg_readiness),
+                sandbox_quota: Some(pg_sandbox_quota),
+                workspace_coordinator,
+                readiness_check: Some(cloud_readiness),
+                plugin_artifact_store: Some(*s3_plugin_artifacts),
+                s3_key_prefix,
             })
         }
     }

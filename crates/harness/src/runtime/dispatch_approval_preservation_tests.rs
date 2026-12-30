@@ -102,7 +102,7 @@ async fn a1_rejected_input_preserves_all_approval_carriers_and_grants() {
     );
     let mut wakeup = send_req(sid, "tenant-a", "", &[], None);
     wakeup.enqueue_user_prompt = false;
-    assert_unknown(rejected(&rt, wakeup).await, "SUPERVISOR_DECISION_REQUIRED");
+    assert_unknown(rejected(&rt, wakeup).await, "STALE_OPERATION");
 
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(!ledger.allows_resume(sid));
@@ -119,7 +119,6 @@ async fn a1_rejected_input_preserves_all_approval_carriers_and_grants() {
 
     // Resume remains fail-closed while approvals are pending.
     let cp = ResumeCheckpoint {
-        intervention: None,
         parent_message: "seed-msg-1",
         tail: before.len() as u64,
         turn: 1,
@@ -463,4 +462,92 @@ async fn a6_cross_tenant_send_and_resolution_fail_closed() {
     );
     assert_staged(&rt, &staged);
     assert!(ledger.is_granted_and_consume(sid, "read_file", &json!({})));
+}
+
+#[tokio::test]
+async fn parked_approval_consumes_one_grant_even_when_the_direct_call_fails() {
+    use agistack_core::agent::session::ContentBlock;
+    use agistack_runtime::{EffectStack, RuntimeError};
+
+    let bus = HostEventBus::new();
+    let effects = EffectStack::new();
+    bus.intercept(
+        "tools.catalog",
+        10,
+        Arc::new(|mut env, next| {
+            Box::pin(async move {
+                env.payload["tools"] = json!([{"plugin_id":"manager","name":"plugin_manager"}]);
+                next(env).await
+            })
+        }),
+        &effects,
+    );
+    let invoked = Arc::new(AtomicUsize::new(0));
+    let counter = invoked.clone();
+    bus.handle(
+        "manager",
+        "tools.invoke.plugin_manager",
+        Arc::new(move |env| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if env.payload["arguments"]["fail"] == true {
+                    Err(RuntimeError::Other("manager timed out".into()))
+                } else {
+                    Ok(json!({"output":"manager succeeded"}))
+                }
+            })
+        }),
+        &effects,
+    )
+    .unwrap();
+    let store = Arc::new(InMemorySessionPersistence::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let rt = mk_mem_rt(&store, &calls, 60_000)
+        .with_event_bus(bus)
+        .into_arc();
+    for (sid, fail, available) in [
+        ("failure", true, true),
+        ("success", false, true),
+        ("fallback", false, false),
+    ] {
+        mk_session(&rt, sid, "tenant-a").await;
+        let mut pending = mk_appr(sid, "call", "tool_approval", now_ms());
+        let tool = if available { "plugin_manager" } else { "other" };
+        let args = json!({"fail":fail});
+        pending.tool_name = tool.into();
+        pending.raw_arguments = args.to_string();
+        rt.approvals.record_pending(pending);
+        let res = rt
+            .resolve_approval_for_tenant(sid, "tenant-a", "call", ApproveOnce)
+            .await
+            .unwrap();
+        assert_eq!(res.reason, TurnEndReason::Completed);
+        assert_eq!(
+            rt.approvals.is_granted_and_consume(sid, tool, &args),
+            !available
+        );
+        assert!(!rt.approvals.is_granted_and_consume(sid, tool, &args));
+        let events = store.load_events(sid).await.unwrap();
+        let text = events
+            .iter()
+            .find_map(|ev| match &ev.payload {
+                Event::UserMessage { content, .. } => match content.first() {
+                    Some(ContentBlock::Text { text }) => Some(text.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap();
+        if fail {
+            assert!(
+                text.contains("manager timed out") && !text.contains("Executed"),
+                "{text}"
+            );
+        } else if available {
+            assert!(text.contains("manager succeeded"), "{text}");
+        }
+    }
+    assert_eq!(invoked.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    effects.dispose().await;
 }

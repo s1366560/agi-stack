@@ -11,7 +11,7 @@ const view = id+':review';
 const source = '/api/v1/p/'+id+'/pending';
 const nativeAction = '/form-policy-probe';
 
-export async function seedPendingView(kit,host,auth) {
+export async function seedPendingView(kit,host,auth,{empty = false} = {}) {
   const dir = join(kit.stage,id);
   mkdirSync(join(dir,'ui/src'),{recursive:true});
   mkdirSync(join(dir,'backend'),{recursive:true});
@@ -58,7 +58,7 @@ entry = "ui/client.mjs"
 `);
   writeFileSync(join(dir,'backend/entry.mjs'),`
     async function handleRoute() {
-      const items = [41,42].map(sequence=>({
+      const items = ${empty ? '[]' : '[41,42]'}.map(sequence=>({
         id:'opaque-'+sequence,revision:3,sequence,reason:'check',view_id:'${view}',
       }));
       return {status:200,body:{items}};
@@ -100,6 +100,7 @@ entry = "ui/client.mjs"
   `);
   const task = await installLocalPluginAndWait(host,kit.pack(id,dir),{auth,acceptRisk:false});
   assert.equal(task.status,'done',task.error);
+  return source;
 }
 
 export async function exercisePendingView(page) {

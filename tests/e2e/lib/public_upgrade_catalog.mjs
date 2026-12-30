@@ -13,7 +13,10 @@ export const agent = 'agistack.agent-runtime';
 export function candidates() {
   const { parse } = createRequire(join(REPO_ROOT, 'packages/plugin-sdk/package.json'))('smol-toml');
   const root = join(REPO_ROOT, 'plugins');
-  const sources = publishedOfficialPlugins(root, join(REPO_ROOT, 'market/release-state.json'));
+  // This upgrade campaign covers original independent package histories.
+  // The v2-only envelope adopts both of those histories in plugin_market.mjs.
+  const sources = publishedOfficialPlugins(root, join(REPO_ROOT, 'market/release-state.json'))
+    .filter(({ id }) => id !== 'agistack.automations');
   const parallel = sources.filter(({ id }) => {
     const manifest = parse(readFileSync(join(root, id, 'agistack-plugin.toml'), 'utf8'));
     return manifest.runtime.parallel && id !== router && id !== agent;
@@ -34,14 +37,20 @@ export function baseVersion(id) {
   if (id === 'agistack.cloud-sandbox') return '0.2.3';
   if (id === 'agistack.opensky') return '0.1.0';
   if (id === 'agistack.cua') return '0.3.2';
-  if (id === 'agistack.rightbar' || id === 'agistack.plugin-tools') return '0.2.3';
+  // The original Bot and panel releases have different UI and route contracts.
+  if (id === 'agistack.bot') return '0.5.0';
+  if (id === 'agistack.skills-rules') return '0.4.0';
+  if (id === 'agistack.rightbar') return '0.3.7';
+  if (id === 'agistack.plugin-tools') return '0.2.3';
   return '0.3.0';
 }
 
 // These services changed their guest contract. Keep exercising rejection of
 // the original signed release, then start live turns at the first usable one.
 const compatibleSince = new Map([
-  ['agistack.cua', '0.3.7'],
+  ['agistack.cua', '0.3.9'],
+  ['agistack.mcp', '0.3.5'],
+  ['agistack.memory-graph', '0.3.6'],
   ['agistack.workflows', '0.3.6'],
 ]);
 
@@ -50,10 +59,11 @@ export async function loadTargets(targets, load) {
   for (const { id, version } of targets) {
     const first = baseVersion(id);
     const base = compatibleSince.get(id) ?? first;
-    const rejected = first !== base ? await load(id, first) : undefined;
+    const rejected = first !== base ? [await load(id, first)] : [];
+    if (id === 'agistack.cua') rejected.push(await load(id, '0.3.7'));
     const original = await load(id, base);
-    if (rejected) assert.equal(rejected.signer, original.signer, id);
-    if ((rejected || id === 'agistack.cloud-sandbox' || id === 'agistack.opensky') && version === base) {
+    for (const obsolete of rejected) assert.equal(obsolete.signer, original.signer, id);
+    if ((rejected.length || id === 'agistack.cloud-sandbox' || id === 'agistack.opensky') && version === base) {
       pairs.set(id, { original, rejected });
       continue;
     }
@@ -71,11 +81,11 @@ export async function loadTargets(targets, load) {
   return pairs;
 }
 
-export async function signedCatalog({ cloudOnly = false } = {}) {
+export async function signedCatalog({ cloudOnly = false, incompatibleTransitions = false } = {}) {
   const { sources, targets, cloud } = candidates();
   const dir = await createEphemeralDirs('public-upgrades-');
   try {
-    const packages = await verifiedIndex(dir.rootDir);
+    const packages = await verifiedIndex(dir.rootDir, { fullCatalog: true });
     checkVersions({ packages }, sources);
     async function load(id, version) {
       const { path, signer } = await verifiedPackage(dir.rootDir, packages, id, version);
@@ -92,7 +102,29 @@ export async function signedCatalog({ cloudOnly = false } = {}) {
     for (const id of [router, agent]) {
       catalog.set(id, { original: await load(id, sources.find(row => row.id === id).version) });
     }
+    if (incompatibleTransitions) {
+      // These packages install independently. Their UI or event changes
+      // cannot be applied atomically in one direction on a running Host.
+      for (const [id, from, to, blocked] of [
+        ['agistack.bot', '0.3.0', '0.5.1', 'update'],
+        ['agistack.skills-rules', '0.3.0', '0.5.0', 'update'],
+        ['agistack.rightbar', '0.2.3', '0.3.8', 'rollback'],
+      ]) {
+        const original = await load(id, from);
+        const updated = await load(id, to);
+        assert.equal(original.signer, updated.signer);
+        catalog.set(id, { original, updated, blocked });
+      }
+      return catalog;
+    }
     const pairs = await loadTargets(cloudOnly ? cloud : targets, load);
+    // LSP 0.4.2 became desktop-only. Keep testing the last cross-platform
+    // release under the cloud sandbox as well as rejecting the desktop build.
+    const lsp = pairs.get('agistack.lsp');
+    if (lsp) {
+      lsp.cloudUpdate = await load('agistack.lsp', '0.4.1');
+      assert.equal(lsp.cloudUpdate.signer, lsp.original.signer);
+    }
     return new Map([...catalog, ...pairs]);
   } finally {
     await dir.cleanup();

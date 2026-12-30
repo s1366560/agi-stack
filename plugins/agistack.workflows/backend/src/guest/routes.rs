@@ -377,9 +377,6 @@ async fn post_workflow_run(req: PluginHttpRequest, host: &GuestHostApi) -> Plugi
             Err(e) => return error_response(400, format!("invalid workflow run request: {e}")),
         }
     };
-    if body.intervention.is_some() && (body.resume_run_id.is_none() || req.body.len() > 32 * 1024) {
-        return error_response(400, "invalid workflow intervention");
-    }
     let create = body.session_id.is_none();
     if (create && (body.decision.is_some() || body.resume_run_id.is_some()))
         || (body.decision.is_some() && body.resume_run_id.is_some())
@@ -420,7 +417,6 @@ async fn post_workflow_run(req: PluginHttpRequest, host: &GuestHostApi) -> Plugi
         info: &info,
         session_identity: &auth.session_identity,
         session_generation: auth.session_generation,
-        intervention: body.intervention.as_ref(),
     };
 
     if let Some(resume_id) = body.resume_run_id.as_deref() {
@@ -481,7 +477,7 @@ async fn handle_resume(
     let Ok(start) = retry_index(&current, &def, &cp.binding) else {
         return error_response(409, "approval unavailable or stale");
     };
-    if validate_resume_request(&current, ctx.intervention).is_err() {
+    if validate_resume_request(&current).is_err() {
         return error_response(409, "approval unavailable or stale");
     }
     let mut claimed = current.clone();

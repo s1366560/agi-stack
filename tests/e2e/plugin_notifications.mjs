@@ -1,4 +1,4 @@
-import { assertGuestBoundary, chat, guest, clickGuestControl, sessionList } from './lib/plugin_frames.mjs';
+import { assertGuestBoundary, chat, guest, sessionList } from './lib/plugin_frames.mjs';
 // Real signed plugins, navigation, journals and HTTP. Only the five UI lease
 // failures and the interrupted event sequence in an isolated profile are injected.
 import assert from 'node:assert/strict';
@@ -15,6 +15,7 @@ import { signedPackages } from './lib/signed_packages.mjs';
 import { exerciseModules } from './lib/module_feedback.mjs';
 import { exercisePlugins } from './lib/notification_failures.mjs';
 import { sampleNotices } from './lib/notice_timings.mjs';
+import { seedPendingView } from './lib/pending_frame.mjs';
 import { allowLoopbackNetworkPolicy } from './lib/phase_mocks.mjs';
 
 const { chromium, _electron } = createRequire(join(REPO_ROOT, 'apps/web/package.json'))('playwright-core');
@@ -63,7 +64,7 @@ function replaceEnd(dataDir, append) {
 function injectInterruptedTurn(dataDir) {
   replaceEnd(dataDir, (push,turn) => {
     for (let step = 1; step <= 3; step++) {
-      const id = { turn, step, call_id: 'review-call-' + step };
+      const id = { turn, step, call_id: 'interrupted-' + step };
       push('tool_call', { ...id, name: 'write', raw_arguments: '{}' });
       push('tool_result', {
         ...id,
@@ -73,12 +74,6 @@ function injectInterruptedTurn(dataDir) {
       });
     }
     push('turn_end', { turn, reason: 'error' });
-    for (let n = 0; n < 210; n++)
-      push('plugin_custom', {
-        plugin_id: 'agistack.agent-runtime',
-        event_type: 'fixture.audit.v1',
-        payload: { n },
-      });
   });
 }
 
@@ -118,7 +113,7 @@ async function launchElectron(kit) {
   return { page: await app.firstWindow(), close: () => app.close() };
 }
 
-async function fixture(t, native, modules = false) {
+async function fixture(t, native, modules = false, sample = false) {
   const kit = signedPackages();
   t.after(kit.cleanup);
   const mock = await startMockLlm();
@@ -156,6 +151,7 @@ async function fixture(t, native, modules = false) {
       auth,
       {notifications: modules ? ['bot','dev-workspace','deliverables','orchestration','workflows','subagent-team'] : []},
     );
+    if (sample) await seedPendingView(kit, host, auth);
     if (!native) await allowLoopbackNetworkPolicy(host, auth);
     await host.configureMockLlm(mock, { auth });
     await host.createSession({ session_id: A, title: 'Verify the report' }, auth);
@@ -163,7 +159,7 @@ async function fixture(t, native, modules = false) {
     await host.json('POST', api + '/sessions/' + A + '/messages', {
       auth,
       json: {
-        operation_id: 'notification-test',
+        // The interrupted history below must not inherit a success receipt.
         message: 'Check my changes',
         attachment_ids: [],
       },
@@ -185,6 +181,15 @@ async function fixture(t, native, modules = false) {
         });
     const shell = native ? await launchElectron(kit) : null;
     const page = shell?.page ?? (await browser.newPage({ viewport: { width: 1280, height: 920 } }));
+    const reviewRequests = [];
+    page.on('request', request => {
+      const url = new URL(request.url());
+      if (!url.pathname.startsWith(api + '/operations/')) return;
+      if (url.pathname.endsWith('/pending-notices') || url.searchParams.has('view') ||
+          (url.pathname.endsWith('/review') && !url.searchParams.has('action'))) {
+        reviewRequests.push(url.pathname);
+      }
+    });
     const screenshots = process.env.AGISTACK_NOTICE_SCREENSHOTS;
     const dir = screenshots && join(screenshots, native ? 'electron' : 'chrome');
     page.setDefaultTimeout(25000);
@@ -228,183 +233,62 @@ async function fixture(t, native, modules = false) {
       await browser?.close();
       await server?.stop({ keepDirs: true });
     }
+    assert.deepEqual(reviewRequests, [], 'history and reconnection must not request tool reviews');
     assert.equal(mock.requests.length, baseline, 'checking records must never ask the model');
   };
   return { run, interrupt: () => injectInterruptedTurn(kit.options.dataDir) };
 }
 
-async function review(page, reload, dir) {
-  const panel = page.locator('.host-notifications');
-  const actions = panel.locator('article .notice-row button');
-  const pending = url => url.pathname === api + '/operations/pending-notices';
-  // A reconnect can also schedule a GET. Keep the outage in place until
-  // the user's click so that automatic recovery cannot mask a broken retry.
-  const unavailable = async route => {
-    if (await page.evaluate(() => window.retryClicked === true)) return route.continue();
-    return route.fulfill({status: 422, json: {error:'private verification error'}});
+async function checkInterruptedTurn(page, reload, dir) {
+  const renderFailure = async () => {
+    await select(page, A);
+    const result = chat(page).locator('.turn-result');
+    await result.getByText(/Turn failed|执行失败/).waitFor();
+    assert.equal(await result.count(), 1);
+    assert.doesNotMatch(await result.innerText(), /Inspect tool status|Stop tracking|Completed|查看执行状态|停止跟进|已完成/);
+    assert.equal(await chat(page).getByText(partial, { exact: false }).count(), 1);
+    assert.equal(await bell(page).locator('.host-bell-dot').count(), 0);
+    const group = chat(page).locator('.process-group-borderless .disclosure-header').first();
+    assert.match(await group.innerText(), /Tool calls · 3 failed|工具调用 · 3 项失败/);
+    await group.click();
+    await chat(page).getByTestId('timeline-tool-interrupted-3').waitFor();
+    assert.equal(await chat(page).locator('[data-testid^="timeline-tool-interrupted-"]').count(), 3);
+    assert.equal(await input(page).isEnabled(), true);
   };
-  await page.route(pending, unavailable);
-  await reload();
-  await bell(page).and(page.getByRole('button', {name:/check failed|检查未完成/i})).waitFor();
-  assert.equal(await bell(page).locator('.host-bell-dot').count(), 0);
   await input(page).fill('Unsent in B');
-  await bell(page).click();
-  assert.doesNotMatch(await panel.innerText(), /private verification error/);
-  const retry = panel.getByRole('button', {name:/Check again|重新检查/});
-  await retry.evaluate(node => node.addEventListener('click', () => {window.retryClicked = true;}, {once:true,capture:true}));
-  const [receipt] = await Promise.all([
-    page.waitForResponse(r => r.ok() && pending(new URL(r.url()))),
-    retry.click(),
-  ]);
-  assert.equal(receipt.request().method(), 'GET');
-  await page.unroute(pending, unavailable);
-  await actions.nth(2).waitFor();
-  assert.equal(await input(page).inputValue(), 'Unsent in B');
-  assert.equal(await actions.count(), 3);
-  const tree = await panel.ariaSnapshot();
-  assert.equal(new Set(tree.match(/button "(?:View record|查看记录) · [^"]+"/g)).size, 3);
-  assert.doesNotMatch(tree, /review-call-|notification-test|Check my changes/);
-  assert.doesNotMatch(await panel.innerText(), /review-call-|notification-test|Check my changes/);
-  if (dir)
-    await page.screenshot({
-      path: join(dir, 'pending-tools.png'),
-      scale: 'css',
-    });
-  // Race a real delayed history read with a later user selection.
-  const history = (url) => url.pathname === api + '/sessions/' + A + '/events' && url.searchParams.has('limit');
-  const gate = Promise.withResolvers();
-  const hold = async (route) => {
-    await gate.promise;
-    await route.continue();
-  };
-  await page.route(history, hold);
-  try {
-    await Promise.all([page.waitForRequest((r) => history(new URL(r.url()))), actions.first().click()]);
-    await select(page, C);
-    await input(page).fill('Keep C');
-    const returned = page.waitForResponse((r) => history(new URL(r.url())));
-    gate.resolve();
-    await returned;
-    assert.equal(await input(page).inputValue(), 'Keep C');
-  } finally {
-    gate.resolve();
-    await page.unroute(history, hold);
-  }
-  await select(page, B);
-  assert.equal(await input(page).inputValue(), 'Unsent in B');
-  await bell(page).click();
-  const older = page.waitForRequest((r) => history(new URL(r.url())) && r.url().includes('before_seq'));
-  await actions
-    .filter({ hasText: /View record|查看记录/ })
-    .first()
-    .click();
-  await older;
-  const rows = chat(page).locator('.tool-review fieldset');
-  await rows.nth(2).waitFor();
-  assert.equal(await rows.locator('legend').count(), 3);
-  assert.equal(await chat(page).locator('.turn-result').count(), 1);
-  assert.equal(await chat(page).getByText(partial, { exact: false }).count(), 1);
-  assert.equal(await chat(page).getByText(/Model settings|模型设置/).count(), 0);
-  assert.equal(await chat(page).locator('.tool-review fieldset[data-selected=true]').count(), 1);
-  // The original execution record must be focused for keyboard inspection.
-  const documentFrame = await (await page.locator('iframe[data-channel="agent"]').elementHandle()).contentFrame();
-  await documentFrame.waitForFunction(() => {
-    const target = document.querySelector('[data-review-target] .disclosure-header');
-    const rect = target?.getBoundingClientRect();
-    return target === document.activeElement && rect.top >= 0 && rect.bottom <= innerHeight;
-  });
-  await bell(page).locator('.host-bell-dot').waitFor({ state: 'detached' });
+  await renderFailure();
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
   for (const width of [768, 767, 1280]) {
     await page.setViewportSize({ width, height: 920 });
-    await documentFrame.waitForFunction(() => {
-      const row = document.querySelector('.turn-result');
-      return row && row.scrollWidth <= row.clientWidth && document.body.scrollWidth <= innerWidth;
-    });
+    assert.ok(await chat(page).locator('.turn-result').evaluate(row =>
+      row.scrollWidth <= row.clientWidth && document.body.scrollWidth <= innerWidth));
   }
-  assert.equal(await chat(page).locator('.tool-review select').count(), 0);
-  assert.equal(await chat(page).locator('.tool-review textarea').count(), 0);
-  for (const i of [0, 1]) {
-    const row = rows.nth(i);
-    const [response] = await Promise.all([
-      page.waitForResponse(r => r.request().method() === 'POST' && new URL(r.url()).pathname.endsWith('/review')),
-      clickGuestControl(row.getByRole('button', { name: /Stop tracking|停止跟进/ })),
-    ]);
-    assert.equal(response.status(), 200);
-    assert.equal(response.request().postDataJSON().call_id, 'review-call-' + (i + 1));
-    await row.getByRole('button', { name: /Stop tracking|停止跟进/ }).waitFor({ state: 'detached' });
-  }
-  if (dir)
-    await page.screenshot({
-      path: join(dir, 'tool-review.png'),
-      scale: 'css',
-    });
-  // The conversation stays selected while its fullscreen view is away.
-  await page.getByTestId('nav-host:plugins').click();
-  const global = page.getByTestId('host-workspace-header').locator('.host-bell:visible');
-  await global.locator('.host-bell-dot').waitFor();
-  await global.click();
-  await actions.first().waitFor();
-  // The source is re-read after each business receipt, never dismissed optimistically.
-  await actions.nth(1).waitFor({state:'detached'});
-  assert.equal(await actions.count(), 1);
-  await actions.click();
-  await chat(page).locator('.tool-review fieldset[data-selected=true]').waitFor();
-  await bell(page).locator('.host-bell-dot').waitFor({ state: 'detached' });
+  if (dir) await page.screenshot({ path: join(dir, 'tool-failure.png'), scale: 'css' });
   await select(page, B);
-  await bell(page).click();
-  assert.equal(await actions.count(), 1);
+  assert.equal(await input(page).inputValue(), 'Unsent in B');
+  await reload();
+  await renderFailure();
 }
 
-async function resume(page) {
-  await bell(page).locator('.host-bell-dot').waitFor();
-  await bell(page).click();
-  const action = page.locator('.host-notifications article .notice-row button');
-  await action.waitFor();
-  assert.equal(await action.count(), 1);
-  assert.equal(await page.locator('.host-notifications section').last().locator('article').count(), 0);
-  await action.click();
-  const selected = chat(page).locator('.tool-review fieldset[data-selected=true]');
-  await selected.waitFor();
-  assert.match(await selected.locator('legend').innerText(), /3/);
-  await selected.getByRole('button', { name: /Stop tracking|停止跟进/ }).click();
-  await selected.getByRole('button', { name: /Stop tracking|停止跟进/ }).waitFor({ state: 'detached' });
-  await select(page, B);
-  await bell(page).locator('.host-bell-dot').waitFor({ state: 'detached' });
-}
-
-for (const native of [false, true])
+for (const native of [false, true]) {
   test(
-    (native ? 'Electron' : 'Chrome') + ' recovers plugin UI and follows only unsettled tools',
+    (native ? 'Electron' : 'Chrome') + ' recovers plugin UI and reopens interrupted tool history without reminders',
     { timeout: 600000 },
     async (t) => {
       const { run, interrupt } = await fixture(t, native);
       await run(exercisePlugins);
       interrupt();
-      await run(review);
-      if (process.env.AGISTACK_NOTICE_SAMPLES)
-        await sampleNotices(t, run, page => select(page, B), Number(process.env.AGISTACK_NOTICE_SAMPLES));
-      await run(resume);
-      await run(async (page, reload) => {
-        // Observe the response consumed by the new document. Electron can
-        // evict network response bodies while the previous frame is unloading.
-        await page.addInitScript(() => {
-          const request = window.fetch;
-          window.fetch = async (...args) => {
-            const response = await request(...args);
-            if (response.ok && response.url.includes('/operations/pending-notices')) {
-              window.reviewScan ??= response.clone().json().then(data => data.items);
-            }
-            return response;
-          };
-        });
-        await reload();
-        await page.waitForFunction(() => Boolean(window.reviewScan));
-        assert.deepEqual(await page.evaluate(() => window.reviewScan), []);
-        await bell(page).waitFor();
-        assert.equal(await bell(page).locator('.host-bell-dot').count(), 0);
-      });
+      await run(checkInterruptedTurn);
     },
   );
+
+  if (process.env.AGISTACK_NOTICE_SAMPLES)
+    test((native ? 'Electron' : 'Chrome') + ' measures pending plugin notifications', { timeout: 600000 },
+      async t => {
+        const { run } = await fixture(t, native, false, true);
+        await sampleNotices(t, run, Number(process.env.AGISTACK_NOTICE_SAMPLES));
+      });
+}
 
 for (const native of [false, true])
   test(
@@ -676,6 +560,9 @@ test('Chrome reviews signed program steps by keyboard across layouts without res
     const browser=await chromium.launch({headless:true,args:['--force-device-scale-factor='+scale],
       ...(process.env.CHROME_BIN?{executablePath:process.env.CHROME_BIN}:{channel:'chrome'})});
     const page=await browser.newPage({locale,deviceScaleFactor:scale,viewport:{width:1440,height:940}});
+    // Exercise local font fallbacks without depending on the public font CDN.
+    await page.route('https://fonts.googleapis.com/css2**', route =>
+      route.fulfill({contentType:'text/css', body:''}));
     const errors=[];
     let signedIn=false;
     page.on('pageerror',e=>errors.push(e.name));

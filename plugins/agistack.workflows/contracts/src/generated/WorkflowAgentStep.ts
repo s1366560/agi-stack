@@ -3,4 +3,4 @@
 /**
  * Projection of the original Agent operation in a suspended workflow step.
  */
-export type WorkflowAgentStep = { operation_id: string, status: string, code: string | null, revision: number | null, supervision_target?: { [key in string]?: string }, supervision_restriction?: string, current_operation_id?: string, reserved_supervision_action?: string, actions: Array<string>, };
+export type WorkflowAgentStep = { operation_id: string, status: string, code: string | null, revision: number | null, current_operation_id?: string, actions: Array<string>, };

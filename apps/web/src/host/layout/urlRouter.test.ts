@@ -27,6 +27,25 @@ function view(pluginId: string, id: string, title: string): UiAssemblyViewDto {
 }
 
 describe('Host URL router', () => {
+  it('keeps change reviews separate from chats, including a chat named changes', () => {
+    const changes = view('agistack.deliverables', 'changes', 'Changes');
+    const route = formatHostRoute({activeViewId:changes.full_view_id, activePluginView:changes,
+      activeSessionId:'s/2', pluginTab:'market', settingsOpen:false, settingsCategory:'general'});
+    expect(route).toBe('/work/changes/s%2F2');
+    expect(parseHostRoute(route)).toEqual({kind:'view', group:'work', tab:'changes', sessionId:'s/2'});
+    expect(parseHostRoute('/chat/changes')).toMatchObject({tab:'chat', sessionId:'changes'});
+  });
+
+  it('resolves automation links only to the requested available surface', () => {
+    const views = [view('agistack.orchestration','schedules','Schedules'), view('agistack.cloud-edge','cloud-edge-devices','Devices')];
+    const resolve = (tab:string) => resolveRouteToViewId({kind:'view',group:'automations',tab}, views);
+    expect(resolve('goals')).toBe(views[0].full_view_id + '/goals');
+    expect(resolve('jobs')).toBe(views[0].full_view_id + '/jobs');
+    expect(resolve('remote')).toBe(views[1].full_view_id);
+    expect(resolve('workflows')).toBeUndefined();
+    expect(resolve('cloud-edge-devices')).toBeUndefined();
+  });
+
   it('parses all Mission Control routes including hash prefixes and encoded segments', () => {
     expect(parseHostRoute('#/chat/sess-42')).toEqual({
       kind: 'view',

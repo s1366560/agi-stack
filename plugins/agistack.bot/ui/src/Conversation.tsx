@@ -11,7 +11,7 @@ import { ComposerMenus, insertMentionAtSelection, type SlashCommandId } from './
 import { Exchange, type ExchangeTarget } from './Exchange';
 import { useBotI18n } from './i18n';
 import { PrivateMemory } from './PrivateMemory';
-import { RecoveryActions, RoomPausedCard } from './RecoveryActions';
+import { RecoveryActions } from './RecoveryActions';
 import { Avatar } from './shared';
 import { LiveActivityRow, Older, Outgoing, ThreadRow } from './ThreadRows';
 import { useReadCursor, useReadingPosition, useTimeline, type Bookmarks, type Location } from './timeline';
@@ -87,7 +87,7 @@ export function Conversation({
       if (legacyCheckpointNotice(event) && !byId.get(event.task_id)?.budget_block) return false;
       if (event.type === 'task.approval_required') {
         const task = byId.get(event.task_id);
-        return approvals.get(event.task_id) === event.seq && task?.state === 'waiting_approval' && !task.tracking_stopped;
+        return approvals.get(event.task_id) === event.seq && task?.state === 'waiting_approval';
       }
       if (inChat(event)) return true;
       // A direct result produces a receipt only. Its internal body remains
@@ -141,19 +141,14 @@ export function Conversation({
   const disabled = !bot || bot.disabled || bot.archived;
   // Pin each decision to its original turn so a newer independent answer
   // stays last. Older, unpaged actions are still available above the thread.
-  const attention = tasks.filter(t => !t.control && isActive(t) && (t.state === 'waiting_approval' || t.state === 'unknown' ||
+  const attention = tasks.filter(t => !t.control && isActive(t) && (t.state === 'waiting_approval' ||
     (t.state === 'waiting_input' && (t.blocked_tool || t.workspace_choices?.length) && !lastResponse.has(t.task_id))));
   const runningTasks = useMemo(
     () => tasks.filter(t =>
-      !t.control && isActive(t) && !['waiting_approval', 'waiting_input', 'unknown'].includes(t.state),
+      !t.control && isActive(t) && !['waiting_approval', 'waiting_input'].includes(t.state),
     ),
     [tasks],
   );
-  const stoppableTasks = useMemo(
-    () => runningTasks.filter(t => t.state !== 'cancelling'),
-    [runningTasks],
-  );
-  const allCancelling = runningTasks.length > 0 && stoppableTasks.length === 0;
   const mentionTargets = useMemo(() => {
     if (!room) return authorized;
     const roomMembers = data.bots.filter(b => !b.archived && !b.disabled && room.members.includes(b.id));
@@ -162,12 +157,10 @@ export function Conversation({
   const decisionAt = useMemo(() => {
     const positions = new Map<string, number>();
     for (const e of visible) {
-      const task = byId.get(e.task_id);
-      if (e.type === 'task.approval_required' ||
-          (task?.state === 'unknown' && !task.tracking_stopped && e.type === 'task.progress')) positions.set(e.task_id, e.seq);
+      if (e.type === 'task.approval_required') positions.set(e.task_id, e.seq);
     }
     return positions;
-  }, [visible, byId]);
+  }, [visible]);
   const introducing = !visible.length && tasks.some(task => task.control && isActive(task));
   const label = bt('bot.conversation.sendMessage');
   const prompt = room || authorized.length
@@ -335,23 +328,11 @@ export function Conversation({
     }
   }
 
-  async function handleStopLive() {
-    if (stopping || stoppableTasks.length === 0) return;
+  async function handleStopLive(task: BotTask) {
+    if (stopping || task.state === 'cancelling') return;
     setStopping(true);
     try {
-      if (room) {
-        client.setError('');
-        await client.stopRoom(room.id);
-      } else {
-        const runningIds = new Set(stoppableTasks.map(t => t.task_id));
-        const targets = stoppableTasks.filter(t => !t.parent_task_id || !runningIds.has(t.parent_task_id));
-        const toCancel = targets.length > 0 ? targets : stoppableTasks;
-        await Promise.all(
-          toCancel.map(t =>
-            client.control({ action: 'cancel', task_id: t.task_id, expected_revision: t.revision }),
-          ),
-        );
-      }
+      await client.control({ action: 'cancel', task_id: task.task_id, expected_revision: task.revision });
     } catch (e) {
       client.setError(errorText(e, client.getLocale()));
     } finally {
@@ -361,7 +342,7 @@ export function Conversation({
 
   const hasThread = Boolean(
     visible.length || outbox.items.length || attention.length ||
-    runningTasks.length || room?.idle_paused || timeline.more || timeline.error,
+    runningTasks.length || timeline.more || timeline.error,
   );
   const isMultiline = draft.text.includes('\n');
 
@@ -402,15 +383,14 @@ export function Conversation({
                 <PrivateMemory client={client} bot={bot.id} receipt={task.memory_receipt} />}
             </div>;
           })}
-          {room?.idle_paused && <RoomPausedCard key={`${room.id}:${room.version}:paused`} room={room} control={client.control} />}
           <Outgoing outbox={outbox} />
           <LiveActivityRow
             tasks={tasks}
             runningTasks={runningTasks}
             bots={data.bots}
             room={room}
-            stopping={stopping || allCancelling}
-            onStop={() => void handleStopLive()}
+            stopping={stopping}
+            onStop={task => void handleStopLive(task)}
           />
         </div>
         : <div className="bot-welcome">

@@ -10,8 +10,9 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::CubeSandboxProvider;
+use crate::cubesandbox_client::{send_idempotent_with_retry, validate_cube_path_id};
 use crate::cubesandbox_http::{
-    classify_cube_http_error, map_net_guard_err, prepare_cube_request, read_bounded_err_text,
+    classify_cube_http_error, map_net_guard_err, read_bounded_err_text, CubeEndpointScope,
     MAX_CUBE_JSON_BYTES,
 };
 use crate::provider::{SandboxProviderError, SandboxProviderResult};
@@ -96,12 +97,12 @@ impl CubeSandboxProvider {
         let min_ver = if use_v2 { ">= 0.8.0" } else { ">= 0.6.0" };
         let cfg = self.config();
         let headers = self.control_headers(&cfg)?;
-        let (client, url) = prepare_cube_request(
+        let (client, url) = self.prepare_request(
             &self.api_url(&cfg, endpoint),
+            &CubeEndpointScope::from_config(&cfg),
             VOLUME_OP_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
-        )
-        .await?;
+        )?;
         let resp = client
             .post(url)
             .headers(headers)
@@ -148,20 +149,18 @@ impl CubeSandboxProvider {
         volume_id: &str,
     ) -> SandboxProviderResult<Option<VolumeInfo>> {
         validate_volume_id(volume_id)?;
+        let volume_id = validate_cube_path_id("volume_id", volume_id)?;
         let cfg = self.config();
         let headers = self.control_headers(&cfg)?;
-        let (client, url) = prepare_cube_request(
+        let (client, url) = self.prepare_request(
             &self.api_url(&cfg, &format!("/volumes/{volume_id}")),
+            &CubeEndpointScope::from_config(&cfg),
             VOLUME_OP_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
-        )
-        .await?;
-        let resp = client
-            .get(url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| SandboxProviderError::Transport(e.to_string()))?;
+        )?;
+        let resp =
+            send_idempotent_with_retry(|| client.get(url.clone()).headers(headers.clone()).send())
+                .await?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -192,18 +191,15 @@ impl CubeSandboxProvider {
     pub(super) async fn cube_list_volumes(&self) -> SandboxProviderResult<Vec<VolumeInfo>> {
         let cfg = self.config();
         let headers = self.control_headers(&cfg)?;
-        let (client, url) = prepare_cube_request(
+        let (client, url) = self.prepare_request(
             &self.api_url(&cfg, "/volumes"),
+            &CubeEndpointScope::from_config(&cfg),
             VOLUME_OP_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
-        )
-        .await?;
-        let resp = client
-            .get(url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| SandboxProviderError::Transport(e.to_string()))?;
+        )?;
+        let resp =
+            send_idempotent_with_retry(|| client.get(url.clone()).headers(headers.clone()).send())
+                .await?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -245,20 +241,19 @@ impl CubeSandboxProvider {
 
     pub(super) async fn cube_delete_volume(&self, volume_id: &str) -> SandboxProviderResult<()> {
         validate_volume_id(volume_id)?;
+        let volume_id = validate_cube_path_id("volume_id", volume_id)?;
         let cfg = self.config();
         let headers = self.control_headers(&cfg)?;
-        let (client, url) = prepare_cube_request(
+        let (client, url) = self.prepare_request(
             &self.api_url(&cfg, &format!("/volumes/{volume_id}")),
+            &CubeEndpointScope::from_config(&cfg),
             VOLUME_OP_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
-        )
+        )?;
+        let resp = send_idempotent_with_retry(|| {
+            client.delete(url.clone()).headers(headers.clone()).send()
+        })
         .await?;
-        let resp = client
-            .delete(url)
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| SandboxProviderError::Transport(e.to_string()))?;
 
         let status = resp.status();
         if status.is_success() {
@@ -290,16 +285,17 @@ impl CubeSandboxProvider {
         sandbox_id: &str,
         spec: VolumeAttachSpec,
     ) -> SandboxProviderResult<()> {
+        let sandbox_id = validate_cube_path_id("sandbox_id", sandbox_id)?;
         validate_volume_id(&spec.volume_id)?;
         let mount_path = validate_volume_mount_path(&spec.mount_path)?;
         let cfg = self.config();
         let headers = self.control_headers(&cfg)?;
-        let (client, url) = prepare_cube_request(
+        let (client, url) = self.prepare_request(
             &self.api_url(&cfg, &format!("/sandboxes/{sandbox_id}/volumes")),
+            &CubeEndpointScope::from_config(&cfg),
             VOLUME_OP_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
-        )
-        .await?;
+        )?;
         let resp = client
             .post(url)
             .headers(headers)
@@ -361,6 +357,7 @@ impl CubeSandboxProvider {
         spec: VolumeContentUrlSpec,
     ) -> SandboxProviderResult<VolumeContentUrl> {
         validate_volume_id(volume_id)?;
+        let volume_id = validate_cube_path_id("volume_id", volume_id)?;
         let mut payload = Map::new();
         if let Some(p) = spec
             .path
@@ -384,12 +381,12 @@ impl CubeSandboxProvider {
 
         let cfg = self.config();
         let headers = self.control_headers(&cfg)?;
-        let (client, url) = prepare_cube_request(
+        let (client, url) = self.prepare_request(
             &self.api_url(&cfg, &format!("/volumes/{volume_id}/content-url")),
+            &CubeEndpointScope::from_config(&cfg),
             VOLUME_OP_TIMEOUT,
             MAX_CUBE_JSON_BYTES,
-        )
-        .await?;
+        )?;
         let resp = client
             .post(url)
             .headers(headers)

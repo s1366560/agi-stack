@@ -1,29 +1,31 @@
 //! Deterministic in-memory `FakeK8sApiPort` for reconciler state-machine unit tests.
 
+mod helpers;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use k8s_openapi::api::apps::v1::{Deployment, DeploymentCondition, DeploymentStatus};
+use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
-use k8s_openapi::api::batch::v1::{Job, JobCondition, JobStatus};
-use k8s_openapi::api::core::v1::{ObjectReference, Service};
+use k8s_openapi::api::batch::v1::Job;
+use k8s_openapi::api::core::v1::{ObjectReference, Pod, Service};
 use k8s_openapi::api::networking::v1::{Ingress, NetworkPolicy};
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use kube::ResourceExt;
 
 use crate::crd::{
-    AgiStackBackup, AgiStackBackupStatus, AgiStackCluster, AgiStackClusterStatus, AgiStackRestore,
-    AgiStackRestoreStatus, S3BackupDestination,
+    AgiStackAdminPortal, AgiStackAdminPortalStatus, AgiStackBackup, AgiStackBackupStatus,
+    AgiStackCluster, AgiStackClusterStatus, AgiStackCubeSandbox, AgiStackCubeSandboxStatus,
+    AgiStackRestore, AgiStackRestoreStatus,
 };
 
 use super::k8s_port::{K8sApiPort, K8sEventSpec};
-use super::remote_cleaner::validate_remote_cleanup_prefix;
 use super::ControllerError;
 
-type Key = (String, String);
+pub(super) type Key = (String, String);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecordedEvent {
@@ -31,49 +33,42 @@ pub struct RecordedEvent {
     pub event: K8sEventSpec,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecordedRemoteCleanup {
-    pub namespace: String,
-    pub destination: S3BackupDestination,
-    pub prefix: String,
-}
-
 #[derive(Default)]
-struct FakeState {
-    next_rv: u64,
-    clusters: BTreeMap<Key, AgiStackCluster>,
-    backups: BTreeMap<Key, AgiStackBackup>,
-    restores: BTreeMap<Key, AgiStackRestore>,
-    deployments: BTreeMap<Key, Deployment>,
-    deployment_operator_owns_replicas: BTreeMap<Key, bool>,
-    applied_deployments: Vec<Deployment>,
-    services: BTreeMap<Key, Service>,
-    ingresses: BTreeMap<Key, Ingress>,
-    hpas: BTreeMap<Key, HorizontalPodAutoscaler>,
-    pdbs: BTreeMap<Key, PodDisruptionBudget>,
-    network_policies: BTreeMap<Key, NetworkPolicy>,
-    service_monitors: BTreeMap<Key, serde_json::Value>,
-    jobs: BTreeMap<Key, Job>,
-    job_termination_messages: BTreeMap<Key, String>,
-    events: Vec<RecordedEvent>,
-    remote_cleanups: Vec<RecordedRemoteCleanup>,
-    prune_backup_destination: bool,
-    remote_cleanup_error: Option<String>,
-    remote_cleanup_deleted_count: u64,
+pub(super) struct FakeState {
+    pub(super) next_rv: u64,
+    pub(super) clusters: BTreeMap<Key, AgiStackCluster>,
+    pub(super) admin_portals: BTreeMap<Key, AgiStackAdminPortal>,
+    pub(super) cubesandboxes: BTreeMap<Key, AgiStackCubeSandbox>,
+    pub(super) backups: BTreeMap<Key, AgiStackBackup>,
+    pub(super) restores: BTreeMap<Key, AgiStackRestore>,
+    pub(super) deployments: BTreeMap<Key, Deployment>,
+    pub(super) deployment_operator_owns_replicas: BTreeMap<Key, bool>,
+    pub(super) applied_deployments: Vec<Deployment>,
+    pub(super) services: BTreeMap<Key, Service>,
+    pub(super) ingresses: BTreeMap<Key, Ingress>,
+    pub(super) hpas: BTreeMap<Key, HorizontalPodAutoscaler>,
+    pub(super) pdbs: BTreeMap<Key, PodDisruptionBudget>,
+    pub(super) network_policies: BTreeMap<Key, NetworkPolicy>,
+    pub(super) service_monitors: BTreeMap<Key, serde_json::Value>,
+    pub(super) jobs: BTreeMap<Key, Job>,
+    pub(super) job_pods: BTreeMap<Key, Vec<Pod>>,
+    pub(super) job_termination_messages: BTreeMap<Key, String>,
+    pub(super) events: Vec<RecordedEvent>,
+    pub(super) prune_backup_destination: bool,
 }
 
 impl FakeState {
-    fn bump_rv(&mut self) -> String {
+    pub(super) fn bump_rv(&mut self) -> String {
         self.next_rv += 1;
         self.next_rv.to_string()
     }
 }
 
-fn key(ns: &str, name: &str) -> Key {
+pub(super) fn key(ns: &str, name: &str) -> Key {
     (ns.to_string(), name.to_string())
 }
 
-fn utc_to_k8s_time(dt: DateTime<Utc>) -> Time {
+pub(super) fn utc_to_k8s_time(dt: DateTime<Utc>) -> Time {
     let ts = k8s_openapi::jiff::Timestamp::from_second(dt.timestamp())
         .unwrap_or(k8s_openapi::jiff::Timestamp::UNIX_EPOCH);
     Time(ts)
@@ -87,271 +82,11 @@ pub struct FakeK8sApiPort {
 
 impl FakeK8sApiPort {
     pub fn new() -> Self {
-        Self {
-            state: Arc::new(Mutex::new(FakeState {
-                remote_cleanup_deleted_count: 3,
-                ..Default::default()
-            })),
-        }
+        Self::default()
     }
 
-    fn lock(&self) -> MutexGuard<'_, FakeState> {
+    pub(super) fn lock(&self) -> MutexGuard<'_, FakeState> {
         self.state.lock().expect("lock fake k8s")
-    }
-
-    pub fn put_cluster(&self, mut cluster: AgiStackCluster) -> AgiStackCluster {
-        let mut st = self.lock();
-        let ns = cluster.namespace().unwrap_or_else(|| "default".to_string());
-        let name = cluster.name_any();
-        cluster.metadata.namespace = Some(ns.clone());
-        cluster.metadata.resource_version = Some(st.bump_rv());
-        cluster
-            .metadata
-            .uid
-            .get_or_insert_with(|| format!("uid-cluster-{name}"));
-        cluster.metadata.generation.get_or_insert(1);
-        st.clusters.insert((ns, name), cluster.clone());
-        cluster
-    }
-
-    pub fn update_cluster_spec<F>(&self, ns: &str, name: &str, mutate: F) -> AgiStackCluster
-    where
-        F: FnOnce(&mut AgiStackCluster),
-    {
-        let mut st = self.lock();
-        let rv = st.bump_rv();
-        let cluster = st.clusters.get_mut(&key(ns, name)).expect("cluster exists");
-        mutate(cluster);
-        cluster.metadata.generation = Some(cluster.metadata.generation.unwrap_or(1) + 1);
-        cluster.metadata.resource_version = Some(rv);
-        cluster.clone()
-    }
-
-    pub fn cluster(&self, ns: &str, name: &str) -> AgiStackCluster {
-        self.lock()
-            .clusters
-            .get(&key(ns, name))
-            .cloned()
-            .expect("cluster exists")
-    }
-
-    pub fn prune_backup_destination(&self, prune: bool) {
-        self.lock().prune_backup_destination = prune;
-    }
-
-    pub fn put_backup(&self, mut backup: AgiStackBackup) -> AgiStackBackup {
-        let mut st = self.lock();
-        let ns = backup.namespace().unwrap_or_else(|| "default".to_string());
-        let name = backup.name_any();
-        backup.metadata.namespace = Some(ns.clone());
-        backup.metadata.resource_version = Some(st.bump_rv());
-        backup
-            .metadata
-            .uid
-            .get_or_insert_with(|| format!("uid-backup-{name}"));
-        backup.metadata.generation.get_or_insert(1);
-        st.backups.insert((ns, name), backup.clone());
-        backup
-    }
-
-    pub fn backup(&self, ns: &str, name: &str) -> Option<AgiStackBackup> {
-        self.lock().backups.get(&key(ns, name)).cloned()
-    }
-
-    pub fn remove_backup_immediately(&self, ns: &str, name: &str) {
-        self.lock().backups.remove(&key(ns, name));
-    }
-
-    pub fn all_backups(&self, ns: &str) -> Vec<AgiStackBackup> {
-        self.lock()
-            .backups
-            .iter()
-            .filter(|((k_ns, _), _)| k_ns == ns)
-            .map(|(_, b)| b.clone())
-            .collect()
-    }
-
-    pub fn put_restore(&self, mut restore: AgiStackRestore) -> AgiStackRestore {
-        let mut st = self.lock();
-        let ns = restore.namespace().unwrap_or_else(|| "default".to_string());
-        let name = restore.name_any();
-        restore.metadata.namespace = Some(ns.clone());
-        restore.metadata.resource_version = Some(st.bump_rv());
-        restore
-            .metadata
-            .uid
-            .get_or_insert_with(|| format!("uid-restore-{name}"));
-        restore.metadata.generation.get_or_insert(1);
-        st.restores.insert((ns, name), restore.clone());
-        restore
-    }
-
-    pub fn restore(&self, ns: &str, name: &str) -> Option<AgiStackRestore> {
-        self.lock().restores.get(&key(ns, name)).cloned()
-    }
-
-    pub fn delete_restore(&self, ns: &str, name: &str) {
-        self.lock().restores.remove(&key(ns, name));
-    }
-
-    pub fn deployment(&self, ns: &str, name: &str) -> Option<Deployment> {
-        self.lock().deployments.get(&key(ns, name)).cloned()
-    }
-
-    pub fn applied_deployments(&self) -> Vec<Deployment> {
-        self.lock().applied_deployments.clone()
-    }
-
-    pub fn set_deployment_status(
-        &self,
-        ns: &str,
-        name: &str,
-        replicas: i32,
-        updated_replicas: i32,
-        ready_replicas: i32,
-    ) {
-        let mut st = self.lock();
-        let dep = st.deployments.get_mut(&key(ns, name)).expect("dep exists");
-        let gen = dep.metadata.generation;
-        let unavailable = (replicas - ready_replicas).max(0);
-        dep.status = Some(DeploymentStatus {
-            observed_generation: gen,
-            replicas: Some(replicas),
-            updated_replicas: Some(updated_replicas),
-            ready_replicas: Some(ready_replicas),
-            available_replicas: Some(ready_replicas),
-            unavailable_replicas: Some(unavailable),
-            ..Default::default()
-        });
-    }
-
-    pub fn set_deployment_raw_status(&self, ns: &str, name: &str, status: DeploymentStatus) {
-        let mut st = self.lock();
-        let dep = st.deployments.get_mut(&key(ns, name)).expect("dep exists");
-        dep.status = Some(status);
-    }
-
-    pub fn set_deployment_observed_generation(&self, ns: &str, name: &str, observed_gen: i64) {
-        let mut st = self.lock();
-        let dep = st.deployments.get_mut(&key(ns, name)).expect("dep exists");
-        dep.status
-            .get_or_insert_with(Default::default)
-            .observed_generation = Some(observed_gen);
-    }
-
-    pub fn set_deployment_progress_deadline_exceeded(&self, ns: &str, name: &str) {
-        let mut st = self.lock();
-        let dep = st.deployments.get_mut(&key(ns, name)).expect("dep exists");
-        dep.status.get_or_insert_with(Default::default).conditions =
-            Some(vec![DeploymentCondition {
-                type_: "Progressing".to_string(),
-                status: "False".to_string(),
-                reason: Some("ProgressDeadlineExceeded".to_string()),
-                message: Some("ReplicaSet has timed out progressing.".to_string()),
-                ..Default::default()
-            }]);
-    }
-
-    pub fn set_deployment_hpa_replicas(&self, ns: &str, name: &str, replicas: i32) {
-        let mut st = self.lock();
-        let k = key(ns, name);
-        if let Some(dep) = st.deployments.get_mut(&k) {
-            if let Some(spec) = dep.spec.as_mut() {
-                spec.replicas = Some(replicas);
-            }
-        }
-        st.deployment_operator_owns_replicas.insert(k, false);
-    }
-
-    pub fn service(&self, ns: &str, name: &str) -> Option<Service> {
-        self.lock().services.get(&key(ns, name)).cloned()
-    }
-
-    pub fn ingress(&self, ns: &str, name: &str) -> Option<Ingress> {
-        self.lock().ingresses.get(&key(ns, name)).cloned()
-    }
-
-    pub fn hpa(&self, ns: &str, name: &str) -> Option<HorizontalPodAutoscaler> {
-        self.lock().hpas.get(&key(ns, name)).cloned()
-    }
-
-    pub fn pdb(&self, ns: &str, name: &str) -> Option<PodDisruptionBudget> {
-        self.lock().pdbs.get(&key(ns, name)).cloned()
-    }
-
-    pub fn job(&self, ns: &str, name: &str) -> Option<Job> {
-        self.lock().jobs.get(&key(ns, name)).cloned()
-    }
-
-    pub fn all_jobs(&self, ns: &str) -> Vec<Job> {
-        self.lock()
-            .jobs
-            .iter()
-            .filter(|((k_ns, _), _)| k_ns == ns)
-            .map(|(_, j)| j.clone())
-            .collect()
-    }
-
-    pub fn mark_job_succeeded(&self, ns: &str, name: &str, termination_message: Option<String>) {
-        let mut st = self.lock();
-        let k = key(ns, name);
-        let job = st.jobs.get_mut(&k).expect("job exists");
-        job.status = Some(JobStatus {
-            succeeded: Some(1),
-            conditions: Some(vec![JobCondition {
-                type_: "Complete".to_string(),
-                status: "True".to_string(),
-                ..Default::default()
-            }]),
-            ..Default::default()
-        });
-        if let Some(msg) = termination_message {
-            st.job_termination_messages.insert(k, msg);
-        }
-    }
-
-    pub fn mark_job_failed(
-        &self,
-        ns: &str,
-        name: &str,
-        reason: &str,
-        termination_message: Option<String>,
-    ) {
-        let mut st = self.lock();
-        let k = key(ns, name);
-        let job = st.jobs.get_mut(&k).expect("job exists");
-        job.status = Some(JobStatus {
-            failed: Some(3),
-            conditions: Some(vec![JobCondition {
-                type_: "Failed".to_string(),
-                status: "True".to_string(),
-                reason: Some("BackoffLimitExceeded".to_string()),
-                message: Some(reason.to_string()),
-                ..Default::default()
-            }]),
-            ..Default::default()
-        });
-        if let Some(msg) = termination_message {
-            st.job_termination_messages.insert(k, msg);
-        }
-    }
-
-    pub fn set_remote_cleanup_error(&self, err: Option<String>) {
-        self.lock().remote_cleanup_error = err;
-    }
-
-    pub fn remote_cleanups(&self) -> Vec<RecordedRemoteCleanup> {
-        self.lock().remote_cleanups.clone()
-    }
-
-    pub fn events(&self) -> Vec<RecordedEvent> {
-        self.lock().events.clone()
-    }
-
-    pub fn mark_backup_deleting(&self, ns: &str, name: &str, now: DateTime<Utc>) {
-        if let Some(backup) = self.lock().backups.get_mut(&key(ns, name)) {
-            backup.metadata.deletion_timestamp = Some(utc_to_k8s_time(now));
-        }
     }
 }
 
@@ -455,16 +190,32 @@ impl K8sApiPort for FakeK8sApiPort {
 
     async fn patch_backup_finalizers(
         &self,
-        ns: &str,
-        name: &str,
+        backup: &AgiStackBackup,
         finalizers: Vec<String>,
     ) -> Result<AgiStackBackup, ControllerError> {
         let mut st = self.lock();
-        let k = key(ns, name);
+        let ns = backup.namespace().unwrap_or_else(|| "default".to_string());
+        let name = backup.name_any();
+        let k = key(&ns, &name);
         let current = st
             .backups
             .get(&k)
             .ok_or_else(|| ControllerError::Api(format!("backup '{name}' not found")))?;
+        let observed_fin = backup.metadata.finalizers.as_deref().unwrap_or_default();
+        let current_fin = current.metadata.finalizers.as_deref().unwrap_or_default();
+        if !observed_fin.is_empty() {
+            if observed_fin != current_fin {
+                return Err(ControllerError::Conflict(format!(
+                    "finalizers modified concurrently on backup '{name}'"
+                )));
+            }
+        } else if let Some(ref obs_rv) = backup.metadata.resource_version {
+            if current.metadata.resource_version.as_deref() != Some(obs_rv.as_str()) {
+                return Err(ControllerError::Conflict(format!(
+                    "resourceVersion mismatch patching finalizers on backup '{name}'"
+                )));
+            }
+        }
         let mut updated = current.clone();
         updated.metadata.finalizers = (!finalizers.is_empty()).then_some(finalizers);
         updated.metadata.resource_version = Some(st.bump_rv());
@@ -530,6 +281,82 @@ impl K8sApiPort for FakeK8sApiPort {
         updated.status = Some(status);
         updated.metadata.resource_version = Some(st.bump_rv());
         st.restores.insert(k, updated.clone());
+        Ok(updated)
+    }
+
+    async fn get_admin_portal(
+        &self,
+        ns: &str,
+        name: &str,
+    ) -> Result<Option<AgiStackAdminPortal>, ControllerError> {
+        Ok(self.lock().admin_portals.get(&key(ns, name)).cloned())
+    }
+
+    async fn update_admin_portal_status(
+        &self,
+        portal: &AgiStackAdminPortal,
+        status: AgiStackAdminPortalStatus,
+    ) -> Result<AgiStackAdminPortal, ControllerError> {
+        let mut st = self.lock();
+        let ns = portal.namespace().unwrap_or_else(|| "default".to_string());
+        let name = portal.name_any();
+        let k = (ns, name.clone());
+        let current = st
+            .admin_portals
+            .get(&k)
+            .ok_or_else(|| ControllerError::Api(format!("admin portal '{name}' not found")))?;
+        if let (Some(expected_rv), Some(actual_rv)) = (
+            portal.metadata.resource_version.as_deref(),
+            current.metadata.resource_version.as_deref(),
+        ) {
+            if expected_rv != actual_rv {
+                return Err(ControllerError::Conflict(format!(
+                    "admin portal '{name}' resourceVersion mismatch: expected {expected_rv}, actual {actual_rv}"
+                )));
+            }
+        }
+        let mut updated = current.clone();
+        updated.status = Some(status);
+        updated.metadata.resource_version = Some(st.bump_rv());
+        st.admin_portals.insert(k, updated.clone());
+        Ok(updated)
+    }
+
+    async fn get_cubesandbox(
+        &self,
+        ns: &str,
+        name: &str,
+    ) -> Result<Option<AgiStackCubeSandbox>, ControllerError> {
+        Ok(self.lock().cubesandboxes.get(&key(ns, name)).cloned())
+    }
+
+    async fn update_cubesandbox_status(
+        &self,
+        cs: &AgiStackCubeSandbox,
+        status: AgiStackCubeSandboxStatus,
+    ) -> Result<AgiStackCubeSandbox, ControllerError> {
+        let mut st = self.lock();
+        let ns = cs.namespace().unwrap_or_else(|| "default".to_string());
+        let name = cs.name_any();
+        let k = (ns, name.clone());
+        let current = st
+            .cubesandboxes
+            .get(&k)
+            .ok_or_else(|| ControllerError::Api(format!("cubesandbox '{name}' not found")))?;
+        if let (Some(expected_rv), Some(actual_rv)) = (
+            cs.metadata.resource_version.as_deref(),
+            current.metadata.resource_version.as_deref(),
+        ) {
+            if expected_rv != actual_rv {
+                return Err(ControllerError::Conflict(format!(
+                    "cubesandbox '{name}' resourceVersion mismatch: expected {expected_rv}, actual {actual_rv}"
+                )));
+            }
+        }
+        let mut updated = current.clone();
+        updated.status = Some(status);
+        updated.metadata.resource_version = Some(st.bump_rv());
+        st.cubesandboxes.insert(k, updated.clone());
         Ok(updated)
     }
 
@@ -719,6 +546,15 @@ impl K8sApiPort for FakeK8sApiPort {
             .cloned())
     }
 
+    async fn list_job_pods(&self, ns: &str, job_name: &str) -> Result<Vec<Pod>, ControllerError> {
+        Ok(self
+            .lock()
+            .job_pods
+            .get(&key(ns, job_name))
+            .cloned()
+            .unwrap_or_default())
+    }
+
     async fn emit_event(
         &self,
         regarding: &ObjectReference,
@@ -729,24 +565,5 @@ impl K8sApiPort for FakeK8sApiPort {
             event,
         });
         Ok(())
-    }
-
-    async fn delete_remote_backup_prefix(
-        &self,
-        ns: &str,
-        dest: &S3BackupDestination,
-        backup_prefix: &str,
-    ) -> Result<u64, ControllerError> {
-        let norm = validate_remote_cleanup_prefix(dest, backup_prefix)?;
-        let mut st = self.lock();
-        if let Some(ref err) = st.remote_cleanup_error {
-            return Err(ControllerError::S3Cleanup(err.clone()));
-        }
-        st.remote_cleanups.push(RecordedRemoteCleanup {
-            namespace: ns.to_string(),
-            destination: dest.clone(),
-            prefix: norm,
-        });
-        Ok(st.remote_cleanup_deleted_count)
     }
 }

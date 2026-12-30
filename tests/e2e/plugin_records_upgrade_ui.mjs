@@ -11,7 +11,7 @@ import {REPO_ROOT,waitUntil} from './lib/env.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
 import { packageVersion, signedPackages } from './lib/signed_packages.mjs';
-import {guest} from './lib/plugin_frames.mjs';
+import {clickGuestControl,guest} from './lib/plugin_frames.mjs';
 import {release} from './lib/stream_upgrade.mjs';
 
 const {chromium}=createRequire(join(REPO_ROOT,'apps/web/package.json'))('playwright-core');
@@ -22,7 +22,7 @@ const panels=[
   ['observability','observability','ObservabilityPanel','Agent-First Audit Ledger','obs.title'],
   ['memory-graph','memory','MemoryGraphPanel','New memory','memory.saveCardTitle'],
   ['subagent-team','team','TeamBoardPanel','No team tasks yet.','team.empty'],
-  ['deliverables','changes','ChangesDeliverablesPanel','Workspace Git Changes','deliverables.title'],
+  ['deliverables','changes','ChangesReviewTab','Workspace Git Changes','deliverables.title'],
 ];
 const names=panels.map(([name])=>name);
 const lazyPages=new Set(['observability','memory-graph']);
@@ -128,6 +128,11 @@ test('six signed record panels keep their own leases across independent live upg
       async function navigate(name){
         const [,view]=panels.find(([key])=>key===name);
         if(view){
+          if(name==='workflows' && await page.getByTestId('nav-view-agistack.orchestration:schedules').count()){
+            await navigate('orchestration');
+            await page.getByRole('tab',{name:'Workflows',exact:true}).click();
+            return;
+          }
           const id=view.startsWith('host:') ? view : plugin(name)+':'+view;
           const nav=page.getByTestId('nav-view-'+id);
           await page.getByTestId('host-sidebar').waitFor();
@@ -254,17 +259,27 @@ test('six signed record panels keep their own leases across independent live upg
     const db=new DatabaseSync(join(host.dataDir,'agistack.db'));
     try{
       db.exec("CREATE TRIGGER fail_record_vector BEFORE INSERT ON memory_vectors BEGIN SELECT RAISE(ABORT,'index unavailable'); END");
+      // The old page was behind the upgraded document. Its toggle appears
+      // before the guest has verified read access and restored the draft.
+      await a.page.bringToFront();
       await a.show('memory-graph',false);
-      await guest(a.page,plugin('memory-graph')).getByRole('button',{name:'New memory'}).click();
-      await guest(a.page,plugin('memory-graph')).getByPlaceholder('Title',{exact:true}).fill('legacy page');
-      await guest(a.page,plugin('memory-graph')).getByPlaceholder('Memory content...').fill('single save');
-      const confirmed=a.page.waitForResponse(r=>r.request().method()==='POST' &&
-        new URL(r.url()).pathname===route('memory-graph','/memories'));
-      await guest(a.page,plugin('memory-graph')).getByRole('button',{name:'Save',exact:true}).click();
-      const result=await confirmed;
+      const memory=guest(a.page,plugin('memory-graph'));
+      await memory.getByRole('region',{name:'Memories',exact:true}).locator('.count-badge').waitFor();
+      const create=memory.getByRole('button',{name:'New memory',exact:true});
+      await clickGuestControl(create);
+      await memory.getByRole('button',{name:'New memory',exact:true,expanded:true}).waitFor();
+      const draft=memory.locator('form fieldset:enabled');
+      await draft.getByPlaceholder('Title',{exact:true}).fill('legacy page');
+      await draft.getByPlaceholder('Memory content...').fill('single save');
+      const [result]=await Promise.all([
+        a.page.waitForResponse(r=>r.request().method()==='POST' &&
+          new URL(r.url()).pathname===route('memory-graph','/memories')),
+        clickGuestControl(draft.getByRole('button',{name:'Save',exact:true})),
+      ]);
       assert.equal(result.status(),200);
       assert.equal((await result.json()).index_status,'index_failed');
-      await guest(a.page,plugin('memory-graph')).getByText('Memory saved. The vector index could not be updated.').waitFor();
+      await memory.getByText('Memory saved. The vector index could not be updated.').waitFor();
+      await b.page.bringToFront();
       await b.show('memory-graph',true);
       await guest(b.page,plugin('memory-graph')).getByText('[V2] legacy page',{exact:true}).first().waitFor();
       assert.equal(db.prepare('SELECT count(*) AS n FROM memories WHERE content=?').get('single save').n,1);

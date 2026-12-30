@@ -60,6 +60,10 @@ pub enum ReviewResponse {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
 pub struct WorkspaceChangeDto {
+    // Per-review capability. Older providers omit it and are read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub can_revert: Option<bool>,
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub revision: Option<u32>,

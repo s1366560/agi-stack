@@ -24,6 +24,8 @@ pub enum SandboxBackendMode {
     #[default]
     Local,
     Docker,
+    #[serde(rename = "cubesandbox")]
+    CubeSandbox,
 }
 
 impl SandboxBackendMode {
@@ -31,6 +33,7 @@ impl SandboxBackendMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "local" | "os_local" | "os" | "bwrap" | "seatbelt" => Some(Self::Local),
             "docker" | "container" => Some(Self::Docker),
+            "cubesandbox" | "cube_sandbox" | "cube" => Some(Self::CubeSandbox),
             _ => None,
         }
     }
@@ -39,6 +42,7 @@ impl SandboxBackendMode {
         match self {
             Self::Local => "local",
             Self::Docker => "docker",
+            Self::CubeSandbox => "cubesandbox",
         }
     }
 }
@@ -204,22 +208,31 @@ pub async fn tool_bash_with_root_options(
 
     let out = if let Some(port) = opts.subprocess {
         port.run(req).await?
-    } else if opts.backend == SandboxBackendMode::Docker {
-        let image = if opts.docker_image.trim().is_empty() {
-            DEFAULT_DOCKER_SANDBOX_IMAGE
-        } else {
-            opts.docker_image.trim()
-        };
-        let runtime = DockerContainerRuntime::connect().await.map_err(|e| {
-            CoreError::Tool(format!(
-                "docker sandbox launch failed (is Docker daemon running?): {e}"
-            ))
-        })?;
-        DockerSubprocessAdapter::new(Arc::new(runtime), image)
-            .run(req)
-            .await?
     } else {
-        LocalSubprocessAdapter::new().run(req).await?
+        match opts.backend {
+            SandboxBackendMode::Docker => {
+                let image = if opts.docker_image.trim().is_empty() {
+                    DEFAULT_DOCKER_SANDBOX_IMAGE
+                } else {
+                    opts.docker_image.trim()
+                };
+                let runtime = DockerContainerRuntime::connect().await.map_err(|e| {
+                    CoreError::Tool(format!(
+                        "docker sandbox launch failed (is Docker daemon running?): {e}"
+                    ))
+                })?;
+                DockerSubprocessAdapter::new(Arc::new(runtime), image)
+                    .run(req)
+                    .await?
+            }
+            SandboxBackendMode::CubeSandbox => {
+                return Err(CoreError::Tool(
+                    "cubesandbox backend requires a remote cloud sandbox provider (fail-closed; no local fallback)"
+                        .into(),
+                ));
+            }
+            SandboxBackendMode::Local => LocalSubprocessAdapter::new().run(req).await?,
+        }
     };
 
     let mut payload = json!({

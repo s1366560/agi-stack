@@ -55,8 +55,19 @@ impl PluginManager {
         let package = row.plugin_id.as_deref().ok_or(INVALID)?;
         // '_' cannot begin a manifest ID. A fresh row UUID prevents an ID
         // reused after deletion from recovering the old row's credentials.
-        let key = serde_json::to_vec(&(&self.profile_name, package, id, &row.instance_key))
-            .map_err(|_| INVALID)?;
+        let key = if let Some(cluster) = self.cluster_backend() {
+            serde_json::to_vec(&(
+                &cluster.project_id,
+                &self.profile_name,
+                package,
+                id,
+                &row.instance_key,
+            ))
+            .map_err(|_| INVALID)?
+        } else {
+            serde_json::to_vec(&(&self.profile_name, package, id, &row.instance_key))
+                .map_err(|_| INVALID)?
+        };
         Ok(format!("_row_{:x}", Sha256::digest(key)))
     }
 

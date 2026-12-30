@@ -366,9 +366,6 @@
 .bot-folder-address { margin-bottom: 6px; }
 .bot-folder-address input { flex: 1; }
 
-.bot-outcome { border: none; padding: 0; margin: 0; min-width: 0; }
-.bot-outcome legend { color: var(--text-secondary); font-size: 12px; margin-bottom: 6px; }
-.bot-outcome label { cursor: pointer; font-size: 13px; line-height: 1.5; padding-block: 4px; }
 
 .bot-private-memory > .bot-stack { padding: 10px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); gap: 10px; }
 .bot-private-memory article { display: grid; gap: 6px; min-width: 0; overflow-wrap: anywhere; }

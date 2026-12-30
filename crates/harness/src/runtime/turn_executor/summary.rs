@@ -42,6 +42,7 @@ impl CompactionSummarizerPort for TurnSummarizer {
 impl HarnessRuntime {
     pub(super) fn build_user_content_blocks(
         &self,
+        tenant_id: &str,
         session_id: &str,
         prompt: &str,
         attachment_ids: &[String],
@@ -54,7 +55,7 @@ impl HarnessRuntime {
         }
         if let Some(store) = &self.attachments {
             for att_id in attachment_ids {
-                if let Some((meta, bytes)) = store.read_bytes(att_id)? {
+                if let Some((meta, bytes)) = store.read_bytes_for_tenant(tenant_id, att_id)? {
                     if meta.session_id != session_id {
                         continue;
                     }
@@ -90,7 +91,12 @@ impl HarnessRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attachments::{AttachmentMeta, AttachmentStorePort, LocalImageOffloadAuthority};
+    use agistack_adapters_mem::InMemorySessionPersistence;
+    use agistack_core::agent::image_offload::ImageOffloadAuthority;
     use agistack_core::{DerivedModelMessage, ModelStepOutput, SurfaceModelPort};
+    use std::collections::BTreeMap;
+    use std::sync::RwLock;
 
     struct CancelDuringSummary(LoopCancellation);
 
@@ -103,6 +109,140 @@ mod tests {
         ) -> CoreResult<ModelStepOutput> {
             self.0.cancel();
             std::future::pending().await
+        }
+    }
+
+    type StoredAttachmentRow = (String, AttachmentMeta, Vec<u8>);
+
+    #[derive(Default)]
+    struct ScopedMemAttachmentStore {
+        rows: RwLock<BTreeMap<String, StoredAttachmentRow>>,
+    }
+
+    impl AttachmentStorePort for ScopedMemAttachmentStore {
+        fn save_bytes(
+            &self,
+            session_id: &str,
+            filename: &str,
+            mime_type: &str,
+            bytes: &[u8],
+        ) -> CoreResult<AttachmentMeta> {
+            self.save_bytes_for_tenant("default", session_id, filename, mime_type, bytes)
+        }
+
+        fn save_bytes_for_tenant(
+            &self,
+            tenant_id: &str,
+            session_id: &str,
+            filename: &str,
+            mime_type: &str,
+            bytes: &[u8],
+        ) -> CoreResult<AttachmentMeta> {
+            let id = format!("att-{}-{}", tenant_id, self.rows.read().unwrap().len() + 1);
+            let meta = AttachmentMeta {
+                id: id.clone(),
+                session_id: session_id.to_string(),
+                filename: filename.to_string(),
+                mime_type: mime_type.to_string(),
+                byte_size: bytes.len() as u64,
+                sha256: "abc".into(),
+                created_at_ms: 1,
+            };
+            self.rows
+                .write()
+                .unwrap()
+                .insert(id, (tenant_id.to_string(), meta.clone(), bytes.to_vec()));
+            Ok(meta)
+        }
+
+        fn get_meta(&self, id: &str) -> CoreResult<Option<AttachmentMeta>> {
+            Ok(self.rows.read().unwrap().get(id).map(|(_, m, _)| m.clone()))
+        }
+
+        fn get_meta_for_tenant(
+            &self,
+            tenant_id: &str,
+            id: &str,
+        ) -> CoreResult<Option<AttachmentMeta>> {
+            Ok(self
+                .rows
+                .read()
+                .unwrap()
+                .get(id)
+                .filter(|(t, _, _)| t == tenant_id)
+                .map(|(_, m, _)| m.clone()))
+        }
+
+        fn read_bytes(&self, id: &str) -> CoreResult<Option<(AttachmentMeta, Vec<u8>)>> {
+            Ok(self
+                .rows
+                .read()
+                .unwrap()
+                .get(id)
+                .map(|(_, m, b)| (m.clone(), b.clone())))
+        }
+
+        fn read_bytes_for_tenant(
+            &self,
+            tenant_id: &str,
+            id: &str,
+        ) -> CoreResult<Option<(AttachmentMeta, Vec<u8>)>> {
+            Ok(self
+                .rows
+                .read()
+                .unwrap()
+                .get(id)
+                .filter(|(t, _, _)| t == tenant_id)
+                .map(|(_, m, b)| (m.clone(), b.clone())))
+        }
+
+        fn list_for_session(&self, session_id: &str) -> CoreResult<Vec<AttachmentMeta>> {
+            Ok(self
+                .rows
+                .read()
+                .unwrap()
+                .values()
+                .filter(|(_, m, _)| m.session_id == session_id)
+                .map(|(_, m, _)| m.clone())
+                .collect())
+        }
+
+        fn list_for_session_for_tenant(
+            &self,
+            tenant_id: &str,
+            session_id: &str,
+        ) -> CoreResult<Vec<AttachmentMeta>> {
+            Ok(self
+                .rows
+                .read()
+                .unwrap()
+                .values()
+                .filter(|(t, m, _)| t == tenant_id && m.session_id == session_id)
+                .map(|(_, m, _)| m.clone())
+                .collect())
+        }
+
+        fn exists_for_session(&self, session_id: &str, media_id: &str) -> CoreResult<bool> {
+            Ok(self
+                .rows
+                .read()
+                .unwrap()
+                .get(media_id)
+                .is_some_and(|(_, m, _)| m.session_id == session_id))
+        }
+
+        fn exists_for_session_for_tenant(
+            &self,
+            tenant_id: &str,
+            session_id: &str,
+            media_id: &str,
+        ) -> CoreResult<bool> {
+            Ok(self
+                .rows
+                .read()
+                .unwrap()
+                .get(media_id)
+                .is_some_and(|(t, m, _)| t == tenant_id && m.session_id == session_id))
         }
     }
 
@@ -128,5 +268,54 @@ mod tests {
                 .await
                 .expect("cancellation must interrupt summarization");
         assert!(matches!(result, Err(CoreError::Cancelled(_))));
+    }
+
+    #[tokio::test]
+    async fn user_content_blocks_and_image_offload_authority_enforce_tenant_scope() {
+        let store = Arc::new(ScopedMemAttachmentStore::default());
+        let att_text = store
+            .save_bytes_for_tenant("tenant-a", "s1", "secret.txt", "text/plain", b"SECRET_A")
+            .unwrap();
+        let att_img = store
+            .save_bytes_for_tenant("tenant-a", "s1", "shot.png", "image/png", b"\x89PNG")
+            .unwrap();
+
+        let rt = HarnessRuntime::new(
+            crate::HarnessConfig::default(),
+            Arc::new(InMemorySessionPersistence::new()),
+            Arc::new(CancelDuringSummary(LoopCancellation::new())),
+        )
+        .with_attachments(Arc::clone(&store) as Arc<dyn AttachmentStorePort>);
+
+        // Tenant A sees its own text & image blocks on session `s1`.
+        let blocks_a = rt
+            .build_user_content_blocks(
+                "tenant-a",
+                "s1",
+                "hello",
+                &[att_text.id.clone(), att_img.id.clone()],
+            )
+            .unwrap();
+        assert_eq!(blocks_a.len(), 3);
+
+        // Tenant B on reused session `s1` MUST NOT see Tenant A's text or image blocks.
+        let blocks_b = rt
+            .build_user_content_blocks(
+                "tenant-b",
+                "s1",
+                "hello",
+                &[att_text.id.clone(), att_img.id.clone()],
+            )
+            .unwrap();
+        assert_eq!(blocks_b.len(), 1);
+        let serialized_b = format!("{blocks_b:?}");
+        assert!(!serialized_b.contains("SECRET_A"));
+        assert!(!serialized_b.contains(&att_img.id));
+
+        // LocalImageOffloadAuthority::for_tenant allows Tenant A and denies Tenant B.
+        let auth_a = LocalImageOffloadAuthority::for_tenant(Arc::clone(&store) as _, "tenant-a");
+        let auth_b = LocalImageOffloadAuthority::for_tenant(Arc::clone(&store) as _, "tenant-b");
+        assert!(auth_a.permits("s1", "gen", &att_img.id).await.unwrap());
+        assert!(!auth_b.permits("s1", "gen", &att_img.id).await.unwrap());
     }
 }

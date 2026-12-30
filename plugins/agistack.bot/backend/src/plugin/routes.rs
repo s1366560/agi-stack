@@ -23,7 +23,7 @@ pub(super) fn failure_response(msg: &str) -> PluginHttpResponse {
         "Insufficient context window. Increase the context window or narrow the scope before continuing." => {
             (409, Model, "CONTEXT_WINDOW_INSUFFICIENT")
         }
-        "reconcile child outcomes first" => (409, Coordination, "OUTCOME_UNKNOWN"),
+        "children still running" => (409, Coordination, "CHILDREN_RUNNING"),
         "batch model selection requires explicit values" =>
             (400, Client, "BATCH_MODEL_UPDATE_REQUIRED"),
         "memory full" => (400, Client, "MEMORY_FULL"),
@@ -466,6 +466,23 @@ mod tests {
             (BotMemoryScope::Team, "team")
         );
         assert!(resolve_memory_query_scope("invalid", &q).is_err());
+    }
+
+    #[test]
+    fn running_children_and_invalid_batch_selection_have_distinct_errors() {
+        for (message, status, code) in [
+            ("children still running", 409, "CHILDREN_RUNNING"),
+            (
+                "batch model selection requires explicit values",
+                400,
+                "BATCH_MODEL_UPDATE_REQUIRED",
+            ),
+        ] {
+            let response = failure_response(message);
+            assert_eq!(response.status, status);
+            let body: Value = serde_json::from_slice(response.body_bytes()).unwrap();
+            assert_eq!(body["error"], code);
+        }
     }
 
     #[test]

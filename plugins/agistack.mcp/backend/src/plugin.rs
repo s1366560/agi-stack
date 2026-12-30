@@ -13,7 +13,9 @@ use std::sync::Arc;
 use crate::{build_execd_mcp_config, ExecdMountSpec, ExecdTransportMode};
 use agistack_agent_runtime_contracts::TOPIC_TOOLS_CATALOG;
 
-use agistack_mcp::{McpError, McpManager, McpSecretStore, McpServerConfig, McpTransportConfig};
+use agistack_mcp::{
+    McpConfigStore, McpError, McpManager, McpSecretStore, McpServerConfig, McpTransportConfig,
+};
 use agistack_mcp_contracts::{
     AddMcpServerRequest, ConnectExecdRequest, McpCapabilitiesDto, McpServerSummaryDto,
     RemoveMcpServerResponse,
@@ -66,7 +68,13 @@ pub struct McpClientPlugin {
 impl McpClientPlugin {
     pub fn new(config_file: PathBuf) -> Self {
         Self {
-            instance: Instance::new(config_file, Arc::default()),
+            instance: Instance::new(config_file, None, Arc::default()),
+        }
+    }
+
+    pub fn with_config_store(config_file: PathBuf, config_store: Arc<dyn McpConfigStore>) -> Self {
+        Self {
+            instance: Instance::new(config_file, Some(config_store), Arc::default()),
         }
     }
 
@@ -260,6 +268,12 @@ impl ZeroPrivilegePlugin for McpClientPlugin {
                     let m = Arc::clone(&mgr);
                     let h = h.clone();
                     async move {
+                        if let Err(err) = m.managed.sync_from_config_store(!is_cloud).await {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to sync shared MCP servers before listing"
+                            );
+                        }
                         let mut summaries = m.managed.server_summaries().await;
                         let managed_count = summaries.len();
                         for peer in m.selected(&h) {
@@ -385,6 +399,12 @@ impl ZeroPrivilegePlugin for McpClientPlugin {
                         let removed = if let Some(peer) = peer {
                             m.remove(&peer.lease, peer.activation)
                         } else {
+                            if let Err(err) = m.managed.sync_from_config_store(!is_cloud).await {
+                                tracing::warn!(
+                                    error = %err,
+                                    "failed to sync shared MCP servers before disconnect"
+                                );
+                            }
                             match m.managed.try_disconnect_server(name).await {
                                 Ok(removed) => removed,
                                 Err(_) => {
@@ -421,6 +441,12 @@ impl ZeroPrivilegePlugin for McpClientPlugin {
                             Err(resp) => return resp,
                         };
                         let _registration = m.registration.lock().await;
+                        if let Err(err) = m.managed.sync_from_config_store(!is_cloud).await {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to sync shared MCP servers before reload"
+                            );
+                        }
                         let name = req.param("name").unwrap_or("");
                         match m.managed.reload_server(name).await {
                             Ok(tools) => PluginHttpResponse::ok_json(&json!({
@@ -502,6 +528,7 @@ impl ZeroPrivilegePlugin for McpClientPlugin {
 
 pub struct McpClientFactory {
     config_file: PathBuf,
+    config_store: Option<Arc<dyn McpConfigStore>>,
     shared: Arc<Shared>,
 }
 
@@ -514,9 +541,16 @@ impl McpClientFactory {
         self
     }
 
+    #[must_use]
+    pub fn with_config_store(mut self, store: Arc<dyn McpConfigStore>) -> Self {
+        self.config_store = Some(store);
+        self
+    }
+
     pub fn new(config_file: PathBuf) -> Self {
         Self {
             config_file,
+            config_store: None,
             shared: Arc::default(),
         }
     }
@@ -549,7 +583,11 @@ impl PluginFactory for McpClientFactory {
     }
     fn build(&self) -> Arc<dyn ZeroPrivilegePlugin> {
         Arc::new(McpClientPlugin {
-            instance: Instance::new(self.config_file.clone(), self.shared.clone()),
+            instance: Instance::new(
+                self.config_file.clone(),
+                self.config_store.clone(),
+                self.shared.clone(),
+            ),
         })
     }
 }

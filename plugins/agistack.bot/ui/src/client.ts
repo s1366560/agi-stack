@@ -65,7 +65,19 @@ export function memberMentions(text: string, members: BotDefinition[]): string[]
 }
 
 export function isActive(task: BotTask) {
-  return !task.tracking_stopped && !['completed', 'cancelled', 'failed'].includes(task.state);
+  return !['completed', 'cancelled', 'failed'].includes(task.state);
+}
+
+export function canRetryTask(task: BotTask) {
+  return task.state === 'failed' && !task.parent_task_id && !task.successor_id &&
+    !task.control && !task.once_workspace;
+}
+
+// A missing or stale exemption must never bypass confirmation of external effects.
+export function retryNeedsConfirmation(task: BotTask, target = task.target) {
+  return task.retry_requires_confirmation !== false || !target.startsWith('bot:') ||
+    task.side_effects_possible === true || Boolean(task.changes?.length) ||
+    (task.failure != null && task.failure.effect !== 'none');
 }
 
 export function inChat(event: BotEnvelope) {
@@ -97,7 +109,7 @@ export function combine(current: BotSnapshot, change: BotSnapshot): BotSnapshot 
   const all = [...tasks.values()];
   // Keep every member of open trees, including completed peers needed for
   // review. Closed trees and ordinary events are recoverable by conversation.
-  const open = new Set(all.filter(t => isActive(t) || t.state === 'unknown').map(t => t.root_task_id));
+  const open = new Set(all.filter(isActive).map(t => t.root_task_id));
   const closed = all.filter(t => !open.has(t.root_task_id));
   const recent = new Set(closed.sort((a,b) => (b.revision ?? 0) - (a.revision ?? 0))
     .slice(0,256).map(t => t.task_id));
@@ -116,8 +128,7 @@ export function combine(current: BotSnapshot, change: BotSnapshot): BotSnapshot 
   for (const event of messages) {
     const state = tasks.get(event.task_id)?.state;
     if ((state === 'waiting_input' && event.type === 'task.input_required') ||
-        (state === 'waiting_approval' && event.type === 'task.approval_required') ||
-        (state === 'unknown' && event.type === 'task.progress')) pending.set(event.task_id, event);
+        (state === 'waiting_approval' && event.type === 'task.approval_required')) pending.set(event.task_id, event);
   }
   return { ...mergedBase, tasks: kept, messages: messages.filter((event, i) =>
     i >= messages.length - 512 || pending.get(event.task_id) === event) };
@@ -125,7 +136,7 @@ export function combine(current: BotSnapshot, change: BotSnapshot): BotSnapshot 
 
 function executing(snapshot: BotSnapshot | null) {
   return snapshot?.tasks.some(task => isActive(task) &&
-    !['waiting_approval','waiting_input','unknown'].includes(task.state));
+    !['waiting_approval','waiting_input'].includes(task.state));
 }
 
 export function statusOf(e: unknown) {
@@ -191,6 +202,15 @@ function hasNewMemoryUpdate(before: BotSnapshot | null, next: BotSnapshot): bool
       m.seq > beforeMaxSeq &&
       !seenIds.has(m.message_id),
   );
+}
+
+// Header and thread controls can request the same stop before the snapshot catches up.
+function oncePerTarget<T>(pending: Map<string, Promise<T>>, key: string, send: () => Promise<T>) {
+  const current = pending.get(key);
+  if (current) return current;
+  const next = send().finally(() => { pending.delete(key); });
+  pending.set(key, next);
+  return next;
 }
 
 /** Subscribe to scoped SSE /stream when available, with automatic /events long-poll fallback. */
@@ -468,7 +488,9 @@ export function useBotClient(sdk: PluginUiSdk) {
     controlStore, operation, refresh, reconnected, notices,
   );
 
-  const control = useCallback(async (request: BotControl) => {
+  const cancelling = useRef(new Map<string, Promise<boolean>>());
+  const stopping = useRef(new Map<string, Promise<{ ok: boolean; stopped: number }>>());
+  const sendControl = useCallback(async (request: BotControl) => {
     const read = request.action === 'read' || request.action === 'read_activity';
     const id = read ? undefined : request.operation_id ?? crypto.randomUUID();
     if (id) {
@@ -515,6 +537,12 @@ export function useBotClient(sdk: PluginUiSdk) {
       if (id) inFlight.current.delete(id);
     }
   }, [post, operation, refresh, controlStore, inFlight, mark, setMissing, sdk]);
+
+  const control = useCallback((request: BotControl) => {
+    if (request.action !== 'cancel' || request.operation_id) return sendControl(request);
+    return oncePerTarget(cancelling.current, JSON.stringify([request.task_id, request.expected_revision]),
+      () => sendControl(request));
+  }, [sendControl]);
 
   const page = useCallback((query: string, before?: number, signal?: AbortSignal) => {
     const path = query + (before == null ? '' : '&before=' + before);
@@ -666,8 +694,11 @@ export function useBotClient(sdk: PluginUiSdk) {
       }),
     ),
     stopRoom: (roomId: string, memberId?: string) => {
+      // A blank member ID is interpreted as a room-wide request by the backend.
+      if (memberId != null && !memberId.trim()) return Promise.reject(new Error('Missing member'));
       const payload: BotRoomStopCommand = memberId ? { room_id: roomId, member_id: memberId } : { room_id: roomId };
-      return post<{ ok: boolean; stopped: number }>('/rooms/stop', payload);
+      return oncePerTarget(stopping.current, JSON.stringify(payload),
+        () => post<{ ok: boolean; stopped: number }>('/rooms/stop', payload));
     },
     mutateRoomTodos: (command: BotGroupTodoCommand) => post<BotGroupTodo[]>(
       '/rooms/todos',

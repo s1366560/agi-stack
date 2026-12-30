@@ -4,6 +4,7 @@
 //! and prefix-safe session cleanup.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agistack_core::agent::spill::{SpillStorePort, MAX_BLOB_BYTES};
@@ -182,6 +183,35 @@ impl SpillReservationLedger for InMemorySpillReservationLedger {
     }
 }
 
+/// Optional quota admission port for S3 spill object uploads (`StorageBytes`).
+#[async_trait]
+pub trait SpillQuotaPort: Send + Sync {
+    /// Reserve `byte_len` bytes of `StorageBytes` for `tenant_id` before writing a new spill object.
+    /// Returns `Ok(Some(reservation_id))` when enforced (caller must commit on durable upload or
+    /// release on error / idempotent skip), or `Ok(None)` when quota enforcement is inactive.
+    async fn reserve_storage_bytes(
+        &self,
+        tenant_id: &str,
+        byte_len: u64,
+        resource_ref: &str,
+        idempotency_key: &str,
+    ) -> CoreResult<Option<String>>;
+
+    /// Commit a previously reserved storage quota slot after durable upload succeeds.
+    async fn commit_storage_reservation(&self, reservation_id: &str) -> CoreResult<()>;
+
+    /// Release a previously reserved storage quota slot on failure or idempotent skip.
+    async fn release_storage_reservation(&self, reservation_id: &str);
+}
+
+static SPILL_QUOTA_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_spill_quota_key(tenant_id: &str, session_id: &str, spill_id: &str) -> String {
+    let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let seq = SPILL_QUOTA_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("spill:{tenant_id}:{session_id}:{spill_id}:{now_ns}:{seq}")
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -201,6 +231,7 @@ pub struct S3SpillStore {
     account_id: String,
     max_blob_bytes: usize,
     ledger: Option<Arc<dyn SpillReservationLedger>>,
+    quota: Option<Arc<dyn SpillQuotaPort>>,
 }
 
 impl S3SpillStore {
@@ -224,6 +255,7 @@ impl S3SpillStore {
             account_id,
             max_blob_bytes: MAX_BLOB_BYTES,
             ledger: None,
+            quota: None,
         })
     }
 
@@ -242,6 +274,11 @@ impl S3SpillStore {
 
     pub fn with_ledger(mut self, ledger: Arc<dyn SpillReservationLedger>) -> Self {
         self.ledger = Some(ledger);
+        self
+    }
+
+    pub fn with_quota(mut self, quota: Arc<dyn SpillQuotaPort>) -> Self {
+        self.quota = Some(quota);
         self
     }
 
@@ -268,6 +305,44 @@ impl S3SpillStore {
     pub fn object_key(&self, session_id: &str, spill_id: &str) -> CoreResult<String> {
         self.scope_for_session(session_id)?.object_key(spill_id)
     }
+
+    async fn reserve_quota_if_needed(
+        &self,
+        session_id: &str,
+        spill_id: &str,
+        key: &str,
+        byte_len: u64,
+    ) -> CoreResult<Option<String>> {
+        if byte_len == 0 {
+            return Ok(None);
+        }
+        let Some(ref quota) = self.quota else {
+            return Ok(None);
+        };
+        let idem = next_spill_quota_key(&self.tenant_id, session_id, spill_id);
+        quota
+            .reserve_storage_bytes(&self.tenant_id, byte_len, key, &idem)
+            .await
+    }
+
+    async fn commit_quota_if_reserved(&self, res_id: Option<String>) {
+        if let (Some(quota), Some(id)) = (&self.quota, res_id) {
+            if let Err(err) = quota.commit_storage_reservation(&id).await {
+                tracing::warn!(
+                    tenant_id = %self.tenant_id,
+                    reservation_id = %id,
+                    error = %err,
+                    "failed to commit spill storage quota reservation after durable upload"
+                );
+            }
+        }
+    }
+
+    async fn release_quota_if_reserved(&self, res_id: Option<String>) {
+        if let (Some(quota), Some(id)) = (&self.quota, res_id) {
+            quota.release_storage_reservation(&id).await;
+        }
+    }
 }
 
 #[async_trait]
@@ -280,20 +355,53 @@ impl SpillStorePort for S3SpillStore {
                 "spill text exceeds storage byte limit".into(),
             ));
         }
+        let byte_len = content.len() as u64;
+        let content_sha = sha256_hex(content.as_bytes());
 
         if let Some(ref ledger) = self.ledger {
+            if let Some(existing) = ledger
+                .lookup(&self.tenant_id, &self.project_id, session_id, spill_id)
+                .await?
+            {
+                if existing.object_key == key
+                    && existing.byte_len == byte_len
+                    && existing.sha256_hex == content_sha
+                {
+                    // Already accounted for in the durable spill ledger; self-heal S3 object.
+                    scope.put_once(spill_id, content).await?;
+                    return Ok(());
+                }
+                return Err(CoreError::Storage(
+                    "immutable spill reservation conflict".into(),
+                ));
+            }
+
+            // Reserve StorageBytes BEFORE writing to `spill_reservations` so the quota ledger
+            // does not double-count this object's bytes against the same reservation.
+            let quota_res = self
+                .reserve_quota_if_needed(session_id, spill_id, &key, byte_len)
+                .await?;
+
             let rec = SpillReservation {
                 tenant_id: self.tenant_id.clone(),
                 project_id: self.project_id.clone(),
                 session_id: session_id.to_string(),
                 spill_id: spill_id.to_string(),
                 object_key: key,
-                byte_len: content.len() as u64,
-                sha256_hex: sha256_hex(content.as_bytes()),
+                byte_len,
+                sha256_hex: content_sha,
                 created_at_ms: chrono::Utc::now().timestamp_millis(),
             };
-            match ledger.reserve(&rec).await? {
+            let outcome = match ledger.reserve(&rec).await {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    self.release_quota_if_reserved(quota_res).await;
+                    return Err(err);
+                }
+            };
+            match outcome {
                 SpillReservationOutcome::Conflict => {
+                    self.release_quota_if_reserved(quota_res).await;
                     return Err(CoreError::Storage(
                         "immutable spill reservation conflict".into(),
                     ));
@@ -303,20 +411,30 @@ impl SpillStorePort for S3SpillStore {
                         let _ = ledger
                             .delete(&self.tenant_id, &self.project_id, session_id, spill_id)
                             .await;
+                        self.release_quota_if_reserved(quota_res).await;
                         return Err(err);
                     }
+                    self.commit_quota_if_reserved(quota_res).await;
                     return Ok(());
                 }
                 SpillReservationOutcome::AlreadyExists(_) => {
-                    // Self-heal crash between ledger reservation and S3 upload via
-                    // idempotent conditional PUT.
+                    // Concurrent writer won the ledger race; release our duplicate quota slot
+                    // and self-heal S3 upload idempotently.
+                    self.release_quota_if_reserved(quota_res).await;
                     scope.put_once(spill_id, content).await?;
                     return Ok(());
                 }
             }
         }
 
-        scope.put_once(spill_id, content).await?;
+        let quota_res = self
+            .reserve_quota_if_needed(session_id, spill_id, &key, byte_len)
+            .await?;
+        if let Err(err) = scope.put_once(spill_id, content).await {
+            self.release_quota_if_reserved(quota_res).await;
+            return Err(err);
+        }
+        self.commit_quota_if_reserved(quota_res).await;
         Ok(())
     }
 

@@ -127,7 +127,8 @@ pub fn summarize_cluster_sync(
 }
 
 impl PgPluginRegistryStore {
-    /// Self-UPSERT this replica's observed plugin runtime state and heartbeat lease.
+    /// Self-UPSERT this replica's observed plugin runtime state and heartbeat lease using
+    /// PostgreSQL `clock_timestamp()` plus the requested lease TTL.
     pub async fn upsert_replica_state(
         &self,
         input: &UpsertReplicaStateInput,
@@ -145,12 +146,22 @@ impl PgPluginRegistryStore {
                 "applied_revision and applied_trust_generation must be >= 0".into(),
             ));
         }
+        let lease_ttl_ms = input
+            .lease_expires_at_ms
+            .saturating_sub(input.heartbeat_at_ms)
+            .max(1);
+        let synced_flag = input.last_sync_ms > 0;
         let row = sqlx::query(
             "INSERT INTO plugin_replica_state (
                 project_id, profile_name, replica_id, boot_id, host_version,
                 applied_revision, applied_trust_generation, sync_phase,
                 plugins_json, last_error, last_sync_ms, heartbeat_at_ms, lease_expires_at_ms
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+             ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                CASE WHEN $11 THEN (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT ELSE 0 END,
+                (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT,
+                (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + $12
+             )
              ON CONFLICT (project_id, profile_name, replica_id) DO UPDATE SET
                 boot_id = EXCLUDED.boot_id,
                 host_version = EXCLUDED.host_version,
@@ -159,7 +170,17 @@ impl PgPluginRegistryStore {
                 sync_phase = EXCLUDED.sync_phase,
                 plugins_json = EXCLUDED.plugins_json,
                 last_error = EXCLUDED.last_error,
-                last_sync_ms = EXCLUDED.last_sync_ms,
+                last_sync_ms = CASE
+                    WHEN NOT $11 THEN 0
+                    WHEN plugin_replica_state.last_sync_ms = 0
+                      OR plugin_replica_state.boot_id IS DISTINCT FROM EXCLUDED.boot_id
+                      OR plugin_replica_state.applied_revision IS DISTINCT FROM EXCLUDED.applied_revision
+                      OR plugin_replica_state.applied_trust_generation IS DISTINCT FROM EXCLUDED.applied_trust_generation
+                      OR plugin_replica_state.sync_phase IS DISTINCT FROM EXCLUDED.sync_phase
+                      OR plugin_replica_state.plugins_json IS DISTINCT FROM EXCLUDED.plugins_json
+                    THEN EXCLUDED.last_sync_ms
+                    ELSE plugin_replica_state.last_sync_ms
+                END,
                 heartbeat_at_ms = EXCLUDED.heartbeat_at_ms,
                 lease_expires_at_ms = EXCLUDED.lease_expires_at_ms
              RETURNING *",
@@ -174,9 +195,8 @@ impl PgPluginRegistryStore {
         .bind(input.sync_phase.as_str())
         .bind(&input.plugins_json)
         .bind(input.last_error.as_deref())
-        .bind(input.last_sync_ms)
-        .bind(input.heartbeat_at_ms)
-        .bind(input.lease_expires_at_ms)
+        .bind(synced_flag)
+        .bind(lease_ttl_ms)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(format!("pg upsert plugin_replica_state: {e}")))?;
@@ -188,12 +208,12 @@ impl PgPluginRegistryStore {
         &self,
         replica_id: &str,
         boot_id: &str,
-        now_ms: i64,
+        _now_ms: i64,
     ) -> CoreResult<bool> {
         let done = sqlx::query(
             "UPDATE plugin_replica_state
              SET sync_phase = 'draining',
-                 heartbeat_at_ms = $5
+                 heartbeat_at_ms = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT
              WHERE project_id = $1 AND profile_name = $2
                AND replica_id = $3 AND boot_id = $4",
         )
@@ -201,7 +221,6 @@ impl PgPluginRegistryStore {
         .bind(&self.profile_name)
         .bind(replica_id.trim())
         .bind(boot_id.trim())
-        .bind(now_ms)
         .execute(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(format!("pg mark replica draining: {e}")))?;
@@ -210,17 +229,16 @@ impl PgPluginRegistryStore {
 
     pub async fn list_live_replicas(
         &self,
-        now_ms: i64,
+        _now_ms: i64,
     ) -> CoreResult<Vec<PluginReplicaStateRecord>> {
         let rows = sqlx::query(
             "SELECT * FROM plugin_replica_state
              WHERE project_id = $1 AND profile_name = $2
-               AND lease_expires_at_ms >= $3
+               AND lease_expires_at_ms >= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT
              ORDER BY replica_id ASC",
         )
         .bind(&self.project_id)
         .bind(&self.profile_name)
-        .bind(now_ms)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(format!("pg list live plugin replicas: {e}")))?;
@@ -238,15 +256,14 @@ impl PgPluginRegistryStore {
         Ok(summarize_cluster_sync(desired_revision, live))
     }
 
-    pub async fn prune_expired_replicas(&self, now_ms: i64) -> CoreResult<u64> {
+    pub async fn prune_expired_replicas(&self, _now_ms: i64) -> CoreResult<u64> {
         let done = sqlx::query(
             "DELETE FROM plugin_replica_state
              WHERE project_id = $1 AND profile_name = $2
-               AND lease_expires_at_ms < $3",
+               AND lease_expires_at_ms < (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT",
         )
         .bind(&self.project_id)
         .bind(&self.profile_name)
-        .bind(now_ms)
         .execute(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(format!("pg prune expired plugin replicas: {e}")))?;

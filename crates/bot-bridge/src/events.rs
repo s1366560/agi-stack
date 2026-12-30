@@ -169,7 +169,7 @@ impl EventContext {
         let status = value["status"].as_str().unwrap_or("unknown");
         let text = value["text"].as_str().unwrap_or_default().to_string();
         let code = value["code"].as_str().unwrap_or_default().to_string();
-        let side_effects = value["side_effects_possible"].as_bool().unwrap_or(false);
+        let side_effects = value["side_effects_possible"] != false;
         let (stage, payload) = match status {
             "completed" => (
                 "completed",
@@ -186,7 +186,7 @@ impl EventContext {
                 BotEventPayload::TaskFailed {
                     code,
                     message: text,
-                    retryable: !side_effects,
+                    retryable: !side_effects && value["retryable"] != false,
                     side_effects_possible: side_effects,
                 },
             ),

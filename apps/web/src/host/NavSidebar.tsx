@@ -23,6 +23,7 @@ export interface NavSidebarProps {
   assembly: UiAssemblyDto;
   canvasViews: readonly UiAssemblyViewDto[];
   workflows?: boolean;
+  combinedSchedules?: boolean;
   activeViewId: string;
   settingsOpen: boolean;
   rightIsFullscreen: boolean;
@@ -44,6 +45,7 @@ export function NavSidebar({
   assembly,
   canvasViews,
   workflows = false,
+  combinedSchedules = false,
   activeViewId,
   settingsOpen,
   rightIsFullscreen,
@@ -68,6 +70,8 @@ export function NavSidebar({
   const collapseBtnRef = useRef<HTMLButtonElement>(null);
   const restoreRef = useRef(onRestoreFocus);
   restoreRef.current = onRestoreFocus;
+  const schedules = 'agistack.orchestration:schedules';
+  const current = combinedSchedules && activeViewId === 'host:workflows' ? schedules : activeViewId;
   const navSections = useMemo(() => groupCanvasViews(canvasViews, workflows), [canvasViews, workflows]);
 
   const handleConfirmSignOut = async (): Promise<void> => {
@@ -170,17 +174,18 @@ export function NavSidebar({
                 key={v.full_view_id}
                 type="button"
                 data-testid={`nav-view-${v.full_view_id}`}
-                className={`nav-btn ${activeViewId === v.full_view_id ? 'active' : ''}`}
-                aria-current={activeViewId === v.full_view_id ? 'page' : undefined}
+                className={`nav-btn ${current === v.full_view_id ? 'active' : ''}`}
+                aria-current={current === v.full_view_id ? 'page' : undefined}
                 onClick={() => handleSelectView(v.full_view_id)}
               >
                 <ViewIcon name={v.view.icon} />
                 <span className="nav-btn-label">
-                  {localizeViewTitle(t, v.full_view_id, v.view.title)}
+                  {combinedSchedules && v.full_view_id === schedules ? t('shell.automationsCenter')
+                    : localizeViewTitle(t, v.full_view_id, v.view.title)}
                 </span>
               </button>
             ))}
-            {workflows && section.id === 'automations' && (
+            {workflows && !combinedSchedules && section.id === 'automations' && (
               <button type="button" data-testid="nav-view-host:workflows"
                 className={activeViewId === 'host:workflows' ? 'nav-btn active' : 'nav-btn'}
                 aria-current={activeViewId === 'host:workflows' ? 'page' : undefined}

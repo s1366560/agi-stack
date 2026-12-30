@@ -51,6 +51,9 @@ export function parseHostRoute(raw: string): HostParsedRoute | null {
     if (segments.length !== 3 || (scheduleTab !== 'goals' && scheduleTab !== 'jobs')) return null;
     return { kind:'view', group:head, tab:second, scheduleTab };
   }
+  if (head === 'work') {
+    return {kind:'view', group:'work', tab:second, sessionId:segments[2]};
+  }
   if (head === 'automations' || head === 'environment' || head === 'insights') {
     return { kind: 'view', group: head, tab: second || undefined };
   }
@@ -89,6 +92,17 @@ export function resolveRouteToViewId(
     return workflows ? 'host:workflows' : undefined;
   }
   if (route.tab) {
+    if (route.group==='environment' && route.tab==='devices') {
+      return groupViews.find(view=>view.full_view_id==='agistack.cloud-edge:cloud-edge-devices')?.full_view_id;
+    }
+    if (route.group === 'automations') {
+      if (route.tab === 'remote') return canvasViews.find(view =>
+        view.full_view_id === 'agistack.cloud-edge:cloud-edge-devices')?.full_view_id;
+      if (route.tab === 'jobs' || route.tab === 'goals') {
+        return groupViews.some(view=>view.full_view_id === schedulesView)
+          ? schedulesView + '/' + route.tab : undefined;
+      }
+    }
     const exact = groupViews.find(
       (view) =>
         view.full_view_id === route.tab ||
@@ -138,7 +152,8 @@ export function formatHostRoute({
     if (group === 'work' && activePluginView.view.id === 'chat') {
       return activeSessionId ? `/chat/${encodeURIComponent(activeSessionId)}` : '/chat';
     }
-    return `${prefix}/${encodeURIComponent(activePluginView.view.id)}`;
+    const session = group === 'work' && activeSessionId ? '/' + encodeURIComponent(activeSessionId) : '';
+    return `${prefix}/${encodeURIComponent(activePluginView.view.id)}${session}`;
   }
   return '/chat';
 }

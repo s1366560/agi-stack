@@ -29,8 +29,13 @@ impl InMemoryPlatformAuthStore {
                     continue;
                 }
             }
-            out.push(Self::build_user_dto(&guard, user));
+            out.push(Self::build_user_dto_scoped(&guard, user, tenant_filter));
         }
+        out.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         Ok(out)
     }
 
@@ -103,7 +108,7 @@ impl InMemoryPlatformAuthStore {
                 u.display_name = dn.to_string();
             }
             if let Some(active) = is_active {
-                if u.is_active && !active {
+                if !active {
                     deactivated = true;
                 }
                 u.is_active = active;
@@ -146,6 +151,11 @@ impl InMemoryPlatformAuthStore {
                 });
             }
         }
+        out.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.user_id.cmp(&b.user_id))
+        });
         Ok(out)
     }
 
@@ -203,6 +213,13 @@ impl InMemoryPlatformAuthStore {
                 if s.user_id == user_id && s.tenant_id == tenant_id && s.revoked_at_ms.is_none() {
                     s.revoked_at_ms = Some(now);
                     s.active = false;
+                }
+            }
+            for k in guard.api_keys.values_mut() {
+                if k.user_id == user_id && k.tenant_id == tenant_id && k.revoked_at_ms.is_none() {
+                    k.revoked_at_ms = Some(now);
+                    k.status = AdminApiKeyStatus::Revoked;
+                    k.active = false;
                 }
             }
         }

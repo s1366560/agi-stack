@@ -19,15 +19,99 @@ use serde_json::json;
 
 use crate::builders::FIELD_MANAGER;
 use crate::crd::{
-    AgiStackBackup, AgiStackBackupStatus, AgiStackCluster, AgiStackClusterStatus, AgiStackRestore,
-    AgiStackRestoreStatus, S3BackupDestination,
+    AgiStackAdminPortal, AgiStackAdminPortalStatus, AgiStackBackup, AgiStackBackupStatus,
+    AgiStackCluster, AgiStackClusterStatus, AgiStackCubeSandbox, AgiStackCubeSandboxStatus,
+    AgiStackRestore, AgiStackRestoreStatus,
 };
 
-pub use super::remote_cleaner::{RemoteBackupCleaner, S3RemoteBackupCleaner};
+use super::event_dedup::EventDeduplicator;
 use super::{truncate_utf8_bytes, ControllerError};
 
 const MAX_EVENT_NOTE_BYTES: usize = 1000;
 const MAX_EVENT_TOKEN_BYTES: usize = 128;
+
+/// Main container names created by `agistack-operator` Jobs; sidecars (e.g. Istio/Envoy) are ignored.
+const JOB_MAIN_CONTAINER_NAMES: &[&str] = &[
+    "backup",
+    "backup-exec",
+    "restore",
+    "restore-exec",
+    "restore-validate",
+    "cleanup",
+    "cleanup-exec",
+    "migrate",
+];
+
+/// Build an RFC 6902 JSON Patch updating `/metadata/finalizers` guarded by an optimistic `test`
+/// operation so concurrent finalizer mutations by other controllers are never clobbered.
+pub(crate) fn build_finalizer_json_patch(
+    observed_finalizers: Option<&[String]>,
+    resource_version: Option<&str>,
+    desired_finalizers: &[String],
+) -> serde_json::Value {
+    match observed_finalizers.filter(|f| !f.is_empty()) {
+        Some(observed) => json!([
+            { "op": "test", "path": "/metadata/finalizers", "value": observed },
+            { "op": "replace", "path": "/metadata/finalizers", "value": desired_finalizers }
+        ]),
+        None => match resource_version.map(str::trim).filter(|rv| !rv.is_empty()) {
+            Some(rv) => json!([
+                { "op": "test", "path": "/metadata/resourceVersion", "value": rv },
+                { "op": "add", "path": "/metadata/finalizers", "value": desired_finalizers }
+            ]),
+            None => json!([
+                { "op": "add", "path": "/metadata/finalizers", "value": desired_finalizers }
+            ]),
+        },
+    }
+}
+
+/// Extract the most recent termination message strictly from an operator Job's main container,
+/// ignoring injected service-mesh or observability sidecar containers.
+pub(crate) fn extract_job_termination_message(pods: &[Pod]) -> Option<String> {
+    let mut best: Option<(i64, String)> = None;
+    for pod in pods {
+        let pod_ts = pod
+            .metadata
+            .creation_timestamp
+            .as_ref()
+            .map(|t| t.0.as_second())
+            .unwrap_or(0);
+        let Some(statuses) = pod
+            .status
+            .as_ref()
+            .and_then(|s| s.container_statuses.as_ref())
+        else {
+            continue;
+        };
+        for cs in statuses {
+            if !JOB_MAIN_CONTAINER_NAMES.contains(&cs.name.as_str()) {
+                continue;
+            }
+            let Some(terminated) = cs.state.as_ref().and_then(|st| st.terminated.as_ref()) else {
+                continue;
+            };
+            let Some(msg) = terminated
+                .message
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let fin_ts = terminated
+                .finished_at
+                .as_ref()
+                .map(|t| t.0.as_second())
+                .unwrap_or(pod_ts);
+            if best.as_ref().is_none_or(|(prev, _)| fin_ts >= *prev) {
+                best = Some((fin_ts, msg));
+            }
+        }
+    }
+    best.map(|(_, msg)| msg)
+}
 
 /// Event severity emitted via Kubernetes `events.k8s.io/v1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,8 +189,7 @@ pub trait K8sApiPort: Send + Sync {
     ) -> Result<AgiStackBackup, ControllerError>;
     async fn patch_backup_finalizers(
         &self,
-        ns: &str,
-        name: &str,
+        backup: &AgiStackBackup,
         finalizers: Vec<String>,
     ) -> Result<AgiStackBackup, ControllerError>;
     async fn delete_backup(&self, ns: &str, name: &str) -> Result<(), ControllerError>;
@@ -121,6 +204,28 @@ pub trait K8sApiPort: Send + Sync {
         restore: &AgiStackRestore,
         status: AgiStackRestoreStatus,
     ) -> Result<AgiStackRestore, ControllerError>;
+
+    async fn get_admin_portal(
+        &self,
+        ns: &str,
+        name: &str,
+    ) -> Result<Option<AgiStackAdminPortal>, ControllerError>;
+    async fn update_admin_portal_status(
+        &self,
+        portal: &AgiStackAdminPortal,
+        status: AgiStackAdminPortalStatus,
+    ) -> Result<AgiStackAdminPortal, ControllerError>;
+
+    async fn get_cubesandbox(
+        &self,
+        ns: &str,
+        name: &str,
+    ) -> Result<Option<AgiStackCubeSandbox>, ControllerError>;
+    async fn update_cubesandbox_status(
+        &self,
+        cs: &AgiStackCubeSandbox,
+        status: AgiStackCubeSandboxStatus,
+    ) -> Result<AgiStackCubeSandbox, ControllerError>;
 
     async fn get_deployment(
         &self,
@@ -179,19 +284,13 @@ pub trait K8sApiPort: Send + Sync {
         ns: &str,
         job_name: &str,
     ) -> Result<Option<String>, ControllerError>;
+    async fn list_job_pods(&self, ns: &str, job_name: &str) -> Result<Vec<Pod>, ControllerError>;
 
     async fn emit_event(
         &self,
         regarding: &ObjectReference,
         event: K8sEventSpec,
     ) -> Result<(), ControllerError>;
-
-    async fn delete_remote_backup_prefix(
-        &self,
-        ns: &str,
-        dest: &S3BackupDestination,
-        backup_prefix: &str,
-    ) -> Result<u64, ControllerError>;
 }
 
 /// Production [`K8sApiPort`] backed by `kube::Client` using Server-Side Apply (`agistack-operator`).
@@ -199,19 +298,11 @@ pub trait K8sApiPort: Send + Sync {
 pub struct KubeApiPort {
     client: Client,
     recorder: Recorder,
-    remote_cleaner: Arc<dyn RemoteBackupCleaner>,
+    event_dedup: Arc<EventDeduplicator>,
 }
 
 impl KubeApiPort {
     pub fn new(client: Client) -> Self {
-        let cleaner = Arc::new(S3RemoteBackupCleaner::new(client.clone()));
-        Self::with_remote_cleaner(client, cleaner)
-    }
-
-    pub fn with_remote_cleaner(
-        client: Client,
-        remote_cleaner: Arc<dyn RemoteBackupCleaner>,
-    ) -> Self {
         let reporter = Reporter {
             controller: FIELD_MANAGER.to_string(),
             instance: std::env::var("POD_NAME")
@@ -223,7 +314,7 @@ impl KubeApiPort {
         Self {
             client,
             recorder,
-            remote_cleaner,
+            event_dedup: Arc::new(EventDeduplicator::default()),
         }
     }
 
@@ -244,6 +335,21 @@ pub(crate) fn map_kube_err(err: kube::Error) -> ControllerError {
             ControllerError::Conflict(status.message.clone())
         }
         other => ControllerError::Api(other.to_string()),
+    }
+}
+
+pub(crate) fn map_json_patch_err(err: kube::Error) -> ControllerError {
+    match err {
+        kube::Error::Api(ref status)
+            if status.is_conflict()
+                || (status.code == 422
+                    && (status.message.contains("test operation failed")
+                        || status.message.contains("test failed")
+                        || status.message.contains("does not match"))) =>
+        {
+            ControllerError::Conflict(status.message.clone())
+        }
+        other => map_kube_err(other),
     }
 }
 
@@ -334,15 +440,26 @@ impl K8sApiPort for KubeApiPort {
 
     async fn patch_backup_finalizers(
         &self,
-        ns: &str,
-        name: &str,
+        backup: &AgiStackBackup,
         finalizers: Vec<String>,
     ) -> Result<AgiStackBackup, ControllerError> {
-        let api: Api<AgiStackBackup> = Api::namespaced(self.client.clone(), ns);
-        let patch = json!({ "metadata": { "finalizers": finalizers } });
-        api.patch(name, &PatchParams::default(), &Patch::Merge(&patch))
-            .await
-            .map_err(map_kube_err)
+        let ns = backup.namespace().unwrap_or_else(|| "default".to_string());
+        let name = backup.name_any();
+        let api: Api<AgiStackBackup> = Api::namespaced(self.client.clone(), &ns);
+        let patch_val = build_finalizer_json_patch(
+            backup.metadata.finalizers.as_deref(),
+            backup.metadata.resource_version.as_deref(),
+            &finalizers,
+        );
+        let json_patch = serde_json::from_value(patch_val)
+            .map_err(|err| ControllerError::Api(format!("invalid finalizer JSON patch: {err}")))?;
+        api.patch(
+            &name,
+            &PatchParams::default(),
+            &Patch::Json::<()>(json_patch),
+        )
+        .await
+        .map_err(map_json_patch_err)
     }
 
     async fn delete_backup(&self, ns: &str, name: &str) -> Result<(), ControllerError> {
@@ -368,6 +485,54 @@ impl K8sApiPort for KubeApiPort {
         let name = restore.name_any();
         let api: Api<AgiStackRestore> = Api::namespaced(self.client.clone(), &ns);
         let mut updated = restore.clone();
+        updated.status = Some(status);
+        api.replace_status(&name, &PostParams::default(), &updated)
+            .await
+            .map_err(map_kube_err)
+    }
+
+    async fn get_admin_portal(
+        &self,
+        ns: &str,
+        name: &str,
+    ) -> Result<Option<AgiStackAdminPortal>, ControllerError> {
+        let api: Api<AgiStackAdminPortal> = Api::namespaced(self.client.clone(), ns);
+        api.get_opt(name).await.map_err(map_kube_err)
+    }
+
+    async fn update_admin_portal_status(
+        &self,
+        portal: &AgiStackAdminPortal,
+        status: AgiStackAdminPortalStatus,
+    ) -> Result<AgiStackAdminPortal, ControllerError> {
+        let ns = portal.namespace().unwrap_or_else(|| "default".to_string());
+        let name = portal.name_any();
+        let api: Api<AgiStackAdminPortal> = Api::namespaced(self.client.clone(), &ns);
+        let mut updated = portal.clone();
+        updated.status = Some(status);
+        api.replace_status(&name, &PostParams::default(), &updated)
+            .await
+            .map_err(map_kube_err)
+    }
+
+    async fn get_cubesandbox(
+        &self,
+        ns: &str,
+        name: &str,
+    ) -> Result<Option<AgiStackCubeSandbox>, ControllerError> {
+        let api: Api<AgiStackCubeSandbox> = Api::namespaced(self.client.clone(), ns);
+        api.get_opt(name).await.map_err(map_kube_err)
+    }
+
+    async fn update_cubesandbox_status(
+        &self,
+        cs: &AgiStackCubeSandbox,
+        status: AgiStackCubeSandboxStatus,
+    ) -> Result<AgiStackCubeSandbox, ControllerError> {
+        let ns = cs.namespace().unwrap_or_else(|| "default".to_string());
+        let name = cs.name_any();
+        let api: Api<AgiStackCubeSandbox> = Api::namespaced(self.client.clone(), &ns);
+        let mut updated = cs.clone();
         updated.status = Some(status);
         api.replace_status(&name, &PostParams::default(), &updated)
             .await
@@ -524,40 +689,17 @@ impl K8sApiPort for KubeApiPort {
         let pods_api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
         let lp = ListParams::default().labels(&format!("job-name={job_name}"));
         let pods = pods_api.list(&lp).await.map_err(map_kube_err)?;
+        Ok(extract_job_termination_message(&pods.items))
+    }
 
-        let mut best: Option<(i64, String)> = None;
-        for pod in pods.items {
-            let pod_ts = pod
-                .metadata
-                .creation_timestamp
-                .as_ref()
-                .map(|t| t.0.as_second())
-                .unwrap_or(0);
-            let Some(statuses) = pod.status.and_then(|s| s.container_statuses) else {
-                continue;
-            };
-            for cs in statuses {
-                let Some(terminated) = cs.state.and_then(|st| st.terminated) else {
-                    continue;
-                };
-                let Some(msg) = terminated
-                    .message
-                    .map(|m| m.trim().to_string())
-                    .filter(|m| !m.is_empty())
-                else {
-                    continue;
-                };
-                let fin_ts = terminated
-                    .finished_at
-                    .as_ref()
-                    .map(|t| t.0.as_second())
-                    .unwrap_or(pod_ts);
-                if best.as_ref().is_none_or(|(prev, _)| fin_ts >= *prev) {
-                    best = Some((fin_ts, msg));
-                }
-            }
-        }
-        Ok(best.map(|(_, msg)| msg))
+    async fn list_job_pods(&self, ns: &str, job_name: &str) -> Result<Vec<Pod>, ControllerError> {
+        let pods_api: Api<Pod> = Api::namespaced(self.client.clone(), ns);
+        let lp = ListParams::default().labels(&format!("job-name={job_name}"));
+        pods_api
+            .list(&lp)
+            .await
+            .map(|list| list.items)
+            .map_err(map_kube_err)
     }
 
     async fn emit_event(
@@ -565,6 +707,9 @@ impl K8sApiPort for KubeApiPort {
         regarding: &ObjectReference,
         event: K8sEventSpec,
     ) -> Result<(), ControllerError> {
+        if !self.event_dedup.should_emit(regarding, &event) {
+            return Ok(());
+        }
         let kube_ev = KubeEvent {
             type_: match event.event_type {
                 K8sEventType::Normal => KubeEventType::Normal,
@@ -579,16 +724,5 @@ impl K8sApiPort for KubeApiPort {
             tracing::warn!(error = %err, reason = %event.reason, "failed to publish Kubernetes Event");
         }
         Ok(())
-    }
-
-    async fn delete_remote_backup_prefix(
-        &self,
-        ns: &str,
-        dest: &S3BackupDestination,
-        backup_prefix: &str,
-    ) -> Result<u64, ControllerError> {
-        self.remote_cleaner
-            .delete_prefix(ns, dest, backup_prefix)
-            .await
     }
 }

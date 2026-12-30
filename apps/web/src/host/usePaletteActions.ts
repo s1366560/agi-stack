@@ -20,6 +20,7 @@ export interface UsePaletteActionsOptions {
   recentSessions: readonly PaletteSessionRef[];
   availableRightbar: boolean;
   availableWorkflows: boolean;
+  combinedSchedules?: boolean;
   availableBot: boolean;
   makeSdk: (pluginId: string) => PluginUiSdk;
   onSelectSession: (sessionId: string) => void;
@@ -39,6 +40,7 @@ export function usePaletteActions({
   recentSessions,
   availableRightbar,
   availableWorkflows,
+  combinedSchedules = false,
   availableBot,
   makeSdk,
   onSelectSession,
@@ -71,10 +73,11 @@ export function usePaletteActions({
     const pages = new Map<string, CommandAction>();
     for (const { full_view_id: id, view, plugin_id } of assembly.views) {
       if (id === 'agistack.bot:workspace' && !availableBot) continue;
+      const combined = combinedSchedules && id === 'agistack.orchestration:schedules';
       pages.set(id, {
         id: `view:${id}`,
         group: t('palette.group.views'),
-        label: localizeViewTitle(t, id, view.title),
+        label: combined ? t('shell.automationsCenter') : localizeViewTitle(t, id, view.title),
         keywords: [plugin_id, view.id, id, ...viewSearchAliases(id, view.title)].join(' '),
         run: () => onSelectView(id),
       });
@@ -247,6 +250,7 @@ export function usePaletteActions({
     assembly.views,
     availableRightbar,
     availableWorkflows,
+    combinedSchedules,
     availableBot,
     canvasViews,
     makeSdk,

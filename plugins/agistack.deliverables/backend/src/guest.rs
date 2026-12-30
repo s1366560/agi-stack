@@ -44,15 +44,16 @@ fn tool_schema() -> Value {
     json!({
         "plugin_id": DELIVERABLES_PLUGIN_ID,
         "name": PRESENT_DELIVERABLE_TOOL,
-        "description": "Present a structured deliverable card (code diff, report, table, artifact) to the user.",
+        "description": "Present a structured deliverable card (code diff, report, table, artifact) to the user. In remote cloud workspaces, supply path with omitted content (or read_from_workspace=true) to read from /workspace.",
         "input_schema": {
             "type": "object",
-            "required": ["title", "kind", "content"],
+            "required": ["title", "kind"],
             "properties": {
                 "title": { "type": "string" },
                 "kind": { "type": "string" },
                 "content": { "type": "string" },
-                "path": { "type": "string" }
+                "path": { "type": "string" },
+                "read_from_workspace": { "type": "boolean" }
             }
         },
         "read_only": false,
@@ -142,7 +143,8 @@ async fn legacy_items(
     }
 }
 
-#[async_trait(?Send)]
+#[cfg_attr(feature = "in-host", async_trait)]
+#[cfg_attr(not(feature = "in-host"), async_trait(?Send))]
 impl AgiStackPlugin for DeliverablesGuest {
     fn manifest() -> PluginManifestV2 {
         Self::build_manifest()
@@ -206,11 +208,8 @@ impl AgiStackPlugin for DeliverablesGuest {
                 .and_then(Value::as_str)
                 .ok_or_else(|| PluginError::new("invalid_args", "missing kind"))?
                 .to_string();
-            let content = args
-                .get("content")
-                .and_then(Value::as_str)
-                .ok_or_else(|| PluginError::new("invalid_args", "missing content"))?
-                .to_string();
+            let content =
+                crate::remote_fs::resolve_deliverable_content_guest(host, sid, &args).await?;
             let path = args.get("path").and_then(Value::as_str).map(str::to_string);
             let now_ms = host.clock_now_ms().await?;
 

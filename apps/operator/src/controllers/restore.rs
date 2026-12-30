@@ -8,10 +8,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use k8s_openapi::api::{
-    batch::v1::Job,
-    core::v1::{Container, ObjectReference},
-};
+use k8s_openapi::api::core::v1::ObjectReference;
 use kube::{Resource, ResourceExt};
 
 use crate::backup_exec::{
@@ -24,19 +21,31 @@ use crate::crd::{
 };
 
 use super::restore_phases::{
-    reconcile_post_migrate, reconcile_quiescing, reconcile_restoring, reconcile_resuming,
-    reconcile_verifying, start_restore_job,
+    active_lock_blocker, reconcile_post_migrate, reconcile_quiescing, reconcile_restoring,
+    reconcile_resuming, reconcile_verifying, stale_validation, start_restore_job,
+    validation_matches,
 };
 use super::{
-    condition_at, is_job_failed, is_job_succeeded, is_restore_active, make_k8s_name,
-    parse_termination_summary, resolve_tools_image, ControllerConfig, ControllerError, K8sApiPort,
-    K8sEventSpec, ReconcileDecision,
+    condition_at, is_job_failed, is_job_succeeded, make_k8s_name, parse_termination_summary,
+    resolve_tools_image, ControllerConfig, ControllerError, K8sApiPort, K8sEventSpec,
+    ReconcileDecision,
 };
+
+use crate::metrics::{ControllerKind, OperatorMetrics};
 
 pub(crate) const REQUEUE_FAST: Duration = Duration::from_secs(1);
 pub(crate) const REQUEUE_POLL: Duration = Duration::from_secs(5);
 pub(crate) const CONDITION_READY: &str = "Ready";
 pub(crate) const CONDITION_VERIFYING: &str = "Verifying";
+
+pub(crate) fn restore_dedup_key(restore: &AgiStackRestore, ns: &str, name: &str) -> String {
+    restore
+        .metadata
+        .uid
+        .clone()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| format!("{ns}/{name}"))
+}
 
 pub(crate) struct ResolvedRestoreSource {
     pub(crate) destination: S3BackupDestination,
@@ -58,6 +67,7 @@ pub(crate) struct RestoreCtx<'a> {
     pub(crate) cluster: &'a AgiStackCluster,
     pub(crate) source: Option<&'a ResolvedRestoreSource>,
     pub(crate) api: &'a dyn K8sApiPort,
+    pub(crate) metrics: Option<&'a OperatorMetrics>,
     pub(crate) ns: String,
     pub(crate) name: String,
     pub(crate) gen: Option<i64>,
@@ -93,8 +103,18 @@ pub async fn reconcile_restore(
     let gen = restore.metadata.generation;
     let obj_ref = restore.object_ref(&());
     let mut status = restore.status.clone().unwrap_or_default();
+    let metrics = config.metrics.as_deref();
 
     if matches!(status.phase, RestorePhase::Succeeded | RestorePhase::Failed) {
+        if let Some(m) = metrics {
+            let dedup_key = restore_dedup_key(restore, &ns, &name);
+            m.hydrate_restore_terminal(
+                &ns,
+                restore.spec.cluster_ref.trim(),
+                &dedup_key,
+                status.phase == RestorePhase::Succeeded,
+            );
+        }
         return Ok(ReconcileDecision::AwaitChange);
     }
 
@@ -109,10 +129,10 @@ pub async fn reconcile_restore(
         return fail_restore_early(
             restore,
             status,
-            &obj_ref,
             "RestoreValidationFailed",
             detail,
             api,
+            metrics,
             now,
         )
         .await;
@@ -125,10 +145,10 @@ pub async fn reconcile_restore(
         return fail_restore_early(
             restore,
             status,
-            &obj_ref,
             "ClusterNotFound",
             "Cluster unavailable. Check spec.clusterRef in this namespace.".into(),
             api,
+            metrics,
             now,
         )
         .await;
@@ -161,7 +181,7 @@ pub async fn reconcile_restore(
                 return Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL));
             }
             SourceResolution::Failed { reason, message } => {
-                return fail_restore_early(restore, status, &obj_ref, reason, message, api, now)
+                return fail_restore_early(restore, status, reason, message, api, metrics, now)
                     .await;
             }
         }
@@ -174,6 +194,7 @@ pub async fn reconcile_restore(
         cluster: &cluster,
         source: resolved_source.as_ref(),
         api,
+        metrics,
         ns,
         name,
         gen,
@@ -362,57 +383,91 @@ async fn reconcile_pending(
         return Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL));
     }
 
-    // Check existing maintenance_owner lock: queue behind active restore, OR preempt dead/Failed owner!
-    if let Some(existing_owner) = cluster_status.maintenance_owner.clone() {
-        if existing_owner != ctx.name {
-            if let Some(owner_cr) = ctx.api.get_restore(&ctx.ns, &existing_owner).await? {
-                if is_restore_active(&owner_cr) {
-                    let msg = format!(
-                        "Waiting for active AgiStackRestore '{existing_owner}' holding maintenance lock"
-                    );
-                    status.phase = RestorePhase::Pending;
-                    status.message = Some(format!("No restore writes requested. {msg}"));
-                    upsert_condition(
-                        &mut status.conditions,
-                        condition_at(
-                            CONDITION_READY,
-                            "False",
-                            "WaitingForActiveRestore",
-                            &msg,
-                            ctx.gen,
-                            ctx.now,
-                        ),
-                    );
-                    ctx.api.update_restore_status(ctx.restore, status).await?;
-                    return Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL));
-                }
-            }
-
-            // Preempt dead/deleted/Failed maintenance owner immediately so cluster stays quiesced
-            // under this restore CR's ownership while validating.
-            let mut next_cluster_status = cluster_status;
-            next_cluster_status.maintenance_owner = Some(ctx.name.clone());
-            ctx.api
-                .update_cluster_status(ctx.cluster, next_cluster_status)
-                .await?;
-            ctx.api
-                .emit_event(
-                    &ctx.obj_ref,
-                    K8sEventSpec::normal(
-                        "MaintenanceLockPreempted",
-                        "PreemptLock",
-                        format!(
-                            "Preempted inactive maintenance lock from '{existing_owner}' for restore '{}'",
-                            ctx.name
-                        ),
-                    ),
-                )
-                .await?;
-        }
+    // Mutual exclusion against both suspended (`maintenance_owner`) and non-suspended
+    // (`active_restore_owner`) active restores, with preemption of dead/Failed owners.
+    if let Some(active_other) = active_lock_blocker(ctx, &cluster_status).await? {
+        let msg =
+            format!("Waiting for active AgiStackRestore '{active_other}' holding restore lock");
+        status.phase = RestorePhase::Pending;
+        status.message = Some(format!("No restore writes requested. {msg}"));
+        upsert_condition(
+            &mut status.conditions,
+            condition_at(
+                CONDITION_READY,
+                "False",
+                "WaitingForActiveRestore",
+                &msg,
+                ctx.gen,
+                ctx.now,
+            ),
+        );
+        ctx.api.update_restore_status(ctx.restore, status).await?;
+        return Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL));
     }
 
-    // Notice: if cluster.status.maintenance_owner was None (healthy cluster), we DO NOT acquire
-    // maintenance_owner yet so validation failures never quiesce a healthy running cluster!
+    if let Some(existing_owner) = cluster_status
+        .maintenance_owner
+        .clone()
+        .filter(|o| o != &ctx.name)
+    {
+        // Preempt dead/deleted/Failed maintenance owner immediately so cluster stays quiesced
+        // under this restore CR's ownership while validating.
+        let mut next_cluster_status = cluster_status;
+        next_cluster_status.maintenance_owner = Some(ctx.name.clone());
+        if next_cluster_status.active_restore_owner.as_deref() != Some(ctx.name.as_str()) {
+            next_cluster_status.active_restore_owner = None;
+        }
+        ctx.api
+            .update_cluster_status(ctx.cluster, next_cluster_status.clone())
+            .await?;
+        if let Some(m) = ctx.metrics {
+            m.observe_cluster_status(&ctx.ns, &ctx.cluster.name_any(), &next_cluster_status);
+        }
+        ctx.api
+            .emit_event(
+                &ctx.obj_ref,
+                K8sEventSpec::normal(
+                    "MaintenanceLockPreempted",
+                    "PreemptLock",
+                    format!(
+                        "Preempted inactive maintenance lock from '{existing_owner}' for restore '{}'",
+                        ctx.name
+                    ),
+                ),
+            )
+            .await?;
+    } else if let Some(existing_owner) = cluster_status
+        .active_restore_owner
+        .clone()
+        .filter(|o| o != &ctx.name)
+    {
+        // Preempt dead/deleted/Failed non-suspended restore lock so upgrades remain blocked
+        // while the replacement restore validates.
+        let mut next_cluster_status = cluster_status;
+        next_cluster_status.active_restore_owner = Some(ctx.name.clone());
+        ctx.api
+            .update_cluster_status(ctx.cluster, next_cluster_status.clone())
+            .await?;
+        if let Some(m) = ctx.metrics {
+            m.observe_cluster_status(&ctx.ns, &ctx.cluster.name_any(), &next_cluster_status);
+        }
+        ctx.api
+            .emit_event(
+                &ctx.obj_ref,
+                K8sEventSpec::normal(
+                    "RestoreLockPreempted",
+                    "PreemptLock",
+                    format!(
+                        "Preempted inactive activeRestoreOwner lock from '{existing_owner}' for restore '{}'",
+                        ctx.name
+                    ),
+                ),
+            )
+            .await?;
+    }
+
+    // Notice: if no prior lock was held (healthy cluster), we DO NOT acquire
+    // maintenance_owner or active_restore_owner yet so validation failures never wedge a healthy cluster!
     let val_job_name = status.validation_job_name.clone().unwrap_or_else(|| {
         make_k8s_name(
             &format!("{}-validate", ctx.name),
@@ -461,69 +516,6 @@ async fn reconcile_pending(
         .await?;
     ctx.api.update_restore_status(ctx.restore, status).await?;
     Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL))
-}
-
-// Compare actual Job inputs, including Secret references, without reading or
-// exposing their contents. Unrelated injected containers do not affect this check.
-fn validation_matches(ctx: &RestoreCtx<'_>, job: &Job) -> bool {
-    fn validator(job: &Job) -> Option<&Container> {
-        job.spec
-            .as_ref()?
-            .template
-            .spec
-            .as_ref()?
-            .containers
-            .iter()
-            .find(|c| c.name == "restore-validate")
-    }
-    let Some(source) = ctx.source else {
-        return false;
-    };
-    let expected = build_restore_job(
-        ctx.cluster,
-        ctx.restore,
-        &source.destination,
-        &source.manifest_key,
-        &source.tools_image,
-        true,
-        &job.name_any(),
-    );
-    if let Some(uid) = ctx.restore.metadata.uid.as_ref() {
-        if !job
-            .metadata
-            .owner_references
-            .iter()
-            .flatten()
-            .any(|o| o.controller == Some(true) && &o.uid == uid)
-        {
-            return false;
-        }
-    }
-    let (Some(actual), Some(wanted)) = (validator(job), validator(&expected)) else {
-        return false;
-    };
-    let (Some(input), Some(params)) = (&actual.env, &wanted.env) else {
-        return false;
-    };
-    // Match all restore arguments, plus the absence of optional S3 inputs.
-    params.iter().all(|p| {
-        input
-            .iter()
-            .filter(|e| e.name == p.name)
-            .eq(std::iter::once(p))
-    }) && input
-        .iter()
-        .filter(|e| e.name.starts_with("AGISTACK_BACKUP_S3_"))
-        .all(|e| params.contains(e))
-}
-
-async fn stale_validation(
-    ctx: &RestoreCtx<'_>,
-    status: AgiStackRestoreStatus,
-) -> Result<ReconcileDecision, ControllerError> {
-    fail_restore(ctx, status, "RestoreValidationChanged",
-        "The validated backup location or restore inputs changed, or the validation Job is unavailable. No new restore Job was started. Verify the intended backup and start a new restore.".into()
-    ).await
 }
 
 async fn reconcile_validating(
@@ -609,28 +601,22 @@ async fn reconcile_validating(
         return Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL));
     }
 
-    if cluster_status.maintenance_owner.as_deref() != Some(ctx.name.as_str()) {
-        if let Some(ref other) = cluster_status.maintenance_owner {
-            if let Some(owner_cr) = ctx.api.get_restore(&ctx.ns, other).await? {
-                if is_restore_active(&owner_cr) {
-                    let msg = format!("Waiting for active restore '{other}' to release lock");
-                    status.message = Some(msg.clone());
-                    upsert_condition(
-                        &mut status.conditions,
-                        condition_at(
-                            CONDITION_READY,
-                            "False",
-                            "WaitingForActiveRestore",
-                            &msg,
-                            ctx.gen,
-                            ctx.now,
-                        ),
-                    );
-                    ctx.api.update_restore_status(ctx.restore, status).await?;
-                    return Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL));
-                }
-            }
-        }
+    if let Some(other) = active_lock_blocker(ctx, &cluster_status).await? {
+        let msg = format!("Waiting for active restore '{other}' to release lock");
+        status.message = Some(msg.clone());
+        upsert_condition(
+            &mut status.conditions,
+            condition_at(
+                CONDITION_READY,
+                "False",
+                "WaitingForActiveRestore",
+                &msg,
+                ctx.gen,
+                ctx.now,
+            ),
+        );
+        ctx.api.update_restore_status(ctx.restore, status).await?;
+        return Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL));
     }
 
     ctx.api
@@ -645,14 +631,45 @@ async fn reconcile_validating(
         .await?;
 
     if !ctx.restore.spec.suspend_cluster_during_restore {
+        if cluster_status.maintenance_owner.as_deref() != Some(ctx.name.as_str())
+            && cluster_status.active_restore_owner.as_deref() != Some(ctx.name.as_str())
+        {
+            cluster_status.active_restore_owner = Some(ctx.name.clone());
+            ctx.api
+                .update_cluster_status(ctx.cluster, cluster_status.clone())
+                .await?;
+            if let Some(m) = ctx.metrics {
+                m.observe_cluster_status(&ctx.ns, &ctx.cluster.name_any(), &cluster_status);
+            }
+            ctx.api
+                .emit_event(
+                    &ctx.obj_ref,
+                    K8sEventSpec::normal(
+                        "RestoreLockAcquired",
+                        "AcquireRestoreLock",
+                        format!(
+                            "Acquired activeRestoreOwner lock on cluster '{}' for non-suspended restore '{}'",
+                            ctx.cluster.name_any(),
+                            ctx.name
+                        ),
+                    ),
+                )
+                .await?;
+        }
         return start_restore_job(ctx, status).await;
     }
 
-    if cluster_status.maintenance_owner.as_deref() != Some(ctx.name.as_str()) {
+    if cluster_status.maintenance_owner.as_deref() != Some(ctx.name.as_str())
+        || cluster_status.active_restore_owner.is_some()
+    {
         cluster_status.maintenance_owner = Some(ctx.name.clone());
+        cluster_status.active_restore_owner = None;
         ctx.api
-            .update_cluster_status(ctx.cluster, cluster_status)
+            .update_cluster_status(ctx.cluster, cluster_status.clone())
             .await?;
+        if let Some(m) = ctx.metrics {
+            m.observe_cluster_status(&ctx.ns, &ctx.cluster.name_any(), &cluster_status);
+        }
     }
 
     status.phase = RestorePhase::QuiescingCluster;
@@ -704,10 +721,10 @@ pub(crate) async fn fail_restore(
     fail_restore_early(
         ctx.restore,
         status,
-        &ctx.obj_ref,
         reason,
         message,
         ctx.api,
+        ctx.metrics,
         ctx.now,
     )
     .await
@@ -716,12 +733,13 @@ pub(crate) async fn fail_restore(
 async fn fail_restore_early(
     restore: &AgiStackRestore,
     mut status: AgiStackRestoreStatus,
-    obj_ref: &ObjectReference,
     reason: &str,
     message: String,
     api: &dyn K8sApiPort,
+    metrics: Option<&OperatorMetrics>,
     now: DateTime<Utc>,
 ) -> Result<ReconcileDecision, ControllerError> {
+    let obj_ref = restore.object_ref(&());
     let stop = if restore.spec.suspend_cluster_during_restore {
         "Stop requested. Check the maintenance lock and replica count."
     } else {
@@ -751,8 +769,16 @@ async fn fail_restore_early(
             now,
         ),
     );
-    api.emit_event(obj_ref, K8sEventSpec::warning(reason, "Restore", message))
+    api.emit_event(&obj_ref, K8sEventSpec::warning(reason, "Restore", message))
         .await?;
     api.update_restore_status(restore, status).await?;
+    if let Some(m) = metrics {
+        let ns = restore.namespace().unwrap_or_else(|| "default".to_string());
+        let name = restore.name_any();
+        let dedup_key = restore_dedup_key(restore, &ns, &name);
+        if m.record_restore_terminal(&ns, restore.spec.cluster_ref.trim(), &dedup_key, false) {
+            m.record_error(ControllerKind::Restore);
+        }
+    }
     Ok(ReconcileDecision::AwaitChange)
 }

@@ -191,6 +191,28 @@ test('policy-aware dual-index gate verifies capped Legacy v1, complete v2, atomi
   const v1 = JSON.parse(readFileSync(v1Index, 'utf8'));
   const v2 = JSON.parse(readFileSync(v2Index, 'utf8'));
   const releases = officialPlugins(plugins);
+  const automation = {
+    id: 'agistack.automations', version: '0.1.0',
+    versions: [{
+      version: '0.1.0', signer_key_id: 'a'.repeat(32), sha256: 'b'.repeat(64),
+      download_url: 'https://example.org/agistack.automations-0.1.0.agipkg',
+      contracts: {
+        schema_version: '2.1',
+        required_capabilities: ['package:automations-v1'],
+        min_client_version: '0.4.5',
+      },
+    }],
+  };
+  const extended = { ...v2, packages: [...v2.packages, automation] };
+  const withAutomation = { ...policy, legacy_v1_excluded: [...(policy.legacy_v1_excluded ?? []), automation.id] };
+  assert.doesNotThrow(() => checkDualIndexPublication({ v1, v2: extended, policy: withAutomation, releases: [...releases, automation] }));
+  const staleClient = structuredClone(extended);
+  staleClient.packages.at(-1).versions[0].contracts.min_client_version = '0.4.4';
+  assert.throws(() => checkDualIndexPublication({ v1, v2: staleClient, policy: withAutomation }), /min_client_version/);
+  const leaked = { ...v1, packages: [...v1.packages, automation] };
+  assert.throws(() => checkDualIndexPublication({ v1: leaked, v2: extended, policy: withAutomation }), /Legacy v1/);
+  automation.versions[0].contracts.required_capabilities = [];
+  assert.throws(() => checkDualIndexPublication({ v1, v2: extended, policy: withAutomation }), /required host capability/);
   assert.equal(v1.generated_at, v2.generated_at);
   assert.equal(v1.packages.find(p => p.id === 'agistack.bot').version, '0.3.7');
   assert.deepEqual(v1.packages.find(p => p.id === 'agistack.bot').versions.map(v => v.version), ['0.3.7', '0.3.6']);

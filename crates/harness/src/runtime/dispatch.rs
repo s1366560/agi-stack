@@ -293,44 +293,39 @@ impl HarnessRuntime {
         }
 
         let (decision_tag, continuation) = match decision {
-            ApprovalDecision::ApproveOnce => {
-                self.approvals.grant_once_fingerprint(
-                    session_id,
-                    &pending.tool_name,
-                    &pending.raw_arguments,
-                );
+            ApprovalDecision::ApproveOnce | ApprovalDecision::ApproveSession => {
+                let once = matches!(decision, ApprovalDecision::ApproveOnce);
+                let (tag, scope) = if once {
+                    ("approve_once", "Once")
+                } else {
+                    self.approvals.grant_session_tool(session_id, &pending.tool_name);
+                    ("approve_session", "Session")
+                };
                 let executed = self
                     .execute_approved_pending_tool(session_id, expected_tenant, &pending)
                     .await;
+                let tool = &pending.tool_name;
+                let id = &pending.call_id;
                 let msg = match executed {
-                    Some(out) => format!(
-                        "[HITL Approved Once] Executed '{}' (call_id={}). Output:\n{out}\nSummarize the result.",
-                        pending.tool_name, pending.call_id
+                    Some(Ok(out)) => format!(
+                        "[HITL Approved {scope}] Executed '{tool}' (call_id={id}). Output:\n{out}\nSummarize the result."
                     ),
+                    Some(Err(err)) => format!(
+                        "[HITL Approved {scope}] Tool '{tool}' (call_id={id}) failed: {err}"
+                    ),
+                    None if once => {
+                        // Only a deferred call still needs a grant in the next model turn.
+                        self.approvals.grant_once_fingerprint(session_id, tool, &pending.raw_arguments);
+                        format!(
+                            "[HITL Approved Once] User approved tool '{tool}' (call_id={id}) with arguments {}. Proceed to execute it now.",
+                            pending.raw_arguments
+                        )
+                    }
                     None => format!(
-                        "[HITL Approved Once] User approved tool '{}' (call_id={}) with arguments {}. Proceed to execute it now.",
-                        pending.tool_name, pending.call_id, pending.raw_arguments
+                        "[HITL Approved Session] User approved tool '{tool}' (call_id={id}) for the rest of this session. Proceed now."
                     ),
                 };
-                ("approve_once", msg)
-            }
-            ApprovalDecision::ApproveSession => {
-                self.approvals
-                    .grant_session_tool(session_id, &pending.tool_name);
-                let executed = self
-                    .execute_approved_pending_tool(session_id, expected_tenant, &pending)
-                    .await;
-                let msg = match executed {
-                    Some(out) => format!(
-                        "[HITL Approved Session] Executed '{}' (call_id={}). Output:\n{out}\nSummarize the result.",
-                        pending.tool_name, pending.call_id
-                    ),
-                    None => format!(
-                        "[HITL Approved Session] User approved tool '{}' (call_id={}) for the rest of this session. Proceed now.",
-                        pending.tool_name, pending.call_id
-                    ),
-                };
-                ("approve_session", msg)
+                (tag, msg)
             }
             ApprovalDecision::Deny { reason } => (
                 "deny",

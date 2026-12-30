@@ -12,7 +12,6 @@
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use agistack_runtime::{
     redact_event_payload, topic_matches, EffectStack, EventEnvelope, PrincipalContext,
@@ -29,7 +28,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::contracts_host::EventStreamFrameDto;
-use crate::state::{ApiState, WsAuthOutcome};
+use crate::state::{ApiState, WsAuthSessionOutcome};
 
 const MAX_SSE_TOPIC_PATTERNS: usize = 64;
 const MAX_SSE_PATTERN_LEN: usize = 128;
@@ -108,6 +107,9 @@ pub(crate) fn parse_query_topic_patterns(
 struct SseStreamState {
     state: ApiState,
     caller: PrincipalContext,
+    session_id: Option<String>,
+    credential_role: Option<String>,
+    started_as_superadmin: bool,
     is_superadmin: bool,
     ui_only: bool,
     last_seq: Option<u64>,
@@ -131,16 +133,39 @@ impl Drop for SseStreamState {
 }
 
 impl SseStreamState {
-    fn is_still_authorized(&mut self) -> bool {
-        if !self.state.has_current_membership(&self.caller) {
+    async fn is_still_authorized(&mut self) -> bool {
+        if !self
+            .state
+            .has_current_membership_for_role(&self.caller, self.credential_role.as_deref())
+        {
             return false;
         }
-        if matches!(self.caller.auth_method.as_str(), "jwt" | "api_key") {
+        if matches!(
+            self.caller.auth_method.as_str(),
+            "jwt" | "api_key" | "device_token"
+        ) {
+            if let Some(ref base_role) = self.credential_role {
+                self.caller.role = base_role.clone();
+            }
             self.caller.permissions = self
                 .state
                 .kernel
                 .permissions()
                 .effective_permissions_for_role(&self.caller.role);
+        }
+        if crate::governance::check_principal_governance(
+            &self.state,
+            &mut self.caller,
+            self.session_id.as_deref(),
+        )
+        .await
+        .is_err()
+        {
+            return false;
+        }
+        self.is_superadmin = self.caller.is_platform_superadmin();
+        if self.started_as_superadmin && !self.is_superadmin {
+            return false;
         }
         self.ui_only
             || self.is_superadmin
@@ -173,18 +198,19 @@ impl SseStreamState {
             if !self.ui_only && self.overflow.load(Ordering::Acquire) {
                 return None;
             }
-            if !self.is_still_authorized() {
+            if !self.is_still_authorized().await {
                 return None;
             }
             let shutdown = self.state.shutdown.clone();
+            let recheck_interval = self.state.stream_recheck_interval;
             let env = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => return None,
-                res = tokio::time::timeout(Duration::from_secs(15), self.rx.recv()) => match res {
+                res = tokio::time::timeout(recheck_interval, self.rx.recv()) => match res {
                     Ok(Some(env)) => env,
                     Ok(None) => return None,
                     Err(_) => {
-                        if !self.is_still_authorized() {
+                        if !self.is_still_authorized().await {
                             return None;
                         }
                         return Some((Ok(Event::default().comment("keepalive")), self));
@@ -194,7 +220,7 @@ impl SseStreamState {
             if !self.ui_only && self.overflow.load(Ordering::Acquire) {
                 return None;
             }
-            if !self.is_still_authorized() {
+            if !self.is_still_authorized().await {
                 return None;
             }
             if self.ui_only {
@@ -244,7 +270,7 @@ impl SseStreamState {
                 {
                     continue;
                 }
-                if !self.is_still_authorized() {
+                if !self.is_still_authorized().await {
                     return None;
                 }
             }
@@ -285,14 +311,14 @@ pub async fn stream_events(
         .and_then(|v| v.to_str().ok());
     let api_key_hdr = headers.get("x-api-key").and_then(|v| v.to_str().ok());
 
-    let principal = match state.resolve_ws_principal(
+    let mut resolved = match state.resolve_ws_principal_with_session(
         auth_hdr,
         ipc_hdr,
         api_key_hdr,
         query.ticket.as_deref(),
         uri.path(),
     ) {
-        WsAuthOutcome::Authenticated(p) if p.auth_method != "none" => p,
+        WsAuthSessionOutcome::Authenticated(r) if r.principal.auth_method != "none" => r,
         _ => {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -302,9 +328,18 @@ pub async fn stream_events(
         }
     };
 
-    if let Some(resp) = crate::governance::enforce_tenant_active(&state, &principal).await {
+    if let Some(resp) = crate::governance::enforce_principal_governance(
+        &state,
+        &mut resolved.principal,
+        resolved.session_id.as_deref(),
+    )
+    .await
+    {
         return resp;
     }
+    let principal = resolved.principal;
+    let session_id = resolved.session_id;
+    let credential_role = resolved.credential_role;
 
     let ui_only = uri.path() == "/api/v1/ui/stream";
     if ui_only {
@@ -425,6 +460,9 @@ pub async fn stream_events(
     let stream_state = SseStreamState {
         state,
         caller: principal,
+        session_id,
+        credential_role,
+        started_as_superadmin: is_superadmin,
         is_superadmin,
         ui_only,
         last_seq,

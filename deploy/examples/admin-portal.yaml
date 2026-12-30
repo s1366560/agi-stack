@@ -1,0 +1,105 @@
+# Production AgiStackAdminPortal example deploying the independent SaaS Admin Portal
+# (`agistack-admin-api` + bundled `admin-web` static UI) with hardened non-root containers,
+# explicit least-privilege ServiceAccount opt-in, TLS Ingress (:8080 only), PDB, NetworkPolicy,
+# and opt-in Prometheus ServiceMonitor (:9091).
+#
+# Pre-create the referenced Secrets and dedicated least-privilege ServiceAccount before applying:
+#   agistack-admin-auth       (keys: secretKey, vaultMasterKey, bootstrapAdminPassword)
+#   agistack-admin-postgres   (key: databaseUrl)
+#   agistack-admin-tls        (TLS cert/key secret managed by cert-manager)
+#   ServiceAccount: agistack-admin-portal (bound only to required Operator CR read/submit permissions)
+#
+# Apply with:
+#   kubectl apply -n agistack-admin -f deploy/examples/admin-portal.yaml
+apiVersion: agistack.io/v1alpha1
+kind: AgiStackAdminPortal
+metadata:
+  name: agistack-admin
+spec:
+  image:
+    repository: ghcr.io/s1366560/agistack-admin
+    tag: "0.2.0"
+    pullPolicy: IfNotPresent
+
+  replicas: 2
+
+  auth:
+    secretKeyRef:
+      name: agistack-admin-auth
+      key: secretKey
+    vaultMasterKeyRef:
+      name: agistack-admin-auth
+      key: vaultMasterKey
+    bootstrapAdminEmail: ops-admin@example.com
+    bootstrapAdminPasswordSecretRef:
+      name: agistack-admin-auth
+      key: bootstrapAdminPassword
+
+  database:
+    urlSecretRef:
+      name: agistack-admin-postgres
+      key: databaseUrl
+    projectId: agistack-prod
+    maxConnections: 16
+
+  operatorControl:
+    enabled: true
+    watchNamespace: agistack
+    serviceAccountName: agistack-admin-portal
+    operatorMetricsUrl: http://agistack-operator.agistack-system.svc.cluster.local:8081/metrics
+
+  ingress:
+    enabled: true
+    className: nginx
+    hosts:
+      - admin.agistack.example.com
+    tls:
+      - hosts:
+          - admin.agistack.example.com
+        secretName: agistack-admin-tls
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+
+  pdb:
+    enabled: true
+    maxUnavailable: 1
+
+  networkPolicy:
+    enabled: true
+    egressMode: DenyAllExceptExtra
+    ingressNamespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: ingress-nginx
+    monitoringNamespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: monitoring
+    extraEgressRules:
+      - to:
+          - ipBlock:
+              cidr: 10.20.0.0/16
+        ports:
+          - protocol: TCP
+            port: 5432
+      - to:
+          - ipBlock:
+              cidr: 10.96.0.1/32
+        ports:
+          - protocol: TCP
+            port: 443
+
+  monitoring:
+    metricsPort: 9091
+    serviceMonitor: true
+    interval: 30s
+    additionalLabels:
+      release: kube-prometheus-stack
+
+  pod:
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: "1"
+        memory: 1Gi
+    terminationGracePeriodSeconds: 30

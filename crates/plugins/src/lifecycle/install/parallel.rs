@@ -13,8 +13,10 @@ use parallel_checks::{
 use super::intent::InstallIntent;
 use super::*;
 use crate::config::transaction::PatchTransaction;
-use crate::log_store::ParallelRelease;
+use crate::log_store::{InstalledVersionsLedger, ParallelRelease};
 use crate::market_packs::provides;
+
+mod automation_components;
 
 pub(super) struct Candidate<'a> {
     pub seed_installation: Option<crate::log_store::SeedInstallation>,
@@ -28,6 +30,16 @@ pub(super) struct Candidate<'a> {
     pub intent: InstallIntent,
     pub approved: &'a [&'a str],
     pub package_binding: Option<String>,
+}
+
+struct Prepared {
+    package: InstalledPackageState,
+    intent: InstallIntent,
+    retain: bool,
+    retiring: Vec<String>,
+    sha256: String,
+    missing: Vec<String>,
+    _admission: Option<agistack_runtime::host_api::PolicyRunGuard>,
 }
 
 const BUSY: &str =
@@ -86,6 +98,7 @@ impl PluginManager {
         if self.external_plugins_disabled() {
             return Err("external plugins disabled".into());
         }
+        self.check_component_owner(id)?;
         let ledger = self
             .ledger
             .read()
@@ -151,7 +164,7 @@ impl PluginManager {
     pub(super) async fn install_parallel(
         &self,
         ctx: &TaskContext,
-        tx: PatchTransaction,
+        mut tx: PatchTransaction,
         candidate: Candidate<'_>,
     ) -> Result<
         (
@@ -161,6 +174,28 @@ impl PluginManager {
         ),
         String,
     > {
+        let mut next = self
+            .ledger
+            .read()
+            .map_err(|_| "package ledger unavailable")?
+            .clone();
+        let mut staged = if candidate.manifest.id == agipkg::automations::ID {
+            self.prepare_components(&candidate, &mut tx, &mut next, ctx)
+                .await?
+        } else {
+            Vec::new()
+        };
+        staged.push(self.prepare_release(ctx, &tx, &mut next, candidate).await?);
+        self.publish_releases(ctx, tx, next, staged).await
+    }
+
+    async fn prepare_release(
+        &self,
+        ctx: &TaskContext,
+        tx: &PatchTransaction,
+        next: &mut InstalledVersionsLedger,
+        candidate: Candidate<'_>,
+    ) -> Result<Prepared, String> {
         let Candidate {
             seed_installation,
             rollback,
@@ -183,28 +218,7 @@ impl PluginManager {
         {
             return Err("parallel release requires additional permissions".into());
         }
-        let missing = if intent.enabled {
-            self.validate_parallel_candidate(&manifest)?
-        } else {
-            // A cascading disable can take both ends of an existing edge
-            // offline. Defer only unchanged required edges without a live
-            // provider. Activation checks the full signed manifest again.
-            let mut candidate = manifest.clone();
-            if let Some(previous) = self.manifest_for(id).as_ref().or(repair) {
-                candidate.dependencies.retain(|dep| {
-                    dep.optional
-                        || !previous.dependencies.contains(dep)
-                        || self.kernel.is_dependency_satisfied(&dep.target)
-                        || provides(&manifest, &dep.target)
-                });
-            }
-            self.validate_parallel_candidate(&candidate)?
-        };
-        let mut next = self
-            .ledger
-            .read()
-            .map_err(|_| "package ledger unavailable")?
-            .clone();
+        let missing = self.validate_release_dependencies(&manifest, intent.enabled, repair)?;
         let current = next.packages.get(id);
         let prior = next.parallel.get(id);
         let now = Utc::now().timestamp_millis();
@@ -432,63 +446,112 @@ impl PluginManager {
         next.parallel.insert(id.clone(), release);
         next.packages.insert(id.clone(), record);
         ctx.check_cancelled()?;
-        let was_active = self.runtime().plugin_registry().is_active(id);
-        let change = self.stage_lifecycle(std::iter::once(id.as_str()))?;
-        if retain && was_active && intent.enabled {
-            change.preserve_executions(id)?
+        Ok(Prepared {
+            package,
+            intent,
+            retain,
+            retiring,
+            sha256,
+            missing,
+            _admission,
+        })
+    }
+
+    // Admissions remain frozen through one durable profile/ledger publication.
+    // Only workflows has a durable policy journal in the automation pair.
+    async fn publish_releases(
+        &self,
+        ctx: &TaskContext,
+        tx: PatchTransaction,
+        next: InstalledVersionsLedger,
+        releases: Vec<Prepared>,
+    ) -> Result<
+        (
+            impl Future<Output = ()> + Send + 'static,
+            Option<PostPublishCompanionNotice>,
+            TaskCompletion,
+        ),
+        String,
+    > {
+        let change =
+            self.stage_lifecycle(releases.iter().map(|r| r.package.manifest.id.as_str()))?;
+        for row in &releases {
+            let id = &row.package.manifest.id;
+            if row.retain && self.runtime().plugin_registry().is_active(id) && row.intent.enabled {
+                change.preserve_executions(id)?;
+            }
         }
+        // Only standalone installs can attach a native companion. Capture its
+        // previous state before the staged view publishes the replacement.
+        let companion_notice = releases.iter().find_map(|row| {
+            let manifest = &row.package.manifest;
+            manifest
+                .ui
+                .native_companion
+                .as_ref()
+                .map(|_| PostPublishCompanionNotice {
+                    manifest: manifest.clone(),
+                    dir: Some(row.package.dir.clone()),
+                    enabled: row.intent.enabled,
+                    was_active: self.runtime().plugin_registry().is_active(&manifest.id),
+                })
+        });
         let result: Result<(), String> = change
             .view()
             .run(async {
-                if was_active
-                    && retain
-                    && intent.enabled
-                    && !self
-                        .runtime()
-                        .plugin_registry()
-                        .direct_dependents(id)
-                        .is_empty()
-                {
-                    change.retire_provider(&manifest)?;
-                } else if was_active {
-                    self.kernel
-                        .unload_plugin(id, false)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
-                if intent.enabled {
-                    self.mount_installed_package(&package, Some(intent.grants), was_active)
+                for row in &releases {
+                    let manifest = &row.package.manifest;
+                    let id = &manifest.id;
+                    let registry = self.runtime().plugin_registry();
+                    let was_active = registry.is_active(id);
+                    if was_active
+                        && row.retain
+                        && row.intent.enabled
+                        && !registry.direct_dependents(id).is_empty()
+                    {
+                        change.retire_provider(manifest)?;
+                    } else if was_active {
+                        self.kernel
+                            .unload_plugin(id, false)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    if row.intent.enabled {
+                        self.mount_installed_package(
+                            &row.package,
+                            Some(row.intent.grants.clone()),
+                            was_active,
+                        )
                         .await?;
-                } else {
-                    self.kernel.permissions().revoke_plugin_grants(id);
+                    } else {
+                        self.kernel.permissions().revoke_plugin_grants(id);
+                    }
+                    ctx.check_cancelled()?;
+                    self.revalidate_mount(&row.package)?;
                 }
-                ctx.check_cancelled()?;
-                self.revalidate_mount(&package)?;
-                // The initial lookup is advisory. A remote first checkpoint
-                // may have committed while staging this installation.
-                if !self
-                    .prepare_policy_change(&manifest, &retiring, Some(&sha256), &tx, &next)
-                    .await?
-                {
-                    return Err(BUSY.into());
+                for row in &releases {
+                    let manifest = &row.package.manifest;
+                    let sha256 = &next.packages[&manifest.id].sha256;
+                    if !self
+                        .prepare_policy_change(manifest, &row.retiring, Some(sha256), &tx, &next)
+                        .await?
+                    {
+                        return Err(BUSY.into());
+                    }
                 }
                 Ok(())
             })
             .await;
-        // Keep unversioned readers of the release pointer and package table
-        // behind the same synchronous publication as execution admission.
-        // Cleanup and subscribers run only after all guards are released.
         let mut staged = Some(change);
-        let companion_dir = manifest
-            .ui
-            .native_companion
-            .is_some()
-            .then(|| package.dir.clone());
         let committed = result.and_then(|()| {
             let mut publication = self.lock_install_publication()?;
             ctx.check_cancelled()?;
             publication.publish(tx, next)?;
-            publication.packages.insert(id.clone(), package);
+            for row in &releases {
+                publication
+                    .packages
+                    .insert(row.package.manifest.id.clone(), row.package.clone());
+            }
             Ok(staged.take().expect("single publication").commit())
         });
         let notify = match committed {
@@ -500,33 +563,32 @@ impl PluginManager {
                 return Err(format!("parallel mount failed (rolled back): {error}"));
             }
         };
-        self.artifact_cache.invalidate_plugin(id);
-        self.collect_unselected(id, None);
-        let summary = format!(
-            "Installed '{}' v{} ({})",
-            id,
-            manifest.version,
-            if intent.enabled { "active" } else { "disabled" }
-        );
-        self.logs.record(
-            "info",
-            "install",
-            Some(id),
-            Some(ctx.task_id()),
-            summary.clone(),
-            json!({"version":manifest.version,"artifact":sha256,"unavailable_optional":missing}),
-        );
-        let companion_notice =
-            manifest
-                .ui
-                .native_companion
-                .is_some()
-                .then(|| PostPublishCompanionNotice {
-                    manifest: manifest.clone(),
-                    dir: companion_dir,
-                    enabled: intent.enabled,
-                    was_active,
-                });
+        let mut summary = String::new();
+        for row in &releases {
+            let manifest = &row.package.manifest;
+            let id = &manifest.id;
+            self.artifact_cache.invalidate_plugin(id);
+            self.collect_unselected(id, None);
+            summary = format!(
+                "Installed '{}' v{} ({})",
+                id,
+                manifest.version,
+                if row.intent.enabled {
+                    "active"
+                } else {
+                    "disabled"
+                }
+            );
+            self.logs.record(
+                "info",
+                "install",
+                Some(id),
+                Some(ctx.task_id()),
+                summary.clone(),
+                json!({"version":manifest.version,"artifact":row.sha256,
+                    "unavailable_optional":row.missing}),
+            );
+        }
         Ok((
             notify,
             companion_notice,
@@ -538,11 +600,40 @@ impl PluginManager {
         ))
     }
 
+    fn validate_release_dependencies(
+        &self,
+        manifest: &PluginManifestV2,
+        enabled: bool,
+        repair: Option<&PluginManifestV2>,
+    ) -> Result<Vec<String>, String> {
+        if enabled {
+            return self.validate_parallel_candidate(manifest);
+        }
+        // A cascade can take both ends of an existing edge offline. Activation
+        // checks the full signed manifest again before granting authority.
+        let mut candidate = manifest.clone();
+        if let Some(previous) = self.manifest_for(&manifest.id).as_ref().or(repair) {
+            candidate.dependencies.retain(|dep| {
+                dep.optional
+                    || !previous.dependencies.contains(dep)
+                    || self.kernel.is_dependency_satisfied(&dep.target)
+                    || provides(manifest, &dep.target)
+            });
+        }
+        self.validate_parallel_candidate(&candidate)
+    }
+
     pub(crate) fn validate_parallel_candidate(
         &self,
         manifest: &PluginManifestV2,
     ) -> Result<Vec<String>, String> {
-        let mut all = self.kernel.active_manifests();
+        Self::validate_parallel_with_providers(manifest, self.kernel.active_manifests())
+    }
+
+    pub(in crate::lifecycle) fn validate_parallel_with_providers(
+        manifest: &PluginManifestV2,
+        mut all: Vec<PluginManifestV2>,
+    ) -> Result<Vec<String>, String> {
         if let Some(old) = all.iter().find(|p| p.id == manifest.id) {
             validate_consumers(old, manifest, &all)?;
         }

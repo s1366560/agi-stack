@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 mod probe;
+mod workspaces;
 
 use agistack_cloud_sandbox_contracts::{
     CloudSandboxInstanceDto, CloudSandboxStatusDto, ConfigureCloudSandboxRequest,
@@ -22,9 +23,9 @@ use crate::config::{
     map_caps, map_lease, parse_persistence_mode, persistence_mode_wire_str,
     SECRET_CUBESANDBOX_API_KEY, STORAGE_KEY_RUNTIME_CONFIG,
 };
-use crate::plugin::{CloudSandboxPlugin, CloudSandboxState};
+use crate::plugin::{require_durable_workspace_env, CloudSandboxPlugin, CloudSandboxState};
 
-fn json_err(status: u16, msg: impl Into<String>) -> PluginHttpResponse {
+pub(super) fn json_err(status: u16, msg: impl Into<String>) -> PluginHttpResponse {
     PluginHttpResponse::json(status, &json!({ "error": msg.into() }))
 }
 
@@ -56,8 +57,16 @@ async fn restore_stored_config(h: &ScopedHostApi, prev_stored: Option<serde_json
     }
 }
 
-fn provider_err_response(err: SandboxProviderError) -> PluginHttpResponse {
+pub(super) fn provider_err_response(err: SandboxProviderError) -> PluginHttpResponse {
+    if let SandboxProviderError::QuotaExceeded(msg) = err {
+        return PluginHttpResponse::json(
+            429,
+            &json!({ "error": "quota_exceeded", "message": msg }),
+        )
+        .with_header("Cache-Control", "no-store");
+    }
     let status = match &err {
+        SandboxProviderError::PermissionDenied(_) => 403,
         SandboxProviderError::NotFound(_) | SandboxProviderError::VolumeNotFound(_) => 404,
         SandboxProviderError::Conflict(_) | SandboxProviderError::VolumeInUse(_) => 409,
         SandboxProviderError::InvalidConfig(_) | SandboxProviderError::DurabilityViolation(_) => {
@@ -66,6 +75,7 @@ fn provider_err_response(err: SandboxProviderError) -> PluginHttpResponse {
         SandboxProviderError::Unsupported(_, _) => 501,
         SandboxProviderError::Unavailable(_, _) | SandboxProviderError::Transport(_) => 503,
         SandboxProviderError::Execution(_) => 500,
+        SandboxProviderError::QuotaExceeded(_) => 429,
     };
     json_err(status, err.to_string())
 }
@@ -98,12 +108,17 @@ pub(crate) fn register_routes(
                     let durable_workspace_supported = persistence_mode
                         == WorkspacePersistenceMode::DurableVolume
                         && caps.supports_durable_workspace;
-                    let has_key = h
-                        .secret_get("default", SECRET_CUBESANDBOX_API_KEY)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some_and(|k| !k.trim().is_empty());
+                    let show_infra_details = req.principal.is_platform_superadmin()
+                        || matches!(req.principal.auth_method.as_str(), "none" | "local_dev");
+                    let has_key = if show_infra_details {
+                        h.secret_get("default", SECRET_CUBESANDBOX_API_KEY)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|k| !k.trim().is_empty())
+                    } else {
+                        false
+                    };
                     let count = st.manager.list_leases(Some(&req.principal.tenant_id)).len();
                     let dto = CloudSandboxStatusDto {
                         active_provider: active.provider_id().to_string(),
@@ -111,7 +126,11 @@ pub(crate) fn register_routes(
                         fallback_provider: fb.fallback_provider,
                         fallback_enabled: fb.fallback_enabled,
                         degraded: fb.degraded,
-                        fallback_reason: fb.fallback_reason,
+                        fallback_reason: if show_infra_details {
+                            fb.fallback_reason
+                        } else {
+                            None
+                        },
                         display_name: active.display_name().to_string(),
                         lifecycle: cfg.lifecycle,
                         persistence_mode: persistence_mode_wire_str(persistence_mode).to_string(),
@@ -119,10 +138,26 @@ pub(crate) fn register_routes(
                         idle_timeout_secs: cfg.idle_timeout_secs,
                         allow_internet_access: cfg.allow_internet_access,
                         remote_fs_enabled: caps.supports_remote_fs,
-                        cubesandbox_api_url: cfg.cubesandbox_api_url,
-                        cubesandbox_domain: cfg.cubesandbox_domain,
-                        cubesandbox_proxy_node_ip: cfg.cubesandbox_proxy_node_ip,
-                        cubesandbox_proxy_port: cfg.cubesandbox_proxy_port,
+                        cubesandbox_api_url: if show_infra_details {
+                            cfg.cubesandbox_api_url
+                        } else {
+                            String::new()
+                        },
+                        cubesandbox_domain: if show_infra_details {
+                            cfg.cubesandbox_domain
+                        } else {
+                            String::new()
+                        },
+                        cubesandbox_proxy_node_ip: if show_infra_details {
+                            cfg.cubesandbox_proxy_node_ip
+                        } else {
+                            String::new()
+                        },
+                        cubesandbox_proxy_port: if show_infra_details {
+                            cfg.cubesandbox_proxy_port
+                        } else {
+                            0
+                        },
                         cubesandbox_template_id: cfg.cubesandbox_template_id,
                         cubesandbox_has_api_key: has_key,
                         docker_image: cfg.docker_image,
@@ -214,6 +249,16 @@ pub(crate) fn register_routes(
                                 "fallback_provider cannot target local host execution ('os_local'/'local')",
                             );
                         }
+                    }
+
+                    // Enforce cluster-level requireDurableWorkspace policy fail-closed.
+                    if (st.require_durable_workspace || require_durable_workspace_env())
+                        && target_mode != WorkspacePersistenceMode::DurableVolume
+                    {
+                        return json_err(
+                            400,
+                            "AGISTACK_REQUIRE_DURABLE_WORKSPACE=1 forbids switching persistence_mode away from 'durable_volume'",
+                        );
                     }
 
                     // Enforce DurableVolume mode invariants fail-closed before mutating state or KV.
@@ -544,5 +589,31 @@ pub(crate) fn register_routes(
         )?;
     }
 
+    workspaces::register_workspace_routes(host, shared)?;
+
     Ok(())
+}
+
+#[cfg(test)]
+mod route_error_tests {
+    use super::*;
+    use agistack_plugin_sdk::native::PluginHttpBody;
+
+    #[test]
+    fn quota_exceeded_maps_to_429_quota_exceeded_with_no_store() {
+        let resp = provider_err_response(SandboxProviderError::QuotaExceeded(
+            "concurrent_sandboxes limit 1 exceeded".into(),
+        ));
+        assert_eq!(resp.status, 429);
+        assert_eq!(resp.headers["cache-control"], "no-store");
+        let PluginHttpBody::Bytes(bytes) = resp.body else {
+            panic!("expected buffered JSON error body");
+        };
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "quota_exceeded");
+        assert!(body["message"]
+            .as_str()
+            .unwrap()
+            .contains("concurrent_sandboxes"));
+    }
 }

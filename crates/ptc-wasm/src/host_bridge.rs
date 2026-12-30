@@ -54,6 +54,7 @@ pub(crate) struct HostBridge {
     pub(crate) cmd_tx: async_mpsc::UnboundedSender<HostCommand>,
     pub(crate) records: Vec<PtcToolCallRecord>,
     pub(crate) timed_out: bool,
+    pub(crate) last_denied_tool: Option<String>,
 }
 
 pub(crate) fn link_imports(engine: &Engine) -> CoreResult<Linker<PtcStoreState>> {
@@ -221,6 +222,7 @@ fn link_host_tool_bridge(linker: &mut Linker<PtcStoreState>) -> CoreResult<()> {
                 };
                 // Strict fail-closed: an empty allowlist denies every tool call.
                 if !guard.allowed.contains(&tool) {
+                    guard.last_denied_tool = Some(tool);
                     return -10;
                 }
                 if guard.started_calls >= guard.max_tool_calls {

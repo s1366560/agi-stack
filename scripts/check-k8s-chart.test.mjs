@@ -15,7 +15,7 @@ function cloneChartFixture(t) {
   cpSync(path.join(REPO_ROOT, 'charts'), path.join(tmp, 'charts'), { recursive: true });
   cpSync(path.join(REPO_ROOT, 'deploy'), path.join(tmp, 'deploy'), { recursive: true });
   cpSync(path.join(REPO_ROOT, 'Cargo.toml'), path.join(tmp, 'Cargo.toml'));
-  for (const df of ['Dockerfile', 'Dockerfile.operator', 'Dockerfile.backup']) {
+  for (const df of ['Dockerfile', 'Dockerfile.operator', 'Dockerfile.backup', 'Dockerfile.admin']) {
     cpSync(path.join(REPO_ROOT, df), path.join(tmp, df));
   }
   return tmp;
@@ -207,6 +207,23 @@ kind: ServiceMonitor
 metadata:
   name: test-op-agistack-operator
 ---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: test-op-agistack-operator
+spec:
+  groups:
+    - name: agistack.alerts
+      rules:
+        - alert: AgiStackHostDown
+        - alert: AgiStackHostNotReady
+        - alert: AgiStackHostHighHttp5xxRate
+        - alert: AgiStackHostPgPoolExhausted
+        - alert: AgiStackBackupStaleRpo
+        - alert: AgiStackBackupFailed
+        - alert: AgiStackClusterMaintenanceLockedTooLong
+        - alert: AgiStackOperatorLeaseRenewErrors
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -271,21 +288,26 @@ spec:
   assert.equal(calls.filter((c) => c[0] === 'template').length, 3);
 });
 
-test('rejects over-broad secrets RBAC verbs and wildcard permissions', (t) => {
+test('rejects any secrets RBAC rule, batch/jobs delete, or namespaces RBAC rule', (t) => {
   const root = cloneChartFixture(t);
   const helpersPath = path.join(root, 'charts/agistack-operator/templates/_helpers.tpl');
   const original = readFileSync(helpersPath, 'utf8');
   writeFileSync(
     helpersPath,
     original.replace(
-      '  resources:\n    - secrets\n  verbs:\n    - get',
-      '  resources:\n    - secrets\n  verbs:\n    - get\n    - list',
+      '  resources:\n    - pods\n  verbs:\n    - list',
+      '  resources:\n    - pods\n  verbs:\n    - list\n- apiGroups:\n    - ""\n  resources:\n    - secrets\n  verbs:\n    - get\n- apiGroups:\n    - ""\n  resources:\n    - namespaces\n  verbs:\n    - get',
+    ).replace(
+      '  resources:\n    - jobs\n  verbs:\n    - get\n    - list\n    - watch\n    - create',
+      '  resources:\n    - jobs\n  verbs:\n    - get\n    - list\n    - watch\n    - create\n    - delete',
     ),
   );
 
   const result = checkK8sChart(root, { runHelm: false });
   assert.equal(result.ok, false);
-  assert.ok(result.failures.some((f) => f.includes('secrets')));
+  assert.ok(result.failures.some((f) => f.includes('secrets')), result.failures.join('\n'));
+  assert.ok(result.failures.some((f) => f.includes('batch/jobs')), result.failures.join('\n'));
+  assert.ok(result.failures.some((f) => f.includes('namespaces')), result.failures.join('\n'));
 });
 
 test('rejects excess RBAC verbs on deployments, jobs, pods, leases, or core events', (t) => {
@@ -302,8 +324,8 @@ test('rejects excess RBAC verbs on deployments, jobs, pods, leases, or core even
   writeFileSync(
     rbacPath,
     readFileSync(rbacPath, 'utf8').replace(
-      '    resources:\n      - leases\n    verbs:\n      - get\n      - create\n      - update',
-      '    resources:\n      - leases\n    verbs:\n      - get\n      - list\n      - watch\n      - create\n      - update\n      - patch',
+      '    verbs:\n      - get\n      - update',
+      '    verbs:\n      - get\n      - list\n      - watch\n      - update\n      - patch',
     ),
   );
 
@@ -311,6 +333,57 @@ test('rejects excess RBAC verbs on deployments, jobs, pods, leases, or core even
   assert.equal(result.ok, false);
   assert.ok(result.failures.some((f) => f.includes('apps/deployments')));
   assert.ok(result.failures.some((f) => f.includes('coordination.k8s.io/leases')));
+});
+
+test('rejects unscoped leases get/update without resourceNames or create combined with resourceNames', (t) => {
+  const root = cloneChartFixture(t);
+  const rbacPath = path.join(root, 'charts/agistack-operator/templates/rbac.yaml');
+  const original = readFileSync(rbacPath, 'utf8');
+  writeFileSync(
+    rbacPath,
+    original.replace(
+      '    resourceNames:\n      - {{ .Values.leaderElection.leaseName | quote }}\n',
+      '',
+    ),
+  );
+
+  const unscopedResult = checkK8sChart(root, { runHelm: false });
+  assert.equal(unscopedResult.ok, false);
+  assert.ok(
+    unscopedResult.failures.some((f) => f.includes('resourceNames')),
+    unscopedResult.failures.join('\n'),
+  );
+
+  writeFileSync(
+    rbacPath,
+    original.replace(
+      '    verbs:\n      - create',
+      '    resourceNames:\n      - {{ .Values.leaderElection.leaseName | quote }}\n    verbs:\n      - create',
+    ),
+  );
+  const createScopedResult = checkK8sChart(root, { runHelm: false });
+  assert.equal(createScopedResult.ok, false);
+  assert.ok(
+    createScopedResult.failures.some((f) => f.includes("'create' verb must be in a separate rule")),
+    createScopedResult.failures.join('\n'),
+  );
+});
+
+test('rejects Chart.yaml kubeVersion below 1.29 or stale agi-demos URLs', (t) => {
+  const root = cloneChartFixture(t);
+  const chartPath = path.join(root, 'charts/agistack-operator/Chart.yaml');
+  const original = readFileSync(chartPath, 'utf8');
+  writeFileSync(
+    chartPath,
+    original
+      .replace('kubeVersion: ">=1.29.0-0"', 'kubeVersion: ">=1.26.0-0"')
+      .replaceAll('agi-stack', 'agi-demos'),
+  );
+
+  const result = checkK8sChart(root, { runHelm: false });
+  assert.equal(result.ok, false);
+  assert.ok(result.failures.some((f) => f.includes('kubeVersion')), result.failures.join('\n'));
+  assert.ok(result.failures.some((f) => f.includes('agi-demos')), result.failures.join('\n'));
 });
 
 test('rejects AgiStack* examples using an invalid apiVersion', (t) => {
@@ -402,3 +475,179 @@ test('rejects Dockerfile.operator or Dockerfile.backup omitting a Cargo workspac
     result.failures.join('\n'),
   );
 });
+
+test('rejects Dockerfile runtime CMD omitting --data-dir or --workspace under /var/lib/agistack', (t) => {
+  const root = cloneChartFixture(t);
+  const dfPath = path.join(root, 'Dockerfile');
+  const raw = readFileSync(dfPath, 'utf8');
+  writeFileSync(
+    dfPath,
+    raw.replace(
+      /^CMD\s+.*$/m,
+      'CMD ["--profile", "cloud", "--bind", "0.0.0.0:8000", "--web-dist", "/srv/agistack/web-dist"]',
+    ),
+  );
+
+  const result = checkK8sChart(root, { runHelm: false });
+  assert.equal(result.ok, false);
+  assert.ok(result.failures.some((f) => f.includes('--data-dir')), result.failures.join('\n'));
+  assert.ok(result.failures.some((f) => f.includes('--workspace')), result.failures.join('\n'));
+});
+
+test('rejects prometheusrule.yaml missing opt-in guard or any core production alert', (t) => {
+  const root = cloneChartFixture(t);
+  const prPath = path.join(root, 'charts/agistack-operator/templates/prometheusrule.yaml');
+  const raw = readFileSync(prPath, 'utf8');
+  writeFileSync(
+    prPath,
+    raw
+      .replace('.Values.monitoring.prometheusRule.enabled', '.Values.alwaysOn')
+      .replace('AgiStackBackupStaleRpo', 'AgiStackBackupRenamed'),
+  );
+
+  const result = checkK8sChart(root, { runHelm: false });
+  assert.equal(result.ok, false);
+  assert.ok(
+    result.failures.some((f) => f.includes('.Values.monitoring.prometheusRule.enabled')),
+    result.failures.join('\n'),
+  );
+  assert.ok(
+    result.failures.some((f) => f.includes('AgiStackBackupStaleRpo')),
+    result.failures.join('\n'),
+  );
+});
+
+test('rejects prometheusrule.yaml using clamp_min denominator or missing pg_pool_max / RPO > 0 guard', (t) => {
+  const root = cloneChartFixture(t);
+  const prPath = path.join(root, 'charts/agistack-operator/templates/prometheusrule.yaml');
+  const raw = readFileSync(prPath, 'utf8');
+  writeFileSync(
+    prPath,
+    raw
+      .replace('agistack_pg_pool_max_connections', 'clamp_min(agistack_pg_pool_connections, 1)')
+      .replace('and (agistack_backup_last_success_timestamp_seconds > 0)', ''),
+  );
+
+  const result = checkK8sChart(root, { runHelm: false });
+  assert.equal(result.ok, false);
+  assert.ok(
+    result.failures.some((f) => f.includes('agistack_pg_pool_max_connections')),
+    result.failures.join('\n'),
+  );
+  assert.ok(
+    result.failures.some((f) => f.includes('agistack_backup_last_success_timestamp_seconds > 0')),
+    result.failures.join('\n'),
+  );
+  assert.ok(
+    result.failures.some((f) => f.includes('clamp_min')),
+    result.failures.join('\n'),
+  );
+});
+
+test('rejects AgiStackCluster CRD missing spec.plugins.managementMode Dynamic/DeclarativeOnly enum', (t) => {
+  const root = cloneChartFixture(t);
+  const crdPath = path.join(root, 'charts/agistack-operator/crds/agistackclusters.yaml');
+  const raw = readFileSync(crdPath, 'utf8');
+  writeFileSync(
+    crdPath,
+    raw.replace(/managementMode:/g, 'removedManagementMode:').replace(/DeclarativeOnly/g, 'RemovedMode'),
+  );
+
+  const result = checkK8sChart(root, { runHelm: false });
+  assert.equal(result.ok, false);
+  assert.ok(
+    result.failures.some((f) => f.includes('managementMode')),
+    result.failures.join('\n'),
+  );
+});
+
+test('rejects forbidden privileged RBAC resources (daemonsets, statefulsets, configmaps, persistentvolumeclaims, nodes)', (t) => {
+  for (const [group, resource] of [
+    ['apps', 'daemonsets'],
+    ['apps', 'statefulsets'],
+    ['""', 'configmaps'],
+    ['""', 'persistentvolumeclaims'],
+    ['""', 'nodes'],
+  ]) {
+    const root = cloneChartFixture(t);
+    const helpersPath = path.join(root, 'charts/agistack-operator/templates/_helpers.tpl');
+    const original = readFileSync(helpersPath, 'utf8');
+    writeFileSync(
+      helpersPath,
+      original.replace(
+        '  resources:\n    - pods\n  verbs:\n    - list',
+        `  resources:\n    - pods\n  verbs:\n    - list\n- apiGroups:\n    - ${group}\n  resources:\n    - ${resource}\n  verbs:\n    - get`,
+      ),
+    );
+
+    const result = checkK8sChart(root, { runHelm: false });
+    assert.equal(result.ok, false, `expected '${resource}' RBAC expansion to be rejected`);
+    assert.ok(
+      result.failures.some((f) => f.includes('forbidden resource') && f.includes(resource)),
+      `expected explicit forbidden resource message for '${resource}', got:\n${result.failures.join('\n')}`,
+    );
+  }
+});
+
+test('rejects AgiStackCubeSandbox CRD missing Decision D-1 CEL rule or example enabling compute in OperatorManaged mode', (t) => {
+  const root = cloneChartFixture(t);
+  const crdPath = path.join(root, 'charts/agistack-operator/crds/agistackcubesandboxes.yaml');
+  writeFileSync(
+    crdPath,
+    readFileSync(crdPath, 'utf8').replaceAll('computeEnabled', 'removedComputeFlag'),
+  );
+  const examplePath = path.join(root, 'deploy/examples/cubesandbox-stateless.yaml');
+  writeFileSync(
+    examplePath,
+    readFileSync(examplePath, 'utf8').replace('computeEnabled: false', 'computeEnabled: true'),
+  );
+
+  const result = checkK8sChart(root, { runHelm: false });
+  assert.equal(result.ok, false);
+  assert.ok(
+    result.failures.some((f) => f.includes('agistackcubesandboxes.yaml') && f.includes('Decision D-1')),
+    result.failures.join('\n'),
+  );
+  assert.ok(
+    result.failures.some((f) => f.includes('cubesandbox-stateless.yaml') && f.includes('Decision D-1')),
+    result.failures.join('\n'),
+  );
+});
+
+test('accepts single- or double-quoted externalApiUrl in External AgiStackCubeSandbox examples', (t) => {
+  for (const quote of ['"', "'"]) {
+    const root = cloneChartFixture(t);
+    const extPath = path.join(root, 'deploy/examples/cubesandbox-external.yaml');
+    writeFileSync(
+      extPath,
+      readFileSync(extPath, 'utf8').replace(
+        'externalApiUrl: https://cubesandbox.internal.example.com',
+        `externalApiUrl: ${quote}https://cubesandbox.internal.example.com${quote}`,
+      ),
+    );
+    const result = checkK8sChart(root, { runHelm: false });
+    assert.equal(result.ok, true, result.failures.join('\n'));
+  }
+});
+
+test('rejects Dockerfile.admin omitting non-root USER 10001:10001, 9091/healthz, admin-web-dist, or hardcoding --metrics-bind in CMD', (t) => {
+  const root = cloneChartFixture(t);
+  const dfPath = path.join(root, 'Dockerfile.admin');
+  writeFileSync(
+    dfPath,
+    readFileSync(dfPath, 'utf8')
+      .replace(/^USER\s+10001:10001$/m, 'USER root')
+      .replace('127.0.0.1:9091/healthz', '127.0.0.1:8080/healthz')
+      .replaceAll('/srv/agistack/admin-web-dist', '/tmp/dist')
+      .replace('CMD ["--web-dist"', 'CMD ["--metrics-bind", "0.0.0.0:9091", "--web-dist"'),
+  );
+  const result = checkK8sChart(root, { runHelm: false });
+  assert.equal(result.ok, false);
+  assert.ok(result.failures.some((f) => f.includes('USER 10001:10001')), result.failures.join('\n'));
+  assert.ok(result.failures.some((f) => f.includes('127.0.0.1:9091/healthz')), result.failures.join('\n'));
+  assert.ok(result.failures.some((f) => f.includes('/srv/agistack/admin-web-dist')), result.failures.join('\n'));
+  assert.ok(result.failures.some((f) => f.includes('--metrics-bind')), result.failures.join('\n'));
+});
+
+
+

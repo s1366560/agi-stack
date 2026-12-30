@@ -382,7 +382,7 @@ describe('Multi-Folder Workspace Support (Quiet Studio v2)', () => {
         diff: '+first', folder_name: 'agi-demos', folder_root: '/repos/agi-demos', revision: 19,
       },
       {
-        revision: 19, file_version: 'reviewed-hash',
+        revision: 19, file_version: 'reviewed-hash', can_revert:true,
         path: 'README.md',
         status: 'modified',
         added_lines: 2,
@@ -401,7 +401,7 @@ describe('Multi-Folder Workspace Support (Quiet Studio v2)', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
       if (url === '/api/v1/p/agistack.deliverables/changes?session_id=sess-1') return Response.json(changes);
-      if (url === '/api/v1/p/agistack.deliverables/sessions/sess-1/deliverables?limit=32') {
+      if (url === '/api/v1/p/agistack.deliverables/sessions/sess-1/deliverables?latest=true') {
         return Response.json([]);
       }
       if (url === '/api/v1/p/agistack.deliverables/revert?session_id=sess-1' && init?.method === 'POST') {

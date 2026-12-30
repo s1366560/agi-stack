@@ -1,0 +1,25 @@
+# External AgiStackCubeSandbox registration example (Decision D-1).
+#
+# Registers an externally operated CubeSandbox deployment (for example, deployed via
+# infrastructure automation or the upstream CubeSandbox Helm chart on Linux KVM compute nodes).
+# The Operator creates ZERO child workloads in External mode and populates `.status` for
+# Admin Portal visibility and webhook routing.
+#
+# Pre-create the referenced Secret in the target namespace before applying:
+#   agistack-cubesandbox-api-key   (key: apiKey)
+#
+# Apply with:
+#   kubectl apply -n agistack -f deploy/examples/cubesandbox-external.yaml
+apiVersion: agistack.io/v1alpha1
+kind: AgiStackCubeSandbox
+metadata:
+  name: cubesandbox-prod
+spec:
+  mode: External
+  domain: sandbox.example.com
+  externalApiUrl: https://cubesandbox.internal.example.com
+  computeEnabled: false
+  apiKeySecretRef:
+    name: agistack-cubesandbox-api-key
+    key: apiKey
+  webhookReceiverUrl: http://agistack-admin-admin-portal.agistack-admin.svc.cluster.local:8080/admin/api/v1/webhooks/cubesandbox

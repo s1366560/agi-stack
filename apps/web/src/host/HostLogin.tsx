@@ -40,6 +40,7 @@ export function HostLogin({sessionRejected, onSignedIn}: {
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState<Issue | undefined>(sessionRejected ? 'sessionRejected' : undefined);
   const inFlight = useRef(false);
+  const focusEmail = useRef(false);
   const email = useRef<HTMLInputElement>(null);
   const password = useRef<HTMLInputElement>(null);
   const selector = useRef<HTMLSelectElement>(null);
@@ -54,9 +55,15 @@ export function HostLogin({sessionRejected, onSignedIn}: {
   useEffect(() => { if (choice) selector.current?.focus(); }, [choice]);
   useEffect(() => { if (manual) manualId.current?.focus(); }, [manual]);
   useLayoutEffect(() => {
-    // The password stays hidden until React has removed the organization picker.
-    if (issue === 'failed' && !busy) password.current?.focus();
-  }, [issue, busy]);
+    // Wait for React to remove the picker and restore the editable fields.
+    if (choice || busy) return;
+    if (focusEmail.current) {
+      focusEmail.current = false;
+      email.current?.focus();
+    } else if (issue === 'failed') {
+      password.current?.focus();
+    }
+  }, [choice, issue, busy]);
 
   function resetChoice() {
     setChoice(undefined);
@@ -136,7 +143,12 @@ export function HostLogin({sessionRejected, onSignedIn}: {
           </select>
         </label>
         <button type="button" className="btn ghost sm host-account" disabled={busy}
-          onClick={() => { resetChoice(); setTypedId(''); password.current!.value = ''; email.current?.focus(); }}>
+          onClick={() => {
+            focusEmail.current = true;
+            password.current!.value = '';
+            setTypedId('');
+            resetChoice();
+          }}>
           {t('auth.changeAccount')}
         </button>
       </> : <div className="host-organization">

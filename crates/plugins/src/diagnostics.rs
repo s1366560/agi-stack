@@ -133,3 +133,29 @@ pub fn check_dir_writable(dir: &Path) -> bool {
         Err(_) => false,
     }
 }
+
+impl crate::manager::PluginManager {
+    pub fn process_native_promotions(&self, plugin_id: &str) -> u64 {
+        self.process_diagnostics.native_promotions(plugin_id)
+    }
+
+    pub fn pending_restarts(&self) -> Vec<PendingRestartItem> {
+        self.pending_restarts
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn record_pending_restart(&self, plugin_id: &str, reason: &str) {
+        if let Ok(mut guard) = self.pending_restarts.write() {
+            guard.retain(|i| i.plugin_id != plugin_id);
+            guard.push(PendingRestartItem {
+                plugin_id: plugin_id.to_string(),
+                reason: reason.to_string(),
+                needs_restart: true,
+                needs_reload: true,
+                recorded_at_ms: chrono::Utc::now().timestamp_millis(),
+            });
+        }
+    }
+}

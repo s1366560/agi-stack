@@ -261,27 +261,13 @@ export function extractOpenskyErrorCode(err: unknown): string | undefined {
   return status && status > 0 ? `HTTP_${status}` : undefined;
 }
 
-/**
- * Formats host/sandbox route errors into clear user-facing denial/failure prompts.
- * In sandboxed plugin frames, `guest.tsx` emits `Error('Plugin request failed')`
- * carrying `{ status, failure: { code } }`; surface the HTTP status and code
- * rather than leaving an opaque generic error.
- */
+/** Host messages and unknown route codes may contain paths, commands or credentials. */
 export function formatOpenskyError(
   err: unknown,
   tr: (key: OpenskyI18nKey, params?: Record<string, string | number>) => string,
 ): string {
   const status = extractErrorStatus(err);
-  const code =
-    err && typeof err === 'object'
-      ? (() => {
-          const raw = (err as { failure?: { code?: unknown } }).failure?.code;
-          return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
-        })()
-      : undefined;
-  const rawMessage = err instanceof Error ? err.message.trim() : String(err).trim();
-  const isGeneric = !rawMessage || rawMessage === 'Plugin request failed';
-
+  const code = extractOpenskyErrorCode(err);
   if (
     code === 'recording_encoder_unavailable' ||
     code === 'RECORDING_ENCODER_UNAVAILABLE'
@@ -303,17 +289,8 @@ export function formatOpenskyError(
               ? tr('opensky.error.unavailable')
               : null;
 
-  const base = statusText
-    ? !isGeneric && !rawMessage.includes(statusText)
-      ? `${statusText} (${rawMessage})`
-      : statusText
-    : !isGeneric
-      ? rawMessage
-      : status && status > 0
-        ? `Request failed (HTTP ${status})`
-        : 'Plugin request failed';
-
-  return code && !base.includes(code) ? `${base} [${code}]` : base;
+  const base = statusText ?? tr('opensky.error.unknown');
+  return code === 'FORBIDDEN' ? `${base} [${code}]` : base;
 }
 
 /** Subscribes to `GET /api/v1/p/agistack.opensky/stream` via scoped SDK eventSource. */

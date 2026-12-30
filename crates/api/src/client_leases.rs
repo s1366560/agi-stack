@@ -144,30 +144,133 @@ async fn list(
     )
 }
 
+pub(crate) async fn acquire_ui_lease_guarded(
+    state: &ApiState,
+    guard: &dyn crate::governance::TenantGovernanceGuard,
+    owner: &agistack_plugins::ui::UiLeaseOwner,
+    principal: &PrincipalContext,
+    req: &UiLeaseRequestDto,
+    existing_lease_id: Option<String>,
+) -> Result<UiLeaseSnapshot, Response> {
+    if let Some(found_id) = existing_lease_id {
+        match state
+            .plugin_manager
+            .acquire_ui_lease(
+                owner,
+                principal,
+                agistack_plugins::ui::UiLeaseRequest {
+                    plugin_id: &req.plugin_id,
+                    scope: &req.scope,
+                    entry: &req.entry,
+                    expected_lease_id: Some(found_id.as_str()),
+                    session_id: req.session_id.as_deref(),
+                },
+            )
+            .await
+        {
+            Ok(row) => return Ok(row),
+            // Lease vanished or rotated between lookup and acquire; fall through to
+            // authoritative UiLeases quota admission so a new lease can never bypass cap.
+            Err(UiLeaseError::Missing) => {}
+            Err(err) => return Err(status(err).into_response()),
+        }
+    }
+
+    let idem = format!(
+        "ui_lease:{}:{}",
+        principal.tenant_id,
+        uuid::Uuid::new_v4().simple()
+    );
+    let quota_res_id = guard
+        .reserve_api_quota(
+            &principal.tenant_id,
+            crate::governance::ApiQuotaDimension::UiLeases,
+            1,
+            &format!("ui_lease:{}:{}", req.plugin_id, req.scope),
+            &idem,
+        )
+        .await
+        .map_err(|denial| {
+            crate::governance::record_api_quota_denial(
+                state,
+                crate::governance::ApiQuotaDimension::UiLeases,
+                &denial,
+            );
+            crate::governance::denial_to_response(denial)
+        })?;
+
+    match state
+        .plugin_manager
+        .acquire_ui_lease(
+            owner,
+            principal,
+            agistack_plugins::ui::UiLeaseRequest {
+                plugin_id: &req.plugin_id,
+                scope: &req.scope,
+                entry: &req.entry,
+                expected_lease_id: None,
+                session_id: req.session_id.as_deref(),
+            },
+        )
+        .await
+    {
+        Ok(row) => {
+            if let Some(res_id) = quota_res_id {
+                let _ = guard.commit_api_quota(&res_id).await;
+            }
+            Ok(row)
+        }
+        Err(err) => {
+            if let Some(res_id) = quota_res_id {
+                guard.release_api_quota(&res_id).await;
+            }
+            Err(status(err).into_response())
+        }
+    }
+}
+
 async fn acquire(
     State(state): State<ApiState>,
     Extension(principal): Extension<PrincipalContext>,
     headers: HeaderMap,
     Json(req): Json<UiLeaseRequestDto>,
-) -> Result<Response, StatusCode> {
-    let owner = lease_owner(&state, &principal, &headers)?;
+) -> Result<Response, Response> {
+    let owner = lease_owner(&state, &principal, &headers).map_err(IntoResponse::into_response)?;
     let _issuing = state.asset_tickets.leases.read().await;
-    let row = state
-        .plugin_manager
-        .acquire_ui_lease(
-            &owner,
-            &principal,
-            agistack_plugins::ui::UiLeaseRequest {
-                plugin_id: &req.plugin_id,
-                scope: &req.scope,
-                entry: &req.entry,
-                expected_lease_id: req.expected_lease_id.as_deref(),
-                session_id: req.session_id.as_deref(),
-            },
-        )
-        .await
-        .map_err(status)?;
+    let row = match (&state.governance_guard, req.expected_lease_id.as_deref()) {
+        (Some(guard), None) => {
+            let existing_lease_id = state
+                .plugin_manager
+                .find_ui_lease_id_for_scope(&owner, &req.plugin_id, &req.scope)
+                .await;
+            acquire_ui_lease_guarded(
+                &state,
+                guard.as_ref(),
+                &owner,
+                &principal,
+                &req,
+                existing_lease_id,
+            )
+            .await?
+        }
+        _ => state
+            .plugin_manager
+            .acquire_ui_lease(
+                &owner,
+                &principal,
+                agistack_plugins::ui::UiLeaseRequest {
+                    plugin_id: &req.plugin_id,
+                    scope: &req.scope,
+                    entry: &req.entry,
+                    expected_lease_id: req.expected_lease_id.as_deref(),
+                    session_id: req.session_id.as_deref(),
+                },
+            )
+            .await
+            .map_err(|err| status(err).into_response())?,
+    };
     response(&state, &principal, &headers, vec![project(row)], false)
+        .map_err(IntoResponse::into_response)
 }
 
 async fn renew(
@@ -360,16 +463,31 @@ async fn module(
     State(state): State<ApiState>,
     Path((id, key, rev, path)): Path<(String, String, String, String)>,
     headers: HeaderMap,
-) -> Result<Response, StatusCode> {
-    let (access, owner) = AssetAccess::leased(&state, &headers, &key)?;
+) -> Result<Response, Response> {
+    let (access, owner) = AssetAccess::leased(&state, &headers, &key).await?;
     if !access.permits(&id, &rev) {
-        return Err(StatusCode::NOT_FOUND);
+        return Err(StatusCode::NOT_FOUND.into_response());
     }
-    let (mime, data) = state
+    let mut asset = state
         .plugin_manager
         .ui_lease_asset(&owner, &key, &id, &rev, &path)
-        .await
-        .ok_or(StatusCode::NOT_FOUND)?;
+        .await;
+    if asset.is_none() && state.plugin_manager.is_cluster_mode() {
+        match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
+            agistack_plugins::CatchUpOutcome::Converged => {
+                asset = state
+                    .plugin_manager
+                    .ui_lease_asset(&owner, &key, &id, &rev, &path)
+                    .await;
+            }
+            agistack_plugins::CatchUpOutcome::TimedOut
+            | agistack_plugins::CatchUpOutcome::Degraded => {
+                return Err(crate::plugin_sync_catchup::plugin_syncing_503_response());
+            }
+            agistack_plugins::CatchUpOutcome::AlreadyCurrent => {}
+        }
+    }
+    let (mime, data) = asset.ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
     Ok(module_response(&headers, mime, data))
 }
 
@@ -378,12 +496,44 @@ async fn combo(
     Path(key): Path<String>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
-) -> Result<Response, StatusCode> {
-    let (access, owner) = AssetAccess::leased(&state, &headers, &key)?;
-    let row = state
-        .plugin_manager
-        .ui_lease(&owner, &key, None)
-        .await
-        .map_err(status)?;
-    combo_response(uri, access, row.modules, Some(&key))
+) -> Result<Response, Response> {
+    let (access, owner) = AssetAccess::leased(&state, &headers, &key).await?;
+    let mut row_res = state.plugin_manager.ui_lease(&owner, &key, None).await;
+    if matches!(row_res, Err(UiLeaseError::Missing)) && state.plugin_manager.is_cluster_mode() {
+        match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
+            agistack_plugins::CatchUpOutcome::Converged => {
+                row_res = state.plugin_manager.ui_lease(&owner, &key, None).await;
+            }
+            agistack_plugins::CatchUpOutcome::TimedOut
+            | agistack_plugins::CatchUpOutcome::Degraded => {
+                return Err(crate::plugin_sync_catchup::plugin_syncing_503_response());
+            }
+            agistack_plugins::CatchUpOutcome::AlreadyCurrent => {}
+        }
+    }
+    let row = row_res.map_err(|err| status(err).into_response())?;
+    match combo_response(uri.clone(), &access, row.modules, Some(&key)) {
+        Ok(resp) => Ok(resp),
+        Err(StatusCode::NOT_FOUND) if state.plugin_manager.is_cluster_mode() => {
+            match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
+                agistack_plugins::CatchUpOutcome::Converged => {
+                    let row2 = state
+                        .plugin_manager
+                        .ui_lease(&owner, &key, None)
+                        .await
+                        .map_err(|err| status(err).into_response())?;
+                    combo_response(uri, &access, row2.modules, Some(&key))
+                        .map_err(IntoResponse::into_response)
+                }
+                agistack_plugins::CatchUpOutcome::TimedOut
+                | agistack_plugins::CatchUpOutcome::Degraded => {
+                    Err(crate::plugin_sync_catchup::plugin_syncing_503_response())
+                }
+                agistack_plugins::CatchUpOutcome::AlreadyCurrent => {
+                    Err(StatusCode::NOT_FOUND.into_response())
+                }
+            }
+        }
+        Err(code) => Err(code.into_response()),
+    }
 }

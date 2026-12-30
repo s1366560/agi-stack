@@ -84,6 +84,32 @@ impl PrincipalContext {
             .iter()
             .any(|granted| permission_matches(granted, required))
     }
+
+    /// Reconcile this principal's effective platform-superadmin privilege against
+    /// authoritative governance state (`platform_role_bindings` / legacy fallback).
+    ///
+    /// - Revoked bootstrap superadmins (`role == "superadmin"` with
+    ///   `is_platform_superadmin == false`) are downgraded to `"member"` with
+    ///   `default_member_permissions` so they cannot bypass `require_perm` checks.
+    /// - Bound platform superadmins (`role != "superadmin"` with
+    ///   `is_platform_superadmin == true`) are promoted to `"superadmin"` with
+    ///   deduplicated `default_superadmin_permissions` merged into `permissions`.
+    pub fn apply_effective_platform_superadmin(
+        &mut self,
+        is_platform_superadmin: bool,
+        default_member_permissions: Vec<String>,
+        default_superadmin_permissions: Vec<String>,
+    ) {
+        if self.role == "superadmin" && !is_platform_superadmin {
+            self.role = "member".to_string();
+            self.permissions = default_member_permissions.into_iter().collect();
+        } else if self.role != "superadmin" && is_platform_superadmin {
+            self.role = "superadmin".to_string();
+            for perm in default_superadmin_permissions {
+                self.permissions.insert(perm);
+            }
+        }
+    }
 }
 
 /// Deterministic wildcard matcher for capability & RBAC permission strings.
@@ -369,6 +395,13 @@ impl PermissionGrantTable {
         perms
     }
 
+    /// Compute the deterministic default permission list for `role`.
+    pub fn default_permissions_for_role(&self, role: &str) -> Vec<String> {
+        self.effective_permissions_for_role(role)
+            .into_iter()
+            .collect()
+    }
+
     /// Check whether `principal` is allowed `required_permission`, taking both
     /// explicit token scopes and active role-default plugin permissions into account.
     pub fn check_principal_permission(
@@ -644,5 +677,110 @@ mod tests {
                 HOST_PERM_ROUTES_INSPECT
             )
             .is_ok());
+    }
+
+    #[test]
+    fn default_permissions_for_role_matches_effective_permissions_and_includes_plugin_grants() {
+        let table = PermissionGrantTable::new();
+        let effects = EffectStack::new();
+        table.register_declared_permissions(
+            "agistack.demo",
+            &[DeclaredPermission {
+                id: "agistack.demo:read".into(),
+                description: "Read demo".into(),
+                default_roles: vec!["owner".into(), "admin".into(), "member".into()],
+            }],
+            &effects,
+        );
+
+        for role in ["superadmin", "owner", "admin", "member", "viewer"] {
+            let expected: Vec<String> = table
+                .effective_permissions_for_role(role)
+                .into_iter()
+                .collect();
+            assert_eq!(table.default_permissions_for_role(role), expected);
+        }
+        assert_eq!(
+            table.default_permissions_for_role("superadmin"),
+            vec!["*".to_string()]
+        );
+        assert!(table
+            .default_permissions_for_role("member")
+            .contains(&"agistack.demo:read".to_string()));
+        assert!(!table
+            .default_permissions_for_role("member")
+            .contains(&HOST_PERM_TENANTS_ADMIN.to_string()));
+    }
+
+    #[test]
+    fn apply_effective_platform_superadmin_downgrades_revoked_and_promotes_bound() {
+        let table = PermissionGrantTable::new();
+        let effects = EffectStack::new();
+        table.register_declared_permissions(
+            "agistack.demo",
+            &[DeclaredPermission {
+                id: "agistack.demo:read".into(),
+                description: "Read demo".into(),
+                default_roles: vec!["member".into()],
+            }],
+            &effects,
+        );
+        let member_perms = table.default_permissions_for_role("member");
+        let super_perms = table.default_permissions_for_role("superadmin");
+
+        // 1. Revoked bootstrap superadmin is downgraded to member and stripped of `*`/admin perms.
+        let mut revoked_bootstrap = PrincipalContext {
+            tenant_id: "default".into(),
+            user_id: "usr-boot".into(),
+            email: "boot@cloud.test".into(),
+            role: "superadmin".into(),
+            permissions: BTreeSet::from(["*".to_string(), HOST_PERM_PLUGINS_MANAGE.to_string()]),
+            auth_method: "jwt".into(),
+        };
+        revoked_bootstrap.apply_effective_platform_superadmin(
+            false,
+            member_perms.clone(),
+            super_perms.clone(),
+        );
+        assert_eq!(revoked_bootstrap.role, "member");
+        assert!(!revoked_bootstrap.is_platform_superadmin());
+        assert!(!revoked_bootstrap.permissions.contains("*"));
+        assert!(!revoked_bootstrap
+            .permissions
+            .contains(HOST_PERM_PLUGINS_MANAGE));
+        assert!(revoked_bootstrap.permissions.contains("agistack.demo:read"));
+
+        // 2. Promoted member gains superadmin role and merged deduplicated superadmin permissions.
+        let mut promoted = PrincipalContext {
+            tenant_id: "acme".into(),
+            user_id: "usr-prom".into(),
+            email: "prom@acme.test".into(),
+            role: "member".into(),
+            permissions: BTreeSet::from(["agistack.demo:read".to_string()]),
+            auth_method: "jwt".into(),
+        };
+        promoted.apply_effective_platform_superadmin(
+            true,
+            member_perms.clone(),
+            vec!["*".into(), "agistack.demo:read".into(), "*".into()],
+        );
+        assert_eq!(promoted.role, "superadmin");
+        assert!(promoted.is_platform_superadmin());
+        assert!(promoted.permissions.contains("*"));
+        assert!(promoted.permissions.contains("agistack.demo:read"));
+        assert_eq!(promoted.permissions.len(), 2);
+
+        // 3. Regular owner with is_platform_superadmin=false keeps owner role and permissions.
+        let mut owner = PrincipalContext {
+            tenant_id: "acme".into(),
+            user_id: "usr-owner".into(),
+            email: "owner@acme.test".into(),
+            role: "owner".into(),
+            permissions: table.effective_permissions_for_role("owner"),
+            auth_method: "jwt".into(),
+        };
+        let owner_before = owner.clone();
+        owner.apply_effective_platform_superadmin(false, member_perms, super_perms);
+        assert_eq!(owner, owner_before);
     }
 }

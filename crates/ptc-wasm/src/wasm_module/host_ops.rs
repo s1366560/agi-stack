@@ -19,6 +19,19 @@ struct EventTargetReq {
     payload: Value,
 }
 
+// A hard stop from the native evaluator terminates this invocation. Carry
+// only its fixed code across the Wasm boundary, never guest-supplied text.
+#[derive(Debug)]
+pub(super) struct PtcLimit(&'static str);
+
+impl std::fmt::Display for PtcLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PtcLimit {}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EventCapabilityReq {
@@ -306,6 +319,9 @@ pub(super) fn process_call(op: &[u8], raw: &[u8]) -> Result<HostCall> {
                 serde_json::from_slice(raw).map_err(|_| Error::msg("invalid policy request"))?;
             HostCall::EvalPinnedPolicy { request }
         }
+        b"sandbox_uses_remote_fs" | b"sandbox_fs_read_file" => {
+            super::sandbox_fs::parse_sandbox_remote_op(op, raw)?
+        }
         _ => return Err(Error::msg("unsupported process import")),
     })
 }
@@ -382,10 +398,28 @@ async fn dispatch_event_op(
                     .map(|v| json!(v))
                     .map_err(|e| map_host_err("event_request_bound", e)));
             }
-            Ok(host
+            let ptc = host.package_id() == "agistack.ptc-wasm"
+                && req.target_plugin_id == "host"
+                && req.topic == agistack_runtime::HOST_PTC_EVAL;
+            let reply = host
                 .events_request_to(principal, &req.target_plugin_id, req.topic, req.payload)
-                .await
-                .map_err(|e| map_host_err("event_request_to", e)))
+                .await;
+            if let (true, Err(RuntimeError::Other(message))) = (ptc, &reply) {
+                match message.as_str() {
+                    "tool error: PTC_TOOL_NOT_ALLOWED" => {
+                        return Err(Error::new(PtcLimit("PTC_TOOL_NOT_ALLOWED")))
+                    }
+                    "tool error: PTC_FUEL_EXHAUSTED: wasm trap: out of fuel" => {
+                        return Err(Error::new(PtcLimit("PTC_FUEL_EXHAUSTED")))
+                    }
+                    "tool error: PTC_TIMEOUT: wall-clock limit exceeded"
+                    | "tool error: PTC_TIMEOUT: wasm trap: epoch interrupt" => {
+                        return Err(Error::new(PtcLimit("PTC_TIMEOUT")))
+                    }
+                    _ => (),
+                }
+            }
+            Ok(reply.map_err(|e| map_host_err("event_request_to", e)))
         }
         b"events_publish" => {
             let req = event_request(raw)?;
@@ -731,6 +765,10 @@ async fn dispatch_misc_op(
                 .check_principal_permission(principal, &req.permission)
                 .is_ok();
             Ok(Ok(Value::Bool(allowed)))
+        }
+        b"sandbox_uses_remote_fs" => super::sandbox_fs::handle_sandbox_uses_remote_fs(host, raw),
+        b"sandbox_fs_read_file" => {
+            super::sandbox_fs::handle_sandbox_fs_read_file(host, principal, raw).await
         }
         _ => Err(Error::msg("unsupported guest operation")),
     }

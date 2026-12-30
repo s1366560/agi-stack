@@ -206,7 +206,7 @@ export function isHumanUserMessage(event: SessionEventDto): boolean {
 
 export function discardedSteerMessageId({payload}: SessionEventDto): string | undefined {
   if (payload?.type !== 'plugin_custom' || payload.data?.plugin_id !== 'agistack.agent-runtime' ||
-      payload.data.event_type !== 'supervisor.steering_discarded.v1') return;
+      (payload.data.event_type !== 'steering.discarded.v1' && payload.data.event_type !== 'supervisor.steering_discarded.v1')) return;
   const data = payload.data.payload;
   if (data && typeof data === 'object' && 'message' in data && typeof data.message === 'string') {
     return data.message;

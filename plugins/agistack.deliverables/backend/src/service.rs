@@ -176,12 +176,13 @@ impl ToolHost for DeliverablesTools {
                 json!({
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["title", "kind", "content"],
+                    "required": ["title", "kind"],
                     "properties": {
                         "title": { "type": "string", "minLength": 1 },
                         "kind": { "type": "string", "enum": ["markdown", "code", "html", "file_ref", "diff"] },
                         "content": { "type": "string" },
-                        "path": { "type": "string" }
+                        "path": { "type": "string" },
+                        "read_from_workspace": { "type": "boolean" }
                     }
                 }),
             )

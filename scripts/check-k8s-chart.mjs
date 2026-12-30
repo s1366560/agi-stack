@@ -5,9 +5,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { checkDockerfilesWorkspaceMembers } from './lib/dockerfile-workspace.mjs';
+import { checkExamples, EXAMPLES_REL } from './lib/k8s-examples-check.mjs';
+import { checkRbacRules } from './lib/k8s-rbac-check.mjs';
 
 const CHART_REL = 'charts/agistack-operator';
-const EXAMPLES_REL = 'deploy/examples';
 
 const EXPECTED_CRDS = {
   'agistackclusters.yaml': {
@@ -22,6 +23,14 @@ const EXPECTED_CRDS = {
     name: 'agistackrestores.agistack.io',
     kind: 'AgiStackRestore',
   },
+  'agistackadminportals.yaml': {
+    name: 'agistackadminportals.agistack.io',
+    kind: 'AgiStackAdminPortal',
+  },
+  'agistackcubesandboxes.yaml': {
+    name: 'agistackcubesandboxes.agistack.io',
+    kind: 'AgiStackCubeSandbox',
+  },
 };
 
 const REQUIRED_TEMPLATES = [
@@ -32,7 +41,20 @@ const REQUIRED_TEMPLATES = [
   'pdb.yaml',
   'service.yaml',
   'servicemonitor.yaml',
+  'prometheusrule.yaml',
+  'networkpolicy.yaml',
   'NOTES.txt',
+];
+
+const REQUIRED_PROMETHEUS_ALERTS = [
+  'AgiStackHostDown',
+  'AgiStackHostNotReady',
+  'AgiStackHostHighHttp5xxRate',
+  'AgiStackHostPgPoolExhausted',
+  'AgiStackBackupStaleRpo',
+  'AgiStackBackupFailed',
+  'AgiStackClusterMaintenanceLockedTooLong',
+  'AgiStackOperatorLeaseRenewErrors',
 ];
 
 const REQUIRED_VALUES_KEYS = [
@@ -46,19 +68,13 @@ const REQUIRED_VALUES_KEYS = [
   'rbac',
   'service',
   'serviceMonitor',
+  'monitoring',
   'pdb',
+  'networkPolicy',
   'podSecurityContext',
   'securityContext',
   'resources',
   'terminationGracePeriodSeconds',
-];
-
-const REQUIRED_EXAMPLES = [
-  'cluster-production.yaml',
-  'dev-backing-services.yaml',
-  'cluster-dev.yaml',
-  'backup-adhoc.yaml',
-  'restore.yaml',
 ];
 
 const FORBIDDEN_SECRET_ARG_RE =
@@ -161,8 +177,8 @@ function checkBalancedGoTemplates(rel, content, failures) {
 
 function checkNoIngressMetricsLeak(rel, docText, failures) {
   if (!/^kind:\s*Ingress\b/m.test(docText)) return;
-  if (/(?:number|port):\s*9090\b|\bname:\s*['"]?metrics['"]?\b/m.test(docText)) {
-    failures.push(`${rel}: Ingress must never expose internal metrics port 9090`);
+  if (/(?:number|port):\s*(?:9090|9091)\b|\bname:\s*['"]?metrics['"]?\b/m.test(docText)) {
+    failures.push(`${rel}: Ingress must never expose internal metrics ports 9090 or 9091`);
   }
 }
 
@@ -193,6 +209,20 @@ function checkChartYaml(repoRoot, failures) {
     if (wsVersion && appVersion !== wsVersion) {
       failures.push(`${rel}: appVersion "${appVersion}" does not match Cargo.toml workspace version "${wsVersion}"`);
     }
+  }
+  const kubeVersion = active.match(/^kubeVersion:\s*['"]?([^\s'"]+)['"]?\s*$/m)?.[1];
+  const kvMatch = kubeVersion?.match(/^>=(\d+)\.(\d+)\./);
+  if (!kvMatch || Number(kvMatch[1]) < 1 || (Number(kvMatch[1]) === 1 && Number(kvMatch[2]) < 29)) {
+    failures.push(`${rel}: kubeVersion must require Kubernetes >=1.29.0-0 (found '${kubeVersion ?? '<missing>'}')`);
+  }
+  if (/agi-demos/i.test(active)) {
+    failures.push(`${rel}: stale 'agi-demos' repository link detected; use https://github.com/s1366560/agi-stack`);
+  }
+  if (!/^home:\s*https:\/\/github\.com\/s1366560\/agi-stack\s*$/m.test(active)) {
+    failures.push(`${rel}: home must point to https://github.com/s1366560/agi-stack`);
+  }
+  if (!/^\s*-\s*https:\/\/github\.com\/s1366560\/agi-stack\s*$/m.test(active)) {
+    failures.push(`${rel}: sources must include https://github.com/s1366560/agi-stack`);
   }
 }
 
@@ -298,109 +328,33 @@ function checkCrds(repoRoot, failures) {
     if (!/^\s+status:\s*\{\s*\}\s*$/m.test(active)) {
       failures.push(`${rel}: CRD must enable status subresource`);
     }
-  }
-}
-
-function parseRbacRules(content) {
-  const rules = [];
-  let current = null;
-  let section = null;
-  for (const rawLine of content.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('{{')) continue;
-    if (trimmed === '---') {
-      current = null;
-      section = null;
-      continue;
-    }
-    if (/^-\s*apiGroups:\s*$/.test(trimmed)) {
-      current = { apiGroups: [], resources: [], verbs: [] };
-      rules.push(current);
-      section = 'apiGroups';
-      continue;
-    }
-    if (!current) continue;
-    if (/^resources:\s*$/.test(trimmed)) {
-      section = 'resources';
-      continue;
-    }
-    if (/^verbs:\s*$/.test(trimmed)) {
-      section = 'verbs';
-      continue;
-    }
-    if (/^[a-zA-Z0-9_-]+:\s*/.test(trimmed)) {
-      current = null;
-      section = null;
-      continue;
-    }
-    const item = trimmed.match(/^-\s+(?:"([^"]*)"|'([^']*)'|([^\s#]+))/);
-    if (item && section) {
-      const value = item[1] ?? item[2] ?? item[3] ?? '';
-      current[section].push(value);
-    }
-  }
-  return rules;
-}
-
-const EXPECTED_MINIMAL_RBAC = new Map([
-  ['agistack.io|agistackclusters', ['get', 'list', 'watch']],
-  ['agistack.io|agistackrestores', ['get', 'list', 'watch']],
-  ['agistack.io|agistackbackups', ['create', 'delete', 'get', 'list', 'patch', 'watch']],
-  ['agistack.io|agistackclusters/status', ['get', 'patch', 'update']],
-  ['agistack.io|agistackbackups/status', ['get', 'patch', 'update']],
-  ['agistack.io|agistackrestores/status', ['get', 'patch', 'update']],
-  ['agistack.io|agistackclusters/finalizers', ['update']],
-  ['agistack.io|agistackbackups/finalizers', ['update']],
-  ['agistack.io|agistackrestores/finalizers', ['update']],
-  ['apps|deployments', ['create', 'get', 'list', 'patch', 'watch']],
-  ['|services', ['create', 'get', 'list', 'patch', 'watch']],
-  ['|pods', ['list']],
-  ['|secrets', ['get']],
-  ['events.k8s.io|events', ['create', 'patch']],
-  ['batch|jobs', ['create', 'get', 'list', 'watch']],
-  ['networking.k8s.io|ingresses', ['create', 'delete', 'get', 'list', 'patch', 'watch']],
-  ['networking.k8s.io|networkpolicies', ['create', 'delete', 'get', 'list', 'patch', 'watch']],
-  ['autoscaling|horizontalpodautoscalers', ['create', 'delete', 'get', 'list', 'patch', 'watch']],
-  ['policy|poddisruptionbudgets', ['create', 'delete', 'get', 'list', 'patch', 'watch']],
-  ['monitoring.coreos.com|servicemonitors', ['create', 'delete', 'get', 'patch']],
-  ['coordination.k8s.io|leases', ['create', 'get', 'update']],
-]);
-
-function checkRbacRules(rel, content, failures) {
-  if (/^\s*-\s*['"]?\*['"]?\s*$/m.test(content)) {
-    failures.push(`${rel}: RBAC must not grant wildcard '*' resources or verbs`);
-  }
-  const rules = parseRbacRules(content);
-  const actual = new Map();
-  for (const rule of rules) {
-    for (const group of rule.apiGroups) {
-      for (const resource of rule.resources) {
-        const key = `${group}|${resource}`;
-        if (!actual.has(key)) actual.set(key, new Set());
-        for (const verb of rule.verbs) actual.get(key).add(verb);
+    if (file === 'agistackclusters.yaml') {
+      const hasManagementMode = /^\s+managementMode:\s*$/m.test(active);
+      const hasDynamic = /^\s+-\s+Dynamic\s*$/m.test(active);
+      const hasDeclarativeOnly = /^\s+-\s+DeclarativeOnly\s*$/m.test(active);
+      if (!hasManagementMode || !hasDynamic || !hasDeclarativeOnly) {
+        failures.push(
+          `${rel}: CRD must declare spec.plugins.managementMode enum with Dynamic and DeclarativeOnly`,
+        );
       }
     }
-  }
-  if (actual.has('|events')) {
-    failures.push(`${rel}: unused core ""/events RBAC rule must be removed (use events.k8s.io/events)`);
-  }
-  for (const [key, expectedVerbs] of EXPECTED_MINIMAL_RBAC.entries()) {
-    const foundSet = actual.get(key);
-    const label = key.replace('|', '/') || key;
-    if (!foundSet) {
-      failures.push(`${rel}: missing required minimal RBAC rule for '${label}'`);
-      continue;
+    if (file === 'agistackadminportals.yaml') {
+      if (!active.includes('self.metricsPort != 8080') || !active.includes('self.replicas >= 1')) {
+        failures.push(
+          `${rel}: CRD must declare CEL validation rules for spec.replicas and spec.monitoring.metricsPort`,
+        );
+      }
     }
-    const found = [...foundSet].sort();
-    if (JSON.stringify(found) !== JSON.stringify(expectedVerbs)) {
-      failures.push(
-        `${rel}: RBAC for '${label}' must grant strictly [${expectedVerbs.join(', ')}], found [${found.join(', ')}]`,
-      );
-    }
-  }
-  for (const key of actual.keys()) {
-    if (!EXPECTED_MINIMAL_RBAC.has(key) && key !== '|events') {
-      failures.push(`${rel}: unexpected extra RBAC resource '${key.replace('|', '/')}'`);
+    if (file === 'agistackcubesandboxes.yaml') {
+      const hasExternal = /^\s+-\s+External\s*$/m.test(active);
+      const hasManaged = /^\s+-\s+OperatorManaged\s*$/m.test(active);
+      const hasD1Cel = active.includes("!(self.mode == ''OperatorManaged'' && self.computeEnabled)")
+        || active.includes("!(self.mode == 'OperatorManaged' && self.computeEnabled)");
+      if (!hasExternal || !hasManaged || !hasD1Cel) {
+        failures.push(
+          `${rel}: CRD must declare External/OperatorManaged modes and Decision D-1 CEL rule rejecting OperatorManaged + computeEnabled=true`,
+        );
+      }
     }
   }
 }
@@ -466,6 +420,8 @@ function checkTemplates(repoRoot, failures) {
       'kind: RoleBinding',
       'coordination.k8s.io',
       'leases',
+      'resourceNames:',
+      '.Values.leaderElection.leaseName',
       '.Values.watchNamespace',
       '.Values.leaderElection.enabled',
     ]) {
@@ -475,117 +431,44 @@ function checkTemplates(repoRoot, failures) {
     }
   }
 
+  const npRel = `${CHART_REL}/templates/networkpolicy.yaml`;
+  const npRaw = readText(repoRoot, npRel, failures);
+  if (npRaw !== null) {
+    for (const needle of ['kind: NetworkPolicy', '.Values.networkPolicy.enabled', 'kube-dns']) {
+      if (!npRaw.includes(needle)) {
+        failures.push(`${npRel}: missing '${needle}'`);
+      }
+    }
+  }
+
+  const prRel = `${CHART_REL}/templates/prometheusrule.yaml`;
+  const prRaw = readText(repoRoot, prRel, failures);
+  if (prRaw !== null) {
+    for (const needle of [
+      '.Values.monitoring.prometheusRule.enabled',
+      'apiVersion: monitoring.coreos.com/v1',
+      'kind: PrometheusRule',
+      'agistack_pg_pool_max_connections',
+      'agistack_backup_last_success_timestamp_seconds > 0',
+    ]) {
+      if (!prRaw.includes(needle)) {
+        failures.push(`${prRel}: missing '${needle}'`);
+      }
+    }
+    if (prRaw.includes('clamp_min(')) {
+      failures.push(`${prRel}: must use zero-safe '> 0' denominator filtering instead of clamp_min()`);
+    }
+    for (const alertName of REQUIRED_PROMETHEUS_ALERTS) {
+      if (!new RegExp(`alert:\\s*${alertName}\\b`).test(prRaw)) {
+        failures.push(`${prRel}: missing required PrometheusRule alert '${alertName}'`);
+      }
+    }
+  }
+
   const helpersRel = `${CHART_REL}/templates/_helpers.tpl`;
   const helpersRaw = readText(repoRoot, helpersRel, failures);
   if (helpersRaw !== null && rbacRaw !== null) {
     checkRbacRules(`${helpersRel} + ${rbacRel}`, `${helpersRaw}\n${rbacRaw}`, failures);
-  }
-}
-
-const AGISTACK_CRD_KINDS = new Set(['AgiStackCluster', 'AgiStackBackup', 'AgiStackRestore']);
-
-function checkExamples(repoRoot, failures) {
-  const examplesDir = path.join(repoRoot, EXAMPLES_REL);
-  if (!existsSync(examplesDir)) {
-    failures.push(`${EXAMPLES_REL}: directory is missing`);
-    return;
-  }
-
-  for (const required of REQUIRED_EXAMPLES) {
-    if (!existsSync(path.join(examplesDir, required))) {
-      failures.push(`${EXAMPLES_REL}/${required}: required example manifest is missing`);
-    }
-  }
-
-  const files = readdirSync(examplesDir).filter((f) => /\.(ya?ml)$/.test(f)).sort();
-  for (const file of files) {
-    const rel = `${EXAMPLES_REL}/${file}`;
-    const raw = readFileSync(path.join(examplesDir, file), 'utf8');
-    if (FORBIDDEN_SECRET_ARG_RE.test(raw)) {
-      failures.push(`${rel}: forbidden secret CLI argument detected`);
-    }
-    const docs = splitYamlDocuments(raw);
-    if (docs.length === 0) {
-      failures.push(`${rel}: contains no YAML documents`);
-      continue;
-    }
-
-    docs.forEach((doc, idx) => {
-      const label = `${rel}#${idx + 1}`;
-      const apiVersion = doc.match(/^apiVersion:\s*([^\s#]+)/m)?.[1];
-      const kind = doc.match(/^kind:\s*([^\s#]+)/m)?.[1];
-      if (!apiVersion) failures.push(`${label}: missing apiVersion`);
-      if (!kind) failures.push(`${label}: missing kind`);
-      if (!/^metadata:\s*\n(?:[ \t]+.*\n)*?[ \t]+name:\s*\S+/m.test(doc)) {
-        failures.push(`${label}: missing metadata.name`);
-      }
-      checkNoIngressMetricsLeak(label, doc, failures);
-
-      const isAgiStackKind = kind ? AGISTACK_CRD_KINDS.has(kind) : false;
-      const isAgiStackGroup = typeof apiVersion === 'string' && apiVersion.startsWith('agistack.io/');
-      if (isAgiStackKind || isAgiStackGroup) {
-        if (apiVersion !== 'agistack.io/v1alpha1') {
-          failures.push(
-            `${label}: invalid apiVersion '${apiVersion ?? '<missing>'}' for kind '${kind ?? '<missing>'}' (expected 'agistack.io/v1alpha1')`,
-          );
-        } else if (kind === 'AgiStackCluster') {
-          for (const field of ['image:', 'auth:', 'secretKeyRef:', 'vaultMasterKeyRef:', 'storage:', 'postgres:', 'urlSecretRef:', 's3:', 'bucket:', 'credentialsSecretRef:']) {
-            if (!doc.includes(field)) {
-              failures.push(`${label}: AgiStackCluster missing required field '${field.slice(0, -1)}'`);
-            }
-          }
-          const bootstrapBlock = doc.match(/^[ \t]+bootstrapAdmin:\s*\n((?:[ \t]+.*\n?)*)/m)?.[1];
-          if (bootstrapBlock) {
-            const roleMatch = bootstrapBlock.match(/^[ \t]+role:\s*['"]?([^\s'"#]+)['"]?/m);
-            if (roleMatch && roleMatch[1].toLowerCase() !== 'superadmin') {
-              failures.push(
-                `${label}: bootstrapAdmin.role must be 'superadmin' (or omitted to use host default), got '${roleMatch[1]}'`,
-              );
-            }
-          }
-        } else if (kind === 'AgiStackBackup') {
-          if (!/\bclusterRef:\s*\S+/.test(doc)) {
-            failures.push(`${label}: AgiStackBackup missing required spec.clusterRef`);
-          }
-        } else if (kind === 'AgiStackRestore') {
-          if (!/\bclusterRef:\s*\S+/.test(doc)) {
-            failures.push(`${label}: AgiStackRestore missing required spec.clusterRef`);
-          }
-          if (!/\bbackupRef:\s*\S+/.test(doc) && !/\bexternalSource:\s*/.test(doc)) {
-            failures.push(`${label}: AgiStackRestore must specify backupRef or externalSource`);
-          }
-        } else {
-          failures.push(`${label}: unexpected agistack.io/v1alpha1 kind '${kind}'`);
-        }
-      }
-    });
-  }
-
-  const devSvcRel = `${EXAMPLES_REL}/dev-backing-services.yaml`;
-  if (existsSync(path.join(repoRoot, devSvcRel))) {
-    const devRaw = readFileSync(path.join(repoRoot, devSvcRel), 'utf8');
-    if (!/NOT FOR PRODUCTION/i.test(devRaw)) {
-      failures.push(`${devSvcRel}: must clearly mark resources as development-only / NOT FOR PRODUCTION`);
-    }
-    for (const secretName of ['agistack-dev-auth', 'agistack-dev-postgres', 'agistack-dev-s3']) {
-      if (!devRaw.includes(`name: ${secretName}`)) {
-        failures.push(`${devSvcRel}: missing expected dev Secret '${secretName}'`);
-      }
-    }
-    const devActive = stripYamlComments(devRaw);
-    if (/\bimage:\s*['"]?(?:docker\.io\/)?minio\/mc(?::|@|['"]|\s|$)/m.test(devActive)) {
-      failures.push(
-        `${devSvcRel}: must not reference pull-denied 'minio/mc' image; reuse the MinIO server image bundled mc binary`,
-      );
-    }
-    const minioImages = [...devActive.matchAll(/^[ \t]*image:\s*['"]?([^\s'"]+)['"]?/gm)]
-      .map((m) => m[1])
-      .filter((img) => img.includes('minio'));
-    if (minioImages.length < 2 || new Set(minioImages).size !== 1) {
-      failures.push(
-        `${devSvcRel}: expected MinIO Deployment and bucket-init Job to share the same MinIO image (found: ${minioImages.join(', ') || 'none'})`,
-      );
-    }
   }
 }
 
@@ -645,6 +528,9 @@ function checkHelmMatrix(repoRoot, options, failures) {
     failures.push(`helm template (default) failed: ${defaultRender.stderr}`);
   } else {
     const out = defaultRender.stdout;
+    if (out.includes('kind: PrometheusRule')) {
+      failures.push('helm template (default): PrometheusRule must be opt-in (disabled by default)');
+    }
     for (const needle of ['kind: ClusterRole', 'kind: ClusterRoleBinding', 'leases', 'runAsNonRoot: true', 'allowPrivilegeEscalation: false', '/healthz', '/readyz']) {
       if (!out.includes(needle)) {
         failures.push(`helm template (default): missing '${needle}'`);
@@ -684,16 +570,24 @@ function checkHelmMatrix(repoRoot, options, failures) {
       'pdb.enabled=true',
       '--set',
       'serviceMonitor.enabled=true',
+      '--set',
+      'monitoring.prometheusRule.enabled=true',
     ],
     repoRoot,
   );
   if (haRender.status !== 0) {
-    failures.push(`helm template (HA+PDB+ServiceMonitor) failed: ${haRender.stderr}`);
+    failures.push(`helm template (HA+PDB+ServiceMonitor+PrometheusRule) failed: ${haRender.stderr}`);
   } else {
     const out = haRender.stdout;
-    for (const needle of ['kind: PodDisruptionBudget', 'kind: ServiceMonitor', 'replicas: 2']) {
+    for (const needle of [
+      'kind: PodDisruptionBudget',
+      'kind: ServiceMonitor',
+      'kind: PrometheusRule',
+      'replicas: 2',
+      ...REQUIRED_PROMETHEUS_ALERTS,
+    ]) {
       if (!out.includes(needle)) {
-        failures.push(`helm template (HA+PDB+ServiceMonitor): missing '${needle}'`);
+        failures.push(`helm template (HA+PDB+ServiceMonitor+PrometheusRule): missing '${needle}'`);
       }
     }
   }
@@ -706,7 +600,12 @@ export function checkK8sChart(repoRoot, options = {}) {
   checkValuesAndSchema(repoRoot, failures);
   checkCrds(repoRoot, failures);
   checkTemplates(repoRoot, failures);
-  checkExamples(repoRoot, failures);
+  checkExamples(repoRoot, failures, {
+    forbiddenSecretArgRe: FORBIDDEN_SECRET_ARG_RE,
+    splitYamlDocuments,
+    stripYamlComments,
+    checkNoIngressMetricsLeak,
+  });
   checkDockerfilesWorkspaceMembers(repoRoot, failures);
   checkZeroEmojisInK8sDirs(repoRoot, failures);
   const helmExecuted = checkHelmMatrix(repoRoot, options, failures);

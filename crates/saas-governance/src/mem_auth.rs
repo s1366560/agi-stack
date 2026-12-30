@@ -12,7 +12,9 @@ use agistack_vault_auth::verify_password;
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use crate::auth_store::{PlatformAuthStore, PlatformRoleBinding, VerifiedIdentity};
+use crate::auth_store::{
+    DataPlaneAccessVerdict, PlatformAuthStore, PlatformRoleBinding, VerifiedIdentity,
+};
 use crate::error::{now_ms, GovernanceError, GovernanceResult};
 
 #[derive(Clone)]
@@ -70,6 +72,110 @@ impl InMemoryPlatformAuthStore {
         }
     }
 
+    pub async fn create_session_with_id(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        tenant_id: &str,
+        _token_hash: &str,
+        expires_at_ms: i64,
+    ) -> GovernanceResult<AdminSessionSummaryDto> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| GovernanceError::Storage("auth store lock poisoned".into()))?;
+        if !guard.tenants.contains_key(tenant_id) {
+            return Err(GovernanceError::NotFound(format!("tenant '{tenant_id}'")));
+        }
+        if !guard.users.contains_key(user_id) {
+            return Err(GovernanceError::NotFound(format!("user '{user_id}'")));
+        }
+        let now = now_ms();
+        let dto = AdminSessionSummaryDto {
+            session_id: session_id.to_string(),
+            user_id: user_id.to_string(),
+            tenant_id: tenant_id.to_string(),
+            created_at_ms: now,
+            expires_at_ms,
+            revoked_at_ms: None,
+            active: expires_at_ms > now,
+        };
+        guard.sessions.insert(dto.session_id.clone(), dto.clone());
+        Ok(dto)
+    }
+
+    pub async fn verify_data_plane_access(
+        &self,
+        user_id: &str,
+        tenant_id: &str,
+        session_id: Option<&str>,
+        auth_method: &str,
+        credential_role: Option<&str>,
+    ) -> GovernanceResult<DataPlaneAccessVerdict> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| GovernanceError::Storage("auth store lock poisoned".into()))?;
+        let now = now_ms();
+        let Some(user) = guard.users.get(user_id) else {
+            return Ok(DataPlaneAccessVerdict::UserInactive(format!(
+                "user '{user_id}' not found"
+            )));
+        };
+        if !user.is_active {
+            return Ok(DataPlaneAccessVerdict::UserInactive(format!(
+                "user '{user_id}' is inactive"
+            )));
+        }
+        let Some((role, _)) = guard
+            .memberships
+            .get(&(tenant_id.to_string(), user_id.to_string()))
+        else {
+            return Ok(DataPlaneAccessVerdict::UserInactive(format!(
+                "user '{user_id}' has no membership in tenant '{tenant_id}'"
+            )));
+        };
+        let Some(tenant) = guard.tenants.get(tenant_id) else {
+            return Ok(DataPlaneAccessVerdict::TenantSuspended(format!(
+                "tenant '{tenant_id}' is unavailable"
+            )));
+        };
+        if auth_method == "jwt" {
+            let valid = session_id
+                .filter(|s| !s.trim().is_empty())
+                .and_then(|sid| guard.sessions.get(sid))
+                .is_some_and(|s| {
+                    s.user_id == user_id
+                        && s.tenant_id == tenant_id
+                        && s.revoked_at_ms.is_none()
+                        && s.expires_at_ms > now
+                });
+            if !valid {
+                return Ok(DataPlaneAccessVerdict::SessionRevoked(
+                    "session has been revoked or expired".into(),
+                ));
+            }
+        }
+        let user_is_platform_superadmin = matches!(
+            Self::effective_platform_role(&guard, user_id, role),
+            Some(PlatformRoleDto::PlatformSuperadmin)
+        );
+        let is_platform_superadmin = crate::auth_store::effective_credential_superadmin(
+            user_is_platform_superadmin,
+            auth_method,
+            credential_role,
+        );
+        if tenant.status != AdminTenantStatus::Active && !is_platform_superadmin {
+            return Ok(DataPlaneAccessVerdict::TenantSuspended(format!(
+                "tenant '{tenant_id}' is {}",
+                tenant.status.as_str()
+            )));
+        }
+        Ok(DataPlaneAccessVerdict::Allowed {
+            is_platform_superadmin,
+        })
+    }
+
     fn build_tenant_dto(g: &MemAuthState, t: &MemTenant) -> AdminTenantDto {
         let now = now_ms();
         let member_count = g.memberships.keys().filter(|(tid, _)| tid == &t.id).count() as u64;
@@ -97,10 +203,24 @@ impl InMemoryPlatformAuthStore {
     }
 
     pub(crate) fn build_user_dto(g: &MemAuthState, u: &MemUser) -> AdminUserDto {
-        let memberships: Vec<AdminMembershipDto> = g
+        Self::build_user_dto_scoped(g, u, None)
+    }
+
+    pub(crate) fn build_user_dto_scoped(
+        g: &MemAuthState,
+        u: &MemUser,
+        tenant_filter: Option<&str>,
+    ) -> AdminUserDto {
+        let has_legacy_superadmin = g
             .memberships
             .iter()
-            .filter(|((_, uid), _)| uid == &u.id)
+            .any(|((_, uid), (role, _))| uid == &u.id && role == "superadmin");
+        let mut memberships: Vec<AdminMembershipDto> = g
+            .memberships
+            .iter()
+            .filter(|((tid, uid), _)| {
+                uid == &u.id && tenant_filter.is_none_or(|filter| tid == filter)
+            })
             .map(|((tid, uid), (role, created_at_ms))| AdminMembershipDto {
                 tenant_id: tid.clone(),
                 user_id: uid.clone(),
@@ -110,13 +230,15 @@ impl InMemoryPlatformAuthStore {
                 created_at_ms: *created_at_ms,
             })
             .collect();
+        memberships.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.tenant_id.cmp(&b.tenant_id))
+        });
         let platform_role = match g.platform_roles.get(&u.id) {
             Some(MemPlatformRoleState::Active(b)) => Some(b.role),
             Some(MemPlatformRoleState::Revoked) => None,
-            None => memberships
-                .iter()
-                .any(|m| m.role == "superadmin")
-                .then_some(PlatformRoleDto::PlatformSuperadmin),
+            None => has_legacy_superadmin.then_some(PlatformRoleDto::PlatformSuperadmin),
         };
         AdminUserDto {
             id: u.id.clone(),
@@ -152,23 +274,37 @@ impl PlatformAuthStore for InMemoryPlatformAuthStore {
         requested_tenant_id: Option<&str>,
     ) -> GovernanceResult<VerifiedIdentity> {
         let email_norm = email.trim().to_ascii_lowercase();
+        let candidate = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| GovernanceError::Storage("auth store lock poisoned".into()))?;
+            guard
+                .users
+                .values()
+                .find(|u| u.email == email_norm)
+                .map(|u| (u.id.clone(), u.is_active, u.password_hash.clone()))
+        };
+        let Some((user_id, is_active, password_hash)) = candidate else {
+            let _ = verify_password(password, crate::auth_store::dummy_bcrypt_hash());
+            return Err(GovernanceError::Forbidden("invalid credentials".into()));
+        };
+        if !is_active {
+            let _ = verify_password(password, crate::auth_store::dummy_bcrypt_hash());
+            return Err(GovernanceError::Forbidden("invalid credentials".into()));
+        }
+        if !verify_password(password, &password_hash) {
+            return Err(GovernanceError::Forbidden("invalid credentials".into()));
+        }
         let guard = self
             .state
             .read()
             .map_err(|_| GovernanceError::Storage("auth store lock poisoned".into()))?;
         let user = guard
             .users
-            .values()
-            .find(|u| u.email == email_norm)
+            .get(&user_id)
+            .filter(|u| u.is_active)
             .ok_or_else(|| GovernanceError::Forbidden("invalid credentials".into()))?;
-        if !user.is_active {
-            return Err(GovernanceError::Forbidden(
-                "user account is inactive".into(),
-            ));
-        }
-        if !verify_password(password, &user.password_hash) {
-            return Err(GovernanceError::Forbidden("invalid credentials".into()));
-        }
         let (tenant_id, role) = if let Some(req_tid) = requested_tenant_id {
             let (role, _) = guard
                 .memberships
@@ -265,31 +401,12 @@ impl PlatformAuthStore for InMemoryPlatformAuthStore {
         &self,
         user_id: &str,
         tenant_id: &str,
-        _token_hash: &str,
+        token_hash: &str,
         expires_at_ms: i64,
     ) -> GovernanceResult<AdminSessionSummaryDto> {
-        let mut guard = self
-            .state
-            .write()
-            .map_err(|_| GovernanceError::Storage("auth store lock poisoned".into()))?;
-        if !guard.tenants.contains_key(tenant_id) {
-            return Err(GovernanceError::NotFound(format!("tenant '{tenant_id}'")));
-        }
-        if !guard.users.contains_key(user_id) {
-            return Err(GovernanceError::NotFound(format!("user '{user_id}'")));
-        }
-        let now = now_ms();
-        let dto = AdminSessionSummaryDto {
-            session_id: format!("asess_{}", Uuid::new_v4().simple()),
-            user_id: user_id.to_string(),
-            tenant_id: tenant_id.to_string(),
-            created_at_ms: now,
-            expires_at_ms,
-            revoked_at_ms: None,
-            active: expires_at_ms > now,
-        };
-        guard.sessions.insert(dto.session_id.clone(), dto.clone());
-        Ok(dto)
+        let session_id = format!("asess_{}", Uuid::new_v4().simple());
+        self.create_session_with_id(&session_id, user_id, tenant_id, token_hash, expires_at_ms)
+            .await
     }
 
     async fn is_session_active(&self, session_id: &str) -> GovernanceResult<bool> {
@@ -364,11 +481,17 @@ impl PlatformAuthStore for InMemoryPlatformAuthStore {
             .state
             .read()
             .map_err(|_| GovernanceError::Storage("auth store lock poisoned".into()))?;
-        Ok(guard
+        let mut out: Vec<AdminTenantDto> = guard
             .tenants
             .values()
             .map(|t| Self::build_tenant_dto(&guard, t))
-            .collect())
+            .collect();
+        out.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(out)
     }
 
     async fn get_tenant(&self, tenant_id: &str) -> GovernanceResult<Option<AdminTenantDto>> {
@@ -449,12 +572,25 @@ impl PlatformAuthStore for InMemoryPlatformAuthStore {
                 t.status = st;
                 t.suspended_at_ms = match st {
                     AdminTenantStatus::Active => None,
-                    AdminTenantStatus::Suspended | AdminTenantStatus::Deprovisioning => Some(now),
+                    AdminTenantStatus::Suspended | AdminTenantStatus::Deprovisioning => {
+                        Some(t.suspended_at_ms.unwrap_or(now))
+                    }
                 };
             }
             t.updated_at_ms = now;
             t.clone()
         };
+        if matches!(
+            status,
+            Some(AdminTenantStatus::Suspended | AdminTenantStatus::Deprovisioning)
+        ) {
+            for s in guard.sessions.values_mut() {
+                if s.tenant_id == tenant_id && s.revoked_at_ms.is_none() {
+                    s.revoked_at_ms = Some(now);
+                    s.active = false;
+                }
+            }
+        }
         Ok(Self::build_tenant_dto(&guard, &updated))
     }
 

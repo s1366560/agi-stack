@@ -1,5 +1,5 @@
+import { latestReceipt, operationPath } from './operationPath';
 import { useEffect, useRef, useState } from 'react';
-import { latestReceipt, operationPath } from './supervision';
 import type { AgentResumeRequest } from '@agistack/plugin-contracts/generated/AgentResumeRequest';
 import type { OperationReceipt } from '@agistack/plugin-contracts/generated/OperationReceipt';
 import type { SessionEventDto } from '@agistack/plugin-contracts/generated/SessionEventDto';

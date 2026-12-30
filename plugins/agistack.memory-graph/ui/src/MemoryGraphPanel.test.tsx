@@ -9,7 +9,7 @@ afterEach(cleanup);
 it('uses the current session for distillation and disables it again after leaving the session', async () => {
   const fetch = vi.fn(async (path: string) => {
     if (path.startsWith('/graph')) return { project_id: '', nodes: [], edges: [] };
-    if (path.startsWith('/distill/')) return { skipped: true, rationale: 'No new content' };
+    if (path.startsWith('/distill/')) return { session_id: 'a b', skipped: true, rationale: 'No new content' };
     return [];
   });
   const host = createTestUiSdk('agistack.memory-graph', { fetch });
@@ -188,7 +188,7 @@ it('does not show an old distillation error or skipped explanation in the next s
       if (path === '/distill/a') return new Promise((_, reject) => {
         fail = reject;
       });
-      if (path === '/distill/b') return { skipped: true, rationale: 'sensitive details' };
+      if (path === '/distill/b') return { session_id: 'b', skipped: true, rationale: 'sensitive details' };
       return path.startsWith('/graph') ? { nodes: [], edges: [] } : [];
     },
   });

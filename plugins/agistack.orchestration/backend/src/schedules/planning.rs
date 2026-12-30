@@ -48,9 +48,6 @@ pub(crate) async fn handle_create_schedule(
     if req.query_param("action") == Some("suggest_title") {
         return title::suggest(&host, &req).await;
     }
-    if req.query_param("action") == Some("supervision") {
-        return delivery::intervene(&schedules, &owners, &host, &req, journal.as_ref()).await;
-    }
     let (scope, owner_tenant, is_session_scoped, registration) =
         match parse_request(&host, &req).await {
             Ok(input) => input,

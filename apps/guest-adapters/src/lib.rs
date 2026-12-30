@@ -20,6 +20,11 @@ mod dev_workspace;
 pub mod dev_workspace_registry;
 pub mod workspace_sync;
 
+#[cfg(feature = "cloud-sandbox")]
+pub mod cloud_sandbox {
+    pub use agistack_cloud_sandbox::{CloudSandboxFactory, CLOUD_SANDBOX_PLUGIN_ID};
+}
+
 pub const DUPLEX_ENDPOINT_SOURCES: &[(&str, &str)] = &[
     #[cfg(feature = "bot-acp")]
     (agistack_bot_acp::PLUGIN_ID, "AGISTACK_BOT_ACP_ENDPOINTS"),
@@ -35,6 +40,10 @@ pub struct Resources {
     pub ptc_runtime: Arc<WasmtimePtcRuntime>,
     pub image_resolver: Option<Arc<dyn ImageBlobResolver>>,
     pub tunnel_relay: Option<Arc<dyn DeviceTunnelRelayPort>>,
+    pub sandbox_quota: Option<Arc<dyn agistack_sandbox_provider::SandboxQuotaPort>>,
+    pub workspace_coordinator:
+        Option<Arc<dyn agistack_sandbox_provider::WorkspaceCoordinationPort>>,
+    pub mcp_config_store: Option<Arc<dyn agistack_mcp::McpConfigStore>>,
     pub default_provider: String,
     pub default_model: String,
     pub default_base_url: String,
@@ -96,10 +105,17 @@ impl Resources {
         {
             let image = self.default_docker_image.clone();
             let policy = self.docker_hardening.clone();
+            let sandbox_quota = self.sandbox_quota;
+            let workspace_coordinator = self.workspace_coordinator;
             register_cloud_sandbox_adapter(kernel, move || {
-                Arc::new(agistack_cloud_sandbox::CloudSandboxFactory::new(
-                    image, policy,
-                ))
+                let mut factory = agistack_cloud_sandbox::CloudSandboxFactory::new(image, policy);
+                if let Some(quota) = sandbox_quota {
+                    factory = factory.with_quota_port(quota);
+                }
+                if let Some(coord) = workspace_coordinator {
+                    factory = factory.with_workspace_coordinator(coord);
+                }
+                Arc::new(factory)
             })?;
         }
         #[cfg(feature = "cua")]
@@ -200,23 +216,29 @@ impl Resources {
             || Arc::new(agistack_bot_agent_bridge::shared_factory()),
         )?;
         #[cfg(feature = "mcp")]
-        kernel.register_guest_adapter_with_contracts(
-            agistack_mcp_plugin::manifest(),
-            service_versions(
-                "mcp",
+        {
+            let mcp_config_store = self.mcp_config_store;
+            kernel.register_guest_adapter_with_contracts(
                 agistack_mcp_plugin::manifest(),
-                &self.runtime_profile,
-                &["0.3.5"],
-                agistack_mcp_plugin::legacy_service_manifest,
-            ),
-            move || {
-                let factory = agistack_mcp_plugin::McpClientFactory::new(
-                    self.data_dir.join("mcp_servers.json"),
-                );
-                let factory = factory.with_device(load_device());
-                Arc::new(factory)
-            },
-        )?;
+                service_versions(
+                    "mcp",
+                    agistack_mcp_plugin::manifest(),
+                    &self.runtime_profile,
+                    &["0.3.5"],
+                    agistack_mcp_plugin::legacy_service_manifest,
+                ),
+                move || {
+                    let mut factory = agistack_mcp_plugin::McpClientFactory::new(
+                        self.data_dir.join("mcp_servers.json"),
+                    )
+                    .with_device(load_device());
+                    if let Some(store) = mcp_config_store {
+                        factory = factory.with_config_store(store);
+                    }
+                    Arc::new(factory)
+                },
+            )?;
+        }
         #[cfg(feature = "tools-workspace")]
         {
             let root = self.workspace_root.clone();
@@ -381,20 +403,43 @@ mod contract_tests;
 /// Build the independent `cloud-sandbox` service contract revisions supported by
 /// this Host binary from declaration metadata alone (without forcing the lazy
 /// runtime adapter loader):
-/// - `0.2.6`: Stage 2B CubeSandbox-native `durable_volume` persistence mode,
-///   `RuntimeTransitionGuard`, and extended status/capabilities fields.
+/// - `0.2.7`: Stage 5 scoped `/workspaces*` lifecycle, separated VM snapshots vs
+///   external volume versions, audited superadmin recovery, and 3-phase safe delete.
+/// - `0.2.6`: Shipped `desktop-0.4.0` Stage 2B CubeSandbox `durable_volume`
+///   persistence mode without `/workspaces*` routes or permissions.
 /// - `0.2.5`: Legacy pre-contract compatibility revision so already-published
 ///   `agistack.cloud-sandbox@0.2.5` packages remain loadable for rollback continuity.
 #[cfg(feature = "cloud-sandbox")]
-fn cloud_sandbox_service_contracts() -> Vec<agistack_runtime::ServiceContractSpec> {
-    let current = agistack_cloud_sandbox::manifest();
-    let mut legacy_025 = current.clone();
-    legacy_025.version = "0.2.5".into();
-    if let Some(defaults) = legacy_025.settings.defaults.as_object_mut() {
+fn strip_post_026_cloud_sandbox_surface(manifest: &mut agistack_runtime::PluginManifestV2) {
+    manifest.version = "0.2.6".into();
+    manifest
+        .permissions
+        .required
+        .retain(|cap| !cap.starts_with("route:register:/workspaces"));
+    manifest
+        .routes
+        .retain(|route| !route.path.starts_with("/workspaces"));
+}
+
+#[cfg(feature = "cloud-sandbox")]
+fn strip_post_025_cloud_sandbox_surface(manifest: &mut agistack_runtime::PluginManifestV2) {
+    strip_post_026_cloud_sandbox_surface(manifest);
+    manifest.version = "0.2.5".into();
+    if let Some(defaults) = manifest.settings.defaults.as_object_mut() {
         defaults.remove("persistence_mode");
     }
+}
+
+#[cfg(feature = "cloud-sandbox")]
+fn cloud_sandbox_service_contracts() -> Vec<agistack_runtime::ServiceContractSpec> {
+    let current = agistack_cloud_sandbox::manifest();
+    let mut compat_026 = current.clone();
+    strip_post_026_cloud_sandbox_surface(&mut compat_026);
+    let mut legacy_025 = current.clone();
+    strip_post_025_cloud_sandbox_surface(&mut legacy_025);
     vec![
-        agistack_runtime::ServiceContractSpec::from_manifest("cloud-sandbox", "0.2.6", current),
+        agistack_runtime::ServiceContractSpec::from_manifest("cloud-sandbox", "0.2.7", current),
+        agistack_runtime::ServiceContractSpec::from_manifest("cloud-sandbox", "0.2.6", compat_026),
         agistack_runtime::ServiceContractSpec::from_manifest("cloud-sandbox", "0.2.5", legacy_025)
             .with_legacy_versions(["0.2.5"]),
     ]

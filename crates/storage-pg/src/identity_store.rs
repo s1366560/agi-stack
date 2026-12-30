@@ -479,7 +479,10 @@ impl PgIdentityStore {
             return Ok(None);
         }
         let role: Option<String> = sqlx::query_scalar(
-            "SELECT role FROM memberships WHERE tenant_id = $1 AND user_id = $2",
+            "SELECT m.role
+             FROM memberships m
+             INNER JOIN users u ON u.id = m.user_id
+             WHERE m.tenant_id = $1 AND m.user_id = $2 AND u.is_active = TRUE",
         )
         .bind(&clean_tenant)
         .bind(clean_user)
@@ -526,8 +529,10 @@ impl PgIdentityStore {
         Ok(rows.iter().map(map_membership).collect())
     }
 
-    /// Return only active organizations for this account. Re-read membership,
-    /// role and account status on each login, including an explicit choice.
+    /// Return login-eligible organizations for this active account. Re-read membership,
+    /// role, account status, and authoritative `platform_role_bindings` on each login:
+    /// non-superadmin users only see active tenants, whereas effective `PlatformSuperadmin`
+    /// principals may still log into suspended tenants.
     pub async fn login_memberships(
         &self,
         user_id: &str,
@@ -537,7 +542,15 @@ impl PgIdentityStore {
             "SELECT t.id, t.name, m.role FROM memberships m
              JOIN tenants t ON t.id = m.tenant_id
              JOIN users u ON u.id = m.user_id
-             WHERE m.user_id = $1 AND u.is_active AND u.password_hash = $2 AND t.status = 'active'
+             LEFT JOIN platform_role_bindings p ON p.user_id = u.id
+             WHERE m.user_id = $1
+               AND u.is_active = TRUE
+               AND u.password_hash = $2
+               AND (
+                   t.status = 'active'
+                   OR (p.user_id IS NOT NULL AND p.revoked_at_ms IS NULL AND p.role = 'platform_superadmin')
+                   OR (p.user_id IS NULL AND m.role = 'superadmin')
+               )
              ORDER BY t.name, t.id",
         )
         .bind(user_id)

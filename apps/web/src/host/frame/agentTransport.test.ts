@@ -202,7 +202,7 @@ it('reports missing acknowledgements as unconfirmed, even when the reply arrives
   expect(vi.getTimerCount()).toBe(0);
 });
 
-it('retains only a matching operation id when a supervision request is rejected',async()=>{
+it('retains only a matching operation id when a resume request is rejected',async()=>{
   const {sdk,lifecycle}=setup();
   const send=vi.fn();
   const port={close:vi.fn()} as unknown as MessagePort;
@@ -210,7 +210,7 @@ it('retains only a matching operation id when a supervision request is rejected'
     failure:{code:'STALE_OPERATION',operation_id:'one',reason:'hidden'}})});
   connectFrame({sdk,surface:'views',name:'chat',channel:'agent',props:()=>({}),
     fail:vi.fn(),width:vi.fn(),send},port,lifecycle.signal);
-  for (const [id,path] of ['/operations/one/review?action=supervision','/operations/other','/snapshot'].entries()) {
+  for (const [id,path] of ['/operations/one/review?action=resume','/operations/other','/snapshot'].entries()) {
     const data={id:id+1,method:'fetch',args:[id+1,path,'POST','{}']};
     port.onmessage!(new MessageEvent('message',{data}));
   }

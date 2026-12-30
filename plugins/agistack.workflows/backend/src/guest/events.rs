@@ -139,7 +139,6 @@ async fn on_internal_step(env: EventEnvelope, host: &GuestHostApi) -> Result<Val
         info: &info,
         session_identity: &auth.session_identity,
         session_generation: auth.session_generation,
-        intervention: None,
     };
     let (new_seq, mut settled) = advance_single_step(
         host,

@@ -250,7 +250,7 @@ async fn review(kernel: &HostKernel, p: &PrincipalContext, body: Value) -> (u16,
 }
 
 #[tokio::test]
-async fn manual_tool_review_is_scoped_idempotent_and_never_resumes_execution() {
+async fn legacy_tool_errors_follow_the_turn_end_and_review_routes_are_retired() {
     use agistack_core::agent::session::{
         MessageSource, SessionEventPayload as Event, SessionLog, SurfaceOp, ToolEffect,
         ToolErrorInfo, TurnEndReason,
@@ -259,7 +259,7 @@ async fn manual_tool_review_is_scoped_idempotent_and_never_resumes_execution() {
     let dir = std::env::temp_dir().join(format!("agistack-review-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("agent.db");
-    let mut input = json!({
+    let input = json!({
         "session_id":"demo", "review_id":"review1", "expected_revision":1,
         "call_id":"external123", "action":"review_evidence", "outcome":"verified",
         "evidence":"signed receipt 712"
@@ -288,8 +288,32 @@ async fn manual_tool_review_is_scoped_idempotent_and_never_resumes_execution() {
             .await;
             assert_eq!(status, 400);
         }
-        // A lost receipt alone is insufficient evidence of a tool attempt.
-        assert_eq!(review(&kernel, &p, input.clone()).await.0, 409);
+        for (path, query) in [
+            ("/operations/pending-notices", BTreeMap::new()),
+            (
+                "/operations/pending",
+                BTreeMap::from([("view".into(), "tool-reviews".into())]),
+            ),
+            (
+                "/operations/op123",
+                BTreeMap::from([
+                    ("session_id".into(), "demo".into()),
+                    ("view".into(), "pending-notice".into()),
+                ]),
+            ),
+        ] {
+            let result = call_route(
+                &kernel,
+                AGENT_RUNTIME_PLUGIN_ID,
+                "GET",
+                path,
+                query,
+                p.clone(),
+                None,
+            )
+            .await;
+            assert_eq!(result.0, 400, "{path}");
+        }
         let mut log = SessionLog::new("demo");
         for payload in [
             Event::TurnStart { turn: 1 },
@@ -334,66 +358,28 @@ async fn manual_tool_review_is_scoped_idempotent_and_never_resumes_execution() {
             .await
             .unwrap();
         let (_, receipt) = lookup(&kernel, &p).await;
-        assert_eq!(receipt["status"], "unknown");
-        assert_eq!(receipt["tool_review"]["call_id"], "external123");
-        input["expected_revision"] = receipt["revision"].clone();
-
-        let mut other = p.clone();
-        other.user_id = "other".into();
-        assert_eq!(review(&kernel, &other, input.clone()).await.0, 409);
+        assert_eq!(receipt["status"], "failed");
+        assert!(receipt.get("tool_review").is_none() && receipt.get("tool_reviews").is_none());
+        assert_eq!(review(&kernel, &p, input).await.0, 400);
         assert_eq!(
             review(
                 &kernel,
-                &make_principal("tenant-b", "member"),
-                input.clone()
+                &p,
+                json!({"action":"stop_tracking", "session_id":"demo"})
             )
             .await
             .0,
-            403
+            400
         );
-        for (field, value, status) in [
-            ("call_id", json!("other"), 409),
-            ("expected_revision", json!(0), 409),
-            ("evidence", json!("  "), 400),
-            ("evidence", json!("x".repeat(2001)), 400),
-            ("outcome", json!("free text"), 400),
-            ("outcome", Value::Null, 400),
-            ("principal", json!({"role":"owner"}), 400),
-        ] {
-            let mut wrong = input.clone();
-            wrong[field] = value;
-            assert_eq!(review(&kernel, &p, wrong).await.0, status, "{field}");
-        }
-        let (a, b) = tokio::join!(
-            review(&kernel, &p, input.clone()),
-            review(&kernel, &p, input.clone())
-        );
-        assert_eq!(a.0, 200, "{a:?}");
-        assert_eq!(a, b);
-        assert_eq!(a.1["status"], "unknown");
-        assert_eq!(a.1["tool_review"]["outcome"], "verified");
-        assert_eq!(a.1["tool_review"]["evidence_chars"], 18);
-        assert!(!a.1.to_string().contains("signed receipt"));
-        let mut conflict = input.clone();
-        conflict["outcome"] = json!("not_executed");
-        assert_eq!(review(&kernel, &p, conflict.clone()).await.0, 409);
-        conflict["review_id"] = json!("other");
-        assert_eq!(review(&kernel, &p, conflict).await.0, 409);
-        let stop = json!({"session_id":"demo","review_id":"stop123","expected_revision":a.1["revision"],"call_id":"external123","action":"stop_tracking"});
-        let (status, stopped) = review(&kernel, &p, stop.clone()).await;
-        assert_eq!(status, 200);
-        assert_eq!(stopped["status"], "unknown");
-        assert_eq!(stopped["tool_review"]["tracking_stopped"], true);
-        assert_eq!(stopped["tool_review"]["outcome"], "verified");
-        assert_eq!(review(&kernel, &p, stop).await.1, stopped);
+        assert_eq!(lookup(&kernel, &p).await.1, receipt);
         kernel.dispose().await;
     }
     let (kernel, _pm, rt, sqlite) = boot_cloud_agent_stack(&dir, &db).await;
     kernel.attach_journal_port(Arc::new(sqlite.journal()));
     kernel.attach_identity_port(Arc::new(Members));
     let (_, current) = lookup(&kernel, &p).await;
-    assert_eq!(current["tool_review"]["tracking_stopped"], true);
-    assert_eq!(current["status"], "unknown");
+    assert_eq!(current["status"], "failed");
+    assert!(current.get("tool_reviews").is_none());
     assert_eq!(submit(&kernel, &p, "hello").await.1, current);
     assert_eq!(
         rt.load_events_range("demo", 0, None).await.unwrap().len(),
@@ -402,6 +388,9 @@ async fn manual_tool_review_is_scoped_idempotent_and_never_resumes_execution() {
     kernel.dispose().await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[path = "legacy_hold_tests.rs"]
+mod legacy_hold_tests;
 
 #[tokio::test]
 async fn restart_before_second_step_competing_resume() {
@@ -519,85 +508,6 @@ async fn competing_resume(delayed: bool) {
     kernel.dispose().await;
     std::fs::remove_dir_all(dir).unwrap();
 }
-
-#[tokio::test]
-async fn supervision_pause_reason_survives_restart_without_disclosing_evidence() {
-    use agistack_core::{
-        ports::{CoreError, CoreResult},
-        DerivedModelMessage, EpochHeader, ModelStepOutput, StopReason, ToolCallSpec,
-    };
-    struct Repeated(bool);
-    #[async_trait::async_trait]
-    impl SurfaceModelPort for Repeated {
-        fn supervision_binding(&self) -> Option<String> {
-            Some("test-endpoint".into())
-        }
-        async fn generate_step(
-            &self,
-            h: &EpochHeader,
-            m: &[DerivedModelMessage],
-        ) -> CoreResult<ModelStepOutput> {
-            let mut output = LocalEchoModel.generate_step(h, m).await?;
-            output.stop_reason = Some(StopReason::ToolUse);
-            output.tool_calls = if h.tool_names == ["submit_supervisor_verdict"] {
-                if self.0 {
-                    return Err(CoreError::Llm("private-evidence".into()));
-                }
-                vec![ToolCallSpec {
-                    call_id: "review".into(),
-                    name: "submit_supervisor_verdict".into(),
-                    raw_arguments:
-                        json!({"health":"looping","next":"reassign","rationale":"private-evidence"})
-                            .to_string(),
-                }]
-            } else {
-                (1..=3)
-                    .map(|i| ToolCallSpec {
-                        call_id: format!("ping-{}-{i}", m.len()),
-                        name: "test_ping".into(),
-                        raw_arguments: "{}".into(),
-                    })
-                    .collect()
-            };
-            Ok(output)
-        }
-    }
-    let p = make_principal("tenant-a", "member");
-    for (failure, code) in [(true, "SUPERVISOR_UNAVAILABLE"), (false, "LOOP_PAUSED")] {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&dir).unwrap();
-        for restart in [false, true] {
-            let (kernel, _pm, rt, sqlite) =
-                boot_cloud_agent_stack(&dir, &dir.join("test.db")).await;
-            kernel.attach_journal_port(Arc::new(sqlite.journal()));
-            kernel.attach_identity_port(Arc::new(Members));
-            rt.rebind_model("test", "test", Arc::new(Repeated(failure)), true);
-            let (status, receipt) = if restart {
-                lookup(&kernel, &p).await
-            } else {
-                submit(&kernel, &p, "hello").await
-            };
-            assert_eq!(status, 200, "{receipt}");
-            assert_eq!(receipt["status"], "awaiting_user", "{receipt}");
-            assert_eq!(receipt["failure"]["code"], code, "{receipt}");
-            assert!(!receipt.to_string().contains("private-evidence"));
-            if restart {
-                let actions = receipt["failure"]["actions"].as_array().unwrap();
-                assert!(actions.contains(&json!("end_task")), "{receipt}");
-                assert!(actions.contains(&json!(if failure { "reassess" } else { "guide" })));
-                assert!(!actions.contains(&json!("resume")));
-            }
-            kernel.dispose().await;
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-}
-
-#[path = "desktop_permission_resume.rs"]
-mod desktop_permission_resume;
-
-#[path = "agent_resume_integration.rs"]
-mod integration;
 
 #[tokio::test]
 async fn upgrading_before_admission_does_not_consume_the_request_id() {
@@ -754,12 +664,6 @@ mod remote;
 
 #[path = "agent_quota_tests.rs"]
 mod agent_quota;
-
-#[path = "agent_supervision_tests.rs"]
-mod supervision;
-
-#[path = "agent_tool_review_tests.rs"]
-mod multi_review;
 
 #[path = "agent_ask_user_tests.rs"]
 mod ask_user;

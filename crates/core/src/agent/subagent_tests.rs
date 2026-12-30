@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 
 use super::*;
-use crate::agent::doom_loop::CostBudget;
+use crate::agent::budget::CostBudget;
 use crate::agent::loop_driver::SurfaceModelPort;
 use crate::agent::projections::fold_session_inbox;
 use crate::agent::session::{EpochHeader, SurfaceOp, TurnEndReason};

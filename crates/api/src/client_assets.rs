@@ -108,19 +108,45 @@ async fn module(
     State(state): State<ApiState>,
     Path((id, rev, path)): Path<(String, String, String)>,
     headers: HeaderMap,
-) -> Result<Response, StatusCode> {
-    let access = AssetAccess::resolve(&state, &headers)?;
-    if !access.permits(&id, &rev)
-        || !ordered(&state)
-            .iter()
-            .any(|(name, row)| name == &id && row.revision == rev)
-    {
-        return Err(StatusCode::NOT_FOUND);
+) -> Result<Response, Response> {
+    let access = AssetAccess::resolve(&state, &headers).await?;
+    if !access.permits(&id, &rev) {
+        return Err(StatusCode::NOT_FOUND.into_response());
     }
-    let (mime, data) = state
-        .plugin_manager
-        .client_asset(&id, &rev, &path)
-        .ok_or(StatusCode::NOT_FOUND)?;
+    let mut present = ordered(&state)
+        .iter()
+        .any(|(name, row)| name == &id && row.revision == rev);
+    if !present && state.plugin_manager.is_cluster_mode() {
+        match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
+            agistack_plugins::CatchUpOutcome::Converged => {
+                present = ordered(&state)
+                    .iter()
+                    .any(|(name, row)| name == &id && row.revision == rev);
+            }
+            agistack_plugins::CatchUpOutcome::TimedOut
+            | agistack_plugins::CatchUpOutcome::Degraded => {
+                return Err(crate::plugin_sync_catchup::plugin_syncing_503_response());
+            }
+            agistack_plugins::CatchUpOutcome::AlreadyCurrent => {}
+        }
+    }
+    if !present {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    }
+    let mut asset = state.plugin_manager.client_asset(&id, &rev, &path);
+    if asset.is_none() && state.plugin_manager.is_cluster_mode() {
+        match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
+            agistack_plugins::CatchUpOutcome::Converged => {
+                asset = state.plugin_manager.client_asset(&id, &rev, &path);
+            }
+            agistack_plugins::CatchUpOutcome::TimedOut
+            | agistack_plugins::CatchUpOutcome::Degraded => {
+                return Err(crate::plugin_sync_catchup::plugin_syncing_503_response());
+            }
+            agistack_plugins::CatchUpOutcome::AlreadyCurrent => {}
+        }
+    }
+    let (mime, data) = asset.ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
     Ok(module_response(&headers, mime, data))
 }
 
@@ -185,18 +211,55 @@ struct Entries {
     entries: String,
 }
 
+fn combo_entries_permitted(uri: &axum::http::Uri, access: &AssetAccess) -> bool {
+    let Ok(Query(query)) = Query::<Entries>::try_from_uri(uri) else {
+        return false;
+    };
+    let mut any = false;
+    for pair in query.entries.split(',') {
+        let Some((id, rev)) = pair.split_once('@') else {
+            return false;
+        };
+        if !access.permits(id, rev) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
 async fn combo(
     State(state): State<ApiState>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
-) -> Result<Response, StatusCode> {
-    let access = AssetAccess::resolve(&state, &headers)?;
-    combo_response(uri, access, ordered(&state), None)
+) -> Result<Response, Response> {
+    let access = AssetAccess::resolve(&state, &headers).await?;
+    match combo_response(uri.clone(), &access, ordered(&state), None) {
+        Ok(resp) => Ok(resp),
+        Err(StatusCode::NOT_FOUND)
+            if state.plugin_manager.is_cluster_mode() && combo_entries_permitted(&uri, &access) =>
+        {
+            match crate::plugin_sync_catchup::try_data_plane_catchup(&state).await {
+                agistack_plugins::CatchUpOutcome::Converged => {
+                    combo_response(uri, &access, ordered(&state), None)
+                        .map_err(IntoResponse::into_response)
+                }
+                agistack_plugins::CatchUpOutcome::TimedOut
+                | agistack_plugins::CatchUpOutcome::Degraded => {
+                    Err(crate::plugin_sync_catchup::plugin_syncing_503_response())
+                }
+                agistack_plugins::CatchUpOutcome::AlreadyCurrent => {
+                    Err(StatusCode::NOT_FOUND.into_response())
+                }
+            }
+        }
+        Err(code) => Err(code.into_response()),
+    }
 }
 
 pub(crate) fn combo_response(
     uri: axum::http::Uri,
-    access: AssetAccess,
+    access: &AssetAccess,
     modules: Vec<(String, ClientModules)>,
     lease: Option<&str>,
 ) -> Result<Response, StatusCode> {

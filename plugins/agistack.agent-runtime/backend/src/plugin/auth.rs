@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use agistack_contracts::recovery::{EffectStatus, FailureDomain, FailureInfo, OperationReceipt};
 use agistack_contracts::{SessionEventDto, UploadAttachmentRequest};
-use agistack_core::agent::session::SessionEventEnvelope;
 use agistack_core::ports::CoreError;
+use agistack_core::{
+    SessionEventEnvelope, SessionEventPayload as Event, SessionProjectionsSnapshot, TurnEndReason,
+};
 use agistack_harness::HarnessRuntime;
 use agistack_plugin_sdk::native::{
     route_handler, PluginHttpResponse, PrincipalContext, RuntimeError, RuntimeResult, ScopedHostApi,
@@ -102,7 +104,10 @@ pub(super) async fn ensure_or_authorize_session(
     let created = rt
         .create_session_header_if_absent_for_tenant(sid, &desired, None, None, None)
         .await
-        .map_err(|e| SessionAuthError::Internal(e.to_string()))?;
+        .map_err(|e| match e {
+            CoreError::TurnQuotaExceeded(msg) => SessionAuthError::QuotaExceeded(msg),
+            other => SessionAuthError::Internal(other.to_string()),
+        })?;
 
     if created {
         return Ok(desired);
@@ -269,13 +274,15 @@ impl AgentRuntimePlugin {
                     let rt = Arc::clone(&h);
                     async move {
                         let sid = req.param("id").unwrap_or("");
-                        if let Err(resp) = authorize_http_existing(&rt, sid, &req.principal).await {
-                            return resp;
-                        }
+                        let owner_tenant =
+                            match authorize_http_existing(&rt, sid, &req.principal).await {
+                                Ok(owner) => owner,
+                                Err(resp) => return resp,
+                            };
                         let Some(store) = rt.attachments() else {
                             return PluginHttpResponse::ok_json(&Vec::<Value>::new());
                         };
-                        match store.list_for_session(sid) {
+                        match store.list_for_session_for_tenant(&owner_tenant, sid) {
                             Ok(list) => PluginHttpResponse::ok_json(&list),
                             Err(e) => PluginHttpResponse::error(500, e.to_string()),
                         }
@@ -335,9 +342,15 @@ impl AgentRuntimePlugin {
                         }
                         let filename =
                             agistack_harness::runtime::user_upload_filename(&body.filename);
-                        match store.save_bytes(sid, &filename, &body.mime_type, &bytes) {
+                        match store.save_bytes_for_tenant(
+                            &owner_tenant,
+                            sid,
+                            &filename,
+                            &body.mime_type,
+                            &bytes,
+                        ) {
                             Ok(meta) => PluginHttpResponse::ok_json(&meta),
-                            Err(e) => PluginHttpResponse::error(400, e.to_string()),
+                            Err(e) => map_tenant_write_http_error(&e, 400),
                         }
                     }
                 }),
@@ -355,7 +368,14 @@ impl AgentRuntimePlugin {
                         let Some(store) = rt.attachments() else {
                             return PluginHttpResponse::error(404, "not found");
                         };
-                        let meta = match store.get_meta(id) {
+                        let is_superadmin = req.principal.is_platform_superadmin();
+                        let caller_tenant = normalize_tenant_id(&req.principal.tenant_id);
+                        let meta = if is_superadmin {
+                            store.get_meta(id)
+                        } else {
+                            store.get_meta_for_tenant(&caller_tenant, id)
+                        };
+                        let meta = match meta {
                             Ok(Some(m)) => m,
                             Ok(None) => {
                                 return PluginHttpResponse::error(404, "attachment not found")
@@ -366,14 +386,17 @@ impl AgentRuntimePlugin {
                             Ok(Some(h)) if !h.visibility.is_public() => {
                                 return PluginHttpResponse::error(404, "attachment not found")
                             }
-                            Ok(Some(h))
-                                if normalize_tenant_id(&h.tenant_id)
-                                    == normalize_tenant_id(&req.principal.tenant_id) => {}
+                            Ok(Some(h)) if normalize_tenant_id(&h.tenant_id) == caller_tenant => {}
                             Err(e) => return PluginHttpResponse::error(500, e.to_string()),
-                            _ if req.principal.is_platform_superadmin() => {}
+                            _ if is_superadmin => {}
                             _ => return PluginHttpResponse::error(403, "attachment unavailable"),
                         }
-                        match store.read_bytes(id) {
+                        let read_res = if is_superadmin {
+                            store.read_bytes(id)
+                        } else {
+                            store.read_bytes_for_tenant(&caller_tenant, id)
+                        };
+                        match read_res {
                             Ok(Some((meta, bytes))) => {
                                 let safe_name: String = meta
                                     .filename
@@ -450,6 +473,84 @@ fn parse_pagination_params(
     Ok((before_seq, limit))
 }
 
+/// A historic progress hold has no approval to resolve. Keep storage and
+/// checkpoints intact, but present the same terminal state in the snapshot
+/// and its last event, even if the client requests a one-event page.
+pub(super) async fn session_view(
+    rt: &HarnessRuntime,
+    sid: &str,
+) -> Result<(SessionProjectionsSnapshot, Option<u64>), CoreError> {
+    let mut snap = rt.snapshot(sid).await?;
+    let mut end = snap.event_count as u64;
+    if snap.last_turn_end_reason != Some(TurnEndReason::AwaitingHuman)
+        || !snap.pending_hitl_calls.is_empty()
+    {
+        return Ok((snap, None));
+    }
+
+    let mut held = None;
+    while end > 0 {
+        let start = end.saturating_sub(32);
+        let rows = rt.load_events_range(sid, start, Some(end)).await?;
+        if rows.is_empty() {
+            break;
+        }
+        for row in rows.iter().rev() {
+            match &row.payload {
+                Event::TurnEnd {
+                    turn,
+                    reason: TurnEndReason::AwaitingHuman,
+                } if held.is_none() && *turn == snap.current_turn => held = Some(row.seq),
+                Event::TurnStart { .. } | Event::TurnEnd { .. } => return Ok((snap, None)),
+                Event::PluginCustom {
+                    plugin_id,
+                    event_type,
+                    payload,
+                } if held.is_some()
+                    && plugin_id == AGENT_RUNTIME_PLUGIN_ID
+                    && payload["turn"] == snap.current_turn =>
+                {
+                    match event_type.as_str() {
+                        "supervisor.review.v1"
+                            if matches!(
+                                payload["decision"].as_str(),
+                                Some("paused" | "unavailable")
+                            ) =>
+                        {
+                            snap.last_turn_end_reason = Some(TurnEndReason::Error);
+                            return Ok((snap, held));
+                        }
+                        "supervisor.review.v1" | "model.attempt.v1" | "tool.dispatch.v1" => {
+                            return Ok((snap, None))
+                        }
+                        _ => (),
+                    }
+                }
+                _ => (),
+            }
+        }
+        end = start;
+    }
+    Ok((snap, None))
+}
+
+pub(super) fn project_closed_hold(
+    page: &mut [SessionEventEnvelope],
+    turn: u32,
+    closed: Option<u64>,
+) {
+    let Some(seq) = closed else { return };
+    if let Some(Event::TurnEnd { turn: t, reason }) = page
+        .iter_mut()
+        .find(|row| row.seq == seq)
+        .map(|row| &mut row.payload)
+    {
+        if *t == turn && *reason == TurnEndReason::AwaitingHuman {
+            *reason = TurnEndReason::Error;
+        }
+    }
+}
+
 fn build_paginated_events_response(
     events: &[SessionEventEnvelope],
     has_more: bool,
@@ -463,9 +564,8 @@ fn build_paginated_events_response(
     resp
 }
 
-/// O(page) cursor pagination backed by `HarnessRuntime::snapshot()` +
-/// `HarnessRuntime::load_events_range(sid, start, Some(end))` — never loads full
-/// session history when `limit` is provided.
+/// Read one page. Only a hold without an approval can require a separate
+/// backwards scan of the most recent turn, in bounded chunks.
 pub(super) async fn paginate_session_events_range_response(
     rt: &HarnessRuntime,
     session_id: &str,
@@ -476,8 +576,8 @@ pub(super) async fn paginate_session_events_range_response(
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
-    let total_events = match rt.snapshot(session_id).await {
-        Ok(snap) => snap.event_count as u64,
+    let (total_events, turn, closed) = match session_view(rt, session_id).await {
+        Ok((snap, closed)) => (snap.event_count as u64, snap.current_turn, closed),
         Err(e) => return PluginHttpResponse::error(500, e.to_string()),
     };
     let end_excl = before_seq.map_or(total_events, |b| b.min(total_events));
@@ -495,7 +595,10 @@ pub(super) async fn paginate_session_events_range_response(
         .load_events_range(session_id, start_seq, Some(end_excl))
         .await
     {
-        Ok(page) => build_paginated_events_response(&page, has_more),
+        Ok(mut page) => {
+            project_closed_hold(&mut page, turn, closed);
+            build_paginated_events_response(&page, has_more)
+        }
         Err(e) => PluginHttpResponse::error(500, e.to_string()),
     }
 }

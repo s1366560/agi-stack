@@ -29,7 +29,7 @@ export interface InboxUnreadRow {
 export function deriveFallbackInboxItems(data: BotSnapshot): BotInboxItem[] {
   const items: BotInboxItem[] = [];
   for (const t of data.tasks) {
-    if (t.control || t.tracking_stopped) continue;
+    if (t.control) continue;
     const roomId = t.conversation_id.startsWith('room:') ? t.conversation_id.slice(5) : undefined;
     const ts = Math.max(t.updated_at, t.created_at);
     if (t.state === 'waiting_approval') {
@@ -66,20 +66,6 @@ export function deriveFallbackInboxItems(data: BotSnapshot): BotInboxItem[] {
         summary: t.objective,
         created_at: ts,
       });
-    } else if (t.state === 'unknown') {
-      items.push({
-        id: `unknown:${t.task_id}`,
-        group: 'fix',
-        kind: 'unknown',
-        ref_id: t.task_id,
-        conversation_id: t.conversation_id,
-        bot_id: t.bot_id,
-        room_id: roomId,
-        task_id: t.task_id,
-        title: '',
-        summary: t.objective,
-        created_at: ts,
-      });
     } else if (
       t.state === 'failed' &&
       !t.successor_id &&
@@ -99,37 +85,6 @@ export function deriveFallbackInboxItems(data: BotSnapshot): BotInboxItem[] {
         title: '',
         summary: t.failure?.code ?? '',
         created_at: ts,
-      });
-    }
-  }
-  for (const r of data.rooms) {
-    if (r.archived) continue;
-    if (r.goal && r.goal.status === 'active' && r.goal.waiting_user) {
-      items.push({
-        id: `goal_waiting:${r.goal.id}`,
-        group: 'decide',
-        kind: 'goal_waiting',
-        ref_id: r.goal.id,
-        conversation_id: 'room:' + r.id,
-        bot_id: r.host_id,
-        room_id: r.id,
-        title: r.goal.title,
-        summary: r.goal.objective,
-        created_at: Math.max(r.goal.updated_at, r.goal.created_at),
-      });
-    }
-    if (r.idle_paused) {
-      items.push({
-        id: `room_paused:${r.id}`,
-        group: 'fix',
-        kind: 'room_paused',
-        ref_id: r.id,
-        conversation_id: 'room:' + r.id,
-        bot_id: r.host_id,
-        room_id: r.id,
-        title: '',
-        summary: r.idle_pause_reason ?? '',
-        created_at: 0,
       });
     }
   }

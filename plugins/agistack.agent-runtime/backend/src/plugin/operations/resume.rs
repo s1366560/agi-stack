@@ -1,9 +1,7 @@
 //! Derive one child key per immutable parent revision. Reservation of that key is
 //! the linearization point, including when a competing client uses a different nonce.
 use super::*;
-use agistack_contracts::recovery::{
-    AgentResumeRequest, AgentSupervisionRequest, SupervisionAction,
-};
+use agistack_contracts::recovery::AgentResumeRequest;
 use agistack_harness::runtime::ResumeCheckpoint;
 
 pub(super) fn retryable(r: &OperationReceipt) -> bool {
@@ -81,7 +79,6 @@ impl Operations {
                 return Err(stale());
             }
         }
-        let mut pending = BTreeSet::new();
         let mut saw_turn_end_for_bound = false;
         let mut last_bound = None;
         let mut failed = None;
@@ -100,33 +97,18 @@ impl Operations {
                 Event::TurnEnd { turn: t, .. } if *t == turn => {
                     saw_turn_end_for_bound = true;
                 }
-                Event::TurnStart { turn: t } if *t > turn => {
-                    return Err(stale());
-                }
-                Event::ToolCall { call_id, .. } => {
-                    pending.insert(call_id);
-                }
                 Event::ToolResult {
                     turn: t,
                     step,
-                    call_id,
-                    error,
+                    error: Some(error),
                     ..
-                } => {
-                    if *t == turn
-                        && error.as_ref().is_some_and(|e| {
-                            e.desktop_permission()
-                                && r.failure.as_ref().is_some_and(|f| {
-                                    f.domain == FailureDomain::Permission && f.code == e.code
-                                })
-                        })
-                    {
-                        failed = step.checked_add(1);
-                    }
-                    if error.as_ref().is_some_and(|e| e.outcome_unknown()) {
-                        return Err(stale());
-                    }
-                    pending.remove(call_id);
+                } if *t == turn
+                    && error.desktop_permission()
+                    && r.failure.as_ref().is_some_and(|f| {
+                        f.domain == FailureDomain::Permission && f.code == error.code
+                    }) =>
+                {
+                    failed = step.checked_add(1);
                 }
                 Event::AssistantAttempt {
                     turn: t,
@@ -160,7 +142,7 @@ impl Operations {
                     .get("operation_attempt")
                     .is_none_or(|attempt| attempt == &record.attempt)
         });
-        if !latest_matches || !pending.is_empty() {
+        if !latest_matches || !ResumeCheckpoint::turn_settled(&log, turn, log.next_seq()) {
             return Err(stale());
         }
         let step = if last_error_turn.is_some() {
@@ -173,7 +155,6 @@ impl Operations {
         };
         Ok(ResumeCheckpoint {
             upgrade: None,
-            intervention: None,
             parent_message,
             tail: log.next_seq(),
             turn,
@@ -187,16 +168,6 @@ impl Operations {
         store: &Store,
         id: &str,
         req: AgentResumeRequest,
-    ) -> RuntimeResult<OperationReceipt> {
-        self.continue_operation(store, id, req, None).await
-    }
-
-    pub(super) async fn continue_operation(
-        &self,
-        store: &Store,
-        id: &str,
-        req: AgentResumeRequest,
-        decision: Option<AgentSupervisionRequest>,
     ) -> RuntimeResult<OperationReceipt> {
         if !valid_operation_id(id) || !valid_operation_id(&req.request_id) {
             return Err(error("INVALID_OPERATION"));
@@ -219,28 +190,15 @@ impl Operations {
                         }))
             })
             .ok_or_else(|| error("STALE_OPERATION"))?;
-        let ending = decision
-            .as_ref()
-            .is_some_and(|d| d.action == SupervisionAction::EndTask);
-        if !ending {
-            store.host.require_capability(&session_owner, "llm:use")?;
-        }
+        store.host.require_capability(&session_owner, "llm:use")?;
         let preset = parent.preset.clone();
         let answer_only = parent.answer_only;
         let r = self.reconcile(store, parent).await?;
-        let eligible = if decision.is_some() {
-            supervision::is_pause(&r)
-        } else {
-            resumable(&r)
-        };
-        if !eligible || !store.authorized() {
+        if !resumable(&r) || !store.authorized() {
             return Err(error("STALE_OPERATION"));
         }
         let child = successor(&r)?;
-        let digest = match &decision {
-            Some(d) => supervision::digest(d)?,
-            None => format!("resume:{child}"),
-        };
+        let digest = format!("resume:{child}");
         if let Some(old) = store.lookup(&child).await? {
             if old.parent.as_deref() != Some(id) || old.digest != digest {
                 return Err(error("OPERATION_CONFLICT"));
@@ -256,24 +214,12 @@ impl Operations {
         } else if r.successor_id.is_some() {
             return Err(error("STALE_OPERATION"));
         }
-        let binding = if ending {
-            None
-        } else {
-            Some(store.host.bind_execution(&store.principal)?)
-        };
-        let admission = if ending {
-            None
-        } else {
-            self.rt
-                .reserve_plugin_input()
-                .map_err(|_| error("PLUGIN_UPDATING"))?
-        };
-        let checkpoint = if let Some(d) = &decision {
-            self.supervision_checkpoint(store, &r, d).await
-        } else {
-            self.checkpoint(store, &r).await
-        };
-        let cp = match checkpoint {
+        let binding = store.host.bind_execution(&store.principal)?;
+        let admission = self
+            .rt
+            .reserve_plugin_input()
+            .map_err(|_| error("PLUGIN_UPDATING"))?;
+        let cp = match self.checkpoint(store, &r).await {
             Ok(cp) => cp,
             Err(err) => {
                 if let Some(old) = store
@@ -297,14 +243,7 @@ impl Operations {
                 return Err(error("STALE_OPERATION"));
             }
         }
-        let mut receipt = OperationReceipt::new(
-            &child,
-            if ending {
-                Status::Cancelled
-            } else {
-                Status::Accepted
-            },
-        );
+        let mut receipt = OperationReceipt::new(&child, Status::Accepted);
         receipt.request_id = Some(req.request_id.clone());
         receipt.session_id = Some(sid.clone());
         let message = format!("op-{child}");
@@ -324,11 +263,7 @@ impl Operations {
             approved_turn: None,
             answer_only,
         };
-        let input = match &decision {
-            Some(d) => serde_json::to_string(d),
-            None => serde_json::to_string(&req),
-        }
-        .map_err(|_| error("INVALID_OPERATION"))?;
+        let input = serde_json::to_string(&req).map_err(|_| error("INVALID_OPERATION"))?;
         if let Some(old) = store.commit(&mut record, Some(&input)).await? {
             // A lost reservation ACK is recoverable only while the session
             // still ends at the parent's exact tail. The nonempty append
@@ -338,19 +273,6 @@ impl Operations {
             }
             record = old;
         }
-        let Some(binding) = binding else {
-            // The cancellation receipt is final. New independent admissions
-            // also drop the old guidance if this best-effort flush loses a race.
-            let _ = Box::pin(self.rt.discard_ended_steering(
-                sid,
-                &record.session_owner,
-                record.session_created,
-                &cp,
-                &|| store.authorized(),
-            ))
-            .await;
-            return Ok(record.receipt);
-        };
         let admitted = self
             .live
             .lock()
@@ -369,7 +291,6 @@ impl Operations {
             turn,
             step,
             revision,
-            intervention,
             ..
         } = cp;
         let continuation = async move {
@@ -387,7 +308,6 @@ impl Operations {
                         step,
                         revision,
                         upgrade: None,
-                        intervention,
                     };
                     let _attempt = Attempt(&ops, record.attempt.clone());
                     let fence = InputFence {

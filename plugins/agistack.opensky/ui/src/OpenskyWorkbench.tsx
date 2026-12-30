@@ -63,6 +63,7 @@ export function OpenskyWorkbench({
   const [status, setStatus] = useState<OpenskyStatusDto | null>(null);
   const guardedWrites = status?.guarded_workflow_writes === true;
   const [workflows, setWorkflows] = useState<OpenskyWorkflowDto[]>([]);
+  const [workflowRead, setWorkflowRead] = useState<'pending' | 'ready' | 'failed'>('pending');
   const [diagnostics, setDiagnostics] = useState<OpenskyDiagnosticsDto | null>(null);
   const [displays, setDisplays] = useState<OpenskyDisplayDto[]>([]);
   const [windowLock, setWindowLockState] = useState<WindowLockResponse | null>(null);
@@ -90,7 +91,18 @@ export function OpenskyWorkbench({
     setError(null);
     const results = await Promise.allSettled([
       fetchStatus(sdk).then((v) => { if (isLatest()) setStatus(v); }),
-      fetchWorkflows(sdk).then((v) => { if (isLatest()) setWorkflows(v); }),
+      fetchWorkflows(sdk).then((v) => {
+        if (!isLatest()) return;
+        if (!Array.isArray(v)) throw new Error();
+        setWorkflows(v);
+        setWorkflowRead('ready');
+      }).catch((err) => {
+        if (isLatest()) {
+          setWorkflows([]);
+          setWorkflowRead('failed');
+        }
+        throw err;
+      }),
       fetchDiagnostics(sdk).then((v) => { if (isLatest()) setDiagnostics(v); }),
       fetchDisplays(sdk).then((v) => { if (isLatest()) setDisplays(v); }),
       fetchWindowLock(sdk).then((v) => { if (isLatest()) setWindowLockState(v); }),
@@ -98,19 +110,9 @@ export function OpenskyWorkbench({
       fetchPermissions(sdk).then((v) => { if (isLatest()) setPermissions(v); }),
     ]);
     if (!isLatest()) return;
-    const statusResult = results[0];
-    const rejected = results.filter(
-      (r): r is PromiseRejectedResult => r.status === 'rejected',
-    );
-    if (statusResult.status === 'rejected') {
-      setError(`Failed to load Opensky status: ${formatOpenskyError(statusResult.reason, tr)}`);
-    } else if (rejected.length === results.length) {
-      setError(`Failed to load Opensky workbench: ${formatOpenskyError(rejected[0].reason, tr)}`);
-    } else if (rejected.length > 0) {
-      setError(
-        `Some Opensky sections could not be loaded (${rejected.length}/${results.length}): ${formatOpenskyError(rejected[0].reason, tr)}`,
-      );
-    }
+    if (results[0].status === 'rejected') setStatus(null);
+    const failed = results.find((result) => result.status === 'rejected');
+    if (failed) setError(formatOpenskyError(failed.reason, tr));
     setBusy(null);
   }, [sdk, tr]);
 
@@ -516,7 +518,10 @@ export function OpenskyWorkbench({
           </form>
         )}
 
-        {workflows.length === 0 ? (
+        {workflowRead === 'failed' && (
+          <p className="opensky-muted">{tr('opensky.error.workflows')}</p>
+        )}
+        {workflows.length === 0 ? workflowRead === 'ready' && (
           <p className="opensky-muted">{tr('opensky.workbench.noWorkflows')}</p>
         ) : (
           <ul className="opensky-list">
@@ -558,7 +563,7 @@ export function OpenskyWorkbench({
                     type="button"
                     className="btn primary sm"
                     data-testid={`opensky-run-workflow-${wf.id}`}
-                    disabled={busy !== null || Boolean(status?.pending_workflow)}
+                    disabled={busy !== null || !status || Boolean(status.pending_workflow)}
                     onClick={() => void handleRunWorkflow(wf)}
                   >
                     <Play size={12} />

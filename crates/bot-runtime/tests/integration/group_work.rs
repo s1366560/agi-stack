@@ -18,7 +18,7 @@ use crate::common::sqlite;
 mod goal_advance;
 mod goal_durable_recovery;
 mod goal_engine;
-mod goal_verdict_and_resume;
+mod goal_resume;
 mod review_fixes;
 mod todos_board;
 
@@ -255,4 +255,25 @@ where
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("timed out waiting for condition");
+}
+
+async fn wait_for_goal_reply(rt: &Runtime, owner: &Owner, room: &str, result: &str) {
+    let conv = format!("room:{room}");
+    wait_until(|| {
+        let rt = rt.clone();
+        let key = owner.clone();
+        let conv = conv.clone();
+        let result = result.to_owned();
+        Box::pin(async move {
+            let snap = rt.snapshot(&key, 0).await.unwrap();
+            snap.tasks.iter().any(|t| {
+                t.conversation_id == conv && t.state == BotState::Completed && t.result == result
+            }) && snap
+                .tasks
+                .iter()
+                .filter(|t| t.conversation_id == conv)
+                .all(|t| t.state.terminal())
+        })
+    })
+    .await;
 }

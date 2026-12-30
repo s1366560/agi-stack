@@ -19,6 +19,7 @@ import { en, translateCloudSandbox, zhCN } from './locale';
 import { configurationBase, draftLabels, ordinary, readDraft } from './configurationDraft';
 import type { Draft, DraftField } from './configurationDraft';
 import type { CloudSandboxI18nKey } from './locale';
+import { WorkspacesSection } from './WorkspacesSection';
 
 export function CloudSandboxSettingsView(props: PluginSettingsViewProps) {
   const principal = props.sdk.auth?.getPrincipal?.();
@@ -709,6 +710,23 @@ function CloudSandboxEditor({
         onPause={(id) => void handleSandboxAction(id, 'pause')}
         onResume={(id) => void handleSandboxAction(id, 'resume')}
         onDestroy={(sandbox) => setPendingDestroy(sandbox)}
+      />
+
+      <WorkspacesSection
+        sdk={sdk}
+        tr={tr}
+        locked={locked}
+        refreshToken={capabilityGeneration ?? 0}
+        currentUserId={sdk.auth?.getPrincipal?.()?.user_id}
+        isTenantAdmin={
+          sdk.auth?.getPrincipal?.()?.role === 'owner' ||
+          sdk.auth?.getPrincipal?.()?.role === 'admin'
+        }
+        isPlatformSuperadmin={
+          sdk.auth?.getPrincipal?.()?.role === 'superadmin' ||
+          sdk.auth?.getPrincipal?.()?.auth_method === 'local_ipc' ||
+          sdk.auth?.getPrincipal?.()?.auth_method === 'system'
+        }
       />
 
       <ConfirmDialog

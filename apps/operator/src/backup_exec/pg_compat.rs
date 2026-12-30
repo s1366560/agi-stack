@@ -248,7 +248,7 @@ pub struct StreamFilterOutcome {
 /// inspect and report `psql`'s actual stderr rather than masking it behind a generic pipe error.
 pub async fn stream_filtered_sql<R, W>(
     mut reader: R,
-    mut writer: W,
+    writer: &mut W,
     server_version_num: u32,
 ) -> Result<StreamFilterOutcome, String>
 where

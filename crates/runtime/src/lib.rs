@@ -98,7 +98,9 @@ pub use routes::{
     PluginHttpRequest, PluginHttpResponse, PluginRouteHandler, RegisteredRouteInfo,
 };
 pub use scoped_api::{
-    DesktopHelper, ScopedHostApi, CAP_WASM_ABI_POLICY_RETENTION_V1, CAP_WASM_ABI_SHARED_CATALOG_V1,
+    sanitize_confined_workspace_path, DesktopHelper, ScopedHostApi,
+    CAP_WASM_ABI_POLICY_RETENTION_V1, CAP_WASM_ABI_SHARED_CATALOG_V1,
+    MAX_CONFINED_WORKSPACE_PATH_LEN,
 };
 pub use security::{
     permission_matches, CatalogPermissionEntry, PermissionGrantTable, PrincipalContext,

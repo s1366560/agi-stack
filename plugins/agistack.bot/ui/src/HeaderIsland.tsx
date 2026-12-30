@@ -1,7 +1,8 @@
+import { StopTaskButton } from './StopButtons';
 import { useEffect, useMemo, useRef, useState, type JSX, type ReactNode } from 'react';
 import {
   ArrowLeft, ArrowRight, BellOff, Check, CircleAlert, CloudOff,
-  PanelLeftOpen, Plug, Settings2, Square, X,
+  PanelLeftOpen, Plug, Settings2, X,
 } from 'lucide-react';
 
 import { ActionCard } from './ActionCard';
@@ -140,7 +141,7 @@ export function HeaderIsland({
   }, [allBots, members, bot]);
 
   const pendingApprovals = useMemo(
-    () => tasks.filter((item) => item.state === 'waiting_approval' && !item.tracking_stopped),
+    () => tasks.filter((item) => item.state === 'waiting_approval'),
     [tasks],
   );
   const affectedRequests = useMemo(
@@ -149,7 +150,7 @@ export function HeaderIsland({
   );
   const runningTasks = useMemo(
     () => tasks.filter((item) =>
-      !item.control && isActive(item) && !['waiting_approval', 'waiting_input', 'unknown'].includes(item.state),
+      !item.control && isActive(item) && !['waiting_approval', 'waiting_input'].includes(item.state),
     ),
     [tasks],
   );
@@ -390,15 +391,8 @@ export function HeaderIsland({
                         >
                           {bt('bot.notice.viewTask')}
                         </button>
-                        <button
-                          type="button" className="btn ghost sm"
-                          disabled={itemStopping}
-                          aria-label={bt('bot.island.stop')}
-                          onClick={() => void handleStopTask(item)}
-                        >
-                          <Square size={11} aria-hidden="true" />
-                          <span>{itemStopping ? bt('bot.activity.stopping') : bt('bot.island.stop')}</span>
-                        </button>
+                        <StopTaskButton task={item} tasks={tasks} stopping={itemStopping}
+                          onStop={() => void handleStopTask(item)} />
                       </div>
                     </div>
                   );

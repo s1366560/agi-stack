@@ -427,7 +427,88 @@ async fn pg_tenant_memory_resolver_produces_isolated_tenant_scoped_stores() {
     assert_eq!(pg.memories("tenant-b").tenant_scope(), Some("tenant-b"));
     assert_eq!(pg.multi_tenant_memories().tenant_scope(), None);
 
-    let resolver = PgTenantMemoryResolver::new(pg);
+    let resolver = PgTenantMemoryResolver::new(pg.clone());
     assert!(resolver.vectors_for_tenant("tenant-a").is_some());
     assert!(resolver.vectors_for_tenant("tenant-b").is_some());
+
+    assert_eq!(pg.graph_store("tenant-a").tenant_id(), "tenant-a");
+    assert_eq!(pg.graph_store("tenant-b").tenant_id(), "tenant-b");
+    let graph_resolver = PgTenantGraphResolver::new(pg);
+    let _ga = graph_resolver.graph_for_tenant("tenant-a");
+    let _gb = graph_resolver.graph_for_tenant("tenant-b");
+}
+
+#[test]
+fn cloud_storage_plan_sets_s3_attempt_timeout_and_retry_defaults_and_honors_overrides() {
+    let cfg = load_runtime_profile(HostProfile::Cloud).unwrap();
+    let public_bind: SocketAddr = "0.0.0.0:8000".parse().unwrap();
+
+    let plan = resolve_cloud_storage_plan(
+        &cloud_cli(Some("0.0.0.0:8000"), false),
+        &cfg,
+        public_bind,
+        &full_pg_s3_env(),
+    )
+    .unwrap();
+    let CloudStoragePlan::PostgresAndS3 { s3_config, .. } = plan else {
+        panic!("expected PostgresAndS3 plan");
+    };
+    assert_eq!(s3_config.operation_attempt_timeout_ms, Some(10_000));
+    assert_eq!(s3_config.max_retry_attempts, Some(3));
+
+    let mut custom_env = full_pg_s3_env();
+    custom_env.s3_operation_attempt_timeout_ms = Some(15_000);
+    custom_env.s3_max_retry_attempts = Some(5);
+    let custom_plan = resolve_cloud_storage_plan(
+        &cloud_cli(Some("0.0.0.0:8000"), false),
+        &cfg,
+        public_bind,
+        &custom_env,
+    )
+    .unwrap();
+    let CloudStoragePlan::PostgresAndS3 {
+        s3_config: custom_s3,
+        ..
+    } = custom_plan
+    else {
+        panic!("expected PostgresAndS3 plan");
+    };
+    assert_eq!(custom_s3.operation_attempt_timeout_ms, Some(15_000));
+    assert_eq!(custom_s3.max_retry_attempts, Some(5));
+
+    // Out-of-bounds retry attempts fail validation early.
+    let mut bad_env = full_pg_s3_env();
+    bad_env.s3_max_retry_attempts = Some(99);
+    assert!(resolve_cloud_storage_plan(
+        &cloud_cli(Some("0.0.0.0:8000"), false),
+        &cfg,
+        public_bind,
+        &bad_env,
+    )
+    .is_err());
+}
+
+#[test]
+fn auto_migrate_defaults_to_120s_clamped_and_disables_statement_timeout() {
+    assert_eq!(resolve_auto_migrate_timeout(None), Duration::from_secs(120));
+    assert_eq!(
+        resolve_auto_migrate_timeout(Some("300")),
+        Duration::from_secs(300)
+    );
+    assert_eq!(
+        resolve_auto_migrate_timeout(Some("1")),
+        Duration::from_secs(10)
+    );
+    assert_eq!(
+        resolve_auto_migrate_timeout(Some("9999")),
+        Duration::from_secs(1800)
+    );
+    assert_eq!(
+        resolve_auto_migrate_timeout(Some("not-a-number")),
+        Duration::from_secs(120)
+    );
+
+    let migrate_pool = build_auto_migrate_pg_pool_config();
+    assert_eq!(migrate_pool.statement_timeout_ms, None);
+    assert!(migrate_pool.max_connections >= 2);
 }

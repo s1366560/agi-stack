@@ -145,7 +145,7 @@ impl PgPluginRegistryStore {
                 $1, $2, 1, 'staging', NULL,
                 $3, $4, $5, $6, $7, $8,
                 $9, $10, $11, $12,
-                $13, $14, NULL
+                $13, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT, NULL
              )
              ON CONFLICT (project_id, archive_sha256) DO NOTHING
              RETURNING *",
@@ -163,7 +163,6 @@ impl PgPluginRegistryStore {
         .bind(&input.manifest_json)
         .bind(&initial_key)
         .bind(input.archive_bytes)
-        .bind(input.now_ms)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(format!("pg insert staging plugin artifact: {e}")))?;
@@ -243,14 +242,13 @@ impl PgPluginRegistryStore {
                     sqlx::query(
                         "INSERT INTO plugin_s3_gc_queue
                             (project_id, archive_sha256, storage_generation, s3_object_key, enqueued_at_ms)
-                         VALUES ($1, $2, $3, $4, $5)
+                         VALUES ($1, $2, $3, $4, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
                          ON CONFLICT (project_id, archive_sha256, storage_generation) DO NOTHING",
                     )
                     .bind(&self.project_id)
                     .bind(&existing.archive_sha256)
                     .bind(existing.storage_generation)
                     .bind(&existing.s3_object_key)
-                    .bind(input.now_ms)
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| CoreError::Storage(format!("pg ensure old gen in gc queue: {e}")))?;
@@ -276,7 +274,7 @@ impl PgPluginRegistryStore {
                          manifest_json = $12,
                          s3_object_key = $13,
                          archive_bytes = $14,
-                         created_at_ms = $15,
+                         created_at_ms = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT,
                          gc_after_ms = NULL
                      WHERE project_id = $1 AND archive_sha256 = $2
                      RETURNING *",
@@ -295,7 +293,6 @@ impl PgPluginRegistryStore {
                 .bind(&input.manifest_json)
                 .bind(&next_key)
                 .bind(input.archive_bytes)
-                .bind(input.now_ms)
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|e| CoreError::Storage(format!("pg bump tombstone generation: {e}")))?;

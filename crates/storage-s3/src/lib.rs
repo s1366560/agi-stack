@@ -5,6 +5,8 @@ pub mod attachment_store;
 pub mod config;
 mod file_transfer;
 pub mod plugin_artifact_store;
+#[cfg(test)]
+mod pr2c_tests;
 pub mod prepared_spill_objects;
 pub mod spill_store;
 
@@ -20,9 +22,11 @@ pub use config::{
     validate_bucket_name, validate_endpoint_url, validate_id, validate_key_prefix, S3Config,
     DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_OPERATION_TIMEOUT_MS,
     DEFAULT_PLUGIN_ARTIFACT_ATTEMPT_TIMEOUT_MS, DEFAULT_PLUGIN_ARTIFACT_MAX_RETRY_ATTEMPTS,
-    MAX_ALLOWED_RETRY_ATTEMPTS,
+    DEFAULT_STREAM_IDLE_TIMEOUT_MS, MAX_ALLOWED_RETRY_ATTEMPTS,
 };
-pub use file_transfer::MULTIPART_PART_SIZE_BYTES;
+pub use file_transfer::{
+    DEFAULT_STREAM_IDLE_TIMEOUT, MULTIPART_PART_SIZE_BYTES, MULTIPART_THRESHOLD_BYTES,
+};
 pub use plugin_artifact_store::{
     validate_archive_sha256, validate_storage_generation, PluginArtifactKey, PutPluginArtifact,
     S3PluginArtifactStore, StoredPluginArtifact, MAX_PLUGIN_ARTIFACT_BYTES,
@@ -30,8 +34,8 @@ pub use plugin_artifact_store::{
 };
 pub use prepared_spill_objects::{PreparedSpillObjects, PutSpillObject};
 pub use spill_store::{
-    InMemorySpillReservationLedger, S3SpillStore, SpillReservation, SpillReservationLedger,
-    SpillReservationOutcome,
+    InMemorySpillReservationLedger, S3SpillStore, SpillQuotaPort, SpillReservation,
+    SpillReservationLedger, SpillReservationOutcome,
 };
 
 /// Default safety ceiling (`64 MiB`) on [`ObjectStore::get`] to prevent OOM on unbounded objects.
@@ -85,9 +89,14 @@ pub async fn connect_with_config(cfg: &S3Config) -> CoreResult<S3ObjectStore> {
             })?;
     }
 
+    let stream_idle_timeout = std::time::Duration::from_millis(
+        cfg.stream_idle_timeout_ms
+            .unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
+    );
     Ok(S3ObjectStore {
         client,
         bucket: cfg.bucket.clone(),
+        stream_idle_timeout,
     })
 }
 
@@ -96,6 +105,7 @@ pub async fn connect_with_config(cfg: &S3Config) -> CoreResult<S3ObjectStore> {
 pub struct S3ObjectStore {
     client: Client,
     bucket: String,
+    stream_idle_timeout: std::time::Duration,
 }
 
 impl S3ObjectStore {
@@ -104,11 +114,34 @@ impl S3ObjectStore {
         Self {
             client,
             bucket: bucket.into(),
+            stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
         }
+    }
+
+    pub fn with_stream_idle_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.stream_idle_timeout = timeout;
+        self
     }
 
     pub fn bucket(&self) -> &str {
         &self.bucket
+    }
+
+    /// Verify bucket reachability and credentials via S3 `HeadBucket`.
+    pub async fn head_bucket(&self) -> CoreResult<()> {
+        self.client
+            .head_bucket()
+            .bucket(&self.bucket)
+            .send()
+            .await
+            .map_err(|e| {
+                CoreError::Storage(format!(
+                    "S3 bucket '{}' head_bucket check failed: {}",
+                    self.bucket,
+                    summarize_sdk_error(&e)
+                ))
+            })?;
+        Ok(())
     }
 
     /// Stream an object with an explicit upper bound (`max_bytes`) checking both
@@ -135,7 +168,18 @@ impl S3ObjectStore {
             )));
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = out.body.try_next().await.map_err(gerr)? {
+        while let Some(chunk) =
+            match tokio::time::timeout(self.stream_idle_timeout, out.body.try_next()).await {
+                Ok(Ok(chunk)) => chunk,
+                Ok(Err(e)) => return Err(gerr(e)),
+                Err(_) => {
+                    return Err(CoreError::Storage(format!(
+                        "S3 object '{key}' stream idle timeout after {}ms",
+                        self.stream_idle_timeout.as_millis()
+                    )));
+                }
+            }
+        {
             if chunk.len() > max_bytes.saturating_sub(bytes.len()) {
                 return Err(CoreError::Storage(format!(
                     "S3 object '{key}' exceeded max_bytes limit ({max_bytes}) while streaming"
@@ -145,6 +189,148 @@ impl S3ObjectStore {
         }
         Ok(Some(bytes))
     }
+
+    /// Delete keys in batches of up to 1,000 objects via S3 `DeleteObjects`.
+    /// Treats `NoSuchBucket` cleanly as 0 deleted objects.
+    pub async fn delete_objects_batch(&self, keys: &[String]) -> CoreResult<u64> {
+        use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+
+        const MAX_DELETE_BATCH: usize = 1000;
+        let mut deleted: u64 = 0;
+        for chunk in keys.chunks(MAX_DELETE_BATCH) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let mut objects = Vec::with_capacity(chunk.len());
+            for key in chunk {
+                let id = ObjectIdentifier::builder()
+                    .key(key)
+                    .build()
+                    .map_err(|e| CoreError::Storage(format!("invalid S3 key '{key}': {e}")))?;
+                objects.push(id);
+            }
+            let delete = Delete::builder()
+                .set_objects(Some(objects))
+                .quiet(true)
+                .build()
+                .map_err(|e| CoreError::Storage(format!("build S3 DeleteObjects request: {e}")))?;
+            match self
+                .client
+                .delete_objects()
+                .bucket(&self.bucket)
+                .delete(delete)
+                .send()
+                .await
+            {
+                Ok(out) => {
+                    if let Some(first_err) = out.errors().first() {
+                        return Err(CoreError::Storage(format!(
+                            "S3 batch delete failed for key '{}': {} ({})",
+                            first_err.key().unwrap_or("<unknown>"),
+                            first_err.code().unwrap_or("Unknown"),
+                            first_err.message().unwrap_or("no message"),
+                        )));
+                    }
+                    deleted = deleted.saturating_add(chunk.len() as u64);
+                }
+                Err(e) if is_no_such_bucket(&e) => return Ok(deleted),
+                Err(e) => return Err(gerr(e)),
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// List and batch-delete all objects strictly under a non-empty `prefix` directory boundary,
+    /// streaming `ListObjectsV2` pages and calling `DeleteObjects` (`<= 1000` keys per page)
+    /// as pages arrive so memory stays O(1 page).
+    ///
+    /// Rejects empty, slash-only, or path-traversal prefixes and enforces a trailing `'/'`
+    /// segment boundary so `"nightly/bk-1"` never deletes sibling keys like `"nightly/bk-10/..."`.
+    /// Treats `NoSuchBucket` cleanly as 0 objects deleted.
+    pub async fn delete_prefix(&self, prefix: &str) -> CoreResult<u64> {
+        let trimmed = prefix.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return Err(CoreError::Plan(
+                "refusing S3 delete_prefix with an empty or invalid prefix".into(),
+            ));
+        }
+        let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.is_empty()
+            || segments
+                .iter()
+                .any(|&seg| seg.trim().is_empty() || seg == "." || seg == "..")
+        {
+            return Err(CoreError::Plan(format!(
+                "refusing S3 delete_prefix with invalid or root-only prefix '{prefix}'"
+            )));
+        }
+        let scope = format!("{}/", segments.join("/"));
+        let mut total_deleted: u64 = 0;
+        let mut continuation: Option<String> = None;
+        loop {
+            let mut req = self
+                .client
+                .list_objects_v2()
+                .bucket(&self.bucket)
+                .prefix(&scope);
+            if let Some(token) = &continuation {
+                req = req.continuation_token(token);
+            }
+            let out = match req.send().await {
+                Ok(out) => out,
+                Err(e) if is_no_such_bucket(&e) => return Ok(total_deleted),
+                Err(e) => return Err(gerr(e)),
+            };
+            let mut page_keys = Vec::with_capacity(out.contents().len());
+            for obj in out.contents() {
+                if let Some(k) = obj.key() {
+                    if !k.starts_with(&scope) {
+                        return Err(CoreError::Storage(format!(
+                            "refusing S3 delete_prefix: listed key outside expected prefix '{scope}'"
+                        )));
+                    }
+                    page_keys.push(k.to_string());
+                }
+            }
+            if !page_keys.is_empty() {
+                total_deleted =
+                    total_deleted.saturating_add(self.delete_objects_batch(&page_keys).await?);
+            }
+            if out.is_truncated().unwrap_or(false) {
+                continuation = out.next_continuation_token().map(str::to_string);
+                if continuation.is_none() {
+                    return Err(CoreError::Storage(
+                        "S3 list response truncated without next_continuation_token".into(),
+                    ));
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(total_deleted)
+    }
+}
+
+/// Return `true` when an S3 error diagnostic clearly indicates a missing bucket (`NoSuchBucket`
+/// or a `HeadBucket` 404 `NotFound` response), while never matching `403`/`AccessDenied`.
+pub fn is_no_such_bucket_message(msg: &str) -> bool {
+    if msg.contains("AccessDenied") || msg.contains("Forbidden") || msg.contains("403") {
+        return false;
+    }
+    if msg.contains("NoSuchBucket") {
+        return true;
+    }
+    msg.contains("preflight check failed")
+        && (msg.contains("NotFound") || msg.contains("status: 404"))
+}
+
+fn is_no_such_bucket<E, R>(err: &SdkError<E, R>) -> bool
+where
+    E: std::fmt::Debug,
+    R: std::fmt::Debug,
+{
+    let dbg = format!("{err:?}");
+    dbg.contains("NoSuchBucket")
 }
 
 fn summarize_sdk_error<E, R>(err: &SdkError<E, R>) -> String
@@ -253,7 +439,9 @@ impl ObjectStore for S3ObjectStore {
             if out.is_truncated().unwrap_or(false) {
                 continuation = out.next_continuation_token().map(str::to_string);
                 if continuation.is_none() {
-                    break;
+                    return Err(CoreError::Storage(
+                        "S3 list response truncated without next_continuation_token".into(),
+                    ));
                 }
             } else {
                 break;

@@ -5,10 +5,18 @@ fn only_an_initial_quota_rejection_is_a_rate_limit_response() {
     use agistack_core::ports::CoreError;
 
     let quota = CoreError::TurnQuotaExceeded("internal ledger details".into());
+    assert!(crate::plugin::auth::admission_failure(&quota).is_some());
+    let mid_turn_quota =
+        CoreError::Harness("QUOTA_EXCEEDED: monthly token cap hit on step 2".into());
+    assert!(
+        crate::plugin::auth::admission_failure(&mid_turn_quota).is_none(),
+        "mid-turn step quota exhaustion must never classify as zero-effect pre-dispatch admission failure"
+    );
     let response = map_tenant_write_http_error(&quota, 500);
     assert_eq!(response.status, 429);
     assert_eq!(response.headers["cache-control"], "no-store");
     for (err, expected_status) in [
+        (mid_turn_quota, 500),
         (
             CoreError::Harness("QUOTA_EXCEEDED: resuming a turn".into()),
             500,
@@ -55,4 +63,28 @@ presets:
         }
         assert_eq!(json!(session_summary(header, &presets)), expected);
     }
+}
+
+#[test]
+fn session_auth_and_attachment_quota_errors_map_to_429_no_store() {
+    use agistack_agent_runtime_contracts::SessionAuthError;
+    use agistack_core::ports::CoreError;
+    use agistack_plugin_sdk::native::PluginHttpBody;
+
+    let session_resp =
+        SessionAuthError::QuotaExceeded("sessions cap hit".into()).into_http_response();
+    assert_eq!(session_resp.status, 429);
+    assert_eq!(session_resp.headers["cache-control"], "no-store");
+    let PluginHttpBody::Bytes(bytes) = session_resp.body else {
+        panic!("expected buffered JSON error body");
+    };
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"], "quota_exceeded");
+
+    let att_resp = map_tenant_write_http_error(
+        &CoreError::TurnQuotaExceeded("storage_bytes cap hit".into()),
+        400,
+    );
+    assert_eq!(att_resp.status, 429);
+    assert_eq!(att_resp.headers["cache-control"], "no-store");
 }

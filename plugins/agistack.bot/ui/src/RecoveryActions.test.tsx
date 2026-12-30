@@ -70,8 +70,30 @@ describe('retry safety without fee prompts', () => {
     await waitFor(() => expect(control).toHaveBeenCalledWith(expect.objectContaining({ action: 'retry_review', review_id: 'two' })));
   });
 
-  it('does not replay an unknown result even with a stale no-confirmation flag', () => {
-    const { control } = mount({ state: 'unknown', retry_requires_confirmation: false });
+  it.each([
+    { failure: { code: 'DELEGATION_FAILED', domain: 'coordination', severity: 'error', effect: 'unknown', actions: [], diagnostic_id: 'd' } },
+    { failure: { code: 'TOOL_FAILED', domain: 'tool', severity: 'error', effect: 'applied', actions: [], diagnostic_id: 'd' } },
+    { side_effects_possible: true },
+    { target: 'acp:fixture' },
+  ] satisfies Partial<BotTask>[])('requires explicit consent for risky retries despite a stale exemption: %o', async fields => {
+    const { control } = mount({ retry_requires_confirmation: false, ...fields });
+    expect(control).not.toHaveBeenCalled();
+    const button = screen.getByRole('button', { name: 'Retry' });
+    fireEvent.click(button);
+    expect(screen.getByRole('dialog')).toHaveTextContent(/files|external/);
+    expect(control).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Continue retry' }));
+    await waitFor(() => expect(control).toHaveBeenCalledTimes(1));
+    expect(control).toHaveBeenCalledWith(expect.objectContaining({ action: 'retry', task_id: 'task', expected_revision: 9 }));
+  });
+
+  it.each([
+    { parent_task_id: 'coordinator', target: 'acp:fixture' },
+    { successor_id: 'next' },
+    { once_workspace: true },
+    { control: true },
+  ])('never retries a child or an ineligible task: %o', fields => {
+    const { control } = mount(fields);
     expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
     expect(control).not.toHaveBeenCalled();
   });
@@ -96,7 +118,7 @@ describe('policy decisions', () => {
   it('never offers to recheck when the effect is unknown', () => {
     mount({state:'waiting_input',blocked_tool:'bash',
       failure:{code:'POLICY_UNAVAILABLE',domain:'permission',severity:'error',diagnostic_id:'check',actions:[],effect:'unknown'}});
-    expect(screen.queryByText(/Recheck and continue|did not run/)).toBeNull();
+    expect(screen.queryByText(/Recheck and continue|did not run|Check the execution history/)).toBeNull();
     expect(screen.getByRole('button',{name:'Cancel task'})).toBeEnabled();
   });
 });

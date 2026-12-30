@@ -56,13 +56,13 @@ it('shows recorded progress and the first failed step, keeps source and output b
   expect(container).not.toHaveTextContent('private');
 });
 
-it('separates desktop consent and unconfirmed writes from recorded failures and exposes no retry',()=>{
+it('shows a desktop execution failure with its consent scope and no per-step retry',()=>{
   const {container}=mount(step({name:'cua_run_code',category:'code',rawArguments:'{"code":"private desktop text"}',
-    unknownOutcome:true,status:'failed',isError:true}),'zh-CN');
+    status:'failed',isError:true}),'zh-CN');
   expect(container).toHaveTextContent('电脑控制');
   expect(container).toHaveTextContent('按应用授权');
-  expect(container).toHaveTextContent('结果待核实');
-  expect(container).not.toHaveTextContent(/private|会话工具|执行失败|重试/);
+  expect(container).toHaveTextContent('执行失败');
+  expect(container).not.toHaveTextContent(/private|会话工具|结果待核实|重试/);
   expect(screen.getAllByRole('button')).toHaveLength(1);
 });
 
@@ -100,15 +100,31 @@ it('keeps a file name visible without a dead open action if workspace access is 
   expect(screen.getAllByRole('button')).toHaveLength(1);
 });
 
-it('does not call an unconfirmed write a failed action even if it returned an error',()=>{
-  const {container}=mount(step({status:'failed',isError:true,unknownOutcome:true,
+it('includes a nested write error in the step summary and expanded list',()=>{
+  const {container}=mount(step({status:'failed',isError:true,
     subCalls:[
       step({name:'read',category:'read',rawArguments:'{}'}),
-      step({name:'write',category:'write',unknownOutcome:true,status:'failed',isError:true,rawArguments:'{}'}),
+      step({name:'write',category:'write',status:'failed',isError:true,rawArguments:'{}'}),
     ]}));
   expect(container).toHaveTextContent('1 completed');
-  expect(container).toHaveTextContent('Outcome unconfirmed');
-  expect(container).not.toHaveTextContent(/failed|write/);
+  expect(container).toHaveTextContent('Step 2 failed · write');
   fireEvent.click(screen.getByRole('button',{expanded:false}));
-  expect(container).not.toHaveTextContent(/failed|retry/i);
+  expect(container).toHaveTextContent('File write · write');
+  expect(container).not.toHaveTextContent(/outcome unconfirmed|retry/i);
+});
+
+it('reviews edits in their own project and does not send a missing review to a file opener', () => {
+  const tool = step({name:'edit',category:'edit',rawArguments:'{"path":"same.ts","folder_root":"/second"}'});
+  const open = vi.fn();
+  const review = vi.fn();
+  const row = (available:boolean) => <UiSurfaceProvider value={surface('en')}>
+    <SpecializedToolRow tool={tool} onOpenFile={open} onOpenChanges={available ? review : undefined}/>
+  </UiSurfaceProvider>;
+  const {container,rerender} = render(row(true));
+  fireEvent.click(screen.getByRole('button',{name:'same.ts'}));
+  expect(review).toHaveBeenCalledExactlyOnceWith('same.ts','/second');
+  expect(open).not.toHaveBeenCalled();
+  rerender(row(false));
+  expect(container).toHaveTextContent('same.ts');
+  expect(screen.queryByRole('button',{name:'same.ts'})).toBeNull();
 });

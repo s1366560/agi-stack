@@ -508,9 +508,9 @@ test('T4-PJOURNEY-02: Long-running autonomous session with retries, compaction, 
   assert.equal(await fsp.readFile(path.join(dirs.workspaceDir, 'j02_hitl.txt'), 'utf8'), 'j02-approved');
   const snapPost = await host3.json('GET', `${AGENT}/sessions/${sid}`);
   assert.ok((snapPost.total_usage?.input_tokens || snapPost.total_usage?.prompt_tokens || 0) > 0);
-  const doomSrc = readRustNonTestFile(path.join(REPO_ROOT, 'crates/core/src/agent/doom_loop.rs'));
-  assert.match(doomSrc, /\bmax_cost_micros\b/);
-  assert.match(doomSrc, /\bmax_wall_ms\b/);
+  const budgetSrc = readRustNonTestFile(path.join(REPO_ROOT, 'crates/core/src/agent/budget.rs'));
+  assert.match(budgetSrc, /\bmax_cost_micros\b/);
+  assert.match(budgetSrc, /\bmax_wall_ms\b/);
 
   // Step 4: Subagents, MCP killpg, Workflow, Schedule, PTC interrupt, EventJournal, SessionMetaCache & open-stream SIGTERM drain
   await host3.json('PUT', `${AGENT}/permissions`, { json: { preset: 'full_access' } });

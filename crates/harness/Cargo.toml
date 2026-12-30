@@ -1,6 +1,6 @@
 [package]
 name = "agistack-harness"
-description = "Unified AGI Stack agent orchestration harness: SessionActor, CompositeToolHost (PTC + Spill), Agent-First Supervisor, YAML PresetLoader, Goal/Jobs/Team/Schedule services."
+description = "Unified AGI Stack agent orchestration harness: SessionActor, CompositeToolHost (PTC + Spill), YAML PresetLoader, Goal/Jobs/Team/Schedule services."
 edition.workspace = true
 version.workspace = true
 license.workspace = true

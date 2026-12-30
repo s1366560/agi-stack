@@ -7,14 +7,14 @@ import type { FrameChannel } from './channel';
 type Agent = typeof import('@agistack/agent-runtime-ui');
 type Source = Agent['activeSession'];
 type Navigation = ReturnType<Agent['useSessionNavigation']>;
-export type SessionList = Pick<Navigation,'draftSessions'|'activeSessionId'|'sessions'|'sessionSummaries'|'sessionStatusById'>;
+export type SessionList = {catalogReady?:boolean} & Pick<Navigation,'draftSessions'|'activeSessionId'|'sessions'|'sessionSummaries'|'sessionStatusById'>;
 export type Timeline = ReturnType<Agent['useTimelinePreferences']['getState']>;
 export type AgentState = Pick<AgentPorts,'workspaceRevision'|'skillsRevision'|'mode'|'todoCount'|'pendingApproval'|'planGate'> & {
   workspaceInfo?:WorkspaceInfoDto|null;
   session:string|null;headerWidth:number;
   turnTail?:string;
   plan:boolean; active:boolean; covered:boolean; timeline:Timeline;
-  sidebar:boolean; rightbar:boolean; canRight:boolean; canBottom:boolean;
+  sidebar:boolean; rightbar:boolean; canChanges:boolean; canRight:boolean; canBottom:boolean;
   canConfigureModel?: boolean;
 };
 
@@ -104,7 +104,7 @@ export function agentSurface(component:unknown) {
         const status=data.sessionStatusById?.[id];
         return ['idle','running','awaiting_approval','error'].includes(status) ? [[id,status]] : [];
       });
-      list={sessions:data.sessions,sessionSummaries:data.sessionSummaries,activeSessionId:data.activeSessionId,
+      list={catalogReady:data.catalogReady===true,sessions:data.sessions,sessionSummaries:data.sessionSummaries,activeSessionId:data.activeSessionId,
         sessionStatusById:Object.fromEntries(states),
         draftSessions:data.sessions.filter(id=>drafts.has(id))};
       notify();

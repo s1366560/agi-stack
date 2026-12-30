@@ -167,6 +167,52 @@ impl GuestHostApi {
             .as_millis() as i64)
     }
 
+    pub async fn sandbox_uses_remote_fs(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<bool, PluginError> {
+        let _ = self.require_principal()?;
+        Ok(self.scoped.sandbox_uses_remote_fs(session_id))
+    }
+
+    pub async fn sandbox_fs_read_file(
+        &self,
+        session_id: Option<&str>,
+        path: &str,
+    ) -> Result<Value, PluginError> {
+        let principal = self.require_principal()?;
+        let res = self
+            .scoped
+            .sandbox_fs(
+                principal,
+                SandboxFsRequest {
+                    op: SandboxFsOp::ReadFile,
+                    path: path.to_string(),
+                    session_id: session_id.map(str::to_string),
+                    sandbox_id: None,
+                    provider: None,
+                    content_base64: None,
+                    recursive: false,
+                    no_auto_provision: true,
+                    max_bytes: Some(768 * 1024),
+                },
+            )
+            .await
+            .map_err(|err| {
+                let code = match err {
+                    RuntimeError::PermissionDenied { .. } => "permission_denied",
+                    _ => "sandbox_fs_read_file",
+                };
+                PluginError::new(code, err.to_string())
+            })?;
+        Ok(serde_json::json!({
+            "ok": res.ok,
+            "exists": res.exists,
+            "content_base64": res.content_base64,
+            "error": res.error,
+        }))
+    }
+
     pub async fn check_principal_permission(&self, permission: &str) -> Result<bool, PluginError> {
         let principal = self.require_principal()?;
         Ok(self

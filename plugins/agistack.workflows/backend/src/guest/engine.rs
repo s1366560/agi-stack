@@ -7,9 +7,7 @@ use agistack_agent_runtime_contracts::{
     tool_invoke_topic, AGENT_RUNTIME_PLUGIN_ID, TOPIC_AGENT_CMD_SEND,
 };
 use agistack_plugin_sdk::{AbiHostRuntimeInfo, GuestHostApi, PluginError};
-use agistack_workflows_contracts::{
-    WorkflowDefinition, WorkflowIntervention, WorkflowStep, WorkflowStepOutcome,
-};
+use agistack_workflows_contracts::{WorkflowDefinition, WorkflowStep, WorkflowStepOutcome};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -31,7 +29,6 @@ pub(super) struct ExecCtx<'a> {
     pub info: &'a AbiHostRuntimeInfo,
     pub session_identity: &'a str,
     pub session_generation: Option<i64>,
-    pub intervention: Option<&'a WorkflowIntervention>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,7 +39,6 @@ pub(super) struct BranchTaskPayload {
     pub session_generation: Option<i64>,
     pub prior: Vec<WorkflowStepOutcome>,
     pub send: bool,
-    pub intervention: Option<WorkflowIntervention>,
     #[serde(default)]
     pub entropy_hex: String,
 }
@@ -155,7 +151,6 @@ struct AgentStepArgs<'a> {
     send: bool,
     prompt: &'a str,
     preset_id: Option<&'a str>,
-    intervention: Option<&'a WorkflowIntervention>,
     entropy_hex: &'a str,
 }
 
@@ -176,7 +171,6 @@ async fn run_tracked_agent_step(
         send,
         prompt,
         preset_id,
-        intervention,
         entropy_hex,
     } = args;
     let sid = session.id;
@@ -206,10 +200,6 @@ async fn run_tracked_agent_step(
     if send {
         command["message"] = json!(prompt);
         command["preset_id"] = json!(preset_id);
-    } else if let Some(input) = intervention {
-        if current == Some(input.operation_id.as_str()) {
-            command["supervision"] = input.supervision.clone();
-        }
     } else if data["status"] == "failed"
         && data["actions"]
             .as_array()
@@ -261,9 +251,6 @@ async fn run_tracked_agent_step(
         .as_array()
         .cloned()
         .unwrap_or_default());
-    data["supervision_target"] = reply["supervision_target"].clone();
-    data["supervision_restriction"] = reply["supervision_restriction"].clone();
-    data["reserved_supervision_action"] = reply["reserved_supervision_action"].clone();
     data["current_operation_id"] = reply["current_operation_id"].clone();
     WorkflowStepOutcome {
         output: data.to_string(),
@@ -323,7 +310,6 @@ pub(super) fn execute_step<'a>(
             session_generation,
             prior,
             send,
-            intervention,
             entropy_hex,
         } = payload;
         if prior.last().is_some_and(|out| {
@@ -353,7 +339,6 @@ pub(super) fn execute_step<'a>(
                         send,
                         prompt: &prompt,
                         preset_id: preset_id.as_deref(),
-                        intervention: intervention.as_ref(),
                         entropy_hex: &entropy_hex,
                     },
                 )
@@ -398,16 +383,9 @@ pub(super) fn execute_step<'a>(
                 }]
             }
             WorkflowStep::Parallel { id, branches } => {
-                let combined = execute_parallel_branches(
-                    host,
-                    session,
-                    &branches,
-                    &prior,
-                    send,
-                    intervention.as_ref(),
-                    &entropy_hex,
-                )
-                .await;
+                let combined =
+                    execute_parallel_branches(host, session, &branches, &prior, send, &entropy_hex)
+                        .await;
                 let mut out = combined;
                 out.push(WorkflowStepOutcome {
                     step_id: id,
@@ -427,7 +405,6 @@ async fn execute_parallel_branches(
     branches: &[WorkflowStep],
     prior: &[WorkflowStepOutcome],
     send: bool,
-    intervention: Option<&WorkflowIntervention>,
     entropy_hex: &str,
 ) -> Vec<WorkflowStepOutcome> {
     let mut items = Vec::with_capacity(branches.len());
@@ -443,7 +420,6 @@ async fn execute_parallel_branches(
             session_generation: session.generation,
             prior: slice,
             send,
-            intervention: intervention.cloned(),
             entropy_hex: format!("{entropy_hex}:b{idx}"),
         });
     }
@@ -694,7 +670,6 @@ pub(super) async fn advance_single_step(
             session_generation: ctx.session_generation,
             prior: saved,
             send,
-            intervention: ctx.intervention.cloned(),
             entropy_hex: ctx.info.entropy_hex.clone(),
         },
     )

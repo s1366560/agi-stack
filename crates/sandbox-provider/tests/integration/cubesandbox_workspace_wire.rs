@@ -287,6 +287,8 @@ async fn ws_v4_anti_dind_downgrade_and_legacy_cubeapi_fail_closed() {
                     provider: Some("docker".into()),
                     content_base64: None,
                     recursive: false,
+                    no_auto_provision: false,
+                    max_bytes: None,
                 },
             )
             .await

@@ -9,13 +9,11 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agistack_core::agent::doom_loop::{Health, NextAction, SupervisorPort, TriggerReason};
 use agistack_core::agent::loop_driver::SurfaceModelPort;
 use agistack_core::agent::session::EpochHeader;
-use agistack_core::agent::types::{Role, TranscriptEntry};
 use agistack_core::ports::{GraphStore, MemoryRepository, ToolHost};
 use agistack_harness::acp::run_acp_io;
-use agistack_harness::{AuditRecordInput, HarnessConfig, HarnessRuntime, LlmSupervisor};
+use agistack_harness::{HarnessConfig, HarnessRuntime};
 use agistack_llm::{AutoBroker, LocalHashEmbedder, ModelTarget, ModelTargetMeta};
 use agistack_lsp_plugin::detect::detect_workspace_lsps;
 use agistack_skills_rules_plugin::{ProjectRulesCatalog, SkillCatalog};
@@ -24,7 +22,7 @@ use agistack_tools_builtin::BuiltinToolsHost;
 use agistack_workflows_plugin::WorkflowService;
 use phase5_models::{
     AcpTestModel, DistillScriptedModel, DynamicPingHost, DynamicToolCallerModel,
-    RouterScriptedModel, SqliteAuditBridge, SupervisorVerdictModel, UsageReportingModel,
+    RouterScriptedModel, SqliteAuditBridge, UsageReportingModel,
 };
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -491,7 +489,7 @@ async fn snapshot_31_runtime_workspace_switch_rebinds_tools_rules_and_skills() {
 }
 
 #[tokio::test]
-async fn snapshot_32_audit_ledger_autobroker_supervisor_and_telemetry_summary() {
+async fn snapshot_32_audit_ledger_autobroker_and_telemetry_summary() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("audit_telemetry.db");
     let sqlite = SqliteStore::open(&db_path).unwrap();
@@ -564,46 +562,6 @@ async fn snapshot_32_audit_ledger_autobroker_supervisor_and_telemetry_summary() 
         .unwrap();
     assert_eq!(res.final_text.as_deref(), Some("cached-reply"));
 
-    let audit_for_sup = harness.audit().clone();
-    let supervisor = LlmSupervisor::new(
-        "supervisor-1",
-        Arc::new(SupervisorVerdictModel),
-        EpochHeader {
-            provider: "sup".into(),
-            model: "sup-v1".into(),
-            reasoning_effort: None,
-            max_tokens: Some(128),
-            tool_names: vec!["submit_supervisor_verdict".into()],
-        },
-    )
-    .with_audit_hook(Arc::new(move |rec| {
-        let verdict = format!("{:?}->{:?}", rec.health, rec.next).to_lowercase();
-        audit_for_sup.record(AuditRecordInput {
-            kind: "supervisor_verdict".into(),
-            session_id: None,
-            agent_id: rec.agent_id.clone(),
-            tool_name: "submit_supervisor_verdict".into(),
-            verdict,
-            rationale: rec.rationale.clone(),
-            latency_ms: rec.latency_ms,
-            payload: json!({
-                "trigger_reason": rec.trigger_reason,
-                "round": rec.round,
-            }),
-        });
-    }));
-
-    let verdict = supervisor
-        .review(
-            TriggerReason::DoomLoop,
-            5,
-            &[TranscriptEntry::new(1, Role::Thought, "Checking tests...")],
-        )
-        .await
-        .unwrap();
-    assert_eq!(verdict.health, Health::Healthy);
-    assert_eq!(verdict.next, NextAction::Continue);
-
     let telemetry = harness.telemetry_summary().await.unwrap();
     assert_eq!(telemetry.total_sessions, 1);
     assert_eq!(telemetry.prompt_tokens, 1000);
@@ -611,7 +569,7 @@ async fn snapshot_32_audit_ledger_autobroker_supervisor_and_telemetry_summary() 
     assert_eq!(telemetry.cached_tokens, 750);
     assert_eq!(telemetry.cache_write_tokens, 100);
     assert!((telemetry.kv_cache_hit_rate - 0.75).abs() < 1e-6);
-    assert!(telemetry.audit_events_count >= 2);
+    assert_eq!(telemetry.audit_events_count, 1);
 
     // Simulate restart on the same SQLite database and verify audit persistence
     let sqlite2 = SqliteStore::open(&db_path).unwrap();
@@ -625,9 +583,6 @@ async fn snapshot_32_audit_ledger_autobroker_supervisor_and_telemetry_summary() 
     .into_arc();
 
     let persisted_routes = harness2.audit().list(Some("model_route"), None, 10);
-    let persisted_sup = harness2.audit().list(Some("supervisor_verdict"), None, 10);
     assert_eq!(persisted_routes.len(), 1);
     assert_eq!(persisted_routes[0].verdict, "fast-target");
-    assert_eq!(persisted_sup.len(), 1);
-    assert_eq!(persisted_sup[0].verdict, "healthy->continue");
 }

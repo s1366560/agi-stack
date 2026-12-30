@@ -1,4 +1,5 @@
 import '@testing-library/jest-dom/vitest';
+import { useLayoutEffect } from 'react';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { workflowTestSdk } from './testSdk';
@@ -80,4 +81,36 @@ it('does not lose the next history read when a previous session is still loading
   expect(await screen.findByText(/recent ·/)).toBeVisible();
   await act(async () => finish([{ ...run, session_id: 'first', run_id: 'old' }]));
   expect(screen.queryByText(/old ·/)).toBeNull();
+});
+
+it('keeps a fast navigation request for the next visit until the editor remounts', async () => {
+  const run = { session_id:'mine', workflow_id:'wf', run_id:'id/9', status:'completed', steps:[] };
+  const detail = vi.fn(async () => run);
+  const fetch = async (path:string) => {
+    if (path.includes('run_id=')) return detail();
+    if (path.startsWith('/runs?')) return [run];
+    return [{id:'wf', name:'Build', step_count:1}];
+  };
+  let leaving = false;
+  function Related({onOpen}:{onOpen?:()=>void}) {
+    // Navigate as soon as controls are interactive, before passive effects flush.
+    useLayoutEffect(() => {
+      if (!leaving) {
+        leaving = true;
+        onOpen?.();
+      }
+    }, []);
+    return <span>Related records</span>;
+  }
+  const {sdk} = workflowTestSdk({fetch,scope:{sessionId:'mine'},ui:{SessionRecords:Related}});
+  const surface = (show:boolean) =>
+    <WorkflowProvider sdk={sdk} hostRuntime={hostRuntime}>{show && <WorkflowPanel />}</WorkflowProvider>;
+  const page = render(surface(true));
+  const review = await screen.findByRole('button',{name:'Review'});
+  await act(async () => { fireEvent.click(review); });
+  expect(detail).toHaveBeenCalledOnce();
+  page.rerender(surface(false));
+  page.rerender(surface(true));
+  expect(await screen.findByText('Related records')).toBeVisible();
+  expect(detail).toHaveBeenCalledTimes(2);
 });

@@ -70,8 +70,7 @@ impl AgentRuntimePlugin {
                         )
                         .await
                         .map_err(|e| e.into_runtime_error())?;
-                        let snap = rt
-                            .snapshot(sid)
+                        let (snap, _) = super::auth::session_view(&rt, sid)
                             .await
                             .map_err(|e| RuntimeError::Other(e.to_string()))?;
                         let frame = ServerWireFrame::Projection {
@@ -223,9 +222,6 @@ impl AgentRuntimePlugin {
                             "reason": format_turn_end_reason(res.reason),
                             "final_text": res.final_text,
                         });
-                        if reply["reason"] == "awaiting_human" {
-                            effects::pause_code(&rt, sid, res.turn, &mut reply).await;
-                        }
                         if matches!(
                             env.source_plugin.as_str(),
                             "agistack.workflows" | "agistack.orchestration"
@@ -387,15 +383,12 @@ impl AgentRuntimePlugin {
                             .resolve_approval_for_tenant(sid, &owner_tenant, call_id, decision)
                             .await
                             .map_err(|e| map_tenant_write_runtime_error(&e))?;
-                        let mut reply = json!({
+                        let reply = json!({
                             "session_id": sid,
                             "turn": res.turn,
                             "reason": format_turn_end_reason(res.reason),
                             "final_text": res.final_text,
                         });
-                        if reply["reason"] == "awaiting_human" {
-                            effects::pause_code(&rt, sid, res.turn, &mut reply).await;
-                        }
                         Ok(reply)
                     })
                 }),

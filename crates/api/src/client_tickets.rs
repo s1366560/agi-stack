@@ -8,6 +8,9 @@ use agistack_plugins::ui::UiLeaseOwner;
 use agistack_runtime::PrincipalContext;
 use agistack_vault_auth::{verify_session_token, AuthClaims};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::json;
 
 use crate::contracts_host::ClientBootGraphDto;
 use crate::state::ApiState;
@@ -150,17 +153,12 @@ fn cookie_name(lease: Option<&str>) -> String {
 }
 
 fn asset_cookie(
-    headers: &HeaderMap,
+    secure_transport: bool,
     lease: Option<&str>,
     key: &str,
     age: u64,
 ) -> Result<HeaderValue, StatusCode> {
-    let loopback = headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.parse::<axum::http::uri::Authority>().ok())
-        .is_some_and(|a| matches!(a.host(), "localhost" | "127.0.0.1" | "[::1]"));
-    let secure = if loopback { "" } else { "; Secure" };
+    let secure = if secure_transport { "; Secure" } else { "" };
     let name = cookie_name(lease);
     HeaderValue::from_str(&format!(
         "{name}={key}; Max-Age={age}; Path=/api/v1/plugins/; HttpOnly; SameSite=Strict{secure}"
@@ -217,23 +215,50 @@ pub(crate) fn issue_sandbox_asset(
 /// Authorize a `GET /api/v1/plugins/{id}/assets/{*path}` request via standard
 /// auth headers (Bearer / API key / IPC / local no-auth) OR a valid plugin-scoped
 /// HttpOnly sandbox asset cookie minted for `plugin_id`.
-pub(crate) fn resolve_sandbox_asset(
+pub(crate) async fn resolve_sandbox_asset(
     state: &ApiState,
     headers: &HeaderMap,
     plugin_id: &str,
-) -> Result<(), StatusCode> {
+) -> Result<(), Response> {
+    let normalize_unauth = |resp: Response| {
+        if resp.status() == StatusCode::UNAUTHORIZED
+            && resp.headers().get(header::CONTENT_TYPE).is_none()
+        {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "missing or invalid credentials" })),
+            )
+                .into_response()
+        } else {
+            resp
+        }
+    };
     if headers.contains_key(header::AUTHORIZATION)
         || headers.contains_key("x-api-key")
         || headers.contains_key("x-agistack-ipc-secret")
         || !state.require_auth
     {
-        AssetAccess::resolve(state, headers)?;
+        AssetAccess::resolve(state, headers)
+            .await
+            .map_err(normalize_unauth)?;
         return Ok(());
     }
-    let scope = sandbox_asset_scope(plugin_id).map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let (access, _) = AssetAccess::resolve_for(state, headers, Some(&scope))?;
+    let scope = sandbox_asset_scope(plugin_id).map_err(|_| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing or invalid credentials" })),
+        )
+            .into_response()
+    })?;
+    let (access, _) = AssetAccess::resolve_for(state, headers, Some(&scope))
+        .await
+        .map_err(normalize_unauth)?;
     if !access.permits(plugin_id, "*") {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "missing or invalid credentials" })),
+        )
+            .into_response());
     }
     Ok(())
 }
@@ -253,7 +278,7 @@ fn issue_revisions(
     }
     let key = agistack_vault_auth::secrets::try_generate_urlsafe_token(32)
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let value = asset_cookie(headers, lease, &key, age)?;
+    let value = asset_cookie(state.secure_transport, lease, &key, age)?;
     if let Some(backend) = &state.asset_tickets.backend {
         let ticket_hash = agistack_vault_auth::sha256_hex(key.as_bytes());
         backend
@@ -380,7 +405,7 @@ pub(crate) fn revoke_lease(
     let mut out = Vec::new();
     for id in expired {
         if emitted_names.insert(cookie_name(id.as_deref())) {
-            out.push(asset_cookie(headers, id.as_deref(), "", 0)?);
+            out.push(asset_cookie(state.secure_transport, id.as_deref(), "", 0)?);
         }
     }
     Ok(out)
@@ -388,38 +413,46 @@ pub(crate) fn revoke_lease(
 
 pub(crate) struct AssetAccess(Option<Arc<BTreeMap<String, String>>>);
 impl AssetAccess {
-    pub(crate) fn resolve(state: &ApiState, headers: &HeaderMap) -> Result<Self, StatusCode> {
-        Self::resolve_for(state, headers, None).map(|(access, _)| access)
+    pub(crate) async fn resolve(state: &ApiState, headers: &HeaderMap) -> Result<Self, Response> {
+        Self::resolve_for(state, headers, None)
+            .await
+            .map(|(access, _)| access)
     }
 
-    pub(crate) fn leased(
+    pub(crate) async fn leased(
         state: &ApiState,
         headers: &HeaderMap,
         lease: &str,
-    ) -> Result<(Self, UiLeaseOwner), StatusCode> {
+    ) -> Result<(Self, UiLeaseOwner), Response> {
         if headers.contains_key(header::AUTHORIZATION)
             || headers.contains_key("x-api-key")
             || headers.contains_key("x-agistack-ipc-secret")
             || !state.require_auth
         {
-            let (access, owner) = Self::resolve_for(state, headers, Some(lease))?;
-            return Ok((access, owner.ok_or(StatusCode::UNAUTHORIZED)?));
+            let (access, owner) = Self::resolve_for(state, headers, Some(lease)).await?;
+            return Ok((
+                access,
+                owner.ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())?,
+            ));
         }
-        if let Some(res) = Self::resolve_lease_session_cookie(state, headers) {
+        if let Some(res) = Self::resolve_lease_session_cookie(state, headers).await {
             return res;
         }
         // Rolling-upgrade read fallback for legacy per-lease `agistack_modules_{lease_id}` cookies.
-        let (access, owner) = Self::resolve_for(state, headers, Some(lease))?;
-        Ok((access, owner.ok_or(StatusCode::UNAUTHORIZED)?))
+        let (access, owner) = Self::resolve_for(state, headers, Some(lease)).await?;
+        Ok((
+            access,
+            owner.ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())?,
+        ))
     }
 
-    fn resolve_lease_session_cookie(
+    async fn resolve_lease_session_cookie(
         state: &ApiState,
         headers: &HeaderMap,
-    ) -> Option<Result<(Self, UiLeaseOwner), StatusCode>> {
+    ) -> Option<Result<(Self, UiLeaseOwner), Response>> {
         let current = match now() {
             Ok(ts) => ts,
-            Err(code) => return Some(Err(code)),
+            Err(code) => return Some(Err(code.into_response())),
         };
         let keys: Vec<&str> = headers
             .get_all(header::COOKIE)
@@ -439,7 +472,7 @@ impl AssetAccess {
                 let ticket_hash = agistack_vault_auth::sha256_hex(key.as_bytes());
                 let ticket = match backend.lookup(&ticket_hash, current) {
                     Ok(v) => v,
-                    Err(_) => return Some(Err(StatusCode::SERVICE_UNAVAILABLE)),
+                    Err(_) => return Some(Err(StatusCode::SERVICE_UNAVAILABLE.into_response())),
                 };
                 if let Some(t) = ticket.filter(|t| {
                     t.valid_until_secs > current
@@ -452,7 +485,7 @@ impl AssetAccess {
             } else {
                 let tickets = match state.asset_tickets.tickets.lock() {
                     Ok(guard) => guard,
-                    Err(_) => return Some(Err(StatusCode::SERVICE_UNAVAILABLE)),
+                    Err(_) => return Some(Err(StatusCode::SERVICE_UNAVAILABLE.into_response())),
                 };
                 if let Some(t) = tickets.iter().rev().find(|t| {
                     t.key == key
@@ -467,13 +500,33 @@ impl AssetAccess {
         }
         let session = matched?;
         if let Err(code) = verify_membership(state, &session) {
-            return Some(Err(code));
+            return Some(Err(code.into_response()));
+        }
+        let mut principal = PrincipalContext {
+            tenant_id: session.tenant_id.clone(),
+            user_id: session.user_id.clone(),
+            email: session.email.clone(),
+            role: session.role.as_str().into(),
+            permissions: state
+                .kernel
+                .permissions()
+                .effective_permissions_for_role(session.role.as_str()),
+            auth_method: "jwt".into(),
+        };
+        if let Some(resp) = crate::governance::enforce_principal_governance(
+            state,
+            &mut principal,
+            Some(session.session_id.as_str()),
+        )
+        .await
+        {
+            return Some(Err(resp));
         }
         let owner = UiLeaseOwner::from_parts(
             &state.project_id,
-            &session.tenant_id,
-            &session.user_id,
-            session.role.as_str(),
+            &principal.tenant_id,
+            &principal.user_id,
+            &principal.role,
             "jwt",
             &session.session_id,
         );
@@ -482,34 +535,44 @@ impl AssetAccess {
         Some(Ok((Self(None), owner)))
     }
 
-    fn resolve_for(
+    async fn resolve_for(
         state: &ApiState,
         headers: &HeaderMap,
         lease: Option<&str>,
-    ) -> Result<(Self, Option<UiLeaseOwner>), StatusCode> {
+    ) -> Result<(Self, Option<UiLeaseOwner>), Response> {
         if headers.contains_key(header::AUTHORIZATION)
             || headers.contains_key("x-api-key")
             || headers.contains_key("x-agistack-ipc-secret")
             || !state.require_auth
         {
             let value = |name: &str| headers.get(name).and_then(|h| h.to_str().ok());
-            let principal = state
-                .resolve_principal(
+            let mut resolved = state
+                .resolve_principal_with_session(
                     value("authorization"),
                     value("x-agistack-ipc-secret"),
                     value("x-api-key"),
                     "/api/v1/plugins/",
                 )
-                .ok_or(StatusCode::UNAUTHORIZED)?;
-            if principal.auth_method == "none" {
-                return Err(StatusCode::UNAUTHORIZED);
+                .ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())?;
+            if resolved.principal.auth_method == "none" {
+                return Err(StatusCode::UNAUTHORIZED.into_response());
+            }
+            if let Some(resp) = crate::governance::enforce_principal_governance(
+                state,
+                &mut resolved.principal,
+                resolved.session_id.as_deref(),
+            )
+            .await
+            {
+                return Err(resp);
             }
             let owner = lease
-                .map(|_| lease_owner(state, &principal, headers))
-                .transpose()?;
+                .map(|_| lease_owner(state, &resolved.principal, headers))
+                .transpose()
+                .map_err(IntoResponse::into_response)?;
             return Ok((Self(None), owner));
         }
-        let current = now()?;
+        let current = now().map_err(IntoResponse::into_response)?;
         let expected = cookie_name(lease);
         let key = headers
             .get_all(header::COOKIE)
@@ -519,35 +582,55 @@ impl AssetAccess {
             .filter_map(|s| s.trim().split_once('='))
             .find(|(name, _)| *name == expected)
             .map(|(_, v)| v)
-            .ok_or(StatusCode::UNAUTHORIZED)?;
+            .ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())?;
         let (session, revisions) = if let Some(backend) = &state.asset_tickets.backend {
             let ticket_hash = agistack_vault_auth::sha256_hex(key.as_bytes());
             let ticket = backend
                 .lookup(&ticket_hash, current)
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?
                 .filter(|t| t.valid_until_secs > current && t.lease_id.as_deref() == lease)
-                .ok_or(StatusCode::UNAUTHORIZED)?;
+                .ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())?;
             (ticket.session, Arc::new(ticket.revisions))
         } else {
             let tickets = state
                 .asset_tickets
                 .tickets
                 .lock()
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
             let ticket = tickets
                 .iter()
                 .rev()
                 .find(|t| t.key == key && t.valid_until > current && t.lease.as_deref() == lease)
-                .ok_or(StatusCode::UNAUTHORIZED)?;
+                .ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())?;
             (ticket.session.clone(), Arc::clone(&ticket.revisions))
         };
-        verify_membership(state, &session)?;
+        verify_membership(state, &session).map_err(IntoResponse::into_response)?;
+        let mut principal = PrincipalContext {
+            tenant_id: session.tenant_id.clone(),
+            user_id: session.user_id.clone(),
+            email: session.email.clone(),
+            role: session.role.as_str().into(),
+            permissions: state
+                .kernel
+                .permissions()
+                .effective_permissions_for_role(session.role.as_str()),
+            auth_method: "jwt".into(),
+        };
+        if let Some(resp) = crate::governance::enforce_principal_governance(
+            state,
+            &mut principal,
+            Some(session.session_id.as_str()),
+        )
+        .await
+        {
+            return Err(resp);
+        }
         let owner = lease.map(|_| {
             UiLeaseOwner::from_parts(
                 &state.project_id,
-                &session.tenant_id,
-                &session.user_id,
-                session.role.as_str(),
+                &principal.tenant_id,
+                &principal.user_id,
+                &principal.role,
                 "jwt",
                 &session.session_id,
             )

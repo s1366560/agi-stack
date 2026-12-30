@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { errorText, type BotClient } from './client';
+import { errorText, statusOf, type BotClient } from './client';
 import { useBotI18n } from './i18n';
 import type { BotRoutine } from '@agistack/bot-contracts/generated/BotRoutine';
 import type { BotRoutineControl } from '@agistack/bot-contracts/generated/BotRoutineControl';
@@ -26,6 +26,7 @@ interface Options {
 export function useRoutines({ sdk, data, client, refresh, open = true, hideTrigger, conversation }: Options) {
   const { locale } = useBotI18n();
   const [editing, setEditing] = useState<BotRoutine | null>(null);
+  const [conflicted, setConflicted] = useState(false);
   const [records, setRecords] = useState<BotRoutine[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -55,7 +56,14 @@ export function useRoutines({ sdk, data, client, refresh, open = true, hideTrigg
 
   function edit(item: BotRoutine | null) {
     setError('');
+    setConflicted(false);
     setEditing(item);
+  }
+
+  function reload() {
+    setLoading(true);
+    setError('');
+    setRetry(n => n + 1);
   }
 
   async function post(payload: BotRoutine | BotRoutineControl) {
@@ -64,6 +72,7 @@ export function useRoutines({ sdk, data, client, refresh, open = true, hideTrigg
     setBusy(true);
     setError('');
     request.current?.abort();
+    setLoading(false);
     try {
       const command = 'action' in payload;
       const response = command ? client?.controlRoutine?.(payload) : client?.saveRoutine?.(payload);
@@ -72,12 +81,16 @@ export function useRoutines({ sdk, data, client, refresh, open = true, hideTrigg
       }));
       request.current?.abort();
       setRecords(raw => [...raw.filter(r => r.id !== item.id), ...(command && payload.action === 'remove' ? [] : [item])]);
-      setEditing(null);
+      edit(null);
       refresh();
     } catch (e) {
-      setError(errorText(e, locale));
+      if (!('action' in payload) && payload.id && statusOf(e) === 409) {
+        setConflicted(true);
+        reload();
+      } else {
+        setError(errorText(e, locale));
+      }
     } finally {
-      setLoading(false);
       writing.current = false;
       setBusy(false);
     }
@@ -85,6 +98,10 @@ export function useRoutines({ sdk, data, client, refresh, open = true, hideTrigg
 
   const items = records.filter(r => conversation === undefined || r.conversation_id === conversation)
     .sort((a, b) => (a.next_run_at ?? Infinity) - (b.next_run_at ?? Infinity) || a.name.localeCompare(b.name));
-  return { items, targets, editing, edit, post, loading, busy, error, setError,
-    reload: () => { setError(''); setRetry(n => n + 1); } };
+  const conflict = conflicted && editing ? {
+    loading, retry: reload, apply: edit,
+    latest: error ? undefined : items.find(r => r.id === editing.id && r.version > editing.version
+      && r.conversation_id === editing.conversation_id && r.report === editing.report),
+  } : undefined;
+  return { items, targets, editing, edit, conflict, post, loading, busy, error, setError, reload };
 }

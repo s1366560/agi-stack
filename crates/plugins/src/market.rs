@@ -77,7 +77,8 @@ impl PluginMarketService {
         list
     }
 
-    pub fn replace_indexes(
+    /// Validate and normalize candidate market indexes without mutating disk or in-memory state.
+    pub fn validate_indexes(
         &self,
         mut next: Vec<MarketIndexConfig>,
     ) -> Result<Vec<MarketIndexConfig>, String> {
@@ -117,6 +118,14 @@ impl PluginMarketService {
             }
         }
         next.sort_by_key(|i| i.priority);
+        Ok(next)
+    }
+
+    pub fn replace_indexes(
+        &self,
+        next: Vec<MarketIndexConfig>,
+    ) -> Result<Vec<MarketIndexConfig>, String> {
+        let mut next = self.validate_indexes(next)?;
         if let Some(parent) = self.config_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
         }
@@ -223,7 +232,13 @@ impl PluginMarketService {
         let mut categories_set = std::collections::BTreeSet::new();
         let mut scored: Vec<(i64, MarketPluginSummary)> = Vec::new();
 
+        let managed = installed_versions.contains_key(crate::agipkg::automations::ID);
         for mut item in merged.into_values() {
+            // Managed children can still be enabled and configured in Installed.
+            // Their individual archives cannot be installed until the user detaches.
+            if managed && crate::agipkg::automations::COMPONENTS.contains(&item.id.as_str()) {
+                continue;
+            }
             categories_set.insert(item.category.clone());
             if let Some(inst_ver) = installed_versions
                 .get(&item.id)

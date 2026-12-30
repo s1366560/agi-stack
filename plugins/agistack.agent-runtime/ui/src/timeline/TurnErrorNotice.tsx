@@ -1,24 +1,22 @@
 import { useState } from 'react';
-import { AlertCircle, AlertTriangle, Info, RotateCcw, Settings2 } from 'lucide-react';
+import { AlertCircle, AlertTriangle, RotateCcw, Settings2 } from 'lucide-react';
 
 import { ConfirmDialog } from '@agistack/ui-primitives';
 import { useI18n } from '@agistack/plugin-ui-sdk';
 import { attemptReason } from './attemptFailure';
 import { ToolCopyButton } from './ToolBlockBodies';
 import { translateLocal, type I18nKey } from '../locale';
-import { useReviewFocus } from './reviewFocus';
 
 import type { TimelineBodyItem } from './timelineAssembler';
 import type { TimelineTurnViewProps } from './TimelineTurnView';
 
 interface Props extends Pick<TimelineTurnViewProps,
-  'onOpenModelsSettings' | 'onRetry' | 'toolReview' | 'reviewPending' | 'progress'> {
-  item?: Extract<TimelineBodyItem, { kind: 'turn_error' | 'turn_max_tokens' }>;
+  'onOpenModelsSettings' | 'onRetry' | 'progress'> {
+  item: Extract<TimelineBodyItem, { kind: 'turn_error' | 'turn_max_tokens' }>;
   prompt: string;
   images: string[];
   hasToolCalls: boolean;
   latest: boolean;
-  uncertain?: boolean;
   duration: string | null;
   lastReply: string;
 }
@@ -35,12 +33,11 @@ function networkReason(code: string): I18nKey {
 
 export function TurnErrorNotice({
   item, prompt, images, hasToolCalls, latest, onOpenModelsSettings, onRetry,
-  uncertain, duration, lastReply, reviewPending, toolReview, progress,
+  duration, lastReply, progress,
 }: Props): React.JSX.Element {
   const { t, locale } = useI18n();
   const tr = (key: I18nKey) => translateLocal(key, locale, t);
-  const focus = useReviewFocus();
-  const failed = item?.kind === 'turn_error' ? item : undefined;
+  const failed = item.kind === 'turn_error' ? item : undefined;
   const model = failed?.failure;
   const network = failed?.networkError;
   const diagnostic = network?.diagnostic_id ?? model?.diagnostic_id;
@@ -51,21 +48,16 @@ export function TurnErrorNotice({
   const [pendingRetryConfirm, setPendingRetryConfirm] = useState<'tools' | 'charges' | null>(null);
   const canContinue = latest && !hasToolCalls && partial && model &&
     ['STREAM_INTERRUPTED', 'STREAM_IDLE_TIMEOUT', 'OUTPUT_LIMIT'].includes(model.code);
-  const canRetry = !uncertain && failed && onRetry && (prompt || images.length > 0);
-  const prevented = !!focus?.tools.length && focus.tools.every(tool => tool.replayPrevented);
-  const pending = uncertain && !prevented && reviewPending !== false;
-  const tone = pending ? 'warning' : failed ? 'error' : uncertain ? 'neutral' : 'warning';
-  const Icon = tone === 'warning' ? AlertTriangle : tone === 'neutral' ? Info : AlertCircle;
+  const canRetry = failed && onRetry && (prompt || images.length > 0);
+  const tone = failed ? 'error' : 'warning';
+  const Icon = failed ? AlertCircle : AlertTriangle;
 
   const failureTitle = network ? tr('timeline.network.title')
     : model ? attemptReason(model, tr)
     : failed?.reason === 'refusal' ? tr('timeline.refusalTitle')
     : failed ? tr('timeline.errorTitle')
-    : item?.reason === 'max_steps' ? tr('timeline.maxStepsTitle')
-    : item ? tr('timeline.maxTokensTitle') : undefined;
-  const reviewTitle = prevented ? tr('toolReview.repeatBlocked')
-    : pending ? tr('toolReview.unknown')
-    : uncertain && !item ? tr('toolReview.executionRecord') : undefined;
+    : item.reason === 'max_steps' ? tr('timeline.maxStepsTitle')
+    : tr('timeline.maxTokensTitle');
 
   function executeRetry() {
     if (images.length) onRetry?.(prompt, images);
@@ -89,7 +81,7 @@ export function TurnErrorNotice({
     executeRetry();
   }
 
-  const id = failed ? 'turn-error-' + failed.seq : item ? 'turn-max-tokens-' + item.seq : undefined;
+  const id = failed ? 'turn-error-' + failed.seq : 'turn-max-tokens-' + item.seq;
   return <>
     {partial && partial !== lastReply && (
       <article className="assistant-prose turn-result-partial">{partial}</article>
@@ -97,16 +89,10 @@ export function TurnErrorNotice({
     <div className="turn-result" data-tone={tone} data-testid={id}>
       <div className="turn-result-heading" role="status">
         <Icon size={15} aria-hidden="true" />
-        <span>{[failureTitle, reviewTitle].filter(Boolean).join(' · ')}</span>
+        <span>{failureTitle}</span>
         {duration && <span className="turn-result-duration mono">{duration}</span>}
       </div>
-      {uncertain && toolReview}
-      {focus?.tools.filter(tool => !tool.reviewOperationId || !toolReview).map(tool =>
-        <button key={tool.resultSeq} className="btn ghost sm" type="button" onClick={() => focus.reveal(tool)}>
-          {tr('toolReview.viewExecution')} · {tool.name} #{tool.resultSeq}
-        </button>
-      )}
-      {!uncertain && progress}
+      {progress}
       {showSettings && onOpenModelsSettings && (
         <button
           type="button" className="btn ghost sm"
@@ -129,9 +115,6 @@ export function TurnErrorNotice({
       </>}
       {network && <div className="turn-result-detail" data-testid={'turn-network-error-' + failed?.seq}>
         {tr(networkReason(network.code))}
-      </div>}
-      {pending && !toolReview && <div className="turn-result-detail">
-        {tr('toolReview.pausedDetail')}
       </div>}
       {diagnostic && (
         <details className="turn-result-detail">

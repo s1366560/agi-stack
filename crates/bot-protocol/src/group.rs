@@ -190,7 +190,6 @@ dto!(BotGroupGoal {
     pub acceptance: String,
     pub constraints: Vec<String>,
     pub status: BotGoalStatus,
-    pub waiting_user: bool,
     pub current_stage: u32,
     pub stages: Vec<BotGoalStage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

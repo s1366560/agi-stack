@@ -2,7 +2,7 @@
 //! - HITL approval suspend & resume (`PermissionPresetPolicy` + `ApprovalLedger`)
 //! - Live `Volatile` timeout middleware & non-blocking repeat-tool reminders
 //! - Zero-copy SQLite `spawn_subagent` & `team_task_*` DAG tools
-//! - Live `Volatile` model rebind + Agent-First `LlmSupervisor` doom-loop verdict
+//! - Live `Volatile` model rebind with repeated calls and a hard step limit.
 //! - Persistent SQLite `ScheduleService` + background Tokio ticker across restart
 //! - Strict in-step `ToolPtcDispatch` ordering before `StepEnd` / `TurnEnd`
 
@@ -430,12 +430,12 @@ async fn snapshot_06_subagent_zero_copy_spawn_and_team_dag_tools() {
     );
 }
 
-struct DoomLoopAndSupervisorModel {
+struct RepeatedCallModel {
     calls: AtomicUsize,
 }
 
 #[async_trait]
-impl SurfaceModelPort for DoomLoopAndSupervisorModel {
+impl SurfaceModelPort for RepeatedCallModel {
     async fn generate_step(
         &self,
         _header: &EpochHeader,
@@ -455,34 +455,10 @@ impl SurfaceModelPort for DoomLoopAndSupervisorModel {
 
     async fn stream_step(
         &self,
-        req: &ModelStepRequest<'_>,
+        _req: &ModelStepRequest<'_>,
         _on_frame: &(dyn Fn(CompactStreamFrame) + Send + Sync),
         _cancel: Option<&agistack_core::agent::loop_driver::LoopCancellation>,
     ) -> CoreResult<ModelStepOutput> {
-        // When invoked by LlmSupervisor, emit structured submit_supervisor_verdict tool call.
-        if req
-            .tools
-            .iter()
-            .any(|t| t.name == "submit_supervisor_verdict")
-        {
-            return Ok(ModelStepOutput {
-                content: vec![],
-                tool_calls: vec![ToolCallSpec {
-                    call_id: "sup-1".into(),
-                    name: "submit_supervisor_verdict".into(),
-                    raw_arguments: json!({
-                        "health": "looping",
-                        "next": "escalate",
-                        "rationale": "repeated identical ping 3 times without progress"
-                    })
-                    .to_string(),
-                }],
-                stream: vec![],
-                usage: None,
-                stop_reason: Some(StopReason::ToolUse),
-                resolved_route: None,
-            });
-        }
         let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         Ok(ModelStepOutput {
             content: vec![],
@@ -500,7 +476,7 @@ impl SurfaceModelPort for DoomLoopAndSupervisorModel {
 }
 
 #[tokio::test]
-async fn snapshot_07_live_volatile_model_rebind_and_llm_supervisor() {
+async fn snapshot_07_live_volatile_model_rebind_and_hard_step_limit() {
     let dir = tempdir().unwrap();
     let store = SqliteStore::open(&dir.path().join("snap7.db")).unwrap();
     let sessions: Arc<dyn SessionPersistencePort> = Arc::new(store.sessions());
@@ -517,6 +493,7 @@ async fn snapshot_07_live_volatile_model_rebind_and_llm_supervisor() {
     }]));
 
     let cfg = HarnessConfig {
+        max_steps_per_turn: 10,
         use_llm_compaction_summarizer: false,
         ..HarnessConfig::default()
     };
@@ -530,8 +507,7 @@ async fn snapshot_07_live_volatile_model_rebind_and_llm_supervisor() {
         .unwrap();
     assert_eq!(r1.final_text.as_deref(), Some("from-model-a"));
 
-    // Hot-swap model live + automatically attach Agent-First LlmSupervisor!
-    let model_b = Arc::new(DoomLoopAndSupervisorModel {
+    let model_b = Arc::new(RepeatedCallModel {
         calls: AtomicUsize::new(0),
     });
     harness.rebind_model("anthropic", "claude-live", model_b, true);
@@ -541,45 +517,23 @@ async fn snapshot_07_live_volatile_model_rebind_and_llm_supervisor() {
     );
 
     let r2 = harness
-        .send_message("snap-rebind", "Trigger doom loop", None)
+        .send_message("snap-rebind", "Run repeated calls", None)
         .await
         .unwrap();
-    assert_eq!(
-        r2.reason,
-        TurnEndReason::AwaitingHuman,
-        "supervisor must pause after the correction fails"
-    );
+    assert_eq!(r2.reason, TurnEndReason::MaxSteps);
     let session = harness.load_session("snap-rebind").await.unwrap();
-    let audit: Vec<_> = session
-        .iter_events()
-        .filter_map(|event| match &event.payload {
-            SessionEventPayload::PluginCustom {
-                event_type,
-                payload,
-                ..
-            } if event_type == "supervisor.review.v1" => Some((
-                &payload["trigger"],
-                &payload["decision"],
-                &payload["verdict"]["health"],
-            )),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        json!(audit),
-        json!([
-            ["doom_loop", "corrected", "looping"],
-            ["after_correction", "paused", "looping"]
-        ])
-    );
     assert_eq!(
         session
             .iter_events()
-            .filter(|event| matches!(&event.payload,
-       SessionEventPayload::ToolResult {error:Some(e),..} if e.code=="TOOL_BATCH_SKIPPED"))
+            .filter(|event| matches!(
+                &event.payload,
+                SessionEventPayload::ToolResult { error: None, .. }
+            ))
             .count(),
-        2
+        10
     );
+    assert!(!session.iter_events().any(|event| matches!(&event.payload,
+        SessionEventPayload::PluginCustom {event_type,..} if event_type.starts_with("supervisor."))));
 }
 
 #[tokio::test]

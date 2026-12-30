@@ -64,12 +64,7 @@ function issue(task: Task): CloudEdgeI18nKey | undefined {
   if (task.status === 'waiting_approval') return 'cloudEdge.approval';
   if (unconfirmed(task)) return 'cloudEdge.unconfirmed';
   if (task.status === 'waiting_intervention') {
-    switch (task.error) {
-      case 'SUPERVISOR_UNAVAILABLE': return 'cloudEdge.supervisor';
-      case 'LOOP_PAUSED': return 'cloudEdge.paused';
-      case 'AWAITING_HUMAN': return 'cloudEdge.human';
-    }
-    return 'cloudEdge.taskIssue';
+    return task.error === 'AWAITING_HUMAN' ? 'cloudEdge.human' : 'cloudEdge.taskIssue';
   }
   return task.error && task.status !== 'cancelled' ? 'cloudEdge.taskIssue' : undefined;
 }
@@ -114,6 +109,7 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
   const cloud = status?.runtime_profile === 'cloud';
   const reachable = !!status && canReach(status);
   const online = status && reachable ? available(devices, status) : [];
+  const destination = online.find(device => device.device_id === selected);
   const dispatch = can(sdk, 'dispatch');
   const current = sessionId ? tasks.filter(task => task.source_session_id === sessionId) : [];
   const filtered = !!sessionId && filter === sessionId && current.length > 0;
@@ -368,7 +364,9 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
               onClick={send}
               disabled={locked || !selected || !prompt.trim()}
             >
-              <Send size={14} /> {tr('cloudEdge.dispatchBtn')}
+              <Send size={14} /> {destination
+                ? tr('cloudEdge.dispatchTo', { name: deviceLabel(destination, status, tr('cloudEdge.thisDeviceViaCloud')) })
+                : tr('cloudEdge.dispatchBtn')}
             </button>
           </div>
         </section>

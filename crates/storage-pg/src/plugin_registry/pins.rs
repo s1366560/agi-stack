@@ -115,10 +115,13 @@ impl PgPluginRegistryStore {
             .await
             .map_err(|e| CoreError::Storage(format!("pg lock gc barrier: {e}")))?;
 
+        let ttl_ms = input.expires_at_ms.saturating_sub(input.now_ms);
         let row = sqlx::query(
             "INSERT INTO plugin_artifact_pins
                 (project_id, pin_id, pin_kind, required_gc_state, archive_sha256, holder_id, expires_at_ms, created_at_ms)
-             VALUES ($1, $2, 'backup_snapshot', 'active', $3, $4, $5, $6)
+             VALUES ($1, $2, 'backup_snapshot', 'active', $3, $4,
+                     (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + $5,
+                     (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
              ON CONFLICT (project_id, pin_id) DO UPDATE SET
                 pin_kind = EXCLUDED.pin_kind,
                 archive_sha256 = EXCLUDED.archive_sha256,
@@ -130,8 +133,7 @@ impl PgPluginRegistryStore {
         .bind(input.pin_id.trim())
         .bind(input.archive_sha256.as_deref())
         .bind(input.holder_id.trim())
-        .bind(input.expires_at_ms)
-        .bind(input.now_ms)
+        .bind(ttl_ms)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| {
@@ -149,10 +151,9 @@ impl PgPluginRegistryStore {
             "SELECT COUNT(*) FROM plugin_s3_gc_queue
              WHERE project_id = $1
                AND lease_expires_at_ms IS NOT NULL
-               AND lease_expires_at_ms > $2",
+               AND lease_expires_at_ms > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT",
         )
         .bind(&self.project_id)
-        .bind(input.now_ms)
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| CoreError::Storage(format!("pg count in-flight gc deletions: {e}")))?;
@@ -177,6 +178,7 @@ impl PgPluginRegistryStore {
         input: &AcquirePinInput,
     ) -> CoreResult<PluginArtifactPinRecord> {
         Self::validate_pin_input(input)?;
+        let ttl_ms = input.expires_at_ms.saturating_sub(input.now_ms);
         if input.pin_kind == PluginPinKind::BackupSnapshot {
             let mut tx = self
                 .pool
@@ -193,10 +195,9 @@ impl PgPluginRegistryStore {
                 "SELECT COUNT(*) FROM plugin_s3_gc_queue
                  WHERE project_id = $1
                    AND lease_expires_at_ms IS NOT NULL
-                   AND lease_expires_at_ms > $2",
+                   AND lease_expires_at_ms > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT",
             )
             .bind(&self.project_id)
-            .bind(input.now_ms)
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| CoreError::Storage(format!("pg check in-flight gc deletions: {e}")))?;
@@ -212,7 +213,9 @@ impl PgPluginRegistryStore {
             let row = sqlx::query(
                 "INSERT INTO plugin_artifact_pins
                     (project_id, pin_id, pin_kind, required_gc_state, archive_sha256, holder_id, expires_at_ms, created_at_ms)
-                 VALUES ($1, $2, 'backup_snapshot', 'active', $3, $4, $5, $6)
+                 VALUES ($1, $2, 'backup_snapshot', 'active', $3, $4,
+                         (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + $5,
+                         (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
                  ON CONFLICT (project_id, pin_id) DO UPDATE SET
                     pin_kind = EXCLUDED.pin_kind,
                     archive_sha256 = EXCLUDED.archive_sha256,
@@ -224,8 +227,7 @@ impl PgPluginRegistryStore {
             .bind(input.pin_id.trim())
             .bind(input.archive_sha256.as_deref())
             .bind(input.holder_id.trim())
-            .bind(input.expires_at_ms)
-            .bind(input.now_ms)
+            .bind(ttl_ms)
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| {
@@ -247,7 +249,9 @@ impl PgPluginRegistryStore {
         let row = sqlx::query(
             "INSERT INTO plugin_artifact_pins
                 (project_id, pin_id, pin_kind, required_gc_state, archive_sha256, holder_id, expires_at_ms, created_at_ms)
-             VALUES ($1, $2, $3, 'active', $4, $5, $6, $7)
+             VALUES ($1, $2, $3, 'active', $4, $5,
+                     (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + $6,
+                     (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
              ON CONFLICT (project_id, pin_id) DO UPDATE SET
                 pin_kind = EXCLUDED.pin_kind,
                 archive_sha256 = EXCLUDED.archive_sha256,
@@ -260,8 +264,7 @@ impl PgPluginRegistryStore {
         .bind(input.pin_kind.as_str())
         .bind(input.archive_sha256.as_deref())
         .bind(input.holder_id.trim())
-        .bind(input.expires_at_ms)
-        .bind(input.now_ms)
+        .bind(ttl_ms)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| {
@@ -289,31 +292,30 @@ impl PgPluginRegistryStore {
         Ok(done.rows_affected() > 0)
     }
 
-    /// Reap expired leaked pins (`expires_at_ms <= now_ms`) so composite FKs only hold
+    /// Reap expired leaked pins (`expires_at_ms <= clock_timestamp()`) so composite FKs only hold
     /// live references while keeping normal backup/rollback correctness pin-driven.
-    pub async fn prune_expired_pins(&self, now_ms: i64) -> CoreResult<u64> {
+    pub async fn prune_expired_pins(&self, _now_ms: i64) -> CoreResult<u64> {
         let done = sqlx::query(
             "DELETE FROM plugin_artifact_pins
-             WHERE project_id = $1 AND expires_at_ms <= $2",
+             WHERE project_id = $1
+               AND expires_at_ms <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT",
         )
         .bind(&self.project_id)
-        .bind(now_ms)
         .execute(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(format!("pg prune expired plugin pins: {e}")))?;
         Ok(done.rows_affected())
     }
 
-    /// Count active in-flight Stage 2 S3 deletion leases for this project at `now_ms`.
-    pub async fn has_in_flight_gc_deletions(&self, now_ms: i64) -> CoreResult<u64> {
+    /// Count active in-flight Stage 2 S3 deletion leases for this project at PG `clock_timestamp()`.
+    pub async fn has_in_flight_gc_deletions(&self, _now_ms: i64) -> CoreResult<u64> {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM plugin_s3_gc_queue
              WHERE project_id = $1
                AND lease_expires_at_ms IS NOT NULL
-               AND lease_expires_at_ms > $2",
+               AND lease_expires_at_ms > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT",
         )
         .bind(&self.project_id)
-        .bind(now_ms)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(format!("pg count in-flight gc deletions: {e}")))?;
@@ -322,17 +324,16 @@ impl PgPluginRegistryStore {
 
     /// Returns `true` when any unexpired `backup_snapshot` barrier is active for this project,
     /// freezing both Stage 1 tombstoning and Stage 2 physical S3 deletion claims.
-    pub async fn has_active_backup_barrier(&self, now_ms: i64) -> CoreResult<bool> {
+    pub async fn has_active_backup_barrier(&self, _now_ms: i64) -> CoreResult<bool> {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT 1 FROM plugin_artifact_pins
                 WHERE project_id = $1
                   AND pin_kind = 'backup_snapshot'
-                  AND expires_at_ms > $2
+                  AND expires_at_ms > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT
              )",
         )
         .bind(&self.project_id)
-        .bind(now_ms)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| CoreError::Storage(format!("pg check backup barrier: {e}")))?;

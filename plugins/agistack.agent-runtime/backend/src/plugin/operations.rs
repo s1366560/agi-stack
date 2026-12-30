@@ -20,20 +20,16 @@ use super::auth::{authorize_existing_session, ensure_or_authorize_session};
 use super::{parse_approval_decision, policy};
 use serde_json::json;
 mod approval;
-mod attempts;
 mod automation;
 mod desktop;
 mod endpoints;
-mod pending;
 mod reconcile;
 mod recovery;
 mod remote;
 mod resume;
-mod review;
 mod schedule;
 mod session;
 mod store;
-mod supervision;
 mod tool_origin;
 use store::{Record, Store};
 
@@ -93,7 +89,7 @@ impl OperationBinding {
 
     // Only accept a continuation linked to the previous turn of this same
     // attempt. A modern binding supersedes any earlier legacy inference.
-    fn bind(&mut self, record: &Record, message: &str, payload: &serde_json::Value) -> bool {
+    fn bind(&mut self, record: &Record, message: &str, payload: &serde_json::Value) {
         self.present = true;
         if let Some(attempt) = payload.get("operation_attempt") {
             if !self.modern {
@@ -102,10 +98,10 @@ impl OperationBinding {
                 self.ambiguous = false;
             }
             if attempt != &record.attempt {
-                return false;
+                return;
             }
         } else if self.modern {
-            return false;
+            return;
         }
         if let Some(previous) = self.owned_turn {
             self.ambiguous |=
@@ -114,7 +110,6 @@ impl OperationBinding {
         let turn = payload["turn"].as_u64().and_then(|n| u32::try_from(n).ok());
         self.ambiguous |= turn.is_none();
         self.owned_turn = turn.filter(|_| !self.ambiguous);
-        self.owned_turn.is_some()
     }
 }
 
@@ -353,15 +348,10 @@ impl Operations {
             )
         {
             let durable = self.reconcile(&store, record.clone()).await?;
-            if durable
-                .failure
-                .as_ref()
-                .is_some_and(|f| f.code == "TOOL_OUTCOME_UNKNOWN")
-                || !matches!(
-                    durable.status,
-                    Status::Running | Status::Accepted | Status::Unknown
-                )
-            {
+            if !matches!(
+                durable.status,
+                Status::Running | Status::Accepted | Status::Unknown
+            ) {
                 outcome = durable.status;
             }
             record.receipt.failure = durable.failure;
@@ -380,15 +370,6 @@ impl Operations {
             }
         }
         store.commit(&mut record, None).await?;
-        if outcome == Status::Unknown
-            && record
-                .receipt
-                .failure
-                .as_ref()
-                .is_some_and(|f| f.code == "TOOL_OUTCOME_UNKNOWN")
-        {
-            return self.reconcile(&store, record).await;
-        }
         Ok(record.receipt)
     }
 
@@ -568,11 +549,9 @@ impl Operations {
         if remote {
             result.session_created_at_ms = Some(created);
         }
-        if let Some(attempt) = reservation
-            .filter(|_| result.status == Status::Completed || supervision::is_pause(&result))
-        {
+        if let Some(attempt) = reservation.filter(|_| result.status == Status::Completed) {
             // TurnEnd may be visible before the writer commits the revision
-            // used to read the final answer or act on a supervision pause.
+            // used to read the final answer.
             // Check liveness before re-reading the journal: a writer that
             // just finished may already have replaced the reserved revision.
             let live = self
@@ -592,9 +571,6 @@ impl Operations {
                 // writer, so the event-derived result remains recoverable.
                 result = current.receipt;
             }
-        }
-        if direct && supervision::is_pause(&result) {
-            self.supervision_actions(store, &mut result).await?;
         }
         if direct && resume::resumable(&result) {
             let child = resume::successor(&result)?;

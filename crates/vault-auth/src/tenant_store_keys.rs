@@ -196,11 +196,13 @@ impl TenantUserStore {
         let conn = conn.lock().ok()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, tenant_id, user_id, label, key_hash, role, token_kind, device_id
-                 FROM host_api_keys
-                 WHERE token_kind = ?1
-                   AND revoked_at_ms IS NULL
-                   AND (expires_at_ms IS NULL OR expires_at_ms > ?2)",
+                "SELECT k.id, k.tenant_id, k.user_id, k.label, k.key_hash, k.role, k.token_kind, k.device_id
+                 FROM host_api_keys k
+                 INNER JOIN host_users u ON u.id = k.user_id
+                 WHERE k.token_kind = ?1
+                   AND k.revoked_at_ms IS NULL
+                   AND (k.expires_at_ms IS NULL OR k.expires_at_ms > ?2)
+                   AND u.is_active = 1",
             )
             .ok()?;
         let rows = stmt
@@ -246,11 +248,13 @@ impl TenantUserStore {
         let conn = conn.lock().ok()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, tenant_id, user_id, label, key_hash, role, token_kind, device_id
-                 FROM host_api_keys
-                 WHERE token_kind = ?1
-                   AND revoked_at_ms IS NULL
-                   AND (expires_at_ms IS NULL OR expires_at_ms > ?2)",
+                "SELECT k.id, k.tenant_id, k.user_id, k.label, k.key_hash, k.role, k.token_kind, k.device_id
+                 FROM host_api_keys k
+                 INNER JOIN host_users u ON u.id = k.user_id
+                 WHERE k.token_kind = ?1
+                   AND k.revoked_at_ms IS NULL
+                   AND (k.expires_at_ms IS NULL OR k.expires_at_ms > ?2)
+                   AND u.is_active = 1",
             )
             .ok()?;
         let rows = stmt
@@ -363,17 +367,21 @@ impl TenantUserStore {
             IdentityBacking::External(backend) => return backend.list_api_keys(tenant_id),
             IdentityBacking::Sqlite(conn) => conn,
         };
+        let now = now_ms();
         let conn = conn.lock().map_err(|_| "identity db lock poisoned")?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, tenant_id, user_id, label, key_prefix, role, created_at_ms
                  FROM host_api_keys
-                 WHERE tenant_id = ?1 AND token_kind = ?2 AND revoked_at_ms IS NULL
+                 WHERE tenant_id = ?1
+                   AND token_kind = ?2
+                   AND revoked_at_ms IS NULL
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?3)
                  ORDER BY created_at_ms DESC",
             )
             .map_err(|e| format!("prepare list_api_keys: {e}"))?;
         let rows = stmt
-            .query_map(params![tenant_id, TOKEN_KIND_API_KEY], |r| {
+            .query_map(params![tenant_id, TOKEN_KIND_API_KEY, now], |r| {
                 let role_str: String = r.get(5)?;
                 Ok(ApiKeySummary {
                     id: r.get(0)?,
@@ -404,6 +412,7 @@ impl TenantUserStore {
             }
             IdentityBacking::Sqlite(conn) => conn,
         };
+        let now = now_ms();
         let conn = conn.lock().map_err(|_| "identity db lock poisoned")?;
         let mut stmt = conn
             .prepare(
@@ -413,11 +422,12 @@ impl TenantUserStore {
                    AND user_id = ?2
                    AND token_kind = ?3
                    AND revoked_at_ms IS NULL
+                   AND (expires_at_ms IS NULL OR expires_at_ms > ?4)
                  ORDER BY created_at_ms DESC",
             )
             .map_err(|e| format!("prepare list_device_tokens_for_user: {e}"))?;
         let rows = stmt
-            .query_map(params![tenant_id, user_id, TOKEN_KIND_DEVICE], |r| {
+            .query_map(params![tenant_id, user_id, TOKEN_KIND_DEVICE, now], |r| {
                 let role_str: String = r.get(5)?;
                 Ok(ApiKeySummary {
                     id: r.get(0)?,

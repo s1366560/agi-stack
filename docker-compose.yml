@@ -15,16 +15,6 @@ services:
       timeout: 3s
       retries: 10
 
-  redis:
-    image: redis:7-alpine
-    ports:
-      - "127.0.0.1:6379:6379"
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
   minio:
     image: pgsty/minio:latest
     command: server /data --console-address ":9001"
@@ -36,6 +26,30 @@ services:
       - "127.0.0.1:9001:9001"
     volumes:
       - minio_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "MC_CONFIG_DIR=/tmp/mc mc alias set local http://127.0.0.1:9000 \"$$MINIO_ROOT_USER\" \"$$MINIO_ROOT_PASSWORD\" >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  minio-init:
+    image: pgsty/minio:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MC_CONFIG_DIR: /tmp/mc
+      MINIO_ROOT_USER: agistack
+      MINIO_ROOT_PASSWORD: agistack_dev_password
+      AGISTACK_S3_BUCKET: ${AGISTACK_S3_BUCKET:-agistack-dev-artifacts}
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc mb --ignore-existing "local/$$AGISTACK_S3_BUCKET"
+    restart: "no"
 
   neo4j:
     image: neo4j:5.26-community
@@ -55,11 +69,22 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      redis:
+      minio:
         condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
     environment:
       DATABASE_URL: postgres://agistack:agistack_dev_password@postgres:5432/agistack
-      SECRET_KEY: ${SECRET_KEY:-dev-change-me-in-production}
+      SECRET_KEY: ${SECRET_KEY:-dev-only-change-me-in-production-32bytes-min}
+      AGISTACK_VAULT_MASTER_KEY: ${AGISTACK_VAULT_MASTER_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      AGISTACK_S3_BUCKET: ${AGISTACK_S3_BUCKET:-agistack-dev-artifacts}
+      AGISTACK_S3_ENDPOINT: ${AGISTACK_S3_ENDPOINT:-http://minio:9000}
+      AGISTACK_S3_REGION: ${AGISTACK_S3_REGION:-us-east-1}
+      AGISTACK_S3_ACCESS_KEY: ${AGISTACK_S3_ACCESS_KEY:-agistack}
+      AGISTACK_S3_SECRET_KEY: ${AGISTACK_S3_SECRET_KEY:-agistack_dev_password}
+      AGISTACK_S3_FORCE_PATH_STYLE: ${AGISTACK_S3_FORCE_PATH_STYLE:-true}
+      AGISTACK_S3_ENSURE_BUCKET: ${AGISTACK_S3_ENSURE_BUCKET:-true}
+      AGISTACK_SANDBOX_ACTIVE_PROVIDER: ${AGISTACK_SANDBOX_ACTIVE_PROVIDER:-docker}
       AGISTACK_LLM_FAKE_DNS_HOST: ${AGISTACK_LLM_FAKE_DNS_HOST:-}
       AGISTACK_BOT_REFERENCE_FAKE_DNS_HOSTS: ${AGISTACK_BOT_REFERENCE_FAKE_DNS_HOSTS:-}
       LLM_PROVIDER: ${LLM_PROVIDER:-local}
@@ -70,7 +95,13 @@ services:
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       RUST_LOG: ${RUST_LOG:-agistack=info,warn}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
 
 volumes:
   pg_data:

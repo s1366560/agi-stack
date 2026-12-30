@@ -13,9 +13,9 @@ import {
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '../..');
 
-test('loadWorkspaceInventory discovers all 25 official plugins and 4 curated packages on real repo', () => {
+test('loadWorkspaceInventory discovers all 26 official plugins and 4 curated packages on real repo', () => {
   const inv = loadWorkspaceInventory(REPO_ROOT);
-  assert.equal(inv.officialPlugins.length, 25);
+  assert.equal(inv.officialPlugins.length, 26);
   assert.equal(inv.curatedPlugins.length, 4);
   assert.equal(inv.toolchain.rustChannel, '1.100.1');
   assert.equal(inv.toolchain.nodeVersion, '26.15.1');
@@ -26,6 +26,10 @@ test('loadWorkspaceInventory discovers all 25 official plugins and 4 curated pac
   assert.equal(agent.kind, 'wasm_module');
   assert.equal(agent.hasUi, true);
   assert.deepEqual(agent.versionParityErrors, []);
+
+  const envelope = inv.byId.get('agistack.automations');
+  assert.equal(envelope.kind, 'declarative');
+  assert.deepEqual(envelope.manifest.compatibility.required_capabilities, ['package:automations-v1']);
 
   const opensky = inv.byId.get('agistack.opensky');
   assert.equal(opensky.kind, 'wasm_module');
@@ -55,15 +59,15 @@ test('resolvePluginGraph matches exact real-repo wasm32 and native MCP workspace
   assert.equal(sdkImpact.has('agistack.agent-runtime'), true);
   assert.equal(sdkImpact.has('agistack.opensky'), true);
 
-  // 2) Manifest serialization (PluginManifestV2 -> agistack-plugin.json) affects ALL 29 packages including browser & lsp
+  // 2) Manifest serialization (PluginManifestV2 -> agistack-plugin.json) affects ALL 30 packages including browser & lsp
   const manifestImpact = affectedPluginsForFiles(graph, ['crates/plugin-abi/src/manifest.rs']);
-  assert.equal(manifestImpact.size, 29);
+  assert.equal(manifestImpact.size, 30);
   assert.equal(manifestImpact.has('agistack.browser'), true);
   assert.equal(manifestImpact.has('agistack.lsp'), true);
   assert.equal(manifestImpact.has('agistack.agent-runtime'), true);
   assert.equal(manifestImpact.has('agistack.opensky'), true);
   const manifestSubImpact = affectedPluginsForFiles(graph, ['crates/plugin-abi/src/manifest/execution.rs']);
-  assert.equal(manifestSubImpact.size, 29);
+  assert.equal(manifestSubImpact.size, 30);
   assert.equal(manifestSubImpact.has('agistack.browser'), true);
   assert.equal(manifestSubImpact.has('agistack.lsp'), true);
 

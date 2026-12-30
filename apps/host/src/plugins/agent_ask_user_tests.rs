@@ -634,19 +634,22 @@ async fn live_inline_ask_user_and_security_boundaries_stay_strictly_separated() 
         kernel.dispose().await;
     }
 
-    // 3. Unknown side-effect & protected-tool safety fences: a turn with
-    //    TOOL_OUTCOME_UNKNOWN OR an unresolved tool_approval MUST NOT continue via parked ask_user.
-    for (label, extra_code, extra_effect, extra_tool_name) in [
+    // 3. A settled failure permits answering a question. Missing results and pending approvals block it.
+    for (label, prior_error, extra_tool_name) in [
         (
-            "unknown",
-            "TOOL_OUTCOME_UNKNOWN",
-            ToolEffect::Unknown,
+            "failed",
+            Some(("EXECUTION_FAILED", ToolEffect::Unknown)),
+            "write",
+        ),
+        ("missing", None, "write"),
+        (
+            "duplicate",
+            Some(("EXECUTION_FAILED", ToolEffect::Unknown)),
             "write",
         ),
         (
             "protected",
-            "AWAITING_HUMAN",
-            ToolEffect::None,
+            Some(("AWAITING_HUMAN", ToolEffect::None)),
             "synthetic_elevated",
         ),
     ] {
@@ -682,32 +685,31 @@ async fn live_inline_ask_user_and_security_boundaries_stay_strictly_separated() 
             reason: Some(reason),
         };
         push(&mut log, Event::TurnStart { turn: 1 });
-        push(
-            &mut log,
-            Event::ToolCall {
-                turn: 1,
-                step: 1,
-                call_id: "fenced-tool".into(),
-                name: extra_tool_name.into(),
-                raw_arguments: "{}".into(),
-            },
-        );
-        push(
-            &mut log,
-            Event::ToolResult {
-                turn: 1,
-                step: 1,
-                call_id: "fenced-tool".into(),
-                is_error: true,
-                content: vec![],
-                meta: None,
-                error: Some(fenced_err(
-                    extra_code,
-                    extra_effect,
-                    format!("fenced:{label}"),
-                )),
-            },
-        );
+        let call = Event::ToolCall {
+            turn: 1,
+            step: 1,
+            call_id: "fenced-tool".into(),
+            name: extra_tool_name.into(),
+            raw_arguments: "{}".into(),
+        };
+        if label == "duplicate" {
+            push(&mut log, call.clone());
+        }
+        push(&mut log, call);
+        if let Some((code, effect)) = prior_error {
+            push(
+                &mut log,
+                Event::ToolResult {
+                    turn: 1,
+                    step: 1,
+                    call_id: "fenced-tool".into(),
+                    is_error: true,
+                    content: vec![],
+                    meta: None,
+                    error: Some(fenced_err(code, effect, format!("fenced:{label}"))),
+                },
+            );
+        }
         push(
             &mut log,
             Event::ToolCall {
@@ -772,11 +774,13 @@ async fn live_inline_ask_user_and_security_boundaries_stay_strictly_separated() 
             }),
         )
         .await;
-        assert_eq!(
-            reply_status, 409,
-            "{label} fenced turn must stay paused: {reply_body:?}"
-        );
-        assert!(model.answers_seen.lock().unwrap().is_empty());
+        if label == "failed" {
+            assert_eq!(reply_status, 200, "{reply_body:?}");
+            assert_eq!(*model.answers_seen.lock().unwrap(), ["Yes"]);
+        } else {
+            assert_eq!(reply_status, 409, "{reply_body:?}");
+            assert!(model.answers_seen.lock().unwrap().is_empty());
+        }
         kernel.dispose().await;
     }
 }

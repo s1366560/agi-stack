@@ -1,5 +1,6 @@
 use super::*;
 mod approved;
+mod automations;
 mod notifications;
 mod policy_crash;
 mod retention;
@@ -34,10 +35,13 @@ fn package(root: &Path, manifest: &PluginManifestV2, signer: &Path) -> PluginIns
     let stage = tempfile::tempdir().unwrap();
     fs::create_dir(stage.path().join("backend")).unwrap();
     let contract = serde_json::to_string(manifest).unwrap();
+    let service = agistack_runtime::scoped_api::service::service_name(manifest)
+        .unwrap()
+        .unwrap_or("notes");
     let module = wat::parse_str(format!(
         r#"(module (memory (export "memory") 1)
         (data (i32.const 32) "{{\"Ok\":null}}")
-        (data (i32.const 64) "{{\"Ok\":\"notes\"}}")
+        (data (i32.const 64) "{{\"Ok\":\"{service}\"}}")
         (data (i32.const 1024) {contract:?})
         (func (export "__agistack_abi_version") (result i32) i32.const 1)
         (func (export "__agistack_manifest") (result i64) i64.const {manifest_ptr})
@@ -46,11 +50,11 @@ fn package(root: &Path, manifest: &PluginManifestV2, signer: &Path) -> PluginIns
         (func (export "__agistack_activate") (param i32 i32) (result i64) i64.const {ok})
         (func (export "__agistack_invoke") (param i32 i32 i32) (result i64) i64.const {selected})
         (func (export "__agistack_dispose"))
-        (func (export "__agistack_stream_v1_notes"))
-        (func (export "__agistack_service_v1_notes")))"#,
+        (func (export "__agistack_stream_v1_{service}"))
+        (func (export "__agistack_service_v1_{service}")))"#,
         manifest_ptr = (1024_u64 << 32) | contract.len() as u64,
         ok = (32_u64 << 32) | 11,
-        selected = (64_u64 << 32) | 14,
+        selected = (64_u64 << 32) | (9 + service.len()) as u64,
     ))
     .unwrap();
     fs::write(stage.path().join("backend/plugin.wasm"), module).unwrap();

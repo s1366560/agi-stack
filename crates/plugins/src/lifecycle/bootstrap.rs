@@ -71,20 +71,24 @@ impl PluginManager {
 
         // Collect all candidate manifests that should be enabled.
         // Tuple: (plugin_id, manifest, use_native_only).
+        // In Cloud cluster mode, local emptyDir disk packages must never mount before
+        // ReplicaSyncWorker re-verifies them against PostgreSQL `plugin_trusted_publishers`.
         let mut to_mount: Vec<(String, PluginManifestV2, bool)> = Vec::new();
-        if options.disable_external_plugins {
-            if let Ok(pkgs) = self.packages.read() {
-                for id in pkgs.keys() {
-                    self.logs.record(
-                        "info",
-                        "lifecycle",
-                        Some(id),
-                        None,
-                        format!(
-                            "Safe Mode (--disable-external-plugins): skipped external plugin '{id}' on boot"
-                        ),
-                        json!({ "safe_mode": true }),
-                    );
+        if options.disable_external_plugins || self.is_cluster_mode() {
+            if options.disable_external_plugins {
+                if let Ok(pkgs) = self.packages.read() {
+                    for id in pkgs.keys() {
+                        self.logs.record(
+                            "info",
+                            "lifecycle",
+                            Some(id),
+                            None,
+                            format!(
+                                "Safe Mode (--disable-external-plugins): skipped external plugin '{id}' on boot"
+                            ),
+                            json!({ "safe_mode": true }),
+                        );
+                    }
                 }
             }
             for (id, manifest) in self.native_manifests() {

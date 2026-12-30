@@ -81,6 +81,7 @@ pub(super) fn sample_backup_dest() -> S3BackupDestination {
             secret_access_key_key: "bkSecretKey".into(),
             session_token_key: Some("bkSessionToken".into()),
         },
+        ca_bundle_config_map_ref: None,
     }
 }
 
@@ -183,6 +184,9 @@ fn deployment_builder_omits_replicas_when_hpa_active_and_forces_zero_when_quiesc
             key: "apiKey".into(),
         }),
         sync_secrets_on_boot: true,
+        persistence_mode: Some(crate::crd::CubeSandboxPersistenceMode::DurableVolume),
+        default_volume_driver: Some("juicefs".into()),
+        require_durable_workspace: true,
     });
     cluster.spec.llm = Some(LlmSpec {
         env_from_secret_refs: vec!["llm-provider-keys".into()],
@@ -216,6 +220,7 @@ fn deployment_builder_omits_replicas_when_hpa_active_and_forces_zero_when_quiesc
             image_override: Some("ghcr.io/s1366560/agistack-host:v0.3.1".into()),
             quiesced: false,
             skip_auto_migrate: true,
+            ..Default::default()
         },
     );
     let spec = dep.spec.as_ref().expect("DeploymentSpec");
@@ -446,6 +451,9 @@ fn deployment_builder_omits_replicas_when_hpa_active_and_forces_zero_when_quiesc
         "apiKey",
     );
     assert_env_value(host, "AGISTACK_SANDBOX_SYNC_SECRETS", "1");
+    assert_env_value(host, "AGISTACK_SANDBOX_PERSISTENCE_MODE", "durable_volume");
+    assert_env_value(host, "AGISTACK_CUBESANDBOX_VOLUME_DRIVER", "juicefs");
+    assert_env_value(host, "AGISTACK_REQUIRE_DURABLE_WORKSPACE", "1");
     assert_env_value(host, "AGISTACK_MAX_TURN_TOKENS", "64000");
 
     let env_from = host.env_from.as_deref().unwrap_or_default();
@@ -462,6 +470,7 @@ fn deployment_builder_omits_replicas_when_hpa_active_and_forces_zero_when_quiesc
             image_override: None,
             quiesced: true,
             skip_auto_migrate: false,
+            ..Default::default()
         },
     );
     assert_eq!(quiesced_dep.spec.as_ref().and_then(|s| s.replicas), Some(0));
@@ -545,7 +554,7 @@ fn deployment_builder_mounts_seed_plugins_and_opt_in_dind_sidecar() {
     );
     assert_env_value(host, "AGISTACK_SANDBOX_ACTIVE_PROVIDER", "docker");
     assert_env_value(host, "AGISTACK_SANDBOX_FALLBACK_ENABLED", "false");
-    assert_env_value(host, "DOCKER_HOST", "tcp://127.0.0.1:2375");
+    assert_env_value(host, "DOCKER_HOST", "unix:///var/run/docker/docker.sock");
     assert_env_value(host, "AGISTACK_REQUIRE_DOCKER_ON_BOOT", "1");
     let seed_mount = host
         .volume_mounts
@@ -556,7 +565,7 @@ fn deployment_builder_mounts_seed_plugins_and_opt_in_dind_sidecar() {
         .expect("host seed-plugins mount");
     assert_eq!(seed_mount.read_only, Some(true));
 
-    // Native Kubernetes sidecar container in initContainers with loopback-only bind & TCP startupProbe.
+    // Native Kubernetes sidecar container in initContainers using shared Unix socket volume.
     let dind = &init[1];
     assert_eq!(dind.name, "dind");
     assert_eq!(dind.image.as_deref(), Some("docker:27.4-dind"));
@@ -570,11 +579,12 @@ fn deployment_builder_mounts_seed_plugins_and_opt_in_dind_sidecar() {
         Some(
             &[
                 "dockerd".to_string(),
-                "--host=tcp://127.0.0.1:2375".to_string(),
-                "--host=unix:///var/run/docker.sock".to_string(),
+                "--host=unix:///var/run/docker/docker.sock".to_string(),
+                "--exec-root=/var/run/docker-exec".to_string(),
+                "--group=10001".to_string(),
             ][..]
         ),
-        "DinD args must start with `dockerd` and bind strictly to loopback 127.0.0.1:2375"
+        "DinD args must start with `dockerd`, isolate exec-root, and expose only the shared Unix socket"
     );
     let dind_sc = dind
         .security_context
@@ -591,7 +601,7 @@ fn deployment_builder_mounts_seed_plugins_and_opt_in_dind_sidecar() {
         .expect("dind exec startupProbe to gate agistack-host boot");
     assert!(
         dind_probe.tcp_socket.is_none(),
-        "dind startupProbe must use in-container exec rather than kubelet tcpSocket to 127.0.0.1"
+        "dind startupProbe must use in-container exec rather than kubelet tcpSocket"
     );
     let dind_exec_cmd = dind_probe.exec.as_ref().and_then(|e| e.command.as_deref());
     assert_eq!(
@@ -600,7 +610,7 @@ fn deployment_builder_mounts_seed_plugins_and_opt_in_dind_sidecar() {
             &[
                 "docker".to_string(),
                 "-H".to_string(),
-                "tcp://127.0.0.1:2375".to_string(),
+                "unix:///var/run/docker/docker.sock".to_string(),
                 "info".to_string(),
             ][..]
         )

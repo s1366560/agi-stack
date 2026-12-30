@@ -104,6 +104,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "agistack-admin-api"
+version = "0.2.0"
+dependencies = [
+ "agistack-admin-contracts",
+ "agistack-net-guard",
+ "agistack-saas-governance",
+ "agistack-storage-pg",
+ "agistack-vault-auth",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "futures",
+ "hmac 0.12.1",
+ "k8s-openapi",
+ "kube",
+ "rustls 0.23.48",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tower-http 0.6.11",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "agistack-admin-contracts"
 version = "0.2.0"
 dependencies = [
@@ -632,11 +666,13 @@ dependencies = [
  "agistack-harness",
  "agistack-llm",
  "agistack-llm-router",
+ "agistack-mcp",
  "agistack-mcp-plugin",
  "agistack-opensky-plugin",
  "agistack-ptc-wasm",
  "agistack-runtime",
  "agistack-sandbox-docker",
+ "agistack-sandbox-provider",
  "agistack-tools-workspace",
  "agistack-workspace-policy",
  "async-trait",
@@ -1035,6 +1071,7 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "chrono-tz 0.10.4",
  "cron",
  "futures",
  "k8s-openapi",
@@ -1068,7 +1105,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-orchestration-plugin"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "agistack-agent-runtime-contracts",
  "agistack-core",
@@ -1644,7 +1681,7 @@ dependencies = [
 
 [[package]]
 name = "agistack-workflows-plugin"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "agistack-agent-runtime-contracts",
  "agistack-core",

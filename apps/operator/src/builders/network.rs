@@ -1,5 +1,7 @@
 //! Pure Service, Ingress, NetworkPolicy, and ServiceMonitor builders for `AgiStackCluster`.
 
+use std::collections::BTreeMap;
+
 use k8s_openapi::api::core::v1::{Service, ServicePort, ServiceSpec};
 use k8s_openapi::api::networking::v1::{
     HTTPIngressPath, HTTPIngressRuleValue, IPBlock, Ingress, IngressBackend, IngressRule,
@@ -15,13 +17,14 @@ use serde_json::{json, Map, Value};
 use crate::crd::{AgiStackCluster, NetworkPolicyEgressMode};
 
 use super::{
-    cluster_resource_name, common_labels, controller_owner_refs, selector_labels, trimmed_opt,
-    COMPONENT_HOST, HTTP_PORT, HTTP_PORT_NAME, METRICS_PORT_NAME,
+    cluster_pods_selector_labels, cluster_resource_name, common_labels, controller_owner_refs,
+    selector_labels, trimmed_opt, COMPONENT_HOST, HTTP_PORT, HTTP_PORT_NAME, METRICS_PORT_NAME,
 };
 
-const DEFAULT_SCRAPE_INTERVAL: &str = "30s";
+pub(crate) const DEFAULT_SCRAPE_INTERVAL: &str = "30s";
+pub(crate) const DEFAULT_NGINX_PROXY_BODY_SIZE: &str = "64m";
 
-const RESTRICTED_EGRESS_BLOCKED_CIDRS: &[&str] = &[
+pub(crate) const RESTRICTED_EGRESS_BLOCKED_CIDRS: &[&str] = &[
     "10.0.0.0/8",
     "100.64.0.0/10",
     "127.0.0.0/8",
@@ -30,6 +33,9 @@ const RESTRICTED_EGRESS_BLOCKED_CIDRS: &[&str] = &[
     "172.16.0.0/12",
     "192.168.0.0/16",
 ];
+
+pub(crate) const RESTRICTED_EGRESS_BLOCKED_IPV6_CIDRS: &[&str] =
+    &["::1/128", "fc00::/7", "fe80::/10", "fd00:ec2::254/128"];
 
 /// Build the internal `ClusterIP` Service exposing HTTP (`8000`) and internal metrics (`metricsPort`).
 pub fn build_service(cluster: &AgiStackCluster) -> Service {
@@ -91,6 +97,16 @@ pub fn build_ingress(cluster: &AgiStackCluster) -> Option<Ingress> {
         annotations
             .entry("nginx.ingress.kubernetes.io/proxy-buffering".to_string())
             .or_insert_with(|| "off".to_string());
+        let max_body = trimmed_opt(ingress.max_body_size.as_deref())
+            .unwrap_or_else(|| DEFAULT_NGINX_PROXY_BODY_SIZE.to_string());
+        annotations
+            .entry("nginx.ingress.kubernetes.io/proxy-body-size".to_string())
+            .or_insert(max_body);
+        if !ingress.tls.is_empty() {
+            annotations
+                .entry("nginx.ingress.kubernetes.io/ssl-redirect".to_string())
+                .or_insert_with(|| "true".to_string());
+        }
     }
 
     let svc_name = cluster_resource_name(cluster);
@@ -149,7 +165,8 @@ pub fn build_ingress(cluster: &AgiStackCluster) -> Option<Ingress> {
     })
 }
 
-/// Build the optional `networking.k8s.io/v1 NetworkPolicy` isolating ingress and egress traffic.
+/// Build the optional `networking.k8s.io/v1 NetworkPolicy` isolating ingress and egress traffic
+/// for ALL cluster pods (Host Deployment and migration/backup/restore/cleanup Jobs).
 pub fn build_network_policy(cluster: &AgiStackCluster) -> Option<NetworkPolicy> {
     let np = &cluster.spec.network_policy;
     if !np.enabled {
@@ -192,6 +209,26 @@ pub fn build_network_policy(cluster: &AgiStackCluster) -> Option<NetworkPolicy> 
         });
     }
 
+    let dns_ns = np
+        .dns_namespace_selector
+        .clone()
+        .unwrap_or_else(|| LabelSelector {
+            match_labels: Some(BTreeMap::from([(
+                "kubernetes.io/metadata.name".to_string(),
+                "kube-system".to_string(),
+            )])),
+            ..Default::default()
+        });
+    let dns_pod = np
+        .dns_pod_selector
+        .clone()
+        .unwrap_or_else(|| LabelSelector {
+            match_labels: Some(BTreeMap::from([(
+                "k8s-app".to_string(),
+                "kube-dns".to_string(),
+            )])),
+            ..Default::default()
+        });
     let mut egress_rules = vec![NetworkPolicyEgressRule {
         ports: Some(vec![
             NetworkPolicyPort {
@@ -201,25 +238,44 @@ pub fn build_network_policy(cluster: &AgiStackCluster) -> Option<NetworkPolicy> 
             },
             tcp_port(53),
         ]),
-        to: None,
+        to: Some(vec![NetworkPolicyPeer {
+            namespace_selector: Some(dns_ns),
+            pod_selector: Some(dns_pod),
+            ip_block: None,
+        }]),
     }];
 
     if np.egress_mode == NetworkPolicyEgressMode::RestrictedPublicHttps {
         egress_rules.push(NetworkPolicyEgressRule {
             ports: Some(vec![tcp_port(443)]),
-            to: Some(vec![NetworkPolicyPeer {
-                ip_block: Some(IPBlock {
-                    cidr: "0.0.0.0/0".to_string(),
-                    except: Some(
-                        RESTRICTED_EGRESS_BLOCKED_CIDRS
-                            .iter()
-                            .map(|cidr| (*cidr).to_string())
-                            .collect(),
-                    ),
-                }),
-                namespace_selector: None,
-                pod_selector: None,
-            }]),
+            to: Some(vec![
+                NetworkPolicyPeer {
+                    ip_block: Some(IPBlock {
+                        cidr: "0.0.0.0/0".to_string(),
+                        except: Some(
+                            RESTRICTED_EGRESS_BLOCKED_CIDRS
+                                .iter()
+                                .map(|cidr| (*cidr).to_string())
+                                .collect(),
+                        ),
+                    }),
+                    namespace_selector: None,
+                    pod_selector: None,
+                },
+                NetworkPolicyPeer {
+                    ip_block: Some(IPBlock {
+                        cidr: "::/0".to_string(),
+                        except: Some(
+                            RESTRICTED_EGRESS_BLOCKED_IPV6_CIDRS
+                                .iter()
+                                .map(|cidr| (*cidr).to_string())
+                                .collect(),
+                        ),
+                    }),
+                    namespace_selector: None,
+                    pod_selector: None,
+                },
+            ]),
         });
     }
 
@@ -235,7 +291,7 @@ pub fn build_network_policy(cluster: &AgiStackCluster) -> Option<NetworkPolicy> 
         },
         spec: Some(K8sNetworkPolicySpec {
             pod_selector: Some(LabelSelector {
-                match_labels: Some(selector_labels(cluster)),
+                match_labels: Some(cluster_pods_selector_labels(cluster)),
                 ..Default::default()
             }),
             policy_types: Some(vec!["Ingress".to_string(), "Egress".to_string()]),
@@ -303,10 +359,81 @@ pub fn build_service_monitor(cluster: &AgiStackCluster) -> Option<Value> {
     }))
 }
 
-fn tcp_port(port: i32) -> NetworkPolicyPort {
+pub(crate) fn tcp_port(port: i32) -> NetworkPolicyPort {
     NetworkPolicyPort {
         port: Some(IntOrString::Int(port)),
         protocol: Some("TCP".to_string()),
         end_port: None,
+    }
+}
+
+pub(crate) fn default_dns_egress_rule(
+    dns_namespace_selector: Option<&LabelSelector>,
+    dns_pod_selector: Option<&LabelSelector>,
+) -> NetworkPolicyEgressRule {
+    let dns_ns = dns_namespace_selector
+        .cloned()
+        .unwrap_or_else(|| LabelSelector {
+            match_labels: Some(BTreeMap::from([(
+                "kubernetes.io/metadata.name".to_string(),
+                "kube-system".to_string(),
+            )])),
+            ..Default::default()
+        });
+    let dns_pod = dns_pod_selector.cloned().unwrap_or_else(|| LabelSelector {
+        match_labels: Some(BTreeMap::from([(
+            "k8s-app".to_string(),
+            "kube-dns".to_string(),
+        )])),
+        ..Default::default()
+    });
+    NetworkPolicyEgressRule {
+        ports: Some(vec![
+            NetworkPolicyPort {
+                port: Some(IntOrString::Int(53)),
+                protocol: Some("UDP".to_string()),
+                end_port: None,
+            },
+            tcp_port(53),
+        ]),
+        to: Some(vec![NetworkPolicyPeer {
+            namespace_selector: Some(dns_ns),
+            pod_selector: Some(dns_pod),
+            ip_block: None,
+        }]),
+    }
+}
+
+pub(crate) fn restricted_public_https_egress_rule() -> NetworkPolicyEgressRule {
+    NetworkPolicyEgressRule {
+        ports: Some(vec![tcp_port(443)]),
+        to: Some(vec![
+            NetworkPolicyPeer {
+                ip_block: Some(IPBlock {
+                    cidr: "0.0.0.0/0".to_string(),
+                    except: Some(
+                        RESTRICTED_EGRESS_BLOCKED_CIDRS
+                            .iter()
+                            .map(|cidr| (*cidr).to_string())
+                            .collect(),
+                    ),
+                }),
+                namespace_selector: None,
+                pod_selector: None,
+            },
+            NetworkPolicyPeer {
+                ip_block: Some(IPBlock {
+                    cidr: "::/0".to_string(),
+                    except: Some(
+                        RESTRICTED_EGRESS_BLOCKED_IPV6_CIDRS
+                            .iter()
+                            .map(|cidr| (*cidr).to_string())
+                            .collect(),
+                    ),
+                }),
+                namespace_selector: None,
+                pod_selector: None,
+            },
+        ]),
     }
 }

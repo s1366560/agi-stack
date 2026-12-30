@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::agent::doom_loop::CostBudget;
+use crate::agent::budget::CostBudget;
 use crate::agent::projections::AssistantStreamFrame;
 use crate::agent::session::{
     CacheControlHint, CompactStreamFrame, ContentBlock, DerivedModelMessage, EpochHeader,
@@ -280,18 +280,10 @@ pub struct StepRoute {
     /// Last actual input on the current surface, excluding injected runtime reminders.
     /// This sequence is internal and never included in a provider payload.
     pub last_input_seq: Option<SessionSeq>,
-    /// A supervisor may reuse only the target selected by its original generation.
-    pub supervisor_target: Option<crate::agent::session::RequestContext>,
 }
 
 #[async_trait]
 pub trait SurfaceModelPort: Send + Sync {
-    /// Stable, credential-free endpoint identity for checking a fenced successor.
-    /// Implementations without a verifiable identity must not invent one.
-    fn supervision_binding(&self) -> Option<String> {
-        None
-    }
-
     async fn generate_step(
         &self,
         header: &EpochHeader,
@@ -305,13 +297,8 @@ pub trait SurfaceModelPort: Send + Sync {
         request: &ModelStepRequest<'_>,
         on_frame: &(dyn Fn(CompactStreamFrame) + Send + Sync),
         cancel: Option<&LoopCancellation>,
-        route: &StepRoute,
+        _route: &StepRoute,
     ) -> CoreResult<ModelStepOutput> {
-        if route.supervisor_target.as_ref().is_some_and(|target| {
-            target.provider != request.header.provider || target.model != request.header.model
-        }) {
-            return Err(CoreError::Llm("SUPERVISOR_ROUTE_UNAVAILABLE".into()));
-        }
         self.stream_step(request, on_frame, cancel).await
     }
 

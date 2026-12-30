@@ -169,6 +169,15 @@ pub enum HostCall {
     EvalPinnedPolicy {
         request: agistack_plugin_abi::AbiEvalPinnedPolicyRequest,
     },
+    SandboxUsesRemoteFs {
+        #[serde(default)]
+        session_id: Option<String>,
+    },
+    SandboxFsReadFile {
+        #[serde(default)]
+        session_id: Option<String>,
+        path: String,
+    },
 }
 
 pub fn encode_wasm(bytes: &[u8]) -> io::Result<String> {

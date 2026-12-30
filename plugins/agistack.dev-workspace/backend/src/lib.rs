@@ -285,6 +285,7 @@ impl WorkspaceChangesService {
                 }
                 let (added_lines, removed_lines) = count_diff_lines(&diff);
                 entries.push(WorkspaceChangeEntry {
+                    can_revert: None,
                     path: rel_path,
                     status,
                     added_lines,

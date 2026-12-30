@@ -301,11 +301,11 @@ export function waitForPendingApproval(host, sessionId, { auth, timeoutMs = DEFA
 
 // Exercise the normal approval path for a known set of scripted tool calls.
 // The caller supplies the fixture's exact IDs and tool names for this turn.
-export async function approveFixtureTools(host, sessionId, calls) {
+export async function approveFixtureTools(host, sessionId, calls, { auth } = {}) {
   const remaining = new Map(calls);
   assert.equal(remaining.size, calls.length);
   while (remaining.size) {
-    const pending = await waitForPendingApproval(host, sessionId, {timeoutMs: 10000});
+    const pending = await waitForPendingApproval(host, sessionId, {auth, timeoutMs: 10000});
     for (const item of pending) {
       assert.equal(item.session_id, sessionId);
       assert.equal(item.kind, 'tool_approval');
@@ -313,7 +313,7 @@ export async function approveFixtureTools(host, sessionId, calls) {
       assert.ok(remaining.delete(item.call_id));
       const path = '/api/v1/p/agistack.agent-runtime/sessions/' + encodeURIComponent(sessionId)
         + '/approvals/' + encodeURIComponent(item.call_id);
-      await host.json('POST', path, {json: {decision: 'approve_once'}});
+      await host.json('POST', path, {auth, json: {decision: 'approve_once'}});
     }
   }
 }

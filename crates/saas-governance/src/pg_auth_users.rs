@@ -9,9 +9,25 @@ use agistack_vault_auth::{hash_password, TenantRole};
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::auth_store::{PlatformAuthStore, PlatformRoleBinding};
+use crate::auth_store::PlatformRoleBinding;
 use crate::error::{now_ms, GovernanceError, GovernanceResult};
 use crate::pg_auth::{pg_err, PgPlatformAuthStore};
+
+fn resolve_user_platform_role(r: &sqlx::postgres::PgRow) -> Option<PlatformRoleDto> {
+    let binding_exists = r.get::<Option<String>, _>("binding_user_id").is_some();
+    let raw_pr: Option<String> = r.get("platform_role");
+    let revoked_at: Option<i64> = r.get("platform_revoked_at_ms");
+    if binding_exists {
+        if revoked_at.is_some() {
+            None
+        } else {
+            raw_pr.as_deref().and_then(PlatformRoleDto::parse)
+        }
+    } else {
+        let has_legacy_superadmin: bool = r.get("has_legacy_superadmin");
+        has_legacy_superadmin.then_some(PlatformRoleDto::PlatformSuperadmin)
+    }
+}
 
 impl PgPlatformAuthStore {
     pub(crate) async fn pg_list_users(
@@ -21,11 +37,12 @@ impl PgPlatformAuthStore {
         let user_rows = if let Some(tid) = tenant_filter {
             sqlx::query(
                 "SELECT u.id, u.email, u.display_name, u.is_active, u.created_at_ms, \
-                        p.user_id AS binding_user_id, p.role AS platform_role, p.revoked_at_ms AS platform_revoked_at_ms \
+                        p.user_id AS binding_user_id, p.role AS platform_role, p.revoked_at_ms AS platform_revoked_at_ms, \
+                        EXISTS(SELECT 1 FROM memberships sm WHERE sm.user_id = u.id AND sm.role = 'superadmin') AS has_legacy_superadmin \
                  FROM users u \
                  JOIN memberships m ON m.user_id = u.id AND m.tenant_id = $1 \
                  LEFT JOIN platform_role_bindings p ON p.user_id = u.id \
-                 ORDER BY u.created_at_ms ASC",
+                 ORDER BY u.created_at_ms ASC, u.id ASC",
             )
             .bind(tid)
             .fetch_all(&self.pool)
@@ -34,22 +51,44 @@ impl PgPlatformAuthStore {
         } else {
             sqlx::query(
                 "SELECT u.id, u.email, u.display_name, u.is_active, u.created_at_ms, \
-                        p.user_id AS binding_user_id, p.role AS platform_role, p.revoked_at_ms AS platform_revoked_at_ms \
+                        p.user_id AS binding_user_id, p.role AS platform_role, p.revoked_at_ms AS platform_revoked_at_ms, \
+                        EXISTS(SELECT 1 FROM memberships sm WHERE sm.user_id = u.id AND sm.role = 'superadmin') AS has_legacy_superadmin \
                  FROM users u \
                  LEFT JOIN platform_role_bindings p ON p.user_id = u.id \
-                 ORDER BY u.created_at_ms ASC",
+                 ORDER BY u.created_at_ms ASC, u.id ASC",
             )
             .fetch_all(&self.pool)
             .await
             .map_err(|e| pg_err("list all users", e))?
         };
-        let mem_rows = sqlx::query(
-            "SELECT m.tenant_id, m.user_id, u.email, u.display_name, m.role, m.created_at_ms \
-             FROM memberships m JOIN users u ON u.id = m.user_id",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| pg_err("list all memberships", e))?;
+        if user_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let user_ids: Vec<String> = user_rows.iter().map(|r| r.get("id")).collect();
+        let mem_rows = if let Some(tid) = tenant_filter {
+            sqlx::query(
+                "SELECT m.tenant_id, m.user_id, u.email, u.display_name, m.role, m.created_at_ms \
+                 FROM memberships m JOIN users u ON u.id = m.user_id \
+                 WHERE m.user_id = ANY($1) AND m.tenant_id = $2 \
+                 ORDER BY m.created_at_ms ASC, m.tenant_id ASC",
+            )
+            .bind(&user_ids)
+            .bind(tid)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| pg_err("list scoped memberships", e))?
+        } else {
+            sqlx::query(
+                "SELECT m.tenant_id, m.user_id, u.email, u.display_name, m.role, m.created_at_ms \
+                 FROM memberships m JOIN users u ON u.id = m.user_id \
+                 WHERE m.user_id = ANY($1) \
+                 ORDER BY m.created_at_ms ASC, m.tenant_id ASC",
+            )
+            .bind(&user_ids)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| pg_err("list user memberships", e))?
+        };
         let mut by_user: BTreeMap<String, Vec<AdminMembershipDto>> = BTreeMap::new();
         for mr in mem_rows {
             let uid: String = mr.get("user_id");
@@ -69,29 +108,15 @@ impl PgPlatformAuthStore {
             .into_iter()
             .map(|r| {
                 let uid: String = r.get("id");
-                let binding_exists = r.get::<Option<String>, _>("binding_user_id").is_some();
-                let raw_pr: Option<String> = r.get("platform_role");
-                let revoked_at: Option<i64> = r.get("platform_revoked_at_ms");
+                let platform_role = resolve_user_platform_role(&r);
                 let memberships = by_user.remove(&uid).unwrap_or_default();
-                let pr = if binding_exists {
-                    if revoked_at.is_some() {
-                        None
-                    } else {
-                        raw_pr.as_deref().and_then(PlatformRoleDto::parse)
-                    }
-                } else {
-                    memberships
-                        .iter()
-                        .any(|m| m.role == "superadmin")
-                        .then_some(PlatformRoleDto::PlatformSuperadmin)
-                };
                 AdminUserDto {
                     id: uid,
                     email: r.get("email"),
                     display_name: r.get("display_name"),
                     is_active: r.get("is_active"),
                     created_at_ms: r.get("created_at_ms"),
-                    platform_role: pr,
+                    platform_role,
                     memberships,
                 }
             })
@@ -168,32 +193,88 @@ impl PgPlatformAuthStore {
         is_active: Option<bool>,
     ) -> GovernanceResult<AdminUserDto> {
         let now = now_ms();
-        if let Some(dn) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
-            sqlx::query("UPDATE users SET display_name = $2, updated_at_ms = $3 WHERE id = $1")
-                .bind(user_id)
-                .bind(dn)
-                .bind(now)
-                .execute(&self.pool)
-                .await
-                .map_err(|e| pg_err("update user display_name", e))?;
+        let clean_dn = display_name.map(str::trim).filter(|s| !s.is_empty());
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| pg_err("begin update user tx", e))?;
+        let res = sqlx::query(
+            "UPDATE users \
+             SET display_name = COALESCE($2, display_name), \
+                 is_active = COALESCE($3, is_active), \
+                 updated_at_ms = CASE WHEN $2::TEXT IS NOT NULL OR $3::BOOLEAN IS NOT NULL THEN $4 ELSE updated_at_ms END \
+             WHERE id = $1",
+        )
+        .bind(user_id)
+        .bind(clean_dn)
+        .bind(is_active)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| pg_err("update user", e))?;
+        if res.rows_affected() == 0 {
+            return Err(GovernanceError::NotFound(format!("user '{user_id}'")));
         }
-        if let Some(active) = is_active {
-            sqlx::query("UPDATE users SET is_active = $2, updated_at_ms = $3 WHERE id = $1")
-                .bind(user_id)
-                .bind(active)
-                .bind(now)
-                .execute(&self.pool)
-                .await
-                .map_err(|e| pg_err("update user is_active", e))?;
-            if !active {
-                let _ = self.revoke_all_user_sessions(user_id).await?;
-            }
+        if is_active == Some(false) {
+            sqlx::query(
+                "UPDATE user_sessions SET revoked_at_ms = $2 \
+                 WHERE user_id = $1 AND revoked_at_ms IS NULL",
+            )
+            .bind(user_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| pg_err("revoke sessions on user deactivation", e))?;
         }
-        self.pg_list_users(None)
-            .await?
+        let user_row = sqlx::query(
+            "SELECT u.id, u.email, u.display_name, u.is_active, u.created_at_ms, \
+                    p.user_id AS binding_user_id, p.role AS platform_role, p.revoked_at_ms AS platform_revoked_at_ms, \
+                    EXISTS(SELECT 1 FROM memberships sm WHERE sm.user_id = u.id AND sm.role = 'superadmin') AS has_legacy_superadmin \
+             FROM users u \
+             LEFT JOIN platform_role_bindings p ON p.user_id = u.id \
+             WHERE u.id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| pg_err("fetch updated user", e))?
+        .ok_or_else(|| GovernanceError::NotFound(format!("user '{user_id}'")))?;
+        let mem_rows = sqlx::query(
+            "SELECT m.tenant_id, m.user_id, u.email, u.display_name, m.role, m.created_at_ms \
+             FROM memberships m JOIN users u ON u.id = m.user_id \
+             WHERE m.user_id = $1 \
+             ORDER BY m.created_at_ms ASC, m.tenant_id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| pg_err("fetch updated user memberships", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| pg_err("commit update user tx", e))?;
+
+        let memberships = mem_rows
             .into_iter()
-            .find(|u| u.id == user_id)
-            .ok_or_else(|| GovernanceError::NotFound(format!("user '{user_id}'")))
+            .map(|mr| AdminMembershipDto {
+                tenant_id: mr.get("tenant_id"),
+                user_id: mr.get("user_id"),
+                email: mr.get("email"),
+                display_name: mr.get("display_name"),
+                role: mr.get("role"),
+                created_at_ms: mr.get("created_at_ms"),
+            })
+            .collect();
+        let platform_role = resolve_user_platform_role(&user_row);
+        Ok(AdminUserDto {
+            id: user_row.get("id"),
+            email: user_row.get("email"),
+            display_name: user_row.get("display_name"),
+            is_active: user_row.get("is_active"),
+            created_at_ms: user_row.get("created_at_ms"),
+            platform_role,
+            memberships,
+        })
     }
 
     pub(crate) async fn pg_list_memberships(
@@ -203,7 +284,7 @@ impl PgPlatformAuthStore {
         let rows = sqlx::query(
             "SELECT m.tenant_id, m.user_id, u.email, u.display_name, m.role, m.created_at_ms \
              FROM memberships m JOIN users u ON u.id = m.user_id \
-             WHERE m.tenant_id = $1 ORDER BY m.created_at_ms ASC",
+             WHERE m.tenant_id = $1 ORDER BY m.created_at_ms ASC, m.user_id ASC",
         )
         .bind(tenant_id)
         .fetch_all(&self.pool)
@@ -254,24 +335,47 @@ impl PgPlatformAuthStore {
         tenant_id: &str,
         user_id: &str,
     ) -> GovernanceResult<bool> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| pg_err("begin remove membership tx", e))?;
         let res = sqlx::query("DELETE FROM memberships WHERE tenant_id = $1 AND user_id = $2")
             .bind(tenant_id)
             .bind(user_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| pg_err("remove membership", e))?;
         if res.rows_affected() > 0 {
-            let _ = sqlx::query(
+            let now = now_ms();
+            sqlx::query(
                 "UPDATE user_sessions SET revoked_at_ms = $3 \
                  WHERE user_id = $1 AND tenant_id = $2 AND revoked_at_ms IS NULL",
             )
             .bind(user_id)
             .bind(tenant_id)
-            .bind(now_ms())
-            .execute(&self.pool)
-            .await;
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| pg_err("revoke sessions on membership removal", e))?;
+            sqlx::query(
+                "UPDATE api_keys SET revoked_at_ms = $3 \
+                 WHERE user_id = $1 AND tenant_id = $2 AND revoked_at_ms IS NULL",
+            )
+            .bind(user_id)
+            .bind(tenant_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| pg_err("revoke api keys on membership removal", e))?;
+            tx.commit()
+                .await
+                .map_err(|e| pg_err("commit remove membership tx", e))?;
             Ok(true)
         } else {
+            tx.commit()
+                .await
+                .map_err(|e| pg_err("commit remove membership noop tx", e))?;
             Ok(false)
         }
     }

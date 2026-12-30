@@ -11,7 +11,6 @@ use std::sync::{Arc, RwLock};
 use agistack_runtime::{
     Context, FiberState, HostKernel, PluginManifestV2, WasmJsExecutorPort, ZeroPrivilegePlugin,
 };
-use chrono::Utc;
 
 use crate::config::transaction::ProfileState;
 use crate::fiber_bridge::InstalledPackageState;
@@ -103,6 +102,8 @@ pub struct PluginManager {
     pub(crate) seed_plugins_dir: RwLock<Option<PathBuf>>,
     pub(crate) native_companion_hook:
         RwLock<Option<Arc<dyn crate::lifecycle::companion::NativeCompanionHostHook>>>,
+    pub(crate) management_mode: RwLock<crate::cluster_backend::PluginManagementMode>,
+    pub(crate) cluster: RwLock<Option<Arc<crate::cluster_sync::ClusterPluginRuntime>>>,
     pub(crate) post_commit: crate::lifecycle::staged::PostCommitQueue,
     pub(crate) auto_reclaim_idle_ms: std::sync::atomic::AtomicU64,
 }
@@ -120,6 +121,44 @@ impl PluginManager {
     pub(crate) fn external_plugins_disabled(&self) -> bool {
         self.external_disabled
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Configure whether runtime plugin management mutations are permitted (`Dynamic`)
+    /// or fail closed (`DeclarativeOnly`).
+    pub fn set_management_mode(&self, mode: crate::cluster_backend::PluginManagementMode) {
+        if let Ok(mut guard) = self.management_mode.write() {
+            *guard = mode;
+        }
+    }
+
+    pub fn management_mode(&self) -> crate::cluster_backend::PluginManagementMode {
+        self.management_mode
+            .read()
+            .map(|m| *m)
+            .unwrap_or(crate::cluster_backend::PluginManagementMode::Dynamic)
+    }
+
+    pub(crate) fn ensure_writes_allowed(&self) -> Result<(), String> {
+        if self.management_mode() == crate::cluster_backend::PluginManagementMode::DeclarativeOnly {
+            return Err(crate::cluster_backend::ERR_DECLARATIVE_ONLY.to_string());
+        }
+        Ok(())
+    }
+
+    /// Stable logical scope bytes used for Vault config secret rollback & owner slots:
+    /// `project_id || '\0' || profile_name` in Cloud cluster mode, preserving exact local
+    /// single-node `profile_name` key derivation when unattached.
+    pub(crate) fn logical_scope_bytes(&self) -> Vec<u8> {
+        if let Some(cluster) = self.cluster_backend() {
+            let mut buf =
+                Vec::with_capacity(cluster.project_id.len() + 1 + self.profile_name.len());
+            buf.extend_from_slice(cluster.project_id.as_bytes());
+            buf.push(0);
+            buf.extend_from_slice(self.profile_name.as_bytes());
+            buf
+        } else {
+            self.profile_name.as_bytes().to_vec()
+        }
     }
 
     /// Validate strict SemVer 2.0.0 (`MAJOR.MINOR.PATCH[-PRERELEASE][+BUILD]`)
@@ -274,6 +313,8 @@ impl PluginManager {
             default_plugins_spec: RwLock::new(Vec::new()),
             seed_plugins_dir: RwLock::new(None),
             native_companion_hook: RwLock::new(None),
+            management_mode: RwLock::new(crate::cluster_backend::PluginManagementMode::Dynamic),
+            cluster: RwLock::new(None),
             post_commit: Default::default(),
             auto_reclaim_idle_ms: std::sync::atomic::AtomicU64::new(DEFAULT_AUTO_RECLAIM_IDLE_MS),
         });
@@ -609,19 +650,34 @@ impl PluginManager {
     }
 
     pub async fn list_plugins_versioned(&self) -> Result<(Vec<InstalledPluginView>, u64), String> {
+        let cluster_desired_rev = if let Some(rt) = self.cluster_runtime() {
+            rt.backend
+                .state
+                .get_head()
+                .await
+                .ok()
+                .flatten()
+                .map(|h| h.desired_revision.max(0) as u64)
+        } else {
+            None
+        };
         // Subscribe before waiting for the lock so a request arriving while
         // the snapshot is being prepared can also use it.
         let mut views = self.update_view.subscribe();
         let _serial = tokio::select! {
             biased;
             Ok(view) = views.wait_for(Option::is_some) => {
-                let snapshot = Arc::clone(view.as_ref().expect("matched a published view"));
+                let mut snapshot = (**view.as_ref().expect("matched a published view")).clone();
                 drop(view);
-                return Ok((*snapshot).clone());
+                if let Some(rev) = cluster_desired_rev {
+                    snapshot.1 = rev;
+                }
+                return Ok(snapshot);
             }
             locked = self.lock_profile() => locked?,
         };
-        self.collect_plugin_views().await
+        let (items, local_rev) = self.collect_plugin_views().await?;
+        Ok((items, cluster_desired_rev.unwrap_or(local_rev)))
     }
 
     async fn collect_plugin_views(&self) -> Result<PluginOverview, String> {
@@ -632,10 +688,7 @@ impl PluginManager {
 
         for (id, manifest, is_disk) in all {
             let fiber = registry.get(&id);
-            let state = fiber
-                .as_ref()
-                .map(|f| f.state)
-                .unwrap_or(FiberState::Disposed);
+            let state = fiber.as_ref().map_or(FiberState::Disposed, |f| f.state);
             let last_error = fiber.and_then(|f| f.last_error);
             let enabled = state == FiberState::Active;
             let (config, config_revision) = self
@@ -658,6 +711,7 @@ impl PluginManager {
             } else {
                 "packaged".to_string()
             };
+            let managed_component = source == crate::agipkg::automations::SOURCE;
             let tools = manifest
                 .runtime
                 .tools
@@ -712,36 +766,13 @@ impl PluginManager {
                 config_revision,
                 compatibility: self.evaluate_manifest_compat(&manifest),
                 can_uninstall: is_disk
+                    && !managed_component
                     && self.instance_package(&id).is_none()
                     && !self.has_instances(&id),
                 last_error,
             });
         }
         Ok((views, revision))
-    }
-
-    pub fn process_native_promotions(&self, plugin_id: &str) -> u64 {
-        self.process_diagnostics.native_promotions(plugin_id)
-    }
-
-    pub fn pending_restarts(&self) -> Vec<PendingRestartItem> {
-        self.pending_restarts
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn record_pending_restart(&self, plugin_id: &str, reason: &str) {
-        if let Ok(mut guard) = self.pending_restarts.write() {
-            guard.retain(|i| i.plugin_id != plugin_id);
-            guard.push(PendingRestartItem {
-                plugin_id: plugin_id.to_string(),
-                reason: reason.to_string(),
-                needs_restart: true,
-                needs_reload: true,
-                recorded_at_ms: Utc::now().timestamp_millis(),
-            });
-        }
     }
 }
 

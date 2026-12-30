@@ -1,5 +1,5 @@
 //! Structured Agent-First Audit & Telemetry Ledger recording `AutoBroker`
-//! routing choices, `LlmSupervisor` loop verdicts, memory distillation runs,
+//! routing choices, memory distillation runs,
 //! and workspace/capability transitions with optional SQLite write-through.
 
 use std::collections::VecDeque;
@@ -16,7 +16,7 @@ const MAX_IN_MEMORY_AUDIT: usize = 500;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditEntry {
     pub id: String,
-    /// `"model_route" | "supervisor_verdict" | "memory_distill" | "workspace_switch" | "capability"`
+    /// `"model_route" | "memory_distill" | "workspace_switch" | "capability"`
     pub kind: String,
     pub session_id: Option<String>,
     pub agent_id: String,

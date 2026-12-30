@@ -463,6 +463,92 @@ async fn wall_budget_pauses_during_async_host_rpc_but_still_traps_cpu_loops() {
 }
 
 #[tokio::test]
+async fn ptc_limits_require_the_native_eval_port_and_agent_run_code() {
+    const PTC: &str = "agistack.ptc-wasm";
+    const AGENT: &str = "agistack.agent-runtime";
+    const RUN: &str = "tools.invoke.run_code";
+    const EVAL: &str = agistack_runtime::HOST_PTC_EVAL;
+    const FUEL: &str = "PTC_FUEL_EXHAUSTED: wasm trap: out of fuel";
+    const EPOCH: &str = "PTC_TIMEOUT: wasm trap: epoch interrupt";
+    const WALL: &str = "PTC_TIMEOUT: wall-clock limit exceeded";
+    const FAKE: &str = "PTC_TIMEOUT: wall-clock limit exceeded secret";
+    const HIDDEN: &str = "wasm guest event failed";
+    for (plugin, caller, topic, port, reason, expected) in [
+        (PTC, AGENT, RUN, EVAL, FUEL, "PTC_FUEL_EXHAUSTED"),
+        (PTC, AGENT, RUN, EVAL, EPOCH, "PTC_TIMEOUT"),
+        (PTC, AGENT, RUN, EVAL, WALL, "PTC_TIMEOUT"),
+        (PTC, AGENT, RUN, EVAL, FAKE, HIDDEN),
+        (
+            PTC,
+            AGENT,
+            RUN,
+            EVAL,
+            "PTC_TOOL_NOT_ALLOWED",
+            "PTC_TOOL_NOT_ALLOWED",
+        ),
+        (
+            PTC,
+            AGENT,
+            RUN,
+            EVAL,
+            "PTC_TOOL_NOT_ALLOWED: secret",
+            HIDDEN,
+        ),
+        ("test.other", AGENT, RUN, EVAL, FUEL, HIDDEN),
+        (PTC, "test.other", RUN, EVAL, FUEL, HIDDEN),
+        (PTC, AGENT, "test.run", EVAL, FUEL, HIDDEN),
+        (PTC, AGENT, RUN, "service.read", FUEL, HIDDEN),
+    ] {
+        let mut m = base_manifest();
+        m.id = plugin.into();
+        m.permissions.declares.clear();
+        m.permissions.required = vec![
+            format!("event:handle:{topic}"),
+            format!("event:request:{port}"),
+        ];
+        m.events.handles = serde_json::from_value(json!([{"topic": topic}])).unwrap();
+        let bytes = custom_wat(
+            &m,
+            "events_request_to",
+            json!({"target_plugin_id":"host", "topic":port, "payload":{}}),
+            None,
+            "call $call_host",
+        );
+        let kernel = HostKernel::new("cloud");
+        let code = WasmModuleHost::compile(&bytes, m).unwrap();
+        kernel
+            .mount_plugin(Arc::new(code), None, None)
+            .await
+            .unwrap();
+        kernel
+            .events()
+            .handle(
+                "host",
+                port,
+                Arc::new(move |_| {
+                    Box::pin(async move {
+                        let error = agistack_core::ports::CoreError::Tool(reason.into());
+                        Err(RuntimeError::Other(error.to_string()))
+                    })
+                }),
+                kernel.context().effects(),
+            )
+            .unwrap();
+        let user = test_user("t1", "u1", "member");
+        let err = kernel
+            .events()
+            .request(EventEnvelope::new(topic, caller, &user, json!({})))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, RuntimeError::Other(message) if message == expected),
+            "{err:?}"
+        );
+        kernel.dispose().await;
+    }
+}
+
+#[tokio::test]
 async fn map_host_err_preserves_permission_denied_and_unwraps_other_message() {
     let denied = super::instance::map_host_err(
         "event_request_to",

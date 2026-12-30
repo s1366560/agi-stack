@@ -52,10 +52,22 @@ impl PluginManager {
         crate::manifest::load_package_manifest(&dir).ok()
     }
 
+    // A release envelope carries its own atomic publication. The dependency
+    // group installer operates on individual releases and cannot unpack it.
+    pub(super) fn check_atomic_group_member(&self, id: &str) -> Result<(), String> {
+        if id == agipkg::automations::ID {
+            return Err("update automations as a single release".into());
+        }
+        self.check_component_owner(id)
+    }
+
     pub(super) fn prepare_atomic_update_group(
         self: &Arc<Self>,
         members: Vec<GroupUpdateSpec>,
     ) -> Result<PreparedTask, String> {
+        for member in &members {
+            self.check_atomic_group_member(&member.review.plugin_id)?;
+        }
         let group_id = format!(
             "pgroup-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..12]
@@ -213,6 +225,8 @@ impl PluginManager {
 
         for item in &staged {
             let id = &item.manifest.id;
+            // A queued review may predate adoption. Recheck under the profile lock.
+            self.check_atomic_group_member(id)?;
             self.prevent_downgrade(id, &item.trust)?;
             self.check_release_transition(&item.manifest, None)?;
             let approved = self.verify_approval(

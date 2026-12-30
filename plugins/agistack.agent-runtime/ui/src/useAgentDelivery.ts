@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef } from 'react';
 import { useRecovery } from './recovery';
 import { remoteTracking, rememberRemote } from './remoteDelivery';
-import { receiptPath } from './ReviewInbox';
+import { receiptPath } from './operationPath';
 import type { LocalOperation } from '@agistack/plugin-ui-sdk';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { ClientWireCommand } from '@agistack/plugin-contracts/generated/ClientWireCommand';

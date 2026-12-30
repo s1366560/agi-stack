@@ -72,9 +72,6 @@ pub trait WorkflowExecutorPort: Send + Sync {
     fn tracks_operations(&self) -> bool {
         false
     }
-    fn intervention(&self) -> Option<&super::WorkflowIntervention> {
-        None
-    }
     async fn agent_operation(&self, _command: serde_json::Value) -> CoreResult<serde_json::Value> {
         Err(agistack_core::ports::CoreError::Storage(
             "workflow journal unavailable".into(),
