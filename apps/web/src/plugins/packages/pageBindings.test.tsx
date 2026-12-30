@@ -385,6 +385,45 @@ it.each([false, true])('keeps a Settings entry only if the leased resource slot 
   }
 });
 
+it.each(['a', 'b'])('keeps the Bot workspace provider and lease through a change of navigation group from %s', async first => {
+  const { useClientModule } = await import('@/host/useClientModule');
+  const id = 'agistack.bot';
+  const full = id + ':workspace';
+  const catalog = (rev: string): UiAssemblyDto => ({
+    active_plugins: [id], parallel_plugins: [id], commands: [], settings_sections: [], slots: [],
+    plugin_generations: { [id]: rev },
+    views: [{
+      plugin_id: id, full_view_id: full, plugin_name: 'Bot', asset_url: null,
+      module_url: '/api/v1/plugins/' + id + '/assets/ui/client.mjs?rev=' + rev.repeat(64),
+      view: { id: 'workspace', title: 'Bot', description: '', icon: 'bot', renderer: 'client_module',
+        entry: 'ui/client.mjs', order: 15, declarative_spec: null, nav_group: rev === 'a' ? 'standalone' : 'work',
+        chrome: rev === 'a' ? 'fullscreen' : 'standard' },
+    }],
+  });
+  const uuid = crypto.randomUUID();
+  const rev = first.repeat(64);
+  const entry = '/api/v1/plugins/' + id + '/leases/' + uuid + '/modules/' + rev + '/ui/client.mjs';
+  let scope = '';
+  const fetch = vi.fn(async (path: string, init: RequestInit) => {
+    if (init.method === 'DELETE') return new Response(null, { status: 204 });
+    if (!path.endsWith('/renew')) scope = JSON.parse(String(init.body)).scope;
+    return Response.json({ scope, plugin_id: id, lease_id: uuid, entry, generation: first, expires_at_ms: Date.now() + 86_400_000,
+      graph: { plugins: [{ plugin_id: id, rev, sandbox: true, external_imports: [], entries: [entry] }] },
+      assembly: catalog(first) });
+  });
+  vi.stubGlobal('fetch', fetch);
+  const ui = renderHook((rev: string) => usePackageComposition(catalog(rev), null, 'owner', undefined, full),
+    { initialProps: first });
+  await waitFor(() => expect(ui.result.current.standalone?.key).toBe(uuid));
+  expect(useClientModule).toHaveBeenCalledWith(id, entry, 'workspace', undefined, 'views', first,
+    expect.objectContaining({ lease_id: uuid }), undefined, 'StandaloneProvider');
+  await act(async () => ui.rerender(first === 'a' ? 'b' : 'a'));
+  expect(ui.result.current.standalone).toMatchObject({ key: uuid, view: full });
+  expect(ui.result.current.unavailable).toEqual([]);
+  expect(ui.result.current.pageUpdates).toEqual([id]);
+  expect(fetch.mock.calls.filter(([path, init]) => init.method !== 'DELETE' && !path.endsWith('/renew'))).toHaveLength(1);
+});
+
 it('keeps a private Team document across navigation and releases it on disable', async () => {
   const { useClientModule } = await import('@/host/useClientModule');
   const previous = vi.mocked(useClientModule).getMockImplementation()!;

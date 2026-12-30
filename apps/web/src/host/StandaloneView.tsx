@@ -9,10 +9,9 @@ import { pageServices } from './frame/hostPage';
 import { NotificationButton, StorageWarning } from './notifications/NotificationCenter';
 import { useI18n } from '@/i18n/localeRuntime';
 import type { UiAssemblyViewDto } from '@/generated/UiAssemblyViewDto';
+import { isStandalone } from './isStandalone';
 
-export function isStandalone(view: UiAssemblyViewDto): boolean {
-  return view.view.nav_group === 'standalone' && view.view.renderer === 'client_module';
-}
+export { isStandalone };
 
 // The mounted canvas may have window-level file handlers. Only the active view receives drops.
 function isolateDrag(event: DragEvent<HTMLDialogElement>): void {
