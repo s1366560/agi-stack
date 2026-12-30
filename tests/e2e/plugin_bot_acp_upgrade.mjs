@@ -110,7 +110,7 @@ test('signed ACP keeps original channels, fences duplicate decisions and never r
     const observe = async (select,state,label) => {
       const found = await waitUntil(async ()=>{
         const row = (await tasks()).find(select);
-        return [state,'failed','completed','unknown','cancelled'].includes(row?.state) && row;
+        return [state,'failed','completed','cancelled'].includes(row?.state) && row;
       },{timeoutMs:20_000,label});
       assert.equal(found.state,state,label+' '+(found.failure?.code||found.state));
       return found;
@@ -168,7 +168,7 @@ test('signed ACP keeps original channels, fences duplicate decisions and never r
 
     const lost = await delegate('disconnect-after-choice');
     assert.ok(!lost.text.startsWith('[V2] '));
-    const saved = await approve(lost,'unknown');
+    const saved = await approve(lost,'failed');
     const db = new DatabaseSync(join(dataDir,'agistack.db'),{readOnly:true});
     let interrupted, durable;
     try {
@@ -196,8 +196,8 @@ test('signed ACP keeps original channels, fences duplicate decisions and never r
     assert.ok((await host.configureMockLlm(mock)).ok);
     assert.deepEqual(await post(bot+'/control',lost.command),saved);
     assert.deepEqual(await post(bot+'/control',interrupted.command),durable);
-    await waitFor(lost.command.task_id,'unknown');
-    await waitFor(interrupted.command.task_id,'unknown');
+    await waitFor(lost.command.task_id,'failed');
+    await waitFor(interrupted.command.task_id,'failed');
     assert.equal(events('launch').length,5);
     assert.equal(events('choice').length,5);
 

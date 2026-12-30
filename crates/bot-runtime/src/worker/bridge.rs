@@ -17,11 +17,7 @@ impl Account {
         if status == Some("completed")
             && (reply["accepted"] == false || !changes && text.trim().is_empty())
         {
-            self.finish(
-                j,
-                BotState::Unknown,
-                "Missing delegated completion evidence.",
-            );
+            self.fail_interrupted(j, "Missing delegated completion evidence.");
             return;
         }
         if !j.peer_accepted
@@ -38,19 +34,22 @@ impl Account {
                 j.due += 150;
             }
             Some("waiting_intervention") => {
-                // Unknown is deliberately non-terminal and wakes the owner.
-                // Do not create an approval or poll a completed transport.
                 j.task.approval = None;
-                self.finish(j, BotState::Unknown, text);
+                self.fail_interrupted(j, text);
             }
             Some("completed") if changes => {
                 if let Err(reason) = self.propose_changes(j, reply) {
-                    self.finish(j, BotState::Unknown, &reason);
+                    self.fail_interrupted(j, &reason);
                 }
             }
             Some("completed") => self.finish(j, BotState::Completed, text),
             Some("cancelled") => self.finish(j, BotState::Cancelled, text),
-            Some("failed") => self.finish(j, BotState::Failed, text),
+            Some("failed") => {
+                // A terminal error alone does not prove that the peer did no work.
+                j.task.side_effects_possible = Some(reply["side_effects_possible"] != false);
+                j.auto_retry_blocked |= reply["retryable"] == false;
+                self.finish(j, BotState::Failed, text);
+            }
             Some("waiting_approval") if approval.is_some_and(|id| !id.is_empty()) => {
                 let repeated = j.awaiting_peer() && j.task.approval_id.as_deref() == approval;
                 let details = reply.get("approval_kind").map(|value| BotApproval {
@@ -63,11 +62,7 @@ impl Account {
                     ..Default::default()
                 });
                 if repeated && (j.task.approval_text != text || j.task.approval != details) {
-                    self.finish(
-                        j,
-                        BotState::Unknown,
-                        "Agent changed an outstanding approval.",
-                    );
+                    self.fail_interrupted(j, "Agent changed an outstanding approval.");
                     return;
                 }
                 j.task.approval_id = approval.map(String::from);
@@ -92,11 +87,10 @@ impl Account {
                     500
                 };
             }
-            _ => self.finish(
+            _ => self.fail_interrupted(
                 j,
-                BotState::Unknown,
                 if text.is_empty() {
-                    "Check delegated outcome"
+                    "Delegated task did not return a result."
                 } else {
                     text
                 },

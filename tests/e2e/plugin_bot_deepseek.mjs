@@ -163,14 +163,14 @@ test('DeepSeek Flash selects the right project, verifies the write and delegates
         }
         assert.ok(rows.reduce((total, r) => total + r.tokens, 0) < 85000, 'Live test turn ceiling reached');
         const blocked = rows.find(
-          (row) => row.parent_task_id && ['waiting_approval', 'waiting_input', 'unknown'].includes(row.state),
+          (row) => row.parent_task_id && ['waiting_approval', 'waiting_input'].includes(row.state),
         );
         if (blocked) {
           await screen(label);
           throw Error('Child needs intervention: ' + blocked.state);
         }
         if (
-          ['completed', 'unknown', 'failed', 'cancelled', 'waiting_input', 'waiting_approval'].includes(
+          ['completed', 'failed', 'cancelled', 'waiting_input', 'waiting_approval'].includes(
             task?.state,
           )
         ) {

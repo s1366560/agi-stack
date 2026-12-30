@@ -27,8 +27,6 @@ import { useComposerDraft } from './composer/useComposerDraft';
 import { ActionPopover } from './ActionPopover';
 import { CopySessionId } from './CopySessionId';
 import { useAgentRuntime } from './AgentRuntimeContext';
-import { useVisibleReviews } from './useReviewNotifications';
-import { ToolReview } from './ToolReview';
 import { TurnProgress } from './ResumeTurn';
 import { ReviewProgress, SupervisionPanel } from './SupervisionPanel';
 import { reviewHistory } from './supervision';
@@ -117,7 +115,7 @@ export function ChatWorkbench({
   onToggleBottom,
 }: ChatWorkbenchProps): React.JSX.Element {
   const { t, locale } = useI18n();
-  const { reviews: reviewInbox, waitingForSession, restoreIssue, retryRestore, handleLoadOlderEvents, localSession, editDraft } = useAgentRuntime();
+  const { waitingForSession, restoreIssue, retryRestore, handleLoadOlderEvents, localSession, editDraft } = useAgentRuntime();
   const routes = sdk.routes;
   const { mode: savedMode, pendingApproval: hasPendingPlan, planGate, todoCount, changeMode, PlanReviewCard, workspace, media } = useAgentPorts();
   const executionMode = localSession?.mode ?? savedMode;
@@ -237,7 +235,6 @@ export function ChatWorkbench({
     [effectiveApprovals.length, events, hasMoreEvents, hasResolvingApprovals, isStreaming, snapshot, timelineTurns],
   );
 
-  const toolReviews = useVisibleReviews(reviewInbox, activeSessionId, timelineTurns, routes);
   const attachmentMetaById = useMemo(() => {
     const map = new Map<string, AttachmentMetaDto>();
     for (const att of sessionAttachments) {
@@ -482,7 +479,7 @@ export function ChatWorkbench({
             </button>
           </div>
         ))}
-        {needsReview && activeSessionId && !unresolvedHitlCalls.length && operationId && !lastTurn?.uncertainTool ? (
+        {needsReview && activeSessionId && !unresolvedHitlCalls.length && operationId ? (
           <SupervisionPanel
             key={reviewKey}
             routes={routes}
@@ -694,14 +691,7 @@ export function ChatWorkbench({
                       return <TimelineTurnView
                         key={`turn-${turn.turn}`}
                         turn={displayTurn}
-                        reviewTarget={toolReviews.target?.turn === turn.turn ? toolReviews.target : undefined}
-                        reviewPending={turn.uncertainTool ? toolReviews.reviewPending(turn) : undefined}
-                        toolReview={turn.uncertainTool && activeSessionId
-                          ? turn.reviewOperationIds?.map(id => <ToolReview key={id} routes={routes}
-                              receipt={toolReviews.receipt(id)} onReceipt={toolReviews.receive}
-                              sessionId={activeSessionId} operationId={id} />)
-                          : undefined}
-                        progress={activeSessionId && turn === lastTurn && !turn.uncertainTool
+                        progress={activeSessionId && turn === lastTurn
                           ? <TurnProgress events={events} turn={turn.turn} status={turn.status}
                               sessionId={activeSessionId} operationId={boundId} routes={routes} navigate={view => sdk.ui.navigate(view)} />
                           : undefined}
@@ -710,9 +700,8 @@ export function ChatWorkbench({
                         onOpenFile={onOpenFile}
                         onOpenChanges={onOpenChanges}
                         onFork={() => onFork(turnForkBoundarySeq(turn))}
-                        onRetry={turn.uncertainTool || (turn.status === 'failed' && boundId)
-                          ? undefined : retries.retry}
-                        onRewrite={turn.uncertainTool ? undefined : retries.rewrite}
+                        onRetry={turn.status === 'failed' && boundId ? undefined : retries.retry}
+                        onRewrite={retries.rewrite}
                         onOpenModelsSettings={onOpenModelsSettings}
                         onEditPrompt={original || uploading || sending ? undefined : handleEditPrompt}
                       />;

@@ -13,7 +13,7 @@
 | P1 · 同步 | 账户内未读计数、按需等待、连续补页与历史分页 | [10,000 条通知](../crates/bot-runtime/src/sync_tests.rs)首次重建 40 页，之后三次状态查询合计 0 页通知 |
 | P2 · 多实例 | 启动配额和终态缓存分离，PostgreSQL 记录桥接执行归属 | 513 个完成任务后仍可受理。[双运行时](../crates/bot-runtime/src/replies_tests/ownership.rs)覆盖异地取消、故障接管与旧结果拒收 |
 
-**使用边界。** 选择文件仅缩小本次请求的范围，普通发送仍使用既有目录授权。当前每次委派可串行处理多次审批，无法确认的并行审批保留待核实状态。多 Host 共用 PostgreSQL 时应先停止所有旧调度器，再启动新版。未做生产发布。
+**使用边界。** 选择文件仅缩小本次请求的范围，普通发送仍使用既有目录授权。当前每次委派可串行处理多次审批，并行审批回执冲突时委派失败并通知上级任务。多 Host 共用 PostgreSQL 时应先停止所有旧调度器，再启动新版。未做生产发布。
 
 ## 一、保留现有分层
 
@@ -108,7 +108,7 @@ sequenceDiagram
 | `queued`，桥已入队 | 显示“等待执行者确认”，后续只按 ID 查询 | 普通 `running` 不能清队列或推进要求版本 |
 | `accepted`，目标会话有可核对的收件记录 | 只确认匹配队首，原子移除该条并推进转交版本 | 未证明本轮模型已看到或采纳该要求 |
 | `rejected`，执行者明确拒收 | 保留未满足原因，主持重新判断证据适用性或请求用户决定 | 拒收补充不等于原任务失败 |
-| `unknown`，失联或无法还原 | 先核对原操作。无凭据时保留待核实状态 | 禁止重新发送原任务或把未知视作拒收 |
+| `unknown`，失联或无法还原 | 先核对原操作。没有追加回执时向主持报告缺失的证据 | 禁止重新发送原任务或把未知视作拒收 |
 
 复用 [Agent 私有会话鉴权](../plugins/agistack.agent-runtime/backend/src/plugin/events.rs)和 [Harness 收件箱](../crates/harness/src/runtime/live_input.rs)的稳定消息 ID。仅授权桥可以使用私有受理与查询能力。带 `operation_id` 的[通用命令入口](../plugins/agistack.agent-runtime/backend/src/plugin/operations/endpoints.rs)仍限定 `host.ws`。旧桥没有逐条回执时不推断成功。ACP 维持[不支持回合中追加](../crates/bot-runtime/src/coordination.rs)的语义，主持在验收时处理补充。
 
@@ -125,12 +125,12 @@ sequenceDiagram
 | 证据来自哪里 | 实际处理 |
 |---|---|
 | 本次首次启动在调用桥前被工作区提供方拒绝，且没有先前不确定的尝试 | 由可信端口返回 `not_started`、稳定原因码和可调整项。投影为失败或待用户调整。说明“未启动执行者”，保留原请求。权限不足不披露未授权路径 |
-| 已持久化启动预留，尚无终态，或派发后断线 | 保留原执行键，先查 [ACP 回执](../crates/bot-bridge/src/receipts.rs) 或 [Agent 私有事件](../plugins/agistack.bot-agent-bridge/backend/src/plugin/internal.rs)。无法核实时维持 `Unknown`。租约到期、超时和取消通知都不能证明没有执行 |
+| 已持久化启动预留，尚无终态，或派发后断线 | 保留原执行键，先查 [ACP 回执](../crates/bot-bridge/src/receipts.rs) 或 [Agent 私有事件](../plugins/agistack.bot-agent-bridge/backend/src/plugin/internal.rs)。无法取得终态时将委派记为失败，保留记录并通知上级任务。租约到期、超时和取消通知都不能证明没有执行 |
 | 收到与执行键匹配的终态 | 保存真实结果。文件更改仍为提案，写入、主持验收和交付分别留下结果 |
 
 `not_started` 只能由掌握派发边界的适配层给出。禁止按错误文案、模型声明或第三方正文推断。[桥](../crates/bot-bridge/src/lib.rs)在预留前取得执行名额。调用桥之后的错误仍不能证明从未启动，第三方返回的启动阶段和错误码会被剔除。保留 `reserved → session → finished` 的现有记录，重启时优先对账。旧客户端通过已有 `BotTask.failure` 与安全提示理解原因。
 
-**验收。** 快照超限时，端点发现可以发生，`start` 次数必须为 0。模拟预留后中断、进程启动后断线、取消与完成竞态、重复提交和重启，原执行实例最多启动一次。未能对账的工作始终保留核实入口。
+**验收。** 快照超限时，端点发现可以发生，`start` 次数必须为 0。模拟预留后中断、进程启动后断线、取消与完成竞态、重复提交和重启，原执行实例最多启动一次。缺少最终回执的委派以失败结束，不触发重发。
 
 ## 五、P1 · 减少文件外发、审批歧义和重复读取
 

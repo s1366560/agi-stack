@@ -122,7 +122,9 @@ impl Channel {
         if job.bridge_epoch() == Some((self.instance.as_str(), self.generation)) {
             return true;
         }
-        if job.bridge_owner.is_some() || job.task.state == BotState::Unknown {
+        if job.bridge_owner.is_some()
+            || job.task.state == BotState::Failed && job.task.side_effects_possible == Some(true)
+        {
             let cancel = json!({"action":"cancel","task_id":self.task,"target":self.target});
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),

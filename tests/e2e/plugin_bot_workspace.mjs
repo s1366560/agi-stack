@@ -49,7 +49,7 @@ test('name-only autonomous Bot binds one of two authorized checkouts for list, w
     const task = async id => (await get(bot+'/snapshot')).tasks.find(t => t.task_id===id);
     const stop = id => waitUntil(async()=>{
       const row = await task(id);
-      return row && ['completed','waiting_approval','unknown','failed','waiting_input','cancelled'].includes(row.state) && row;
+      return row && ['completed','waiting_approval','failed','waiting_input','cancelled'].includes(row.state) && row;
     },{timeoutMs:25000,label:'autonomous task at a durable boundary'});
 
     // Select by an opaque model-visible ID. No raw directory or tool grant from the client.

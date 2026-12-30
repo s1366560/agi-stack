@@ -40,10 +40,8 @@ impl Account {
                     .filter(|x| x.task.parent_task_id.as_ref() == Some(&j.task.task_id))
                     .ok_or("unrelated child")?
                     .clone();
-                if old.task.state == BotState::Unknown
-                    || old.task.side_effects_possible == Some(true)
-                {
-                    return Err("verify child outcome before redelegating".into());
+                if !old.can_auto_retry() {
+                    return Err("child is not eligible for redelegation".into());
                 }
                 let target = p["target"].as_str().ok_or("missing target")?;
                 let objective = p["objective"].as_str().ok_or("missing objective")?;
@@ -57,9 +55,7 @@ impl Account {
                     .filter(|x| x.task.parent_task_id.as_ref() == Some(&j.task.task_id))
                     .ok_or("unrelated child")?
                     .clone();
-                if old.task.state != BotState::Failed
-                    || old.task.side_effects_possible == Some(true)
-                {
+                if old.task.state != BotState::Failed || !old.can_auto_retry() {
                     return Err("child is not in a retryable state".into());
                 }
                 let target = p["target"].as_str().ok_or("missing target")?;
@@ -160,11 +156,14 @@ impl Account {
     ) -> Result<()> {
         if !old.task.state.terminal() {
             self.cancel(old_id);
-            if self.jobs[old_id].task.state != BotState::Cancelled {
+            let cancelled = &self.jobs[old_id];
+            j.inherit_retry_restriction(cancelled);
+            if cancelled.task.state != BotState::Cancelled || !cancelled.can_auto_retry() {
                 return Err("child cancellation not confirmed".into());
             }
         }
-        let mut replacement = self.replacement_child(j, old, target, objective.to_string())?;
+        let mut replacement =
+            self.replacement_child(j, &self.jobs[old_id], target, objective.to_string())?;
         replacement.task.retry_of = Some(old_id.to_string());
         self.emit(&mut replacement, BotKind::Delegate, objective);
         j.reviews.insert(

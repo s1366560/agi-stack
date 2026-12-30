@@ -141,7 +141,7 @@ export function HeaderIsland({
   }, [allBots, members, bot]);
 
   const pendingApprovals = useMemo(
-    () => tasks.filter((item) => item.state === 'waiting_approval' && !item.tracking_stopped),
+    () => tasks.filter((item) => item.state === 'waiting_approval'),
     [tasks],
   );
   const affectedRequests = useMemo(
@@ -150,7 +150,7 @@ export function HeaderIsland({
   );
   const runningTasks = useMemo(
     () => tasks.filter((item) =>
-      !item.control && isActive(item) && !['waiting_approval', 'waiting_input', 'unknown'].includes(item.state),
+      !item.control && isActive(item) && !['waiting_approval', 'waiting_input'].includes(item.state),
     ),
     [tasks],
   );

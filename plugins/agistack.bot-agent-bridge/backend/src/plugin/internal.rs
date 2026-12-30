@@ -48,10 +48,7 @@ fn result(status: &str, reason: &str, text: &str) -> Value {
         "failed" if reason != "completed" => {
             update("failed", if text.is_empty() { reason } else { text })
         }
-        _ => update(
-            "unknown",
-            "The result is uncertain. Check the outcome before retrying.",
-        ),
+        _ => update("unknown", "The Agent did not return a complete result."),
     }
 }
 
@@ -100,10 +97,7 @@ fn replay(events: &[Value]) -> Value {
         return agistack_bot_bridge::intervention(pause, false);
     }
     if interrupted && end == "completed" {
-        return update(
-            "unknown",
-            "The Agent response was interrupted. Verify the outcome.",
-        );
+        return update("unknown", "The Agent response was interrupted.");
     }
     let status = crate::policy::process(
         "bridge.finish",
@@ -206,7 +200,7 @@ pub(super) async fn drive(
         }
     }
     // A set cancellation flag is not a terminal event. Recover the durable
-    // turn if it raced our stop, otherwise require explicit reconciliation.
+    // turn if it raced our stop, otherwise report a failed delegation.
     if let Ok(answer) = tokio::time::timeout(
         Duration::from_millis(350),
         recover(&host, &principal, &sid, req.run_id.as_deref()),
@@ -218,9 +212,9 @@ pub(super) async fn drive(
         }
     }
     let detail = if cancelled {
-        "The Agent did not confirm cancellation. Verify the outcome."
+        "The Agent did not confirm cancellation."
     } else {
-        "The Agent timed out. Check the outcome before retrying."
+        "The Agent timed out."
     };
     update("unknown", detail)
 }

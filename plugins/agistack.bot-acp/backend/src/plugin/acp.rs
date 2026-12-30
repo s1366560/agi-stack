@@ -137,10 +137,10 @@ pub(super) async fn drive(
     let mut response = tokio::select! {
         biased;
         _ = stop.changed() => client.cancel().await,
-        _ = revoked(&host,&p) => update("unknown","ACP authorization revoked. Verify the outcome before retrying."),
+        _ = revoked(&host,&p) => update("unknown","ACP authorization revoked."),
         _ = tokio::time::sleep_until(until) => {
             let _ = client.cancel().await;
-            update("unknown","ACP timed out. Check the outcome before retrying.")
+            update("unknown","ACP timed out.")
         },
         result = client.run(&cwd,&req.message,&mut worker) => match result {
             Ok(v) => v,
@@ -327,10 +327,7 @@ impl Client {
         .await;
         match receipt {
             Ok(Ok(status)) => status,
-            _ => update(
-                "unknown",
-                "ACP cancellation was not confirmed. Verify the outcome before retrying.",
-            ),
+            _ => update("unknown", "ACP cancellation was not confirmed."),
         }
     }
 

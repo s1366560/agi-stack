@@ -238,22 +238,30 @@ impl HarnessRuntime {
         {
             return false;
         }
-        let mut calls: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut calls = BTreeMap::new();
         let mut waiting: BTreeMap<&str, &str> = BTreeMap::new();
         for ev in &events[start_idx..] {
             match &ev.payload {
-                SessionEventPayload::ToolCall { call_id, name, .. } => {
-                    calls.insert(call_id.as_str(), name.as_str());
-                }
-                SessionEventPayload::ToolResult { call_id, error, .. } => {
-                    if error.as_ref().is_some_and(|e| e.outcome_unknown()) {
-                        return false;
-                    }
+                SessionEventPayload::ToolCall {
+                    turn,
+                    step,
+                    call_id,
+                    name,
+                    ..
+                } if calls.insert((turn, step, call_id), name.as_str()).is_some() => return false,
+                SessionEventPayload::ToolResult {
+                    turn,
+                    step,
+                    call_id,
+                    error,
+                    ..
+                } => {
+                    let tool = calls.remove(&(turn, step, call_id));
                     let is_hitl = error.as_ref().is_some_and(|e| {
                         e.code == "AWAITING_HUMAN" || e.code == "APPROVAL_REQUIRED"
                     });
                     if is_hitl {
-                        if let Some(&tool_name) = calls.get(call_id.as_str()) {
+                        if let Some(tool_name) = tool {
                             waiting.insert(call_id.as_str(), tool_name);
                         }
                     } else {
@@ -263,15 +271,15 @@ impl HarnessRuntime {
                 _ => {}
             }
         }
-        waiting.get(call_id) == Some(&"ask_user")
+        calls.is_empty()
+            && waiting.get(call_id) == Some(&"ask_user")
             && waiting.values().all(|&tool_name| tool_name == "ask_user")
     }
 
     /// Resume a parked or post-restart ordinary `ask_user` prompt in a normal new turn
     /// within the same session, strictly fenced by tenant, session creation timestamp,
-    /// expected turn, `AwaitingHuman` end reason, absence of `TOOL_OUTCOME_UNKNOWN` or
-    /// unresolved `tool_approval` calls in that turn, single-consumption check, and
-    /// `InputFence`. Never executes or replays any protected or unknown tool.
+    /// expected turn, `AwaitingHuman` end reason, matched tool calls, absence of
+    /// unresolved `tool_approval` calls, single-consumption check, and `InputFence`.
     pub async fn resume_parked_ask_user_for_tenant(
         &self,
         reply: ParkedAskUserReply<'_>,
@@ -537,14 +545,14 @@ impl HarnessRuntime {
         recovered
     }
 
-    /// Execute a parked / post-restart approved tool call directly through the
-    /// active tool host so its side effects complete before the continuation LLM turn.
+    /// None means the host did not accept a dispatch. Both success and
+    /// failure consume the parked approval once a call was attempted.
     pub(crate) async fn execute_approved_pending_tool(
         &self,
         session_id: &str,
         expected_tenant: Option<&str>,
         pending: &PendingApproval,
-    ) -> Option<String> {
+    ) -> Option<CoreResult<String>> {
         if pending.kind == "ask_user" {
             return None;
         }
@@ -598,11 +606,7 @@ impl HarnessRuntime {
         if !host.can_dispatch(&pending.tool_name) {
             return None;
         }
-        let result = host.call(&pending.tool_name, &pending.raw_arguments).await;
-        match result {
-            Ok(out) => Some(out),
-            Err(err) => Some(format!("Tool execution error: {err}")),
-        }
+        Some(host.call(&pending.tool_name, &pending.raw_arguments).await)
     }
 }
 

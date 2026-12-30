@@ -68,12 +68,6 @@
 .turn-result textarea { width: 100%; }
 .turn-result-partial { white-space: pre-wrap; overflow-wrap: anywhere; }
 
-.tool-item-wrap[data-review-target] .disclosure-header:focus {
-  outline: 1px solid var(--border-strong);
-  outline-offset: -1px;
-  border-radius: var(--radius-sm);
-}
-
 .turn-resume {
   display: inline-flex;
   align-items: center;

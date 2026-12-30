@@ -85,10 +85,8 @@ function terminalTurnStatusFromReason(reason: string): 'completed' | 'stopped' |
 
 export interface DisplayTimelineProjection {
   /**
-   * Turns for `<TimelineTurnView>`: preserves `rawTurn.status`, `rawTurn.endReason`,
-   * `rawTurn.uncertainTool`, and `rawTurn.reviewOperationIds` identically to baseline so
-   * per-row `Retry`, `Fork`, `Edit`, `TurnProgress`, and `ToolReview` controls never change,
-   * while clearing stale read-only `awaiting_human` tool pills on trusted forward terminal snapshots.
+   * Keep interactive controls bound to the raw turn status. Only clear stale
+   * read-only tool pills when a trusted terminal snapshot has advanced.
    */
   readonly viewTurns: TimelineTurn[];
   /**
@@ -102,9 +100,8 @@ export interface DisplayTimelineProjection {
  * Computes strictly read-only display projections for stale trailing `awaiting_human`
  * tool pills and navigator dots when an authoritative forward terminal snapshot has
  * already closed that turn. Never mutates assembler caches, never alters `turn.status`
- * on `<TimelineTurnView>` or any Composer/Retry/Fork/Stop/approval control, never alters
- * `turn.uncertainTool` (`TOOL_OUTCOME_UNKNOWN`), never forges tool `'succeeded'` without
- * explicit non-error `snapshot.tool_cards` proof, and never treats retained HITL pause
+ * on `<TimelineTurnView>` or any Composer/Retry/Fork/Stop/approval control. Requires explicit
+ * non-error `snapshot.tool_cards` proof for success and never treats retained HITL pause
  * cards (`builtin.rs` `Failed` + `is_error: true`) as execution failures.
  */
 export function projectDisplayTimelineTurns(
@@ -118,7 +115,7 @@ export function projectDisplayTimelineTurns(
     return { viewTurns: turns, navigatorTurns: turns };
   }
   const lastTurn = turns[turns.length - 1];
-  if (lastTurn.status !== 'awaiting_human' || lastTurn.uncertainTool) {
+  if (lastTurn.status !== 'awaiting_human') {
     return { viewTurns: turns, navigatorTurns: turns };
   }
   if (!isTrustedTerminalSnapshotForTurn(snapshot, lastTurn.turn, events, hasMoreEvents)) {
@@ -142,10 +139,7 @@ export function projectDisplayTimelineTurns(
     let groupChanged = false;
     const updatedByOriginal = new Map<TimelineToolItem, TimelineToolItem>();
     const nextTools = item.tools.map((tool) => {
-      if (
-        (tool.status !== 'awaiting_human' && tool.status !== 'running' && tool.status !== 'preparing') ||
-        tool.unknownOutcome
-      ) {
+      if (tool.status !== 'awaiting_human' && tool.status !== 'running' && tool.status !== 'preparing') {
         return tool;
       }
       const candidateCard = cardsByKey.get(`${tool.turn}:${tool.step}:${tool.callId}`);

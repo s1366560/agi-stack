@@ -235,7 +235,7 @@ async fn invoke(
         Err(agistack_core::ports::CoreError::ToolObservation(reason)) => {
             return Err(bot_ports::error(&reason))
         }
-        Err(_) if bot => return Ok(json!({"outcome_unknown":true})),
+        Err(_) if bot => return Err(bot_ports::error("MCP tool call failed")),
         Err(e) => return Err(RuntimeError::Other(e.to_string())),
     };
     if bot {

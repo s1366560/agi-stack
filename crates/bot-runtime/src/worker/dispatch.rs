@@ -240,7 +240,7 @@ impl Runtime {
             .await
             .map_err(|reason| {
                 if reason == workspace::CHANGED {
-                    "Provider did not confirm the operation outcome".to_owned()
+                    "Provider request failed".to_owned()
                 } else {
                     reason
                 }

@@ -1,11 +1,11 @@
+import { operationPath } from './operationPath';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AgentSupervisionRequest } from '@agistack/plugin-contracts/generated/AgentSupervisionRequest';
 import type { OperationReceipt } from '@agistack/plugin-contracts/generated/OperationReceipt';
 import type { SupervisionAction } from '@agistack/plugin-contracts/generated/SupervisionAction';
 import { useI18n, type PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import { useSessionStore } from './sessionStore';
-import { latestReceipt, operationPath, remotePause, reservedAction, reviewActions, reviewIssue, type ReviewState } from './supervision';
-import { ToolReview } from './ToolReview';
+import { latestReceipt, remotePause, reservedAction, reviewActions, reviewIssue, type ReviewState } from './supervision';
 import { ComposerGate } from './composer/ComposerGate';
 
 const causes = new Map([
@@ -183,8 +183,6 @@ export function SupervisionPanel({sessionId, operationId, routes, review, onSett
         void check();
         if (canReload()) onReload?.(sessionId);
       }}>{t('supervision.inspect')}</button>}
-      {!error && receipt?.status === 'unknown' && receipt.tool_review &&
-        <ToolReview routes={routes} operationId={receipt.operation_id} sessionId={sessionId} />}
     </div></ComposerGate>;
   }
 

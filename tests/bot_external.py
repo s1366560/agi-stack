@@ -149,15 +149,8 @@ def verify_team(client, cursor, recovery_db=None):
                     "Coordinator" if event["task_id"] == root else "Reviewer")
             if event["type"] != "task.progress" or event["visible"]:
                 print(round(time.monotonic() - start, 2), event["type"], label, flush=True)
-        if tasks[root]["state"] in ("completed", "failed", "unknown", "cancelled",
+        if tasks[root]["state"] in ("completed", "failed", "cancelled",
                                      "waiting_input", "waiting_approval"):
-            break
-        # Allow the host to review a failed peer. An unknown effect cannot be replayed.
-        stop_states = ("unknown",) if recovery_db else ("failed", "unknown")
-        if any(t["target"] == "acp:cursor" and t["state"] in stop_states for t in tasks.values()) and (
-            not recovery_db or all(t["state"] in ("completed", "unknown", "failed", "cancelled")
-                                   for key, t in tasks.items() if key != root)
-        ):
             break
         if recovery_db and catch_up is None and len(tasks) >= 3:
             client, catch_up = resume_events(client, body, root, snap["revision"])
@@ -172,8 +165,6 @@ def verify_team(client, cursor, recovery_db=None):
 def verify_results(client, root, tasks, targets, cursor, issues):
     if cursor:
         cursor_task = next((t for t in tasks.values() if t["target"] == "acp:cursor"), None)
-        if cursor_task and cursor_task["state"] == "unknown":
-            raise AssertionError("Cursor returned no verifiable result. Outcome unknown. Global binding unchanged.")
         if cursor_task and cursor_task["state"] == "failed":
             reason = "Cursor plan unavailable" if "Cursor plan" in cursor_task["result"] else "Cursor failed"
             if "requires a payment method" in cursor_task["result"]:

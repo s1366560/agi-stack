@@ -11,13 +11,12 @@ import { HeaderIsland } from './HeaderIsland';
 import { InboxView } from './InboxView';
 import { deriveFallbackInboxItems } from './inboxModel';
 import { draftBot, useBotClient, type BotClient } from './client';
-import { message, task } from './fixtures';
+import { makeRoom, message, task } from './fixtures';
 import { RecoveryProvider } from './recovery';
 
 import type { BotDefinition } from '@agistack/bot-contracts/generated/BotDefinition';
 import type { BotGroupGoal } from '@agistack/bot-contracts/generated/BotGroupGoal';
 import type { BotInboxItem } from '@agistack/bot-contracts/generated/BotInboxItem';
-import type { BotRoom } from '@agistack/bot-contracts/generated/BotRoom';
 import type { BotSnapshot } from '@agistack/bot-contracts/generated/BotSnapshot';
 
 const makeBot = (overrides: Partial<BotDefinition> = {}): BotDefinition => ({
@@ -61,16 +60,6 @@ const makeGoal = (overrides: Partial<BotGroupGoal> = {}): BotGroupGoal => ({
   ],
   created_at: 1_700_000_000_000,
   updated_at: 1_700_000_010_000,
-  ...overrides,
-});
-
-const makeRoom = (overrides: Partial<BotRoom> = {}): BotRoom => ({
-  id: 'eng',
-  name: 'Engineering',
-  host_id: 'alpha',
-  members: ['alpha', 'beta'],
-  version: 2,
-  archived: false,
   ...overrides,
 });
 
@@ -134,6 +123,33 @@ afterEach(() => {
 });
 
 describe('InboxView unified single-column triage', () => {
+  it('only retries a failed delegation after a manual confirmation in the inbox', async () => {
+    const failed = task({
+      state: 'failed', revision: 7, retry_requires_confirmation: false,
+      failure: { code: 'DELEGATION_TIMED_OUT', domain: 'coordination', severity: 'error', effect: 'unknown', actions: [], diagnostic_id: 'd' },
+    });
+    const item = makeItem({
+      id: 'failed:task', group: 'fix', kind: 'failed', ref_id: 'task', task_id: 'task',
+      bot_id: 'host', conversation_id: 'bot:host', title: 'Failed task',
+    });
+    const data: BotSnapshot = {
+      revision: 1, bots: [makeBot({ id: 'host' })], rooms: [], tasks: [failed], messages: [],
+      inbox: { count: 1, decide_count: 0, fix_count: 1, suggest_count: 0, items: [item] },
+    };
+    const client = makeClient({ data });
+    const { sdk } = createTestUiSdk('agistack.bot');
+    render(<InboxView sdk={sdk} data={data} client={client} onOpenConversation={vi.fn()}
+      onJumpToTask={vi.fn()} onClose={vi.fn()} onOpenSettings={vi.fn()} />);
+    const retry = screen.getByRole('button', { name: 'Retry' });
+    fireEvent.click(retry);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(client.control).not.toHaveBeenCalled();
+    fireEvent.click(retry);
+    fireEvent.click(screen.getByRole('button', { name: 'Continue retry' }));
+    await waitFor(() => expect(client.control).toHaveBeenCalledTimes(1));
+    expect(client.control).toHaveBeenCalledWith({ action: 'retry', task_id: 'task', expected_revision: 7 });
+  });
+
   it('groups items under Decide, Fix, Suggest with source eyebrow, filters by source, handles MissingModel/RoomPaused/GoalWaiting/MemoryProposal, and settles quietly on approval', async () => {
     const alpha = makeBot({ id: 'alpha', name: 'Alpha', color: 'blue' });
     const beta = makeBot({ id: 'beta', name: 'Beta', color: 'green', model_blocked: 'MODEL_UNAVAILABLE' });
@@ -378,23 +394,21 @@ describe('InboxView unified single-column triage', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('handles workspace_choice, policy_block, question, unknown, memory rejection, and cleans up settle timers on unmount', async () => {
+  it('handles workspace_choice, policy_block, question, memory rejection, and cleans up settle timers on unmount', async () => {
     const alpha = makeBot();
     const wsTask = task({ task_id: 't-ws', root_task_id: 't-ws', conversation_id: 'bot:alpha', bot_id: 'alpha', target: 'bot:alpha', state: 'waiting_input', objective: 'Pick repo', workspace_choices: [{ id: 'ws-1', label: 'Primary repo' }], revision: 2 });
     const policyTask = task({ task_id: 't-pol', root_task_id: 't-pol', conversation_id: 'bot:alpha', bot_id: 'alpha', target: 'bot:alpha', state: 'waiting_input', objective: 'Run tests', blocked_tool: 'bash', failure: { code: 'BOT_POLICY_DENIED', domain: 'permission', severity: 'error', effect: 'none', actions: [], diagnostic_id: 'd-1' }, revision: 3 });
-    const unknownTask = task({ task_id: 't-unk', root_task_id: 't-unk', conversation_id: 'bot:alpha', bot_id: 'alpha', target: 'bot:alpha', state: 'unknown', objective: 'Verify deploy', revision: 4 });
     const questionTask = task({ task_id: 't-q', root_task_id: 't-q', conversation_id: 'bot:alpha', bot_id: 'alpha', target: 'bot:alpha', state: 'waiting_input', objective: 'Clarify scope', revision: 5 });
 
     const items: BotInboxItem[] = [
       makeItem({ id: 'workspace_choice:t-ws', group: 'decide', kind: 'workspace_choice', ref_id: 't-ws', conversation_id: 'bot:alpha', bot_id: 'alpha', task_id: 't-ws', title: 'Alpha needs a workspace', summary: 'Pick repo' }),
       makeItem({ id: 'policy_block:t-pol', group: 'decide', kind: 'policy_block', ref_id: 't-pol', conversation_id: 'bot:alpha', bot_id: 'alpha', task_id: 't-pol', title: 'Alpha blocked on bash', summary: 'BOT_POLICY_DENIED' }),
       makeItem({ id: 'question:t-q', group: 'decide', kind: 'question', ref_id: 't-q', conversation_id: 'bot:alpha', bot_id: 'alpha', task_id: 't-q', title: 'Alpha has a question', summary: 'Which environment should I target?' }),
-      makeItem({ id: 'unknown:t-unk', group: 'fix', kind: 'unknown', ref_id: 't-unk', conversation_id: 'bot:alpha', bot_id: 'alpha', task_id: 't-unk', title: 'Alpha outcome needs review', summary: 'Verify deploy' }),
       makeItem({ id: 'memory_proposal:mem-2', group: 'suggest', kind: 'memory_proposal', ref_id: 'mem-2', conversation_id: 'bot:alpha', bot_id: 'alpha', title: 'Alpha memory suggestion', summary: 'Use TypeScript strict mode' }),
     ];
     const data: BotSnapshot = {
-      revision: 8, bots: [alpha], rooms: [], tasks: [wsTask, policyTask, questionTask, unknownTask], messages: [],
-      inbox: { count: items.length, decide_count: 3, fix_count: 1, suggest_count: 1, items },
+      revision: 8, bots: [alpha], rooms: [], tasks: [wsTask, policyTask, questionTask], messages: [],
+      inbox: { count: items.length, decide_count: 3, fix_count: 0, suggest_count: 1, items },
       unread_by_conversation: {},
     };
     const control = vi.fn(async () => true);
@@ -422,7 +436,7 @@ describe('InboxView unified single-column triage', () => {
     expect(screen.getByText('Which environment should I target?')).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Reply in chat' }));
     expect(onReplyTask).toHaveBeenCalledWith(questionTask);
-    expect(screen.getByRole('button', { name: 'Confirm outcome' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: 'Confirm outcome' })).toBeNull();
 
     vi.useFakeTimers();
     const memCard = view.container.querySelector('[data-inbox-id="memory_proposal:mem-2"]') as HTMLElement;
@@ -436,6 +450,15 @@ describe('InboxView unified single-column triage', () => {
     act(() => { vi.advanceTimersByTime(1000); });
   });
 });
+
+async function renderRoomClient(fetch: (path: string, init?: RequestInit) => Promise<unknown>) {
+  const { sdk } = createTestUiSdk('agistack.bot', { fetch });
+  const { result } = renderHook(() => useBotClient(sdk), {
+    wrapper: ({ children }) => <RecoveryProvider value={emptyRecovery()}>{children}</RecoveryProvider>,
+  });
+  await waitFor(() => expect(result.current.data?.rooms).toHaveLength(1));
+  return result;
+}
 
 describe('GoalIslandPod & client room mutations', () => {
   it('renders GoalIslandPod compact pill and expanded step-dot stepper, previews stages, and triggers pause, resume, stop, clear, and stopRoom', async () => {
@@ -537,14 +560,9 @@ describe('GoalIslandPod & client room mutations', () => {
     const initial: BotSnapshot = { revision: 1, bots: [], rooms: [makeRoom()], tasks: [], messages: [] };
     const fetch = vi.fn(async (path: string) => {
       if (path === '/snapshot' || path.startsWith('/events')) return initial;
-      if (path === '/rooms/stop') return { ok: true, stopped: 1 };
-      return { ok: true };
+      return path === '/rooms/stop' ? { ok: true, stopped: 1 } : { ok: true };
     });
-    const { sdk } = createTestUiSdk('agistack.bot', { fetch });
-    const { result } = renderHook(() => useBotClient(sdk), {
-      wrapper: ({ children }) => <RecoveryProvider value={emptyRecovery()}>{children}</RecoveryProvider>,
-    });
-    await waitFor(() => expect(result.current.data?.rooms).toHaveLength(1));
+    const result = await renderRoomClient(fetch);
     const cancel = { action: 'cancel', task_id: 'one', expected_revision: 2 };
     await act(async () => {
       await Promise.all([
@@ -573,12 +591,7 @@ describe('GoalIslandPod & client room mutations', () => {
       if (path === '/rooms/goal' && init?.method === 'POST') return nextGoal;
       return [];
     });
-    const { sdk } = createTestUiSdk('agistack.bot', { fetch });
-    const { result } = renderHook(() => useBotClient(sdk), {
-      wrapper: ({ children }) => <RecoveryProvider value={emptyRecovery()}>{children}</RecoveryProvider>,
-    });
-
-    await waitFor(() => expect(result.current.data?.rooms).toHaveLength(1));
+    const result = await renderRoomClient(fetch);
     await act(async () => { await result.current.mutateRoomTodos({ room_id: 'eng', action: 'add', text: 'Ship docs' }); });
     expect(result.current.data?.rooms[0].todos?.[0].text).toBe('Ship docs');
 

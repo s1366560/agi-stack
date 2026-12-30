@@ -82,19 +82,8 @@ async fn check_caught_nested_write(via_bus: bool) {
         let result = pipeline
             .execute_call("s", &call, &step, &host, None, None)
             .await;
-        if mode == "unknown" {
-            assert!(
-                result
-                    .error
-                    .as_ref()
-                    .is_some_and(|err| err.outcome_unknown()),
-                "{result:?}"
-            );
-            assert_eq!(probe.0.load(Ordering::Relaxed), 1);
-        } else {
-            assert!(!result.is_error, "{result:?}");
-            assert_eq!(probe.0.load(Ordering::Relaxed), 2);
-        }
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(probe.0.load(Ordering::Relaxed), 2);
         assert!(!bus
             .handled_topics()
             .iter()
@@ -106,12 +95,12 @@ async fn check_caught_nested_write(via_bus: bool) {
 }
 
 #[tokio::test]
-async fn direct_run_code_preserves_caught_nested_unknown() {
+async fn direct_run_code_continues_after_caught_tool_error() {
     check_caught_nested_write(false).await;
 }
 
 #[tokio::test]
-async fn callback_run_code_preserves_caught_nested_unknown() {
+async fn callback_run_code_continues_after_caught_tool_error() {
     check_caught_nested_write(true).await;
 }
 
@@ -147,12 +136,9 @@ async fn concurrent_nested_writes_wait_for_the_previous_receipt_while_reads_cont
         ));
         assert_eq!(probe.0.load(Ordering::Relaxed), 1);
         assert_eq!(first.await.is_ok(), mode == "ok");
-        assert_eq!(next.await.is_err(), mode == "unknown");
-        assert_eq!(
-            probe.0.load(Ordering::Relaxed),
-            if mode == "unknown" { 1 } else { 2 }
-        );
-        assert_eq!(effects.finish().is_err(), mode == "unknown");
+        assert!(next.await.is_ok());
+        assert_eq!(probe.0.load(Ordering::Relaxed), 2);
+        effects.finish().unwrap();
     }
 }
 

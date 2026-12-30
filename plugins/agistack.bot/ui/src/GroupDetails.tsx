@@ -86,9 +86,9 @@ export function GroupDetails({
         byMember.set(member.id, { state: 'idle', progress: '', active: false, cancelling: false, canStop: false });
         continue;
       }
-      const canStop = memberTasks.some((t) => t.state !== 'cancelling' && t.state !== 'unknown');
+      const canStop = memberTasks.some((t) => t.state !== 'cancelling');
       const cancelling = !canStop && memberTasks.some((t) => t.state === 'cancelling');
-      const waiting = memberTasks.some((t) => ['waiting_approval', 'waiting_input', 'unknown'].includes(t.state));
+      const waiting = memberTasks.some((t) => ['waiting_approval', 'waiting_input'].includes(t.state));
       const progress = memberTasks.find((t) => t.progress?.trim())?.progress?.trim() ?? '';
       byMember.set(member.id, {
         state: waiting ? 'waiting' : 'working',
@@ -102,7 +102,7 @@ export function GroupDetails({
   }, [members, tasks]);
 
   const anyStoppable = useMemo(
-    () => tasks.some((t) => !t.control && isActive(t) && t.state !== 'cancelling' && t.state !== 'unknown'),
+    () => tasks.some((t) => !t.control && isActive(t) && t.state !== 'cancelling'),
     [tasks],
   );
   const allCancelling = useMemo(

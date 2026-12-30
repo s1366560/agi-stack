@@ -281,7 +281,7 @@ impl ToolErrorInfo {
             )
     }
 
-    /// Old interruption records have no effect metadata and must stay isolated.
+    /// Describe possible external effects, including legacy failures without metadata.
     pub fn outcome_unknown(&self) -> bool {
         self.effect == Some(ToolEffect::Unknown)
             || matches!(

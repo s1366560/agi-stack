@@ -225,7 +225,7 @@ impl Account {
     /// transaction that records the first receipt. Never quote peer output.
     pub(super) fn report_receipt(&mut self, parent: &mut Job, child: &Job) -> bool {
         let state = child.task.state;
-        if !state.terminal() && state != BotState::Unknown {
+        if !state.terminal() {
             return false;
         }
         let Some(language) = parent.report_first.take() else {
@@ -252,9 +252,8 @@ impl Account {
             Language::Zh => {
                 let status = match state {
                     BotState::Completed => "已返回结果，尚待验收",
-                    BotState::Failed => "执行失败",
                     BotState::Cancelled => "已取消",
-                    _ => "执行结果待核实",
+                    _ => "执行失败",
                 };
                 if pending.is_empty() {
                     format!("{sender} {status}。")
@@ -265,9 +264,8 @@ impl Account {
             Language::En => {
                 let status = match state {
                     BotState::Completed => "returned a result for review",
-                    BotState::Failed => "reported a failure",
                     BotState::Cancelled => "was cancelled",
-                    _ => "has an unconfirmed outcome",
+                    _ => "reported a failure",
                 };
                 if pending.is_empty() {
                     format!("{sender} {status}.")

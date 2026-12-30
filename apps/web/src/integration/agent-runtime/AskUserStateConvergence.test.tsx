@@ -390,84 +390,8 @@ describe('ChatWorkbench pure-display convergence & baseline control parity (PR-A
     expect(screen.queryByTestId('hitl-question-receipt')).not.toBeInTheDocument();
   });
 
-  it('M17 + M18 DOM (display-only regression): preserves TOOL_OUTCOME_UNKNOWN ToolReview diagnostics, suppressed SupervisionPanel, disabled Retry, sibling tool_approval, and historical audit evidence', async () => {
-    const sid = 'sess-dom-m17-m18';
-    const receipt = {
-      operation_id: 'unk-1',
-      session_id: sid,
-      revision: 4,
-      status: 'unknown' as const,
-      tool_reviews: [
-        { call_id: 'call-unk', turn: 1, step: 1, seq: 4, tracking_stopped: false, evidence_chars: 0 },
-      ],
-    };
-    const historicalReceipt = {
-      operation_id: 'hist-1',
-      session_id: 'sess-dom-m18-hist',
-      revision: 6,
-      status: 'unknown' as const,
-      tool_reviews: [
-        { call_id: 'call-hist', step: 1, turn: 1, seq: 4, outcome: 'verified' as const, tracking_stopped: false, evidence_chars: 14 },
-      ],
-    };
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.includes('/operations/unk-1')) {
-        return new Response(JSON.stringify(receipt), { status: 200, headers: { 'Content-Type': 'application/json' } });
-      }
-      if (url.includes('/operations/hist-1')) {
-        return new Response(JSON.stringify(historicalReceipt), { status: 200, headers: { 'Content-Type': 'application/json' } });
-      }
-      return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
-    });
-
-    const store = useSessionStore.getState();
-    store.setActiveSession(sid);
-    store.hydrateSession(
-      sid,
-      [
-        {
-          seq: 0, timestamp_ms: 90, event_type: 'plugin_custom', text: null,
-          payload: { type: 'plugin_custom', data: { plugin_id: 'agistack.agent-runtime', event_type: 'operation.bound.v1', payload: { message: 'op-unk-1', turn: 1 } } },
-        },
-        { seq: 1, timestamp_ms: 100, event_type: 'turn_start', text: null, payload: { type: 'turn_start', data: { turn: 1 } } },
-        {
-          seq: 2, timestamp_ms: 105, event_type: 'user_message', text: 'Run read-only probe',
-          payload: { type: 'user_message', data: { message_id: 'op-unk-1', source: { kind: 'user' }, content: [{ kind: 'text', text: 'Run read-only probe' }] } },
-        },
-        { seq: 3, timestamp_ms: 110, event_type: 'tool_call', text: null, payload: { type: 'tool_call', data: { turn: 1, step: 1, call_id: 'call-unk', name: 'web_fetch', raw_arguments: '{"url":"https://example.invalid"}' } } },
-        {
-          seq: 4, timestamp_ms: 120, event_type: 'tool_result', text: null,
-          payload: {
-            type: 'tool_result',
-            data: {
-              turn: 1, step: 1, call_id: 'call-unk', is_error: true,
-              content: [{ kind: 'text', text: 'Outcome unconfirmed after timeout' }],
-              error: { effect: 'unknown', name: 'web_fetch', code: 'EXECUTION_FAILED', reason: 'Outcome unconfirmed after timeout' },
-            },
-          },
-        },
-        { seq: 5, timestamp_ms: 130, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'awaiting_human' } } },
-      ],
-      makeSnapshot(sid, { event_count: 8, current_turn: 1, pending_hitl_calls: [], last_turn_end_reason: 'completed' }),
-    );
-    store.setApprovals(sid, []);
-
-    const { unmount } = render(<ChatWorkbench onSend={vi.fn()} onSteer={vi.fn()} onCancel={vi.fn()} onFork={vi.fn()} />);
-    const inspectBtn = screen.getByRole('button', { name: 'Inspect tool status' });
-    expect(inspectBtn).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /Regenerate|Retry/i })).not.toBeInTheDocument();
-    expect(screen.queryByText(/Continue supervision/i)).not.toBeInTheDocument();
-
-    fireEvent.click(inspectBtn);
-    await screen.findByText(/Outcome unconfirmed/);
-    expect(screen.getByText(/will not resume or rerun tools/)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Stop tracking' })).toBeInTheDocument();
-    expect(screen.queryByRole('combobox')).toBeNull();
-    expect(screen.queryByText('Save review')).toBeNull();
-    unmount();
-
-    // M18: sibling tool_approval alert card + historical saved read-only ToolReview outcome.
+  it('keeps sibling approvals actionable without fetching a review for historical tool errors', async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({}));
     const sidHist = 'sess-dom-m18-hist';
     act(() => {
       const s = useSessionStore.getState();
@@ -530,10 +454,8 @@ describe('ChatWorkbench pure-display convergence & baseline control parity (PR-A
     expect(screen.getByRole('button', { name: /Approve Once/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Deny/i })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Inspect tool status' }));
-    await screen.findByText(/Evidence saved · Executed as expected/);
-    expect(screen.queryByRole('combobox')).toBeNull();
-    expect(screen.queryByText('Stop tracking')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Inspect tool status|Stop tracking|View execution/ })).toBeNull();
+    expect(fetch.mock.calls.some(([url]) => String(url).includes('/operations/'))).toBe(false);
   });
 
   it('Ordinary tool_approval preserves mount on same instance and isolates deny reason across new created_at_ms alongside sibling ask_user', () => {

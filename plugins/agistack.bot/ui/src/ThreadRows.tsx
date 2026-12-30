@@ -270,7 +270,6 @@ export function ThreadRow({ event, task, bots, room, reply, exchange, controls }
         ? bt('bot.goal.status.stopped')
         : raw;
   const replyButton = task &&
-    task.state !== 'unknown' &&
     task.state !== 'cancelling' &&
     !task.blocked_tool &&
     !task.workspace_choices?.length && (
