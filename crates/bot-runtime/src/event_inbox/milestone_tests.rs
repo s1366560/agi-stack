@@ -233,3 +233,68 @@ fn terminal_interruption_supersedes_approval_and_ignores_late_milestones() {
     assert_eq!(acc.seq, revision);
     assert_eq!(acc.jobs.len(), 2);
 }
+
+#[test]
+fn late_approval_cannot_replace_cancellation_or_reach_the_coordinator() {
+    let (mut acc, parent, child) = waiting_parent(Phase::Idle);
+    acc.cancel(&parent);
+    let cancel = acc.claim().unwrap().unwrap();
+    assert_eq!(cancel.phase, Phase::Bridge("cancel".into()));
+    let approval = BotEventPayload::TaskApprovalRequired {
+        approval_id: "late".into(),
+        text: "Confirm?".into(),
+        approval: None,
+        changes: None,
+    };
+    assert!(!acc.ingest_bridge_event(event(&child, &parent, "late", approval)));
+    assert!(acc.jobs[&child].holds(&cancel));
+    assert_eq!(acc.jobs[&child].task.state, BotState::Cancelling);
+    assert!(acc.jobs[&child].task.approval_id.is_none());
+    assert_eq!(acc.jobs[&parent].task.state, BotState::Cancelling);
+    assert!(acc.jobs[&parent].coordinator_inbox.is_empty());
+    acc.complete(&cancel, &Ok((json!({"status":"cancelled"}), vec![])))
+        .unwrap();
+    assert_eq!(acc.jobs[&child].task.state, BotState::Cancelled);
+    assert_eq!(acc.jobs[&parent].task.state, BotState::Cancelled);
+}
+
+#[test]
+fn milestone_during_cancellation_allows_independent_work_but_not_duplicate_dispatch() {
+    let (mut acc, parent, child) = waiting_parent(Phase::Observe);
+    let mut owner = acc.jobs.remove(&parent).unwrap();
+    acc.observe(
+        &mut owner,
+        &json!({"action":"cancel_child","task_id":child}),
+    )
+    .unwrap();
+    acc.save(owner);
+    let milestone = progress("Finished read", Some(PROGRESS_PEER_TOOL_FINISHED));
+    assert!(acc.ingest_bridge_event(event(&child, &parent, "progress", milestone)));
+    assert_eq!(acc.jobs[&child].task.progress, "Finished read");
+    assert_eq!(acc.jobs[&child].task.state, BotState::Cancelling);
+    let mut owner = acc.jobs.remove(&parent).unwrap();
+    assert_eq!(owner.phase, Phase::Observe);
+    assert!(owner.due <= now());
+
+    let duplicate = json!({
+        "action":"spawn_child", "target":"agent:default", "objective":"long agent work"
+    });
+    assert!(acc.observe(&mut owner, &duplicate).is_err());
+    assert!(acc.dispatch_observe_peer(&mut owner, &duplicate).is_err());
+    assert_eq!(acc.jobs.len(), 1);
+    acc.observe(
+        &mut owner,
+        &json!({"action":"spawn_child","target":"agent:default","objective":"inspect logs"}),
+    )
+    .unwrap();
+    assert_eq!(acc.jobs.len(), 2);
+    acc.save(owner);
+
+    let cancelled = BotEventPayload::TaskCancelled {
+        reason: "Stopped".into(),
+    };
+    assert!(acc.ingest_bridge_event(event(&child, &parent, "cancelled", cancelled)));
+    let mut owner = acc.jobs.remove(&parent).unwrap();
+    acc.observe(&mut owner, &duplicate).unwrap();
+    assert_eq!(acc.jobs.len(), 3);
+}

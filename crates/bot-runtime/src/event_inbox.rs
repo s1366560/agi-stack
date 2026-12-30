@@ -98,7 +98,13 @@ impl Account {
         let Some(mut child) = self.jobs.remove(&event.task_id) else {
             return false;
         };
-        if !child.external() || child.task.state.terminal() {
+        // A delayed question cannot replace an outstanding cancellation or
+        // create a new approval request in the coordinator's inbox.
+        if !child.external()
+            || child.task.state.terminal()
+            || (child.stopping()
+                && matches!(&event.payload, BotEventPayload::TaskApprovalRequired { .. }))
+        {
             self.jobs.insert(event.task_id, child);
             return false;
         }

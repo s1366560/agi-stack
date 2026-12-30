@@ -179,15 +179,16 @@ impl Account {
         targets
     }
 
-    // A fresh task ID must not let the coordinator reissue the same failed
-    // assignment. User-confirmed review requests use prepare_review_child.
+    // A fresh task ID must not reissue a failed assignment or race its pending
+    // cancellation. User-confirmed review requests use prepare_review_child.
     fn check_assignment(&self, parent: &Job, target: &str, objective: &str) -> Result<()> {
         if self.jobs.values().any(|prior| {
             prior.task.parent_task_id.as_ref() == Some(&parent.task.task_id)
-                && matches!(prior.task.state, BotState::Failed | BotState::Cancelled)
                 && prior.task.target == target
                 && prior.task.objective.trim() == objective.trim()
-                && !prior.can_auto_retry()
+                && (prior.stopping()
+                    || matches!(prior.task.state, BotState::Failed | BotState::Cancelled)
+                        && !prior.can_auto_retry())
         }) {
             return Err("assignment cannot be automatically repeated".into());
         }
