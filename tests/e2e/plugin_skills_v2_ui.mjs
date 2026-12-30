@@ -1,7 +1,7 @@
 // Real end-to-end verification of all 4 SKILL v2 manual checklist items across
 // Desktop and Cloud hosts, real signed .agipkg packages, Chrome UI, and mock LLM.
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -11,7 +11,7 @@ import { startHost } from './lib/host_process.mjs';
 import { startMockLlm } from './lib/mock_llm.mjs';
 import { startCloudWithSuperadmin } from './lib/scenario_helpers.mjs';
 import { signedPackages } from './lib/signed_packages.mjs';
-import { chat, assertGuestBoundary, guest, visibleInShell } from './lib/plugin_frames.mjs';
+import { chat, assertGuestBoundary, clickGuestControl, guest, visibleInShell } from './lib/plugin_frames.mjs';
 import { connectRawWs } from './lib/ws_client.mjs';
 
 const { chromium } = createRequire(join(REPO_ROOT, 'apps/web/package.json'))('playwright-core');
@@ -310,11 +310,15 @@ test('SKILL v2 full 4-item manual verification checklist across Desktop and Clou
 
   // Inspect ws-helper -> verify Markdown preview renders heading (without YAML frontmatter) & Raw toggle works.
   const wsCard = skills.locator('article.sub-card').filter({ hasText: 'ws-helper' });
-  await wsCard.getByRole('button', { name: 'Inspect' }).click();
+  await clickGuestControl(wsCard.getByRole('button', { name: 'Inspect' }));
   const drawer = skills.getByTestId('skill-detail-drawer');
   await drawer.waitFor();
   const mdPreview = drawer.getByTestId('skill-detail-markdown');
   await mdPreview.waitFor();
+  assert.ok(await drawer.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    return rect.top >= 0 && rect.top < window.innerHeight && element.contains(document.activeElement);
+  }), 'Inspect must bring the skill detail into view and move focus there');
   assert.ok(
     (await mdPreview.locator('h2').filter({ hasText: 'Workspace Helper Heading' }).count()) >= 1,
     'Markdown preview should render <h2> heading',
@@ -330,6 +334,9 @@ test('SKILL v2 full 4-item manual verification checklist across Desktop and Clou
   await rawView.waitFor();
   assert.match(await rawView.innerText(), /allowed-tools:\s*read/);
   await drawer.getByRole('button', { name: 'Close' }).click();
+  await drawer.waitFor({ state: 'detached' });
+  assert.ok(await wsCard.getByRole('button', { name: 'Inspect' })
+    .evaluate((button) => button === document.activeElement), 'Close must restore focus to Inspect');
 
   // Closing the editor must not lose the outcome of an in-flight write.
   // The host action reopens the correct settings section even without MCP.
@@ -389,6 +396,21 @@ test('SKILL v2 full 4-item manual verification checklist across Desktop and Clou
     false,
     'Toggle must persist across full host restart',
   );
+  // The signed frame receives an opaque destination in the scan header.
+  // An unbound request could otherwise create a file in a different workspace.
+  await clickGuestControl(skills.getByRole('button', { name: 'New skill' }));
+  await skills.getByLabel('Create workspace skill').fill('workspace-check');
+  const draft = await skills.getByLabel('SKILL.md content').inputValue();
+  const creating = page.waitForRequest(request => request.method() === 'POST'
+    && new URL(request.url()).pathname === '/api/v1/p/agistack.skills-rules/skills');
+  await clickGuestControl(skills.getByRole('button', { name: 'Save skill' }));
+  const submitted = (await creating).postDataJSON();
+  assert.equal(submitted.operation, 'create');
+  assert.match(submitted.workspace_token, /^[0-9a-f]{64}$/);
+  assert.equal(submitted.markdown, draft);
+  assert.equal(Object.hasOwn(submitted, 'content'), false);
+  await skills.getByTestId('skill-detail-drawer').getByRole('button', { name: 'Edit SKILL.md' }).waitFor();
+  assert.equal(readFileSync(join(workspaceDir, '.agents/skills/workspace-check/SKILL.md'), 'utf8'), draft);
   await page.getByTestId('settings-close-btn').click();
 
   // =========================================================================

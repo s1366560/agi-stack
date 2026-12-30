@@ -407,6 +407,11 @@ fn stage1_multi_block_spill_emits_single_surface_replace_and_single_flush() {
                     ContentBlock::Text {
                         text: "block-c ".repeat(80),
                     },
+                    ContentBlock::ImageRef {
+                        media_id: "att-screen".into(),
+                        mime_type: "image/jpeg".into(),
+                        offloaded: false,
+                    },
                 ],
                 error: None,
                 meta: None,
@@ -414,6 +419,19 @@ fn stage1_multi_block_spill_emits_single_surface_replace_and_single_flush() {
             1,
             Some(SurfaceOp::Append),
             vec![],
+            "gen-1",
+            false,
+        )
+        .unwrap();
+    session
+        .append(
+            SessionEventPayload::ImageOffload {
+                target_seq: 0,
+                image_indexes: vec![0],
+            },
+            2,
+            None,
+            vec![0],
             "gen-1",
             false,
         )
@@ -464,6 +482,13 @@ fn stage1_multi_block_spill_emits_single_surface_replace_and_single_flush() {
     ))
     .unwrap();
     assert_eq!(report.stage1.spilled_tool_results, 3);
+    assert!(
+        session.derive_messages()[0]
+            .content
+            .iter()
+            .all(|block| { !matches!(block, ContentBlock::ImageRef { .. }) }),
+        "spilling text must not make an offloaded screenshot resolvable"
+    );
     assert!(report.stage2_outcome.is_none());
     assert_eq!(session.surface().replace_generation(), 1);
     assert_eq!(session.events().len(), events_before + 1);

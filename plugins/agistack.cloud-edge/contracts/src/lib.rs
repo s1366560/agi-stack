@@ -43,6 +43,46 @@ pub enum DeviceStatus {
     Offline,
 }
 
+/// A device's current execution binding. No credentials, network settings or
+/// provider-specific fields belong in tunnel presence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export, export_to = "../src/generated/")]
+pub struct ExecutionModelDto {
+    pub provider: String,
+    pub model: String,
+    pub llm_intelligence: bool,
+    pub context_limit: Option<usize>,
+}
+
+impl ExecutionModelDto {
+    pub fn valid(&self) -> bool {
+        (1..=64).contains(&self.provider.len())
+            && self
+                .provider
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            && (1..=256).contains(&self.model.len())
+            && self.model.trim() == self.model
+            && !self.model.contains("://")
+            && !self.model.chars().any(char::is_control)
+            && self
+                .context_limit
+                .is_none_or(|n| (1..=9_007_199_254_740_991_u64).contains(&(n as u64)))
+    }
+}
+
+// Malformed optional metadata must not interrupt an otherwise valid tunnel.
+// Empty and legacy frames clear the previous value instead of retaining it.
+fn read_model<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ExecutionModelDto>, D::Error> {
+    let value = Value::deserialize(d)?;
+    Ok(serde_json::from_value(value)
+        .ok()
+        .filter(ExecutionModelDto::valid))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../src/generated/")]
 pub struct UserDeviceDto {
@@ -60,6 +100,13 @@ pub struct UserDeviceDto {
     pub connected_at_ms: u64,
     pub last_seen_at_ms: u64,
     pub active_tasks: usize,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_model"
+    )]
+    #[ts(optional)]
+    pub execution_model: Option<ExecutionModelDto>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -180,6 +227,12 @@ pub enum DeviceTunnelFrame {
         app_version: String,
         capabilities: Vec<String>,
         workspaces: Vec<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "read_model"
+        )]
+        execution_model: Option<ExecutionModelDto>,
     },
     HelloAck {
         device_id: String,
@@ -188,6 +241,12 @@ pub enum DeviceTunnelFrame {
     Heartbeat {
         device_id: String,
         active_tasks: usize,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "read_model"
+        )]
+        execution_model: Option<ExecutionModelDto>,
         ts_ms: u64,
     },
     HeartbeatAck {

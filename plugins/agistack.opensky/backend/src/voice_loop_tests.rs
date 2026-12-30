@@ -183,13 +183,18 @@ async fn direct_abort_of_run_voice_loop_aborts_in_flight_tool_and_cancels_consen
             audio_sample_rate_hz: 16_000,
         },
         locale: "en".into(),
-        display_id: None,
+        display_override: None,
         window_only: None,
         start_cancel_epoch: state.cancel_epoch(),
         start_rebind_epoch: state.voice().rebind_epoch(),
         done_tx,
         escape_guard: state.enter_active_escape_scope().await,
     };
+
+    state.set_selected_display_id(Some("other-display".into()));
+    assert_eq!(ctx.display_id().as_deref(), Some("other-display"));
+    state.set_selected_display_id(None);
+    assert!(ctx.display_id().is_none());
 
     let loop_handle = tokio::spawn(run_voice_loop(
         gate_rx,
@@ -321,7 +326,7 @@ async fn tool_call_cancellation_aborts_matching_in_flight_tool_and_accepts_repla
             audio_sample_rate_hz: 16_000,
         },
         locale: "en".into(),
-        display_id: None,
+        display_override: None,
         window_only: None,
         start_cancel_epoch: state.cancel_epoch(),
         start_rebind_epoch: state.voice().rebind_epoch(),

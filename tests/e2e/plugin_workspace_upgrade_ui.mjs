@@ -4,6 +4,7 @@ import {createRequire} from 'node:module';
 import {join} from 'node:path';
 import test from 'node:test';
 import {REPO_ROOT,waitUntil} from './lib/env.mjs';
+import {writeMockAnnotatedMcpServer} from './lib/mcp_stdio.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
 import {signedPackages} from './lib/signed_packages.mjs';
@@ -91,6 +92,7 @@ test('Chrome workspace, skills and MCP pages keep their own signed UI and route 
       await workspace.getByTestId('terminal-create').click();
       const terminal=await created;
       assert.equal(terminal.status(),200);
+      assert.equal(terminal.request().headers()['x-agistack-ui-lease'],tickets.get('agistack.dev-workspace'));
       assert.equal((await terminal.json()).cols,cols);
       await page.getByTestId('nav-view-agistack.mcp:mcp').click();
       for(const [name,title] of [['skills-rules','Progressive Skills (SKILL.md)'],['mcp','MCP Servers']]){
@@ -109,17 +111,9 @@ test('Chrome workspace, skills and MCP pages keep their own signed UI and route 
       const skills='agistack.skills-rules';
       const lease=tickets.get(skills);
       const resources=guest(page,skills,'workspace.resources');
-      const [reload] = await Promise.all([
-        page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/p/agistack.dev-workspace/workspace/reload'
-          && r.request().method()==='POST'),
-        resources.getByRole('button',{name:'Rescan Workspace'}).click(),
-      ]);
-      assert.equal(reload.status(),200);
-      assert.equal(reload.request().headers()['x-agistack-ui-lease'],tickets.get('agistack.dev-workspace'));
-      await resources.getByRole('status').filter({hasText:/Workspace rescanned: .*0 workflows/}).waitFor();
-      await page.getByTestId('nav-host:settings').click();
       const request=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/p/'+skills+'/skills' && r.ok());
-      await page.getByTestId('settings-cat-section:'+skills).click();
+      assert.equal(await resources.getByRole('button',{name:'Rescan Workspace'}).count(),0);
+      await resources.getByRole('button',{name:'View skills and project rules'}).click();
       const dialog=page.getByTestId('settings-modal');
       const editor=guest(dialog,skills);
       const heading=editor.getByText('Progressive Skills',{exact:false});
@@ -129,6 +123,14 @@ test('Chrome workspace, skills and MCP pages keep their own signed UI and route 
       assert.equal(await editor.getByText('generation-two-skills-rules',{exact:false}).count(),Number(v2));
       assert.equal((await request).request().headers()['x-agistack-ui-lease'],lease);
       assert.equal(tickets.get(skills),lease);
+      const [reload]=await Promise.all([
+        page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/p/'+skills+'/reload'
+          && r.request().method()==='POST'),
+        editor.getByRole('button',{name:'Rescan Workspace'}).click(),
+      ]);
+      assert.equal(reload.status(),200);
+      assert.equal(reload.request().headers()['x-agistack-ui-lease'],lease);
+      await editor.getByRole('status').filter({hasText:/Workspace rescanned: .* project rules/}).waitFor();
       await page.getByTestId('settings-close-btn').click();
     }
     const a=await open();
@@ -148,6 +150,36 @@ test('Chrome workspace, skills and MCP pages keep their own signed UI and route 
     await b.page.getByTestId('settings-locale-select').selectOption('zh-CN');
     await b.page.getByTestId('settings-close-btn').click();
     await guest(b.page,'agistack.skills-rules','workspace.resources').getByText('渐进式技能 (SKILL.md)',{exact:true}).waitFor();
-    await guest(b.page,'agistack.mcp').locator('section.card').getByText('MCP 服务器',{exact:true}).waitFor();
+    // The second MCP release appends its marker outside the translated title.
+    await guest(b.page,'agistack.mcp').locator('section.card').getByText('MCP 服务器 generation-two-mcp',{exact:true}).waitFor();
+    // A fresh document must keep MCP usable when its optional skills slot disappears.
+    await b.page.getByTestId('nav-host:settings').click();
+    await b.page.getByTestId('settings-locale-select').selectOption('en');
+    await b.page.getByTestId('settings-close-btn').click();
+    await a.page.close();
+    await b.page.close();
+    await host.json('POST','/api/v1/plugins/agistack.skills-rules/toggle',{json:{enabled:false,cascade:false}});
+    const independent=await context.newPage();
+    independent.setDefaultTimeout(15000);
+    await independent.goto(host.url);
+    await independent.getByTestId('nav-view-agistack.mcp:mcp').click();
+    const panel=guest(independent,'agistack.mcp');
+    await panel.getByText('MCP Servers generation-two-mcp',{exact:true}).waitFor();
+    assert.equal(await independent.getByTestId('mcp-resources-slot').count(),0);
+    assert.equal(await panel.getByLabel('MCP server name').count(),0);
+    const {command,args}=await writeMockAnnotatedMcpServer(kit.options.workspaceDir);
+    await panel.getByRole('button',{name:'Add connection'}).click();
+    await panel.getByLabel('MCP server name').fill('independent');
+    await panel.getByLabel('MCP command').fill(command);
+    await panel.getByLabel('MCP args').fill(args[0]);
+    await panel.getByRole('button',{name:'Connect MCP'}).click();
+    const server=panel.locator('article').filter({hasText:'independent'});
+    await server.getByText('stdio · 2 tools',{exact:true}).waitFor();
+    await server.getByRole('button',{name:'Delete configuration'}).click();
+    const serversPath='/api/v1/p/agistack.mcp/servers';
+    assert.ok((await host.json('GET',serversPath)).some(s=>s.name==='independent'));
+    await panel.getByRole('button',{name:'Delete server'}).click();
+    await server.waitFor({state:'detached'});
+    assert.equal((await host.json('GET',serversPath)).some(s=>s.name==='independent'),false);
   }finally{await browser.close();}
 });

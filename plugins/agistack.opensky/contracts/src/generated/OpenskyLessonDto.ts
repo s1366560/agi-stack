@@ -3,4 +3,4 @@
 /**
  * Active workflow learning lesson draft state.
  */
-export type OpenskyLessonDto = { active: boolean, name: string | null, steps: Array<string>, max_steps: number, failed: boolean, draft_command: string | null, };
+export type OpenskyLessonDto = { revision?: string, remaining_seconds?: number, active: boolean, name: string | null, steps: Array<string>, max_steps: number, failed: boolean, draft_command: string | null, };

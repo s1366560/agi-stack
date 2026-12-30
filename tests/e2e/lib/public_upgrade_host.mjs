@@ -93,7 +93,10 @@ function checkReview(review, from, target, digest, permissions) {
 }
 
 function approvedGrantChange(pkg, report) {
-  const expected = grantsFor(pkg.id, report.installed_version, pkg.version);
+  const packagedCua = pkg.id === 'agistack.cua' && pkg.desktopHelper === 'agistack-cua-helper';
+  const expected = packagedCua && report.installed_version === '0.3.7'
+    ? {added: ['route:register:/automation', 'route:register:/access/catalog', 'event:handle:cua.permission.check'], removed: []}
+    : grantsFor(pkg.id, report.installed_version, pkg.version);
   if (!expected) return {};
   assert.deepEqual(report.added_permissions.toSorted(), expected.added.toSorted());
   assert.deepEqual(report.removed_permissions.toSorted(), expected.removed.toSorted());

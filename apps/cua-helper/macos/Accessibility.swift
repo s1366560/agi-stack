@@ -37,7 +37,12 @@ func bounds(_ el: AXUIElement) -> CGRect? {
 }
 
 func secure(_ el: AXUIElement) -> Bool {
-  attribute(el, kAXSubroleAttribute) as? String == kAXSecureTextFieldSubrole
+  var value: CFTypeRef?
+  switch AXUIElementCopyAttributeValue(el, kAXSubroleAttribute as CFString, &value) {
+  case .success: return value as? String == kAXSecureTextFieldSubrole
+  case .attributeUnsupported, .noValue: return false
+  default: return true
+  }
 }
 
 func uniquelyVisible(_ window: AXUIElement, _ frame: CGRect, _ pid: pid_t) -> Bool {
@@ -49,100 +54,45 @@ func uniquelyVisible(_ window: AXUIElement, _ frame: CGRect, _ pid: pid_t) -> Bo
   return all.allSatisfy { CFEqual($0, window) || bounds($0)?.integral != frame.integral }
 }
 
-func actions(_ el: AXUIElement) -> [String] {
-  var names: CFArray?
-  guard AXUIElementCopyActionNames(el, &names) == .success else { return [] }
-  return names as? [String] ?? []
+func acceptsInput(_ el: AXUIElement) -> Bool {
+  var value: CFTypeRef?
+  switch AXUIElementCopyAttributeValue(el, kAXEnabledAttribute as CFString, &value) {
+  case .success: return value as? Bool == true
+  case .attributeUnsupported, .noValue: return true
+  default: return false
+  }
 }
 
-private struct Observation {
-  let id = UUID().uuidString
-  let windowID: String?
-  let details: Bool
-  let finder: Bool
-  var items = [String: FinderSelection]()
-  var elements = [String: AXUIElement]()
-  var rows = [Object]()
-  var lines = [String]()
-  var truncated = false
+// Native applications can publish arbitrary AX actions. Offer only actions
+// the helper can perform in the current scope and check again before dispatch.
+struct ControlActions {
+  private(set) var names = [String]()
+  private(set) var axis: String?
 
-  mutating func visit(_ el: AXUIElement, pid: pid_t, depth: Int, limit: Int, maxDepth: Int) {
-    guard lines.count < limit, depth <= maxDepth else {
-      truncated = true
-      return
-    }
-    guard belongs(el, pid) else { return }
-    // A JavaScript surface remembers the latest snapshot. An older element
-    // reference must not alias the same row number after a refresh.
-    let key = "el-\(id)-\(lines.count+1)"
-    let indent = String(repeating: "  ", count: depth)
-    if secure(el) {
-      lines.append("\(indent)[\(key)] AXSecureTextField (redacted)")
-      return
-    }
-    elements[key] = el
-    let role = attribute(el, kAXRoleAttribute) as? String ?? "unknown"
-    let file = finder && windowID != nil ? FinderSelection(el, pid: pid) : nil
-    if let file { items[key] = file }
-    var editable = DarwinBoolean(false)
-    let canSet =
-      !finder && (role == kAXTextFieldRole || role == kAXTextAreaRole)
-      && AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &editable) == .success
-      && editable.boolValue
-    var row: Object = ["elementId": key, "role": role, "canSetValue": canSet]
-    let fields = [
-      ("title", kAXTitleAttribute), ("description", kAXDescriptionAttribute),
-      ("value", kAXValueAttribute),
-    ]
-    let text = fields.compactMap { name, attr -> String? in
-      guard let v = attribute(el, attr) else { return nil }
-      if let s = v as? String {
-        let prefix = s.prefix(256)
-        let clipped = String(prefix)
-        row[name] = clipped
-        if prefix.endIndex != s.endIndex {
-          row[name + "Truncated"] = true
-          return clipped.debugDescription + " (\(name) truncated)"
-        }
-        return clipped.isEmpty ? nil : clipped.debugDescription
-      }
-      if let number = v as? NSNumber {
-        row[name] = number
-        return number.stringValue
-      }
-      return nil
-    }.joined(separator: " ")
-    if details {
-      if let file {
-        row["canSelect"] = true
-        row["selected"] = file.selected
-      }
-      row["canPress"] = actions(el).contains(kAXPressAction)
-      rows.append(row)
-    }
-    let hint =
-      file.map { " (selectItem, selected=\($0.selected))" }
-      ?? (canSet ? " (editable via setValue)" : "")
-    lines.append("\(indent)[\(key)] \(role) \(text)\(hint)")
-    var children: CFArray?
-    guard
-      AXUIElementCopyAttributeValues(el, kAXChildrenAttribute as CFString, 0, limit + 1, &children)
-        == .success,
-      let list = children as? [AXUIElement]
+  init(_ control: AXUIElement, inWindow: Bool = false, finderItem: Bool = false) {
+    guard acceptsInput(control) else { return }
+    if inWindow && finderItem { names.append("AXSelect") }
+    var actions: CFArray?
+    guard AXUIElementCopyActionNames(control, &actions) == .success,
+      let native = actions as? [String]
     else { return }
-    for child in list {
-      guard lines.count < limit, depth < maxDepth else {
-        truncated = true
-        break
-      }
-      visit(child, pid: pid, depth: depth + 1, limit: limit, maxDepth: maxDepth)
-    }
+    if native.contains(kAXPressAction) { names.append(kAXPressAction) }
+    guard inWindow else { return }
+    if native.contains(kAXShowMenuAction) { names.append(kAXShowMenuAction) }
+    guard attribute(control, kAXRoleAttribute) as? String == kAXScrollBarRole,
+      let orientation = attribute(control, kAXOrientationAttribute) as? String,
+      orientation == kAXVerticalOrientationValue || orientation == kAXHorizontalOrientationValue
+    else { return }
+    axis = orientation
+    if native.contains(kAXIncrementAction) { names.append(kAXIncrementAction) }
+    if native.contains(kAXDecrementAction) { names.append(kAXDecrementAction) }
   }
 }
 
 @MainActor
 final class WindowDirectory {
   var windows = [String: AXUIElement]()
+  var screenshot: PressMap?
 }
 
 @MainActor
@@ -150,10 +100,13 @@ final class Target {
   let app: NSRunningApplication
   let root: AXUIElement
   // Window identities survive a new JS program selecting the same running
-  // app in this session. Observation state remains private to each handle.
+  // app in this session. AX element snapshots remain private to each handle.
   let directory: WindowDirectory
   private var snapshot: Observation?
-  private var screenshot: PressMap?
+  private var screenshot: PressMap? {
+    get { directory.screenshot }
+    set { directory.screenshot = newValue }
+  }
 
   init(_ app: NSRunningApplication, directory: WindowDirectory) {
     self.app = app
@@ -168,6 +121,9 @@ final class Target {
     }
     var fresh = [String: AXUIElement]()
     var rows = [Object]()
+    // A recreated window can have the same title and bounds. The host keeps
+    // only a digest of this observation for a future permission recheck.
+    let visible = VisibleWindow.ordered()?.filter { $0.pid == app.processIdentifier && $0.layer == 0 }
     for w in list.prefix(128) where belongs(w, app.processIdentifier) {
       let key = directory.windows.first { CFEqual($0.value, w) }?.key ?? UUID().uuidString
       fresh[key] = w
@@ -176,15 +132,19 @@ final class Target {
         "isMinimized": attribute(w, kAXMinimizedAttribute) as? Bool ?? false,
       ]
       if let r = bounds(w) {
+        if let matches = visible?.filter({ $0.frame == r }), matches.count == 1 {
+          row["observedNumber"] = matches[0].number
+        }
         row["bounds"] = ["x": r.minX, "y": r.minY, "width": r.width, "height": r.height]
       }
       rows.append(row)
     }
     directory.windows = fresh
+    if let screenshot, fresh[screenshot.windowID] == nil { directory.screenshot = nil }
     return rows
   }
 
-  func dispatch(_ method: String, _ p: Object) async throws -> Any {
+  func dispatch(_ method: String, _ p: Object, inputs: VirtualInput) async throws -> Any {
     if method == "listWindows" { return try listWindows() }
     let windowID = p["windowId"] as? String
     let win = windowID.flatMap { directory.windows[$0] }
@@ -197,14 +157,74 @@ final class Target {
     if finder && ["typeText", "setValue", "selectText"].contains(method) {
       throw Failure("unsupported", "Finder text changes are disabled. Use selectItem for file rows")
     }
+    func destination() throws -> InputDestination {
+      guard let win, let windowID, let handle = p["appHandle"] as? String else {
+        throw Failure("unsupported", "virtual input requires a window")
+      }
+      return InputDestination(app: app, root: root, window: win, appHandle: handle, windowID: windowID)
+    }
+    func pointer(_ control: AXUIElement? = nil) async throws -> Object {
+      let target = try destination()
+      let keep = method == "mouseMove"
+        || (method == "toggleMouse" && p["direction"] as? String == "down")
+      guard let map = screenshot, map.windowID == windowID else {
+        throw Failure("screenshot_required", "capture this window before using coordinates")
+      }
+      screenshot = nil
+      let receipt = try await inputs.pointer(method, p, target: target, map: map, elementTarget: control) {
+        try self.verify($0, win)
+        try self.press($0, p)
+      }
+      if keep { screenshot = map }
+      return receipt
+    }
+    var effect = "unverified"
     switch method {
+    case "getInputCapabilities": return try destination().capabilities()
+    case "pressKey", "sendKeyEvent":
+      let key = p["key"] as? String ?? ""
+      if method == "pressKey" || !["Shift", "Control", "Alt", "Meta"].contains(key) {
+        screenshot = nil
+      }
+      try inputs.keyboard(method, p, target: destination())
+    case "show":
+      // Only restore this exact window. Never activate the application, raise
+      // a sibling, change keyboard focus explicitly or synthesize input.
+      guard let win else { throw Failure("unsupported", "show requires a window") }
+      guard let minimized = isMinimized(win) else {
+        throw Failure("invalid_window", "cannot verify the selected window")
+      }
+      guard minimized else {
+        return ["systemPointerMoved": false, "effect": "unchanged"] as Object
+      }
+      var settable = DarwinBoolean(false)
+      guard
+        AXUIElementIsAttributeSettable(win, kAXMinimizedAttribute as CFString, &settable) == .success,
+        settable.boolValue
+      else { throw Failure("unsupported", "the window does not support AX restore") }
+      screenshot = nil
+      snapshot = nil
+      try set(win, kAXMinimizedAttribute, kCFBooleanFalse)
+      if isMinimized(win) == false { effect = "matched" }
     case "getState":
+      let previous = snapshot
+      snapshot = nil
+      var start = win ?? root
+      if p["rootElementId"] != nil {
+        guard let win, let previous, previous.id == p["snapshotId"] as? String,
+          previous.windowID == windowID, let key = p["rootElementId"] as? String,
+          let control = previous.elements[key]
+        else { throw Failure("stale_element", "subtree needs the latest window snapshot") }
+        try verify(control, win)
+        try previous.revalidate(control, key: key)
+        start = control
+      }
       var observation = Observation(
         windowID: windowID, details: p["details"] as? Bool == true, finder: finder)
       let limit = min(500, max(1, p["maxElements"] as? Int ?? 150))
       let depth = min(30, max(1, p["maxDepth"] as? Int ?? 12))
       observation.visit(
-        win ?? root, pid: app.processIdentifier, depth: 0, limit: limit, maxDepth: depth)
+        start, pid: app.processIdentifier, depth: 0, limit: limit, maxDepth: depth)
       var state: Object = [
         "snapshotId": observation.id, "tree": observation.lines.joined(separator: "\n"),
         "truncated": observation.truncated,
@@ -217,30 +237,44 @@ final class Target {
       observation.lines.removeAll()
       snapshot = observation
       return state
-    case "screenshot":
+    case "screenshot", "getText":
+      guard !inputs.held.contains(where: { $0.kind == "mouse" }) else {
+        throw Failure("invalid_value", "release the held button before capturing a new map")
+      }
       screenshot = nil
       guard let win, let windowID, let frame = bounds(win) else {
-        throw Failure("invalid_window", "screenshot requires a window")
+        throw Failure("invalid_window", "capture requires a window")
       }
-      let (image, map) = try await capture(win, windowID: windowID, frame: frame, app: app)
+      let (image, map) = try await capture(
+        win, windowID: windowID, frame: frame, app: app, region: p["region"], ocr: method == "getText")
       screenshot = map
       return image
-    case "click" where p["elementId"] == nil:
-      defer { screenshot = nil }
-      guard let win, let screenshot, screenshot.windowID == windowID else {
-        throw Failure("screenshot_required", "capture this window before using coordinates")
-      }
-      let control = try screenshot.resolve(win, p)
-      try verify(control, win)
-      try press(control, p)
+    case "toggleMouse", "drag": return try await pointer()
+    case "click" where p["elementId"] == nil, "mouseMove" where p["elementId"] == nil,
+      "scroll" where p["elementId"] == nil:
+      return try await pointer()
     case "typeText":
       screenshot = nil
       guard let focused = element(root, kAXFocusedUIElementAttribute),
         let text = p["text"] as? String
       else { throw Failure("no_focus", "focus an editable field first") }
       try verify(focused, win)
+      if win != nil {
+        let target = try destination()
+        guard CFEqual(try target.focusedControl(), focused) else {
+          throw Failure("no_focus", "focus changed before typing")
+        }
+        guard let direct = acceptsSelectedText(focused) else {
+          throw Failure("ax_unavailable", "cannot check the selected input control")
+        }
+        if !direct {
+          try inputs.text(text, target: target, focus: focused)
+          break
+        }
+      }
       try set(focused, kAXSelectedTextAttribute, text as CFString)
-    case "listActions", "invoke", "click", "setValue", "selectText", "performAction":
+    case "listActions", "invoke", "click", "mouseMove", "setValue", "selectText",
+      "performAction", "scroll":
       guard let observation = snapshot, observation.id == p["snapshotId"] as? String,
         observation.windowID == windowID, let key = p["elementId"] as? String,
         let control = observation.elements[key]
@@ -251,24 +285,44 @@ final class Target {
         )
       }
       try verify(control, win)
+      try observation.revalidate(control, key: key)
       switch method {
+      case "mouseMove": return try await pointer(control)
+      case "click" where !plainClick(p) || !inputs.held.isEmpty:
+        return try await pointer(control)
       case "listActions":
-        return actions(control) + (observation.items[key] == nil ? [] : ["AXSelect"])
+        return ControlActions(
+          control, inWindow: win != nil, finderItem: observation.items[key] != nil
+        ).names
+      case "scroll":
+        guard let win else { throw Failure("unsupported", "scroll requires a window") }
+        screenshot = nil
+        effect = try scroll(control, win, p)
       case "performAction":
+        if p["action"] as? String == kAXShowMenuAction, p["argument"] == nil, win != nil {
+          screenshot = nil
+          try perform(kAXShowMenuAction, control, ControlActions(control, inWindow: true))
+          break
+        }
         guard finder, let win, p["action"] as? String == "AXSelect", p["argument"] == nil,
-          let file = observation.items[key]
+          let file = observation.items[key], acceptsInput(control)
         else {
           throw Failure(
-            "unsupported", "only AXSelect on a Finder list item with canSelect is supported")
+            "unsupported", "use AXSelect on a Finder row or AXShowMenu on a supported window control")
         }
         screenshot = nil
-        try file.select(control, window: win, pid: app.processIdentifier)
+        effect = try file.select(control, window: win, pid: app.processIdentifier)
       case "setValue":
         screenshot = nil
         guard let text = p["value"] as? String else {
           throw Failure("invalid_value", "expected text")
         }
+        let before = attribute(control, kAXValueAttribute) as? String
         try set(control, kAXValueAttribute, text as CFString)
+        if let after = readBack(control, win) as? String {
+          if before == after { effect = "unchanged" }
+          else if after == text { effect = "matched" }
+        }
       case "selectText":
         screenshot = nil
         try selectText(control, p)
@@ -278,16 +332,54 @@ final class Target {
       }
     default: throw Failure("unsupported", "operation unsupported by the macOS Accessibility helper")
     }
-    return ["dispatched": true, "systemPointerMoved": false]
+    return ["dispatched": true, "systemPointerMoved": false, "effect": effect] as Object
+  }
+
+  private func isMinimized(_ window: AXUIElement) -> Bool? {
+    guard !app.isTerminated, belongs(window, app.processIdentifier),
+      attribute(window, kAXRoleAttribute) as? String == kAXWindowRole,
+      let current = attribute(root, kAXWindowsAttribute) as? [AXUIElement],
+      current.contains(where: { CFEqual($0, window) })
+    else { return nil }
+    return attribute(window, kAXMinimizedAttribute) as? Bool
+  }
+
+  private func readBack(_ control: AXUIElement, _ win: AXUIElement?) -> CFTypeRef? {
+    do { try verify(control, win) } catch { return nil }
+    return attribute(control, kAXValueAttribute)
+  }
+
+  private func perform(_ name: String, _ control: AXUIElement, _ available: ControlActions) throws {
+    guard available.names.contains(name)
+    else { throw Failure("unsupported", "control does not offer the requested AX action") }
+    guard AXUIElementPerformAction(control, name as CFString) == .success else {
+      throw Failure("ax_write_failed", "the requested AX action could not be confirmed")
+    }
+  }
+
+  private func scroll(_ control: AXUIElement, _ win: AXUIElement, _ p: Object) throws -> String {
+    let dx = p["deltaLinesX"] as? Double ?? 0
+    let dy = p["deltaLinesY"] as? Double ?? 0
+    let available = ControlActions(control, inWindow: true)
+    guard p["x"] == nil, p["y"] == nil, p["relative"] == nil,
+      let axis = available.axis,
+      (axis == kAXVerticalOrientationValue && dx == 0 && abs(dy) == 1)
+        || (axis == kAXHorizontalOrientationValue && dy == 0 && abs(dx) == 1)
+    else { throw Failure("unsupported", "use a single step along the selected AXScrollBar axis") }
+    let before = attribute(control, kAXValueAttribute) as? Double
+    let increase = dx + dy > 0
+    try perform(increase ? kAXIncrementAction : kAXDecrementAction, control, available)
+    guard let before, let after = readBack(control, win) as? Double
+    else { return "unverified" }
+    if before == after { return "unchanged" }
+    return ((after > before) == increase) ? "matched" : "unverified"
   }
 
   private func press(_ control: AXUIElement, _ p: Object) throws {
-    guard (p["mouseButton"] as? String ?? "left") == "left", (p["clickCount"] as? Int ?? 1) == 1,
-      (p["holdMs"] as? Int ?? 0) == 0, (p["modifiers"] as? [String] ?? []).isEmpty
-    else {
+    guard plainClick(p) else {
       throw Failure("unsupported", "only an unmodified AX press is supported")
     }
-    guard actions(control).contains(kAXPressAction) else {
+    guard ControlActions(control).names.contains(kAXPressAction) else {
       throw Failure(
         "not_pressable",
         "no AXPress action. For editable text use setValue(elementId, value) directly")

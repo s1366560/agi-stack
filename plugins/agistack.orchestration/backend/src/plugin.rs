@@ -408,7 +408,10 @@ impl OrchestrationPlugin {
                 Err(_) => PluginHttpResponse::error(503, "job state unavailable"),
             };
         }
-        PluginHttpResponse::ok_json(&self.jobs.list_for_session(sid))
+        match self.jobs.try_list_for_session(sid) {
+            Ok(rows) => PluginHttpResponse::ok_json(&rows).with_header("Cache-Control", "no-store"),
+            Err(_) => PluginHttpResponse::error(503, "job state unavailable"),
+        }
     }
 
     async fn handle_get_goal(
@@ -440,7 +443,7 @@ impl OrchestrationPlugin {
             };
         }
         match self.goals.read_goal(sid, &owner).await {
-            Ok(goal) => PluginHttpResponse::ok_json(&goal),
+            Ok(goal) => PluginHttpResponse::ok_json(&goal).with_header("Cache-Control", "no-store"),
             Err(error) => {
                 let status = match error {
                     SessionDocumentError::Forbidden => 403,

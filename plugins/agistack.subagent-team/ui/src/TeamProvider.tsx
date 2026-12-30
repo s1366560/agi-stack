@@ -2,6 +2,7 @@ import { translateTeam, type TeamI18nKey } from './locale';
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { createSessionContext, usePluginScope, type ClientPluginProviderProps } from '@agistack/plugin-ui-sdk';
 
+import { teamAccess } from './access';
 import { boardTasks } from './taskState';
 
 const viewId = 'agistack.subagent-team:team';
@@ -28,7 +29,8 @@ export function TeamProvider({ sdk, children, hostRuntime }: ClientPluginProvide
   const { sessionId, projections, locale } = usePluginScope(sdk);
   const [target, setTarget] = useState<string | null>(null);
   const [result, setResult] = useState<Pick<BoardState, 'sessionId' | 'failures' | 'unavailable'> | null>(null);
-  const tasks = projections.team_tasks;
+  const canRead = teamAccess(sdk,'read');
+  const tasks = canRead ? projections.team_tasks : undefined;
   const count = Array.isArray(tasks) ? boardTasks(tasks).filter(task => task?.status === 'blocked').length : null;
   const tr = useMemo(() => (key: TeamI18nKey, params?: Record<string, number>) =>
     translateTeam(key, locale, undefined, params), [locale]);
@@ -39,8 +41,7 @@ export function TeamProvider({ sdk, children, hostRuntime }: ClientPluginProvide
     const current = () => sdk.scope.getSnapshot().sessionId === sessionId;
     async function refresh() {
       if (!sessionId || !current() || !sdk.ui.publishNotice) return;
-      const principal = sdk.auth.getPrincipal();
-      if (principal && !principal.permissions.some(p => p === '*' || p === 'agistack.agent-runtime:*' || p === 'agistack.agent-runtime:read')) {
+      if (!canRead || !teamAccess(sdk,'read')) {
         denied = true;
         pending?.abort();
         setResult(null);
@@ -71,7 +72,7 @@ export function TeamProvider({ sdk, children, hostRuntime }: ClientPluginProvide
       }
     }
     return { refresh, poll: () => { if (!denied && !pending) void refresh(); }, cancel: () => pending?.abort() };
-  }, [sdk, sessionId]);
+  }, [sdk, sessionId, canRead]);
 
   useEffect(() => {
     setResult(null);
@@ -88,7 +89,7 @@ export function TeamProvider({ sdk, children, hostRuntime }: ClientPluginProvide
     };
   }, [sdk, check, onReconnect, sessionId]);
 
-  const current = result?.sessionId === sessionId ? result : null;
+  const current = canRead && result?.sessionId === sessionId ? result : null;
   const failures = current?.failures;
   const unavailable = !!current?.unavailable;
   useEffect(() => {

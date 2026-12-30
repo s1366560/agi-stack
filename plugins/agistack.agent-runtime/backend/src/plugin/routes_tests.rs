@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn only_an_initial_quota_rejection_is_a_rate_limit_response() {
+    use agistack_core::ports::CoreError;
+
+    let quota = CoreError::TurnQuotaExceeded("internal ledger details".into());
+    let response = map_tenant_write_http_error(&quota, 500);
+    assert_eq!(response.status, 429);
+    assert_eq!(response.headers["cache-control"], "no-store");
+    for (err, expected_status) in [
+        (
+            CoreError::Harness("QUOTA_EXCEEDED: resuming a turn".into()),
+            500,
+        ),
+        (CoreError::Llm("QUOTA_EXCEEDED: provider".into()), 500),
+        (CoreError::Storage("lease expired".into()), 409),
+        (CoreError::Storage("tenant ownership changed".into()), 403),
+        (CoreError::Storage("session was deleted".into()), 404),
+    ] {
+        assert_eq!(
+            map_tenant_write_http_error(&err, 500).status,
+            expected_status
+        );
+    }
+}
+
+#[test]
 fn session_list_resolves_hidden_presets_without_changing_stored_headers() {
     let presets = PresetCatalog::from_yaml_str(
         r#"

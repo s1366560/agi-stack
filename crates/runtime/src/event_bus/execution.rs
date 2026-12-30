@@ -420,6 +420,34 @@ impl HostEventBus {
         })
     }
 
+    /// Count distinct retired activation generations still retained by live
+    /// executions for `(scope, row)`. Bounds concurrent retired generations
+    /// even under `V1 <-> V2` ping-pong upgrades where no rollback slot is evicted.
+    pub(crate) fn retired_generations(&self, scope: &ScopePath, row: &str) -> usize {
+        let tasks: Vec<_> = self
+            .executions
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let key = (scope.clone(), row.to_owned());
+        let mut distinct = BTreeSet::new();
+        for task in &tasks {
+            if let Some(old) = task
+                .previous
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+            {
+                let id = old.activation.unwrap_or(Arc::as_ptr(old) as usize as u64);
+                distinct.insert(id);
+            }
+        }
+        distinct.len()
+    }
+
     /// Capture the outgoing row before flipping the publication bit. Holding
     /// strong references until after unlocking keeps user disposers out of the lock.
     pub(crate) fn publish_change(

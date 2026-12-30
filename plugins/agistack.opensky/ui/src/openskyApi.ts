@@ -3,6 +3,7 @@ import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { OpenskyI18nKey } from './locale';
 import type { OpenskyCommandRequest } from '@agistack/opensky-contracts/generated/OpenskyCommandRequest';
 import type { OpenskyCommandResponse } from '@agistack/opensky-contracts/generated/OpenskyCommandResponse';
+import type { OpenskyDeleteWorkflowRequest } from '@agistack/opensky-contracts/generated/OpenskyDeleteWorkflowRequest';
 import type { OpenskyDiagnosticsDto } from '@agistack/opensky-contracts/generated/OpenskyDiagnosticsDto';
 import type { OpenskyDisplayDto } from '@agistack/opensky-contracts/generated/OpenskyDisplayDto';
 import type { OpenskyLessonDto } from '@agistack/opensky-contracts/generated/OpenskyLessonDto';
@@ -14,32 +15,8 @@ import type { OpenskyVoiceStatusDto } from '@agistack/opensky-contracts/generate
 import type { OpenskyWorkflowDto } from '@agistack/opensky-contracts/generated/OpenskyWorkflowDto';
 import type { OpenskyWorkflowRunRequest } from '@agistack/opensky-contracts/generated/OpenskyWorkflowRunRequest';
 
-export async function resizeFloatingBar(
-  sdk: PluginUiSdk,
-  width: number,
-  height: number,
-): Promise<boolean> {
-  const resp = await sdk.routes.fetch<{ resized?: boolean }>('/bar/resize', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ width, height }),
-  });
-  return Boolean(resp?.resized);
-}
-
-export interface DesktopRevealBridge {
-  revealPath?: (targetPath: string) => Promise<boolean>;
-}
-
-export function getDesktopRevealBridge(): DesktopRevealBridge | undefined {
-  if (typeof window === 'undefined') return undefined;
-  return (window as unknown as { agistackDesktop?: DesktopRevealBridge }).agistackDesktop;
-}
-
-export interface StopResponse {
-  stopped: boolean;
-  status?: OpenskyStatusDto;
-}
+import type { OpenskyStopRequest } from '@agistack/opensky-contracts/generated/OpenskyStopRequest';
+import type { OpenskyStopResponse } from '@agistack/opensky-contracts/generated/OpenskyStopResponse';
 
 export interface WorkflowRunResponse {
   workflow_id: string;
@@ -59,6 +36,9 @@ export interface PermissionsSnapshotResponse {
   bridge_permissions?: Record<string, unknown> | null;
   driver_helpers?: Record<string, unknown> | null;
   surface_bridge_connected?: boolean;
+  permission_owner?: string;
+  driver_kind?: string;
+  prompt_initiated?: boolean;
   platform: string;
 }
 
@@ -89,8 +69,8 @@ export function submitCommand(
   return postJson<OpenskyCommandResponse>(sdk, '/command', req);
 }
 
-export function triggerEmergencyStop(sdk: PluginUiSdk): Promise<StopResponse> {
-  return sdk.routes.fetch<StopResponse>('/stop', { method: 'POST' });
+export function triggerEmergencyStop(sdk: PluginUiSdk, request: OpenskyStopRequest): Promise<OpenskyStopResponse> {
+  return postJson<OpenskyStopResponse>(sdk, '/stop', request);
 }
 
 export function fetchVoiceStatus(sdk: PluginUiSdk): Promise<OpenskyVoiceStatusDto> {
@@ -121,11 +101,19 @@ export function createWorkflow(
 
 export function deleteWorkflow(
   sdk: PluginUiSdk,
-  id: string,
+  { id, version, created_at_ms }: OpenskyWorkflowDto,
 ): Promise<{ deleted: boolean; id: string }> {
+  // '@' cannot occur in a workflow ID. An older host that ignores DELETE
+  // bodies must reject this path even if it replaced the host since review.
+  const request: OpenskyDeleteWorkflowRequest = {
+    workflow_id: id, expected_version: version, expected_created_at_ms: created_at_ms,
+  };
   return sdk.routes.fetch<{ deleted: boolean; id: string }>(
-    `/workflows/${encodeURIComponent(id)}`,
-    { method: 'DELETE' },
+    '/workflows/@checked',
+    {
+      method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    },
   );
 }
 
@@ -151,26 +139,33 @@ export function reviewLearning(sdk: PluginUiSdk): Promise<OpenskyLessonDto> {
 
 export function saveLearning(
   sdk: PluginUiSdk,
-  body: { name?: string; lines?: string[] } = {},
+  body: { name?: string; lines?: string[]; expected_revision: string },
 ): Promise<OpenskyWorkflowDto> {
   return postJson<OpenskyWorkflowDto>(sdk, '/learning/save', body);
 }
 
-export function cancelLearning(sdk: PluginUiSdk): Promise<OpenskyLessonDto> {
-  return sdk.routes.fetch<OpenskyLessonDto>('/learning/cancel', { method: 'POST' });
+export function cancelLearning(sdk: PluginUiSdk, revision: string): Promise<OpenskyLessonDto> {
+  return postJson<OpenskyLessonDto>(sdk, '/learning/cancel', { expected_revision: revision });
 }
 
 export function fetchDisplays(sdk: PluginUiSdk): Promise<OpenskyDisplayDto[]> {
   return sdk.routes.fetch<OpenskyDisplayDto[]>('/displays');
 }
 
-export function selectDisplay(
+// Saving settings and applying the runtime target are separate operations.
+// A successful write alone cannot establish that the display is still connected.
+export async function selectDisplay(
   sdk: PluginUiSdk,
   displayId: string | null,
-): Promise<{ selected_display_id: string | null }> {
-  return postJson<{ selected_display_id: string | null }>(sdk, '/displays', {
+) {
+  const reply = await postJson<Pick<OpenskyStatusDto, 'selected_display_id'>>(sdk, '/displays', {
     display_id: displayId,
-  });
+  }).catch(() => null);
+  const displays = await fetchDisplays(sdk).catch(() => []);
+  const selected = displays.filter((d) => d.is_selected);
+  const confirmed = reply?.selected_display_id === displayId && selected.length === 1 &&
+    (displayId === null ? selected[0].is_primary : selected[0].id === displayId);
+  return { displays, confirmed };
 }
 
 export function fetchWindowLock(sdk: PluginUiSdk): Promise<WindowLockResponse> {
@@ -204,10 +199,20 @@ export function fetchPermissions(sdk: PluginUiSdk): Promise<PermissionsSnapshotR
   return sdk.routes.fetch<PermissionsSnapshotResponse>('/permissions');
 }
 
+export function setScreenSharing(sdk: PluginUiSdk, enabled: boolean): Promise<OpenskyStatusDto> {
+  return postJson(sdk, '/sharing', { enabled });
+}
+
 export function requestPermission(
   sdk: PluginUiSdk,
   permission: DesktopPermissionTarget,
-): Promise<PermissionsSnapshotResponse & { requested: string }> {
+): Promise<
+  PermissionsSnapshotResponse & {
+    requested: string;
+    opened_settings?: boolean;
+    guidance?: string;
+  }
+> {
   return postJson(sdk, '/permissions', { permission });
 }
 
@@ -276,6 +281,14 @@ export function formatOpenskyError(
       : undefined;
   const rawMessage = err instanceof Error ? err.message.trim() : String(err).trim();
   const isGeneric = !rawMessage || rawMessage === 'Plugin request failed';
+
+  if (
+    code === 'recording_encoder_unavailable' ||
+    code === 'RECORDING_ENCODER_UNAVAILABLE'
+  ) {
+    const encoderText = tr('opensky.error.recordingEncoderUnavailable');
+    return encoderText.includes(code) ? encoderText : `${encoderText} [${code}]`;
+  }
 
   const statusText =
     status === 401

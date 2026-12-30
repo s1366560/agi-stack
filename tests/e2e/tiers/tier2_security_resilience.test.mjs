@@ -322,6 +322,11 @@ test('T2-PSEC-04: F1.2 + F1.7c UI lease 256 per-tenant 429 quota, reclaim RBAC, 
 
   const cookies = typeof batchRes.headers.getSetCookie === 'function' ? batchRes.headers.getSetCookie() : [];
   assert.equal(
+    cookies.filter((c) => c.includes('agistack_lease_session=')).length,
+    1,
+    `Expected single session lease cookie for valid sibling lease B, got: ${JSON.stringify(cookies)}`,
+  );
+  assert.equal(
     cookies.some((c) => c.includes(`agistack_modules_${leaseA.lease_id}=`)),
     false,
     'Must NEVER issue Set-Cookie for cross-tenant denied lease',

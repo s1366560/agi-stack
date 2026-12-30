@@ -17,7 +17,10 @@ import { detectChanges } from './change-detector.mjs';
 import { loadChangesets } from './changesets.mjs';
 import { runCli } from './cli.mjs';
 import { DESKTOP_REQUIRED_PLATFORMS, verifyClientReleaseReadiness } from './client-readiness.mjs';
-import { auditPluginContractChange } from './contract-audit.mjs';
+import {
+  auditPluginContractChange,
+  computeAuthorizationContractFingerprint,
+} from './contract-audit.mjs';
 import { resolvePluginGraph } from './dependency-graph.mjs';
 import { createSyntheticWorkspace } from './fixtures.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
@@ -757,3 +760,38 @@ required = ["event:request:host.service.opensky"]
   assert.ok(gateBadFeature.blockers.some((b) => b.plugin_id === 'agistack.opensky' && b.code === 'BLOCK_UNDECLARED_RUNTIME_FEATURE'));
 });
 
+test('publisher-gate allows unbumped dev PR graduation off host.service.* onto stricter host_port:*', () => {
+  const mk = (extraCompat, reqPerms) => ({
+    schema_version: '2.1', id: 'agistack.memory-graph', version: '0.5.0',
+    compatibility: { host_api: '^0.2.0', ...extraCompat },
+    runtime: { kind: 'wasm_module', parallel: true },
+    permissions: { required: reqPerms }, routes: [{ method: 'GET', path: '/memories' }],
+  });
+  const baseManifest = mk({ service_contracts: { 'memory-graph': '^1.0.0' } }, ['event:request:host.service.memory-graph', 'route:register:/memories']);
+  const v2Index = {
+    packages: [{
+      id: 'agistack.memory-graph', version: '0.5.0',
+      versions: [{
+        version: '0.5.0', engine_range: '^0.2.0',
+        contracts: {
+          schema_version: '2.1', host_api: '^0.2.0',
+          service_contracts: { 'memory-graph': '^1.0.0' }, required_capabilities: [],
+          contract_fingerprint: computeAuthorizationContractFingerprint(baseManifest),
+        },
+      }],
+    }],
+  };
+  const policy = { ...DESKTOP_020_POLICY, package_overrides: {} };
+  const gradManifest = mk({ required_capabilities: ['host_port:memory_graph'] }, ['event:request:host.memory', 'route:register:/memories']);
+  const ok = evaluatePublisherGate({
+    inventory: { officialPlugins: [{ id: 'agistack.memory-graph', version: '0.5.0', manifest: gradManifest, serviceFingerprints: {} }] },
+    v2Index, policy,
+  });
+  assert.equal(ok.status, 'READY', JSON.stringify(ok.blockers));
+  const dropped = evaluatePublisherGate({
+    inventory: { officialPlugins: [{ id: 'agistack.memory-graph', version: '0.5.0', manifest: mk({}, ['route:register:/memories']), serviceFingerprints: {} }] },
+    v2Index, policy,
+  });
+  assert.equal(dropped.status, 'BLOCKED');
+  assert.ok(dropped.blockers.some((b) => b.code === 'BLOCK_DROPPED_SERVICE_CONTRACT'));
+});

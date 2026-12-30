@@ -4,7 +4,10 @@ export const en = {
   'rightbar.changes.unified': 'Unified',
   'rightbar.changes.split': 'Split',
   'rightbar.changes.revert': 'Revert',
-  'rightbar.changes.workspaceRequired': 'Enable a workspace plugin to review file changes.',
+  'rightbar.changes.workspaceRequired': 'This environment cannot show local file changes.',
+  'deliverables.localUnavailable': 'This environment cannot show local file changes.',
+  'deliverables.retryArtifacts': 'Retry deliverables',
+  'deliverables.versionMissing': 'Read only. File version unavailable.',
   'rightbar.changes.failed': 'Could not read changes. Check your workspace and Git repository.',
   'rightbar.changes.retry': 'Retry',
   'rightbar.changes.clean':
@@ -22,7 +25,7 @@ export const en = {
   'deliverables.noDiff': '(no textual diff)',
   'deliverables.sectionTitle': 'Session Deliverables',
   'deliverables.empty':
-    'No deliverables published in this session yet. Agents publish reports, code artifacts, or file references via `present_deliverable`.',
+    'Reports and files from this session will appear here.',
   'deliverables.reverted': 'Reverted "{path}" to HEAD.',
   'deliverables.noRevertNeeded': 'No revert needed for "{path}".',
   'deliverables.revertFailed': 'Revert failed: {error}',
@@ -46,7 +49,10 @@ export const zhCN: Record<keyof typeof en, string> = {
   'rightbar.changes.unified': '合并视图',
   'rightbar.changes.split': '分栏对比',
   'rightbar.changes.revert': '还原',
-  'rightbar.changes.workspaceRequired': '启用工作区插件后即可查看文件变更。',
+  'rightbar.changes.workspaceRequired': '当前环境不支持查看本地文件变更。',
+  'deliverables.localUnavailable': '当前环境不支持查看本地文件变更。',
+  'deliverables.retryArtifacts': '重新读取交付物',
+  'deliverables.versionMissing': '无法核对文件版本，仅可查看。',
   'rightbar.changes.failed': '无法读取文件变更，请检查工作区和 Git 仓库。',
   'rightbar.changes.retry': '重试',
   'rightbar.changes.clean': '工作区很干净，智能体产生的文件变更会在此处呈现以便逐行评审。',
@@ -61,7 +67,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'deliverables.copyPath': '复制路径',
   'deliverables.noDiff': '（无文本差异）',
   'deliverables.sectionTitle': '会话交付物',
-  'deliverables.empty': '当前会话尚未发布交付物。智能体会通过 `present_deliverable` 发布报告、代码产物或文件引用。',
+  'deliverables.empty': '本次会话的报告和文件会出现在这里。',
   'deliverables.reverted': '已将 “{path}” 还原到 HEAD。',
   'deliverables.noRevertNeeded': '“{path}” 无需还原。',
   'deliverables.revertFailed': '还原失败：{error}',
@@ -90,7 +96,12 @@ export function lookupDeliverablesMessage(
   key: DeliverablesMessageKey,
   params?: Record<string, string | number>,
 ): string {
-  const template = DICTIONARIES[locale]?.[key] ?? en[key] ?? key;
+  const normalized = locale.trim().toLowerCase();
+  const dict =
+    normalized === 'zh' || normalized.startsWith('zh-') || normalized.startsWith('zh_')
+      ? zhCN
+      : (DICTIONARIES[locale] ?? en);
+  const template = dict[key] ?? en[key] ?? key;
   if (!params) return template;
   return template.replace(/\{(\w+)\}/g, (match, token) =>
     Object.hasOwn(params, token) ? String(params[token]) : match,

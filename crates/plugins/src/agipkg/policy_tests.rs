@@ -24,10 +24,23 @@ fn retired_host_requirements_are_exact_and_independent_of_package_identity() {
     ] {
         let grant = format!("event:request:host.{topic}");
         manifest.permissions.required = vec![grant.clone()];
-        let error = check_host_requirements(&manifest).unwrap_err();
+        let error = check_host_requirements(
+            &manifest,
+            &agistack_runtime::CompatibilityContracts::default(),
+        )
+        .unwrap_err();
         assert!(error.contains(&grant));
         assert!(error.contains("example.independent@1.0.0"));
     }
+
+    // Standalone Wasm guests declaring `host_port:ptc_eval` are allowed to request
+    // `event:request:host.ptc.eval`; legacy manifests without that capability stay blocked.
+    manifest.permissions.required = vec!["event:request:host.ptc.eval".into()];
+    let mut ptc_contracts = agistack_runtime::CompatibilityContracts::default();
+    ptc_contracts
+        .required_capabilities
+        .push(agistack_runtime::CAP_HOST_PORT_PTC_EVAL.into());
+    check_host_requirements(&manifest, &ptc_contracts).unwrap();
 
     manifest.id = "agistack.agent-runtime".into();
     manifest.version = "0.2.0".into();
@@ -37,7 +50,11 @@ fn retired_host_requirements_are_exact_and_independent_of_package_identity() {
         "event:request:host.agent.op.extension".into(),
     ];
     manifest.permissions.optional = vec!["event:request:host.agent.op".into()];
-    check_host_requirements(&manifest).unwrap();
+    check_host_requirements(
+        &manifest,
+        &agistack_runtime::CompatibilityContracts::default(),
+    )
+    .unwrap();
 }
 
 #[tokio::test]

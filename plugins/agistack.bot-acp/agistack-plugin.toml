@@ -1,11 +1,11 @@
 schema_version = "2.1"
 id = "agistack.bot-acp"
 name = "Bot · ACP Client"
-version = "0.3.5"
+version = "0.3.8"
 description = "Delegate Bot tasks to configured ACP endpoints and track progress, approvals and results."
 category = "integrations"
 keywords = ["bot", "acp", "client", "delegation"]
-listed_by_default = true
+listed_by_default = false
 dependencies = []
 provides = ["capability:bot.acp.v1"]
 routes = []
@@ -14,6 +14,9 @@ projections = []
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
+
+[compatibility.service_contracts]
+bot-acp = "^1.0.0"
 
 [runtime]
 kind = "wasm_module"

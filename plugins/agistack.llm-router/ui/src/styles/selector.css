@@ -186,3 +186,29 @@
   background: var(--bg-hover);
   color: var(--text-primary);
 }
+
+.model-selector-search {
+  width: 100%;
+  box-sizing: border-box;
+  margin: 2px 0 4px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-control);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.model-selector-search:focus {
+  outline: none;
+  border-color: var(--border-focus);
+}
+
+.model-selector-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+

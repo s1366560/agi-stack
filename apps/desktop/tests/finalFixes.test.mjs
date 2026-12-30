@@ -2,109 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import * as isolatedBrowser from '../dist/isolatedBrowser.js';
-import * as guards from '../dist/securityGuards.js';
-import * as captureHandlers from '../dist/surfaceCaptureHandlers.js';
-import * as surfaceWindows from '../dist/surfaceWindows.js';
-import * as trayMod from '../dist/trayAndHotkeys.js';
 
 const leaseA = {
   plugin_id: 'agistack.opensky',
   generation: 7,
   lease_id: 'lease-final-fix-a',
 };
-
-test('capture.displays emits top-level canonical display geometry alongside bounds and work_area', () => {
-  const fakeElectron = {
-    desktopCapturer: { getSources: async () => [] },
-    screen: {
-      getPrimaryDisplay: () => ({ id: 10 }),
-      getAllDisplays: () => [
-        {
-          id: 10,
-          label: 'Built-in Retina Display',
-          bounds: { x: 0, y: 0, width: 1512, height: 982 },
-          workArea: { x: 0, y: 38, width: 1512, height: 944 },
-          scaleFactor: 2,
-          rotation: 0,
-        },
-        {
-          id: 22,
-          label: '',
-          bounds: { x: 1512, y: 0, width: 1920, height: 1080 },
-          workArea: { x: 1512, y: 0, width: 1920, height: 1040 },
-          scaleFactor: 1,
-          rotation: 90,
-        },
-      ],
-    },
-    systemPreferences: {},
-  };
-
-  const fakeOverlay = {
-    withCaptureHidden: async (fn) => fn(),
-  };
-
-  const handlers = captureHandlers.buildElectronCaptureInspectionHandlers(fakeElectron, fakeOverlay);
-  const result = handlers['capture.displays']({}, { lease: leaseA });
-  assert.equal(result.displays.length, 2);
-
-  assert.deepEqual(result.displays[0], {
-    id: '10',
-    name: 'Built-in Retina Display',
-    x: 0,
-    y: 0,
-    width: 1512,
-    height: 982,
-    bounds: { x: 0, y: 0, width: 1512, height: 982 },
-    work_area: { x: 0, y: 38, width: 1512, height: 944 },
-    scale_factor: 2,
-    rotation: 0,
-    primary: true,
-  });
-
-  assert.equal(result.displays[1].id, '22');
-  assert.equal(result.displays[1].name, 'Display 2');
-  assert.equal(result.displays[1].x, 1512);
-  assert.equal(result.displays[1].y, 0);
-  assert.equal(result.displays[1].width, 1920);
-  assert.equal(result.displays[1].height, 1080);
-  assert.equal(result.displays[1].scale_factor, 1);
-  assert.equal(result.displays[1].primary, false);
-});
-
-test('TrayAndHotkeysController forwards active tray lease to onAsk callback', () => {
-  let trayCallbacks = null;
-  const askLeases = [];
-
-  const ctrl = new trayMod.TrayAndHotkeysController({
-    platform: 'linux',
-    globalShortcut: {
-      register: () => true,
-      unregister: () => {},
-      unregisterAll: () => {},
-    },
-    createTray: (cb) => {
-      trayCallbacks = cb;
-      return {
-        setToolTip: () => {},
-        setContextMenu: () => {},
-        isDestroyed: () => false,
-        destroy: () => {},
-      };
-    },
-    setLoginItemSettings: () => {},
-    onEpochBump: () => {},
-    onAsk: (lease) => askLeases.push(lease),
-  });
-
-  ctrl.setTrayStatus(leaseA, { status: 'idle', tooltip: 'Opensky' });
-  assert.ok(trayCallbacks, 'tray callbacks must be created');
-  trayCallbacks.onAsk();
-  assert.equal(askLeases.length, 1);
-  assert.equal(askLeases[0].plugin_id, leaseA.plugin_id);
-  assert.equal(askLeases[0].generation, leaseA.generation);
-  ctrl.destroy();
-});
 
 test('IsolatedBrowserController rejects concurrent duplicate preview calls fail-closed', async () => {
   let releaseFirstShot = null;
@@ -255,65 +158,4 @@ test('IsolatedBrowserController rejects concurrent duplicate preview calls fail-
   assert.equal(dbg.isAttached(), false);
   assert.ok(detachCalls >= 1);
   await ctrl.destroy();
-});
-
-test('startDesktopSurfaceRuntime closes bridge if bindFloatingBarIpc throws after bridge start', async () => {
-  const trustedOrigins = guards.buildTrustedOrigins('http://127.0.0.1:41234');
-  let bridgeClosed = 0;
-
-  const fakeElectron = {
-    BrowserWindow: class {},
-    desktopCapturer: { getSources: async () => [] },
-    globalShortcut: { register: () => true, unregister: () => {}, unregisterAll: () => {} },
-    ipcMain: {
-      handle: (ch) => {
-        if (ch === 'surface:bar-resize') {
-          throw new Error('simulated post-start IPC bind failure');
-        }
-      },
-      removeHandler: () => {},
-      on: () => {},
-      removeListener: () => {},
-    },
-    Menu: { buildFromTemplate: () => ({}) },
-    nativeImage: { createFromDataURL: () => ({}) },
-    screen: {
-      getPrimaryDisplay: () => ({
-        id: 1,
-        bounds: { x: 0, y: 0, width: 100, height: 100 },
-        workArea: { x: 0, y: 0, width: 100, height: 100 },
-      }),
-      getAllDisplays: () => [],
-    },
-    session: { fromPartition: () => ({ webRequest: { onHeadersReceived: () => {} } }) },
-    shell: { openExternal: async () => {} },
-    systemPreferences: {},
-    Tray: class {},
-  };
-
-  await assert.rejects(
-    () =>
-      surfaceWindows.startDesktopSurfaceRuntime({
-        electronMod: fakeElectron,
-        startBridgeFn: async () => ({
-          port: 49999,
-          token: 'test-token',
-          registerMethod: () => {},
-          addLifecycleHook: () => {},
-          registerCaptureHooks: () => {},
-          emitEvent: () => {},
-          close: async () => {
-            bridgeClosed += 1;
-          },
-        }),
-        getBaseUrl: () => 'http://127.0.0.1:41234',
-        getTrustedOrigins: () => trustedOrigins,
-        focusMainWindow: () => {},
-        openSettingsInMain: () => {},
-        quitApp: () => {},
-      }),
-    /simulated post-start IPC bind failure/,
-  );
-
-  assert.equal(bridgeClosed, 1, 'bridge.close() must be invoked when post-start IPC binding throws');
 });

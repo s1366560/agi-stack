@@ -24,6 +24,8 @@ pub(super) fn failure_response(msg: &str) -> PluginHttpResponse {
             (409, Model, "CONTEXT_WINDOW_INSUFFICIENT")
         }
         "children still running" => (409, Coordination, "CHILDREN_RUNNING"),
+        "batch model selection requires explicit values" =>
+            (400, Client, "BATCH_MODEL_UPDATE_REQUIRED"),
         "memory full" => (400, Client, "MEMORY_FULL"),
         "Memory rejected: looks like a secret or credential" => {
             (400, Client, "MEMORY_SECRET_REJECTED")
@@ -349,7 +351,16 @@ pub(super) async fn handle(
             json!(rt.save_definition(&c, r.json_body()?, confirm_auto).await?)
         }
         "/bots/batch-model" if r.method == "POST" => {
-            json!(rt.batch_update_models(&c, r.json_body()?).await?)
+            let body: Value = r.json_body()?;
+            if body.get("targets").is_some() || body.get("selection").is_some() {
+                let patch =
+                    serde_json::from_value(body).map_err(|_| "invalid batch model patch")?;
+                json!(rt.batch_patch_models(&c, patch).await?)
+            } else {
+                let legacy =
+                    serde_json::from_value(body).map_err(|_| "invalid batch model request")?;
+                json!(rt.batch_update_models(&c, legacy).await?)
+            }
         }
         "/search" if r.method == "GET" => {
             let q = r.query.get("q").map(String::as_str).unwrap_or_default();
@@ -455,6 +466,23 @@ mod tests {
             (BotMemoryScope::Team, "team")
         );
         assert!(resolve_memory_query_scope("invalid", &q).is_err());
+    }
+
+    #[test]
+    fn running_children_and_invalid_batch_selection_have_distinct_errors() {
+        for (message, status, code) in [
+            ("children still running", 409, "CHILDREN_RUNNING"),
+            (
+                "batch model selection requires explicit values",
+                400,
+                "BATCH_MODEL_UPDATE_REQUIRED",
+            ),
+        ] {
+            let response = failure_response(message);
+            assert_eq!(response.status, status);
+            let body: Value = serde_json::from_slice(response.body_bytes()).unwrap();
+            assert_eq!(body["error"], code);
+        }
     }
 
     #[test]

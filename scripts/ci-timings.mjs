@@ -42,32 +42,27 @@ function* list(api, path, key) {
 
 function timing(api, run) {
   const path = `actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`;
-  const cancelled = run.conclusion === 'cancelled';
-  // A cancelled workflow can have empty, timestamped jobs that never got a runner.
+  const incomplete = run.conclusion === 'cancelled' || run.conclusion === 'failure';
+  // A cancelled workflow or failed matrix can have timestamped placeholders
+  // for jobs that never got a runner.
   const active = [...list(api, path, 'jobs')].filter(job => job.conclusion !== 'skipped'
-    && (!cancelled || (job.started_at && (job.runner_id || job.steps?.length))));
-  if (!active.length && !cancelled) throw new Error('No executed jobs in run ' + run.id);
+    && (!incomplete || (job.started_at && (job.runner_id || job.steps?.length))));
+  if (!active.length && !incomplete) throw new Error('No executed jobs in run ' + run.id);
   return active.map(job => {
     const start = Date.parse(job.started_at);
     const end = Date.parse(job.completed_at);
     if (!(end >= start)) throw new Error('Invalid job timestamps in run ' + run.id);
+    // A partial rerun can include jobs inherited from an earlier attempt.
+    const created = Date.parse(job.created_at);
+    const queueSeconds = run.run_attempt === 1 && created <= start ? (start - created) / 1000 : null;
     const hit = job.steps?.find(step => step.name === 'Exact Cargo cache hit');
-    return { name: job.name, start, end, steps: job.steps ?? [], cargoCacheHit: hit ? hit.conclusion === 'success' : null };
+    return { name: job.name, created, start, end, queueSeconds, steps: job.steps ?? [], cargoCacheHit: hit ? hit.conclusion === 'success' : null };
   });
 }
 
-function marketTiming(ci, market) {
-  if (!market.length) return null;
-  const last = jobs => Math.max(...jobs.map(job => job.end));
-  const result = { afterCiSeconds: Math.max(0, last(market) - last(ci)) / 1000 };
-  // Before the exporter became publish-only, GitHub recorded a single build step.
-  const fields = new Map([
-    ['Build agistack-host CLI and curated exporter', 'hostAndExporterSeconds'],
-    ['Build agistack-host CLI', 'hostSeconds'],
-    ['Build curated exporter', 'exporterSeconds'],
-    ['Generate and verify static market index', 'indexSeconds'],
-  ]);
-  for (const step of market.flatMap(job => job.steps)) {
+function stepSeconds(jobs, fields) {
+  const result = {};
+  for (const step of jobs.flatMap(job => job.steps)) {
     const field = fields.get(step.name);
     if (!field || step.conclusion !== 'success') continue;
     const elapsed = Date.parse(step.completed_at) - Date.parse(step.started_at);
@@ -75,6 +70,29 @@ function marketTiming(ci, market) {
   }
   return result;
 }
+
+function marketTiming(ci, market) {
+  if (!market.length) return null;
+  const last = jobs => Math.max(...jobs.map(job => job.end));
+  return {
+    afterCiSeconds: Math.max(0, last(market) - last(ci)) / 1000,
+    ...stepSeconds(market, new Map([
+      ['Build agistack-host CLI and curated exporter', 'hostAndExporterSeconds'],
+      ['Build agistack-host CLI', 'hostSeconds'],
+      ['Build curated exporter', 'exporterSeconds'],
+      ['Generate and verify static market index', 'indexSeconds'],
+    ])),
+  };
+}
+
+const rustSteps = new Map([
+  ['Check plugin dependencies and repeatable exports before running Rust tests', 'combinedSeconds'],
+  ['Compile workspace test binaries', 'compileSeconds'],
+  ['Verify repeatable TypeScript exports', 'exportSeconds'],
+  ['Verify repeatable TypeScript exports from workspace binaries', 'reusedExportSeconds'],
+  ['Run Rust tests with nextest', 'nextestSeconds'],
+  ['Run Rust documentation tests', 'docSeconds'],
+]);
 
 // Superseded heads can lose their PR association. Count by workflow run ID,
 // without assuming why the run was cancelled or applying the success limit.
@@ -101,15 +119,83 @@ function startDelay(run, jobs) {
   return (Math.min(...jobs.map(j => j.start)) - Date.parse(run.created_at)) / 1000;
 }
 
+function percentiles(values) {
+  const sorted = values.toSorted((a, b) => a - b);
+  const count = sorted.length;
+  if (!count) return {};
+  const p50 = (sorted[Math.floor((count - 1) / 2)] + sorted[Math.floor(count / 2)]) / 2;
+  return { p50, p90: sorted[Math.ceil(0.9 * count) - 1] };
+}
+
 function summarize(samples) {
-  const count = samples.length;
-  if (!count) return { count };
-  function percentiles(key) {
-    const sorted = samples.map(s => s[key]).sort((a, b) => a - b);
-    const p50 = (sorted[Math.floor((count - 1) / 2)] + sorted[Math.floor(count / 2)]) / 2;
-    return { p50, p90: sorted[Math.ceil(0.9 * count) - 1] };
+  if (!samples.length) return { count: 0 };
+  return {
+    count: samples.length,
+    wallSeconds: percentiles(samples.map(s => s.wallSeconds)),
+    runnerMinutes: percentiles(samples.map(s => s.runnerMinutes)),
+  };
+}
+
+// Count overlapping jobs across revisions, including superseded heads. A partial
+// rerun can repeat jobs from earlier attempts, so keep only completed first runs.
+function contention(api, range) {
+  const seen = new Set();
+  const runs = { main: 0, pr: 0 };
+  const excluded = {};
+  const events = [];
+  const delays = [];
+  for (const run of list(api, 'actions/workflows/ci.yml/runs?created=' + encodeURIComponent(range), 'workflow_runs')) {
+    const main = run.event === 'push' && run.head_branch === 'main';
+    if ((!main && run.event !== 'pull_request') || seen.has(run.id)) continue;
+    seen.add(run.id);
+    if (run.run_attempt !== 1 || run.status !== 'completed' || !['success', 'failure'].includes(run.conclusion)) {
+      const reason = run.run_attempt !== 1 ? 'rerun' : run.conclusion ?? run.status;
+      excluded[reason] = (excluded[reason] ?? 0) + 1;
+      continue;
+    }
+    const jobs = timing(api, run);
+    if (!jobs.length) {
+      excluded.no_jobs = (excluded.no_jobs ?? 0) + 1;
+      continue;
+    }
+    const kind = main ? 'main' : 'pr';
+    runs[kind]++;
+    const delay = startDelay(run, jobs);
+    if (main && Number.isFinite(delay) && delay >= 0) delays.push(delay);
+    for (const job of jobs) {
+      if (job.end > job.start) {
+        events.push({ at: job.start, delta: 1, kind, id: run.id }, { at: job.end, delta: -1, kind, id: run.id });
+      }
+      if (!main && job.queueSeconds !== null) events.push({ at: job.created, delta: 0, wait: job.queueSeconds });
+    }
   }
-  return { count, wallSeconds: percentiles('wallSeconds'), runnerMinutes: percentiles('runnerMinutes') };
+
+  const active = { main: new Map(), pr: new Map() };
+  const runners = { main: 0, pr: 0 };
+  const peakRunners = { ...runners, all: 0 };
+  const peakRuns = { ...runners };
+  const queues = { 0: [], 1: [], '2+': [] };
+  // Half-open intervals: process completions, then starts, then queue observations.
+  const order = event => event.delta === 0 ? 2 : event.delta;
+  events.sort((a, b) => a.at - b.at || order(a) - order(b));
+  for (const { kind, id, delta, wait } of events) {
+    if (!delta) {
+      queues[active.main.size >= 2 ? '2+' : active.main.size].push(wait);
+      continue;
+    }
+    const count = (active[kind].get(id) ?? 0) + delta;
+    if (count) active[kind].set(id, count);
+    else active[kind].delete(id);
+    runners[kind] += delta;
+    peakRunners[kind] = Math.max(peakRunners[kind], runners[kind]);
+    peakRunners.all = Math.max(peakRunners.all, runners.main + runners.pr);
+    peakRuns[kind] = Math.max(peakRuns[kind], active[kind].size);
+  }
+  const distribution = values => ({ count: values.length, ...percentiles(values) });
+  return {
+    runs, excluded, peakRunners, peakRuns, mainStartDelaySeconds: distribution(delays),
+    prQueueSecondsByActiveMainRuns: Object.fromEntries(Object.entries(queues).map(([key, values]) => [key, distribution(values)])),
+  };
 }
 
 function utc(input, endOfDay = false) {
@@ -122,9 +208,10 @@ function utc(input, endOfDay = false) {
   return date.toISOString().replace('.000Z', 'Z');
 }
 
-function successful(run, excluded) {
-  if (run.status === 'completed' && run.conclusion === 'success') return true;
-  const reason = run.conclusion ?? run.status;
+function includeRun(run, excluded, firstAttempt) {
+  const success = run.status === 'completed' && run.conclusion === 'success';
+  if (success && (!firstAttempt || run.run_attempt === 1)) return true;
+  const reason = success ? 'rerun' : run.conclusion ?? run.status;
   excluded[reason] = (excluded[reason] ?? 0) + 1;
   return false;
 }
@@ -137,6 +224,13 @@ export function report(options, api = github) {
   if (options.cancelled && !(since && until)) throw new Error('--cancelled requires --since and --until');
   if (since && until && since > until) throw new Error('--since must precede --until');
   const range = since && until ? since + '..' + until : since ? '>=' + since : until && '<=' + until;
+  if (options.contention) {
+    if (!since || !until) throw new Error('--contention requires --since and --until');
+    if (options.limit !== undefined || options.cancelled || options['first-attempt']) {
+      throw new Error('--contention cannot be combined with PR sample filters');
+    }
+    return contention(api, range);
+  }
   const created = range ? '&created=' + encodeURIComponent(range) : '';
   const ci = 'actions/workflows/ci.yml/runs?event=pull_request' + created;
   const market = 'actions/workflows/plugin-market-index.yml/runs?event=pull_request';
@@ -152,9 +246,9 @@ export function report(options, api = github) {
     if (!pr || heads.has(run.head_sha) || prs.has(pr)) continue;
     heads.add(run.head_sha);
     prs.add(pr);
-    if (!successful(run, excluded.ci)) continue;
+    if (!includeRun(run, excluded.ci, options['first-attempt'])) continue;
     const [companion] = list(api, market + '&head_sha=' + run.head_sha, 'workflow_runs');
-    if (companion && !successful(companion, excluded.market)) continue;
+    if (companion && !includeRun(companion, excluded.market, options['first-attempt'])) continue;
     const ciJobs = timing(api, run);
     const marketJobs = companion ? timing(api, companion) : [];
     const jobs = [...ciJobs, ...marketJobs];
@@ -165,10 +259,11 @@ export function report(options, api = github) {
       ciAttempt: run.run_attempt, marketAttempt: companion?.run_attempt ?? null,
       ciStartDelaySeconds: startDelay(run, ciJobs),
       marketStartDelaySeconds: startDelay(companion, marketJobs),
+      rustTiming: stepSeconds(ciJobs, rustSteps),
       marketTiming: marketTiming(ciJobs, marketJobs),
       wallSeconds: span / 1000, runnerMinutes: Number((total / 60000).toFixed(2)),
-      jobs: jobs.map(({ name, start, end, cargoCacheHit }) => ({
-        name, seconds: (end - start) / 1000, cargoCacheHit,
+      jobs: jobs.map(({ name, start, end, cargoCacheHit, queueSeconds }) => ({
+        name, seconds: (end - start) / 1000, cargoCacheHit, queueSeconds,
       })),
     });
     if (samples.length === limit) break;
@@ -187,11 +282,14 @@ export function report(options, api = github) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const { values } = parseArgs({ options: {
     since: { type: 'string' }, until: { type: 'string' }, limit: { type: 'string' },
-    cancelled: { type: 'boolean' }, help: { type: 'boolean' },
+    cancelled: { type: 'boolean' }, 'first-attempt': { type: 'boolean' }, contention: { type: 'boolean' }, help: { type: 'boolean' },
   } });
   if (values.help) {
-    console.log('node scripts/ci-timings.mjs [--since UTC] [--until UTC] [--limit 10] [--cancelled]');
+    console.log('node scripts/ci-timings.mjs [--since UTC] [--until UTC] [--limit 10] [--first-attempt] [--cancelled]');
+    console.log('node scripts/ci-timings.mjs --contention --since UTC --until UTC');
+    console.log('--contention measures overlapping CI jobs in completed, non-retried main and PR runs (success or failure).');
     console.log('Elapsed time starts with the first job. Runner minutes sum executed jobs before billing adjustments.');
+    console.log('--first-attempt excludes samples where CI or market checks were rerun.');
     console.log('--cancelled requires --since and --until. It counts first-attempt cancellations by workflow creation time, regardless of --limit.');
   } else {
     console.log(JSON.stringify(report(values), null, 2));

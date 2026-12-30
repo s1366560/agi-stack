@@ -9,6 +9,7 @@ type PluginPanelHeaderProps = {
   selectedTab: PluginSubTab;
   feedback?: string;
   manage: boolean;
+  showDiagnostics?: boolean;
   loading: boolean;
   installedCount: number;
   activeTasksCount: number;
@@ -21,6 +22,7 @@ export function PluginPanelHeader({
   selectedTab,
   feedback,
   manage,
+  showDiagnostics = true,
   loading,
   installedCount,
   activeTasksCount,
@@ -74,7 +76,7 @@ export function PluginPanelHeader({
             ],
             ['diagnostics', t('plugin.hub.diagnostics')],
           ] as const
-        ).filter(([id]) => manage || id === 'installed').map(([id, label]) => (
+        ).filter(([id]) => (manage || id === 'installed') && (id !== 'diagnostics' || showDiagnostics || selectedTab === 'diagnostics')).map(([id, label]) => (
           <button
             key={id}
             type="button"

@@ -303,6 +303,12 @@ pub fn stage_prebuilt(source: &Path, stage: &Path) -> Result<PluginManifestV2, S
         || files.contains_key(SIGNATURE)
         || files.keys().any(|path| path.ends_with(".qjsc"))
         || !value["runtime"]["bytecode_entry"].is_null()
+        || value
+            .pointer("/runtime/desktop_helper/program_variants")
+            .is_some()
+        || value
+            .pointer("/ui/native_companion/program_variants")
+            .is_some()
     {
         return Err("prebuilt package contains reserved metadata or bytecode".into());
     }

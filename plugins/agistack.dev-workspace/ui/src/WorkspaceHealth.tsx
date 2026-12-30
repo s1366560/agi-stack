@@ -4,7 +4,7 @@ import { getActiveWorkspaceFolders } from './workspaceUtils';
 import type { WorkspaceStore } from './workspaceStore';
 import { useFeedbackCopy, useWorkspaceNotice } from './feedback';
 
-type TerminalFailure = 'start' | 'end' | 'terminal' | 'offline';
+type TerminalFailure = 'start' | 'end' | 'changedTerminal' | 'terminal' | 'offline';
 type TerminalIssue = { session:string|null; failure:TerminalFailure };
 type Health = {
   terminal: (issue?:TerminalIssue) => void;

@@ -211,7 +211,7 @@ export function classifyToolCategory(toolName: string): ProcessCategory {
   if (n === 'bash' || n === 'shell' || n === 'exec' || n.includes('terminal')) {
     return 'commands';
   }
-  if (n === 'run_code' || n.includes('ptc')) {
+  if (n === 'run_code' || n === 'cua_run_code' || n.includes('ptc')) {
     return 'code';
   }
   if (n.includes('web') || n.includes('browser') || n.includes('fetch')) {

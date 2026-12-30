@@ -21,7 +21,9 @@ use super::{parse_approval_decision, policy};
 use serde_json::json;
 mod approval;
 mod automation;
+mod desktop;
 mod endpoints;
+mod reconcile;
 mod recovery;
 mod remote;
 mod resume;
@@ -31,6 +33,17 @@ mod store;
 mod supervision;
 mod tool_origin;
 use store::{Record, Store};
+
+impl Record {
+    fn dispatch_error(&mut self, error: &agistack_core::ports::CoreError) -> Status {
+        let Some(failure) = super::auth::admission_failure(error) else {
+            return Status::Unknown;
+        };
+        self.receipt.message_id = None;
+        self.receipt.failure = Some(failure.operation(&self.receipt.operation_id));
+        Status::Failed
+    }
+}
 
 /// The journal is per user, but a session can have concurrent writers with
 /// the same client message ID and event floor. A foreign binding also rules
@@ -426,14 +439,7 @@ impl Operations {
                 {
                     Status::Rejected
                 }
-                Err(err) if super::auth::model_unavailable(&err) => {
-                    record.receipt.message_id = None;
-                    record.receipt.failure = Some(
-                        FailureInfo::model_unavailable().operation(&record.receipt.operation_id),
-                    );
-                    Status::Failed
-                }
-                Err(_) => Status::Unknown,
+                Err(err) => record.dispatch_error(&err),
             },
             Command::Steer {
                 message,
@@ -583,7 +589,10 @@ impl Operations {
             }
             let unstarted = next.is_none()
                 || (reserved && next.is_some_and(|n| n.receipt.status == Status::Accepted));
-            if unstarted && self.checkpoint(store, &result).await.is_ok() {
+            if unstarted
+                && self.checkpoint(store, &result).await.is_ok()
+                && desktop::ready(store, &result, None).await
+            {
                 if let Some(f) = result.failure.as_mut() {
                     if !f
                         .actions
@@ -599,142 +608,5 @@ impl Operations {
             return Err(error("OPERATION_STORAGE"));
         }
         Ok(result)
-    }
-
-    /// A cancelled client request and a confirmed cancelled turn are different.
-    /// Recover from the exact message/turn pair only, never the latest assistant.
-    async fn reconcile(&self, store: &Store, record: Record) -> RuntimeResult<OperationReceipt> {
-        if record.remote {
-            return remote::query(store, record).await;
-        }
-        let sid = record
-            .receipt
-            .session_id
-            .as_deref()
-            .ok_or_else(|| error("OPERATION_STORAGE"))?;
-        if !matches!(
-            record.receipt.status,
-            Status::Accepted | Status::Unknown | Status::Cancelling | Status::AwaitingUser
-        ) {
-            return Ok(record.receipt);
-        }
-        let live = self
-            .live
-            .lock()
-            .is_ok_and(|live| live.contains(&record.attempt));
-        let rows = self
-            .rt
-            .load_events_range(sid, record.floor, None)
-            .await
-            .map_err(|_| error("OPERATION_STORAGE"))?;
-        let binding = OperationBinding::read(&record, &rows);
-        let mut r = record.receipt;
-        let mut current = None;
-        let mut target = binding.owned_turn;
-        let mut cause = None;
-        let mut pause = None;
-        let mut upgrade_pending = false;
-        for event in rows {
-            match event.payload {
-                Event::PluginCustom {
-                    plugin_id,
-                    event_type,
-                    payload,
-                } if plugin_id == "agistack.agent-runtime"
-                    && event_type == "upgrade.checkpoint.v1"
-                    && target.is_some_and(|t| payload["turn"] == t) =>
-                {
-                    upgrade_pending = matches!(
-                        payload["state"].as_str(),
-                        Some("paused" | "verification_required")
-                    );
-                }
-                Event::PluginCustom {
-                    plugin_id,
-                    event_type,
-                    payload,
-                } if plugin_id == "agistack.agent-runtime"
-                    && event_type == "supervisor.review.v1"
-                    && target.is_some_and(|turn| payload["turn"] == turn) =>
-                {
-                    let code = match payload["decision"].as_str() {
-                        Some("paused") => "LOOP_PAUSED",
-                        Some("unavailable") => "SUPERVISOR_UNAVAILABLE",
-                        _ => continue,
-                    };
-                    // Reconcile only the machine reason. The audit rationale
-                    // stays inside the originating session.
-                    let mut info = FailureInfo::new(FailureDomain::Coordination, code)
-                        .operation(&r.operation_id);
-                    info.diagnostic_id = record.attempt.clone();
-                    pause = Some(info);
-                }
-                Event::TurnStart { turn } => current = Some(turn),
-                Event::UserMessage { message_id, .. }
-                    if !binding.present && Some(&message_id) == r.message_id.as_ref() =>
-                {
-                    target = current
-                }
-                Event::AssistantAttempt {
-                    turn,
-                    failure_code: Some(code),
-                    diagnostic_id,
-                    ..
-                } if target == Some(turn) => {
-                    let mut info =
-                        FailureInfo::new(FailureDomain::Model, &code).operation(&r.operation_id);
-                    if let Some(diagnostic) = diagnostic_id.filter(|v| valid_operation_id(v)) {
-                        info.diagnostic_id = diagnostic;
-                    }
-                    cause = Some(info);
-                }
-                Event::TurnEnd { turn, reason } if record.cancel_turn == Some(turn) => {
-                    r.status = status(store, reason, true).await?;
-                    return Ok(r);
-                }
-                Event::TurnEnd { turn, reason } if target == Some(turn) => {
-                    r.status = status(store, reason, false).await?;
-                    r.failure = match r.status {
-                        Status::Failed => cause,
-                        Status::AwaitingUser => pause,
-                        _ => None,
-                    };
-                    return Ok(r);
-                }
-                _ => {}
-            }
-        }
-        let cancelling = if let Some(turn) = record.cancel_turn {
-            let sid = r
-                .session_id
-                .as_deref()
-                .ok_or_else(|| error("OPERATION_STORAGE"))?;
-            self.rt
-                .active_turn_token_for_tenant(sid, &record.session_owner, turn)
-                .await
-                .is_some_and(|t| t.is_cancelled())
-        } else {
-            false
-        };
-        r.status = policy::recover(
-            &store.host,
-            &store.principal,
-            json!({
-                "cancel":record.cancel_turn.is_some(),"cancelling":cancelling,
-                "live":live,"matched":target.is_some()
-            }),
-        )
-        .await?;
-        if r.status == Status::Unknown && r.failure.is_none() {
-            let mut failure = if upgrade_pending {
-                FailureInfo::new(FailureDomain::Plugin, "PLUGIN_REVALIDATION_REQUIRED")
-            } else {
-                FailureInfo::new(FailureDomain::Coordination, "OPERATION_UNCONFIRMED")
-            }
-            .operation(&r.operation_id);
-            failure.diagnostic_id = record.attempt;
-            r.failure = Some(failure);
-        }
-        Ok(r)
     }
 }

@@ -6,6 +6,7 @@ export const VERDICT = Object.freeze({
   REUSE_PUBLISHED: 'REUSE_PUBLISHED',
   REUSE_NOOP_DIFF: 'REUSE_NOOP_DIFF',
   PENDING_MATRIX_VERIFY: 'PENDING_MATRIX_VERIFY',
+  PENDING_CURATED_VERIFY: 'PENDING_CURATED_VERIFY',
   PLAN_BUMP: 'PLAN_BUMP',
   PLAN_TRANSITIVE_PATCH: 'PLAN_TRANSITIVE_PATCH',
   PLAN_INITIAL: 'PLAN_INITIAL',
@@ -58,6 +59,8 @@ function classifyChangedInput({
   hasGraduate,
   probe,
   trustedKeyIds,
+  mode,
+  impactReasons = [],
 }) {
   if (probe) {
     if (probe.status === 'corrupted') {
@@ -165,6 +168,22 @@ function classifyChangedInput({
 
   // Static-only mode (no Layer-2 payloadProbe supplied):
   if (plugin.origin === 'curated' && !hasActiveChangeset) {
+    if (
+      mode === 'pr-precheck'
+      && impactReasons.length > 0
+      && impactReasons.every((r) => r.startsWith('global_input:'))
+    ) {
+      return {
+        verdict: VERDICT.PENDING_CURATED_VERIFY,
+        reasons: [
+          `Shared packager/manifest inputs changed for ${plugin.id} (${impactReasons.join(', ')}) with no direct curated inputs touched; requires Layer-2 verification during release planning`,
+        ],
+        verifiedVariants: [],
+        missingVariants: [],
+        changedVariants: [],
+        checksumsSha256: null,
+      };
+    }
     return {
       verdict: VERDICT.BLOCK_FROZEN_CURATED_DRIFT,
       reasons: [`Frozen curated package ${plugin.id} inputs changed without explicit curated changeset`],
@@ -435,6 +454,8 @@ export function detectChanges({
       hasGraduate,
       probe,
       trustedKeyIds,
+      mode,
+      impactReasons: changedFilesImpact?.get(plugin.id) ?? [],
     });
     results.set(plugin.id, {
       plugin_id: plugin.id,

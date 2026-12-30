@@ -96,6 +96,7 @@ export const coreEn = {
 
   'bot.header.label': 'Bot · {unread} unread · {pending} pending approvals',
   'bot.header.pending': 'Bot · Status pending',
+  'bot.header.offline': 'Sync unavailable. Open Bot to check connection.',
 
   'bot.workspace.defaultWorkspace': 'Default workspace',
   'bot.workspace.taskCenter': 'Task center',
@@ -309,6 +310,8 @@ export const coreEn = {
   'bot.sidebar.moveDown': 'Move down',
   'bot.sidebar.changeColor': 'Change color',
   'bot.sidebar.dissolveSection': 'Dissolve section',
+  'bot.sidebar.dissolveConfirmTitle': 'Dissolve section "{name}"?',
+  'bot.sidebar.dissolveConfirmDesc': 'Remove this section header and move its bots and groups back to ungrouped.',
   'bot.sidebar.pin': 'Pin',
   'bot.sidebar.unpin': 'Unpin',
   'bot.sidebar.moveToSection': 'Move to {name}',
@@ -462,6 +465,7 @@ export const coreZh: Record<keyof typeof coreEn, string> = {
 
   'bot.header.label': 'Bot · {unread} 条未读 · {pending} 项待审批',
   'bot.header.pending': 'Bot · 状态待同步',
+  'bot.header.offline': '暂时无法同步，可打开 Bot 检查连接。',
 
   'bot.workspace.defaultWorkspace': '默认工作区',
   'bot.workspace.taskCenter': '任务中心',
@@ -675,6 +679,8 @@ export const coreZh: Record<keyof typeof coreEn, string> = {
   'bot.sidebar.moveDown': '下移',
   'bot.sidebar.changeColor': '更改颜色',
   'bot.sidebar.dissolveSection': '解散分组',
+  'bot.sidebar.dissolveConfirmTitle': '确认解散分组“{name}”？',
+  'bot.sidebar.dissolveConfirmDesc': '将移除该分组标题，并将其中的成员与群聊移回未分组。',
   'bot.sidebar.pin': '置顶',
   'bot.sidebar.unpin': '取消置顶',
   'bot.sidebar.moveToSection': '移至 {name}',

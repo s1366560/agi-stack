@@ -1,6 +1,8 @@
 import { translateLocal } from '../locale';
 import { SessionOptions } from './SessionOptions';
-import { ContextMeter } from './ContextMeter';
+import { DraftPicker } from './DraftPicker';
+import { MissingAttachment } from './MissingAttachment';
+import { ComposerModel } from './ComposerModel';
 import { usePlusMenuPosition } from './usePlusMenuPosition';
 import { useComposerSize } from './useComposerSize';
 import { useAgentRuntime } from '../AgentRuntimeContext';
@@ -73,7 +75,7 @@ export interface ComposerDockProps {
   stagedAttachments: readonly AttachmentMetaDto[];
   uploading: boolean;
   uploadErr: string | null;
-  onAttachFiles: (files: FileList | null) => Promise<void>;
+  onAttachFiles: (files: FileList | null, replace?: string) => Promise<void>;
   onRemoveAttachment: (id: string) => void;
   snapshot?: SessionSnapshotDto;
   slashCommands: ReadonlyMap<string, (() => void) | undefined>;
@@ -168,7 +170,7 @@ export function ComposerDock({
   const { localSession, editDraft, copyEnvironment } = useAgentRuntime();
   const summary = useSessionStore(s => activeSessionId ? s.sessionSummaries[activeSessionId] : undefined);
   const selection = localSession?.selection;
-  const { workspace, workspaceRevision: revision, skillsRevision, listSkills, ModelSelector, ModeToggle, TodoDock } = useAgentPorts();
+  const { workspace, workspaceRevision: revision, skillsRevision, listSkills, ModeToggle, TodoDock } = useAgentPorts();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [plusOpen, setPlusOpen] = useState(false);
   const [changingMode, setChangingMode] = useState(false);
@@ -582,19 +584,21 @@ export function ComposerDock({
               </div>
             </React.Suspense>}
           <div className="composer-environment-actions">
+            <DraftPicker disabled={sending || uploading}/>
             <SlotHost name="composer.toolbar" props={{ sessionId: activeSessionId }} />
           </div>
         </div>
         <div className="composer-pill">
+          {localSession && !workspace?.draft && <div role="status" className="hitl-reason">
+            {translateLocal('composer.draftWorkspaceMissing', locale, t)}
+          </div>}
           {unavailablePreset && <div role="alert" className="pill warn">{t('composer.missingPreset')}</div>}
           {editCopy && <div role="status" className="hitl-reason">
             {translateLocal('composer.editingCopy', locale, t)}
             <button type="button" disabled={sending} onClick={editCopy}>{translateLocal('composer.returnToDraft', locale, t)}</button>
           </div>}
-          {fileState?.missing.map((id,i) => <div role="alert" className="hitl-reason" key={id}>
-            {translateLocal('composer.attachmentUnavailable', locale, t)} ({i+1})
-            <button type="button" onClick={()=>onRemoveAttachment(id)}>{translateLocal('composer.remove', locale, t)}</button>
-          </div>)}
+          {fileState?.missing.map((id,i) => <MissingAttachment key={id} id={id} index={i}
+            canAttach={canAttach} attach={onAttachFiles} remove={onRemoveAttachment} />)}
           {uploadErr && <div className="pill err">{uploadErr}</div>}
 
           {reviewing && stagedAttachments.length > 0 &&
@@ -753,12 +757,12 @@ export function ComposerDock({
             </div>
 
             <div className="composer-actions-right">
-              <ContextMeter
+              <ComposerModel
+                onOpenModelsSettings={onOpenModelsSettings}
                 snapshot={snapshot}
                 canCompact={Boolean(slashCommands.get('/compact')) && !isStreaming}
                 onCompact={() => slashCommands.get('/compact')?.()}
               />
-              <ModelSelector onOpenModelsSettings={onOpenModelsSettings} />
             </div>
 
             <div className="composer-submit">

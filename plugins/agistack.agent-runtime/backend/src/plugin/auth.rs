@@ -3,8 +3,10 @@
 
 use std::sync::Arc;
 
+use agistack_contracts::recovery::{EffectStatus, FailureDomain, FailureInfo, OperationReceipt};
 use agistack_contracts::{SessionEventDto, UploadAttachmentRequest};
 use agistack_core::agent::session::SessionEventEnvelope;
+use agistack_core::ports::CoreError;
 use agistack_harness::HarnessRuntime;
 use agistack_plugin_sdk::native::{
     route_handler, PluginHttpResponse, PrincipalContext, RuntimeError, RuntimeResult, ScopedHostApi,
@@ -181,26 +183,46 @@ pub(super) async fn session_missing_or_reclaimed_http(
     }
 }
 
-pub(super) fn model_unavailable(error: &agistack_core::ports::CoreError) -> bool {
-    // Only the pre-turn resolver produces this code. A provider error after
-    // dispatch must retain the ordinary uncertain-outcome semantics.
-    matches!(error, agistack_core::ports::CoreError::Tool(message)
-        if message == "MODEL_UNAVAILABLE: no authorized model provider")
+/// Only pre-dispatch failures may clear the pending message ID. Never infer
+/// an admission rejection from a provider error or a lost lease mid-turn.
+pub(super) fn admission_failure(error: &CoreError) -> Option<FailureInfo> {
+    match error {
+        CoreError::TurnQuotaExceeded(_) => Some(FailureInfo {
+            effect: EffectStatus::None,
+            ..FailureInfo::new(FailureDomain::Permission, "QUOTA_EXCEEDED")
+        }),
+        CoreError::Tool(message)
+            if message == "MODEL_UNAVAILABLE: no authorized model provider" =>
+        {
+            Some(FailureInfo::model_unavailable())
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn admission_http_error(
+    failure: &FailureInfo,
+    receipt: Option<&OperationReceipt>,
+) -> Option<PluginHttpResponse> {
+    let status = match (failure.domain, failure.code.as_str(), failure.effect) {
+        (FailureDomain::Permission, "QUOTA_EXCEEDED", EffectStatus::None) => 429,
+        (FailureDomain::Model, "MODEL_UNAVAILABLE", EffectStatus::None) => 503,
+        _ => return None,
+    };
+    let mut body = match receipt {
+        Some(receipt) => serde_json::json!(receipt),
+        None => serde_json::json!({"failure":failure}),
+    };
+    body["error"] = serde_json::json!(failure.code);
+    Some(PluginHttpResponse::json(status, &body).with_header("Cache-Control", "no-store"))
 }
 
 pub(super) fn map_tenant_write_http_error(
-    err: &agistack_core::ports::CoreError,
+    err: &CoreError,
     default_status: u16,
 ) -> PluginHttpResponse {
-    if model_unavailable(err) {
-        let failure = agistack_contracts::recovery::FailureInfo::model_unavailable();
-        return PluginHttpResponse::json(
-            503,
-            &serde_json::json!({
-                "error":failure.code,"failure":failure,
-            }),
-        )
-        .with_header("Cache-Control", "no-store");
+    if let Some(response) = admission_failure(err).and_then(|f| admission_http_error(&f, None)) {
+        return response;
     }
     let msg = err.to_string();
     if msg.contains("tenant ownership changed") || msg.contains("reassigned") {
@@ -220,11 +242,9 @@ pub(super) fn map_tenant_write_http_error(
     }
 }
 
-pub(super) fn map_tenant_write_runtime_error(
-    err: &agistack_core::ports::CoreError,
-) -> RuntimeError {
-    if model_unavailable(err) {
-        return RuntimeError::Other("MODEL_UNAVAILABLE".into());
+pub(super) fn map_tenant_write_runtime_error(err: &CoreError) -> RuntimeError {
+    if let Some(failure) = admission_failure(err) {
+        return RuntimeError::Other(failure.code);
     }
     let msg = err.to_string();
     if msg.contains("tenant ownership changed") || msg.contains("reassigned") {
@@ -313,7 +333,9 @@ impl AgentRuntimePlugin {
                             }
                             Err(e) => return PluginHttpResponse::error(500, e.to_string()),
                         }
-                        match store.save_bytes(sid, &body.filename, &body.mime_type, &bytes) {
+                        let filename =
+                            agistack_harness::runtime::user_upload_filename(&body.filename);
+                        match store.save_bytes(sid, &filename, &body.mime_type, &bytes) {
                             Ok(meta) => PluginHttpResponse::ok_json(&meta),
                             Err(e) => PluginHttpResponse::error(400, e.to_string()),
                         }

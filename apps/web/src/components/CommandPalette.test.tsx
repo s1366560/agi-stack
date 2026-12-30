@@ -17,9 +17,13 @@ describe('CommandPalette', () => {
     }));
     render(<button type="button">Launcher</button>);
     screen.getByText('Launcher').focus();
-    render(<CommandPalette open onClose={vi.fn()} actions={[
-      { id: 'settings', group: 'Host', label: 'Settings', run },
-    ]} />);
+    render(
+      <CommandPalette
+        open
+        onClose={vi.fn()}
+        actions={[{ id: 'settings', group: 'Host', label: 'Settings', run }]}
+      />,
+    );
     const input = screen.getByLabelText('Filter commands');
     input.focus();
     fireEvent.keyDown(input, { key: 'Enter' });
@@ -31,8 +35,9 @@ describe('CommandPalette', () => {
     const scrollSpy = vi.fn();
     Element.prototype.scrollIntoView = scrollSpy;
     const runFirst = vi.fn();
-    const runSecond = vi.fn(() => document.activeElement === launcher &&
-      !screen.getByTestId('command-palette').hasAttribute('open'));
+    const runSecond = vi.fn(
+      () => document.activeElement === launcher && !screen.getByTestId('command-palette').hasAttribute('open'),
+    );
     const onClose = vi.fn();
     const actions: CommandAction[] = [
       { id: 'a', group: 'Views', label: 'Agent Chat', run: runFirst },
@@ -61,5 +66,49 @@ describe('CommandPalette', () => {
     act(() => localeRuntime.setLocale('zh-CN'));
     fireEvent.change(input, { target: { value: 'does-not-exist-xyz' } });
     expect(screen.getByText('没有匹配的命令')).toBeInTheDocument();
+  });
+
+  it('keeps IME selection inside the filter and announces only the current option', () => {
+    const run = vi.fn(),
+      close = vi.fn();
+    const actions = ['Agent Chat', 'Team'].map((label) => ({ id: label, group: 'Views', label, run }));
+    const { rerender } = render(<CommandPalette open onClose={close} actions={actions} />);
+    const input = screen.getByRole('combobox');
+    expect(input).toHaveAttribute('aria-controls', screen.getByRole('listbox').id);
+    const active = () => document.getElementById(input.getAttribute('aria-activedescendant')!);
+    expect(active()).toHaveTextContent('Agent Chat');
+    fireEvent.compositionStart(input);
+    for (const key of ['ArrowDown', 'Enter', 'Escape']) fireEvent.keyDown(input, { key });
+    fireEvent.compositionEnd(input);
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    expect(active()).toHaveTextContent('Agent Chat');
+    expect(run).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(active()).toHaveTextContent('Team');
+    rerender(<CommandPalette open onClose={close} actions={[]} />);
+    expect(input).not.toHaveAttribute('aria-activedescendant');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(run).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it('keeps the selected action through a reorder and never substitutes another when removed', () => {
+    const actions = ['A', 'B', 'C'].map((label) => ({ id: label, label, group: 'Sessions', run: vi.fn() }));
+    const panel = (items: CommandAction[]) => <CommandPalette open onClose={vi.fn()} actions={items} />;
+    const { rerender } = render(panel(actions));
+    const input = screen.getByRole('combobox');
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    rerender(panel(actions.slice(1)));
+    expect(screen.getByRole('option', { selected: true })).toHaveTextContent('B');
+    rerender(panel(actions.slice(2)));
+    expect(screen.getByRole('status')).toHaveTextContent('Select another result');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(actions[2].run).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(actions[2].run).toHaveBeenCalledOnce();
   });
 });

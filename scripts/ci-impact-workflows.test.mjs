@@ -9,6 +9,22 @@ import { planCiImpact } from './ci-impact.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
+test('CI queues main pushes without displacing pending commits and cancels only superseded PRs', () => {
+  const workflow = readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const header = workflow.split('\njobs:')[0];
+  assert.match(header, /push:\s+branches: \[main\]/);
+  const concurrency = header.match(/^concurrency:\n((?:  .*\n)+)/m)?.[1];
+  assert.ok(concurrency);
+  const group = concurrency.match(/^  group: \$\{\{ (.*) \}\}$/m)?.[1];
+  assert.equal(group, [
+    "github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number)",
+    "github.event_name == 'push' && 'ci-main-push'",
+    "format('ci-run-{0}', github.run_id)",
+  ].join(' || '));
+  assert.match(concurrency, /^  queue: \$\{\{ github\.event_name == 'push' && 'max' \|\| 'single' \}\}$/m);
+  assert.match(concurrency, /^  cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m);
+});
+
 function collectLocalScriptClosure(startFiles) {
   const visited = new Set();
   const queue = [...startFiles];
@@ -180,7 +196,7 @@ test('all CI test suites cover 100% of their transitive local script/helper impo
     ['SIGNED_TOOLS_E2E', [...SIGNED_SUITE_FILES['tools-e2e']], (p) => p.run_tools_e2e && p.run_plugin_host],
     ['SIGNED_SESSIONS', [...SIGNED_SUITE_FILES.sessions], (p) => p.run_signed_sessions && p.run_plugin_host],
     ['SIGNED_AUTOMATION', [...SIGNED_SUITE_FILES.automation], (p) => p.run_signed_automation && p.run_plugin_host],
-    ['MARKET_PROGRAMS', ['scripts/plugin-programs.mjs', 'scripts/lib/plugin-programs.test.mjs'], (p) => p.run_market_programs],
+    ['MARKET_PROGRAMS', ['scripts/plugin-programs.mjs', 'scripts/plugin-programs.test.mjs', 'scripts/lib/plugin-programs.test.mjs'], (p) => p.run_market_programs],
     ['PLANNER_SELF', ['scripts/ci-impact.mjs', 'scripts/lib/ci-graph.mjs', 'scripts/ci-run-wasm.mjs'], (p) => p.mode === 'full'],
     ['EXPORT_TS_SELF', ['scripts/export-ts.mjs'], (p) => p.run_rust && p.run_export_ts && p.export_ts_scope === 'full'],
     ['WASM_OBS_JS', ['plugins/agistack.observability/tests/guest.mjs'], (p) => p.run_rust_lint_wasm && p.wasm_plan.observability_js],
@@ -215,6 +231,23 @@ test('all CI test suites cover 100% of their transitive local script/helper impo
   assert.equal(botE2eOnly.run_signed_automation, true);
   assert.equal(botE2eOnly.run_script_tests, false);
   assert.equal(botE2eOnly.run_rust, false);
+});
+
+test('workspace build feeds repeatable exports and still runs nextest and doctests', () => {
+  const workflow = readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const steps = workflow.split('\n  rust:\n')[1].split('\n  rust-lint-wasm:\n')[0];
+  const standalone = steps.indexOf('node scripts/export-ts.mjs --check\n');
+  const compile = steps.indexOf('cargo nextest run --workspace --locked --no-run --cargo-message-format=json-render-diagnostics');
+  const reuse = steps.indexOf('node scripts/export-ts.mjs --check --cargo-artifacts "$RUNNER_TEMP/workspace-tests.jsonl"');
+  const run = steps.indexOf('cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast');
+  const docs = steps.indexOf('cargo test --workspace --locked --doc --quiet');
+  assert.ok(standalone >= 0 && standalone < compile && compile < reuse && reuse < run && run < docs);
+  assert.ok(steps.includes("REUSE_EXPORT_BINARIES: ${{ github.event_name == 'pull_request' && needs.plan.outputs.mode == 'full' && vars.CI_REUSE_EXPORT_BINARIES == 'true' }}"));
+  assert.ok(steps.slice(0, standalone).includes("env.REUSE_EXPORT_BINARIES != 'true'"));
+  assert.ok(steps.slice(compile, reuse).includes("env.REUSE_EXPORT_BINARIES == 'true'"));
+  assert.match(steps, /node scripts\/export-ts\.mjs --check --packages "\$EXPORT_TS_PACKAGES"/);
+  assert.match(steps, /cargo nextest run --locked --no-tests=pass --no-fail-fast .*"\${ARGS\[@\]}"/);
+  assert.match(steps, /cargo test --locked --doc --quiet "\${DOC_ARGS\[@\]}"/);
 });
 
 test('workflow contracts preserve fail-closed rust-lint-wasm gating, desktop_only scope, and Market schedule drift preflight', () => {

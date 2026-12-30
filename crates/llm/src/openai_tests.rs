@@ -69,6 +69,95 @@ fn deepseek_flash_tool_screenshot_is_hydrated_for_direct_and_compatible_chat() {
 }
 
 #[test]
+fn screenshot_history_controls_deepseek_wire_images() {
+    use agistack_core::agent::{SessionEventPayload, SessionLog, SurfaceOp};
+
+    let client = OpenAiCompatibleClient::new(LlmProviderConfig::deepseek("", "deepseek-flash"))
+        .unwrap()
+        .with_image_resolver(Arc::new(StaticBlobResolver));
+    let header = EpochHeader {
+        provider: "deepseek".into(),
+        model: "deepseek-flash".into(),
+        reasoning_effort: None,
+        max_tokens: None,
+        tool_names: vec![],
+    };
+    // Replay two captures across sixteen requests. Both runs use the same
+    // resolver, message order, text and tool result IDs.
+    let replay = |manage: bool| {
+        let mut log = SessionLog::new("desktop");
+        let mut sent = Vec::new();
+        for step in 1..=16 {
+            let mut content = vec![ContentBlock::Text {
+                text: "read back".into(),
+            }];
+            let image = match step {
+                1 => Some(("att-screen", "image/jpeg")),
+                11 => Some(("att-local-1", "image/png")),
+                _ => None,
+            };
+            if let Some((id, mime)) = image {
+                content.push(ContentBlock::ImageRef {
+                    media_id: id.into(),
+                    mime_type: mime.into(),
+                    offloaded: false,
+                });
+            }
+            let change = match (manage, step) {
+                (true, 2) => json!({"release":["att-screen"]}),
+                (true, 12) => json!({"release":["att-local-1"]}),
+                (true, 16) => json!({"restore":["att-screen"]}),
+                _ => Value::Null,
+            };
+            log.append(
+                SessionEventPayload::ToolResult {
+                    turn: 1,
+                    step,
+                    call_id: format!("call-{step}"),
+                    is_error: false,
+                    error: None,
+                    content,
+                    meta: Some(json!({"screenshot_history":{
+                        "provider":"desktop", "session":"desktop", "change":change
+                    }})),
+                },
+                0,
+                Some(SurfaceOp::Append),
+                vec![],
+                "g",
+                false,
+            )
+            .unwrap();
+            let body = client.build_chat_request_body(&ModelStepRequest {
+                header: &header,
+                messages: &log.derive_messages(),
+                tools: &[],
+                cache_hints: vec![],
+                turn: 1,
+                step: step + 1,
+            });
+            let wire = body.to_string();
+            assert_eq!(wire.matches("read back").count(), step as usize);
+            assert!(!wire.contains("screenshot_history"));
+            if manage {
+                assert_eq!(
+                    wire.contains("data:image/jpeg;base64,/9j/2Q=="),
+                    matches!(step, 1 | 16)
+                );
+                assert_eq!(
+                    wire.contains("data:image/png;base64,iVBORw0KGgo="),
+                    step == 11
+                );
+            }
+            sent.push(wire.matches("data:image/").count());
+        }
+        sent.into_iter().sum::<usize>()
+    };
+    assert_eq!(replay(false), 22);
+    assert_eq!(replay(true), 3);
+}
+
+#[test]
 fn openai_hydrates_local_image_blob_and_supports_ollama_config() {
     let cfg = LlmProviderConfig::ollama(Some("http://127.0.0.1:11434/v1"), "qwen2.5-vl")
         .with_allow_loopback(true);

@@ -48,7 +48,9 @@ pub use turn_overrides::{
 };
 mod upgrade;
 pub use upgrade::AgentAdmission;
+mod shared_screen;
 mod workspace_model;
+pub use shared_screen::{capture_filename, user_upload_filename};
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock, Weak};

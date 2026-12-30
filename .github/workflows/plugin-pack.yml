@@ -1,0 +1,136 @@
+name: Pack plugin batches
+
+on:
+  workflow_call:
+    inputs:
+      batches:
+        description: Nonempty JSON array of numbered batches from the plugin plan
+        type: string
+        required: true
+      max_parallel:
+        type: number
+        default: 4
+      native:
+        description: Each plugin in this matrix requires six native variants
+        type: boolean
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  pack:
+    name: Pack ${{ inputs.native && 'native' || 'portable' }} ${{ matrix.batch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.max_parallel }}
+      matrix:
+        include: ${{ fromJSON(inputs.batches) }}
+    env:
+      PLUGIN_IDS: ${{ toJSON(matrix.plugins) }}
+      NATIVE: ${{ inputs.native }}
+      AGISTACK_SDK_ROOT: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: plugin-host
+          path: ${{ runner.temp }}
+      - name: Restore only the CLI and its worker
+        run: |
+          set -euo pipefail
+          mkdir -p target/debug
+          tar -C target/debug --zstd -xf "$RUNNER_TEMP/plugin-host.tar.zst" agistack-host agistack-plugin-host
+          test -x target/debug/agistack-host
+          test -x target/debug/agistack-plugin-host
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.30.1
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - name: Check plugin identities and required build tools
+        id: tools
+        run: node scripts/ci-plugin-pack.mjs --tools
+      - uses: dtolnay/rust-toolchain@1.100.1
+        if: steps.tools.outputs.wasm == 'true'
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        if: steps.tools.outputs.wasm == 'true'
+        with:
+          shared-key: signed-guests
+          workspaces: '. -> target/plugin-wasm'
+          save-if: false
+      - name: Install JS workspace dependencies
+        if: steps.tools.outputs.js == 'true'
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v8
+        if: inputs.native
+        with:
+          pattern: mcp-*
+          path: ${{ runner.temp }}/mcp-artifacts
+      - name: Build independent unsigned packages
+        id: pack
+        run: node scripts/ci-plugin-pack.mjs --pack
+
+      # One upload per slot preserves the per-plugin download and retention
+      # contract. Keep successful packages even if a sibling failed.
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.pack.outputs.package_0 != '' }}
+        with:
+          name: unsigned-${{ steps.pack.outputs.package_0 }}
+          path: ${{ runner.temp }}/unsigned/${{ steps.pack.outputs.package_0 }}/*.agipkg
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.pack.outputs.package_1 != '' }}
+        with:
+          name: unsigned-${{ steps.pack.outputs.package_1 }}
+          path: ${{ runner.temp }}/unsigned/${{ steps.pack.outputs.package_1 }}/*.agipkg
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.pack.outputs.package_2 != '' }}
+        with:
+          name: unsigned-${{ steps.pack.outputs.package_2 }}
+          path: ${{ runner.temp }}/unsigned/${{ steps.pack.outputs.package_2 }}/*.agipkg
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.pack.outputs.package_3 != '' }}
+        with:
+          name: unsigned-${{ steps.pack.outputs.package_3 }}
+          path: ${{ runner.temp }}/unsigned/${{ steps.pack.outputs.package_3 }}/*.agipkg
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.pack.outputs.package_4 != '' }}
+        with:
+          name: unsigned-${{ steps.pack.outputs.package_4 }}
+          path: ${{ runner.temp }}/unsigned/${{ steps.pack.outputs.package_4 }}/*.agipkg
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.pack.outputs.package_5 != '' }}
+        with:
+          name: unsigned-${{ steps.pack.outputs.package_5 }}
+          path: ${{ runner.temp }}/unsigned/${{ steps.pack.outputs.package_5 }}/*.agipkg
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3

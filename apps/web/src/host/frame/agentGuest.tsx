@@ -4,7 +4,7 @@ import type { AgentPorts } from '@agistack/agent-runtime-ui/ports';
 import type { HostRuntimeBridgeApi,HostViewContext } from '@agistack/plugin-ui-sdk';
 import { draftWorkspace,restoreWorkspace } from '@/plugins/packages/WorkspaceSnapshot';
 import { restoreStage } from '../restoreStage';
-import { openSessionMenu } from './focus';
+import { openSessionMenu, restoreGuestFocus } from './focus';
 import { guestPage } from './guestPage';
 import { agentAnchors } from './agentAnchors';
 import { bindChatLinks } from './chatLinks';
@@ -123,6 +123,8 @@ export function agentGuest(env:GuestEnvironment, transport?:ReturnType<typeof gu
     reload:()=>request('reload'),WorkspaceSelector:anchors.WorkspaceSelector,
   };
   const common:AgentPorts={
+    refreshModelAccess:()=>send('settings','checkModels'),
+    confirmLocalTarget:session=>request('confirmLocalTarget',session),
     ...anchors,createSocket:transport.createSocket,media:transport.media,defaultWorkspaceRoot:null,
     restoreStage:(stage,work)=>restoreStage(stage,work,(name,result,ms)=>send('restore',name,result,ms)),
     listSkills:(session,draft)=>request('skills',session,draft),
@@ -137,20 +139,28 @@ export function agentGuest(env:GuestEnvironment, transport?:ReturnType<typeof gu
   const applyDraftMode=(id:string,mode:string)=>request<void>('draftMode',id,mode);
   const right=()=>send('right');
   const bottom=()=>send('bottom');
+  let paletteOrigin: HTMLElement | undefined;
+  const openPalette = () => {
+    const current = document.activeElement;
+    paletteOrigin = current instanceof HTMLElement && current !== document.body ? current : undefined;
+    send('palette');
+  };
   const host:HostViewContext={
     principal:boot.principal,sidebarOpen:false,rightbarOpen:false,
     storageWarning:anchors.storageWarning,
     onToggleSidebar:()=>send('sidebar'),onOpenSettings:category=>send('settings',category),
     onOpenChanges:path=>send('changes',path),onOpenFile:(path,line)=>send('file',path,line),
-    onOpenCommandPalette:()=>send('palette'),onNotify:sdk.ui.notify,
+    onOpenCommandPalette:openPalette,onNotify:sdk.ui.notify,
     onNavigateView:runtime.navigate,onAssemblyChanged:async()=>{},
   };
   window.addEventListener('keydown',event=>{
-    if (event.defaultPrevented || event.isComposing || !(event.metaKey||event.ctrlKey) || event.shiftKey) return;
+    if (event.defaultPrevented || event.isComposing || event.keyCode===229 ||
+        !(event.metaKey||event.ctrlKey) || event.shiftKey) return;
     const key=event.key.toLowerCase();
-    if (event.altKey && (key==='b'||event.code==='KeyB')) right();
+    if (event.altKey && (key==='b'||event.code==='KeyB') && state().canRight &&
+        state().active && !state().covered && activeSession.getSnapshot().sessionId===state().session) right();
     else if (event.altKey) return;
-    else if (key==='k') send('palette');
+    else if (key==='k') openPalette();
     else if (key===',') send('settings','general');
     else if (key==='n') menus.forEach(fn=>fn('new-session'));
     else return;
@@ -161,10 +171,10 @@ export function agentGuest(env:GuestEnvironment, transport?:ReturnType<typeof gu
   function Publish() {
     const nav=plugin.useSessionNavigation(sdk);
     const current=plugin.useAgentRuntime();
-    const {activeSessionId,sessions,sessionSummaries,sessionStatusById}=nav;
+    const {activeSessionId,sessions,sessionSummaries,sessionStatusById,draftSessions}=nav;
     useLayoutEffect(()=>{navigation=nav;actions=current;});
-    useLayoutEffect(()=>send('sessions',{activeSessionId,sessions,sessionSummaries,sessionStatusById}),
-      [activeSessionId,sessions,sessionSummaries,sessionStatusById]);
+    useLayoutEffect(()=>send('sessions',{activeSessionId,sessions,sessionSummaries,sessionStatusById,draftSessions}),
+      [activeSessionId,sessions,sessionSummaries,sessionStatusById,draftSessions]);
     useLayoutEffect(()=>{
       let last:ReturnType<typeof activeSession.getSnapshot>|undefined;
       function update() {
@@ -187,6 +197,7 @@ export function agentGuest(env:GuestEnvironment, transport?:ReturnType<typeof gu
     useLayoutEffect(()=>plugin.useTimelinePreferences.setState(timeline),[timeline]);
     useLayoutEffect(()=>bindChatLinks(href=>send('externalLink',href)),[]);
     const ports:AgentPorts={...common,workspace:workspaceInfo===undefined?undefined:workspace,workspaceRevision,
+      canConfigureModel:state().canConfigureModel,
       skillsRevision,mode,todoCount,pendingApproval,planGate,changeMode:plan?changeMode:undefined,applyDraftMode:plan?applyDraftMode:undefined};
     return <RecoveryProvider value={recovery}><Ports value={ports}><Provider sdk={sdk} hostRuntime={runtime}>
       <Publish/>
@@ -197,7 +208,12 @@ export function agentGuest(env:GuestEnvironment, transport?:ReturnType<typeof gu
   }
   async function execute(method:string,[a,b]:any[]) {
     switch (method) {
+      case 'restorePaletteFocus':
+        if (paletteOrigin && state().active && !state().covered) restoreGuestFocus(paletteOrigin);
+        paletteOrigin = undefined;
+        return;
       case 'modelChanged':return actions?.refreshModel?.();
+      case 'executionChanged':return actions?.refreshModel?.(true);
       case 'permissionsChanged':return actions?.refreshPermissions?.();
       case 'resize':return anchors.resize(a,b);
       case 'change':return anchors.change(a);

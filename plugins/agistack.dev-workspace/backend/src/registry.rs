@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use agistack_dev_workspace_contracts::{
-    WorkspaceFolderDto, WorkspaceInfoDto, WorkspaceProfileDto, WorkspaceSnapshot,
+    WorkspaceFolderDto, WorkspaceFolderPort, WorkspaceInfoDto, WorkspaceProfileDto,
+    WorkspaceSnapshot,
 };
 use serde_json::{json, Value};
 
@@ -15,16 +16,6 @@ pub(crate) mod bot;
 
 #[cfg(all(test, unix))]
 mod tests;
-
-/// The host retains filesystem authority. Resolving a new folder and
-/// revalidating an existing mount are distinct operations: an existing mount
-/// must never silently follow a symlink to a different directory.
-pub trait WorkspaceFolderPort: Clone + Send + Sync + 'static {
-    fn canonicalize_or_keep(path: &Path) -> PathBuf;
-    fn mounted(path: &Path) -> Result<(), String>;
-    fn resolve(raw: &str) -> Result<PathBuf, (u16, String)>;
-    fn branch(path: &Path) -> Option<String>;
-}
 
 const MAX_RECENT_WORKSPACES: usize = 12;
 
@@ -479,12 +470,6 @@ impl<P: WorkspaceFolderPort> WorkspaceRegistryState<P> {
 
 fn path_to_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
-}
-
-pub fn validated_folders<P: WorkspaceFolderPort>(
-    raw: &[String],
-) -> Result<Vec<PathBuf>, (u16, String)> {
-    collect_folders(raw, P::resolve)
 }
 
 fn collect_folders(

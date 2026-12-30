@@ -82,6 +82,19 @@ fn locate(program: &str, paths: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
+/// Infers the canonical LSP language ID for a source file extension so
+/// polyglot repositories can route LSP calls automatically without manual switching.
+pub fn language_for_file(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => Some("rust"),
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Some("typescript"),
+        "go" => Some("go"),
+        "py" | "pyi" => Some("python"),
+        _ => None,
+    }
+}
+
 pub fn select(workspace: &Path, command: Option<&str>, language: Option<&str>) -> Selection {
     let paths = std::env::var_os("PATH")
         .map(|v| std::env::split_paths(&v).collect::<Vec<_>>())
@@ -93,6 +106,12 @@ pub fn select(workspace: &Path, command: Option<&str>, language: Option<&str>) -
         &paths,
         std::env::var("AGISTACK_LSP_ARGS").ok().as_deref(),
     )
+}
+
+/// Resolves an LSP server config tailored to a specific file path in `workspace`.
+pub fn select_for_file(workspace: &Path, file_path: &Path) -> Option<LspServerConfig> {
+    let lang = language_for_file(file_path)?;
+    select(workspace, None, Some(lang)).config
 }
 
 fn resolve(
@@ -244,5 +263,20 @@ mod tests {
                 .language_id,
             "custom"
         );
+    }
+
+    #[test]
+    fn infers_language_from_file_extensions() {
+        assert_eq!(language_for_file(Path::new("src/main.rs")), Some("rust"));
+        assert_eq!(
+            language_for_file(Path::new("app/Page.tsx")),
+            Some("typescript")
+        );
+        assert_eq!(language_for_file(Path::new("cmd/server.go")), Some("go"));
+        assert_eq!(
+            language_for_file(Path::new("worker/eval.py")),
+            Some("python")
+        );
+        assert_eq!(language_for_file(Path::new("README.md")), None);
     }
 }

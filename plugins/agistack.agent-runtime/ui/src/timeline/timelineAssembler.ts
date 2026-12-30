@@ -547,9 +547,7 @@ export function applyTimelineEvent(
           subCalls: [],
         };
         const parent = toolByCallId.get(parentCallId);
-        if (parent) {
-          parent.subCalls.push(subItem);
-        }
+        parent?.subCalls.push(subItem);
         break;
       }
       case 'assistant_message': {

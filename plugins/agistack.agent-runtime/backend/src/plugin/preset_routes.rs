@@ -1,4 +1,5 @@
-use super::{policy, AgentRuntimePlugin};
+use super::{auth, execution_router, policy, AgentRuntimePlugin};
+use agistack_contracts::session::{AgentModelStateDto, SessionModelStateDto};
 use agistack_contracts::{PermissionPresetDto, PresetSummaryDto};
 use agistack_plugin_sdk::native::{
     route_handler, PluginHttpResponse, RuntimeResult, ScopedHostApi,
@@ -24,18 +25,47 @@ impl AgentRuntimePlugin {
                             {
                                 return PluginHttpResponse::error(403, "model access denied");
                             }
-                            let Some(binding) = rt.execution_model_metadata() else {
-                                return PluginHttpResponse::error(503, "model unavailable");
+                            let local = || {
+                                rt.execution_model_metadata()
+                                    .map(|binding| AgentModelStateDto {
+                                        provider: binding.provider,
+                                        model: binding.model,
+                                        llm_intelligence: binding.llm_intelligence,
+                                        context_limit: binding.context_limit.filter(|n| *n > 0),
+                                    })
                             };
-                            return PluginHttpResponse::ok_json(
-                                &agistack_contracts::session::AgentModelStateDto {
-                                    provider: binding.provider,
-                                    model: binding.model,
-                                    llm_intelligence: binding.llm_intelligence,
-                                    context_limit: binding.context_limit.filter(|n| *n > 0),
-                                },
-                            )
-                            .with_header("Cache-Control", "no-store");
+                            // The destination is scoped by the same principal as dispatch.
+                            // Draft sessions can have a target before a header exists.
+                            let response = if let Some(id) = req.query_param("session_id") {
+                                let sid = match auth::validate_session_id(id) {
+                                    Ok(id) => id,
+                                    Err(e) => return e.into_http_response(),
+                                };
+                                match execution_router::session_model(
+                                    &provider,
+                                    &req.principal,
+                                    sid,
+                                )
+                                .await
+                                {
+                                    Ok(Some(state)) => PluginHttpResponse::ok_json(&state),
+                                    Ok(None) => {
+                                        PluginHttpResponse::ok_json(&SessionModelStateDto {
+                                            target: "local".into(),
+                                            binding: local(),
+                                        })
+                                    }
+                                    Err(_) => PluginHttpResponse::error(
+                                        503,
+                                        "execution model unavailable",
+                                    ),
+                                }
+                            } else if let Some(binding) = local() {
+                                PluginHttpResponse::ok_json(&binding)
+                            } else {
+                                PluginHttpResponse::error(503, "model unavailable")
+                            };
+                            return response.with_header("Cache-Control", "no-store");
                         }
                         let Ok(ids) =
                             policy::presets(&provider, &req.principal, rt.presets(), None).await

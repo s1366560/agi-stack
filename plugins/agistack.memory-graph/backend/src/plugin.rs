@@ -34,6 +34,30 @@ pub struct MemoryGraphPlugin {
     embedder: Option<Arc<dyn EmbeddingPort>>,
 }
 
+/// Preserve the authorization contract of signed 0.3.6–0.4.0 `host.service.memory-graph`
+/// stream-service guests (before `PUT /memories/{id}`).
+pub fn legacy_service_v04_manifest() -> PluginManifestV2 {
+    agistack_plugin_sdk::decode_manifest(include_str!("legacy_service_v04.json"))
+}
+
+/// Preserve the authorization contract of signed 0.5.0 `host.service.memory-graph`
+/// stream-service guests during the one-release Host transition window.
+pub fn legacy_service_manifest() -> PluginManifestV2 {
+    let mut manifest = legacy_service_v04_manifest();
+    manifest.version = "0.5.0".into();
+    if let Some(delete_idx) = manifest
+        .routes
+        .iter()
+        .position(|r| r.method.eq_ignore_ascii_case("DELETE") && r.path == "/memories/{id}")
+    {
+        let mut put_route = manifest.routes[delete_idx].clone();
+        put_route.method = "PUT".into();
+        put_route.description = "Update a memory record".into();
+        manifest.routes.insert(delete_idx, put_route);
+    }
+    manifest
+}
+
 impl MemoryGraphPlugin {
     pub fn with_resolver(
         memory_resolver: Arc<dyn TenantMemoryResolver>,
@@ -48,7 +72,7 @@ impl MemoryGraphPlugin {
     }
 
     pub fn build_manifest() -> PluginManifestV2 {
-        let mut manifest = crate::manifest();
+        let mut manifest = legacy_service_manifest();
         manifest.runtime.parallel = false;
         manifest
     }
@@ -350,6 +374,73 @@ impl ZeroPrivilegePlugin for MemoryGraphPlugin {
             )?;
         }
         {
+            let resolver = Arc::clone(&self.memory_resolver);
+            let emb = self.embedder.clone();
+            let api = host.clone();
+            host.routes_register(
+                "PUT",
+                "/memories/{id}",
+                route_handler(move |req| {
+                    let res = Arc::clone(&resolver);
+                    let embedder = emb.clone();
+                    let api = api.clone();
+                    async move {
+                        let id = req.param("id").unwrap_or("").trim();
+                        if id.is_empty() {
+                            return PluginHttpResponse::error(400, "memory id is required");
+                        }
+                        let body: CreateMemoryRequest = match req.json_body() {
+                            Ok(v) => v,
+                            Err(e) => return PluginHttpResponse::error(400, e),
+                        };
+                        let title = body.title.trim();
+                        let content = body.content.trim();
+                        if title.is_empty() || content.is_empty() {
+                            return PluginHttpResponse::error(
+                                400,
+                                "title and content are required",
+                            );
+                        }
+                        let lookup_repo = if req.principal.is_platform_superadmin() {
+                            res.superadmin_memories()
+                        } else {
+                            let caller_tenant = normalize_tenant_id(&req.principal.tenant_id);
+                            res.memories_for_tenant(&caller_tenant)
+                        };
+                        let existing = match lookup_repo.find_by_id(id).await {
+                            Ok(Some(m)) => m,
+                            Ok(None) => {
+                                return PluginHttpResponse::error(
+                                    404,
+                                    format!("memory '{id}' not found"),
+                                )
+                            }
+                            Err(e) => return PluginHttpResponse::error(500, e.to_string()),
+                        };
+                        if !is_project_authorized(&req.principal, &existing.project_id) {
+                            return PluginHttpResponse::error(
+                                403,
+                                format!("cross-tenant update denied for memory '{id}'"),
+                            );
+                        }
+                        let target_tenant =
+                            resolve_memory_tenant_id(&req.principal, &existing.project_id);
+                        let writer = adapter::Writer {
+                            project: existing.project_id.clone(),
+                            repo: res.memories_for_tenant(&target_tenant),
+                            vectors: res.vectors_for_tenant(&target_tenant),
+                            embedder,
+                        };
+                        let input = json!({"title":title,"content":content,"tags":body.tags});
+                        match writer.update(&api, &req.principal, existing, input).await {
+                            Ok(saved) => PluginHttpResponse::ok_json(&saved),
+                            Err(_) => PluginHttpResponse::error(503, "memory write unavailable"),
+                        }
+                    }
+                }),
+            )?;
+        }
+        {
             let graph = Arc::clone(&self.graph);
             host.routes_register(
                 "GET",
@@ -461,7 +552,7 @@ impl MemoryGraphFactory {
 
 impl PluginFactory for MemoryGraphFactory {
     fn guest_contract(&self) -> PluginManifestV2 {
-        crate::manifest()
+        legacy_service_manifest()
     }
     fn manifest(&self) -> PluginManifestV2 {
         MemoryGraphPlugin::build_manifest()

@@ -1,4 +1,5 @@
 //! No Agent imports. Only the public, owner-bound command/event protocol crosses here.
+mod activity;
 mod approvals;
 use super::*;
 

@@ -10,6 +10,34 @@ afterEach(()=>{
   vi.unstubAllGlobals();
 });
 
+it('forwards live recovery flags and restores old tabs without treating saved guide geometry as content', () => {
+  vi.stubGlobal('ResizeObserver',class { observe() {} disconnect() {} });
+  let endpoint:FrameChannel['request'];
+  function Frame({channel}:{channel:FrameChannel}) {
+    endpoint=channel.request;
+    return null;
+  }
+  const present = vi.fn();
+  const port:RightbarLayoutProps={
+    storageKey:'test',sessionId:'one',entries:[],right:null,bottom:null,overlay:null,
+    persisted:{
+      layout:JSON.stringify({right:{open:true},tabs:[
+        {id:'guide:right',entryId:'one:guide',location:'right'},
+        {id:'saved',entryId:'one:shell',location:'bottom'},
+      ]}),
+      preferences:null,saveLayout:vi.fn(),savePreferences:vi.fn(),
+    },
+    bind:()=>()=>{},present,renderTab:()=>null,
+  };
+  const {unmount} = render(<LayoutFrame Frame={Frame} sdk={{pluginId:'example.layout'} as PluginUiSdk} props={port}/>);
+  const size = {expanded:false,fullscreen:false,width:480,bottomHeight:0};
+  act(()=>{endpoint!('present',[size],false);});
+  expect(present).toHaveBeenLastCalledWith({...size,recoverRight:false,recoverBottom:true});
+  act(()=>{endpoint!('present',[{...size,recoverRight:true,recoverBottom:false}],false);});
+  expect(present).toHaveBeenLastCalledWith({...size,recoverRight:true,recoverBottom:false});
+  unmount();
+});
+
 it('retains an attached stream across a resize without keeping hidden seats interactive',()=>{
   vi.useFakeTimers();
   vi.stubGlobal('ResizeObserver',class { observe() {} disconnect() {} });

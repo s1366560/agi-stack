@@ -60,6 +60,7 @@ import type { PluginTaskDto } from '@/generated/PluginTaskDto';
 import type { PluginToggleRequest } from '@/generated/PluginToggleRequest';
 import type { PluginToggleResponse } from '@/generated/PluginToggleResponse';
 import type { PluginUpdateCandidateDto } from '@/generated/PluginUpdateCandidateDto';
+import type { PluginUpdatePreviewBatchDto } from '@/generated/PluginUpdatePreviewBatchDto';
 import type { PluginUpdatePreviewRequest } from '@/generated/PluginUpdatePreviewRequest';
 import type { PluginUpdateRequestDto } from '@/generated/PluginUpdateRequestDto';
 import type { PluginUpdateReviewDto } from '@/generated/PluginUpdateReviewDto';
@@ -71,6 +72,9 @@ import type { SetExemptionRequest } from '@/generated/SetExemptionRequest';
 import type { TenantDto } from '@/generated/TenantDto';
 import type { TrustedPublisherDto } from '@/generated/TrustedPublisherDto';
 import type { UiAssemblyDto } from '@/generated/UiAssemblyDto';
+import type { UiLeaseBlockingSummaryDto } from '@/generated/UiLeaseBlockingSummaryDto';
+import type { UiLeaseReclaimReportDto } from '@/generated/UiLeaseReclaimReportDto';
+import type { UiLeaseReclaimRequestDto } from '@/generated/UiLeaseReclaimRequestDto';
 import type { UpdatePluginPermissionsRequest } from '@/generated/UpdatePluginPermissionsRequest';
 import type { UpdatePluginPermissionsResponse } from '@/generated/UpdatePluginPermissionsResponse';
 import type { UserDto } from '@/generated/UserDto';
@@ -311,6 +315,23 @@ export const hostApiClient = {
   previewPluginUpdates: (pluginIds: string[], signal?: AbortSignal): Promise<PluginUpdateReviewDto[]> =>
     requestJson<PluginUpdateReviewDto[]>(`${API_BASE}/plugins/updates/preview`, {
       method: 'POST', signal, body: JSON.stringify({ plugin_ids: pluginIds } satisfies PluginUpdatePreviewRequest),
+    }),
+
+  previewPluginUpdatesBatch: (pluginIds: string[], signal?: AbortSignal): Promise<PluginUpdatePreviewBatchDto> =>
+    requestJson<PluginUpdatePreviewBatchDto>(`${API_BASE}/plugins/updates/preview-batch`, {
+      method: 'POST', signal, body: JSON.stringify({ plugin_ids: pluginIds } satisfies PluginUpdatePreviewRequest),
+    }),
+
+  getBlockingUiLeases: (pluginId?: string, signal?: AbortSignal): Promise<UiLeaseBlockingSummaryDto[]> =>
+    requestJson<UiLeaseBlockingSummaryDto[]>(
+      `${API_BASE}/ui/leases/blocking${pluginId ? `?plugin_id=${encodeURIComponent(pluginId)}` : ''}`,
+      { cache: 'no-store', signal },
+    ),
+
+  reclaimUiLeases: (req?: UiLeaseReclaimRequestDto): Promise<UiLeaseReclaimReportDto> =>
+    requestJson<UiLeaseReclaimReportDto>(`${API_BASE}/ui/leases/reclaim`, {
+      method: 'POST',
+      body: JSON.stringify(req ?? {}),
     }),
 
   applyPluginUpdates: (

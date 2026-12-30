@@ -1,0 +1,9 @@
+[
+  {"snapshotId":"s1","truncated":true,"elements":[{"elementId":"1","role":"Button","title":"Ready"}]},
+  {"snapshotId":"s2","truncated":false,"elements":[{"elementId":"1","role":"Button","title":"Ready"},{"elementId":"2","role":"Button","title":"Ready"}]},
+  {"snapshotId":"s3","truncated":false,"elements":[{"elementId":"1","role":"Button","title":"Ready","titleTruncated":true}]},
+  {"snapshotId":"s4","truncated":false,"elements":[]},
+  {"snapshotId":"s5","truncated":false,"elements":[{"elementId":"old","role":"Button","title":"Ready"},{"elementId":"2","role":"Field","value":"old-secret"}]},
+  {"snapshotId":"s6","truncated":false,"elements":[{"elementId":"new","role":"Button","title":"Done"},{"elementId":"3","role":"Button","title":"Close"}]},
+  {"snapshotId":"s7","truncated":true,"elements":[]}
+]

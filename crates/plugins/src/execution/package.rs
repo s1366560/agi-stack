@@ -31,6 +31,26 @@ impl ZeroPrivilegePlugin for PackageZeroPrivilegePlugin {
         let plugin_id = host.plugin_id().to_owned();
 
         if self.manifest.runtime.kind == PluginRuntimeKind::WasmModule {
+            let bound;
+            let host = if let Some(helper) = self
+                .manifest
+                .runtime
+                .desktop_helper
+                .as_ref()
+                .filter(|_| host.runtime_profile() == "desktop")
+            {
+                let program = crate::program::resolve_native_companion(&self.package_dir, helper)
+                    .map_err(RuntimeError::Other)?
+                    .ok_or_else(|| RuntimeError::Other("missing desktop helper".into()))?;
+                bound = host.with_desktop_helper(
+                    program.path.clone(),
+                    program.sha256.clone(),
+                    Arc::new(program),
+                )?;
+                &bound
+            } else {
+                host
+            };
             self.compiled
                 .as_ref()
                 .ok_or_else(|| RuntimeError::Other("missing compiled backend".into()))?

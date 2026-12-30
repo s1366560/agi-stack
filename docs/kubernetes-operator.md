@@ -166,6 +166,12 @@ By default, fresh pods bootstrap signed plugins before `GET /ready` returns `200
 
 The operator mounts the seed directory read-only at `/var/lib/agistack/seed-plugins` and sets `AGISTACK_SEED_PLUGINS_DIR` so every replica boots deterministically from identical verified packages.
 
+Before rolling out the Host, run the migration Job from the target image. Pods with `AGISTACK_SKIP_AUTO_MIGRATE=1` require PostgreSQL migration `0017` or later. Each replica verifies the publisher and package locally. Fresh installations of the same signed bootstrap package in one project then share an installation ID through PostgreSQL. A browser can acquire a UI lease on one replica and fetch its modules on another without sticky sessions.
+
+Keep the signed packages identical across replicas. After rolling out fresh pods, reopen panels with leases issued by older installations. Existing installations on persistent volumes retain their local IDs. Interactive package changes are not distributed between replicas.
+
+Uninstalling a shared installation retires its ID and invalidates leases that pin it, including dependent panels. A subsequent bootstrap of the same package gets a new ID. PostgreSQL removes plugin KV records and, when enabled, shared vault records only when the last seed for that plugin is retired across all projects in the database. If a database commit is interrupted after local removal, the Host retries that retirement on the next profile update or restart with the same data directory. Replacing an ephemeral volume discards its pending retry.
+
 ## Developer Validation Commands
 
 ```bash

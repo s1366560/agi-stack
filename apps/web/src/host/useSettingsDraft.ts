@@ -108,7 +108,11 @@ export function useSettingsDraft(
     resetNotice();
     const updated=typeof next === 'function' ? next(edits ?? base.value) : next;
     persist(updated,base);
-    setEdits(updated);
+    // Schema controls replace individual fields. Compare all fields, including
+    // hidden ones and credentials, without serializing them into a local draft.
+    const reverted = !verify && Object.keys(updated).length === Object.keys(base.value).length &&
+      Object.entries(updated).every(([key, field]) => Object.hasOwn(base.value, key) && Object.is(field, base.value[key]));
+    setEdits(reverted ? undefined : updated);
   };
   const setRawJson = (next: string) => { resetNotice(); setJson(next); };
   const parse = (): Config | undefined => {
@@ -123,7 +127,7 @@ export function useSettingsDraft(
   };
 
   const submit = async () => {
-    if (busy.current || verify) return;
+    if (busy.current || verify || !dirty) return;
     busy.current = true;
     setSaving(true);
     resetNotice();

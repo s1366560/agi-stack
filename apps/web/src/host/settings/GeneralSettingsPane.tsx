@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import { ChevronDown, ChevronRight, Lock, Minus, Plus } from 'lucide-react';
+import { formatShortcut } from '@agistack/ui-primitives';
 
+import { developerModeRuntime, useDeveloperMode } from '@/host/developerMode';
 import { useI18n } from '@/i18n/localeRuntime';
 import {
   themeRuntime,
@@ -17,6 +19,7 @@ export function GeneralSettingsPane(): React.JSX.Element {
     preference,
     fontSizes,
   } = useTheme();
+  const developerMode = useDeveloperMode();
   const [showExtraFonts, setShowExtraFonts] = useState(false);
 
   const appearanceCards: { id: ThemePreference; label: string }[] = [
@@ -176,6 +179,23 @@ export function GeneralSettingsPane(): React.JSX.Element {
               </div>
             )}
           </div>
+
+          {/* Developer Mode row */}
+          <div className="settings-row">
+            <div className="settings-row-info">
+              <span className="settings-row-label">{t('settings.developerMode.label')}</span>
+              <span className="settings-row-desc">{t('settings.developerMode.desc')}</span>
+            </div>
+            <input
+              type="checkbox"
+              role="switch"
+              aria-label={t('settings.developerMode.label')}
+              aria-checked={developerMode}
+              checked={developerMode}
+              onChange={(e) => developerModeRuntime.setEnabled(e.target.checked)}
+              data-testid="settings-developer-mode-toggle"
+            />
+          </div>
         </div>
       </section>
 
@@ -189,15 +209,15 @@ export function GeneralSettingsPane(): React.JSX.Element {
         <div className="settings-card">
           <div className="settings-row">
             <span className="settings-row-label">{t('settings.shortcuts.rightSidebar')}</span>
-            <kbd className="kbd-pill">Cmd/Ctrl + Alt + B</kbd>
+            <kbd className="kbd-pill">{formatShortcut('Mod+Alt+B')}</kbd>
           </div>
           <div className="settings-row">
             <span className="settings-row-label">{t('settings.shortcuts.commandPalette')}</span>
-            <kbd className="kbd-pill">Cmd/Ctrl + K</kbd>
+            <kbd className="kbd-pill">{formatShortcut('Mod+K')}</kbd>
           </div>
           <div className="settings-row">
             <span className="settings-row-label">{t('settings.shortcuts.openSettings')}</span>
-            <kbd className="kbd-pill">Cmd/Ctrl + ,</kbd>
+            <kbd className="kbd-pill">{formatShortcut('Mod+,')}</kbd>
           </div>
           <div className="settings-row">
             <span className="settings-row-label">{t('settings.shortcuts.vault')}</span>

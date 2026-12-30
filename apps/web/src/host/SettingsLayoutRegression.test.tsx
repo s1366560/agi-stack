@@ -237,6 +237,7 @@ describe('Settings layout & iframe scroll regressions', () => {
 
     const scrollableFlowViews: Array<[string, string]> = [
       ['agistack.mcp', 'mcp'],
+      ['agistack.skills-rules', 'skills'],
       ['agistack.memory-graph', 'memory'],
       ['agistack.orchestration', 'schedules'],
       ['agistack.subagent-team', 'team'],
@@ -296,7 +297,7 @@ describe('Settings layout & iframe scroll regressions', () => {
     expect(prefsRoot.classList.contains('settings-surface')).toBe(false);
   });
 
-  it('sizes McpView workspace.resources container reactively and omits blank space when empty', () => {
+  it('keeps McpView dedicated to MCP without embedding the cramped workspace.resources footer', () => {
     const registry = new SlotRegistry();
     const mcpSdk = mockSdk('agistack.mcp');
     const Panel = () => <div data-testid="mock-mcp-panel">MCP Panel</div>;
@@ -322,17 +323,12 @@ describe('Settings layout & iframe scroll regressions', () => {
       });
     });
 
-    const resourcesSlot = screen.getByTestId('mcp-resources-slot');
-    expect(resourcesSlot.style.display).toBe('flex');
-    expect(resourcesSlot.style.flexDirection).toBe('column');
-    expect(resourcesSlot.style.height).toBe('clamp(320px, 52vh, 540px)');
-    expect(resourcesSlot.style.overflowY).toBe('auto');
-    expect(screen.getByTestId('mock-skills-slot')).toBeInTheDocument();
+    expect(screen.queryByTestId('mcp-resources-slot')).toBeNull();
+    expect(screen.queryByTestId('mock-skills-slot')).toBeNull();
 
     act(() => {
       dispose?.();
     });
-    expect(screen.queryByTestId('mcp-resources-slot')).toBeNull();
     view.unmount();
   });
 

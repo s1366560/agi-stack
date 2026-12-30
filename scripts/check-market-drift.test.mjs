@@ -405,3 +405,65 @@ test('evaluateMarketDrift verifies curated 4-source multi-version and prerelease
   assert.equal(parityErr.needsPublish, true);
   assert.match(parityErr.reason, /manifest_json mismatch/);
 });
+
+test('evaluateMarketDrift honors legacy_v1_excluded for curated packages and flags Legacy v1 leaks', () => {
+  const signer = makeSigner();
+  const base = makeFixture(signer);
+  const excludedUrl = 'https://github.com/s1366560/agi-stack/releases/download/curated-newonly%400.1.0/curated-newonly-0.1.0.agipkg';
+  const excludedPkg = {
+    id: 'curated-newonly',
+    version: '0.1.0',
+    description: 'Requires newer desktop',
+    versions: [{
+      version: '0.1.0',
+      signer_key_id: signer.keyId,
+      sha256: SHA_A,
+      download_url: excludedUrl,
+    }],
+  };
+  const v1Base = JSON.parse(base.v1Bytes.toString('utf8'));
+  const v2Base = JSON.parse(base.v2Bytes.toString('utf8'));
+  const policy = { ...base.policy, legacy_v1_excluded: ['curated-newonly'] };
+  const curatedReleases = [
+    { id: 'curated-newonly', version: '0.1.0', exportedVersions: ['0.1.0'], versionParityErrors: [] },
+  ];
+  const githubReleases = [
+    ...base.githubReleases,
+    {
+      tag_name: 'curated-newonly@0.1.0',
+      draft: false,
+      published_at: '2026-12-25T00:30:00Z',
+      assets: [{
+        name: 'curated-newonly-0.1.0.agipkg',
+        browser_download_url: excludedUrl,
+        updated_at: '2026-12-25T00:30:00Z',
+      }],
+    },
+  ];
+  const v2WithExcluded = Buffer.from(JSON.stringify({ ...v2Base, packages: [...v2Base.packages, excludedPkg] }));
+  const clean = evaluateMarketDrift({
+    ...base,
+    v2Bytes: v2WithExcluded,
+    v2SigBytes: signer.sign(v2WithExcluded),
+    policy,
+    curatedReleases,
+    githubReleases,
+  });
+  assert.equal(clean.needsPublish, false, clean.reason);
+
+  const v1Leaked = Buffer.from(JSON.stringify({ ...v1Base, packages: [...v1Base.packages, excludedPkg] }));
+  assert.throws(
+    () => evaluateMarketDrift({
+      ...base,
+      v1Bytes: v1Leaked,
+      v1SigBytes: signer.sign(v1Leaked),
+      v2Bytes: v2WithExcluded,
+      v2SigBytes: signer.sign(v2WithExcluded),
+      policy,
+      curatedReleases,
+      githubReleases,
+    }),
+    /leaked excluded package curated-newonly/i,
+  );
+});
+

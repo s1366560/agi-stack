@@ -10,7 +10,7 @@ use agistack_core::tool_definition::ToolDefinition;
 use agistack_schedule::ScheduleSpec;
 use async_trait::async_trait;
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -18,7 +18,9 @@ use uuid::Uuid;
 // GoalService (session-scoped active goal projected into runtime reminders)
 // ---------------------------------------------------------------------------
 
-use crate::{GoalStore, ManagedSchedule, SchedulePersistencePort, SessionGoal};
+use crate::{
+    BackgroundJobInfo, GoalStore, JobStatus, ManagedSchedule, SchedulePersistencePort, SessionGoal,
+};
 #[derive(Default)]
 struct GoalState {
     goals: BTreeMap<String, SessionGoal>,
@@ -54,7 +56,9 @@ impl GoalService {
     ) -> Result<Option<SessionGoal>, SessionDocumentError> {
         match &self.documents {
             Some(store) => Ok(store.read_as(tenant, sid).await?.1),
-            None => Ok(self.get_goal(sid)),
+            None => self
+                .try_get_goal(sid)
+                .map_err(|_| SessionDocumentError::Unavailable),
         }
     }
 
@@ -104,10 +108,14 @@ impl GoalService {
     }
 
     pub fn get_goal(&self, session_id: &str) -> Option<SessionGoal> {
+        self.try_get_goal(session_id).ok().flatten()
+    }
+
+    fn try_get_goal(&self, session_id: &str) -> CoreResult<Option<SessionGoal>> {
         self.inner
             .read()
-            .ok()
-            .and_then(|g| g.goals.get(session_id).cloned())
+            .map(|g| g.goals.get(session_id).cloned())
+            .map_err(|_| CoreError::Storage("goal state unavailable".into()))
     }
 
     pub fn clear_goal(&self, session_id: &str) -> bool {
@@ -126,26 +134,6 @@ impl GoalService {
 // ---------------------------------------------------------------------------
 // JobsService (managed background jobs with status & cancellation)
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum JobStatus {
-    Running,
-    Completed,
-    Failed,
-    Cancelled,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BackgroundJobInfo {
-    pub job_id: String,
-    pub session_id: String,
-    pub label: String,
-    pub status: JobStatus,
-    pub output_preview: String,
-    pub created_at_ms: i64,
-    pub updated_at_ms: i64,
-}
 
 const MAX_JOBS: usize = 1024;
 
@@ -232,6 +220,13 @@ impl JobsService {
     }
 
     pub fn list_for_session(&self, session_id: &str) -> Vec<BackgroundJobInfo> {
+        self.try_list_for_session(session_id).unwrap_or_default()
+    }
+
+    pub(crate) fn try_list_for_session(
+        &self,
+        session_id: &str,
+    ) -> CoreResult<Vec<BackgroundJobInfo>> {
         self.jobs
             .read()
             .map(|g| {
@@ -240,7 +235,7 @@ impl JobsService {
                     .cloned()
                     .collect()
             })
-            .unwrap_or_default()
+            .map_err(|_| CoreError::Storage("job state unavailable".into()))
     }
 
     pub fn get(&self, job_id: &str) -> Option<BackgroundJobInfo> {
@@ -675,11 +670,11 @@ impl ToolHost for OrchestrationTools {
                 Ok(serde_json::to_string(&goal).unwrap_or_default())
             }
             "goal_get" => {
-                let goal = self.goals.get_goal(&self.session_id);
+                let goal = self.goals.try_get_goal(&self.session_id)?;
                 Ok(serde_json::to_string(&goal).unwrap_or_else(|_| "null".into()))
             }
             "jobs_list" => {
-                let jobs = self.jobs.list_for_session(&self.session_id);
+                let jobs = self.jobs.try_list_for_session(&self.session_id)?;
                 Ok(serde_json::to_string(&jobs).unwrap_or_else(|_| "[]".into()))
             }
             "schedule_create" => {
@@ -706,60 +701,7 @@ impl ToolHost for OrchestrationTools {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use agistack_core::agent::tool_pipeline::ToolRiskMetadata;
-
-    #[test]
-    fn attention_only_exposes_failed_jobs_in_the_requested_session() {
-        let jobs = JobsService::new();
-        jobs.register_job("current", "starting");
-        let failed = jobs.register_job("current", "private label");
-        let other = jobs.register_job("other", "private label");
-        for id in [&failed.job_id, &other.job_id] {
-            assert!(jobs.settle_job(id, JobStatus::Failed, "private output"));
-        }
-        let rows = jobs.issues_for_session("current").unwrap();
-        assert_eq!(
-            serde_json::to_value(rows).unwrap(),
-            json!([{
-                "session_id":"current","job_id":failed.job_id,"created_at_ms":failed.created_at_ms,"status":"failed"
-            }])
-        );
-        assert!(jobs.settle_job(&failed.job_id, JobStatus::Completed, "done"));
-        assert!(jobs.issues_for_session("current").unwrap().is_empty());
-    }
-
-    #[test]
-    fn orchestration_tools_classify_schedule_create_as_workspace_write() {
-        let tools = OrchestrationTools::new(
-            "s1",
-            GoalService::new(),
-            JobsService::new(),
-            ScheduleService::new(),
-        );
-        assert_eq!(
-            tools.tool_risk("schedule_create"),
-            ToolRiskMetadata::workspace_write()
-        );
-        assert_eq!(
-            tools.tool_risk("schedule_list"),
-            ToolRiskMetadata::read_only()
-        );
-        assert_eq!(
-            tools.tool_risk("schedule_cancel"),
-            ToolRiskMetadata::safe_control()
-        );
-        assert_eq!(
-            tools.tool_risk("goal_set"),
-            ToolRiskMetadata::safe_control()
-        );
-        assert_eq!(
-            tools.tool_risk("unknown_orch"),
-            ToolRiskMetadata::fail_closed()
-        );
-    }
-}
+mod tests;
 
 #[cfg(test)]
 mod occurrence_tests {

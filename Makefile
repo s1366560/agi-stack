@@ -3,6 +3,7 @@
 # The Host resolves the worker alongside its own executable, including CLI checks.
 HOST_PACKAGES := -p agistack-host -p agistack-plugin-host
 MCP_PACKAGES := -p agistack-browser-mcp -p agistack-cua-mcp -p agistack-lsp-mcp
+COMPANION_PACKAGES := -p agistack-opensky-ui
 PURE_NODE_SCRIPT_TESTS := $(filter-out scripts/plugin-workspace.test.mjs scripts/export-ts.test.mjs scripts/plugin-governance.test.mjs,$(wildcard scripts/*.test.mjs)) scripts/lib/css-hygiene.test.mjs $(filter-out scripts/plugin-governance/inventory-deps.test.mjs scripts/plugin-governance/policy-parity.test.mjs,$(wildcard scripts/plugin-governance/*.test.mjs)) tests/e2e/cua/window_filter.test.mjs
 
 help:
@@ -14,7 +15,9 @@ help:
 	@echo "  make dev DEV_MARKET_FAKE_DNS=1 - Trust synthetic DNS for the official market on loopback Cloud"
 	@echo "  make dev-web      - Start Vite dev server on :3000 (proxying :8000)"
 	@echo "  make dev-desktop  - Build Rust host + web bundle and launch Electron shell"
-	@echo "  make cua-helper  - Build the background macOS Computer Use helper (macOS 14+)"
+	@echo "  make cua-helper  - Build the native Computer Use helper for this platform"
+	@echo "  make test-cua-linux - Test the AT-SPI helper and MCP with an isolated D-Bus fixture"
+	@echo "  make test-cua-windows - Test UI Automation on a disposable WPF window"
 	@echo "  make test-cua-macos - Run isolated native, signed Desktop and Electron tests"
 	@echo "  make test-cua-apps - Run real Chrome, Finder and TextEdit checks on temporary data"
 	@echo "  make test-cua-deepseek - Run a paid DeepSeek Flash order in Electron and macOS apps"
@@ -52,8 +55,8 @@ help:
 init:
 	pnpm install
 
-build: check-workspace
-	cargo build $(HOST_PACKAGES) -p agistack-execd $(MCP_PACKAGES)
+build: check-workspace cua-helper
+	cargo build $(HOST_PACKAGES) -p agistack-execd $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	pnpm --filter @agistack/web build
 	pnpm --filter @agistack/desktop build
 
@@ -64,10 +67,13 @@ generate-crds:
 	cargo run -p agistack-operator -- crds --out-dir charts/agistack-operator/crds
 
 # Keep this launcher opt-in out of MAKEFLAGS inherited by the Host's children.
+ifeq ($(LOCAL_MARKET),1)
+dev dev-desktop: cua-helper
+endif
 dev: MAKEOVERRIDES := $(filter-out DEV_MARKET_FAKE_DNS=%,$(MAKEOVERRIDES))
 dev:
 ifeq ($(LOCAL_MARKET),1)
-	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES)
+	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	node scripts/dev-cloud.mjs --local-market $(DEV_HOST_ARGS)
 else
 	cargo build --locked $(HOST_PACKAGES)
@@ -77,15 +83,16 @@ endif
 dev-web:
 	pnpm --filter @agistack/web dev
 
+CUA_HELPER := $(or $(CARGO_TARGET_DIR),target)/debug/agistack-cua-helper$(if $(filter Windows_NT,$(OS)),.exe)
 ifeq ($(CUA),1)
 dev-desktop: cua-helper
-dev-desktop: export AGISTACK_CUA_HELPER_BIN := $(abspath $(or $(CARGO_TARGET_DIR),target)/debug/agistack-cua-helper)
+dev-desktop: export AGISTACK_CUA_HELPER_BIN := $(abspath $(CUA_HELPER))
 endif
 
 # Prefer the pair built below over an older release in Electron's search path.
 dev-desktop: export AGISTACK_HOST_BIN ?= $(abspath $(or $(CARGO_TARGET_DIR),target)/debug/agistack-host$(if $(filter Windows_NT,$(OS)),.exe))
 dev-desktop:
-	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES)
+	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	pnpm --filter @agistack/web build
 ifeq ($(LOCAL_MARKET),1)
 	node scripts/plugin-local.mjs desktop $(DEV_DESKTOP_ARGS)
@@ -93,16 +100,16 @@ else
 	pnpm --filter @agistack/desktop start $(DEV_DESKTOP_ARGS)
 endif
 
-plugin-local:
-	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES)
+plugin-local: cua-helper
+	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	node scripts/plugin-local.mjs publish
 
-plugin-seeds:
-	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES)
+plugin-seeds: cua-helper
+	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	node scripts/plugin-seeds.mjs
 
 headless:
-	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES)
+	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 	node scripts/headless.mjs
 
 export-ts:
@@ -144,8 +151,8 @@ test-desktop:
 	pnpm --filter @agistack/desktop test && node --test scripts/desktop-update-manifest.test.mjs scripts/desktop-host-contracts.test.mjs scripts/desktop-stage-resources.test.mjs scripts/desktop-stage-resources-cli.test.mjs scripts/desktop-verify-os-signature.test.mjs scripts/desktop-mac-notarize-dmg.test.mjs
 
 .PHONY: plugin-test-host plugin-test-web
-plugin-test-host:
-	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES)
+plugin-test-host: cua-helper
+	cargo build --locked $(HOST_PACKAGES) $(MCP_PACKAGES) $(COMPANION_PACKAGES)
 
 plugin-test-web:
 	pnpm --filter @agistack/web build
@@ -158,12 +165,13 @@ test-plugin-process-native: plugin-test-host
 	cargo build --locked --release -p agistack-browser-mcp -p agistack-lsp-mcp
 	AGISTACK_TEST_NATIVE_PROGRAM_DIR="$${CARGO_TARGET_DIR:-target}/release" node --test tests/e2e/plugin_process_upgrade.mjs
 
+SIGNED_TEST_WORKERS ?= 2
 .PHONY: test-plugin-catalog test-plugin-tools test-plugin-sessions test-plugin-automation
 .PHONY: test-plugin-tools-rust test-plugin-tools-e2e
 test-plugin-packages: test-plugin-catalog test-plugin-tools test-plugin-sessions test-plugin-automation
 
 test-plugin-catalog: plugin-test-host
-	node --test --test-concurrency=2 tests/e2e/plugin_market.mjs tests/e2e/plugin_local_market.mjs tests/e2e/plugin_first_boot.mjs tests/e2e/plugin_profiles.mjs tests/e2e/plugin_opensky_upgrade.mjs
+	node --test --test-concurrency=$(SIGNED_TEST_WORKERS) tests/e2e/plugin_market.mjs tests/e2e/plugin_local_market.mjs tests/e2e/plugin_first_boot.mjs tests/e2e/plugin_profiles.mjs tests/e2e/plugin_opensky_upgrade.mjs
 	node --test --test-name-pattern=T2-CORE-07 tests/e2e/tiers/tier2_core_store.test.mjs
 	node --test scripts/plugin-governance/policy-parity.test.mjs
 
@@ -176,17 +184,18 @@ test-plugin-tools-rust:
 	cargo test --locked -p agistack-host --bin agistack-host guest_idle_timeout_does_not_stall_a_second_call_or_fall_back -- --ignored
 
 test-plugin-tools-e2e: plugin-test-host
-	node --test --test-concurrency=2 tests/e2e/plugin_workspace.mjs tests/e2e/plugin_process_upgrade.mjs tests/e2e/plugin_mcp_upgrade.mjs tests/e2e/plugin_workspace_upgrade.mjs tests/e2e/plugin_bot_workspace.mjs
+	node --test --test-concurrency=$(SIGNED_TEST_WORKERS) tests/e2e/cua/packaged_helper.mjs tests/e2e/plugin_workspace.mjs tests/e2e/plugin_process_upgrade.mjs tests/e2e/plugin_mcp_upgrade.mjs tests/e2e/plugin_workspace_upgrade.mjs tests/e2e/plugin_bot_workspace.mjs tests/e2e/plugin_ux_rollback.mjs
 
 test-plugin-sessions: plugin-test-host
+	AGISTACK_E2E_PG_BOOTSTRAP=$$(node -p 'require("node:crypto").randomBytes(32).toString("hex")') \
 	node --test --test-concurrency=2 tests/e2e/plugin_stream_upgrade.mjs tests/e2e/plugin_plan_upgrade.mjs tests/e2e/plugin_workflow_upgrade.mjs tests/e2e/plugin_cloud_state.mjs tests/e2e/plugin_cloud_edge.mjs tests/e2e/plugin_memory_upgrade.mjs tests/e2e/plugin_deliverables.mjs
 
 test-plugin-automation: plugin-test-host
-	node --test --test-concurrency=2 tests/e2e/plugin_bot_upgrade.mjs tests/e2e/plugin_bot_autonomy.mjs tests/e2e/plugin_bot_agent_upgrade.mjs tests/e2e/plugin_bot_acp_upgrade.mjs tests/e2e/plugin_subagents.mjs tests/e2e/plugin_tasks.mjs tests/e2e/plugin_schedule_upgrade.mjs
+	node --test --test-concurrency=2 tests/e2e/plugin_bot_upgrade.mjs tests/e2e/plugin_bot_autonomy.mjs tests/e2e/plugin_bot_agent_upgrade.mjs tests/e2e/plugin_bot_dual_loop.mjs tests/e2e/plugin_bot_acp_upgrade.mjs tests/e2e/plugin_subagents.mjs tests/e2e/plugin_tasks.mjs tests/e2e/plugin_schedule_upgrade.mjs
 
 test-plugin-clients: plugin-test-host plugin-test-web
 	pnpm --filter @agistack/desktop build
-	node --test --test-concurrency=1 apps/web/scripts/plugin-browser.mjs tests/e2e/plugin_ui_upgrade.mjs tests/e2e/plugin_local_market_ui.mjs tests/e2e/plugin_first_boot_ui.mjs tests/e2e/plugin_rightbar.mjs tests/e2e/plugin_parallel_ui.mjs tests/e2e/plugin_plan_upgrade_ui.mjs tests/e2e/plugin_stream_upgrade_ui.mjs tests/e2e/plugin_supervision_ui.mjs tests/e2e/plugin_workspace_upgrade_ui.mjs tests/e2e/plugin_records_upgrade_ui.mjs tests/e2e/plugin_bot_upgrade_ui.mjs tests/e2e/plugin_bot_desktop_upgrade.mjs tests/e2e/plugin_bot_task_center.mjs tests/e2e/plugin_desktop_lease_pressure.mjs tests/e2e/plugin_signed_ui.mjs tests/e2e/plugin_notifications.mjs
+	node --test --test-concurrency=1 apps/web/scripts/plugin-browser.mjs tests/e2e/plugin_ui_upgrade.mjs tests/e2e/plugin_local_market_ui.mjs tests/e2e/plugin_first_boot_ui.mjs tests/e2e/plugin_rightbar.mjs tests/e2e/plugin_parallel_ui.mjs tests/e2e/plugin_plan_upgrade_ui.mjs tests/e2e/plugin_stream_upgrade_ui.mjs tests/e2e/plugin_supervision_ui.mjs tests/e2e/plugin_workspace_upgrade_ui.mjs tests/e2e/plugin_records_upgrade_ui.mjs tests/e2e/plugin_automation_records_ui.mjs tests/e2e/plugin_bot_upgrade_ui.mjs tests/e2e/plugin_bot_desktop_upgrade.mjs tests/e2e/plugin_bot_task_center.mjs tests/e2e/plugin_desktop_lease_pressure.mjs tests/e2e/plugin_signed_ui.mjs tests/e2e/plugin_notifications.mjs tests/e2e/plugin_ux_journey.mjs apps/desktop/tests/isolatedRestart.mjs
 
 test-plugin-desktop-dual: plugin-test-host
 	pnpm --filter @agistack/desktop build
@@ -273,12 +282,36 @@ disk-usage:
 clean:
 	rm -rf apps/web/dist apps/desktop/dist .agistack-data
 
-.PHONY: cua-helper test-cua-macos test-cua-vision test-cua-apps test-cua-deepseek
+.PHONY: cua-helper test-cua-linux test-cua-linux-fixtures test-cua-windows test-cua-macos test-cua-vision test-cua-apps test-cua-deepseek
 cua-helper:
-	@mkdir -p "$${CARGO_TARGET_DIR:-target}/debug"
-	xcrun swiftc -target "$$(uname -m)-apple-macos14.0" -O -warnings-as-errors apps/cua-helper/macos/*.swift -o "$${CARGO_TARGET_DIR:-target}/debug/agistack-cua-helper"
+	@mkdir -p "$(dir $(CUA_HELPER))"
+ifeq ($(OS),Windows_NT)
+	powershell.exe -NoProfile -File apps/cua-helper/windows/build.ps1 -Output "$(CUA_HELPER)"
+else ifeq ($(shell uname -s),Darwin)
+	bash apps/cua-helper/macos/build.sh "$(CUA_HELPER)"
+else ifeq ($(shell uname -s),Linux)
+	cargo build --locked -p agistack-cua-helper
+	cp "$(CUA_HELPER)-linux" "$(CUA_HELPER)"
+else
+	@echo "No native Computer Use helper on this platform" >&2; exit 1
+endif
 
-test-cua-macos test-cua-vision test-cua-apps test-cua-deepseek: export AGISTACK_CUA_TEST_HELPER := $(abspath $(or $(CARGO_TARGET_DIR),target)/debug/agistack-cua-helper)
+test-cua-windows:
+	powershell.exe -NoProfile -File apps/cua-helper/windows/test.ps1
+
+test-cua-linux: cua-helper
+	cargo test --locked -p agistack-cua-helper
+	cargo build --locked -p agistack-cua-mcp
+	$(MAKE) test-cua-linux-fixtures
+
+test-cua-linux-fixtures:
+	AGISTACK_LINUX_TEST_HELPER="$(abspath $(CUA_HELPER))" /usr/bin/python3 -B -m unittest discover -s apps/cua-helper/linux
+	/usr/bin/python3 -B tests/e2e/cua/linux.py "$(abspath $(CUA_HELPER))"
+ifeq ($(AGISTACK_CUA_TEST_WAYLAND),1)
+	/usr/bin/python3 -B tests/e2e/cua/linux_wayland.py "$(abspath $(CUA_HELPER))"
+endif
+
+test-cua-macos test-cua-vision test-cua-apps test-cua-deepseek: export AGISTACK_CUA_TEST_HELPER := $(abspath $(CUA_HELPER))
 test-cua-macos test-cua-vision test-cua-apps test-cua-deepseek: export AGISTACK_HOST_BIN := $(abspath $(or $(CARGO_TARGET_DIR),target)/debug/agistack-host)
 test-cua-macos test-cua-apps: export AGISTACK_CUA_MCP_BIN := $(abspath $(or $(CARGO_TARGET_DIR),target)/debug/agistack-cua-mcp)
 test-cua-macos: cua-helper check-workspace
@@ -288,7 +321,8 @@ test-cua-macos: cua-helper check-workspace
 	pnpm --filter @agistack/cua-ui test
 	pnpm --filter @agistack/web build
 	pnpm --filter @agistack/desktop build
-	node --test --test-concurrency=1 tests/e2e/cua/native.mjs tests/e2e/cua/vision_fixture.mjs tests/e2e/cua/ui.mjs
+	node --test --test-concurrency=1 tests/e2e/cua/packaged_helper.mjs tests/e2e/cua/native.mjs tests/e2e/cua/vision_fixture.mjs tests/e2e/cua/ui.mjs
+	AGISTACK_CUA_ELECTRON_RESTART=1 node --test --test-name-pattern='signed desktop permission' tests/e2e/plugin_process_upgrade.mjs
 
 test-cua-vision: cua-helper check-workspace
 	@test -n "$$ARK_API_KEY" || { echo "Set ARK_API_KEY to enable billed vision calls"; exit 1; }

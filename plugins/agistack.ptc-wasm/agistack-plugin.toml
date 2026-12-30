@@ -1,11 +1,11 @@
 schema_version = "2.1"
 id = "agistack.ptc-wasm"
 name = "QuickJS-NG WASM PTC Runtime"
-version = "0.3.6"
+version = "0.3.9"
 description = "Run JavaScript in QuickJS on Wasmtime and call only tools authorized for the session."
 category = "runtime"
 keywords = ["ptc", "wasm", "quickjs", "run_code", "sandbox"]
-listed_by_default = true
+listed_by_default = false
 dependencies = []
 provides = [
     "capability:ptc-wasm",
@@ -16,6 +16,7 @@ projections = []
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
+required_capabilities = ["host_port:ptc_eval"]
 
 [runtime]
 parallel = true
@@ -26,13 +27,14 @@ allowed_host_tools = []
 mcp_servers = []
 
 [runtime.limits]
+max_wall_ms = 25000
 
 [permissions]
 required = [
     "route:register:/status",
     "event:intercept:tools.catalog",
     "event:handle:tools.invoke.run_code",
-    "event:request:host.service.ptc-wasm",
+    "event:request:host.ptc.eval",
     "event:request:ptc.callback.*",
 ]
 optional = []

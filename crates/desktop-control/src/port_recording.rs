@@ -1,27 +1,48 @@
-//! Managed artifact WebM recording storage and lifecycle coordination for
-//! [`DesktopControlPort`].
+//! Managed native `video/mp4` + legacy `video/webm` screen recording lifecycle,
+//! synchronous `HudClearForRecording` handshake, window-scope resolution, and
+//! non-blocking teardown for [`DesktopControlPort`].
 //!
 //! Security invariants:
-//! - Duration is strictly clamped to `1..=15` seconds (`1_000..=15_000` ms).
-//! - Payload is strictly silent `video/webm` (EBML header) and `<= 32 MiB`.
-//! - Files are written strictly inside
-//!   `<data_dir>/plugins/<plugin_id>/recordings/<timestamp>-<id>.webm`
-//!   at mode `0o600` (POSIX) after strict `plugin_id` / `recording_id` validation
-//!   and symlink-escape checks on every directory segment and the target file.
+//! - Duration is strictly clamped to `1..=15` seconds (`1_000..=15_000` ms) and
+//!   frame rate to `1..=30` fps.
+//! - Active recordings are namespaced by `(plugin_id, recording_id)` so one
+//!   plugin can never abort or overwrite another plugin's active recording.
+//! - `WindowLock` and explicit `window_id` recordings resolve exact visible
+//!   window bounds or fail closed (`recording_window_capture_unavailable`);
+//!   they never silently widen to full screen.
+//! - When a live native UI companion is attached, `execute_record_start` awaits
+//!   `NativeSurfaceSupervisor::request_hud_clear_for_recording(500 ms)` strictly
+//!   BEFORE frame 0 so private voice transcripts never enter recordings.
+//! - Any `DesktopEpoch` bump, `release_plugin_generation`, or `revoke_plugin`
+//!   aborts active native encoders and unlinks partial staging files on
+//!   blocking worker threads (never blocking Tokio async workers).
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex as StdMutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use agistack_runtime::DesktopLeaseScope;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use base64::Engine as _;
 use serde_json::{json, Value};
+use tokio::task::JoinHandle;
 
+use crate::arbiter::DesktopHardwareArbiter;
+use crate::driver::DisplayInfo;
+use crate::native_recording::{
+    DefaultNativeRecorderBackend, NativeRecorderBackend, NativeRecordingHandle,
+    NativeRecordingRequest, RecordingRegion, RECORDING_WINDOW_CAPTURE_UNAVAILABLE,
+};
 use crate::port::DesktopControlPort;
+
+#[path = "port_recording_storage.rs"]
+mod storage;
+
+#[cfg(test)]
+pub(crate) use storage::resolve_managed_recordings_dir;
+pub use storage::{
+    persist_managed_recording, validate_recording_bytes, RecordingFormat, MAX_RECORDING_BYTES,
+};
 
 pub const MIN_RECORDING_DURATION_MS: u64 = 1_000;
 pub const MAX_RECORDING_DURATION_MS: u64 = 15_000;
@@ -29,303 +50,461 @@ pub const DEFAULT_RECORDING_DURATION_MS: u64 = 5_000;
 pub const MIN_RECORDING_FPS: u16 = 1;
 pub const MAX_RECORDING_FPS: u16 = 30;
 pub const DEFAULT_RECORDING_FPS: u16 = 15;
-pub const MAX_RECORDING_BYTES: usize = 32 * 1024 * 1024;
-const MAX_RECORDING_BASE64_LEN: usize = MAX_RECORDING_BYTES.div_ceil(3) * 4 + 16;
-const EBML_HEADER_MAGIC: [u8; 4] = [0x1a, 0x45, 0xdf, 0xa3];
+pub const HUD_CLEAR_FOR_RECORDING_TIMEOUT: Duration = Duration::from_millis(500);
 
-#[derive(Debug, Clone)]
 pub(crate) struct ActiveRecordingEntry {
-    pub(crate) plugin_id: String,
     pub(crate) generation: u64,
     pub(crate) display_id: Option<String>,
     pub(crate) window_id: Option<String>,
     pub(crate) max_duration_ms: u64,
+    pub(crate) start_epoch: u64,
+    pub(crate) staging_path: PathBuf,
+    pub(crate) handle: Arc<dyn NativeRecordingHandle>,
 }
 
-#[derive(Default)]
+enum RecordingSlot {
+    Starting { generation: u64, start_epoch: u64 },
+    Active(ActiveRecordingEntry),
+}
+
+struct RecordingRegistryState {
+    active: HashMap<(String, String), RecordingSlot>,
+    last_cleared_epoch: u64,
+}
+
 pub(crate) struct RecordingRegistry {
-    active: StdMutex<HashMap<String, ActiveRecordingEntry>>,
+    arbiter: Arc<DesktopHardwareArbiter>,
+    backend: StdMutex<Arc<dyn NativeRecorderBackend>>,
+    state: StdMutex<RecordingRegistryState>,
+    epoch_watcher: StdMutex<Option<JoinHandle<()>>>,
 }
 
-impl RecordingRegistry {
-    pub(crate) fn new() -> Self {
+impl Drop for RecordingRegistry {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct RecordingReservationGuard {
+    registry: Arc<RecordingRegistry>,
+    plugin_id: String,
+    recording_id: String,
+    generation: u64,
+    start_epoch: u64,
+    armed: bool,
+}
+
+impl RecordingReservationGuard {
+    fn new(
+        registry: Arc<RecordingRegistry>,
+        plugin_id: String,
+        recording_id: String,
+        generation: u64,
+        start_epoch: u64,
+    ) -> Self {
         Self {
-            active: StdMutex::new(HashMap::new()),
+            registry,
+            plugin_id,
+            recording_id,
+            generation,
+            start_epoch,
+            armed: true,
         }
     }
 
-    pub(crate) fn register_active(&self, recording_id: String, entry: ActiveRecordingEntry) {
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(recording_id, entry);
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RecordingReservationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.registry.cancel_starting(
+                &self.plugin_id,
+                &self.recording_id,
+                self.generation,
+                self.start_epoch,
+            );
+        }
+    }
+}
+
+impl RecordingRegistry {
+    pub(crate) fn with_default_backend(arbiter: Arc<DesktopHardwareArbiter>) -> Self {
+        Self {
+            arbiter,
+            backend: StdMutex::new(Arc::new(DefaultNativeRecorderBackend::new())),
+            state: StdMutex::new(RecordingRegistryState {
+                active: HashMap::new(),
+                last_cleared_epoch: 0,
+            }),
+            epoch_watcher: StdMutex::new(None),
+        }
     }
 
-    pub(crate) fn verify_owner(
+    pub(crate) fn set_backend(&self, backend: Arc<dyn NativeRecorderBackend>) {
+        *self.backend.lock().unwrap_or_else(|e| e.into_inner()) = backend;
+    }
+
+    pub(crate) fn backend(&self) -> Arc<dyn NativeRecorderBackend> {
+        Arc::clone(&self.backend.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Probes encoder availability off the Tokio async worker pool so subprocess
+    /// probes (Linux) and DLL loads (Windows) never stall async tasks.
+    pub(crate) async fn is_encoder_available_async(&self) -> bool {
+        let backend = self.backend();
+        tokio::task::spawn_blocking(move || backend.is_encoder_available())
+            .await
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn ensure_epoch_watcher(self: &Arc<Self>) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut guard = self.epoch_watcher.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|h| !h.is_finished()) {
+            return;
+        }
+        let mut epoch_rx = self.arbiter.subscribe_epoch();
+        let _ = *epoch_rx.borrow_and_update();
+        let weak_self = Arc::downgrade(self);
+        let task = rt.spawn(async move {
+            while epoch_rx.changed().await.is_ok() {
+                let new_epoch = *epoch_rx.borrow_and_update();
+                let Some(reg) = weak_self.upgrade() else {
+                    break;
+                };
+                let removed = reg.take_entries_for_epoch_bump(new_epoch);
+                if !removed.is_empty() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        removed.iter().for_each(abort_and_cleanup_entry);
+                    })
+                    .await;
+                }
+            }
+        });
+        *guard = Some(task);
+    }
+
+    /// Reserves `(plugin_id, recording_id)` before invoking `backend.start()`.
+    /// Rejects duplicate active IDs for the same plugin without affecting any
+    /// other plugin's namespace.
+    pub(crate) fn reserve_slot(
+        &self,
+        plugin_id: &str,
+        recording_id: &str,
+        generation: u64,
+        start_epoch: u64,
+    ) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if start_epoch < st.last_cleared_epoch || self.arbiter.current_epoch() != start_epoch {
+            return Err(
+                "aborted_by_epoch_bump: desktop epoch changed while starting recording".into(),
+            );
+        }
+        let key = (plugin_id.to_string(), recording_id.to_string());
+        if st.active.contains_key(&key) {
+            return Err(
+                "recording_already_active: recording_id is already active for this plugin".into(),
+            );
+        }
+        st.active.insert(
+            key,
+            RecordingSlot::Starting {
+                generation,
+                start_epoch,
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn cancel_starting(
+        &self,
+        plugin_id: &str,
+        recording_id: &str,
+        generation: u64,
+        start_epoch: u64,
+    ) {
+        let key = (plugin_id.to_string(), recording_id.to_string());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            st.active.get(&key),
+            Some(RecordingSlot::Starting {
+                generation: g,
+                start_epoch: e,
+            }) if *g == generation && *e == start_epoch
+        ) {
+            st.active.remove(&key);
+        }
+    }
+
+    /// Commits a started recording handle on the blocking thread that spawned
+    /// the encoder. If `DesktopEpoch` bumped, the plugin generation/grant was
+    /// revoked, or the caller future was cancelled mid-start, aborts the handle
+    /// and unlinks its staging file directly on this blocking thread.
+    pub(crate) fn commit_active_blocking(
+        &self,
+        plugin_id: &str,
+        recording_id: &str,
+        entry: ActiveRecordingEntry,
+    ) -> Result<(), String> {
+        let key = (plugin_id.to_string(), recording_id.to_string());
+        let rejected = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let slot_valid = matches!(
+                st.active.get(&key),
+                Some(RecordingSlot::Starting {
+                    generation,
+                    start_epoch,
+                }) if *generation == entry.generation && *start_epoch == entry.start_epoch
+            );
+            let epoch_valid = entry.start_epoch >= st.last_cleared_epoch
+                && self.arbiter.current_epoch() == entry.start_epoch;
+            if slot_valid && epoch_valid {
+                st.active.insert(key, RecordingSlot::Active(entry));
+                None
+            } else {
+                if slot_valid {
+                    st.active.remove(&key);
+                }
+                Some(entry)
+            }
+        };
+        if let Some(entry_to_abort) = rejected {
+            abort_and_cleanup_entry(&entry_to_abort);
+            return Err(
+                "aborted_by_epoch_bump: recording cancelled before registration completed".into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_owned(
         &self,
         recording_id: &str,
         plugin_id: &str,
         generation: u64,
-    ) -> Result<Option<ActiveRecordingEntry>, String> {
-        let guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(recording_id) {
-            if entry.plugin_id != plugin_id {
-                return Err("desktop recording is owned by a different plugin".into());
+    ) -> Result<ActiveRecordingEntry, String> {
+        let key = (plugin_id.to_string(), recording_id.to_string());
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match st.active.get(&key) {
+            Some(RecordingSlot::Active(existing)) => {
+                if existing.generation != generation {
+                    return Err(
+                        "desktop recording is owned by a different plugin generation".into(),
+                    );
+                }
+                match st.active.remove(&key) {
+                    Some(RecordingSlot::Active(entry)) => Ok(entry),
+                    _ => unreachable!("verified active recording slot must exist"),
+                }
             }
-            if entry.generation != generation {
-                return Err("desktop recording is owned by a different plugin generation".into());
+            Some(RecordingSlot::Starting { .. }) => {
+                Err("recording_starting: recording is still initializing".into())
             }
-            return Ok(Some(entry.clone()));
+            None => {
+                let owned_by_other = st
+                    .active
+                    .keys()
+                    .any(|(pid, rid)| rid == recording_id && pid != plugin_id);
+                if owned_by_other {
+                    Err("desktop recording is owned by a different plugin".into())
+                } else {
+                    Err("recording_not_found: no active native recording with that id".into())
+                }
+            }
         }
-        Ok(None)
     }
 
-    pub(crate) fn take(&self, recording_id: &str) -> Option<ActiveRecordingEntry> {
-        self.active
+    pub(crate) async fn clear_generation_async(&self, plugin_id: &str, generation: u64) {
+        let mut removed = Vec::new();
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<(String, String)> = st
+                .active
+                .iter()
+                .filter(|((pid, _), slot)| {
+                    pid == plugin_id
+                        && match slot {
+                            RecordingSlot::Starting { generation: g, .. } => *g == generation,
+                            RecordingSlot::Active(e) => e.generation == generation,
+                        }
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in keys {
+                if let Some(RecordingSlot::Active(entry)) = st.active.remove(&key) {
+                    removed.push(entry);
+                }
+            }
+        }
+        if !removed.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                removed.iter().for_each(abort_and_cleanup_entry);
+            })
+            .await;
+        }
+    }
+
+    pub(crate) async fn clear_plugin_async(&self, plugin_id: &str) {
+        let mut removed = Vec::new();
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<(String, String)> = st
+                .active
+                .keys()
+                .filter(|(pid, _)| pid == plugin_id)
+                .cloned()
+                .collect();
+            for key in keys {
+                if let Some(RecordingSlot::Active(entry)) = st.active.remove(&key) {
+                    removed.push(entry);
+                }
+            }
+        }
+        if !removed.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                removed.iter().for_each(abort_and_cleanup_entry);
+            })
+            .await;
+        }
+    }
+
+    pub(crate) fn take_entries_for_epoch_bump(&self, new_epoch: u64) -> Vec<ActiveRecordingEntry> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if new_epoch > st.last_cleared_epoch {
+            st.last_cleared_epoch = new_epoch;
+        }
+        let keys: Vec<(String, String)> = st
+            .active
+            .iter()
+            .filter(|(_, slot)| match slot {
+                RecordingSlot::Starting { start_epoch, .. } => *start_epoch < new_epoch,
+                RecordingSlot::Active(e) => e.start_epoch < new_epoch,
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut removed = Vec::new();
+        for key in keys {
+            if let Some(RecordingSlot::Active(entry)) = st.active.remove(&key) {
+                removed.push(entry);
+            }
+        }
+        removed
+    }
+
+    pub(crate) fn shutdown(&self) {
+        if let Some(handle) = self
+            .epoch_watcher
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(recording_id)
-    }
-
-    pub(crate) fn clear_generation(&self, plugin_id: &str, generation: u64) {
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, v| !(v.plugin_id == plugin_id && v.generation == generation));
-    }
-
-    pub(crate) fn clear_plugin(&self, plugin_id: &str) {
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, v| v.plugin_id != plugin_id);
-    }
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
-pub(crate) fn validate_recording_plugin_id(plugin_id: &str) -> Result<(), String> {
-    if plugin_id.is_empty() || plugin_id.len() > 128 {
-        return Err("invalid_plugin_id: plugin_id must be 1..=128 characters".into());
-    }
-    if plugin_id == "."
-        || plugin_id == ".."
-        || plugin_id.contains("..")
-        || plugin_id.contains('/')
-        || plugin_id.contains('\\')
-        || plugin_id.contains('\0')
-    {
-        return Err("invalid_plugin_id: path separators, NUL bytes, and '..' are forbidden".into());
-    }
-    let bytes = plugin_id.as_bytes();
-    if !bytes[0].is_ascii_alphanumeric()
-        || !bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err("invalid_plugin_id: unsupported characters in plugin_id".into());
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_recording_id(recording_id: &str) -> Result<String, String> {
-    if recording_id.is_empty() || recording_id.len() > 64 {
-        return Err("invalid_recording_id: recording_id must be 1..=64 characters".into());
-    }
-    if !recording_id
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    {
-        return Err(
-            "invalid_recording_id: only ASCII alphanumeric, '_' and '-' are allowed".into(),
-        );
-    }
-    Ok(recording_id.to_string())
-}
-
-fn validate_or_generate_recording_id(raw: Option<&str>) -> Result<String, String> {
-    match raw {
-        Some(id) => validate_recording_id(id),
-        None => Ok(format!("rec-{}", uuid::Uuid::new_v4().simple())),
-    }
-}
-
-/// Resolves and creates `<data_dir>/plugins/<plugin_id>/recordings`, rejecting
-/// any symlink or escape outside the canonical `data_dir`.
-pub(crate) fn resolve_managed_recordings_dir(
-    data_dir: &Path,
-    plugin_id: &str,
-) -> Result<PathBuf, String> {
-    validate_recording_plugin_id(plugin_id)?;
-    let mut root_builder = fs::DirBuilder::new();
-    root_builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        root_builder.mode(0o700);
-    }
-    if let Err(err) = root_builder.create(data_dir) {
-        if err.kind() != ErrorKind::AlreadyExists {
-            return Err(format!("failed to initialize desktop data_dir: {err}"));
-        }
-    }
-    let canonical_root = fs::canonicalize(data_dir)
-        .map_err(|e| format!("failed to canonicalize desktop data_dir: {e}"))?;
-
-    let mut current = canonical_root.clone();
-    for segment in ["plugins", plugin_id, "recordings"] {
-        let candidate = current.join(segment);
-        let mut dir_builder = fs::DirBuilder::new();
-        #[cfg(unix)]
+            .take()
         {
-            use std::os::unix::fs::DirBuilderExt;
-            dir_builder.mode(0o700);
+            handle.abort();
         }
-        match dir_builder.create(&candidate) {
-            Ok(()) => {}
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
-            Err(err) => {
-                return Err(format!(
-                    "failed to create recordings directory '{segment}': {err}"
-                ));
-            }
+        let removed: Vec<ActiveRecordingEntry> = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active
+                .drain()
+                .filter_map(|(_, slot)| match slot {
+                    RecordingSlot::Active(entry) => Some(entry),
+                    RecordingSlot::Starting { .. } => None,
+                })
+                .collect()
+        };
+        for entry in removed {
+            abort_and_cleanup_entry(&entry);
         }
-        let meta = fs::symlink_metadata(&candidate)
-            .map_err(|err| format!("failed to inspect recordings directory '{segment}': {err}"))?;
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "symlink_escape: refusing symlink at managed recordings segment '{segment}'"
-            ));
-        }
-        if !meta.is_dir() {
-            return Err(format!(
-                "invalid_recordings_path: '{segment}' exists and is not a directory"
-            ));
-        }
-        let canonical_next = fs::canonicalize(&candidate)
-            .map_err(|e| format!("failed to canonicalize recordings segment '{segment}': {e}"))?;
-        if !canonical_next.starts_with(&canonical_root)
-            || canonical_next.parent() != Some(current.as_path())
-        {
-            return Err(format!(
-                "symlink_escape: recordings segment '{segment}' escaped canonical data_dir"
-            ));
-        }
-        current = canonical_next;
     }
-
-    Ok(current)
 }
 
-pub(crate) fn decode_and_validate_webm(
-    mime_type: Option<&str>,
-    data_base64: &str,
-) -> Result<Vec<u8>, String> {
-    let mime = mime_type
-        .unwrap_or("video/webm")
-        .trim()
-        .to_ascii_lowercase();
-    if mime != "video/webm" && !mime.starts_with("video/webm;") {
-        return Err(format!(
-            "unsupported_recording_mime: expected 'video/webm', got '{mime}'"
-        ));
-    }
-    let clean = data_base64.trim();
-    if clean.is_empty() {
-        return Err("empty_recording_payload: capture window returned no WebM bytes".into());
-    }
-    if clean.len() > MAX_RECORDING_BASE64_LEN {
-        return Err("recording_size_exceeded: WebM payload exceeds 32 MiB limit".into());
-    }
-    let bytes = BASE64_STANDARD
-        .decode(clean)
-        .map_err(|e| format!("invalid_recording_base64: {e}"))?;
-    if bytes.is_empty() {
-        return Err("empty_recording_payload: decoded WebM payload is empty".into());
-    }
-    if bytes.len() > MAX_RECORDING_BYTES {
-        return Err("recording_size_exceeded: decoded WebM payload exceeds 32 MiB limit".into());
-    }
-    if bytes.len() < EBML_HEADER_MAGIC.len() || bytes[..4] != EBML_HEADER_MAGIC {
-        return Err("invalid_webm_payload: missing EBML header magic".into());
-    }
-    Ok(bytes)
-}
-
-pub(crate) fn persist_managed_webm(
-    data_dir: &Path,
-    plugin_id: &str,
-    recording_id: &str,
-    bytes: &[u8],
-) -> Result<(PathBuf, String, u64), String> {
-    validate_recording_plugin_id(plugin_id)?;
-    let safe_rec_id = validate_recording_id(recording_id)?;
-    if bytes.is_empty() || bytes.len() > MAX_RECORDING_BYTES {
-        return Err("recording_size_exceeded: WebM bytes must be 1..=32 MiB".into());
-    }
-
-    let recordings_dir = resolve_managed_recordings_dir(data_dir, plugin_id)?;
-    let saved_at_ms = now_ms();
-    let filename = format!("{saved_at_ms}-{safe_rec_id}.webm");
-    let target_path = recordings_dir.join(&filename);
-
-    let mut open_opts = OpenOptions::new();
-    open_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open_opts.mode(0o600);
-    }
-
-    let mut file = open_opts.open(&target_path).map_err(|e| {
-        if e.kind() == ErrorKind::AlreadyExists {
-            "recording_collision: target recording file already exists".to_string()
-        } else {
-            format!("failed to create recording artifact: {e}")
-        }
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
-            drop(file);
-            let _ = fs::remove_file(&target_path);
-            return Err(format!("failed to secure recording permissions: {err}"));
-        }
-    }
-
-    if let Err(err) = file
-        .write_all(bytes)
-        .and_then(|()| file.flush())
-        .and_then(|()| file.sync_all())
-    {
-        drop(file);
-        let _ = fs::remove_file(&target_path);
-        return Err(format!("failed to write recording artifact: {err}"));
-    }
-    drop(file);
-
-    let meta = fs::symlink_metadata(&target_path)
-        .map_err(|e| format!("failed to verify saved recording metadata: {e}"))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        let _ = fs::remove_file(&target_path);
-        return Err("symlink_escape: saved recording target is not a regular file".into());
-    }
-    let canonical_target = fs::canonicalize(&target_path).map_err(|e| {
-        let _ = fs::remove_file(&target_path);
-        format!("failed to canonicalize saved recording path: {e}")
-    })?;
-    if canonical_target.parent() != Some(recordings_dir.as_path())
-        || !canonical_target.starts_with(&recordings_dir)
-    {
-        let _ = fs::remove_file(&target_path);
-        return Err("symlink_escape: saved recording path escaped recordings directory".into());
-    }
-
-    Ok((canonical_target, filename, saved_at_ms))
+fn abort_and_cleanup_entry(entry: &ActiveRecordingEntry) {
+    entry.handle.abort();
+    let _ = fs::remove_file(&entry.staging_path);
 }
 
 impl DesktopControlPort {
+    /// Replaces the native screen recording backend (for deterministic test
+    /// doubles or custom host wiring).
+    #[must_use]
+    pub fn with_recorder_backend(self, backend: Arc<dyn NativeRecorderBackend>) -> Self {
+        self.recordings.set_backend(backend);
+        self
+    }
+
+    async fn resolve_native_display_geometry(
+        &self,
+        display_id: Option<&str>,
+    ) -> Option<DisplayInfo> {
+        let displays = self.driver.list_displays().await.ok()?;
+        if displays.is_empty() {
+            return None;
+        }
+        if let Some(req_id) = display_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(found) = displays.iter().find(|d| d.id == req_id) {
+                return Some(found.clone());
+            }
+        }
+        displays
+            .iter()
+            .find(|d| d.primary)
+            .or_else(|| displays.first())
+            .cloned()
+    }
+
+    async fn resolve_native_window_bounds(
+        &self,
+        window_id: &str,
+    ) -> Result<Option<RecordingRegion>, String> {
+        let Ok(windows) = self.driver.list_windows(true).await else {
+            return Ok(None);
+        };
+        if windows.is_empty() {
+            // Drivers that do not enumerate windows (e.g. macOS CGWindowID /
+            // Windows HWND native resolution) defer strict fail-closed window
+            // enforcement to the OS recording encoder.
+            return Ok(None);
+        }
+        let Some(win) = windows.into_iter().find(|w| w.id == window_id) else {
+            return Err(format!(
+                "{RECORDING_WINDOW_CAPTURE_UNAVAILABLE}: target window '{window_id}' is not present"
+            ));
+        };
+        if win.minimized {
+            return Err(format!(
+                "{RECORDING_WINDOW_CAPTURE_UNAVAILABLE}: target window '{window_id}' is minimized"
+            ));
+        }
+        let b = win.bounds;
+        if !b.x.is_finite()
+            || !b.y.is_finite()
+            || !b.width.is_finite()
+            || !b.height.is_finite()
+            || b.width < 2.0
+            || b.height < 2.0
+        {
+            return Err(format!(
+                "{RECORDING_WINDOW_CAPTURE_UNAVAILABLE}: target window '{window_id}' has invalid bounds"
+            ));
+        }
+        let width = (b.width.floor() as u32) & !1;
+        let height = (b.height.floor() as u32) & !1;
+        if width < 2 || height < 2 {
+            return Err(format!(
+                "{RECORDING_WINDOW_CAPTURE_UNAVAILABLE}: target window '{window_id}' bounds are smaller than 2x2"
+            ));
+        }
+        Ok(Some(RecordingRegion {
+            x: b.x.round() as i32,
+            y: b.y.round() as i32,
+            width,
+            height,
+        }))
+    }
+
     pub(crate) async fn execute_record_start(
         &self,
         scope: &DesktopLeaseScope,
@@ -335,22 +514,34 @@ impl DesktopControlPort {
         fps: Option<u16>,
         max_duration_ms: Option<u64>,
     ) -> Result<Value, String> {
-        validate_recording_plugin_id(&scope.plugin_id)?;
+        storage::validate_recording_plugin_id(&scope.plugin_id)?;
         let data_dir = self
             .data_dir
             .as_ref()
             .ok_or_else(|| "desktop recording storage data_dir is not configured".to_string())?
             .clone();
-        let rec_id = validate_or_generate_recording_id(recording_id.as_deref())?;
+        let rec_id = storage::validate_or_generate_recording_id(recording_id.as_deref())?;
         let effective_window = self
             .resolve_effective_capture_window(window_id.as_deref())
             .await?;
 
-        // Validate and prepare the symlink-free recordings directory BEFORE invoking Electron.
+        // Resolve strict window bounds or display geometry BEFORE touching disk
+        // or starting the encoder so WindowLock/window_id never widens to full screen.
+        let (window_bounds, display_geometry) = if let Some(wid) = effective_window.as_deref() {
+            (self.resolve_native_window_bounds(wid).await?, None)
+        } else {
+            (
+                None,
+                self.resolve_native_display_geometry(display_id.as_deref())
+                    .await,
+            )
+        };
+
+        // Validate and prepare the symlink-free recordings directory BEFORE encoding.
         let plugin_id_for_dir = scope.plugin_id.clone();
         let data_dir_for_check = data_dir.clone();
-        tokio::task::spawn_blocking(move || {
-            resolve_managed_recordings_dir(&data_dir_for_check, &plugin_id_for_dir)
+        let recordings_dir = tokio::task::spawn_blocking(move || {
+            storage::resolve_managed_recordings_dir(&data_dir_for_check, &plugin_id_for_dir)
         })
         .await
         .map_err(|e| format!("recording directory task failed: {e}"))??;
@@ -362,77 +553,93 @@ impl DesktopControlPort {
             .unwrap_or(DEFAULT_RECORDING_FPS)
             .clamp(MIN_RECORDING_FPS, MAX_RECORDING_FPS);
 
-        if !self.bridge.is_connected() {
-            return Err("desktop surface bridge is not connected".into());
+        // Synchronous HUD transcript-clear barrier strictly BEFORE frame 0 so
+        // private voice subtitles never leak into screen recordings.
+        if let Some(supervisor) = self.companion_supervisor() {
+            supervisor
+                .request_hud_clear_for_recording(HUD_CLEAR_FOR_RECORDING_TIMEOUT)
+                .await?;
         }
 
-        let bridge_display_id = match (effective_window.as_deref(), display_id.as_deref()) {
-            (None, Some(did)) => Some(self.resolve_bridge_display_id(scope, did).await?),
-            _ => display_id.clone(),
-        };
-
-        let raw = self
-            .bridge
-            .request(
-                "capture.record_start",
-                Some(scope),
-                json!({
-                    "recording_id": rec_id,
-                    "display_id": bridge_display_id,
-                    "window_id": effective_window,
-                    "fps": clamped_fps,
-                    "max_duration_ms": clamped_ms,
-                }),
-            )
-            .await?;
-
-        let resolved_id = match raw.get("recording_id").and_then(Value::as_str) {
-            Some(bridge_id) => validate_recording_id(bridge_id)?,
-            None => rec_id,
-        };
-
-        // Support immediate completion if the bridge returned a finished WebM payload directly.
-        if let Some(b64) = raw.get("data_base64").and_then(Value::as_str) {
-            return self
-                .finalize_recording_payload(FinalizeRecordingParams {
-                    data_dir: &data_dir,
-                    plugin_id: &scope.plugin_id,
-                    recording_id: &resolved_id,
-                    mime_type: raw.get("mime_type").and_then(Value::as_str),
-                    data_base64: b64,
-                    duration_ms: raw
-                        .get("duration_ms")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(clamped_ms),
-                    display_id,
-                    window_id: effective_window,
-                })
-                .await;
-        }
-
-        self.recordings.register_active(
-            resolved_id.clone(),
-            ActiveRecordingEntry {
-                plugin_id: scope.plugin_id.clone(),
-                generation: scope.generation,
-                display_id: display_id.clone(),
-                window_id: effective_window.clone(),
-                max_duration_ms: clamped_ms,
-            },
+        self.recordings.ensure_epoch_watcher();
+        let start_epoch = self.arbiter.current_epoch();
+        self.recordings
+            .reserve_slot(&scope.plugin_id, &rec_id, scope.generation, start_epoch)?;
+        let mut reservation = RecordingReservationGuard::new(
+            Arc::clone(&self.recordings),
+            scope.plugin_id.clone(),
+            rec_id.clone(),
+            scope.generation,
+            start_epoch,
         );
 
-        let duration_seconds = clamped_ms.div_ceil(1000).clamp(1, 15) as u8;
+        let staging_path = recordings_dir.join(format!(
+            ".partial-{rec_id}-{}.mp4",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let request = NativeRecordingRequest {
+            recording_id: rec_id.clone(),
+            display_id: display_id.clone(),
+            window_id: effective_window.clone(),
+            window_bounds,
+            display_geometry,
+            fps: clamped_fps,
+            max_duration_ms: clamped_ms,
+            staging_path: staging_path.clone(),
+        };
+
+        let backend = self.recordings.backend();
+        let registry = Arc::clone(&self.recordings);
+        let plugin_for_spawn = scope.plugin_id.clone();
+        let rec_id_for_spawn = rec_id.clone();
+        let display_for_spawn = display_id.clone();
+        let window_for_spawn = effective_window.clone();
+        let generation = scope.generation;
+        let staging_for_spawn = staging_path.clone();
+
+        tokio::task::spawn_blocking(move || match backend.start(request) {
+            Ok(started_handle) => {
+                let entry = ActiveRecordingEntry {
+                    generation,
+                    display_id: display_for_spawn,
+                    window_id: window_for_spawn,
+                    max_duration_ms: clamped_ms,
+                    start_epoch,
+                    staging_path: staging_for_spawn,
+                    handle: Arc::from(started_handle),
+                };
+                registry.commit_active_blocking(&plugin_for_spawn, &rec_id_for_spawn, entry)
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&staging_for_spawn);
+                registry.cancel_starting(
+                    &plugin_for_spawn,
+                    &rec_id_for_spawn,
+                    generation,
+                    start_epoch,
+                );
+                Err(err)
+            }
+        })
+        .await
+        .map_err(|e| {
+            let _ = fs::remove_file(&staging_path);
+            format!("native recording start task failed: {e}")
+        })??;
+
+        reservation.disarm();
+        let started_at_ms = storage::now_ms();
+        let duration_seconds = clamped_ms.div_ceil(1_000).clamp(1, 15) as u8;
         Ok(json!({
-            "recording_id": resolved_id,
+            "recording_id": rec_id,
             "status": "recording",
-            "mime_type": "video/webm",
+            "mime_type": RecordingFormat::Mp4.mime_type(),
             "max_duration_ms": clamped_ms,
             "duration_seconds": duration_seconds,
             "fps": clamped_fps,
             "display_id": display_id,
             "window_id": effective_window,
-            "source_id": raw.get("source_id").cloned().unwrap_or(Value::Null),
-            "started_at_ms": raw.get("started_at_ms").and_then(Value::as_u64).unwrap_or_else(now_ms),
+            "started_at_ms": started_at_ms,
         }))
     }
 
@@ -441,115 +648,76 @@ impl DesktopControlPort {
         scope: &DesktopLeaseScope,
         recording_id: String,
     ) -> Result<Value, String> {
-        validate_recording_plugin_id(&scope.plugin_id)?;
-        let safe_rec_id = validate_recording_id(&recording_id)?;
+        storage::validate_recording_plugin_id(&scope.plugin_id)?;
+        let safe_rec_id = storage::validate_recording_id(&recording_id)?;
         let data_dir = self
             .data_dir
             .as_ref()
             .ok_or_else(|| "desktop recording storage data_dir is not configured".to_string())?
             .clone();
 
-        let tracked =
-            self.recordings
-                .verify_owner(&safe_rec_id, &scope.plugin_id, scope.generation)?;
+        let entry = self
+            .recordings
+            .take_owned(&safe_rec_id, &scope.plugin_id, scope.generation)?;
 
-        if !self.bridge.is_connected() {
-            self.recordings.take(&safe_rec_id);
-            return Err("desktop surface bridge is not connected".into());
+        if self.arbiter.current_epoch() != entry.start_epoch {
+            let entry_to_abort = entry;
+            let _ = tokio::task::spawn_blocking(move || {
+                abort_and_cleanup_entry(&entry_to_abort);
+            })
+            .await;
+            return Err("aborted_by_epoch_bump: recording cancelled by desktop epoch bump".into());
         }
 
-        let raw_result = self
-            .bridge
-            .request(
-                "capture.record_stop",
-                Some(scope),
-                json!({ "recording_id": safe_rec_id }),
-            )
-            .await;
-        let active_entry = self.recordings.take(&safe_rec_id).or(tracked);
-        let raw = raw_result?;
-
-        let b64 = raw
-            .get("data_base64")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                "capture.record_stop response missing 'data_base64' WebM payload".to_string()
-            })?;
-        let duration_ms = raw
-            .get("duration_ms")
-            .and_then(Value::as_u64)
-            .or_else(|| active_entry.as_ref().map(|e| e.max_duration_ms))
-            .unwrap_or(DEFAULT_RECORDING_DURATION_MS)
-            .clamp(MIN_RECORDING_DURATION_MS, MAX_RECORDING_DURATION_MS);
-        let display_id = raw
-            .get("display_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| active_entry.as_ref().and_then(|e| e.display_id.clone()));
-        let window_id = raw
-            .get("window_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| active_entry.as_ref().and_then(|e| e.window_id.clone()));
-
-        self.finalize_recording_payload(FinalizeRecordingParams {
-            data_dir: &data_dir,
-            plugin_id: &scope.plugin_id,
-            recording_id: &safe_rec_id,
-            mime_type: raw.get("mime_type").and_then(Value::as_str),
-            data_base64: b64,
-            duration_ms,
-            display_id,
-            window_id,
+        let handle = Arc::clone(&entry.handle);
+        let staging_path = entry.staging_path.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            let res = handle.stop();
+            let _ = fs::remove_file(&staging_path);
+            res
         })
         .await
-    }
+        .map_err(|e| format!("native recording stop task failed: {e}"))??;
 
-    async fn finalize_recording_payload(
-        &self,
-        params: FinalizeRecordingParams<'_>,
-    ) -> Result<Value, String> {
-        let bytes = decode_and_validate_webm(params.mime_type, params.data_base64)?;
-        let byte_length = bytes.len();
-        let data_dir_owned = params.data_dir.to_path_buf();
-        let plugin_id_owned = params.plugin_id.to_string();
-        let rec_id_owned = params.recording_id.to_string();
+        let format = validate_recording_bytes(Some(&output.mime_type), &output.bytes)?;
+        let byte_length = output.bytes.len();
+        let bytes_owned = output.bytes;
+        let plugin_id_owned = scope.plugin_id.clone();
+        let rec_id_owned = safe_rec_id.clone();
 
         let (saved_path, filename, saved_at_ms) = tokio::task::spawn_blocking(move || {
-            persist_managed_webm(&data_dir_owned, &plugin_id_owned, &rec_id_owned, &bytes)
+            persist_managed_recording(
+                &data_dir,
+                &plugin_id_owned,
+                &rec_id_owned,
+                format,
+                &bytes_owned,
+            )
         })
         .await
         .map_err(|e| format!("recording persistence task failed: {e}"))??;
 
-        let clamped_ms = params
-            .duration_ms
-            .clamp(MIN_RECORDING_DURATION_MS, MAX_RECORDING_DURATION_MS);
-        let duration_seconds = clamped_ms.div_ceil(1000).clamp(1, 15) as u8;
+        let effective_duration_ms = if output.duration_ms > 0 {
+            output.duration_ms
+        } else {
+            entry.max_duration_ms
+        }
+        .clamp(MIN_RECORDING_DURATION_MS, MAX_RECORDING_DURATION_MS);
+        let duration_seconds = effective_duration_ms.div_ceil(1_000).clamp(1, 15) as u8;
 
         Ok(json!({
-            "recording_id": params.recording_id,
+            "recording_id": safe_rec_id,
             "status": "completed",
-            "mime_type": "video/webm",
-            "duration_ms": clamped_ms,
+            "mime_type": format.mime_type(),
+            "duration_ms": effective_duration_ms,
             "duration_seconds": duration_seconds,
             "byte_length": byte_length,
             "output_path": saved_path.to_string_lossy(),
             "filename": filename,
             "saved_at_ms": saved_at_ms,
-            "display_id": params.display_id,
-            "window_id": params.window_id,
+            "display_id": entry.display_id,
+            "window_id": entry.window_id,
             "reveal_allowed": true,
         }))
     }
-}
-
-struct FinalizeRecordingParams<'a> {
-    data_dir: &'a Path,
-    plugin_id: &'a str,
-    recording_id: &'a str,
-    mime_type: Option<&'a str>,
-    data_base64: &'a str,
-    duration_ms: u64,
-    display_id: Option<String>,
-    window_id: Option<String>,
 }

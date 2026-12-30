@@ -53,6 +53,30 @@ impl Account {
         }
     }
 
+    /// A peer reached a milestone (a tool finished, a message, an input
+    /// request). Wake the coordinator now instead of after the coalescing
+    /// window. A running Observe keeps its lease and gets one follow-up.
+    pub(super) fn request_observe(&mut self, owner_id: &str) {
+        let Some(owner) = self.jobs.get_mut(owner_id) else {
+            return;
+        };
+        if owner.task.state != BotState::WaitingChildren {
+            return;
+        }
+        let t = now();
+        match owner.phase {
+            Phase::Observe if !owner.fence.is_empty() && owner.due > t => {
+                owner.observe_requested = true;
+            }
+            Phase::Observe => owner.due = owner.due.min(t),
+            Phase::Idle => {
+                owner.phase = Phase::Observe;
+                owner.due = t;
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn wake_owner(&mut self, child: &Job, text: &str) {
         let Some(id) = &child.task.parent_task_id else {
             return;
@@ -399,6 +423,7 @@ impl Account {
         j.coordinator_inbox.clear();
         j.pending_supplement = false;
         j.set(BotState::WaitingChildren, Phase::Idle);
+        j.follow_up_observe();
         self.sync_mission_tasks_with(&j.task.conversation_id, Some(j));
         Ok(())
     }

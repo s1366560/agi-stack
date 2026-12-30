@@ -1,8 +1,10 @@
+import { useState } from 'react';
+import { act,renderHook,waitFor } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import {
   formatHostRoute,
   parseHostRoute,
-  resolveRouteToViewId,
+  resolveRouteToViewId, splitScheduleTarget, useHostUrlRouter,
 } from '@/host/layout/urlRouter';
 import type { UiAssemblyViewDto } from '@/generated/UiAssemblyViewDto';
 
@@ -123,4 +125,72 @@ describe('Host URL router', () => {
       resolveRouteToViewId({ kind: 'view', group: 'insights' }, views),
     ).toBe('agistack.memory-graph:memory');
   });
+});
+
+it('restores the independent workflow destination without falling back to an unrelated automation', () => {
+  const schedules=view('agistack.orchestration','schedules','Schedules');
+  const route = {kind:'view',group:'automations',tab:'workflows'} as const;
+  expect(resolveRouteToViewId(route,[schedules],true)).toBe('host:workflows');
+  expect(resolveRouteToViewId(route,[],true)).toBe('host:workflows');
+  expect(resolveRouteToViewId(route,[schedules],false)).toBeUndefined();
+  expect(resolveRouteToViewId({...route,tab:'agistack.workflows:workflows'},[],true)).toBe('host:workflows');
+  expect(resolveRouteToViewId({...route,tab:'schedules'},[schedules],true)).toBe(schedules.full_view_id);
+  expect(resolveRouteToViewId({...route,tab:'missing'},[schedules],true)).toBeUndefined();
+  expect(formatHostRoute({activeViewId:'host:workflows',pluginTab:'installed',settingsOpen:false,
+    settingsCategory:'general'})).toBe('/automations/workflows');
+});
+
+it('opens only known schedule tabs under the original schedules URL', () => {
+  const schedules = view('agistack.orchestration','schedules','Schedules');
+  for(const tab of ['goals','jobs'] as const) {
+    const hash = '/automations/schedules/' + tab;
+    const target = 'agistack.orchestration:schedules/' + tab;
+    const route = parseHostRoute('#'+hash);
+    if(route?.kind !== 'view') throw Error('schedule route expected');
+    expect(resolveRouteToViewId(route,[schedules])).toBe(target);
+    expect(resolveRouteToViewId(route,[],true)).toBeUndefined();
+    expect(resolveRouteToViewId(route,[{...schedules,plugin_id:'vendor',full_view_id:'vendor:schedules'}])).toBeUndefined();
+    expect(formatHostRoute({activeViewId:schedules.full_view_id,activePluginView:schedules,scheduleTab:tab,
+      pluginTab:'installed',settingsOpen:false,settingsCategory:'general'})).toBe(hash);
+  }
+  expect(parseHostRoute('#/automations/schedules/missing')).toBeNull();
+  expect(parseHostRoute('#/automations/schedules/goals/other')).toBeNull();
+});
+
+it('restores the original schedule tab across browser back and forward without changing the owning view', async () => {
+  const original = location.href;
+  const state = history.state;
+  const schedules = view('agistack.orchestration','schedules','Schedules');
+  const root = schedules.full_view_id;
+  history.replaceState(null,'','#/automations/schedules/goals');
+  const shell = renderHook(()=>{
+    const [target,select] = useState(root);
+    const {canvas,scheduleTab} = splitScheduleTarget(target);
+    useHostUrlRouter({
+      activeViewId:canvas!,scheduleTab,activePluginView:canvas===root?schedules:undefined,
+      canvasViews:[schedules],pluginTab:'installed',settingsOpen:false,settingsCategory:'general',
+      onApplyRoute:route=>{
+        if (route.kind !== 'view') return;
+        const next = resolveRouteToViewId(route,[schedules],true);
+        if (next) select(next);
+      },
+    });
+    return {target,select};
+  });
+  try {
+    expect(shell.result.current.target).toBe(root + '/goals');
+    act(()=>shell.result.current.select(root + '/jobs'));
+    expect(location.hash).toBe('#/automations/schedules/jobs');
+    act(()=>shell.result.current.select('host:workflows'));
+    expect(location.hash).toBe('#/automations/workflows');
+    for (const destination of [root+'/jobs',root+'/goals']) {
+      history.back();
+      await waitFor(()=>expect(shell.result.current.target).toBe(destination));
+    }
+    history.forward();
+    await waitFor(()=>expect(shell.result.current.target).toBe(root+'/jobs'));
+  } finally {
+    shell.unmount();
+    history.replaceState(state,'',original);
+  }
 });

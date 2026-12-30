@@ -1,7 +1,7 @@
 schema_version = "2.1"
 id = "agistack.dev-workspace"
 name = "Developer Workspace & Terminals"
-version = "0.3.6"
+version = "0.3.9"
 description = "Open local folders on Desktop, manage Git worktrees and run terminals in the selected workspace."
 category = "developer-tools"
 keywords = ["workspace", "terminal", "pty", "worktree", "files"]
@@ -10,6 +10,9 @@ provides = ["capability:dev-workspace", "capability:terminals"]
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
+
+[compatibility.service_contracts]
+dev-workspace = "^1.0.0"
 
 [runtime]
 kind = "wasm_module"

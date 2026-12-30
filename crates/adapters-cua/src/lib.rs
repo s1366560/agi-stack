@@ -3,6 +3,7 @@
 //! `docs/cua/agistack-computer-use-replication-plan.md`.
 
 mod ax_tree;
+mod capabilities;
 mod catalog;
 pub mod client;
 mod connector_contract;
@@ -11,9 +12,15 @@ mod dispatch;
 pub mod error;
 mod extra_tools;
 pub mod framing;
+mod helper_handoff;
 pub mod host;
 mod input;
+mod live_input;
+mod observations;
+mod ocr;
+mod permission_target;
 mod status;
+mod window_input;
 pub use input::{CuaInputMode, CuaInputTelemetry, CuaVirtualCursor};
 pub use status::{CuaNativeStatus, CuaNativeTarget};
 
@@ -48,4 +55,4 @@ pub use session_state::{CuaHeldInput, CuaSessionHandle, CuaSessionState};
 
 /// Wire protocol version negotiated during the `ping` handshake. Must match the
 /// helper's `ipcProtocolVersion`; bump both on any contract change.
-pub const IPC_PROTOCOL_VERSION: &str = "AgiStackComputerUseIPC-3";
+pub const IPC_PROTOCOL_VERSION: &str = "AgiStackComputerUseIPC-4";

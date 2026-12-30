@@ -423,7 +423,23 @@ impl ToolExecutionPipeline {
                     )
                 };
                 let mut out = self.err_outcome(call, err_name, code, err_text.clone());
-                if !verified_read && !matches!(err, CoreError::ToolRejected(_)) {
+                if let CoreError::DesktopPermission {
+                    code,
+                    target,
+                    progress,
+                } = &err
+                {
+                    if let Some(e) = out.error.as_mut() {
+                        e.code = (*code).to_owned();
+                        e.name = "DesktopPermission".into();
+                        if *progress {
+                            e.effect = None;
+                        }
+                    }
+                    out.meta = Some(
+                        serde_json::json!({"desktop_permission":{"target":target,"progress":progress}}),
+                    );
+                } else if !verified_read && !matches!(err, CoreError::ToolRejected(_)) {
                     if let Some(e) = out.error.as_mut() {
                         e.effect = Some(ToolEffect::Unknown);
                     }
@@ -432,8 +448,11 @@ impl ToolExecutionPipeline {
             }
         };
 
-        self.settle_outcome(&view, ctx.step, outcome, &present_text)
-            .await
+        let mut settled = self
+            .settle_outcome(&view, ctx.step, outcome, &present_text)
+            .await;
+        super::screenshot_history::record(&ctx, &view, &mut settled);
+        settled
     }
 
     async fn finalize_success(

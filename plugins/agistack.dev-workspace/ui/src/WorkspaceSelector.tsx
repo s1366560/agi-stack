@@ -1,11 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, CopyPlus, Folder, FolderPlus, GitBranch, GitFork, Layers, Star, X } from 'lucide-react';
+import { Check, ChevronDown, CopyPlus, Folder, FolderPlus, GitBranch, LockKeyhole, Star, X } from 'lucide-react';
 import { useI18n } from '@agistack/plugin-ui-sdk';
 import type { SessionSummaryDto } from '@agistack/plugin-contracts/generated/SessionSummaryDto';
 import type { WorkspaceProfileDto } from '@agistack/dev-workspace-contracts/generated/WorkspaceProfileDto';
 import { useWorkspaceStore } from './activeWorkspace';
 import { folderBasename } from './workspaceUtils';
 import { draftFolder, draftWorkspace, type WorkspaceDraft } from './environment';
+import { useFeedbackCopy } from './feedback';
 import { GitTarget } from './GitTarget';
 import { MillerDirectoryModal } from './workspace/MillerDirectoryModal';
 import './styles/environment.css';
@@ -20,8 +21,9 @@ export interface WorkspaceSelectorProps {
 
 export default function WorkspaceSelector({value, onChange, session, disabled, onCopy}: WorkspaceSelectorProps) {
   const { t } = useI18n();
+  const copy = useFeedbackCopy();
   const info = useWorkspaceStore(s => s.workspaceInfo);
-  const [open, setOpen] = useState<'workspace'|'folders'|'git'|'tree'>();
+  const [open, setOpen] = useState<'workspace'|'targets'>();
   const [add, setAdd] = useState(false);
   const [query, setQuery] = useState('');
   const bar = useRef<HTMLDivElement>(null);
@@ -41,13 +43,19 @@ export default function WorkspaceSelector({value, onChange, session, disabled, o
   const profile = info?.workspaces.find(w => w.workspace_id === draft?.workspace_id);
   const selected = draft?.folders ?? [];
   const first = selected[0];
-  const label = profile?.name ?? folderBasename(first?.source_root ?? session?.workspace_root ?? info?.current_root ?? '');
-  const git = selected.filter(f => f.branch || f.head || ('mode' in f && f.mode));
+  const repository = profile?.folders.find(f => f.path === first?.source_root)?.name ||
+    folderBasename(first?.source_root ?? session?.workspace_root ?? info?.current_root ?? '');
+  const branch = first?.branch || first?.head?.slice(0,7) ||
+    (first && 'mode' in first && first.mode === 'new' ? t('workspace.newBranch') : '');
+  const label = [repository || profile?.name || t('workspace.environment'), branch].filter(Boolean).join(' · ');
   const search = query.trim().toLowerCase();
   const stale = !!draft && !fixed && draft.revision !== info?.revision;
   const close = () => { setOpen(undefined); last.current?.focus(); };
 
-  useEffect(() => { if (disabled) setOpen(undefined); }, [disabled]);
+  useEffect(() => {
+    setOpen(undefined);
+    setAdd(false);
+  }, [disabled, session?.session_id]);
   useLayoutEffect(() => {
     const el = panel.current;
     if (!open || !el) return;
@@ -75,38 +83,41 @@ export default function WorkspaceSelector({value, onChange, session, disabled, o
     };
   }, [open]);
 
-  const trigger = (kind: NonNullable<typeof open>, text:string, Icon:typeof Folder) =>
-    <button type="button" className="ws-env-trigger" disabled={disabled}
-      data-testid={'environment-' + kind} aria-expanded={kind === open} title={text}
-      onClick={e => {last.current = e.currentTarget; setOpen(kind === open ? undefined : kind);}}>
-      <Icon size={14}/><span>{text}</span><ChevronDown size={12}/>
-    </button>;
-
   const switchProfile = (next: WorkspaceProfileDto) => {
     const nextDraft = draftWorkspace(info,next.primary_root);
-    if (nextDraft) onChange(nextDraft);
+    if (nextDraft && (next !== profile || stale)) onChange(nextDraft);
     close();
   };
   const pending = selected.filter(f => 'mode' in f && f.mode).length;
-  const single = git.length === 1 ? git[0] : null;
+  const chooseProfile = !fixed && (open === 'workspace' || stale || !profile);
+  const Icon = fixed ? LockKeyhole : branch ? GitBranch : Folder;
   const pendingLabel = t(pending === 1 ? 'workspace.onePending' : 'workspace.pendingCount',{count:pending});
-  const canCopy = !!draft?.workspace_id && profile && selected.every(f => profile.folders.some(p => p.path === f.source_root));
+  const canCopy = !!draft?.workspace_id && !!info?.revision && profile && !!selected.length && selected.every(f => profile.folders.some(p => p.path === f.source_root));
   return <div ref={bar} className="ws-environment" data-testid="workspace-environment">
-    {trigger('workspace',label,Folder)}
-    {trigger('folders',t('workspace.foldersCount',{count:selected.length}),Layers)}
-    {!!git.length && trigger('git',git.length === 1 ? git[0].branch || git[0].head?.slice(0,7) ||
-      t('workspace.newBranch') : t('workspace.gitTargets'),GitBranch)}
-    {single && trigger('tree','mode' in single && single.mode ? t('workspace.pendingTree') :
-      single.path === single.source_root ? t('workspace.currentFolder') : folderBasename(single.path),GitFork)}
-    {pending > 0 && !single && <span className="ws-env-count">{pendingLabel}</span>}
-    {stale && <button className="btn ghost sm" type="button" onClick={() => setOpen('workspace')}>
-      {t('workspace.refreshSelection')}</button>}
+    <button ref={last} type="button" className="ws-env-trigger" disabled={disabled}
+      data-testid={fixed ? 'environment-folders' : 'environment-git'}
+      aria-expanded={!!open} aria-haspopup="dialog"
+      title={[profile?.name, label, first?.path, fixed && copy.readOnly].filter(Boolean).join(' · ')}
+      onClick={() => setOpen(open ? undefined : 'targets')}>
+      <Icon size={14}/><span>{label}</span>
+      {selected.length > 1 && <span className="ws-env-count">{t('workspace.foldersCount', {count:selected.length})}</span>}
+      {fixed && <span className="ws-env-count">{copy.readOnly}</span>}
+      <ChevronDown size={12}/>
+    </button>
+    {pending > 0 && <span className="ws-env-count">{pendingLabel}</span>}
+    {stale && <span role="alert" className="ws-env-count">{t('workspace.refreshSelection')}</span>}
     {open && <div className="ws-env-panel" role="dialog" aria-label={t('workspace.environment')}
       ref={panel} onKeyDown={e=>{if(e.key === 'Escape'){e.stopPropagation(); close();}}}>
       <div className="ws-env-heading">
         <strong>{fixed ? (!session.workspace_root && !session.workspace_binding ? t('workspace.followingWorkspace') :
           t('workspace.sessionEnvironment')) : t('workspace.environment')}</strong>
-        {!fixed && profile && <button className="btn ghost sm" type="button" disabled={stale}
+        {!fixed && !stale && profile && (info?.workspaces.length ?? 0) > 1 && (
+          <button type="button" className="btn ghost sm" data-testid="environment-workspace"
+            onClick={() => setOpen(chooseProfile ? 'targets' : 'workspace')}>
+            {chooseProfile ? t('common.cancel') : copy.chooseWorkspace}
+          </button>
+        )}
+        {!fixed && !chooseProfile && profile && <button className="btn ghost sm" type="button" disabled={stale}
           onClick={() => {setOpen(undefined); setAdd(true);}}>
           <FolderPlus size={14}/>{t('workspace.addFolder')}</button>}
         <button className="btn ghost icon-only" type="button" aria-label={t('common.close')} onClick={close}><X size={15}/></button>
@@ -119,7 +130,7 @@ export default function WorkspaceSelector({value, onChange, session, disabled, o
           <strong>{folderBasename(f.source_root)}</strong>
           {!i && <span className="ws-primary-pill">{t('workspace.primaryBadge')}</span>}
           <span>{f.branch ?? f.head?.slice(0,7) ?? t('workspace.plainFolder')}</span><small title={f.path}>{f.path}</small>
-        </div>) : open === 'workspace' || stale ? info?.workspaces.filter(w =>
+        </div>) : chooseProfile ? info?.workspaces.filter(w =>
           (w.name + ' ' + w.primary_root).toLowerCase().includes(search)).map(w =>
           <button key={w.primary_root} type="button" className="ws-env-item" title={w.primary_root}
             onClick={()=>switchProfile(w)}>
@@ -149,15 +160,16 @@ export default function WorkspaceSelector({value, onChange, session, disabled, o
             </div>;
           })}
       </div>
+      {fixed && draft && !canCopy && <small>{copy.copyUnavailable}</small>}
       {fixed && draft && <button type="button" className="btn ghost" disabled={!canCopy}
         onClick={()=>{onCopy({...draft,revision:info!.revision!}); close();}}>
         <CopyPlus size={14}/>{t('workspace.copyEnvironment')}</button>}
       {!fixed && <div className="ws-env-footer">
-        <span>{t('workspace.foldersCount',{count:selected.length})}{pending ? ' · ' + pendingLabel : ''}</span>
+        <span>{selected.length > 1 ? t('workspace.foldersCount', { count: selected.length }) : ''}{selected.length > 1 && pending ? ' · ' : ''}{pending ? pendingLabel : ''}</span>
         <button type="button" className="btn primary sm" onClick={close}>{t('workspace.done')}</button>
       </div>}
     </div>}
-    {add && profile && draft && <MillerDirectoryModal open existingOnly mode="add-folder" initialPath={profile.primary_root}
+    {add && !fixed && !disabled && !stale && profile && draft && <MillerDirectoryModal open existingOnly mode="add-folder" initialPath={profile.primary_root}
       targetWorkspaceRoot={profile.primary_root} mountedFolders={profile.folders.map(f=>f.path)}
       recentWorkspaces={info?.recent_workspaces ?? []} onClose={()=>setAdd(false)}
       onWorkspaceUpdated={updated=>{

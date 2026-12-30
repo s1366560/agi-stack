@@ -14,6 +14,9 @@ use super::tests::{
 };
 use super::{reconcile_cluster, reconcile_restore, ControllerConfig, ReconcileDecision};
 
+#[path = "tests_restore_safety.rs"]
+mod safety;
+
 fn seed_succeeded_backup(api: &FakeK8sApiPort, name: &str) {
     let mut bk = sample_backup_cr(name, false);
     bk.spec.destination = Some(sample_backup_dest());

@@ -89,6 +89,20 @@ it('stages deduplicated additions, reordering, a new primary and a rename in one
   expect(useWorkspaceStore.getState().workspaceInfo?.workspaces[1]).toEqual(updated);
 });
 
+it('warns about terminal interruption only when removing an existing active mount', async () => {
+  const { fetch } = setup();
+  fireEvent.click(screen.getByLabelText('workspace.removeFolder web'));
+  expect(screen.queryByText(/terminals/)).toBeNull();
+  act(() => useWorkspaceStore.getState().setWorkspaceInfo({
+    ...snapshot, workspace_id: profile.workspace_id, current_root: profile.primary_root, folders: profile.folders,
+  }));
+  expect(screen.getByRole('status')).toHaveTextContent(/terminals/);
+  fireEvent.click(screen.getByTestId('workspace-add-folders'));
+  await screen.findByLabelText('workspace.removeFolder web');
+  expect(screen.queryByText(/terminals/)).toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
 it('prevents removing the last folder and keeps local edits visible after a rejected save', async () => {
   const { fetch, save, close } = setup();
   save.mockRejectedValueOnce(new Error('workspace revision changed'));

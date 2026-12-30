@@ -152,9 +152,21 @@ test('policy-aware dual-index gate verifies capped Legacy v1, complete v2, atomi
     /sha256 mismatch/i,
   );
 
-  // Stage synthetic policy pinning the synthetic packed 0.3.6/0.3.7 archive digests.
+  // Stage synthetic policy pinning the synthetic packed 0.3.6/0.3.7 archive digests
+  // and scoping legacy_v1_caps to the synthetic packages present in dist/.
   const sha256Of = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
   const stagePolicyObj = JSON.parse(readFileSync(repoPolicyPath, 'utf8'));
+  const stagedIds = new Set(['agistack.bot', 'agistack.probe']);
+  for (const field of ['legacy_v1_caps', 'legacy_v1_allowed_versions', 'legacy_v1_upgrade_notes']) {
+    if (stagePolicyObj[field] && typeof stagePolicyObj[field] === 'object') {
+      stagePolicyObj[field] = Object.fromEntries(
+        Object.entries(stagePolicyObj[field]).filter(([id]) => stagedIds.has(id)),
+      );
+    }
+  }
+  if (Array.isArray(stagePolicyObj.legacy_v1_excluded)) {
+    stagePolicyObj.legacy_v1_excluded = stagePolicyObj.legacy_v1_excluded.filter((id) => stagedIds.has(id));
+  }
   stagePolicyObj.package_overrides['agistack.bot@0.3.6'].expected_sha256 = sha256Of(join(dist, 'agistack.bot-0.3.6.agipkg'));
   stagePolicyObj.package_overrides['agistack.bot@0.3.7'].expected_sha256 = sha256Of(join(dist, 'agistack.bot-0.3.7.agipkg'));
   const policyPath = join(stage, 'host-compatibility.json');
@@ -212,9 +224,9 @@ test('policy-aware dual-index gate verifies capped Legacy v1, complete v2, atomi
   v2Skew.generated_at = '2099-01-01T00:00:00Z';
   assert.throws(() => checkDualIndexPublication({ v1, v2: v2Skew, policy, releases }), /generated_at/);
 
-  // Negative 6: Smuggling an unreleased 0.4.0 client into v2.host_releases must fail closed.
+  // Negative 6: Smuggling an unreleased 0.5.0 client into v2.host_releases must fail closed.
   const v2FakeClient = structuredClone(v2);
-  v2FakeClient.host_releases.push({ ...v2.host_releases[0], id: 'desktop-0.4.0', host_version: '0.4.0', client_version: '0.4.0' });
+  v2FakeClient.host_releases.push({ ...v2.host_releases[0], id: 'desktop-0.5.0', host_version: '0.5.0', client_version: '0.5.0' });
   assert.throws(() => checkDualIndexPublication({ v1, v2: v2FakeClient, policy, releases }), /host_releases/);
 
   // Negative 6b: Disguising a beta client version as channel="stable" in policy/v2 must fail closed.
@@ -249,6 +261,24 @@ test('policy-aware dual-index gate verifies capped Legacy v1, complete v2, atomi
   probeV1.versions[0].contracts = { schema_version: '2.0', host_api: '>=9.0.0' };
   probeV2.versions[0].contracts = { schema_version: '2.0', host_api: '>=9.0.0' };
   assert.doesNotThrow(() => checkDualIndexPublication({ v1: v1OnToolLeak, v2: v2OnToolLeak, policy, releases }));
+
+  // Negative 6d: legacy_v1_excluded omits a brand-new desktop-0.2.0-incompatible package from v1
+  // while keeping it in v2, fails closed if leaked into v1, and rejects overlap with legacy_v1_caps.
+  const excludedPolicy = structuredClone(policy);
+  excludedPolicy.legacy_v1_excluded = ['agistack.probe'];
+  const v1WithoutProbe = structuredClone(v1);
+  v1WithoutProbe.packages = v1WithoutProbe.packages.filter((p) => p.id !== 'agistack.probe');
+  assert.doesNotThrow(() => checkDualIndexPublication({ v1: v1WithoutProbe, v2: v2OnToolLeak, policy: excludedPolicy, releases }));
+  assert.throws(
+    () => checkDualIndexPublication({ v1, v2: v2OnToolLeak, policy: excludedPolicy, releases }),
+    /leaked excluded package agistack\.probe/i,
+  );
+  const conflictPolicy = structuredClone(policy);
+  conflictPolicy.legacy_v1_excluded = ['agistack.bot'];
+  assert.throws(
+    () => checkDualIndexPublication({ v1: v1WithoutProbe, v2, policy: conflictPolicy, releases }),
+    /cannot appear in both legacy_v1_caps and legacy_v1_excluded/i,
+  );
 
   // Negative 7: Missing v2 contract metadata on agistack.bot@0.4.0 must fail closed.
   const v2NoContracts = structuredClone(v2);

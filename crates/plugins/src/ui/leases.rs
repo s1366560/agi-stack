@@ -25,6 +25,7 @@ mod backend_tests;
 #[cfg(test)]
 mod cache_tests;
 mod configs;
+mod desktop;
 #[cfg(all(test, unix))]
 mod desktop_tests;
 mod graph;
@@ -33,7 +34,7 @@ mod revocation;
 #[cfg(all(test, unix))]
 mod revocation_tests;
 mod session;
-pub use reclaim::UiLeaseReclaimReport;
+pub use reclaim::{UiLeaseBlockingSummary, UiLeaseReclaimReport};
 #[cfg(all(test, unix))]
 mod test_support;
 pub use session::UiLeaseRequest;
@@ -198,7 +199,7 @@ impl UiLeases {
         }
     }
 
-    fn backend(&self) -> Result<Option<Arc<dyn super::UiLeaseBackend>>, String> {
+    pub(crate) fn backend(&self) -> Result<Option<Arc<dyn super::UiLeaseBackend>>, String> {
         self.backend
             .read()
             .map(|guard| guard.clone())
@@ -381,25 +382,6 @@ impl UiLeases {
 }
 
 impl PluginManager {
-    /// Only the exclusive Electron host may call this, once before serving IPC.
-    /// A previous renderer can no longer release its references after host exit.
-    pub async fn reclaim_desktop_renderer_leases(&self, project_id: &str) -> Result<usize, String> {
-        if self.profile_name() != "desktop" {
-            return Ok(0);
-        }
-        let owner = UiLeaseOwner::new(project_id, &PrincipalContext::local_desktop(), "");
-        let _guard = self.lock_lease_profile().await?;
-        self.ui_leases.mutate_synced(
-            || UNAVAILABLE.to_string(),
-            |rows, _| {
-                let before = rows.len();
-                rows.retain(|_, row| row.owner != owner || !row.renderer_scoped());
-                let removed = before - rows.len();
-                Ok((removed > 0, removed))
-            },
-        )
-    }
-
     /// Reuse only the parsed file index. Callers verify the complete package
     /// digest and signature separately. Grants and imports remain live checks.
     pub(crate) fn parallel_client_index(
@@ -688,28 +670,6 @@ impl PluginManager {
                 row.last_active_at_ms = now;
                 let snapshot = self.lease_snapshot(key, row).ok_or(UiLeaseError::Missing)?;
                 Ok((true, snapshot))
-            },
-        )
-    }
-
-    pub async fn release_ui_leases(
-        &self,
-        owner: &UiLeaseOwner,
-        key: Option<&str>,
-    ) -> Result<(), UiLeaseError> {
-        let _guard = self.lock_lease_profile().await?;
-        self.ui_leases.mutate_synced(
-            || UiLeaseError::Unavailable,
-            |rows, _| {
-                let before = rows.len();
-                rows.retain(|id, row| &row.owner != owner || key.is_some_and(|k| k != id));
-                if rows.len() != before {
-                    Ok((true, ()))
-                } else if key.is_some() {
-                    Err(UiLeaseError::Missing)
-                } else {
-                    Ok((false, ()))
-                }
             },
         )
     }

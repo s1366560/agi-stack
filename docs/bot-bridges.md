@@ -8,6 +8,8 @@
 
 每次委派都有单独的 Agent 会话。普通会话列表、搜索、HTTP 操作和 WebSocket 订阅均不能读取这类会话。委派使用目标 Agent 自己的工具、工作区和权限。授权前应核对目标的执行环境。取消请求后，已完成的外部操作仍可能产生影响。
 
+运行中的进度和审批由适配器推送给主持 Bot。适配器以会话所有者身份调用 `agent.session.events`，带上 `private`、`after_seq` 游标和 `wait_ms`（上限 15 秒）。Agent Runtime 在读取前订阅该会话的事件与审批变化，有新事件或待审批时立即返回，并在回复中标记 `waited`。适配器只转发工具名、工具是否完成以及截断后的 Agent 消息，不转发工具参数或工具结果；工具完成和 Agent 消息带有 `progress_code`（`peer_tool_finished`、`peer_message`），用于立即唤醒主持 Bot 的观察回合。若 Agent Runtime 版本较旧、回复中没有 `waited`，适配器回退为每 250 毫秒只查询待审批项。
+
 ## 外部 ACP Agent
 
 ### Cloud 仅支持 Docker

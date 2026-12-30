@@ -452,6 +452,9 @@ describe('InboxView unified single-column triage', () => {
     vi.useFakeTimers();
     const memCard = view.container.querySelector('[data-inbox-id="memory_proposal:mem-2"]') as HTMLElement;
     await act(async () => { fireEvent.click(within(memCard).getByRole('button', { name: 'Dismiss' })); });
+    expect(controlMemory).not.toHaveBeenCalled();
+    expect(within(memCard).getByText(/cannot be undone/i)).toBeVisible();
+    await act(async () => { fireEvent.click(within(memCard).getByRole('button', { name: 'Confirm removal' })); });
     expect(controlMemory).toHaveBeenCalledWith({ bot_id: 'alpha', id: 'mem-2', version: 1, action: 'delete' });
     expect(within(memCard).getByText('Rejected')).toBeVisible();
     view.unmount();
@@ -519,6 +522,11 @@ describe('GoalIslandPod & client room mutations', () => {
     rerender(<GoalIslandPod room={makeRoom({ goal: makeGoal({ status: 'stopped', waiting_user: false }) })} members={[alpha, beta]} onMutateGoal={onMutateGoal} onStopRoom={onStopRoom} />);
     const clearBtn = screen.getByRole('button', { name: 'Clear' });
     fireEvent.click(clearBtn);
+    expect(onMutateGoal).not.toHaveBeenCalledWith({ room_id: 'eng', action: 'clear' });
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
+    expect(onMutateGoal).not.toHaveBeenCalledWith({ room_id: 'eng', action: 'clear' });
+    fireEvent.click(clearBtn);
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Clear' }));
     await waitFor(() => {
       expect(onMutateGoal).toHaveBeenCalledWith({ room_id: 'eng', action: 'clear' });
       expect(clearBtn).toBeEnabled();

@@ -54,7 +54,10 @@ export const consoleEn = {
   'bot.console.routineTarget': 'Conversation',
 
   'bot.console.batchTitle': 'Batch model switch',
-  'bot.console.batchDesc': 'Update provider, model, and reasoning effort across multiple active Bots in one step.',
+  'bot.console.batchUpgrade': 'Select a provider and model. Update the host and Bot plugin to change only reasoning or restore the default model.',
+  'bot.console.batchStale': 'A selected Bot changed. Check its current settings and reselect it.',
+  'bot.console.batchLimit': 'Change up to 256 Bots at a time.',
+  'bot.console.batchDesc': 'Changes apply to selected Bots only. The global default stays the same.',
   'bot.console.selectAll': 'Select all',
   'bot.console.clearSelection': 'Clear',
   'bot.console.selectedCount': '{count} selected',
@@ -158,7 +161,10 @@ export const consoleZh: Record<keyof typeof consoleEn, string> = {
   'bot.console.routineTarget': '所属对话',
 
   'bot.console.batchTitle': '批量切换模型',
-  'bot.console.batchDesc': '一次为多个活跃 Bot 统一更新服务商、模型与推理强度。',
+  'bot.console.batchUpgrade': '请选择服务商和模型。仅修改推理强度或恢复默认模型时，请先更新主机和 Bot 插件。',
+  'bot.console.batchStale': '所选 Bot 已发生变化，请核对当前设置并重新选择。',
+  'bot.console.batchLimit': '一次最多修改 256 个 Bot。',
+  'bot.console.batchDesc': '只修改选中的 Bot，全局默认设置保持不变。',
   'bot.console.selectAll': '全选',
   'bot.console.clearSelection': '清空',
   'bot.console.selectedCount': '已选 {count} 项',

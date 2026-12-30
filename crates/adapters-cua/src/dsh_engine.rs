@@ -8,15 +8,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use agistack_cua_contracts::{
-    CuaApplicationStateDto, CuaOperationPrepareEventDto, CuaOperationSubmitEventDto, CuaStatusDto,
-    CuaSystemInputConfigDto, CuaSystemPermission, CuaSystemPermissionStateDto,
+    CuaApplicationStateDto, CuaOperationPrepareEventDto, CuaOperationSubmitEventDto,
+    CuaSystemInputConfigDto,
 };
 use serde_json::{json, Value};
 
 use crate::dsh_protocol::{
-    api_reference_markdown, is_forbidden_app_target, method_requires_app_consent,
-    validate_dsh_request, DshCuaError, DshCuaRequest, DshValidationPolicy,
-    DEFAULT_MAX_CLICK_HOLD_MS,
+    is_forbidden_app_target, method_requires_app_consent, validate_dsh_request, DshCuaError,
+    DshCuaRequest, DshValidationPolicy, DEFAULT_MAX_CLICK_HOLD_MS,
 };
 use crate::permission_store::{
     CuaAccessOutcome, CuaAppDescriptor, CuaConsentChoice, CuaPermissionStore,
@@ -36,10 +35,20 @@ pub trait CuaOperationObserver: Send + Sync {
 pub struct CuaEffects {
     admission: OnceLock<Option<NativeTicket>>,
     pending: AtomicUsize,
+    operation: tokio::sync::OnceCell<tokio::sync::OwnedRwLockReadGuard<()>>,
+    permission: OnceLock<(&'static str, Value)>,
     wrote: AtomicBool,
 }
 
 impl CuaEffects {
+    pub fn permission_required(&self) -> Option<&'static str> {
+        self.permission.get().map(|p| p.0)
+    }
+
+    pub fn permission_target(&self) -> Option<&Value> {
+        self.permission.get().map(|p| &p.1)
+    }
+
     pub fn unconfirmed(&self) -> bool {
         self.pending.load(Ordering::Acquire) != 0
     }
@@ -55,7 +64,7 @@ pub struct DshCuaEngine {
     pub registry: Arc<CuaProviderRegistry>,
     pub permissions: Arc<CuaPermissionStore>,
     pub sessions: Arc<CuaSessionState>,
-    helper_bin: String,
+    pub(crate) helper_bin: String,
     max_click_hold_ms: u64,
     unattended_consent: bool,
     observer: Option<Arc<dyn CuaOperationObserver>>,
@@ -119,13 +128,33 @@ impl DshCuaEngine {
     }
 
     pub fn catalog_entries(&self, plugin_id: &str) -> Vec<Value> {
-        crate::dsh_protocol::catalog_entries(plugin_id, self.validation_policy())
+        let mut tools = crate::dsh_protocol::catalog_entries(plugin_id, self.validation_policy());
+        if let Some(caps) = self.registry.capabilities() {
+            caps.project(&mut tools);
+        }
+        tools
+    }
+
+    /// Refresh through a normal audited read on demand. Listing the tools alone
+    /// never starts a desktop process. Keep the static reference usable offline.
+    pub async fn current_api_reference(&self, session_id: &str) -> String {
+        let request = DshCuaRequest {
+            method: "getCapabilities".into(),
+            params: json!({}),
+        };
+        if self.execute(session_id, &request).await.is_err() {
+            let policy = self.validation_policy();
+            return format!("Native capabilities unavailable. General API documentation follows. Check getCapabilities before acting.\n{}",
+                crate::api_reference_markdown(policy.system_input_blocked,policy.max_click_hold_ms));
+        }
+        self.api_reference()
     }
 
     pub fn api_reference(&self) -> String {
-        api_reference_markdown(
+        crate::capabilities::reference(
             self.permissions.system_input_blocked(),
             self.max_click_hold_ms,
+            self.registry.capabilities().as_ref(),
         )
     }
 
@@ -163,57 +192,6 @@ impl DshCuaEngine {
         self.permissions
             .retry_approval(app_id)
             .map_err(|e| DshCuaError::new("PERMISSION_STORE_ERROR", e))
-    }
-
-    pub async fn status(&self) -> CuaStatusDto {
-        let (provider_name, platform, connected) = match self.registry.current() {
-            Some((name, provider)) => {
-                let sys = provider.system_status().await;
-                (name, provider.platform().to_string(), sys.helper_available)
-            }
-            None => (
-                "none".into(),
-                crate::provider_registry::current_platform_tag().into(),
-                false,
-            ),
-        };
-        CuaStatusDto {
-            mounted: true,
-            connected,
-            mode: "dsh_wasm_service".into(),
-            provider_name,
-            platform,
-            helper_bin: if self.helper_bin.trim().is_empty() {
-                "default".into()
-            } else {
-                self.helper_bin.clone()
-            },
-            system_input_blocked: self.permissions.system_input_blocked(),
-            active_sessions: self.sessions.active_session_count(),
-        }
-    }
-
-    pub async fn system_status(&self) -> Result<CuaSystemPermissionStateDto, DshCuaError> {
-        let (_, provider) = self.require_provider()?;
-        Ok(provider.system_status().await)
-    }
-
-    pub async fn request_permission(
-        &self,
-        permission: CuaSystemPermission,
-        locale: &str,
-    ) -> Result<CuaSystemPermissionStateDto, DshCuaError> {
-        let (_, provider) = self.require_provider()?;
-        provider.request_permission(permission, locale).await
-    }
-
-    pub async fn open_settings(
-        &self,
-        permission: CuaSystemPermission,
-        locale: &str,
-    ) -> Result<(), DshCuaError> {
-        let (_, provider) = self.require_provider()?;
-        provider.open_settings(permission, locale).await
     }
 
     pub async fn application_icons(&self) -> BTreeMap<String, String> {
@@ -285,6 +263,56 @@ impl DshCuaEngine {
         req: &DshCuaRequest,
         effects: &CuaEffects,
     ) -> Result<Value, DshCuaError> {
+        // Hold one lease across every operation of a QuickJS invocation, including
+        // gaps between calls. Nested calls must never queue behind a waiting writer.
+        effects
+            .operation
+            .get_or_init(|| self.registry.operations.clone().read_owned())
+            .await;
+        if let Some(code) = effects.permission_required() {
+            return Err(DshCuaError::new(code, "System permission required").rejected());
+        }
+        if crate::method_is_mutating(&req.method)
+            && req.method != "releaseHeldInputs"
+            && self
+                .registry
+                .handoff
+                .lock()
+                .expect("helper handoff")
+                .input_blocked
+        {
+            return Err(DshCuaError::new(
+                "INPUT_RELEASE_UNCONFIRMED",
+                "Verify held inputs and reset the session before continuing",
+            )
+            .rejected());
+        }
+        let result = if req.method == "waitForElement" {
+            validate_dsh_request(req, self.validation_policy())?;
+            self.wait_for_element(session_id, req, effects).await
+        } else {
+            self.execute_once(session_id, req, effects).await
+        };
+        if let Err(err) = &result {
+            if matches!(
+                err.code,
+                "CUA_ACCESSIBILITY_REQUIRED" | "CUA_SCREEN_RECORDING_REQUIRED"
+            ) {
+                let _ = effects.permission.set((
+                    err.code,
+                    self.sessions.target(session_id, req).unwrap_or_default(),
+                ));
+            }
+        }
+        result
+    }
+
+    pub(crate) async fn execute_once(
+        &self,
+        session_id: &str,
+        req: &DshCuaRequest,
+        effects: &CuaEffects,
+    ) -> Result<Value, DshCuaError> {
         let ticket = effects
             .admission
             .get_or_init(|| self.device.native_ticket());
@@ -305,6 +333,20 @@ impl DshCuaEngine {
         let policy = self.validation_policy();
         validate_dsh_request(req, policy)?;
         let (_, provider) = self.require_provider()?;
+        let window_input = self
+            .registry
+            .capabilities()
+            .is_some_and(|c| c.window_input());
+        let canonical = window_input
+            .then(|| crate::window_input::canonical(req))
+            .flatten();
+        let req = canonical.as_ref().unwrap_or(req);
+        let _input =
+            if window_input && crate::method_is_mutating(&req.method) && req.method != "getApp" {
+                Some(self.sessions.input_serial.lock().await)
+            } else {
+                None
+            };
 
         // Consent check & target resolution.
         let (app_id, app_name) = if req.method == "getApp" {
@@ -316,6 +358,13 @@ impl DshCuaEngine {
                 .trim()
                 .to_string();
             self.enforce_consent(session_id, &selector, &selector)?;
+            if self.registry.capabilities().is_none() {
+                if let Some(value) = provider.initial_capabilities().await? {
+                    let caps = crate::capabilities::Capabilities::from_response(&value)?;
+                    self.registry.update_capabilities(&provider, Some(caps));
+                    self.enforce_consent(session_id, &selector, &selector)?;
+                }
+            }
             (Some(selector.clone()), Some(selector))
         } else if method_requires_app_consent(&req.method) {
             let handle_id = req
@@ -360,12 +409,29 @@ impl DshCuaEngine {
             (None, None)
         };
 
+        if let Some(caps) = self.registry.capabilities() {
+            caps.check(req)?;
+        } else if matches!(req.method.as_str(), "getText" | "getInputCapabilities")
+            || req.params.get("rootElementId").is_some()
+            || req.params.get("region").is_some()
+        {
+            return Err(DshCuaError::new(
+                "CAPABILITIES_REQUIRED",
+                "Call getCapabilities before using OCR, regions or subtrees",
+            )
+            .rejected());
+        }
         let window_id = req
             .params
             .get("windowId")
             .and_then(Value::as_str)
             .map(str::to_string);
         let use_system_input = req.params.get("useSystemInput").and_then(Value::as_bool);
+        if _input.is_some() {
+            if let Some(app) = app_id.as_deref() {
+                self.sessions.check_input_owner(session_id, app)?;
+            }
+        }
 
         if let Some(obs) = &self.observer {
             obs.on_submit(CuaOperationSubmitEventDto {
@@ -413,8 +479,24 @@ impl DshCuaEngine {
             && self.sessions.begin_input_down(session_id);
         // Track before awaiting. A dropped future is not proof of non-delivery.
         self.sessions.dispatched(session_id);
+        // A diff always compares two full reads. Never rely on a provider's
+        // interpretation of showDiff or treat a partial tree as a baseline.
+        let baseline = if req.method == "getState" {
+            self.sessions.take_baseline(session_id)
+        } else {
+            None
+        };
+        let mut full;
+        let native = if req.method == "getState" && req.params["showDiff"] == true {
+            full = req.clone();
+            full.params["showDiff"] = json!(false);
+            full.params["details"] = json!(true);
+            &full
+        } else {
+            req
+        };
         let mut output = provider
-            .dispatch(session_id, req)
+            .dispatch(session_id, native)
             .await
             .inspect_err(|err| {
                 if write && err.rejected {
@@ -432,7 +514,13 @@ impl DshCuaEngine {
 
         // Merge policy-level `systemInput` into `getCapabilities` response.
         if req.method == "getCapabilities" {
+            let caps = crate::capabilities::Capabilities::from_response(&output)?;
+            self.registry
+                .update_capabilities(&provider, Some(caps.clone()));
             if let Some(obj) = output.as_object_mut() {
+                if let Some(names) = caps.methods {
+                    obj.insert("methods".into(), json!(names));
+                }
                 let native_allows = obj
                     .get("systemInput")
                     .and_then(Value::as_bool)
@@ -446,6 +534,14 @@ impl DshCuaEngine {
 
         // Track handles, snapshots, and held inputs.
         match req.method.as_str() {
+            "getInputCapabilities" => crate::window_input::check_window(
+                &output,
+                self.registry
+                    .capabilities()
+                    .as_ref()
+                    .and_then(|c| c.methods.as_deref()),
+            )?,
+            "getText" => crate::ocr::validate(&req.params, &output)?,
             "getApp" => {
                 // An authenticated provider may evict stale handles in this session.
                 if let Some(Value::Array(retired)) = output
@@ -480,7 +576,7 @@ impl DshCuaEngine {
                 );
             }
             "getState" => {
-                let snapshot = required_native_id(&output, "snapshotId")?;
+                let snapshot = required_native_id(&output, "snapshotId")?.to_owned();
                 // Older providers may omit these echoes. A null window ID
                 // represents the app surface only when no window was requested.
                 for field in ["appHandle", "windowId"] {
@@ -493,7 +589,10 @@ impl DshCuaEngine {
                 }
                 if let Some(handle) = req.params.get("appHandle").and_then(Value::as_str) {
                     self.sessions
-                        .set_snapshot(session_id, handle, snapshot.into(), window_id);
+                        .set_snapshot(session_id, handle, snapshot, window_id);
+                    let next =
+                        crate::observations::Baseline::project(baseline, &req.params, &mut output);
+                    self.sessions.save_baseline(session_id, handle, next);
                 }
             }
             "toggleMouse" | "sendKeyEvent" => {
@@ -514,7 +613,40 @@ impl DshCuaEngine {
             _ => {}
         }
 
+        if matches!(req.method.as_str(), "getApp" | "listWindows") {
+            self.sessions.observe_target(session_id, req, &output);
+            if let Some(app) = output.as_object_mut() {
+                app.remove("processStart");
+            }
+            if let Some(rows) = output.as_array_mut() {
+                for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                    row.remove("observedNumber");
+                }
+            }
+        }
+        if matches!(
+            req.method.as_str(),
+            "getState" | "getText" | "screenshot" | "getInputCapabilities"
+        ) {
+            let id = &req.params["appHandle"];
+            if self
+                .sessions
+                .lookup_handle(session_id, id.as_str().unwrap_or_default())
+                .is_none()
+            {
+                return Err(DshCuaError::new(
+                    "INVALID_APP_HANDLE",
+                    "access revoked during observation",
+                ));
+            }
+            if let Some(app) = app_id.as_deref() {
+                self.enforce_consent(session_id, app, app)?;
+            }
+        }
         if write {
+            if input_kind_for_method(&req.method).is_some() {
+                self.sessions.publish_input(session_id, req, &output);
+            }
             effects.wrote.store(true, Ordering::Release);
             effects.pending.fetch_sub(1, Ordering::AcqRel);
         }
@@ -559,7 +691,7 @@ impl DshCuaEngine {
         Ok(released)
     }
 
-    fn require_provider(&self) -> Result<(String, Arc<dyn CuaProvider>), DshCuaError> {
+    pub(crate) fn require_provider(&self) -> Result<(String, Arc<dyn CuaProvider>), DshCuaError> {
         self.registry.current().ok_or_else(|| {
             DshCuaError::new(
                 "PROVIDER_UNAVAILABLE",
@@ -650,85 +782,5 @@ fn input_kind_for_method(method: &str) -> Option<&'static str> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::provider_registry::MockCuaProvider;
-
-    #[tokio::test]
-    async fn engine_enforces_consent_tracks_handles_and_releases_held_inputs_on_reset() {
-        let reg = Arc::new(CuaProviderRegistry::new());
-        let mock = Arc::new(MockCuaProvider::default());
-        reg.register("cua-mock", mock.clone()).unwrap();
-        let perms = Arc::new(CuaPermissionStore::in_memory());
-        let engine = DshCuaEngine::new(reg, perms.clone(), "");
-
-        // Unapproved app fails with APP_CONSENT_REQUIRED.
-        let err = engine
-            .execute(
-                "sess-1",
-                &DshCuaRequest {
-                    method: "getApp".into(),
-                    params: json!({ "selector": "com.demo.Notes" }),
-                },
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(err.code, "APP_CONSENT_REQUIRED");
-
-        // Grant session access and run full observe -> hold -> reset flow.
-        perms
-            .record_decision(
-                "sess-1",
-                &CuaAppDescriptor {
-                    id: "com.demo.Notes".into(),
-                    app_name: "Notes".into(),
-                    executable_path: None,
-                    icon_target: None,
-                    attributes: BTreeMap::new(),
-                },
-                CuaConsentChoice::SessionOnly,
-            )
-            .unwrap();
-
-        let app = engine
-            .execute(
-                "sess-1",
-                &DshCuaRequest {
-                    method: "getApp".into(),
-                    params: json!({ "selector": "com.demo.Notes" }),
-                },
-            )
-            .await
-            .unwrap();
-        let handle = app["appHandle"].as_str().unwrap().to_string();
-
-        engine
-            .execute(
-                "sess-1",
-                &DshCuaRequest {
-                    method: "toggleMouse".into(),
-                    params: json!({
-                        "appHandle": handle,
-                        "windowId": "win-1",
-                        "mouseButton": "left",
-                        "direction": "down"
-                    }),
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(engine.sessions.held_inputs("sess-1").len(), 1);
-
-        let reset = engine.reset_session("sess-1").await.unwrap();
-        assert_eq!(reset["reset"], json!(true));
-        assert_eq!(reset["released_held_inputs"], json!(1));
-        assert!(engine.sessions.held_inputs("sess-1").is_empty());
-        assert!(mock
-            .dispatched_methods()
-            .contains(&"releaseHeldInputs".to_string()));
-    }
-}
-
-#[cfg(test)]
-#[path = "takeover_tests.rs"]
-mod takeover_tests;
+#[path = "dsh_engine_tests.rs"]
+mod tests;

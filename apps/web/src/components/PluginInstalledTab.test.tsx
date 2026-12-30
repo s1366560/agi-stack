@@ -113,3 +113,66 @@ it('names identical plugins by target and restores the exact action after a reor
   expect(screen.getByTestId('cascade-disable-demo.metrics')).toHaveAccessibleName(/级联停用.*Metrics.*demo.metrics/);
   expect(props.onToggle).not.toHaveBeenCalled();
 });
+
+it('warns about running terminals only for the affected providers, including cascading disables', () => {
+  const provider = { ...plugin, id:'demo.client', name:'Shells', provides:['capability:terminals'], dependents:[] };
+  const actions = {
+    access: { can_manage_plugins: true, can_manage_grants: true }, patchRevision: 7,
+    onToggle: vi.fn(), onUpdatePermissions: vi.fn(), onUpdate: vi.fn(), onUninstall: vi.fn(),
+  };
+  render(<PluginInstalledTab {...actions} plugins={[plugin, provider]} />);
+  fireEvent.click(screen.getByRole('button', {name: /Disable.*Metrics/}));
+  expect(screen.getByRole('dialog')).not.toHaveTextContent(/terminal processes/);
+  fireEvent.click(within(screen.getByRole('dialog')).getByText('Cancel'));
+  fireEvent.click(screen.getByTestId('details-demo.metrics'));
+  fireEvent.click(screen.getByTestId('cascade-disable-demo.metrics'));
+  expect(screen.getByRole('dialog')).toHaveTextContent(/terminal processes/);
+  fireEvent.click(within(screen.getByRole('dialog')).getByText('Cancel'));
+  fireEvent.click(screen.getByTestId('details-demo.client'));
+  fireEvent.click(screen.getByText('Advanced'));
+  fireEvent.click(screen.getByRole('button', {name:/Uninstall.*Shells/}));
+  const dialog = screen.getByRole('dialog');
+  expect(dialog).toHaveTextContent(/purges/);
+  expect(dialog).toHaveTextContent(/terminal processes/);
+  fireEvent.click(within(dialog).getByText('Cancel'));
+  expect(actions.onUninstall).not.toHaveBeenCalled();
+  expect(actions.onToggle).not.toHaveBeenCalled();
+});
+
+it('hides unlisted system plugins by default unless failed or updatable, with a one-click reveal toggle', () => {
+  const plumbing: InstalledPluginDto = {
+    ...plugin,
+    id: 'agistack.rightbar',
+    name: 'Rightbar Plumbing',
+    listed_by_default: false,
+  };
+  const failedPlumbing: InstalledPluginDto = {
+    ...plugin,
+    id: 'agistack.ptc-wasm',
+    name: 'PTC Engine',
+    listed_by_default: false,
+    state: 'failed',
+    last_error: 'boot failed',
+  };
+  const props = {
+    access: { can_manage_plugins: true, can_manage_grants: true },
+    onToggle: vi.fn(),
+    onUpdatePermissions: vi.fn(),
+    onUpdate: vi.fn(),
+    onUninstall: vi.fn(),
+  };
+
+  render(<PluginInstalledTab {...props} plugins={[plugin, plumbing, failedPlumbing]} />);
+
+  expect(screen.getByTestId('installed-plugin-demo.metrics')).toBeVisible();
+  expect(screen.queryByTestId('installed-plugin-agistack.rightbar')).toBeNull();
+  // Failed system plugins remain visible automatically so users can diagnose issues.
+  expect(screen.getByTestId('installed-plugin-agistack.ptc-wasm')).toBeVisible();
+
+  const toggle = screen.getByTestId('installed-show-system');
+  expect(toggle).toHaveTextContent('Show system components (1)');
+  fireEvent.click(toggle);
+
+  expect(screen.getByTestId('installed-plugin-agistack.rightbar')).toBeVisible();
+  expect(screen.getByTestId('installed-show-system')).toHaveTextContent('Hide system components');
+});

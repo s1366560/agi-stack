@@ -41,6 +41,19 @@ impl CloudEdgeFactory {
     }
 }
 
+pub fn legacy_service_manifest(_profile: &str, base_version: &str) -> Option<PluginManifestV2> {
+    if !matches!(base_version, "0.2.0" | "0.2.1") {
+        return None;
+    }
+    let mut previous = crate::manifest();
+    previous.version = base_version.to_string();
+    previous
+        .permissions
+        .required
+        .retain(|cap| cap != "storage:journal:self");
+    Some(previous)
+}
+
 impl PluginFactory for CloudEdgeFactory {
     fn guest_contract(&self) -> PluginManifestV2 {
         crate::manifest()
@@ -52,21 +65,8 @@ impl PluginFactory for CloudEdgeFactory {
         m
     }
 
-    fn legacy_guest_contract(
-        &self,
-        _profile: &str,
-        base_version: &str,
-    ) -> Option<PluginManifestV2> {
-        if !matches!(base_version, "0.2.0" | "0.2.1") {
-            return None;
-        }
-        let mut previous = self.guest_contract();
-        previous.version = base_version.to_string();
-        previous
-            .permissions
-            .required
-            .retain(|cap| cap != "storage:journal:self");
-        Some(previous)
+    fn legacy_guest_contract(&self, profile: &str, base_version: &str) -> Option<PluginManifestV2> {
+        legacy_service_manifest(profile, base_version)
     }
 
     fn build(&self) -> Arc<dyn ZeroPrivilegePlugin> {
@@ -196,6 +196,7 @@ impl ZeroPrivilegePlugin for CloudEdgePlugin {
         {
             let c = Arc::clone(&client);
             let t = Arc::clone(&tasks);
+            let d = Arc::clone(&devices);
             host.events_handle_bail_with_journal(
                 TOPIC_AGENT_EXECUTION_DISPATCH,
                 50,
@@ -203,6 +204,7 @@ impl ZeroPrivilegePlugin for CloudEdgePlugin {
                 move |env, journal| {
                     let c = Arc::clone(&c);
                     let t = Arc::clone(&t);
+                    let d = Arc::clone(&d);
                     async move {
                         let sid = env
                             .payload
@@ -224,6 +226,17 @@ impl ZeroPrivilegePlugin for CloudEdgePlugin {
                             .await?;
                         if target == ExecutionTarget::Local {
                             return Ok(None);
+                        }
+                        if env.payload["query_only"] == true && env.payload["view"] == "model" {
+                            let state = c
+                                .destination_model(
+                                    &env.to_principal(),
+                                    &d,
+                                    journal.as_ref().ok(),
+                                    &target,
+                                )
+                                .await?;
+                            return Ok(Some(json!(state)));
                         }
                         let route = ExecutionRoute {
                             client: &c,
@@ -444,3 +457,7 @@ impl ZeroPrivilegePlugin for CloudEdgePlugin {
 #[cfg(test)]
 #[path = "plugin_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "execution_model_tests.rs"]
+mod execution_model_tests;

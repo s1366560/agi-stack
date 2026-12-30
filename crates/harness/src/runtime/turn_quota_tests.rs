@@ -8,7 +8,7 @@ use agistack_core::agent::loop_driver::{ModelStepOutput, SurfaceModelPort};
 use agistack_core::agent::session::{
     ContentBlock, EpochHeader, StopReason, ToolCallSpec, TurnEndReason,
 };
-use agistack_core::ports::CoreResult;
+use agistack_core::ports::{CoreError, CoreResult};
 use agistack_core::DerivedModelMessage;
 use async_trait::async_trait;
 use tokio::sync::Notify;
@@ -358,7 +358,7 @@ async fn concurrent_turns_enforced_across_sessions_and_isolated_per_tenant() {
         .await
         .unwrap_err();
     assert!(
-        err.to_string().contains("QUOTA_EXCEEDED"),
+        matches!(err, CoreError::TurnQuotaExceeded(_)),
         "expected QUOTA_EXCEEDED, got: {err}"
     );
 
@@ -383,6 +383,50 @@ async fn concurrent_turns_enforced_across_sessions_and_isolated_per_tenant() {
     assert_eq!(a2_res.reason, TurnEndReason::Completed);
     assert_eq!(quota.active_count("tenant-a"), 0);
     assert_eq!(quota.peak_active("tenant-a"), 1);
+}
+
+#[tokio::test]
+async fn consumed_approval_is_not_a_side_effect_free_quota_rejection() {
+    use crate::runtime::approval_broker::{ApprovalDecision, PendingApproval};
+
+    let quota = SyntheticTurnQuotaPort::new();
+    quota.set_limit("tenant-a", 0);
+    let rt = HarnessRuntime::new(
+        HarnessConfig::default(),
+        Arc::new(InMemorySessionPersistence::new()),
+        Arc::new(GatedModel {
+            entered: Arc::default(),
+            release: Arc::default(),
+            in_flight: Arc::default(),
+            peak_in_flight: Arc::default(),
+        }),
+    )
+    .with_turn_quota(Arc::new(quota))
+    .into_arc();
+    rt.create_session_header_if_absent_for_tenant("s", "tenant-a", None, None, None)
+        .await
+        .unwrap();
+    rt.approvals().record_pending(PendingApproval {
+        session_id: "s".into(),
+        call_id: "call".into(),
+        kind: "ask_user".into(),
+        tool_name: "ask_user".into(),
+        reason: "question".into(),
+        raw_arguments: "{}".into(),
+        options: vec![],
+        created_at_ms: 1,
+    });
+    let err = rt
+        .resolve_approval_for_tenant(
+            "s",
+            "tenant-a",
+            "call",
+            ApprovalDecision::Answer { text: "yes".into() },
+        )
+        .await
+        .unwrap_err();
+    assert!(!rt.approvals().has_pending("s", "call"));
+    assert!(matches!(err, CoreError::Harness(msg) if msg.starts_with("QUOTA_EXCEEDED:")));
 }
 
 #[tokio::test]

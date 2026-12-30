@@ -124,6 +124,9 @@ export function Conversation({
 
   const canShare = !room && !draft.reply && !draft.remember && !workspaceOnce && !mentions.length &&
     (!draft.nonce || outbox.requiresAcp) && sharingTargets(bot).length > 0;
+  useEffect(() => {
+    if (!canShare) setSharing(false);
+  }, [canShare]);
   const lastResponse = useMemo(() => {
     const last = new Map<string, number>();
     for (const item of visible) {
@@ -472,7 +475,7 @@ export function Conversation({
         <span>{outbox.requiresAcp ? bt('bot.conversation.selectFilesAgain') : bt('bot.conversation.normalSendsAcp')}</span>
         <button className="btn sm" onClick={() => { setMenu(false); setSharing(true); }}>{bt('bot.conversation.chooseFilesAcp')}</button>
       </div>}
-      {sharing && canShare && bot && <AcpSelection key={bot.version} bot={bot} client={client} close={() => setSharing(false)}
+      {sharing && canShare && bot && <AcpSelection key={bot.id} bot={bot} client={client} close={() => setSharing(false)}
         send={scope => { outbox.send([], undefined, scope); setSharing(false); }} />}
       {workspaceOnce && <div className="bot-row bot-reply">
         <span className="bot-cut" title={workspaceOnce}>{bt('bot.conversation.readOnlyForRequest')} · {workspaceOnce}</span>

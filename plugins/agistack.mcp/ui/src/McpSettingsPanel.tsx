@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Cpu,
+  Pencil,
   Plug,
   Plus,
   RefreshCw,
@@ -28,6 +29,11 @@ const transportLabels = {
 // Keep all executable text and endpoints outside the persistence boundary.
 function connectionLabel(name: string) {
   return /^[\p{L}\p{N}\p{M} ._-]*$/u.test(name) && !/^bearer\s/i.test(name.trim()) ? name : '';
+}
+
+function protocol(value: string) {
+  if (/^https?:\/\//i.test(value.trim())) return 'http';
+  if (/^wss?:\/\//i.test(value.trim())) return 'ws';
 }
 
 function readDraft(value: string) {
@@ -64,7 +70,13 @@ export function McpSettingsPanel({ sdk, resources }: {
   const current = access?.sdk === sdk && access.generation === capabilityGeneration ? access.value : undefined;
   const canManage = current?.can_manage === true;
   const transports = Object.keys(transportLabels).filter(id => canManage && current?.transports.includes(id));
-  const [servers, setServers] = useState<McpServerSummaryDto[]>([]);
+  const [listing, setListing] = useState<{
+    sdk: PluginUiSdk; generation?: number; servers: McpServerSummaryDto[];
+  }>();
+  const visible = listing?.sdk === sdk && listing.generation === capabilityGeneration;
+  const servers = visible ? listing.servers : [];
+  const [checking, setChecking] = useState(true);
+  const [expanded, setExpanded] = useState(false);
   const [listFailed, setListFailed] = useState(false);
   const toolCount = servers.reduce((sum, server) => sum + server.tool_count, 0);
   const [capabilities, setCapabilities] = useState<CapabilitiesStatusDto | null>(null);
@@ -113,15 +125,17 @@ export function McpSettingsPanel({ sdk, resources }: {
     pending.current = null;
     setRemoval(undefined);
     setMcpBusy(false);
+    setExpanded(false);
     setStatus(null);
     resetFields();
   }, [resetFields]);
 
   useEffect(() => {
     revoke();
-    setServers([]);
+    setListing(undefined);
+    setListFailed(false);
     return () => { pending.current = null; };
-  }, [sdk, revoke]);
+  }, [sdk, revoke, capabilityGeneration]);
 
   const [attempt, retry] = useState(0);
   useEffect(() => {
@@ -145,20 +159,25 @@ export function McpSettingsPanel({ sdk, resources }: {
   const listGeneration = useRef(0);
   const load = useCallback(async () => {
     const generation = ++listGeneration.current;
+    setChecking(true);
     try {
       const srv = await routes.fetch<McpServerSummaryDto[]>('/servers');
       if (generation !== listGeneration.current) return;
-      if (!Array.isArray(srv)) throw Error('Invalid server list');
-      setServers(srv);
+      if (!Array.isArray(srv) || srv.some(s => !s || typeof s.name !== 'string' || !s.name.trim() ||
+          !Number.isSafeInteger(s.tool_count) || s.tool_count < 0) || new Set(srv.map(s => s.name)).size !== srv.length)
+        throw Error('Invalid server list');
+      setListing({sdk, generation:capabilityGeneration, servers:srv});
       setListFailed(false);
     } catch {
       if (generation !== listGeneration.current) return;
       // A failed read cannot prove that a stale configuration is still removable.
-      setServers([]);
+      setListing(undefined);
       setRemoval(undefined);
       setListFailed(true);
+    } finally {
+      if (generation === listGeneration.current) setChecking(false);
     }
-  }, [routes]);
+  }, [routes, sdk, capabilityGeneration]);
 
   useEffect(() => {
     void load();
@@ -186,10 +205,44 @@ export function McpSettingsPanel({ sdk, resources }: {
     setMcpBusy(false);
   }
 
+  const local = mcpTransport === 'stdio';
+  const destination = (local ? mcpCommand : mcpUrl).trim();
+  const invalidAddress = destination && (local ? !!protocol(destination) : protocol(destination) !== mcpTransport);
+  function urlOrigin(raw: string): string | null {
+    try {
+      const parsed = new URL(raw.trim());
+      return parsed.origin && parsed.origin !== 'null' ? parsed.origin : null;
+    } catch {
+      return null;
+    }
+  }
+  function editDestination(value:string) {
+    const inferred = protocol(value);
+    const nextTransport = inferred && transports.includes(inferred) ? inferred : mcpTransport;
+    const sameOrigin = !local && nextTransport === mcpTransport && urlOrigin(mcpUrl) !== null && urlOrigin(mcpUrl) === urlOrigin(value);
+    if (!sameOrigin) setMcpToken('');
+    if (inferred && transports.includes(inferred)) {
+      if (inferred !== mcpTransport) update(mcpName, inferred);
+      setMcpUrl(value);
+    } else if (local) {
+      const trimmed = value.trim();
+      if (mcpArgs.rows.length === 0 && /\s/.test(trimmed) && !trimmed.includes('\n')) {
+        const parts = trimmed.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g);
+        if (parts && parts.length > 1) {
+          const [cmd, ...rest] = parts.map((p) => p.replace(/^['"]|['"]$/g, ''));
+          setMcpCommand(cmd);
+          setMcpArgs({ rows: rest });
+          return;
+        }
+      }
+      setMcpCommand(value);
+    } else setMcpUrl(value);
+  }
+
   const handleAddMcp = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault();
     if (!argv || mcpBusy || listFailed || !draft.ready || !canManage || !mcpName.trim() || !transports.includes(mcpTransport)) return;
-    if (!(mcpTransport === 'stdio' ? mcpCommand.trim() : mcpUrl.trim())) return;
+    if (!destination || invalidAddress) return;
     const req: AddMcpServerRequest = {
       name: mcpName.trim(),
       transport: mcpTransport,
@@ -206,7 +259,7 @@ export function McpSettingsPanel({ sdk, resources }: {
         method: 'POST', body: JSON.stringify(req),
       }),
       added => {
-        if (added.name !== req.name || !Number.isSafeInteger(added.tool_count)) return tr('mcp.changeUnconfirmed');
+        if (added?.name !== req.name || !Number.isSafeInteger(added.tool_count) || added.tool_count < 0) return tr('mcp.changeUnconfirmed');
         if (draft.isCurrent(submitted)) {
           draft.clear(submitted);
           resetFields();
@@ -221,7 +274,8 @@ export function McpSettingsPanel({ sdk, resources }: {
     () => routes.fetch<Pick<McpServerSummaryDto, 'name' | 'tool_count'>>(
       `/servers/${encodeURIComponent(name)}/reload`, { method: 'POST' },
     ),
-    res => tr('mcp.reloaded', { name: res.name, count: res.tool_count }),
+    res => res?.name === name && Number.isSafeInteger(res.tool_count) && res.tool_count >= 0
+      ? tr('mcp.reloaded', { name, count: res.tool_count }) : tr('mcp.changeUnconfirmed'),
   );
 
   const removeServer = () => {
@@ -254,15 +308,15 @@ export function McpSettingsPanel({ sdk, resources }: {
         </div>
       )}
 
-      {resources ?? <SlotHost name="workspace.resources" props={{}} />}
-
       <section className="card">
         <div className="card-title">
           <span className="card-title-left">
             <Plug size={15} />
             {tr('mcp.title')}
           </span>
-          {!listFailed && <span className="count-badge">
+          <button type="button" className="btn ghost sm" disabled={mcpBusy || checking}
+            onClick={() => void load()}>{tr(checking ? 'mcp.checking' : 'mcp.refresh')}</button>
+          {visible && <span className="count-badge">
             {tr('mcp.summaryBadge', {
               servers: servers.length,
               serverUnit: tr(servers.length === 1 ? 'mcp.serverOne' : 'mcp.serverMany'),
@@ -279,13 +333,95 @@ export function McpSettingsPanel({ sdk, resources }: {
           </button>
         </div>}
         {current && !canManage && <p className="card-subtitle">{tr('mcp.readOnly')}</p>}
-        {transports.length > 0 && connectionLabel(mcpName) !== mcpName && (
+        {listFailed ? (
+          <div role="alert">
+            {tr('mcp.loadError')}
+            <button type="button" className="btn ghost sm" onClick={() => void load()}>
+              {tr('mcp.retry')}
+            </button>
+          </div>
+        ) : !visible ? null : servers.length === 0 ? (
+          <div className="empty-state">
+            {tr('mcp.empty')}
+          </div>
+        ) : (
+          <div className="panel-grid-2">
+            {servers.map((s) => (
+              <article key={s.name} className="sub-card">
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 8,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                    <strong>{s.name}</strong>
+                    <span>{tr(s.enabled === true ? 'mcp.active' : s.enabled === false ? 'mcp.disabled' : 'mcp.unknown')}</span>
+                    <span className={s.enabled ? 'pill ok' : 'pill'}>
+                      <span className={`status-dot ${s.enabled ? 'ok' : ''}`} />
+                      {tr('mcp.transportTools', { transport: s.transport, count: s.tool_count })}
+                    </span>
+                  </div>
+                  {canManage && <div style={{ display: 'inline-flex', gap: 6 }}>
+                    {!s.sidecar && transports.includes(s.transport) && <button
+                      type="button"
+                      className="btn sm"
+                      disabled={mcpBusy}
+                      onClick={() => {
+                        setMcpToken('');
+                        update(s.name, s.transport);
+                        setExpanded(true);
+                      }}
+                    >
+                      <Pencil size={12} />
+                      {tr('mcp.edit')}
+                    </button>}
+                    {!s.sidecar && <button
+                      type="button"
+                      className="btn sm"
+                      disabled={mcpBusy}
+                      onClick={() => void handleReloadMcp(s.name)}
+                    >
+                      <RefreshCw size={12} />
+                      {tr('mcp.reload')}
+                    </button>}
+                    <button
+                      type="button"
+                      className="btn sm danger"
+                      disabled={mcpBusy}
+                      onClick={() => setRemoval(s)}
+                    >
+                      {s.sidecar ? <Plug size={12} /> : <Trash2 size={12} />}
+                      {tr(s.sidecar ? 'mcp.disconnect' : 'mcp.remove')}
+                    </button>
+                  </div>}
+                </div>
+                <div className="mono" style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>
+                  {Number.isSafeInteger(s.call_timeout_ms) && (
+                    s.call_timeout_ms >= 1000 && s.call_timeout_ms % 1000 === 0
+                      ? tr('mcp.timeoutSeconds', { seconds: s.call_timeout_ms / 1000 })
+                      : tr('mcp.timeout', { ms: s.call_timeout_ms })
+                  )}
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+        {transports.length > 0 && <button type="button" className="btn sm"
+          aria-expanded={expanded} disabled={mcpBusy}
+          onClick={() => { setExpanded(!expanded); setMcpToken(''); }}>
+          {tr(expanded ? 'mcp.close' : 'mcp.add')}
+        </button>}
+        {transports.length > 0 && expanded && connectionLabel(mcpName) !== mcpName && (
           <p className="card-subtitle">{tr('mcp.localOnly')}</p>
         )}
-        {transports.length > 0 && !editing && connection && (
+        {transports.length > 0 && expanded && !editing && connection && (
           <p className="card-subtitle">{tr('mcp.restored')}</p>
         )}
-        {transports.length > 0 && <form onSubmit={(e) => void handleAddMcp(e)} className="plugin-form-grid">
+        {transports.length > 0 && expanded && <form onSubmit={(e) => void handleAddMcp(e)} className="plugin-form-grid">
           <div className="form-row">
             <span className="form-label">{tr('mcp.serverNameLabel')}</span>
             <input
@@ -320,9 +456,9 @@ export function McpSettingsPanel({ sdk, resources }: {
                   aria-label={tr('mcp.commandAria')}
                   disabled={mcpBusy}
                   className="text-input mono"
-                  placeholder={tr('mcp.commandPlaceholder')}
+                  placeholder={tr(transports.length > 1 ? 'mcp.commandHint' : 'mcp.commandPlaceholder')}
                   value={mcpCommand}
-                  onChange={(e) => setMcpCommand(e.target.value)}
+                  onChange={(e) => editDestination(e.target.value)}
                   required
                 />
               </div>
@@ -342,7 +478,7 @@ export function McpSettingsPanel({ sdk, resources }: {
                   className="text-input mono"
                   placeholder={mcpTransport === 'http' ? 'https://.../mcp' : 'wss://.../mcp'}
                   value={mcpUrl}
-                  onChange={(e) => { setMcpToken(''); setMcpUrl(e.target.value); }}
+                  onChange={(e) => editDestination(e.target.value)}
                   required
                 />
               </div>
@@ -360,72 +496,15 @@ export function McpSettingsPanel({ sdk, resources }: {
               </div>
             </>
           )}
-          <button type="submit" className="btn primary" disabled={!argv || mcpBusy || listFailed || !draft.ready || !mcpName.trim()}>
+          {invalidAddress && <span role="alert">{tr('mcp.invalidAddress')}</span>}
+          <button type="submit" className="btn primary" disabled={!destination || !!invalidAddress || !argv || mcpBusy || listFailed || !draft.ready || !mcpName.trim()}>
             <Plus size={14} />
             {tr('mcp.connectAction')}
           </button>
         </form>}
-
-        {listFailed ? (
-          <div role="alert">
-            {tr('mcp.loadError')}
-            <button type="button" className="btn ghost sm" onClick={() => void load()}>
-              {tr('mcp.retry')}
-            </button>
-          </div>
-        ) : servers.length === 0 ? (
-          <div className="empty-state">
-            {tr('mcp.empty')}
-          </div>
-        ) : (
-          <div className="panel-grid-2">
-            {servers.map((s) => (
-              <article key={s.name} className="sub-card">
-                <div
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    gap: 8,
-                    flexWrap: 'wrap',
-                  }}
-                >
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                    <strong>{s.name}</strong>
-                    <span className={s.enabled ? 'pill ok' : 'pill'}>
-                      <span className={`status-dot ${s.enabled ? 'ok' : ''}`} />
-                      {tr('mcp.transportTools', { transport: s.transport, count: s.tool_count })}
-                    </span>
-                  </div>
-                  {canManage && <div style={{ display: 'inline-flex', gap: 6 }}>
-                    {!s.sidecar && <button
-                      type="button"
-                      className="btn sm"
-                      disabled={mcpBusy}
-                      onClick={() => void handleReloadMcp(s.name)}
-                    >
-                      <RefreshCw size={12} />
-                      {tr('mcp.reload')}
-                    </button>}
-                    <button
-                      type="button"
-                      className="btn sm danger"
-                      disabled={mcpBusy}
-                      onClick={() => setRemoval(s)}
-                    >
-                      {s.sidecar ? <Plug size={12} /> : <Trash2 size={12} />}
-                      {tr(s.sidecar ? 'mcp.disconnect' : 'mcp.remove')}
-                    </button>
-                  </div>}
-                </div>
-                <div className="mono" style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>
-                  {tr('mcp.timeout', { ms: s.call_timeout_ms })}
-                </div>
-              </article>
-            ))}
-          </div>
-        )}
       </section>
+
+      {resources ?? <SlotHost name="workspace.resources" props={{}} />}
 
       {capabilities && (
         <details className="card" data-testid="capabilities-summary">

@@ -263,10 +263,10 @@ test('T3-PCOMB-09: Cloud SSE Last-Event-ID + UI leases renew-batch + 4-group nav
   const items = batch.json?.results ?? batch.json?.leases ?? (Array.isArray(batch.json) ? batch.json : null);
   assert.ok(Array.isArray(items) && items.length === 2);
   const cookies = typeof batch.headers.getSetCookie === 'function' ? batch.headers.getSetCookie() : [batch.headers.get('set-cookie') || ''];
+  assert.equal(cookies.filter((c) => c.includes('agistack_lease_session=')).length, 1);
   for (let i = 0; i < 2; i += 1) {
     assert.equal(items[i].lease_id, acquired[i].lease_id);
     assert.ok(items[i].lease?.expires_at_ms >= acquired[i].expires_at_ms);
-    assert.ok(cookies.some((c) => c.includes(`agistack_modules_${acquired[i].lease_id}=`)));
   }
   for (const l of acquired) assert.equal((await host.request('DELETE', `/api/v1/ui/leases/${l.lease_id}`, { auth: adminAuth })).status, 204);
 

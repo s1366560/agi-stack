@@ -51,7 +51,7 @@ presets:
   can_spawn: true
   max_spawn_depth: 6
   agent_to_agent_enabled: true
-  discoverable: true
+  discoverable: false
   enabled: true
   trigger:
     description: Default orchestration agent for general-purpose work.

@@ -58,7 +58,9 @@ export function RealtimeModelCard({ sdk, canConfigure, disabled = false, refresh
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<'saved' | 'cleared' | 'error'>();
   const [pendingDestination, setPendingDestination] = useState<{
+    title?: string;
     description: string;
+    confirmLabel?: string;
     run: () => void;
   } | null>(null);
   const mountedRef = useRef(true);
@@ -360,10 +362,17 @@ export function RealtimeModelCard({ sdk, canConfigure, disabled = false, refresh
                 data-testid="llm-realtime-clear-btn"
                 disabled={busy}
                 onClick={() =>
-                  void submit(
-                    { provider: null, model: null, base_url: null, clear: true },
-                    'cleared',
-                  )
+                  setPendingDestination({
+                    title: t('models.realtime.confirmClearTitle'),
+                    description: t('models.realtime.confirmClearDesc'),
+                    confirmLabel: t('models.realtime.clear'),
+                    run: () => {
+                      void submit(
+                        { provider: null, model: null, base_url: null, clear: true },
+                        'cleared',
+                      );
+                    },
+                  })
                 }
               >
                 <Trash2 size={13} aria-hidden="true" />
@@ -385,9 +394,9 @@ export function RealtimeModelCard({ sdk, canConfigure, disabled = false, refresh
       <ConfirmDialog
         open={pendingDestination !== null}
         tone="danger"
-        title={t('models.confirmEndpointTitle')}
+        title={pendingDestination?.title ?? t('models.confirmEndpointTitle')}
         description={pendingDestination?.description}
-        confirmLabel={t('models.confirmAction')}
+        confirmLabel={pendingDestination?.confirmLabel ?? t('models.confirmAction')}
         cancelLabel={t('common.cancel')}
         onCancel={() => setPendingDestination(null)}
         onConfirm={() => {

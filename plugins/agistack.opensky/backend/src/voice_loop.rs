@@ -47,7 +47,7 @@ pub(crate) struct VoiceLoopContext {
     pub(crate) broker: Arc<dyn RealtimeModelBroker>,
     pub(crate) base_config: RealtimeSessionConfig,
     pub(crate) locale: String,
-    pub(crate) display_id: Option<String>,
+    pub(crate) display_override: Option<String>,
     pub(crate) window_only: Option<bool>,
     pub(crate) start_cancel_epoch: u64,
     pub(crate) start_rebind_epoch: u64,
@@ -56,6 +56,12 @@ pub(crate) struct VoiceLoopContext {
 }
 
 impl VoiceLoopContext {
+    fn display_id(&self) -> Option<String> {
+        self.display_override
+            .clone()
+            .or_else(|| self.state.selected_display_id())
+    }
+
     fn is_valid(&self) -> bool {
         self.state.host().is_current()
             && self.state.cancel_epoch() == self.start_cancel_epoch
@@ -96,7 +102,7 @@ pub(crate) async fn run_voice_loop(
     let mut frame_ticker = tokio::time::interval(FRAME_SAMPLE_INTERVAL);
     frame_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    let mut last_frame_sha256: Option<[u8; 32]> = None;
+    let mut last_frame_sha256: Option<(String, [u8; 32])> = None;
     let mut last_rms_emit: Option<Instant> = None;
     let mut resumption_handle: Option<String> = None;
     let mut go_away_reconnects: u8 = 0;
@@ -122,6 +128,7 @@ pub(crate) async fn run_voice_loop(
                             ctx.state.voice().update_session_state(&ctx.session_id, "listening");
                             ctx.state.set_activity(true, "listening");
                             ctx.state.broadcast_status_for_tenant(&ctx.principal.tenant_id);
+                            crate::hud::publish_hud_state(&ctx.state, &ctx.principal).await;
                         }
                     }
                 }
@@ -151,12 +158,13 @@ pub(crate) async fn run_voice_loop(
                     })
                     .await
                 {
-                    emit_voice_error(&ctx, "VOICE_TOOL_RESPONSE_FAILED", &err.to_string());
+                    emit_voice_error(&ctx, "VOICE_TOOL_RESPONSE_FAILED", &err.to_string()).await;
                     break;
                 }
                 ctx.state.voice().update_session_state(&ctx.session_id, "listening");
                 ctx.state.set_activity(true, "listening");
                 ctx.state.broadcast_status_for_tenant(&ctx.principal.tenant_id);
+                crate::hud::publish_hud_state(&ctx.state, &ctx.principal).await;
             }
             maybe_audio = audio_stream.next_frame() => {
                 let Some(frame) = maybe_audio else {
@@ -165,22 +173,27 @@ pub(crate) async fn run_voice_loop(
                 if !ctx.is_valid() {
                     break;
                 }
-                let rms = if frame.rms > 0.0 && frame.rms.is_finite() {
+                let muted = ctx.state.voice().is_muted_for_tenant(&ctx.principal.tenant_id);
+                let rms = if muted {
+                    0.0
+                } else if frame.rms > 0.0 && frame.rms.is_finite() {
                     frame.rms.clamp(0.0, 1.0)
                 } else {
                     compute_pcm16_rms(&frame.pcm_le)
                 };
                 ctx.state.voice().update_session_rms(&ctx.session_id, rms);
 
-                if let Err(err) = session
-                    .send(RealtimeClientFrame::AudioPcm16 {
-                        sample_rate_hz: frame.sample_rate_hz,
-                        pcm_le: frame.pcm_le,
-                    })
-                    .await
-                {
-                    emit_voice_error(&ctx, "VOICE_AUDIO_SEND_FAILED", &err.to_string());
-                    break;
+                if !muted {
+                    if let Err(err) = session
+                        .send(RealtimeClientFrame::AudioPcm16 {
+                            sample_rate_hz: frame.sample_rate_hz,
+                            pcm_le: frame.pcm_le,
+                        })
+                        .await
+                    {
+                        emit_voice_error(&ctx, "VOICE_AUDIO_SEND_FAILED", &err.to_string()).await;
+                        break;
+                    }
                 }
 
                 let should_emit = last_rms_emit
@@ -192,26 +205,46 @@ pub(crate) async fn run_voice_loop(
                         OpenskyStreamEvent::VoiceLevel {
                             rms,
                             active: true,
-                            muted: false,
+                            muted,
                             timestamp_ms: now_ms(),
                         },
                     );
+                    crate::hud::publish_hud_audio_level(&ctx.state, &ctx.principal, rms, muted)
+                        .await;
                 }
             }
             _ = frame_ticker.tick() => {
                 if !ctx.is_valid() {
                     break;
                 }
-                if let Some((mime_type, bytes, hash)) = sample_screen_frame(&ctx).await {
-                    if last_frame_sha256 == Some(hash) {
+                let sharing = &ctx.state.sharing;
+                if sharing.stopped() {
+                    last_frame_sha256 = None;
+                    continue;
+                }
+                let _ = ctx.state.refresh_permissions(&ctx.principal).await;
+                let Some(epoch) = sharing.epoch() else {
+                    last_frame_sha256 = None;
+                    continue;
+                };
+                let frame = tokio::select! {
+                    biased;
+                    _ = sharing.invalidated(&epoch) => continue,
+                    frame = sample_screen_frame(&ctx) => frame,
+                };
+                if let Some((mime_type, bytes, hash)) = frame {
+                    if last_frame_sha256.as_ref().is_some_and(|(id, prev)| id == &epoch && prev == &hash)
+                        || !ctx.is_valid() {
                         continue;
                     }
-                    last_frame_sha256 = Some(hash);
-                    if let Err(err) = session
-                        .send(RealtimeClientFrame::ImageFrame { mime_type, bytes })
-                        .await
-                    {
-                        emit_voice_error(&ctx, "VOICE_FRAME_SEND_FAILED", &err.to_string());
+                    last_frame_sha256 = Some((epoch.clone(), hash));
+                    let sent = tokio::select! {
+                        biased;
+                        _ = sharing.invalidated(&epoch) => continue,
+                        sent = session.send(RealtimeClientFrame::ImageFrame { mime_type, bytes }) => sent,
+                    };
+                    if let Err(err) = sent {
+                        emit_voice_error(&ctx, "VOICE_FRAME_SEND_FAILED", &err.to_string()).await;
                         break;
                     }
                 }
@@ -226,17 +259,38 @@ pub(crate) async fn run_voice_loop(
                             ctx.state.voice().update_session_state(&ctx.session_id, "listening");
                             ctx.state.set_activity(true, "listening");
                             ctx.state.broadcast_status_for_tenant(&ctx.principal.tenant_id);
+                            crate::hud::publish_hud_state(&ctx.state, &ctx.principal).await;
                         }
                     }
                     Some(Ok(RealtimeServerEvent::TranscriptDelta { text, is_final })) => {
+                        let speaker = if ctx
+                            .state
+                            .voice()
+                            .session_state(&ctx.session_id)
+                            .as_deref()
+                            == Some("speaking")
+                        {
+                            "assistant"
+                        } else {
+                            "user"
+                        };
                         ctx.state.emit_sse_for_tenant(
                             &ctx.principal.tenant_id,
                             OpenskyStreamEvent::Transcript {
-                                text,
+                                text: text.clone(),
                                 is_final,
                                 locale: ctx.locale.clone(),
                             },
                         );
+                        crate::hud::publish_hud_transcript(
+                            &ctx.state,
+                            &ctx.principal,
+                            speaker,
+                            &text,
+                            is_final,
+                            false,
+                        )
+                        .await;
                     }
                     Some(Ok(RealtimeServerEvent::AudioOut { sample_rate_hz, pcm_le })) => {
                         if in_flight_tool.is_none() {
@@ -268,6 +322,7 @@ pub(crate) async fn run_voice_loop(
                             ctx.state.voice().update_session_state(&ctx.session_id, "listening");
                             ctx.state.set_activity(true, "listening");
                             ctx.state.broadcast_status_for_tenant(&ctx.principal.tenant_id);
+                            crate::hud::publish_hud_state(&ctx.state, &ctx.principal).await;
                         }
                     }
                     Some(Ok(RealtimeServerEvent::ToolCallCancellation { call_ids })) => {
@@ -287,6 +342,7 @@ pub(crate) async fn run_voice_loop(
                             ctx.state.voice().update_session_state(&ctx.session_id, "listening");
                             ctx.state.set_activity(true, "listening");
                             ctx.state.broadcast_status_for_tenant(&ctx.principal.tenant_id);
+                            crate::hud::publish_hud_state(&ctx.state, &ctx.principal).await;
                         }
                     }
                     Some(Ok(RealtimeServerEvent::ToolCall { call_id, name, arguments })) => {
@@ -302,7 +358,7 @@ pub(crate) async fn run_voice_loop(
                                 })
                                 .await
                             {
-                                emit_voice_error(&ctx, "VOICE_TOOL_RESPONSE_FAILED", &err.to_string());
+                                emit_voice_error(&ctx, "VOICE_TOOL_RESPONSE_FAILED", &err.to_string()).await;
                                 break;
                             }
                             continue;
@@ -311,12 +367,13 @@ pub(crate) async fn run_voice_loop(
                         ctx.state.voice().update_session_state(&ctx.session_id, "acting");
                         ctx.state.set_activity(true, "acting");
                         ctx.state.broadcast_status_for_tenant(&ctx.principal.tenant_id);
+                        crate::hud::publish_hud_state(&ctx.state, &ctx.principal).await;
 
                         let (tx, rx) = oneshot::channel();
                         let state_clone = Arc::clone(&ctx.state);
                         let principal_clone = ctx.principal.clone();
                         let session_id_clone = ctx.session_id.clone();
-                        let display_id_clone = ctx.display_id.clone();
+                        let display_id_clone = ctx.display_id();
                         let session_window_only = ctx.window_only;
                         let name_clone = name.clone();
                         let child = tokio::spawn(async move {
@@ -368,19 +425,31 @@ pub(crate) async fn run_voice_loop(
                                             &ctx,
                                             "VOICE_RECONNECT_FAILED",
                                             &err.to_string(),
-                                        );
+                                        )
+                                        .await;
                                         break;
                                     }
                                 }
                             }
                         }
+                        let msg = reason
+                            .unwrap_or_else(|| "Realtime voice session closed by provider.".into());
                         ctx.state.emit_sse_for_tenant(
                             &ctx.principal.tenant_id,
                             OpenskyStreamEvent::Note {
-                                text: reason.unwrap_or_else(|| "Realtime voice session closed by provider.".into()),
+                                text: msg.clone(),
                                 timestamp_ms: now_ms(),
                             },
                         );
+                        crate::hud::publish_hud_note(
+                            &ctx.state,
+                            &ctx.principal,
+                            "trouble",
+                            Some("voice_session_closed"),
+                            &msg,
+                            false,
+                        )
+                        .await;
                         break;
                     }
                     Some(Ok(RealtimeServerEvent::TurnComplete)) => {
@@ -388,10 +457,11 @@ pub(crate) async fn run_voice_loop(
                             ctx.state.voice().update_session_state(&ctx.session_id, "listening");
                             ctx.state.set_activity(true, "listening");
                             ctx.state.broadcast_status_for_tenant(&ctx.principal.tenant_id);
+                            crate::hud::publish_hud_state(&ctx.state, &ctx.principal).await;
                         }
                     }
                     Some(Err(err)) => {
-                        emit_voice_error(&ctx, "VOICE_SESSION_ERROR", &err.to_string());
+                        emit_voice_error(&ctx, "VOICE_SESSION_ERROR", &err.to_string()).await;
                         break;
                     }
                     None => break,
@@ -410,6 +480,14 @@ pub(crate) async fn run_voice_loop(
         .host()
         .desktop_audio_call(&ctx.principal, DesktopAudioRequest::StopPlayback)
         .await;
+    let _ = ctx
+        .state
+        .host()
+        .desktop_audio_call(
+            &ctx.principal,
+            DesktopAudioRequest::SetMuted { muted: false },
+        )
+        .await;
     let _ = audio_stream.close().await;
     let _ = session.close().await;
     ctx.escape_guard.release().await;
@@ -427,6 +505,8 @@ pub(crate) async fn run_voice_loop(
         );
         ctx.state
             .broadcast_status_for_tenant(&ctx.principal.tenant_id);
+        crate::hud::publish_hud_audio_level(&ctx.state, &ctx.principal, 0.0, false).await;
+        crate::hud::publish_hud_state(&ctx.state, &ctx.principal).await;
     }
     let _ = ctx.done_tx.send(true);
 }
@@ -446,7 +526,7 @@ async fn sample_screen_frame(ctx: &VoiceLoopContext) -> Option<(String, Vec<u8>,
         .desktop_inspect_call(
             &ctx.principal,
             DesktopInspectRequest::CaptureFrame {
-                display_id: ctx.display_id.clone(),
+                display_id: ctx.display_id(),
                 window_id: locked_window_id,
                 max_width: Some(1024),
                 format: Some("jpeg".into()),
@@ -588,7 +668,7 @@ async fn execute_voice_tool_call(
     }
 }
 
-fn emit_voice_error(ctx: &VoiceLoopContext, code: &str, message: &str) {
+async fn emit_voice_error(ctx: &VoiceLoopContext, code: &str, message: &str) {
     ctx.state.emit_sse_for_tenant(
         &ctx.principal.tenant_id,
         OpenskyStreamEvent::Error {
@@ -596,6 +676,15 @@ fn emit_voice_error(ctx: &VoiceLoopContext, code: &str, message: &str) {
             message: message.to_string(),
         },
     );
+    crate::hud::publish_hud_note(
+        &ctx.state,
+        &ctx.principal,
+        "trouble",
+        Some(code),
+        message,
+        false,
+    )
+    .await;
 }
 
 fn compute_pcm16_rms(pcm_le: &[u8]) -> f32 {

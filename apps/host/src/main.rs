@@ -1,16 +1,9 @@
 //! `agistack-host`: pure 5-responsibility Zero-Privilege Host bootloader powering
 //! `--profile cloud`, `--profile desktop`, `--profile headless`, and `--profile acp`.
 //!
-//! Host responsibilities ONLY:
-//! 1. Plugin lifecycle (`HostKernel` + `PluginManager`)
-//! 2. UI assembly (`/api/v1/ui/assembly`)
-//! 3. Event-driven inter-plugin bus (`HostEventBus`)
-//! 4. Dynamic route & WS isolation (`/api/v1/p/{plugin_id}/*`)
-//! 5. Security, RBAC permissions, users, tenants, and encrypted vault.
-//!
-//! All domain capabilities (Agent Loop, LLM, Tools, Plan/Todo, Orchestration,
-//! Skills, Workflows, Deliverables, Team, Memory/Graph, Dev Workspace, MCP, LSP,
-//! Browser, CUA, Observability, Plugin Tools) are equal zero-privilege plugins!
+//! Host responsibilities: plugin lifecycle, UI assembly, event bus, dynamic
+//! route/WS isolation (`/api/v1/p/{plugin_id}/*`), and security/RBAC/vault.
+//! All domain capabilities run as equal zero-privilege plugins.
 
 mod adapters;
 mod auth_bootstrap;
@@ -23,11 +16,13 @@ mod headless;
 mod host_contracts_cli;
 mod identity_adapter;
 mod logging;
+mod memory_graph_port;
 #[cfg(test)]
 use agistack_llm::echo as mock_model;
 mod plugin_cli;
 mod plugins;
 mod profile_lock;
+mod ptc_port;
 mod sandbox_wiring;
 mod session_document;
 mod storage_adapters;
@@ -43,7 +38,7 @@ use std::sync::Arc;
 use agistack_api::{build_router, ApiState};
 use agistack_core::agent::tool_pipeline::{SpillPolicyConfig, ToolExecutionPipeline};
 use agistack_harness::acp_bus::run_acp_stdio_via_kernel;
-use agistack_harness::{HarnessConfig, HarnessRuntime, PermissionPreset, PresetCatalog};
+use agistack_harness::{HarnessConfig, HarnessRuntime, PresetCatalog};
 use agistack_llm::{ImageBlobResolver, ModelsDevRegistry};
 use agistack_plugins::{PluginBootstrapOptions, PluginManager};
 use agistack_ptc_wasm::WasmtimePtcRuntime;
@@ -54,7 +49,7 @@ use agistack_tools_builtin::BuiltinToolsHost;
 #[cfg(test)]
 use agistack_vault_auth::TenantRole;
 use agistack_vault_auth::TenantUserStore;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::adapters::{
     load_legacy_settings_map, resolve_shared_vault_cipher, HostSandboxConfig,
@@ -70,7 +65,7 @@ use crate::auth_bootstrap::{
 use crate::cli::{HostCli, HostProfile};
 use crate::identity_adapter::{HostIdentity, PgIdentityBackend};
 use crate::plugins::migrate_legacy_provider_keys_to_plugin_secrets;
-use crate::sandbox_wiring::resolve_sandbox_config;
+use crate::sandbox_wiring::{initial_tool_permission, resolve_sandbox_config};
 use crate::storage_wiring::{open_storage, prepare_cloud_storage};
 use crate::wiring::{
     build_local_embedder, load_runtime_profile, SqliteAttachmentAdapter, SqliteAuditAdapter,
@@ -79,25 +74,17 @@ use crate::wiring::{
 
 const BUILTIN_PRESETS_YAML: &str = include_str!("../../../profiles/presets/builtins.yaml");
 
-fn initial_tool_permission(legacy: Option<&serde_json::Value>) -> PermissionPreset {
-    match legacy {
-        None => PermissionPreset::default(),
-        Some(row) if row.is_object() && row.get("preset").is_none() => PermissionPreset::default(),
-        Some(row) => row
-            .get("preset")
-            .and_then(serde_json::Value::as_str)
-            .and_then(PermissionPreset::parse)
-            .unwrap_or_else(|| {
-                tracing::warn!(
-                    "Tool settings unreadable. Using read-only permissions until restored."
-                );
-                PermissionPreset::ReadOnly
-            }),
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(res) = desktop_control::maybe_run_windows_uia_helper() {
+        return res;
     }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_main())
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     // Install the ring CryptoProvider process-wide before any TLS client
     // (Neo4j Bolt TLS, MCP wss:// WebSocket, etc.) calls `rustls::ClientConfig::builder()`,
     // because linking both `agistack-storage-s3` (aws-lc-rs) and `ring` disables
@@ -278,7 +265,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None if cli.profile != HostProfile::Cloud => Arc::new(sqlite.journal()),
         None => return Err("missing preflighted Cloud storage plan".into()),
     };
-    let storage = open_storage(&cli, preconnected_cloud, &sqlite)?;
+    let storage = open_storage(
+        &cli,
+        preconnected_cloud,
+        &sqlite,
+        shared_vault_cipher.is_some(),
+    )?;
     let project_id = storage.sessions.session_project_id().to_owned();
 
     // 3. Construct Pure Zero-Privilege HostKernel and attach scoped Host Ports.
@@ -356,7 +348,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &cloud_bootstrap::CubeSandboxEnvConfig::from_process_env(),
     )
     .await;
-    let desktop_arbiter = desktop_control::attach(&cli, &kernel, desktop_surface_bridge);
+    let (desktop_port, desktop_arbiter) =
+        desktop_control::attach(&cli, &kernel, desktop_surface_bridge);
 
     // 4. Hydrate initial plugin defaults (lossless migration from legacy SQLite rows if present).
     let local_attachments = Arc::new(SqliteAttachmentAdapter(sqlite.attachments()));
@@ -513,15 +506,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         plugin_manager.attach_ui_lease_backend(ui_lease_backend);
     }
     plugin_manager.enforce_package_trust();
+    desktop_control::wire_desktop_companion_lifecycle(desktop_port.as_ref(), &plugin_manager);
+    let embedder = Some(build_local_embedder(llm_allow_loopback));
+    let id_port: Arc<dyn agistack_runtime::ScopedIdentityPort> = current_identity;
+    let ptc_port_ref: Arc<dyn agistack_core::agent::ptc::PtcRuntimePort> = ptc_runtime.clone();
     session_document::register(
         &plugin_manager,
         storage.plugin_documents.clone(),
-        Some(current_identity),
+        Some(Arc::clone(&id_port)),
+    )?;
+    ptc_port::register(
+        plugin_manager.kernel(),
+        ptc_port_ref,
+        Some(Arc::clone(&id_port)),
+    )?;
+    memory_graph_port::register(
+        plugin_manager.kernel(),
+        Arc::clone(&storage.memory_resolver),
+        Arc::clone(&storage.graph),
+        embedder.clone(),
+        Some(id_port),
     )?;
     if let Some(dir) = &cli.local_market_dir {
         plugin_manager.market().enable_local_dir(dir)?;
     }
     let sweeper_harness = Arc::clone(&harness);
+    let (legacy_plans, legacy_todos) =
+        crate::session_document::legacy_plan_pair(storage.plugin_documents);
     agistack_guest_adapters::Resources {
         runtime_profile: cli.profile.as_str().to_string(),
         workspace_root: cli.workspace.clone(),
@@ -534,13 +545,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         memory_resolver: Some(storage.memory_resolver),
         graph: storage.graph,
         vectors: storage.vectors,
-        embedder: Some(build_local_embedder(llm_allow_loopback)),
+        embedder,
         image_resolver: Some(image_resolver),
-        legacy_plans: crate::session_document::legacy_document(
-            storage.plugin_documents.clone(),
-            "plans",
-        ),
-        legacy_todos: crate::session_document::legacy_document(storage.plugin_documents, "todos"),
+        legacy_plans,
+        legacy_todos,
         session_documents: storage.session_documents,
         state_persistence: Arc::new(SqliteStateAdapter(state_store)),
         schedule_ledger: Arc::new(crate::wiring::schedule::ScheduleJournal::new(
@@ -735,16 +743,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None => None,
             };
 
-            // Structured handshake line consumed by apps/desktop Electron shell.
+            // Structured JSON handshake for apps/desktop and pipes; friendly URL on interactive TTY.
             println!(
                 "{}",
-                json!({
-                    "ready": true,
-                    "profile": cli.profile.as_str(),
-                    "port": actual_addr.port(),
-                    "url": format!("http://{}", actual_addr),
-                    "safe_mode": cli.disable_external_plugins,
-                })
+                cli::format_ready_banner(
+                    cli.profile,
+                    actual_addr,
+                    cli.disable_external_plugins,
+                    std::io::IsTerminal::is_terminal(&std::io::stdout()),
+                )
             );
 
             let drain_cfg = cloud_bootstrap::resolve_shutdown_drain_config(
@@ -771,19 +778,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    if desktop_watchdog
-        .as_ref()
-        .is_some_and(desktop_watchdog::ParentDeathWatchdog::is_triggered)
-    {
-        if tokio::time::timeout(std::time::Duration::from_secs(1), kernel.dispose())
-            .await
-            .is_err()
-        {
-            tracing::warn!("desktop shutdown kernel disposal cap (1s) reached; exiting");
-        }
-    } else {
-        kernel.dispose().await;
-    }
+    desktop_control::shutdown_desktop_companion(desktop_port.as_ref()).await;
+    desktop_watchdog::dispose_kernel_bounded(&kernel, desktop_watchdog.as_ref()).await;
     Ok(())
 }
 

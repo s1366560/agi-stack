@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -292,7 +292,20 @@ test('planCiImpact scopes low-blast Rust crates, K8s operator, and single plugin
   assert.equal(cuaContract.run_tools_e2e, true);
   assert.equal(cuaContract.run_signed_sessions, false);
   assert.equal(cuaContract.run_signed_automation, false);
-  assert.equal(cuaContract.run_market_programs, false);
+  assert.equal(cuaContract.run_market_programs, true);
+  for (const file of ['apps/cua-helper/macos/Server.swift', 'apps/cua-helper/windows/Program.cs', 'apps/cua-helper/linux/src/main.rs']) {
+    const change = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: [file] });
+    assert.equal(change.run_market_programs, true, file);
+    assert.equal(change.run_tools_e2e, true, file);
+    assert.equal(change.run_signed_catalog, true, file);
+  }
+
+  for (const file of ['tests/e2e/cua/linux.py', 'tests/e2e/cua/linux_wayland.py']) {
+    const linuxFixture = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: [file] });
+    assert.equal(linuxFixture.run_tools_e2e, true);
+    assert.equal(linuxFixture.run_signed_catalog, false);
+    assert.equal(linuxFixture.run_plugin_host, true);
+  }
 
   const browserMcp = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: ['apps/browser-mcp/src/main.rs'] });
   assert.equal(browserMcp.mode, 'incremental');
@@ -382,6 +395,13 @@ test('resolveChangedFiles captures renames (both paths), deletions, and non-ASCI
   git(root, ['add', '-A']);
   git(root, ['commit', '-m', 'pr changes']);
   git(root, ['checkout', 'main']);
+  writeFile(root, 'docs/main-only.md', 'main branch');
+  git(root, ['add', '-A']);
+  git(root, ['commit', '-m', 'main changes']);
+  // A push compares the exact endpoint trees, including paths lost after a force-push.
+  const push = resolveChangedFiles(root, { baseRef: 'main', headRef: 'pr-branch', direct: true });
+  assert.equal(push.statuses.get('docs/main-only.md'), 'D');
+  assert.ok(!resolveChangedFiles(root, { baseRef: 'main', headRef: 'pr-branch' }).files.includes('docs/main-only.md'));
   git(root, ['merge', '--no-ff', 'pr-branch', '-m', 'Merge PR']);
 
   const merged = resolveChangedFiles(root, { prMerge: true });
@@ -390,6 +410,86 @@ test('resolveChangedFiles captures renames (both paths), deletions, and non-ASCI
   assert.ok(merged.files.includes('crates/renamed.rs'));
   assert.ok(merged.files.includes('crates/remove.rs'));
   assert.ok(merged.files.includes('docs/中文 笔记.md'));
+  assert.equal(merged.statuses.get('crates/old.rs'), 'R');
+  assert.equal(merged.statuses.get('crates/renamed.rs'), 'R');
+  assert.equal(merged.statuses.get('crates/remove.rs'), 'D');
+  assert.equal(merged.statuses.get('docs/中文 笔记.md'), 'A');
+});
+
+function changeset(id, overrides = {}) {
+  return JSON.stringify({
+    schema_version: 1, id, summary: 'Adjust the timeline',
+    changes: [{ plugin_id: 'agistack.agent-runtime', bump: 'patch', ...overrides }],
+  });
+}
+
+test('PR merge with a new changeset preserves UI and signed checks without scheduling unrelated builds', (t) => {
+  const root = makeTempRepo(t);
+  git(root, ['init', '--initial-branch=main']);
+  git(root, ['config', 'user.email', 'test@agistack.test']);
+  git(root, ['config', 'user.name', 'Test']);
+  writeFile(root, 'Cargo.toml', '[workspace]\nmembers = []\n');
+  git(root, ['add', '-A']);
+  git(root, ['commit', '-m', 'base']);
+  git(root, ['checkout', '-b', 'timeline']);
+  writeFile(root, '.changesets/wrap.json', changeset('wrap'));
+  writeFile(root, 'plugins/agistack.agent-runtime/ui/src/styles/timeline.css', '.title {}');
+  writeFile(root, 'plugins/agistack.agent-runtime/ui/src/timeline/DisclosureTitleLayout.test.tsx', '');
+  git(root, ['add', '-A']);
+  git(root, ['commit', '-m', 'wrap titles']);
+  git(root, ['checkout', 'main']);
+  git(root, ['merge', '--no-ff', 'timeline', '-m', 'Merge PR']);
+  const cli = (...args) => execFileSync(process.execPath,
+    [path.join(REPO_ROOT, 'scripts/ci-impact.mjs'), '--event=pull_request', ...args],
+    { cwd: root, encoding: 'utf8' }).trim();
+  const plan = JSON.parse(cli());
+  assert.equal(plan.mode, 'incremental');
+  assert.equal(plan.changed_files_count, 3);
+  for (const key of ['frontend', 'plugin_host', 'signed_catalog', 'signed_sessions', 'signed_automation', 'tools_e2e']) {
+    assert.equal(plan['run_' + key], true, key);
+  }
+  for (const key of ['rust', 'rust_lint_wasm', 'bench', 'tools_rust', 'market_programs']) {
+    assert.equal(plan['run_' + key], false, key);
+  }
+  assert.equal(cli('--pr-merge', '--market-programs'), 'skip');
+  assert.equal(cli('--pr-merge', '--market-programs', '--labels=ci:full'), 'build');
+  assert.equal(JSON.parse(cli('--base=HEAD^1')).mode, 'incremental');
+  writeFile(root, '.changesets/wrap.json', changeset('wrap', { bump: 'minor' }));
+  git(root, ['commit', '-am', 'modify declaration']);
+  assert.equal(JSON.parse(cli('--base=HEAD^1')).mode, 'full');
+});
+
+test('changeset optimization requires a validated ordinary addition and keeps all other triggers', (t) => {
+  const root = makeTempRepo(t);
+  writeFile(root, 'Cargo.toml', '[workspace]\nmembers = []\n');
+  const file = '.changesets/wrap.json';
+  const plan = (extra = [], options = {}) => planCiImpact({
+    repoRoot: root, changedFiles: [file, ...extra], statuses: new Map([[file, 'A']]), ...options,
+  });
+  writeFile(root, file, changeset('wrap'));
+  assert.equal(plan().mode, 'incremental');
+  for (const plugin of ['browser', 'lsp']) {
+    assert.equal(plan(['plugins/agistack.' + plugin + '/ui/index.ts']).run_market_programs, true);
+  }
+  for (const status of [undefined, 'M', 'R', 'D', 'T']) {
+    assert.equal(plan([], { statuses: new Map([[file, status]]) }).mode, 'full');
+  }
+  for (const other of ['Cargo.lock', 'market/release-plan.json', 'market/release-state.json',
+    '.changesets/deleted.json', 'unknown/foo', '.changesets/nested/intent.json']) {
+    assert.equal(plan([other]).mode, 'full', other);
+  }
+  assert.equal(plan([], { commitMessage: '[ci full]' }).mode, 'full');
+  assert.equal(plan([], { eventName: 'push' }).mode, 'full');
+  for (const raw of ['{', '{}', changeset('wrap', { initial: true }), changeset('wrap', { bump: 'typo' }),
+    changeset('wrap', { plugin_id: 'agistack.unknown' }), changeset('different-id')]) {
+    writeFile(root, file, raw);
+    assert.equal(plan().mode, 'full', raw);
+  }
+  rmSync(path.join(root, file));
+  assert.equal(plan().mode, 'full');
+  writeFile(root, 'other.json', changeset('wrap'));
+  symlinkSync('../other.json', path.join(root, file));
+  assert.equal(plan().mode, 'full');
 });
 
 test('buildWasmCommands emits minimal targeted commands for incremental plans and full commands for full plans', () => {
@@ -577,3 +677,44 @@ test('ci-impact CLI handles dash-prefixed commit messages and labels without par
   assert.equal(parsed.mode, 'full');
   assert.ok(parsed.reasons.some((r) => r.includes('ci:full')));
 });
+
+test('editing apps/opensky-ui or crates/desktop-surface-protocol marks agistack.opensky catalog and --market-programs affected', () => {
+  for (const file of ['apps/opensky-ui/src/main.rs', 'crates/desktop-surface-protocol/src/lib.rs']) {
+    const plan = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: [file] });
+    assert.equal(plan.mode, 'incremental', `Expected incremental mode for ${file}`);
+    assert.equal(plan.run_market_programs, true, `Expected run_market_programs=true for ${file}`);
+    assert.equal(plan.run_signed_catalog, true, `Expected run_signed_catalog=true for ${file}`);
+    assert.equal(plan.run_plugin_host, true, `Expected run_plugin_host=true for ${file}`);
+    assert.ok(
+      plan.reasons.some((r) => r.includes('agistack.opensky')),
+      `Expected agistack.opensky in plan reasons for ${file}, got: ${JSON.stringify(plan.reasons)}`,
+    );
+
+    const cliOut = execFileSync(
+      process.execPath,
+      ['scripts/ci-impact.mjs', `--changed-files=${file}`, '--market-programs'],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    );
+    assert.equal(cliOut.trim(), 'build', `Expected --market-programs=build for ${file}`);
+  }
+
+  const openskyUi = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: ['apps/opensky-ui/src/main.rs'] });
+  assert.equal(openskyUi.run_signed_sessions, false);
+  assert.equal(openskyUi.run_signed_automation, false);
+  assert.equal(openskyUi.run_tools_e2e, false);
+
+  const openskyManifest = planCiImpact({
+    repoRoot: REPO_ROOT,
+    changedFiles: ['plugins/agistack.opensky/agistack-plugin.toml'],
+  });
+  assert.equal(openskyManifest.run_market_programs, true);
+  assert.equal(openskyManifest.run_signed_catalog, true);
+
+  const programsUnitTest = planCiImpact({
+    repoRoot: REPO_ROOT,
+    changedFiles: ['scripts/plugin-programs.test.mjs'],
+  });
+  assert.equal(programsUnitTest.run_market_programs, true);
+  assert.equal(programsUnitTest.run_script_tests, true);
+});
+

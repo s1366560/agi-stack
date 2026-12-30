@@ -193,3 +193,33 @@ async fn failed_cleanup_warns_and_keeps_uncertainty_until_confirmed_reset() {
     failed(&engine, "retry").await;
     assert_eq!(*inputs.releases.lock().unwrap(), ["retry", "retry"]);
 }
+
+#[tokio::test]
+async fn failed_release_keeps_the_old_helper_and_blocks_input_until_confirmed() {
+    let (engine, old) = setup("retry");
+    engine
+        .execute("retry", &event("toggleMouse", "lost", "down"))
+        .await
+        .unwrap_err();
+    let candidate = Arc::new(crate::MockCuaProvider::default());
+    let error = engine
+        .replace_helper(candidate.clone(), "candidate".into())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "INPUT_RELEASE_UNCONFIRMED");
+    assert_eq!(engine.registry.current().unwrap().0, "test");
+    assert_eq!(
+        engine
+            .execute("retry", &event("toggleMouse", "confirmed", "down"))
+            .await
+            .unwrap_err()
+            .code,
+        "INPUT_RELEASE_UNCONFIRMED"
+    );
+    engine
+        .replace_helper(candidate, "candidate".into())
+        .await
+        .unwrap();
+    assert_eq!(old.releases.lock().unwrap().len(), 2);
+    assert_ne!(engine.registry.current().unwrap().0, "test");
+}

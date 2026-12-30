@@ -14,6 +14,7 @@ pub(super) struct Pending {
     branch: Arc<Branch>,
     events: Vec<EventEnvelope>,
     published: Vec<BoxFuture<'static, ()>>,
+    on_committed: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 /// Owns one unpublished set of registrations. Dropping it cancels the change.
@@ -40,6 +41,12 @@ impl HostKernel {
     /// In-process work still holds an outgoing activation of this row.
     pub fn has_retired_executions(&self, row: &str) -> bool {
         self.events.has_retired(&self.scope, row)
+    }
+
+    /// Number of distinct retired activation generations currently retained
+    /// by in-flight executions for this row.
+    pub fn retired_generations(&self, row: &str) -> usize {
+        self.events.retired_generations(&self.scope, row)
     }
 
     /// Direct mounts use the same boundary. An enclosing profile transaction
@@ -88,6 +95,7 @@ impl HostKernel {
             branch: branch.clone(),
             events: Vec::new(),
             published: Vec::new(),
+            on_committed: Vec::new(),
         });
         Ok(LifecycleBatch {
             preserve: Mutex::default(),
@@ -129,6 +137,16 @@ impl HostKernel {
             .filter(|p| p.branch.selected())
             .ok_or_else(|| RuntimeError::Other("activation outside a lifecycle draft".into()))?;
         batch.published.push(work);
+        Ok(())
+    }
+
+    pub(crate) fn on_committed(&self, work: Box<dyn FnOnce() + Send>) -> RuntimeResult<()> {
+        let mut guard = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let batch = guard
+            .as_mut()
+            .filter(|p| p.branch.selected())
+            .ok_or_else(|| RuntimeError::Other("activation outside a lifecycle draft".into()))?;
+        batch.on_committed.push(work);
         Ok(())
     }
 
@@ -238,14 +256,19 @@ impl LifecycleBatch {
         }
     }
 
-    fn seal(&mut self) -> (HostKernel, Option<Pending>) {
+    fn seal(&mut self, commit: bool) -> (HostKernel, Option<Pending>) {
         let host = self.host.take().expect("batch is consumed exactly once");
         host.finish_registries(&self.branch);
-        let events = host
-            .lifecycle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let mut guard = host.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let mut events = guard.take();
+        if commit {
+            if let Some(pending) = &mut events {
+                for hook in std::mem::take(&mut pending.on_committed) {
+                    hook();
+                }
+            }
+        }
+        drop(guard);
         (host, events)
     }
 
@@ -253,7 +276,7 @@ impl LifecycleBatch {
     /// notify subscribers only after releasing the lock.
     pub fn commit(mut self) -> impl Future<Output = ()> + Send + 'static {
         let cleanup = self.cleanup(true);
-        let (kernel, mut batch) = self.seal();
+        let (kernel, mut batch) = self.seal(true);
         // Replacing a generation does not disable its logical capability.
         // A real removal (no published successor) still notifies consumers.
         if let Some(batch) = &mut batch {
@@ -283,7 +306,7 @@ impl LifecycleBatch {
         // Bound release requests still need the provisional grant and the
         // original provider. Discard these private tables only after cleanup.
         self.cleanup(false).await;
-        self.seal();
+        self.seal(false);
     }
 }
 
@@ -291,7 +314,7 @@ impl Drop for LifecycleBatch {
     fn drop(&mut self) {
         if self.host.is_some() {
             drop(self.cleanup(false));
-            self.seal();
+            self.seal(false);
         }
     }
 }
@@ -334,4 +357,149 @@ pub(crate) fn release_retired(parent: &EffectStack, stack: EffectStack) -> BoxFu
         parent: parent.clone(),
         pending: Some(Box::pin(async move { stack.dispose().await })),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PluginManifestV2, PluginRuntimeKind, ScopedHostApi, ZeroPrivilegePlugin};
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    struct HookPlugin {
+        manifest: PluginManifestV2,
+        committed: Arc<AtomicUsize>,
+        published: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ZeroPrivilegePlugin for HookPlugin {
+        fn manifest(&self) -> PluginManifestV2 {
+            self.manifest.clone()
+        }
+
+        async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
+            let committed = Arc::clone(&self.committed);
+            let published = Arc::clone(&self.published);
+            host.on_committed(move || {
+                committed.fetch_add(1, Ordering::SeqCst);
+            })?;
+            host.on_published(move || async move {
+                published.store(true, Ordering::SeqCst);
+            })?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn on_committed_runs_synchronously_on_commit_and_is_discarded_on_rollback() {
+        let kernel = HostKernel::new("test");
+        let committed = Arc::new(AtomicUsize::new(0));
+        let published = Arc::new(AtomicBool::new(false));
+        let manifest = PluginManifestV2::new(
+            "demo.hook",
+            "Hook",
+            "1.0.0",
+            PluginRuntimeKind::NativeModule,
+        );
+
+        // Rollback case: on_committed must NOT run.
+        let batch = kernel
+            .defer_lifecycle(std::iter::once("demo.hook"))
+            .unwrap();
+        let plugin = Arc::new(HookPlugin {
+            manifest: manifest.clone(),
+            committed: Arc::clone(&committed),
+            published: Arc::clone(&published),
+        });
+        futures::executor::block_on(async {
+            batch
+                .view()
+                .run(kernel.mount_plugin(plugin, None, None))
+                .await
+                .unwrap();
+            batch.rollback().await;
+        });
+        assert_eq!(committed.load(Ordering::SeqCst), 0);
+        assert!(!published.load(Ordering::SeqCst));
+
+        // Commit case: on_committed runs synchronously BEFORE polling notify; on_published runs only after polling notify.
+        let batch = kernel
+            .defer_lifecycle(std::iter::once("demo.hook"))
+            .unwrap();
+        let plugin = Arc::new(HookPlugin {
+            manifest,
+            committed: Arc::clone(&committed),
+            published: Arc::clone(&published),
+        });
+        futures::executor::block_on(async {
+            batch
+                .view()
+                .run(kernel.mount_plugin(plugin, None, None))
+                .await
+                .unwrap();
+        });
+        let notify = batch.commit();
+        assert_eq!(
+            committed.load(Ordering::SeqCst),
+            1,
+            "on_committed must execute synchronously inside commit()"
+        );
+        assert!(
+            !published.load(Ordering::SeqCst),
+            "on_published must remain deferred until notify is awaited"
+        );
+        futures::executor::block_on(notify);
+        assert!(published.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn retired_generations_counts_active_draining_generations_and_clears_on_drop() {
+        let kernel = HostKernel::new("test");
+        let mut v1 =
+            PluginManifestV2::new("demo.gen", "Gen", "1.0.0", PluginRuntimeKind::NativeModule);
+        v1.schema_version = "2.1".into();
+        v1.runtime.parallel = true;
+        let mut v2 = v1.clone();
+        v2.version = "2.0.0".into();
+
+        struct Noop(PluginManifestV2);
+        #[async_trait]
+        impl ZeroPrivilegePlugin for Noop {
+            fn manifest(&self) -> PluginManifestV2 {
+                self.0.clone()
+            }
+            async fn activate(&self, _host: &ScopedHostApi) -> RuntimeResult<()> {
+                Ok(())
+            }
+        }
+
+        futures::executor::block_on(kernel.mount_plugin(Arc::new(Noop(v1)), None, None)).unwrap();
+        assert_eq!(kernel.retired_generations("demo.gen"), 0);
+
+        // Start an execution on V1 and keep it alive across replacement to V2.
+        let principal = crate::PrincipalContext::anonymous("default");
+        let binding = kernel
+            .events()
+            .bind_execution(kernel.scope(), &principal)
+            .unwrap();
+        futures::executor::block_on(binding.run(async {
+            let batch = kernel.defer_lifecycle(std::iter::once("demo.gen")).unwrap();
+            batch.preserve_executions("demo.gen").unwrap();
+            batch
+                .view()
+                .run(async {
+                    kernel.unload_plugin("demo.gen", false).await.unwrap();
+                    kernel
+                        .mount_plugin(Arc::new(Noop(v2)), None, None)
+                        .await
+                        .unwrap();
+                })
+                .await;
+            batch.commit().await;
+            assert_eq!(kernel.retired_generations("demo.gen"), 1);
+        }));
+        drop(binding);
+        assert_eq!(kernel.retired_generations("demo.gen"), 0);
+    }
 }

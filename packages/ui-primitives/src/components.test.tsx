@@ -8,8 +8,10 @@ import {
   ConfirmDialog,
   EmptyState,
   Panel,
+  Segmented,
   Select,
   StatusBanner,
+  Switch,
   Tabs,
   Toast,
   ToastProvider,
@@ -98,7 +100,7 @@ describe('ui-primitives', () => {
     unmount();
   });
 
-  it('supports keyboard navigation across Tabs', () => {
+  it('supports keyboard navigation and moves DOM focus across Tabs', () => {
     const onChange = vi.fn();
     const { unmount } = render(
       <Tabs
@@ -115,19 +117,60 @@ describe('ui-primitives', () => {
     const tablist = screen.getByRole('tablist', { name: 'Plugin sections' });
     fireEvent.keyDown(tablist, { key: 'ArrowRight' });
     expect(onChange).toHaveBeenCalledWith('market');
+    expect(screen.getByRole('tab', { name: 'Market' })).toHaveFocus();
     fireEvent.keyDown(tablist, { key: 'End' });
     expect(onChange).toHaveBeenCalledWith('audit');
+    expect(screen.getByRole('tab', { name: 'Audit' })).toHaveFocus();
     unmount();
   });
 
-  it('pushes and auto-dismisses toasts through ToastProvider and renders standalone Toast', () => {
+  it('renders accessible Switch and keyboard-navigable Segmented controls', () => {
+    const onToggle = vi.fn();
+    const onSegment = vi.fn();
+    const { unmount } = render(
+      <>
+        <Switch label="Developer mode" checked={false} onCheckedChange={onToggle} />
+        <Segmented
+          ariaLabel="Theme"
+          value="system"
+          onChange={onSegment}
+          items={[
+            { value: 'system', label: 'System' },
+            { value: 'light', label: 'Light' },
+            { value: 'dark', label: 'Dark' },
+          ]}
+        />
+      </>,
+    );
+    const sw = screen.getByRole('switch', { name: 'Developer mode' });
+    expect(sw).not.toBeChecked();
+    fireEvent.click(sw);
+    expect(onToggle).toHaveBeenCalledWith(true);
+
+    const group = screen.getByRole('radiogroup', { name: 'Theme' });
+    fireEvent.keyDown(group, { key: 'ArrowRight' });
+    expect(onSegment).toHaveBeenCalledWith('light');
+    expect(screen.getByRole('radio', { name: 'Light' })).toHaveFocus();
+    unmount();
+  });
+
+  it('pushes, invokes Undo action, and auto-dismisses toasts through ToastProvider', () => {
     vi.useFakeTimers();
+    const onUndo = vi.fn();
     try {
       function Harness() {
         const { pushToast } = useToast();
         return (
           <Button
-            onClick={() => pushToast({ title: 'Saved', message: 'Settings updated', tone: 'success', durationMs: 2000 })}
+            onClick={() =>
+              pushToast({
+                title: 'Saved',
+                message: 'Settings updated',
+                tone: 'success',
+                durationMs: 2000,
+                action: { label: 'Undo', onClick: onUndo },
+              })
+            }
           >
             Notify
           </Button>
@@ -135,7 +178,7 @@ describe('ui-primitives', () => {
       }
 
       const { unmount } = render(
-        <ToastProvider>
+        <ToastProvider dismissLabel="Close notice">
           <Harness />
           <Toast message="Standalone warning" tone="danger" />
         </ToastProvider>,
@@ -144,7 +187,11 @@ describe('ui-primitives', () => {
       expect(screen.getByRole('alert')).toHaveTextContent('Standalone warning');
       fireEvent.click(screen.getByRole('button', { name: 'Notify' }));
       expect(screen.getByRole('status')).toHaveTextContent('Settings updated');
+      fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+      expect(onUndo).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText('Settings updated')).not.toBeInTheDocument();
 
+      fireEvent.click(screen.getByRole('button', { name: 'Notify' }));
       act(() => {
         vi.advanceTimersByTime(2100);
       });

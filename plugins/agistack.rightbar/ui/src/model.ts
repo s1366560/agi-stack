@@ -64,6 +64,16 @@ export class DockModel implements RightbarNavigation {
   toggleRightbar = () => this.toggle('right');
   toggleBottom = () => this.toggle('bottom');
 
+  collapseEmpty(right: boolean, bottom: boolean) {
+    const state = this.state;
+    if (!(state.right.open && !right) && !(state.bottom.open && !bottom)) return;
+    this.set({
+      ...state, fullscreen: right && state.fullscreen,
+      right: right ? state.right : { ...state.right, open: false },
+      bottom: bottom ? state.bottom : { ...state.bottom, open: false },
+    });
+  }
+
   fullscreen() {
     this.set({ ...this.state, recent: 'right', fullscreen: !this.state.fullscreen });
   }

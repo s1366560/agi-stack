@@ -35,7 +35,7 @@ export function IslandNotice({ shown, icon, label, className = '' }: IslandNotic
   return (
     <span
       className={className ? `bt-island-notice ${className}` : 'bt-island-notice'}
-      data-shown={shown ? 'true' : undefined} style={noticeStyle} role="status" aria-live="polite"
+      data-shown={shown ? 'true' : undefined} aria-hidden={!shown} style={noticeStyle} role="status" aria-live="polite"
     >
       <span ref={innerRef} className="bt-island-notice-in">
         {icon ? <span className="bt-island-notice-ico" aria-hidden="true">{icon}</span> : null}

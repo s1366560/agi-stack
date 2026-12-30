@@ -99,6 +99,13 @@
   display: none;
 }
 
+.composer-environment-actions .composer-drafts {
+  width: 11em;
+  max-width: 100%;
+  font-size: 12px;
+  text-overflow: ellipsis;
+}
+
 .composer-pill {
   container: composer / inline-size;
   position: relative;
@@ -181,6 +188,16 @@
 .composer-actions-right {
   min-width: 0;
   margin-left: auto;
+}
+
+.composer-execution-model {
+  min-width: 0;
+  max-width: 22ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-size: 12px;
 }
 
 .composer-actions-left,

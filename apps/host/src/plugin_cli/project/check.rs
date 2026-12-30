@@ -37,6 +37,18 @@ pub(super) fn source_with_contracts(
     if data.get("artifact_hashes").is_some() || data.get("sdk_api_version").is_some() {
         return Err("the packager owns artifact_hashes and sdk_api_version".into());
     }
+    if data
+        .pointer("/ui/native_companion/program_variants")
+        .is_some()
+    {
+        return Err("the packager owns ui.native_companion.program_variants".into());
+    }
+    if data
+        .pointer("/runtime/desktop_helper/program_variants")
+        .is_some()
+    {
+        return Err("the packager owns runtime.desktop_helper.program_variants".into());
+    }
     VALIDATOR
         .as_ref()
         .map_err(Clone::clone)?
@@ -49,6 +61,7 @@ pub(super) fn source_with_contracts(
         })?;
     let contracts = agistack_runtime::CompatibilityContracts::from_manifest_value(&data)?;
     let manifest = agistack_plugins::parse_manifest_value(data)?.into_wasm_module();
+    manifest.validate_source()?;
     if !manifest.supports_portable_runtime() {
         return Err("standalone builds require a Schema 2.1+ source manifest".into());
     }
@@ -69,6 +82,17 @@ pub(super) fn source_with_contracts(
         return Err("standalone UI builds require assets.ui_dir = ui".into());
     }
     agistack_plugins::manifest::check_package_transport(&manifest)?;
+    if manifest.requires_process_v2()
+        && !contracts
+            .required_capabilities
+            .iter()
+            .any(|cap| cap == "execution:process:v2")
+    {
+        return Err(
+            "Schema 2.2 process v2 manifests must explicitly declare 'execution:process:v2' in [compatibility].required_capabilities"
+                .into(),
+        );
+    }
     permissions(&manifest, strict)?;
     if enforce_version_parity {
         check_version_parity(dir, &manifest.version)?;
@@ -153,16 +177,18 @@ fn permissions(m: &PluginManifestV2, strict: bool) -> Result<(), String> {
     // The program executor calls a fresh, single-invocation topic supplied by
     // the tool pipeline. It never needs a wildcard over tools.invoke.
     if needed.contains("event:handle:tools.invoke.run_code")
-        && m.permissions
-            .required
-            .iter()
-            .any(|g| g == "event:request:host.service.ptc-wasm")
+        && m.permissions.required.iter().any(|g| {
+            g == "event:request:host.service.ptc-wasm" || g == "event:request:host.ptc.eval"
+        })
     {
         needed.insert("event:request:ptc.callback.*".into());
     }
     if !m.runtime.mcp_servers.is_empty() {
         needed.insert("event:request:mcp.server.connect".into());
         needed.insert("event:request:mcp.server.disconnect".into());
+    }
+    if m.ui.native_companion.is_some() {
+        needed.insert("desktop:surface".into());
     }
     for (name, dir) in [
         ("skills", &m.assets.skills_dir),

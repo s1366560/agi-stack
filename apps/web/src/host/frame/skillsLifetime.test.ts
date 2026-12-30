@@ -49,7 +49,7 @@ it('drops pending writes, old actions and history on account switch even when th
   expect(old.publish(issue)).toBe(false);
   await action.run();
   expect(open).not.toHaveBeenCalled();
-  expect(store.read()).toEqual({current:[],recent:[]});
+  expect(store.read()).toEqual({current:[],recent:[],checks:[]});
   const frame = skillsFrame(result.current,'slot','SkillsPanel',new AbortController().signal)!;
   frame.publish(issue);
   await store.read().current[0].action!.run();
@@ -77,7 +77,7 @@ it('coalesces repeated issues, respects mute and permission revocation, and neve
   editor.publish(issue);
   await previous.run();
   expect(open).not.toHaveBeenCalled();
-  expect(store.read()).toEqual({current:[],recent:[]});
+  expect(store.read()).toEqual({current:[],recent:[],checks:[]});
   store.configure(assembly,()=>true);
   expect(store.read().current).toHaveLength(0);
   const policy = assembly.notification_policies![id];

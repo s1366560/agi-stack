@@ -95,6 +95,9 @@ importers:
       '@agistack/observability-ui':
         specifier: workspace:*
         version: link:../../plugins/agistack.observability/ui
+      '@agistack/orchestration-contracts':
+        specifier: workspace:*
+        version: link:../../plugins/agistack.orchestration/contracts
       '@agistack/orchestration-ui':
         specifier: workspace:*
         version: link:../../plugins/agistack.orchestration/ui
@@ -406,6 +409,9 @@ importers:
 
   plugins/agistack.browser/ui:
     dependencies:
+      '@agistack/plugin-contracts':
+        specifier: workspace:*
+        version: link:../../../packages/plugin-contracts
       '@agistack/plugin-ui-sdk':
         specifier: workspace:*
         version: link:../../../packages/plugin-ui-sdk
@@ -416,18 +422,33 @@ importers:
       '@agistack/plugin-bundler':
         specifier: workspace:*
         version: link:../../../packages/plugin-bundler
+      '@testing-library/react':
+        specifier: ^16.3.0
+        version: 16.3.3(@testing-library/dom@10.4.2)(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@types/react':
         specifier: ^19.1.2
         version: 19.3.3
+      '@types/react-dom':
+        specifier: ^19.1.2
+        version: 19.3.0(@types/react@19.3.3)
+      jsdom:
+        specifier: ^26.1.0
+        version: 26.1.0(supports-color@7.2.0)
       react:
         specifier: ^19.1.0
         version: 19.3.1
+      react-dom:
+        specifier: ^19.1.0
+        version: 19.3.1(react@19.3.1)
       typescript:
         specifier: ^5.8.3
         version: 5.9.3
       vite:
         specifier: ^6.3.5
         version: 6.4.6(@types/node@26.6.12)(jiti@2.7.0)
+      vitest:
+        specifier: ^3.1.4
+        version: 3.2.7(@types/debug@4.1.13)(@types/node@26.6.12)(jiti@2.7.0)(jsdom@26.1.0(supports-color@7.2.0))(supports-color@7.2.0)
 
   plugins/agistack.cloud-edge/contracts: {}
 

@@ -2,12 +2,16 @@
 // Incremental CI impact planner computing affected jobs, Cargo crates, Wasm targets,
 // ts-rs contract groups, and signed E2E suites. Fails closed to full mode on any ambiguity.
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { loadChangesets } from './plugin-governance/changesets.mjs';
 import {
+  PLUGIN_E2E_SUITES,
   E2E_TEST_OWNER,
+  MARKET_PROGRAM_CRATE_DIRS,
+  PLUGIN_COMPANION_CRATES,
   SIGNED_SUITE_NAMES,
   WASM_CORE_CRATES,
   WASM_GUEST_CRATES,
@@ -29,6 +33,8 @@ const GLOBAL_FULL_FILES = new Set([
   '.github/workflows/ci.yml',
   'scripts/ci-impact.mjs',
   'scripts/lib/ci-graph.mjs',
+  'scripts/plugin-governance/changesets.mjs',
+  'scripts/plugin-governance/semver.mjs',
   'scripts/plugin-governance/toml.mjs',
   'scripts/ci-run-wasm.mjs',
   'scripts/export-ts.mjs',
@@ -49,7 +55,7 @@ const RUST_METADATA_SCRIPT_PATTERNS = [
   /^scripts\/plugin-workspace(?:\.test)?\.mjs$/,
   /^scripts\/export-ts(?:\.test)?\.mjs$/,
   /^scripts\/plugin-governance\.test\.mjs$/,
-  /^scripts\/plugin-governance\/(?!policy-parity\.test\.mjs$|client-first(?:-regression)?\.test\.mjs$|contract-continuity\.test\.mjs$|publisher-gate(?:-releases)?\.test\.mjs$).+\.mjs$/,
+  /^scripts\/plugin-governance\/(?!policy-parity\.test\.mjs$|client-first(?:-regression)?\.test\.mjs$|companion-graph\.test\.mjs$|contract-continuity\.test\.mjs$|publisher-gate(?:-releases)?\.test\.mjs$).+\.mjs$/,
   /^scripts\/desktop-update-manifest\.mjs$/,
   /^tests\/e2e\/lib\/(?:static_audit|source_parsers)\.mjs$/,
 ];
@@ -67,25 +73,22 @@ function toPosix(rel) {
 }
 
 function parseNullDelimitedNameStatus(buffer) {
-  const tokens = buffer.toString('utf8').split('\0').filter((t) => t.length > 0);
-  const files = new Set();
-  for (let i = 0; i < tokens.length; i += 1) {
-    const status = tokens[i];
-    if (/^[RC]\d*$/.test(status)) {
-      if (i + 2 < tokens.length) {
-        files.add(toPosix(tokens[i + 1]));
-        files.add(toPosix(tokens[i + 2]));
-      }
-      i += 2;
-    } else if (i + 1 < tokens.length) {
-      files.add(toPosix(tokens[i + 1]));
-      i += 1;
+  const tokens = buffer.toString('utf8').split('\0');
+  const statuses = new Map();
+  for (let i = 0; i < tokens.length - 1;) {
+    const status = tokens[i++][0];
+    // Classify both sides of a rename, without mistaking its destination for an addition.
+    const count = status === 'R' || status === 'C' ? 2 : 1;
+    for (let n = 0; n < count; n++) {
+      const file = tokens[i++];
+      if (!file || !status) throw new Error('Incomplete git diff');
+      statuses.set(toPosix(file), status);
     }
   }
-  return [...files].sort();
+  return { files: [...statuses.keys()].sort(), statuses };
 }
 
-export function resolveChangedFiles(repoRoot, { baseRef = '', headRef = 'HEAD', prMerge = false } = {}) {
+export function resolveChangedFiles(repoRoot, { baseRef = '', headRef = 'HEAD', prMerge = false, direct = false } = {}) {
   try {
     let rangeArgs;
     if (prMerge) {
@@ -95,18 +98,38 @@ export function resolveChangedFiles(repoRoot, { baseRef = '', headRef = 'HEAD', 
       });
       rangeArgs = ['HEAD^1', 'HEAD'];
     } else if (baseRef) {
-      rangeArgs = [`${baseRef}...${headRef}`];
+      rangeArgs = direct ? [baseRef, headRef] : [`${baseRef}...${headRef}`];
     } else {
       return { files: [], ok: false, reason: 'No git diff range specified' };
     }
     const raw = execFileSync(
       'git',
-      ['-c', 'core.quotepath=false', 'diff', '--no-renames', '--name-status', '-z', ...rangeArgs],
+      ['-c', 'core.quotepath=false', 'diff', '--find-renames', '--name-status', '-z', ...rangeArgs],
       { cwd: repoRoot, maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
     );
-    return { files: parseNullDelimitedNameStatus(raw), ok: true, reason: 'git diff ok' };
+    return { ...parseNullDelimitedNameStatus(raw), ok: true, reason: 'git diff ok' };
   } catch (error) {
     return { files: [], ok: false, reason: error.message || 'git diff failed' };
+  }
+}
+
+// Only ordinary additions are metadata. Release PRs consume existing declarations.
+// The separate pr-gate still validates intent against the actual plugin inventory.
+function ordinaryChangesets(repoRoot, files, statuses) {
+  const touched = files.filter((file) => file.startsWith('.changesets/'));
+  if (!touched.length || files.includes('market/release-plan.json') || files.includes('market/release-state.json')) return false;
+  if (!touched.every((file) => statuses.get(file) === 'A' && /^\.changesets\/[^/]+\.json$/.test(file))) return false;
+  try {
+    if (!lstatSync(path.join(repoRoot, '.changesets')).isDirectory()) return false;
+    // The shared loader only accepts regular files and checks the schema and duplicate IDs.
+    const declarations = new Map(loadChangesets(repoRoot).files.map((item) => [item.file, item]));
+    return touched.every((file) => {
+      const item = declarations.get(file);
+      return item && file === `.changesets/${item.id}.json`
+        && item.changes.every((c) => !c.initial && Object.hasOwn(PLUGIN_E2E_SUITES, c.plugin_id));
+    });
+  } catch {
+    return false;
   }
 }
 
@@ -157,6 +180,7 @@ function anyInSet(iterable, targetSet) {
 export function planCiImpact({
   repoRoot,
   changedFiles = [],
+  statuses = new Map(),
   diffOk = true,
   eventName = 'pull_request',
   ref = '',
@@ -196,7 +220,9 @@ export function planCiImpact({
     }
   }
 
+  const changesetsAreMetadata = ordinaryChangesets(repoRoot, files, statuses);
   const reasons = [];
+  if (changesetsAreMetadata) reasons.push('new changesets validated as metadata');
   const directCrates = new Set();
   const directPlugins = new Set();
   const signedSuites = new Set();
@@ -214,6 +240,7 @@ export function planCiImpact({
   const generatedDirsTouched = new Set();
 
   for (const file of files) {
+    if (changesetsAreMetadata && file.startsWith('.changesets/')) continue;
     let classified = false;
 
     const crateDir = findCrateDirForFile(graph, file);
@@ -260,9 +287,15 @@ export function planCiImpact({
         runWebFrontend = true;
         generatedDirsTouched.add(`plugins/${pluginId}/contracts/src/generated`);
       }
-      if (pluginId === 'agistack.browser' || pluginId === 'agistack.lsp') {
+      if (['agistack.browser', 'agistack.lsp', 'agistack.opensky', 'agistack.cua'].includes(pluginId)) {
         runMarketPrograms = true;
       }
+    }
+
+    if (file.startsWith('apps/cua-helper/')) {
+      directPlugins.add('agistack.cua');
+      runMarketPrograms = true;
+      classified = true;
     }
 
     if (file.startsWith('apps/desktop/')) {
@@ -356,7 +389,11 @@ export function planCiImpact({
       ) {
         signedSuites.add('catalog');
       }
-      if (file === 'scripts/plugin-programs.mjs' || file === 'scripts/lib/plugin-programs.test.mjs') {
+      if (
+        file === 'scripts/plugin-programs.mjs'
+        || file === 'scripts/plugin-programs.test.mjs'
+        || file === 'scripts/lib/plugin-programs.test.mjs'
+      ) {
         runMarketPrograms = true;
       }
       if (file === 'scripts/plugin-workspace.mjs') {
@@ -367,6 +404,9 @@ export function planCiImpact({
       }
     }
 
+    if (/^\.github\/workflows\/plugin-(?:build|cli|pack|market-index|programs)\.yml$/.test(file)) {
+      runScriptTests = true;
+    }
     if (file === '.github/workflows/plugin-programs.yml' || file === '.github/workflows/plugin-market-index.yml') {
       runMarketPrograms = true;
       classified = true;
@@ -402,6 +442,9 @@ export function planCiImpact({
     if (file === 'tests/e2e/cua/window_filter.test.mjs' || file === 'tests/e2e/cua/window_filter.mjs') {
       runScriptTests = true;
       classified = true;
+    } else if (file === 'tests/e2e/cua/linux.py' || file === 'tests/e2e/cua/linux_wayland.py') {
+      signedSuites.add('tools-e2e');
+      classified = true;
     } else if (/^tests\/e2e\//.test(file) && !classified) {
       const owner = E2E_TEST_OWNER.get(file);
       if (owner) {
@@ -410,10 +453,6 @@ export function planCiImpact({
         // Non-CI or newly added E2E test: fail-closed on signed suites if under tests/e2e/.
         runAllSigned = true;
       }
-      classified = true;
-    }
-
-    if (/^apps\/cua-helper\//.test(file)) {
       classified = true;
     }
 
@@ -445,6 +484,14 @@ export function planCiImpact({
     const match = dir.match(/^plugins\/(agistack\.[^/]+)\//);
     if (match) directPlugins.add(match[1]);
   }
+  // Propagate native UI companion crate closures (e.g. apps/opensky-ui -> crates/desktop-surface-protocol)
+  // to their owning plugin so PLUGIN_E2E_SUITES activates the required signed E2E suites.
+  for (const [companionDir, pluginId] of Object.entries(PLUGIN_COMPANION_CRATES)) {
+    const companionClosure = forwardClosure(graph, [companionDir], { includeDev: false });
+    if (anyInSet(directCrates, companionClosure)) {
+      directPlugins.add(pluginId);
+    }
+  }
 
   const { suites: pluginSuites, unmappedPlugins } = affectedE2eSuitesForPlugins(directPlugins);
   if (unmappedPlugins.length > 0) {
@@ -475,7 +522,7 @@ export function planCiImpact({
   const browserMcpClosure = forwardClosure(graph, ['apps/browser-mcp'], { includeDev: false });
   const cuaMcpClosure = forwardClosure(graph, ['apps/cua-mcp'], { includeDev: false });
   const lspMcpClosure = forwardClosure(graph, ['apps/lsp-mcp'], { includeDev: false });
-  const marketProgramsClosure = forwardClosure(graph, ['apps/browser-mcp', 'apps/lsp-mcp'], { includeDev: false });
+  const marketProgramsClosure = forwardClosure(graph, MARKET_PROGRAM_CRATE_DIRS, { includeDev: false });
   const operatorClosure = forwardClosure(graph, ['apps/operator'], { includeDev: true });
   const wasmCoreDirs = WASM_CORE_CRATES.map((n) => graph.byName.get(n)).filter(Boolean);
   const wasmCoreClosure = forwardClosure(graph, wasmCoreDirs, { includeDev: false });
@@ -673,7 +720,6 @@ export function formatStepSummary(plan) {
     ['tools-e2e', plan.run_tools_e2e ? 'run' : 'skip'],
     ['frontend', plan.run_frontend ? `run (${plan.frontend_scope})` : 'skip'],
     ['script-tests', plan.run_script_tests ? 'run' : 'skip'],
-    ['market-programs', plan.run_market_programs ? 'build' : 'skip'],
   ];
   const lines = [
     '### CI Impact Plan',
@@ -710,6 +756,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
 
   const repoRoot = values.root ? path.resolve(values.root) : process.cwd();
   let changedFiles = [];
+  let statuses;
   let diffOk = true;
   if (values['changed-files'] !== undefined) {
     changedFiles = values['changed-files'].split(',').map((s) => s.trim()).filter(Boolean);
@@ -719,12 +766,14 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       prMerge: values['pr-merge'] || (!values.base && values.event === 'pull_request'),
     });
     changedFiles = resolved.files;
+    statuses = resolved.statuses;
     diffOk = resolved.ok;
   }
 
   const plan = planCiImpact({
     repoRoot,
     changedFiles,
+    statuses,
     diffOk,
     eventName: values.event,
     ref: values.ref,

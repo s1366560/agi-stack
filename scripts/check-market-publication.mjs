@@ -44,18 +44,28 @@ export function officialPlugins(plugins) {
   });
 }
 
-export function publishedOfficialPlugins(plugins, releaseStatePath = null, releasePlanPath = null) {
+export function publishedOfficialPlugins(
+  plugins,
+  releaseStatePath = null,
+  releasePlanPath = null,
+  policyPath = null,
+) {
   if (releaseStatePath && existsSync(releaseStatePath)) {
     const state = JSON.parse(readFileSync(releaseStatePath, 'utf8'));
     if (!isPlainObject(state) || state.schema_version !== 1 || !isPlainObject(state.packages)) {
       throw new Error(`Invalid release state at ${releaseStatePath}: expected schema_version 1`);
     }
+    const policy = policyPath && existsSync(policyPath)
+      ? loadCompatibilityPolicy(policyPath)
+      : null;
+    const retiredByPolicy = policy?.retired_packages ?? {};
     const workspaceById = new Map(officialPlugins(plugins).map(item => [item.id, item]));
     const byId = new Map();
     for (const id of Object.keys(state.packages).sort()) {
       const entry = state.packages[id];
       if (!isPlainObject(entry) || entry.kind !== 'official') continue;
-      if (!workspaceById.has(id)) {
+      const isRetired = entry.status === 'retired' || Object.prototype.hasOwnProperty.call(retiredByPolicy, id);
+      if (!workspaceById.has(id) && !isRetired) {
         throw new Error(`Published plugin '${id}' in ${releaseStatePath} is missing from ${plugins}`);
       }
       const version = entry.latest_stable_version ?? entry.latest_prerelease_version;
@@ -97,18 +107,31 @@ export function loadCompatibilityPolicy(policyPath) {
   if (!Array.isArray(raw.host_releases)) {
     throw new Error(`Invalid compatibility policy ${policyPath}: host_releases must be an array`);
   }
-  for (const field of ['legacy_v1_caps', 'legacy_v1_allowed_versions', 'legacy_v1_upgrade_notes', 'package_overrides']) {
+  for (const field of [
+    'legacy_v1_caps',
+    'legacy_v1_allowed_versions',
+    'legacy_v1_upgrade_notes',
+    'package_overrides',
+    'retired_packages',
+  ]) {
     if (raw[field] !== undefined && !isPlainObject(raw[field])) {
       throw new Error(`Invalid compatibility policy ${policyPath}: ${field} must be an object`);
+    }
+  }
+  if (raw.legacy_v1_excluded !== undefined) {
+    if (!Array.isArray(raw.legacy_v1_excluded) || raw.legacy_v1_excluded.some((id) => typeof id !== 'string' || !id.trim())) {
+      throw new Error(`Invalid compatibility policy ${policyPath}: legacy_v1_excluded must be an array of non-empty strings`);
     }
   }
   return {
     schema_version: 1,
     host_releases: raw.host_releases,
     legacy_v1_caps: raw.legacy_v1_caps ?? {},
+    legacy_v1_excluded: raw.legacy_v1_excluded ?? [],
     legacy_v1_allowed_versions: raw.legacy_v1_allowed_versions ?? {},
     legacy_v1_upgrade_notes: raw.legacy_v1_upgrade_notes ?? {},
     package_overrides: raw.package_overrides ?? {},
+    retired_packages: raw.retired_packages ?? {},
   };
 }
 
@@ -456,10 +479,20 @@ export function checkDualIndexPublication({ v1, v2, policy, releases = null }) {
   const v1ById = indexPackagesById(v1, 'Legacy v1');
   const v2ById = indexPackagesById(v2, 'Contract-Aware v2');
 
+  const excludedSet = new Set(Array.isArray(policy.legacy_v1_excluded) ? policy.legacy_v1_excluded : []);
+  for (const id of excludedSet) {
+    if (Object.prototype.hasOwnProperty.call(policy.legacy_v1_caps, id)) {
+      throw new Error(`Policy conflict: ${id} cannot appear in both legacy_v1_caps and legacy_v1_excluded`);
+    }
+    if (v1ById.has(id)) {
+      throw new Error(`Legacy v1 leaked excluded package ${id}`);
+    }
+  }
+
   const v1Ids = [...v1ById.keys()].sort();
-  const v2Ids = [...v2ById.keys()].sort();
-  if (canonicalJson(v1Ids) !== canonicalJson(v2Ids)) {
-    throw new Error(`Dual-index package set mismatch between v1 (${v1Ids.length}) and v2 (${v2Ids.length})`);
+  const expectedV1Ids = [...v2ById.keys()].filter((id) => !excludedSet.has(id)).sort();
+  if (canonicalJson(v1Ids) !== canonicalJson(expectedV1Ids)) {
+    throw new Error(`Dual-index package set mismatch between v1 (${v1Ids.length}) and expected v2 minus excluded (${expectedV1Ids.length})`);
   }
 
   for (const [id, v1Rec] of v1ById) {
@@ -537,9 +570,9 @@ export function checkDualIndexPublication({ v1, v2, policy, releases = null }) {
   if (Array.isArray(releases)) {
     // v2 MUST publish every workspace official plugin at its current stable version (including Bot 0.4.0).
     checkVersions(v2, releases);
-    // v1 MUST publish every uncapped workspace official plugin at its current stable version.
+    // v1 MUST publish every uncapped, non-excluded workspace official plugin at its current stable version.
     const uncappedReleases = releases.filter(
-      ({ id }) => !Object.prototype.hasOwnProperty.call(policy.legacy_v1_caps, id),
+      ({ id }) => !Object.prototype.hasOwnProperty.call(policy.legacy_v1_caps, id) && !excludedSet.has(id),
     );
     checkVersions(v1, uncappedReleases);
   }
@@ -604,7 +637,9 @@ export function verifyDualIndexPublication({
     }
   }
   const policy = loadCompatibilityPolicy(policyPath);
-  const releases = requireWorkspaceReleases ? publishedOfficialPlugins(plugins, releaseState, releasePlan) : null;
+  const releases = requireWorkspaceReleases
+    ? publishedOfficialPlugins(plugins, releaseState, releasePlan, policyPath)
+    : null;
   checkDualIndexPublication({ v1, v2, policy, releases });
 }
 
@@ -620,7 +655,7 @@ export function verifyPublication(options) {
   execFileSync(options.host, ['plugin', 'index-verify', options.index, '--trusted-keys', options.keys], { stdio: 'pipe' });
   checkVersions(
     JSON.parse(readFileSync(options.index, 'utf8')),
-    publishedOfficialPlugins(options.plugins, options.releaseState ?? null, options.releasePlan ?? null),
+    publishedOfficialPlugins(options.plugins, options.releaseState ?? null, options.releasePlan ?? null, options.policy ?? null),
   );
 }
 

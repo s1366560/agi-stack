@@ -1,4 +1,4 @@
-import { layoutFrame, chat, sessionList } from './lib/plugin_frames.mjs';
+import { layoutFrame, chat, clickGuestControl, sessionList } from './lib/plugin_frames.mjs';
 // A real rightbar layout and two signed contributions run in the same document.
 import assert from 'node:assert/strict';
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -170,7 +170,7 @@ async function open(page,v) {
   if (!await sidebar.isVisible()) await chat(page).getByTestId('toggle-rightbar-btn').click();
   await sidebar.getByTestId('rightbar-add-btn').waitFor();
   if (!await sidebar.getByTestId('rightbar-guide').isVisible()) await sidebar.getByTestId('rightbar-add-btn').click();
-  await sidebar.getByTestId('rightbar-guide-notes').filter({hasText:'Notes '+v}).click();
+  await clickGuestControl(sidebar.getByTestId('rightbar-guide-notes').filter({hasText:'Notes '+v}));
 }
 async function assertPanel(page,v) {
   const panel = body(page,v);

@@ -1,6 +1,6 @@
 [package]
 name = "agistack-observability"
-version = "0.3.6"
+version = "0.3.9"
 edition = "2021"
 rust-version = "1.100.1"
 license = "MIT"
@@ -9,7 +9,7 @@ license = "MIT"
 crate-type = ["rlib", "cdylib"]
 
 [features]
-default = []
+default = ["in-host"]
 in-host = ["agistack-plugin-sdk/in-host"]
 
 [dependencies]

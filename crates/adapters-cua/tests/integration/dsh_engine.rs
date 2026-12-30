@@ -444,6 +444,13 @@ impl CuaProvider for SlowProvider {
             }
             "releaseHeldInputs" => Ok(json!({"released":0})),
             "listApps" => Ok(json!([])),
+            "getState" => {
+                self.started.notify_one();
+                self.resume.notified().await;
+                Ok(
+                    json!({"snapshotId":"late","elements":[{"elementId":"e","role":"Button"}],"truncated":false}),
+                )
+            }
             _ => unreachable!(),
         }
     }
@@ -475,5 +482,125 @@ async fn reset_waits_for_existing_dispatch_but_other_sessions_can_proceed() {
     assert_eq!(
         engine.execute("s", &select).await.unwrap_err().code,
         "APP_CONSENT_REQUIRED"
+    );
+}
+
+#[tokio::test]
+async fn revocation_during_wait_discards_in_flight_match() {
+    let slow = Arc::new(SlowProvider::default());
+    let engine = engine(slow.clone());
+    grant(&engine, "com.example.App", CuaConsentChoice::AlwaysAllow);
+    slow.resume.notify_one();
+    engine
+        .execute("s", &req("getApp", json!({"selector":"com.example.App"})))
+        .await
+        .unwrap();
+    slow.started.notified().await;
+    let wait = req(
+        "waitForElement",
+        json!({"appHandle":"h","windowId":"w","match":{"role":"Button"}}),
+    );
+    let (result, ()) = tokio::join!(engine.execute("s", &wait), async {
+        slow.started.notified().await;
+        assert!(engine.revoke("com.example.App").unwrap());
+        slow.resume.notify_one();
+    });
+    assert_eq!(result.unwrap_err().code, "INVALID_APP_HANDLE");
+    assert!(engine.sessions.lookup_handle("s", "h").is_none());
+}
+
+struct Observations {
+    frames: std::sync::Mutex<std::collections::VecDeque<Value>>,
+    writes: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl CuaProvider for Observations {
+    fn provider_name(&self) -> &str {
+        "recorded"
+    }
+    fn platform(&self) -> &str {
+        "fixture"
+    }
+    async fn system_status(&self) -> CuaSystemPermissionStateDto {
+        unreachable!()
+    }
+    async fn dispatch(&self, _: &str, request: &DshCuaRequest) -> Result<Value, DshCuaError> {
+        Ok(match request.method.as_str() {
+            "getCapabilities" => {
+                json!({"methods":["getApp","listWindows","getState","invoke","untrustedName"]})
+            }
+            "getApp" => json!({"appHandle":"h","appId":"com.demo.Test"}),
+            "getState" => self
+                .frames
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected read"),
+            _ => {
+                self.writes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                json!({"dispatched":true})
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn recorded_observations_wait_for_a_unique_complete_match_and_refresh_ids() {
+    let provider = Arc::new(Observations {
+        frames: std::sync::Mutex::new(
+            serde_json::from_str(include_str!("observations.json")).unwrap(),
+        ),
+        writes: Default::default(),
+    });
+    let engine = engine(provider.clone()).with_unattended_consent(true);
+    let caps = engine
+        .execute("s", &req("getCapabilities", json!({})))
+        .await
+        .unwrap();
+    let catalog = engine.catalog_entries("agistack.cua");
+    let schema = &catalog.iter().find(|t| t["name"] == "cua").unwrap()["input_schema"];
+    let methods = schema["properties"]["method"]["enum"].as_array().unwrap();
+    assert!(methods.contains(&json!("waitForElement")));
+    assert!(!methods.contains(&json!("pressKey")) && !methods.contains(&json!("untrustedName")));
+    assert_eq!(caps["methods"], json!(methods));
+    assert!(!engine.api_reference().contains("win.pressKey("));
+    engine
+        .execute("s", &req("getApp", json!({"selector":"com.demo.Test"})))
+        .await
+        .unwrap();
+    let bad = req(
+        "pressKey",
+        json!({"appHandle":"h","windowId":"w","key":"A"}),
+    );
+    assert_eq!(
+        engine.execute("s", &bad).await.unwrap_err().code,
+        "UNSUPPORTED_OPERATION"
+    );
+    let wait = req(
+        "waitForElement",
+        json!({"appHandle":"h","windowId":"w","match":{"title":"Ready"}}),
+    );
+    for status in ["incomplete", "ambiguous", "incomplete", "matched"] {
+        let read = engine.execute("s", &wait).await.unwrap();
+        assert_eq!(read["status"], status, "{read}");
+        assert_eq!(read.get("element").is_some(), status == "matched");
+    }
+    let read = req(
+        "getState",
+        json!({"appHandle":"h","windowId":"w","details":true,"showDiff":true}),
+    );
+    let diff = engine.execute("s", &read).await.unwrap();
+    assert_eq!(diff["delta"]["updated"][0]["elementId"], "new");
+    assert_eq!(diff["delta"]["added"][0]["title"], "Close");
+    assert_eq!(diff["delta"]["removed"].as_array().unwrap().len(), 1);
+    assert!(!diff.to_string().contains("old-secret"));
+    let partial = engine.execute("s", &read).await.unwrap();
+    assert_eq!(partial["truncated"], true);
+    assert!(partial.get("unchanged").is_none() && partial.get("delta").is_none());
+    assert_eq!(
+        provider.writes.load(std::sync::atomic::Ordering::Relaxed),
+        0
     );
 }

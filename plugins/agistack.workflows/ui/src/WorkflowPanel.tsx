@@ -2,36 +2,38 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { History, Play, Plus, Square, Workflow } from 'lucide-react';
 import { useI18n, usePluginScope } from '@agistack/plugin-ui-sdk';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
-import type { RegisterWorkflowRequest } from '@agistack/workflows-contracts/generated/RegisterWorkflowRequest';
 import type { RunWorkflowRequest } from '@agistack/workflows-contracts/generated/RunWorkflowRequest';
 import type { WorkflowRunDto } from '@agistack/workflows-contracts/generated/WorkflowRunDto';
 import type { WorkflowSummaryDto } from '@agistack/workflows-contracts/generated/WorkflowSummaryDto';
-import { GateSummary, useWorkflowDraft } from './WorkflowDraft';
+import { GateSummary, registrationStatus, useWorkflowDraft } from './WorkflowDraft';
 import { AgentStep, boundStep } from './AgentStep';
+import { workflowAccess } from './workflowAccess';
 import { useWorkflowReport, useWorkflowSdk } from './WorkflowProvider';
 import { translateWorkflows } from './locale';
 import type { WorkflowsI18nKey, WorkflowsTranslator } from './locale';
 
 import { useWorkflowRuns, withActiveRuns, cancellable as CANCELLABLE_RUN_STATUSES } from './useWorkflowRuns';
+import { extractWorkflowInputFields, WorkflowInputFields } from './WorkflowInputFields';
 
 export function WorkflowPanel() {
   const sdk = useWorkflowSdk();
   const report = useWorkflowReport();
   if (!sdk) return null;
+  if (workflowAccess(sdk) === 'none') return <RecordsUnavailable sdk={sdk}/>;
   if (report?.snapshot?.revoked) return <RecordsUnavailable sdk={sdk} refresh={report.refresh} />;
   return <WorkflowEditor sdk={sdk} />;
 }
 
-function RecordsUnavailable({ sdk, refresh }: { sdk: PluginUiSdk; refresh: () => void }) {
+function RecordsUnavailable({ sdk, refresh }: { sdk: PluginUiSdk; refresh?: () => void }) {
   const { t } = useI18n();
   const { locale } = usePluginScope(sdk);
   const tr: WorkflowsTranslator = (key, params) => translateWorkflows(key, locale, t, params);
   return (
     <div className="card-title">
       <span role="status">{tr('workflows.recordsUnavailable')}</span>
-      <button type="button" className="btn sm" onClick={refresh}>
+      {refresh && <button type="button" className="btn sm" onClick={refresh}>
         {tr('workflows.checkAgain')}
-      </button>
+      </button>}
     </div>
   );
 }
@@ -133,17 +135,22 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
   const target = report?.snapshot?.target;
   const trace = useRef<HTMLDivElement>(null);
   const workflowRoutes = sdk.routes;
+  const access = workflowAccess(sdk);
+  const canRegister = access === 'register';
+  const canRun = canRegister || access === 'run';
   const generation = useRef(0);
 
   const [registered, setRegistered] = useState(false);
   const [registering, setRegistering] = useState(false);
   const [workflows, setWorkflows] = useState<WorkflowSummaryDto[]>([]);
-  const registration = useWorkflowDraft(sdk, activeSessionId);
+  const [listState, setListState] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const registration = useWorkflowDraft(canRegister ? sdk : undefined, activeSessionId);
   const {id:wfId,name:wfName,prompt:wfPrompt,gate:wfGate} = registration.form;
   const [input, setInput] = useState('');
   const [runId, setRunId] = useState('');
   const [restoring, setRestoring] = useState(false);
   const [error, setError] = useState<WorkflowsI18nKey | null>(null);
+  const [pendingCancelRun, setPendingCancelRun] = useState<WorkflowRunDto | null>(null);
 
   const runs = useWorkflowRuns(sdk, activeSessionId, generation, setError);
   const {recent:recentRuns,selected:lastRun,setSelected:setLastRun,loading:loadingRuns,load:loadRunsHistory} = runs;
@@ -159,12 +166,15 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
       : '';
     try {
       setError(null);
+      setListState('loading');
       const wfs = await workflowRoutes.fetch<WorkflowSummaryDto[]>('/workflows' + query);
       if (ticket !== generation.current || order !== loadOrder.current) return;
+      if (!Array.isArray(wfs)) throw Error('Invalid workflow list');
       setWorkflows(wfs);
+      setListState('ready');
     } catch {
-      if (ticket === generation.current) {
-        setError('workflows.loadFailed');
+      if (ticket === generation.current && order === loadOrder.current) {
+        setListState('failed');
       }
     }
   }, [workflowRoutes, activeSessionId, sdk]);
@@ -176,8 +186,11 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
     setInput('');
     setRunId('');
     setRestoring(false);
+    setPendingCancelRun(null);
     runs.reset();
     void load();
+    if (sdk.ui.SessionRecords && activeSessionId) void loadRunsHistory(false);
+    else void loadRunsHistory(true);
     return () => {
       generation.current++;
     };
@@ -186,49 +199,36 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
   const handleRegisterWorkflow = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault();
     const ticket = generation.current;
-    if (busy || !registration.ready || !workflowRoutes || !wfId.trim() || !wfName.trim() || !wfPrompt.trim()) return;
+    if (!canRegister || busy || !workflowRoutes || !wfName.trim() || !wfPrompt.trim()) return;
+    const req = registration.begin(tr);
+    if (!req) return;
     try {
       setError(null);
       setRegistering(true);
       setRegistered(false);
-      const steps: Array<Record<string, unknown>> = [
-        {
-          kind: 'agent_prompt',
-          id: 'step-1',
-          prompt: wfPrompt.trim(),
-        },
-      ];
-      if (wfGate !== 'none') {
-        const before = wfGate === 'before';
-        const gate = {
-          kind: 'approval_gate',
-          id: 'gate-1',
-          prompt: before
-            ? tr('workflows.approveRunning', { name: wfName.trim() })
-            : tr('workflows.acceptResult'),
-        };
-        if (before) steps.unshift(gate);
-        else steps.push(gate);
-      }
-      const req: RegisterWorkflowRequest = {
-        id: wfId.trim(),
-        name: wfName.trim(),
-        description: wfPrompt.trim().slice(0, 120),
-        steps,
-      };
-      await workflowRoutes.fetch<WorkflowSummaryDto>('/workflows', {
+      const created = await workflowRoutes.fetch<WorkflowSummaryDto>('/workflows', {
         method: 'POST',
         body: JSON.stringify(req),
       });
       if (ticket !== generation.current) return;
-      registration.clear();
+      if (!created?.id || (req.custom_id && created.id !== req.custom_id) ||
+          created.name !== req.name || created.step_count !== req.steps.length) {
+        throw Error('Unconfirmed workflow');
+      }
+      registration.settle(true);
       setRegistered(true);
       setRegistering(false);
       await load();
-    } catch {
+    } catch (err) {
       if (ticket === generation.current) {
         setRegistering(false);
-        setError('workflows.registrationUnconfirmed');
+        const status = (err as { status?: number })?.status;
+        if (status === 400 || status === 403 || status === 409) {
+          registration.settle(false);
+          setError(req.custom_id && status === 409 ? 'workflows.idConflict' : 'workflows.registrationRejected');
+        } else {
+          void load();
+        }
       }
     }
   };
@@ -271,9 +271,11 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
   };
 
   useEffect(() => {
-    if (!target || restoring) return;
-    report?.clearTarget();
-    void restore(target);
+    if (restoring) return;
+    const previous = report?.takeReturn();
+    const id = target || previous;
+    if (target) report?.clearTarget();
+    if (id) void restore(id);
   }, [target, restoring]);
 
   useEffect(() => {
@@ -281,7 +283,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
   }, [lastRun?.run_id]);
 
   const handleRunWorkflow = async (id: string, request?: RunWorkflowRequest): Promise<void> => {
-    if (!workflowRoutes) return;
+    if (!canRun || !workflowRoutes) return;
     const ticket = generation.current;
     const sid = activeSessionId ?? undefined;
     let payload: RunWorkflowRequest;
@@ -345,13 +347,19 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
   const history = recentRuns.filter(
     (row) => row.run_id !== lastRun?.run_id && !remaining.some((r) => r.run_id === row.run_id),
   );
+  const pending = canRegister && !busy ? registration.unconfirmed : undefined;
+  const checkStatus = listState === 'failed' ? tr('workflows.loadFailed')
+    : pending && (listState === 'loading'
+      ? tr('workflows.checkingRegistration')
+      : registrationStatus(workflows, pending, tr));
 
   return (
     <section className="card">
-      {error ? (
+      {error || checkStatus ? (
         <div className="card-title">
-          <span role="status">{tr(error)}</span>
-          <button type="button" className="btn sm" disabled={busy} onClick={() => void load()}>
+          {error && <span role="status">{tr(error)}</span>}
+          {checkStatus && <span role="status">{checkStatus}</span>}
+          <button type="button" className="btn sm" disabled={busy || listState === 'loading'} onClick={() => void load()}>
             {tr('workflows.checkWorkflows')}
           </button>
         </div>
@@ -402,19 +410,52 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
             <History size={12} />
             {loadingRuns ? tr('workflows.loading') : tr('workflows.loadHistory')}
           </button>
-          <span className="count-badge">{workflows.length}</span>
+          {listState === 'ready' && <span className="count-badge">{workflows.length}</span>}
         </div>
       </div>
 
-      <form onSubmit={(e) => void handleRegisterWorkflow(e)} className="plugin-form-grid">
-        <input
-          aria-label={tr('workflows.idLabel')}
-          className="text-input mono"
-          placeholder={tr('workflows.idPlaceholder')}
-          value={wfId}
-          onChange={(e) => registration.change({id:e.target.value})}
-          required
-        />
+      {history.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div className="form-label">{tr('workflows.recentRuns', { count: history.length })}</div>
+          {withActiveRuns(history,8).map((run) => (
+            <div key={run.run_id} className="worktree-row">
+              <span className="mono">
+                {workflows.find(wf => wf.id === run.workflow_id)?.name || run.workflow_id} · {run.run_id} ·{' '}
+                {!activeSessionId && run.session_id + ' · '}
+                {tr('workflows.stepsCount', { count: run.steps.length })}
+              </span>
+              {run.run_id !== lastRun?.run_id && (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={restoring}
+                    onClick={() => (activeSessionId ? void restore(run.run_id) : showRun(run))}
+                  >
+                    {tr('workflows.review')}
+                  </button>
+                )}
+              {canRun && CANCELLABLE_RUN_STATUSES.has(run.status) && (
+                <button
+                  type="button"
+                  className="btn sm danger"
+                  disabled={runs.pending.has('stop:'+run.run_id)}
+                  onClick={() => setPendingCancelRun(run)}
+                >
+                  {runs.pending.has('stop:'+run.run_id)
+                    ? tr('workflows.cancelling')
+                    : tr('workflows.cancelRun')}
+                </button>
+              )}
+              <span className={run.status === 'completed' ? 'pill ok' : 'pill warn'}>
+                {statusLabel(run.status, tr)}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {canRegister && <form onSubmit={(e) => void handleRegisterWorkflow(e)} className="plugin-form-grid">
+        <small className="card-subtitle">{tr('workflows.globalScope')}</small>
         <input
           aria-label={tr('workflows.nameLabel')}
           className="text-input"
@@ -458,14 +499,30 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
           </select>
           {wfGate==='after' && <small>{tr('workflows.rejectHint')}</small>}
         </label>}
-        <button type="submit" className="btn primary" disabled={busy || !registration.ready}>
+        <details open={wfId ? true : undefined}>
+          <summary>{tr('workflows.customId')}</summary>
+          <input
+            aria-label={tr('workflows.idLabel')}
+            className="text-input mono"
+            placeholder={tr('workflows.idPlaceholder')}
+            value={wfId}
+            onChange={(e) => {
+              if (error === 'workflows.idConflict') setError(null);
+              registration.change({id:e.target.value});
+            }}
+          />
+        </details>
+        <button type="submit" className="btn primary"
+          disabled={busy || !registration.ready || !!registration.unconfirmed}>
           <Plus size={14} />
-          {tr('workflows.register')}
+          {busy ? tr('workflows.loading') : tr('workflows.register')}
         </button>
-      </form>
+      </form>}
 
-      {activeSessionId && (
-        <form
+      {(activeSessionId || canRegister) && <details>
+        <summary>{tr('workflows.advanced')}</summary>
+        {canRegister && <p className="card-subtitle">{tr('workflows.yaml')}</p>}
+        {activeSessionId && <form
           className="plugin-form-grid"
           onSubmit={(event) => {
             event.preventDefault();
@@ -483,24 +540,33 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
           <button type="submit" className="btn sm" disabled={restoring || !runId.trim()}>
             {restoring ? tr('workflows.loading') : tr('workflows.loadRun')}
           </button>
-        </form>
-      )}
-      {workflows.length > 0 && (
-        <label className="form-label">
-          {tr('workflows.inputLabel')}
-          <input
-            className="text-input mono"
-            aria-label={tr('workflows.inputLabel')}
-            placeholder={tr('workflows.inputPlaceholder')}
-            value={input}
+        </form>}
+      </details>}
+      {canRun && workflows.length > 0 && (
+        <>
+          <WorkflowInputFields
+            fields={extractWorkflowInputFields(workflows)}
+            rawJson={input}
             disabled={busy}
-            onChange={(event) => setInput(event.target.value)}
+            heading={tr('workflows.structuredInputs')}
+            onChangeJson={setInput}
           />
-        </label>
+          <label className="form-label">
+            {tr('workflows.inputLabel')}
+            <input
+              className="text-input mono"
+              aria-label={tr('workflows.inputLabel')}
+              placeholder={tr('workflows.inputPlaceholder')}
+              value={input}
+              disabled={busy}
+              onChange={(event) => setInput(event.target.value)}
+            />
+          </label>
+        </>
       )}
 
-      {workflows.length === 0 ? (
-        <div className="empty-state">{tr('workflows.empty')}</div>
+      {workflows.length === 0 ? listState === 'ready' && (
+        <div className="empty-state">{tr(canRegister ? 'workflows.empty' : 'workflows.noDefinitions')}</div>
       ) : (
         <div className="panel-grid-3">
           {workflows.map((wf) => (
@@ -532,7 +598,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                 <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                   {wf.id}
                 </span>
-                <button
+                {canRun && <button
                   type="button"
                   className="btn sm primary"
                   disabled={runs.pending.has('start:'+wf.id)}
@@ -540,7 +606,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                 >
                   <Play size={11} />
                   {runs.pending.has('start:'+wf.id) ? tr('workflows.running') : tr('workflows.run')}
-                </button>
+                </button>}
               </div>
             </article>
           ))}
@@ -549,6 +615,8 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
 
       {lastRun && (
         <div className="workflow-trace" tabIndex={-1} ref={trace}>
+          {sdk.ui.SessionRecords && activeSessionId && lastRun.session_id === activeSessionId &&
+            <sdk.ui.SessionRecords sessionId={activeSessionId} onOpen={() => report?.remember(lastRun.run_id)} />}
           <div
             style={{
               display: 'flex',
@@ -566,12 +634,12 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
               })}
             </span>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              {CANCELLABLE_RUN_STATUSES.has(lastRun.status) && (
+              {canRun && CANCELLABLE_RUN_STATUSES.has(lastRun.status) && (
                 <button
                   type="button"
                   className="btn sm danger"
                   disabled={runs.pending.has('stop:'+lastRun.run_id)}
-                  onClick={() => void runs.cancel(lastRun)}
+                  onClick={() => setPendingCancelRun(lastRun)}
                 >
                   <Square size={11} />
                   {runs.pending.has('stop:'+lastRun.run_id)
@@ -592,7 +660,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
               {tr('workflows.missingOperation')}
             </p>
           )}
-          {bound && ['running', 'resumable'].includes(lastRun.status) && (
+          {canRun && bound && ['running', 'resumable'].includes(lastRun.status) && (
             <button
               type="button"
               className="btn sm"
@@ -632,7 +700,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                     tr={tr}
                     session={lastRun.session_id}
                     busy={deciding}
-                    submit={(intervention) =>
+                    submit={!canRun ? undefined : (intervention) =>
                       void handleRunWorkflow(lastRun.workflow_id, {
                         session_id: lastRun.session_id,
                         resume_run_id: lastRun.run_id,
@@ -646,7 +714,7 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
                     busy={deciding}
                     tr={tr}
                     decide={
-                      lastRun.status === 'awaiting_approval'
+                      canRun && lastRun.status === 'awaiting_approval'
                         ? (call, approve) => {
                             void handleRunWorkflow(lastRun.workflow_id, {
                               session_id: lastRun.session_id,
@@ -667,44 +735,40 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
         </div>
       )}
 
-      {history.length > 0 && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <div className="form-label">{tr('workflows.recentRuns', { count: history.length })}</div>
-          {withActiveRuns(history,8).map((run) => (
-            <div key={run.run_id} className="worktree-row">
-              <span className="mono">
-                {run.workflow_id} · {run.run_id} · {run.session_id} ·{' '}
-                {tr('workflows.stepsCount', { count: run.steps.length })}
-              </span>
-              {run.run_id !== lastRun?.run_id && (
-                  <button
-                    type="button"
-                    className="btn sm"
-                    disabled={restoring}
-                    onClick={() => (activeSessionId ? void restore(run.run_id) : showRun(run))}
-                  >
-                    {tr('workflows.review')}
-                  </button>
-                )}
-              {CANCELLABLE_RUN_STATUSES.has(run.status) && (
-                <button
-                  type="button"
-                  className="btn sm danger"
-                  disabled={runs.pending.has('stop:'+run.run_id)}
-                  onClick={() => void runs.cancel(run)}
-                >
-                  {runs.pending.has('stop:'+run.run_id)
-                    ? tr('workflows.cancelling')
-                    : tr('workflows.cancelRun')}
-                </button>
-              )}
-              <span className={run.status === 'completed' ? 'pill ok' : 'pill warn'}>
-                {statusLabel(run.status, tr)}
-              </span>
-            </div>
-          ))}
+      {pendingCancelRun && (
+        <div
+          role="alertdialog"
+          aria-modal="false"
+          className="sub-card"
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setPendingCancelRun(null);
+          }}
+        >
+          <span>{tr('workflows.confirmCancelRun', { runId: pendingCancelRun.run_id })}</span>
+          <div style={{ display: 'inline-flex', gap: 6 }}>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => setPendingCancelRun(null)}
+            >
+              {tr('workflows.keepRunning')}
+            </button>
+            <button
+              type="button"
+              className="btn sm danger"
+              onClick={() => {
+                const target = pendingCancelRun;
+                setPendingCancelRun(null);
+                void runs.cancel(target);
+              }}
+            >
+              {tr('workflows.confirmCancelBtn')}
+            </button>
+          </div>
         </div>
       )}
+
     </section>
   );
 }

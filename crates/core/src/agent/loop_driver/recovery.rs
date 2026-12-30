@@ -108,7 +108,9 @@ impl ReplayIndex {
                     turn,
                     step,
                     call_id,
+                    error,
                     is_error,
+                    meta,
                     ..
                 } => {
                     let key = (u64::from(*turn), u64::from(*step), call_id.as_str());
@@ -119,8 +121,15 @@ impl ReplayIndex {
                         if calls[&key].is_empty() {
                             calls.remove(&key);
                         }
-                        if !is_error
-                            && (lineage.contains(&u64::from(*turn)) || verified.remove(&key))
+                        // A native desktop permission challenge can report work
+                        // already completed before the missing permission.
+                        let desktop_progress =
+                            error.as_ref().is_some_and(|e| e.desktop_permission())
+                                && meta
+                                    .as_ref()
+                                    .is_some_and(|m| m["desktop_permission"]["progress"] == true);
+                        if ((!is_error || desktop_progress) && lineage.contains(&u64::from(*turn)))
+                            || (!is_error && verified.remove(&key))
                         {
                             index.completed.insert(
                                 canonical_call_fingerprint(name, arguments),
@@ -161,7 +170,7 @@ impl AgentLoopDriver<'_> {
         if outcome
             .error
             .as_ref()
-            .is_some_and(|e| e.code == "TOOL_PROVIDER_CHANGED")
+            .is_some_and(|e| e.desktop_permission() || e.code == "TOOL_PROVIDER_CHANGED")
         {
             *blocked = Some(TurnEndReason::Error);
         } else if blocked.is_none()
@@ -419,4 +428,55 @@ impl AgentLoopDriver<'_> {
 
         Ok((aborted_mid_tools, blocked))
     }
+}
+
+#[test]
+fn desktop_resume_only_suppresses_confirmed_progress_in_its_own_operation() {
+    use crate::agent::session::{ToolEffect, ToolErrorInfo};
+    use serde_json::json;
+    use SessionEventPayload as Event;
+
+    let mut log = SessionLog::new("desktop");
+    let mut append = |event| {
+        let op = matches!(event, Event::ToolResult { .. }).then_some(SurfaceOp::Append);
+        log.append(event, 0, op, vec![], "test", false).unwrap();
+    };
+    for (name, progress, effect) in [
+        ("changed", true, None),
+        ("blocked", false, Some(ToolEffect::None)),
+        ("failed", true, Some(ToolEffect::Unknown)),
+    ] {
+        append(Event::ToolCall {
+            turn: 1,
+            step: 1,
+            call_id: name.into(),
+            name: name.into(),
+            raw_arguments: "{}".into(),
+        });
+        append(Event::ToolResult {
+            turn: 1,
+            step: 1,
+            call_id: name.into(),
+            content: vec![],
+            is_error: true,
+            error: Some(ToolErrorInfo {
+                name: "DesktopPermission".into(),
+                code: "CUA_SCREEN_RECORDING_REQUIRED".into(),
+                reason: None,
+                effect,
+            }),
+            meta: Some(json!({"desktop_permission":{"progress":progress}})),
+        });
+    }
+    append(Event::PluginCustom {
+        plugin_id: "agistack.agent-runtime".into(),
+        event_type: "operation.bound.v1".into(),
+        payload: json!({"turn":2,"parent":{"turn":1}}),
+    });
+    let index = ReplayIndex::build(&log, 2);
+    assert_eq!(index.completed.len(), 1);
+    assert!(index
+        .completed
+        .contains_key(&canonical_call_fingerprint("changed", "{}")));
+    assert!(ReplayIndex::build(&log, 3).completed.is_empty());
 }

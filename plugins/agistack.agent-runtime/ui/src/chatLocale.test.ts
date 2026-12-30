@@ -14,3 +14,11 @@ it('selects the matching localized question label and receipt text', () => {
   expect(askUserCopy('zh-CN')).toMatchObject({ answerLabel: '你的回复', receivedStatus: '已收到回复' });
   expect(askUserCopy('en')).toMatchObject({ answerLabel: 'Your reply', receivedStatus: 'Reply received' });
 });
+
+it('offers a localized administrator request without any interpolation', () => {
+  expect(translateLocal('modelNotice.copy','zh-CN')).toBe('复制配置说明');
+  expect(translateLocal('modelNotice.request','zh-CN')).toContain('默认模型');
+  for (const locale of ['zh-CN','en']) {
+    expect(translateLocal('modelNotice.request',locale)).not.toMatch(/[{}]/);
+  }
+});

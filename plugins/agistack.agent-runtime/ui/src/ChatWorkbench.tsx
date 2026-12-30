@@ -354,7 +354,7 @@ export function ChatWorkbench({
   const text = draft.trim();
   const key = text.startsWith('/') ? text.toLowerCase() : '';
   const steer = !blocked && isTurnActivelyRunning && (checking || !stagedAttachments.length);
-  const ready = activeSessionId || !workspace?.draft || (localSession?.selection?.folders.length &&
+  const ready = activeSessionId || (!workspace?.draft && !localSession) || (workspace?.draft && localSession?.selection?.folders.length &&
     localSession.selection.folders.every(f=>!f.mode || !!f.branch?.trim()));
   const canSubmit = !blocked && !!ready && !sending && !uploading && !missing.length && !failed.length && (!!text || !!stagedAttachments.length)
     && !(checking && stagedAttachments.length)
@@ -625,6 +625,7 @@ export function ChatWorkbench({
               type="button"
               className={`btn ghost icon-only ${rightbarOpen ? 'active-chrome' : ''}`}
               onClick={onToggleRightbar}
+              aria-pressed={rightbarOpen}
               aria-label={t('shell.openRightSidebar')}
               title={`${t('shell.openRightSidebar')} (Cmd/Ctrl+Alt+B)`}
               data-testid="toggle-rightbar-btn"
@@ -640,7 +641,8 @@ export function ChatWorkbench({
       </header>
       {restoreIssue && <div className="host-banner-strip" role="alert">
         <span>{translateLocal(
-          restoreIssue === 'creation' ? 'timeline.restoreCreationUnconfirmed' : 'timeline.restorePartial',
+          restoreIssue === 'draft' ? 'composer.draftIndexFailed' :
+            restoreIssue === 'creation' ? 'timeline.restoreCreationUnconfirmed' : 'timeline.restorePartial',
           locale,
           t,
         )}</span>
@@ -691,7 +693,7 @@ export function ChatWorkbench({
                         turn={displayTurn}
                         progress={activeSessionId && turn === lastTurn
                           ? <TurnProgress events={events} turn={turn.turn} status={turn.status}
-                              sessionId={activeSessionId} operationId={boundId} routes={routes} />
+                              sessionId={activeSessionId} operationId={boundId} routes={routes} navigate={view => sdk.ui.navigate(view)} />
                           : undefined}
                         isLatestTurn={idx === timelineTurns.length - 1}
                         attachmentMetaById={attachmentMetaById}

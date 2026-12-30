@@ -1,6 +1,12 @@
 export const en = {
-  'workflows.title': 'Declarative Workflows (.agents/workflows/*.yaml)',
+  'workflows.title': 'Declarative Workflows',
+  'workflows.advanced': 'Advanced options',
+  'workflows.yaml': 'Workspace definitions are loaded from .agents/workflows/*.yaml.',
   'workflows.idLabel': 'Workflow id',
+  'workflows.customId': 'Custom ID (optional)',
+  'workflows.idConflict': 'This ID is already in use. Clear the custom ID to get a new one or choose a different ID.',
+  'workflows.noDefinitions': 'No workflows are available in this workspace.',
+  'workflows.globalScope': 'This workflow will be available across workspaces.',
   'workflows.idPlaceholder': 'Workflow ID (e.g. code-review)',
   'workflows.nameLabel': 'Workflow name',
   'workflows.namePlaceholder': 'Display name',
@@ -17,7 +23,7 @@ export const en = {
   'workflows.inputPlaceholder': 'Optional, e.g. {"code":"A"}',
   'workflows.inputInvalid': 'Enter a JSON object for the workflow input.',
   'workflows.empty':
-    'No declarative workflows registered yet. Add YAML definitions under `.agents/workflows/` or register one above.',
+    'No workflows yet. Register one above.',
   'workflows.stepsCount': '{count} steps',
   'workflows.running': 'Running...',
   'workflows.run': 'Run',
@@ -58,7 +64,10 @@ export const en = {
   'workflows.checkStepRecord': 'Check the execution record for this step.',
   'workflows.loadFailed': 'Could not load workflows.',
   'workflows.acceptResult': 'Accept the result? Rejection cannot undo earlier steps.',
-  'workflows.registrationUnconfirmed': 'Registration was not confirmed. Check the workflow list before trying again.',
+  'workflows.checkingRegistration': 'Checking whether this workflow was registered…',
+  'workflows.matchingRegistration': 'A matching workflow already exists ({id}). You can use it without registering this draft again.',
+  'workflows.registrationUnconfirmed': 'Registration was not confirmed. Check again or edit the draft to create a different workflow.',
+  'workflows.registrationRejected': 'Registration was declined. Check your permissions and whether the host supports workflow creation.',
   'workflows.runUnconfirmed': 'The run was not confirmed. Check its execution record before starting another run.',
   'workflows.checkWorkflows': 'Check workflows',
   'workflows.registered': 'Workflow registered.',
@@ -92,6 +101,10 @@ export const en = {
   'workflows.approveRunning': 'Approve running "{name}"?',
   'workflows.failedRun.one': '{count} failed or interrupted run. Check the execution record.',
   'workflows.failedRun.many': '{count} failed or interrupted runs. Check the execution record.',
+  'workflows.confirmCancelRun': 'Cancel run {runId}? Subsequent steps will stop immediately and cannot be resumed.',
+  'workflows.keepRunning': 'Keep running',
+  'workflows.confirmCancelBtn': 'Confirm cancel',
+  'workflows.structuredInputs': 'Input parameters',
 } as const;
 
 export type WorkflowsI18nKey = keyof typeof en;
@@ -101,8 +114,14 @@ export type WorkflowsTranslator = (
 ) => string;
 
 export const zhCN: Record<WorkflowsI18nKey, string> = {
-  'workflows.title': '声明式工作流（.agents/workflows/*.yaml）',
+  'workflows.title': '声明式工作流',
+  'workflows.advanced': '高级选项',
+  'workflows.yaml': '工作区定义从 .agents/workflows/*.yaml 加载。',
   'workflows.idLabel': '工作流 ID',
+  'workflows.customId': '自定义 ID（可选）',
+  'workflows.idConflict': '该 ID 已被使用。清空后将自动分配新 ID，也可以换一个。',
+  'workflows.noDefinitions': '当前工作区暂无可用的工作流。',
+  'workflows.globalScope': '此工作流将对各工作区可见。',
   'workflows.idPlaceholder': '工作流 ID（如：code-review）',
   'workflows.nameLabel': '工作流名称',
   'workflows.namePlaceholder': '显示名称',
@@ -119,7 +138,7 @@ export const zhCN: Record<WorkflowsI18nKey, string> = {
   'workflows.inputPlaceholder': '可选，例如 {"code":"A"}',
   'workflows.inputInvalid': '请输入有效的 JSON 对象作为工作流输入。',
   'workflows.empty':
-    '尚未注册声明式工作流。请在 `.agents/workflows/` 下添加 YAML 定义或在上方注册。',
+    '暂无工作流，可在上方创建。',
   'workflows.stepsCount': '{count} 步',
   'workflows.running': '运行中...',
   'workflows.run': '运行',
@@ -160,7 +179,10 @@ export const zhCN: Record<WorkflowsI18nKey, string> = {
   'workflows.checkStepRecord': '请检查此步骤的执行记录。',
   'workflows.loadFailed': '无法读取工作流列表。',
   'workflows.acceptResult': '验收已执行的结果？拒绝不会撤销之前的操作。',
-  'workflows.registrationUnconfirmed': '注册结果待核实，请先检查工作流列表。',
+  'workflows.checkingRegistration': '正在核对工作流是否已注册…',
+  'workflows.matchingRegistration': '已找到内容一致的工作流（{id}）。可直接使用，无需重复注册。',
+  'workflows.registrationUnconfirmed': '暂未确认注册结果。请再次核对，或修改草稿以创建其他工作流。',
+  'workflows.registrationRejected': '注册被拒绝。请检查权限及宿主是否支持新建工作流。',
   'workflows.runUnconfirmed': '运行结果待核实，重新执行前请检查运行记录。',
   'workflows.checkWorkflows': '检查工作流列表',
   'workflows.registered': '工作流已注册。',
@@ -194,6 +216,10 @@ export const zhCN: Record<WorkflowsI18nKey, string> = {
   'workflows.approveRunning': '批准执行“{name}”？',
   'workflows.failedRun.one': '{count} 次运行失败或中断，请检查执行记录。',
   'workflows.failedRun.many': '{count} 次运行失败或中断，请检查执行记录。',
+  'workflows.confirmCancelRun': '确认取消运行 {runId}？后续步骤将立即停止且无法恢复。',
+  'workflows.keepRunning': '继续运行',
+  'workflows.confirmCancelBtn': '确认取消',
+  'workflows.structuredInputs': '输入参数',
 };
 
 const DICTIONARIES: Readonly<Record<string, Readonly<Record<WorkflowsI18nKey, string>>>> = {

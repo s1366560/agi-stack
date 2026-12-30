@@ -2,14 +2,13 @@ import type { SessionUiSlotSpec as SessionUiSlotPayload } from '@/generated/Sess
 import type { SessionPluginView as ProposedSessionPlugin } from '@/generated/SessionPluginView';
 import type { PluginRecommendation } from '@/generated/PluginRecommendation';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { createStore, useStore, type StoreApi } from 'zustand';
+import { createStore, type StoreApi } from 'zustand';
 
 import type { EventStreamFrameDto } from '@/generated/EventStreamFrameDto';
 import { hostApiClient, subscribeHostEvents } from '@/services/hostApiClient';
 import type { SlotRegistry } from '@/slots/SlotRegistry';
 import type { NotificationStore } from './notifications/store';
-import { usePluginTasks } from './notifications/pluginTasks';
-import { useRecommendationGrant } from './notifications/recommendationGrant';
+import { RecommendationActions, type RecommendationAccess } from './notifications/RecommendationActions';
 import { localeRuntime, useI18n } from '@/i18n/localeRuntime';
 
 export const SESSION_DYNAMIC_PLUGIN_TOPICS = [
@@ -22,64 +21,75 @@ export const SESSION_DYNAMIC_PLUGIN_TOPICS = [
 
 type Registration = { sessionId: string | null; dispose: () => void };
 type MountedRegistration = Registration & { rev: string; slot: string; entryId: string };
-type RecommendationRegistration = Registration & { pending: StoreApi<boolean> };
+type RecommendationRegistration = Registration & { pending: StoreApi<boolean>; ticket:StoreApi<string|null> };
 
-// Only the mounted composer is inside PanelFeedback. The registration outlives
-// it when switching conversations, so keep its submission lock on the entry.
-function RecommendationActions({ rec, pending, permission, current, dismiss, refresh, reportUnconfirmed }: {
-  rec: PluginRecommendation;
-  pending: StoreApi<boolean>;
-  permission: StoreApi<boolean>;
-  current: () => boolean;
-  dismiss: () => void;
-  refresh: () => Promise<void>;
-  reportUnconfirmed: () => void;
+function SessionPluginApprovalCard({
+  item,
+  onNotify,
+}: {
+  item: ProposedSessionPlugin;
+  onNotify: (message: string) => void;
 }) {
-  const tasks = usePluginTasks();
   const { t } = useI18n();
-  const busy = useStore(pending);
-  const grant = useRecommendationGrant(rec, permission, current, busy);
-  const confirm = async () => {
-    if (pending.getState() || !current() || grant.checking) return;
-    pending.setState(true);
-    try {
-      if (rec.action === 'install') {
-        if (!rec.source?.trim()) return;
-        const task = await hostApiClient.installPlugin({
-          spec: rec.source, allow_incompatible: false, accept_risk: false, risk_reason: null,
-          ...grant.choice(),
-        });
-        // The host owns an accepted task even if its original card is gone.
-        tasks?.submitted([task]);
-      } else if (rec.action === 'enable') {
-        const result = await hostApiClient.togglePlugin(rec.plugin_id, { enabled: true });
-        tasks?.toggled(result);
-      }
-    } catch {
-      if (rec.action === 'install' && tasks) tasks.reportSubmissionFailure();
-      else if (current()) reportUnconfirmed();
-      // A lost response does not establish that the write failed. Leave only
-      // the verification action, never a second submit for the same request.
-      dismiss();
-      return;
-    } finally {
-      pending.setState(false);
-    }
-    if (!current()) return;
-    dismiss();
-    await refresh();
-  };
+  const [busy, setBusy] = useState<'approve' | 'deny' | null>(null);
   return (
-    <div className="approval-card-actions">
-      {grant.control}
-      <button type="button" className="btn primary sm" disabled={busy || grant.checking}
-        data-testid="plugin-recommend-confirm-btn" onClick={() => void confirm()}>
-        {t(rec.action === 'install' ? 'plugin.action.install' : 'plugin.enable')}
-      </button>
-      <button type="button" className="btn ghost sm" disabled={busy}
-        data-testid="plugin-recommend-dismiss-btn" onClick={dismiss}>
-        {t('common.dismiss')}
-      </button>
+    <div
+      className="approval-card"
+      data-testid="session-plugin-approval-card"
+      data-plugin-id={item.plugin_id}
+      data-rev={item.rev}
+    >
+      <div className="approval-card-header">
+        <strong>{item.title || item.plugin_id}</strong>
+        <span>{`${item.plugin_id}@${item.rev}`}</span>
+      </div>
+      {item.description && <p className="approval-card-body">{item.description}</p>}
+      <div className="approval-card-actions">
+        <button
+          type="button"
+          className="btn primary sm"
+          data-testid="session-plugin-approve-btn"
+          disabled={busy !== null}
+          onClick={() => {
+            if (busy) return;
+            setBusy('approve');
+            void hostApiClient
+              .approveSessionPlugin(item.session_id, {
+                plugin_id: item.plugin_id,
+                rev: item.rev,
+                reason: null,
+              })
+              .catch(() => {
+                setBusy(null);
+                onNotify(localeRuntime.translate('notice.failed'));
+              });
+          }}
+        >
+          {busy === 'approve' ? t('sessionPlugin.working') : t('sessionPlugin.approve')}
+        </button>
+        <button
+          type="button"
+          className="btn ghost sm"
+          data-testid="session-plugin-deny-btn"
+          disabled={busy !== null}
+          onClick={() => {
+            if (busy) return;
+            setBusy('deny');
+            void hostApiClient
+              .denySessionPlugin(item.session_id, {
+                plugin_id: item.plugin_id,
+                rev: item.rev,
+                reason: 'denied by user',
+              })
+              .catch(() => {
+                setBusy(null);
+                onNotify(localeRuntime.translate('notice.failed'));
+              });
+          }}
+        >
+          {busy === 'deny' ? t('sessionPlugin.working') : t('sessionPlugin.deny')}
+        </button>
+      </div>
     </div>
   );
 }
@@ -107,11 +117,14 @@ export function useSessionDynamicPlugins(
   restoreTenantId?: string,
   notices?: NotificationStore,
   canReviewNotifications = false,
+  manage = false, profile?:string,
 ): (frame: EventStreamFrameDto) => void {
   // Permission changes must reach an existing action card without disposing
   // unrelated approvals or losing its submission lock.
-  const [permission] = useState(() => createStore<boolean>(() => canReviewNotifications));
-  useLayoutEffect(() => permission.setState(canReviewNotifications), [permission, canReviewNotifications]);
+  const [permission] = useState(() => createStore<RecommendationAccess>(() => ({manage,grants:canReviewNotifications,profile})));
+  useLayoutEffect(() => {
+    permission.setState({manage,grants:canReviewNotifications,profile},true);
+  }, [permission, canReviewNotifications, manage, profile]);
   const activeSessionRef = useRef<string | null>(activeSessionId);
   activeSessionRef.current = activeSessionId;
   const frameHandlerRef = useRef<((frame: EventStreamFrameDto) => void) | null>(null);
@@ -191,52 +204,7 @@ export function useSessionDynamicPlugins(
             render: (props, next, children) => {
               return (
                 <>
-                  <div
-                    className="approval-card"
-                    data-testid="session-plugin-approval-card"
-                    data-plugin-id={item.plugin_id}
-                    data-rev={item.rev}
-                  >
-                    <div className="approval-card-header">
-                      <strong>{item.title || item.plugin_id}</strong>
-                      <span>{`${item.plugin_id}@${item.rev}`}</span>
-                    </div>
-                    {item.description && <p className="approval-card-body">{item.description}</p>}
-                    <div className="approval-card-actions">
-                      <button
-                        type="button"
-                        className="btn primary sm"
-                        data-testid="session-plugin-approve-btn"
-                        onClick={() => {
-                          void hostApiClient
-                            .approveSessionPlugin(item.session_id, {
-                              plugin_id: item.plugin_id,
-                              rev: item.rev,
-                              reason: null,
-                            })
-                            .catch(() => onNotify(localeRuntime.translate('notice.failed')));
-                        }}
-                      >
-                        Approve
-                      </button>
-                      <button
-                        type="button"
-                        className="btn ghost sm"
-                        data-testid="session-plugin-deny-btn"
-                        onClick={() => {
-                          void hostApiClient
-                            .denySessionPlugin(item.session_id, {
-                              plugin_id: item.plugin_id,
-                              rev: item.rev,
-                              reason: 'denied by user',
-                            })
-                            .catch(() => onNotify(localeRuntime.translate('notice.failed')));
-                        }}
-                      >
-                        Deny
-                      </button>
-                    </div>
-                  </div>
+                  <SessionPluginApprovalCard item={item} onNotify={onNotify} />
                   {next ? next(props) : children}
                 </>
               );
@@ -300,6 +268,7 @@ export function useSessionDynamicPlugins(
           if (!rec.recommendation_id || !rec.plugin_id || !['install', 'enable'].includes(rec.action)
             || (rec.action === 'install' && (typeof rec.source !== 'string' || !rec.source.trim()))) return;
           const previous = recDisposers.get(rec.recommendation_id);
+          const ticket = createStore<string|null>(()=>null);
           const pending = previous?.pending ?? createStore<boolean>(() => false);
           previous?.dispose();
           const current = () => recDisposers.get(rec.recommendation_id)?.dispose === dispose;
@@ -327,7 +296,7 @@ export function useSessionDynamicPlugins(
                       <span>{rec.plugin_id}</span>
                     </div>
                     <p className="approval-card-body">{rec.reason}</p>
-                    <RecommendationActions rec={rec} pending={pending} current={current} permission={permission}
+                    <RecommendationActions rec={rec} ticket={ticket} pending={pending} current={current} permission={permission}
                       dismiss={dismiss} refresh={refresh} reportUnconfirmed={reportUnconfirmed} />
                   </div>
                   {next ? next(props) : children}
@@ -335,7 +304,7 @@ export function useSessionDynamicPlugins(
               );
             },
           });
-          recDisposers.set(rec.recommendation_id, { sessionId: rec.session_id, dispose, pending });
+          recDisposers.set(rec.recommendation_id, { sessionId: rec.session_id, dispose, pending, ticket });
         }
     };
 

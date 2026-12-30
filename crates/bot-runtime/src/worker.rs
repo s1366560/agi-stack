@@ -231,6 +231,8 @@ impl Account {
         }
         if j.phase == Phase::Observe {
             j.last_observed_at = t;
+            // This observation already sees every earlier peer milestone.
+            j.observe_requested = false;
         }
         // Model calls only propose decisions. Reclaiming a lost inference
         // lease cannot dispatch the old proposal, whose fence is now invalid.
@@ -331,6 +333,7 @@ impl Account {
                 j.audit
                     .push(json!({"action":"observe_failed","reason":reason,"at":now()}));
                 j.set(BotState::WaitingChildren, Phase::Idle);
+                j.follow_up_observe();
             }
             // During an observer decision the parent is held outside self.jobs.
             // A synchronous cancellation of its last child cannot wake it there.

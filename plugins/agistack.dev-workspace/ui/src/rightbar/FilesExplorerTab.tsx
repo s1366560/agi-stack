@@ -122,6 +122,17 @@ export function FilesExplorerTab({
   ]);
 
   const folderVersion = useRef(0);
+  const [removeTarget, setRemoveTarget] = useState<string>();
+  const [removing, setRemoving] = useState(false);
+  const removeTrigger = useRef<HTMLButtonElement | null>(null);
+  const removeDescription = React.useId();
+  useLayoutEffect(() => {
+    setRemoveTarget(undefined);
+  }, [folderSignature, pinned, filter, tab?.visible, treeOpen, compactTree]);
+  const cancelRemoval = () => {
+    setRemoveTarget(undefined);
+    removeTrigger.current?.focus();
+  };
   const listings = useRef(new Map<string, symbol>());
   useEffect(() => {
     folderVersion.current++;
@@ -319,13 +330,18 @@ export function FilesExplorerTab({
   };
 
   const handleRemoveFolder = async (folderPath: string): Promise<void> => {
-    if (folders.length <= 1) return;
+    if (folders.length <= 1 || pinned || removing || folderPath !== removeTarget) return;
     const version = folderVersion.current;
+    setRemoving(true);
+    setActionError('');
+    setRemoveTarget(undefined);
     try {
       const updated = await workspaceClient.removeWorkspaceFolder(folderPath, primaryRoot);
       setWorkspaceInfo(updated);
     } catch {
       if (version === folderVersion.current) setActionError(copy.remove);
+    } finally {
+      setRemoving(false);
     }
   };
 
@@ -592,11 +608,32 @@ export function FilesExplorerTab({
                           className="file-tree-root-unlink"
                           aria-label={`${t('workspace.removeFolder')}: ${folder.name}`}
                           title={t('workspace.removeFolder')}
-                          onClick={() => void handleRemoveFolder(folder.path)}
+                          aria-expanded={removeTarget === folder.path}
+                          disabled={removing}
+                          onClick={event => {
+                            removeTrigger.current = event.currentTarget;
+                            setRemoveTarget(removeTarget === folder.path ? undefined : folder.path);
+                          }}
                         >
                           <X size={10} />
                         </button>}
                       </div>
+                      {!pinned && removeTarget === folder.path && <div role="alertdialog"
+                        aria-label={copy.unmount} aria-describedby={removeDescription} className="file-tree-unmount"
+                        onKeyDown={event => {
+                          if (event.key !== 'Escape') return;
+                          event.preventDefault();
+                          event.stopPropagation();
+                          cancelRemoval();
+                        }}>
+                        <div id={removeDescription}>
+                          <strong><bdi>{folder.path}</bdi></strong>
+                          <br />{t('workspace.editHint')} {copy.removeImpact}
+                        </div>
+                        <button autoFocus type="button" className="btn sm" onClick={cancelRemoval}>{t('common.cancel')}</button>
+                        <button type="button" className="btn sm danger" data-testid="confirm-remove-folder"
+                          onClick={() => void handleRemoveFolder(folder.path)}>{copy.unmount}</button>
+                      </div>}
                       {isOpen && renderRoot(folder.path, 1)}
                     </div>
                   );

@@ -58,3 +58,36 @@ it('keeps progress inline and never exposes raw failure codes in a checkpoint', 
   expect(screen.queryByText(/PARTIAL_RESPONSE/)).toBeNull();
   expect(document.querySelector('.turn-terminal-notice')).toBeNull();
 });
+
+it('rechecks desktop access on focus and waits for explicit confirmation', async () => {
+  const receipt = {operation_id:'o1', session_id:'s1', revision:7, status:'failed'};
+  const code = 'CUA_SCREEN_RECORDING_REQUIRED';
+  const fetch = vi.fn()
+    .mockResolvedValueOnce({...receipt, failure:{code, actions:[]}})
+    .mockResolvedValueOnce({...receipt, failure:{code, actions:['resume']}})
+    .mockResolvedValueOnce({operation_id:'child',session_id:'s1',status:'completed'});
+  const navigate = vi.fn();
+  render(<ResumeTurn operationId="o1" sessionId="s1" routes={{fetch}} navigate={navigate} />);
+  fireEvent.click(await screen.findByText('Review permissions'));
+  expect(navigate).toHaveBeenCalledWith('agistack.cua:computer-use');
+  expect(screen.queryByText('Continue')).toBeNull();
+  fireEvent.focus(window);
+  const proceed = await screen.findByText('Continue');
+  expect(fetch).toHaveBeenCalledTimes(2);
+  fireEvent.click(proceed);
+  await screen.findByText('Completed');
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+it('confirms only the verified successor when another permission is required', async () => {
+  const fetch = vi.fn()
+    .mockResolvedValueOnce({operation_id:'first', session_id:'s1', status:'failed', successor_id:'second'})
+    .mockResolvedValueOnce({operation_id:'second', session_id:'s1', status:'failed', revision:8,
+      failure:{code:'CUA_SCREEN_RECORDING_REQUIRED', actions:['resume']}})
+    .mockResolvedValueOnce({operation_id:'third',session_id:'s1',status:'completed'});
+  render(<ResumeTurn operationId="first" sessionId="s1" routes={{fetch}} />);
+  fireEvent.click(await screen.findByText('Continue'));
+  await screen.findByText('Completed');
+  expect(fetch.mock.calls[2][0]).toBe('/operations/second/review?action=resume');
+  expect(JSON.parse(fetch.mock.calls[2][1].body)).toMatchObject({expected_revision:8,session_id:'s1'});
+});

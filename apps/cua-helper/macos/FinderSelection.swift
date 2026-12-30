@@ -39,9 +39,11 @@ struct FinderSelection {
     return current.file == file && CFEqual(row, current.row) && CFEqual(outline, current.outline)
       && CFEqual(owner, window)
   }
-  func select(_ field: AXUIElement, window: AXUIElement, pid: pid_t) throws {
+  func select(_ field: AXUIElement, window: AXUIElement, pid: pid_t) throws -> String {
     guard matches(field, window: window, pid: pid)
     else { throw Failure("stale_element", "Finder item changed. Read getElements() again") }
+    let previous = attribute(outline, kAXSelectedRowsAttribute) as? [AXUIElement]
+    let alreadySelected = previous?.count == 1 && previous?.first.map { CFEqual($0, row) } == true
     guard
       AXUIElementSetAttributeValue(outline, kAXSelectedRowsAttribute as CFString, [row] as CFArray)
         == .success,
@@ -51,5 +53,6 @@ struct FinderSelection {
     else {
       throw Failure("ax_write_failed", "could not confirm Finder selection. Recheck its state")
     }
+    return alreadySelected ? "unchanged" : "matched"
   }
 }

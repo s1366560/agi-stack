@@ -682,7 +682,8 @@ impl From<UiAssemblyCommand> for UiAssemblyCommandDto {
 mod assembly;
 pub use assembly::{
     UiAssemblyDto, UiAssemblySettingsSectionDto, UiHostAccessDto, UiLeaseBatchRenewItemDto,
-    UiLeaseBatchRenewRequestDto, UiLeaseBatchRenewResponseDto, UiLeaseDto, UiLeaseRequestDto,
+    UiLeaseBatchRenewRequestDto, UiLeaseBatchRenewResponseDto, UiLeaseBlockingSummaryDto,
+    UiLeaseDto, UiLeaseReclaimReportDto, UiLeaseReclaimRequestDto, UiLeaseRequestDto,
     UiNotificationPolicyDto,
 };
 

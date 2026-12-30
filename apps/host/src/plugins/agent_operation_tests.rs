@@ -579,6 +579,9 @@ async fn supervision_pause_reason_survives_restart_without_disclosing_evidence()
     }
 }
 
+#[path = "desktop_permission_resume.rs"]
+mod desktop_permission_resume;
+
 #[path = "agent_resume_integration.rs"]
 mod integration;
 
@@ -734,6 +737,9 @@ async fn signed_session_operation_reconciles_after_restart_without_recreating_th
 
 #[path = "agent_operation_remote_tests.rs"]
 mod remote;
+
+#[path = "agent_quota_tests.rs"]
+mod agent_quota;
 
 #[path = "agent_supervision_tests.rs"]
 mod supervision;

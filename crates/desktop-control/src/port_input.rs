@@ -12,19 +12,23 @@ use crate::driver::{
     DriverClipboardAdapter,
 };
 use crate::port::DesktopControlPort;
+use crate::protected_entry::{protected_entry_error, PROTECTED_ENTRY_MANUAL_HANDOFF};
 
 const TYPE_TEXT_CHUNK_CHARS: usize = 16;
 
 impl DesktopControlPort {
     /// Clipboard-preserving paste under the shared physical input mutex with
     /// pre-lock and in-flight `DesktopEpoch` watching, `WindowOnly` enforcement,
-    /// cancellation-safe clipboard restoration, and unconditional modifier cleanup.
+    /// cancellation-safe clipboard restoration, protected-entry refusal, and
+    /// unconditional modifier cleanup.
     pub async fn clipboard_paste(
         &self,
         scope: &DesktopLeaseScope,
         text: &str,
     ) -> Result<ClipboardRestoreOutcome, String> {
         self.arbiter.register_lease(scope);
+        self.enforce_protected_entry(scope, "clipboard_paste")
+            .await?;
         let driver = Arc::clone(&self.driver);
         let driver_release = Arc::clone(&self.driver);
         let text_owned = text.to_string();
@@ -41,13 +45,14 @@ impl DesktopControlPort {
         > = Arc::new(std::sync::Mutex::new(None));
         let cleanup_outcome = Arc::clone(&restore_outcome);
 
-        let ((), _epoch) = self
+        let result = self
             .arbiter
             .run_with_epoch_guard(
                 move |_epoch| {
                     let drv = Arc::clone(&driver);
                     let staged = Arc::clone(&staged_clipboard);
                     async move {
+                        enforce_not_protected_on_driver(drv.as_ref(), "clipboard_paste").await?;
                         enforce_window_lock_on_driver(drv.as_ref()).await?;
                         let backend = Arc::new(DriverClipboardAdapter::new(Arc::clone(&drv)));
                         let guard = ClipboardGuard::begin(backend, &text_owned).await?;
@@ -67,13 +72,24 @@ impl DesktopControlPort {
                     }
                 },
             )
-            .await?;
-        let restored = restore_outcome
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .unwrap_or(Ok(ClipboardRestoreOutcome::RestoredOriginal))?;
-        Ok(restored)
+            .await;
+        match result {
+            Ok(((), _epoch)) => {
+                let restored = restore_outcome
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .unwrap_or(Ok(ClipboardRestoreOutcome::RestoredOriginal))?;
+                Ok(restored)
+            }
+            Err(err) => {
+                if err.contains(PROTECTED_ENTRY_MANUAL_HANDOFF) {
+                    self.notify_protected_entry_handoff(scope, "clipboard_paste")
+                        .await;
+                }
+                Err(err)
+            }
+        }
     }
 
     pub(crate) async fn execute_input_call(
@@ -96,7 +112,7 @@ impl DesktopControlPort {
         }
 
         if let DesktopInputRequest::TypeText { text } = request {
-            return self.execute_type_text(&text).await;
+            return self.execute_type_text(&scope, &text).await;
         }
 
         let driver = Arc::clone(&self.driver);
@@ -270,12 +286,16 @@ impl DesktopControlPort {
                 }
             }
             DesktopInputRequest::KeyPress { key, modifiers } => {
+                if let Err(err) = self.enforce_protected_entry(&scope, "key_press").await {
+                    return DesktopInputResponse::err(err);
+                }
                 match self
                     .arbiter
                     .run_with_epoch_guard(
                         move |_epoch| {
                             let drv = Arc::clone(&driver);
                             async move {
+                                enforce_not_protected_on_driver(drv.as_ref(), "key_press").await?;
                                 enforce_window_lock_on_driver(drv.as_ref()).await?;
                                 drv.key_press(&key, &modifiers).await
                             }
@@ -287,16 +307,26 @@ impl DesktopControlPort {
                     .await
                 {
                     Ok(((), epoch)) => DesktopInputResponse::ok(json!({ "epoch": epoch })),
-                    Err(err) => DesktopInputResponse::err(err),
+                    Err(err) => {
+                        if err.contains(PROTECTED_ENTRY_MANUAL_HANDOFF) {
+                            self.notify_protected_entry_handoff(&scope, "key_press")
+                                .await;
+                        }
+                        DesktopInputResponse::err(err)
+                    }
                 }
             }
             DesktopInputRequest::KeyCombo { keys } => {
+                if let Err(err) = self.enforce_protected_entry(&scope, "key_combo").await {
+                    return DesktopInputResponse::err(err);
+                }
                 match self
                     .arbiter
                     .run_with_epoch_guard(
                         move |_epoch| {
                             let drv = Arc::clone(&driver);
                             async move {
+                                enforce_not_protected_on_driver(drv.as_ref(), "key_combo").await?;
                                 enforce_window_lock_on_driver(drv.as_ref()).await?;
                                 drv.key_combo(&keys).await
                             }
@@ -308,7 +338,13 @@ impl DesktopControlPort {
                     .await
                 {
                     Ok(((), epoch)) => DesktopInputResponse::ok(json!({ "epoch": epoch })),
-                    Err(err) => DesktopInputResponse::err(err),
+                    Err(err) => {
+                        if err.contains(PROTECTED_ENTRY_MANUAL_HANDOFF) {
+                            self.notify_protected_entry_handoff(&scope, "key_combo")
+                                .await;
+                        }
+                        DesktopInputResponse::err(err)
+                    }
                 }
             }
             DesktopInputRequest::TypeText { .. } | DesktopInputRequest::ReleaseAll => {
@@ -317,7 +353,14 @@ impl DesktopControlPort {
         }
     }
 
-    async fn execute_type_text(&self, text: &str) -> DesktopInputResponse {
+    async fn execute_type_text(
+        &self,
+        scope: &DesktopLeaseScope,
+        text: &str,
+    ) -> DesktopInputResponse {
+        if let Err(err) = self.enforce_protected_entry(scope, "type_text").await {
+            return DesktopInputResponse::err(err);
+        }
         let chunks: Vec<String> = if text.is_empty() {
             vec![String::new()]
         } else {
@@ -337,6 +380,7 @@ impl DesktopControlPort {
                     let drv = Arc::clone(&driver_chunk);
                     let chunk_text = chunk.clone();
                     async move {
+                        enforce_not_protected_on_driver(drv.as_ref(), "type_text").await?;
                         enforce_window_lock_on_driver(drv.as_ref()).await?;
                         if !chunk_text.is_empty() {
                             drv.type_text(&chunk_text).await?;
@@ -354,7 +398,13 @@ impl DesktopControlPort {
                 "chunks": if text.is_empty() { 0 } else { written_chunks },
                 "epoch": self.arbiter.current_epoch(),
             })),
-            Err(err) => DesktopInputResponse::err(err),
+            Err(err) => {
+                if err.contains(PROTECTED_ENTRY_MANUAL_HANDOFF) {
+                    self.notify_protected_entry_handoff(scope, "type_text")
+                        .await;
+                }
+                DesktopInputResponse::err(err)
+            }
         }
     }
 
@@ -384,6 +434,16 @@ impl DesktopControlPort {
             }))
         }
     }
+}
+
+async fn enforce_not_protected_on_driver(
+    driver: &dyn DesktopNativeDriver,
+    operation: &str,
+) -> Result<(), String> {
+    if driver.protected_entry_state().await.is_protected() {
+        return Err(protected_entry_error(operation));
+    }
+    Ok(())
 }
 
 async fn enforce_window_lock_on_driver(driver: &dyn DesktopNativeDriver) -> Result<(), String> {

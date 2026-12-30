@@ -1,0 +1,115 @@
+# Third-Party Licenses & Attribution
+
+AGI Stack is licensed under the MIT License (see `[workspace.package]` in `Cargo.toml`).
+This repository adapts selected native desktop UI, system tray, local IPC,
+and native desktop control architectural patterns from the following
+third-party open-source project:
+
+---
+
+## lymvista/DeskDive
+
+- **Repository**: https://github.com/lymvista/DeskDive
+- **Reference Commit**: `ed4c9b4`
+- **License**: Dual-licensed under `MIT OR Apache-2.0` (used under the MIT License
+  terms below, compatible with AGI Stack's MIT License)
+
+### Adapted Architectural Patterns
+
+The independent native desktop UI companion (`apps/opensky-ui`), hardened
+local IPC transport (`crates/desktop-surface-protocol`), and native desktop
+control engine (`crates/desktop-control`) draw architectural inspiration and
+platform integration patterns from `lymvista/DeskDive`:
+
+1. **Linux X11 Surface Backend** (`apps/opensky-ui/src/platform/x11/`):
+   - 32-bit ARGB override-redirect windows via `x11rb`, server-side backing
+     pixmaps, `XShape` rounded-rectangle input-mask scanlines for click-through
+     exterior regions, ICCCM non-focus-stealing hints, and RandR monitor queries.
+2. **Linux Wayland Layer-Shell Backend** (`apps/opensky-ui/src/platform/wayland/`):
+   - `zwlr_layer_shell_v1` overlay surfaces, double-buffered `MFD_CLOEXEC`
+     `wl_shm` pools, `wl_region` click-through/input masks, `zwp_text_input_manager_v3`
+     inline IME, and fail-closed GNOME Wayland fallback when `zwlr_layer_shell_v1`
+     is unavailable.
+3. **Linux System Tray** (`apps/opensky-ui/src/tray/linux.rs`):
+   - Async `zbus` implementation of `org.kde.StatusNotifierItem` and
+     `com.canonical.dbusmenu` with `tiny-skia`-rendered 32x32 ARGB32 state icons
+     and `StatusNotifierWatcher` re-registration.
+4. **macOS AppKit & Inline IME Bridge** (`apps/opensky-ui/src/platform/macos/`, `apps/opensky-ui/src/tray/macos.rs`):
+   - Main-thread `NSApplication` accessory event-loop dispatch (`run_with_appkit`),
+     `NSWindowStyleMaskNonactivatingPanel` + `NSWindowSharingNone` capture
+     exclusion, `NSScreen.safeAreaInsets` notch-aware positioning via typed IMP
+     getters, Objective-C `NSTextInputClient` (`input.m`) inline IME bridge, and
+     `NSStatusBar` tray integration.
+5. **Windows Layered Surfaces & System Tray** (`apps/opensky-ui/src/platform/win32/`, `apps/opensky-ui/src/tray/win32.rs`):
+   - `WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE` popup windows with
+     pre-layered `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` verification,
+     `WM_NCHITTEST` rounded-rectangle hit masking, `DwmFlush` pacing,
+     `WM_IME_COMPOSITION` IME handling, and `Shell_NotifyIconW` with
+     `TaskbarCreated` Explorer-restart recovery.
+6. **Hardened Local IPC Transport** (`crates/desktop-surface-protocol/`):
+   - UID-verified Unix domain socket transport (`0o700` dir, `0o600` socket,
+     `peer_cred` verification) and SID-locked Win32 Named Pipe SDDL patterns.
+7. **Native Rust Audio & Topology-Aware Echo Gating** (`crates/desktop-control/src/{playback_echo.rs,native_audio_in.rs,native_audio_out.rs,native_audio_rate.rs}`):
+   - `PlaybackEcho` topology-aware echo gating (`SharedSpeaker` vs `Headphones`,
+     bounded playback chunk RMS/interval history with `250 ms` decay tail and
+     near-end speech dominance ratio, instantaneous flush on barge-in/stop),
+     integer-tick area-averaging sample-rate conversion (DeskDive `src/audio/rate.rs`),
+     and target-split native audio (`cpal` on macOS/Windows; zero-`libasound2-dev`
+     subprocess capture/playback on Linux).
+8. **Native Linux X11 Driver & AT-SPI2 Accessibility** (`crates/desktop-control/src/{atspi.rs,atspi_dbus.rs,protected_entry.rs,driver_x11.rs,driver_x11_ops.rs,driver_x11_shm.rs,driver_x11_capture.rs,driver_x11_composite.rs,driver_x11_input.rs,driver_x11_xi2.rs,driver_x11_windows.rs,driver_x11_clipboard.rs}`):
+   - `x11rb` sealed `memfd_create` `MIT-SHM` readback, `XRender` bilinear
+     downscaling, `XComposite` top-level background window reconstruction
+     excluding companion HUD window IDs, `XTest` + `XKB` temporary keycode
+     binding, `XI 2.1` `XInputSources` synthetic vs physical provenance with
+     250 ms `MotionRing` takeover detection, and async `zbus` AT-SPI2 tree
+     traversal with fail-closed password-role and protected-entry classification.
+9. **Linux Wayland Native Capture & Bus-Verified `evdev` Physical Monitor** (`crates/desktop-control/src/{driver_kde_wayland.rs,driver_kde_wayland_dbus.rs,driver_gnome_wayland.rs,driver_gnome_wayland_portal.rs,driver_gnome_wayland_session.rs,driver_gnome_wayland_pipewire.rs,driver_gnome_wayland_pipewire_frame.rs,linux_evdev.rs}`):
+   - Async `zbus` `org.kde.KWin.ScreenShot2` raw QImage pixel decoding over a
+     sealed `pipe` descriptor, `org.freedesktop.portal.ScreenCast` +
+     `OpenPipeWireRemote` single-frame self-framed PNG capture via `pipewiresrc`,
+     honest Wayland actuation capability gating, and opt-in `/dev/input/event*`
+     monitoring with `/sys/devices` kernel transport ancestry verification
+     rejecting `BUS_VIRTUAL` and spoofed `uinput` devices.
+10. **Native macOS Desktop Driver** (`crates/desktop-control/src/{driver_macos.rs,driver_macos_bridge.m,driver_macos_cf.rs,driver_macos_capture.rs,driver_macos_capture_native.rs,driver_macos_capture_codec.rs,driver_macos_input.rs,driver_macos_input_native.rs,driver_macos_keymap.rs,driver_macos_tap_native.rs,driver_macos_ax.rs,driver_macos_ax_native.rs,driver_macos_perms.rs}`):
+    - Dynamically loaded `ScreenCaptureKit` (`SCContentFilter` excluding
+      companion HUD `CGWindowID`s, timeout-safe completion bridge, and Quartz
+      `CGWindowListCreateImageFromArray` fallback), `CGEventPost` synthetic
+      user-data tagging + listen-only `CGEventTap` physical provenance,
+      bounded `AXUIElement` traversal with `IsSecureEventInputEnabled()`
+      protected-entry enforcement, `Vision` (`VNRecognizeTextRequest`) OCR
+      bounding-box projection, and non-prompting macOS TCC permission probes.
+11. **Cross-Platform Native Screen Recording** (`crates/desktop-control/src/{native_recording.rs,native_recording_linux.rs,native_recording_macos.rs,native_recording_windows.rs,native_recording_windows_mf.rs}`):
+    - Fixed-path `ffmpeg` (`libx264`) Linux recording with `env_clear()` and
+      process-group confinement, fixed-path `/usr/sbin/screencapture -v` macOS
+      AVFoundation/VideoToolbox H.264 recording, and native Windows Media
+      Foundation (`IMFSinkWriter` H.264) recording.
+12. **Native Windows Desktop Driver** (`crates/desktop-control/src/{driver_windows.rs,driver_windows_capture.rs,driver_windows_capture_native.rs,driver_windows_capture_codec.rs,driver_windows_wgc_com.rs,driver_windows_wgc_native.rs,driver_windows_enum_native.rs,driver_windows_input.rs,driver_windows_input_native.rs,driver_windows_hooks_native.rs,driver_windows_uia.rs,driver_windows_uia_com.rs,driver_windows_uia_native.rs,driver_windows_uia_worker.rs}`):
+    - Dynamically loaded Windows Graphics Capture (`WGC`) D3D11/WinRT display
+      capture and GDI fallback with verified `WDA_EXCLUDEFROMCAPTURE` plus
+      virtual-adapter `HideFallback`, `SendInput` synthetic `dwExtraInfo`
+      tagging + `WH_KEYBOARD_LL`/`WH_MOUSE_LL` physical provenance, out-of-process
+      Job-Object `IUIAutomation` COM MTA helper with protected-entry / password
+      redaction and `DirectInvoke`, Win32 clipboard marker, and `ShellExecuteExW`
+      `ms-settings:` deep links.
+
+### DeskDive MIT License Notice
+
+Copyright (c) DeskDive contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

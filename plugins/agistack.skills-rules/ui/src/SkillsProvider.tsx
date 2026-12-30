@@ -60,10 +60,10 @@ export function useListSkills() {
 }
 
 export function SkillsProvider({ sdk, children }: ClientPluginProviderProps) {
-  const { locale, workspaceGeneration: generation } = usePluginScope(sdk);
+  const { locale, workspaceGeneration: generation, capabilityGeneration } = usePluginScope(sdk);
   const [failure, setFailure] = useState<{owner: Owner; issue: Issue}>();
   const [skillsRevision, setSkillsRevision] = useState(0);
-  const owner = useMemo<Owner>(() => ({ sdk, active: false, raised: false }), [sdk, generation]);
+  const owner = useMemo<Owner>(() => ({ sdk, active: false, raised: false }), [sdk, generation, capabilityGeneration]);
   const issue = failure?.owner === owner ? failure.issue : undefined;
   const zh = locale.startsWith('zh');
   const text = zh ? messages.zh : messages.en;

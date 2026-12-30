@@ -17,8 +17,16 @@ function postJson<T>(sdk: PluginUiSdk, path: string, body: unknown): Promise<T> 
   });
 }
 
-export function fetchCuaStatus(sdk: PluginUiSdk): Promise<CuaStatusDto> {
-  return sdk.routes.fetch<CuaStatusDto>('/status');
+export function fetchCuaStatus(sdk: PluginUiSdk, sessionId?: string | null): Promise<CuaStatusDto> {
+  return sdk.routes.fetch<CuaStatusDto>(sessionId ? `/status?session_id=${encodeURIComponent(sessionId)}` : '/status');
+}
+
+export async function resetCuaInput(sdk: PluginUiSdk, sessionId: string): Promise<void> {
+  const receipt = await postJson<unknown>(sdk, '/reset', { session_id: sessionId });
+  if (!receipt || typeof receipt !== 'object' || !('reset' in receipt) || receipt.reset !== true
+      || !('session_id' in receipt) || receipt.session_id !== sessionId) {
+    throw new Error('Unconfirmed input reset');
+  }
 }
 
 export function fetchSystemPermissions(sdk: PluginUiSdk): Promise<CuaSystemPermissionStateDto> {

@@ -174,7 +174,10 @@ mod tests {
             .expect("builtin:workspace-planner");
         assert!(!planner.permits_skill("rust-perf"));
         assert!(catalog.list().len() >= 3);
-        assert_eq!(catalog.discoverable().count(), 2);
+        let discoverable: Vec<&str> = catalog.discoverable().map(|p| p.id.as_str()).collect();
+        assert_eq!(discoverable, vec!["builtin:all-access"]);
+        let sisyphus = catalog.get("builtin:sisyphus").expect("builtin:sisyphus");
+        assert!(!sisyphus.discoverable);
     }
 
     #[test]

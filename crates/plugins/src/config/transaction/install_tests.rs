@@ -33,6 +33,7 @@ fn interrupt_install(root: &Path, save_ledger: bool) -> std::path::PathBuf {
             updated_at_ms: 2,
             sha256: "digest".into(),
             package_trust: None,
+            seed_installation: None,
         },
     );
     let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

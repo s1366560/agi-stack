@@ -1,7 +1,7 @@
 schema_version = "2.1"
 id = "agistack.workflows"
 name = "Declarative Workflows"
-version = "0.3.8"
+version = "0.5.1"
 description = "Register YAML workflows, review steps that need approval and resume paused runs."
 category = "automation"
 keywords = ["workflows", "yaml", "automation", "pipeline"]
@@ -12,6 +12,9 @@ projections = []
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
+
+[compatibility.service_contracts]
+workflows = "^1.0.0"
 
 [runtime]
 kind = "wasm_module"

@@ -3,10 +3,7 @@ import {
   AlertTriangle,
   Box,
   CheckCircle2,
-  Pause,
-  Play,
   RefreshCw,
-  Trash2,
   XCircle,
 } from 'lucide-react';
 import { ConfirmDialog } from '@agistack/ui-primitives';
@@ -17,6 +14,7 @@ import type { CloudSandboxStatusDto } from '@agistack/cloud-sandbox-contracts/ge
 import type { SandboxProviderSummaryDto } from '@agistack/cloud-sandbox-contracts/generated/SandboxProviderSummaryDto';
 import type { ConfigureCloudSandboxRequest } from '@agistack/cloud-sandbox-contracts/generated/ConfigureCloudSandboxRequest';
 import type { TestCloudSandboxResponse } from '@agistack/cloud-sandbox-contracts/generated/TestCloudSandboxResponse';
+import { ActiveSandboxesList } from './ActiveSandboxesList';
 import { en, translateCloudSandbox, zhCN } from './locale';
 import { configurationBase, draftLabels, ordinary, readDraft } from './configurationDraft';
 import type { Draft, DraftField } from './configurationDraft';
@@ -52,6 +50,7 @@ function CloudSandboxEditor({
   const keyVersion = useRef(0);
   const [activeProvider, setActiveProvider] = useState('cubesandbox');
   const [lifecycle, setLifecycle] = useState('per_session');
+  const [allowTemporary, setAllowTemporary] = useState(false);
   const [persistenceMode, setPersistenceMode] = useState('ephemeral_local_dev');
   const [idleTimeout, setIdleTimeout] = useState(600);
   const [allowInternet, setAllowInternet] = useState(false);
@@ -109,6 +108,7 @@ function CloudSandboxEditor({
       reportIssue?.('write', false);
       setError(null);
       setStatus(st);
+      setAllowTemporary(false);
       if (edited.current === version) {
         setActiveProvider(st.active_provider);
         setLifecycle(st.lifecycle);
@@ -124,6 +124,7 @@ function CloudSandboxEditor({
       }
       setProviders(provData.providers);
       setSandboxes(sbxData.sandboxes);
+      return st;
     } catch (error) {
       if (token !== request.current) return;
       if (error && typeof error === 'object' && 'status' in error &&
@@ -190,6 +191,7 @@ function CloudSandboxEditor({
     if (!status || reviewing) return;
     edited.current++;
     invalidateTest();
+    if (field === 'activeProvider' || field === 'persistenceMode') setAllowTemporary(false);
     if (field === 'cubeApiUrl' || field === 'activeProvider') {
       keyVersion.current++;
       setCubeApiKey('');
@@ -209,6 +211,14 @@ function CloudSandboxEditor({
   const needsKey = changedEndpoint && !cubeApiKey.trim() && !clearKey;
   const invalidNumbers = !Number.isInteger(cubeProxyPort) || cubeProxyPort < 1 || cubeProxyPort > 65535
     || !Number.isInteger(idleTimeout) || idleTimeout < 30 || idleTimeout > 86400;
+  // /status describes the current mode. Only /providers describes the selected draft target.
+  const capabilities = providers.find((p) => p.provider_id === activeProvider)?.capabilities;
+  const supportsDurable = capabilities?.supports_durable_workspace === true && capabilities.supports_volumes === true;
+  const durable = persistenceMode === 'durable_volume';
+  const storageConflict = durable && !supportsDurable;
+  const downgrade = status?.persistence_mode === 'durable_volume' && !durable;
+  const invalidDraft = reviewing || needsKey || invalidNumbers || storageConflict ||
+    (downgrade && !allowTemporary) || (!durable && persistenceMode !== 'ephemeral_local_dev');
   const hasEdits = edited.current > 0 || !!cubeApiKey.trim();
   const configuration = (): ConfigureCloudSandboxRequest => ({
     active_provider: activeProvider,
@@ -228,7 +238,7 @@ function CloudSandboxEditor({
   });
 
   const handleSave = async () => {
-    if (locked || reviewing || needsKey || invalidNumbers) return;
+    if (locked || invalidDraft) return;
     const submitted=edited.current;
     const secret=keyVersion.current;
     setSaving(true);
@@ -246,13 +256,19 @@ function CloudSandboxEditor({
         setCubeApiKey('');
         setClearKey(false);
       }
+      // Retain the draft until the live provider confirms the requested file lifetime.
+      const observed = await loadAll();
+      if (!observed || !mounted.current) return;
+      if ((durable || downgrade) && (
+        observed.active_provider !== activeProvider || observed.persistence_mode !== persistenceMode ||
+        observed.durable_workspace_supported !== durable || (durable && (observed.degraded || observed.fallback_enabled))
+      )) throw new Error('Storage change unconfirmed');
       if (submitted===edited.current) {
         excluded.current.clear();
         setComparison(null);
         form.clear(form.revision);
         edited.current=0;
       }
-      await loadAll();
     } catch {
       if (!mounted.current) return;
       reportIssue?.('write', true);
@@ -263,7 +279,7 @@ function CloudSandboxEditor({
   };
 
   const handleTest = async (draft: boolean) => {
-    if (locked || (draft && (reviewing || needsKey || invalidNumbers))) return;
+    if (locked || (draft && invalidDraft)) return;
     const ticket = ++probeVersion.current;
     setTesting(draft ? 'draft' : 'current');
     setError(null);
@@ -330,12 +346,28 @@ function CloudSandboxEditor({
       </div>
 
       {error && (
-        <div role="alert" className="pill err">
-          {error === 'write'
-            ? tr('cloudSandbox.changeUnconfirmed')
-            : error === 'test'
-              ? tr('cloudSandbox.checkFailed')
-              : tr('cloudSandbox.loadFailed')}
+        <div
+          role="alert"
+          className="pill err"
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}
+        >
+          <span>
+            {error === 'write'
+              ? tr('cloudSandbox.changeUnconfirmed')
+              : error === 'test'
+                ? tr('cloudSandbox.checkFailed')
+                : tr('cloudSandbox.loadFailed')}
+          </span>
+          <button
+            type="button"
+            className="btn sm"
+            data-testid="sandbox-error-refresh"
+            disabled={busy}
+            onClick={() => void loadAll(edited.current)}
+          >
+            <RefreshCw size={12} />
+            {tr('cloudSandbox.checkStatus')}
+          </button>
         </div>
       )}
 
@@ -436,6 +468,9 @@ function CloudSandboxEditor({
             value={activeProvider}
             onChange={(e) => { change('activeProvider',e.target.value); setActiveProvider(e.target.value); }}
           >
+            {providers.length > 0 && !providers.some((p) => p.provider_id === activeProvider) && (
+              <option disabled value={activeProvider}>{activeProvider}</option>
+            )}
             {providers.length > 0 ? (
               providers.map((p) => (
                 <option key={p.provider_id} value={p.provider_id}>
@@ -479,7 +514,9 @@ function CloudSandboxEditor({
             }}
           >
             <option value="ephemeral_local_dev">{tr('cloudSandbox.persistenceEphemeral')}</option>
-            <option value="durable_volume">{tr('cloudSandbox.persistenceDurable')}</option>
+            {(supportsDurable || durable) && (
+              <option value="durable_volume" disabled={!supportsDurable}>{tr('cloudSandbox.persistenceDurable')}</option>
+            )}
           </select>
         </label>
       </div>
@@ -561,7 +598,7 @@ function CloudSandboxEditor({
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: '1fr 1fr',
+            gridTemplateColumns: '1fr',
             gap: 12,
             padding: 12,
             border: '1px solid var(--border-subtle)',
@@ -576,17 +613,20 @@ function CloudSandboxEditor({
               onChange={(e) => { change('dockerImage',e.target.value); setDockerImage(e.target.value); }}
             />
           </label>
-          <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <span>{tr('cloudSandbox.idleTimeoutLabel')}</span>
-            <input
-              type="number"
-              className="text-input"
-              value={idleTimeout}
-              onChange={(e) => { change('idleTimeout',Number(e.target.value)); setIdleTimeout(Number(e.target.value)); }}
-            />
-          </label>
         </div>
       )}
+
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <span>{tr('cloudSandbox.idleTimeoutLabel')}</span>
+          <input
+            type="number"
+            className="text-input"
+            value={idleTimeout}
+            onChange={(e) => { change('idleTimeout',Number(e.target.value)); setIdleTimeout(Number(e.target.value)); }}
+          />
+        </label>
+      </div>
 
       <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
         <input
@@ -598,6 +638,14 @@ function CloudSandboxEditor({
       </label>
 
       </fieldset>
+      {storageConflict && <span role="alert">
+        {tr('cloudSandbox.storageConflict', { provider: activeProvider })}
+      </span>}
+      {downgrade && <label>
+        <input type="checkbox" checked={allowTemporary} disabled={locked || reviewing}
+          onChange={e => setAllowTemporary(e.target.checked)} />
+        {tr('cloudSandbox.confirmTemporary')}
+      </label>}
       {invalidNumbers && <span role="alert">
         {tr('cloudSandbox.invalidLimits')}
       </span>}
@@ -616,7 +664,7 @@ function CloudSandboxEditor({
         <button
           type="button"
           className="btn primary"
-          disabled={locked || reviewing || needsKey || invalidNumbers}
+          disabled={locked || invalidDraft}
           onClick={() => void handleSave()}
         >
           {saving ? tr('cloudSandbox.applying') : tr('cloudSandbox.applySwitch')}
@@ -629,7 +677,7 @@ function CloudSandboxEditor({
         >
           {testing === 'current' ? tr('cloudSandbox.testing') : tr('cloudSandbox.testConnection')}
         </button>
-        {hasEdits && <button type="button" className="btn" disabled={locked || needsKey || invalidNumbers}
+        {hasEdits && <button type="button" className="btn" disabled={locked || invalidDraft}
           onClick={() => void handleTest(true)}>
           {testing === 'draft' ? tr('cloudSandbox.testing') : tr('cloudSandbox.testDraft')}
         </button>}
@@ -654,77 +702,14 @@ function CloudSandboxEditor({
         )}
       </div>
 
-      <div>
-        <h4 style={{ margin: '8px 0' }}>
-          {tr('cloudSandbox.activeSandboxes', { count: sandboxes.length })}
-        </h4>
-        {sandboxes.length === 0 ? (
-          <div style={{ opacity: 0.7, fontSize: 13 }}>{tr('cloudSandbox.noSandboxes')}</div>
-        ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {sandboxes.map((s) => (
-              <div
-                key={s.sandbox_id}
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  padding: 8,
-                  border: '1px solid var(--border-subtle)',
-                  borderRadius: 6,
-                }}
-              >
-                <div>
-                  <div style={{ fontWeight: 600 }}>
-                    {s.sandbox_id} ({s.provider_id})
-                  </div>
-                  <div style={{ fontSize: 12, opacity: 0.75 }}>
-                    {tr('cloudSandbox.sandboxMeta', {
-                      session: s.session_id,
-                      template: s.template_id,
-                      state: s.state,
-                    })}
-                  </div>
-                </div>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  {s.state === 'running' && (
-                    <button
-                      type="button"
-                      className="btn sm"
-                      disabled={locked}
-                      title={tr('cloudSandbox.pause')}
-                      onClick={() => void handleSandboxAction(s.sandbox_id, 'pause')}
-                    >
-                      <Pause size={13} />
-                    </button>
-                  )}
-                  {s.state === 'paused' && (
-                    <button
-                      type="button"
-                      className="btn sm"
-                      disabled={locked}
-                      title={tr('cloudSandbox.resume')}
-                      onClick={() => void handleSandboxAction(s.sandbox_id, 'resume')}
-                    >
-                      <Play size={13} />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn sm danger"
-                    disabled={locked}
-                    title={tr('cloudSandbox.destroy')}
-                    aria-label={tr('cloudSandbox.destroy')}
-                    onClick={() => setPendingDestroy(s)}
-                  >
-                    <Trash2 size={13} />
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+      <ActiveSandboxesList
+        sandboxes={sandboxes}
+        locked={locked}
+        tr={tr}
+        onPause={(id) => void handleSandboxAction(id, 'pause')}
+        onResume={(id) => void handleSandboxAction(id, 'resume')}
+        onDestroy={(sandbox) => setPendingDestroy(sandbox)}
+      />
 
       <ConfirmDialog
         open={pendingDestroy !== null}

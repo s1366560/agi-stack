@@ -443,3 +443,159 @@ it('explains remote pauses in place and checks only the original unconfirmed rec
   expect(fetch.mock.calls.filter(([path]) => path.startsWith('/tasks/'))).toEqual([['/tasks/r4']]);
   expect(fetch.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
 });
+
+it('shows counts only for verified lists and preserves drafts during refresh failures', async () => {
+  let fail = true;
+  const { view } = fixture(url => {
+    if (url === '/cloud/status') return bound;
+    if (url === '/tasks') return { tasks: [] };
+    if (fail) throw Error('device read failed');
+    return { devices: [desktop] };
+  });
+  render(<DevicesAndTasksView {...view} />);
+  expect(screen.queryByText(/\(0\)/)).toBeNull();
+  await screen.findByRole('alert');
+  expect(screen.queryByText(/\(0\)|No devices registered/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Dispatch Task' })).toBeNull();
+  fail = false;
+  fireEvent.click(screen.getByTestId('edge-refresh'));
+  await screen.findByText('Dispatched Tasks (0)');
+  fireEvent.change(screen.getByTestId('edge-prompt'), { target: { value: 'Keep my draft' } });
+  fail = true;
+  fireEvent.click(screen.getByTestId('edge-refresh'));
+  expect(await screen.findByRole('alert')).toHaveTextContent(/last successful refresh/i);
+  expect(screen.queryByText(/\(0\)|No devices registered/)).toBeNull();
+  expect(screen.getByTestId('edge-prompt')).toHaveValue('Keep my draft');
+  expect(screen.getByTestId('edge-dispatch')).toBeDisabled();
+  expect(screen.getByRole('option', { name: /Laptop/ })).toBeInTheDocument();
+});
+
+it.each(['disappears', 'loses permission'])('blocks a pending target when it %s', async (reason) => {
+  vi.useFakeTimers();
+  let devices = [desktop];
+  const permissions = ['*'];
+  const { sdk, fetch } = fixture(url => {
+    if (url === '/cloud/status') return bound;
+    if (url === '/devices') return { devices };
+    return { session_id: 'chat', target: { mode: 'local' } };
+  }, permissions);
+  render(<ExecutionTargetSelector sdk={sdk} />);
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: 'device:edge' } });
+  if (reason === 'disappears') devices = [];
+  else permissions.pop();
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+  expect(screen.getByTestId('edge-target-confirm-btn')).toBeDisabled();
+  const alert = screen.getByRole('alert');
+  expect(alert).toHaveTextContent('Laptop');
+  expect(alert).toHaveTextContent(reason === 'disappears' ? 'Device unavailable' : /permission/i);
+  fireEvent.click(screen.getByTestId('edge-target-cancel-btn'));
+  expect(screen.getByRole('combobox')).toHaveValue('local');
+  expect(fetch.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+});
+
+it.each([true, false])('surfaces a lost Cloud connection without writing the target (confirmed=%s)', async (confirmed) => {
+  vi.useFakeTimers();
+  let connected = true;
+  const { sdk, fetch } = fixture((url) => {
+    if (url === '/cloud/status') return { ...bound, connected };
+    if (url === '/devices') return { devices: [] };
+    return { session_id: 'chat', target: { mode: confirmed ? 'cloud' : 'local' } };
+  });
+  render(<ExecutionTargetSelector sdk={sdk} />);
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  if (!confirmed) fireEvent.change(screen.getByRole('combobox'), { target: { value: 'cloud' } });
+  connected = false;
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+  expect(screen.getByRole('alert')).toHaveTextContent(/disconnected/i);
+  if (confirmed) {
+    expect(screen.getByRole('combobox')).toHaveValue('cloud');
+    expect(screen.queryByTestId('edge-target-mismatch')).toBeNull();
+  } else {
+    expect(screen.getByTestId('edge-target-confirm-btn')).toBeDisabled();
+  }
+  expect(fetch.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+});
+
+it('locates only tasks with a verified source session, without treating a remote session as the source', async () => {
+  const { sdk, view, fetch } = fixture(url => {
+    if (url === '/cloud/status') return bound;
+    if (url === '/devices') return { devices: [desktop] };
+    return { tasks: [
+      { ...task, task_id: 'other', source_session_id: 'other', remote_session_id: 'chat', prompt: 'Other request' },
+      { ...task, task_id: 'mine', source_session_id: 'chat', remote_session_id: 'remote', prompt: 'My request' },
+    ] };
+  }, ['agistack.cloud-edge:read']);
+  Object.assign(sdk, { ui: { SessionRecords: ({ sessionId }: { sessionId: string }) => <span>Links for {sessionId}</span> } });
+  render(<DevicesAndTasksView {...view} />);
+  const mine = await screen.findByText('My request');
+  expect(screen.getAllByText('Links for chat')).toHaveLength(1);
+  expect(mine.closest('[data-testid="edge-task"]')).toHaveTextContent('Links for chat');
+  const filter = screen.getByRole('button', { name: 'This session (1)' });
+  fireEvent.click(filter);
+  expect(screen.queryByText('Other request')).toBeNull();
+  fireEvent.click(filter);
+  expect(screen.getByText('Other request')).toBeVisible();
+  expect(fetch.mock.calls.every(([, init]) => !init?.method || init.method === 'GET')).toBe(true);
+});
+
+it('requires a device choice with multiple destinations and hides records without read access', async () => {
+  const { view, fetch } = fixture(url => url === '/cloud/status' ? bound :
+    url === '/devices' ? { devices: [desktop, { ...desktop, device_id: 'other' }] } : { tasks: [] });
+  const ui = render(<DevicesAndTasksView {...view} />);
+  expect(await screen.findByTestId('edge-device')).toHaveValue('');
+  fireEvent.change(screen.getByTestId('edge-prompt'), { target: { value: 'Review' } });
+  expect(screen.getByTestId('edge-dispatch')).toBeDisabled();
+  ui.unmount();
+  const denied = fixture(() => ({ tasks: [task] }), []);
+  render(<DevicesAndTasksView {...denied.view} />);
+  expect(screen.getByRole('status')).toHaveTextContent(/access/);
+  expect(denied.fetch).not.toHaveBeenCalled();
+  expect(fetch.mock.calls.some(([,init]) => init?.method === 'POST')).toBe(false);
+});
+
+it('preserves token on same-origin URL edit and provides an inline refresh button inside error alerts', async () => {
+  let failWrite = true;
+  const { settings } = fixture((url, init) => {
+    if (url === '/cloud/status') return { ...bound, connected: false, cloud_url: null };
+    if (init?.method === 'POST' && failWrite) throw Error('timeout');
+    return { ...bound, connected: true, cloud_url: 'https://cloud.example.test' };
+  });
+  render(<CloudEdgeSettingsView {...settings} />);
+  const urlInput = await screen.findByTestId('edge-url');
+  const tokenInput = screen.getByTestId('edge-token');
+  fireEvent.change(urlInput, { target: { value: 'https://cloud.example.test/a' } });
+  fireEvent.change(tokenInput, { target: { value: 'tok-same-origin' } });
+  fireEvent.change(urlInput, { target: { value: 'https://cloud.example.test/b' } });
+  expect(tokenInput).toHaveValue('tok-same-origin');
+  fireEvent.click(screen.getByRole('button', { name: 'Connect to Cloud' }));
+  const alert = await screen.findByRole('alert');
+  const inlineRefresh = within(alert).getByTestId('edge-error-refresh');
+  failWrite = false;
+  fireEvent.click(inlineRefresh);
+  await waitFor(() => expect(screen.queryByTestId('edge-error-refresh')).toBeNull());
+});
+
+it('stops 5s idle polling on an unpaired disconnected desktop host', async () => {
+  vi.useFakeTimers();
+  const { sdk, fetch } = fixture((url) => {
+    if (url === '/cloud/status') {
+      return {
+        runtime_profile: 'desktop',
+        device_id: 'me',
+        connected: false,
+        cloud_url: null,
+        tunnel_state: 'disconnected',
+      };
+    }
+    if (url === '/devices') return { devices: [] };
+    return { session_id: 'chat', target: { mode: 'local' } };
+  });
+  render(<ExecutionTargetSelector sdk={sdk} />);
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  const initialCalls = fetch.mock.calls.length;
+  expect(initialCalls).toBeGreaterThan(0);
+  await act(() => vi.advanceTimersByTimeAsync(15000));
+  expect(fetch).toHaveBeenCalledTimes(initialCalls);
+});
+

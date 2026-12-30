@@ -31,7 +31,7 @@ const AUDIT_KINDS: ReadonlyArray<{ id: string; key: ObservabilityMessageKey }> =
 
 export function ObservabilityPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Element {
   const { commands } = sdk;
-  const { sessionId: activeSessionId, capabilityGeneration, locale: scopeLocale } =
+  const { sessionId: activeSessionId, memoryReview: review, capabilityGeneration, locale: scopeLocale } =
     usePluginScope(sdk);
   const i18n = useI18n();
   const activeLocale = scopeLocale || i18n.locale;
@@ -44,9 +44,13 @@ export function ObservabilityPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Ele
     [i18n, activeLocale],
   );
 
-  const canDistill = commands.available('memory.distill');
+  // Legacy hosts expose only the original, session-bound command.
+  const canDistill = !review && commands.available('memory.distill');
+  const canReview = review?.canReview && !!activeSessionId && commands.available('memory.review');
+  const [linkFailed,setLinkFailed]=useState(false);
   const distillDescriptionId = useId();
-  const [kindFilter, setKindFilter] = useState('all');
+  const restored = AUDIT_KINDS.find(k=>k.id===review?.filter)?.id ?? 'all';
+  const [kindFilter, setKindFilter] = useState(restored);
   const principal = sdk.auth.getPrincipal();
   const owner = JSON.stringify([
     principal?.tenant_id, principal?.project_id, principal?.user_id, activeSessionId,
@@ -80,7 +84,11 @@ export function ObservabilityPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Ele
     return () => { generation.current++; };
   }, [sdk, scope]);
 
-  useLayoutEffect(() => { setDistillError(false); }, [sdk, owner]);
+  useLayoutEffect(() => {
+    setDistillError(false);
+    setLinkFailed(false);
+    if (review) setKindFilter(restored);
+  }, [sdk, owner]);
 
   const refresh = async () => {
     const started = generation.current;
@@ -226,6 +234,28 @@ export function ObservabilityPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Ele
         </div>
       )}
 
+      {canReview && !denied && (
+        <div className="card">
+          <div className="card-title">
+            <Button type="button" className="btn" disabled={result.status!=='ready'} onClick={()=>{
+              setLinkFailed(false);
+              const started=generation.current;
+              void commands.execute('memory.review',{sessionId:activeSessionId,filter:kindFilter}).catch(()=>{
+                if (generation.current===started) setLinkFailed(true);
+              });
+            }}><Sparkles size={13}/>{tr('obs.review')}</Button>
+            {review.phase==='pending' && <span role="status">{tr('obs.distilling')}</span>}
+          </div>
+          {linkFailed && <span role="alert">{tr('obs.reviewFailed')}</span>}
+          {review.phase==='idle' && <span className="card-subtitle">{tr('obs.reviewHint')}</span>}
+          {review.phase==='uncertain' && <span role="alert">{tr('obs.distillUnconfirmed')}</span>}
+          {review.phase==='done' && <span role="status" data-testid="distill-outcome">
+            {review.skipped ? tr('obs.distillSkippedShort') : tr('obs.reviewResult',{memories:review.memories ?? 0,edges:review.edges ?? 0})}
+            {!!review.indexFailures && tr('obs.distillIndexFailures',{count:review.indexFailures})}
+          </span>}
+        </div>
+      )}
+
       {canDistill && !denied && (
         <div className="card">
           <div className="card-title">
@@ -334,14 +364,19 @@ export function ObservabilityPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Ele
                   }}
                 >
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
-                    <span className="pill">{entry.kind}</span>
+                    <span className="pill">
+                      {(() => {
+                        const matched = AUDIT_KINDS.find((k) => k.id === entry.kind);
+                        return matched ? tr(matched.key) : entry.kind.replace(/_/g, ' ');
+                      })()}
+                    </span>
                     <span className="pill ok">{entry.verdict}</span>
                     <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                       {entry.agent_id} · {entry.tool_name}
                     </span>
                   </div>
                   <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                    {entry.latency_ms}ms · {new Date(entry.created_at_ms).toLocaleTimeString()}
+                    {entry.latency_ms}ms · {new Date(entry.created_at_ms).toLocaleTimeString(activeLocale)}
                   </span>
                 </div>
                 {entry.rationale && (

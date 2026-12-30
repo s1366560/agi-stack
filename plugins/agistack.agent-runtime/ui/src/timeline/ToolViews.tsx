@@ -14,11 +14,11 @@ import {
 
 import { useI18n } from '@agistack/plugin-ui-sdk';
 import { SlotHost } from '@agistack/plugin-ui-sdk';
+import { isProgram, programSummary, programTitle, stepLabel, toolState } from './executionSummary';
 import { TextShimmer } from './MessagePrimitives';
 import {
   extractPartialByteSize,
   extractPartialField,
-  extractPartialString,
   formatByteSize,
   scanTopLevelPartialStrings,
 } from './partialJson';
@@ -36,6 +36,7 @@ import type { TimelineToolItem } from './timelineExtractors';
 
 export interface ToolRowProps {
   tool: TimelineToolItem;
+  nested?: boolean;
   onOpenFile?: (path: string, line?: number) => void;
   onOpenChanges?: (path?: string) => void;
 }
@@ -49,6 +50,8 @@ export function DisclosureRow({
   title,
   summary,
   trailing,
+  action,
+  detailedSummary,
   running = false,
   failed = false,
   awaiting = false,
@@ -64,6 +67,8 @@ export function DisclosureRow({
   title: React.ReactNode;
   summary?: React.ReactNode;
   trailing?: React.ReactNode;
+  action?: React.ReactNode;
+  detailedSummary?: boolean;
   running?: boolean;
   failed?: boolean;
   awaiting?: boolean;
@@ -75,6 +80,8 @@ export function DisclosureRow({
   ariaLabel?: string;
   children?: React.ReactNode;
 }): React.JSX.Element {
+  const detailsId = React.useId();
+  const summaryId = React.useId();
   const rowContent = (
     <>
       <span className={`disclosure-lead ${expandable ? 'swappable' : ''}`} aria-hidden="true">
@@ -91,7 +98,7 @@ export function DisclosureRow({
       {summary && (
         <>
           <span className="disclosure-dot" aria-hidden="true" />
-          <span className="disclosure-summary">{summary}</span>
+          <span id={summaryId} className="disclosure-summary">{summary}</span>
         </>
       )}
       {trailing && <span className="disclosure-trailing">{trailing}</span>}
@@ -103,16 +110,20 @@ export function DisclosureRow({
       className={`disclosure-row ${open ? 'open' : ''} ${failed ? 'failed' : ''} ${awaiting ? 'awaiting' : ''}`.trim()}
       data-testid={testId}
     >
+      <div className={action ? "disclosure-with-action" : "disclosure-head"}>
       {expandable && onToggle ? (
         <div
           role="button"
           tabIndex={0}
-          className={`disclosure-header ${sticky ? 'sticky' : ''}`}
+          className={`disclosure-header ${detailedSummary ? "execution-summary" : ""} ${sticky ? 'sticky' : ''}`}
           aria-expanded={open}
+          aria-controls={open ? detailsId : undefined}
+          aria-describedby={detailedSummary && summary ? summaryId : undefined}
           aria-label={ariaLabel}
           onClick={onToggle}
           onKeyDown={(ev) => {
-            if (ev.target !== ev.currentTarget) return;
+            if (ev.target !== ev.currentTarget || ev.repeat || ev.nativeEvent.isComposing ||
+                ev.nativeEvent.keyCode === 229) return;
             if (ev.key === 'Enter' || ev.key === ' ') {
               ev.preventDefault();
               onToggle();
@@ -122,9 +133,11 @@ export function DisclosureRow({
           {rowContent}
         </div>
       ) : (
-        <div className="disclosure-header static">{rowContent}</div>
+        <div className={detailedSummary ? "disclosure-header static execution-summary" : "disclosure-header static"}>{rowContent}</div>
       )}
-      {open && children}
+      {action}
+      </div>
+      {open && <div className="disclosure-detail" id={detailsId}>{children}</div>}
     </div>
   );
 }
@@ -136,14 +149,34 @@ function ProgramCallBranchBody({
 }: ToolRowProps): React.JSX.Element {
   const { t } = useI18n();
   const [sourceOpen, setSourceOpen] = useState(false);
+  const [outputOpen, setOutputOpen] = useState(false);
   const [subLimit, setSubLimit] = useState(20);
-  const sourceCode = useMemo(
-    () => extractPartialString(tool.rawArguments, 'code') ?? extractPartialString(tool.rawArguments, 'script'),
-    [tool.rawArguments],
-  );
+  const firstFailed = tool.subCalls.findIndex(item=>item.isError);
+  const visibleLimit = Math.max(firstFailed+1, subLimit);
+  const sourceCode = useMemo(() => {
+    if (!tool.rawArguments) return null;
+    const fields = scanTopLevelPartialStrings(tool.rawArguments);
+    return fields.source || fields.code || fields.script;
+  }, [tool.rawArguments]);
 
   return (
     <div className="program-call-branch" data-testid={`program-branch-${tool.callId}`}>
+      {tool.subCalls.length>0 && <ol aria-label={t('execution.steps')} className="execution-steps">
+        {tool.subCalls.slice(0,visibleLimit).map((sub,index)=>(
+          <li key={JSON.stringify([sub.callId,index])}>
+            <SpecializedToolRow nested tool={sub} onOpenFile={onOpenFile} onOpenChanges={onOpenChanges} />
+          </li>
+        ))}
+      </ol>}
+      {tool.subCalls.length > visibleLimit && (
+        <button
+          type="button"
+          className="tool-fold-more-btn mono"
+          onClick={() => setSubLimit(visibleLimit + 20)}
+        >
+          {t('workspace.showMore', { count: tool.subCalls.length - visibleLimit })}
+        </button>
+      )}
       {sourceCode && (
         <DisclosureRow
           icon={<Code2 size={14} />}
@@ -160,30 +193,11 @@ function ProgramCallBranchBody({
           </div>
         </DisclosureRow>
       )}
-      {tool.subCalls.slice(0, subLimit).map((sub) => (
-        <SpecializedToolRow
-          key={sub.callId}
-          tool={sub}
-          onOpenFile={onOpenFile}
-          onOpenChanges={onOpenChanges}
-        />
-      ))}
-      {tool.subCalls.length > subLimit && (
-        <button
-          type="button"
-          className="tool-fold-more-btn mono"
-          onClick={() => setSubLimit((n) => n + 20)}
-        >
-          {t('workspace.showMore', { count: tool.subCalls.length - subLimit })}
-        </button>
-      )}
       {tool.outputPreview && (
-        <div className="tool-block">
-          <div className="tool-io-section">
-            <div className="tool-io-label mono">{t('timeline.tool.outputLabel')}</div>
-            <pre className="tool-io-scroll mono">{tool.outputPreview}</pre>
-          </div>
-        </div>
+        <DisclosureRow icon={<Terminal size={14} />} title={t('execution.output')}
+          open={outputOpen} onToggle={()=>setOutputOpen(value=>!value)}>
+          <pre className="tool-io-scroll mono">{tool.outputPreview}</pre>
+        </DisclosureRow>
       )}
     </div>
   );
@@ -222,6 +236,7 @@ function pickToolIcon(tool: TimelineToolItem): React.ReactNode {
  */
 export function SpecializedToolRow({
   tool,
+  nested,
   onOpenFile,
   onOpenChanges,
 }: ToolRowProps): React.JSX.Element {
@@ -235,9 +250,10 @@ export function SpecializedToolRow({
   const isFailed = !isAwaitingHuman && (tool.status === 'failed' || tool.isError);
   const isStopped = tool.status === 'stopped' || Boolean(tool.isAborted);
 
+  const isProgramCall = isProgram(tool);
   const parsedFields = useMemo(
-    () => (tool.rawArguments ? scanTopLevelPartialStrings(tool.rawArguments) : {}),
-    [tool.rawArguments],
+    () => (!isProgramCall && tool.rawArguments ? scanTopLevelPartialStrings(tool.rawArguments) : {}),
+    [isProgramCall,tool.rawArguments],
   );
 
   const filePath = useMemo(() => {
@@ -269,42 +285,27 @@ export function SpecializedToolRow({
     return extractPartialByteSize(tool.rawArguments);
   }, [tool.category, tool.rawArguments]);
 
-  const summaryNode = useMemo<React.ReactNode>(() => {
-    if (view?.card === 'diff' || ((tool.category === 'edit' || tool.category === 'write') && filePath)) {
-      const target = view?.card === 'diff' ? view.path : (filePath ?? '');
-      return (
-        <button
-          type="button"
-          className="disclosure-file-link mono"
-          onClick={(ev) => {
-            ev.stopPropagation();
-            if (onOpenChanges) onOpenChanges(target);
-            else onOpenFile?.(target);
-          }}
-          title={t('timeline.openFile', { path: target })}
-        >
-          {target}
-        </button>
-      );
-    }
+  const canExpand = !isPreparing && !!(tool.subCalls.length || tool.rawArguments || tool.outputPreview || view);
+  const stateText = toolState(tool,t);
+  const file = !isProgramCall && (view?.card === 'diff' ||
+    tool.category === 'edit' || tool.category === 'write' || tool.category === 'read') ? filePath : null;
+  const change = tool.category !== 'read' && onOpenChanges;
+  const url = !isProgramCall && tool.category === 'web' && parsedFields.url?.trim();
+  const linkedUrl = url && /^https?:\/\//i.test(url) ? url : null;
+  const rowAction = file && (change || onOpenFile) ? (
+    <button type="button" className="disclosure-file-link mono"
+      onClick={()=>change ? change(file) : onOpenFile?.(file,startLine)}
+      title={t('timeline.openFile',{path:file})}>
+      {file}{startLine ? ':'+startLine : ''}
+    </button>
+  ) : linkedUrl ? (
+    <a className="disclosure-file-link" href={linkedUrl} target="_blank" rel="noreferrer">{linkedUrl}</a>
+  ) : null;
 
-    if (tool.category === 'read' && filePath) {
-      return (
-        <button
-          type="button"
-          className="disclosure-file-link mono"
-          onClick={(ev) => {
-            ev.stopPropagation();
-            onOpenFile?.(filePath, startLine);
-          }}
-          title={t('timeline.openFile', { path: filePath })}
-        >
-          {filePath}
-          {startLine ? `:${startLine}` : ''}
-        </button>
-      );
-    }
-
+  const summaryNode = (() => {
+    if (isProgramCall) return programSummary(tool,t);
+    if (rowAction) return null;
+    if (file) return <span className="mono">{file}</span>;
     if (view?.card === 'terminal' || tool.category === 'commands') {
       const desc = parsedFields.description?.trim();
       if (desc) return desc;
@@ -320,35 +321,20 @@ export function SpecializedToolRow({
       );
     }
 
-    if (tool.category === 'web' && parsedFields.url) {
-      const url = parsedFields.url.trim();
-      return (
-        <a
-          className="disclosure-file-link"
-          href={url}
-          target="_blank"
-          rel="noreferrer"
-          onClick={(ev) => ev.stopPropagation()}
-        >
-          {url}
-        </a>
-      );
-    }
-
-    if (tool.category === 'code' && tool.subCalls.length > 0) {
-      return t('timeline.tool.subCallsCount', { count: tool.subCalls.length });
-    }
-
+    if (tool.category === 'code' || tool.name === 'cua') return null;
     const preview = extractPartialField(tool.rawArguments);
     if (preview) return <span className="mono">{preview}</span>;
     if (view?.card === 'generic' && view.summary) return view.summary;
     return null;
-  }, [command, filePath, onOpenChanges, onOpenFile, parsedFields, startLine, t, tool, view]);
+  })();
 
   const trailingNode = useMemo<React.ReactNode>(() => {
     if (skipped) return <span className="stopped-inline-pill">{t('timeline.tool.skipped')}</span>;
     const items: React.ReactNode[] = [];
 
+    if (!isProgramCall && !isStopped && !isAwaitingHuman && (isRunning || isFailed)) {
+      items.push(<span className="execution-state" key="state">{stateText}</span>);
+    }
     if (isPreparing && partialByteSize) {
       items.push(
         <span key="bytes" className="tool-trailing-muted mono">
@@ -409,16 +395,10 @@ export function SpecializedToolRow({
     }
 
     return items.length > 0 ? <>{items}</> : null;
-  }, [skipped, isAwaitingHuman, isPreparing, isStopped, partialByteSize, t, tool.hitlDecision, tool.name, view]);
-
-  const isProgramCall = tool.category === 'code' || tool.subCalls.length > 0;
-  const activeSubCall =
-    isProgramCall && !expanded && isRunning && tool.subCalls.length > 0
-      ? tool.subCalls[tool.subCalls.length - 1]
-      : null;
+  }, [isProgramCall, stateText, isRunning, isFailed, skipped, isAwaitingHuman, isPreparing, isStopped, partialByteSize, t, tool.hitlDecision, tool.name, view]);
 
   const renderExpandedBody = (): React.ReactNode => {
-    if (skipped) return <pre className="mono">{command ?? tool.rawArguments}</pre>;
+    if (skipped && !isProgramCall) return <pre className="mono">{command || tool.rawArguments}</pre>;
     if (isProgramCall) {
       return (
         <ProgramCallBranchBody
@@ -457,6 +437,8 @@ export function SpecializedToolRow({
     return <GenericToolBody tool={tool} />;
   };
 
+  const title = isProgramCall ? programTitle(tool,t) : nested ? stepLabel(tool.name,t)
+    : view?.title && !filePath ? view.title : tool.name;
   const defaultRow =
     tool.name === 'skill' ? (
       <SkillToolRow tool={tool} onOpenFile={onOpenFile} />
@@ -464,32 +446,24 @@ export function SpecializedToolRow({
       <div className="tool-item-wrap">
         <DisclosureRow
           icon={pickToolIcon(tool)}
-          title={view?.title && !filePath ? view.title : tool.name}
+          title={title}
+          action={rowAction}
+          detailedSummary={isProgramCall}
           summary={summaryNode}
           trailing={trailingNode}
           running={isRunning}
           failed={isFailed}
           awaiting={isAwaitingHuman}
-          expandable={!isPreparing}
-          open={!isPreparing && expanded}
+          expandable={canExpand}
+          open={canExpand && expanded}
           onToggle={() => setExpanded((v) => !v)}
           testId={`timeline-tool-${tool.callId}`}
-          ariaLabel={`${t('timeline.inspectRaw')} ${tool.name}`}
+          ariaLabel={[t('timeline.inspectRaw'),title,file,!isProgramCall && stateText].filter(Boolean).join(' · ')}
         >
           <div className="disclosure-indent-body">{renderExpandedBody()}</div>
         </DisclosureRow>
 
-        {activeSubCall && (
-          <div className="current-subcall-row" aria-hidden="true">
-            <span className="current-subcall-dot" />
-            <TextShimmer active className="mono">
-              {activeSubCall.name}
-              {extractPartialField(activeSubCall.rawArguments)
-                ? ` · ${extractPartialField(activeSubCall.rawArguments)}`
-                : ''}
-            </TextShimmer>
-          </div>
-        )}
+
       </div>
     );
 

@@ -7,6 +7,9 @@ const MAX_SEEN_EVENT_KEYS: usize = 256;
 const MAX_INBOX_EVENTS: usize = 64;
 const HEARTBEAT_RECONCILE_BACKOFF_MS: i64 = 5_000;
 
+#[cfg(test)]
+mod milestone_tests;
+
 impl Job {
     /// Durably enqueue a domain event onto this job's coordinator inbox with
     /// idempotency-key deduplication. Never drops notifications due to state.
@@ -36,6 +39,18 @@ impl Job {
         self.task
             .last_heartbeat_ms
             .is_some_and(|hb| now_ms.saturating_sub(hb) < 15_000)
+    }
+
+    /// Consume a milestone that arrived during the Observe that just ended.
+    /// Runs one follow-up Observe, never one per milestone.
+    pub(super) fn follow_up_observe(&mut self) {
+        if !std::mem::take(&mut self.observe_requested) {
+            return;
+        }
+        if self.task.state == BotState::WaitingChildren && self.phase == Phase::Idle {
+            self.phase = Phase::Observe;
+            self.due = now();
+        }
     }
 
     fn refreshes_pending_approval(&self, payload: &BotEventPayload) -> bool {
@@ -70,6 +85,12 @@ impl Account {
         self.publish_outcome(child, BotState::Failed, message);
     }
 
+    // Publish activity without invalidating the approval card or its in-flight poll.
+    fn save_approval_activity(&mut self, mut child: Job) {
+        child.seq = self.tick();
+        self.jobs.insert(child.task.task_id.clone(), child);
+    }
+
     /// Ingest a pushed `BotDomainEvent` from `agistack.bot-agent-bridge` or
     /// `agistack.bot-acp`. Updates child task state durably and wakes the parent
     /// coordinator immediately without waiting for polling.
@@ -100,10 +121,7 @@ impl Account {
         let conv_id = child.task.conversation_id.clone();
         child.task.last_heartbeat_ms = Some(ts);
         if child.refreshes_pending_approval(&event.payload) {
-            // Publish liveness to incremental readers without changing the
-            // decision revision, clearing an in-flight poll or echoing the question.
-            child.seq = self.tick();
-            self.jobs.insert(event.task_id, child);
+            self.save_approval_activity(child);
             self.sync_mission_tasks(&conv_id);
             return true;
         }
@@ -209,12 +227,27 @@ impl Account {
             _ => {}
         }
 
-        self.save(child);
+        // Bridge deliveries run independently. Acceptance and progress can arrive
+        // after the question. Keep their events and coordinator wakeups.
+        if child.awaiting_peer()
+            && matches!(
+                &event.payload,
+                BotEventPayload::TaskAccepted { .. } | BotEventPayload::TaskProgress { .. }
+            )
+        {
+            self.save_approval_activity(child);
+        } else {
+            self.save(child);
+        }
+        let milestone = event.is_progress_milestone();
         if event.needs_coordinator_attention() {
-            if let Some(pid) = parent_id {
-                if let Some(parent) = self.jobs.get_mut(&pid) {
-                    parent.enqueue_coordinator_event(event);
-                }
+            if let Some(parent) = parent_id.as_ref().and_then(|pid| self.jobs.get_mut(pid)) {
+                parent.enqueue_coordinator_event(event);
+            }
+        }
+        if milestone {
+            if let Some(pid) = &parent_id {
+                self.request_observe(pid);
             }
         }
         self.sync_mission_tasks(&conv_id);

@@ -10,6 +10,6 @@ export { SchedulesPanel as default } from './SchedulesPanel';
 export const agistackUi = {
   sdkVersion: 1,
   translations: { en, 'zh-CN': zhCN },
-  ports: { version: 1, bindings: { SchedulesProvider } },
+  ports: { version: 1, bindings: { SchedulesProvider, ScheduleTabs: 1 } },
   views: { schedules: SchedulesPanel },
 } satisfies ClientUiContributions;

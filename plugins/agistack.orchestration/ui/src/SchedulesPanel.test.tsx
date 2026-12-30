@@ -1,7 +1,7 @@
 import '@testing-library/jest-dom/vitest';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { DraftEdit, LocalRecovery } from '@agistack/plugin-ui-sdk';
-import { createTestUiSdk } from '@agistack/plugin-testkit/ui';
+import { scheduleTestSdk } from './scheduleTestSdk';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { SchedulesPanel } from './SchedulesPanel';
 
@@ -9,8 +9,9 @@ afterEach(cleanup);
 
 it('updates the editor, validation and occurrence review together on a locale change', async () => {
   const fetch = vi.fn(async () => []);
-  const scope = createTestUiSdk('agistack.orchestration', { fetch, scope: { locale: 'en' } });
+  const scope = scheduleTestSdk({ fetch, scope: { locale: 'en' } });
   render(<SchedulesPanel sdk={scope.sdk} />);
+  fireEvent.change(screen.getByLabelText('kind'),{target:{value:'every'}});
   fireEvent.change(screen.getByLabelText('Schedule time or interval'), { target: { value: '30' } });
   expect(await screen.findByText('Enter a whole number of seconds from 60 to 4294967295.')).toBeVisible();
   const requests = fetch.mock.calls.length;
@@ -35,8 +36,9 @@ it('creates an interval without a workflow provider or a cross-plugin request', 
   const fetch = vi.fn(async (path: string, init?: RequestInit) =>
     path === '/schedules?action=preview' ? preview(init?.body) :
       path === '/schedules?action=create' ? {id:'new'} : []);
-  const { sdk } = createTestUiSdk('agistack.orchestration', { fetch });
+  const { sdk } = scheduleTestSdk({ fetch });
   render(<SchedulesPanel sdk={sdk} />);
+  fireEvent.change(screen.getByLabelText('kind'),{target:{value:'every'}});
   expect(screen.getByRole('option', { name: 'Weekly' })).toBeInTheDocument();
   fireEvent.change(screen.getByPlaceholderText(/Schedule title/), { target: { value: 'Nightly' } });
   const submit = screen.getByRole('button', { name: 'Create' });
@@ -57,11 +59,16 @@ it('creates an interval without a workflow provider or a cross-plugin request', 
 
 it('exposes all 7 civil-time schedule kinds and loads /jobs and /goals tabs on demand', async () => {
   const fetch = vi.fn(async (path: string) => {
-    if (path.startsWith('/jobs')) return [{ id: 'j-1', title: 'Index workspace', status: 'running' }];
-    if (path.startsWith('/goals/')) return { summary: 'Ship Phase 5', status: 'active' };
+    if (path.startsWith('/jobs')) return [{
+      job_id: 'j-1', session_id: 'sess-goal', label: 'Index workspace', status: 'running',
+      output_preview: 'private', created_at_ms: 10, updated_at_ms: 13,
+    }];
+    if (path.startsWith('/goals/')) return {
+      title: 'Ship Phase 5', acceptance_criteria: ['Test changes', 'Verify deployment'], updated_at_ms: 13,
+    };
     return [];
   });
-  const { sdk } = createTestUiSdk('agistack.orchestration', {
+  const { sdk } = scheduleTestSdk({
     fetch,
     scope: { sessionId: 'sess-goal' },
   });
@@ -72,9 +79,11 @@ it('exposes all 7 civil-time schedule kinds and loads /jobs and /goals tabs on d
 
   fireEvent.click(screen.getByRole('tab', { name: 'Background Jobs' }));
   expect(await screen.findByText('Index workspace')).toBeInTheDocument();
+  expect(screen.queryByText('private')).toBeNull();
 
   fireEvent.click(screen.getByRole('tab', { name: 'Session Goal' }));
   expect(await screen.findByText('Ship Phase 5')).toBeInTheDocument();
+  expect(screen.getAllByRole('listitem').map(el => el.textContent)).toEqual(['Test changes', 'Verify deployment']);
 });
 
 it('binds the supervision decision to one occurrence without cancelling its schedule', async () => {
@@ -97,7 +106,7 @@ it('binds the supervision decision to one occurrence without cancelling its sche
     }
     return [];
   });
-  const { sdk } = createTestUiSdk('agistack.orchestration', { fetch });
+  const { sdk } = scheduleTestSdk({ fetch });
   render(<SchedulesPanel sdk={sdk} />);
   expect(await screen.findByText(/SUPERVISOR_UNAVAILABLE/)).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: /skip/i })).toBeNull();
@@ -131,7 +140,7 @@ it('resumes only the reserved decision against its exact parent without new guid
     if (init?.method === 'POST') return row;
     return [];
   });
-  const { sdk } = createTestUiSdk('agistack.orchestration', { fetch });
+  const { sdk } = scheduleTestSdk({ fetch });
   render(<SchedulesPanel sdk={sdk} />);
   const retry = await screen.findByRole('button', { name: 'Resume saved decision' });
   expect(screen.queryByLabelText('Occurrence guidance')).toBeNull();
@@ -177,7 +186,7 @@ it('requires a fresh review and an explicit choice after a 409, never replays th
     }
     return [];
   });
-  const { sdk } = createTestUiSdk('agistack.orchestration', { fetch });
+  const { sdk } = scheduleTestSdk({ fetch });
   render(<SchedulesPanel sdk={sdk} />);
   const end = { name: 'End this occurrence' };
   fireEvent.click(await screen.findByRole('button', end));
@@ -203,7 +212,7 @@ it('restores an unsubmitted weekly schedule, never resubmits it and keeps edits 
   };
   let finish!: (data: unknown) => void;
   const post = vi.fn(()=>new Promise(resolve=>{finish=resolve;}));
-  const host = createTestUiSdk('agistack.orchestration',{fetch:async (path,init) =>
+  const host = scheduleTestSdk({fetch:async (path,init) =>
     path==='/schedules?action=preview' ? preview(init?.body) : init?.method==='POST' ? post() : []});
   const sdk = {...host.sdk,drafts:{open:()=>port}};
   const first = render(<SchedulesPanel sdk={sdk}/>);
@@ -243,6 +252,8 @@ it('restores an unsubmitted weekly schedule, never resubmits it and keeps edits 
   await act(async()=>finish({id:'second'}));
   expect(saved.draft).toBe('');
   expect(title()).toHaveValue('');
+  expect(kind()).toHaveValue('at');
+  expect(time()).toHaveValue('');
   fireEvent.change(screen.getByLabelText('Task instructions'),{target:{value:'--key=test-only'}});
   fireEvent.change(title(),{target:{value:'https://private.invalid/?key=test-only'}});
   await act(async()=>{});
@@ -255,10 +266,11 @@ it('preserves invalid intervals and never submits a replacement time or target',
     if(path==='/schedules?action=preview')return new Promise(r=>{resolve=r;});
     return [];
   });
-  const host=createTestUiSdk('agistack.orchestration',{scope:{sessionId:'s1'},fetch});
+  const host=scheduleTestSdk({scope:{sessionId:'s1'},fetch});
   render(<SchedulesPanel sdk={host.sdk}/>);
   const field=(name:string,value:string)=>fireEvent.change(screen.getByLabelText(name),{target:{value}});
   const submit=screen.getByRole('button',{name:'Create'});
+  fireEvent.change(screen.getByLabelText('kind'),{target:{value:'every'}});
   field('Schedule title','周报');
   field('Task instructions','汇总本周提交');
   field('Run in','s1');
@@ -300,7 +312,7 @@ it('unifies the tenant and current session lists without duplicates and removes 
     if(path === '/schedules?scope=revoked') throw Object.assign(Error(),{status:403});
     return [];
   });
-  const host = createTestUiSdk('agistack.orchestration', { fetch, scope:{sessionId:'current'} });
+  const host = scheduleTestSdk({ fetch, scope:{sessionId:'current'} });
   render(<SchedulesPanel sdk={host.sdk}/>);
   await screen.findByText('Session task');
   expect(screen.getAllByText('Tenant task')).toHaveLength(1);
@@ -320,7 +332,7 @@ it('asks for a title only on a deliberate click and protects changes from late o
     if(data.probe)return {available:true};
     return new Promise(resolve=>{reply=resolve;});
   });
-  const {sdk}=createTestUiSdk('agistack.orchestration',{fetch});
+  const {sdk}=scheduleTestSdk({fetch});
   render(<SchedulesPanel sdk={sdk}/>);
   const title=screen.getByLabelText('Schedule title');
   const field=screen.getByLabelText('Task instructions');
@@ -352,17 +364,18 @@ it('asks for a title only on a deliberate click and protects changes from late o
 
 it.each(['Background Jobs', 'Session Goal'])('ignores delayed %s from the previous session', async tab => {
   let finish!: (value: unknown) => void;
-  const data = (label: string) => tab === 'Background Jobs'
-    ? [{id:'job',title:label,status:'running'}] : {summary:label,status:'active'};
-  const host = createTestUiSdk('agistack.orchestration', {scope:{sessionId:'first'},fetch:async path=>{
+  const data = (label: string, session: string) => tab === 'Background Jobs'
+    ? [{job_id:'job',session_id:session,label,status:'running',output_preview:'',created_at_ms:0,updated_at_ms:1}]
+    : {title:label, acceptance_criteria:[],updated_at_ms:1};
+  const host = scheduleTestSdk({scope:{sessionId:'first'},fetch:async path=>{
     if(!path.startsWith('/jobs') && !path.startsWith('/goals/'))return [];
     if(path.includes('first'))return new Promise(r=>{finish=r;});
-    return data('Second result');
+    return data('Second result','second');
   }});
   render(<SchedulesPanel sdk={host.sdk}/>);
   fireEvent.click(screen.getByRole('tab',{name:tab}));
   await act(async()=>host.setScope({sessionId:'second'}));
-  await act(async()=>finish(data('Stale result')));
+  await act(async()=>finish(data('Stale result','first')));
   expect(screen.queryByText('Stale result')).toBeNull();
   expect(screen.getByText('Second result')).toBeVisible();
 });
@@ -374,8 +387,9 @@ it('invalidates a confirmed preview as soon as capabilities change', async () =>
     if(denied)throw Object.assign(Error(),{status:403});
     return preview(init?.body);
   });
-  const host = createTestUiSdk('agistack.orchestration',{fetch});
+  const host = scheduleTestSdk({fetch});
   render(<SchedulesPanel sdk={host.sdk}/>);
+  fireEvent.change(screen.getByLabelText('kind'),{target:{value:'every'}});
   fireEvent.change(screen.getByPlaceholderText(/Schedule title/),{target:{value:'Weekly'}});
   fireEvent.change(screen.getByLabelText('Task instructions'),{target:{value:'List changes'}});
   const submit = screen.getByRole('button',{name:'Create'});
@@ -393,7 +407,7 @@ it('hides title generation on revocation and ignores the answer already in fligh
   let grant=true;
   let reply!:(value:unknown)=>void;
   let calls=0;
-  const host=createTestUiSdk('agistack.orchestration',{fetch:async (path,init)=>{
+  const host=scheduleTestSdk({fetch:async (path,init)=>{
     if(path!=='/schedules?action=suggest_title')return [];
     if(JSON.parse(String(init?.body)).probe)return {available:grant};
     calls++;

@@ -29,7 +29,9 @@ export interface HostCanvasRendererProps {
   assembly: UiAssemblyDto;
   profile?: string;
   pageUpdates?: readonly string[];
+  onReloadPage?: () => void;
   navigation?: PluginNavigation;
+  onCheckMarket?: (host?: string) => void;
   onConfigure?: (plugin: InstalledPluginDto) => void;
   principal: PrincipalDto | null;
   hostContext: HostViewContext;
@@ -44,7 +46,7 @@ export function HostCanvasRenderer({
   activeViewId,
   activePluginView,
   assembly,
-  profile, pageUpdates, navigation, onConfigure,
+  profile, pageUpdates, onReloadPage, navigation, onConfigure, onCheckMarket,
   hostContext,
   makeSdk,
   onRefreshAssembly,
@@ -80,10 +82,11 @@ export function HostCanvasRenderer({
             <LazyPluginsPanel
               profile={profile}
               pageUpdates={pageUpdates}
+              onReloadPage={onReloadPage}
               navigation={navigation}
               access={assembly.host_access}
               sections={assembly.settings_sections}
-              onConfigure={onConfigure}
+              onConfigure={onConfigure} onCheckMarket={onCheckMarket}
               onAssemblyChanged={onRefreshAssembly}
             />
           </div>

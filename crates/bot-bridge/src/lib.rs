@@ -11,7 +11,7 @@ use agistack_plugin_sdk::native::{
 };
 use async_trait::async_trait;
 use lifecycle::Owner;
-pub use lifecycle::{activate, shared_factory};
+pub use lifecycle::{activate, legacy_bridge_contract, shared_factory};
 pub use receipts::Receipts;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -25,6 +25,8 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::time::Instant;
 use uuid::Uuid;
+
+pub use agistack_bot_protocol::{PROGRESS_PEER_MESSAGE, PROGRESS_PEER_TOOL_FINISHED};
 
 const DEACTIVATED: &str = "host.plugin.deactivated";
 pub const MAX_BYTES: usize = 64 * 1024;
@@ -237,6 +239,31 @@ pub fn update(status: &str, text: &str) -> Value {
         return json!({"status":"unknown","text":"Agent response exceeds limit"});
     }
     json!({"status":status,"text":text})
+}
+
+/// Running progress with an optional structural code (for example
+/// `peer_tool_finished`). The code is a wake signal only; the coordinator
+/// model still decides what the progress means.
+pub fn progress_update(text: &str, code: Option<&str>) -> Value {
+    let mut value = update("running", text);
+    if let (Some(code), Some("running")) = (code, value["status"].as_str()) {
+        value["progress_code"] = json!(code);
+    }
+    value
+}
+
+#[test]
+fn progress_update_carries_code_only_within_limits() {
+    let v = progress_update("Finished read", Some("peer_tool_finished"));
+    assert_eq!(v["status"], "running");
+    assert_eq!(v["progress_code"], "peer_tool_finished");
+    assert!(progress_update("Running read", None)
+        .get("progress_code")
+        .is_none());
+    let big = "x".repeat(MAX_BYTES + 1);
+    let v = progress_update(&big, Some("peer_message"));
+    assert_eq!(v["status"], "unknown");
+    assert!(v.get("progress_code").is_none());
 }
 
 /// Preserve an unresolved owner decision on transports without a supervision

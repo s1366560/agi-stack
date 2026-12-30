@@ -159,7 +159,7 @@ make dev-desktop LOCAL_MARKET=1
 
 打开插件市场，默认进入 **本地开发**。点击 **刷新本地索引**，查看插件、预检权限并确认安装。修改源码后在另一终端重复第一条命令，刷新本地索引并选择 **重新安装**。调试时可以沿用同一版本号。如果预检后制品内容发生变化，请刷新并重新预检。打包本身不会触发安装。
 
-`PLUGIN` 也接受仓库外的源码目录，例如 `make plugin-local PLUGIN="$HOME/agistack-examples/acme.hello"`。要打包 `plugins/` 下所有带清单的项目，运行 `make plugin-local PLUGIN=all`。这些命令调用 `plugin publish` 进行严格构建、签名并原子替换同名制品。只对可信源码使用此命令，Rust 构建脚本会在开发机执行。
+`PLUGIN` 也接受仓库外的源码目录，例如 `make plugin-local PLUGIN="$HOME/agistack-examples/acme.hello"`。要打包 `plugins/` 下所有带清单的项目，运行 `make plugin-local PLUGIN=all`。开发脚本在独立的 `archives/` 目录显式调用 `plugin publish --overwrite`，保留同一版本反复构建、签名和原子替换的工作方式。只对可信源码使用此命令，Rust 构建脚本会在开发机执行。
 
 Web 开发使用 `make dev LOCAL_MARKET=1`，另开终端运行 `make dev-web`。此模式使用回环地址和独立 SQLite 数据目录，忽略项目 `.env` 中的存储配置。启动前仍需取消终端导出的 PostgreSQL 和 S3 连接变量。Cloud 保持登录验证，首次使用请按[本地管理员配置](model-network.md)初始化账户。
 
@@ -179,10 +179,24 @@ Web 开发使用 `make dev LOCAL_MARKET=1`，另开终端运行 `make dev-web`�
 
 ```sh
 export AGISTACK_LOCAL_MARKET_DIR="$PWD/dist"
-mkdir -p "$AGISTACK_LOCAL_MARKET_DIR"
 target/debug/agistack-host plugin publish plugins/agistack.plan-todo \
-  --key "$PUBLISHER_KEY" --target "dir://$AGISTACK_LOCAL_MARKET_DIR"
+  --key "$PUBLISHER_KEY" --target "dir://$AGISTACK_LOCAL_MARKET_DIR" --dry-run
 ```
+
+`--dry-run` 在临时目录中构建和验证制品，需要时签名。它检查目标格式、目录中的同名制品和索引参数，不写入目标目录或索引，也不向 OCI 仓库发起推送或验证远端凭据。标准输出保留 `Dry-run publish`、发布者和摘要。标准错误另行说明尚未发布。确认目标和摘要后，去掉 `--dry-run` 才会发布。
+
+手动发布到 `dir://` 时，完全相同的制品可复用。遇到同名不同内容，命令保留原件并以非零状态退出。要同时保留两份，请改用其他目标目录。确认需要替换后，可以显式加 `--overwrite`。使用 `oci://` 的发布命令及仓库策略保持不变。
+
+如需同时生成目录索引，传入 `--index-out` 和不含凭据、查询参数或片段的公开 HTTPS `--base-url`。以下示例只检查配置和制品。
+
+```sh
+target/debug/agistack-host plugin publish plugins/agistack.plan-todo \
+  --key "$PUBLISHER_KEY" --target "dir://$AGISTACK_LOCAL_MARKET_DIR" \
+  --index-out "$AGISTACK_LOCAL_MARKET_DIR/index.json" \
+  --base-url https://market.example/packages --sign-index --dry-run
+```
+
+正式发布时，制品与索引分两步写入。若已显示 `Published`，但索引更新失败，先用 `plugin verify` 和 `plugin index-verify` 检查各自结果。需要修复索引时，使用下文的 `plugin index-gen` 单独生成，避免再次发布制品。
 
 ### 本地索引与安装规则
 

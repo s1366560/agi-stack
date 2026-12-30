@@ -34,3 +34,14 @@ it.each(['TOOL_TIMEOUT', 'TOOL_CANCELLED', 'EXECUTION_FAILED', 'TOOL_CALL_INTERR
     expect(turn.status).toBe('completed');
     expect(turn.items.find(t => t.kind === 'process_group')?.tools[0]?.status).toBe('failed');
   });
+
+it.each([true, false])('keeps failed nested writes visible regardless of receipt order (result first %s)', resultFirst => {
+  const program = event(3, {type:'tool_call',data:{name:'run_code',turn:1,step:2,call_id:'c',raw_arguments:'{}'}});
+  const dispatch = event(5, {type:'tool_ptc_dispatch',data:{parent_call_id:'c',sub_call_id:'n',name:'write',is_error:true,content:[]}});
+  const steps = resultFirst ? [result,dispatch] : [{...dispatch,seq:4},{...result,seq:5}];
+  const [turn] = assembleTimeline([start,user,program,...steps,{...end,seq:6}]);
+  const parent = turn.items.find(t => t.kind === 'process_group')?.tools[0];
+  expect(parent).toMatchObject({name:'run_code',status:'failed',isError:true});
+  expect(parent?.subCalls[0]).toMatchObject({name:'write',status:'failed',isError:true});
+  expect(turn.status).toBe('completed');
+});

@@ -217,7 +217,7 @@ async fn handle_rpc(state: &ServerState, id: Value, method: &str, params: Value)
                     },
                     {
                         "name": TOOL_CUA_RUN_CODE,
-                        "description": "Run an async JavaScript program using the preinstalled global `cua` object. Use `inspect(await win.getScreenshot())` to display an inline PNG or JPEG as an MCP image, or return the screenshot to keep its JSON data.",
+                        "description": "Use fresh QuickJS with await cua.getCapabilities() and cua.getApp(exactId). Inspect win.getSnapshot() and verify a single action with win.waitForElement(match). Where supported use win.getText() for local OCR or inspect(await win.getScreenshot()) for an inline MCP image. Never replay an uncertain write.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -342,7 +342,9 @@ async fn call_tool(state: &ServerState, name: &str, arguments: Value) -> Result<
         ));
     }
     match name {
-        TOOL_CUA_GET_API_REFERENCE => Ok(Value::String(state.engine.api_reference())),
+        TOOL_CUA_GET_API_REFERENCE => Ok(Value::String(
+            state.engine.current_api_reference(&state.session_id).await,
+        )),
         TOOL_CUA_RESET => {
             let res = state
                 .engine

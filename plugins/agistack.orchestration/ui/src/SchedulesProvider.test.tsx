@@ -1,6 +1,6 @@
 import '@testing-library/jest-dom/vitest';
 import { expect, it, vi } from 'vitest';
-import { createTestUiSdk } from '@agistack/plugin-testkit/ui';
+import { scheduleTestSdk } from './scheduleTestSdk';
 import { SessionProviderHost, type PluginNotice } from '@agistack/plugin-ui-sdk';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { SchedulesPanel } from './SchedulesPanel';
@@ -27,7 +27,7 @@ it('recovers only current failures, rechecks links without writing and retires s
     ];
     return [];
   });
-  const scope = createTestUiSdk('agistack.orchestration', {
+  const scope = scheduleTestSdk({
     scope: { sessionId: 'current', locale: 'zh-CN' }, fetch, ui: { publishNotice, withdrawNotice, navigate },
   });
   const runtime = { ...hostRuntime, onReconnect: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; } };
@@ -62,8 +62,9 @@ it('keeps a draft and checks the schedule list instead of repeating an unconfirm
     if (init?.method === 'POST') throw Error('private /path token');
     return [];
   });
-  const { sdk } = createTestUiSdk('agistack.orchestration', { fetch });
+  const { sdk } = scheduleTestSdk({ fetch });
   render(<SchedulesPanel sdk={sdk} />);
+  fireEvent.change(screen.getByLabelText('kind'),{target:{value:'every'}});
   const draft = screen.getByPlaceholderText(/Schedule title/);
   fireEvent.change(draft, { target: { value: 'Draft' } });
   fireEvent.change(screen.getByLabelText('Task instructions'),{target:{value:'Describe the diff'}});
@@ -90,7 +91,7 @@ it('drops a pending check after a session switch and removes access-denied notic
   const publishNotice = vi.fn<(n: PluginNotice) => void>();
   const withdrawNotice = vi.fn();
   const navigate = vi.fn();
-  const scope = createTestUiSdk('agistack.orchestration', {
+  const scope = scheduleTestSdk({
     scope: { sessionId: 'previous' }, ui: { publishNotice, withdrawNotice, navigate }, fetch,
   });
   render(<SchedulesProvider sdk={scope.sdk} hostRuntime={hostRuntime}><SchedulesPanel sdk={scope.sdk} /></SchedulesProvider>);
@@ -113,7 +114,7 @@ it('distinguishes an explicit schedule failure from an unknown delivery', async 
   const fetch = vi.fn(async (path: string) => path.includes('unconfirmed=1') ? [
     { schedule_id: 'a', session_id: 's', due_ms: 3, failed: true },
   ] : []);
-  const { sdk } = createTestUiSdk('agistack.orchestration', { fetch, ui: { publishNotice } });
+  const { sdk } = scheduleTestSdk({ fetch, ui: { publishNotice } });
   render(<SchedulesProvider sdk={sdk} hostRuntime={hostRuntime}><SchedulesPanel sdk={sdk} /></SchedulesProvider>);
   expect(await screen.findByText(/1 schedule delivery failed/)).toBeInTheDocument();
   await waitFor(() => expect(publishNotice).toHaveBeenCalledTimes(1));
@@ -123,4 +124,26 @@ it('distinguishes an explicit schedule failure from an unknown delivery', async 
     '/schedules?scope=default',
     '/schedules?unconfirmed=1&view=attention',
   ]);
+});
+
+it('routes a rechecked job to Jobs on a host with tab navigation and keeps it out of Goals',async()=>{
+  const publishNotice = vi.fn<(notice:PluginNotice)=>void>();
+  const navigate = vi.fn();
+  const jobs = 'agistack.orchestration:schedules/jobs';
+  const {sdk} = scheduleTestSdk({
+    scope:{sessionId:'s'},ui:{publishNotice,navigate},fetch:async path=>path.includes('view=attention') && path.startsWith('/jobs')
+      ? [{job_id:'a',session_id:'s',status:'failed',created_at_ms:1}] : path.startsWith('/goals/') ? null : [],
+  });
+  const runtime = {...hostRuntime,isViewAvailable:(id:string)=>id === jobs};
+  const panel=(scheduleTab:'goals'|'jobs')=><SchedulesProvider sdk={sdk} hostRuntime={runtime}>
+    <SchedulesPanel sdk={sdk} params={{scheduleTab}}/></SchedulesProvider>;
+  const view=render(panel('goals'));
+  await waitFor(()=>expect(publishNotice).toHaveBeenCalledOnce());
+  expect(screen.queryByText(/1 background job failed/)).toBeNull();
+  const notice=publishNotice.mock.calls[0][0];
+  expect(notice.viewId).toBe(jobs);
+  await act(async()=>notice.action?.run());
+  expect(navigate).toHaveBeenCalledWith(jobs);
+  view.rerender(panel('jobs'));
+  expect(await screen.findByText(/1 background job failed/)).toBeInTheDocument();
 });

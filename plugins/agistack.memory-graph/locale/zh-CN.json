@@ -4,7 +4,7 @@
     "description": "保存和检索记忆，浏览关联知识，从会话历史提炼记忆。"
   },
   "ui": {
-    "saveCardTitle": "保存记忆（混合向量 + FTS5）",
+    "saveCardTitle": "保存记忆",
     "distillActiveSession": "提炼当前会话",
     "memoriesTitle": "记忆列表",
     "graphTitle": "知识图谱",

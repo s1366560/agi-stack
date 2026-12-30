@@ -2,6 +2,11 @@ import type { RightbarLocation, RightbarOpen } from '@agistack/plugin-ui-sdk';
 
 export type Region = 'right' | 'bottom';
 
+/** The right guide is also the launcher for floating-only tools. */
+export function offers(entry: { locations: RightbarLocation[] }, region: Region) {
+  return entry.locations.includes(region) || (region === 'right' && entry.locations.includes('float'));
+}
+
 export interface Bounds {
   x: number;
   y: number;

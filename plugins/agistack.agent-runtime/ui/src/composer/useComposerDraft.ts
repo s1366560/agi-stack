@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useSyncExternalStore } from 'react';
+import { release, useDraftMemory } from './draftMemory';
 import type { DraftEdit, PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { AttachmentMetaDto } from '@agistack/plugin-contracts/generated/AttachmentMetaDto';
 import type { UploadAttachmentRequest } from '@agistack/plugin-contracts/generated/UploadAttachmentRequest';
@@ -6,7 +7,7 @@ import { useRecoveryStore } from '../recovery';
 import { translateLocal } from '../locale';
 import { getSessionStoreResetEpoch, useSessionStore } from '../sessionStore';
 
-interface Draft {
+export interface Draft {
   text: string;
   revision: number;
   textRevision: number;
@@ -24,19 +25,13 @@ const empty: Draft = {
   text: '', revision: 0, textRevision:0, failed: [], missing: [], pending: [], staged: [], uploading: false, sending: false, error: null,
 };
 
-interface StagedFile {
+export interface StagedFile {
   key: string;
   file: File;
   url: string;
 }
 
 class UploadError extends Error {}
-
-function release(files: Map<string, StagedFile>, id: string) {
-  const entry = files.get(id);
-  if (entry?.url) URL.revokeObjectURL(entry.url);
-  files.delete(id);
-}
 
 function readFile(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -57,12 +52,9 @@ export function useComposerDraft(
   const key = sid ?? draftKey ?? '';
   const local = useRecoveryStore(key);
   const copies = useRecoveryStore('copy:' + key);
-  const drafts = useRef(new Map<string,Draft>());
-  const read = () => drafts.current.get(key) ?? empty;
-  const current = read();
-  const [, refresh] = useState(0);
-  const files = useRef(new Map<string, StagedFile>());
-  const jobs = useRef(new Map<string,Promise<void>>());
+  const {drafts, files, jobs, subscribe, notify} = useDraftMemory();
+  const read = () => drafts.get(key) ?? empty;
+  const current = useSyncExternalStore(subscribe, read);
   const epoch = getSessionStoreResetEpoch();
   const available = useSessionStore(s => s.attachmentsBySession[key]);
   const port = (d:Draft) => d.original ? copies : local;
@@ -87,33 +79,9 @@ export function useComposerDraft(
         void port(result).saveDraft(result.text,result.edit,previous).catch(()=>warnIfCurrent(revision));
       }
     }
-    drafts.current.set(key,result);
-    refresh(n => n+1);
+    drafts.set(key,result);
+    notify();
   }
-
-  useEffect(() => {
-    const staged = files.current;
-    const pending = jobs.current;
-    const entries = drafts.current;
-    let generation = getSessionStoreResetEpoch();
-    const dispose = useSessionStore.subscribe((next,prev) => {
-      const reset = generation !== getSessionStoreResetEpoch();
-      generation = getSessionStoreResetEpoch();
-      if (!reset && next.sessions === prev.sessions) return;
-      const gone = (id:string) => reset || (prev.sessions.includes(id) && !next.sessions.includes(id));
-      for (const [id, item] of staged) if (gone(item.key)) release(staged,id);
-      for (const id of entries.keys()) if (gone(id)) {
-        entries.delete(id);
-        pending.delete(id);
-      }
-      refresh(n => n+1);
-    });
-    return () => {
-      dispose();
-      pending.clear();
-      for (const id of staged.keys()) release(staged,id);
-    };
-  }, []);
 
   const needsRecovery = !!key && !current.revision;
   useEffect(() => {
@@ -147,7 +115,7 @@ export function useComposerDraft(
     if (epoch!==getSessionStoreResetEpoch() || !d.text || !d.edit || d.edit.selection?.[0] === start &&
       d.edit.selection[1] === end && d.edit.focused === focused) return;
     const edit:DraftEdit = {...d.edit,selection:[start,end],focused};
-    drafts.current.set(key,{...d,edit});
+    drafts.set(key,{...d,edit});
     // A blur from a stale window must never put its older text back.
     void port(d).saveDraft(d.text,edit,d.edit.revision).catch(()=>{});
   }
@@ -165,7 +133,7 @@ export function useComposerDraft(
   function cancelCopy() {
     const d=read();
     if (!d.original || d.sending) return;
-    for (const a of d.staged) release(files.current,a.id);
+    for (const a of d.staged) release(files,a.id);
     discardVersion(d);
     patch({...d.original,original:undefined,edit:d.original.edit});
   }
@@ -198,7 +166,7 @@ export function useComposerDraft(
   function removeAttachment(id:string) {
     const d=read();
     if (d.sending) return;
-    if (files.current.get(id)?.key === key) release(files.current,id);
+    if (files.get(id)?.key === key) release(files,id);
     const pending=d.pending.filter(i=>i!==id);
     patch({pending,uploading:!!pending.length,failed:d.failed.filter(i=>i!==id),
       missing:d.missing.filter(i=>i!==id), staged:d.staged.filter(a=>a.id!==id)},true);
@@ -224,16 +192,16 @@ export function useComposerDraft(
   function enqueue(ids:string[]) {
     const d=read();
     patch({pending:[...d.pending,...ids],uploading:true,error:null,failed:d.failed.filter(i=>!ids.includes(i))});
-    const job = (jobs.current.get(key) ?? Promise.resolve()).then(async () => {
+    const job = (jobs.get(key) ?? Promise.resolve()).then(async () => {
       for (const id of ids) {
-        const entry=files.current.get(id);
+        const entry=files.get(id);
         if (!entry) continue;
-        const live=()=>epoch === getSessionStoreResetEpoch() && files.current.get(id) === entry;
+        const live=()=>epoch === getSessionStoreResetEpoch() && files.get(id) === entry;
         try {
           const meta=await upload(entry.file,live);
           if (!live()) continue;
           patch({staged:read().staged.map(a=>a.id===id ? meta : a)},true);
-          release(files.current,id);
+          release(files,id);
         } catch {
           if (live()) patch({failed:[...read().failed,id]});
         } finally {
@@ -244,19 +212,19 @@ export function useComposerDraft(
         }
       }
     });
-    jobs.current.set(key,job);
-    return job.finally(()=>{if (jobs.current.get(key)===job) jobs.current.delete(key);});
+    jobs.set(key,job);
+    return job.finally(()=>{if (jobs.get(key)===job) jobs.delete(key);});
   }
-  async function attachFiles(incoming:FileList|null) {
-    if (!key || !incoming?.length || read().sending) return;
+  async function attachFiles(incoming:FileList|null, replace?:string) {
+    if (!key || !incoming?.length || read().sending || (replace && !read().missing.includes(replace))) return;
     const added = Array.from(incoming,file => {
       const id='local-'+crypto.randomUUID();
       const url=file.type.startsWith('image/') ? URL.createObjectURL?.(file) ?? '' : '';
-      files.current.set(id,{key,file,url});
+      files.set(id,{key,file,url});
       return {id,session_id:key,filename:file.name,mime_type:file.type || 'application/octet-stream',
         byte_size:file.size,sha256:'',created_at_ms:Date.now(),url};
     });
-    patch({staged:[...read().staged,...added]},true);
+    patch({staged:[...read().staged,...added],missing:read().missing.filter(id=>id!==replace)},true);
     if (sid) await enqueue(added.map(a=>a.id));
   }
   async function retryAttachment(id:string) {
@@ -267,13 +235,13 @@ export function useComposerDraft(
     const result:string[]=[];
     for (const id of ids) {
       if (!id.startsWith('local-')) { result.push(id); continue; }
-      const entry=files.current.get(id);
+      const entry=files.get(id);
       if (!entry || entry.key!==key) throw new UploadError();
-      const live=()=>epoch===getSessionStoreResetEpoch() && files.current.get(id)===entry;
+      const live=()=>epoch===getSessionStoreResetEpoch() && files.get(id)===entry;
       const meta=await upload(entry.file,live).catch(()=>{throw new UploadError();});
       if (!live()) throw new UploadError();
       patch({staged:read().staged.map(a=>a.id===id ? meta : a)},true);
-      release(files.current,id);
+      release(files,id);
       result.push(meta.id);
     }
     return result;
@@ -285,7 +253,7 @@ export function useComposerDraft(
     try {
       if (await submit()===false || epoch!==getSessionStoreResetEpoch() || !read().sending) return;
       const latest=read();
-      for (const a of latest.staged) release(files.current,a.id);
+      for (const a of latest.staged) release(files,a.id);
       if (latest.textRevision===d.textRevision) {
         discardVersion(latest);
         const restored=d.original ?? {...empty,revision:latest.revision+1};

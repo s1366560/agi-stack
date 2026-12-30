@@ -47,11 +47,20 @@ export function useRightbar(assembly: UiAssemblyDto, visible: string[], profile:
   const [view, setView] = useState({ key, state: closed });
   const [ready, setReady] = useState<string>();
   const binding = useRef<NavigationBinding & { key: string } | undefined>(undefined);
+  const enabled = useRef({right:false,bottom:false});
   const current = useRef(key);
   useLayoutEffect(() => { current.current = key; }, [key]);
   const read = useCallback(() => binding.current?.key === current.current ? binding.current : undefined, []);
   const bind = useCallback((nav: RightbarNavigation) => {
-    const instance = { key, sessionId, nav };
+    const instance = { key, sessionId, nav: {
+      openTab: (spec) => nav.openTab(spec),
+      openResource: (spec) => nav.openResource(spec),
+      focusTab: id => nav.focusTab(id),
+      closeTab: id => nav.closeTab(id),
+      moveTab: (id, region) => nav.moveTab(id, region),
+      toggleRightbar: () => { if (enabled.current.right) nav.toggleRightbar(); },
+      toggleBottom: () => { if (enabled.current.bottom) nav.toggleBottom(); },
+    } satisfies RightbarNavigation };
     binding.current = instance;
     setReady(key);
     return () => {
@@ -64,6 +73,7 @@ export function useRightbar(assembly: UiAssemblyDto, visible: string[], profile:
     const { expanded, fullscreen, width, bottomHeight } = state;
     if (!Number.isFinite(width) || !Number.isFinite(bottomHeight)) return;
     setView(prev => prev.key === key && prev.state.width === width && prev.state.expanded === expanded &&
+      prev.state.recoverRight === state.recoverRight && prev.state.recoverBottom === state.recoverBottom &&
       prev.state.fullscreen === fullscreen && prev.state.bottomHeight === bottomHeight ? prev : { key, state: { ...state } });
   }, [key]);
   const renderTab = useCallback<RightbarLayoutProps['renderTab']>((id, props, surface = 'body') => {
@@ -81,13 +91,24 @@ export function useRightbar(assembly: UiAssemblyDto, visible: string[], profile:
     bottom: bottom ? bottomNode : null, overlay, bind, present, renderTab,
   }), [sessionId, storageKey, persisted, compact, entries, right, bottom, bottomNode, overlay, bind, present, renderTab,
     layout, switchLayout]);
-  const available = !!root && ready === key;
+  const bound = !!root && ready === key;
+  const state = bound && view.key === key ? view.state : closed;
+  const available = bound && (state.recoverRight === true ||
+    entries.some(entry => entry.locations.includes('right') || entry.locations.includes('float')));
+  const availableBottom = bound && !!bottom &&
+    (state.recoverBottom === true || entries.some(entry => entry.locations.includes('bottom')));
+  useLayoutEffect(() => {
+    enabled.current = { right:available, bottom:availableBottom };
+  }, [available, availableBottom]);
   const toggle = useCallback(() => read()?.nav.toggleRightbar(), [read]);
   const toggleBottom = useCallback(() => read()?.nav.toggleBottom(), [read]);
   return {
     read, toggle, available, setRight, setOverlay,
-    toggleBottom: available && bottom && entries.some(e => e.locations.includes('bottom')) ? toggleBottom : undefined,
-    state: available && view.key === key ? view.state : closed,
+    toggleBottom: availableBottom ? toggleBottom : undefined,
+    state: {
+      ...state, expanded: available && state.expanded, fullscreen: available && state.fullscreen,
+      bottomHeight: availableBottom ? state.bottomHeight : 0,
+    },
     controller: root && persisted !== null &&
       <SlotHost key={key} name={root.slot} only={target(root, generations, assembly.parallel_plugins)} props={bindLayout(root,props)} />,
     bottom: bottom && <SlotHost key={key} name={bottom.slot} only={target(bottom, generations, assembly.parallel_plugins)}

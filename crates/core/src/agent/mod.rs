@@ -10,6 +10,7 @@ pub mod loop_driver;
 pub mod plan;
 pub mod projections;
 pub mod ptc;
+mod screenshot_history;
 pub mod session;
 pub mod session_lease;
 mod session_types;

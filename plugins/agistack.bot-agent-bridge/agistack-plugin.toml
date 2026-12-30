@@ -1,11 +1,11 @@
 schema_version = "2.1"
 id = "agistack.bot-agent-bridge"
 name = "Bot · Agent Bridge"
-version = "0.3.6"
+version = "0.3.9"
 description = "Run delegated Bot tasks in isolated Agent sessions and return progress, approvals and results."
 category = "integrations"
 keywords = ["bot", "agent", "bridge", "delegation"]
-listed_by_default = true
+listed_by_default = false
 provides = ["capability:bot.agent.v1"]
 routes = []
 projections = []
@@ -13,6 +13,9 @@ projections = []
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
+
+[compatibility.service_contracts]
+bot-agent-bridge = "^1.0.0"
 
 [runtime]
 parallel = true

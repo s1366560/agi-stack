@@ -464,8 +464,8 @@ async fn gnome_wayland_falls_back_to_clipboard_shift_insert_on_non_ascii_xkb() {
 async fn dbus_gnome_portal_backend_is_honest_uses_double_dash_and_utf8_clipboard_mime() {
     let env = EnvSnapshot {
         wayland_display: Some("wayland-0".into()),
-        dbus_session_bus_address: Some("unix:path=/run/user/1000/bus".into()),
-        xdg_runtime_dir: Some("/run/user/1000".into()),
+        dbus_session_bus_address: Some("unix:path=/nonexistent/agistack-gnome-bus".into()),
+        xdg_runtime_dir: Some("/nonexistent/agistack-gnome-runtime".into()),
         ..EnvSnapshot::default()
     };
     let runner = Arc::new(MockDbusRunner::new());

@@ -215,9 +215,23 @@ export async function processProbe(ctx) {
         if (stage === 'original') await post(access + 'decision', decision);
         const { refusals } = await get(access + 'applications');
         assert.ok(refusals.some(row => row.id === decision.id));
+        const pkg = stage === 'updated' ? ctx.updated : ctx.original;
+        if (pkg.desktopHelper) {
+          // New signed releases carry a real executable. Query only capabilities,
+          // so the probe never sends a real desktop's app list to the model.
+          assert.equal(pkg.desktopHelper, 'agistack-cua-helper');
+          const system = await get(access + 'system');
+          assert.equal(system.helper_available, true, system.helper_error);
+          assert.equal(system.supports_system_input, false);
+          const text = await tool(stage, 'cua', { method: 'getCapabilities', params: {} });
+          assert.match(text, /AgiStackComputerUseIPC-4/);
+          assert.equal(processes.desktop.pids().length, ctx.original.desktopHelper ? 0 : 1);
+          return;
+        }
         const text = await tool(stage, 'cua', { method: 'listApps', params: {} });
         assert.match(text, /com\.demo\.Alpha[\s\S]*com\.demo\.Zeta/);
-        assert.equal(processes.desktop.pids().length, 1);
+        const restored = stage === 'rollback' && ctx.updated?.desktopHelper;
+        assert.equal(processes.desktop.pids().length, restored ? 2 : 1);
       };
     case 'agistack.rightbar':
       return async () => {

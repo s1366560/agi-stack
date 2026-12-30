@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use agistack_ptc_wasm::WasmtimePtcRuntime;
-use agistack_runtime::HostKernel;
+use agistack_runtime::{
+    HostKernel, InMemoryScopedStorage, RuntimeResult, ScopedSecretPort, ScopedStoragePort,
+};
 use serde_json::{json, Value};
 
 use super::*;
@@ -17,11 +18,55 @@ const PANEL_ID: &str = "demo.shared.panel";
 struct MockUiLeaseBackend {
     rows: Mutex<BTreeMap<String, Value>>,
     fail_reads: Mutex<bool>,
+    fail_commit: Mutex<bool>,
+    local_vault: Mutex<bool>,
+    seeds: Mutex<BTreeMap<(String, String), String>>,
     replace_all_calls: AtomicU64,
     transact_calls: AtomicU64,
 }
 
 impl UiLeaseBackend for MockUiLeaseBackend {
+    fn uses_local_seed_vault(&self) -> bool {
+        *self.local_vault.lock().unwrap()
+    }
+
+    fn claim_seed_installation(&self, id: &str, artifact: &str) -> Result<String, String> {
+        if *self.fail_reads.lock().unwrap() {
+            return Err("offline".into());
+        }
+        Ok(self
+            .seeds
+            .lock()
+            .unwrap()
+            .entry((id.into(), artifact.into()))
+            .or_insert_with(|| format!("seed:{}", uuid::Uuid::new_v4()))
+            .clone())
+    }
+
+    fn retire_seed_installation(
+        &self,
+        id: &str,
+        installation: &str,
+        publish: Box<dyn FnOnce() -> Result<(), String> + Send + '_>,
+    ) -> Result<(), String> {
+        if *self.fail_reads.lock().unwrap() {
+            return Err("offline".into());
+        }
+        publish()?;
+        if *self.fail_commit.lock().unwrap() {
+            return Err("lost retirement transaction".into());
+        }
+        self.rows
+            .lock()
+            .unwrap()
+            .retain(|_, row| row["pins"][id]["installation"].as_str() != Some(installation));
+        self.seeds
+            .lock()
+            .unwrap()
+            .retain(|(plugin, _), active| plugin != id || active != installation);
+        Ok(())
+    }
+
     fn load_all(&self) -> Result<BTreeMap<String, Value>, String> {
         if *self.fail_reads.lock().unwrap() {
             return Err("simulated backend read error".into());
@@ -52,24 +97,6 @@ impl UiLeaseBackend for MockUiLeaseBackend {
             *guard = updated;
         }
         Ok(())
-    }
-}
-
-fn copy_dir_without_leases(src: &Path, dst: &Path) {
-    fs::create_dir_all(dst).unwrap();
-    for entry in fs::read_dir(src).unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name();
-        if name == "ui-leases.json" {
-            continue;
-        }
-        let from = entry.path();
-        let to = dst.join(name);
-        if entry.file_type().unwrap().is_dir() {
-            copy_dir_without_leases(&from, &to);
-        } else {
-            fs::copy(&from, &to).unwrap();
-        }
     }
 }
 
@@ -149,8 +176,17 @@ async fn ui_leases_with_shared_backend_share_state_and_generation_across_instanc
     assert!(leases_b.get_cached("lease-1").is_err());
     assert!(leases_b.has_pin_synced(PANEL_ID, "sha256-v1"));
     *backend.fail_reads.lock().unwrap() = false;
+}
 
-    // End-to-end verification through two PluginManagers wired via attach_ui_lease_backend.
+struct SeedPair {
+    pm_dir_a: tempfile::TempDir,
+    _pm_dir_b: tempfile::TempDir,
+    pm_a: Arc<PluginManager>,
+    pm_b: Arc<PluginManager>,
+    backend: Arc<MockUiLeaseBackend>,
+}
+
+async fn seed_pair() -> SeedPair {
     let pm_dir_a = tempfile::tempdir().unwrap();
     let pm_dir_b = tempfile::tempdir().unwrap();
     let pm_a = PluginManager::new(
@@ -190,38 +226,53 @@ async fn ui_leases_with_shared_backend_share_state_and_generation_across_instanc
         "assets": { "ui_dir": "ui" }
     });
     fs::write(stage.join("agistack-plugin.json"), spec.to_string()).unwrap();
-    let pkg = pm_dir_a.path().join("panel.agipkg");
+    let pkg = pm_dir_a.path().join(format!("{PANEL_ID}.agipkg"));
     agipkg::pack(&stage, &pkg).unwrap();
     agipkg::sign(&pkg, &key).unwrap();
-    let job = pm_a
-        .enqueue_install(PluginInstallRequest {
-            spec: pkg.display().to_string(),
-            allow_incompatible: false,
-            accept_risk: false,
-            risk_reason: None,
-        })
-        .unwrap();
-    assert_eq!(
-        pm_a.tasks().wait_for(&job.id, 15_000).await.unwrap().status,
-        PluginTaskStatus::Done
-    );
-
-    copy_dir_without_leases(
-        &pm_dir_a.path().join("profiles/cloud"),
-        &pm_dir_b.path().join("profiles/cloud"),
-    );
+    // Kubernetes starts each replica on an empty data volume. Sharing a
+    // copied installed-versions.json here would hide independent installs.
     let pm_b = PluginManager::new(
         "cloud",
         pm_dir_b.path(),
         HostKernel::new("cloud"),
         Arc::new(WasmtimePtcRuntime::new()),
     );
-    pm_b.bootstrap_all(&[]).await;
-
+    pm_b.add_trusted_publisher(pub_key.trim(), Some("pub".into()))
+        .unwrap();
     let shared_pm_backend = Arc::new(MockUiLeaseBackend::default());
     pm_a.attach_ui_lease_backend(shared_pm_backend.clone());
-    pm_b.attach_ui_lease_backend(shared_pm_backend);
+    pm_b.attach_ui_lease_backend(shared_pm_backend.clone());
+    pm_a.publish_patch(pm_a.begin_patch(None).unwrap()).unwrap();
+    let defaults = [PANEL_ID.to_owned()];
+    let files = [pkg];
+    let (explicit, default) = tokio::join!(
+        pm_a.provision_missing(&files),
+        pm_b.provision_default_plugins(&defaults, Some(pm_dir_a.path()), false)
+    );
+    explicit.unwrap();
+    assert!(default.completed, "{default:?}");
+    assert_ne!(
+        pm_a.patch_revision().unwrap(),
+        pm_b.patch_revision().unwrap()
+    );
+    let identity = pm_a.parallel_installation(PANEL_ID).unwrap();
+    assert!(identity.starts_with("seed:"));
+    assert_eq!(pm_b.parallel_installation(PANEL_ID).unwrap(), identity);
+    SeedPair {
+        pm_dir_a,
+        _pm_dir_b: pm_dir_b,
+        pm_a,
+        pm_b,
+        backend: shared_pm_backend,
+    }
+}
 
+#[tokio::test]
+async fn independent_cloud_bootstraps_share_signed_module_leases() {
+    let SeedPair {
+        ref pm_a, ref pm_b, ..
+    } = seed_pair().await;
+    let owner = UiLeaseOwner::new("proj", &PrincipalContext::local_desktop(), "sess-multi");
     let rev = pm_a.client_modules(PANEL_ID).unwrap().revision;
     let entry = format!("/api/v1/plugins/{PANEL_ID}/assets/ui/main.mjs?rev={rev}");
     let acquired = pm_a
@@ -247,6 +298,11 @@ async fn ui_leases_with_shared_backend_share_state_and_generation_across_instanc
         .await
         .expect("pm_b must load lease via shared backend");
     assert_eq!(fetched_on_b.generation, acquired.generation);
+    let (_, body) = pm_b
+        .ui_lease_asset(&owner, &acquired.lease_id, PANEL_ID, &rev, "ui/main.mjs")
+        .await
+        .expect("a sibling replica must serve the same signed module");
+    assert_eq!(body, b"export const ok = true;\n");
     let resolved_on_b = pm_b
         .resolve_active_ui_lease(
             &owner,
@@ -270,6 +326,151 @@ async fn ui_leases_with_shared_backend_share_state_and_generation_across_instanc
             None,
         )
         .is_none());
+}
+
+async fn uninstall_panel(pm: &Arc<PluginManager>) {
+    let task = pm.enqueue_uninstall(PANEL_ID).unwrap();
+    let result = pm.tasks().wait_for(&task.id, 15_000).await.unwrap();
+    assert_eq!(result.status, PluginTaskStatus::Done, "{:?}", result.error);
+}
+
+#[derive(Default)]
+struct VaultProbe(AtomicU64);
+
+#[async_trait::async_trait]
+impl ScopedSecretPort for VaultProbe {
+    async fn get_secret(&self, _: &str, _: &str, _: &str) -> RuntimeResult<Option<String>> {
+        Ok(None)
+    }
+
+    async fn set_secret(&self, _: &str, _: &str, _: &str, _: &str) -> RuntimeResult<()> {
+        unreachable!()
+    }
+
+    async fn delete_secret(&self, _: &str, _: &str, _: &str) -> RuntimeResult<bool> {
+        unreachable!()
+    }
+
+    async fn purge_plugin(&self, id: &str) -> RuntimeResult<u64> {
+        assert_eq!(id, PANEL_ID);
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(1)
+    }
+}
+
+#[tokio::test]
+async fn stale_seed_uninstall_does_not_revoke_a_successor_or_grant_a_market_install() {
+    let pair = seed_pair().await;
+    let pm = &pair.pm_a;
+    let first = pm.parallel_installation(PANEL_ID).unwrap();
+    let pkg = pair.pm_dir_a.path().join(format!("{PANEL_ID}.agipkg"));
+    uninstall_panel(pm).await;
+    assert!(pair.backend.seeds.lock().unwrap().is_empty());
+    *pair.backend.fail_reads.lock().unwrap() = true;
+    assert!(pm
+        .provision_missing(std::slice::from_ref(&pkg))
+        .await
+        .is_err());
+    assert!(pm.parallel_installation(PANEL_ID).is_none());
+    *pair.backend.fail_reads.lock().unwrap() = false;
+    pm.provision_missing(std::slice::from_ref(&pkg))
+        .await
+        .unwrap();
+    let second = pm.parallel_installation(PANEL_ID).unwrap();
+    assert_ne!(first, second);
+    let owner = UiLeaseOwner::new("proj", &PrincipalContext::local_desktop(), "replacement");
+    let revision = pm.client_modules(PANEL_ID).unwrap().revision;
+    let entry = format!("/api/v1/plugins/{PANEL_ID}/assets/ui/main.mjs?rev={revision}");
+    let issued = pm
+        .acquire_ui_lease(
+            &owner,
+            &PrincipalContext::local_desktop(),
+            UiLeaseRequest {
+                plugin_id: PANEL_ID,
+                scope: "tab-successor",
+                entry: &entry,
+                expected_lease_id: None,
+                session_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let shared = Arc::new(InMemoryScopedStorage::new());
+    let vault = Arc::new(VaultProbe::default());
+    pair.pm_b.kernel.attach_secret_port(vault.clone());
+    pair.pm_b.kernel.attach_storage_port(shared.clone());
+    shared
+        .set_value("tenant", PANEL_ID, "state", json!(2))
+        .await
+        .unwrap();
+    uninstall_panel(&pair.pm_b).await;
+    assert_eq!(vault.0.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        shared.get_value("tenant", PANEL_ID, "state").await.unwrap(),
+        Some(json!(2))
+    );
+    pm.ui_lease(
+        &owner,
+        &issued.lease_id,
+        Some(&PrincipalContext::local_desktop()),
+    )
+    .await
+    .unwrap();
+    uninstall_panel(pm).await;
+    assert!(pair.backend.rows.lock().unwrap().is_empty());
+    let task = pm
+        .enqueue_missing_with_notifications(
+            PluginInstallRequest {
+                spec: pkg.display().to_string(),
+                allow_incompatible: false,
+                accept_risk: false,
+                risk_reason: None,
+            },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let result = pm.tasks().wait_for(&task.id, 15_000).await.unwrap();
+    assert_eq!(result.status, PluginTaskStatus::Done, "{:?}", result.error);
+    assert!(!pm
+        .parallel_installation(PANEL_ID)
+        .unwrap()
+        .starts_with("seed:"));
+    assert!(pair.backend.seeds.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn seed_retirement_retries_after_restart_before_same_archive_can_rejoin() {
+    let pair = seed_pair().await;
+    let first = pair.pm_a.parallel_installation(PANEL_ID).unwrap();
+    *pair.backend.fail_commit.lock().unwrap() = true;
+    let task = pair.pm_a.enqueue_uninstall(PANEL_ID).unwrap();
+    let result = pair.pm_a.tasks().wait_for(&task.id, 15_000).await.unwrap();
+    assert_eq!(result.status, PluginTaskStatus::Failed);
+    assert!(pair.pm_a.parallel_installation(PANEL_ID).is_none());
+    assert_eq!(pair.backend.seeds.lock().unwrap().len(), 1);
+    let root = pair.pm_dir_a.path();
+    let pm = PluginManager::new(
+        "cloud",
+        root,
+        HostKernel::new("cloud"),
+        Arc::new(WasmtimePtcRuntime::new()),
+    );
+    pm.attach_ui_lease_backend(pair.backend.clone());
+    let vault = Arc::new(VaultProbe::default());
+    *pair.backend.local_vault.lock().unwrap() = true;
+    pm.kernel.attach_secret_port(vault.clone());
+    let pkg = [root.join(format!("{PANEL_ID}.agipkg"))];
+    assert!(pm.provision_missing(&pkg).await.is_err());
+    assert_eq!(vault.0.load(Ordering::Relaxed), 0);
+    *pair.backend.fail_commit.lock().unwrap() = false;
+    pm.provision_missing(&pkg).await.unwrap();
+    let second = pm.parallel_installation(PANEL_ID).unwrap();
+    assert_ne!(first, second);
+    drop(pm.lock_profile().await.unwrap());
+    assert_eq!(vault.0.load(Ordering::Relaxed), 1);
+    assert_eq!(pair.backend.seeds.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -490,4 +691,72 @@ async fn restore_ui_revocation_drops_patch_and_ledger_locks_before_backend_io() 
     let restored = pm.list_ui_leases(&owner).await.unwrap();
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].lease_id, acquired.lease_id);
+}
+
+#[tokio::test]
+async fn renew_ui_leases_batch_uses_single_transaction_and_blocking_summary_counts() {
+    let seed = seed_pair().await;
+    let pm = &seed.pm_a;
+    let backend = &seed.backend;
+
+    let principal = PrincipalContext::local_desktop();
+    let owner = UiLeaseOwner::new("proj", &principal, "sess-batch");
+    let rev = pm.client_modules(PANEL_ID).unwrap().revision;
+    let entry = format!("/api/v1/plugins/{PANEL_ID}/assets/ui/main.mjs?rev={rev}");
+    let l1 = pm
+        .acquire_ui_lease(
+            &owner,
+            &principal,
+            UiLeaseRequest {
+                plugin_id: PANEL_ID,
+                scope: "tab-1",
+                entry: &entry,
+                expected_lease_id: None,
+                session_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let l2 = pm
+        .acquire_ui_lease(
+            &owner,
+            &principal,
+            UiLeaseRequest {
+                plugin_id: PANEL_ID,
+                scope: &format!("page-{}", uuid::Uuid::new_v4()),
+                entry: &entry,
+                expected_lease_id: None,
+                session_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    backend.transact_calls.store(0, Ordering::Relaxed);
+    let results = pm
+        .renew_ui_leases_batch(
+            &owner,
+            &[l1.lease_id.clone(), l2.lease_id.clone(), "missing".into()],
+            &principal,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.transact_calls.load(Ordering::Relaxed),
+        1,
+        "renew_ui_leases_batch must execute exactly ONE persisted transaction"
+    );
+    assert_eq!(results.len(), 3);
+    assert!(results[0].1.is_ok());
+    assert!(results[1].1.is_ok());
+    assert!(matches!(results[2].1, Err(UiLeaseError::Missing)));
+
+    let blocking = pm.blocking_ui_leases(Some(PANEL_ID)).await.unwrap();
+    assert_eq!(blocking.len(), 1);
+    assert_eq!(blocking[0].plugin_id, PANEL_ID);
+    assert_eq!(blocking[0].current_artifact_leases, 2);
+    assert_eq!(blocking[0].previous_artifact_leases, 0);
+    assert_eq!(blocking[0].durable_leases, 1);
+    assert_eq!(blocking[0].renderer_leases, 1);
+    assert!(blocking[0].oldest_idle_ms.is_some());
 }

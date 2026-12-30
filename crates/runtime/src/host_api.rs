@@ -36,11 +36,13 @@ pub use crate::host_ports::{
     DesktopAudioStream, DesktopBrowserRequest, DesktopBrowserResponse, DesktopConsentProposal,
     DesktopConsentVerdict, DesktopHotkeyBinding, DesktopInputRequest, DesktopInputResponse,
     DesktopInspectRequest, DesktopInspectResponse, DesktopLeaseScope, DesktopMouseButton,
-    DesktopSurfaceRequest, DesktopSurfaceResponse, HostModelBinding, HostModelMetadata,
-    HostRealtimeModelBinding, HostRealtimeModelMetadata, HostSandboxProviderBinding,
-    HostSandboxProviderMetadata, InMemoryScopedStorage, SandboxAvailability, SandboxExecRequest,
-    SandboxExecResult, SandboxFsEntry, SandboxFsOp, SandboxFsRequest, SandboxFsResult,
-    ScopedDesktopPort, ScopedSandboxPort, ScopedSecretPort, ScopedStoragePort,
+    DesktopOverlayBadge, DesktopOverlayPrimitive, DesktopSurfaceRequest, DesktopSurfaceResponse,
+    HostModelBinding, HostModelMetadata, HostRealtimeModelBinding, HostRealtimeModelMetadata,
+    HostSandboxProviderBinding, HostSandboxProviderMetadata, InMemoryScopedStorage,
+    SandboxAvailability, SandboxExecRequest, SandboxExecResult, SandboxFsEntry, SandboxFsOp,
+    SandboxFsRequest, SandboxFsResult, ScopedDesktopPort, ScopedSandboxPort, ScopedSecretPort,
+    ScopedStoragePort, MAX_DESKTOP_HUD_TRANSCRIPT_CHARS, MAX_DESKTOP_OVERLAY_BADGES,
+    MAX_DESKTOP_OVERLAY_PRIMITIVES,
 };
 pub use crate::scoped_api::ScopedHostApi;
 
@@ -136,6 +138,8 @@ impl HostKernel {
             host_capabilities: Arc::new(RwLock::new(BTreeSet::from([
                 "activation:on_tool".to_owned(),
                 "execution:process".to_owned(),
+                "execution:process:v2".to_owned(),
+                "wasm_abi:journal:v1".to_owned(),
             ]))),
             verified_package_contracts: Arc::new(RwLock::new(BTreeMap::new())),
         }
@@ -642,6 +646,19 @@ impl HostKernel {
             "host",
             &self.lifecycle_principal(),
             json!({}),
+        );
+        self.events.publish_lifecycle(&self.scope, event).await;
+    }
+
+    /// Broadcast a plugin task queue state transition over the Host lifecycle bus.
+    /// Gated on SSE by `is_superadmin && HOST_PERM_PLUGINS_INSPECT` and excluded
+    /// from `/api/v1/ui/stream`.
+    pub async fn notify_plugin_task(&self, payload: Value) {
+        let event = EventEnvelope::new(
+            "host.plugin.task",
+            "host",
+            &self.lifecycle_principal(),
+            payload,
         );
         self.events.publish_lifecycle(&self.scope, event).await;
     }

@@ -27,7 +27,9 @@ export const en = {
   'cloudSandbox.fallbackProvider': 'Fallback provider',
   'cloudSandbox.fallbackDisabled': 'Disabled',
   'cloudSandbox.persistenceModeLabel': 'Workspace Persistence Mode',
-  'cloudSandbox.persistenceDurable': 'Durable Volume (CubeSandbox, no silent downgrade)',
+  'cloudSandbox.persistenceDurable': 'Durable volume (files persist across nodes)',
+  'cloudSandbox.storageConflict': 'Durable storage is unavailable or unverified for {provider}. Choose a compatible provider or explicitly select temporary storage.',
+  'cloudSandbox.confirmTemporary': 'Use temporary storage. Files may be lost when the sandbox moves or is recreated.',
   'cloudSandbox.persistenceEphemeral': 'Ephemeral Local Dev (not cross-node durable)',
   'cloudSandbox.persistenceStatusLabel': 'Persistence',
   'cloudSandbox.persistenceDurableBadge': 'Durable volume',
@@ -36,7 +38,7 @@ export const en = {
   'cloudSandbox.healthyStatus': 'Cloud sandboxes use the primary provider',
   'cloudSandbox.activeProviderLabel': 'Cloud sandbox provider',
   'cloudSandbox.lifecycleLabel': 'Sandbox Lifecycle',
-  'cloudSandbox.lifecyclePerSession': 'Per-Session Persistent',
+  'cloudSandbox.lifecyclePerSession': 'Reuse within a session',
   'cloudSandbox.lifecycleEphemeral': 'Ephemeral Per-Command',
   'cloudSandbox.cubeOption': 'CubeSandbox (MicroVM / E2B)',
   'cloudSandbox.dockerOption': 'Docker (Hardened Container)',
@@ -63,6 +65,7 @@ export const en = {
   'cloudSandbox.destroy': 'Destroy',
   'cloudSandbox.destroyTitle': 'Destroy cloud sandbox?',
   'cloudSandbox.destroyDesc': 'Permanently terminate sandbox {id} ({provider}) and discard ephemeral state.',
+  'cloudSandbox.checkStatus': 'Check status',
   'cloudSandbox.confirm': 'Destroy',
   'cloudSandbox.cancel': 'Cancel',
 } as const;
@@ -98,7 +101,9 @@ export const zhCN: Record<CloudSandboxI18nKey, string> = {
   'cloudSandbox.fallbackProvider': '降级备用提供方',
   'cloudSandbox.fallbackDisabled': '未启用',
   'cloudSandbox.persistenceModeLabel': '工作区持久化模式',
-  'cloudSandbox.persistenceDurable': '持久卷模式（CubeSandbox，禁止静默降级）',
+  'cloudSandbox.persistenceDurable': '持久卷（切换节点后保留文件）',
+  'cloudSandbox.storageConflict': '无法确认 {provider} 支持持久卷。请选择支持持久卷的提供方，或明确改用临时存储。',
+  'cloudSandbox.confirmTemporary': '同意改用临时存储。迁移或重建沙箱后文件可能丢失。',
   'cloudSandbox.persistenceEphemeral': '临时本地开发模式（不跨节点持久化）',
   'cloudSandbox.persistenceStatusLabel': '持久化模式',
   'cloudSandbox.persistenceDurableBadge': '持久卷已启用',
@@ -107,7 +112,7 @@ export const zhCN: Record<CloudSandboxI18nKey, string> = {
   'cloudSandbox.healthyStatus': '云沙箱使用主提供方',
   'cloudSandbox.activeProviderLabel': '云沙箱提供方',
   'cloudSandbox.lifecycleLabel': '沙箱生命周期',
-  'cloudSandbox.lifecyclePerSession': '按会话持久化',
+  'cloudSandbox.lifecyclePerSession': '同一会话复用',
   'cloudSandbox.lifecycleEphemeral': '按命令临时创建',
   'cloudSandbox.cubeOption': 'CubeSandbox（MicroVM / E2B）',
   'cloudSandbox.dockerOption': 'Docker（加固容器）',
@@ -134,6 +139,7 @@ export const zhCN: Record<CloudSandboxI18nKey, string> = {
   'cloudSandbox.destroy': '销毁',
   'cloudSandbox.destroyTitle': '确认销毁云端沙箱？',
   'cloudSandbox.destroyDesc': '将永久终止沙箱 {id}（{provider}）并丢弃临时状态。',
+  'cloudSandbox.checkStatus': '检查状态',
   'cloudSandbox.confirm': '销毁',
   'cloudSandbox.cancel': '取消',
 };
@@ -151,7 +157,7 @@ export function translateCloudSandbox(
 ): string {
   const fromHost = hostT?.(key, params);
   if (fromHost && fromHost !== key) return fromHost;
-  const dict = DICTIONARIES[locale] ?? en;
+  const dict = DICTIONARIES[locale] ?? (locale.startsWith('zh') ? zhCN : en);
   let value = dict[key] ?? en[key] ?? key;
   if (params) {
     for (const [k, v] of Object.entries(params)) {

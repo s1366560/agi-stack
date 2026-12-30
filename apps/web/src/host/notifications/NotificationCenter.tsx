@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from 'react';
 import { flushSync } from 'react-dom';
-import { Bell, ChevronRight, Puzzle, X } from 'lucide-react';
+import { Bell, BellRing, ChevronRight, Puzzle, X } from 'lucide-react';
 import { useI18n } from '@/i18n/localeRuntime';
 import type { UiAssemblyDto } from '@/generated/UiAssemblyDto';
 import type { usePackageComposition } from '@/plugins/packages/composition';
@@ -42,11 +42,14 @@ type Props = {
   refresh: () => Promise<void>;
   origin: HTMLElement | null;
   onOpen: (origin: HTMLElement | null) => void;
+  onRestoreFocus?: (origin: HTMLElement) => void;
   children: ReactNode;
 };
 
 const Context = createContext<{
   pending: boolean;
+  pendingCount: number;
+  check?: 'checking' | 'failed';
   open: boolean;
   show: Props['onOpen'];
   storage?: string;
@@ -94,18 +97,33 @@ export function NotificationButton({ legacy = false }: { legacy?: boolean }) {
   const { t } = useI18n();
   usePrimary(legacy, state?.button);
   if (!state || (legacy && state.hasButton)) return null;
+  const label = t(
+    state.pending
+      ? 'notice.pending'
+      : state.check === 'failed'
+        ? 'notice.bellFailed'
+        : state.check
+          ? 'notice.bellChecking'
+          : 'notice.title',
+  );
+  const Icon = state.check === 'failed' && !state.pending ? BellRing : Bell;
+  const countLabel = state.pendingCount > 99 ? '99+' : state.pendingCount > 0 ? String(state.pendingCount) : '';
   return (
     <button
       type="button"
       className={'btn ghost icon-only host-bell' + (legacy ? ' host-bell-legacy' : '')}
-      aria-label={t(state.pending ? 'notice.pending' : 'notice.title')}
+      aria-label={label}
       aria-expanded={state.open}
-      title={t('notice.title')}
+      title={label}
       aria-haspopup="dialog"
-      onClick={(e) => state.show(e.currentTarget)}
+      onClick={(e) => state.show(state.open ? null : e.currentTarget)}
     >
-      <Bell size={15} aria-hidden />
-      {state.pending && <span className="host-bell-dot" aria-hidden />}
+      <Icon size={15} aria-hidden />
+      {state.pending && (
+        <span className={countLabel ? 'host-bell-dot host-bell-count' : 'host-bell-dot'} aria-hidden>
+          {countLabel}
+        </span>
+      )}
     </button>
   );
 }
@@ -173,7 +191,22 @@ export function UnavailableView({ retry, close }: { retry?: () => void | Promise
   );
 }
 
-function Panel({ origin, close, children }: { origin: HTMLElement; close: () => void; children: ReactNode }) {
+function Panel({
+  origin,
+  close,
+  children,
+  onRestoreFocus,
+}: Pick<Props, 'onRestoreFocus'> & {
+  origin: HTMLElement;
+  close: () => void;
+  children: ReactNode;
+}) {
+  const restore = useRef(onRestoreFocus);
+  const closeRef = useRef(close);
+  useLayoutEffect(() => {
+    restore.current = onRestoreFocus;
+    closeRef.current = close;
+  }, [onRestoreFocus, close]);
   const { t } = useI18n();
   const dialog = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => {
@@ -190,15 +223,31 @@ function Panel({ origin, close, children }: { origin: HTMLElement; close: () => 
         ) + 'px';
       node.style.top = Math.max(8, Math.min((box?.bottom || 38) + 6, window.innerHeight * 0.32)) + 'px';
     };
-    if (node.showModal) node.showModal();
-    else node.open = true;
+    if (typeof node.show === 'function') {
+      try {
+        if (!node.open) node.show();
+      } catch {
+        node.open = true;
+      }
+    } else {
+      node.open = true;
+    }
     place();
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (node.contains(target) || (origin.isConnected && origin.contains(target))) return;
+      closeRef.current();
+    };
     window.addEventListener('resize', place);
+    document.addEventListener('pointerdown', onPointerDown, true);
     node.querySelector('button')?.focus({ preventScroll: true });
     return () => {
       window.removeEventListener('resize', place);
+      document.removeEventListener('pointerdown', onPointerDown, true);
       node.close?.();
-      if (origin.isConnected) origin.focus({ preventScroll: true });
+      if (restore.current) restore.current(origin);
+      else if (origin.isConnected) origin.focus({ preventScroll: true });
     };
   }, [origin]);
   return (
@@ -206,20 +255,17 @@ function Panel({ origin, close, children }: { origin: HTMLElement; close: () => 
       ref={dialog}
       className="host-notifications"
       aria-label={t('notice.title')}
-      aria-modal="true"
+      aria-modal="false"
       onCancel={(e) => {
         e.preventDefault();
         close();
       }}
       onKeyDown={(e) => {
         e.stopPropagation();
-        if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+        if (e.key === 'Escape' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
           e.preventDefault();
           close();
         }
-      }}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) close();
       }}
     >
       <div>
@@ -268,7 +314,12 @@ function useOutages({ store, status, session, runtime, stale }: Props) {
 
 const getRecoveryState = () => leaseCoordinator.isRecovering();
 
-function PluginOutages({ rows, refresh, name, update }: {
+function PluginOutages({
+  rows,
+  refresh,
+  name,
+  update,
+}: {
   update?: () => void;
   rows: PackageState[];
   refresh: Props['refresh'];
@@ -277,7 +328,9 @@ function PluginOutages({ rows, refresh, name, update }: {
   const { t } = useI18n();
   const [busy, setBusy] = useState<string>();
   const [failed, setFailed] = useState(false);
-  const actionable = rows.filter(row => !(row.loaded?.error instanceof IncompatibleUi) && (row.loaded || row.denied));
+  const actionable = rows.filter(
+    (row) => !(row.loaded?.error instanceof IncompatibleUi) && (row.loaded || row.denied),
+  );
   const retry = async (selected: PackageState[]) => {
     if (busy || !selected.length) return;
     setBusy(selected.length === 1 ? outageKey(selected[0]) : '*');
@@ -285,11 +338,11 @@ function PluginOutages({ rows, refresh, name, update }: {
     try {
       // A single assembly read covers all missing bindings. Never repeat an
       // install or another plugin operation from a notification.
-      const callbacks = selected.flatMap(row => row.loaded?.retry ? [row.loaded.retry] : []);
+      const callbacks = selected.flatMap((row) => (row.loaded?.retry ? [row.loaded.retry] : []));
       const jobs: Array<() => void | Promise<void>> = [...callbacks];
       if (callbacks.length !== selected.length) jobs.push(refresh);
-      const results = await Promise.allSettled(jobs.map(async run => run()));
-      setFailed(results.some(result => result.status === 'rejected'));
+      const results = await Promise.allSettled(jobs.map(async (run) => run()));
+      setFailed(results.some((result) => result.status === 'rejected'));
     } finally {
       setBusy(undefined);
     }
@@ -301,21 +354,33 @@ function PluginOutages({ rows, refresh, name, update }: {
         {t(rows.length === 1 ? 'notice.one' : 'notice.many', { count: rows.length })}
         <ChevronRight size={14} />
       </summary>
-      {rows.map(row => {
+      {rows.map((row) => {
         const key = outageKey(row);
         return (
-        <div key={key} className="notice-row">
-          {name(row.id)}
-          {row.loaded?.error instanceof IncompatibleUi ? update
-            ? <button type="button" className="btn sm" onClick={update}>{t('notice.updatePlugin')}</button>
-            : <small>{t('notice.contactAdmin')}</small>
-          : row.loaded || row.denied ? (
-            <button type="button" className="btn sm" aria-label={t('notice.retry', { name: name(row.id) })}
-              disabled={!!busy} onClick={() => void retry([row])}>
-              {t(busy === key ? 'common.loading' : 'auth.retry')}
-            </button>
-          ) : <small>{t('common.loading')}</small>}
-        </div>
+          <div key={key} className="notice-row">
+            {name(row.id)}
+            {row.loaded?.error instanceof IncompatibleUi ? (
+              update ? (
+                <button type="button" className="btn sm" onClick={update}>
+                  {t('notice.updatePlugin')}
+                </button>
+              ) : (
+                <small>{t('notice.contactAdmin')}</small>
+              )
+            ) : row.loaded || row.denied ? (
+              <button
+                type="button"
+                className="btn sm"
+                aria-label={t('notice.retry', { name: name(row.id) })}
+                disabled={!!busy}
+                onClick={() => void retry([row])}
+              >
+                {t(busy === key ? 'common.loading' : 'auth.retry')}
+              </button>
+            ) : (
+              <small>{t('common.loading')}</small>
+            )}
+          </div>
         );
       })}
       {actionable.length > 1 && (
@@ -328,10 +393,48 @@ function PluginOutages({ rows, refresh, name, update }: {
   );
 }
 
+type Check = ReturnType<NotificationStore['read']>['checks'][number];
+
+function PendingCheck({ check, name }: { check: Check; name: string }) {
+  const { t } = useI18n();
+  const button = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const node = button.current;
+    return () => {
+      if (node && document.activeElement === node) {
+        node.closest('dialog')?.querySelector<HTMLButtonElement>('header button')?.focus({ preventScroll: true });
+      }
+    };
+  }, [check.showRetry]);
+  const busy = check.state === 'checking';
+  return (
+    <article className="notice-row">
+      <div>
+        <small>{name}</small>
+        <span role="status">{t(busy ? 'notice.checking' : 'notice.pendingIncomplete')}</span>
+      </div>
+      {check.showRetry && <button
+        type="button"
+        className="btn sm"
+        ref={button}
+        aria-disabled={!check.retry}
+        onClick={() => void check.retry?.()}
+      >
+        {t(busy ? 'common.loading' : 'notice.pendingRefresh')}
+      </button>}
+    </article>
+  );
+}
+
 export function NotificationCenter(props: Props) {
   const { store, assembly, owner, view, session, localIssue, stale, runtime, refresh, origin, onOpen } = props;
   const { t, formatRelativeTime } = useI18n();
-  const { current, recent } = useSyncExternalStore(store.subscribe, store.read);
+  const { current, recent, checks } = useSyncExternalStore(store.subscribe, store.read);
+  const incomplete = checks.some((row) => row.state === 'failed');
+  const history = [
+    { title: t('notice.resolved'), entries: recent.filter((row) => row.owner) },
+    { title: t('notice.recent'), entries: recent.filter((row) => !row.owner) },
+  ];
   const storage = useStorageRisks().filter(
     (row) => row.owner === owner && assembly.active_plugins.includes(row.plugin),
   );
@@ -346,12 +449,22 @@ export function NotificationCenter(props: Props) {
   const outside = (item: (typeof current)[number]) => !isLocal(item, view, session, props.overlaySource);
   // A plugin task can be inspected in its tab and in the bell. Only mark it
   // for attention while the tab is away. The active view retains its own retry.
-  const issues = current.filter(item => outside(item) || (!item.source && item.viewId === 'host:plugins'));
+  const issues = current.filter((item) => outside(item) || (!item.source && item.viewId === 'host:plugins'));
   const broken = useOutages(props);
-  const runtimeIssue = runtime && runtime !== localIssue && !localIssue?.startsWith(runtime + ':')
-    && !broken.some((row) => row.id === runtime);
-  const pending = !!(recovering || broken.some(row => outageKey(row) !== localIssue) || issues.some(outside)
-    || stale || runtimeIssue || backgroundStorage.length);
+  const runtimeIssue =
+    runtime &&
+    runtime !== localIssue &&
+    !localIssue?.startsWith(runtime + ':') &&
+    !broken.some((row) => row.id === runtime);
+  const outsideOutageCount = broken.filter((row) => outageKey(row) !== localIssue).length;
+  const outsideIssueCount = issues.filter(outside).length;
+  const pendingCount =
+    outsideOutageCount +
+    outsideIssueCount +
+    backgroundStorage.length +
+    (stale ? 1 : 0) +
+    (runtimeIssue ? 1 : 0);
+  const pending = !!(recovering || pendingCount > 0);
   const name = (id: string) => {
     if (!id) return t('shell.brand');
     const key = 'notice.source.' + id;
@@ -366,8 +479,9 @@ export function NotificationCenter(props: Props) {
     return slug ? slug[0].toUpperCase() + slug.slice(1) : t('notice.plugin');
   };
   const close = () => onOpen(null);
-  const [failed, setFailed] = useState<{ store: NotificationStore; key: string }>();
-  const failedKey = failed?.store === store ? failed.key : undefined;
+  const attempt = useRef(0);
+  const [failed, setFailed] = useState<(typeof current)[number]['action']>();
+  const failedKey = failed && current.find((item) => item.action === failed)?.key;
   useEffect(() => {
     if (!failed) return;
     const timer = window.setTimeout(() => setFailed(undefined), 3200);
@@ -380,6 +494,8 @@ export function NotificationCenter(props: Props) {
       value={{
         store,
         pending,
+        pendingCount,
+        check: incomplete ? 'failed' : checks.length ? 'checking' : undefined,
         open: !!origin,
         show: onOpen,
         hasButton,
@@ -394,91 +510,134 @@ export function NotificationCenter(props: Props) {
         <TransientFeedback message={t('notice.failed')} />
       )}
       {origin && (
-        <Panel origin={origin} close={close}>
-          <section>
-            <h3>{t('notice.current')}</h3>
-            {!pending && !issues.length && !broken.length && <p>{t('notice.empty')}</p>}
-            {groupIssues(issues).map(({ id, first, rows }) => (
-              <article key={id}>
-                <small>{[first.kind === 'action_required' && first.title !== t('notice.required') && t('notice.required'), name(first.source), first.context].filter(Boolean).join(' · ')}</small>
-                {rows.length > 1 && (
-                  <div className="notice-group-heading">
-                    <span>{first.title}</span>
-                    <span>({rows.length})</span>
-                  </div>
-                )}
-                {rows.map(({ key, title, detail, action }) => (
-                  <div key={key}>
-                    <div className="notice-row">
-                      <div>
-                        {rows.length === 1 && title}
-                        {detail && <p>{detail}</p>}
-                      </div>
-                      {action && (
-                        <button
-                          type="button"
-                          className="btn sm"
-                          aria-label={rows.length > 1 ? [action.label, detail].join(' · ') : undefined}
-                          onClick={async () => {
-                            // Let a covered session become active before its guarded link runs.
-                            if (props.overlaySource && first.source !== props.overlaySource) {
-                              flushSync(() => {
-                                close();
-                                props.closeOverlay?.();
-                              });
-                            } else close();
-                            setFailed(undefined);
-                            try {
-                              await action.run();
-                            } catch {
-                              setFailed({ store, key });
-                            }
-                          }}
-                        >
-                          {action.label}
-                        </button>
-                      )}
+        <Panel origin={origin} close={close} onRestoreFocus={props.onRestoreFocus}>
+          {!!checks.length && (
+            <section aria-label={t('notice.title')}>
+              {incomplete && <h3>{t('notice.incomplete')}</h3>}
+              {checks.map((check) => (
+                <PendingCheck key={check.owner} check={check} name={name(check.source)} />
+              ))}
+            </section>
+          )}
+          {(!checks.length || pending || !!issues.length || !!broken.length) && (
+            <section>
+              <h3>{t('notice.current')}</h3>
+              {!pending && !issues.length && !broken.length && <p>{t('notice.empty')}</p>}
+              {groupIssues(issues).map(({ id, first, rows }) => (
+                <article key={id}>
+                  <small>
+                    {[
+                      first.kind === 'action_required' &&
+                        first.title !== t('notice.required') &&
+                        t('notice.required'),
+                      name(first.source),
+                      first.context,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </small>
+                  {rows.length > 1 && (
+                    <div className="notice-group-heading">
+                      <span>{first.title}</span>
+                      <span>({rows.length})</span>
                     </div>
-                    {failedKey === key && <p role="alert">{t('notice.failed')}</p>}
-                  </div>
+                  )}
+                  {rows.map(({ key, title, detail, action }) => (
+                    <div key={key}>
+                      <div className="notice-row">
+                        <div>
+                          {rows.length === 1 && title}
+                          {detail && <p>{detail}</p>}
+                        </div>
+                        {action && (
+                          <button
+                            type="button"
+                            className="btn sm"
+                            aria-label={rows.length > 1 ? [action.label, detail].join(' · ') : undefined}
+                            onClick={async () => {
+                              // Let a covered session become active before its guarded link runs.
+                              if (props.overlaySource && first.source !== props.overlaySource) {
+                                flushSync(() => {
+                                  close();
+                                  props.closeOverlay?.();
+                                });
+                              } else close();
+                              const ticket = ++attempt.current;
+                              setFailed(undefined);
+                              try {
+                                await action.run();
+                              } catch {
+                                if (ticket === attempt.current) setFailed(action);
+                              }
+                            }}
+                          >
+                            {action.label}
+                          </button>
+                        )}
+                      </div>
+                      {failedKey === key && <p role="alert">{t('notice.failed')}</p>}
+                    </div>
+                  ))}
+                </article>
+              ))}
+              {!!backgroundStorage.length && (
+                <article>{warning(backgroundStorage.some((row) => row.receipt))}</article>
+              )}
+              {runtimeIssue && (
+                <article>
+                  <small>{name(runtime)}</small>
+                  {t('notice.runtime')}
+                </article>
+              )}
+              {stale && (
+                <article className="notice-row">
+                  {t('notice.refresh')}
+                  <Retry run={refresh} />
+                </article>
+              )}
+              {recovering ? (
+                <article role="status">{t('shell.reconnectingWorkspace')}</article>
+              ) : (
+                !!broken.length && (
+                  <PluginOutages
+                    rows={broken}
+                    refresh={refresh}
+                    name={name}
+                    update={
+                      assembly.host_access?.can_manage_plugins && props.openPlugins
+                        ? () => {
+                            close();
+                            props.openPlugins?.();
+                          }
+                        : undefined
+                    }
+                  />
+                )
+              )}
+            </section>
+          )}
+          {!recent.length && !checks.length && (
+            <section>
+              <p>{t('notice.emptyRecent')}</p>
+            </section>
+          )}
+          {history.map(({ title: heading, entries }) =>
+            !entries.length ? null : (
+              <section key={heading}>
+                <h3>{heading}</h3>
+                {entries.map(({ key, source, title, time, detail }) => (
+                  <article key={key}>
+                    <small className="notice-row">
+                      {name(source)}
+                      <time dateTime={new Date(time).toISOString()}>{formatRelativeTime(time)}</time>
+                    </small>
+                    {title}
+                    {detail && <p>{detail}</p>}
+                  </article>
                 ))}
-              </article>
-            ))}
-            {!!backgroundStorage.length && (
-              <article>{warning(backgroundStorage.some((row) => row.receipt))}</article>
-            )}
-            {runtimeIssue && (
-              <article>
-                <small>{name(runtime)}</small>
-                {t('notice.runtime')}
-              </article>
-            )}
-            {stale && (
-              <article className="notice-row">
-                {t('notice.refresh')}
-                <Retry run={refresh} />
-              </article>
-            )}
-            {recovering ? (
-              <article role="status">{t('shell.reconnectingWorkspace')}</article>
-            ) : !!broken.length && <PluginOutages rows={broken} refresh={refresh} name={name}
-                update={assembly.host_access?.can_manage_plugins && props.openPlugins
-                  ? () => { close(); props.openPlugins?.(); } : undefined} />}
-          </section>
-          <section>
-            <h3>{t('notice.recent')}</h3>
-            {!recent.length && <p>{t('notice.emptyRecent')}</p>}
-            {recent.map(({ key, source, title, time, detail, owner }) => (
-              <article key={key}>
-                <small className="notice-row">
-                  {name(source)}
-                  <time dateTime={new Date(time).toISOString()}>{formatRelativeTime(time)}</time>
-                </small>
-                {owner ? t('notice.closed', { title }) : title}
-                {detail && <p>{detail}</p>}
-              </article>
-            ))}
-          </section>
+              </section>
+            ),
+          )}
         </Panel>
       )}
     </Context.Provider>

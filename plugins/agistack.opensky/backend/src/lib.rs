@@ -15,13 +15,19 @@ mod commands;
 #[cfg(feature = "in-host")]
 pub mod guard;
 #[cfg(feature = "in-host")]
+mod hud;
+#[cfg(feature = "in-host")]
 mod learning;
+#[cfg(feature = "in-host")]
+mod permission_wait;
 #[cfg(feature = "in-host")]
 mod plugin;
 #[cfg(feature = "in-host")]
 mod recordings;
 #[cfg(feature = "in-host")]
 mod routes;
+#[cfg(feature = "in-host")]
+mod sharing;
 #[cfg(feature = "in-host")]
 mod voice;
 #[cfg(feature = "in-host")]

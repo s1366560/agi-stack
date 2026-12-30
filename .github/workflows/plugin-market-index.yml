@@ -9,10 +9,12 @@ on:
       - market/host-compatibility.json
       - market/release-state.json
       - market/release-plan.json
+      - apps/cua-helper/**
       - apps/host/src/plugin_cli/**
       - crates/plugins/src/program.rs
       - crates/plugins/src/market_index/**
       - scripts/plugin-programs.mjs
+      - scripts/plugin-programs.test.mjs
       - scripts/lib/plugin-programs.test.mjs
       - .github/workflows/plugin-programs.yml
       - .github/workflows/plugin-release.yml
@@ -25,16 +27,21 @@ on:
   pull_request:
     paths:
       - apps/*-mcp/**
+      - apps/opensky-ui/**
+      - apps/cua-helper/**
       - apps/host/src/plugin_cli/**
       - crates/adapters-browser/**
       - crates/adapters-cua/**
+      - crates/desktop-surface-protocol/**
       - crates/lsp/**
       - crates/plugins/src/program.rs
       - crates/plugins/src/market_index/**
       - plugins/agistack.browser/**
       - plugins/agistack.cua/**
       - plugins/agistack.lsp/**
+      - plugins/agistack.opensky/**
       - scripts/plugin-programs.mjs
+      - scripts/plugin-programs.test.mjs
       - scripts/lib/plugin-programs.test.mjs
       - .github/workflows/plugin-programs.yml
       - .github/workflows/plugin-release.yml
@@ -109,19 +116,32 @@ jobs:
             --github-output "$GITHUB_OUTPUT" \
             --step-summary "$GITHUB_STEP_SUMMARY"
 
+  # CI builds the PR's native programs once, alongside its other unsigned packages.
+  # A publisher must always select and rebuild its own trusted inputs.
   programs:
     needs: schedule-preflight
-    if: ${{ !cancelled() && (github.event_name != 'schedule' || needs.schedule-preflight.result != 'success' || needs.schedule-preflight.outputs.needs_publish != 'false') }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name != 'schedule' || needs.schedule-preflight.result != 'success' || needs.schedule-preflight.outputs.needs_publish != 'false') }}
     uses: ./.github/workflows/plugin-programs.yml
     permissions:
       contents: read
     with:
-      reuse_published: ${{ github.event_name != 'pull_request' }}
-      changed_only: ${{ github.event_name == 'pull_request' }}
+      reuse_published: true
+      publish_helpers: ${{ github.ref == 'refs/heads/main' && !inputs.read_only }}
+    secrets:
+      APPLE_CERT_B64: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.APPLE_CERT_B64 || '' }}
+      APPLE_CERT_PASSWORD: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.APPLE_CERT_PASSWORD || '' }}
+      APPLE_API_KEY_B64: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.APPLE_API_KEY_B64 || '' }}
+      APPLE_API_KEY: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.APPLE_API_KEY || '' }}
+      APPLE_API_KEY_ID: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.APPLE_API_KEY_ID || '' }}
+      APPLE_API_ISSUER: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.APPLE_API_ISSUER || '' }}
+      WINDOWS_CERT_B64: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.WINDOWS_CERT_B64 || '' }}
+      WINDOWS_CERT_PASSWORD: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.WINDOWS_CERT_PASSWORD || '' }}
 
   build-and-verify:
     needs: [schedule-preflight, programs]
-    if: ${{ !cancelled() && (github.event_name != 'schedule' || needs.schedule-preflight.result != 'success' || needs.schedule-preflight.outputs.needs_publish != 'false') && needs.programs.result == 'success' }}
+    if: >-
+      ${{ !cancelled() && ((github.event_name == 'pull_request' && needs.programs.result == 'skipped')
+        || (github.event_name != 'pull_request' && needs.programs.result == 'success')) }}
     runs-on: ubuntu-latest
     env:
       CARGO_TERM_COLOR: always
@@ -177,7 +197,7 @@ jobs:
         run: cargo build --locked -p agistack-plugins --example export_curated
 
       - name: Test publication checks and Client-First governance gates
-        run: node --test scripts/lib/check-market-publication.test.mjs scripts/check-market-drift.test.mjs scripts/lib/plugin-programs.test.mjs scripts/plugin-governance/*.test.mjs
+        run: node --test scripts/lib/check-market-publication.test.mjs scripts/check-market-drift.test.mjs scripts/plugin-programs.test.mjs scripts/lib/plugin-programs.test.mjs scripts/plugin-governance/*.test.mjs
 
       - name: Run Client-First contract and runtime-feature publisher gate
         env:
@@ -200,10 +220,11 @@ jobs:
       - name: Verify release plan and compute Stage 4B publish dispatch
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NATIVE_IDS: ${{ needs.programs.outputs.native_ids }}
         run: |
           set -euo pipefail
-          # Must run on the clean source checkout BEFORE assembling generated MCP binaries
-          # into plugins/agistack.{browser,lsp}/programs so content_digest matches the plan.
+          # Must run on the clean source checkout BEFORE assembling generated native binaries
+          # into plugins/agistack.{browser,cua,lsp,opensky}/programs so content_digest matches the plan.
           if [ "$PUBLISH" = true ]; then
             GH_RELEASES="$RUNNER_TEMP/gh-releases.json"
             rm -f "$GH_RELEASES" "$RUNNER_TEMP/dispatch.json"
@@ -215,6 +236,11 @@ jobs:
               --policy market/host-compatibility.json \
               --github-releases "$GH_RELEASES" \
               --out "$RUNNER_TEMP/dispatch.json"
+            # A concurrent repair may have changed what the signed index still needs.
+            # Never sign a release if its newly required native inputs were not built.
+            jq -e --argjson selected "$NATIVE_IDS" \
+              '([.publish_targets[] | select(.is_mcp) | .plugin_id] - $selected) == []' \
+              "$RUNNER_TEMP/dispatch.json" > /dev/null
           elif [ -f market/release-state.json ]; then
             rm -f "$RUNNER_TEMP/preview-dispatch.json"
             node scripts/plugin-governance/cli.mjs publish-dispatch \
@@ -232,12 +258,14 @@ jobs:
           path: ${{ runner.temp }}/mcp-artifacts
       - name: Assemble and check all native variants before signing
         if: needs.programs.outputs.source == 'build'
+        env:
+          NATIVE_IDS: ${{ needs.programs.outputs.native_ids }}
         run: |
           set -euo pipefail
-          node scripts/plugin-programs.mjs "$RUNNER_TEMP/mcp-artifacts"
+          node scripts/plugin-programs.mjs "$RUNNER_TEMP/mcp-artifacts" --plugins "$NATIVE_IDS"
           # pack performs a strict source build. Sign these exact archives when publishing.
-          for dir in plugins/agistack.browser plugins/agistack.lsp; do
-            ./target/debug/agistack-host plugin pack "$dir" --out-dir "$RUNNER_TEMP/program-check"
+          jq -r '.[]' <<< "$NATIVE_IDS" | while IFS= read -r plugin_id; do
+            ./target/debug/agistack-host plugin pack "plugins/$plugin_id" --out-dir "$RUNNER_TEMP/program-check"
           done
 
       - name: Publish official public plugins to GitHub Releases

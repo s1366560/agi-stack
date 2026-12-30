@@ -348,6 +348,19 @@ impl ToolHost for EventBusToolHost {
         }
     }
 
+    fn screenshot_history_provider(&self, name: &str) -> Option<String> {
+        let tool = self.tools.get(name)?;
+        if !matches!(name, "cua" | "cua_run_code")
+            || self
+                .requests
+                .provider_for(&tool_invoke_topic(name), "capability:cua")?
+                != tool.plugin_id
+        {
+            return None;
+        }
+        Some(self.dispatch_provider(name)).filter(|id| !id.is_empty())
+    }
+
     // An untrusted catalog or an MCP readOnlyHint cannot establish this.
     // Only local reads routed to the specified provider qualify.
     fn guarantees_read_only(&self, name: &str) -> bool {
@@ -458,6 +471,7 @@ impl ToolHost for EventBusToolHost {
             }
         }
 
+        let permission_id = desktop::bind(tool, &self.tools[tool].plugin_id, &mut payload);
         let topic = tool_invoke_topic(tool);
         let env = EventEnvelope::new(
             topic,
@@ -477,10 +491,7 @@ impl ToolHost for EventBusToolHost {
                 )));
             }
             res = workspace::with_binding(&self.session_id, self.workspace_binding.as_ref(),
-                self.requests.request_to_with_journal(&self.tools[tool].plugin_id, env, owner.as_ref())) => res.map_err(|e| match e {
-                    agistack_runtime::RuntimeError::ToolRejected(_) => CoreError::ToolRejected(e.to_string()),
-                    _ => CoreError::Tool(e.to_string()),
-                })?
+                self.requests.request_to_with_journal(&self.tools[tool].plugin_id, env, owner.as_ref())) => desktop::decode(tool, &self.tools[tool].plugin_id, permission_id, res)?
         };
 
         if let Some(arr) = resp.get("session_events").and_then(Value::as_array) {
@@ -763,10 +774,13 @@ pub(crate) async fn collect_bound_prompt_sections(
     out
 }
 
+mod desktop;
 mod workspace;
 pub(crate) use workspace::with_binding;
 pub use workspace::{resolve_call_roots, resolve_tool_roots};
 mod registration;
+#[cfg(test)]
+mod screenshot_history_tests;
 pub use registration::{
     mount_tool_host_on_bus, register_scoped_tool_host, register_tool_host_on_event_bus,
 };

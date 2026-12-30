@@ -132,11 +132,18 @@ test('Cloud first boot and starter packs in Chrome', { timeout: Math.max(480000,
     const setup = page.getByTestId('first-boot-setup-overlay');
     const badge = page.getByRole('button', { name: 'Notifications, items need attention' });
     const importLocal = setup.getByRole('button', { name: 'Import Local .agipkg' });
+    // A different source can raise the badge while setup is still loading.
+    const failedSetup = page.locator('.host-notifications article')
+      .filter({ hasText: 'Startup setup is incomplete' }).getByRole('button', { name: 'View details' });
     await importLocal.or(badge).first().waitFor();
     const showSetup = async () => {
       await badge.click();
-      await page.locator('.host-notifications article').filter({ hasText: 'Startup setup is incomplete' })
-        .getByRole('button', { name: 'View details' }).click();
+      await failedSetup.or(importLocal).first().waitFor();
+      if (await importLocal.isVisible()) {
+        await page.keyboard.press('Escape');
+        return;
+      }
+      await failedSetup.click();
       await page.getByRole('tab', { name: /Tasks/, selected: true }).waitFor();
       await page.getByTestId('plugins-panel').getByTestId('first-boot-setup-overlay').waitFor();
     };
@@ -200,6 +207,10 @@ test('Cloud first boot and starter packs in Chrome', { timeout: Math.max(480000,
     });
     const result = await response.json();
     assert.equal(result.enqueued_tasks.length, 3);
+    // Batch installation now keeps the user on the pack until they open its receipt.
+    await page.getByRole('tab', { name: 'Market', selected: true }).waitFor();
+    await page.getByTestId('plugin-task-receipt').getByRole('button').click();
+    await page.getByRole('tab', { name: /Tasks/, selected: true }).waitFor();
     for (const task of result.enqueued_tasks) {
       await page.getByTestId('plugin-task-' + task.id).getByText(/^done \(100%\)$/).waitFor();
     }

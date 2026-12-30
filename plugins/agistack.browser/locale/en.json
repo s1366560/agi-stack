@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Browser Bridge Automation (MCP Sidecar)",
+    "title": "Browser Bridge Automation",
     "description": "Control Chrome through a connected Browser Bridge. Requires the MCP plugin and a host that allows local stdio processes."
   },
   "ui": {}

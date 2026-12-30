@@ -28,7 +28,8 @@ pub mod program;
 pub use agipkg::{TrustedPublisherEntry, TrustedPublisherStore};
 pub use market_index::{
     generate_market_index, generate_market_index_with_options, push_oci_package,
-    verify_market_index, IndexGenOptions, VerifiedMarketIndex,
+    validate_market_base_url, validate_oci_publish_target, verify_market_index, IndexGenOptions,
+    VerifiedMarketIndex,
 };
 pub mod market_packs;
 pub mod market_parsers;
@@ -51,13 +52,15 @@ pub use diagnostics::{IndexHealthCheck, PluginDiagnosticsReport};
 pub use fiber_bridge::{
     InstalledPluginView, PluginConfigUpdateResult, PluginExecutionView, PluginInspectResult,
     PluginInstallRequest, PluginPermissionsUpdateResult, PluginToggleResult, PluginUpdateCandidate,
-    PluginUpdateRequest, PluginUpdateReviewDto, UiAssemblyCommand, UiAssemblySettingsSection,
-    UiAssemblySlot, UiAssemblySnapshot, UiAssemblyView,
+    PluginUpdatePreviewBatch, PluginUpdatePreviewError, PluginUpdateRequest, PluginUpdateReviewDto,
+    UiAssemblyCommand, UiAssemblySettingsSection, UiAssemblySlot, UiAssemblySnapshot,
+    UiAssemblyView,
 };
 pub use host_plugin_events::{
     TOPIC_HOST_PLUGINS_MANAGE, TOPIC_HOST_PLUGINS_MARKET, TOPIC_HOST_PLUGINS_RUNTIME_INSPECT,
 };
 pub use lifecycle::bootstrap::PluginBootstrapOptions;
+pub use lifecycle::companion::{NativeCompanionActivation, NativeCompanionHostHook};
 pub use lifecycle::first_boot::{BootstrapState, BootstrapStatus, TOPIC_HOST_BOOTSTRAP_PROGRESS};
 pub use log_store::{
     InstalledVersionRecord, InstalledVersionsLedger, PendingRestartItem, PluginLogEntry,

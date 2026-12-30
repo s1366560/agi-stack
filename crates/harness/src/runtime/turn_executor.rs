@@ -134,7 +134,19 @@ impl HarnessRuntime {
                 cancel,
                 &mut turn_lease,
             )
-            .await?;
+            .await
+            .map_err(|error| match error {
+                // An approval continuation may already have consumed the
+                // pending decision or executed its approved tool.
+                CoreError::TurnQuotaExceeded(message)
+                    if !enqueue_user_prompt
+                        || resume.is_some()
+                        || !matches!(source, MessageSource::User) =>
+                {
+                    CoreError::Harness(format!("QUOTA_EXCEEDED: {message}"))
+                }
+                other => other,
+            })?;
         let outcome: Result<_, TurnDispatchError> = super::turn_quota::run_with_turn_guards(
             turn_lease,
             turn_quota,
@@ -434,7 +446,7 @@ impl HarnessRuntime {
 
         let current_model = super::turn_overrides::wrap_system_prompt_override(
             super::workspace_model::WorkspaceModel::for_turn(
-                selected.port, &tool_step_provider, &session,
+                selected.port, &tool_step_provider, &session, self.attachments.clone(),
             ),
             prompt_override.clone(),
         );

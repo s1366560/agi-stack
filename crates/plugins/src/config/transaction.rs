@@ -223,6 +223,7 @@ impl PluginManager {
         }
         self.check_profile_snapshot()?;
         self.recover_policy_change().await?;
+        self.finish_seed_retirement(true).await?;
         self.recover_row_removal().await?;
         Ok(file)
     }

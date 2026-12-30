@@ -1,6 +1,6 @@
 import { useWorkspaceHealth } from '../WorkspaceHealth';
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FolderOpen, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Ellipsis, FolderOpen, Plus, RefreshCw } from 'lucide-react';
 import { useI18n, type PluginSlotProps, type PluginUiSdk, type RightbarTabProps } from '@agistack/plugin-ui-sdk';
 import type { CreateTerminalRequest } from '@agistack/dev-workspace-contracts/generated/CreateTerminalRequest';
 import type { TerminalSessionDto } from '@agistack/dev-workspace-contracts/generated/TerminalSessionDto';
@@ -13,6 +13,64 @@ const TerminalScreen = lazy(() => import('./TerminalScreen'));
 
 function terminalName(item: TerminalSessionDto) {
   return folderBasename(item.shell) + ' · ' + item.terminal_id.slice(-6);
+}
+
+function terminalKey(item: TerminalSessionDto) {
+  return JSON.stringify([item.session_id, item.terminal_id, item.created_at_ms, item.alive]);
+}
+
+function TerminalActions({ item, disabled, onEnd }: {
+  item: TerminalSessionDto;
+  disabled: boolean;
+  onEnd: (item: TerminalSessionDto, signal: AbortSignal) => Promise<void>;
+}) {
+  const { t } = useI18n();
+  const copy = useFeedbackCopy();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const pending = useRef<AbortController | null>(null);
+  const [step, setStep] = useState<'closed' | 'open' | 'confirm'>('closed');
+  const description = useId();
+  const action = item.alive ? t('terminal.terminate') : copy.removeTerminal;
+  // Each instance belongs to one visible shell generation and lifecycle state.
+  useLayoutEffect(() => () => pending.current?.abort(), []);
+  function cancel() {
+    setStep('closed');
+    trigger.current?.focus();
+  }
+  function confirm() {
+    if (pending.current || disabled) return;
+    pending.current = new AbortController();
+    setStep('closed');
+    void onEnd(item, pending.current.signal).finally(() => { pending.current = null; });
+  }
+  return <div className="pty-more" onKeyDown={event => {
+    if (event.key === 'Escape' && step !== 'closed') {
+      event.stopPropagation();
+      event.preventDefault();
+      cancel();
+    }
+  }}>
+    <button ref={trigger} type="button" className="btn ghost sm" data-testid="terminal-actions"
+      disabled={disabled} title={copy.actions} aria-label={copy.actions} aria-expanded={step !== 'closed'}
+      onClick={() => step === 'closed' ? setStep('open') : cancel()}>
+      <Ellipsis size={15} />
+    </button>
+    {step === 'open' && <div className="pty-end-row">
+      <button type="button" className="btn ghost sm" data-testid="terminal-terminate"
+        onClick={() => setStep('confirm')}>{action}…</button>
+    </div>}
+    {step === 'confirm' && <div role="alertdialog" className="pty-end-row"
+      aria-label={action} aria-describedby={description}>
+      <div id={description}>
+        <strong>{terminalName(item)}</strong> · {copy.startDirectory} <bdi>{item.cwd}</bdi>
+        <br />{item.alive ? copy.liveTerminal : copy.exitedTerminal}
+      </div>
+      <button autoFocus type="button" className="btn sm" data-testid="terminal-cancel-end"
+        onClick={cancel}>{t('common.cancel')}</button>
+      <button type="button" className="btn danger sm" data-testid="terminal-confirm-end"
+        onClick={confirm}>{action}</button>
+    </div>}
+  </div>;
 }
 
 /** Closing, moving or hiding a tab only detaches the stream. Only Terminate deletes a PTY. */
@@ -36,7 +94,7 @@ export function TerminalDockTab({ sessionId = null, tab, selected, onSelect, sdk
   const [items, setItems] = useState<TerminalSessionDto[]>();
   const [exited, setExited] = useState<string>();
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<'start'|'end'|'terminal'>();
+  const [error, setError] = useState<'start'|'end'|'terminal'|'changedTerminal'>();
   const [offline, setOffline] = useState(false);
   const visible = tab?.visible !== false;
   const wasVisible = useRef(visible);
@@ -55,6 +113,8 @@ export function TerminalDockTab({ sessionId = null, tab, selected, onSelect, sdk
   const scope = sessionId == null ? '' : '?session_id=' + encodeURIComponent(sessionId);
   const terminalId = tab ? (typeof tab.params?.terminalId === 'string' ? tab.params.terminalId : undefined) : bound;
   const active = items?.find(item => item.terminal_id === terminalId);
+  const currentBinding = useRef(active);
+  useLayoutEffect(() => { currentBinding.current = active; }, [active]);
   const update = tab?.update;
   const cwd = folders.length > 1 && folders.some(f => f.path === directory) ? directory : null;
   const canChoose = !tab || !active?.alive;
@@ -88,6 +148,15 @@ export function TerminalDockTab({ sessionId = null, tab, selected, onSelect, sdk
       setItems(current);
       setError(undefined);
       if (!current.some(item=>item.terminal_id === terminalId && item.alive)) setOffline(false);
+      // In standalone Terminal view (outside docked tab persistence), attach directly
+      // when exactly one live shell exists for this session so users don't pick a 1-item dropdown.
+      if (!tab && !terminalId) {
+        const alive = current.filter(item => item.alive);
+        if (alive.length === 1) {
+          setBound(alive[0].terminal_id);
+          onSelect?.(alive[0].terminal_id);
+        }
+      }
     }).catch(() => {
       if (serial.current === request) setError(previous => previous ?? 'terminal');
     });
@@ -107,17 +176,29 @@ export function TerminalDockTab({ sessionId = null, tab, selected, onSelect, sdk
     });
   };
 
-  const mutate = async (end?: TerminalSessionDto) => {
+  const mutate = async (end?: TerminalSessionDto, signal?: AbortSignal) => {
     if (busy || error) return;
     const request = ++serial.current;
     setBusy(true);
     setError(undefined);
     try {
       if (end) {
-        await routes.fetch('/terminals/' + encodeURIComponent(end.terminal_id) + scope, { method: 'DELETE' });
+        const current = await routes.fetch<TerminalSessionDto[]>('/terminals' + scope, { signal });
+        if (request !== serial.current || signal?.aborted) return;
+        if (!current.some(item => terminalKey(item) === terminalKey(end))) {
+          setError('changedTerminal');
+          return;
+        }
+        const result = await routes.fetch<Record<string, unknown>>(
+          '/terminals/' + encodeURIComponent(end.terminal_id) + scope, { method: 'DELETE' });
         if (request !== serial.current) return;
-        setItems(list => list?.filter(item => item.terminal_id !== end.terminal_id));
-        bind();
+        if (result.closed !== true || result.terminal_id !== end.terminal_id) throw new Error(copy.end);
+        // The exit frame can beat the HTTP receipt. It invalidates a pending
+        // confirmation, but the same shell should still detach on success.
+        const matches = (item?:TerminalSessionDto) => item?.terminal_id === end.terminal_id &&
+          item.session_id === end.session_id && item.created_at_ms === end.created_at_ms;
+        setItems(list => list?.filter(item => !matches(item)));
+        if (matches(currentBinding.current)) bind();
       } else {
         const created = await routes.fetch<TerminalSessionDto>('/terminals', {
           method: 'POST',
@@ -131,7 +212,7 @@ export function TerminalDockTab({ sessionId = null, tab, selected, onSelect, sdk
         bind(created);
       }
     } catch {
-      if (request === serial.current) setError(end ? 'end' : 'start');
+      if (request === serial.current && !signal?.aborted) setError(end ? 'end' : 'start');
     } finally {
       if (request === serial.current) setBusy(false);
     }
@@ -167,19 +248,29 @@ export function TerminalDockTab({ sessionId = null, tab, selected, onSelect, sdk
         aria-label={t('terminal.reload')} title={t('terminal.reload')} onClick={() => setRefresh(n => n + 1)}>
         <RefreshCw size={13} />
       </button>
-      {active && <button type="button" className="btn ghost sm" data-testid="terminal-terminate"
-        disabled={busy || !!error} title={t('terminal.terminate')} aria-label={t('terminal.terminate')}
-        onClick={() => void mutate(active)}>
-        <Trash2 size={13} />
-      </button>}
+      {active && <TerminalActions key={terminalKey(active)} item={active} disabled={busy || !!error} onEnd={mutate} />}
     </div>
     {error && <div className="pty-feedback" role="alert">{copy[error]}</div>}
     {active && (active.alive || exited === active.terminal_id) ? <Suspense fallback={<div className="pty-feedback">{t('common.loading')}</div>}>
       <TerminalScreen key={active.terminal_id} terminalId={active.terminal_id} sessionId={sessionId}
         focusRequested={focusRequested} onExit={markExited} onOffline={setOffline} />
     </Suspense> : !error && <div className="pty-feedback" role="status">
-      {!items ? t('common.loading') : active ? t('terminal.exited') :
-        terminalId ? t('terminal.missing') : t('terminal.choose')}
+      <span>
+        {!items ? t('common.loading') : active ? t('terminal.exited') :
+          terminalId ? t('terminal.missing') : t('terminal.choose')}
+      </span>
+      {items && items.length === 0 && !terminalId && canChoose && (
+        <button
+          className="btn primary sm"
+          type="button"
+          disabled={busy}
+          data-testid="terminal-empty-create"
+          style={{ marginLeft: 8 }}
+          onClick={() => void mutate()}
+        >
+          <Plus size={13} />{t('terminal.new')}
+        </button>
+      )}
     </div>}
   </div>;
 }

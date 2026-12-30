@@ -86,7 +86,7 @@ afterEach(() => {
 
 it('edits an ordered subset without changing mounts and keeps one primary folder', async () => {
   const { latest, fetch } = setup();
-  const trigger = screen.getByTestId('environment-folders');
+  const trigger = screen.getByTestId('environment-git');
   fireEvent.click(trigger);
   await screen.findByLabelText('Worktree · web');
   expect(screen.queryByLabelText('Worktree · docs')).toBeNull();
@@ -150,7 +150,7 @@ it('selects existing, detached and pending trees independently for each reposito
 
 it('copies the exact old session binding at the current revision without editing it', () => {
   const { copy, change, fetch } = setup({ session });
-  fireEvent.click(screen.getByTestId('environment-workspace'));
+  fireEvent.click(screen.getByTestId('environment-folders'));
   expect(screen.getByText(checkedOut.path)).toBeInTheDocument();
   expect(screen.queryByRole('checkbox')).toBeNull();
   expect(screen.queryByRole('combobox')).toBeNull();
@@ -202,4 +202,58 @@ it.each([web, api])('never expands legacy single-root sessions when copying $nam
   fireEvent.click(screen.getByTestId('environment-folders'));
   fireEvent.click(screen.getByRole('button', { name: 'workspace.copyEnvironment' }));
   expect(copy.mock.calls[0][0].folders.map((f:{path:string})=>f.path)).toEqual([folder.path]);
+});
+
+it('uses a single repository and branch summary, with no Git requests until expanded', async () => {
+  const { fetch } = setup();
+  const environment = screen.getByTestId('workspace-environment');
+  const trigger = within(environment).getByRole('button');
+  expect(trigger).toHaveTextContent('web · main');
+  expect(fetch).not.toHaveBeenCalled();
+  fireEvent.click(trigger);
+  await screen.findByLabelText('Worktree · web');
+  fireEvent.click(screen.getByRole('button', { name: 'workspace.setPrimary · api' }));
+  fireEvent.click(screen.getByRole('button', { name: 'workspace.done' }));
+  expect(trigger).toHaveTextContent('api · develop');
+  expect(within(environment).getAllByRole('button')).toHaveLength(1);
+});
+
+it('offers explicit reuse of a same-named branch and keeps the pending draft until chosen', async () => {
+  const { latest, fetch } = setup();
+  fireEvent.click(screen.getByTestId('environment-git'));
+  fireEvent.change(await screen.findByLabelText('workspace.branch · web'), { target: { value: 'new' } });
+  fireEvent.change(screen.getByRole('textbox', { name: 'workspace.newBranch' }), { target: { value: 'fix/ui' } });
+  expect(latest().folders[0]).toMatchObject({ mode:'new', path:web.path, branch:'fix/ui' });
+  fireEvent.click(screen.getByRole('button', {name:/use existing branch/i}));
+  expect(latest().folders[0]).toEqual(session.workspace_binding!.folders[0]);
+  expect(fetch.mock.calls.every(([, init]) => !init?.method)).toBe(true);
+  fireEvent.keyDown(screen.getByRole('dialog'), {key:'Escape'});
+  expect(screen.getByTestId('environment-git')).toHaveTextContent('web · fix/ui');
+});
+
+it('identifies a bound checkout as read only at the sole entry and prevents any edit requests', () => {
+  const { fetch, change } = setup({ session });
+  const trigger = within(screen.getByTestId('workspace-environment')).getByRole('button');
+  expect(trigger).toHaveTextContent('web · fix/ui');
+  expect(trigger).toHaveAccessibleName(/read.only/i);
+  fireEvent.click(trigger);
+  expect(screen.queryByRole('searchbox')).toBeNull();
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  expect(screen.queryByRole('combobox')).toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
+  expect(change).not.toHaveBeenCalled();
+});
+
+it('keeps a remote name collision pending until the user chooses the exact local branch or renames', async () => {
+  const { latest, fetch } = setup({ git:async () => ({...webOptions,remotes:['origin/main']}) });
+  fireEvent.click(screen.getByTestId('environment-git'));
+  const branch = await screen.findByLabelText('workspace.branch · web');
+  fireEvent.change(branch, {target:{value:'refs/remotes/origin/main'}});
+  expect(latest().folders[0]).toMatchObject({mode:'remote',branch:'main',base_ref:'refs/remotes/origin/main'});
+  expect(screen.getByRole('alert')).toHaveTextContent(/different target/i);
+  fireEvent.click(screen.getByRole('button',{name:'workspace.newBranch'}));
+  expect(latest().folders[0]).toMatchObject({mode:'new',branch:'',base_ref:'refs/remotes/origin/main'});
+  fireEvent.change(screen.getByRole('textbox',{name:'workspace.newBranch'}),{target:{value:'release/main'}});
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(fetch.mock.calls.every(([, init]) => !init?.method)).toBe(true);
 });

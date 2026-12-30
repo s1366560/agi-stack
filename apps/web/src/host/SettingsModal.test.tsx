@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { developerModeRuntime } from '@/host/developerMode';
 import { SettingsModal } from '@/host/SettingsModal';
 import { localeRuntime } from '@/i18n/localeRuntime';
 import { hostApiClient } from '@/services/hostApiClient';
@@ -31,15 +32,16 @@ const sampleSections: UiAssemblySettingsSectionDto[] = [
   },
 ];
 
-describe('SettingsModal', () => {
-  afterEach(() => {
-    cleanup();
-    vi.restoreAllMocks();
-    themeRuntime.resetDefaults();
-    localeRuntime.setLocale('en');
-    localStorage.clear();
-  });
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  themeRuntime.resetDefaults();
+  developerModeRuntime.resetDefaults();
+  localeRuntime.setLocale('en');
+  localStorage.clear();
+});
 
+describe('SettingsModal', () => {
   it('pins a category selection across catalog reorder and never substitutes a missing instance', async () => {
     const [first, second] = ['first', 'second'].map(plugin_id => ({ ...sampleSections[0], plugin_id }));
     const read = vi.spyOn(hostApiClient, 'getPluginConfigVersioned').mockImplementation(async plugin_id =>
@@ -458,5 +460,154 @@ describe('SettingsModal', () => {
     }
     fireEvent.click(screen.getByTestId('settings-cat-general'));
     expect(screen.getByTestId('general-settings-pane')).toBeInTheDocument();
+  });
+});
+
+it('finds personal controls, restores the previous search and jumps to the actual network purpose without saving', async()=>{
+  vi.spyOn(hostApiClient,'getGlobalNetworkPolicy').mockResolvedValue({
+    profile:'cloud',revision:2,can_manage:true,policy:{mode:'strict',allow_private_ips:false,allow_redirects:false,
+      allow_special_ips:false,allow_system_proxy:false,allow_synthetic_dns:false,allow_loopback:false,allowed_hosts:[],blocked_hosts:[]},
+  });
+  const save=vi.spyOn(hostApiClient,'updateGlobalNetworkPolicy');
+  render(<SettingsModal open principal={null} sections={[]} access={{can_manage_network_policy:false}}
+    onClose={vi.fn()} onNotify={vi.fn()} onRefreshAssembly={vi.fn()} onNavigateView={vi.fn()}/>);
+  const search=screen.getByRole('searchbox');
+  fireEvent.change(search,{target:{value:'语言'}});
+  fireEvent.click(screen.getByRole('button',{name:'General / Language'}));
+  expect(screen.getByTestId('settings-locale-select')).toHaveFocus();
+  fireEvent.change(search,{target:{value:'插件市场连接'}});
+  fireEvent.click(screen.getByRole('button',{name:/Test marketplace connection/}));
+  expect(await screen.findByTestId('network-test-url')).toHaveFocus();
+  expect(screen.getByTestId('network-test-purpose')).toHaveValue('market');
+  expect(screen.getByTestId('network-mode-strict')).toHaveAttribute('aria-checked','true');
+  expect(screen.queryByTestId('network-save-btn')).toBeNull();
+  fireEvent.click(screen.getByRole('button',{name:'Back to search'}));
+  expect(search).toHaveValue('插件市场连接');
+  expect(search).toHaveFocus();
+  expect(screen.getByTestId('general-settings-pane')).toBeInTheDocument();
+  expect(save).not.toHaveBeenCalled();
+});
+
+it('shows all matching localized fields, respects the section scope and never indexes configured values',async()=>{
+  const section={...sampleSections[0],scope:'project',ui_schema:{
+    model:{translations:{'zh-CN':{label:'服务模型'}}}, streaming:{translations:{'zh-CN':{label:'服务流式传输'}}},
+  }};
+  vi.spyOn(hostApiClient,'getPluginConfigVersioned').mockResolvedValue({
+    plugin_id:section.plugin_id, revision:1, patchRevision:2, config:section.value,
+  });
+  render(<SettingsModal open principal={null} sections={[section]} access={{can_manage_plugins:true}}
+    onClose={vi.fn()} onNotify={vi.fn()} onRefreshAssembly={vi.fn()} onNavigateView={vi.fn()}/>);
+  const search=screen.getByRole('searchbox');
+  fireEvent.change(search,{target:{value:'deepseek-reasoner'}});
+  expect(screen.queryByRole('button',{name:/LLM Router/})).toBeNull();
+  fireEvent.change(search,{target:{value:'服务'}});
+  expect(screen.getByRole('button',{name:/\/ Model$/})).toBeVisible();
+  fireEvent.click(screen.getByRole('button',{name:/\/ Streaming$/}));
+  expect(await screen.findByLabelText('Streaming')).toHaveFocus();
+  expect(screen.getAllByText('Current project').length).toBeGreaterThan(0);
+});
+
+it('presents management destinations only to authorized roles and drops restricted tabs on revocation', async()=>{
+  const principal={user_id:'account',tenant_id:'one',role:'admin',permissions:[],email:'',auth_method:'jwt'};
+  vi.spyOn(hostApiClient,'listTenants').mockResolvedValue([]);
+  vi.spyOn(hostApiClient,'listPermissionCatalog').mockResolvedValue([]);
+  vi.spyOn(hostApiClient,'listApiKeys').mockResolvedValue([]);
+  const modal=(allowed:boolean)=><SettingsModal open principal={principal} sections={[]} access={{can_admin_tenants:allowed}}
+    onClose={vi.fn()} onNotify={vi.fn()} onRefreshAssembly={vi.fn()} onNavigateView={vi.fn()}/>;
+  const view=render(modal(true));
+  const search=screen.getByRole('searchbox');
+  fireEvent.change(search,{target:{value:'API 密钥'}});
+  fireEvent.click(screen.getByRole('button',{name:/Users & permissions \/ API Keys/}));
+  const field=await screen.findByLabelText('API key label');
+  expect(field).toHaveFocus();
+  view.rerender(modal(false));
+  expect(screen.queryByLabelText('API key label')).toBeNull();
+  expect(screen.queryByRole('button',{name:'Back to search'})).toBeNull();
+  fireEvent.change(screen.getByRole('searchbox'),{target:{value:'API 密钥'}});
+  expect(screen.queryByRole('button',{name:/Users & permissions/})).toBeNull();
+});
+
+it('prepares the denied market host without opening a URL, sending a test, or retaining signed parameters',async()=>{
+  const test=vi.spyOn(hostApiClient,'testGlobalNetworkPolicy');
+  vi.spyOn(hostApiClient,'getGlobalNetworkPolicy').mockResolvedValue({
+    profile:'cloud',revision:2,can_manage:false,policy:{mode:'strict',allow_private_ips:false,allow_redirects:false,
+      allow_special_ips:false,allow_system_proxy:false,allow_synthetic_dns:false,allow_loopback:false,allowed_hosts:[],blocked_hosts:[]},
+  });
+  for (const host of ['example.org','example.org/?private=sample']) {
+    const view=render(<SettingsModal open principal={null} sections={[]} initialCategory="network"
+      initialTarget={{viewId:'host:network',tab:'market',params:{host}}}
+      onClose={vi.fn()} onNotify={vi.fn()} onRefreshAssembly={vi.fn()} onNavigateView={vi.fn()}/>);
+    expect(await screen.findByTestId('network-test-url')).toHaveValue(host==='example.org'?'https://example.org/':'');
+    expect(screen.getByTestId('network-test-purpose')).toHaveValue('market');
+    expect(document.body.innerHTML).not.toContain('private=sample');
+    expect(test).not.toHaveBeenCalled();
+    view.unmount();
+  }
+});
+
+it('gates Inspector behind Developer Mode, hides desktop multi-tenant chrome, and uses OS-aware shortcut hints', () => {
+  const access = {
+    can_manage_plugins: true,
+    can_admin_tenants: true,
+    can_inspect_events: true,
+    can_inspect_routes: true,
+  };
+  const { container } = render(
+    <SettingsModal
+      open
+      profile="desktop"
+      principal={{ user_id: 'u', tenant_id: 'default', role: 'admin', permissions: [], email: '', auth_method: 'local' }}
+      sections={sampleSections}
+      access={access}
+      onClose={vi.fn()}
+      onNotify={vi.fn()}
+      onRefreshAssembly={vi.fn()}
+      onNavigateView={vi.fn()}
+    />,
+  );
+
+  // Desktop hides multi-tenant Security, hides Inspector until Developer Mode, and hides profile footer.
+  expect(screen.queryByTestId('settings-cat-security')).toBeNull();
+  expect(screen.queryByTestId('settings-cat-inspector')).toBeNull();
+  expect(container.querySelector('.settings-rail-footer')).toBeNull();
+  // Shortcut hints never display raw "Cmd/Ctrl".
+  expect(container.textContent).not.toContain('Cmd/Ctrl');
+
+  // Toggling Developer Mode reveals Inspector and technical footer immediately.
+  fireEvent.click(screen.getByTestId('settings-developer-mode-toggle'));
+  expect(screen.getByTestId('settings-cat-inspector')).toBeVisible();
+  expect(container.querySelector('.settings-rail-footer')).not.toBeNull();
+});
+
+it('clears Settings search on first Escape before closing and jumps to first match on Enter', async () => {
+  const onClose = vi.fn();
+  render(
+    <SettingsModal
+      open
+      principal={null}
+      sections={sampleSections}
+      access={{ can_manage_plugins: true }}
+      onClose={onClose}
+      onNotify={vi.fn()}
+      onRefreshAssembly={vi.fn()}
+      onNavigateView={vi.fn()}
+    />,
+  );
+
+  const search = screen.getByRole('searchbox', { name: 'Search settings' });
+  fireEvent.change(search, { target: { value: 'Language' } });
+  fireEvent.keyDown(window, { key: 'Escape' });
+  expect(search).toHaveValue('');
+  expect(onClose).not.toHaveBeenCalled();
+
+  // Second Escape with empty query closes the modal.
+  fireEvent.keyDown(window, { key: 'Escape' });
+  expect(onClose).toHaveBeenCalledTimes(1);
+
+  // Pressing Enter in search jumps directly to the top matching destination.
+  fireEvent.change(search, { target: { value: 'developer' } });
+  fireEvent.keyDown(search, { key: 'Enter' });
+  await waitFor(() => {
+    expect(screen.getByTestId('settings-developer-mode-toggle')).toHaveFocus();
   });
 });

@@ -76,6 +76,7 @@ pub(crate) async fn handle_device_tunnel(
                 app_version,
                 capabilities,
                 workspaces,
+                execution_model,
             } => {
                 // The registry owns the only sender after registration.
                 // Removal or replacement wakes recv() on an idle tunnel.
@@ -93,6 +94,7 @@ pub(crate) async fn handle_device_tunnel(
                     app_version,
                     capabilities,
                     workspaces,
+                    execution_model,
                 };
                 if devices
                     .register_tunnel_device(&principal, info, connection_id.clone(), tx)
@@ -131,6 +133,7 @@ pub(crate) async fn handle_device_tunnel(
             DeviceTunnelFrame::Heartbeat {
                 device_id,
                 active_tasks,
+                execution_model,
                 ts_ms,
             } => {
                 // A legacy client may tick once before sending its hello.
@@ -138,7 +141,13 @@ pub(crate) async fn handle_device_tunnel(
                     continue;
                 };
                 if id != &device_id
-                    || !devices.record_heartbeat(&principal, id, &connection_id, active_tasks)
+                    || !devices.record_heartbeat(
+                        &principal,
+                        id,
+                        &connection_id,
+                        active_tasks,
+                        execution_model,
+                    )
                 {
                     break;
                 }

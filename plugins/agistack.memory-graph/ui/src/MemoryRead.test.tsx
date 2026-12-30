@@ -1,7 +1,7 @@
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
-import { createTestUiSdk } from '@agistack/plugin-testkit/ui';
+import { memoryTestSdk as createTestUiSdk } from './memoryTestSdk';
 import { MemoryGraphPanel } from './MemoryGraphPanel';
 
 afterEach(cleanup);
@@ -26,6 +26,7 @@ it('renders memory before graph, searches only memory, and recovers the graph wi
   const { sdk } = createTestUiSdk('agistack.memory-graph', { fetch });
   render(<MemoryGraphPanel sdk={sdk} />);
   expect(await screen.findByText('Initial')).toBeVisible();
+  fireEvent.click(screen.getByRole('button', {name:'Knowledge Graph'}));
   const panel = within(screen.getByRole('region', { name: 'Knowledge Graph' }));
   expect(panel.getByRole('status')).toHaveTextContent(/Loading/);
   expect(panel.queryByText(/0 nodes|No graph entities/)).toBeNull();
@@ -53,6 +54,7 @@ it('does not submit IME composition or display a delayed result from a different
   const { sdk } = createTestUiSdk('agistack.memory-graph', { fetch });
   render(<MemoryGraphPanel sdk={sdk} />);
   await screen.findByText('First result');
+  fireEvent.click(screen.getByRole('button', {name:'Knowledge Graph'}));
   fireEvent.keyDown(screen.getByRole('searchbox'), { key: 'Enter', isComposing: true });
   expect(fetch).toHaveBeenCalledTimes(2);
   search('old');
@@ -77,6 +79,7 @@ it.each([401, 403])('clears both shared read views, a pending delete and any lat
   });
   const { sdk } = createTestUiSdk('agistack.memory-graph', { fetch });
   render(<MemoryGraphPanel sdk={sdk} />);
+  fireEvent.click(screen.getByRole('button', {name:'Knowledge Graph'}));
   fireEvent.click(await screen.findByRole('button', { name: 'Delete memory Visible to member' }));
   expect(screen.getByText('Delete memory?')).toBeVisible();
   await act(async () => reject(failure(status)));
@@ -100,6 +103,7 @@ it('drops cached data immediately on permission change, then respects independen
     }
   });
   render(<MemoryGraphPanel sdk={host.sdk} />);
+  fireEvent.click(screen.getByRole('button', {name:'Knowledge Graph'}));
   await screen.findByText('Member note');
   await screen.findByText('Project A');
   revoked = true;
@@ -118,6 +122,7 @@ it('ignores a successful write returned after a shared read denial', async () =>
   const { sdk } = createTestUiSdk('agistack.memory-graph', { fetch });
   render(<MemoryGraphPanel sdk={sdk} />);
   await screen.findByText('Before denial');
+  fireEvent.click(screen.getByRole('button', {name:'New memory'}));
   fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Fresh' } });
   fireEvent.change(screen.getByLabelText('Memory content...'), { target: { value: 'New content' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save' }));
@@ -125,7 +130,7 @@ it('ignores a successful write returned after a shared read denial', async () =>
   expect(await screen.findByRole('alert')).toHaveTextContent('Access');
   await act(async () => complete({ index_status: 'ok' }));
   expect(document.body).not.toHaveTextContent(/Before denial|saved|Project A/);
-  expect(fetch).toHaveBeenCalledTimes(4);
+  expect(fetch).toHaveBeenCalledTimes(3);
 });
 
 it('never replays distillation while verifying uncertain results and retrying the graph', async () => {
@@ -137,7 +142,9 @@ it('never replays distillation while verifying uncertain results and retrying th
   });
   const { sdk } = createTestUiSdk('agistack.memory-graph', { fetch, scope: { sessionId: 'here' } });
   render(<MemoryGraphPanel sdk={sdk} />);
+  fireEvent.click(screen.getByRole('button', {name:'Knowledge Graph'}));
   await screen.findByText('Project A');
+  fireEvent.click(screen.getByRole('button', {name:'Review session'}));
   const distill = screen.getByRole('button', { name: 'Distill Active Session' });
   fireEvent.click(distill);
   offline = true;
@@ -165,6 +172,7 @@ it('invalidates old content when only the storage project changes', async () => 
     project_id: project, permissions: [],
   }));
   const view = render(<MemoryGraphPanel sdk={sdk} />);
+  fireEvent.click(screen.getByRole('button', {name:'Knowledge Graph'}));
   await screen.findByText('Old access');
   project = 'after';
   view.rerender(<MemoryGraphPanel sdk={sdk} />);
@@ -189,7 +197,7 @@ it('keeps the submitted search separate from unsubmitted edits across locale and
   await act(async () => host.setScope({ capabilityGeneration: 7 }));
   expect(screen.getByRole('searchbox')).toHaveValue('editing');
   expect(screen.getByText('Matched memory')).toBeVisible();
-  expect(fetch.mock.calls.map(([path]) => path)).toEqual(['/memories?q=active', '/graph']);
+  expect(fetch.mock.calls.map(([path]) => path)).toEqual(['/memories?q=active']);
   await act(async () => host.setScope({ sessionId: 'different' }));
   expect(screen.getByRole('searchbox')).toHaveValue('');
   expect(screen.getByText('All notes')).toBeVisible();
@@ -210,6 +218,7 @@ it('restores only editable memory fields after reauthorization, never writes on 
   })}};
   const view=render(<MemoryGraphPanel sdk={sdk}/>);
   await screen.findByText('Read granted');
+  fireEvent.click(screen.getByRole('button', {name:'New memory'}));
   fireEvent.change(screen.getByLabelText('Title'), {target:{value:'Private title'}});
   fireEvent.change(screen.getByLabelText('Memory content...'), {target:{value:'Unsaved note'}});
   view.unmount();
@@ -217,13 +226,13 @@ it('restores only editable memory fields after reauthorization, never writes on 
   await screen.findByDisplayValue('Unsaved note');
   expect(screen.getByLabelText('Title')).toHaveValue('Private title');
   await act(async () => host.setScope({sessionId:'two'}));
-  expect(screen.getByLabelText('Title')).toHaveValue('');
+  expect(screen.queryByLabelText('Title')).toBeNull();
   await act(async () => host.setScope({sessionId:'one'}));
   await screen.findByDisplayValue('Unsaved note');
   search('deny');
   await screen.findByRole('alert');
-  expect(screen.getByLabelText('Title')).toHaveValue('');
-  expect(screen.getByLabelText('Memory content...')).toHaveValue('');
+  expect(screen.queryByLabelText('Title')).toBeNull();
+  expect(screen.queryByLabelText('Memory content...')).toBeNull();
   expect(fetch.mock.calls.filter(([,init])=>init?.method==='POST')).toHaveLength(0);
   cleanup();
   render(<MemoryGraphPanel sdk={sdk}/>);
@@ -231,4 +240,28 @@ it('restores only editable memory fields after reauthorization, never writes on 
   fireEvent.click(screen.getByRole('button',{name:'Save'}));
   await screen.findByText('Memory saved.');
   expect(stored.size).toBe(0);
+});
+
+it('triggers debounced live search 220ms after typing without requiring Enter', async () => {
+  vi.useFakeTimers();
+  try {
+    const fetch = vi.fn(async (path: string) => {
+      if (path.startsWith('/graph')) return graph;
+      return [item(path.includes('q=rust') ? 'Rust hit' : 'Initial')];
+    });
+    const { sdk } = createTestUiSdk('agistack.memory-graph', { fetch });
+    render(<MemoryGraphPanel sdk={sdk} />);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(screen.getByText('Initial')).toBeVisible();
+
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'rust' } });
+    // Before 220ms debounce elapses, search has not fired yet.
+    expect(fetch.mock.calls.some(([p]) => p.includes('q=rust'))).toBe(false);
+
+    await act(() => vi.advanceTimersByTimeAsync(250));
+    expect(fetch.mock.calls.some(([p]) => p.includes('q=rust'))).toBe(true);
+    expect(screen.getByText('Rust hit')).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
 });

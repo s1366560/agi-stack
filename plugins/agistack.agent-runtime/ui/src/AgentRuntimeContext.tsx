@@ -1,6 +1,8 @@
 import { useLayoutEffect, useMemo } from 'react';
+import { useAgentPorts } from './ports';
 import { useAgentModel } from './useAgentModel';
 import { useSessionStore } from './sessionStore';
+import { DraftMemoryProvider } from './composer/draftMemory';
 import React, { createContext, useContext } from 'react';
 
 import {
@@ -36,14 +38,21 @@ const AgentRuntimeContext = createContext<AgentRuntimeActions>(NOOP_AGENT_RUNTIM
  * present in `/api/v1/ui/assembly` `active_plugins`, and cleanly unmounted
  * (closing WS & SSE) whenever disabled.
  */
-export function AgentRuntimeProvider({
+export function AgentRuntimeProvider(props: ClientPluginProviderProps): React.JSX.Element {
+  const owner = props.sdk.auth?.getPrincipal?.();
+  const key = JSON.stringify([owner?.tenant_id,owner?.user_id,owner?.project_id]);
+  return <DraftMemoryProvider key={key}><RuntimeSession {...props} /></DraftMemoryProvider>;
+}
+
+function RuntimeSession({
   sdk,
   hostRuntime,
   children,
 }: ClientPluginProviderProps): React.JSX.Element {
   useLayoutEffect(() => () => { useSessionStore.getState().reset(); }, []);
   const actions = useAgentRuntimeController(sdk, hostRuntime);
-  const model = useAgentModel(sdk,hostRuntime,actions.localSession?.id);
+  const {confirmLocalTarget} = useAgentPorts();
+  const model = useAgentModel(sdk,hostRuntime,actions.localSession?.id,confirmLocalTarget);
   const value = useMemo(()=>({...actions,...model}),[actions,model]);
   return <AgentRuntimeContext.Provider value={value}>{children}</AgentRuntimeContext.Provider>;
 }

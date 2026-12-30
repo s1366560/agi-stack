@@ -201,6 +201,20 @@ impl PluginUpdateReviewDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginUpdatePreviewError {
+    pub plugin_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginUpdatePreviewBatch {
+    pub reviews: Vec<PluginUpdateReviewDto>,
+    pub errors: Vec<PluginUpdatePreviewError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginUpdateCandidate {
     pub plugin_id: String,
     pub name: String,

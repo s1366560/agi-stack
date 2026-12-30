@@ -78,6 +78,8 @@ pub struct PluginManager {
     pub(crate) reviewed_archives: crate::market_download::ReviewedArchives,
     pub(crate) sidecars: crate::execution::PublishedSidecars,
     pub(crate) process_diagnostics: crate::process_diagnostics::ProcessDiagnostics,
+    pub(crate) process_preflights:
+        std::sync::Mutex<BTreeMap<String, crate::execution::process::ProcessPreflight>>,
     pub(crate) ptc: Arc<dyn WasmJsExecutorPort>,
     pub(crate) native_factories: RwLock<BTreeMap<String, Arc<dyn PluginFactory>>>,
     pub(crate) default_enabled: RwLock<BTreeSet<String>>,
@@ -99,6 +101,9 @@ pub struct PluginManager {
     pub(crate) bootstrap_state: RwLock<crate::lifecycle::first_boot::BootstrapState>,
     pub(crate) default_plugins_spec: RwLock<Vec<String>>,
     pub(crate) seed_plugins_dir: RwLock<Option<PathBuf>>,
+    pub(crate) native_companion_hook:
+        RwLock<Option<Arc<dyn crate::lifecycle::companion::NativeCompanionHostHook>>>,
+    pub(crate) post_commit: crate::lifecycle::staged::PostCommitQueue,
 }
 
 impl PluginManager {
@@ -183,7 +188,33 @@ impl PluginManager {
         let compatibility = CompatibilityStore::load(&compat_path);
         let ledger = InstalledVersionsLedger::load(&ledger_path);
         let market = Arc::new(PluginMarketService::open(&profile_dir));
-        let tasks = Arc::new(PluginTaskQueue::new());
+        let task_kernel = kernel.clone();
+        let tasks = Arc::new(PluginTaskQueue::with_observer(Arc::new(move |snap| {
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            let kernel = task_kernel.clone();
+            let payload = serde_json::json!({
+                "id": snap.id,
+                "group_id": snap.group_id,
+                "kind": snap.kind,
+                "plugin_id": snap.plugin_id,
+                "spec": snap.spec,
+                "status": snap.status,
+                "progress": snap.progress,
+                "stage": snap.stage,
+                "lines": snap.lines,
+                "error": snap.error,
+                "needs_restart": snap.needs_restart,
+                "needs_reload": snap.needs_reload,
+                "created_at_ms": snap.created_at_ms,
+                "started_at_ms": snap.started_at_ms,
+                "finished_at_ms": snap.finished_at_ms,
+            });
+            handle.spawn(async move {
+                kernel.notify_plugin_task(payload).await;
+            });
+        })));
         let logs = Arc::new(PluginLogStore::open(log_path));
         let ui_leases = crate::ui::UiLeases::load(&profile_dir);
         let client_slots = Arc::new(crate::client_slots::ClientSlotsBroker::new());
@@ -209,6 +240,7 @@ impl PluginManager {
             kernel,
             sidecars: Default::default(),
             process_diagnostics: Default::default(),
+            process_preflights: Default::default(),
             reviewed_archives: Default::default(),
             ptc,
             native_factories: RwLock::new(BTreeMap::new()),
@@ -231,6 +263,8 @@ impl PluginManager {
             bootstrap_state: RwLock::new(initial_bootstrap),
             default_plugins_spec: RwLock::new(Vec::new()),
             seed_plugins_dir: RwLock::new(None),
+            native_companion_hook: RwLock::new(None),
+            post_commit: Default::default(),
         });
         mgr.register_host_event_handlers();
         mgr
@@ -405,20 +439,19 @@ impl PluginManager {
         grants: Option<Vec<String>>,
         restoring: bool,
     ) -> Result<(), String> {
-        // Disk package takes precedence over statically packaged factory (zero privilege!).
-        if let Some(pkg) = self.disk_package_for(plugin_id) {
-            let mut manifest = pkg.manifest.clone();
-            manifest.id = plugin_id.into();
-            return self
-                .mount_zero_privilege(
-                    &manifest,
-                    self.prepare_disk_implementation(&pkg, false, restoring)
-                        .await?,
-                    grants,
-                )
-                .await;
-        }
-        self.activate_native_plugin(plugin_id, grants).await
+        Box::pin(async {
+            // Disk package takes precedence over statically packaged factory (zero privilege!).
+            if let Some(pkg) = self.disk_package_for(plugin_id) {
+                let mut manifest = pkg.manifest.clone();
+                manifest.id = plugin_id.into();
+                let plugin = self
+                    .prepare_disk_implementation(&pkg, false, restoring)
+                    .await?;
+                return self.mount_zero_privilege(&manifest, plugin, grants).await;
+            }
+            self.activate_native_plugin(plugin_id, grants).await
+        })
+        .await
     }
 
     pub(crate) async fn mount_installed_package(
@@ -697,104 +730,5 @@ impl PluginManager {
 }
 
 #[cfg(test)]
-mod host_version_tests {
-    use super::*;
-    use crate::manifest::AGISTACK_PLUGIN_API_VERSION;
-
-    #[test]
-    fn resolve_host_product_version_handles_fallback_beta_stable_and_invalid() {
-        assert_eq!(
-            PluginManager::resolve_host_product_version(None).unwrap(),
-            "0.2.0"
-        );
-        assert_eq!(
-            PluginManager::resolve_host_product_version(Some("")).unwrap(),
-            "0.2.0"
-        );
-        assert_eq!(
-            PluginManager::resolve_host_product_version(Some("   ")).unwrap(),
-            "0.2.0"
-        );
-        assert_eq!(
-            PluginManager::resolve_host_product_version(Some("0.3.0-beta.1")).unwrap(),
-            "0.3.0-beta.1"
-        );
-        assert_eq!(
-            PluginManager::resolve_host_product_version(Some(" 0.3.0 ")).unwrap(),
-            "0.3.0"
-        );
-        assert_eq!(
-            PluginManager::resolve_host_product_version(Some("0.3.0+build.42")).unwrap(),
-            "0.3.0+build.42"
-        );
-        for bad in [
-            "v0.3.0",
-            "0.3",
-            "01.2.3",
-            "0.3.0-beta.01",
-            "0.3.0-",
-            "0.3.0+",
-        ] {
-            assert!(
-                PluginManager::resolve_host_product_version(Some(bad)).is_err(),
-                "expected invalid semver '{bad}' to fail closed"
-            );
-        }
-    }
-
-    #[test]
-    fn host_capabilities_snapshot_tracks_immutable_product_version_and_keeps_host_api_0_2_0() {
-        let dir = tempfile::tempdir().unwrap();
-        let ptc: Arc<dyn WasmJsExecutorPort> =
-            Arc::new(agistack_ptc_wasm::WasmtimePtcRuntime::new());
-
-        let default_pm = PluginManager::new(
-            "desktop",
-            dir.path(),
-            HostKernel::new("desktop"),
-            Arc::clone(&ptc),
-        );
-        assert_eq!(default_pm.host_version(), "0.2.0");
-        let default_snap = default_pm.host_capabilities_snapshot();
-        assert_eq!(default_snap.host_version, "0.2.0");
-        assert_eq!(default_snap.host_api, AGISTACK_PLUGIN_API_VERSION);
-        assert_eq!(default_snap.host_api, "0.2.0");
-        assert_eq!(default_snap.max_schema_version, "2.2");
-
-        let blank_pm = PluginManager::new_with_host_version(
-            "desktop",
-            dir.path(),
-            HostKernel::new("desktop"),
-            Arc::clone(&ptc),
-            Some("  "),
-        )
-        .unwrap();
-        assert_eq!(blank_pm.host_version(), "0.2.0");
-        assert_eq!(blank_pm.host_capabilities_snapshot().host_version, "0.2.0");
-
-        for version in ["0.3.0-beta.1", "0.3.0"] {
-            let pm = PluginManager::new_with_host_version(
-                "desktop",
-                dir.path(),
-                HostKernel::new("desktop"),
-                Arc::clone(&ptc),
-                Some(version),
-            )
-            .unwrap();
-            assert_eq!(pm.host_version(), version);
-            let snap = pm.host_capabilities_snapshot();
-            assert_eq!(snap.host_version, version);
-            assert_eq!(snap.host_api, "0.2.0");
-            assert_eq!(snap.max_schema_version, "2.2");
-        }
-
-        assert!(PluginManager::new_with_host_version(
-            "desktop",
-            dir.path(),
-            HostKernel::new("desktop"),
-            ptc,
-            Some("v0.3.0-beta.1"),
-        )
-        .is_err());
-    }
-}
+#[path = "manager_version_tests.rs"]
+mod host_version_tests;

@@ -8,6 +8,7 @@ import type { PackageMessages } from './translations';
 import { useViewPages } from './viewPages';
 import { settingsModuleUrl } from '@/host/settings/catalog';
 import { useSessionLease } from '@/host/sessionLease';
+import { isStandalone } from '@/host/isStandalone';
 import { IncompatibleUi, pageNeedsReload } from '@/host/clientBootGraph';
 import { useClientModule } from '@/host/useClientModule';
 import type { UiAssemblyDto } from '@/generated/UiAssemblyDto';
@@ -27,8 +28,11 @@ export type Bindings = {
   workspace?: ReturnType<typeof workspacePorts> | typeof import('@agistack/dev-workspace-ui').agistackUi.ports.bindings;
   modelSelector?: ComponentType<{sdk:ClientPluginProviderProps['sdk'];onOpenModelsSettings?:()=>void}>;
   deliverables?: Pick<typeof import('@agistack/deliverables-ui').agistackUi.ports.bindings, 'useDeliverablesHydration'>;
+  openSkills?: () => void;
+  openBrowserSettings?: () => void;
   workflowSdk?: ClientPluginProviderProps['sdk'];
   skillsSdk?: ClientPluginProviderProps['sdk'];
+  cloudEdgeSdk?: ClientPluginProviderProps['sdk'];
   mcpSdk?: ClientPluginProviderProps['sdk'];
 };
 
@@ -37,7 +41,7 @@ export const PackageBindings = Context.Provider;
 export const usePackageBindings = () => useContext(Context);
 
 function useEntry(assembly: UiAssemblyDto, session:string|null, authority:string|undefined, name: string, key: string,
-  options?:{settings?:boolean; page?:boolean; slot?:string; viewOnly?:boolean; providerPort?:string}) {
+  options?:{enabled?:boolean; settings?:boolean; page?:boolean; slot?:string; viewOnly?:boolean; providerPort?:string}) {
   const id = 'agistack.' + name;
   const settings = options?.settings;
   const view = settings ? undefined : assembly.views.find(row => row.plugin_id === id && row.full_view_id === id + ':' + key);
@@ -53,9 +57,9 @@ function useEntry(assembly: UiAssemblyDto, session:string|null, authority:string
   const onDemand = !options?.providerPort && assembly.on_demand_views?.some(fullId => fullId.startsWith(id + ':'));
   const scoped = !!assembly.session_plugins?.includes(id);
   const standalone = options?.providerPort === 'StandaloneProvider';
-  const active = !onDemand && assembly.active_plugins.includes(id) && (!viewOnly || name === 'agent-runtime' || standalone || !!assembly.parallel_plugins?.includes(id));
+  const active = options?.enabled !== false && !onDemand && assembly.active_plugins.includes(id) && (!viewOnly || name === 'agent-runtime' || standalone || !!assembly.parallel_plugins?.includes(id));
   const unsupported = active && standalone && !!view && (scoped || !assembly.parallel_plugins?.includes(id) ||
-    view.view.nav_group !== 'standalone' || view.view.renderer !== 'client_module');
+    !isStandalone(view));
   const current = entry && active && !unsupported ? url : undefined;
   const page = !scoped && !!options?.page && active && !!assembly.parallel_plugins?.includes(id);
   // Skills and workflows shipped without UI before their first slot. Keep
@@ -87,6 +91,7 @@ export function usePackageComposition(
   authority?: string,
   activeView?: string,
   overlay?: string,
+  workflowsEnabled = true,
 ) {
   const a = useEntry(assembly, session, authority, 'agent-runtime', 'chat', {page:true,viewOnly:true});
   const w = useEntry(assembly, session, authority, 'dev-workspace', 'terminal', {page:true, providerPort:'WorkspaceSurface'});
@@ -96,7 +101,7 @@ export function usePackageComposition(
   });
   const m = useEntry(assembly, session, authority, 'mcp', 'mcp', {page:true,viewOnly:true});
   const s = useEntry(assembly, session, authority, 'skills-rules', 'skills', {page:true,slot:'workspace.resources',providerPort:'SkillsProvider'});
-  const flow = useEntry(assembly, session, authority, 'workflows', 'workflows', {page:true, slot:'orchestration.workflows',providerPort:'WorkflowProvider'});
+  const flow = useEntry(assembly, session, authority, 'workflows', 'workflows', {enabled:workflowsEnabled,page:true, slot:'orchestration.workflows',providerPort:'WorkflowProvider'});
   const schedule = useEntry(assembly, session, authority, 'orchestration', 'schedules', {
     page: true, viewOnly: true, providerPort:'SchedulesProvider',
   });
@@ -212,7 +217,10 @@ export function usePackageComposition(
   });
   // A session module can load, fail or change without rebuilding the shell's
   // provider tree. Its ports remain empty until the module is authorized.
-  const blocked = unbound.filter(item => !item.scoped).map(item => item.id).join(',');
+  // A separate view can be pending or denied while its pinned provider is
+  // still usable. Only the destination view is blocked in that case.
+  const blocked = unbound.filter(item => !item.scoped &&
+    !('fullViewId' in item && pageOwners.has(item.id) && pages.has(item.id))).map(item => item.id).join(',');
   const visible = useMemo(() => {
     const hidden = new Set(blocked.split(','));
     return assembly.active_plugins.filter(id => !hidden.has(id));

@@ -25,6 +25,7 @@ pub(super) struct DispatchTarget<'a> {
     pub session_id: &'a str,
     pub turn_key: &'a str,
     pub display: &'a DisplayGeometry,
+    pub sharing_epoch: Option<&'a str>,
     pub effective_display_id: Option<&'a str>,
     pub locked_window_id: Option<&'a str>,
     pub screen_x: f64,
@@ -67,7 +68,11 @@ fn save_media_frame(
     state: &OpenskyState,
     session_id: &str,
     frame: &CapturedFrameDto,
+    epoch: Option<&str>,
 ) -> Result<Option<MediaAttachment>, GuardError> {
+    let Some(epoch) = epoch.filter(|e| state.sharing.epoch().as_deref() == Some(e)) else {
+        return Err(GuardError::Aborted("SCREEN_SHARING_STOPPED".into()));
+    };
     let mime = frame.mime_type.trim().to_ascii_lowercase();
     if !matches!(mime.as_str(), "image/png" | "image/jpeg") {
         return Err(GuardError::Execution(format!(
@@ -103,12 +108,33 @@ fn save_media_frame(
     let Some(store) = state.image_store() else {
         return Ok(None);
     };
-    let id = store(session_id, &mime, &bytes)
+    let id = store(session_id, &mime, &bytes, epoch)
         .map_err(|e| GuardError::Execution(format!("failed to persist screenshot: {e}")))?;
     Ok(Some(MediaAttachment {
         artifact_path: id,
         mime_type: mime,
     }))
+}
+
+async fn verify_dispatch_target(
+    state: &OpenskyState,
+    principal: &PrincipalContext,
+    target: &DispatchTarget<'_>,
+) -> Result<(), GuardError> {
+    let current =
+        super::display::current_display(state.host(), principal, target.effective_display_id)
+            .await?;
+    if state.cancel_epoch() != target.start_cancel_epoch {
+        return Err(GuardError::Aborted(
+            "aborted_by_stop: execution halted before dispatch".into(),
+        ));
+    }
+    if &current != target.display {
+        return Err(GuardError::Drift(
+            "display_changed: target screen changed during approval".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) async fn dispatch_single_action(
@@ -120,6 +146,13 @@ pub(super) async fn dispatch_single_action(
     exposed_controls: &mut Option<Vec<SanitizedControlView>>,
 ) -> Result<Value, GuardError> {
     let host = state.host();
+    // Clicks also wait for an optional overlay. Recheck immediately afterwards.
+    if !matches!(
+        step.action.as_str(),
+        "click" | "double_click" | "right_click" | "middle_click" | "scroll" | "wait"
+    ) {
+        verify_dispatch_target(state, principal, target).await?;
+    }
     match step.action.as_str() {
         "click" | "double_click" | "right_click" | "middle_click" => {
             if target.show_overlay_marks {
@@ -138,6 +171,7 @@ pub(super) async fn dispatch_single_action(
                     )
                     .await;
             }
+            verify_dispatch_target(state, principal, target).await?;
             let (button, clicks) = match step.action.as_str() {
                 "double_click" => (DesktopMouseButton::Left, 2),
                 "right_click" => (DesktopMouseButton::Right, 1),
@@ -362,6 +396,7 @@ async fn dispatch_scroll(
     )
     .await
     .ok();
+    verify_dispatch_target(state, principal, target).await?;
     let resp = host
         .desktop_input_call(
             principal,
@@ -463,7 +498,7 @@ async fn dispatch_screenshot(
         .map_err(|e| GuardError::Execution(e.to_string()))?
     };
 
-    let attachment = save_media_frame(state, target.session_id, &frame)?;
+    let attachment = save_media_frame(state, target.session_id, &frame, target.sharing_epoch)?;
     let artifact_path = attachment.as_ref().map(|a| a.artifact_path.clone());
     if let Some(att) = attachment {
         media.push(att);
@@ -511,7 +546,7 @@ async fn dispatch_zoom(
         step.h.unwrap_or(200.0),
     )
     .await?;
-    let attachment = save_media_frame(state, target.session_id, &frame)?;
+    let attachment = save_media_frame(state, target.session_id, &frame, target.sharing_epoch)?;
     let artifact_path = attachment.as_ref().map(|a| a.artifact_path.clone());
     if let Some(att) = attachment {
         media.push(att);

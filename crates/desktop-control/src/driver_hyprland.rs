@@ -14,16 +14,22 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use serde_json::{json, Value};
 
+#[path = "driver_hyprland_parse.rs"]
+mod parse;
+
+use crate::atspi::AtspiClient;
 use crate::clipboard::ClipboardSnapshot;
 use crate::driver::{
-    AppLaunchAllowlist, CapturedFrame, ControlBounds, CursorPoint, DesktopControlNode,
-    DesktopNativeDriver, DisplayInfo, DriverCapabilities, DriverDiagnostics,
-    ForegroundWindowIdentity, HardwareActivityCounters, WindowInfo, WindowLockState,
+    AppLaunchAllowlist, CapturedFrame, CursorPoint, DesktopControlNode, DesktopNativeDriver,
+    DisplayInfo, DriverCapabilities, DriverDiagnostics, ForegroundWindowIdentity,
+    HardwareActivityCounters, WindowInfo, WindowLockState,
 };
 use crate::linux_detect::{
     correlate_clipboard_marker, EnvSnapshot, LinuxCommandRunner, SystemLinuxCommandRunner,
     HYPRLAND_ENV_ALLOWLIST, WAYLAND_CLIPBOARD_TEXT_MIME,
 };
+use crate::linux_evdev::EvdevPhysicalMonitor;
+use crate::protected_entry::ProtectedEntryState;
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(2);
@@ -40,6 +46,8 @@ struct HyprlandState {
 pub struct HyprlandDriver {
     env: EnvSnapshot,
     runner: Arc<dyn LinuxCommandRunner>,
+    atspi: AtspiClient,
+    evdev: Arc<EvdevPhysicalMonitor>,
     state: StdMutex<HyprlandState>,
 }
 
@@ -57,9 +65,27 @@ impl HyprlandDriver {
         runner: Arc<dyn LinuxCommandRunner>,
         allowlist: AppLaunchAllowlist,
     ) -> Self {
+        Self::with_full_backends(
+            env,
+            runner,
+            allowlist,
+            AtspiClient::new(),
+            Arc::new(EvdevPhysicalMonitor::from_env()),
+        )
+    }
+
+    pub fn with_full_backends(
+        env: EnvSnapshot,
+        runner: Arc<dyn LinuxCommandRunner>,
+        allowlist: AppLaunchAllowlist,
+        atspi: AtspiClient,
+        evdev: Arc<EvdevPhysicalMonitor>,
+    ) -> Self {
         Self {
             env,
             runner,
+            atspi,
+            evdev,
             state: StdMutex::new(HyprlandState {
                 locked_window_id: None,
                 held_modifiers: Vec::new(),
@@ -183,6 +209,21 @@ impl DesktopNativeDriver for HyprlandDriver {
 
     fn driver_kind(&self) -> &'static str {
         "hyprland"
+    }
+
+    async fn protected_entry_state(&self) -> ProtectedEntryState {
+        if !self.atspi.endpoint_likely_available() {
+            return ProtectedEntryState::Unavailable;
+        }
+        let active_pid = self
+            .foreground_identity()
+            .await
+            .ok()
+            .map(|fg| fg.pid)
+            .filter(|&pid| pid > 0);
+        self.atspi
+            .focused_protected_entry_state_for_pid(active_pid)
+            .await
     }
 
     async fn mouse_move(&self, x: f64, y: f64) -> Result<(), String> {
@@ -377,16 +418,9 @@ impl DesktopNativeDriver for HyprlandDriver {
                 .run_cmd("hyprctl", &["-j", "cursorpos"], CMD_TIMEOUT)
                 .await
             {
-                if let Ok(val) = serde_json::from_slice::<Value>(&raw) {
-                    if let (Some(cx), Some(cy)) = (
-                        val.get("x").and_then(Value::as_f64),
-                        val.get("y").and_then(Value::as_f64),
-                    ) {
-                        if cx.is_finite() && cy.is_finite() {
-                            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                            st.last_cursor = CursorPoint { x: cx, y: cy };
-                        }
-                    }
+                if let Some(pt) = parse::parse_hyprland_cursorpos(&raw) {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.last_cursor = pt;
                 }
             }
         }
@@ -395,11 +429,7 @@ impl DesktopNativeDriver for HyprlandDriver {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .last_cursor;
-        Ok(HardwareActivityCounters {
-            mouse_events: 0,
-            key_events: 0,
-            cursor,
-        })
+        Ok(self.evdev.hardware_counters(cursor))
     }
 
     async fn clipboard_read_snapshot(&self) -> Result<ClipboardSnapshot, String> {
@@ -446,11 +476,12 @@ impl DesktopNativeDriver for HyprlandDriver {
         let has_hyprctl = self.runner.binary_available("hyprctl");
         let has_input =
             self.runner.binary_available("wlrctl") || self.runner.binary_available("wtype");
+        let accessibility_available = self.atspi.probe_available().await;
         Ok(DriverCapabilities {
             platform: "linux".into(),
             driver_kind: "hyprland".into(),
             input_available: session && has_hyprctl && has_input,
-            accessibility_available: false,
+            accessibility_available,
             capture_available: session && self.runner.binary_available("grim"),
             window_lock_supported: true,
             app_launcher_supported: true,
@@ -464,33 +495,7 @@ impl DesktopNativeDriver for HyprlandDriver {
         let raw = self
             .run_cmd("hyprctl", &["-j", "monitors"], CMD_TIMEOUT)
             .await?;
-        let parsed: Value = serde_json::from_slice(&raw)
-            .map_err(|e| format!("invalid hyprctl monitors JSON: {e}"))?;
-        let Some(arr) = parsed.as_array() else {
-            return Ok(Vec::new());
-        };
-        let mut displays = Vec::with_capacity(arr.len());
-        for m in arr {
-            let name = m
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string();
-            displays.push(DisplayInfo {
-                id: name.clone(),
-                name,
-                x: m.get("x").and_then(Value::as_i64).unwrap_or(0) as i32,
-                y: m.get("y").and_then(Value::as_i64).unwrap_or(0) as i32,
-                width: m.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
-                height: m.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
-                scale_factor: m.get("scale").and_then(Value::as_f64).unwrap_or(1.0),
-                primary: m.get("focused").and_then(Value::as_bool).unwrap_or(false),
-            });
-        }
-        if !displays.is_empty() && !displays.iter().any(|d| d.primary) {
-            displays[0].primary = true;
-        }
-        Ok(displays)
+        parse::parse_hyprland_monitors(&raw)
     }
 
     async fn list_windows(&self, include_minimized: bool) -> Result<Vec<WindowInfo>, String> {
@@ -500,88 +505,49 @@ impl DesktopNativeDriver for HyprlandDriver {
         let raw = self
             .run_cmd("hyprctl", &["-j", "clients"], CMD_TIMEOUT)
             .await?;
-        let parsed: Value = serde_json::from_slice(&raw)
-            .map_err(|e| format!("invalid hyprctl clients JSON: {e}"))?;
-        let Some(arr) = parsed.as_array() else {
-            return Ok(Vec::new());
-        };
-        let mut windows = Vec::with_capacity(arr.len());
-        for c in arr {
-            let mapped = c.get("mapped").and_then(Value::as_bool).unwrap_or(true);
-            let hidden = c.get("hidden").and_then(Value::as_bool).unwrap_or(false);
-            let minimized = !mapped || hidden;
-            if !include_minimized && minimized {
-                continue;
-            }
-            let id = c
-                .get("address")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            if id.is_empty() {
-                continue;
-            }
-            let at = c.get("at").and_then(Value::as_array);
-            let size = c.get("size").and_then(Value::as_array);
-            let x = at
-                .and_then(|a| a.first())
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let y = at
-                .and_then(|a| a.get(1))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let width = size
-                .and_then(|a| a.first())
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let height = size
-                .and_then(|a| a.get(1))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            windows.push(WindowInfo {
-                id,
-                title: c
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .into(),
-                app_id: c
-                    .get("class")
-                    .and_then(Value::as_str)
-                    .unwrap_or("hyprland.window")
-                    .into(),
-                pid: c.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32,
-                bounds: ControlBounds {
-                    x,
-                    y,
-                    width,
-                    height,
-                },
-                minimized,
-                display_id: c
-                    .get("monitor")
-                    .and_then(Value::as_i64)
-                    .map(|m| m.to_string()),
-            });
-        }
-        Ok(windows)
+        parse::parse_hyprland_clients(&raw, include_minimized)
     }
 
     async fn active_controls(
         &self,
-        _window_id: Option<&str>,
-        _max_depth: Option<u32>,
+        window_id: Option<&str>,
+        max_depth: Option<u32>,
     ) -> Result<Vec<DesktopControlNode>, String> {
-        Ok(Vec::new())
+        let target_pid = match window_id {
+            Some(wid) => self
+                .list_windows(true)
+                .await
+                .ok()
+                .and_then(|wins| wins.into_iter().find(|w| w.id == wid))
+                .map(|w| w.pid)
+                .filter(|&pid| pid > 0),
+            None => self
+                .foreground_identity()
+                .await
+                .ok()
+                .map(|fg| fg.pid)
+                .filter(|&pid| pid > 0),
+        };
+        self.atspi
+            .active_controls(window_id, target_pid, max_depth)
+            .await
     }
 
     async fn background_controls(
         &self,
-        _window_id: &str,
-        _max_depth: Option<u32>,
+        window_id: &str,
+        max_depth: Option<u32>,
     ) -> Result<Vec<DesktopControlNode>, String> {
-        Ok(Vec::new())
+        let target_pid = self
+            .list_windows(true)
+            .await
+            .ok()
+            .and_then(|wins| wins.into_iter().find(|w| w.id == window_id))
+            .map(|w| w.pid)
+            .filter(|&pid| pid > 0);
+        self.atspi
+            .background_controls(window_id, target_pid, max_depth)
+            .await
     }
 
     async fn foreground_identity(&self) -> Result<ForegroundWindowIdentity, String> {
@@ -591,22 +557,7 @@ impl DesktopNativeDriver for HyprlandDriver {
         let raw = self
             .run_cmd("hyprctl", &["-j", "activewindow"], CMD_TIMEOUT)
             .await?;
-        let val: Value = serde_json::from_slice(&raw)
-            .map_err(|e| format!("invalid hyprctl activewindow JSON: {e}"))?;
-        let id = val
-            .get("address")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "no active Hyprland window".to_string())?;
-        let app_id = val
-            .get("class")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("hyprland.window");
-        let title = val.get("title").and_then(Value::as_str).unwrap_or_default();
-        let pid = val.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
-        Ok(ForegroundWindowIdentity::new(id, app_id, title, pid))
+        parse::parse_hyprland_activewindow(&raw)
     }
 
     async fn direct_invoke(
@@ -614,14 +565,14 @@ impl DesktopNativeDriver for HyprlandDriver {
         control_id: &str,
         action: &str,
         _window_id: Option<&str>,
-        _value: Option<Value>,
+        value: Option<Value>,
     ) -> Result<Value, String> {
         if action.eq_ignore_ascii_case("open") {
             if let Some(app_id) = control_id.strip_prefix("app:") {
                 return self.launch_app(app_id, &[]).await;
             }
         }
-        Err("AT-SPI direct control invoke is unavailable on this Hyprland host".into())
+        self.atspi.direct_invoke(control_id, action, value).await
     }
 
     async fn set_window_lock(&self, window_id: Option<&str>) -> Result<WindowLockState, String> {
@@ -718,6 +669,8 @@ impl DesktopNativeDriver for HyprlandDriver {
 
     async fn diagnostics(&self) -> Result<DriverDiagnostics, String> {
         let displays = self.list_displays().await.unwrap_or_default();
+        let atspi_available = self.atspi.probe_available().await;
+        let evdev_snap = self.evdev.snapshot();
         let (locked_window_id, held_modifiers) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (st.locked_window_id.clone(), st.held_modifiers.clone())
@@ -736,6 +689,10 @@ impl DesktopNativeDriver for HyprlandDriver {
                 "wtype": self.runner.binary_available("wtype"),
                 "wl_copy": self.runner.binary_available("wl-copy"),
                 "wl_paste": self.runner.binary_available("wl-paste"),
+                "atspi_available": atspi_available,
+                "evdev_monitor_active": evdev_snap.active_devices > 0,
+                "evdev_physical_devices": evdev_snap.active_devices,
+                "evdev_escape_presses": evdev_snap.escape_presses,
             }),
             notes: vec![
                 "Linux Hyprland Wayland fixed-binary driver (env_clear, zero shell)".into(),
