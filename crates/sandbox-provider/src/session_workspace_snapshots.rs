@@ -74,6 +74,12 @@ impl SessionSandboxManager {
                 ws.workspace_id, ws.lifecycle_state
             )));
         }
+        if ws.pending_create_intent_id.is_some() {
+            return Err(SandboxProviderError::Conflict(format!(
+                "WORKSPACE_RECONCILING: workspace '{}' has an unresolved sandbox creation intent",
+                ws.workspace_id
+            )));
+        }
         if ws.provider_id != provider.provider_id() {
             return Err(SandboxProviderError::Conflict(format!(
                 "workspace '{}' belongs to provider '{}', not active provider '{}'",
@@ -98,6 +104,12 @@ impl SessionSandboxManager {
                 return Err(SandboxProviderError::Conflict(format!(
                     "workspace '{}' in lifecycle_state '{}' cannot be snapshotted",
                     fresh_ws.workspace_id, fresh_ws.lifecycle_state
+                )));
+            }
+            if fresh_ws.pending_create_intent_id.is_some() {
+                return Err(SandboxProviderError::Conflict(format!(
+                    "WORKSPACE_RECONCILING: workspace '{}' has an unresolved sandbox creation intent",
+                    fresh_ws.workspace_id
                 )));
             }
             if fresh_ws.provider_id != provider.provider_id() {
@@ -200,6 +212,12 @@ impl SessionSandboxManager {
                 ws.workspace_id, ws.lifecycle_state
             )));
         }
+        if ws.pending_create_intent_id.is_some() {
+            return Err(SandboxProviderError::Conflict(format!(
+                "WORKSPACE_RECONCILING: workspace '{}' has an unresolved sandbox creation intent",
+                ws.workspace_id
+            )));
+        }
 
         let lease = self.acquire_op_lease(&coord, &ws, "op-ver").await?;
         let result = async {
@@ -218,14 +236,19 @@ impl SessionSandboxManager {
                     fresh_ws.workspace_id, fresh_ws.lifecycle_state
                 )));
             }
+            if fresh_ws.pending_create_intent_id.is_some() {
+                return Err(SandboxProviderError::Conflict(format!(
+                    "WORKSPACE_RECONCILING: workspace '{}' has an unresolved sandbox creation intent",
+                    fresh_ws.workspace_id
+                )));
+            }
             if spec.verified_durable {
                 let durable_ok = fresh_ws.persistence_mode == "durable_volume"
                     && fresh_ws.cube_volume_id.is_some()
-                    && (fresh_ws.writeback_mode != "async_buffered"
-                        || fresh_ws.persistence_status == "durable_confirmed");
+                    && fresh_ws.persistence_status == "durable_confirmed";
                 if !durable_ok {
                     return Err(SandboxProviderError::DurabilityViolation(
-                        "DURABILITY_VIOLATION: verified_durable=true requires durable_volume with an attached cube_volume_id and confirmed remote persistence".into(),
+                        "DURABILITY_VIOLATION: verified_durable=true requires durable_volume with an attached cube_volume_id and persistence_status='durable_confirmed'".into(),
                     ));
                 }
             }

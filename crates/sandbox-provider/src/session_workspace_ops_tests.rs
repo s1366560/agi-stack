@@ -490,3 +490,143 @@ async fn snapshots_versions_and_recover_enforce_lifecycle_leases_durability_and_
         .unwrap_err();
     assert!(ver_held.to_string().contains("WORKSPACE_LEASE_HELD"));
 }
+
+#[tokio::test]
+async fn new_i1_op_lease_owner_unique_nonce_prevents_same_pod_collision_and_truncates_utf8_bytes() {
+    // Multi-byte UTF-8 replica_id (>256 bytes) must stay <= 256 UTF-8 bytes and preserve the nonce suffix.
+    let utf8_replica = "节点-".repeat(90);
+    assert!(utf8_replica.len() > super::MAX_LEASE_OWNER_LEN);
+    let owner_a = super::format_op_lease_owner(&utf8_replica, "op-snap");
+    let owner_b = super::format_op_lease_owner(&utf8_replica, "op-snap");
+    assert!(
+        owner_a.len() <= super::MAX_LEASE_OWNER_LEN,
+        "owner_a UTF-8 bytes must be <= 256, got {}",
+        owner_a.len()
+    );
+    assert!(
+        owner_b.len() <= super::MAX_LEASE_OWNER_LEN,
+        "owner_b UTF-8 bytes must be <= 256, got {}",
+        owner_b.len()
+    );
+    assert_ne!(
+        owner_a, owner_b,
+        "each op lease call must produce a unique nonce"
+    );
+    assert!(
+        owner_a.contains(":op-snap:"),
+        "suffix+nonce must be preserved, got {owner_a}"
+    );
+
+    // Two concurrent same-Pod op leases on the same workspace MUST fail closed with 409 WORKSPACE_LEASE_HELD.
+    let mut ws = sample_workspace("attached", Some("vol-sp"));
+    ws.workspace_id = "ws-same-pod".into();
+    let coord = StubCoordinator::new(vec![ws.clone()]);
+    let mgr = make_manager(
+        StubCubeProvider::new(StubProviderState::default()),
+        coord.clone(),
+    );
+    let coord_port: Arc<dyn WorkspaceCoordinationPort> = coord.clone();
+    let guard1 = mgr
+        .acquire_op_lease(&coord_port, &ws, "op-snap")
+        .await
+        .expect("first same-Pod op lease succeeds");
+    let err2 = mgr
+        .acquire_op_lease(&coord_port, &ws, "op-snap")
+        .await
+        .err()
+        .expect("second concurrent same-Pod op lease must fail closed");
+    assert!(
+        matches!(err2, SandboxProviderError::Conflict(ref m) if m.contains("WORKSPACE_LEASE_HELD")),
+        "expected WORKSPACE_LEASE_HELD, got {err2:?}"
+    );
+    SessionSandboxManager::release_op_lease(&coord_port, &ws, guard1, false).await;
+}
+
+#[tokio::test]
+async fn new_i2_and_new_m2_enforce_unconditional_durable_confirmed_and_unresolved_intent_guards() {
+    let mut ws_interrupted = sample_workspace("attached", Some("vol-int"));
+    ws_interrupted.workspace_id = "ws-int".into();
+    ws_interrupted.writeback_mode = "sync_on_close".into();
+    ws_interrupted.persistence_status = "interrupted".into();
+
+    let mut ws_pending = sample_workspace("ready", Some("vol-pend"));
+    ws_pending.workspace_id = "ws-pend".into();
+    ws_pending.pending_create_intent_id = Some("intent-in-flight".into());
+
+    let mut ws_eph_pending = sample_workspace("ready", None);
+    ws_eph_pending.workspace_id = "ws-eph-pend".into();
+    ws_eph_pending.persistence_mode = "ephemeral_local_dev".into();
+    ws_eph_pending.pending_create_intent_id = Some("intent-eph".into());
+
+    let coord = StubCoordinator::new(vec![ws_interrupted, ws_pending, ws_eph_pending]);
+    let mgr = make_manager(StubCubeProvider::new(StubProviderState::default()), coord);
+    let alice = WorkspaceActorContext {
+        tenant_id: "tenant-a".into(),
+        project_id: "default".into(),
+        user_id: "alice".into(),
+        is_tenant_admin: false,
+        is_platform_superadmin: false,
+    };
+
+    // NEW-I2(a): sync_on_close + persistence_status='interrupted' MUST reject verified_durable=true.
+    let dur_err = mgr
+        .record_coordinated_workspace_volume_version(
+            &alice,
+            "ws-int",
+            crate::RecordCoordinatedVolumeVersionSpec {
+                version_id: "v-int".into(),
+                version_kind: "git_commit".into(),
+                ref_value: "deadbeef".into(),
+                verified_durable: true,
+                summary_json: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        dur_err,
+        SandboxProviderError::DurabilityViolation(_)
+    ));
+
+    // NEW-I2(b): unresolved pending_create_intent_id rejected on BOTH snapshot and version.
+    let snap_err = mgr
+        .create_coordinated_workspace_vm_snapshot(
+            &alice,
+            "ws-pend",
+            VmSnapshotCreateSpec::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(snap_err, SandboxProviderError::Conflict(ref m) if m.contains("WORKSPACE_RECONCILING")),
+        "expected WORKSPACE_RECONCILING on snapshot, got {snap_err:?}"
+    );
+    let ver_err = mgr
+        .record_coordinated_workspace_volume_version(
+            &alice,
+            "ws-pend",
+            crate::RecordCoordinatedVolumeVersionSpec {
+                version_id: "v-pend".into(),
+                version_kind: "git_commit".into(),
+                ref_value: "deadbeef".into(),
+                verified_durable: false,
+                summary_json: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(ver_err, SandboxProviderError::Conflict(ref m) if m.contains("WORKSPACE_RECONCILING")),
+        "expected WORKSPACE_RECONCILING on version, got {ver_err:?}"
+    );
+
+    // NEW-M2: ephemeral workspace delete rejects unresolved pending_create_intent_id.
+    let del_err = mgr
+        .delete_coordinated_workspace(&alice, "ws-eph-pend")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(del_err, SandboxProviderError::Conflict(ref m) if m.contains("WORKSPACE_RECONCILING")),
+        "expected WORKSPACE_RECONCILING on ephemeral delete, got {del_err:?}"
+    );
+}

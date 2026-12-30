@@ -459,13 +459,25 @@ impl WorkspaceCoordinationPort for StubCoordinator {
         t: &str,
         p: &str,
         w: &str,
+        lease_owner: &str,
+        lease_epoch: i64,
     ) -> SandboxProviderResult<bool> {
         let mut st = self.state.lock().unwrap();
         let key = (t.into(), p.into(), w.into());
+        if st.leases.get(&key) != Some(&(lease_owner.to_string(), lease_epoch)) {
+            return Err(SandboxProviderError::Conflict(
+                "WORKSPACE_LEASE_FENCE_MISMATCH".into(),
+            ));
+        }
         if let Some(ws) = st.workspaces.get_mut(&key) {
             if ws.cube_volume_id.is_some() {
                 return Err(SandboxProviderError::DurabilityViolation(
                     "durable volume must use 3-phase GC".into(),
+                ));
+            }
+            if ws.pending_create_intent_id.is_some() {
+                return Err(SandboxProviderError::Conflict(
+                    "WORKSPACE_RECONCILING: unresolved pending_create_intent_id".into(),
                 ));
             }
             ws.lifecycle_state = "deleted".into();

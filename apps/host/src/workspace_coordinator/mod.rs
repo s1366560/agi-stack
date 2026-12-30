@@ -723,9 +723,17 @@ impl WorkspaceCoordinationPort for PgWorkspaceCoordinator {
         tenant_id: &str,
         project_id: &str,
         workspace_id: &str,
+        lease_owner: &str,
+        lease_epoch: i64,
     ) -> SandboxProviderResult<bool> {
         self.store
-            .mark_workspace_deleted_no_volume(tenant_id, project_id, workspace_id)
+            .mark_workspace_deleted_no_volume(
+                tenant_id,
+                project_id,
+                workspace_id,
+                lease_owner,
+                lease_epoch,
+            )
             .await
             .map_err(map_core_err)
     }

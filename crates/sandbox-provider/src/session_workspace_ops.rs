@@ -48,12 +48,28 @@ pub(crate) struct OpLeaseGuard {
     _session_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
-fn format_op_lease_owner(replica_id: &str, suffix: &str) -> String {
-    let raw = format!("{replica_id}:{suffix}");
-    if raw.len() <= MAX_LEASE_OWNER_LEN {
-        raw
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
+fn format_op_lease_owner(replica_id: &str, op_suffix: &str) -> String {
+    let suffix_nonce = format!("{op_suffix}:{}", uuid::Uuid::new_v4().simple());
+    if suffix_nonce.len() >= MAX_LEASE_OWNER_LEN {
+        return truncate_utf8_bytes(&suffix_nonce, MAX_LEASE_OWNER_LEN).to_string();
+    }
+    let max_replica_bytes = MAX_LEASE_OWNER_LEN.saturating_sub(suffix_nonce.len() + 1);
+    let prefix = truncate_utf8_bytes(replica_id, max_replica_bytes);
+    if prefix.is_empty() {
+        suffix_nonce
     } else {
-        raw.chars().take(MAX_LEASE_OWNER_LEN).collect()
+        format!("{prefix}:{suffix_nonce}")
     }
 }
 
@@ -121,36 +137,46 @@ impl SessionSandboxManager {
         ws: &WorkspaceRecord,
         op_suffix: &str,
     ) -> SandboxProviderResult<OpLeaseGuard> {
-        let local_match = self.coordinated_leases.read().ok().and_then(|g| {
+        let local_session_key = self.coordinated_leases.read().ok().and_then(|g| {
             g.iter()
                 .find(|(key, active)| {
                     key.0 == ws.tenant_id
                         && active.project_id == ws.project_id
                         && active.workspace_id == ws.workspace_id
                 })
-                .map(|(k, a)| (k.clone(), a.clone()))
+                .map(|(k, _)| k.clone())
         });
-        if let Some((session_key, active)) = local_match {
+        if let Some(session_key) = local_session_key {
             let lock = self.session_lock(&session_key).await;
             let session_guard = lock.lock_owned().await;
-            if coord
-                .renew_lease(
-                    &ws.tenant_id,
-                    &ws.project_id,
-                    &ws.workspace_id,
-                    &active.lease_owner,
-                    active.lease_epoch,
-                    OP_LEASE_TTL_MS,
-                )
-                .await?
-                .is_some()
-            {
-                return Ok(OpLeaseGuard {
-                    lease_owner: active.lease_owner,
-                    lease_epoch: active.lease_epoch,
-                    owns_lease: false,
-                    _session_guard: Some(session_guard),
-                });
+            let fresh_active = self.coordinated_leases.read().ok().and_then(|g| {
+                g.get(&session_key)
+                    .filter(|active| {
+                        active.project_id == ws.project_id && active.workspace_id == ws.workspace_id
+                    })
+                    .cloned()
+            });
+            if let Some(active) = fresh_active {
+                let renew_ttl_ms = coord.lease_ttl_ms().max(OP_LEASE_TTL_MS);
+                if coord
+                    .renew_lease(
+                        &ws.tenant_id,
+                        &ws.project_id,
+                        &ws.workspace_id,
+                        &active.lease_owner,
+                        active.lease_epoch,
+                        renew_ttl_ms,
+                    )
+                    .await?
+                    .is_some()
+                {
+                    return Ok(OpLeaseGuard {
+                        lease_owner: active.lease_owner,
+                        lease_epoch: active.lease_epoch,
+                        owns_lease: false,
+                        _session_guard: Some(session_guard),
+                    });
+                }
             }
             drop(session_guard);
         }
@@ -474,6 +500,14 @@ impl SessionSandboxManager {
                             .into(),
                     ));
                 }
+                if fresh_ws.pending_create_intent_id.is_some()
+                    || fresh_ws.lifecycle_state == "reconciling"
+                {
+                    return Err(SandboxProviderError::Conflict(format!(
+                        "WORKSPACE_RECONCILING: workspace '{}' has an unresolved sandbox creation intent",
+                        fresh_ws.workspace_id
+                    )));
+                }
                 let mut destroyed_ids = Vec::new();
                 if let Some(sbx_id) = fresh_ws.active_sandbox_id.as_deref() {
                     match provider.destroy_sandbox(sbx_id).await {
@@ -492,6 +526,8 @@ impl SessionSandboxManager {
                         &fresh_ws.tenant_id,
                         &fresh_ws.project_id,
                         &fresh_ws.workspace_id,
+                        &lease.lease_owner,
+                        lease.lease_epoch,
                     )
                     .await?;
                 self.clear_local_workspace_state(&fresh_ws);

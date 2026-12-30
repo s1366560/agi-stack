@@ -5,7 +5,7 @@ use agistack_core::ports::{CoreError, CoreResult};
 use sqlx::Row;
 
 use crate::sql_util::{normalize_project, normalize_tenant};
-use crate::workspace_store::leases::lock_workspace_and_lease;
+use crate::workspace_store::leases::{lock_workspace_and_lease, verify_live_lease_fence};
 use crate::workspace_store::{
     map_workspace_row, pg_clock_ms, validate_ident, PgAgentWorkspaceRow, PgWorkspaceStore,
     WORKSPACE_SELECT_COLS, WORKSPACE_SELECT_COLS_W,
@@ -346,13 +346,16 @@ impl PgWorkspaceStore {
     }
 
     /// Mark an ephemeral workspace (`cube_volume_id IS NULL`) as `'deleted'` atomically under
-    /// `(agent_workspaces, workspace_leases)` row locks. Fails closed with `DURABILITY_VIOLATION`
-    /// if the workspace still owns a `cube_volume_id` so durable volumes can never bypass GC.
+    /// `(agent_workspaces, workspace_leases)` row locks and a live `(lease_owner, lease_epoch)`
+    /// fence. Fails closed with `DURABILITY_VIOLATION` if the workspace owns a `cube_volume_id`
+    /// and rejects any unresolved `pending_create_intent_id`.
     pub async fn mark_workspace_deleted_no_volume(
         &self,
         tenant_id: &str,
         project_id: &str,
         workspace_id: &str,
+        lease_owner: &str,
+        lease_epoch: i64,
     ) -> CoreResult<bool> {
         let tenant_id = normalize_tenant(tenant_id);
         let project_id = normalize_project(project_id);
@@ -382,6 +385,12 @@ impl PgWorkspaceStore {
             return Ok(false);
         }
         let now_ms = pg_clock_ms(&mut tx).await?;
+        verify_live_lease_fence(&locked, lease_owner, lease_epoch, now_ms)?;
+        if let Some(ref intent) = locked.pending_create_intent_id {
+            return Err(CoreError::Storage(format!(
+                "WORKSPACE_RECONCILING: workspace '{workspace_id}' has unresolved pending_create_intent_id '{intent}'"
+            )));
+        }
         sqlx::query(
             "UPDATE agent_workspaces
              SET lifecycle_state = 'deleted',
@@ -395,7 +404,8 @@ impl PgWorkspaceStore {
                  pending_create_started_at_ms = NULL,
                  updated_at_ms = $4
              WHERE tenant_id = $1 AND project_id = $2 AND workspace_id = $3
-               AND cube_volume_id IS NULL",
+               AND cube_volume_id IS NULL
+               AND pending_create_intent_id IS NULL",
         )
         .bind(&tenant_id)
         .bind(&project_id)

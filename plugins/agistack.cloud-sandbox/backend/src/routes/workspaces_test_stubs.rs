@@ -439,6 +439,8 @@ impl WorkspaceCoordinationPort for MemCoordinator {
         t: &str,
         p: &str,
         w: &str,
+        _lease_owner: &str,
+        _lease_epoch: i64,
     ) -> SandboxProviderResult<bool> {
         if let Some(ws) =
             self.state

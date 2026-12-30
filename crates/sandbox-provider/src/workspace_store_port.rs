@@ -584,12 +584,15 @@ pub trait WorkspaceCoordinationPort: Send + Sync {
         ))
     }
 
-    /// Mark an ephemeral workspace (`cube_volume_id IS NULL`) deleted without volume GC.
+    /// Mark an ephemeral workspace (`cube_volume_id IS NULL`) deleted under a live lease fence
+    /// without volume GC, rejecting any unresolved `pending_create_intent_id`.
     async fn mark_workspace_deleted_no_volume(
         &self,
         _tenant_id: &str,
         _project_id: &str,
         _workspace_id: &str,
+        _lease_owner: &str,
+        _lease_epoch: i64,
     ) -> SandboxProviderResult<bool> {
         Err(crate::provider::SandboxProviderError::Unsupported(
             "workspace_coordinator".into(),

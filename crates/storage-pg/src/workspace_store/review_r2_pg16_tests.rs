@@ -370,5 +370,104 @@ async fn pg16_r2_commit_rejects_deleting_and_reconciling_and_fences_aba_stale_ep
         Some("intent-2")
     );
 
+    // --- 5. NEW-M2: mark_workspace_deleted_no_volume enforces live lease fence & rejects unresolved intent ---
+    let mut eph_input = new_ws_input("ws-m2-eph");
+    eph_input.persistence_mode = "ephemeral_local_dev".into();
+    eph_input.cube_volume_id = None;
+    eph_input.volume_driver = None;
+    let ws_eph = ws_store.create_workspace(eph_input).await.unwrap();
+    let PgWorkspaceLeaseAcquireOutcome::Acquired {
+        lease_epoch: ep_eph,
+        ..
+    } = ws_store
+        .acquire_lease(
+            "tenant-r2",
+            "proj-r2",
+            &ws_eph.workspace_id,
+            "pod-del:op-del:nonce1",
+            30_000,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected acquire for ephemeral workspace");
+    };
+    // Stale/wrong lease owner or epoch MUST fail closed.
+    assert!(ws_store
+        .mark_workspace_deleted_no_volume(
+            "tenant-r2",
+            "proj-r2",
+            &ws_eph.workspace_id,
+            "pod-other",
+            ep_eph,
+        )
+        .await
+        .is_err());
+    assert!(ws_store
+        .mark_workspace_deleted_no_volume(
+            "tenant-r2",
+            "proj-r2",
+            &ws_eph.workspace_id,
+            "pod-del:op-del:nonce1",
+            ep_eph + 99,
+        )
+        .await
+        .is_err());
+    // Unresolved pending_create_intent_id MUST fail closed even with matching live lease.
+    ws_store
+        .tx_record_create_intent(
+            "tenant-r2",
+            "proj-r2",
+            &ws_eph.workspace_id,
+            "pod-del:op-del:nonce1",
+            ep_eph,
+            "intent-eph-live",
+        )
+        .await
+        .unwrap();
+    let intent_err = ws_store
+        .mark_workspace_deleted_no_volume(
+            "tenant-r2",
+            "proj-r2",
+            &ws_eph.workspace_id,
+            "pod-del:op-del:nonce1",
+            ep_eph,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        intent_err.to_string().contains("WORKSPACE_RECONCILING"),
+        "expected WORKSPACE_RECONCILING, got {intent_err}"
+    );
+    // Once intent clears, matching live lease marks ephemeral workspace deleted cleanly.
+    assert!(ws_store
+        .tx_complete_reconcile_condition_a(PgCompleteReconcileInput {
+            tenant_id: "tenant-r2".into(),
+            project_id: "proj-r2".into(),
+            workspace_id: ws_eph.workspace_id.clone(),
+            expected_intent_id: Some("intent-eph-live".into()),
+            caller_lease_owner: Some("pod-del:op-del:nonce1".into()),
+            caller_lease_epoch: Some(ep_eph),
+            preserve_interrupted: false,
+        })
+        .await
+        .unwrap());
+    assert!(ws_store
+        .mark_workspace_deleted_no_volume(
+            "tenant-r2",
+            "proj-r2",
+            &ws_eph.workspace_id,
+            "pod-del:op-del:nonce1",
+            ep_eph,
+        )
+        .await
+        .unwrap());
+    let eph_after = ws_store
+        .get_workspace("tenant-r2", "proj-r2", &ws_eph.workspace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(eph_after.lifecycle_state, "deleted");
+
     teardown(&store, &schema).await;
 }
