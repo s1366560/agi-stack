@@ -49,6 +49,23 @@ impl ParentDeathWatchdog {
     }
 }
 
+/// Dispose the kernel with a hard 1s cap when desktop parent-death watchdog fired.
+pub(crate) async fn dispose_kernel_bounded(
+    kernel: &agistack_runtime::HostKernel,
+    watchdog: Option<&ParentDeathWatchdog>,
+) {
+    if watchdog.is_some_and(ParentDeathWatchdog::is_triggered) {
+        if tokio::time::timeout(std::time::Duration::from_secs(1), kernel.dispose())
+            .await
+            .is_err()
+        {
+            tracing::warn!("desktop shutdown kernel disposal cap (1s) reached; exiting");
+        }
+    } else {
+        kernel.dispose().await;
+    }
+}
+
 /// Arm parent-death detection for `--profile desktop`:
 /// 1. On Linux, request `PR_SET_PDEATHSIG(SIGTERM)` and race-check `getppid()`
 ///    against the pre-prctl parent PID and optional `AGISTACK_PARENT_PID`.

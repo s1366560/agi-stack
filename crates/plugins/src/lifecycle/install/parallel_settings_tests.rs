@@ -1,4 +1,5 @@
 use super::*;
+use crate::lifecycle::ui_contract::same_ui_contract;
 use agistack_runtime::{PluginRuntimeKind, PluginUiRenderer};
 
 fn releases() -> (PluginManifestV2, PluginManifestV2) {

@@ -2,9 +2,10 @@
 //! routines for [`PluginManager`].
 
 mod approval;
+mod batch_group;
 mod intent;
 mod missing;
-mod parallel;
+pub(super) mod parallel;
 mod session_approval;
 mod skipped;
 mod updates;
@@ -286,11 +287,6 @@ impl PluginManager {
         };
         let result = self.finalize_staged_install(&ctx, &staging_dir, meta).await;
         staging_guard.cleanup_now();
-        if result.is_ok() {
-            if let Some(approval) = &options.approval {
-                approval.committed();
-            }
-        }
         result
     }
 
@@ -346,7 +342,14 @@ impl PluginManager {
             );
         }
         verify_package_entries(staging_dir, &manifest)?;
-        self.validate_package_runtime(staging_dir, &manifest)
+        let _preflight_guard = self
+            .prepare_runtime_for_install(
+                staging_dir,
+                &manifest,
+                &trust,
+                req.allow_incompatible && req.accept_risk,
+                options.only_missing,
+            )
             .await?;
 
         ctx.report(
@@ -355,6 +358,8 @@ impl PluginManager {
             Some("Evaluating SemVer & platform compatibility".into()),
         );
         let sha256 = compute_dir_sha256(staging_dir)?;
+        let mut pre_staged_guard =
+            self.prestage_parallel_artifact(staging_dir, &manifest, &trust, source_label, &sha256)?;
         // Parallel releases use their signed execution lease and drain in place.
         // A serial install must first park its users outside the profile lock.
         let guard = if manifest.runtime.parallel {
@@ -548,11 +553,25 @@ impl PluginManager {
                 package_binding,
             };
             let publication = Box::pin(self.install_parallel(ctx, tx, pending)).await;
+            match &publication {
+                Ok(_) => pre_staged_guard.disarm(),
+                Err(err) if err.starts_with("plugin_manager/parallel_slots_busy") => {
+                    pre_staged_guard.disarm();
+                }
+                Err(_) => pre_staged_guard.cleanup_now(),
+            }
             let recovery = self.recover_policy_change().await;
             drop(serial);
-            let (notify, result) = publication?;
+            let (notify, companion_notice, mut result) = publication?;
+            if let Some(approval) = &options.approval {
+                approval.committed();
+            }
             if let Some(old) = &repair {
                 self.note_guest_repair(&old.id);
+            }
+            if let Some(notice) = companion_notice {
+                self.apply_companion_publish_notice(notice, &mut result)
+                    .await;
             }
             notify.await;
             recovery?;
@@ -748,7 +767,23 @@ impl PluginManager {
             })
             .await?;
         quiescence.published();
+        if let Some(approval) = &options.approval {
+            approval.committed();
+        }
         drop(serial);
+        let mut result = result;
+        if manifest.ui.native_companion.is_some() {
+            self.apply_companion_publish_notice(
+                crate::lifecycle::companion::PostPublishCompanionNotice {
+                    manifest,
+                    dir: Some(target_dir),
+                    enabled: intent.enabled,
+                    was_active,
+                },
+                &mut result,
+            )
+            .await;
+        }
         notify.await;
         Ok(result)
     }

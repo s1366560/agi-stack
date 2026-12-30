@@ -1,16 +1,9 @@
 //! `agistack-host`: pure 5-responsibility Zero-Privilege Host bootloader powering
 //! `--profile cloud`, `--profile desktop`, `--profile headless`, and `--profile acp`.
 //!
-//! Host responsibilities ONLY:
-//! 1. Plugin lifecycle (`HostKernel` + `PluginManager`)
-//! 2. UI assembly (`/api/v1/ui/assembly`)
-//! 3. Event-driven inter-plugin bus (`HostEventBus`)
-//! 4. Dynamic route & WS isolation (`/api/v1/p/{plugin_id}/*`)
-//! 5. Security, RBAC permissions, users, tenants, and encrypted vault.
-//!
-//! All domain capabilities (Agent Loop, LLM, Tools, Plan/Todo, Orchestration,
-//! Skills, Workflows, Deliverables, Team, Memory/Graph, Dev Workspace, MCP, LSP,
-//! Browser, CUA, Observability, Plugin Tools) are equal zero-privilege plugins!
+//! Host responsibilities: plugin lifecycle, UI assembly, event bus, dynamic
+//! route/WS isolation (`/api/v1/p/{plugin_id}/*`), and security/RBAC/vault.
+//! All domain capabilities run as equal zero-privilege plugins.
 
 mod adapters;
 mod auth_bootstrap;
@@ -23,11 +16,13 @@ mod headless;
 mod host_contracts_cli;
 mod identity_adapter;
 mod logging;
+mod memory_graph_port;
 #[cfg(test)]
 use agistack_llm::echo as mock_model;
 mod plugin_cli;
 mod plugins;
 mod profile_lock;
+mod ptc_port;
 mod sandbox_wiring;
 mod session_document;
 mod storage_adapters;
@@ -512,15 +507,32 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     }
     plugin_manager.enforce_package_trust();
     desktop_control::wire_desktop_companion_lifecycle(desktop_port.as_ref(), &plugin_manager);
+    let embedder = Some(build_local_embedder(llm_allow_loopback));
+    let id_port: Arc<dyn agistack_runtime::ScopedIdentityPort> = current_identity;
+    let ptc_port_ref: Arc<dyn agistack_core::agent::ptc::PtcRuntimePort> = ptc_runtime.clone();
     session_document::register(
         &plugin_manager,
         storage.plugin_documents.clone(),
-        Some(current_identity),
+        Some(Arc::clone(&id_port)),
+    )?;
+    ptc_port::register(
+        plugin_manager.kernel(),
+        ptc_port_ref,
+        Some(Arc::clone(&id_port)),
+    )?;
+    memory_graph_port::register(
+        plugin_manager.kernel(),
+        Arc::clone(&storage.memory_resolver),
+        Arc::clone(&storage.graph),
+        embedder.clone(),
+        Some(id_port),
     )?;
     if let Some(dir) = &cli.local_market_dir {
         plugin_manager.market().enable_local_dir(dir)?;
     }
     let sweeper_harness = Arc::clone(&harness);
+    let (legacy_plans, legacy_todos) =
+        crate::session_document::legacy_plan_pair(storage.plugin_documents);
     agistack_guest_adapters::Resources {
         runtime_profile: cli.profile.as_str().to_string(),
         workspace_root: cli.workspace.clone(),
@@ -533,13 +545,10 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         memory_resolver: Some(storage.memory_resolver),
         graph: storage.graph,
         vectors: storage.vectors,
-        embedder: Some(build_local_embedder(llm_allow_loopback)),
+        embedder,
         image_resolver: Some(image_resolver),
-        legacy_plans: crate::session_document::legacy_document(
-            storage.plugin_documents.clone(),
-            "plans",
-        ),
-        legacy_todos: crate::session_document::legacy_document(storage.plugin_documents, "todos"),
+        legacy_plans,
+        legacy_todos,
         session_documents: storage.session_documents,
         state_persistence: Arc::new(SqliteStateAdapter(state_store)),
         schedule_ledger: Arc::new(crate::wiring::schedule::ScheduleJournal::new(
@@ -770,19 +779,7 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     desktop_control::shutdown_desktop_companion(desktop_port.as_ref()).await;
-    if desktop_watchdog
-        .as_ref()
-        .is_some_and(desktop_watchdog::ParentDeathWatchdog::is_triggered)
-    {
-        if tokio::time::timeout(std::time::Duration::from_secs(1), kernel.dispose())
-            .await
-            .is_err()
-        {
-            tracing::warn!("desktop shutdown kernel disposal cap (1s) reached; exiting");
-        }
-    } else {
-        kernel.dispose().await;
-    }
+    desktop_watchdog::dispose_kernel_bounded(&kernel, desktop_watchdog.as_ref()).await;
     Ok(())
 }
 

@@ -4,12 +4,16 @@ mod access;
 mod desktop;
 mod folders;
 #[cfg(feature = "in-host")]
+pub mod sync;
+#[cfg(feature = "in-host")]
 pub use access::{WorkspaceAccess, WorkspaceUpdate};
 pub use desktop::{
     CreateDirectoryRequest, CreateTerminalRequest, CreateWorktreeRequest, DirectoryEntryDto,
     DirectoryListResponse, FileContentResponse, GitOptionsDto, TerminalSessionDto,
     WorkspaceFileEntryDto, WorkspaceMetadataDto, WorktreeDto, WorktreeMode,
 };
+#[cfg(feature = "in-host")]
+pub use sync::{validated_folders, WorkspaceFolderPort};
 
 pub use folders::{
     AddWorkspaceFolderRequest, SwitchWorkspaceRequest, SwitchWorkspaceResponse,

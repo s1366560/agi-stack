@@ -18,9 +18,7 @@ projections = []
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
-
-[compatibility.service_contracts]
-memory-graph = "^1.0.0"
+required_capabilities = ["host_port:memory_graph"]
 
 [runtime]
 kind = "wasm_module"
@@ -31,6 +29,7 @@ allowed_host_tools = []
 mcp_servers = []
 
 [runtime.limits]
+max_wall_ms = 30000
 
 [[dependencies]]
 target = "capability:agent-runtime"
@@ -43,7 +42,8 @@ required = [
     "event:handle:tools.invoke.memory_search",
     "event:handle:tools.invoke.graph_query",
     "event:handle:tools.invoke.graph_upsert",
-    "event:request:host.service.memory-graph",
+    "event:request:host.memory",
+    "event:request:host.graph",
     "event:request:agent.command.authorize",
     "event:request:agent.session.distill",
     "route:register:/memories",

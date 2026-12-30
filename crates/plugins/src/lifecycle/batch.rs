@@ -174,7 +174,16 @@ impl PluginManager {
                 .get(id)
                 .is_some_and(|m| m.ui.native_companion.is_some())
             {
-                let _ = self.notify_companion_activated_if_applicable(id).await;
+                if let Err(err) = self.notify_companion_activated_if_applicable(id).await {
+                    self.logs.record(
+                        "error",
+                        "lifecycle",
+                        Some(id),
+                        None,
+                        format!("Native companion activation failed after batch apply: {err}"),
+                        json!({}),
+                    );
+                }
             }
         }
         cleanup?;

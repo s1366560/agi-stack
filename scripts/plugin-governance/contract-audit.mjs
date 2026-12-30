@@ -254,9 +254,69 @@ export function extractManifestContractSummary(manifest) {
   if (typeof runtimeKind === 'string' && runtimeKind.trim() && !BASELINE_020_RUNTIME_KINDS.has(runtimeKind.trim())) {
     implicitCapabilitiesSet.add(`runtime_kind:${runtimeKind.trim()}`);
   }
+  const serviceNames = extractRequestedHostServices(manifest);
+  const requiredPerms = Array.isArray(manifest?.permissions?.required) ? manifest.permissions.required : [];
+  const optionalPerms = Array.isArray(manifest?.permissions?.optional) ? manifest.permissions.optional : [];
+  if (runtimeExecution === 'process' && runtimeActivation === 'on_request') {
+    const routes = Array.isArray(manifest?.routes) ? manifest.routes : [];
+    const routePaths = new Set(routes.map((r) => r?.path).filter(Boolean));
+    const hasNonV1Route = routePaths.size !== routes.length
+      || routes.some((r) => r?.method !== 'GET');
+    const tools = Array.isArray(manifest?.runtime?.tools) ? manifest.runtime.tools : [];
+    const ev = manifest?.events ?? {};
+    const hasEvents = ['publishes', 'subscribes', 'handles', 'intercepts']
+      .some((k) => Array.isArray(ev[k]) && ev[k].length > 0);
+    const declares = Array.isArray(manifest?.permissions?.declares) ? manifest.permissions.declares : [];
+    const settings = manifest?.settings ?? {};
+    const hasCustomSettings = Boolean(
+      (settings.scope && settings.scope !== 'tenant')
+      || settings.schema != null
+      || (isPlainObject(settings.defaults) && Object.keys(settings.defaults).length > 0)
+      || (Array.isArray(settings.secret_fields) && settings.secret_fields.length > 0)
+      || (isPlainObject(settings.ui_schema) && Object.keys(settings.ui_schema).length > 0),
+    );
+    const cmds = Array.isArray(manifest?.ui?.commands) ? manifest.ui.commands : [];
+    const provides = Array.isArray(manifest?.provides) ? manifest.provides : [];
+    const isV1Perm = (g) => typeof g === 'string' && !g.includes('*') && (
+      g === 'ui:view'
+      || g === 'ui:client_module'
+      || g.startsWith('route:register:')
+      || g.startsWith('ui:slot:')
+      || (g.startsWith('event:request:') && !g.startsWith('event:request:host.') && g !== 'event:request:host')
+    );
+    const hasNonV1Perm = requiredPerms.some((g) => !isV1Perm(g))
+      || optionalPerms.some((g) => g !== 'ui:notify' && !isV1Perm(g));
+    if (
+      hasNonV1Route
+      || tools.length > 0
+      || hasEvents
+      || declares.length > 0
+      || hasCustomSettings
+      || manifest?.ui?.settings_view != null
+      || cmds.some((c) => c?.event_topic != null)
+      || provides.some((p) => typeof p === 'string' && !p.startsWith('capability:'))
+      || hasNonV1Perm
+    ) {
+      implicitCapabilitiesSet.add('execution:process:v2');
+    }
+  }
+  if (
+    runtimeKind === 'wasm_module'
+    && manifest?.runtime?.parallel === true
+    && serviceNames.length === 0
+  ) {
+    if (requiredPerms.includes('storage:journal:self')) {
+      implicitCapabilitiesSet.add('wasm_abi:journal:v1');
+    }
+    if (requiredPerms.includes('event:request:host.ptc.eval')) {
+      implicitCapabilitiesSet.add('host_port:ptc_eval');
+    }
+    if (requiredPerms.includes('event:request:host.memory') || requiredPerms.includes('event:request:host.graph')) {
+      implicitCapabilitiesSet.add('host_port:memory_graph');
+    }
+  }
   const implicitCapabilities = [...implicitCapabilitiesSet].sort(cmpCodepoint);
   const requiredCapabilities = [...new Set([...declaredCapabilities, ...implicitCapabilities])].sort(cmpCodepoint);
-  const serviceNames = extractRequestedHostServices(manifest);
   const contractFingerprint = computeAuthorizationContractFingerprint(manifest);
   const serviceFingerprints = Object.fromEntries(serviceNames.map((svc) => [svc, contractFingerprint]));
   return {
@@ -440,7 +500,15 @@ export function auditPluginContractChange({
 
   // 2) Hard fail-closed gate: a guest service plugin that changed its authorization
   // contract fingerprint MUST declare/bump its compatibility.service_contracts range.
-  if (isGuestServicePlugin && fingerprintChanged && !serviceContractsBumped) {
+  // A plugin that completely graduates off host.service.* onto standalone Host ports
+  // (`summary.serviceNames.length === 0`) is gated instead by its newly added
+  // compatibility constraints (e.g. `host_port:*`), which step 3 and
+  // `evaluateContractContinuity` still verify fail-closed against all baselines.
+  const graduatedOffHostService = summary.serviceNames.length === 0
+    && Object.keys(effectiveContracts).length === 0
+    && Object.keys(prevContracts).length > 0
+    && (addedCapabilities.length > 0 || schemaUpgraded || hostApiChanged);
+  if (isGuestServicePlugin && fingerprintChanged && !serviceContractsBumped && !graduatedOffHostService) {
     const targetServices = boundServices.join(', ');
     return makeBlockedAudit(
       'BLOCK_UNDECLARED_CONTRACT_CHANGE',

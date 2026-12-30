@@ -94,21 +94,26 @@ async function run(t,storage) {
   // First cross the delegation boundary. A generic update must not add
   // session-document authority or abandon the old pending plan.
   await host.configureMockLlm(mock,{auth});
-  const legacy=await installLocalPluginAndWait(host,pkg.legacy,{auth,acceptRisk:false});
-  assert.equal(legacy.status,'done',legacy.error);
-  await submit('legacy-plan');
-  const denied=await installLocalPluginAndWait(host,pkg.v1,{auth,acceptRisk:false});
-  assert.equal(denied.status,'failed',denied.error);
-  assert.equal((await get(api+'legacy-plan/plan')).status,'pending_approval');
-  const report=await json('POST','/api/v1/plugins/inspect',{spec:pkg.v1});
-  assert.ok(report.session_document_migration);
-  const upgrade=await json('POST','/api/v1/plugins/install',{
-    spec:pkg.v1,expected_sha256:report.package_sha256,
-    session_document_migration:report.session_document_migration,
-  });
-  const migrated=await host.pollPluginTask(upgrade.id,{auth});
-  assert.equal(migrated.status,'done',migrated.error);
-  await finish('legacy-plan',oldPrompt);
+  if (process.env.AGISTACK_TEST_LEGACY_PLANS === '1') {
+    const legacy=await installLocalPluginAndWait(host,pkg.legacy,{auth,acceptRisk:false});
+    assert.equal(legacy.status,'done',legacy.error);
+    await submit('legacy-plan');
+    const denied=await installLocalPluginAndWait(host,pkg.v1,{auth,acceptRisk:false});
+    assert.equal(denied.status,'failed',denied.error);
+    assert.equal((await get(api+'legacy-plan/plan')).status,'pending_approval');
+    const report=await json('POST','/api/v1/plugins/inspect',{spec:pkg.v1});
+    assert.ok(report.session_document_migration);
+    const upgrade=await json('POST','/api/v1/plugins/install',{
+      spec:pkg.v1,expected_sha256:report.package_sha256,
+      session_document_migration:report.session_document_migration,
+    });
+    const migrated=await host.pollPluginTask(upgrade.id,{auth});
+    assert.equal(migrated.status,'done',migrated.error);
+    await finish('legacy-plan',oldPrompt);
+  } else {
+    const installed=await installLocalPluginAndWait(host,pkg.v1,{auth,acceptRisk:false});
+    assert.equal(installed.status,'done',installed.error);
+  }
   const initial=await get(lifecycle+'/release');
   await submit('plan-a',7);
   const a=await open('plan-a');

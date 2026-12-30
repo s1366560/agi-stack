@@ -52,8 +52,9 @@ pub use diagnostics::{IndexHealthCheck, PluginDiagnosticsReport};
 pub use fiber_bridge::{
     InstalledPluginView, PluginConfigUpdateResult, PluginExecutionView, PluginInspectResult,
     PluginInstallRequest, PluginPermissionsUpdateResult, PluginToggleResult, PluginUpdateCandidate,
-    PluginUpdateRequest, PluginUpdateReviewDto, UiAssemblyCommand, UiAssemblySettingsSection,
-    UiAssemblySlot, UiAssemblySnapshot, UiAssemblyView,
+    PluginUpdatePreviewBatch, PluginUpdatePreviewError, PluginUpdateRequest, PluginUpdateReviewDto,
+    UiAssemblyCommand, UiAssemblySettingsSection, UiAssemblySlot, UiAssemblySnapshot,
+    UiAssemblyView,
 };
 pub use host_plugin_events::{
     TOPIC_HOST_PLUGINS_MANAGE, TOPIC_HOST_PLUGINS_MARKET, TOPIC_HOST_PLUGINS_RUNTIME_INSPECT,

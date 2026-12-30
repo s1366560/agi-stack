@@ -713,4 +713,4 @@ mod plugin_runs;
 
 #[path = "plugin_factory.rs"]
 mod factory;
-pub use factory::WorkflowsFactory;
+pub use factory::{legacy_service_manifest, WorkflowsFactory};

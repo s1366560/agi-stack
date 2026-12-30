@@ -34,6 +34,30 @@ pub struct MemoryGraphPlugin {
     embedder: Option<Arc<dyn EmbeddingPort>>,
 }
 
+/// Preserve the authorization contract of signed 0.3.6–0.4.0 `host.service.memory-graph`
+/// stream-service guests (before `PUT /memories/{id}`).
+pub fn legacy_service_v04_manifest() -> PluginManifestV2 {
+    agistack_plugin_sdk::decode_manifest(include_str!("legacy_service_v04.json"))
+}
+
+/// Preserve the authorization contract of signed 0.5.0 `host.service.memory-graph`
+/// stream-service guests during the one-release Host transition window.
+pub fn legacy_service_manifest() -> PluginManifestV2 {
+    let mut manifest = legacy_service_v04_manifest();
+    manifest.version = "0.5.0".into();
+    if let Some(delete_idx) = manifest
+        .routes
+        .iter()
+        .position(|r| r.method.eq_ignore_ascii_case("DELETE") && r.path == "/memories/{id}")
+    {
+        let mut put_route = manifest.routes[delete_idx].clone();
+        put_route.method = "PUT".into();
+        put_route.description = "Update a memory record".into();
+        manifest.routes.insert(delete_idx, put_route);
+    }
+    manifest
+}
+
 impl MemoryGraphPlugin {
     pub fn with_resolver(
         memory_resolver: Arc<dyn TenantMemoryResolver>,
@@ -48,7 +72,7 @@ impl MemoryGraphPlugin {
     }
 
     pub fn build_manifest() -> PluginManifestV2 {
-        let mut manifest = crate::manifest();
+        let mut manifest = legacy_service_manifest();
         manifest.runtime.parallel = false;
         manifest
     }
@@ -528,7 +552,7 @@ impl MemoryGraphFactory {
 
 impl PluginFactory for MemoryGraphFactory {
     fn guest_contract(&self) -> PluginManifestV2 {
-        crate::manifest()
+        legacy_service_manifest()
     }
     fn manifest(&self) -> PluginManifestV2 {
         MemoryGraphPlugin::build_manifest()

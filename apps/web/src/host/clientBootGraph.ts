@@ -127,9 +127,46 @@ function installDependencies(scopes: Record<string, Record<string, string>>) {
 
 // Concurrent slots share one session-bound graph request. Never cache a
 // completed authorization decision across unmounts or account transitions.
+type CachedResources = Awaited<ReturnType<typeof frameResources>>;
+const MAX_CACHED_BUNDLES = 32;
 let pendingGraph: Promise<ClientBootGraphDto> | undefined;
 let identity = 0;
-onHostAuthTokenChange(() => { identity++; pendingGraph = undefined; });
+const bundleCache = new Map<string, CachedResources>();
+onHostAuthTokenChange(() => {
+  identity++;
+  pendingGraph = undefined;
+  bundleCache.clear();
+});
+
+function canonicalScopesKey(scopes: Readonly<Record<string, Readonly<Record<string, string>>>>): string {
+  const outer = Object.keys(scopes).sort().map(prefix => {
+    const inner = scopes[prefix];
+    return [prefix, Object.keys(inner).sort().map(dep => [dep, inner[dep]])];
+  });
+  return JSON.stringify(outer);
+}
+
+export function planCacheKey(plan: ReturnType<typeof resolveClientEntry>): string {
+  return JSON.stringify([plan.url, canonicalScopesKey(plan.scopes), plan.plugin.version ?? '', plan.plugin.config]);
+}
+
+function getCachedBundle(cacheKey: string): CachedResources | undefined {
+  const hit = bundleCache.get(cacheKey);
+  if (!hit) return undefined;
+  bundleCache.delete(cacheKey);
+  bundleCache.set(cacheKey, hit);
+  return hit;
+}
+
+function putCachedBundle(cacheKey: string, value: CachedResources): void {
+  bundleCache.delete(cacheKey);
+  bundleCache.set(cacheKey, value);
+  while (bundleCache.size > MAX_CACHED_BUNDLES) {
+    const oldest = bundleCache.keys().next().value;
+    if (oldest !== undefined) bundleCache.delete(oldest);
+  }
+}
+
 function issueTicket() {
   if (!pendingGraph) {
     const current = requestJson<ClientBootGraphDto>(API_BASE + '/ui/boot-graph', {
@@ -153,20 +190,41 @@ export async function authorizedEntry(id: string, url: string, signal?: AbortSig
   // Check the entire graph before touching the document or evaluating the
   // first dependency. A pinned lease may refer to a pre-upgrade package.
   if (plan.ordered.some(entry => entry.sandbox !== true)) throw new IncompatibleUi();
-  return {plan,check};
+  return { plan, check, account };
+}
+
+export async function verifyPluginAuthorized(id: string, signal?: AbortSignal): Promise<void> {
+  const account = identity;
+  const graph = await issueTicket();
+  signal?.throwIfAborted();
+  if (identity !== account) throw new DOMException('Account changed', 'AbortError');
+  const plugin = graph.plugins.find(row => row.plugin_id === id);
+  if (!plugin || plugin.sandbox !== true) throw Error('Plugin entry is stale or unauthorized');
 }
 
 export async function loadClientEntry(id: string, url: string, load?: ModuleLoader, signal?: AbortSignal,
   lease?: UiLeaseDto, runtime: 'frame' | 'provider' = 'frame') {
-  const {plan,check} = await authorizedEntry(id,url,signal,lease);
+  const { plan, check, account } = await authorizedEntry(id, url, signal, lease);
   check();
   // A provider binding authorizes only its own entry, never another package.
   if (runtime === 'provider' && plan.ordered.length !== 1) throw new IncompatibleUi();
-  const base = { config: plan.plugin.config, moduleUrl: plan.url,
-    ...(plan.plugin.version && { version: plan.plugin.version }) };
+  const planKey = planCacheKey(plan);
+  const base: { config: Record<string, unknown>; moduleUrl: string; planKey?: string; version?: string } = {
+    config: plan.plugin.config,
+    moduleUrl: plan.url,
+    planKey,
+    ...(plan.plugin.version && { version: plan.plugin.version }),
+  };
   if (!load || import.meta.env.MODE !== 'test') {
-    const resources = await frameResources(plan.url,signal ?? new AbortController().signal,plan.scopes);
+    const cacheKey = JSON.stringify([account, plan.url, canonicalScopesKey(plan.scopes)]);
+    const cached = getCachedBundle(cacheKey);
+    if (cached) {
+      check();
+      return { ...base, resources: cached, exports: undefined };
+    }
+    const resources = await frameResources(plan.url, signal ?? new AbortController().signal, plan.scopes);
     check();
+    if (identity === account) putCachedBundle(cacheKey, resources);
     return { ...base, resources, exports: undefined };
   }
   // Only test fixtures may supply an evaluator. Production never imports plugin bytes.
@@ -183,3 +241,4 @@ export async function loadClientEntry(id: string, url: string, load?: ModuleLoad
   check();
   return { ...base, exports };
 }
+

@@ -16,6 +16,7 @@ projections = []
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
+required_capabilities = ["host_port:ptc_eval"]
 
 [runtime]
 parallel = true
@@ -26,13 +27,14 @@ allowed_host_tools = []
 mcp_servers = []
 
 [runtime.limits]
+max_wall_ms = 25000
 
 [permissions]
 required = [
     "route:register:/status",
     "event:intercept:tools.catalog",
     "event:handle:tools.invoke.run_code",
-    "event:request:host.service.ptc-wasm",
+    "event:request:host.ptc.eval",
     "event:request:ptc.callback.*",
 ]
 optional = []

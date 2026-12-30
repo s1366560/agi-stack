@@ -692,3 +692,71 @@ async fn restore_ui_revocation_drops_patch_and_ledger_locks_before_backend_io() 
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].lease_id, acquired.lease_id);
 }
+
+#[tokio::test]
+async fn renew_ui_leases_batch_uses_single_transaction_and_blocking_summary_counts() {
+    let seed = seed_pair().await;
+    let pm = &seed.pm_a;
+    let backend = &seed.backend;
+
+    let principal = PrincipalContext::local_desktop();
+    let owner = UiLeaseOwner::new("proj", &principal, "sess-batch");
+    let rev = pm.client_modules(PANEL_ID).unwrap().revision;
+    let entry = format!("/api/v1/plugins/{PANEL_ID}/assets/ui/main.mjs?rev={rev}");
+    let l1 = pm
+        .acquire_ui_lease(
+            &owner,
+            &principal,
+            UiLeaseRequest {
+                plugin_id: PANEL_ID,
+                scope: "tab-1",
+                entry: &entry,
+                expected_lease_id: None,
+                session_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let l2 = pm
+        .acquire_ui_lease(
+            &owner,
+            &principal,
+            UiLeaseRequest {
+                plugin_id: PANEL_ID,
+                scope: &format!("page-{}", uuid::Uuid::new_v4()),
+                entry: &entry,
+                expected_lease_id: None,
+                session_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    backend.transact_calls.store(0, Ordering::Relaxed);
+    let results = pm
+        .renew_ui_leases_batch(
+            &owner,
+            &[l1.lease_id.clone(), l2.lease_id.clone(), "missing".into()],
+            &principal,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.transact_calls.load(Ordering::Relaxed),
+        1,
+        "renew_ui_leases_batch must execute exactly ONE persisted transaction"
+    );
+    assert_eq!(results.len(), 3);
+    assert!(results[0].1.is_ok());
+    assert!(results[1].1.is_ok());
+    assert!(matches!(results[2].1, Err(UiLeaseError::Missing)));
+
+    let blocking = pm.blocking_ui_leases(Some(PANEL_ID)).await.unwrap();
+    assert_eq!(blocking.len(), 1);
+    assert_eq!(blocking[0].plugin_id, PANEL_ID);
+    assert_eq!(blocking[0].current_artifact_leases, 2);
+    assert_eq!(blocking[0].previous_artifact_leases, 0);
+    assert_eq!(blocking[0].durable_leases, 1);
+    assert_eq!(blocking[0].renderer_leases, 1);
+    assert!(blocking[0].oldest_idle_ms.is_some());
+}

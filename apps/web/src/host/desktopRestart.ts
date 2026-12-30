@@ -31,11 +31,14 @@ export interface DesktopWork {
     sessionSummaries:Readonly<Record<string,Pick<SessionList['sessionSummaries'][string],'title'>>>;
   };
 }
+export type InspectionScope = 'host-restart' | 'page-reload';
+
 type Check = DesktopWork & {
+  scope?: InspectionScope;
   locale:string;
   notices:ReturnType<NotificationStore['read']>['current'];
   risks:readonly {session:string;plugin:string;receipt:boolean;draft:boolean}[];
-  read:(plugin:string,path:string,options:RequestInit)=>Promise<unknown>;
+  read?:(plugin:string,path:string,options:RequestInit)=>Promise<unknown>;
 };
 const clean=(value:unknown)=>displayText(value,75).replace(/[\p{Cc}\p{Cf}]/gu,'');
 
@@ -47,6 +50,8 @@ export function restartInspection() {
   let token='';
   return async (current:()=>Check)=>{
     const first=current();
+    const scope: InspectionScope = first.scope ?? 'host-restart';
+    const isPageReload = scope === 'page-reload';
     const zh=first.locale.startsWith('zh');
     const names=zh
       ? {settings:'设置',editor:'编辑器',saving:'正在保存',approval:'正在提交审批',session:'会话',job:'任务',terminal:'终端',pending:'等待审批',unsaved:'未保存',unknown:'检查未完成'}
@@ -63,35 +68,40 @@ export function restartInspection() {
       work.set('failed:'+id,names.unknown+' · '+name);
       blocked=true;
     };
-    if (!first.guard || (first.active.includes(agent) && !initial)) fail(agent,names.session);
+    if (!isPageReload && (!first.guard || (first.active.includes(agent) && !initial))) fail(agent,names.session);
     const controller=new AbortController();
     const timeout=setTimeout(()=>controller.abort(),11000);
     const tasks:(()=>Promise<void>)[]=[];
-    // GET /terminals without a session covers only the unbound terminal group.
-    for(const sid of [null,...ids]) {
-      const suffix=sid?'?session_id='+encodeURIComponent(sid):'';
-      if (first.active.includes(workspace)) tasks.push(async()=>{
-        const session=sid?title(sid):'';
-        try {
-          const rows=await first.read(workspace,'/terminals'+suffix,{signal:controller.signal}) as TerminalSessionDto[];
-          if (!Array.isArray(rows)) throw Error();
-          for(const row of rows) {
-            if (row.session_id!==sid || typeof row.terminal_id!=='string' || typeof row.alive!=='boolean') throw Error();
-            if (row.alive) work.set('terminal:'+row.terminal_id,
-              [names.terminal,session,clean(row.shell.split(/[/\\]/).at(-1)).slice(0,32),clean(row.terminal_id).slice(0,8)].filter(Boolean).join(' · '));
-          }
-        } catch {fail('terminal:'+sid,[names.terminal,session].filter(Boolean).join(' · '));}
-      });
-      if (sid && first.active.includes(jobs)) tasks.push(async()=>{
-        try {
-          const rows=await first.read(jobs,'/jobs'+suffix,{signal:controller.signal}) as BackgroundJobInfo[];
-          if (!Array.isArray(rows)) throw Error();
-          for (const row of rows) {
-            if (row.session_id!==sid || typeof row.job_id!=='string' || !['running','completed','cancelled','failed'].includes(row.status)) throw Error();
-            if (row.status==='running') work.set('job:'+row.job_id,[names.job,title(sid),clean(row.label).slice(0,48)].join(' · '));
-          }
-        } catch {fail('job:'+sid,names.job+' · '+title(sid));}
-      });
+    // Backend terminals and background jobs survive a frontend page reload,
+    // so only host restarts need to inspect backend terminal/job routes.
+    if (!isPageReload && first.read) {
+      const read = first.read;
+      // GET /terminals without a session covers only the unbound terminal group.
+      for(const sid of [null,...ids]) {
+        const suffix=sid?'?session_id='+encodeURIComponent(sid):'';
+        if (first.active.includes(workspace)) tasks.push(async()=>{
+          const session=sid?title(sid):'';
+          try {
+            const rows=await read(workspace,'/terminals'+suffix,{signal:controller.signal}) as TerminalSessionDto[];
+            if (!Array.isArray(rows)) throw Error();
+            for(const row of rows) {
+              if (row.session_id!==sid || typeof row.terminal_id!=='string' || typeof row.alive!=='boolean') throw Error();
+              if (row.alive) work.set('terminal:'+row.terminal_id,
+                [names.terminal,session,clean(row.shell.split(/[/\\]/).at(-1)).slice(0,32),clean(row.terminal_id).slice(0,8)].filter(Boolean).join(' · '));
+            }
+          } catch {fail('terminal:'+sid,[names.terminal,session].filter(Boolean).join(' · '));}
+        });
+        if (sid && first.active.includes(jobs)) tasks.push(async()=>{
+          try {
+            const rows=await read(jobs,'/jobs'+suffix,{signal:controller.signal}) as BackgroundJobInfo[];
+            if (!Array.isArray(rows)) throw Error();
+            for (const row of rows) {
+              if (row.session_id!==sid || typeof row.job_id!=='string' || !['running','completed','cancelled','failed'].includes(row.status)) throw Error();
+              if (row.status==='running') work.set('job:'+row.job_id,[names.job,title(sid),clean(row.label).slice(0,48)].join(' · '));
+            }
+          } catch {fail('job:'+sid,names.job+' · '+title(sid));}
+        });
+      }
     }
     let cursor=0;
     const worker=async()=>{
@@ -133,10 +143,15 @@ export function restartInspection() {
       if (result!=='ready') work.set(area,result==='dirty'?names.unsaved+' · '+names[area]:names[area]);
     }
     const rows=[...work.entries()].sort(([a],[b])=>a.localeCompare(b));
-    const key=JSON.stringify([first.guard,rows,blocked]);
+    const key=JSON.stringify([scope,first.guard,rows,blocked]);
     if (key!==previous) {previous=key;token=crypto.randomUUID();}
     const items=rows.slice(0,99).map(([,text])=>text);
     if (rows.length>99) items.push('+'+(rows.length-99));
     return {blocked,items,token};
   };
 }
+
+export function inspectPageReload(current: () => Omit<Check, 'scope'>) {
+  return restartInspection()(() => ({ ...current(), scope: 'page-reload' }));
+}
+

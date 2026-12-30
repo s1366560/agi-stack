@@ -10,13 +10,9 @@ import { PackageBindings, usePackageComposition } from '@/plugins/packages/compo
 import { SessionPackage } from './SessionPackage';
 import { useAssemblyRecovery } from './useAssemblyRecovery';
 import { NavSidebar } from './NavSidebar';
-import {
-  isWorkspaceStatusTopic,
-  useWorkspaceStatusEvents,
-  WORKSPACE_STATUS_TOPICS,
-  WorkspaceStatusBar,
-} from './WorkspaceStatusBar';
+import { isWorkspaceStatusTopic, useWorkspaceStatusEvents, WORKSPACE_STATUS_TOPICS, WorkspaceStatusBar } from './WorkspaceStatusBar';
 import { RecoveryBanner, useIdentityPause } from './RecoveryBanner';
+import { useSafePageReload } from './PageReloadBanner';
 import {
   BackgroundFailure, NotificationButton, NotificationCenter, StorageWarning, TransientFeedback, UnavailableView,
 } from './notifications/NotificationCenter';
@@ -47,16 +43,8 @@ import {
 } from '@/host/layout/columns';
 import { useSidebarLayout } from './layout/useSidebarLayout';
 import { localizeViewTitle } from '@/host/layout/viewLabels';
-import {
-  resolveRouteToViewId, splitScheduleTarget,
-  useHostUrlRouter,
-  type HostParsedRoute,
-} from '@/host/layout/urlRouter';
-import type {
-  HostRuntimeBridgeApi,
-  HostViewContext,
-  PluginSettingsTarget,
-} from '@/host/PluginUiSdk';
+import { resolveRouteToViewId, splitScheduleTarget, useHostUrlRouter, type HostParsedRoute } from '@/host/layout/urlRouter';
+import type { HostRuntimeBridgeApi, HostViewContext, PluginSettingsTarget } from '@/host/PluginUiSdk';
 import { releaseDisabledLayouts } from './rightbar/panelLeases';
 import { useRightbar } from './rightbar/useRightbar';
 import { changesTab, fileResource } from '@/plugins/packages/navigation';
@@ -272,8 +260,10 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
 
   const owner = principal?.tenant_id && principal.user_id
     ? JSON.stringify([principal.tenant_id, principal.user_id, principal.project_id ?? 'default']) : '';
-  useDesktopUpdater(notices,openSettings,{owner,active:assembly.active_plugins,readChat:composition.bindings.chat?.readForRestart,
-    guard:paused?'':JSON.stringify([owner,grants,assembly.plugin_generations,assembly.active_plugins])});
+  const desktopWork = { owner, active: assembly.active_plugins, readChat: composition.bindings.chat?.readForRestart,
+    guard: paused ? '' : JSON.stringify([owner, grants, assembly.plugin_generations, assembly.active_plugins]) };
+  useDesktopUpdater(notices, openSettings, desktopWork);
+  const safeReload = useSafePageReload({ pageUpdates: composition.pageUpdates, profile: health?.profile, notices, work: desktopWork });
   usePendingNotifications(assembly, paused ? null : principal, notices, setActiveViewId, composition.pageUpdates, health?.profile);
   const showPalette = useCallback(() => setPaletteOpen(true), []);
   const showSettings = useCallback(() => openSettings('general'), [openSettings]);
@@ -673,6 +663,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
         )}
 
         {!overlay && !settingsOpen && !rightIsFullscreen && identity}
+        {!overlay && !settingsOpen && !rightIsFullscreen && safeReload.banner}
         <FirstBootSetup
           activePluginCount={assembly.active_plugins.length}
           inspect={!!assembly.host_access?.can_inspect_plugins}
@@ -694,6 +685,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
             ? null : pending ? pausedUi(pending) ?? <UnavailableView retry={retry(pending)} /> : <HostCanvasRenderer
             profile={health?.profile}
             pageUpdates={composition.pageUpdates}
+            onReloadPage={() => void safeReload.requestReload()}
             navigation={{ tab: pluginTab, select: selectPluginTab }}
             onConfigure={configure}
             onCheckMarket={host => openSettings('network', {viewId:'host:network', tab:'market', params:host ? {host} : undefined})}

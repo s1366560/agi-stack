@@ -25,13 +25,14 @@ function packages(kit) {
     (_,base,n) => base + (Number(n)+1) + '"');
   writeFileSync(manifest,next);
   const third = kit.pack('workflows',source,{cacheKey:'workflows-third'});
-  // 0.3.0 added only UI grants. A UI migration cannot authorize the
-  // journal capability introduced in the next release.
-  writeFileSync(manifest,next.replace(/^version = ".+"$/m,'version = "0.3.0"')
+  // 0.3.0 added only UI grants and predated explicit [compatibility.service_contracts].
+  // A UI migration cannot authorize the journal capability introduced in the next release.
+  const withoutServiceContract = text => text.replace(/\n?\[compatibility\.service_contracts\]\nworkflows = "\^1\.0\.0"\n/m, '\n');
+  writeFileSync(manifest,withoutServiceContract(next).replace(/^version = ".+"$/m,'version = "0.3.0"')
     .replace('    "storage:journal:self",\n',''));
   const uiOnly = kit.pack('workflows',source,{cacheKey:'workflows-ui-only'});
   // Reproduce the pre-slot delegate through the same signing path.
-  const delegate = withoutUi(next.replace('parallel = true\n','')
+  const delegate = withoutUi(withoutServiceContract(next).replace('parallel = true\n','')
     .replace(/^version = ".+"$/m,'version = "0.2.2"')
     .replace('    "storage:journal:self",\n',''));
   writeFileSync(manifest,delegate);

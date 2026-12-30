@@ -41,6 +41,19 @@ impl CloudEdgeFactory {
     }
 }
 
+pub fn legacy_service_manifest(_profile: &str, base_version: &str) -> Option<PluginManifestV2> {
+    if !matches!(base_version, "0.2.0" | "0.2.1") {
+        return None;
+    }
+    let mut previous = crate::manifest();
+    previous.version = base_version.to_string();
+    previous
+        .permissions
+        .required
+        .retain(|cap| cap != "storage:journal:self");
+    Some(previous)
+}
+
 impl PluginFactory for CloudEdgeFactory {
     fn guest_contract(&self) -> PluginManifestV2 {
         crate::manifest()
@@ -52,21 +65,8 @@ impl PluginFactory for CloudEdgeFactory {
         m
     }
 
-    fn legacy_guest_contract(
-        &self,
-        _profile: &str,
-        base_version: &str,
-    ) -> Option<PluginManifestV2> {
-        if !matches!(base_version, "0.2.0" | "0.2.1") {
-            return None;
-        }
-        let mut previous = self.guest_contract();
-        previous.version = base_version.to_string();
-        previous
-            .permissions
-            .required
-            .retain(|cap| cap != "storage:journal:self");
-        Some(previous)
+    fn legacy_guest_contract(&self, profile: &str, base_version: &str) -> Option<PluginManifestV2> {
+        legacy_service_manifest(profile, base_version)
     }
 
     fn build(&self) -> Arc<dyn ZeroPrivilegePlugin> {

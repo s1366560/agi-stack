@@ -2,8 +2,8 @@ import { usePanelRecords, type PanelIssues } from '@/host/notifications/panels';
 import { safeTaskPlugin } from '@/host/notifications/pluginTasks';
 import { marketIssueText } from './marketIssues';
 import { displayText } from '@/host/notifications/displayText';
-import React, { useState } from 'react';
-import { FileSearch, ListChecks, ShieldAlert, XCircle } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { FileSearch, ListChecks, RefreshCw, ShieldAlert, XCircle } from 'lucide-react';
 
 import { PluginInstallReview, type InstallPlugin } from './PluginInstallReview';
 import { compatibilityLabel, pluginKindLabel } from './pluginLabels';
@@ -11,7 +11,9 @@ import type { PendingRestartItemDto } from '@/generated/PendingRestartItemDto';
 import type { PluginInspectDto } from '@/generated/PluginInspectDto';
 import type { InstalledPluginDto } from '@/generated/InstalledPluginDto';
 import type { PluginTaskDto } from '@/generated/PluginTaskDto';
+import type { UiLeaseBlockingSummaryDto } from '@/generated/UiLeaseBlockingSummaryDto';
 import { useI18n } from '@/i18n/localeRuntime';
+import { hostApiClient } from '@/services/hostApiClient';
 
 export function PluginCustomInstallTab({
   onInspect,
@@ -127,16 +129,149 @@ export function PluginCustomInstallTab({
   );
 }
 
+function formatIdleDuration(ms: number | undefined): string {
+  if (ms == null || ms < 1000) return '<1s';
+  const secs = Math.floor(ms / 1000);
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  return `${hours}h ${mins % 60}m`;
+}
+
+const DEFAULT_IDLE_RECLAIM_MS = 60_000;
+
+function ParallelSlotsBusyHelp({
+  task,
+  canManage,
+  pageNeedsReload,
+  onReloadPage,
+  onRetryTask,
+}: {
+  task: PluginTaskDto;
+  canManage?: boolean;
+  pageNeedsReload: boolean;
+  onReloadPage?: () => void;
+  onRetryTask?: (task: PluginTaskDto) => Promise<void> | void;
+}): React.JSX.Element {
+  const { t } = useI18n();
+  const pluginId = safeTaskPlugin(task.plugin_id);
+  const [summary, setSummary] = useState<UiLeaseBlockingSummaryDto | null>(null);
+  const [reclaiming, setReclaiming] = useState(false);
+  const [reclaimNotice, setReclaimNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!pluginId) return;
+    const controller = new AbortController();
+    void hostApiClient
+      .getBlockingUiLeases(pluginId, controller.signal)
+      .then((rows) => {
+        if (!controller.signal.aborted) {
+          setSummary(rows.find((row) => row.plugin_id === pluginId) ?? rows[0] ?? null);
+        }
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [pluginId, task.id]);
+
+  const handleReclaimAndRetry = async (): Promise<void> => {
+    if (!pluginId || reclaiming) return;
+    setReclaiming(true);
+    setReclaimNotice(null);
+    try {
+      const report = await hostApiClient.reclaimUiLeases({
+        plugin_id: pluginId,
+        idle_ms: DEFAULT_IDLE_RECLAIM_MS,
+      });
+      const reclaimed = report.reclaimed_expired + report.reclaimed_idle;
+      if (reclaimed > 0) {
+        setReclaimNotice(t('plugin.ops.reclaimedSummary', { count: reclaimed }));
+        await onRetryTask?.(task);
+      } else {
+        setReclaimNotice(t('plugin.ops.reclaimNone'));
+      }
+      const next = await hostApiClient.getBlockingUiLeases(pluginId).catch(() => []);
+      setSummary(next.find((row) => row.plugin_id === pluginId) ?? next[0] ?? null);
+    } catch {
+      setReclaimNotice(t('plugin.ops.reclaimNone'));
+    } finally {
+      setReclaiming(false);
+    }
+  };
+
+  return (
+    <div
+      role="status"
+      data-testid={`plugin-task-busy-${task.id}`}
+      style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 6 }}
+    >
+      <div>
+        {t(
+          task.error === 'plugin_manager/parallel_slots_busy: workspace layout'
+            ? 'plugin.ops.layoutBusy'
+            : 'plugin.releaseBusy',
+        )}
+      </div>
+      {summary && (
+        <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+          {t('plugin.ops.blockingSummary', {
+            previous: summary.previous_artifact_leases,
+            current: summary.current_artifact_leases,
+            durable: summary.durable_leases,
+            renderer: summary.renderer_leases,
+            idle: formatIdleDuration(summary.oldest_idle_ms),
+          })}
+          {summary.has_retired_executions && <> · {t('plugin.ops.blockingRetired')}</>}
+        </div>
+      )}
+      {reclaimNotice && <div style={{ fontSize: 12 }}>{reclaimNotice}</div>}
+      {(pageNeedsReload || (canManage && pluginId)) && (
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          {pageNeedsReload && (
+            <button
+              type="button"
+              className="btn sm"
+              data-testid={`plugin-task-reload-${task.id}`}
+              onClick={() => (onReloadPage ? onReloadPage() : window.location.reload())}
+            >
+              <RefreshCw size={12} /> {t('plugin.ops.reloadNow')}
+            </button>
+          )}
+          {canManage && pluginId && (
+            <button
+              type="button"
+              className="btn sm"
+              disabled={reclaiming}
+              data-testid={`plugin-task-reclaim-${task.id}`}
+              onClick={() => void handleReclaimAndRetry()}
+            >
+              {reclaiming ? t('plugin.ops.reclaiming') : t('plugin.ops.reclaimAndRetry')}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function PluginTasksTab({
   tasks,
   profile,
   pendingRestarts,
+  canManage,
+  pageUpdates,
+  onReloadPage,
+  onRetryTask,
   onCancelTask, panel,
 }: {
   panel?: ReturnType<PanelIssues['for']>;
   profile?: string;
+  canManage?: boolean;
+  pageUpdates?: readonly string[];
   tasks: PluginTaskDto[];
   pendingRestarts: PendingRestartItemDto[];
+  onReloadPage?: () => void;
+  onRetryTask?: (task: PluginTaskDto) => Promise<void> | void;
   onCancelTask: (taskId: string) => Promise<void>;
 }): React.JSX.Element {
   const { t } = useI18n();
@@ -215,8 +350,13 @@ export function PluginTasksTab({
             {records.has('task:'+task.id) && <button type="button" className="btn sm ghost"
               onClick={()=>panel?.resolve('task:'+task.id)}>{t('notice.checked')}</button>}
             {task.error?.startsWith('plugin_manager/parallel_slots_busy:') ? (
-              <div role="status">{t(task.error === 'plugin_manager/parallel_slots_busy: workspace layout'
-                ? 'plugin.ops.layoutBusy' : 'plugin.releaseBusy')}</div>
+              <ParallelSlotsBusyHelp
+                task={task}
+                canManage={canManage}
+                pageNeedsReload={Boolean(pageUpdates?.includes(task.plugin_id))}
+                onReloadPage={onReloadPage}
+                onRetryTask={onRetryTask}
+              />
             ) : task.error && <details>
                 <summary className="host-issue">{t('notice.pluginFailure')}</summary>
                 <p>{message(task.error)}</p>

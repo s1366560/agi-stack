@@ -1,5 +1,23 @@
 use super::*;
 
+pub fn legacy_service_manifest(_profile: &str, base_version: &str) -> Option<PluginManifestV2> {
+    if !matches!(base_version, "0.2.1" | "0.2.2" | "0.3.0" | "0.3.1") {
+        return None;
+    }
+    let mut old = crate::manifest();
+    old.version = base_version.into();
+    if !matches!(base_version, "0.3.0" | "0.3.1") {
+        old.runtime.parallel = false;
+        old.permissions.required.retain(|c| !c.starts_with("ui:"));
+        old.ui = Default::default();
+        old.assets.ui_dir = None;
+    }
+    old.permissions
+        .required
+        .retain(|cap| cap != "storage:journal:self");
+    Some(old)
+}
+
 pub struct WorkflowsFactory {
     memory: Option<WorkflowService>,
     documents: Option<CloudDocuments>,
@@ -62,26 +80,8 @@ impl PluginFactory for WorkflowsFactory {
         WorkflowsPlugin::build_manifest()
     }
 
-    fn legacy_guest_contract(
-        &self,
-        _profile: &str,
-        base_version: &str,
-    ) -> Option<PluginManifestV2> {
-        if !matches!(base_version, "0.2.1" | "0.2.2" | "0.3.0" | "0.3.1") {
-            return None;
-        }
-        let mut old = self.guest_contract();
-        old.version = base_version.into();
-        if !matches!(base_version, "0.3.0" | "0.3.1") {
-            old.runtime.parallel = false;
-            old.permissions.required.retain(|c| !c.starts_with("ui:"));
-            old.ui = Default::default();
-            old.assets.ui_dir = None;
-        }
-        old.permissions
-            .required
-            .retain(|cap| cap != "storage:journal:self");
-        Some(old)
+    fn legacy_guest_contract(&self, profile: &str, base_version: &str) -> Option<PluginManifestV2> {
+        legacy_service_manifest(profile, base_version)
     }
 
     fn build(&self) -> Arc<dyn ZeroPrivilegePlugin> {

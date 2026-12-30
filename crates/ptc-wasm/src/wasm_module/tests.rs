@@ -474,3 +474,61 @@ async fn projection_folds_use_abi_four_without_host_authority() {
         assert_eq!(units[0].fold(json!({}), &json!({"type":"add"})), expected);
     }
 }
+
+#[test]
+fn shared_module_lru_caches_on_shared_engine_and_evicts_oldest() {
+    let bytes = fixture(
+        "",
+        "i64.const 0",
+        json!({"topic":"service.read","payload":{"tag":"lru-hit"}}),
+    );
+    let expected = manifest();
+    let limits = WasmModuleLimits {
+        max_wall_ms: 4_321,
+        ..Default::default()
+    };
+    let checked = WasmModuleHost::checked_limits(&bytes, &expected, limits).unwrap();
+    let raw_hash: [u8; 32] = Sha256::digest(&bytes).into();
+    let key = (raw_hash, checked);
+
+    let _first = WasmModuleHost::compile_with_limits(&bytes, expected.clone(), limits).unwrap();
+    assert!(
+        shared_module_cache().lock().unwrap().get(&key).is_some(),
+        "shared_engine compile must populate shared_module_cache"
+    );
+    let _second = WasmModuleHost::compile_with_limits(&bytes, expected.clone(), limits).unwrap();
+
+    // Non-shared engine (e.g. a dedicated Engine::default()) must NOT insert into shared_module_cache.
+    let other_bytes = fixture(
+        "",
+        "i64.const 0",
+        json!({"topic":"service.read","payload":{"tag":"non-shared-engine"}}),
+    );
+    let other_hash: [u8; 32] = Sha256::digest(&other_bytes).into();
+    let other_key = (other_hash, checked);
+    let dedicated = wasmtime::Engine::default();
+    let _ = WasmModuleHost::compile_on(&other_bytes, expected, limits, &dedicated).unwrap();
+    assert!(
+        shared_module_cache()
+            .lock()
+            .unwrap()
+            .get(&other_key)
+            .is_none(),
+        "non-shared engines must never touch shared_module_cache"
+    );
+
+    // Bounded LRU eviction test (cap = 64).
+    let module = shared_module_cache().lock().unwrap().get(&key).unwrap();
+    let mut lru = SharedModuleLru::new();
+    for i in 0..(SHARED_MODULE_LRU_CAP + 4) {
+        let mut hash = [0u8; 32];
+        hash[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        lru.insert((hash, checked), module.clone());
+    }
+    assert_eq!(lru.entries.len(), SHARED_MODULE_LRU_CAP);
+    let oldest = ([0u8; 32], checked);
+    assert!(lru.get(&oldest).is_none());
+    let mut newest = [0u8; 32];
+    newest[..8].copy_from_slice(&((SHARED_MODULE_LRU_CAP + 3) as u64).to_le_bytes());
+    assert!(lru.get(&(newest, checked)).is_some());
+}

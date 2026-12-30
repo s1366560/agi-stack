@@ -22,7 +22,7 @@ mod provision;
 mod replacement;
 mod restart;
 mod session_modules;
-mod staged;
+pub(crate) mod staged;
 mod toggle;
 mod ui_contract;
 mod uninstall;

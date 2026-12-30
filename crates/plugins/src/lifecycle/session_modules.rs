@@ -56,20 +56,43 @@ impl PluginManager {
                 .retains_policy(next)
                 .map_err(|e| e.to_string())?;
         let isolated = retained && (adds_journal(old, next) || adds_journal(next, old));
+        let same_surface = super::ui_contract::same_ui_contract(&old.ui, &next.ui)
+            && old.routes == next.routes
+            && old.events == next.events;
+        let forward_additive = super::ui_contract::compatible_ui_upgrade(&old.ui, &next.ui, &[])
+            && super::install::parallel::parallel_checks::additive_routes(
+                &old.routes,
+                &next.routes,
+            )
+            && super::install::parallel::parallel_checks::additive_events(
+                &old.events,
+                &next.events,
+            );
+        let shrinking_rollback = !same_surface
+            && super::ui_contract::compatible_ui_upgrade(&next.ui, &old.ui, &["ui:view"])
+            && super::install::parallel::parallel_checks::additive_routes(
+                &next.routes,
+                &old.routes,
+            )
+            && super::install::parallel::parallel_checks::additive_events(
+                &next.events,
+                &old.events,
+            );
+        let same_grants = old.permissions.same_backend_permissions(&next.permissions);
         if !(retained || (session_module(old) && session_module(next)))
-            || (!old.permissions.same_backend_permissions(&next.permissions) && !isolated)
-            || old.events != next.events
-            || old.routes != next.routes
+            || (!same_grants && !isolated)
+            || !(same_surface || (forward_additive && same_grants) || shrinking_rollback)
             || old.runtime != next.runtime
             || old.dependencies != next.dependencies
             || old.provides != next.provides
             || old.settings != next.settings
-            || !super::ui_contract::same_ui_contract(&old.ui, &next.ui)
             || old.projections != next.projections
         {
             return Err("session releases must share one interface and authority".into());
         }
-        Ok((!isolated).then_some(prior))
+        // Strict grant isolation & shrinking-rollback drain: return `Ok(None)` so
+        // `parallel.rs` enforces full drain when backend grants change or surface shrinks.
+        Ok((!isolated && !shrinking_rollback).then_some(prior))
     }
 
     pub(super) async fn compile_session_pair(

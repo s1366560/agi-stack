@@ -768,14 +768,25 @@ async fn dual_replica_normal_ui_lifecycle_and_concurrent_leases_stay_consistent(
     let mixed = mixed_json["results"].as_array().unwrap();
     assert_eq!(mixed[0]["status"], 404);
     assert_eq!(mixed[1]["status"], 200);
-    assert_eq!(fetch(&app_a, &entry_a, &cookie_a).await.status(), 401);
-    assert_eq!(fetch(&app_b, &entry_a, &cookie_a).await.status(), 401);
+    // Released lease `id_a` is immediately rejected (404) on both replicas while sibling `id_b` stays 200.
+    assert_eq!(fetch(&app_a, &entry_a, &cookie_a).await.status(), 404);
+    assert_eq!(fetch(&app_b, &entry_a, &cookie_a).await.status(), 404);
     assert_eq!(fetch(&app_a, &entry_b, &cookie_b).await.status(), 200);
     assert_eq!(fetch(&app_b, &entry_b, &cookie_b).await.status(), 200);
     assert!(
         !shared_leases.rows.lock().unwrap().contains_key(&id_a),
         "released lease must never be resurrected by peer renew"
     );
+    // Closing all remaining leases (`id_b`, `id_c`, `id_d`) revokes `agistack_lease_session` across both replicas (401).
+    for id in [&id_b, &id_c, &id_d] {
+        let del = Request::delete(format!("/api/v1/ui/leases/{id}"))
+            .header(header::AUTHORIZATION, &jwt)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app_b.clone().oneshot(del).await.unwrap().status(), 204);
+    }
+    assert_eq!(fetch(&app_a, &entry_b, &cookie_b).await.status(), 401);
+    assert_eq!(fetch(&app_b, &entry_b, &cookie_b).await.status(), 401);
 
     state_a.kernel.dispose().await;
     state_b.kernel.dispose().await;

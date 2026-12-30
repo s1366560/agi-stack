@@ -145,19 +145,37 @@ pub fn extract_version_contracts_from_manifest(
     }
 
     let mut required_capabilities = compat.required_capabilities.clone();
-    if manifest.runtime.is_process()
-        && !required_capabilities
-            .iter()
-            .any(|cap| cap == "execution:process")
-    {
-        required_capabilities.push("execution:process".to_owned());
+    let mut push_cap = |cap: &str| {
+        if !required_capabilities.iter().any(|existing| existing == cap) {
+            required_capabilities.push(cap.to_owned());
+        }
+    };
+    if manifest.runtime.is_process() {
+        push_cap("execution:process");
+        if manifest.requires_process_v2() {
+            push_cap("execution:process:v2");
+        }
     }
-    if manifest.runtime.is_on_tool()
-        && !required_capabilities
-            .iter()
-            .any(|cap| cap == "activation:on_tool")
-    {
-        required_capabilities.push("activation:on_tool".to_owned());
+    if manifest.runtime.is_on_tool() {
+        push_cap("activation:on_tool");
+    }
+    let has_req = |perm: &str| manifest.permissions.required.iter().any(|p| p == perm);
+    let is_parallel_standalone_wasm = manifest.runtime.kind == PluginRuntimeKind::WasmModule
+        && manifest.runtime.parallel
+        && agistack_runtime::scoped_api::service::service_name(manifest)
+            .ok()
+            .flatten()
+            .is_none();
+    if is_parallel_standalone_wasm {
+        if has_req(agistack_runtime::journal::JOURNAL_CAPABILITY) {
+            push_cap("wasm_abi:journal:v1");
+        }
+        if has_req("event:request:host.ptc.eval") {
+            push_cap(agistack_runtime::CAP_HOST_PORT_PTC_EVAL);
+        }
+        if has_req("event:request:host.memory") || has_req("event:request:host.graph") {
+            push_cap(agistack_runtime::CAP_HOST_PORT_MEMORY_GRAPH);
+        }
     }
 
     let mut program_targets = BTreeSet::new();

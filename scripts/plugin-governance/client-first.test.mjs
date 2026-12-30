@@ -633,3 +633,89 @@ test('C1/C2 CLI entrypoint: contract-audit and plan --enforce-contract-audit --c
   assert.equal(dryReceipt.state, PUBLISH_STATE.COMPLETED);
   assert.ok(dryReceipt.transitions.includes(PUBLISH_STATE.CHECK_CLIENT_READINESS));
 });
+
+test('graduating off host.service.* onto standalone host_port:* passes only with explicit required_capabilities', () => {
+  const baselineManifest = {
+    schema_version: '2.1',
+    id: 'agistack.memory-graph',
+    version: '0.5.0',
+    compatibility: {
+      host_api: '^0.2.0',
+      service_contracts: { 'memory-graph': '^1.0.0' },
+    },
+    runtime: { kind: 'wasm_module', parallel: true },
+    permissions: {
+      required: ['event:request:host.service.memory-graph', 'route:register:/memories'],
+    },
+    routes: [{ method: 'GET', path: '/memories' }],
+  };
+  const baselinePackage = {
+    version: '0.5.0',
+    contract_fingerprint: computeAuthorizationContractFingerprint(baselineManifest),
+    service_contracts: { 'memory-graph': '^1.0.0' },
+    host_api: '^0.2.0',
+    schema_version: '2.1',
+    required_capabilities: [],
+  };
+
+  const graduated = {
+    ...baselineManifest,
+    version: '0.6.0',
+    compatibility: {
+      host_api: '^0.2.0',
+      required_capabilities: ['host_port:memory_graph'],
+    },
+    permissions: {
+      required: ['event:request:host.memory', 'event:request:host.graph', 'route:register:/memories'],
+    },
+  };
+  const ok = auditPluginContractChange({ manifest: graduated, baselinePackage });
+  assert.equal(ok.blocked, false);
+  assert.equal(ok.requiresClientFirst, true);
+  assert.deepEqual(ok.requiredCapabilities, ['host_port:memory_graph']);
+
+  // Missing explicit required_capabilities must still fail closed.
+  const undeclaredCap = {
+    ...graduated,
+    compatibility: { host_api: '^0.2.0' },
+  };
+  const blockedCap = auditPluginContractChange({ manifest: undeclaredCap, baselinePackage });
+  assert.equal(blockedCap.blocked, true);
+  assert.equal(blockedCap.code, 'BLOCK_UNDECLARED_RUNTIME_FEATURE');
+
+  // Dropping host.service.* with no new capability/schema/host_api gate must fail closed.
+  const noNewGate = {
+    ...baselineManifest,
+    version: '0.6.0',
+    compatibility: { host_api: '^0.2.0' },
+    permissions: { required: ['route:register:/memories'] },
+  };
+  const blockedDrop = auditPluginContractChange({ manifest: noNewGate, baselinePackage });
+  assert.equal(blockedDrop.blocked, true);
+  assert.equal(blockedDrop.code, 'BLOCK_UNDECLARED_CONTRACT_CHANGE');
+
+  // Legacy non-parallel 0.2.0 Wasm manifests with storage:journal:self or host.ptc.eval must NOT
+  // retroactively infer wasm_abi:journal:v1 / host_port:ptc_eval, whereas parallel standalone Wasm
+  // manifests must still require explicit capability declarations.
+  const legacyNonParallel = auditPluginContractChange({
+    manifest: {
+      schema_version: '2.1', id: 'agistack.agent-runtime', version: '0.2.0',
+      compatibility: { host_api: '^0.2.0' },
+      runtime: { kind: 'wasm_module', parallel: false },
+      permissions: { required: ['storage:journal:self', 'event:request:host.ptc.eval'] },
+    },
+  });
+  assert.equal(legacyNonParallel.blocked, false);
+  assert.deepEqual(legacyNonParallel.requiredCapabilities, []);
+
+  const parallelJournal = auditPluginContractChange({
+    manifest: {
+      schema_version: '2.1', id: 'agistack.demo-journal', version: '0.6.0',
+      compatibility: { host_api: '^0.2.0' },
+      runtime: { kind: 'wasm_module', parallel: true },
+      permissions: { required: ['storage:journal:self'] },
+    },
+  });
+  assert.equal(parallelJournal.blocked, true);
+  assert.equal(parallelJournal.code, 'BLOCK_UNDECLARED_RUNTIME_FEATURE');
+});

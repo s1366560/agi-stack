@@ -91,14 +91,16 @@ test('T1-PCONT-02: UI lease acquisition, POST /api/v1/ui/leases/renew-batch with
   const setCookies = typeof batchRes.headers.getSetCookie === 'function'
     ? batchRes.headers.getSetCookie()
     : [batchRes.headers.get('set-cookie') || ''];
+  const leaseSessionCookies = setCookies.filter((c) => c.includes('agistack_lease_session='));
+  assert.equal(
+    leaseSessionCookies.length,
+    1,
+    `Expected single agistack_lease_session Set-Cookie, got: ${JSON.stringify(setCookies)}`,
+  );
   for (let i = 0; i < acquired.length; i += 1) {
     const entry = items[i];
     assert.equal(entry.lease_id, acquired[i].lease_id);
     assert.ok(entry.lease?.expires_at_ms >= acquired[i].expires_at_ms, 'Expected renewed expires_at_ms');
-    assert.ok(
-      setCookies.some((c) => c.includes(`agistack_modules_${acquired[i].lease_id}=`)),
-      `Expected Set-Cookie for renewed lease ${acquired[i].lease_id}, got: ${JSON.stringify(setCookies)}`,
-    );
   }
 
   const delRes = await host.request('DELETE', `/api/v1/ui/leases/${acquired[0].lease_id}`, { auth: adminAuth });

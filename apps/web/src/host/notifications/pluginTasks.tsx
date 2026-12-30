@@ -3,10 +3,46 @@ import type { PendingRestartItemDto } from '@/generated/PendingRestartItemDto';
 import type { PluginToggleResponse } from '@/generated/PluginToggleResponse';
 import type { PluginTaskDto } from '@/generated/PluginTaskDto';
 import { hostApiClient } from '@/services/hostApiClient';
+import { hostEventStream } from '@/services/hostEventStream';
 import type { PanelIssues } from './panels';
 
 import { PluginProgress, inProgress } from './pluginProgress';
 export { inProgress } from './pluginProgress';
+
+function parseTaskEvent(payload: unknown): PluginTaskDto | undefined {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return undefined;
+  const raw = payload as Record<string, unknown>;
+  if (
+    typeof raw.id !== 'string' ||
+    typeof raw.kind !== 'string' ||
+    typeof raw.plugin_id !== 'string' ||
+    typeof raw.spec !== 'string' ||
+    typeof raw.status !== 'string' ||
+    typeof raw.progress !== 'number' ||
+    typeof raw.stage !== 'string' ||
+    !Array.isArray(raw.lines) ||
+    typeof raw.created_at_ms !== 'number'
+  ) {
+    return undefined;
+  }
+  return {
+    id: raw.id,
+    group_id: typeof raw.group_id === 'string' ? raw.group_id : undefined,
+    kind: raw.kind,
+    plugin_id: raw.plugin_id,
+    spec: raw.spec,
+    status: raw.status,
+    progress: raw.progress,
+    stage: raw.stage,
+    lines: raw.lines.filter((line): line is string => typeof line === 'string'),
+    error: typeof raw.error === 'string' ? raw.error : null,
+    needs_restart: Boolean(raw.needs_restart),
+    needs_reload: Boolean(raw.needs_reload),
+    created_at_ms: raw.created_at_ms,
+    started_at_ms: typeof raw.started_at_ms === 'number' ? raw.started_at_ms : null,
+    finished_at_ms: typeof raw.finished_at_ms === 'number' ? raw.finished_at_ms : null,
+  };
+}
 
 const empty = () => 0;
 const noop = () => () => {};
@@ -49,8 +85,12 @@ export class PluginTaskWatch {
   private nextRestart = 0;
   private revision = 0;
   private first = true;
+  private sseLive = false;
+  private sseEnabled = false;
   private schedule?: (delay: number) => void;
   constructor(private panel: Panel) {}
+
+  isSseLive = () => this.sseLive;
 
   // A slow overview request can predate a submission or a newer poll.
   beginRead = (source: 'overview' | 'queue' = 'overview') => {
@@ -72,6 +112,16 @@ export class PluginTaskWatch {
   // An enqueue reply can arrive after the queue already returned a terminal
   // result. Only observe may register a still-running job, after checking finished.
   submitted = (tasks: PluginTaskDto[]) => this.observe(tasks, false);
+
+  applyEvent = (task: PluginTaskDto) => {
+    if (!this.progress.applyEvent(task)) return;
+    this.revision++;
+    this.syncRestarts([task]);
+    this.reconcileTaskStates([task], false);
+    if (this.active.size && !this.sseLive) {
+      this.schedule?.(this.sseEnabled ? 5000 : 1500);
+    }
+  };
 
   // The queue has bounded history. Follow completed tasks while the profile
   // is locked, then reconcile against the host's full pending restart list.
@@ -113,16 +163,7 @@ export class PluginTaskWatch {
     this.panel.report(id, 'notice.pluginRestart', pluginLabel(plugin));
   }
 
-  observe = (tasks: PluginTaskDto[], snapshot = true, pending?: PendingRestartItemDto[]) => {
-    this.revision++;
-    if (snapshot) this.panel.resolve('task-read');
-    // The queue keeps its newest terminal task until the host is replaced.
-    if (snapshot && !pending && this.finished.size && !tasks.length) {
-      for (const id of this.restarts.values()) this.panel.resolve(id, 'removed');
-      this.restarts.clear();
-    }
-    this.progress.accept(tasks,snapshot);
-    this.syncRestarts(tasks, pending);
+  private reconcileTaskStates(tasks: PluginTaskDto[], snapshot: boolean) {
     for (const task of tasks) {
       const initial = snapshot ? undefined : this.finished.get(task.id);
       if (this.finished.has(task.id) && !initial) continue;
@@ -166,6 +207,19 @@ export class PluginTaskWatch {
         this.failed.delete(id);
       }
     }
+  }
+
+  observe = (tasks: PluginTaskDto[], snapshot = true, pending?: PendingRestartItemDto[]) => {
+    this.revision++;
+    if (snapshot) this.panel.resolve('task-read');
+    // The queue keeps its newest terminal task until the host is replaced.
+    if (snapshot && !pending && this.finished.size && !tasks.length) {
+      for (const id of this.restarts.values()) this.panel.resolve(id, 'removed');
+      this.restarts.clear();
+    }
+    this.progress.accept(tasks, snapshot);
+    this.syncRestarts(tasks, pending);
+    this.reconcileTaskStates(tasks, snapshot);
     if (snapshot) {
       this.first = false;
       const ids = new Set(tasks.map((t) => t.id));
@@ -182,13 +236,17 @@ export class PluginTaskWatch {
         if (this.failed.delete(id)) this.panel.resolve('task:' + id, 'removed');
       }
     }
-    if (this.active.size) this.schedule?.(1500);
+    if (this.active.size && !this.sseLive) {
+      this.schedule?.(this.sseEnabled ? 5000 : 1500);
+    }
   };
 
-  start = () => {
+  start = (canInspectHostEvents = false) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let alive = true;
     let busy = false;
+    this.sseEnabled = canInspectHostEvents;
+    this.sseLive = canInspectHostEvents && hostEventStream.getConnectionState() === 'live';
     const schedule = (delay: number) => {
       clearTimeout(timer);
       if (alive) timer = setTimeout(() => void read(), delay);
@@ -208,31 +266,68 @@ export class PluginTaskWatch {
         }
       } finally {
         busy = false;
-        if (alive && revision !== this.revision && this.active.size) schedule(1500);
+        if (alive && revision !== this.revision && this.active.size && !this.sseLive) {
+          schedule(this.sseEnabled ? 5000 : 1500);
+        }
       }
     };
-    const refresh = () => schedule(150);
+    const unsubEvents = canInspectHostEvents
+      ? hostEventStream.subscribe(['host.plugin.task'], (frame) => {
+          if (!alive || frame.topic !== 'host.plugin.task') return;
+          const task = parseTaskEvent(frame.payload);
+          if (task) this.applyEvent(task);
+        })
+      : undefined;
+    const unsubStatus = canInspectHostEvents
+      ? hostEventStream.onStatus((connected) => {
+          if (!alive) return;
+          const wasLive = this.sseLive;
+          this.sseLive = connected;
+          if (connected) {
+            clearTimeout(timer);
+            if (!wasLive) void read();
+          } else if (this.active.size) {
+            schedule(5000);
+          }
+        })
+      : undefined;
+    const refresh = () => {
+      if (!this.sseLive) schedule(150);
+    };
     window.addEventListener('online', refresh);
     document.addEventListener('visibilitychange', refresh);
     void read();
     return () => {
       alive = false;
+      this.sseLive = false;
+      this.sseEnabled = false;
       this.schedule = undefined;
       clearTimeout(timer);
+      unsubEvents?.();
+      unsubStatus?.();
       window.removeEventListener('online', refresh);
       document.removeEventListener('visibilitychange', refresh);
     };
   };
 }
 
-export function PluginTaskProvider({ panel, children }: { panel?: Panel; children: ReactNode }) {
+export function PluginTaskProvider({
+  panel,
+  canInspectHostEvents = false,
+  children,
+}: {
+  panel?: Panel;
+  canInspectHostEvents?: boolean;
+  children: ReactNode;
+}) {
   const tasks = useMemo(() => panel && new PluginTaskWatch(panel), [panel]);
-  useEffect(() => tasks?.start(), [tasks]);
+  useEffect(() => tasks?.start(canInspectHostEvents), [tasks, canInspectHostEvents]);
   return <Tasks.Provider value={tasks}>{children}</Tasks.Provider>;
 }
 
-/** Read the queue immediately on entry, refresh and cancellation. Keep
- * tracking progress and failures without competing with profile requests. */
+/** Read the queue immediately on entry, refresh and cancellation. When live SSE
+ * task push is active, subscribe to `tracking.progress` instead of running a
+ * duplicate 600ms HTTP poll loop; keep HTTP polling only as a fallback. */
 export function usePluginTaskPolling({
   running, request, setRequest, taskRevision, setTasks, loadAll, onAssemblyChanged, panel,
 }: {
@@ -249,6 +344,33 @@ export function usePluginTaskPolling({
   useEffect(() => {
     if (!running && !request) return;
     let stopped = false;
+    let wasActive = (tracking?.progress.active().length ?? 0) > 0 || running;
+    const unsubProgress =
+      tracking && running
+        ? tracking.progress.subscribe(() => {
+            if (stopped) return;
+            const all = tracking.progress.all();
+            if (all.length > 0) {
+              taskRevision.current++;
+              setTasks(all);
+            }
+            const stillActive = all.some(inProgress);
+            if (wasActive && !stillActive) {
+              wasActive = false;
+              if (panel.target !== 'plugins:tasks') void loadAll();
+              void onAssemblyChanged?.();
+            } else {
+              wasActive = stillActive;
+            }
+          })
+        : undefined;
+    if (tracking?.isSseLive() && !request) {
+      return () => {
+        stopped = true;
+        unsubProgress?.();
+      };
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
       const revision = taskRevision.current;
       const applyTasks = tracking?.beginRead('queue');
@@ -261,7 +383,8 @@ export function usePluginTaskPolling({
           if (!tracking) panel.resolve('task-read');
           setTasks(next);
           if (!next.some(inProgress)) {
-            if (running) {
+            if (running && wasActive) {
+              wasActive = false;
               // The Tasks tab resumes its deferred overview on this transition.
               if (panel.target !== 'plugins:tasks') void loadAll();
               void onAssemblyChanged?.();
@@ -277,12 +400,13 @@ export function usePluginTaskPolling({
       } finally {
         if (!stopped && request) setRequest(0);
       }
-      if (!stopped && !request) timer = setTimeout(poll, 600);
+      if (!stopped && !request && !tracking?.isSseLive()) timer = setTimeout(poll, 600);
     };
-    let timer = setTimeout(poll, request ? 0 : 600);
+    timer = setTimeout(poll, request ? 0 : 600);
     return () => {
       stopped = true;
       clearTimeout(timer);
+      unsubProgress?.();
     };
   }, [running, request, setRequest, loadAll, onAssemblyChanged, panel, setTasks, taskRevision, tracking]);
 }

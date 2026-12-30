@@ -4,7 +4,7 @@ import { StatusBanner } from '@agistack/ui-primitives';
 import { FirstBootSetup, SetupDetails } from '@/components/FirstBootSetupOverlay';
 import { PluginInstallReview } from '@/components/PluginInstallReview';
 import { PluginInstalledTab, type PluginEditorOptions, type InstalledLocation } from '@/components/PluginInstalledTab';
-import { matchesSelection, needsApproval, PluginBatchUpdateReview } from './PluginUpdateReview';
+import { matchesBatchSelection, needsApproval, PluginBatchUpdateReview } from './PluginUpdateReview';
 import { PluginPanelHeader, type PluginSubTab } from './PluginPanelHeader';
 import { TaskReceipt, taskRenderer, usePluginListNavigation } from './PluginListNavigation';
 import { PluginMarketTab } from '@/components/PluginMarketTab';
@@ -34,6 +34,7 @@ import type { PluginInstallRequestDto } from '@/generated/PluginInstallRequestDt
 import type { PluginLogEntryDto } from '@/generated/PluginLogEntryDto';
 import type { PluginTaskDto } from '@/generated/PluginTaskDto';
 import type { PluginUpdateCandidateDto } from '@/generated/PluginUpdateCandidateDto';
+import type { PluginUpdatePreviewErrorDto } from '@/generated/PluginUpdatePreviewErrorDto';
 import type { PluginUpdateRequestDto } from '@/generated/PluginUpdateRequestDto';
 import type { PluginUpdateReviewDto } from '@/generated/PluginUpdateReviewDto';
 import type { TrustedPublisherDto } from '@/generated/TrustedPublisherDto';
@@ -45,21 +46,20 @@ function reviewError(error: unknown): PanelMessage {
     ? 'plugin.update.stale' : 'notice.reviewAction' };
 }
 
-type BatchUpdate = { phase: 'previewing' | 'applying' } | { phase: 'review'; rows: PluginUpdateReviewDto[] };
+type BatchUpdate =
+  | { phase: 'previewing' | 'applying' }
+  | { phase: 'review'; rows: PluginUpdateReviewDto[]; errors: PluginUpdatePreviewErrorDto[] };
 
 export type PluginNavigation = { tab: PluginSubTab; select: (tab: PluginSubTab) => void };
 
 export function PluginsPanel({
-  navigation,
-  profile,
-  pageUpdates,
-  onOpenPlugins,
-  onAssemblyChanged,
+  navigation, profile, pageUpdates, onReloadPage, onOpenPlugins, onAssemblyChanged,
   access, onConfigure, sections, onCheckMarket,
 }: PluginEditorOptions & {
   navigation?: PluginNavigation;
   profile?: string;
   pageUpdates?: readonly string[];
+  onReloadPage?: () => void;
   onCheckMarket?: (host?: string) => void;
   onOpenPlugins?: (targetView?: string) => void;
   onAssemblyChanged?: () => Promise<void>;
@@ -465,13 +465,17 @@ export function PluginsPanel({
     setPendingUpdate(null);
     setBatch({ phase: 'previewing' });
     try {
-      const rows = await hostApiClient.previewPluginUpdates(selected.map(p => p.plugin_id), controller.signal);
+      const { reviews: rows, errors: previewErrors = [] } =
+        await hostApiClient.previewPluginUpdatesBatch(selected.map(p => p.plugin_id), controller.signal);
       if (controller.signal.aborted) return;
-      if (!matchesSelection(selected, rows)) {
+      if (!matchesBatchSelection(selected, rows, previewErrors)) {
         setBatch(null);
         setError({ key: 'plugin.update.stale' });
-      } else if (rows.some(needsApproval) || (access.can_manage_grants && rows.some(declaresNotifications))) {
-        setBatch({ phase: 'review', rows });
+      } else if (rows.length === 0) {
+        setBatch(null);
+        setError(marketIssue(previewErrors[0]?.error) ?? { key: 'plugin.update.reviewFailed' });
+      } else if (previewErrors.length > 0 || rows.some(needsApproval) || (access.can_manage_grants && rows.some(declaresNotifications))) {
+        setBatch({ phase: 'review', rows, errors: previewErrors });
       } else {
         await applyReviewedUpdates(rows);
       }
@@ -611,7 +615,9 @@ export function PluginsPanel({
       )}
       {!!pageUpdates?.length && (
         <StatusBanner tone="warning" role="status" action={
-          <button type="button" className="btn sm primary" data-testid="plugins-reload-now" onClick={() => window.location.reload()}>{t('plugin.ops.reloadNow')}</button>
+          <button type="button" className="btn sm primary" data-testid="plugins-reload-now" onClick={() => (onReloadPage ? onReloadPage() : window.location.reload())}>
+            {t('plugin.ops.reloadNow')}
+          </button>
         }>
           {t((profile ?? diagnostics?.profile) === 'desktop' ? 'plugin.ops.reloadWindow' : 'plugin.ops.reloadPage', { plugins: pageUpdates.join(', ') })}
         </StatusBanner>
@@ -668,10 +674,8 @@ export function PluginsPanel({
         <>
           {batch && (batch.phase === 'review' ? (
             <PluginBatchUpdateReview
-              reviews={batch.rows}
-              canManageGrants={!!access.can_manage_grants}
-              onConfirm={rows => void applyReviewedUpdates(rows)}
-              onCancel={cancelPreview}
+              reviews={batch.rows} errors={batch.errors} canManageGrants={!!access.can_manage_grants}
+              onConfirm={rows => void applyReviewedUpdates(rows)} onCancel={cancelPreview}
             />
           ) : (
             <div className="card" role="status" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -689,57 +693,51 @@ export function PluginsPanel({
                 })}
               </div>
               <PluginInstallReview
-                spec={pendingUpdate.spec}
-                installedPlugins={overview?.plugins}
-                report={pendingUpdate.report}
-                profile={profile ?? diagnostics?.profile}
-                mode="update"
-                canManageGrants={access.can_manage_grants}
-                onInstall={handleInstall}
-                onUpdate={handleUpdate}
-                onCancel={() => setPendingUpdate(null)}
+                spec={pendingUpdate.spec} installedPlugins={overview?.plugins} report={pendingUpdate.report}
+                profile={profile ?? diagnostics?.profile} mode="update" canManageGrants={access.can_manage_grants}
+                onInstall={handleInstall} onUpdate={handleUpdate} onCancel={() => setPendingUpdate(null)}
               />
             </div>
           )}
           <PluginInstalledTab
-            location={installedLocation}
-            progress={progress}
-            plugins={overview?.plugins ?? []}
-            updates={updates}
-            checkingUpdates={checkingUpdates}
-            batchState={batch?.phase}
-            refreshing={loading}
-            patchRevision={overview?.patchRevision}
-            access={access}
-            sections={sections}
-            onConfigure={onConfigure}
-            onToggle={handleToggle}
-            onUpdatePermissions={handleUpdatePermissions}
-            onUpdate={handleReviewUpdate}
-            onRollback={(id, ...args) => handleUpdate(id, undefined, args)}
-            onCheckUpdates={handleCheckUpdates}
-            onUpdateAll={handleUpdateAll}
-            onUninstall={handleUninstall}
+            location={installedLocation} progress={progress} plugins={overview?.plugins ?? []} updates={updates}
+            checkingUpdates={checkingUpdates} batchState={batch?.phase} refreshing={loading}
+            patchRevision={overview?.patchRevision} access={access} sections={sections}
+            onConfigure={onConfigure} onToggle={handleToggle} onUpdatePermissions={handleUpdatePermissions}
+            onUpdate={handleReviewUpdate} onRollback={(id, ...args) => handleUpdate(id, undefined, args)}
+            onCheckUpdates={handleCheckUpdates} onUpdateAll={handleUpdateAll} onUninstall={handleUninstall}
           />
         </>
       )}
 
       {selectedTab === 'custom' && (
         <PluginCustomInstallTab
-          installedPlugins={overview?.plugins}
-          onInspect={handleInspect}
-          profile={profile ?? diagnostics?.profile}
-          canManageGrants={access.can_manage_grants}
-          onInstall={handleInstall}
+          installedPlugins={overview?.plugins} onInspect={handleInspect} profile={profile ?? diagnostics?.profile}
+          canManageGrants={access.can_manage_grants} onInstall={handleInstall}
         />
       )}
 
       {selectedTab === 'tasks' && (
         <PluginTasksTab
-          tasks={tasks}
-          profile={profile ?? diagnostics?.profile}
-          panel={panel}
-          pendingRestarts={overview?.pending_restarts ?? []}
+          tasks={tasks} profile={profile ?? diagnostics?.profile} panel={panel} canManage={manage}
+          pageUpdates={pageUpdates} onReloadPage={onReloadPage} pendingRestarts={overview?.pending_restarts ?? []}
+          onRetryTask={async (task) => {
+            if (task.spec.startsWith('rollback:')) {
+              const targetRev = task.spec.slice('rollback:'.length);
+              if (targetRev) await handleUpdate(task.plugin_id, undefined, [targetRev]);
+              return;
+            }
+            if (task.kind === 'update') {
+              const ver = task.spec.startsWith(`${task.plugin_id}@`) ? task.spec.slice(task.plugin_id.length + 1) : undefined;
+              location.choose('installed');
+              activeTab.current = 'installed';
+              await handleReviewUpdate(task.plugin_id, ver);
+              return;
+            }
+            if (task.kind === 'install') {
+              await handleInstall({ spec: task.spec, allow_incompatible: false, accept_risk: false, risk_reason: null });
+            }
+          }}
           onCancelTask={async (taskId) => {
             try {
               await hostApiClient.cancelPluginTask(taskId);

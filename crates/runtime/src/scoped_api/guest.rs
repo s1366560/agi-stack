@@ -53,6 +53,25 @@ pub fn guest_principal(host: &ScopedHostApi, env: &EventEnvelope) -> PrincipalCo
     principal
 }
 
+impl ScopedHostApi {
+    /// Mint a `ToolRejected` error for a standalone Wasm/process guest ONLY
+    /// when the host executor has proven zero host calls (and therefore zero
+    /// external side effects) occurred during this invocation.
+    pub fn reject_zero_effect_guest_tool(
+        &self,
+        env: &EventEnvelope,
+        reason: impl Into<String>,
+    ) -> crate::RuntimeError {
+        if self.manifest.runtime.kind == crate::PluginRuntimeKind::WasmModule
+            && self.service.is_none()
+        {
+            env.reject_tool_proven_zero_effect(reason)
+        } else {
+            crate::RuntimeError::Other(reason.into())
+        }
+    }
+}
+
 fn bind_catalog(host: &ScopedHostApi) -> RuntimeResult<()> {
     let manifest = host.manifest();
     let owner = host.plugin_id();

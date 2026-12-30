@@ -27,6 +27,9 @@ export class PluginProgress {
   active() {
     return Array.from(this.records.values()).filter(inProgress);
   }
+  all() {
+    return Array.from(this.records.values()).sort((a, b) => b.created_at_ms - a.created_at_ms);
+  }
   locked(id:string,spec?:string) {
     return this.reservations.has(id) || !!this.lookup(id,spec);
   }
@@ -44,6 +47,34 @@ export class PluginProgress {
     const releases=ids.map(id=>this.reserve(id,id));
     return () => releases.forEach(release=>release?.());
   }
+  private normalize(task: PluginTaskDto): PluginTaskDto {
+    for (const [id, spec] of this.reservations) {
+      if (spec && (task.spec === spec || task.plugin_id === spec)) this.aliases.set(task.id, id);
+    }
+    const id = this.aliases.get(task.id);
+    return id && (task.plugin_id === task.spec || !task.plugin_id) ? { ...task, plugin_id: id } : task;
+  }
+  applyEvent(task: PluginTaskDto): boolean {
+    if (!task.id) return false;
+    const previous = this.records.get(task.id);
+    if (previous) {
+      if (!inProgress(previous)) return false;
+      if (inProgress(task)) {
+        const prevRank = previous.status === 'running' ? 1 : 0;
+        const nextRank = task.status === 'running' ? 1 : 0;
+        if (nextRank < prevRank) return false;
+        if (nextRank === prevRank) {
+          if (task.progress < previous.progress) return false;
+          if (task.progress === previous.progress && task.lines.length < previous.lines.length) {
+            return false;
+          }
+        }
+      }
+    }
+    this.records.set(task.id, this.normalize(task));
+    this.change();
+    return true;
+  }
   accept(tasks:PluginTaskDto[],snapshot:boolean) {
     const next = snapshot ? new Map<string,PluginTaskDto>() : new Map(this.records);
     for (const task of tasks) {
@@ -53,11 +84,7 @@ export class PluginProgress {
         next.set(task.id,previous);
         continue;
       }
-      for (const [id,spec] of this.reservations) {
-        if (spec && (task.spec===spec || task.plugin_id===spec)) this.aliases.set(task.id,id);
-      }
-      const id = this.aliases.get(task.id);
-      next.set(task.id,id && (task.plugin_id===task.spec || !task.plugin_id) ? {...task,plugin_id:id} : task);
+      next.set(task.id, this.normalize(task));
     }
     if (snapshot) for (const id of this.aliases.keys()) if (!next.has(id)) this.aliases.delete(id);
     this.records=next;

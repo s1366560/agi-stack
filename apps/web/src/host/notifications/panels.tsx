@@ -242,7 +242,12 @@ export function PanelFeedback({
       : undefined;
   return (
     <Panels.Provider value={panels}>
-      <PluginTaskProvider panel={tasks}>{children}</PluginTaskProvider>
+      <PluginTaskProvider
+        panel={tasks}
+        canInspectHostEvents={!!assembly.host_access?.can_inspect_events}
+      >
+        {children}
+      </PluginTaskProvider>
     </Panels.Provider>
   );
 }
