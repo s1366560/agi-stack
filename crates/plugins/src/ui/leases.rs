@@ -19,6 +19,8 @@ use crate::manager::PluginManager;
 use crate::market_download::sha256_hex;
 
 #[cfg(test)]
+mod auto_reclaim_tests;
+#[cfg(test)]
 mod backend_concurrency_tests;
 #[cfg(test)]
 mod backend_tests;

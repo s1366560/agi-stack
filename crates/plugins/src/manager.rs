@@ -104,9 +104,19 @@ pub struct PluginManager {
     pub(crate) native_companion_hook:
         RwLock<Option<Arc<dyn crate::lifecycle::companion::NativeCompanionHostHook>>>,
     pub(crate) post_commit: crate::lifecycle::staged::PostCommitQueue,
+    pub(crate) auto_reclaim_idle_ms: std::sync::atomic::AtomicU64,
 }
 
+/// Default minimum idle age (5 minutes) before a non-session UI lease pinning
+/// an evicted rollback slot is automatically reclaimed during parallel install.
+pub const DEFAULT_AUTO_RECLAIM_IDLE_MS: u64 = 5 * 60 * 1000;
+
 impl PluginManager {
+    pub fn set_auto_reclaim_idle_ms(&self, idle_ms: u64) {
+        self.auto_reclaim_idle_ms
+            .store(idle_ms, std::sync::atomic::Ordering::Release);
+    }
+
     pub(crate) fn external_plugins_disabled(&self) -> bool {
         self.external_disabled
             .load(std::sync::atomic::Ordering::Acquire)
@@ -265,6 +275,7 @@ impl PluginManager {
             seed_plugins_dir: RwLock::new(None),
             native_companion_hook: RwLock::new(None),
             post_commit: Default::default(),
+            auto_reclaim_idle_ms: std::sync::atomic::AtomicU64::new(DEFAULT_AUTO_RECLAIM_IDLE_MS),
         });
         mgr.register_host_event_handlers();
         mgr

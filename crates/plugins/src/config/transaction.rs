@@ -38,7 +38,7 @@ fn open_lock(path: &Path) -> Result<File, String> {
         .map_err(|_| SAVE_ERROR.to_string())
 }
 
-fn lock_file(path: &Path) -> Result<ProfileLock, String> {
+pub(crate) fn lock_file(path: &Path) -> Result<ProfileLock, String> {
     let file = open_lock(path)?;
     fs2::FileExt::try_lock_exclusive(&file).map_err(|_| REVISION_CONFLICT)?;
     Ok(ProfileLock(file))

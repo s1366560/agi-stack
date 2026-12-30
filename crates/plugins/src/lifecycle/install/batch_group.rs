@@ -286,10 +286,17 @@ impl PluginManager {
             let same = current.as_ref().is_some_and(|r| r.sha256 == item.sha256);
             let previous = prior.as_ref().and_then(|p| p.previous.as_ref());
             let evicted = previous.filter(|r| !same && r.sha256 != item.sha256);
-            if !same
-                && ((evicted.is_some() && self.kernel.has_retired_executions(id))
-                    || self.kernel.retired_generations(id) >= 2)
-            {
+            let exec_still_busy = self
+                .wait_retired_executions_if_sole_blocker(
+                    id,
+                    &item.manifest,
+                    same,
+                    prior.is_some(),
+                    previous.is_some(),
+                    evicted.map(|r| r.sha256.as_str()),
+                )
+                .await?;
+            if exec_still_busy {
                 self.collect_unselected(id, Some(&item.sha256));
                 return Err(GROUP_BUSY.into());
             }
@@ -305,10 +312,6 @@ impl PluginManager {
             } else {
                 false
             };
-            let legacy_busy = !same
-                && prior.is_some()
-                && previous.is_none()
-                && self.kernel.has_retired_executions(id);
             let pinned = match evicted {
                 Some(old) => self
                     .kernel
@@ -317,8 +320,13 @@ impl PluginManager {
                     .map_err(|e| e.to_string())?,
                 None => false,
             };
-            let panel_busy = evicted.is_some_and(|r| self.has_ui_references(id, &r.sha256));
-            if session_busy || pinned || legacy_busy || panel_busy {
+            let mut panel_busy = evicted.is_some_and(|r| self.has_ui_references(id, &r.sha256));
+            if panel_busy && !session_busy && !pinned {
+                if let Some(old) = evicted {
+                    panel_busy = self.try_reclaim_evicted_ui_leases_locked(id, &old.sha256);
+                }
+            }
+            if session_busy || pinned || panel_busy {
                 self.collect_unselected(id, Some(&item.sha256));
                 return Err(GROUP_BUSY.into());
             }
