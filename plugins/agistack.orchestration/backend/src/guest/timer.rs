@@ -363,7 +363,7 @@ async fn on_fire_timer(
                     }
                     row.failed_due_ms = Some(removed.due_ms);
                 }
-                s.record_failure(&removed, "timer_arm_failed");
+                s.record_failure(&removed, "failed");
                 Some(((), None))
             })
             .await;
