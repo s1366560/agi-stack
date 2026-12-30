@@ -79,7 +79,14 @@ export const useAdminStore = create<AdminStoreState>((set) => ({
 
   clearSession: () => {
     writeStorage(typeof sessionStorage !== 'undefined' ? sessionStorage : undefined, TOKEN_STORAGE_KEY, null);
-    set({ token: null, principal: null, authChecked: true });
+    set({
+      token: null,
+      principal: null,
+      authChecked: true,
+      activeNav: 'overview',
+      selectedTenantId: null,
+      selectedClusterKey: null,
+    });
   },
 
   setActiveNav: (activeNav) => set({ activeNav }),

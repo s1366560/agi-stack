@@ -738,12 +738,20 @@ test('planCiImpact triggers run_pg_integration and run_containers incrementally 
     'apps/operator/src/backup_exec/restore.rs',
     'crates/api/src/network_policy.rs',
     'tests/e2e/admin_portal_isolation.mjs',
+    'tests/e2e/lib/admin_portal_harness.mjs',
   ]) {
     const plan = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: [file] });
     assert.equal(plan.mode, 'incremental', `Expected incremental mode for ${file}`);
     assert.equal(plan.run_pg_integration, true, `Expected run_pg_integration=true for ${file}`);
     assert.equal(plan.run_containers, false, `Expected run_containers=false for ${file}`);
   }
+
+  const adminHarness = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: ['tests/e2e/lib/admin_portal_harness.mjs'] });
+  assert.equal(adminHarness.run_pg_integration, true);
+  assert.equal(adminHarness.run_signed_catalog, false);
+  assert.equal(adminHarness.run_signed_sessions, false);
+  assert.equal(adminHarness.run_signed_automation, false);
+  assert.equal(adminHarness.run_tools_e2e, false);
 
   for (const file of ['Dockerfile', 'Dockerfile.operator', 'Dockerfile.backup', 'Dockerfile.admin']) {
     const plan = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: [file] });

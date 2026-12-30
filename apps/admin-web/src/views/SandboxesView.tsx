@@ -68,6 +68,20 @@ export function SandboxesView() {
       setDeployments(deps);
       setProviders(provs);
       setInstances(insts);
+      if (provs.length > 0) {
+        const templateEntries = await Promise.allSettled(
+          provs.map(async (p) => [p.provider_id, await adminApi.listProviderTemplates(p.provider_id)] as const),
+        );
+        const nextTemplates: Record<string, ExternalTemplateDto[]> = {};
+        for (const entry of templateEntries) {
+          if (entry.status === 'fulfilled') {
+            nextTemplates[entry.value[0]] = entry.value[1];
+          }
+        }
+        setTemplates(nextTemplates);
+      } else {
+        setTemplates({});
+      }
     } catch (err) {
       setError(errorMessage(err));
     } finally {

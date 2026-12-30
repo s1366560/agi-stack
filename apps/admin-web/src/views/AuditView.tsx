@@ -11,6 +11,22 @@ import { errorMessage, formatTimestamp } from '@/utils/format';
 
 const PAGE_SIZE = 50;
 
+interface AuditFilters {
+  tenant: string;
+  actor: string;
+  action: string;
+  accessKind: '' | PlatformAuditAccessKind;
+  outcome: '' | PlatformAuditOutcome;
+}
+
+const EMPTY_FILTERS: AuditFilters = {
+  tenant: '',
+  actor: '',
+  action: '',
+  accessKind: '',
+  outcome: '',
+};
+
 export function AuditView() {
   const [events, setEvents] = useState<PlatformAuditEventDto[]>([]);
   const [total, setTotal] = useState(0);
@@ -19,45 +35,50 @@ export function AuditView() {
   const [error, setError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
+  // Draft filter inputs (committed only on Apply Filters submit)
   const [tenantFilter, setTenantFilter] = useState('');
   const [actorFilter, setActorFilter] = useState('');
   const [actionFilter, setActionFilter] = useState('');
   const [accessKind, setAccessKind] = useState<'' | PlatformAuditAccessKind>('');
   const [outcome, setOutcome] = useState<'' | PlatformAuditOutcome>('');
+  const [appliedFilters, setAppliedFilters] = useState<AuditFilters>(EMPTY_FILTERS);
 
-  const load = useCallback(
-    async (nextOffset: number) => {
-      setLoading(true);
-      setError(null);
-      try {
-        const res = await adminApi.queryAudit({
-          target_tenant_id: tenantFilter.trim() || undefined,
-          actor_user_id: actorFilter.trim() || undefined,
-          action: actionFilter.trim() || undefined,
-          access_kind: accessKind || undefined,
-          outcome: outcome || undefined,
-          limit: PAGE_SIZE,
-          offset: nextOffset,
-        });
-        setEvents(res.events);
-        setTotal(res.total);
-        setOffset(nextOffset);
-      } catch (err) {
-        setError(errorMessage(err));
-      } finally {
-        setLoading(false);
-      }
-    },
-    [tenantFilter, actorFilter, actionFilter, accessKind, outcome],
-  );
+  const load = useCallback(async (nextOffset: number, filters: AuditFilters) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await adminApi.queryAudit({
+        target_tenant_id: filters.tenant.trim() || undefined,
+        actor_user_id: filters.actor.trim() || undefined,
+        action: filters.action.trim() || undefined,
+        access_kind: filters.accessKind || undefined,
+        outcome: filters.outcome || undefined,
+        limit: PAGE_SIZE,
+        offset: nextOffset,
+      });
+      setEvents(res.events);
+      setTotal(res.total);
+      setOffset(nextOffset);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    void load(0);
-  }, [load]);
+    void load(0, appliedFilters);
+  }, [appliedFilters, load]);
 
   const handleFilterSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    void load(0);
+    setAppliedFilters({
+      tenant: tenantFilter,
+      actor: actorFilter,
+      action: actionFilter,
+      accessKind,
+      outcome,
+    });
   };
 
   return (
@@ -69,7 +90,7 @@ export function AuditView() {
             Trace-correlated, recursively redacted governance events across Admin API and Host data plane.
           </p>
         </div>
-        <Button type="button" size="sm" onClick={() => void load(offset)} disabled={loading}>
+        <Button type="button" size="sm" onClick={() => void load(offset, appliedFilters)} disabled={loading}>
           <RefreshCw size={14} aria-hidden="true" />
           <span>Refresh</span>
         </Button>
@@ -135,7 +156,7 @@ export function AuditView() {
               type="button"
               size="sm"
               disabled={offset === 0 || loading}
-              onClick={() => void load(Math.max(0, offset - PAGE_SIZE))}
+              onClick={() => void load(Math.max(0, offset - PAGE_SIZE), appliedFilters)}
             >
               Previous
             </Button>
@@ -143,7 +164,7 @@ export function AuditView() {
               type="button"
               size="sm"
               disabled={offset + PAGE_SIZE >= total || loading}
-              onClick={() => void load(offset + PAGE_SIZE)}
+              onClick={() => void load(offset + PAGE_SIZE, appliedFilters)}
             >
               Next
             </Button>

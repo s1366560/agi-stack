@@ -204,6 +204,7 @@ describe('Core views: Overview freshness, Quotas metering truthfulness, and API 
       expect(screen.getByText('unsupported')).toBeInTheDocument();
     });
 
+    fireEvent.change(screen.getByLabelText('Enforcement Mode'), { target: { value: 'audit_only' } });
     fireEvent.change(screen.getByLabelText('Max API Keys'), { target: { value: '5' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save Policy (expected_revision=3)' }));
 
@@ -211,6 +212,7 @@ describe('Core views: Overview freshness, Quotas metering truthfulness, and API 
       expect(updateSpy).toHaveBeenCalledTimes(1);
     });
     expect(updateSpy.mock.calls[0][1].expected_revision).toBe(3);
+    expect(updateSpy.mock.calls[0][1].enforcement_mode).toBe('audit_only');
     expect(updateSpy.mock.calls[0][1].limits.max_api_keys).toBe(5);
   });
 

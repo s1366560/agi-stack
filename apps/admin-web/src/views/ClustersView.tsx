@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import type { ClusterDetailDto } from '@agistack/admin-contracts/generated/ClusterDetailDto';
 import type { ClusterOverviewDto } from '@agistack/admin-contracts/generated/ClusterOverviewDto';
 import type { ConfirmSubmissionDto } from '@agistack/admin-contracts/generated/ConfirmSubmissionDto';
@@ -51,6 +51,7 @@ export function ClustersView() {
 
   const [confirmSpec, setConfirmSpec] = useState<ConfirmActionSpec | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingClusterConfirm | null>(null);
+  const lastClusterKeyRef = useRef<string | null>(null);
 
   const loadList = useCallback(async () => {
     setLoading(true);
@@ -62,18 +63,21 @@ export function ClustersView() {
       ]);
       setOpStatus(status);
       setClusters(list);
+      const currentKey = useAdminStore.getState().selectedClusterKey;
       if (list.length > 0) {
         const firstKey = `${list[0].namespace}/${list[0].name}`;
-        if (!selectedClusterKey || !list.some((c) => `${c.namespace}/${c.name}` === selectedClusterKey)) {
+        if (!currentKey || !list.some((c) => `${c.namespace}/${c.name}` === currentKey)) {
           setSelectedClusterKey(firstKey);
         }
+      } else if (currentKey) {
+        setSelectedClusterKey(null);
       }
     } catch (err) {
       setError(errorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [selectedClusterKey, setSelectedClusterKey]);
+  }, [setSelectedClusterKey]);
 
   const loadDetail = useCallback(async (key: string) => {
     const [ns, name] = key.split('/');
@@ -83,13 +87,17 @@ export function ClustersView() {
       const d = await adminApi.getCluster(ns, name);
       setDetail(d);
       setReplicas(String(d.overview.desired_replicas));
-      if (d.backups.length > 0 && !restoreBackupRef) {
-        setRestoreBackupRef(d.backups[0].name);
+      const defaultBackup = d.backups[0]?.name ?? '';
+      if (lastClusterKeyRef.current !== key) {
+        lastClusterKeyRef.current = key;
+        setRestoreBackupRef(defaultBackup);
+      } else if (defaultBackup) {
+        setRestoreBackupRef((prev) => prev || defaultBackup);
       }
     } catch (err) {
       setError(errorMessage(err));
     }
-  }, [restoreBackupRef]);
+  }, []);
 
   useEffect(() => {
     void loadList();
@@ -572,6 +580,43 @@ export function ClustersView() {
                               <Badge tone={b.phase === 'Completed' ? 'ok' : 'neutral'}>{b.phase}</Badge>
                             </td>
                             <td className="admin-mono">{formatBytes(b.postgres_dump_bytes)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : null}
+
+                {detail.restores.length > 0 ? (
+                  <div className="admin-table-wrap" tabIndex={0} role="region" aria-label="Cluster restores">
+                    <table className="admin-table">
+                      <thead>
+                        <tr>
+                          <th>Restore</th>
+                          <th>Backup Ref</th>
+                          <th>Phase</th>
+                          <th>Detail</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {detail.restores.map((r) => (
+                          <tr key={r.name}>
+                            <td className="admin-mono">{r.name}</td>
+                            <td className="admin-mono">{r.backup_ref ?? '-'}</td>
+                            <td>
+                              <Badge
+                                tone={
+                                  r.phase === 'Completed'
+                                    ? 'ok'
+                                    : r.phase === 'Failed'
+                                      ? 'err'
+                                      : 'neutral'
+                                }
+                              >
+                                {r.phase}
+                              </Badge>
+                            </td>
+                            <td className="admin-muted">{r.completed_at ?? r.message ?? '-'}</td>
                           </tr>
                         ))}
                       </tbody>

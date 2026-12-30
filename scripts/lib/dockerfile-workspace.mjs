@@ -213,6 +213,11 @@ export function checkDockerfilesWorkspaceMembers(
       if (!cmdLine.includes('--web-dist') || !cmdLine.includes('/srv/agistack/admin-web-dist')) {
         failures.push(`${name}: runtime CMD must serve read-only --web-dist /srv/agistack/admin-web-dist`);
       }
+      if (cmdLine.includes('--bind') || cmdLine.includes('--metrics-bind')) {
+        failures.push(
+          `${name}: runtime CMD must not hardcode --bind or --metrics-bind (use ENV defaults so Operator overrides work)`,
+        );
+      }
     }
   }
 }

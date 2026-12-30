@@ -232,7 +232,7 @@ export function QuotasView() {
                 onChange={(e) => setEnforcementMode(e.target.value)}
                 options={[
                   { value: 'enforce', label: 'enforce (reject over-quota with 429)' },
-                  { value: 'audit', label: 'audit (record without rejecting)' },
+                  { value: 'audit_only', label: 'audit_only (record without rejecting)' },
                 ]}
               />
               {LIMIT_FIELDS.map((field) => (

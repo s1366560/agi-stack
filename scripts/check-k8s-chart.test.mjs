@@ -630,7 +630,7 @@ test('accepts single- or double-quoted externalApiUrl in External AgiStackCubeSa
   }
 });
 
-test('rejects Dockerfile.admin omitting non-root USER 10001:10001, 9091/healthz, or admin-web-dist', (t) => {
+test('rejects Dockerfile.admin omitting non-root USER 10001:10001, 9091/healthz, admin-web-dist, or hardcoding --metrics-bind in CMD', (t) => {
   const root = cloneChartFixture(t);
   const dfPath = path.join(root, 'Dockerfile.admin');
   writeFileSync(
@@ -638,13 +638,15 @@ test('rejects Dockerfile.admin omitting non-root USER 10001:10001, 9091/healthz,
     readFileSync(dfPath, 'utf8')
       .replace(/^USER\s+10001:10001$/m, 'USER root')
       .replace('127.0.0.1:9091/healthz', '127.0.0.1:8080/healthz')
-      .replaceAll('/srv/agistack/admin-web-dist', '/tmp/dist'),
+      .replaceAll('/srv/agistack/admin-web-dist', '/tmp/dist')
+      .replace('CMD ["--web-dist"', 'CMD ["--metrics-bind", "0.0.0.0:9091", "--web-dist"'),
   );
   const result = checkK8sChart(root, { runHelm: false });
   assert.equal(result.ok, false);
   assert.ok(result.failures.some((f) => f.includes('USER 10001:10001')), result.failures.join('\n'));
   assert.ok(result.failures.some((f) => f.includes('127.0.0.1:9091/healthz')), result.failures.join('\n'));
   assert.ok(result.failures.some((f) => f.includes('/srv/agistack/admin-web-dist')), result.failures.join('\n'));
+  assert.ok(result.failures.some((f) => f.includes('--metrics-bind')), result.failures.join('\n'));
 });
 
 

@@ -65,7 +65,7 @@ const RUST_METADATA_SCRIPT_PATTERNS = [
 ];
 
 const SHARED_E2E_INFRA_PATTERNS = [
-  /^tests\/e2e\/lib\//,
+  /^tests\/e2e\/lib\/(?!admin_portal_harness\.mjs$)/,
   /^profiles\//,
   /^schemas\//,
   /^market\//,

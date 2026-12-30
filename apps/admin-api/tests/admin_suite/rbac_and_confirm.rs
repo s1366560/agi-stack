@@ -303,19 +303,30 @@ async fn metrics_port_isolation_and_login_rate_limiting() {
     h.api = build_api_router(h.state.clone());
     h.metrics = build_metrics_router(h.state.clone());
 
-    let resp_api_metrics = h
-        .api
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::GET)
-                .uri("/metrics")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_api_metrics.status(), StatusCode::NOT_FOUND);
+    for (method, uri) in [
+        (Method::GET, "/metrics"),
+        (Method::GET, "/metrics/"),
+        (Method::GET, "/metrics/extra"),
+        (Method::POST, "/metrics"),
+    ] {
+        let resp_api_metrics = h
+            .api
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.clone())
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp_api_metrics.status(),
+            StatusCode::NOT_FOUND,
+            "main API router must return 404 for {method} {uri}"
+        );
+    }
 
     for router in [&h.api, &h.metrics] {
         for path in ["/healthz", "/readyz"] {
@@ -424,6 +435,22 @@ async fn spa_fallback_preserves_api_404_and_cors_is_fail_closed() {
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
     assert_eq!(body["error"]["code"], "not_found");
+
+    // Metrics paths MUST return 404 even when SPA fallback is mounted.
+    for (method, uri) in [
+        (Method::GET, "/metrics"),
+        (Method::GET, "/metrics/"),
+        (Method::GET, "/metrics/extra"),
+        (Method::POST, "/metrics"),
+    ] {
+        let (st_m, hdr_m, _) = send_json(&api, method.clone(), uri, None, None).await;
+        assert_eq!(
+            st_m,
+            StatusCode::NOT_FOUND,
+            "SPA fallback must never serve {method} {uri}"
+        );
+        assert_eq!(hdr_m.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    }
 
     // CORS allows explicitly configured origin and omits header for unlisted origins.
     let resp_ok = api

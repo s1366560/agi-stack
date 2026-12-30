@@ -47,15 +47,15 @@ export function TenantsView() {
     try {
       const items = await adminApi.listTenants();
       setTenants(items);
-      if (items.length > 0 && !bindTenantId) {
-        setBindTenantId(items[0].id);
+      if (items.length > 0) {
+        setBindTenantId((prev) => prev || items[0].id);
       }
     } catch (err) {
       setError(errorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [bindTenantId]);
+  }, []);
 
   useEffect(() => {
     void load();

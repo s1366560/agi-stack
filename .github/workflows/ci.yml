@@ -629,6 +629,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.1
       - *cargo-cache
       - *cache-hit
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.30.1
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
       - name: Install PostgreSQL 16 client tools for pg_restore integration tests
         run: |
           set -euo pipefail
@@ -646,6 +653,16 @@ jobs:
           cargo test --locked -p agistack-host --bin agistack-host c1_attachment_session_reuse_cannot_exfiltrate_or_inject_in_pg16 -- --ignored
           cargo test --locked -p agistack-host --bin agistack-host pg16_network_policy_cas_contention_and_cross_replica_refresh_worker -- --ignored
           AGISTACK_TEST_DATABASE_URL="$TEST_DATABASE_URL" cargo test --locked -p agistack-admin-api --test pg_live_integration -- --ignored --nocapture
+      - name: Run live dual-tenant SaaS Admin Portal isolation E2E
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --filter @agistack/admin-web build
+          cargo build --locked -p agistack-host -p agistack-admin-api
+          psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS agistack_admin_e2e;" -c "CREATE DATABASE agistack_admin_e2e;"
+          TEST_DATABASE_URL="postgres://agistack:agistack@127.0.0.1:5432/agistack_admin_e2e" node --test tests/e2e/admin_portal_isolation.mjs
 
   containers:
     name: Container & Compose Validation

@@ -17,7 +17,7 @@ use axum::extract::{Request, State};
 use axum::http::{header, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde_json::json;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -241,7 +241,9 @@ pub fn build_api_router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/readyz", get(readyz_handler))
-        .route("/metrics", get(metrics_not_exposed))
+        .route("/metrics", any(metrics_not_exposed))
+        .route("/metrics/", any(metrics_not_exposed))
+        .route("/metrics/{*rest}", any(metrics_not_exposed))
         .nest("/admin/api/v1", api_v1);
 
     if let Some(ref dist_dir) = state.web_dist {

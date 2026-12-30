@@ -119,4 +119,24 @@ describe('Admin Portal auth and fail-closed RBAC gating', () => {
     expect(screen.queryByRole('button', { name: 'Create Tenant' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Suspend' })).toBeDisabled();
   });
+
+  it('resets selectedTenantId, selectedClusterKey, and activeNav on clearSession (M-1)', () => {
+    useAdminStore.setState({
+      token: 'tok-sa',
+      principal: makePrincipal('platform_superadmin'),
+      authChecked: true,
+      activeNav: 'clusters',
+      selectedTenantId: 'tenant-beta',
+      selectedClusterKey: 'agistack-beta/cluster-beta',
+    });
+
+    useAdminStore.getState().clearSession();
+
+    const next = useAdminStore.getState();
+    expect(next.token).toBeNull();
+    expect(next.principal).toBeNull();
+    expect(next.activeNav).toBe('overview');
+    expect(next.selectedTenantId).toBeNull();
+    expect(next.selectedClusterKey).toBeNull();
+  });
 });

@@ -40,8 +40,8 @@ const REPO_ROOT = path.resolve(__dirname, "..", "..");
 
 const DATABASE_URL =
   process.env.TEST_DATABASE_URL || process.env.AGISTACK_TEST_DATABASE_URL || "";
-const FIXTURE_PASSWORD =
-  process.env.AGISTACK_DUAL_TENANT_FIXTURE_PASSWORD || "AgistackTest!123";
+// Matches FIXTURE_DEFAULT_PASSWORD in apps/admin-api/src/seed.rs.
+const FIXTURE_PASSWORD = "AgistackTest!123";
 const SHARED_SECRET =
   "agistack-e2e-shared-hmac-secret-key-at-least-48-bytes-long-012345";
 const VAULT_MASTER_KEY =
@@ -112,7 +112,6 @@ describe("SaaS Admin Portal Live Dual-Tenant Isolation E2E", () => {
       {
         SECRET_KEY: SHARED_SECRET,
         AGISTACK_VAULT_MASTER_KEY: VAULT_MASTER_KEY,
-        AGISTACK_DUAL_TENANT_FIXTURE_PASSWORD: FIXTURE_PASSWORD,
         RUST_LOG: "info",
       },
       "agistack-admin-api",
@@ -314,9 +313,7 @@ describe("SaaS Admin Portal Live Dual-Tenant Isolation E2E", () => {
 
     const suspendChallenge = await issueChallenge(adminUrl, superadminToken, {
       action: "tenant.suspend",
-      resource_type: "tenant",
       target_ref: "tenant-alpha",
-      target_tenant_id: "tenant-alpha",
       payload: { status: "suspended" },
     });
     const suspendRes = await apiJson(adminUrl, "/admin/api/v1/tenants/tenant-alpha", {
@@ -424,49 +421,67 @@ describe("SaaS Admin Portal Live Dual-Tenant Isolation E2E", () => {
     });
     assert.equal(tightenRes.status, 200, tightenRes.text);
 
-    const alphaLogin = await hostLogin(hostUrl, "alpha-admin@agistack.test", FIXTURE_PASSWORD, "tenant-alpha");
-    const firstKey = await apiJson(hostUrl, "/api/v1/auth/api-keys", {
-      method: "POST",
-      token: alphaLogin.access_token,
-      body: { label: "quota-key-1", role: "member" },
-    });
-    assert.equal(firstKey.status, 200, firstKey.text);
+    let createdKeyId = "";
+    try {
+      const alphaLogin = await hostLogin(hostUrl, "alpha-admin@agistack.test", FIXTURE_PASSWORD, "tenant-alpha");
+      const firstKey = await apiJson(hostUrl, "/api/v1/auth/api-keys", {
+        method: "POST",
+        token: alphaLogin.access_token,
+        body: { label: "quota-key-1", role: "member" },
+      });
+      assert.equal(firstKey.status, 200, firstKey.text);
+      createdKeyId = firstKey.json.key_id;
 
-    const secondKey = await apiJson(hostUrl, "/api/v1/auth/api-keys", {
-      method: "POST",
-      token: alphaLogin.access_token,
-      body: { label: "quota-key-2", role: "member" },
-    });
-    assert.equal(secondKey.status, 429, `Expected 429 QUOTA_EXCEEDED, got ${secondKey.status} ${secondKey.text}`);
-    assert.match(secondKey.text, /quota/i);
+      const secondKey = await apiJson(hostUrl, "/api/v1/auth/api-keys", {
+        method: "POST",
+        token: alphaLogin.access_token,
+        body: { label: "quota-key-2", role: "member" },
+      });
+      assert.equal(secondKey.status, 429, `Expected 429 QUOTA_EXCEEDED, got ${secondKey.status} ${secondKey.text}`);
+      assert.match(secondKey.text, /quota/i);
 
-    const usageRes = await apiJson(adminUrl, "/admin/api/v1/tenants/tenant-alpha/usage", { token: superadminToken });
-    assert.equal(usageRes.status, 200);
-    const apiKeysDim = usageRes.json.items.find((d) => d.dimension === "api_keys");
-    assert.ok(apiKeysDim && apiKeysDim.support === "authoritative" && apiKeysDim.limit === 1 && apiKeysDim.used >= 1);
+      const usageRes = await apiJson(adminUrl, "/admin/api/v1/tenants/tenant-alpha/usage", { token: superadminToken });
+      assert.equal(usageRes.status, 200);
+      const apiKeysDim = usageRes.json.items.find((d) => d.dimension === "api_keys");
+      assert.ok(apiKeysDim && apiKeysDim.support === "authoritative" && apiKeysDim.limit === 1 && apiKeysDim.used >= 1);
 
-    const reservationsRes = await apiJson(
-      adminUrl,
-      "/admin/api/v1/tenants/tenant-alpha/reservations?active_only=false",
-      { token: superadminToken },
-    );
-    assert.equal(reservationsRes.status, 200);
-    assert.ok(
-      reservationsRes.json.some((r) => r.dimension === "api_keys" && r.state === "committed"),
-      `expected committed api_keys reservation, got: ${reservationsRes.text}`,
-    );
+      const reservationsRes = await apiJson(
+        adminUrl,
+        "/admin/api/v1/tenants/tenant-alpha/reservations?active_only=false",
+        { token: superadminToken },
+      );
+      assert.equal(reservationsRes.status, 200);
+      assert.ok(
+        reservationsRes.json.some((r) => r.dimension === "api_keys" && r.state === "committed"),
+        `expected committed api_keys reservation, got: ${reservationsRes.text}`,
+      );
 
-    const ledgerRes = await apiJson(adminUrl, "/admin/api/v1/tenants/tenant-alpha/ledger?limit=20", { token: superadminToken });
-    assert.equal(ledgerRes.status, 200);
-    assert.ok(Array.isArray(ledgerRes.json));
+      const ledgerRes = await apiJson(adminUrl, "/admin/api/v1/tenants/tenant-alpha/ledger?limit=20", { token: superadminToken });
+      assert.equal(ledgerRes.status, 200);
+      assert.ok(Array.isArray(ledgerRes.json));
+    } finally {
+      if (createdKeyId) {
+        await apiJson(adminUrl, `/admin/api/v1/api-keys/${encodeURIComponent(createdKeyId)}/revoke`, {
+          method: "POST",
+          token: superadminToken,
+        });
+      }
+      await apiJson(adminUrl, "/admin/api/v1/tenants/tenant-alpha/quota", {
+        method: "PUT",
+        token: superadminToken,
+        body: {
+          expected_revision: tightenRes.json.revision,
+          enforcement_mode: quotaBefore.json.enforcement_mode,
+          limits: quotaBefore.json.limits,
+        },
+      });
+    }
   });
 
   it("4. enforces double-confirmation anti-replay (409 Conflict)", async () => {
     const challenge = await issueChallenge(adminUrl, superadminToken, {
       action: "cluster.maintenance",
-      resource_type: "agistack_cluster",
       target_ref: "agistack-alpha/cluster-alpha",
-      target_tenant_id: null,
       payload: { paused: true, force_resume_token: null },
     });
     const body = {
@@ -495,9 +510,7 @@ describe("SaaS Admin Portal Live Dual-Tenant Isolation E2E", () => {
 
     const resumeChallenge = await issueChallenge(adminUrl, superadminToken, {
       action: "cluster.maintenance",
-      resource_type: "agistack_cluster",
       target_ref: "agistack-alpha/cluster-alpha",
-      target_tenant_id: null,
       payload: { paused: false, force_resume_token: null },
     });
     const resumed = await apiJson(adminUrl, "/admin/api/v1/clusters/agistack-alpha/cluster-alpha/maintenance", {
@@ -640,6 +653,8 @@ describe("SaaS Admin Portal Live Dual-Tenant Isolation E2E", () => {
     assert.match(await fallbackResp.text(), /SaaS Admin Portal/);
 
     assert.equal((await fetch(`${adminUrl}/metrics`)).status, 404);
+    assert.equal((await fetch(`${adminUrl}/metrics/`)).status, 404);
+    assert.equal((await fetch(`${adminUrl}/metrics/extra`)).status, 404);
 
     const internalMetrics = await fetch(`${adminMetricsUrl}/metrics`);
     assert.equal(internalMetrics.status, 200);

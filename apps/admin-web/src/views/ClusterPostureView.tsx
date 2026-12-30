@@ -44,10 +44,16 @@ export function ClusterPostureView() {
   const loadClusters = useCallback(async () => {
     const list = await adminApi.listClusters();
     setClusters(list);
-    if (list.length > 0 && !selectedClusterKey) {
-      setSelectedClusterKey(`${list[0].namespace}/${list[0].name}`);
+    const currentKey = useAdminStore.getState().selectedClusterKey;
+    if (list.length > 0) {
+      const firstKey = `${list[0].namespace}/${list[0].name}`;
+      if (!currentKey || !list.some((c) => `${c.namespace}/${c.name}` === currentKey)) {
+        setSelectedClusterKey(firstKey);
+      }
+    } else if (currentKey) {
+      setSelectedClusterKey(null);
     }
-  }, [selectedClusterKey, setSelectedClusterKey]);
+  }, [setSelectedClusterKey]);
 
   const loadPosture = useCallback(async (clusterKey: string) => {
     const [ns, name] = clusterKey.split('/');

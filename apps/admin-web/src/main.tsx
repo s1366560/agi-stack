@@ -2,6 +2,7 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 
 import '@/styles/tokens.css';
+import '@agistack/ui-primitives/styles.css';
 import '@/styles/admin.css';
 import { App } from '@/App';
 
