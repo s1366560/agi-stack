@@ -16,8 +16,8 @@ use serde_json::{json, Value};
 use super::catalog::{authorize_session, HOST_TASK};
 use super::checkpoint::{
     aggregate, compatible, flatten_step, mark_retry, mint_hex_32, mint_uuid_v4, operation_marker,
-    seal, summary_json, update_summaries, width, WorkflowCheckpoint, WorkflowRunRecord,
-    DEFAULT_APPROVAL_GATE_TTL_MS, RESUME, RUN_LEASE_TTL_MS, WAIT,
+    seal, step_task_id, summary_json, update_summaries, width, WorkflowCheckpoint,
+    WorkflowRunRecord, DEFAULT_APPROVAL_GATE_TTL_MS, RESUME, RUN_LEASE_TTL_MS, WAIT,
 };
 use super::journal::{commit_run, read_run_entry, PERM_READ, PERM_WRITE};
 
@@ -43,6 +43,8 @@ pub(super) struct BranchTaskPayload {
     pub prior: Vec<WorkflowStepOutcome>,
     pub send: bool,
     pub intervention: Option<WorkflowIntervention>,
+    #[serde(default)]
+    pub entropy_hex: String,
 }
 
 pub(super) async fn eval_prepare(
@@ -154,6 +156,7 @@ struct AgentStepArgs<'a> {
     prompt: &'a str,
     preset_id: Option<&'a str>,
     intervention: Option<&'a WorkflowIntervention>,
+    entropy_hex: &'a str,
 }
 
 struct ReservePos<'a> {
@@ -174,6 +177,7 @@ async fn run_tracked_agent_step(
         prompt,
         preset_id,
         intervention,
+        entropy_hex,
     } = args;
     let sid = session.id;
     let Some(mut data) = operation_marker(prior) else {
@@ -212,7 +216,11 @@ async fn run_tracked_agent_step(
             .is_some_and(|a| a.iter().any(|v| v == "resume"))
     {
         let now_ms = host.clock_now_ms().await.unwrap_or(0);
-        let req_id = mint_uuid_v4(now_ms, &format!("resume:{sid}:{}", prior.step_id));
+        let req_id = mint_uuid_v4(
+            now_ms,
+            entropy_hex,
+            &format!("resume:{sid}:{}", prior.step_id),
+        );
         command["resume"] = json!({
             "session_id": sid,
             "request_id": req_id,
@@ -316,6 +324,7 @@ pub(super) fn execute_step<'a>(
             prior,
             send,
             intervention,
+            entropy_hex,
         } = payload;
         if prior.last().is_some_and(|out| {
             out.status != RESUME
@@ -345,6 +354,7 @@ pub(super) fn execute_step<'a>(
                         prompt: &prompt,
                         preset_id: preset_id.as_deref(),
                         intervention: intervention.as_ref(),
+                        entropy_hex: &entropy_hex,
                     },
                 )
                 .await,
@@ -367,7 +377,11 @@ pub(super) fn execute_step<'a>(
                 let expires_at_ms = paused_at_ms.saturating_add(gate_ttl_ms);
                 let call_id = format!(
                     "wf-gate-{id}-{}",
-                    mint_hex_32(paused_at_ms, &format!("gate:{session_id}:{id}"))
+                    mint_hex_32(
+                        paused_at_ms,
+                        &entropy_hex,
+                        &format!("gate:{session_id}:{id}")
+                    )
                 );
                 vec![WorkflowStepOutcome {
                     step_id: id,
@@ -391,6 +405,7 @@ pub(super) fn execute_step<'a>(
                     &prior,
                     send,
                     intervention.as_ref(),
+                    &entropy_hex,
                 )
                 .await;
                 let mut out = combined;
@@ -413,10 +428,11 @@ async fn execute_parallel_branches(
     prior: &[WorkflowStepOutcome],
     send: bool,
     intervention: Option<&WorkflowIntervention>,
+    entropy_hex: &str,
 ) -> Vec<WorkflowStepOutcome> {
     let mut items = Vec::with_capacity(branches.len());
     let mut offset = 0usize;
-    for branch in branches {
+    for (idx, branch) in branches.iter().enumerate() {
         let start = offset;
         offset += width(branch);
         let slice = prior.get(start..offset).unwrap_or_default().to_vec();
@@ -428,6 +444,7 @@ async fn execute_parallel_branches(
             prior: slice,
             send,
             intervention: intervention.cloned(),
+            entropy_hex: format!("{entropy_hex}:b{idx}"),
         });
     }
     if items.len() <= 1 {
@@ -537,6 +554,7 @@ async fn reserve_operations(
             WorkflowStep::AgentPrompt { id, .. } => {
                 let op_uuid = mint_uuid_v4(
                     now_ms,
+                    &ctx.info.entropy_hex,
                     &format!("op:{}:{}:{}:{slot}", current.run_id, current.session_id, id),
                 );
                 (
@@ -555,7 +573,11 @@ async fn reserve_operations(
             WorkflowStep::ApprovalGate { id, prompt } => {
                 let call_id = format!(
                     "wf-gate-{id}-{}",
-                    mint_hex_32(now_ms, &format!("gate:{}:{}:{slot}", current.run_id, id),)
+                    mint_hex_32(
+                        now_ms,
+                        &ctx.info.entropy_hex,
+                        &format!("gate:{}:{}:{slot}", current.run_id, id),
+                    )
                 );
                 (
                     id.clone(),
@@ -602,6 +624,139 @@ async fn reserve_operations(
     Ok(true)
 }
 
+pub(super) struct StepAdvance<'a> {
+    pub seq: i64,
+    pub current: WorkflowRunRecord,
+    pub index: usize,
+    pub call: Option<&'a str>,
+    pub background_chained: bool,
+}
+
+pub(super) async fn advance_single_step(
+    host: &GuestHostApi,
+    ctx: &ExecCtx<'_>,
+    def: &WorkflowDefinition,
+    args: StepAdvance<'_>,
+) -> Result<(i64, WorkflowRunRecord), PluginError> {
+    let StepAdvance {
+        mut seq,
+        mut current,
+        index,
+        call,
+        background_chained,
+    } = args;
+    let Some(step) = def.steps.get(index) else {
+        return Ok((seq, current));
+    };
+    let offset: usize = def.steps[..index].iter().map(width).sum();
+    if let Ok(Some((latest_seq, latest))) =
+        read_run_entry(host, PERM_READ, &current.run_id, None).await
+    {
+        if latest_seq != seq || latest.status == "cancelled" {
+            return Ok((latest_seq, latest));
+        }
+    }
+    let binding = current
+        .checkpoint
+        .as_ref()
+        .ok_or_else(|| PluginError::new("conflict", "approval unavailable or stale"))?
+        .binding
+        .clone();
+    let send = reserve_operations(
+        host,
+        ctx,
+        &mut seq,
+        &mut current,
+        step,
+        ReservePos {
+            index,
+            offset,
+            binding: &binding,
+            call,
+        },
+    )
+    .await?;
+    let cp = current
+        .checkpoint
+        .as_ref()
+        .ok_or_else(|| PluginError::new("conflict", "approval unavailable or stale"))?;
+    let saved = current
+        .steps
+        .get(offset..)
+        .ok_or_else(|| PluginError::new("conflict", "approval unavailable or stale"))?
+        .to_vec();
+    let mut batch = execute_step(
+        host,
+        BranchTaskPayload {
+            step: step.clone(),
+            session_id: current.session_id.clone(),
+            session_identity: ctx.session_identity.to_owned(),
+            session_generation: ctx.session_generation,
+            prior: saved,
+            send,
+            intervention: ctx.intervention.cloned(),
+            entropy_hex: ctx.info.entropy_hex.clone(),
+        },
+    )
+    .await;
+    mark_retry(&mut batch, index, &cp.binding);
+    let more = index + 1 < def.steps.len();
+    let policy_reply = host
+        .eval_pinned_policy(
+            &cp.artifact,
+            "workflow.advance",
+            json!({
+                "states": batch.iter().map(|s| &s.status).collect::<Vec<_>>(),
+                "more": more,
+            }),
+        )
+        .await;
+    let expected = match aggregate(&batch) {
+        "completed" if more => "running",
+        other => other,
+    };
+    let status = if policy_reply.as_ref().ok().and_then(Value::as_str) == Some(expected) {
+        expected
+    } else {
+        for gate in batch
+            .iter_mut()
+            .filter(|s| s.kind == "approval_gate" && s.status == WAIT)
+        {
+            gate.status = "failed".to_owned();
+        }
+        "failed"
+    };
+    for gate in batch.iter_mut().filter(|s| s.kind == "approval_gate") {
+        let mut payload: Value = serde_json::from_str(&gate.output)
+            .map_err(|_| PluginError::new("conflict", "approval unavailable or stale"))?;
+        payload["binding"] = json!(cp.binding);
+        payload["next"] = json!(index + 1);
+        gate.output = payload.to_string();
+    }
+    let now_ms = host.clock_now_ms().await.unwrap_or(0);
+    let mut updated = current.clone();
+    updated.steps.truncate(offset);
+    updated.steps.extend(batch);
+    updated.status = status.to_owned();
+    if status == "running" {
+        updated.owner_boot_id = ctx.info.boot_id.clone();
+        updated.lease_expires_at_ms = Some(now_ms.saturating_add(RUN_LEASE_TTL_MS));
+        updated.active_task_id =
+            (background_chained && more).then(|| step_task_id(&updated.run_id, index + 1));
+    } else {
+        updated.owner_boot_id = None;
+        updated.lease_expires_at_ms = None;
+        updated.active_task_id = None;
+    }
+    updated.last_decision_call_id = call.map(str::to_owned);
+    if status == "failed" {
+        update_summaries(&mut updated).map_err(|m| PluginError::new("conflict", m))?;
+    }
+    seal(&mut updated).map_err(|m| PluginError::new("conflict", m))?;
+    let next_seq = commit_run(host, PERM_WRITE, seq, &updated, call, false).await?;
+    Ok((next_seq, updated))
+}
+
 pub(super) async fn advance(
     host: &GuestHostApi,
     ctx: &ExecCtx<'_>,
@@ -611,113 +766,23 @@ pub(super) async fn advance(
     start: usize,
     call: Option<&str>,
 ) -> Result<WorkflowRunRecord, PluginError> {
-    let mut offset: usize = def.steps[..start].iter().map(width).sum();
-    for (i, step) in def.steps.iter().enumerate().skip(start) {
-        // Respect out-of-band cancellation committed between steps.
-        if let Ok(Some((latest_seq, latest))) =
-            read_run_entry(host, PERM_READ, &current.run_id, None).await
-        {
-            if latest_seq != seq || latest.status == "cancelled" {
-                return Ok(latest);
-            }
-        }
-        let binding = current
-            .checkpoint
-            .as_ref()
-            .ok_or_else(|| PluginError::new("conflict", "approval unavailable or stale"))?
-            .binding
-            .clone();
-        let send = reserve_operations(
+    for index in start..def.steps.len() {
+        let (next_seq, updated) = advance_single_step(
             host,
             ctx,
-            &mut seq,
-            &mut current,
-            step,
-            ReservePos {
-                index: i,
-                offset,
-                binding: &binding,
+            def,
+            StepAdvance {
+                seq,
+                current,
+                index,
                 call,
+                background_chained: false,
             },
         )
         .await?;
-        let cp = current
-            .checkpoint
-            .as_ref()
-            .ok_or_else(|| PluginError::new("conflict", "approval unavailable or stale"))?;
-        let saved = current
-            .steps
-            .get(offset..)
-            .ok_or_else(|| PluginError::new("conflict", "approval unavailable or stale"))?
-            .to_vec();
-        let mut batch = execute_step(
-            host,
-            BranchTaskPayload {
-                step: step.clone(),
-                session_id: current.session_id.clone(),
-                session_identity: ctx.session_identity.to_owned(),
-                session_generation: ctx.session_generation,
-                prior: saved,
-                send,
-                intervention: ctx.intervention.cloned(),
-            },
-        )
-        .await;
-        mark_retry(&mut batch, i, &cp.binding);
-        let more = i + 1 < def.steps.len();
-        let policy_reply = host
-            .eval_pinned_policy(
-                &cp.artifact,
-                "workflow.advance",
-                json!({
-                    "states": batch.iter().map(|s| &s.status).collect::<Vec<_>>(),
-                    "more": more,
-                }),
-            )
-            .await;
-        let expected = match aggregate(&batch) {
-            "completed" if more => "running",
-            other => other,
-        };
-        let status = if policy_reply.as_ref().ok().and_then(Value::as_str) == Some(expected) {
-            expected
-        } else {
-            for gate in batch
-                .iter_mut()
-                .filter(|s| s.kind == "approval_gate" && s.status == WAIT)
-            {
-                gate.status = "failed".to_owned();
-            }
-            "failed"
-        };
-        for gate in batch.iter_mut().filter(|s| s.kind == "approval_gate") {
-            let mut payload: Value = serde_json::from_str(&gate.output)
-                .map_err(|_| PluginError::new("conflict", "approval unavailable or stale"))?;
-            payload["binding"] = json!(cp.binding);
-            payload["next"] = json!(i + 1);
-            gate.output = payload.to_string();
-        }
-        let now_ms = host.clock_now_ms().await.unwrap_or(0);
-        let mut updated = current.clone();
-        updated.steps.truncate(offset);
-        updated.steps.extend(batch);
-        offset = updated.steps.len();
-        updated.status = status.to_owned();
-        if status == "running" {
-            updated.owner_boot_id = ctx.info.boot_id.clone();
-            updated.lease_expires_at_ms = Some(now_ms.saturating_add(RUN_LEASE_TTL_MS));
-        } else {
-            updated.owner_boot_id = None;
-            updated.lease_expires_at_ms = None;
-        }
-        updated.last_decision_call_id = call.map(str::to_owned);
-        if status == "failed" {
-            update_summaries(&mut updated).map_err(|m| PluginError::new("conflict", m))?;
-        }
-        seal(&mut updated).map_err(|m| PluginError::new("conflict", m))?;
-        seq = commit_run(host, PERM_WRITE, seq, &updated, call, false).await?;
+        seq = next_seq;
         current = updated;
-        if status != "running" {
+        if current.status != "running" {
             break;
         }
     }

@@ -344,6 +344,7 @@ impl GuestHostApi {
             project_id: self.scoped.journal_project_id(),
             artifact: self.scoped.policy_artifact().map(str::to_owned),
             boot_id: Some(self.scoped.boot_id()),
+            entropy_hex: self.scoped.mint_entropy_hex(),
         })
     }
 

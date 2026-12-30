@@ -17,7 +17,7 @@ use super::catalog::{
     HOST_TASK,
 };
 use super::checkpoint::{
-    digest, is_approval_gate_expired, mint_hex_32, mint_uuid_v4, retry_index, seal,
+    digest, is_approval_gate_expired, mint_hex_32, mint_uuid_v4, retry_index, seal, step_task_id,
     update_summaries, validate_gate, validate_resume_request, RunScope, WorkflowCheckpoint,
     WorkflowRunRecord, RESUME, RUN_LEASE_TTL_MS, WAIT,
 };
@@ -183,9 +183,23 @@ async fn post_workflows(req: PluginHttpRequest, host: &GuestHostApi) -> PluginHt
         Ok(b) => b,
         Err(e) => return error_response(400, format!("invalid workflow definition: {e}")),
     };
+    let info = match host.host_runtime_info().await {
+        Ok(i) => i,
+        Err(err) => return map_err_to_http(&err),
+    };
     let now_ms = host.clock_now_ms().await.unwrap_or(0);
     let id = match body.custom_id {
-        None => format!("wf-{}", mint_uuid_v4(now_ms, &body.name)),
+        None => format!(
+            "wf-{}",
+            mint_uuid_v4(
+                now_ms,
+                &info.entropy_hex,
+                &format!(
+                    "def:{}:{}:{}",
+                    req.principal.tenant_id, req.principal.user_id, body.name
+                ),
+            )
+        ),
         Some(raw) if !raw.trim().is_empty() => raw,
         Some(_) => return error_response(400, "invalid workflow ID"),
     };
@@ -319,17 +333,25 @@ async fn post_run_cancel(req: PluginHttpRequest, host: &GuestHostApi) -> PluginH
     if !matches!(current.status.as_str(), "running" | WAIT | RESUME) {
         return error_response(409, "workflow run changed");
     }
+    let cancel_task_id = current
+        .active_task_id
+        .clone()
+        .unwrap_or_else(|| step_task_id(&run_id, 0));
     let mut stopped = current.clone();
     stopped.status = "cancelled".to_owned();
     stopped.owner_boot_id = None;
     stopped.lease_expires_at_ms = None;
+    stopped.active_task_id = None;
     if stopped.checkpoint.is_some() && seal(&mut stopped).is_err() {
         return error_response(409, "workflow run changed");
     }
     match commit_run(host, PERM_WRITE, seq, &stopped, None, false).await {
         Ok(_) => {
             let _ = host
-                .events_request(HOST_TASK, json!({ "op": "cancel", "task_id": run_id }))
+                .events_request(
+                    HOST_TASK,
+                    json!({ "op": "cancel", "task_id": cancel_task_id }),
+                )
                 .await;
             json_response(200, json!(stopped.to_public_dto()))
         }
@@ -364,17 +386,26 @@ async fn post_workflow_run(req: PluginHttpRequest, host: &GuestHostApi) -> Plugi
     {
         return error_response(400, "provide session_id and one continuation");
     }
-    let now_ms = host.clock_now_ms().await.unwrap_or(0);
-    let sid = body
-        .session_id
-        .clone()
-        .unwrap_or_else(|| format!("wf-{workflow_id}-{}", mint_hex_32(now_ms, &workflow_id)));
-
     let admin = is_superadmin(host, &req).await;
     let info = match host.host_runtime_info().await {
         Ok(i) => i,
         Err(err) => return map_err_to_http(&err),
     };
+    let now_ms = host.clock_now_ms().await.unwrap_or(0);
+    let sid = body.session_id.clone().unwrap_or_else(|| {
+        format!(
+            "wf-{workflow_id}-{}",
+            mint_hex_32(
+                now_ms,
+                &info.entropy_hex,
+                &format!(
+                    "sid:{}:{}:{workflow_id}",
+                    req.principal.tenant_id, req.principal.user_id
+                ),
+            )
+        )
+    });
+
     let auth = match authorize_session(host, &sid, create).await {
         Ok(a) => a,
         Err(err) => return map_err_to_http(&err),
@@ -404,7 +435,6 @@ async fn post_workflow_run(req: PluginHttpRequest, host: &GuestHostApi) -> Plugi
             workflow_id: &workflow_id,
             sid: &sid,
             roots: &roots,
-            root_paths: &root_paths,
             background,
             scope: &scope,
             ctx: &exec_ctx,
@@ -458,6 +488,7 @@ async fn handle_resume(
     claimed.status = "running".to_owned();
     claimed.owner_boot_id = ctx.info.boot_id.clone();
     claimed.lease_expires_at_ms = Some(now_ms.saturating_add(RUN_LEASE_TTL_MS));
+    claimed.active_task_id = None;
     if seal(&mut claimed).is_err() {
         return error_response(409, "approval unavailable or stale");
     }
@@ -574,6 +605,7 @@ async fn handle_decision(
             claimed.owner_boot_id = None;
             claimed.lease_expires_at_ms = None;
         }
+        claimed.active_task_id = None;
         claimed.last_decision_call_id = Some(call_id.to_owned());
         if seal(&mut claimed).is_err() {
             return error_response(409, "approval unavailable or stale");
@@ -602,7 +634,6 @@ struct StartFreshReq<'a> {
     workflow_id: &'a str,
     sid: &'a str,
     roots: &'a [(usize, String)],
-    root_paths: &'a [String],
     background: bool,
     scope: &'a RunScope<'a>,
     ctx: &'a ExecCtx<'a>,
@@ -617,7 +648,6 @@ async fn handle_start_fresh(
         workflow_id,
         sid,
         roots,
-        root_paths,
         background,
         scope,
         ctx,
@@ -632,7 +662,11 @@ async fn handle_start_fresh(
     let now_ms = host.clock_now_ms().await.unwrap_or(0);
     let run_id = format!(
         "wf-{}",
-        mint_hex_32(now_ms, &format!("run:{sid}:{workflow_id}"))
+        mint_hex_32(
+            now_ms,
+            &ctx.info.entropy_hex,
+            &format!("run:{}:{}:{sid}:{workflow_id}", scope.tenant, scope.user),
+        )
     );
     let Ok(definition_digest) = digest(&definition) else {
         return error_response(400, "invalid workflow definition");
@@ -667,6 +701,8 @@ async fn handle_start_fresh(
     } else {
         "running"
     };
+    let initial_task =
+        (background && initial_status == "running").then(|| step_task_id(&run_id, 0));
     let mut first = WorkflowRunRecord {
         run_id: run_id.clone(),
         workflow_id: workflow_id.to_owned(),
@@ -681,6 +717,7 @@ async fn handle_start_fresh(
         lease_expires_at_ms: (initial_status == "running")
             .then(|| now_ms.saturating_add(RUN_LEASE_TTL_MS)),
         last_decision_call_id: None,
+        active_task_id: initial_task.clone(),
     };
     if seal(&mut first).is_err() {
         return error_response(400, "invalid workflow context");
@@ -696,17 +733,17 @@ async fn handle_start_fresh(
         return json_response(200, json!(first.to_public_dto()));
     }
     if background {
+        let task_id = initial_task.unwrap_or_else(|| step_task_id(&run_id, 0));
         let spawn = host
             .events_request(
                 HOST_TASK,
                 json!({
                     "op": "spawn",
-                    "task_id": run_id,
+                    "task_id": task_id,
                     "topic": TOPIC_INTERNAL_STEP,
                     "payload": {
                         "run_id": first.run_id,
                         "session_id": sid,
-                        "roots": root_paths,
                         "start": 0,
                     },
                     "on_cancel_topic": TOPIC_INTERNAL_INTERRUPT,
@@ -714,6 +751,12 @@ async fn handle_start_fresh(
             )
             .await;
         if spawn.is_err() {
+            first.status = "interrupted".to_owned();
+            first.owner_boot_id = None;
+            first.lease_expires_at_ms = None;
+            first.active_task_id = None;
+            let _ = seal(&mut first);
+            let _ = commit_run(host, PERM_WRITE, seq, &first, None, false).await;
             return error_response(503, "workflow background task unavailable");
         }
         return json_response(200, json!(first.to_public_dto()));

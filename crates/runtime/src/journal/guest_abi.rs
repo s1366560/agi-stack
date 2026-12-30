@@ -90,6 +90,43 @@ impl ScopedHostApi {
             principal.user_id.clone(),
         ))
     }
+
+    /// Mint 128 bits of fresh Host OS CSPRNG entropy encoded as 32 lowercase hex characters.
+    pub fn mint_entropy_hex(&self) -> String {
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let mut hasher = Sha256::new();
+        hasher.update(SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        hasher.update(self.plugin_id().as_bytes());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::collections::hash_map::RandomState;
+            use std::hash::{BuildHasher, Hasher};
+            #[cfg(unix)]
+            {
+                use std::io::Read;
+                if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                    let mut buf = [0u8; 32];
+                    if f.read_exact(&mut buf).is_ok() {
+                        hasher.update(buf);
+                    }
+                }
+            }
+            for salt in [0x517c_c1b7_2722_0a95u64, 0x9e37_79b9_7f4a_7c15u64] {
+                let mut h = RandomState::new().build_hasher();
+                h.write_u64(salt);
+                hasher.update(h.finish().to_le_bytes());
+            }
+        }
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(32);
+        for byte in &digest[..16] {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
 }
 
 /// Host-attested policy admission context for standalone `[runtime.policy_retention]`

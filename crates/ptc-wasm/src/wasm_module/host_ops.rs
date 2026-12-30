@@ -691,6 +691,7 @@ async fn dispatch_misc_op(
                     .and_then(|p| p.current_artifact())
                     .map(str::to_owned),
                 boot_id: Some(host.boot_id()),
+                entropy_hex: host.mint_entropy_hex(),
             };
             Ok(Ok(json!(info)))
         }

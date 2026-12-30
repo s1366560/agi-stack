@@ -247,6 +247,8 @@ pub struct AbiHostRuntimeInfo {
     pub artifact: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub entropy_hex: String,
 }
 
 /// Request passed to `eval_pinned_policy` to invoke a pure zero-import policy

@@ -210,7 +210,9 @@ pub(super) async fn commit_run(
                     append,
                     trim: Vec::new(),
                     admit_policy,
-                    expires_at_ms: None,
+                    expires_at_ms: (record.status == "running")
+                        .then_some(record.lease_expires_at_ms)
+                        .flatten(),
                 },
             )
             .await?;
@@ -261,6 +263,7 @@ pub(super) async fn maybe_recover_orphaned(
     record.status = next_status.to_owned();
     record.owner_boot_id = None;
     record.lease_expires_at_ms = None;
+    record.active_task_id = None;
     if record.checkpoint.is_some() && seal(&mut record).is_err() {
         return (seq, record);
     }

@@ -451,6 +451,7 @@ async fn callback(
             project_id: host.journal_project_id(),
             artifact: None,
             boot_id: Some(host.boot_id()),
+            entropy_hex: host.mint_entropy_hex(),
         })),
         HostCall::EvalPinnedPolicy { .. } => Err(abi::PluginError::new(
             "eval_pinned_policy",

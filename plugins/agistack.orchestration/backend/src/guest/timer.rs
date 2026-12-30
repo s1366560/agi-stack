@@ -187,6 +187,12 @@ pub(super) async fn handle_timer_fired(
     env: EventEnvelope,
     host: &GuestHostApi,
 ) -> Result<Value, PluginError> {
+    if env.source_plugin != "host" {
+        return Err(PluginError::new(
+            "permission_denied",
+            "orchestration timer callback requires host caller",
+        ));
+    }
     let inner = env.payload.get("payload").cloned().unwrap_or(env.payload);
     let parsed: TimerPayload = serde_json::from_value(inner)
         .map_err(|_| PluginError::new("invalid_request", "invalid orchestration timer payload"))?;
@@ -333,7 +339,7 @@ async fn on_fire_timer(
         // Arm the durable retry timer BEFORE touching Agent so crashes,
         // aborted reservations, lost acknowledgements, or slot retirement
         // always recover cleanly.
-        let _ = host
+        let armed = host
             .timer_arm(AbiTimerArmRequest {
                 timer_id: deliver_timer_id(&op),
                 fire_at_ms: now.saturating_add(3_000),
@@ -341,9 +347,26 @@ async fn on_fire_timer(
                 payload: json!({ "kind": "deliver", "operation_id": op }),
                 session_id: (!tenant_wide).then_some(entry.session_id.clone()),
             })
+            .await
+            .is_ok();
+        let delivered = deliver_operation(host, &op, now).await;
+        if matches!(delivered, Ok(AbiTimerCallbackAction::Disarm)) {
+            if armed {
+                let _ = host.timer_cancel(&deliver_timer_id(&op)).await;
+            }
+        } else if !armed {
+            let _ = mutate_journal(host, PERM_WRITE, |s| {
+                let removed = s.pending.remove(&op)?;
+                if let Some(row) = s.entries.get_mut(&removed.schedule_id) {
+                    if row.pending_operation_id.as_deref() == Some(op.as_str()) {
+                        row.pending_operation_id = None;
+                    }
+                    row.failed_due_ms = Some(removed.due_ms);
+                }
+                s.record_failure(&removed, "timer_arm_failed");
+                Some(((), None))
+            })
             .await;
-        if let Ok(AbiTimerCallbackAction::Disarm) = deliver_operation(host, &op, now).await {
-            let _ = host.timer_cancel(&deliver_timer_id(&op)).await;
         }
     } else if !skip_misfired && entry.prompt.trim().is_empty() {
         let _ = host

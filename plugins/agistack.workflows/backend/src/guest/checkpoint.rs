@@ -46,6 +46,8 @@ pub(super) struct WorkflowRunRecord {
     pub lease_expires_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_decision_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_task_id: Option<String>,
 }
 
 impl WorkflowRunRecord {
@@ -75,11 +77,21 @@ pub(super) fn digest(value: impl Serialize) -> Result<String, &'static str> {
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
-pub(super) fn mint_uuid_v4(now_ms: i64, context: &str) -> String {
+pub(super) fn step_task_id(run_id: &str, step_index: usize) -> String {
+    format!("{run_id}:s{step_index}")
+}
+
+pub(super) fn run_id_from_task_id(task_id: &str) -> &str {
+    task_id.split(':').next().unwrap_or(task_id)
+}
+
+pub(super) fn mint_uuid_v4(now_ms: i64, entropy: &str, context: &str) -> String {
     let seq = ENTROPY_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut hasher = Sha256::new();
     hasher.update(now_ms.to_le_bytes());
     hasher.update(seq.to_le_bytes());
+    hasher.update(entropy.as_bytes());
+    hasher.update(b":");
     hasher.update(context.as_bytes());
     let hash = hasher.finalize();
     let mut b = [0u8; 16];
@@ -92,8 +104,8 @@ pub(super) fn mint_uuid_v4(now_ms: i64, context: &str) -> String {
     )
 }
 
-pub(super) fn mint_hex_32(now_ms: i64, context: &str) -> String {
-    mint_uuid_v4(now_ms, context).replace('-', "")
+pub(super) fn mint_hex_32(now_ms: i64, entropy: &str, context: &str) -> String {
+    mint_uuid_v4(now_ms, entropy, context).replace('-', "")
 }
 
 pub(super) fn is_valid_uuid_v4_str(s: &str) -> bool {
@@ -472,4 +484,30 @@ pub(super) fn retry_index(
         offset = end;
     }
     Err(stale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mint_uuid_uses_host_entropy_and_step_task_id_roundtrips() {
+        let a = mint_uuid_v4(
+            1_700_000_000_000,
+            "00112233445566778899aabbccddeeff",
+            "same",
+        );
+        let b = mint_uuid_v4(
+            1_700_000_000_000,
+            "ffeeddccbbaa99887766554433221100",
+            "same",
+        );
+        assert!(is_valid_uuid_v4_str(&a));
+        assert!(is_valid_uuid_v4_str(&b));
+        assert_ne!(a, b);
+        let task = step_task_id("wf-abc123", 2);
+        assert_eq!(task, "wf-abc123:s2");
+        assert_eq!(run_id_from_task_id(&task), "wf-abc123");
+        assert_eq!(run_id_from_task_id("wf-abc123"), "wf-abc123");
+    }
 }
