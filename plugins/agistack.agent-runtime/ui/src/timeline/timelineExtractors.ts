@@ -169,7 +169,21 @@ export type TimelineBodyItem =
       text: string;
     };
 
+// Do not infer a folder from a partially streamed tool call. Without a
+// complete root the reviewer can still resolve a unique path safely.
+export function changeFolder(tool: TimelineToolItem): string | undefined {
+  if (!tool.rawArguments) return;
+  try {
+    const args = JSON.parse(tool.rawArguments);
+    const root = args?.folder_root ?? args?.folderRoot;
+    return typeof root === 'string' && root ? root : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export interface TimelineModifiedFile {
+  folderRoot?: string;
   path: string;
   addedLines: number;
   removedLines: number;

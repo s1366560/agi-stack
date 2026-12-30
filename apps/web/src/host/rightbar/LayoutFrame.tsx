@@ -6,6 +6,7 @@ import type { FrameChannel } from '../frame/channel';
 import { box, clip, empty, intersect, place, seatKey, snapshot, type Box, type LayoutState, type Region, type Seat } from '../frame/layoutGeometry';
 import { layoutAccess } from '../frame/layoutAccess';
 import { layoutStorage } from './layoutStorage';
+import { reviewRequests } from '@/plugins/packages/navigation';
 
 type Props={Frame:ComponentType<any>;sdk:PluginUiSdk;props:RightbarLayoutProps; local?:boolean};
 const bottom:FrameChannel={kind:'layout'};
@@ -110,6 +111,7 @@ export function LayoutFrame({Frame,sdk,props:port,local}:Props) {
   const storage=useMemo(()=>layoutStorage(port),[storageKey,sessionId,persisted]);
   const access=useMemo(()=>layoutAccess(storage.layout),[storage]);
   const previous = useMemo(() => savedRegions(access.layout), [access]);
+  const reviews = useMemo(reviewRequests,[access]);
   const state=useMemo<LayoutState|undefined>(()=>regions && ({
     targets:regions.targets,sessionId,storageKey,entries,
     compact:compact || !!local && (regions.targets.right?.width ?? 0)<768,canReplace:!!usePublishedLayout,
@@ -125,7 +127,7 @@ export function LayoutFrame({Frame,sdk,props:port,local}:Props) {
       if (!entry || spec.location && !entry.locations.includes(spec.location)) return;
       access.navigate(spec.entryId);
       const id=crypto.randomUUID();
-      post(method,id,spec);
+      post(method,id,reviews.open(id,spec));
       return id;
     }
     return {
@@ -135,7 +137,7 @@ export function LayoutFrame({Frame,sdk,props:port,local}:Props) {
       focusTab:id=>post('focusTab',id),closeTab:id=>post('closeTab',id),
       moveTab:(id,location)=>post('moveTab',id,location),
     };
-  },[access]);
+  },[access,reviews]);
   const liveMenu=useRef(false);
   const channel:FrameChannel={kind:'layout',state,
     connect(send,signal,frame) {
@@ -187,7 +189,10 @@ export function LayoutFrame({Frame,sdk,props:port,local}:Props) {
           const next=snapshot(a,state,gesture,access,liveMenu.current);
           if (!next) break;
           liveMenu.current=next.layers.some(layer=>layer.kind==='menu');
-          for (const {tab,entry,surface} of next.seats) if (surface==='body') tabs.current.set(tab.id,entry);
+          for (const {tab,entry,surface} of next.seats) if (surface==='body') {
+            tab.params = reviews.resolve(entry,tab);
+            tabs.current.set(tab.id,entry);
+          }
           // Commit changes to hit testing in the same task as the message.
           flushSync(()=>setScene(previous=>place(previous,next)));
           return;
@@ -195,6 +200,7 @@ export function LayoutFrame({Frame,sdk,props:port,local}:Props) {
         case 'closed':
           if (typeof b==='string' && typeof a==='string' && tabs.current.get(b)===a) {
             access.close(a,b);
+            reviews.close(a,b);
             tabs.current.delete(b);
             port.onTabClosed?.(a,b);
           }

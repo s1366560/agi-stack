@@ -11,6 +11,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { publishedOfficialPlugins } from '../check-market-publication.mjs';
+import { AUTOMATIONS, COMPONENTS, resolveAutomationInputs } from './automation-bundle.mjs';
 import { VERDICT } from './change-detector.mjs';
 import { resolvePluginGraph } from './dependency-graph.mjs';
 import { createSyntheticWorkspace } from './fixtures.mjs';
@@ -83,6 +84,65 @@ function runCliJson(args) {
   const out = execFileSync('node', [CLI_PATH, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   return JSON.parse(out);
 }
+
+test('automation release needs independent signed index repair before reusing an omitted component', (t) => {
+  const fx = createSyntheticWorkspace(t);
+  const kp = makeSigner();
+  const [changed, reused] = COMPONENTS;
+  fx.write('market/trusted-publishers.json', JSON.stringify({ [kp.keyId]: kp.pubB64 }));
+  for (const id of [AUTOMATIONS, ...COMPONENTS]) {
+    fx.write(`plugins/${id}/agistack-plugin.toml`, [
+      'schema_version = "2.1"', `id = "${id}"`, `name = "${id}"`, 'version = "1.0.0"',
+      '[compatibility]', 'host_api = "^0.2.0"', '[runtime]', 'kind = "declarative"', 'parallel = true',
+    ].join('\n'));
+  }
+  const original = makeLiveV2(fx, kp.keyId);
+  const signed = (index) => {
+    const v2Bytes = Buffer.from(JSON.stringify(index));
+    return { v2Bytes, v2SigBytes: kp.signBytes(v2Bytes) };
+  };
+  const state = buildReleaseStateFromLiveIndex({ repoRoot: fx.root, ...signed(original), requireSignature: true });
+  fx.write('market/release-state.json', JSON.stringify(state));
+  const githubReleases = original.packages.flatMap(({ id, versions }) => versions.map(({ version }) => ({
+    tag_name: `${id}@${version}`, assets: [{ name: `${id}-${version}.agipkg` }],
+  })));
+  const dispatch = (index) => evaluatePublishDispatch({
+    repoRoot: fx.root, ...signed(index), requireV2Signature: true, githubReleases,
+  });
+  const missing = { ...original, packages: original.packages.filter((pkg) => pkg.id !== reused) };
+  const repair = dispatch(missing);
+  assert.equal(repair.mode, DISPATCH_MODE.INDEX_ONLY_REUSE_PUBLISHED);
+  assert.deepEqual(repair.index_repair_targets, [`${reused}@1.0.0`]);
+  assert.deepEqual(repair.publish_targets, []);
+
+  const changedFile = `plugins/${changed}/ui/src/index.tsx`;
+  fx.write(changedFile, 'export const App = () => "changed";\n');
+  fx.writeChangeset('schedule.json', {
+    schema_version: 1, id: 'schedule', summary: 'Patch schedules', changes: [{ plugin_id: changed, bump: 'patch' }],
+  });
+  const plan = runCliJson(['plan', '--root', fx.root, '--changed-files', `${changedFile},.changesets/schedule.json`, '--format', 'json']);
+  assert.equal(plan.status, 'READY', JSON.stringify(plan.blockers));
+  applyReleasePlanTransaction({ repoRoot: fx.root, plan, inventory: loadWorkspaceInventory(fx.root) });
+
+  const blocked = dispatch(missing);
+  assert.equal(blocked.status, 'BLOCKED', JSON.stringify(blocked));
+  assert.deepEqual(blocked.publish_targets, []);
+  assert.ok(blocked.blockers.some((b) => b.code === 'PUBLISHED_VERSION_DRIFT_REPLAN_REQUIRED' && b.plugin_id === reused));
+  assert.ok(blocked.blockers.some((b) => b.plugin_id === reused && b.message.includes('Repair the signed v2 index separately')));
+  const tampered = evaluatePublishDispatch({
+    repoRoot: fx.root, ...signed(missing), v2Bytes: signed(original).v2Bytes, requireV2Signature: true, githubReleases,
+  });
+  assert.ok(tampered.blockers.some((b) => b.code === 'BLOCK_INVALID_INDEX_SIGNATURE'));
+  const conflict = structuredClone(original);
+  conflict.packages.find((p) => p.id === reused).versions[0].sha256 = 'f'.repeat(64);
+  assert.ok(dispatch(conflict).blockers.some((b) => b.code === 'BLOCK_RELEASE_STATE_LIVE_DIGEST_MISMATCH'));
+  delete conflict.packages.find((p) => p.id === reused).versions[0].sha256;
+  assert.ok(dispatch(conflict).blockers.some((b) => b.code === 'BLOCK_MISSING_PUBLISHED_RELEASE'));
+  const fixed = dispatch(original);
+  assert.equal(fixed.status, 'READY', JSON.stringify(fixed.blockers));
+  assert.deepEqual(fixed.publish_targets.map((p) => p.plugin_id), [AUTOMATIONS, changed]);
+  assert.equal(resolveAutomationInputs(fixed, original)[1].sha256, state.packages[reused].archive_sha256);
+});
 
 test('Stage 4B L1: digestless bootstrap ledger blocks plan without impact evidence and catches shared-SDK changes with --base-ref', (t) => {
   const fx = createSyntheticWorkspace(t, { agentVersion: '0.3.14', botVersion: '0.4.0', lspVersion: '0.3.6' });

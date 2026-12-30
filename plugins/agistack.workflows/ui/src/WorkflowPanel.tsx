@@ -270,8 +270,12 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
     }
   };
 
+  // A related-record link can be clicked before the previous read's effects
+  // flush. Consume its locator on re-entry, never as that read finishes.
+  const firstVisit = useRef(true);
   useEffect(() => {
-    if (restoring) return;
+    if (restoring || (!firstVisit.current && !target)) return;
+    firstVisit.current = false;
     const previous = report?.takeReturn();
     const id = target || previous;
     if (target) report?.clearTarget();

@@ -176,3 +176,28 @@ it('hides unlisted system plugins by default unless failed or updatable, with a 
   expect(screen.getByTestId('installed-plugin-agistack.rightbar')).toBeVisible();
   expect(screen.getByTestId('installed-show-system')).toHaveTextContent('Hide system components');
 });
+
+it('manages package updates and component permissions separately and explains detaching',()=>{
+  const bundle={...plugin,id:'agistack.automations',name:'Automations',dependents:[],enabled:false};
+  const item={...plugin,id:'agistack.workflows',source:'component:agistack.automations',name:'Workflows'};
+  const uninstall=vi.fn();
+  render(<PluginInstalledTab plugins={[bundle,item]} access={{can_manage_plugins:true,can_manage_grants:true}}
+    onToggle={vi.fn()} onUpdatePermissions={vi.fn()} onUpdate={vi.fn()} onUninstall={uninstall}/>);
+  fireEvent.click(screen.getByTestId('details-'+item.id));
+  expect(screen.getByTestId('toggle-plugin-'+item.id)).toBeVisible();
+  expect(screen.getByTestId('edit-perms-'+item.id)).toBeInTheDocument();
+  expect(screen.queryByTestId('advanced-update-'+item.id)).toBeNull();
+  expect(screen.queryByText('Uninstall')).toBeNull();
+  fireEvent.click(screen.getByTestId('details-'+bundle.id));
+  const details = within(screen.getByTestId('installed-plugin-'+bundle.id));
+  expect(details.getByText('Installed')).toBeVisible();
+  expect(details.queryByText('Disabled')).toBeNull();
+  expect(details.queryByText('0/0')).toBeNull();
+  expect(screen.queryByTestId('toggle-plugin-'+bundle.id)).toBeNull();
+  expect(screen.queryByTestId('edit-perms-'+bundle.id)).toBeNull();
+  fireEvent.click(screen.getByText('Advanced'));
+  fireEvent.click(screen.getByText('Manage separately'));
+  expect(screen.getByText(/Both components will stay installed/)).toBeVisible();
+  fireEvent.click(screen.getByRole('button',{name:'Cancel'}));
+  expect(uninstall).not.toHaveBeenCalled();
+});

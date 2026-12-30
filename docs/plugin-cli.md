@@ -244,10 +244,10 @@ agistack-host plugin verify "$pkg" --trusted-keys trusted-keys.json
 
 ### 首次安装
 
-`default_plugins` 定义首次安装的包。所有 Profile 都安装 `agistack.llm-router`、`agistack.agent-runtime` 和 `agistack.tools-workspace`。Cloud 和 Desktop 在后台安装这些包及 `agistack.rightbar`，Desktop 还安装 `agistack.dev-workspace`。Headless 与 ACP 等待安装完成后再接受首个请求。已有 Profile 可在市场单独安装侧栏，也可选择 Developer Workstation 组合包。文件、终端、变更和计划标签需要相应的业务插件声明入口，已安装旧包需单独升级。
+`default_plugins` 定义首次安装的包。所有 Profile 都安装 `agistack.llm-router`、`agistack.agent-runtime`、`agistack.tools-workspace` 和 `agistack.skills-rules`。Cloud 和 Desktop 在后台安装这些包及 `agistack.cloud-edge`、`agistack.rightbar` 和 `agistack.deliverables`。Cloud 另装 `agistack.cloud-sandbox`，Desktop 另装 `agistack.dev-workspace`。Headless 与 ACP 等待安装完成后再接受首个请求。已有 Profile 可在市场单独安装侧栏，也可选择 Developer Workstation 组合包。文件、终端、变更和计划标签需要相应的业务插件声明入口，已安装旧包需单独升级。
 
 1. 用 `--seed-plugins-dir <路径>` 或环境变量 `AGISTACK_SEED_PLUGINS_DIR` 指向宿主可读的签名制品目录，启动参数优先。先匹配 `<id>.agipkg`，否则选择 `<id>-<版本>.agipkg` 中最高的稳定语义版本。只有缺包时才访问内置官方签名索引。已找到的包校验失败会直接报错。
-2. 仓库开发可运行 `make plugin-seeds`，按输出设置两个临时目录变量并选择 Cloud 或 Desktop 启动命令。该目标构建七个签名包，仅将临时发布者公钥写入新目录的各个 Profile。开发用的制品目录还包含可选的变更和计划插件，可在插件管理页通过制品路径安装。结束时删除临时私钥。需要脱机首装时请备齐对应 Profile 所需的所有包。
+2. 仓库开发可运行 `make plugin-seeds`，按输出设置两个临时目录变量并选择 Cloud 或 Desktop 启动命令。脚本读取各 Profile 的默认清单，合并去重后构建签名包，并额外提供可选的计划插件。仅将临时发布者公钥写入新目录的各个 Profile，结束时删除临时私钥。
 3. 已有安装目录、配置补丁或版本记录的 Profile 不自动补装。首次安装状态保存在 `<data-dir>/profiles/<profile>/.bootstrap-state.json`，中断后从未成功的步骤继续。管理员通过 `GET /api/v1/plugins/bootstrap` 查询进度，修复错误后通过 `POST /api/v1/plugins/bootstrap/retry` 重试。已成功的步骤在用户停用、卸载后不会重做。
 4. `--skip-default-plugins` 仅跳过本次自动安装。显式传入 `--plugin-package` 时也跳过默认列表。安全模式 `--disable-external-plugins` 同时禁止启动补装、首装重试和市场批量安装。这些选项不会清除先前进度。
 

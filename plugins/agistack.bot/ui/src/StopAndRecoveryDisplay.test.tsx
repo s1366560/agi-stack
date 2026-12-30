@@ -218,7 +218,7 @@ describe('LT-03 ordinary Bot UI stop, cancelled, and recovery receipt display', 
 
     const log = within(screen.getByRole('log'));
     expect(log.getByText('Cancellation requested. Awaiting confirmation.')).toBeVisible();
-    const stopBtn = log.getByRole('button', { name: 'Stop' });
+    const stopBtn = log.getByRole('button', { name: 'Stop task' });
     expect(stopBtn).toBeDisabled();
     expect(stopBtn).toHaveTextContent('Stopping…');
     fireEvent.click(stopBtn);
@@ -266,7 +266,7 @@ describe('LT-03 ordinary Bot UI stop, cancelled, and recovery receipt display', 
 
     expect(log.queryByText('Cancellation requested. Awaiting confirmation.')).toBeNull();
     expect(log.getByText('Cancelled')).toBeVisible();
-    expect(log.queryByRole('button', { name: 'Stop' })).toBeNull();
+    expect(log.queryByRole('button', { name: 'Stop task' })).toBeNull();
   });
 
   it('localizes Stopped text on room task.cancelled rows for Chinese locale', () => {
@@ -341,7 +341,7 @@ describe('LT-03 ordinary Bot UI stop, cancelled, and recovery receipt display', 
     );
 
     fireEvent.click(screen.getByRole('button', { name: /1 task running/i }));
-    const stopBtn = screen.getByRole('button', { name: 'Stop' });
+    const stopBtn = screen.getByRole('button', { name: 'Stop task' });
     fireEvent.click(stopBtn);
     fireEvent.click(stopBtn);
 
@@ -371,8 +371,8 @@ describe('LT-03 ordinary Bot UI stop, cancelled, and recovery receipt display', 
       />,
     );
 
-    expect(screen.getByRole('button', { name: 'Stop' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Stop' })).toHaveTextContent('Stopping…');
+    expect(screen.getByRole('button', { name: 'Stop task' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Stop task' })).toHaveTextContent('Stopping…');
   });
 
   it('disables GroupDetails Stop all and per-member Stop while tasks are cancelling', () => {
@@ -527,7 +527,7 @@ describe('LT-03 ordinary Bot UI stop, cancelled, and recovery receipt display', 
       revision: 4,
       bots: [chief, coder],
       rooms: [activeRoom],
-      tasks: [cancellingChief, runningCoder],
+      tasks: [cancellingChief, runningCoder, { ...runningCoder, task_id: 'another-task' }],
       messages: [],
     };
 
@@ -564,13 +564,16 @@ describe('LT-03 ordinary Bot UI stop, cancelled, and recovery receipt display', 
     expect(activity.getByText('Coder')).toBeVisible();
     expect(activity.getByText('Running read…')).toBeVisible();
     expect(activity.queryByText('Chief')).toBeNull();
-    const stopBtn = activity.getByRole('button', { name: 'Stop' });
+    const stopBtn = activity.getByRole('button', { name: 'Stop task' });
     expect(stopBtn).toBeEnabled();
     expect(stopBtn).toHaveTextContent('Stop');
     fireEvent.click(stopBtn);
     await waitFor(() => expect(stopBtn).toBeEnabled());
-    expect(stopRoom).toHaveBeenCalledTimes(1);
-    expect(stopRoom).toHaveBeenCalledWith('eng');
+    expect(stopRoom).not.toHaveBeenCalled();
+    expect(control).toHaveBeenCalledTimes(1);
+    expect(control).toHaveBeenCalledWith({
+      action: 'cancel', task_id: runningCoder.task_id, expected_revision: runningCoder.revision,
+    });
     unmount();
 
     const dmCancelling = task({
@@ -631,7 +634,7 @@ describe('LT-03 ordinary Bot UI stop, cancelled, and recovery receipt display', 
     const dmActivity = within(within(screen.getByRole('log')).getByRole('status'));
     expect(dmActivity.getByText('Coder')).toBeVisible();
     expect(dmActivity.getByText('Running grep…')).toBeVisible();
-    const dmStopBtn = dmActivity.getByRole('button', { name: 'Stop' });
+    const dmStopBtn = dmActivity.getByRole('button', { name: 'Stop task' });
     expect(dmStopBtn).toBeEnabled();
     fireEvent.click(dmStopBtn);
     await waitFor(() => expect(dmStopBtn).toBeEnabled());

@@ -51,7 +51,11 @@ test('signed workflow navigation keeps the same session, checks available destin
   await page.getByTestId('nav-view-agistack.agent-runtime:chat').click();
   await sessionList(page).getByTestId('session-item-' + sid).locator('.session-item-hit').click();
   await chat(page).locator('[data-session-id="' + sid + '"]').first().waitFor();
-  await page.getByTestId('nav-view-host:workflows').click();
+  await page.getByTestId('nav-view-agistack.orchestration:schedules').click();
+  const tabs = page.getByRole('tablist', { name: 'Schedules & workflows' });
+  await tabs.getByRole('tab', { name: 'Workflows', exact: true }).click();
+  await page.waitForURL(url => url.hash === '#/automations/workflows');
+  assert.equal(await page.getByTestId('nav-view-host:workflows').count(), 0);
   const flow = guest(page, 'agistack.workflows', 'orchestration.workflows');
   const record = flow.locator('.worktree-row').filter({ hasText: run.run_id });
   await record.getByRole('button', { name: 'Review', exact: true }).click();
@@ -72,8 +76,7 @@ test('signed workflow navigation keeps the same session, checks available destin
   ]);
   assert.equal(jobs.status(), 200);
   await page.waitForURL(url => url.hash === '#/automations/schedules/jobs');
-  const schedules = guest(page, 'agistack.orchestration');
-  await schedules.getByRole('tab', { name: 'Background Jobs', selected: true }).waitFor();
+  await tabs.getByRole('tab', { name: 'Background Jobs', exact: true, selected: true }).waitFor();
   const [restored] = await Promise.all([
     page.waitForResponse(response => {
       const url = new URL(response.url());
@@ -83,6 +86,7 @@ test('signed workflow navigation keeps the same session, checks available destin
     page.goBack(),
   ]);
   assert.equal(restored.status(), 200);
+  await tabs.getByRole('tab', { name: 'Workflows', exact: true, selected: true }).waitFor();
   await page.waitForURL(url => url.hash === '#/automations/workflows');
   await review.getByRole('button', { name: 'Approve', exact: true }).waitFor();
   assert.ok((await review.innerText()).includes(run.run_id));

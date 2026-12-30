@@ -95,26 +95,23 @@ test('Chrome workspace, skills and MCP pages keep their own signed UI and route 
       assert.equal(terminal.request().headers()['x-agistack-ui-lease'],tickets.get('agistack.dev-workspace'));
       assert.equal((await terminal.json()).cols,cols);
       await page.getByTestId('nav-view-agistack.mcp:mcp').click();
-      for(const [name,title] of [['skills-rules','Progressive Skills (SKILL.md)'],['mcp','MCP Servers']]){
-        const id='agistack.'+name;
-        const root=guest(page,id);
-        const heading=root.locator('section.card').getByText(title+(v2?' generation-two-'+name:''),{exact:true});
-        await heading.waitFor();
-        if(name==='skills-rules') assert.equal(await heading.count(),1,'one skills panel on the MCP page');
-        assert.equal(await root.getByText('generation-two-'+name,{exact:false}).count(),Number(v2));
-        await assertGuestBoundary(heading);
-        assert.equal(await page.locator(guestSelector(id)).getAttribute('data-lease'),tickets.get(id));
-      }
-      await waitUntil(()=>feeds.every(f=>calls.has(tickets.get(f.id))),{label:'requests from each leased provider',timeoutMs:5000});
+      const root=guest(page,mcp);
+      const mcpHeading=root.locator('section.card').getByText('MCP Servers'+(v2?' generation-two-mcp':''),{exact:true});
+      await mcpHeading.waitFor();
+      assert.equal(await root.getByText('generation-two-mcp',{exact:false}).count(),Number(v2));
+      await assertGuestBoundary(mcpHeading);
+      assert.equal(await page.locator(guestSelector(mcp)).getAttribute('data-lease'),tickets.get(mcp));
 
-      // Settings and the MCP resource slot must share the same signed page.
+      // The skills editor belongs to Settings and keeps its own page lease.
       const skills='agistack.skills-rules';
       const lease=tickets.get(skills);
-      const resources=guest(page,skills,'workspace.resources');
+      assert.equal(await page.locator(guestSelector(skills,'workspace.resources')).isVisible(),false);
       const request=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/p/'+skills+'/skills' && r.ok());
-      assert.equal(await resources.getByRole('button',{name:'Rescan Workspace'}).count(),0);
-      await resources.getByRole('button',{name:'View skills and project rules'}).click();
+      await page.getByTestId('nav-host:settings').click();
       const dialog=page.getByTestId('settings-modal');
+      const cat=dialog.getByTestId('settings-cat-section:agistack.skills-rules');
+      await cat.waitFor();
+      if(await cat.getAttribute('aria-current')!=='page') await cat.click();
       const editor=guest(dialog,skills);
       const heading=editor.getByText('Progressive Skills',{exact:false});
       await heading.waitFor();
@@ -123,6 +120,7 @@ test('Chrome workspace, skills and MCP pages keep their own signed UI and route 
       assert.equal(await editor.getByText('generation-two-skills-rules',{exact:false}).count(),Number(v2));
       assert.equal((await request).request().headers()['x-agistack-ui-lease'],lease);
       assert.equal(tickets.get(skills),lease);
+      await waitUntil(()=>feeds.every(f=>calls.has(tickets.get(f.id))),{label:'requests from each leased provider',timeoutMs:5000});
       const [reload]=await Promise.all([
         page.waitForResponse(r=>new URL(r.url()).pathname==='/api/v1/p/'+skills+'/reload'
           && r.request().method()==='POST'),
@@ -148,11 +146,12 @@ test('Chrome workspace, skills and MCP pages keep their own signed UI and route 
     }
     await b.page.getByTestId('nav-host:settings').click();
     await b.page.getByTestId('settings-locale-select').selectOption('zh-CN');
+    await b.page.getByTestId('settings-cat-section:agistack.skills-rules').click();
+    await guest(b.page.getByTestId('settings-modal'),'agistack.skills-rules').getByText('渐进式技能 (SKILL.md)',{exact:true}).waitFor();
     await b.page.getByTestId('settings-close-btn').click();
-    await guest(b.page,'agistack.skills-rules','workspace.resources').getByText('渐进式技能 (SKILL.md)',{exact:true}).waitFor();
     // The second MCP release appends its marker outside the translated title.
     await guest(b.page,'agistack.mcp').locator('section.card').getByText('MCP 服务器 generation-two-mcp',{exact:true}).waitFor();
-    // A fresh document must keep MCP usable when its optional skills slot disappears.
+    // A fresh document must keep MCP usable when skills are disabled.
     await b.page.getByTestId('nav-host:settings').click();
     await b.page.getByTestId('settings-locale-select').selectOption('en');
     await b.page.getByTestId('settings-close-btn').click();

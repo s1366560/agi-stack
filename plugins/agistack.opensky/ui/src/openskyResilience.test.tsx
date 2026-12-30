@@ -332,7 +332,9 @@ describe('agistack.opensky resilience and RBAC', () => {
 
     await waitFor(() => {
       const errBanner = screen.getByTestId('opensky-workbench-error');
-      expect(errBanner.textContent).toContain('Host Opensky service unreachable');
+      expect(errBanner.textContent).toContain('Refresh');
+      expect(errBanner.textContent).not.toContain('Host Opensky service unreachable');
+      expect(screen.queryByText('No saved workflows yet.')).toBeNull();
     });
     unmount();
 
@@ -375,8 +377,12 @@ describe('agistack.opensky resilience and RBAC', () => {
         is_selected: false,
       },
     ];
+    let workflowsDenied = false;
     const memberFetch = vi.fn(async (path: string, init?: RequestInit) => {
       if (path === '/status') return baseStatus({ learning_workflow_name: 'draft-lesson' });
+      if (path === '/workflows' && workflowsDenied) {
+        throw Object.assign(new Error('private diagnostic'), { status: 403, failure: { code: 'private details' } });
+      }
       if (path === '/workflows') return workflows;
       if (path === '/diagnostics') {
         return { platform: 'linux', all_ok: true, items: [], checked_at_ms: 1700000000000 };
@@ -448,6 +454,16 @@ describe('agistack.opensky resilience and RBAC', () => {
     expect(
       (screen.getByTestId('opensky-run-diagnostics-btn') as HTMLButtonElement).disabled,
     ).toBe(false);
+
+    workflowsDenied = true;
+    fireEvent.click(screen.getByText('Refresh'));
+    await screen.findByText('Workflows could not be loaded. Refresh to check again.');
+    expect(screen.queryByText('Daily Sync')).toBeNull();
+    expect(screen.queryByText('No saved workflows yet.')).toBeNull();
+    expect(document.body.textContent).not.toContain('private');
+    workflowsDenied = false;
+    fireEvent.click(screen.getByText('Refresh'));
+    await screen.findByText('Daily Sync');
   });
 
   it('exports_agistack_ui_contract_without_opensky_bar_and_renders_header_action', async () => {

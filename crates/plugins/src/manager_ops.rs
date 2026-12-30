@@ -11,9 +11,7 @@ use crate::agipkg;
 use crate::builtin_catalog::find_curated_plugin;
 use crate::diagnostics::{check_dir_writable, IndexHealthCheck, PluginDiagnosticsReport};
 use crate::fiber_bridge::PluginInspectResult;
-use crate::lifecycle::install::{
-    read_local_archive_bounded, resolve_local_source, LocalPluginSource, TempDirCleanup,
-};
+use crate::lifecycle::install::{resolve_local_source, LocalPluginSource, TempDirCleanup};
 use crate::log_store::{PluginLogEntry, PluginLogQuery};
 use crate::manager::PluginManager;
 use crate::manifest::{
@@ -25,6 +23,9 @@ use crate::market::{
     MarketSearchResponse, MarketVersionEntry, LOCAL_INDEX_ID, LOCAL_SPEC_PREFIX,
 };
 use crate::task_queue::package_step;
+
+mod local_archive;
+use local_archive::InspectedArchive;
 
 impl PluginManager {
     /// Both preview and execution must use the selected archive, even when a
@@ -90,24 +91,10 @@ impl PluginManager {
                     return self.inspect_directory(&local_path, None, None).await;
                 }
                 LocalPluginSource::Archive(archive_path) => {
-                    let inspect_dir = self
-                        .profile_dir
-                        .join("staging")
-                        .join(format!("inspect-{}", uuid::Uuid::new_v4().simple()));
-                    let _inspect_guard = TempDirCleanup::new(inspect_dir.clone());
-                    let path_for_read = archive_path.clone();
-                    let target_for_extract = inspect_dir.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let bytes = read_local_archive_bounded(&path_for_read)?;
-                        agipkg::extract(
-                            &bytes,
-                            &target_for_extract,
-                            agipkg::is_package(&path_for_read.to_string_lossy()),
-                        )
-                    })
-                    .await
-                    .map_err(|e| format!("local archive inspect task failed: {e}"))??;
-                    return self.inspect_directory(&inspect_dir, None, None).await;
+                    return Ok(self
+                        .inspect_local_archive(archive_path, false)
+                        .await?
+                        .preview);
                 }
             }
         }
@@ -178,14 +165,44 @@ impl PluginManager {
         installed: Option<&crate::fiber_bridge::InstalledPackageState>,
         remote: Option<&crate::ResolvedRemotePackage>,
     ) -> Result<PluginInspectResult, String> {
+        Ok(self
+            .inspect_with_manifests(dir, installed, remote, false)
+            .await?
+            .preview)
+    }
+
+    async fn inspect_with_manifests(
+        &self,
+        dir: &std::path::Path,
+        installed: Option<&crate::fiber_bridge::InstalledPackageState>,
+        remote: Option<&crate::ResolvedRemotePackage>,
+        bootstrap: bool,
+    ) -> Result<InspectedArchive, String> {
         let (manifest, trust) = package_step(|| self.read_candidate(dir))?;
         if installed.is_some_and(|old| old.manifest != manifest) {
             return Err("installed package manifest changed".into());
         }
         trust.check_binding(&manifest, remote)?;
-        let entry_check = self
+        let mut entry_check = self
             .inspect_entries(dir, &manifest, !trust.portable && remote.is_none())
             .await;
+        let mut details = None;
+        let mut components = Vec::new();
+        if installed.is_none() && entry_check.is_ok() {
+            entry_check = self.check_component_owner(&manifest.id);
+        }
+        if manifest.id == crate::agipkg::automations::ID && entry_check.is_ok() {
+            match self
+                .inspect_components(dir, trust.signer_key_id.as_deref(), bootstrap)
+                .await
+            {
+                Ok((report, children)) => {
+                    details = Some(report);
+                    components = children;
+                }
+                Err(error) => entry_check = Err(error),
+            }
+        }
         package_step(|| {
             let version = self.update_manifest(&manifest.id).map(|m| m.version);
             let readme = installed
@@ -193,7 +210,7 @@ impl PluginManager {
                 .unwrap_or_else(|| read_package_readme(dir));
             let mut result = self.inspect_from_manifest(
                 &manifest,
-                readme,
+                details.or(readme),
                 entry_check,
                 version.is_some(),
                 version,
@@ -209,7 +226,20 @@ impl PluginManager {
             result.package_sha256 = Some(binding);
             result.signer_key_id = trust.signer_key_id;
             result.trusted = trust.trusted;
-            Ok(result)
+            if !components.is_empty() {
+                result.dependencies.extend(
+                    components
+                        .iter()
+                        .flat_map(PluginManifestV2::required_dependency_targets),
+                );
+                result.dependencies.sort();
+                result.dependencies.dedup();
+            }
+            Ok(InspectedArchive {
+                preview: result,
+                manifest,
+                components,
+            })
         })
     }
 
@@ -469,6 +499,13 @@ impl PluginManager {
             .unwrap_or_default();
         let mut out = Vec::new();
         for item in resp.items {
+            if ledger
+                .packages
+                .get(&item.id)
+                .is_some_and(|r| r.source == crate::agipkg::automations::SOURCE)
+            {
+                continue;
+            }
             if ledger
                 .packages
                 .get(&item.id)

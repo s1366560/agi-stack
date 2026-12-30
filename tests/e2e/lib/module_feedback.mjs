@@ -194,8 +194,9 @@ export async function exerciseModules(page, reload, dir, native) {
   await save('background');
   await action.click();
   const scheduling = guest(page, 'agistack.orchestration');
+  const tabs = page.getByRole('tablist', { name: /^(Schedules & workflows|定时任务与工作流)$/ });
   const jobTab = { name: /^(Background Jobs|后台任务)$/ };
-  const jobsSelected = scheduling.getByRole('tab', { ...jobTab, selected: true });
+  const jobsSelected = tabs.getByRole('tab', { ...jobTab, selected: true });
   const issue = scheduling.getByRole('status').filter({ hasText: job });
   await page.waitForURL(url => url.hash === '#/automations/schedules/jobs');
   await jobsSelected.waitFor();
@@ -228,9 +229,9 @@ export async function exerciseModules(page, reload, dir, native) {
   // The root opens Schedules. A pending job belongs only on the Jobs tab.
   await page.getByTestId('nav-view-agistack.orchestration:schedules').click();
   await page.waitForURL(url => url.hash === '#/automations/schedules');
-  await scheduling.getByRole('tab', { name: /^(Schedules|定时计划)$/, selected: true }).waitFor();
+  await tabs.getByRole('tab', { name: /^(Schedules|定时与任务)$/, selected: true }).waitFor();
   assert.equal(await issue.count(), 0);
-  await scheduling.getByRole('tab', jobTab).click();
+  await tabs.getByRole('tab', jobTab).click();
   await page.waitForURL(url => url.hash === '#/automations/schedules/jobs');
   await jobsSelected.waitFor();
   await issue.waitFor();

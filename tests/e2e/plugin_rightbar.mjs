@@ -615,12 +615,13 @@ test('signed changes page and panel keep selection and reject a stale delete', {
       const panel = guest(page,'agistack.deliverables','rightbar.tab.body').getByTestId('rightbar-changes-tab');
       const view = page.frameLocator('iframe[data-plugin-frame="agistack.deliverables"]:not([data-slot])');
       await panel.getByRole('combobox').selectOption({index:1});
-      await panel.locator('select[title="b.txt"]').waitFor();
+      await panel.locator('select[title$="b.txt"]').waitFor();
       await reviewNav.click();
-      await view.locator('.diff-file-item.selected').getByText('b.txt',{exact:false}).waitFor();
-      await view.locator('.diff-file-select').filter({hasText:'a.txt'}).click();
+      await page.waitForURL(url=>url.hash==='#/work/changes/'+encodeURIComponent(session));
+      await view.locator('select[title$="b.txt"]').waitFor();
+      await view.getByRole('combobox').selectOption({index:0});
       await chatNav.click();
-      await panel.locator('select[title="a.txt"]').waitFor();
+      await panel.locator('select[title$="a.txt"]').waitFor();
       await panel.getByRole('button',{name:'Delete new file'}).click();
       const confirm = panel.getByRole('button',{name:'Permanently delete new file'});
       await confirm.waitFor();

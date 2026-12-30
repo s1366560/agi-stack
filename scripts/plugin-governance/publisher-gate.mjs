@@ -2,6 +2,7 @@
 // Legacy v1 compatibility protection, Client-First 6-platform signed Desktop
 // release verification, and baseline rollback-coverage auditing.
 import { UNIFIED_MANIFEST_NAMES } from '../desktop-update-manifest.mjs';
+import { AUTOMATIONS, AUTOMATIONS_CAPABILITY } from './automation-bundle.mjs';
 import { findReadyClientRelease, parseDesktopReleaseTag } from './client-readiness.mjs';
 import { auditPluginContractChange, baselineSupportsRequirements } from './contract-audit.mjs';
 import { validatePolicyPackageOverrides } from './contract-continuity.mjs';
@@ -444,6 +445,13 @@ export function evaluatePublisherGate({
       continue;
     }
 
+    // This ID is omitted entirely from Legacy v1. A missing capability must
+    // never make the envelope appear usable on a pre-component client.
+    if (plugin.id === AUTOMATIONS && !audit.requiredCapabilities.includes(AUTOMATIONS_CAPABILITY)) {
+      blockers.push({ code: 'BLOCK_AUTOMATIONS_CAPABILITY', plugin_id: plugin.id,
+        message: `Automation release requires ${AUTOMATIONS_CAPABILITY}` });
+      continue;
+    }
     if (alreadyPublished) {
       const selfErr = checkPublishedSelfImmutability({ plugin, selfAsset, audit, policy });
       if (selfErr) blockers.push(selfErr);

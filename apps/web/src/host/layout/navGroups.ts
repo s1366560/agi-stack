@@ -11,7 +11,7 @@ export interface NavGroupMeta {
 }
 
 export const NAV_GROUP_META: Readonly<Record<NavGroupId, NavGroupMeta>> = {
-  work: { id: 'work', labelKey: 'nav.group.work', routePrefix: '/chat' },
+  work: { id: 'work', labelKey: 'nav.group.work', routePrefix: '/work' },
   automations: { id: 'automations', labelKey: 'nav.group.automations', routePrefix: '/automations' },
   environment: { id: 'environment', labelKey: 'nav.group.environment', routePrefix: '/environment' },
   insights: { id: 'insights', labelKey: 'nav.group.insights', routePrefix: '/insights' },
@@ -34,7 +34,7 @@ const PLUGIN_DEFAULT_GROUP: Readonly<Record<string, NavGroupId>> = {
   'agistack.lsp': 'environment',
   'agistack.memory-graph': 'insights',
   'agistack.observability': 'insights',
-  'agistack.deliverables': 'insights',
+  'agistack.deliverables': 'work',
 };
 
 function normalizeNavGroup(raw: unknown): NavGroupId | null {

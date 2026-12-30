@@ -66,13 +66,13 @@ export function useMemoryReads(
         const value = await routes.fetch<MemoryItemDto[]>(url, { signal });
         if (signal.aborted) return false;
         if (!Array.isArray(value) || !value.every(m => typeof m?.id === 'string' &&
-          typeof m.title === 'string' && Array.isArray(m.tags))) throw Error('Invalid memories');
+          (!project || m.project_id === project) && typeof m.title === 'string' && Array.isArray(m.tags))) throw Error('Invalid memories');
         setVerified({sdk, scope});
         setMemories({ status: 'ready', value });
       } else {
         const value = await routes.fetch<GraphSliceDto>(url, { signal });
         if (signal.aborted) return false;
-        if (!Array.isArray(value?.nodes) || !Array.isArray(value.edges) ||
+        if (!Array.isArray(value?.nodes) || !Array.isArray(value.edges) || (project && value.project_id !== project) ||
           !value.nodes.every(n => typeof n?.uuid === 'string') ||
           !value.edges.every(e => typeof e?.uuid === 'string')) throw Error('Invalid graph');
         setGraph({ status: 'ready', value });

@@ -345,7 +345,7 @@ describe('ChatWorkbench pure-display convergence & baseline control parity (PR-A
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'Opt A' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Opt B' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Opt B' }));
 
     await waitFor(() => {
       expect(screen.getAllByTestId('hitl-question-receipt')).toHaveLength(2);
@@ -495,6 +495,8 @@ describe('ChatWorkbench pure-display convergence & baseline control parity (PR-A
     fireEvent.change(denyInput, { target: { value: 'Keep this local deny reason' } });
     expect(denyInput).toHaveValue('Keep this local deny reason');
 
+    fireEvent.click(screen.getByRole('button',{name:'Next request'}));
+    expect(toolCardBefore).not.toBeVisible();
     // Type a draft into the sibling ask_user card as well.
     const askCardBefore = screen.getByTestId('approval-card-ask-key-1');
     const askInput = within(askCardBefore).getByRole('textbox');
@@ -523,7 +525,9 @@ describe('ChatWorkbench pure-display convergence & baseline control parity (PR-A
     expect(toolCardSameInstance).toBe(toolCardBefore);
     expect(within(toolCardSameInstance).getByRole('textbox')).toHaveValue('Keep this local deny reason');
     const askCardAfter = screen.getByTestId('approval-card-ask-key-1');
+    fireEvent.click(screen.getByRole('button',{name:'Next request'}));
     expect(within(askCardAfter).getByRole('textbox')).toHaveValue('');
+    fireEvent.click(screen.getByRole('button',{name:'Previous request'}));
 
     // Clicking Deny passes the preserved local deny reason directly to the mocked callback.
     fireEvent.click(within(toolCardSameInstance).getByRole('button', { name: /Deny/i }));

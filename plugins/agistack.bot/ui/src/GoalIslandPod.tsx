@@ -1,3 +1,4 @@
+import { StopRoomButton } from './StopButtons';
 import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import { Pause, Play, Square, Target, Trash2 } from 'lucide-react';
 import { ConfirmDialog } from '@agistack/ui-primitives';
@@ -237,15 +238,8 @@ export function GoalIslandPod({
         </button>
       ) : null}
       {onStopRoom && canStop ? (
-        <button
-          type="button"
-          className="btn ghost sm bt-goal-foot-spacer"
-          disabled={busy}
-          onClick={() => void runStopRoom()}
-        >
-          <Square size={11} aria-hidden="true" />
-          {bt('bot.goal.stopRoom')}
-        </button>
+        <StopRoomButton room={room} label={bt('bot.goal.stopRoom')} className="btn ghost sm bt-goal-foot-spacer"
+          disabled={busy} stopping={false} onStop={() => void runStopRoom()} />
       ) : null}
     </div>
   );

@@ -178,7 +178,7 @@ describe('Stage 4 Local Developer Workbench', () => {
     const input = screen.getByPlaceholderText(/Ask AGI Stack/i);
     fireEvent.change(input, { target: { value: 'Check @crates/h' } });
     await waitFor(() => expect(screen.getByTestId('at-file-popover')).toBeInTheDocument());
-    fireEvent.click(screen.getByText('crates/harness/src/lib.rs'));
+    fireEvent.click(await within(screen.getByTestId('at-file-popover')).findByText('crates/harness/src/lib.rs'));
     expect(input).toHaveValue('Check @/repo/crates/harness/src/lib.rs ');
 
     // 2. /plan slash command

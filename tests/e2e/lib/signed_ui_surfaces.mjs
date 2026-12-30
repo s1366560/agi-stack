@@ -69,8 +69,11 @@ export async function checkSignedSurfaces(page, bar, navigate) {
   const editor = modal.frameLocator(guestSelector(model));
   await editor.getByTestId('llm-advanced').click();
   await editor.getByTestId('llm-tab-runtime').click();
-  await editor.getByTestId('llm-catalog-advanced').locator('summary').click();
-  const dirty = editor.getByTestId('llm-auto-sync');
+  const catalogOptions = editor.getByTestId('llm-catalog-advanced');
+  await catalogOptions.waitFor();
+  if (await catalogOptions.getAttribute('open') === null) await catalogOptions.locator('summary').click();
+  const dirty = catalogOptions.getByTestId('llm-auto-sync');
+  await dirty.waitFor();
   const before = await dirty.isChecked();
   await dirty.click();
   const close = modal.getByTestId('settings-close-btn');
@@ -176,7 +179,7 @@ export async function checkSignedSurfaces(page, bar, navigate) {
     guest.getByText('New Civil-Time Schedule', {exact:false}).first(), {styled:true});
   const workflowFrame = page.locator(guestSelector('agistack.workflows','orchestration.workflows'));
   assert.equal(await workflowFrame.isVisible(),false,'Workflow editor must stay hidden on Schedules');
-  await navigate('host:workflows');
+  await page.getByRole('tab',{name:'Workflows',exact:true}).click();
   await checkGuest(page, 'agistack.workflows', guest =>
     guest.getByText('Declarative Workflows',{exact:false}).first(), {slot:'orchestration.workflows',styled:true});
   await navigate(changes + ':changes');

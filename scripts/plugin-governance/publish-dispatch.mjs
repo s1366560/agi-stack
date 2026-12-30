@@ -5,6 +5,7 @@
 // verified published packages without re-packing unpublished dev-PR workspace changes.
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { AUTOMATIONS, COMPONENTS, automationArchiveDigest } from './automation-bundle.mjs';
 import { normalizeBaselineDocument } from './baseline.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
 import { verifyReleasePlan } from './plan-validator.mjs';
@@ -415,6 +416,18 @@ export function evaluatePublishDispatch({
   });
   const statePlanIssues = validateReleaseStateAgainstPlan({ releaseState, plan, inventory });
   const blockers = [...verify.issues, ...statePlanIssues];
+  // GitHub asset presence can authorize a separate index rebuild, never
+  // component selection for a new signed bundle. Retain all plan drift errors.
+  if (unfulfilledPublishItems.some((item) => item.plugin_id === AUTOMATIONS)) {
+    for (const item of plan.items) {
+      if (!COMPONENTS.includes(item.plugin_id) || item.action !== 'reuse') continue;
+      try {
+        automationArchiveDigest(parsedV2, item.plugin_id, item.to_version);
+      } catch (err) {
+        blockers.push({ code: 'BLOCK_MISSING_PUBLISHED_RELEASE', plugin_id: item.plugin_id, message: err.message });
+      }
+    }
+  }
   if (!verify.valid || blockers.length > 0) {
     return {
       status: 'BLOCKED',

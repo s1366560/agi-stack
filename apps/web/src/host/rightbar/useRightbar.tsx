@@ -104,6 +104,7 @@ export function useRightbar(assembly: UiAssemblyDto, visible: string[], profile:
   const toggleBottom = useCallback(() => read()?.nav.toggleBottom(), [read]);
   return {
     read, toggle, available, setRight, setOverlay,
+    hasTab: (id:string) => available && entries.some(entry => entry.id === id),
     toggleBottom: availableBottom ? toggleBottom : undefined,
     state: {
       ...state, expanded: available && state.expanded, fullscreen: available && state.fullscreen,

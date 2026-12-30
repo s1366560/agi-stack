@@ -221,7 +221,10 @@ async fn connected_requires_a_matching_hello_ack_and_stops_after_disconnect() {
         )
         .await
     });
-    let state = response.unwrap();
+    let agistack_cloud_edge_contracts::CloudConnectResponse::Bound(state) = response.unwrap()
+    else {
+        panic!("expected a device binding");
+    };
     assert_eq!(state.device_name, "new device name");
     let (mut ws, _) = handshake(&listener).await;
     assert!(!client.status().connected);

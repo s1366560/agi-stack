@@ -27,6 +27,9 @@ impl PluginManager {
         cascade: bool,
         expected_patch_revision: Option<u64>,
     ) -> Result<PluginToggleResult, String> {
+        if plugin_id == crate::agipkg::automations::ID {
+            return Err("Manage each automation component separately".into());
+        }
         let serial = self.lock_profile().await?;
         let mut tx = self.begin_patch(expected_patch_revision)?;
         let manifest = self

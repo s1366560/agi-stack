@@ -193,7 +193,40 @@ pub struct ConnectCloudRequest {
     #[serde(default)]
     pub password: Option<String>,
     #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
     pub device_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../src/generated/")]
+pub struct CloudOrganizationDto {
+    pub id: String,
+    pub name: String,
+}
+
+/// The sandboxed UI only receives structured results, never a remote error
+/// body. Preserve the original response shape for successful connections.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../src/generated/")]
+#[serde(untagged)]
+pub enum CloudConnectResponse {
+    Bound(Box<CloudConnectionStatusDto>),
+    Choose {
+        organizations: Vec<CloudOrganizationDto>,
+    },
+    Failed {
+        login_issue: CloudLoginIssue,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../src/generated/")]
+#[serde(rename_all = "snake_case")]
+pub enum CloudLoginIssue {
+    Rejected,
+    Network,
+    Service,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

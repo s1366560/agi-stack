@@ -328,6 +328,7 @@
     "agistack.workflows": "0.4.0"
   },
   "legacy_v1_excluded": [
+    "agistack.automations",
     "agistack.opensky"
   ],
   "legacy_v1_allowed_versions": {

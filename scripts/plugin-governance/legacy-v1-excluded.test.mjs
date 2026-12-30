@@ -15,6 +15,8 @@ import { DESKTOP_REQUIRED_PLATFORMS } from './client-readiness.mjs';
 import { createSyntheticWorkspace, TRUSTED_KEY_ID } from './fixtures.mjs';
 import { loadWorkspaceInventory } from './inventory.mjs';
 import { evaluatePublisherGate } from './publisher-gate.mjs';
+import { AUTOMATIONS, AUTOMATIONS_CAPABILITY, COMPONENTS } from './automation-bundle.mjs';
+import { computePlanSha256 } from './version-planner.mjs';
 
 const DESKTOP_020_BASELINE = {
   id: 'desktop-0.2.0',
@@ -360,3 +362,35 @@ test('publisher-gate keeps legacy_v1_excluded valid after publishing a service-b
   );
 });
 
+
+test('automations can land before a compatible signed desktop ships, but cannot publish', () => {
+  const root = path.resolve(import.meta.dirname, '../..');
+  const workspace = loadWorkspaceInventory(root);
+  const envelope = workspace.byId.get(AUTOMATIONS);
+  const inventory = { ...workspace, officialPlugins: [envelope] };
+  const read = file => JSON.parse(fs.readFileSync(path.join(root, 'market', file), 'utf8'));
+  const previous = read('release-state.json');
+  const policy = read('host-compatibility.json');
+  assert.ok(policy.legacy_v1_excluded.includes(AUTOMATIONS));
+  const releaseState = { ...previous, packages: Object.fromEntries(COMPONENTS.map(id => [id, previous.packages[id]])) };
+  const check = (client, plan = false) => {
+    const releasePlan = { schema_version: 1, items: [{ action: 'publish', plugin_id: AUTOMATIONS }] };
+    releasePlan.plan_sha256 = computePlanSha256(releasePlan);
+    return evaluatePublisherGate({
+      inventory, releaseState, releasePlan: plan ? releasePlan : null,
+      v2Index: { packages: [] },
+      policy: { host_releases: [DESKTOP_020_BASELINE], legacy_v1_excluded: policy.legacy_v1_excluded },
+      clientReleases: [client.release], trustedClientKeys: client.trustedKeys,
+    });
+  };
+  const older = makeSignedDesktopRelease();
+  const unplanned = check(older);
+  assert.equal(unplanned.status, 'READY', JSON.stringify(unplanned.blockers));
+  assert.deepEqual(unplanned.deferred_initial_plugins, [AUTOMATIONS + '@' + envelope.version]);
+  assert.deepEqual(unplanned.new_releases, []);
+  assert.ok(check(older, true).blockers.some(b => b.code === 'BLOCK_CLIENT_CONTRACT_UNSATISFIED'));
+  const current = makeSignedDesktopRelease({ capabilities: [AUTOMATIONS_CAPABILITY] });
+  const planned = check(current, true);
+  assert.equal(planned.status, 'READY', JSON.stringify(planned.blockers));
+  assert.deepEqual(planned.new_releases, [AUTOMATIONS + '@' + envelope.version]);
+});

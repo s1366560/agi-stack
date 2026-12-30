@@ -1,5 +1,6 @@
 // Deterministic, content-addressed Release Planner and Markdown summary formatter.
 import { createHash } from 'node:crypto';
+import { AUTOMATIONS, COMPONENTS } from './automation-bundle.mjs';
 import { VERDICT } from './change-detector.mjs';
 import { evaluatePluginsClientReadiness } from './client-readiness.mjs';
 import { auditPluginContractChange } from './contract-audit.mjs';
@@ -162,7 +163,14 @@ export function buildReleasePlan({
 
   for (const plugin of inventory.allPlugins) {
     const node = graph.nodes.get(plugin.id);
-    const det = detections.get(plugin.id);
+    let det = detections.get(plugin.id);
+    // Reusing the envelope when a component ships would strand adopted profiles
+    // on their old version. Never override a blocking detection or an explicit bump.
+    if (plugin.id === AUTOMATIONS && [VERDICT.REUSE_PUBLISHED, VERDICT.REUSE_NOOP_DIFF].includes(det.verdict)
+      && COMPONENTS.some((id) => [VERDICT.PLAN_BUMP, VERDICT.PLAN_INITIAL, VERDICT.PLAN_TRANSITIVE_PATCH].includes(detections.get(id)?.verdict))) {
+      det = { ...det, verdict: VERDICT.PLAN_TRANSITIVE_PATCH, checksumsSha256: null,
+        reasons: ['A signed automation component is being released'] };
+    }
     const basePkg = baselinePackages[plugin.id] ?? null;
     const pluginChanges = changesets?.byPlugin?.get(plugin.id) ?? [];
 

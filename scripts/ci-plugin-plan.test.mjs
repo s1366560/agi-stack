@@ -194,7 +194,11 @@ test('real inventory maps native dependencies and distinguishes the CUA guest fr
   const plan = (...changedFiles) => planPluginBuild({ repoRoot: root, changedFiles });
   const inventory = loadWorkspaceInventory(root);
   const manual = planPluginBuild({ repoRoot: root, plugins: 'all' });
-  assert.deepEqual(manual.plugin_ids, inventory.officialPlugins.map(p => p.id).sort());
+  const envelope = 'agistack.automations';
+  assert.deepEqual(manual.plugin_ids, inventory.officialPlugins.map(p => p.id).filter(id => id !== envelope).sort());
+  const components = ['agistack.orchestration', 'agistack.workflows'];
+  assert.deepEqual(planPluginBuild({ repoRoot: root, plugins: envelope }).plugin_ids, components);
+  assert.deepEqual(plan('plugins/' + envelope + '/agistack-plugin.toml').plugin_ids, components);
   assert.deepEqual(manual.native_ids, ['agistack.browser', 'agistack.cua', 'agistack.lsp', 'agistack.opensky']);
   const cua = plan('plugins/agistack.cua/agistack-plugin.toml', 'apps/cua-mcp/src/main.rs');
   assert.deepEqual(cua.plugin_ids, ['agistack.cua']);

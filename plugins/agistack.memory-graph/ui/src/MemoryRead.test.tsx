@@ -164,7 +164,7 @@ it('invalidates old content when only the storage project changes', async () => 
   const { sdk } = createTestUiSdk('agistack.memory-graph', {
     fetch: async path => {
       if (project === 'after') return new Promise(() => { });
-      return path.startsWith('/graph') ? graph : [item('Old access')];
+      return path.startsWith('/graph') ? {...graph, project_id: 'tenant'} : [{ ...item('Old access'), project_id: 'tenant' }];
     }
   });
   vi.spyOn(sdk.auth, 'getPrincipal').mockImplementation(() => ({
@@ -264,4 +264,19 @@ it('triggers debounced live search 220ms after typing without requiring Enter', 
   } finally {
     vi.useRealTimers();
   }
+});
+
+
+it('rejects memory and graph responses that belong to a different tenant', async () => {
+  const { sdk } = createTestUiSdk('agistack.memory-graph', {
+    fetch: async path => path.startsWith('/graph')
+      ? { ...graph, project_id: 'another' } : [{ ...item('Wrong tenant'), project_id: 'another' }],
+  });
+  const principal = sdk.auth.getPrincipal()!;
+  vi.spyOn(sdk.auth, 'getPrincipal').mockReturnValue({ ...principal, tenant_id: 'tenant' });
+  render(<MemoryGraphPanel sdk={sdk} />);
+  await screen.findByText('Memories could not be refreshed.');
+  fireEvent.click(screen.getByRole('button', {name:'Knowledge Graph'}));
+  await screen.findByText('The graph could not be refreshed.');
+  expect(document.body).not.toHaveTextContent(/Wrong tenant|Project A/);
 });

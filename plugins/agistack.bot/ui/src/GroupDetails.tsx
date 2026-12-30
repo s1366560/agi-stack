@@ -1,7 +1,8 @@
+import { StopRoomButton } from './StopButtons';
 import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import {
   Activity, BookOpen, Check, ChevronRight, FolderOpen,
-  MessageSquare, Pencil, Settings, Square, Target, Users, X,
+  MessageSquare, Pencil, Settings, Target, Users, X,
 } from 'lucide-react';
 
 import { formatCompactTokens } from './BotDetails';
@@ -160,7 +161,7 @@ export function GroupDetails({
     if (stoppingTarget !== null) return;
     setStoppingTarget(memberId ?? 'all');
     try {
-      if (memberId) await client.stopRoom(room.id, memberId);
+      if (memberId !== undefined) await client.stopRoom(room.id, memberId);
       else await client.stopRoom(room.id);
     } catch (err) {
       client.setError(errorText(err, client.getLocale()));
@@ -367,16 +368,10 @@ export function GroupDetails({
             <Users size={14} aria-hidden="true" />
             <span>{bt('bot.room.members')} · {members.length}</span>
           </span>
-          <button
-            type="button"
-            className="btn ghost sm"
-            aria-label={bt('bot.details.stopAll')}
+          <StopRoomButton room={room} label={bt('bot.details.stopAll')}
             disabled={!anyStoppable || stoppingTarget !== null}
-            onClick={() => void handleStop()}
-          >
-            <Square size={11} aria-hidden="true" />
-            <span>{stoppingTarget === 'all' || allCancelling ? bt('bot.activity.stopping') : bt('bot.details.stopAll')}</span>
-          </button>
+            stopping={stoppingTarget === 'all' || allCancelling}
+            onStop={() => void handleStop()} />
         </div>
 
         <ul className="bt-member-list" aria-label={bt('bot.room.members')}>
@@ -425,20 +420,11 @@ export function GroupDetails({
                   </button>
                 )}
                 {info.active && (info.canStop || info.cancelling) && (
-                  <button
-                    type="button"
-                    className="btn ghost sm"
-                    aria-label={bt('bot.details.stopMember', { name: member.name })}
+                  <StopRoomButton room={room} member={member}
+                    label={bt('bot.details.stopMember', { name: member.name })}
                     disabled={stoppingTarget !== null || !info.canStop}
-                    onClick={() => void handleStop(member.id)}
-                  >
-                    <Square size={10} aria-hidden="true" />
-                    <span>
-                      {stoppingTarget === 'all' || stoppingTarget === member.id || info.cancelling
-                        ? bt('bot.activity.stopping')
-                        : bt('bot.details.stop')}
-                    </span>
-                  </button>
+                    stopping={stoppingTarget === 'all' || stoppingTarget === member.id || info.cancelling}
+                    onStop={() => void handleStop(member.id)} />
                 )}
               </li>
             );

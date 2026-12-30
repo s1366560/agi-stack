@@ -6,9 +6,9 @@ import { useChanges } from './useChanges';
 it('waits for a workspace snapshot and retries only a conflicted read, never a revert', async () => {
   const conflict = Object.assign(new Error('Workspace busy'), { status: 409 });
   const fetch = vi.fn().mockRejectedValueOnce(conflict)
-    .mockResolvedValueOnce([{ path: 'lib.rs', revision: 2, file_version: 'v2' }])
+    .mockResolvedValueOnce([{ can_revert:true, path: 'lib.rs', revision: 2, file_version: 'v2' }])
     .mockRejectedValueOnce(conflict)
-    .mockResolvedValueOnce([{ path: 'lib.rs', revision: 2, file_version: 'v3' }]);
+    .mockResolvedValueOnce([{ can_revert:true, path: 'lib.rs', revision: 2, file_version: 'v3' }]);
   const host = createTestUiSdk('agistack.deliverables', { fetch });
   const { result, unmount } = renderHook(() => useChanges(host.sdk));
   expect(result.current.inspection).toBe('unavailable');
@@ -26,7 +26,7 @@ it('rejects stale reviews after a workspace switch and preserves exact reviewed 
   const requests: unknown[] = [];
   const entry = { path: 'README.md', folder_root: '/repo', revision: 3, file_version: 'token-1' };
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
-    if (path === '/changes') return [entry];
+    if (path === '/changes') return [{...entry,can_revert:true}];
     requests.push(JSON.parse(String(init?.body)));
     return { path: entry.path, reverted: true };
   });
@@ -49,7 +49,7 @@ it('rejects stale reviews after a workspace switch and preserves exact reviewed 
 });
 
 it('refreshes a conflicted file without resubmitting the old version and rejects mismatched receipts', async () => {
-  const entry = { path:'report.md', folder_root:'/work', revision:3, file_version:'v1' };
+  const entry = { can_revert:true, path:'report.md', folder_root:'/work', revision:3, file_version:'v1' };
   const fetch = vi.fn()
     .mockResolvedValueOnce([entry])
     .mockRejectedValueOnce(Object.assign(Error('changed'), {status:409}))
@@ -85,7 +85,7 @@ it('discards the last selected path on session change even when another session 
 it('checks ownership before posting a revert and stops on a lost or denied claim',async()=>{
   const version='c'.repeat(64);
   const execute=vi.fn().mockResolvedValue(false);
-  const fetch=vi.fn(async (_path:string)=>[{path:'a.txt',file_version:version,revision:3}]);
+  const fetch=vi.fn(async (_path:string)=>[{can_revert:true,path:'a.txt',file_version:version,revision:3}]);
   const {sdk}=createTestUiSdk('agistack.deliverables',{scope:{workspaceRevision:3,
     fileReview:{epoch:'current',version,action:'select',writable:true}},fetch,
     commands:{available:()=>true,execute}});
@@ -95,4 +95,20 @@ it('checks ownership before posting a revert and stops on a lost or denied claim
   expect(execute).toHaveBeenCalledWith('file.review',{epoch:'current',version,action:'begin'});
   expect(fetch.mock.calls.some(([path])=>path==='/revert')).toBe(false);
   expect(result.current.busyKey).toBeNull();
+});
+
+it('refuses stale, malformed or duplicate file identities before offering a revert', async () => {
+  const item = {path:'report.md', folder_root:'/docs', revision:4, file_version:'v4', can_revert:true};
+  const fetch = vi.fn().mockResolvedValueOnce([{...item, revision:3}])
+    .mockResolvedValueOnce([item,item]).mockResolvedValueOnce({}).mockResolvedValueOnce([item]);
+  const host = createTestUiSdk('agistack.deliverables',{scope:{workspaceRevision:4},fetch});
+  const {result,unmount} = renderHook(()=>useChanges(host.sdk));
+  await waitFor(()=>expect(result.current.inspection).toBe('failed'));
+  for (const state of ['failed','failed','ready']) {
+    expect(result.current.changes).toHaveLength(0);
+    await act(async()=>result.current.load());
+    expect(result.current.inspection).toBe(state);
+  }
+  expect(result.current.changes).toEqual([item]);
+  unmount();
 });

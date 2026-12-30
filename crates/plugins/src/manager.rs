@@ -616,10 +616,7 @@ impl PluginManager {
 
         for (id, manifest, is_disk) in all {
             let fiber = registry.get(&id);
-            let state = fiber
-                .as_ref()
-                .map(|f| f.state)
-                .unwrap_or(FiberState::Disposed);
+            let state = fiber.as_ref().map_or(FiberState::Disposed, |f| f.state);
             let last_error = fiber.and_then(|f| f.last_error);
             let enabled = state == FiberState::Active;
             let (config, config_revision) = self
@@ -642,6 +639,7 @@ impl PluginManager {
             } else {
                 "packaged".to_string()
             };
+            let managed_component = source == crate::agipkg::automations::SOURCE;
             let tools = manifest
                 .runtime
                 .tools
@@ -696,6 +694,7 @@ impl PluginManager {
                 config_revision,
                 compatibility: self.evaluate_manifest_compat(&manifest),
                 can_uninstall: is_disk
+                    && !managed_component
                     && self.instance_package(&id).is_none()
                     && !self.has_instances(&id),
                 last_error,

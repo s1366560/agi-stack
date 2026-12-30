@@ -1,3 +1,4 @@
+import type { BotRoom } from '@agistack/bot-contracts/generated/BotRoom';
 import type { BotEnvelope } from '@agistack/bot-contracts/generated/BotEnvelope';
 import type { BotTask } from '@agistack/bot-contracts/generated/BotTask';
 
@@ -16,3 +17,13 @@ export const message: BotEnvelope = {
   root_task_id: 'task', delegation_id: null, reply_to: null, seq: 1, created_at: Date.now(),
   payload: { text: 'Reviewed', objective: '', deliverables: [] },
 };
+
+export const makeRoom = (overrides: Partial<BotRoom> = {}): BotRoom => ({
+  id: 'eng',
+  name: 'Engineering',
+  host_id: 'alpha',
+  members: ['alpha', 'beta'],
+  version: 2,
+  archived: false,
+  ...overrides,
+});

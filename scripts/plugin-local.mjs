@@ -3,12 +3,15 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
+  constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
   renameSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { AUTOMATIONS, COMPONENTS } from './plugin-governance/automation-bundle.mjs';
+import { parseToml } from './plugin-governance/toml.mjs';
+import { profileDefaults } from './lib/profile-defaults.mjs';
 
 const script = fileURLToPath(import.meta.url);
 const profiles = ['cloud', 'desktop'];
@@ -76,25 +79,6 @@ function projectPaths(root, selector) {
   return [path];
 }
 
-// Read the simple block sequence used by the two embedded profile files.
-// Fail visibly on a format change instead of silently missing offline seeds.
-function profileDefaults(root, profile) {
-  const path = join(root, 'profiles', profile + '.yaml');
-  const lines = readFileSync(path, 'utf8').split(/\r?\n/).map(line => line.replace(/\s*#.*$/, '').trimEnd());
-  const start = lines.indexOf('default_plugins:');
-  if (start < 0) throw new Error('Missing default_plugins sequence in ' + path);
-  const ids = [];
-  for (const line of lines.slice(start + 1)) {
-    if (!line) continue;
-    if (!line.startsWith(' ')) break;
-    const item = /^ +- +([a-zA-Z0-9][a-zA-Z0-9._-]*)$/.exec(line);
-    if (!item) throw new Error('Invalid default_plugins sequence in ' + path);
-    ids.push(item[1]);
-  }
-  if (!ids.length) throw new Error('Empty default_plugins sequence in ' + path);
-  return ids;
-}
-
 function missingDefaults(root, profile, archives, data) {
   const marker = join(data, 'profiles', profile, '.bootstrap-state.json');
   if (stat(marker)?.isFile()) {
@@ -129,7 +113,60 @@ export function prepareLocalMarket(mode, args, {
   const publish = project => cli('publish', project, '--key', join(state, 'keys', 'publisher.key'),
     '--target', 'dir://' + archives, '--overwrite');
   if (mode === 'publish') {
-    projects.forEach(publish);
+    const workspace = join(root, 'plugins');
+    const envelope = join(workspace, AUTOMATIONS);
+    const bundle = projects.includes(envelope);
+    const components = COMPONENTS.map(id => join(workspace, id));
+    projects.filter(dir => !bundle || (dir !== envelope && !components.includes(dir))).forEach(publish);
+    if (bundle) {
+      const stage = mkdtempSync(join(state, '.automation-'));
+      try {
+        // A signature includes its timestamp. Keep the exact signed bytes on
+        // retries, even when only the envelope is exposed in the local market.
+        const inputsDir = join(state, 'automation-inputs');
+        mkdirSync(inputsDir, { recursive: true, mode: 0o700 });
+        checkPath(inputsDir, 'directory', 0o077);
+        const key = join(state, 'keys', 'publisher.key');
+        const artifact = (id, dir) => {
+          const source = join(workspace, id, 'agistack-plugin.toml');
+          const manifest = parseToml(readFileSync(source, 'utf8'));
+          if (manifest.id !== id || !/^[0-9A-Za-z+.-]+$/.test(manifest.version)) {
+            throw new Error('Invalid automation release identity in ' + source);
+          }
+          return { version: manifest.version, path: join(dir, id + '-' + manifest.version + '.agipkg') };
+        };
+        const sameRelease = (file, previous) => {
+          if (!stat(previous)) return false;
+          checkPath(previous, 'file', 0o022);
+          cli('verify', file, '--same-payload-as', previous);
+          return true;
+        };
+        const inputs = COMPONENTS.map((id, i) => {
+          cli('publish', components[i], '--key', key, '--target', 'dir://' + stage, '--overwrite');
+          const file = artifact(id, stage).path;
+          const published = join(archives, basename(file));
+          if (sameRelease(file, published)) return published;
+          const cached = join(inputsDir, basename(file));
+          if (sameRelease(file, cached)) return cached;
+          return file;
+        });
+        const output = artifact(AUTOMATIONS, stage);
+        cli('bundle-automations', '--version', output.version, '--out-dir', stage,
+          '--orchestration', inputs[0], '--workflows', inputs[1]);
+        cli('sign', output.path, '--key', key);
+        const existing = sameRelease(output.path, join(archives, basename(output.path)));
+        for (const [i, file] of inputs.entries()) {
+          if (projects.includes(components[i])) {
+            if (dirname(file) !== archives) publish(file);
+          } else if (dirname(file) === stage) {
+            copyFileSync(file, join(inputsDir, basename(file)), constants.COPYFILE_EXCL);
+          }
+        }
+        if (!existing) publish(output.path);
+      } finally {
+        rmSync(stage, { recursive: true, force: true });
+      }
+    }
     return { archives };
   }
 

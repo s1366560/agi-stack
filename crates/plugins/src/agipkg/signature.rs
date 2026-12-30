@@ -94,10 +94,15 @@ pub fn keygen(out: &Path) -> Result<String, String> {
 /// Refuse to bless an invalid package, even when re-signing it.
 pub fn sign(pkg: &Path, key: &Path) -> Result<String, String> {
     let bytes = codec::read_file(pkg, MAX_ARCHIVE_TOTAL_BYTES)?;
-    let mut files = verify(&bytes, None)?.files;
+    let package = verify(&bytes, None)?;
+    let mut files = package.files;
     let (key_id, sig_bytes) = sign_detached(&signing_bytes(&files), key)?;
     files.insert(SIGNATURE.into(), sig_bytes);
-    codec::write_atomic(pkg, &codec::encode(&files)?)?;
+    let signed = codec::encode(&files)?;
+    if package.manifest.id == super::automations::ID {
+        verify(&signed, None)?;
+    }
+    codec::write_atomic(pkg, &signed)?;
     Ok(key_id)
 }
 

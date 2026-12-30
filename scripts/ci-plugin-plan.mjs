@@ -8,6 +8,7 @@ import { isDeepStrictEqual, parseArgs } from 'node:util';
 
 import { planCiImpact, resolveChangedFiles } from './ci-impact.mjs';
 import { PROGRAM_SPECS } from './plugin-programs.mjs';
+import { AUTOMATIONS, COMPONENTS } from './plugin-governance/automation-bundle.mjs';
 import { loadBaseline } from './plugin-governance/baseline.mjs';
 import { affectedPluginsForFiles, resolvePluginGraph } from './plugin-governance/dependency-graph.mjs';
 import { loadWorkspaceInventory } from './plugin-governance/inventory.mjs';
@@ -59,7 +60,14 @@ function batches(ids) {
 }
 
 function selection(ids, reasons) {
-  const plugin_ids = [...new Set(ids)].sort();
+  // Unsigned CI builds the inputs. The signed catalog suite and official
+  // publisher assemble and verify the envelope after signing both components.
+  const selected = new Set(ids);
+  if (selected.delete(AUTOMATIONS)) {
+    for (const id of COMPONENTS) selected.add(id);
+    reasons = [...reasons, 'Automations is assembled from both signed components'];
+  }
+  const plugin_ids = [...selected].sort();
   const native_ids = plugin_ids.filter(id => nativeIds.has(id));
   const portable_ids = plugin_ids.filter(id => !nativeIds.has(id));
   return {

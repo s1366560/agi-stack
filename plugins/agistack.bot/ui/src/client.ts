@@ -204,6 +204,15 @@ function hasNewMemoryUpdate(before: BotSnapshot | null, next: BotSnapshot): bool
   );
 }
 
+// Header and thread controls can request the same stop before the snapshot catches up.
+function oncePerTarget<T>(pending: Map<string, Promise<T>>, key: string, send: () => Promise<T>) {
+  const current = pending.get(key);
+  if (current) return current;
+  const next = send().finally(() => { pending.delete(key); });
+  pending.set(key, next);
+  return next;
+}
+
 /** Subscribe to scoped SSE /stream when available, with automatic /events long-poll fallback. */
 export function useBotClient(sdk: PluginUiSdk) {
   const controlStore = useRecoveryStore('controls');
@@ -479,7 +488,9 @@ export function useBotClient(sdk: PluginUiSdk) {
     controlStore, operation, refresh, reconnected, notices,
   );
 
-  const control = useCallback(async (request: BotControl) => {
+  const cancelling = useRef(new Map<string, Promise<boolean>>());
+  const stopping = useRef(new Map<string, Promise<{ ok: boolean; stopped: number }>>());
+  const sendControl = useCallback(async (request: BotControl) => {
     const read = request.action === 'read' || request.action === 'read_activity';
     const id = read ? undefined : request.operation_id ?? crypto.randomUUID();
     if (id) {
@@ -526,6 +537,12 @@ export function useBotClient(sdk: PluginUiSdk) {
       if (id) inFlight.current.delete(id);
     }
   }, [post, operation, refresh, controlStore, inFlight, mark, setMissing, sdk]);
+
+  const control = useCallback((request: BotControl) => {
+    if (request.action !== 'cancel' || request.operation_id) return sendControl(request);
+    return oncePerTarget(cancelling.current, JSON.stringify([request.task_id, request.expected_revision]),
+      () => sendControl(request));
+  }, [sendControl]);
 
   const page = useCallback((query: string, before?: number, signal?: AbortSignal) => {
     const path = query + (before == null ? '' : '&before=' + before);
@@ -677,8 +694,11 @@ export function useBotClient(sdk: PluginUiSdk) {
       }),
     ),
     stopRoom: (roomId: string, memberId?: string) => {
+      // A blank member ID is interpreted as a room-wide request by the backend.
+      if (memberId != null && !memberId.trim()) return Promise.reject(new Error('Missing member'));
       const payload: BotRoomStopCommand = memberId ? { room_id: roomId, member_id: memberId } : { room_id: roomId };
-      return post<{ ok: boolean; stopped: number }>('/rooms/stop', payload);
+      return oncePerTarget(stopping.current, JSON.stringify(payload),
+        () => post<{ ok: boolean; stopped: number }>('/rooms/stop', payload));
     },
     mutateRoomTodos: (command: BotGroupTodoCommand) => post<BotGroupTodo[]>(
       '/rooms/todos',

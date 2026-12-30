@@ -15,6 +15,7 @@ import {
   SIGNED_SUITE_NAMES,
   WASM_CORE_CRATES,
   WASM_GUEST_CRATES,
+  affectsDesktopRelease,
   affectedE2eSuitesForPlugins,
   findCrateDirForFile,
   forwardClosure,
@@ -369,20 +370,14 @@ export function planCiImpact({
       if (file.startsWith('scripts/lib/css-hygiene')) {
         runWebFrontend = true;
       }
-      if (
-        file.startsWith('scripts/desktop-')
-        || file === 'scripts/lib/rfc2253-dn.mjs'
-        || file === 'scripts/plugin-governance/client-readiness.mjs'
-        || file === 'scripts/plugin-governance/semver.mjs'
-      ) {
-        runDesktopFrontend = true;
-      }
+      if (affectsDesktopRelease(file)) runDesktopFrontend = true;
       if (file.startsWith('scripts/check-k8s-chart') || file === 'scripts/lib/dockerfile-workspace.mjs') {
         runK8s = true;
       }
       if (
         file === 'scripts/check-market-publication.mjs'
         || file === 'scripts/plugin-local.mjs'
+        || file === 'scripts/lib/profile-defaults.mjs'
         || file === 'scripts/desktop-update-manifest.mjs'
         || file === 'scripts/plugin-governance/policy-parity.test.mjs'
         || (/^scripts\/plugin-governance\/[^/]+\.mjs$/.test(file) && !file.endsWith('.test.mjs'))

@@ -83,7 +83,7 @@ describe('assembleTimeline', () => {
             step: 2,
             call_id: 'call-2',
             name: 'edit',
-            raw_arguments: '{"path":"crates/core/src/lib.rs"}',
+            raw_arguments: '{"path":"crates/core/src/lib.rs","folder_root":"/project/second"}',
           },
         },
       },
@@ -171,7 +171,7 @@ describe('assembleTimeline', () => {
     expect(turns[0].durationMs).toBe(1000);
     expect(turns[0].userMessages[0].text).toBe('Inspect lib.rs and update it');
     expect(turns[0].modifiedFiles).toEqual([
-      { path: 'crates/core/src/lib.rs', addedLines: 5, removedLines: 2 },
+      { path: 'crates/core/src/lib.rs', folderRoot: '/project/second', addedLines: 5, removedLines: 2 },
     ]);
     expect(turns[0].items.some((item) => item.kind === 'process_group')).toBe(true);
     expect(turns[0].items.some((item) => item.kind === 'assistant_reply')).toBe(true);

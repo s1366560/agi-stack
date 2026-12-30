@@ -202,7 +202,7 @@ export interface HostViewContext {
   onToggleSidebar: () => void;
   onToggleRightbar?: () => void;
   onOpenFile: (path: string, line?: number) => void;
-  onOpenChanges: (path?: string) => void;
+  onOpenChanges?: (path?: string, folderRoot?: string) => void;
   onOpenSettings: (category?: string, target?: PluginSettingsTarget) => void;
   onOpenCommandPalette: () => void;
   onCloseView?: () => void;

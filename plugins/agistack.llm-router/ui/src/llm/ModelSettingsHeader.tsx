@@ -24,7 +24,7 @@ export function ModelSettingsHeader({ catalog, tab, enabled, advanced, toggle, o
         <ProviderLogo src={active?.logo_url} name={active?.name ?? catalog.active_provider ?? 'LLM'} size={26} />
         <div className="llm-active-meta">
           <div className="llm-active-title-row">
-            <span className="llm-active-eyebrow">{t('models.activeBannerTitle')}</span>
+            <span className="llm-active-eyebrow">{t(catalog.llm_intelligence ? 'models.activeBannerTitle' : 'models.needsModel')}</span>
             <span className={`pill ${catalog.llm_intelligence ? 'ok' : 'neutral'}`}>
               {active?.name ?? catalog.active_provider}
             </span>

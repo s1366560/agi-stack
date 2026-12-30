@@ -23,6 +23,7 @@ impl PluginManager {
         ctx.check_cancelled()?;
 
         let serial = self.lock_profile().await?;
+        self.check_component_owner(plugin_id)?;
         let mut tx = self.begin_patch(None)?;
         if self.has_instances(plugin_id) {
             return Err("plugin_manager/row_conflict".into());
@@ -99,6 +100,32 @@ impl PluginManager {
                     installation: installation.clone(),
                 });
         let mut retirement_error = None;
+        // The distribution envelope owns no user data. Removing it releases
+        // both signed components back to standalone management atomically.
+        let detach = plugin_id == agipkg::automations::ID;
+        if detach {
+            for id in agipkg::automations::COMPONENTS {
+                let record = next
+                    .packages
+                    .get_mut(id)
+                    .ok_or("missing automation component")?;
+                if record.source != agipkg::automations::SOURCE {
+                    return Err("automation component ownership changed".into());
+                }
+                self.open_artifact(id, record)?;
+                record.source = "local".into();
+                let release = next
+                    .parallel
+                    .get_mut(id)
+                    .ok_or("missing component release")?;
+                release.revision = tx.next.revision;
+                if let Some(old) = &mut release.previous {
+                    if old.source == agipkg::automations::SOURCE {
+                        old.source = "local".into();
+                    }
+                }
+            }
+        }
         let publication = change
             .view()
             .run(async {
@@ -137,6 +164,13 @@ impl PluginManager {
                         let mut publication = self.lock_install_publication()?;
                         publication.publish(tx, next)?;
                         publication.packages.remove(plugin_id);
+                        if detach {
+                            for id in agipkg::automations::COMPONENTS {
+                                if let Some(row) = publication.packages.get_mut(id) {
+                                    row.source = "local".into();
+                                }
+                            }
+                        }
                         Ok::<_, String>(())
                     };
                     if let Some(installation) = &seed {

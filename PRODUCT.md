@@ -68,8 +68,9 @@
   - **Insights**: Memory & Knowledge Graph, Observability & Traces.
   - **Pinned Footer**: `Plugins` (marketplace, installed lifecycle, permissions) and `Settings` (centered two-pane modal).
 - **Synchronized URL Routes**:
-  - `/chat/:sessionId` (session workbench, artifact review, recovery)
-  - `/automations/:tab` (`schedules`, `goals`, `workflows`, `team`, `remote`)
+  - `/chat/:sessionId` opens a conversation. A session named `changes` remains valid.
+  - `/work/changes/:sessionId` restores a review in that conversation. Keep file paths and directory roots out of browser history.
+  - `/automations/:tab` (`schedules`, `goals`, `jobs`, `workflows`, `team`, `remote`). Remote opens Devices & Remote Tasks when authorized.
   - `/environment/:tab` (`devices`, `skills`, `mcp`, `browser`, `cua`)
   - `/insights/:tab` (`memory`, `observability`)
   - `/plugins/:tab` (`installed`, `market`)
@@ -86,6 +87,15 @@
   - The center Thread owns intent, explanation, key events, grouped activity, decisions alongside the composer, and Steering.
   - The Right Sidebar Canvas owns Files, Changes/Artifacts, Terminal/Sources, Preview, Plan, and Live Browser/CUA verification.
   - Settings owns tenant/project switching and all resource governance.
+
+## First task and delivery
+
+- Fresh Cloud and Desktop profiles include Deliverables. Plan stays optional. Restarting a profile preserves disabled plugins.
+- Use the model bound to the current runtime to decide whether the conversation can run. Keep connection diagnostics secondary. Preserve the draft and attachments when configuring a model. Sending always requires a user action.
+- Present one approval at a time. Preserve the selected request, notes and independent receipts when another request arrives. A new revision must never inherit a previous decision.
+- Show the latest delivery first. Open the same review from chat, the sidebar and the full page. Keep prior versions available on demand. Require write access, a unique target and confirmation before restoring a file.
+- Schedule and workflow subscriptions keep their original authorization scopes. The automation package coordinates updates and rollback. Each component retains its settings, enabled state, history and permissions. Separate management can be restored without deleting either component.
+- Distinguish an empty result from an incomplete request, a read failure or a missing session. Retrying a read never repeats a write.
 
 ## Navigation, sign-in and reading results
 

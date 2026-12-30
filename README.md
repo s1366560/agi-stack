@@ -32,10 +32,16 @@ The [Bot architecture guide](docs/bot-architecture.md) covers reconnects, per-me
 
 ### Local Development
 
-New profiles install the LLM router, Agent runtime and workspace tools.
-Cloud and Desktop also install [Workspace panels](plugins/agistack.rightbar/).
-Desktop includes the developer workspace for files and terminals. The
-Deliverables and Plan plugins contribute additional tabs when enabled.
+New profiles install the LLM router, Agent runtime, workspace tools and skills.
+Cloud and Desktop include [Workspace panels](plugins/agistack.rightbar/),
+[Deliverables](plugins/agistack.deliverables/) and device connectivity.
+Desktop adds the developer workspace for files and terminals. Cloud adds the
+remote sandbox. Enable [Plan](plugins/agistack.plan-todo/) when needed.
+Review a result from the chat, or open Changes to revisit it. If the sidebar
+is unavailable, review opens on the full page.
+See the [task and delivery guide](docs/task-experience.md) and the
+[automation package migration guide](docs/automation-package.md).
+
 The host prefers signed packages
 in `AGISTACK_SEED_PLUGINS_DIR` and checks the signed official market for missing
 archives. Use `make plugin-seeds` to build a matching set from this checkout
@@ -145,7 +151,7 @@ Both targets are opt-in.
 
 ### Model network security
 
-Open **Settings → Models & Routing → Network security** to diagnose a blocked model endpoint. On a trusted synthetic DNS proxy, confirm the exact provider and HTTPS domain. Saved changes apply to the next Agent and Bot request without restarting the Host. See [model network settings, Cloud administration and verification](docs/model-network.md).
+Open **Settings → Network security** to diagnose a blocked model endpoint. On a trusted synthetic DNS proxy, confirm the exact provider and HTTPS domain. Saved changes apply to the next Agent and Bot request without restarting the Host. See [model network settings, Cloud administration and verification](docs/model-network.md).
 
 ### Cloud Deployment (Docker Compose)
 

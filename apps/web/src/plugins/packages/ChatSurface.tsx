@@ -116,11 +116,11 @@ export function ChatSurface({chat,session,sdk,host,active,covered,modelSettingsV
   },[active]);
   const state=useMemo<AgentState>(()=>({
     canConfigureModel:setup.allowed,
-    session,headerWidth,active,covered,sidebar:host.sidebarOpen,rightbar:host.rightbarOpen,canBottom:!!host.onToggleBottom,canRight:!!host.onToggleRightbar,
+    session,headerWidth,active,covered,sidebar:host.sidebarOpen,rightbar:host.rightbarOpen,canChanges:!!host.onOpenChanges,canBottom:!!host.onToggleBottom,canRight:!!host.onToggleRightbar,
     workspaceInfo,workspaceRevision:selection?.workspaceRevision,skillsRevision,timeline,turnTail:tails?.ticket,
     plan:!!extensions?.applyDraftMode,mode:extensions?.mode??'unknown',todoCount:extensions?.todoCount??0,
     pendingApproval:!!extensions?.pendingApproval,planGate:extensions?.planGate,
-  }),[session,headerWidth,active,covered,host.sidebarOpen,host.rightbarOpen,host.onToggleBottom,host.onToggleRightbar,workspaceInfo,
+  }),[session,headerWidth,active,covered,host.sidebarOpen,host.rightbarOpen,host.onOpenChanges,host.onToggleBottom,host.onToggleRightbar,workspaceInfo,
     selection?.workspaceRevision,skillsRevision,timeline,extensions,tails,setup.allowed]);
   useLayoutEffect(()=>runtime?.onMenuCommand?.(command=>chat.send('command',command)),[chat,runtime]);
   useLayoutEffect(()=>runtime?.onReconnect?.(()=>chat.send('reconnect')),[chat,runtime]);
@@ -194,7 +194,10 @@ export function ChatSurface({chat,session,sdk,host,active,covered,modelSettingsV
           case 'sidebar':return host.onToggleSidebar();
           case 'palette':return host.onOpenCommandPalette();
           case 'file':if(typeof a==='string' && (b===undefined||typeof b==='number')) return host.onOpenFile(a,b);break;
-          case 'changes':if(a===undefined||typeof a==='string') return host.onOpenChanges(a);break;
+          case 'changes':
+            if (session === sdk.scope.getSnapshot().sessionId && host.onOpenChanges &&
+              (a===undefined || typeof a==='string') && (b===undefined || typeof b==='string')) return host.onOpenChanges(a,b);
+            break;
           case 'settings':
             if(a==='models') return setup.configure?.();
             if(a==='network'||a==='general') return host.onOpenSettings(a);

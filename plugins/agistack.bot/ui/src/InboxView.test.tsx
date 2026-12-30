@@ -11,13 +11,12 @@ import { HeaderIsland } from './HeaderIsland';
 import { InboxView } from './InboxView';
 import { deriveFallbackInboxItems } from './inboxModel';
 import { draftBot, useBotClient, type BotClient } from './client';
-import { message, task } from './fixtures';
+import { makeRoom, message, task } from './fixtures';
 import { RecoveryProvider } from './recovery';
 
 import type { BotDefinition } from '@agistack/bot-contracts/generated/BotDefinition';
 import type { BotGroupGoal } from '@agistack/bot-contracts/generated/BotGroupGoal';
 import type { BotInboxItem } from '@agistack/bot-contracts/generated/BotInboxItem';
-import type { BotRoom } from '@agistack/bot-contracts/generated/BotRoom';
 import type { BotSnapshot } from '@agistack/bot-contracts/generated/BotSnapshot';
 
 const makeBot = (overrides: Partial<BotDefinition> = {}): BotDefinition => ({
@@ -61,16 +60,6 @@ const makeGoal = (overrides: Partial<BotGroupGoal> = {}): BotGroupGoal => ({
   ],
   created_at: 1_700_000_000_000,
   updated_at: 1_700_000_010_000,
-  ...overrides,
-});
-
-const makeRoom = (overrides: Partial<BotRoom> = {}): BotRoom => ({
-  id: 'eng',
-  name: 'Engineering',
-  host_id: 'alpha',
-  members: ['alpha', 'beta'],
-  version: 2,
-  archived: false,
   ...overrides,
 });
 
@@ -462,6 +451,15 @@ describe('InboxView unified single-column triage', () => {
   });
 });
 
+async function renderRoomClient(fetch: (path: string, init?: RequestInit) => Promise<unknown>) {
+  const { sdk } = createTestUiSdk('agistack.bot', { fetch });
+  const { result } = renderHook(() => useBotClient(sdk), {
+    wrapper: ({ children }) => <RecoveryProvider value={emptyRecovery()}>{children}</RecoveryProvider>,
+  });
+  await waitFor(() => expect(result.current.data?.rooms).toHaveLength(1));
+  return result;
+}
+
 describe('GoalIslandPod & client room mutations', () => {
   it('renders GoalIslandPod compact pill and expanded step-dot stepper, previews stages, and triggers pause, resume, stop, clear, and stopRoom', async () => {
     const alpha = makeBot({ id: 'alpha', name: 'Alpha' });
@@ -499,6 +497,9 @@ describe('GoalIslandPod & client room mutations', () => {
     });
 
     fireEvent.click(stopRoomBtn);
+    expect(onStopRoom).not.toHaveBeenCalled();
+    const stopDialog = screen.getByRole('dialog', { name: 'Stop all tasks in Engineering?' });
+    fireEvent.click(within(stopDialog).getByRole('button', { name: 'Stop all' }));
     await waitFor(() => {
       expect(onStopRoom).toHaveBeenCalledWith('eng');
       expect(stopRoomBtn).toBeEnabled();
@@ -555,6 +556,28 @@ describe('GoalIslandPod & client room mutations', () => {
     });
   });
 
+  it('coalesces overlapping cancellation requests only when the scope matches', async () => {
+    const initial: BotSnapshot = { revision: 1, bots: [], rooms: [makeRoom()], tasks: [], messages: [] };
+    const fetch = vi.fn(async (path: string) => {
+      if (path === '/snapshot' || path.startsWith('/events')) return initial;
+      return path === '/rooms/stop' ? { ok: true, stopped: 1 } : { ok: true };
+    });
+    const result = await renderRoomClient(fetch);
+    const cancel = { action: 'cancel', task_id: 'one', expected_revision: 2 };
+    await act(async () => {
+      await Promise.all([
+        result.current.control(cancel), result.current.control(cancel),
+        result.current.stopRoom('eng'), result.current.stopRoom('eng'),
+        result.current.stopRoom('eng', 'coder'),
+      ]);
+    });
+    await expect(result.current.stopRoom('eng', '   ')).rejects.toThrow();
+    expect(fetch.mock.calls.filter(([path]) => path === '/rooms/stop')).toHaveLength(2);
+    expect(fetch.mock.calls.filter(([path]) => path === '/control')).toHaveLength(1);
+    await act(async () => { await result.current.control(cancel); });
+    expect(fetch.mock.calls.filter(([path]) => path === '/control')).toHaveLength(2);
+  });
+
   it('supports client.mutateRoomTodos, mutateRoomBoardTask, and mutateRoomGoal with optimistic room updates', async () => {
     const initial: BotSnapshot = {
       revision: 1, bots: [makeBot()], rooms: [makeRoom()], tasks: [], messages: [],
@@ -568,12 +591,7 @@ describe('GoalIslandPod & client room mutations', () => {
       if (path === '/rooms/goal' && init?.method === 'POST') return nextGoal;
       return [];
     });
-    const { sdk } = createTestUiSdk('agistack.bot', { fetch });
-    const { result } = renderHook(() => useBotClient(sdk), {
-      wrapper: ({ children }) => <RecoveryProvider value={emptyRecovery()}>{children}</RecoveryProvider>,
-    });
-
-    await waitFor(() => expect(result.current.data?.rooms).toHaveLength(1));
+    const result = await renderRoomClient(fetch);
     await act(async () => { await result.current.mutateRoomTodos({ room_id: 'eng', action: 'add', text: 'Ship docs' }); });
     expect(result.current.data?.rooms[0].todos?.[0].text).toBe('Ship docs');
 

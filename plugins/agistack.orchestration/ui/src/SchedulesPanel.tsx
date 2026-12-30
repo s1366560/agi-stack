@@ -29,7 +29,7 @@ export function SchedulesPanel({
 }: {
   sdk: PluginUiSdk;
   children?: React.ReactNode;
-  params?: { scheduleTab?: OrchestrationTab };
+  params?: { scheduleTab?: OrchestrationTab; combinedTabs?: boolean };
 }) {
   const { routes } = sdk;
   const { t, locale: i18nLocale } = useI18n();
@@ -202,7 +202,7 @@ export function SchedulesPanel({
           )}
         </div>
       )}
-      <div className="segmented-control" role="tablist">
+      {!params?.combinedTabs && <div className="segmented-control" role="tablist">
         <button
           type="button"
           role="tab"
@@ -233,7 +233,7 @@ export function SchedulesPanel({
           <Target size={13} />
           {tr('orchestration.tab.goals')}
         </button>
-      </div>
+      </div>}
 
       {editable && <div className={tab === 'schedules' ? 'card' : undefined} hidden={tab !== 'schedules'}>
             {tab === 'schedules' && <div className="card-title">

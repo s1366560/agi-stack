@@ -310,7 +310,85 @@ impl PluginManager {
         let Ok(ledger) = self.ledger.read().map(|l| l.clone()) else {
             return BTreeSet::new();
         };
+        use crate::agipkg::automations::{self, COMPONENTS, ID, SOURCE};
+        let mut selected: BTreeSet<String> = ledger.parallel.keys().cloned().collect();
+        let managed = ledger.packages.contains_key(ID)
+            || selected.contains(ID)
+            || COMPONENTS.iter().any(|id| {
+                ledger
+                    .packages
+                    .get(*id)
+                    .is_some_and(|row| row.source == SOURCE)
+            });
+        if managed {
+            // A single damaged or missing selection quarantines the whole
+            // group. Do not fall back to a leftover legacy directory either.
+            let group = [ID, COMPONENTS[0], COMPONENTS[1]];
+            selected.extend(group.map(String::from));
+            let verify = || -> Result<_, String> {
+                let parent = ledger
+                    .packages
+                    .get(ID)
+                    .ok_or("missing automation release")?;
+                let revision = ledger
+                    .parallel
+                    .get(ID)
+                    .ok_or("missing automation selection")?
+                    .revision;
+                let signer = parent
+                    .package_trust
+                    .as_ref()
+                    .and_then(|t| t.signer_key_id.as_deref())
+                    .ok_or("missing automation signer")?;
+                let archive = automations::open(
+                    &self.artifact_dir(&parent.sha256)?,
+                    &self.profile_dir,
+                    &parent.sha256,
+                    signer,
+                )?;
+                let mut packages = BTreeMap::new();
+                for id in group {
+                    let row = ledger
+                        .packages
+                        .get(id)
+                        .ok_or("missing automation component")?;
+                    if reserved.contains(id)
+                        || ledger
+                            .parallel
+                            .get(id)
+                            .is_none_or(|r| r.revision != revision)
+                        || (id != ID
+                            && (row.source != SOURCE
+                                || row.sha256 != automations::component_digest(&archive, id)?))
+                    {
+                        return Err("automation component selection mismatch".into());
+                    }
+                    packages.insert(id.to_string(), self.open_artifact_fresh(id, row)?);
+                }
+                Ok(packages)
+            };
+            let result = verify();
+            if let Ok(mut packages) = self.packages.write() {
+                for id in group {
+                    packages.remove(id);
+                }
+                match result {
+                    Ok(verified) => packages.extend(verified),
+                    Err(error) => self.logs.record(
+                        "error",
+                        "lifecycle",
+                        Some(ID),
+                        None,
+                        "Skipped invalid automation release",
+                        serde_json::json!({"reason":error}),
+                    ),
+                }
+            }
+        }
         for id in ledger.parallel.keys() {
+            if managed && (id == ID || COMPONENTS.contains(&id.as_str())) {
+                continue;
+            }
             if reserved.contains(id) {
                 continue;
             }
@@ -336,7 +414,7 @@ impl PluginManager {
                 );
             }
         }
-        ledger.parallel.into_keys().collect()
+        selected
     }
 
     /// The profile lock excludes new UI pins. Retain both elected artifacts
