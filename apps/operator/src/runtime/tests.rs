@@ -687,6 +687,54 @@ async fn controller_entry_wrappers_update_reconcile_and_error_metrics() {
     assert!(rs_res.is_err());
     assert_eq!(metrics.reconciles(ControllerKind::Restore), 1);
     assert_eq!(metrics.errors(ControllerKind::Restore), 1);
+
+    // AdminPortal reconcile succeeds on valid stored CR -> reconciles=1, errors=0.
+    let portal: crate::crd::AgiStackAdminPortal = serde_json::from_value(json!({
+        "apiVersion": "agistack.io/v1alpha1",
+        "kind": "AgiStackAdminPortal",
+        "metadata": { "name": "portal", "namespace": "default", "uid": "uid-portal", "generation": 1 },
+        "spec": {
+            "image": { "repository": "ghcr.io/s1366560/agistack-admin", "tag": "0.2.0" },
+            "auth": { "secretKeyRef": { "name": "auth-sec", "key": "secretKey" } },
+            "database": { "urlSecretRef": { "name": "pg-sec", "key": "databaseUrl" } }
+        }
+    }))
+    .expect("admin portal fixture");
+    let stored_portal = fake.put_admin_portal(portal);
+    let _ = super::reconcile_admin_portal_entry(Arc::new(stored_portal), Arc::clone(&ctx))
+        .await
+        .expect("admin portal reconcile succeeds");
+    assert_eq!(metrics.reconciles(ControllerKind::AdminPortal), 1);
+    assert_eq!(metrics.errors(ControllerKind::AdminPortal), 0);
+
+    // CubeSandbox External reconcile succeeds on valid stored CR -> reconciles=1, errors=0.
+    let cs: crate::crd::AgiStackCubeSandbox = serde_json::from_value(json!({
+        "apiVersion": "agistack.io/v1alpha1",
+        "kind": "AgiStackCubeSandbox",
+        "metadata": { "name": "cube", "namespace": "default", "uid": "uid-cube", "generation": 1 },
+        "spec": {
+            "mode": "External",
+            "domain": "cube.internal",
+            "externalApiUrl": "https://cube.internal:3000"
+        }
+    }))
+    .expect("cubesandbox fixture");
+    let stored_cs = fake.put_cubesandbox(cs);
+    let _ = super::reconcile_cubesandbox_entry(Arc::new(stored_cs), Arc::clone(&ctx))
+        .await
+        .expect("cubesandbox reconcile succeeds");
+    assert_eq!(metrics.reconciles(ControllerKind::CubeSandbox), 1);
+    assert_eq!(metrics.errors(ControllerKind::CubeSandbox), 0);
+
+    // Watch health tracks AdminPortal and CubeSandbox independently for /readyz.
+    for kind in [ControllerKind::AdminPortal, ControllerKind::CubeSandbox] {
+        for _ in 0..3 {
+            metrics.record_watch_error(kind);
+        }
+        assert!(!metrics.is_watch_healthy());
+        metrics.record_watch_ok(kind);
+        assert!(metrics.is_watch_healthy());
+    }
 }
 
 #[test]

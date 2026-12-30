@@ -21,10 +21,10 @@ use super::{
     selector_labels, trimmed_opt, COMPONENT_HOST, HTTP_PORT, HTTP_PORT_NAME, METRICS_PORT_NAME,
 };
 
-const DEFAULT_SCRAPE_INTERVAL: &str = "30s";
-const DEFAULT_NGINX_PROXY_BODY_SIZE: &str = "64m";
+pub(crate) const DEFAULT_SCRAPE_INTERVAL: &str = "30s";
+pub(crate) const DEFAULT_NGINX_PROXY_BODY_SIZE: &str = "64m";
 
-const RESTRICTED_EGRESS_BLOCKED_CIDRS: &[&str] = &[
+pub(crate) const RESTRICTED_EGRESS_BLOCKED_CIDRS: &[&str] = &[
     "10.0.0.0/8",
     "100.64.0.0/10",
     "127.0.0.0/8",
@@ -34,7 +34,7 @@ const RESTRICTED_EGRESS_BLOCKED_CIDRS: &[&str] = &[
     "192.168.0.0/16",
 ];
 
-const RESTRICTED_EGRESS_BLOCKED_IPV6_CIDRS: &[&str] =
+pub(crate) const RESTRICTED_EGRESS_BLOCKED_IPV6_CIDRS: &[&str] =
     &["::1/128", "fc00::/7", "fe80::/10", "fd00:ec2::254/128"];
 
 /// Build the internal `ClusterIP` Service exposing HTTP (`8000`) and internal metrics (`metricsPort`).
@@ -359,10 +359,81 @@ pub fn build_service_monitor(cluster: &AgiStackCluster) -> Option<Value> {
     }))
 }
 
-fn tcp_port(port: i32) -> NetworkPolicyPort {
+pub(crate) fn tcp_port(port: i32) -> NetworkPolicyPort {
     NetworkPolicyPort {
         port: Some(IntOrString::Int(port)),
         protocol: Some("TCP".to_string()),
         end_port: None,
+    }
+}
+
+pub(crate) fn default_dns_egress_rule(
+    dns_namespace_selector: Option<&LabelSelector>,
+    dns_pod_selector: Option<&LabelSelector>,
+) -> NetworkPolicyEgressRule {
+    let dns_ns = dns_namespace_selector
+        .cloned()
+        .unwrap_or_else(|| LabelSelector {
+            match_labels: Some(BTreeMap::from([(
+                "kubernetes.io/metadata.name".to_string(),
+                "kube-system".to_string(),
+            )])),
+            ..Default::default()
+        });
+    let dns_pod = dns_pod_selector.cloned().unwrap_or_else(|| LabelSelector {
+        match_labels: Some(BTreeMap::from([(
+            "k8s-app".to_string(),
+            "kube-dns".to_string(),
+        )])),
+        ..Default::default()
+    });
+    NetworkPolicyEgressRule {
+        ports: Some(vec![
+            NetworkPolicyPort {
+                port: Some(IntOrString::Int(53)),
+                protocol: Some("UDP".to_string()),
+                end_port: None,
+            },
+            tcp_port(53),
+        ]),
+        to: Some(vec![NetworkPolicyPeer {
+            namespace_selector: Some(dns_ns),
+            pod_selector: Some(dns_pod),
+            ip_block: None,
+        }]),
+    }
+}
+
+pub(crate) fn restricted_public_https_egress_rule() -> NetworkPolicyEgressRule {
+    NetworkPolicyEgressRule {
+        ports: Some(vec![tcp_port(443)]),
+        to: Some(vec![
+            NetworkPolicyPeer {
+                ip_block: Some(IPBlock {
+                    cidr: "0.0.0.0/0".to_string(),
+                    except: Some(
+                        RESTRICTED_EGRESS_BLOCKED_CIDRS
+                            .iter()
+                            .map(|cidr| (*cidr).to_string())
+                            .collect(),
+                    ),
+                }),
+                namespace_selector: None,
+                pod_selector: None,
+            },
+            NetworkPolicyPeer {
+                ip_block: Some(IPBlock {
+                    cidr: "::/0".to_string(),
+                    except: Some(
+                        RESTRICTED_EGRESS_BLOCKED_IPV6_CIDRS
+                            .iter()
+                            .map(|cidr| (*cidr).to_string())
+                            .collect(),
+                    ),
+                }),
+                namespace_selector: None,
+                pod_selector: None,
+            },
+        ]),
     }
 }

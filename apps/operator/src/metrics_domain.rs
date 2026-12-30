@@ -57,14 +57,12 @@ fn controller_index(controller: ControllerKind) -> usize {
         ControllerKind::Cluster => 0,
         ControllerKind::Backup => 1,
         ControllerKind::Restore => 2,
+        ControllerKind::AdminPortal => 3,
+        ControllerKind::CubeSandbox => 4,
     }
 }
 
-const ALL_CONTROLLERS: [ControllerKind; 3] = [
-    ControllerKind::Cluster,
-    ControllerKind::Backup,
-    ControllerKind::Restore,
-];
+const ALL_CONTROLLERS: [ControllerKind; 5] = ControllerKind::ALL;
 
 fn escape_prom_label(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -219,8 +217,8 @@ struct DomainState {
 /// Container for all PR-3A Operator domain metrics and watch-stream health tracking.
 #[derive(Debug)]
 pub(crate) struct DomainMetrics {
-    reconcile_durations: [ControllerDurationHistogram; 3],
-    consecutive_watch_errors: [AtomicU64; 3],
+    reconcile_durations: [ControllerDurationHistogram; 5],
+    consecutive_watch_errors: [AtomicU64; 5],
     lease_renew_errors: AtomicU64,
     state: Mutex<DomainState>,
 }

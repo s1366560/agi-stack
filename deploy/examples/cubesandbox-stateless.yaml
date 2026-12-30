@@ -1,0 +1,56 @@
+# Stateless OperatorManaged AgiStackCubeSandbox control-plane example (Decision D-1).
+#
+# Reconciles ONLY the stateless, non-privileged control-plane Deployments and ClusterIP
+# Services (`<name>-api`, `<name>-master`, `<name>-proxy`) plus optional NetworkPolicy.
+#
+# Decision D-1 invariant:
+#   `computeEnabled` MUST remain `false` in `OperatorManaged` mode. Privileged Linux KVM /
+#   FUSE compute nodes (DaemonSets, hostPath, SYS_ADMIN) MUST be deployed independently via
+#   infrastructure automation or the upstream CubeSandbox Helm chart.
+#
+# Pre-create the referenced Secrets in the target namespace before applying:
+#   agistack-cubesandbox-api-key   (key: apiKey)
+#   agistack-cubesandbox-postgres  (key: databaseUrl)
+#
+# Apply with:
+#   kubectl apply -n agistack -f deploy/examples/cubesandbox-stateless.yaml
+apiVersion: agistack.io/v1alpha1
+kind: AgiStackCubeSandbox
+metadata:
+  name: cubesandbox-control-plane
+spec:
+  mode: OperatorManaged
+  domain: cube.internal
+  apiReplicas: 2
+  computeEnabled: false
+  controlPlaneImages:
+    api: ghcr.io/cubesandbox/cube-api:v0.9.1
+    master: ghcr.io/cubesandbox/cube-master:v0.9.1
+    proxy: ghcr.io/cubesandbox/cube-proxy:v0.9.1
+    pullPolicy: IfNotPresent
+  apiKeySecretRef:
+    name: agistack-cubesandbox-api-key
+    key: apiKey
+  databaseUrlSecretRef:
+    name: agistack-cubesandbox-postgres
+    key: databaseUrl
+  webhookReceiverUrl: http://agistack-admin-admin-portal.agistack-admin.svc.cluster.local:8080/admin/api/v1/webhooks/cubesandbox
+  networkPolicy:
+    enabled: true
+    ingressNamespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: agistack
+    extraEgressRules:
+      - to:
+          - ipBlock:
+              cidr: 10.20.0.0/16
+        ports:
+          - protocol: TCP
+            port: 5432
+  podResources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi

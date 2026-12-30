@@ -5,8 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use agistack_operator::crd::{
-    render_crd_files, AgiStackBackup, AgiStackCluster, AgiStackRestore, API_GROUP, API_VERSION,
-    BACKUP_CRD_FILE, CLUSTER_CRD_FILE, RESTORE_CRD_FILE,
+    render_crd_files, AgiStackAdminPortal, AgiStackBackup, AgiStackCluster, AgiStackCubeSandbox,
+    AgiStackRestore, CubeSandboxCrMode, ADMIN_PORTAL_CRD_FILE, API_GROUP, API_VERSION,
+    BACKUP_CRD_FILE, CLUSTER_CRD_FILE, CUBESANDBOX_CRD_FILE, RESTORE_CRD_FILE,
 };
 use agistack_vault_auth::SecretCipher;
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
@@ -172,7 +173,13 @@ fn committed_crds_match_render_crd_files_byte_for_byte() {
         "charts/agistack-operator/crds/ must contain exactly {expected_names:?}"
     );
 
-    for filename in [CLUSTER_CRD_FILE, BACKUP_CRD_FILE, RESTORE_CRD_FILE] {
+    for filename in [
+        CLUSTER_CRD_FILE,
+        BACKUP_CRD_FILE,
+        RESTORE_CRD_FILE,
+        ADMIN_PORTAL_CRD_FILE,
+        CUBESANDBOX_CRD_FILE,
+    ] {
         let path = crd_dir.join(filename);
         let actual = fs::read_to_string(&path)
             .unwrap_or_else(|err| panic!("missing CRD '{}': {err}", path.display()));
@@ -204,6 +211,9 @@ fn deploy_examples_deserialize_and_validate_against_crd_structs() {
         "cluster-dev.yaml",
         "backup-adhoc.yaml",
         "restore.yaml",
+        "admin-portal.yaml",
+        "cubesandbox-external.yaml",
+        "cubesandbox-stateless.yaml",
     ];
     for file in required_files {
         let path = examples_dir.join(file);
@@ -218,6 +228,8 @@ fn deploy_examples_deserialize_and_validate_against_crd_structs() {
     let mut clusters: BTreeMap<String, (String, AgiStackCluster)> = BTreeMap::new();
     let mut backups: BTreeMap<String, (String, AgiStackBackup)> = BTreeMap::new();
     let mut restores: Vec<(String, AgiStackRestore)> = Vec::new();
+    let mut admin_portals: Vec<(String, AgiStackAdminPortal)> = Vec::new();
+    let mut cubesandboxes: Vec<(String, AgiStackCubeSandbox)> = Vec::new();
     let mut dev_secrets: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
 
     let mut yaml_files: Vec<PathBuf> = fs::read_dir(&examples_dir)
@@ -319,6 +331,28 @@ fn deploy_examples_deserialize_and_validate_against_crd_structs() {
                     });
                     restores.push((file_name.clone(), restore));
                 }
+                "AgiStackAdminPortal" => {
+                    assert_matches_crd_schema::<AgiStackAdminPortal>(doc, &source);
+                    let portal: AgiStackAdminPortal = serde_yaml::from_value(doc.clone())
+                        .unwrap_or_else(|err| {
+                            panic!("failed to deserialize {source} as AgiStackAdminPortal: {err}")
+                        });
+                    portal.spec.validate().unwrap_or_else(|err| {
+                        panic!("{source} failed AgiStackAdminPortalSpec::validate(): {err}")
+                    });
+                    admin_portals.push((file_name.clone(), portal));
+                }
+                "AgiStackCubeSandbox" => {
+                    assert_matches_crd_schema::<AgiStackCubeSandbox>(doc, &source);
+                    let cs: AgiStackCubeSandbox = serde_yaml::from_value(doc.clone())
+                        .unwrap_or_else(|err| {
+                            panic!("failed to deserialize {source} as AgiStackCubeSandbox: {err}")
+                        });
+                    cs.spec.validate().unwrap_or_else(|err| {
+                        panic!("{source} failed AgiStackCubeSandboxSpec::validate(): {err}")
+                    });
+                    cubesandboxes.push((file_name.clone(), cs));
+                }
                 other => {
                     panic!("unexpected kind '{other}' under {expected_api_version} in {source}");
                 }
@@ -338,6 +372,23 @@ fn deploy_examples_deserialize_and_validate_against_crd_structs() {
     assert!(
         !restores.is_empty(),
         "expected at least 1 AgiStackRestore example"
+    );
+    assert!(
+        !admin_portals.is_empty(),
+        "expected at least 1 AgiStackAdminPortal example"
+    );
+    assert!(
+        cubesandboxes
+            .iter()
+            .any(|(_, cs)| cs.spec.mode == CubeSandboxCrMode::External),
+        "expected at least 1 External AgiStackCubeSandbox example"
+    );
+    assert!(
+        cubesandboxes
+            .iter()
+            .any(|(_, cs)| cs.spec.mode == CubeSandboxCrMode::OperatorManaged
+                && !cs.spec.compute_enabled),
+        "expected at least 1 stateless OperatorManaged AgiStackCubeSandbox example"
     );
 
     for (name, (file, backup)) in &backups {
@@ -467,7 +518,11 @@ fn classify_agistack_document(api_version: &str, kind: &str) -> Result<bool, Str
     let expected = format!("{API_GROUP}/{API_VERSION}");
     let is_agistack_kind = matches!(
         kind,
-        "AgiStackCluster" | "AgiStackBackup" | "AgiStackRestore"
+        "AgiStackCluster"
+            | "AgiStackBackup"
+            | "AgiStackRestore"
+            | "AgiStackAdminPortal"
+            | "AgiStackCubeSandbox"
     );
     let is_agistack_group = api_version.starts_with(&format!("{API_GROUP}/"));
     if is_agistack_kind || is_agistack_group {

@@ -66,13 +66,13 @@ fn contains_forbidden_openapi_keys(value: &serde_json::Value) -> bool {
 }
 
 #[test]
-fn render_crds_yaml_emits_three_valid_v1alpha1_crds_with_status_subresource() {
+fn render_crds_yaml_emits_five_valid_v1alpha1_crds_with_status_subresource() {
     let yaml = render_crds_yaml().expect("render_crds_yaml should succeed");
     let docs: Vec<CustomResourceDefinition> = serde_yaml::Deserializer::from_str(&yaml)
         .map(|doc| CustomResourceDefinition::deserialize(doc).expect("valid CRD YAML document"))
         .collect();
 
-    assert_eq!(docs.len(), 3, "expected exactly 3 CRD documents");
+    assert_eq!(docs.len(), 5, "expected exactly 5 CRD documents");
 
     let names: Vec<String> = docs
         .iter()
@@ -84,10 +84,12 @@ fn render_crds_yaml_emits_three_valid_v1alpha1_crds_with_status_subresource() {
             "agistackclusters.agistack.io",
             "agistackbackups.agistack.io",
             "agistackrestores.agistack.io",
+            "agistackadminportals.agistack.io",
+            "agistackcubesandboxes.agistack.io",
         ]
     );
 
-    let expected_shortnames = ["agic", "agib", "agir"];
+    let expected_shortnames = ["agic", "agib", "agir", "agiap", "agics"];
     for (crd, shortname) in docs.iter().zip(expected_shortnames) {
         assert_eq!(crd.spec.group, "agistack.io");
         assert_eq!(crd.spec.scope, "Namespaced");
@@ -138,8 +140,10 @@ fn render_crds_yaml_emits_three_valid_v1alpha1_crds_with_status_subresource() {
     assert_eq!(
         keys,
         vec![
+            "agistackadminportals.yaml",
             "agistackbackups.yaml",
             "agistackclusters.yaml",
+            "agistackcubesandboxes.yaml",
             "agistackrestores.yaml",
         ]
     );

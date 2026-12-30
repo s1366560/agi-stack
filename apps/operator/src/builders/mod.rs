@@ -1,11 +1,15 @@
 //! Pure, deterministic Kubernetes resource builders for `agistack.io/v1alpha1`.
 
+pub mod admin_portal;
+pub mod cubesandbox;
 pub mod deployment;
 pub mod jobs;
 pub mod network;
 pub mod scaling;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_admin_cube;
 #[cfg(test)]
 mod tests_net_jobs;
 #[cfg(test)]
@@ -14,16 +18,28 @@ mod tests_pr2c_hardening;
 use std::collections::BTreeMap;
 
 use k8s_openapi::api::core::v1::{
-    Capabilities, ConfigMapVolumeSource, EmptyDirVolumeSource, EnvVar, EnvVarSource, KeyToPath,
-    LocalObjectReference, ObjectFieldSelector, PodSecurityContext, ResourceRequirements,
-    SeccompProfile, SecretKeySelector, SecurityContext, Volume, VolumeMount,
+    Capabilities, ConfigMapVolumeSource, EmptyDirVolumeSource, EnvVar, EnvVarSource, HTTPGetAction,
+    KeyToPath, LocalObjectReference, ObjectFieldSelector, PodSecurityContext, Probe,
+    ResourceRequirements, SeccompProfile, SecretKeySelector, SecurityContext, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::{Resource, ResourceExt};
 
 use crate::crd::{AgiStackCluster, ConfigMapKeyRef, S3StorageSpec, SecretKeyRef};
 
+pub use admin_portal::{
+    admin_portal_common_labels, admin_portal_resource_name, admin_portal_selector_labels,
+    build_admin_portal_deployment, build_admin_portal_ingress, build_admin_portal_network_policy,
+    build_admin_portal_pdb, build_admin_portal_service, build_admin_portal_service_monitor,
+};
+pub use cubesandbox::{
+    build_cubesandbox_control_plane, build_cubesandbox_network_policy, cubesandbox_common_labels,
+    cubesandbox_component_name, cubesandbox_component_selector_labels,
+    cubesandbox_instance_selector_labels, cubesandbox_network_policy_name, CubeSandboxComponent,
+    CubeSandboxControlPlaneResources,
+};
 pub use deployment::{build_deployment, DeploymentBuildOpts, RESTORE_ROLLOUT_ANNOTATION};
 pub use jobs::{
     build_backup_job, build_cleanup_job, build_migration_job, build_post_restore_migration_job,
@@ -46,7 +62,9 @@ pub use scaling::{build_hpa, build_pdb};
 pub const FIELD_MANAGER: &str = "agistack-operator";
 pub const MANAGED_BY_VALUE: &str = "agistack-operator";
 pub const APP_NAME_VALUE: &str = "agistack";
+pub const CUBESANDBOX_APP_NAME: &str = "agistack-cubesandbox";
 pub const COMPONENT_HOST: &str = "host";
+pub const COMPONENT_ADMIN_PORTAL: &str = "admin-portal";
 pub const COMPONENT_MIGRATION: &str = "migration";
 pub const COMPONENT_BACKUP: &str = "backup";
 pub const COMPONENT_CLEANUP: &str = "cleanup";
@@ -54,6 +72,10 @@ pub const COMPONENT_RESTORE: &str = "restore";
 pub const COMPONENT_RESTORE_VALIDATE: &str = "restore-validate";
 
 pub const HTTP_PORT: i32 = 8000;
+pub const ADMIN_PORTAL_HTTP_PORT: i32 = 8080;
+pub const CUBESANDBOX_API_PORT: i32 = 3000;
+pub const CUBESANDBOX_MASTER_PORT: i32 = 8081;
+pub const CUBESANDBOX_PROXY_PORT: i32 = 8080;
 pub const HTTP_PORT_NAME: &str = "http";
 pub const METRICS_PORT_NAME: &str = "metrics";
 pub const NON_ROOT_UID: i64 = 10001;
@@ -379,5 +401,26 @@ pub(crate) fn push_source_s3_env(env: &mut Vec<EnvVar>, s3: &S3StorageSpec) {
             &s3.credentials_secret_ref.name,
             &session_key,
         ));
+    }
+}
+
+pub(crate) fn http_probe(
+    path: &str,
+    port: i32,
+    period_seconds: i32,
+    timeout_seconds: i32,
+    failure_threshold: i32,
+) -> Probe {
+    Probe {
+        http_get: Some(HTTPGetAction {
+            path: Some(path.to_string()),
+            port: IntOrString::Int(port),
+            scheme: Some("HTTP".to_string()),
+            ..Default::default()
+        }),
+        period_seconds: Some(period_seconds),
+        timeout_seconds: Some(timeout_seconds),
+        failure_threshold: Some(failure_threshold),
+        ..Default::default()
     }
 }

@@ -392,6 +392,7 @@ export function planCiImpact({
       if (
         file.startsWith('scripts/check-k8s-chart')
         || file === 'scripts/lib/dockerfile-workspace.mjs'
+        || file === 'scripts/lib/k8s-examples-check.mjs'
         || file === 'scripts/lib/k8s-rbac-check.mjs'
       ) {
         runK8s = true;

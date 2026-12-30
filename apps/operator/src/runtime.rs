@@ -1,8 +1,8 @@
 //! Operator runtime: CLI/env config, Lease leader election, `:8081` health/metrics server,
-//! and `kube::runtime::Controller` loops for `AgiStackCluster`, `AgiStackBackup`, and
-//! `AgiStackRestore`.
+//! and `kube::runtime::Controller` loops for all 5 `agistack.io/v1alpha1` CRDs.
 
 pub mod backoff;
+pub mod config;
 pub mod leader;
 #[cfg(test)]
 mod tests;
@@ -14,7 +14,6 @@ pub(crate) mod watch;
 
 use std::fmt::Debug;
 use std::future::Future;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,172 +36,29 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::controllers::{
-    reconcile_backup, reconcile_cluster, reconcile_restore, ControllerConfig, ControllerError,
-    K8sApiPort, KubeApiPort, ReconcileDecision, DEFAULT_BACKUP_TOOLS_IMAGE,
+    reconcile_admin_portal, reconcile_backup, reconcile_cluster, reconcile_cubesandbox,
+    reconcile_restore, ControllerConfig, ControllerError, K8sApiPort, KubeApiPort,
+    ReconcileDecision,
 };
-use crate::crd::{AgiStackBackup, AgiStackCluster, AgiStackRestore};
+use crate::crd::{
+    AgiStackAdminPortal, AgiStackBackup, AgiStackCluster, AgiStackCubeSandbox, AgiStackRestore,
+};
 use crate::metrics::{build_operator_http_router, ControllerKind, OperatorMetrics};
 
 pub use backoff::ObjectBackoffTracker;
+pub use config::{
+    parse_run_args_with_lookup, OperatorRunConfig, RunParseOutcome, DEFAULT_LEASE_NAME,
+    DEFAULT_LEASE_NAMESPACE, DEFAULT_METRICS_BIND,
+};
 pub use leader::{
     KubeLeasePort, LeaderLoopExit, LeaseConfig, LeaseElector, LeaseError, LeaseOutcome, LeasePort,
     DEFAULT_LEASE_DURATION, DEFAULT_RENEW_DEADLINE, DEFAULT_RETRY_PERIOD,
 };
 
-pub const DEFAULT_METRICS_BIND: &str = "0.0.0.0:8081";
-pub const DEFAULT_LEASE_NAME: &str = "agistack-operator-leader";
-pub const DEFAULT_LEASE_NAMESPACE: &str = "default";
-
 const CONTROLLER_DEBOUNCE: Duration = Duration::from_millis(250);
 const CONTROLLER_CONCURRENCY: u16 = 4;
 const LEASE_RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const LEASE_LOSS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// Parsed runtime configuration for `agistack-operator run`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OperatorRunConfig {
-    pub watch_namespace: Option<String>,
-    pub metrics_bind: SocketAddr,
-    pub leader_election: bool,
-    pub lease_name: String,
-    pub lease_namespace: String,
-    pub holder_id: String,
-    pub default_backup_tools_image: String,
-}
-
-/// Result of parsing `agistack-operator run` arguments.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RunParseOutcome {
-    Run(OperatorRunConfig),
-    Help,
-}
-
-fn non_empty_env<F>(lookup: &F, key: &str) -> Option<String>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    lookup(key)
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-}
-
-fn parse_bool_str(raw: &str, source: &str) -> Result<bool, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Ok(true),
-        "false" | "0" | "no" | "off" => Ok(false),
-        other => Err(format!(
-            "invalid boolean value '{other}' for {source} (expected true/false or 1/0)"
-        )),
-    }
-}
-
-fn take_non_empty_flag_value(
-    args: &[String],
-    idx: &mut usize,
-    flag: &str,
-) -> Result<String, String> {
-    *idx += 1;
-    let raw = args
-        .get(*idx)
-        .ok_or_else(|| format!("missing value for {flag}"))?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(format!("{flag} value must be non-empty"));
-    }
-    Ok(trimmed.to_string())
-}
-
-fn require_non_empty_inline(raw: &str, flag: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(format!("{flag} value must be non-empty"));
-    }
-    Ok(trimmed.to_string())
-}
-
-/// Parse `agistack-operator run` CLI arguments with environment variable fallbacks.
-pub fn parse_run_args_with_lookup<F>(args: &[String], lookup: F) -> Result<RunParseOutcome, String>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    let mut watch_namespace = non_empty_env(&lookup, "AGISTACK_OPERATOR_WATCH_NAMESPACE");
-    let mut metrics_bind_raw = non_empty_env(&lookup, "AGISTACK_OPERATOR_METRICS_BIND")
-        .unwrap_or_else(|| DEFAULT_METRICS_BIND.to_string());
-    let mut leader_election = match non_empty_env(&lookup, "AGISTACK_OPERATOR_LEADER_ELECTION") {
-        Some(raw) => parse_bool_str(&raw, "AGISTACK_OPERATOR_LEADER_ELECTION")?,
-        None => false,
-    };
-    let mut lease_name = non_empty_env(&lookup, "AGISTACK_OPERATOR_LEASE_NAME")
-        .unwrap_or_else(|| DEFAULT_LEASE_NAME.to_string());
-    let mut lease_namespace = non_empty_env(&lookup, "AGISTACK_OPERATOR_LEASE_NAMESPACE")
-        .or_else(|| non_empty_env(&lookup, "POD_NAMESPACE"))
-        .unwrap_or_else(|| DEFAULT_LEASE_NAMESPACE.to_string());
-    let mut holder_id = non_empty_env(&lookup, "AGISTACK_OPERATOR_HOLDER_ID")
-        .or_else(|| non_empty_env(&lookup, "POD_NAME"))
-        .unwrap_or_else(|| format!("agistack-operator-{}", uuid::Uuid::new_v4()));
-    let mut default_backup_tools_image =
-        non_empty_env(&lookup, "AGISTACK_OPERATOR_BACKUP_TOOLS_IMAGE")
-            .unwrap_or_else(|| DEFAULT_BACKUP_TOOLS_IMAGE.to_string());
-
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let arg = args[idx].as_str();
-        if matches!(arg, "-h" | "--help") {
-            return Ok(RunParseOutcome::Help);
-        } else if arg == "--watch-namespace" {
-            watch_namespace = Some(take_non_empty_flag_value(
-                args,
-                &mut idx,
-                "--watch-namespace",
-            )?);
-        } else if let Some(val) = arg.strip_prefix("--watch-namespace=") {
-            watch_namespace = Some(require_non_empty_inline(val, "--watch-namespace")?);
-        } else if arg == "--metrics-bind" {
-            metrics_bind_raw = take_non_empty_flag_value(args, &mut idx, "--metrics-bind")?;
-        } else if let Some(val) = arg.strip_prefix("--metrics-bind=") {
-            metrics_bind_raw = require_non_empty_inline(val, "--metrics-bind")?;
-        } else if arg == "--leader-election" {
-            leader_election = true;
-        } else if let Some(val) = arg.strip_prefix("--leader-election=") {
-            leader_election = parse_bool_str(val, "--leader-election")?;
-        } else if arg == "--lease-name" {
-            lease_name = take_non_empty_flag_value(args, &mut idx, "--lease-name")?;
-        } else if let Some(val) = arg.strip_prefix("--lease-name=") {
-            lease_name = require_non_empty_inline(val, "--lease-name")?;
-        } else if arg == "--lease-namespace" {
-            lease_namespace = take_non_empty_flag_value(args, &mut idx, "--lease-namespace")?;
-        } else if let Some(val) = arg.strip_prefix("--lease-namespace=") {
-            lease_namespace = require_non_empty_inline(val, "--lease-namespace")?;
-        } else if arg == "--holder-id" {
-            holder_id = take_non_empty_flag_value(args, &mut idx, "--holder-id")?;
-        } else if let Some(val) = arg.strip_prefix("--holder-id=") {
-            holder_id = require_non_empty_inline(val, "--holder-id")?;
-        } else if arg == "--default-backup-tools-image" {
-            default_backup_tools_image =
-                take_non_empty_flag_value(args, &mut idx, "--default-backup-tools-image")?;
-        } else if let Some(val) = arg.strip_prefix("--default-backup-tools-image=") {
-            default_backup_tools_image =
-                require_non_empty_inline(val, "--default-backup-tools-image")?;
-        } else {
-            return Err(format!("unknown flag '{arg}' for `run` subcommand"));
-        }
-        idx += 1;
-    }
-
-    let metrics_bind: SocketAddr = metrics_bind_raw
-        .parse()
-        .map_err(|err| format!("invalid --metrics-bind address '{metrics_bind_raw}': {err}"))?;
-
-    Ok(RunParseOutcome::Run(OperatorRunConfig {
-        watch_namespace,
-        metrics_bind,
-        leader_election,
-        lease_name,
-        lease_namespace,
-        holder_id,
-        default_backup_tools_image,
-    }))
-}
 
 struct ReconcileContext {
     api: Arc<dyn K8sApiPort>,
@@ -291,6 +147,22 @@ async fn reconcile_restore_entry(
 ) -> Result<Action, ControllerError> {
     let fut = reconcile_restore(obj.as_ref(), ctx.api.as_ref(), &ctx.config, &Utc::now);
     run_reconcile_entry(ControllerKind::Restore, obj.as_ref(), &ctx, fut).await
+}
+
+async fn reconcile_admin_portal_entry(
+    obj: Arc<AgiStackAdminPortal>,
+    ctx: Arc<ReconcileContext>,
+) -> Result<Action, ControllerError> {
+    let fut = reconcile_admin_portal(obj.as_ref(), ctx.api.as_ref(), &ctx.config, &Utc::now);
+    run_reconcile_entry(ControllerKind::AdminPortal, obj.as_ref(), &ctx, fut).await
+}
+
+async fn reconcile_cubesandbox_entry(
+    obj: Arc<AgiStackCubeSandbox>,
+    ctx: Arc<ReconcileContext>,
+) -> Result<Action, ControllerError> {
+    let fut = reconcile_cubesandbox(obj.as_ref(), ctx.api.as_ref(), &ctx.config, &Utc::now);
+    run_reconcile_entry(ControllerKind::CubeSandbox, obj.as_ref(), &ctx, fut).await
 }
 
 fn log_controller_result<K>(
@@ -479,7 +351,7 @@ async fn run_controllers(
         async move { log_controller_result(ControllerKind::Backup, &m, res) }
     });
 
-    let restore_cancel = controller_cancel;
+    let restore_cancel = controller_cancel.clone();
     let restore_metrics = Arc::clone(&ctx.metrics);
     let restore_loop = watch::build_watched_controller(
         scoped_api::<AgiStackRestore>(client.clone(), watch_namespace),
@@ -488,22 +360,109 @@ async fn run_controllers(
         Arc::clone(&ctx.metrics),
         false,
     )
-    .with_config(ctrl_cfg)
-    .owns(scoped_api::<Job>(client, watch_namespace), owned_cfg)
+    .with_config(ctrl_cfg.clone())
+    .owns(
+        scoped_api::<Job>(client.clone(), watch_namespace),
+        owned_cfg.clone(),
+    )
     .graceful_shutdown_on(async move {
         restore_cancel.cancelled().await;
     })
     .run(
         reconcile_restore_entry,
         |obj, err, ctx| controller_error_policy_for(ControllerKind::Restore, obj, err, ctx),
-        ctx,
+        Arc::clone(&ctx),
     )
     .for_each(move |res| {
         let m = Arc::clone(&restore_metrics);
         async move { log_controller_result(ControllerKind::Restore, &m, res) }
     });
 
-    tokio::join!(cluster_loop, backup_loop, restore_loop);
+    let admin_portal_cancel = controller_cancel.clone();
+    let admin_portal_metrics = Arc::clone(&ctx.metrics);
+    let admin_portal_loop = watch::build_watched_controller(
+        scoped_api::<AgiStackAdminPortal>(client.clone(), watch_namespace),
+        watcher::Config::default(),
+        ControllerKind::AdminPortal,
+        Arc::clone(&ctx.metrics),
+        false,
+    )
+    .with_config(ctrl_cfg.clone())
+    .owns(
+        scoped_api::<Deployment>(client.clone(), watch_namespace),
+        owned_cfg.clone(),
+    )
+    .owns(
+        scoped_api::<Service>(client.clone(), watch_namespace),
+        owned_cfg.clone(),
+    )
+    .owns(
+        scoped_api::<Ingress>(client.clone(), watch_namespace),
+        owned_cfg.clone(),
+    )
+    .owns(
+        scoped_api::<PodDisruptionBudget>(client.clone(), watch_namespace),
+        owned_cfg.clone(),
+    )
+    .owns(
+        scoped_api::<NetworkPolicy>(client.clone(), watch_namespace),
+        owned_cfg.clone(),
+    )
+    .graceful_shutdown_on(async move {
+        admin_portal_cancel.cancelled().await;
+    })
+    .run(
+        reconcile_admin_portal_entry,
+        |obj, err, ctx| controller_error_policy_for(ControllerKind::AdminPortal, obj, err, ctx),
+        Arc::clone(&ctx),
+    )
+    .for_each(move |res| {
+        let m = Arc::clone(&admin_portal_metrics);
+        async move { log_controller_result(ControllerKind::AdminPortal, &m, res) }
+    });
+
+    let cubesandbox_cancel = controller_cancel;
+    let cubesandbox_metrics = Arc::clone(&ctx.metrics);
+    let cubesandbox_loop = watch::build_watched_controller(
+        scoped_api::<AgiStackCubeSandbox>(client.clone(), watch_namespace),
+        watcher::Config::default(),
+        ControllerKind::CubeSandbox,
+        Arc::clone(&ctx.metrics),
+        false,
+    )
+    .with_config(ctrl_cfg)
+    .owns(
+        scoped_api::<Deployment>(client.clone(), watch_namespace),
+        owned_cfg.clone(),
+    )
+    .owns(
+        scoped_api::<Service>(client.clone(), watch_namespace),
+        owned_cfg.clone(),
+    )
+    .owns(
+        scoped_api::<NetworkPolicy>(client, watch_namespace),
+        owned_cfg,
+    )
+    .graceful_shutdown_on(async move {
+        cubesandbox_cancel.cancelled().await;
+    })
+    .run(
+        reconcile_cubesandbox_entry,
+        |obj, err, ctx| controller_error_policy_for(ControllerKind::CubeSandbox, obj, err, ctx),
+        ctx,
+    )
+    .for_each(move |res| {
+        let m = Arc::clone(&cubesandbox_metrics);
+        async move { log_controller_result(ControllerKind::CubeSandbox, &m, res) }
+    });
+
+    tokio::join!(
+        cluster_loop,
+        backup_loop,
+        restore_loop,
+        admin_portal_loop,
+        cubesandbox_loop
+    );
 }
 
 /// Supervise active controller loops alongside the leader renewal task, enforcing a strict

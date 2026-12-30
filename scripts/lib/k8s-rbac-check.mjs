@@ -1,13 +1,19 @@
 export const EXPECTED_MINIMAL_RBAC = new Map([
   ['agistack.io|agistackclusters', ['get', 'list', 'watch']],
   ['agistack.io|agistackrestores', ['get', 'list', 'watch']],
+  ['agistack.io|agistackadminportals', ['get', 'list', 'watch']],
+  ['agistack.io|agistackcubesandboxes', ['get', 'list', 'watch']],
   ['agistack.io|agistackbackups', ['create', 'delete', 'get', 'list', 'patch', 'watch']],
   ['agistack.io|agistackclusters/status', ['get', 'patch', 'update']],
   ['agistack.io|agistackbackups/status', ['get', 'patch', 'update']],
   ['agistack.io|agistackrestores/status', ['get', 'patch', 'update']],
+  ['agistack.io|agistackadminportals/status', ['get', 'patch', 'update']],
+  ['agistack.io|agistackcubesandboxes/status', ['get', 'patch', 'update']],
   ['agistack.io|agistackclusters/finalizers', ['update']],
   ['agistack.io|agistackbackups/finalizers', ['update']],
   ['agistack.io|agistackrestores/finalizers', ['update']],
+  ['agistack.io|agistackadminportals/finalizers', ['update']],
+  ['agistack.io|agistackcubesandboxes/finalizers', ['update']],
   ['apps|deployments', ['create', 'get', 'list', 'patch', 'watch']],
   ['|services', ['create', 'get', 'list', 'patch', 'watch']],
   ['|pods', ['list']],
@@ -19,6 +25,15 @@ export const EXPECTED_MINIMAL_RBAC = new Map([
   ['policy|poddisruptionbudgets', ['create', 'delete', 'get', 'list', 'patch', 'watch']],
   ['monitoring.coreos.com|servicemonitors', ['create', 'delete', 'get', 'patch']],
   ['coordination.k8s.io|leases', ['create', 'get', 'update']],
+]);
+
+export const FORBIDDEN_RBAC_RESOURCES = new Set([
+  'secrets',
+  'daemonsets',
+  'statefulsets',
+  'configmaps',
+  'persistentvolumeclaims',
+  'nodes',
 ]);
 
 export function parseRbacRules(content) {
@@ -85,9 +100,10 @@ export function checkRbacRules(rel, content, failures) {
     failures.push(`${rel}: unused core ""/events RBAC rule must be removed (use events.k8s.io/events)`);
   }
   for (const [key, verbs] of actual.entries()) {
-    if (key === '|secrets' || key.endsWith('|secrets')) {
+    const resourceName = key.split('|')[1]?.split('/')[0] ?? '';
+    if (FORBIDDEN_RBAC_RESOURCES.has(resourceName)) {
       failures.push(
-        `${rel}: operator RBAC must NEVER grant any verb on 'secrets' (found [${[...verbs].sort().join(', ')}]); use workload-namespace Jobs with secretKeyRef`,
+        `${rel}: operator RBAC must NEVER grant any verb on forbidden resource '${resourceName}' (found [${[...verbs].sort().join(', ')}]); Decision D-1 preserves zero-privilege stateless RBAC`,
       );
     }
   }
@@ -106,7 +122,8 @@ export function checkRbacRules(rel, content, failures) {
     }
   }
   for (const key of actual.keys()) {
-    if (!EXPECTED_MINIMAL_RBAC.has(key) && key !== '|events' && !key.endsWith('|secrets')) {
+    const resourceName = key.split('|')[1]?.split('/')[0] ?? '';
+    if (!EXPECTED_MINIMAL_RBAC.has(key) && key !== '|events' && !FORBIDDEN_RBAC_RESOURCES.has(resourceName)) {
       failures.push(`${rel}: unexpected extra RBAC resource '${key.replace('|', '/')}'`);
     }
   }

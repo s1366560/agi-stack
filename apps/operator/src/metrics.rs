@@ -24,14 +24,26 @@ pub enum ControllerKind {
     Cluster,
     Backup,
     Restore,
+    AdminPortal,
+    CubeSandbox,
 }
 
 impl ControllerKind {
+    pub const ALL: [Self; 5] = [
+        Self::Cluster,
+        Self::Backup,
+        Self::Restore,
+        Self::AdminPortal,
+        Self::CubeSandbox,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Cluster => "cluster",
             Self::Backup => "backup",
             Self::Restore => "restore",
+            Self::AdminPortal => "admin_portal",
+            Self::CubeSandbox => "cubesandbox",
         }
     }
 }
@@ -43,9 +55,13 @@ pub struct OperatorMetrics {
     cluster_reconciles: AtomicU64,
     backup_reconciles: AtomicU64,
     restore_reconciles: AtomicU64,
+    admin_portal_reconciles: AtomicU64,
+    cubesandbox_reconciles: AtomicU64,
     cluster_errors: AtomicU64,
     backup_errors: AtomicU64,
     restore_errors: AtomicU64,
+    admin_portal_errors: AtomicU64,
+    cubesandbox_errors: AtomicU64,
     leader: AtomicBool,
     shutting_down: AtomicBool,
     unhealthy_reason: Mutex<Option<String>>,
@@ -65,9 +81,13 @@ impl OperatorMetrics {
             cluster_reconciles: AtomicU64::new(0),
             backup_reconciles: AtomicU64::new(0),
             restore_reconciles: AtomicU64::new(0),
+            admin_portal_reconciles: AtomicU64::new(0),
+            cubesandbox_reconciles: AtomicU64::new(0),
             cluster_errors: AtomicU64::new(0),
             backup_errors: AtomicU64::new(0),
             restore_errors: AtomicU64::new(0),
+            admin_portal_errors: AtomicU64::new(0),
+            cubesandbox_errors: AtomicU64::new(0),
             leader: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             unhealthy_reason: Mutex::new(None),
@@ -80,6 +100,8 @@ impl OperatorMetrics {
             ControllerKind::Cluster => &self.cluster_reconciles,
             ControllerKind::Backup => &self.backup_reconciles,
             ControllerKind::Restore => &self.restore_reconciles,
+            ControllerKind::AdminPortal => &self.admin_portal_reconciles,
+            ControllerKind::CubeSandbox => &self.cubesandbox_reconciles,
         }
     }
 
@@ -88,6 +110,8 @@ impl OperatorMetrics {
             ControllerKind::Cluster => &self.cluster_errors,
             ControllerKind::Backup => &self.backup_errors,
             ControllerKind::Restore => &self.restore_errors,
+            ControllerKind::AdminPortal => &self.admin_portal_errors,
+            ControllerKind::CubeSandbox => &self.cubesandbox_errors,
         }
     }
 
@@ -269,12 +293,6 @@ impl OperatorMetrics {
 
     /// Render operator metrics in Prometheus text exposition format 0.0.4.
     pub fn render_prometheus(&self) -> String {
-        let cluster_rec = self.reconciles(ControllerKind::Cluster);
-        let backup_rec = self.reconciles(ControllerKind::Backup);
-        let restore_rec = self.reconciles(ControllerKind::Restore);
-        let cluster_err = self.errors(ControllerKind::Cluster);
-        let backup_err = self.errors(ControllerKind::Backup);
-        let restore_err = self.errors(ControllerKind::Restore);
         let leader = u8::from(self.is_leader());
         let uptime = self.uptime_seconds();
 
@@ -284,21 +302,14 @@ impl OperatorMetrics {
             "# HELP agistack_operator_reconciles_total Total reconciliations invoked per controller."
         );
         let _ = writeln!(body, "# TYPE agistack_operator_reconciles_total counter");
-        let _ = writeln!(
-            body,
-            r#"agistack_operator_reconciles_total{{controller="{}"}} {cluster_rec}"#,
-            ControllerKind::Cluster.as_str()
-        );
-        let _ = writeln!(
-            body,
-            r#"agistack_operator_reconciles_total{{controller="{}"}} {backup_rec}"#,
-            ControllerKind::Backup.as_str()
-        );
-        let _ = writeln!(
-            body,
-            r#"agistack_operator_reconciles_total{{controller="{}"}} {restore_rec}"#,
-            ControllerKind::Restore.as_str()
-        );
+        for kind in ControllerKind::ALL {
+            let count = self.reconciles(kind);
+            let _ = writeln!(
+                body,
+                r#"agistack_operator_reconciles_total{{controller="{}"}} {count}"#,
+                kind.as_str()
+            );
+        }
 
         let _ = writeln!(
             body,
@@ -308,21 +319,14 @@ impl OperatorMetrics {
             body,
             "# TYPE agistack_operator_reconcile_errors_total counter"
         );
-        let _ = writeln!(
-            body,
-            r#"agistack_operator_reconcile_errors_total{{controller="{}"}} {cluster_err}"#,
-            ControllerKind::Cluster.as_str()
-        );
-        let _ = writeln!(
-            body,
-            r#"agistack_operator_reconcile_errors_total{{controller="{}"}} {backup_err}"#,
-            ControllerKind::Backup.as_str()
-        );
-        let _ = writeln!(
-            body,
-            r#"agistack_operator_reconcile_errors_total{{controller="{}"}} {restore_err}"#,
-            ControllerKind::Restore.as_str()
-        );
+        for kind in ControllerKind::ALL {
+            let count = self.errors(kind);
+            let _ = writeln!(
+                body,
+                r#"agistack_operator_reconcile_errors_total{{controller="{}"}} {count}"#,
+                kind.as_str()
+            );
+        }
 
         let _ = writeln!(
             body,
@@ -539,6 +543,9 @@ mod tests {
         metrics.record_reconcile(ControllerKind::Restore);
         metrics.record_error(ControllerKind::Restore);
         metrics.record_error(ControllerKind::Restore);
+        metrics.record_reconcile(ControllerKind::AdminPortal);
+        metrics.record_reconcile(ControllerKind::CubeSandbox);
+        metrics.record_error(ControllerKind::CubeSandbox);
 
         let ready_leader = app
             .clone()
@@ -599,6 +606,14 @@ mod tests {
             .contains(r#"agistack_operator_reconcile_errors_total{controller="backup"} 0"#));
         assert!(text_after
             .contains(r#"agistack_operator_reconcile_errors_total{controller="restore"} 2"#));
+        assert!(text_after
+            .contains(r#"agistack_operator_reconciles_total{controller="admin_portal"} 1"#));
+        assert!(text_after
+            .contains(r#"agistack_operator_reconciles_total{controller="cubesandbox"} 1"#));
+        assert!(text_after
+            .contains(r#"agistack_operator_reconcile_errors_total{controller="admin_portal"} 0"#));
+        assert!(text_after
+            .contains(r#"agistack_operator_reconcile_errors_total{controller="cubesandbox"} 1"#));
         assert!(text_after.contains("agistack_operator_leader 1\n"));
         assert!(text_after.contains("agistack_operator_uptime_seconds "));
 

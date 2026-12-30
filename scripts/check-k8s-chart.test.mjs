@@ -561,3 +561,57 @@ test('rejects AgiStackCluster CRD missing spec.plugins.managementMode Dynamic/De
   );
 });
 
+test('rejects forbidden privileged RBAC resources (daemonsets, statefulsets, configmaps, persistentvolumeclaims, nodes)', (t) => {
+  for (const [group, resource] of [
+    ['apps', 'daemonsets'],
+    ['apps', 'statefulsets'],
+    ['""', 'configmaps'],
+    ['""', 'persistentvolumeclaims'],
+    ['""', 'nodes'],
+  ]) {
+    const root = cloneChartFixture(t);
+    const helpersPath = path.join(root, 'charts/agistack-operator/templates/_helpers.tpl');
+    const original = readFileSync(helpersPath, 'utf8');
+    writeFileSync(
+      helpersPath,
+      original.replace(
+        '  resources:\n    - pods\n  verbs:\n    - list',
+        `  resources:\n    - pods\n  verbs:\n    - list\n- apiGroups:\n    - ${group}\n  resources:\n    - ${resource}\n  verbs:\n    - get`,
+      ),
+    );
+
+    const result = checkK8sChart(root, { runHelm: false });
+    assert.equal(result.ok, false, `expected '${resource}' RBAC expansion to be rejected`);
+    assert.ok(
+      result.failures.some((f) => f.includes('forbidden resource') && f.includes(resource)),
+      `expected explicit forbidden resource message for '${resource}', got:\n${result.failures.join('\n')}`,
+    );
+  }
+});
+
+test('rejects AgiStackCubeSandbox CRD missing Decision D-1 CEL rule or example enabling compute in OperatorManaged mode', (t) => {
+  const root = cloneChartFixture(t);
+  const crdPath = path.join(root, 'charts/agistack-operator/crds/agistackcubesandboxes.yaml');
+  writeFileSync(
+    crdPath,
+    readFileSync(crdPath, 'utf8').replaceAll('computeEnabled', 'removedComputeFlag'),
+  );
+  const examplePath = path.join(root, 'deploy/examples/cubesandbox-stateless.yaml');
+  writeFileSync(
+    examplePath,
+    readFileSync(examplePath, 'utf8').replace('computeEnabled: false', 'computeEnabled: true'),
+  );
+
+  const result = checkK8sChart(root, { runHelm: false });
+  assert.equal(result.ok, false);
+  assert.ok(
+    result.failures.some((f) => f.includes('agistackcubesandboxes.yaml') && f.includes('Decision D-1')),
+    result.failures.join('\n'),
+  );
+  assert.ok(
+    result.failures.some((f) => f.includes('cubesandbox-stateless.yaml') && f.includes('Decision D-1')),
+    result.failures.join('\n'),
+  );
+});
+
+

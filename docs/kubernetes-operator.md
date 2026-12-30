@@ -9,10 +9,12 @@ The AGI Stack Kubernetes Operator (`agistack-operator`) provides declarative Day
   - No sticky sessions are required behind Kubernetes Services, Ingress, ALB, or Gateway API.
   - `GET /health` serves zero-I/O liveness checks; `GET /ready` gates on graceful drain state, default plugin bootstrap completion, and PostgreSQL connectivity; internal Prometheus metrics run on an isolated port (`--metrics-bind 0.0.0.0:9090`) that is never exposed by Ingress.
 - **Rust `kube-rs` Operator (`apps/operator`)**:
-  - Manages three namespaced CRDs under `agistack.io/v1alpha1`:
+  - Manages five namespaced CRDs under `agistack.io/v1alpha1`:
     - `AgiStackCluster` (`agic`): Reconciles Deployment, ClusterIP Service (`8000` + `9090`), Ingress (`8000` only), HorizontalPodAutoscaler, PodDisruptionBudget, NetworkPolicy, ServiceMonitor, serialized migration Jobs, and scheduled backup retention.
     - `AgiStackBackup` (`agib`): Runs `agistack-operator backup-exec` inside a `batch/v1 Job` (`pg_dump --format=custom --no-owner --no-privileges`, S3 artifact copy, SHA-256 checksums, one-way `vaultKeyFingerprint`, and `manifest.json`), with finalizer-managed S3 cleanup for retention-pruned backups.
     - `AgiStackRestore` (`agir`): Validates manifest checksums and `vaultKeyFingerprint`, acquires a mutual-exclusion maintenance lock on the target `AgiStackCluster`, quiesces HPA and scales replicas to `0`, restores PostgreSQL (filtering `EXTENSION` TOC lines for managed non-superuser databases) and S3 artifacts, runs post-restore migrations, and resumes serving only after readiness checks pass.
+    - `AgiStackAdminPortal` (`agiap`): Reconciles the independent SaaS Admin Portal (`agistack-admin-api` + bundled or split `admin-web` UI) as a non-privileged Deployment, ClusterIP Service (`8080` + internal metrics `:9091`), optional Ingress (`8080` only), PDB, default-enabled NetworkPolicy, and opt-in ServiceMonitor.
+    - `AgiStackCubeSandbox` (`agics`): Registers externally operated CubeSandbox deployments (`mode: External`) or reconciles ONLY stateless control-plane Deployments and ClusterIP Services (`api`, `master`, `proxy`) in `mode: OperatorManaged` with `computeEnabled: false` (Decision D-1).
   - Supports active-passive HA via `coordination.k8s.io/v1 Lease` leader election and exposes `:8081/healthz` (process liveness), `:8081/readyz` (200 for healthy leader and standby replicas so HA rollouts, PDBs, and Prometheus scraping work cleanly; 503 during shutdown or lease loss), `:8081/leaderz` (200 strictly on the active leader replica; 503 on standby or during shutdown), and `:8081/metrics`.
 
 ## Installing the Operator via Helm
@@ -205,6 +207,35 @@ The following physical data-plane layers are **Unverified-Linux-KVM** in local/C
 - Linux KVM / QEMU MicroVM boot and `virtiofs` external volume passthrough
 - `/dev/fuse`, `juicefs mount --subdir`, and `juicefs umount --flush` writeback behavior on host Cubelet nodes
 - Real `cubestorcli sync` remote upload timing and cross-node VM snapshot migration
+
+## SaaS Admin Portal (`AgiStackAdminPortal`)
+
+Deploy the independent SaaS Admin Portal (`apps/admin-api` + `apps/admin-web`) via [admin-portal.yaml](../deploy/examples/admin-portal.yaml):
+
+```bash
+kubectl apply -n agistack-admin -f deploy/examples/admin-portal.yaml
+kubectl -n agistack-admin get agiap -w
+```
+
+Security invariants enforced by the `AgiStackAdminPortal` reconciler:
+- Every container runs non-root (`UID/GID 10001`), `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`, with bounded `/tmp` `emptyDir` storage.
+- `automountServiceAccountToken` defaults to `false` and is enabled ONLY when `spec.operatorControl.enabled: true` AND an explicit non-default `spec.operatorControl.serviceAccountName` is configured (CRD CEL and Rust validation reject `serviceAccountName: default`).
+- All credentials (`SECRET_KEY`, `DATABASE_URL`, optional `AGISTACK_VAULT_MASTER_KEY`, optional `AGISTACK_BOOTSTRAP_ADMIN_PASSWORD`) are injected exclusively through Kubernetes `secretKeyRef` environment variables — never CLI flags or plaintext spec values.
+- Internal metrics (`spec.monitoring.metricsPort`, default `9091`, validated in `1024..=65535` and `!= 8080`) are never exposed via Ingress; `NetworkPolicy` is enabled by default with strict egress restricted to cluster DNS, in-cluster Host/Operator metrics, and configured rules.
+
+## CubeSandbox Deployment & Registration (`AgiStackCubeSandbox`, Decision D-1)
+
+`AgiStackCubeSandbox` (`agics`) enforces **Decision D-1** to keep `agistack-operator` strictly stateless and zero-privilege:
+
+- **`mode: External`** ([cubesandbox-external.yaml](../deploy/examples/cubesandbox-external.yaml)): Registers an externally operated CubeSandbox deployment (`externalApiUrl`, `domain`, optional `apiKeySecretRef` and `webhookReceiverUrl`) and populates `.status` (`apiEndpoint`, `proxyEndpoint`, `webhookConfigured`, optional read-only compute node annotations) while creating **zero** child workloads.
+- **`mode: OperatorManaged` with `computeEnabled: false`** ([cubesandbox-stateless.yaml](../deploy/examples/cubesandbox-stateless.yaml)): Reconciles ONLY the stateless, non-privileged control-plane Deployments and ClusterIP Services (`<name>-api` on `:3000`, `<name>-master` on `:8081`, `<name>-proxy` on `:8080`) plus optional `NetworkPolicy`.
+- **Fail-Closed Compute Boundary**: Setting `mode: OperatorManaged` with `computeEnabled: true` is rejected at **three layers** — Kubernetes CRD CEL `x-kubernetes-validations`, Rust `validate()`, and `reconcile_cubesandbox` (`phase: Invalid`, `Ready=False (ComputeNodesUnsupported)`, zero child workloads created). Privileged Linux KVM / FUSE compute nodes MUST be deployed independently via infrastructure automation or the upstream CubeSandbox Helm chart.
+
+## Zero-Privilege Helm RBAC
+
+The Helm chart (`charts/agistack-operator/templates/_helpers.tpl`) grants least-privilege RBAC strictly covering `agistack.io` CRDs (`agistackclusters`, `agistackbackups`, `agistackrestores`, `agistackadminportals`, `agistackcubesandboxes`, their `/status`, and their `/finalizers`) and stateless workload/network primitives (`deployments`, `services`, `pods` list-only, `events.k8s.io/events`, `jobs`, `ingresses`, `networkpolicies`, `horizontalpodautoscalers`, `poddisruptionbudgets`, opt-in `servicemonitors`, and scoped `coordination.k8s.io/leases`).
+
+CI chart validation (`scripts/lib/k8s-rbac-check.mjs`, `make test-k8s`) explicitly forbids wildcard `*` rules and any verb on `secrets`, `daemonsets`, `statefulsets`, `configmaps`, `persistentvolumeclaims`, or `nodes`.
 
 ## Developer Validation Commands
 

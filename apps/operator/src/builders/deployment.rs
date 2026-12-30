@@ -6,9 +6,9 @@ use k8s_openapi::api::apps::v1::{
     Deployment, DeploymentSpec, DeploymentStrategy, RollingUpdateDeployment,
 };
 use k8s_openapi::api::core::v1::{
-    Container, ContainerPort, EnvFromSource, EnvVar, ExecAction, HTTPGetAction, Lifecycle,
-    LifecycleHandler, PersistentVolumeClaimVolumeSource, PodSecurityContext, PodSpec,
-    PodTemplateSpec, Probe, SecretEnvSource, SecurityContext, Volume, VolumeMount,
+    Container, ContainerPort, EnvFromSource, EnvVar, ExecAction, Lifecycle, LifecycleHandler,
+    PersistentVolumeClaimVolumeSource, PodSecurityContext, PodSpec, PodTemplateSpec, Probe,
+    SecretEnvSource, SecurityContext, Volume, VolumeMount,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
@@ -19,11 +19,11 @@ use crate::crd::{AgiStackCluster, ConfigMapKeyRef, SandboxMode};
 use super::{
     cluster_resource_name, common_labels, controller_owner_refs, empty_dir_with_limit,
     env_field_ref, env_plain, env_secret, hardened_container_security_context,
-    hardened_pod_security_context, image_pull_secrets, push_source_s3_env, resource_requirements,
-    s3_ca_bundle_mount, s3_ca_bundle_volume, selector_labels, trimmed_opt, COMPONENT_HOST,
-    DATA_DIR_PATH, DIND_SOCKET_DIR_PATH, DIND_SOCKET_HOST_URL, ENV_SSL_CERT_FILE, HTTP_PORT,
-    HTTP_PORT_NAME, METRICS_PORT_NAME, NON_ROOT_UID, S3_CA_BUNDLE_FILE_PATH, SCRATCH_TMP_PATH,
-    SEED_PLUGINS_DIR_PATH, WEB_DIST_PATH, WORKSPACE_DIR_PATH,
+    hardened_pod_security_context, http_probe, image_pull_secrets, push_source_s3_env,
+    resource_requirements, s3_ca_bundle_mount, s3_ca_bundle_volume, selector_labels, trimmed_opt,
+    COMPONENT_HOST, DATA_DIR_PATH, DIND_SOCKET_DIR_PATH, DIND_SOCKET_HOST_URL, ENV_SSL_CERT_FILE,
+    HTTP_PORT, HTTP_PORT_NAME, METRICS_PORT_NAME, NON_ROOT_UID, S3_CA_BUNDLE_FILE_PATH,
+    SCRATCH_TMP_PATH, SEED_PLUGINS_DIR_PATH, WEB_DIST_PATH, WORKSPACE_DIR_PATH,
 };
 
 const VOLUME_DATA: &str = "data";
@@ -677,25 +677,4 @@ fn build_pod_volumes(
         volumes.push(s3_ca_bundle_volume(ca_ref));
     }
     volumes
-}
-
-fn http_probe(
-    path: &str,
-    port: i32,
-    period_seconds: i32,
-    timeout_seconds: i32,
-    failure_threshold: i32,
-) -> Probe {
-    Probe {
-        http_get: Some(HTTPGetAction {
-            path: Some(path.to_string()),
-            port: IntOrString::Int(port),
-            scheme: Some("HTTP".to_string()),
-            ..Default::default()
-        }),
-        period_seconds: Some(period_seconds),
-        timeout_seconds: Some(timeout_seconds),
-        failure_threshold: Some(failure_threshold),
-        ..Default::default()
-    }
 }

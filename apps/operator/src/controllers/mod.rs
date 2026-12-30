@@ -1,9 +1,11 @@
-//! Kubernetes reconciler state machines for `AgiStackCluster`, `AgiStackBackup`, and `AgiStackRestore`.
+//! Kubernetes reconciler state machines for `agistack.io/v1alpha1` CRDs.
 
+pub mod admin_portal;
 pub mod backup;
 pub mod cluster;
 mod cluster_schedule;
 mod cluster_upgrade;
+pub mod cubesandbox;
 pub mod event_dedup;
 #[cfg(test)]
 pub mod fake_k8s;
@@ -14,6 +16,8 @@ mod restore_phases;
 pub(crate) mod tests;
 #[cfg(test)]
 mod tests_active_restore;
+#[cfg(test)]
+mod tests_admin_cube;
 #[cfg(test)]
 mod tests_backup_cleanup;
 #[cfg(test)]
@@ -37,8 +41,10 @@ use crate::backup_exec::{sha256_bytes_hex, TerminationSummary};
 use crate::crd::{AgiStackRestore, Condition, RestorePhase};
 use crate::metrics::OperatorMetrics;
 
+pub use admin_portal::reconcile_admin_portal;
 pub use backup::{reconcile_backup, FORCE_FINALIZE_ANNOTATION};
 pub use cluster::reconcile_cluster;
+pub use cubesandbox::reconcile_cubesandbox;
 pub use k8s_port::{K8sApiPort, K8sEventSpec, K8sEventType, KubeApiPort};
 pub use restore::reconcile_restore;
 

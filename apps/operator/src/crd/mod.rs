@@ -1,11 +1,15 @@
 //! `agistack.io/v1alpha1` CRDs, validation helpers, and deterministic YAML rendering.
 
+pub mod admin_portal;
 pub mod backup;
 pub mod cluster;
 pub mod cluster_ops;
+pub mod cubesandbox;
 pub mod restore;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_admin_cube;
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -16,8 +20,10 @@ use kube::CustomResourceExt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub use admin_portal::*;
 pub use backup::*;
 pub use cluster::*;
+pub use cubesandbox::*;
 pub use restore::*;
 
 pub const API_GROUP: &str = "agistack.io";
@@ -26,6 +32,8 @@ pub const BACKUP_CLEANUP_FINALIZER: &str = "backup.agistack.io/s3-cleanup";
 pub const CLUSTER_CRD_FILE: &str = "agistackclusters.yaml";
 pub const BACKUP_CRD_FILE: &str = "agistackbackups.yaml";
 pub const RESTORE_CRD_FILE: &str = "agistackrestores.yaml";
+pub const ADMIN_PORTAL_CRD_FILE: &str = "agistackadminportals.yaml";
+pub const CUBESANDBOX_CRD_FILE: &str = "agistackcubesandboxes.yaml";
 
 pub(crate) fn default_true() -> bool {
     true
@@ -400,19 +408,33 @@ fn serialize_crd_yaml<T: CustomResourceExt>() -> Result<String, String> {
     Ok(out)
 }
 
-/// Render all 3 `agistack.io/v1alpha1` CRDs as deterministic individual YAML files.
+/// Render all 5 `agistack.io/v1alpha1` CRDs as deterministic individual YAML files.
 pub fn render_crd_files() -> Result<BTreeMap<&'static str, String>, String> {
     let mut files = BTreeMap::new();
     files.insert(CLUSTER_CRD_FILE, serialize_crd_yaml::<AgiStackCluster>()?);
     files.insert(BACKUP_CRD_FILE, serialize_crd_yaml::<AgiStackBackup>()?);
     files.insert(RESTORE_CRD_FILE, serialize_crd_yaml::<AgiStackRestore>()?);
+    files.insert(
+        ADMIN_PORTAL_CRD_FILE,
+        serialize_crd_yaml::<AgiStackAdminPortal>()?,
+    );
+    files.insert(
+        CUBESANDBOX_CRD_FILE,
+        serialize_crd_yaml::<AgiStackCubeSandbox>()?,
+    );
     Ok(files)
 }
 
-/// Render all 3 `agistack.io/v1alpha1` CRDs as a canonical multi-document YAML stream.
+/// Render all 5 `agistack.io/v1alpha1` CRDs as a canonical multi-document YAML stream.
 pub fn render_crds_yaml() -> Result<String, String> {
     let files = render_crd_files()?;
-    let ordered = [CLUSTER_CRD_FILE, BACKUP_CRD_FILE, RESTORE_CRD_FILE];
+    let ordered = [
+        CLUSTER_CRD_FILE,
+        BACKUP_CRD_FILE,
+        RESTORE_CRD_FILE,
+        ADMIN_PORTAL_CRD_FILE,
+        CUBESANDBOX_CRD_FILE,
+    ];
     let mut out = String::new();
     for (idx, name) in ordered.iter().enumerate() {
         if idx > 0 {

@@ -19,8 +19,9 @@ use serde_json::json;
 
 use crate::builders::FIELD_MANAGER;
 use crate::crd::{
-    AgiStackBackup, AgiStackBackupStatus, AgiStackCluster, AgiStackClusterStatus, AgiStackRestore,
-    AgiStackRestoreStatus,
+    AgiStackAdminPortal, AgiStackAdminPortalStatus, AgiStackBackup, AgiStackBackupStatus,
+    AgiStackCluster, AgiStackClusterStatus, AgiStackCubeSandbox, AgiStackCubeSandboxStatus,
+    AgiStackRestore, AgiStackRestoreStatus,
 };
 
 use super::event_dedup::EventDeduplicator;
@@ -203,6 +204,28 @@ pub trait K8sApiPort: Send + Sync {
         restore: &AgiStackRestore,
         status: AgiStackRestoreStatus,
     ) -> Result<AgiStackRestore, ControllerError>;
+
+    async fn get_admin_portal(
+        &self,
+        ns: &str,
+        name: &str,
+    ) -> Result<Option<AgiStackAdminPortal>, ControllerError>;
+    async fn update_admin_portal_status(
+        &self,
+        portal: &AgiStackAdminPortal,
+        status: AgiStackAdminPortalStatus,
+    ) -> Result<AgiStackAdminPortal, ControllerError>;
+
+    async fn get_cubesandbox(
+        &self,
+        ns: &str,
+        name: &str,
+    ) -> Result<Option<AgiStackCubeSandbox>, ControllerError>;
+    async fn update_cubesandbox_status(
+        &self,
+        cs: &AgiStackCubeSandbox,
+        status: AgiStackCubeSandboxStatus,
+    ) -> Result<AgiStackCubeSandbox, ControllerError>;
 
     async fn get_deployment(
         &self,
@@ -462,6 +485,54 @@ impl K8sApiPort for KubeApiPort {
         let name = restore.name_any();
         let api: Api<AgiStackRestore> = Api::namespaced(self.client.clone(), &ns);
         let mut updated = restore.clone();
+        updated.status = Some(status);
+        api.replace_status(&name, &PostParams::default(), &updated)
+            .await
+            .map_err(map_kube_err)
+    }
+
+    async fn get_admin_portal(
+        &self,
+        ns: &str,
+        name: &str,
+    ) -> Result<Option<AgiStackAdminPortal>, ControllerError> {
+        let api: Api<AgiStackAdminPortal> = Api::namespaced(self.client.clone(), ns);
+        api.get_opt(name).await.map_err(map_kube_err)
+    }
+
+    async fn update_admin_portal_status(
+        &self,
+        portal: &AgiStackAdminPortal,
+        status: AgiStackAdminPortalStatus,
+    ) -> Result<AgiStackAdminPortal, ControllerError> {
+        let ns = portal.namespace().unwrap_or_else(|| "default".to_string());
+        let name = portal.name_any();
+        let api: Api<AgiStackAdminPortal> = Api::namespaced(self.client.clone(), &ns);
+        let mut updated = portal.clone();
+        updated.status = Some(status);
+        api.replace_status(&name, &PostParams::default(), &updated)
+            .await
+            .map_err(map_kube_err)
+    }
+
+    async fn get_cubesandbox(
+        &self,
+        ns: &str,
+        name: &str,
+    ) -> Result<Option<AgiStackCubeSandbox>, ControllerError> {
+        let api: Api<AgiStackCubeSandbox> = Api::namespaced(self.client.clone(), ns);
+        api.get_opt(name).await.map_err(map_kube_err)
+    }
+
+    async fn update_cubesandbox_status(
+        &self,
+        cs: &AgiStackCubeSandbox,
+        status: AgiStackCubeSandboxStatus,
+    ) -> Result<AgiStackCubeSandbox, ControllerError> {
+        let ns = cs.namespace().unwrap_or_else(|| "default".to_string());
+        let name = cs.name_any();
+        let api: Api<AgiStackCubeSandbox> = Api::namespaced(self.client.clone(), &ns);
+        let mut updated = cs.clone();
         updated.status = Some(status);
         api.replace_status(&name, &PostParams::default(), &updated)
             .await

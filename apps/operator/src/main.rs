@@ -259,7 +259,10 @@ mod tests {
 
     use super::*;
     use agistack_operator::backup_exec::{TerminationSummary, MAX_TERMINATION_SUMMARY_BYTES};
-    use agistack_operator::crd::{BACKUP_CRD_FILE, CLUSTER_CRD_FILE, RESTORE_CRD_FILE};
+    use agistack_operator::crd::{
+        ADMIN_PORTAL_CRD_FILE, BACKUP_CRD_FILE, CLUSTER_CRD_FILE, CUBESANDBOX_CRD_FILE,
+        RESTORE_CRD_FILE,
+    };
 
     #[tokio::test]
     async fn cli_crds_stdout_and_out_dir_match_render_helpers() {
@@ -277,7 +280,13 @@ mod tests {
         assert!(written.is_none());
 
         let expected = render_crd_files().expect("render_crd_files");
-        for filename in [CLUSTER_CRD_FILE, BACKUP_CRD_FILE, RESTORE_CRD_FILE] {
+        for filename in [
+            CLUSTER_CRD_FILE,
+            BACKUP_CRD_FILE,
+            RESTORE_CRD_FILE,
+            ADMIN_PORTAL_CRD_FILE,
+            CUBESANDBOX_CRD_FILE,
+        ] {
             let content = fs::read_to_string(tmp.path().join(filename))
                 .unwrap_or_else(|e| panic!("expected file {filename}: {e}"));
             assert_eq!(content, expected[filename]);

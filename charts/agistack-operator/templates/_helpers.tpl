@@ -92,6 +92,8 @@ Least-privilege controller RBAC rules shared between ClusterRole and namespaced 
   resources:
     - agistackclusters
     - agistackrestores
+    - agistackadminportals
+    - agistackcubesandboxes
   verbs:
     - get
     - list
@@ -113,6 +115,8 @@ Least-privilege controller RBAC rules shared between ClusterRole and namespaced 
     - agistackclusters/status
     - agistackbackups/status
     - agistackrestores/status
+    - agistackadminportals/status
+    - agistackcubesandboxes/status
   verbs:
     - get
     - update
@@ -123,6 +127,8 @@ Least-privilege controller RBAC rules shared between ClusterRole and namespaced 
     - agistackclusters/finalizers
     - agistackbackups/finalizers
     - agistackrestores/finalizers
+    - agistackadminportals/finalizers
+    - agistackcubesandboxes/finalizers
   verbs:
     - update
 - apiGroups:
