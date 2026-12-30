@@ -20,6 +20,8 @@ mod tests;
 pub(crate) mod transport;
 pub(crate) mod v2;
 #[cfg(test)]
+mod v2_retirement_tests;
+#[cfg(test)]
 mod v2_tests;
 
 pub(crate) const MAX_PACKAGE: usize = 64 * 1024 * 1024;
@@ -170,6 +172,7 @@ impl Record {
             "kind":manifest.runtime.kind,"platforms":manifest.compatibility.platforms,
             "engine_range":manifest.compatibility.host_api,"homepage":manifest.homepage,
             "repository":manifest.repository,"locales":locales(files)?,
+            "listed_by_default":manifest.listed_by_default,
             "icon":icon.as_ref().map(|asset|&asset.url),
         });
         Ok((value, icon))
@@ -368,6 +371,16 @@ pub fn verify_market_index(
     })
 }
 
+/// Check a registry target using the push parser without contacting the registry.
+pub fn validate_oci_publish_target(target: &str, version: &str) -> Result<(), String> {
+    oci::Reference::parse_or_tag(target, version).map(|_| ())
+}
+
+/// Apply the same static URL policy as directory index generation.
+pub fn validate_market_base_url(base: &str) -> Result<(), String> {
+    transport::public_url(base).map(|_| ())
+}
+
 /// Push a signed `.agipkg` archive to an OCI Distribution v2 registry target
 /// (`oci://registry/repo` or `oci://registry/repo:version`).
 pub async fn push_oci_package(target: &str, package_bytes: &[u8]) -> Result<String, String> {
@@ -496,58 +509,71 @@ async fn generate_at(
             record.latest_updated_at.as_deref(),
         );
 
-        // Apply optional legacy v1 cap (e.g. Desktop 0.2.0 baseline): Legacy v1
-        // exposes ONLY verified compatible versions (<= cap / explicit allowlist)
-        // so frozen 0.2.0 Details and Installed-tab updates never offer 0.4.0,
-        // while Contract-Aware v2 retains the complete immutable version history.
-        let (mut v1_value, v1_icon) = if let Some((compat_policy, cap_ver_str)) = policy
-            .as_ref()
-            .and_then(|p| p.legacy_v1_caps.get(&id).map(|v| (p, v)))
-        {
-            let cap_ver = Version::parse(cap_ver_str)
-                .map_err(|_| format!("invalid legacy_v1_caps version '{cap_ver_str}' for {id}"))?;
-            let (mut capped_val, capped_icon) = record.summaries.remove(&cap_ver).ok_or_else(|| {
-                format!(
-                    "legacy_v1_caps requires {id}@{cap_ver_str}, which is missing from verified releases"
+        // Apply optional legacy v1 exclusion or cap (e.g. Desktop 0.2.0 baseline):
+        // - Brand-new plugins incompatible with Desktop 0.2.0 are excluded from Legacy v1
+        //   while remaining published in Contract-Aware v2.
+        // - Existing plugins with a compatible baseline expose ONLY verified compatible
+        //   versions (<= cap / explicit allowlist) in Legacy v1, while Contract-Aware v2
+        //   retains the complete immutable version history.
+        // Unconfigured private indexes also cannot offer an envelope to
+        // clients without the mandatory component installer.
+        let excluded_from_v1 = id == crate::agipkg::automations::ID
+            || policy
+                .as_ref()
+                .is_some_and(|p| p.is_legacy_v1_excluded(&id));
+        if !excluded_from_v1 {
+            let (mut v1_value, v1_icon) = if let Some((compat_policy, cap_ver_str)) = policy
+                .as_ref()
+                .and_then(|p| p.legacy_v1_caps.get(&id).map(|v| (p, v)))
+            {
+                let cap_ver = Version::parse(cap_ver_str).map_err(|_| {
+                    format!("invalid legacy_v1_caps version '{cap_ver_str}' for {id}")
+                })?;
+                let (mut capped_val, capped_icon) =
+                    record.summaries.remove(&cap_ver).ok_or_else(|| {
+                        format!(
+                            "legacy_v1_caps requires {id}@{cap_ver_str}, which is missing from verified releases"
+                        )
+                    })?;
+                let v1_versions =
+                    compat_policy.filter_legacy_v1_versions(&id, &cap_ver, &record.versions)?;
+                let v1_updated_at = v1_versions
+                    .iter()
+                    .filter_map(|v| v.get("published_at").and_then(Value::as_str))
+                    .max()
+                    .map(str::to_owned);
+                apply_common(&mut capped_val, v1_versions, v1_updated_at.as_deref());
+                compat_policy.apply_legacy_v1_upgrade_note(
+                    &id,
+                    &cap_ver,
+                    &record.versions,
+                    &mut capped_val,
+                );
+                (capped_val, capped_icon)
+            } else {
+                (
+                    v2_value.clone(),
+                    v2_icon.as_ref().map(|icon| output::Icon {
+                        url: icon.url.clone(),
+                        bytes: icon.bytes.clone(),
+                    }),
                 )
-            })?;
-            let v1_versions =
-                compat_policy.filter_legacy_v1_versions(&id, &cap_ver, &record.versions)?;
-            let v1_updated_at = v1_versions
-                .iter()
-                .filter_map(|v| v.get("published_at").and_then(Value::as_str))
-                .max()
-                .map(str::to_owned);
-            apply_common(&mut capped_val, v1_versions, v1_updated_at.as_deref());
-            compat_policy.apply_legacy_v1_upgrade_note(
-                &id,
-                &cap_ver,
-                &record.versions,
-                &mut capped_val,
-            );
-            (capped_val, capped_icon)
-        } else {
-            (
-                v2_value.clone(),
-                v2_icon.as_ref().map(|icon| output::Icon {
-                    url: icon.url.clone(),
-                    bytes: icon.bytes.clone(),
-                }),
-            )
-        };
+            };
 
-        // Ensure top-level v1 entry has canonical fields.
-        let _ = &mut v1_value;
-        v1_entries.push(v1_value);
-        if let Some(icon) = v1_icon {
-            v1_icons.push(icon);
+            // Ensure top-level v1 entry has canonical fields.
+            let _ = &mut v1_value;
+            v1_entries.push(v1_value);
+            if let Some(icon) = v1_icon {
+                v1_icons.push(icon);
+            }
         }
         v2_entries.push(v2_value);
         if let Some(icon) = v2_icon {
             v2_icons.push(icon);
         }
     }
-    if v1_entries.is_empty() {
+    let package_count = v2_entries.len();
+    if v1_entries.is_empty() && (options.v2_output.is_none() || v2_entries.is_empty()) {
         return Err("empty plugin market".into());
     }
     let generated_at = timestamp.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -576,5 +602,5 @@ async fn generate_at(
             output::sign_index(v2_path, key)?;
         }
     }
-    Ok(v1_entries.len())
+    Ok(package_count)
 }

@@ -33,7 +33,144 @@ pub(super) fn guest_bytes(dir: &Path, manifest: &PluginManifestV2) -> Result<Vec
     Ok(bytes)
 }
 
+pub(crate) struct ProcessPreflightGuard<'a> {
+    manager: &'a PluginManager,
+    id: String,
+}
+
+impl Drop for ProcessPreflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.manager.process_preflights.lock() {
+            guard.remove(&self.id);
+        }
+    }
+}
+
+pub(crate) struct PreStagedArtifactGuard<'a> {
+    manager: &'a PluginManager,
+    id: String,
+    active: bool,
+}
+
+impl PreStagedArtifactGuard<'_> {
+    pub(crate) fn disarm(&mut self) {
+        self.active = false;
+    }
+
+    pub(crate) fn cleanup_now(&mut self) {
+        if self.active {
+            self.active = false;
+            self.manager.collect_unselected(&self.id, None);
+        }
+    }
+}
+
+impl Drop for PreStagedArtifactGuard<'_> {
+    fn drop(&mut self) {
+        self.cleanup_now();
+    }
+}
+
 impl PluginManager {
+    /// Validate a candidate package runtime outside `ProfileLock`.
+    /// For enabled process plugins eligible for activation, performs a single
+    /// `Purpose::Preflight` warming `MountCache` so `ProcessPlugin::activate`
+    /// under `ProfileLock` does not spawn a redundant second worker.
+    pub(crate) async fn prepare_runtime_for_install<'a>(
+        &'a self,
+        package_dir: &Path,
+        manifest: &PluginManifestV2,
+        trust: &crate::agipkg::PackageTrust,
+        allow_incompatible_exempt: bool,
+        only_missing: bool,
+    ) -> Result<ProcessPreflightGuard<'a>, String> {
+        let guard = ProcessPreflightGuard {
+            manager: self,
+            id: manifest.id.clone(),
+        };
+        if manifest.runtime.is_process() {
+            let bytes = guest_bytes(package_dir, manifest)?;
+            let will_activate = self
+                .patch
+                .read()
+                .ok()
+                .is_some_and(|p| p.is_enabled(&manifest.id, true));
+            let compat_ok = allow_incompatible_exempt
+                || self.evaluate_manifest_compat(manifest).state
+                    != crate::manifest::CompatibilityState::Incompatible;
+            let skip_only_missing = only_missing && self.manifest_for(&manifest.id).is_some();
+            if will_activate
+                && compat_ok
+                && !skip_only_missing
+                && self.prevent_downgrade(&manifest.id, trust).is_ok()
+            {
+                let settings = self.kernel.effective_settings(manifest);
+                let mut config = self
+                    .patch
+                    .read()
+                    .map_err(|_| "profile patch unavailable")?
+                    .config_for(&manifest.id, &settings.defaults);
+                self.hydrate_config_secrets(&manifest.id, manifest, &mut config)
+                    .await;
+                let preflight =
+                    crate::execution::process::preflight_process_module(manifest, &bytes, config)
+                        .await?;
+                if let Ok(mut map) = self.process_preflights.lock() {
+                    map.insert(manifest.id.clone(), preflight);
+                }
+            } else {
+                crate::validate_process_module(manifest, &bytes).await?;
+            }
+            return Ok(guard);
+        }
+        self.validate_package_runtime(package_dir, manifest).await?;
+        Ok(guard)
+    }
+
+    /// Stage a newly seen signed parallel artifact and warm `ArtifactCache`
+    /// BEFORE acquiring `ProfileLock`. The returned guard reclaims the
+    /// unselected artifact unless disarmed after commit.
+    pub(crate) fn prestage_parallel_artifact<'a>(
+        &'a self,
+        staging_dir: &Path,
+        manifest: &PluginManifestV2,
+        trust: &crate::agipkg::PackageTrust,
+        source_label: &str,
+        sha256: &str,
+    ) -> Result<PreStagedArtifactGuard<'a>, String> {
+        let mut guard = PreStagedArtifactGuard {
+            manager: self,
+            id: manifest.id.clone(),
+            active: false,
+        };
+        if !(manifest.runtime.parallel
+            && trust.trusted
+            && trust.portable
+            && trust.signer_key_id.is_some())
+        {
+            return Ok(guard);
+        }
+        let target = self.artifact_dir(sha256)?;
+        if target == staging_dir || target.try_exists().map_err(|e| e.to_string())? {
+            return Ok(guard);
+        }
+        self.store_artifact(staging_dir, sha256)?;
+        guard.active = true;
+        let candidate = crate::log_store::InstalledVersionRecord {
+            plugin_id: manifest.id.clone(),
+            version: manifest.version.clone(),
+            previous_version: None,
+            source: source_label.to_owned(),
+            installed_at_ms: 0,
+            updated_at_ms: 0,
+            sha256: sha256.to_owned(),
+            package_trust: Some(trust.clone()),
+            seed_installation: None,
+        };
+        self.open_artifact_fresh(&manifest.id, &candidate)?;
+        Ok(guard)
+    }
+
     pub(crate) async fn validate_package_runtime(
         &self,
         package_dir: &Path,
@@ -143,11 +280,17 @@ impl PluginManager {
         }
         if pkg.manifest.runtime.is_process() {
             let bytes = crate::agipkg::process_module(pkg, &self.profile_dir)?;
+            let preflight = self
+                .process_preflights
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&pkg.manifest.id));
             return Ok(Arc::new(crate::execution::process::ProcessPlugin::new(
                 pkg.manifest.clone(),
                 bytes,
                 self.process_diagnostics.clone(),
                 restoring,
+                preflight,
             )));
         }
         let compiled = if agistack_runtime::session_module(&pkg.manifest)

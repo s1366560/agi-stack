@@ -1,3 +1,5 @@
+import { registerRestartGuard } from '../desktopRestart';
+import { recordSurface } from '@/plugins/packages/automationNavigation';
 import { draftAccess } from '../draftAccess';
 import type { PluginUiSdk, PluginNotice } from '@agistack/plugin-ui-sdk';
 import { parsePluginNotice } from '../notifications/noticeSchema';
@@ -91,6 +93,8 @@ export function connectFrame({sdk, surface, name, channel, endpoint, props, fail
     if (typeof callback !== 'function') throw Error();
     return callback(...args);
   }
+  const workflowSlot = surface === 'slot' && name === 'WorkflowPanel' && sdk.pluginId === 'agistack.workflows' &&
+    slot === 'orchestration.workflows';
   function publish(value: unknown) {
     if (!record(value) || notices.size >= 64 && !notices.has(String(value.id))) return;
     const action = value.action;
@@ -108,9 +112,19 @@ export function connectFrame({sdk, surface, name, channel, endpoint, props, fail
     if (skills?.publish(notice)) return;
     const id = prefix + notice.id;
     notices.set(notice.id,id);
-    sdk.ui.publishNotice?.({...notice,id});
+    const viewId = workflowSlot && notice.viewId === 'agistack.orchestration:schedules'
+      ? 'host:workflows' : notice.viewId;
+    sdk.ui.publishNotice?.({...notice,id,viewId});
   }
   const forms = sdk.auth ? draftAccess(sdk) : undefined;
+  // A page lease can outlive an individual frame. A lost document cannot
+  // confirm a pending write and must not leave sibling documents locked.
+  let pendingFile: {epoch:string; version:string} | undefined;
+  const abandonFile = () => {
+    if (pendingFile) void sdk.commands.execute('file.review',{...pendingFile,action:'uncertain'}).catch(() => {});
+    pendingFile = undefined;
+  };
+  signal.addEventListener('abort',abandonFile,{once:true});
   async function dispatch(method:string, args:unknown[]) {
     const [a,b,c] = args;
     switch (method) {
@@ -235,10 +249,18 @@ export function connectFrame({sdk, surface, name, channel, endpoint, props, fail
       }
       case 'navigate':
         if (typeof a === 'string' && a.startsWith(sdk.pluginId+':')) sdk.ui.navigate(a);
-        else if (surface === 'slot' && name === 'WorkflowPanel' && sdk.pluginId === 'agistack.workflows' &&
-                 a === 'agistack.orchestration:schedules' && typeof props().open === 'function') invoke('open');
+        // Only the visible chat's review action may open a desktop
+        // permission page. This does not invoke a permission API.
+        else if (transport && props().visible === true && gesture?.() &&
+          (a === 'agistack.cua:computer-use' || a === 'agistack.opensky:opensky-workbench')) sdk.ui.navigate(a);
+        else if (workflowSlot && (a === 'host:workflows' || a === 'agistack.orchestration:schedules') &&
+                 typeof props().open === 'function') invoke('open');
         return;
-      case 'open': if (surface === 'slot') return invoke('open'); break;
+      case 'open':
+        if (surface !== 'slot') break;
+        if ((slot === 'workspace.resources' && sdk.pluginId === 'agistack.skills-rules' ||
+            slot === 'rightbar.tab.body' && sdk.pluginId === 'agistack.browser') && !gesture?.()) return;
+        return invoke('open');
       case 'close': {
         if (surface === 'settings') return invoke('onClose');
         const host = props().host;
@@ -273,7 +295,26 @@ export function connectFrame({sdk, surface, name, channel, endpoint, props, fail
       }
       case 'unsubscribe': if (validId(a)) {subscriptions.get(a)?.(); subscriptions.delete(a);} return;
       case 'command':
+        if (a === 'file.review' && !(sdk.pluginId === 'agistack.deliverables' &&
+            ((surface === 'views' && name === 'changes') ||
+             (surface === 'slot' && slot === 'rightbar.tab.body' && name === 'ChangesTabSlot')))) {
+          throw Error('File review unavailable');
+        }
+        if (typeof a === 'string' && a.startsWith('automation.') &&
+            (!gesture?.() || !(workflowSlot || (surface === 'views' && recordSurface(sdk.pluginId, name))))) {
+          throw Error('Activation required');
+        }
+        if (['memory.review','memory.audit','memory.submit','memory.checked'].includes(a as string) &&
+            (surface !== 'views' || !gesture?.())) throw Error('Activation required');
         if (typeof a === 'string' && sdk.commands.available(a) && (b === undefined || record(b))) {
+          if (a === 'file.review' && b) {
+            const accepted = await sdk.commands.execute<boolean>(a,b);
+            if (accepted && b.action === 'begin' && typeof b.epoch === 'string' && typeof b.version === 'string') {
+              pendingFile = {epoch:b.epoch,version:b.version};
+              if (signal.aborted) abandonFile();
+            } else if (accepted) pendingFile = undefined;
+            return accepted;
+          }
           return sdk.commands.execute(a,b);
         }
         break;
@@ -294,7 +335,19 @@ export function connectFrame({sdk, surface, name, channel, endpoint, props, fail
       case 'fetch': case 'cancel': {
         const response=route(method,args);
         if (method==='fetch') {
+          if (window.agistackDesktop && c==='POST' && typeof b==='string' &&
+              (b.endsWith('/plan/approve') || b.includes('/approvals/') || b.endsWith('/review'))) {
+            const release=registerRestartGuard('approval',()=> 'busy');
+            return response.finally(release);
+          }
           if (popup && c==='POST') return response.finally(()=>invalidateChatBinding('modelChanged'));
+          // The write can commit even if its reply is lost. Only signal invalidation;
+          // the chat frame obtains the confirmed destination from its own route.
+          if (sdk.pluginId==='agistack.cloud-edge' && typeof b==='string' &&
+              ((c==='PUT' && /^\/sessions\/[^/]+\/target$/.test(b)) ||
+               (c==='POST' && (b==='/cloud/connect' || b==='/cloud/disconnect')))) {
+            return response.finally(()=>invalidateChatBinding('executionChanged'));
+          }
           if (permissionEditor && b==='/permissions' && c==='PUT') {
             return response.finally(()=>invalidateChatBinding('permissionsChanged'));
           }

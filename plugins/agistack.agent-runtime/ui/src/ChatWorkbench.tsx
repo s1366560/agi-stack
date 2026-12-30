@@ -1,6 +1,6 @@
 import type { UploadStaged } from './useWorkspaceDraft';
 import { useAgentPorts } from './ports';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -27,11 +27,8 @@ import { useComposerDraft } from './composer/useComposerDraft';
 import { ActionPopover } from './ActionPopover';
 import { CopySessionId } from './CopySessionId';
 import { useAgentRuntime } from './AgentRuntimeContext';
-import { useVisibleReviews } from './useReviewNotifications';
-import { ToolReview } from './ToolReview';
 import { TurnProgress } from './ResumeTurn';
-import { ReviewProgress, SupervisionPanel } from './SupervisionPanel';
-import { reviewHistory } from './supervision';
+import { operationBindings } from './operationPath';
 import { DeliveryNotice } from './DeliveryNotice';
 import { download } from './media';
 import { useI18n } from '@agistack/plugin-ui-sdk';
@@ -78,7 +75,7 @@ export interface ChatWorkbenchProps {
   onOpenCommandPalette?: () => void;
   onOpenModelsSettings?: (error?: LlmNetworkErrorDto) => void;
   onOpenFile?: (path: string, line?: number) => void;
-  onOpenChanges?: (path?: string) => void;
+  onOpenChanges?: (path?: string, folderRoot?: string) => void;
   sidebarOpen?: boolean;
   onToggleSidebar?: () => void;
   rightbarOpen?: boolean;
@@ -117,7 +114,7 @@ export function ChatWorkbench({
   onToggleBottom,
 }: ChatWorkbenchProps): React.JSX.Element {
   const { t, locale } = useI18n();
-  const { reviews: reviewInbox, waitingForSession, restoreIssue, retryRestore, handleLoadOlderEvents, localSession, editDraft } = useAgentRuntime();
+  const { waitingForSession, restoreIssue, retryRestore, handleLoadOlderEvents, localSession, editDraft } = useAgentRuntime();
   const routes = sdk.routes;
   const { mode: savedMode, pendingApproval: hasPendingPlan, planGate, todoCount, changeMode, PlanReviewCard, workspace, media } = useAgentPorts();
   const executionMode = localSession?.mode ?? savedMode;
@@ -237,7 +234,6 @@ export function ChatWorkbench({
     [effectiveApprovals.length, events, hasMoreEvents, hasResolvingApprovals, isStreaming, snapshot, timelineTurns],
   );
 
-  const toolReviews = useVisibleReviews(reviewInbox, activeSessionId, timelineTurns, routes);
   const attachmentMetaById = useMemo(() => {
     const map = new Map<string, AttachmentMetaDto>();
     for (const att of sessionAttachments) {
@@ -247,24 +243,13 @@ export function ChatWorkbench({
   }, [sessionAttachments]);
 
   const lastTurn = timelineTurns[timelineTurns.length - 1];
-  const {bindings, reviews} = useMemo(() => reviewHistory(events), [events]);
+  const bindings = useMemo(() => operationBindings(events), [events]);
   const operationFor = (turn: typeof lastTurn) => bindings.get(turn.turn) ?? turn.userMessages[0]?.operationId;
   const currentTurn = Math.max(snapshot?.current_turn ?? 0, lastTurn?.turn ?? 0);
-  const review = reviews.get(currentTurn);
-  const operationId = bindings.get(currentTurn) ??
-    (lastTurn?.turn === currentTurn ? lastTurn.userMessages[0]?.operationId : undefined);
-  // Ending supervision commits a successor receipt without adding a new turn.
-  // The original snapshot still says awaiting_human after a reload.
-  const reviewKey = JSON.stringify([activeSessionId, currentTurn, operationId]);
-  const [settled, setSettled] = useState<{ key: string; status: 'completed' | 'cancelled' }>();
-  const settledStatus = settled?.key === reviewKey ? settled.status : undefined;
-  useEffect(() => { setSettled(undefined); }, [reviewKey]);
-  const checking = review?.phase === 'checking' && lastTurn?.status === 'running';
-  const awaitingHuman =
-    effectiveApprovals.length > 0 ||
-    unresolvedHitlCalls.length > 0 ||
-    (!settledStatus && !checking && !hasResolvingApprovals && (lastTurn?.status === 'awaiting_human' ||
-      (snapshot?.current_turn === currentTurn && snapshot.last_turn_end_reason === 'awaiting_human')));
+  const awaitingHuman = effectiveApprovals.length > 0 || unresolvedHitlCalls.length > 0 ||
+    (!hasResolvingApprovals && (lastTurn?.status === 'awaiting_human' ||
+      (snapshot?.current_turn === currentTurn && snapshot.last_turn_end_reason === 'awaiting_human' &&
+        lastTurn?.status !== 'failed')));
   const isTurnActivelyRunning =
     !awaitingHuman &&
     (isStreaming ||
@@ -356,11 +341,10 @@ export function ChatWorkbench({
   ]);
   const text = draft.trim();
   const key = text.startsWith('/') ? text.toLowerCase() : '';
-  const steer = !blocked && isTurnActivelyRunning && (checking || !stagedAttachments.length);
-  const ready = activeSessionId || !workspace?.draft || (localSession?.selection?.folders.length &&
+  const steer = !blocked && isTurnActivelyRunning && !stagedAttachments.length;
+  const ready = activeSessionId || (!workspace?.draft && !localSession) || (workspace?.draft && localSession?.selection?.folders.length &&
     localSession.selection.folders.every(f=>!f.mode || !!f.branch?.trim()));
   const canSubmit = !blocked && !!ready && !sending && !uploading && !missing.length && !failed.length && (!!text || !!stagedAttachments.length)
-    && !(checking && stagedAttachments.length)
     && (slashCommands.has(key) ? !!slashCommands.get(key) : modelReady && (steer || !unavailablePreset));
   const connected = useSessionStore(state=>state.wsConnected);
   const queue = useApprovalQueue({
@@ -380,7 +364,7 @@ export function ChatWorkbench({
       if (key !== '/clear') setDraft('');
       return;
     }
-    void send(async () => checkModel && !await checkModel() ? false : steer ? (checking ? onSteer(text, currentTurn) : onSteer(text)) : stagedAttachments.length
+    void send(async () => checkModel && !await checkModel() ? false : steer ? onSteer(text) : stagedAttachments.length
       ? stagedAttachments.some(a=>a.id.startsWith('local-'))
         ? onSend(text, stagedAttachments.map(a => a.id), uploadStaged)
         : onSend(text, stagedAttachments.map(a => a.id))
@@ -428,13 +412,12 @@ export function ChatWorkbench({
   const hasHitlGate =
     effectiveApprovals.length > 0 || (awaitingHuman && Boolean(activeSessionId)) || hasPendingPlan;
 
-  const needsReview = awaitingHuman && effectiveApprovals.length === 0 && !hasPendingPlan;
+  const missingApproval = awaitingHuman && effectiveApprovals.length === 0 && !hasPendingPlan;
   const composerDock = (
     <ComposerDock
       key={activeSessionId ?? localSession?.id}
       canSubmit={canSubmit}
       steer={steer}
-      reviewing={checking}
       awaitingApproval={blocked}
       unavailablePreset={unavailablePreset}
       activeSessionId={activeSessionId}
@@ -463,7 +446,7 @@ export function ChatWorkbench({
       snapshot={snapshot}
       slashCommands={slashCommands}
       onSubmit={submit}
-      onCancel={() => checking ? onCancel(currentTurn) : onCancel()}
+      onCancel={() => onCancel()}
       textareaRef={textareaRef}
     />
   );
@@ -482,19 +465,8 @@ export function ChatWorkbench({
             </button>
           </div>
         ))}
-        {needsReview && activeSessionId && !unresolvedHitlCalls.length && operationId && !lastTurn?.uncertainTool ? (
-          <SupervisionPanel
-            key={reviewKey}
-            routes={routes}
-            sessionId={activeSessionId}
-            operationId={operationId}
-            review={review}
-            onSettled={status => setSettled({ key: reviewKey, status })}
-            onReload={onSelectSession}
-            onOpenModelsSettings={onOpenModelsSettings}
-          />
-        ) : hasHitlGate ? (
-          <ComposerGate>
+        {hasHitlGate && (
+          <ComposerGate key={`gate:${activeSessionId}`}>
             {effectiveApprovals.map((ap) => {
               const isAsk = ap.kind === 'ask_user';
               return (
@@ -517,37 +489,25 @@ export function ChatWorkbench({
               );
             })}
 
-            {needsReview && activeSessionId && (
-              unresolvedHitlCalls.length > 0 ? (
-                <div className="hitl-banner" role="alert" data-testid="hitl-fallback-banner">
-                  <div className="hitl-title-group">
-                    <AlertTriangle size={15} style={{ color: 'var(--warning-text)' }} />
-                    <strong>{t('hitl.fallbackTitle', { calls: unresolvedHitlCalls.join(', ') })}</strong>
-                    <button className="btn sm" type="button" onClick={() => onSelectSession?.(activeSessionId)}>
-                      {t('hitl.reload')}
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="hitl-actions">
-                  <span role="status">{t('supervision.unknown')}</span>
-                  <button
-                    type="button"
-                    className="btn sm"
-                    disabled={loadingOlderEvents}
-                    onClick={hasMoreEvents ? onLoadOlderEvents : () => onSelectSession?.(activeSessionId)}
-                  >
-                    {t('supervision.inspect')}
+            {missingApproval && activeSessionId && (
+              <div className="hitl-banner" role="alert" data-testid="hitl-fallback-banner">
+                <div className="hitl-title-group">
+                  <AlertTriangle size={15} style={{ color: 'var(--warning-text)' }} />
+                  {!!unresolvedHitlCalls.length &&
+                    <strong>{t('hitl.fallbackTitle', { calls: unresolvedHitlCalls.join(', ') })}</strong>}
+                  <button className="btn sm" type="button" disabled={loadingOlderEvents}
+                    onClick={!unresolvedHitlCalls.length && hasMoreEvents ? onLoadOlderEvents : () => onSelectSession?.(activeSessionId)}>
+                    {t('hitl.reload')}
                   </button>
                 </div>
-              )
+              </div>
             )}
 
             {hasPendingPlan && (
               <PlanReviewCard key={activeSessionId} onApprovePlan={onApprovePlan} />
             )}
           </ComposerGate>
-        ) : null}
+        )}
         {cleared?.scope === scope && !draft && (
           <div className="hitl-actions" role="status">
             {translateLocal('composer.cleared', locale, t)}
@@ -628,6 +588,7 @@ export function ChatWorkbench({
               type="button"
               className={`btn ghost icon-only ${rightbarOpen ? 'active-chrome' : ''}`}
               onClick={onToggleRightbar}
+              aria-pressed={rightbarOpen}
               aria-label={t('shell.openRightSidebar')}
               title={`${t('shell.openRightSidebar')} (Cmd/Ctrl+Alt+B)`}
               data-testid="toggle-rightbar-btn"
@@ -643,7 +604,8 @@ export function ChatWorkbench({
       </header>
       {restoreIssue && <div className="host-banner-strip" role="alert">
         <span>{translateLocal(
-          restoreIssue === 'creation' ? 'timeline.restoreCreationUnconfirmed' : 'timeline.restorePartial',
+          restoreIssue === 'draft' ? 'composer.draftIndexFailed' :
+            restoreIssue === 'creation' ? 'timeline.restoreCreationUnconfirmed' : 'timeline.restorePartial',
           locale,
           t,
         )}</span>
@@ -692,33 +654,21 @@ export function ChatWorkbench({
                       return <TimelineTurnView
                         key={`turn-${turn.turn}`}
                         turn={displayTurn}
-                        reviewTarget={toolReviews.target?.turn === turn.turn ? toolReviews.target : undefined}
-                        reviewPending={turn.uncertainTool ? toolReviews.reviewPending(turn) : undefined}
-                        toolReview={turn.uncertainTool && activeSessionId
-                          ? turn.reviewOperationIds?.map(id => <ToolReview key={id} routes={routes}
-                              receipt={toolReviews.receipt(id)} onReceipt={toolReviews.receive}
-                              sessionId={activeSessionId} operationId={id} />)
-                          : undefined}
-                        progress={activeSessionId && turn === lastTurn && !turn.uncertainTool
+                        progress={activeSessionId && !awaitingHuman && turn === lastTurn
                           ? <TurnProgress events={events} turn={turn.turn} status={turn.status}
-                              sessionId={activeSessionId} operationId={boundId} routes={routes} />
+                              sessionId={activeSessionId} operationId={boundId} routes={routes} navigate={view => sdk.ui.navigate(view)} />
                           : undefined}
                         isLatestTurn={idx === timelineTurns.length - 1}
                         attachmentMetaById={attachmentMetaById}
                         onOpenFile={onOpenFile}
                         onOpenChanges={onOpenChanges}
                         onFork={() => onFork(turnForkBoundarySeq(turn))}
-                        onRetry={turn.uncertainTool || (turn.status === 'failed' && boundId)
-                          ? undefined : retries.retry}
-                        onRewrite={turn.uncertainTool ? undefined : retries.rewrite}
+                        onRetry={turn.status === 'failed' && boundId ? undefined : retries.retry}
+                        onRewrite={retries.rewrite}
                         onOpenModelsSettings={onOpenModelsSettings}
                         onEditPrompt={original || uploading || sending ? undefined : handleEditPrompt}
                       />;
                     })}
-                    {review && (checking || review.phase === 'guided') && <ReviewProgress review={review} />}
-                    {settledStatus && !hasHitlGate && <div role="status" className="turn-terminal-notice">
-                      {t('supervision.' + settledStatus)}
-                    </div>}
                   </div>
 
                   {activeSessionId && pendingInputs.filter(item => item.deferred).map(input =>
@@ -744,8 +694,7 @@ export function ChatWorkbench({
                       <article className="message-card user">
                         <MarkdownBody text={item.text} onOpenFile={onOpenFile} />
                       </article>
-                      <span className="pending-input-hint">{t(review && awaitingHuman
-                        ? 'supervision.queued' : checking ? 'supervision.pending' : 'timeline.sending')}</span>
+                      <span className="pending-input-hint">{t('timeline.sending')}</span>
                     </div>
                   ))}
                 </div>

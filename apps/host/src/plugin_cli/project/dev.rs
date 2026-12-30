@@ -276,6 +276,7 @@ mod tests {
             finished_at_ms: None,
             target_desired_revision: None,
             cluster_sync: None,
+            group_id: None,
         }
     }
     #[test]

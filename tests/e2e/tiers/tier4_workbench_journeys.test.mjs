@@ -455,9 +455,9 @@ test('T4-PJOURNEY-04: Mission Control Workbench UX, batched lease and SSE resili
   assert.match(batchOk.headers.get('cache-control') || '', /no-store/i);
   const itemsOk = batchOk.json?.results ?? batchOk.json?.leases ?? batchOk.json;
   const cookiesOk = typeof batchOk.headers.getSetCookie === 'function' ? batchOk.headers.getSetCookie() : [batchOk.headers.get('set-cookie') || ''];
+  assert.equal(cookiesOk.filter((c) => c.includes('agistack_lease_session=')).length, 1);
   for (let i = 0; i < 2; i += 1) {
     assert.ok(itemsOk[i]?.lease?.expires_at_ms >= o1Leases[i].expires_at_ms);
-    assert.ok(cookiesOk.some((c) => c.includes(`agistack_modules_${o1Leases[i].lease_id}=`)));
   }
 
   const batchCross = await cloudHost.request('POST', '/api/v1/ui/leases/renew-batch', {
@@ -469,6 +469,7 @@ test('T4-PJOURNEY-04: Mission Control Workbench UX, batched lease and SSE resili
   const crossCookies = typeof batchCross.headers.getSetCookie === 'function' ? batchCross.headers.getSetCookie() : [];
   assert.ok(!crossItems.find((x) => x.lease_id === o1Leases[0].lease_id)?.lease);
   assert.equal(crossItems.find((x) => x.lease_id === o2Lease.lease_id)?.lease?.lease_id, o2Lease.lease_id);
+  assert.equal(crossCookies.filter((c) => c.includes('agistack_lease_session=')).length, 1);
   assert.equal(crossCookies.some((c) => c.includes(`agistack_modules_${o1Leases[0].lease_id}=`)), false);
 
   // Step 4: Frontend resilience, layout math, full Phase 5 UX/plugin audits, 100% i18n, TSX CSS hygiene & <500 KB release gate

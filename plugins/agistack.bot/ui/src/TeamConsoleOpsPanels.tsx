@@ -6,6 +6,8 @@ import { useBotI18n } from './i18n';
 import { BotAvatar } from './ui/Avatar';
 import { EmptyState } from './ui/Controls';
 
+import type { BotBatchModelSelection } from '@agistack/bot-contracts/generated/BotBatchModelSelection';
+import type { BotBatchModelTarget } from '@agistack/bot-contracts/generated/BotBatchModelTarget';
 import type { BotBatchModelResult } from '@agistack/bot-contracts/generated/BotBatchModelResult';
 import type { BotCapabilities } from '@agistack/bot-contracts/generated/BotCapabilities';
 import type { BotModelOption } from '@agistack/bot-contracts/generated/BotModelOption';
@@ -29,7 +31,7 @@ export function ConsoleBatchModelsPanel({ data, client }: BatchModelsPanelProps)
     () => data.bots.filter((b) => !b.archived && !b.disabled),
     [data.bots],
   );
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selected, setSelected] = useState<BotBatchModelTarget[]>([]);
   const [catalog, setCatalog] = useState<BotCapabilities | null>(null);
   const [modelChoice, setModelChoice] = useState('');
   const [provider, setProvider] = useState('');
@@ -64,7 +66,7 @@ export function ConsoleBatchModelsPanel({ data, client }: BatchModelsPanelProps)
   function handleSelectModel(choice: string) {
     setModelChoice(choice);
     if (choice === 'manual') return;
-    if (!choice) {
+    if (!choice || choice === 'default') {
       setProvider('');
       setModel('');
       return;
@@ -74,29 +76,50 @@ export function ConsoleBatchModelsPanel({ data, client }: BatchModelsPanelProps)
     setModel(option?.model ?? '');
   }
 
-  const activeIdSet = useMemo(() => new Set(activeBots.map((b) => b.id)), [activeBots]);
-  const activeSelected = useMemo(
-    () => selectedIds.filter((id) => activeIdSet.has(id)),
-    [selectedIds, activeIdSet],
-  );
+  const supportsPatch = catalog?.batch_model_patch === true;
+  const choice: BotBatchModelSelection = !modelChoice ? {kind:'keep'}
+    : modelChoice === 'default' ? {kind:'default'}
+    : {kind:'set', provider:provider.trim(), model:model.trim()};
+  const active = new Map(activeBots.map(bot => [bot.id,bot]));
+  const activeSelected = selected.filter(row => active.has(row.bot_id));
+  const stale = activeSelected.some(row => active.get(row.bot_id)?.version !== row.version);
+  const targets = activeSelected.filter(row => {
+    const bot = active.get(row.bot_id)!;
+    const changesModel = choice.kind === 'default' ? !!(bot.provider || bot.model)
+      : choice.kind === 'set' && (choice.provider !== bot.provider || choice.model !== bot.model);
+    return changesModel || (reasoning !== REASONING_KEEP && bot.reasoning !== reasoning);
+  });
+  const validSelection = choice.kind === 'set' ? !!(choice.provider && choice.model) : supportsPatch;
+  const canApply = catalog && !applying && !stale && validSelection &&
+    targets.length > 0 && targets.length <= 256;
 
-  function toggleBot(id: string) {
-    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
+  function toggleBot(id: string, version:number) {
+    setSelected(prev => prev.some(row => row.bot_id === id)
+      ? prev.filter(row => row.bot_id !== id)
+      : [...prev,{bot_id:id,version}]);
   }
 
   async function applyBatch() {
-    if (applying || activeSelected.length === 0) return;
+    if (!canApply) return;
     setApplying(true);
     setError('');
     setResult(null);
     try {
-      const res = await clientRef.current.batchModels({
-        bot_ids: activeSelected,
-        provider: provider.trim(),
-        model: model.trim(),
-        ...(reasoning !== REASONING_KEEP ? { reasoning } : {}),
-      });
-      if (mountedRef.current) setResult(res);
+      const effort = reasoning === REASONING_KEEP ? {} : {reasoning};
+      // The two payloads cannot be confused by an older host. Never retry a
+      // rejected versioned request through the legacy full-replacement API.
+      const res = supportsPatch
+        ? await clientRef.current.batchModels({targets,selection:choice,...effort})
+        : await clientRef.current.batchModels({
+            bot_ids:targets.map(row=>row.bot_id),provider:provider.trim(),model:model.trim(),...effort,
+          });
+      if (!mountedRef.current) return;
+      if (res.results.length !== targets.length ||
+          res.results.some((row,i)=>row.bot_id !== targets[i].bot_id)) {
+        throw Error('Invalid batch result');
+      }
+      setResult(res);
+      setSelected(targets.filter((_,i)=>!res.results[i].ok));
     } catch (err) {
       if (mountedRef.current) setError(errorText(err, clientRef.current.getLocale()));
     } finally {
@@ -118,15 +141,16 @@ export function ConsoleBatchModelsPanel({ data, client }: BatchModelsPanelProps)
             <button
               type="button"
               className="btn ghost sm"
-              onClick={() => setSelectedIds(activeBots.map((b) => b.id))}
+              disabled={applying}
+              onClick={() => setSelected(activeBots.map((b) => ({bot_id:b.id,version:b.version})))}
             >
               {bt('bot.console.selectAll')}
             </button>
             <button
               type="button"
               className="btn ghost sm"
-              disabled={activeSelected.length === 0}
-              onClick={() => setSelectedIds([])}
+              disabled={applying || activeSelected.length === 0}
+              onClick={() => setSelected([])}
             >
               {bt('bot.console.clearSelection')}
             </button>
@@ -146,7 +170,7 @@ export function ConsoleBatchModelsPanel({ data, client }: BatchModelsPanelProps)
         <>
           <div className="bt-console-list">
             {activeBots.map((bot) => {
-              const checked = activeSelected.includes(bot.id);
+              const checked = activeSelected.some(row=>row.bot_id === bot.id);
               const currentModel = [bot.provider.trim(), bot.model.trim()].filter(Boolean).join('/')
                 || bt('bot.model.systemDefault');
               return (
@@ -154,7 +178,8 @@ export function ConsoleBatchModelsPanel({ data, client }: BatchModelsPanelProps)
                   <input
                     type="checkbox"
                     checked={checked}
-                    onChange={() => toggleBot(bot.id)}
+                    disabled={applying}
+                    onChange={() => toggleBot(bot.id,bot.version)}
                   />
                   <BotAvatar bot={bot} size={30} showBadge={false} />
                   <div className="bt-console-card-meta">
@@ -177,10 +202,12 @@ export function ConsoleBatchModelsPanel({ data, client }: BatchModelsPanelProps)
                 {bt('bot.console.targetModel')}
                 <select
                   className="select-input"
+                  disabled={applying}
                   value={modelChoice}
                   onChange={(e) => handleSelectModel(e.target.value)}
                 >
-                  <option value="">{bt('bot.model.systemDefault')}</option>
+                  <option value="">{bt('bot.console.batchKeepReasoning')}</option>
+                  <option value="default" disabled={!supportsPatch}>{bt('bot.model.systemDefault')}</option>
                   {models.length > 0 && (
                     <optgroup label={bt('bot.model.configuredModels')}>
                       {models.map((opt, idx) => (
@@ -198,6 +225,7 @@ export function ConsoleBatchModelsPanel({ data, client }: BatchModelsPanelProps)
                 {bt('bot.model.reasoningEffort')}
                 <select
                   className="select-input"
+                  disabled={applying}
                   value={reasoning}
                   onChange={(e) => setReasoning(e.target.value)}
                 >
@@ -216,8 +244,9 @@ export function ConsoleBatchModelsPanel({ data, client }: BatchModelsPanelProps)
                   {bt('bot.model.provider')}
                   <input
                     className="text-input"
+                    disabled={applying}
                     value={provider}
-                    placeholder={bt('bot.model.useDefault')}
+                    required
                     autoComplete="off"
                     spellCheck={false}
                     onChange={(e) => setProvider(e.target.value)}
@@ -227,8 +256,9 @@ export function ConsoleBatchModelsPanel({ data, client }: BatchModelsPanelProps)
                   {bt('bot.model.modelId')}
                   <input
                     className="text-input"
+                    disabled={applying}
                     value={model}
-                    placeholder={bt('bot.model.useDefault')}
+                    required
                     autoComplete="off"
                     spellCheck={false}
                     onChange={(e) => setModel(e.target.value)}
@@ -237,6 +267,9 @@ export function ConsoleBatchModelsPanel({ data, client }: BatchModelsPanelProps)
               </div>
             )}
 
+            {catalog && !supportsPatch && <small>{bt('bot.console.batchUpgrade')}</small>}
+            {stale && <span role="alert">{bt('bot.console.batchStale')}</span>}
+            {targets.length > 256 && <span role="alert">{bt('bot.console.batchLimit')}</span>}
             <div className="bt-console-actions">
               <span className="bt-console-sub">
                 {bt('bot.console.selectedCount', { count: activeSelected.length })}
@@ -244,12 +277,12 @@ export function ConsoleBatchModelsPanel({ data, client }: BatchModelsPanelProps)
               <button
                 type="button"
                 className="btn primary sm"
-                disabled={applying || activeSelected.length === 0}
+                disabled={!canApply}
                 onClick={() => void applyBatch()}
               >
                 {applying
                   ? bt('bot.console.applyingBatch')
-                  : bt('bot.console.applyBatch', { count: activeSelected.length })}
+                  : bt('bot.console.applyBatch', { count: targets.length || activeSelected.length })}
               </button>
             </div>
           </div>
@@ -270,7 +303,7 @@ export function ConsoleBatchModelsPanel({ data, client }: BatchModelsPanelProps)
                   ) : (
                     <span className="bt-batch-err bot-row">
                       <XCircle size={13} />
-                      {item.error || bt('bot.error.generic')}
+                      {item.error === 'stale bot version' ? bt('bot.console.batchStale') : item.error || bt('bot.error.generic')}
                     </span>
                   )}
                 </div>

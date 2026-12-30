@@ -1,9 +1,11 @@
 import '@testing-library/jest-dom/vitest';
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
 import { createTestUiSdk } from '@agistack/plugin-testkit/ui';
 import { task } from './fixtures';
+import { draftBot, type BotClient } from './client';
+import { ConsoleRoutinesPanel } from './TeamConsoleRoutines';
 import { Routines } from './Routines';
 import type { BotRoutine } from '@agistack/bot-contracts/generated/BotRoutine';
 import type { BotRoutineControl } from '@agistack/bot-contracts/generated/BotRoutineControl';
@@ -15,7 +17,7 @@ const routine: BotRoutine = {
   next_run_at: null, exhausted: false, last_error: '',
 };
 
-function setup(items: BotRoutine[] = [], runs: BotRun[] = []) {
+function setup(items: BotRoutine[] = [], runs: BotRun[] = [], conflict?: BotRoutine) {
   const { sdk } = createTestUiSdk('agistack.bot');
   const inspect = vi.fn();
   const refresh = vi.fn();
@@ -34,6 +36,10 @@ function setup(items: BotRoutine[] = [], runs: BotRun[] = []) {
       case '/routines/save': {
         const saved = JSON.parse(String(init?.body));
         writes.push(saved);
+        if (conflict && writes.length === 1) {
+          items = [conflict];
+          throw Object.assign(new Error('private remote error'), { status: 409 });
+        }
         items = [{ ...saved, id: 'new', version: 1 }];
         return items[0];
       }
@@ -47,7 +53,7 @@ function setup(items: BotRoutine[] = [], runs: BotRun[] = []) {
       default: throw new Error('Unexpected path ' + path);
     }
   });
-  render(<Routines sdk={sdk} conversation="bot:host" tasks={tasks} data={{revision:1,bots:[],rooms:[],messages:[],tasks}}
+  render(<Routines sdk={sdk} conversation="bot:host" tasks={tasks} data={{revision:1,bots:[{ ...draftBot(), id:'host', name:'Host' }],rooms:[],messages:[],tasks}}
     inspect={inspect} refresh={refresh} />);
   return { writes, controls, inspect, refresh, tasks, pages };
 }
@@ -64,11 +70,34 @@ describe('Personal Bot routines', () => {
     fireEvent.click(view.getByRole('button', {name: 'Wed'}));
     fireEvent.change(view.getByLabelText('Time zone'), { target: { value: 'Asia/Shanghai' } });
     fireEvent.change(view.getByLabelText('Name'), { target: { value: 'Progress notes' } });
+    expect(view.getByLabelText('Routine preview')).toHaveTextContent(/Host.*Weekly.*Mon.*Wed.*09:00.*Asia\/Shanghai.*Paused/);
     fireEvent.click(view.getByText('Save'));
     await view.findByText('Progress notes');
     expect(writes).toMatchObject([{name:'Progress notes',report:true, enabled:false,conversation_id:'bot:host',
       schedule:{kind:'weekly', weekdays:[1,3],time_zone:'Asia/Shanghai'}}]);
     expect(refresh).toHaveBeenCalledOnce();
+  });
+
+  it('keeps local edits on version conflict and requires review before retrying against the latest routine', async () => {
+    const latest = { ...routine, version: 5, name: 'Team update', objective: 'Server focus', enabled: true };
+    const { writes } = setup([routine], [], latest);
+    fireEvent.click(await screen.findByRole('button', {name:/Routines/}));
+    const view = within(await screen.findByRole('dialog'));
+    fireEvent.click(await view.findByText('Edit'));
+    fireEvent.change(view.getByLabelText('Name'), { target: { value: 'Local draft' } });
+    fireEvent.click(view.getByText('Save'));
+    await view.findByText('Team update');
+    expect(view.getByLabelText('Name')).toHaveValue('Local draft');
+    expect(view.getByText('Save')).toBeDisabled();
+    expect(writes).toHaveLength(1);
+    fireEvent.click(view.getByText('Apply my edits to the latest version'));
+    expect(view.getByLabelText('Name')).toHaveValue('Local draft');
+    expect(view.getByLabelText('Report focus (optional)')).toHaveValue('Server focus');
+    expect(view.getByLabelText('Enable on save')).toBeChecked();
+    expect(writes).toHaveLength(1);
+    fireEvent.click(view.getByText('Save'));
+    await view.findByText('Local draft');
+    expect(writes[1]).toMatchObject({ name: 'Local draft', objective: 'Server focus', version: 5, enabled: true });
   });
 
   it('controls a versioned routine and opens its actual run, isolated by conversation', async () => {
@@ -125,4 +154,40 @@ describe('Personal Bot routines', () => {
     expect(view.queryByText('Older runs')).toBeNull();
     expect(inspect).not.toHaveBeenCalled();
   });
+});
+
+it('keeps the chosen Bot on a changing team and reads its saved version in chat', async () => {
+  const { sdk } = createTestUiSdk('agistack.bot');
+  const bot = { ...draftBot(), id: 'host', name: 'Host' };
+  const data = { revision: 1, bots: [bot], rooms: [], tasks: [], messages: [] };
+  const items: BotRoutine[] = [];
+  const fetch = vi.spyOn(sdk.routes, 'fetch').mockImplementation(async (path, init) => {
+    if (path === '/routines') return [...items];
+    if (path !== '/routines/save') throw new Error('Unexpected path ' + path);
+    const saved = { ...JSON.parse(String(init?.body)), version: 9, id: 'r-9' };
+    items.push(saved);
+    return saved;
+  });
+  const client = { getLocale: () => 'en', refresh: vi.fn() } as unknown as BotClient;
+  const props = { sdk, client, data, onClose: vi.fn(), onSelectConversation: vi.fn() };
+  const { rerender } = render(<ConsoleRoutinesPanel {...props} />);
+  fireEvent.click(await screen.findByText('New report'));
+  expect(screen.getByLabelText('Conversation')).toHaveValue('bot:host');
+  expect(within(screen.getByLabelText('Frequency')).getAllByRole('option')).toHaveLength(2);
+  fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Check-in' } });
+  rerender(<ConsoleRoutinesPanel {...props} data={{ ...data, revision: 2, bots: [{ ...bot, id: 'other' }] }} />);
+  expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+  expect(screen.getByLabelText('Conversation')).not.toHaveValue('bot:other');
+  rerender(<ConsoleRoutinesPanel {...props} data={{ ...data, revision: 3 }} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  await screen.findByText('Check-in');
+  expect(items).toMatchObject([{ conversation_id: 'bot:host', enabled: false }]);
+  rerender(<Routines sdk={sdk} conversation="bot:host" data={data} tasks={[]} inspect={vi.fn()}
+    refresh={vi.fn()} controlledOpen hideTrigger />);
+  fireEvent.click(await screen.findByText('Edit'));
+  expect(screen.getByLabelText('Name')).toHaveValue('Check-in');
+  fireEvent.click(screen.getByText('Save'));
+  await waitFor(() => expect(items).toHaveLength(2));
+  expect(JSON.parse(String(fetch.mock.calls.filter(([p]) => p === '/routines/save')[1][1]?.body)))
+    .toMatchObject({ id: 'r-9', version: 9, report: true, conversation_id: 'bot:host' });
 });

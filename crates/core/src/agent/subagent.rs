@@ -483,7 +483,6 @@ impl SubagentTree {
                 spill: req.spill,
                 hooks: &NoopLoopHook,
                 clock: req.clock,
-                supervisor: None,
                 max_steps_per_turn: max_steps,
             };
             let provider = StaticToolStepProvider(&child_step);

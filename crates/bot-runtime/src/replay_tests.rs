@@ -140,3 +140,48 @@ async fn postgres_event_and_terminal_windows_replay_together() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn legacy_control_receipt_replays_only_the_original_command() {
+    use sha2::{Digest, Sha256};
+    let store = store::sqlite::open(std::path::Path::new(":memory:")).unwrap();
+    let caller = Caller {
+        owner: Owner {
+            tenant: "replay".into(),
+            user: id(),
+        },
+        auth: Value::Null,
+    };
+    let old = r#"{"operation_id":"op","expected_revision":7,"outcome":null,"task_id":"task","action":"retry","text":null,"approval_id":null,"through_seq":null}"#;
+    let digest = format!("control:{:x}", Sha256::digest(old));
+    let receipt = BotReceipt {
+        message_id: "op".into(),
+        request_id: "request".into(),
+        task_id: "successor".into(),
+    };
+    store
+        .update(&caller.owner, |a| {
+            let seq = a.tick();
+            a.additions.push(store::Entry {
+                category: "receipt",
+                seq,
+                channel: String::new(),
+                item: "op".into(),
+                body: serde_json::to_string(&(&digest, &receipt)).unwrap(),
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let rt = Runtime::new(store, Arc::new(NoIo));
+    let mut cmd: BotControl = serde_json::from_str(old).unwrap();
+    assert_eq!(
+        rt.submit_control(&caller, cmd.clone()).await.unwrap(),
+        Some(receipt)
+    );
+    cmd.expected_revision = Some(8);
+    assert_eq!(
+        rt.control(&caller, cmd).await.unwrap_err(),
+        "operation id conflict"
+    );
+}

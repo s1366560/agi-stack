@@ -88,6 +88,38 @@ fn bot_manifest_v1_0_serial(version: &str) -> PluginManifestV2 {
 }
 
 #[test]
+fn desktop_helper_name_is_contract_bound_but_target_digests_are_release_specific() {
+    let original = bot_manifest_v2_0("0.3.6");
+    let mut service = original.clone();
+    service.runtime.desktop_helper = Some(crate::PluginNativeCompanionSpec {
+        program: "demo-helper".into(),
+        program_variants: Default::default(),
+    });
+    let mut release = service.clone();
+    release
+        .runtime
+        .desktop_helper
+        .as_mut()
+        .unwrap()
+        .program_variants
+        .insert(
+            "linux-x86_64".into(),
+            crate::ProgramVariantSpec {
+                sha256: "a".repeat(64),
+                size: 100,
+                chunks: 1,
+            },
+        );
+    let fingerprint = authorization_contract_fingerprint(&service);
+    assert_ne!(fingerprint, authorization_contract_fingerprint(&original));
+    assert_eq!(fingerprint, authorization_contract_fingerprint(&release));
+    assert!(crate::host_capabilities::canonical_non_permission_surface_eq(&service, &release));
+    release.runtime.desktop_helper.as_mut().unwrap().program = "other-helper".into();
+    assert_ne!(fingerprint, authorization_contract_fingerprint(&release));
+    assert!(!crate::host_capabilities::canonical_non_permission_surface_eq(&service, &release));
+}
+
+#[test]
 fn fingerprint_is_deterministic_and_ignores_non_contract_fields() {
     let v036 = bot_manifest_v2_0("0.3.6");
     let mut v037 = bot_manifest_v2_0("0.3.7");

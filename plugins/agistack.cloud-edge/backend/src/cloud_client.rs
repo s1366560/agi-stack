@@ -7,7 +7,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use agistack_cloud_edge_contracts::{
-    CloudConnectionStatusDto, ConnectCloudRequest, ExecutionTarget,
+    CloudConnectResponse, CloudConnectionStatusDto, CloudLoginIssue, ConnectCloudRequest,
+    ExecutionTarget,
 };
 use agistack_harness::event_contracts::{TOPIC_AGENT_CMD_CANCEL, TOPIC_AGENT_CMD_SEND};
 use agistack_net_guard::url::Url;
@@ -24,6 +25,8 @@ use crate::binding_store::{
     save_session_target, CloudBinding, MAX_CLOUD_JSON_BYTES,
 };
 
+#[path = "account_login.rs"]
+mod account_login;
 #[cfg(test)]
 #[path = "cloud_edge_p0_tests.rs"]
 mod cloud_edge_p0_tests;
@@ -463,7 +466,7 @@ impl CloudEdgeClient {
         self: &Arc<Self>,
         p: &PrincipalContext,
         req: ConnectCloudRequest,
-    ) -> RuntimeResult<CloudConnectionStatusDto> {
+    ) -> RuntimeResult<CloudConnectResponse> {
         if self.runtime_profile.eq_ignore_ascii_case("cloud") {
             return Err(RuntimeError::Other(
                 "outbound cloud binding is disabled on the cloud profile".into(),
@@ -497,6 +500,11 @@ impl CloudEdgeClient {
             .map(str::to_string);
         let effective_name = requested_name.clone().unwrap_or_else(|| self.device_name());
 
+        let tenant = req
+            .tenant_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
         let mut device_token_key_id: Option<String> = None;
         let token = if let Some(tok) = req
             .token
@@ -525,26 +533,11 @@ impl CloudEdgeClient {
             let (client, validated_url) = self
                 .prepare_http(&login_url, Duration::from_secs(30))
                 .await?;
-            let login_resp = client
-                .post(validated_url)
-                .json(&json!({ "email": email, "password": password }))
-                .send()
-                .await
-                .map_err(|_| RuntimeError::Other("cloud login failed".into()))?;
-            if !login_resp.status().is_success() {
-                return Err(RuntimeError::Other(format!(
-                    "cloud login rejected ({})",
-                    login_resp.status()
-                )));
-            }
-            let body: Value = read_response_json_strict(login_resp, MAX_CLOUD_JSON_BYTES)
-                .await
-                .map_err(|_| RuntimeError::Other("invalid login response".into()))?;
-            let jwt = body
-                .get("token")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .ok_or_else(|| RuntimeError::Other("cloud login response missing token".into()))?;
+            let jwt =
+                match account_login::login(&client, validated_url, email, password, tenant).await {
+                    Ok(token) => token,
+                    Err(outcome) => return Ok(outcome),
+                };
             // Immediately exchange short-lived 24h JWT for a revocable long-lived `as_dev_` token.
             match self
                 .exchange_jwt_for_device_token(&cloud_url, &jwt, &effective_name)
@@ -603,6 +596,9 @@ impl CloudEdgeClient {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| RuntimeError::Other("cloud tenant unavailable".into()))?;
+        if tenant.is_some_and(|expected| !owner.eq_ignore_ascii_case(expected)) {
+            return Err(RuntimeError::Other("cloud organization mismatch".into()));
+        }
         let scope = json!([
             cloud_url,
             me["project_id"],
@@ -644,7 +640,7 @@ impl CloudEdgeClient {
         connection.task = Some(tokio::spawn(
             Arc::clone(self).run_tunnel_loop(binding, self.heartbeat_interval()),
         ));
-        Ok(self.status())
+        Ok(CloudConnectResponse::Bound(Box::new(self.status())))
     }
 
     fn cancel_ws_bridges(&self) {

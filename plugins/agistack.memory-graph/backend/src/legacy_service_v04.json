@@ -1,0 +1,204 @@
+{
+  "schema_version": "2.1",
+  "id": "agistack.memory-graph",
+  "name": "Memory & Knowledge Graph",
+  "version": "0.4.0",
+  "description": "Save and search memories, explore related knowledge and distill session history.",
+  "category": "memory",
+  "keywords": [
+    "memory",
+    "graph",
+    "knowledge",
+    "vector"
+  ],
+  "listed_by_default": true,
+  "provides": [
+    "capability:memory-graph",
+    "tool:memory_save",
+    "tool:memory_search",
+    "tool:graph_query",
+    "tool:graph_upsert"
+  ],
+  "projections": [],
+  "compatibility": {
+    "host_api": "^0.2.0",
+    "platforms": [
+      "*"
+    ]
+  },
+  "runtime": {
+    "kind": "wasm_module",
+    "parallel": true,
+    "entry": "backend/plugin.wasm",
+    "tools": [],
+    "allowed_host_tools": [],
+    "mcp_servers": [],
+    "limits": {}
+  },
+  "dependencies": [
+    {
+      "target": "capability:agent-runtime",
+      "optional": true
+    }
+  ],
+  "permissions": {
+    "required": [
+      "event:intercept:tools.catalog",
+      "event:handle:tools.invoke.memory_save",
+      "event:handle:tools.invoke.memory_search",
+      "event:handle:tools.invoke.graph_query",
+      "event:handle:tools.invoke.graph_upsert",
+      "event:request:host.service.memory-graph",
+      "event:request:agent.command.authorize",
+      "event:request:agent.session.distill",
+      "route:register:/memories",
+      "route:register:/memories/{id}",
+      "route:register:/graph",
+      "route:register:/distill/{session_id}",
+      "ui:view",
+      "ui:client_module"
+    ],
+    "optional": [
+      "ui:notify"
+    ],
+    "declares": [
+      {
+        "id": "agistack.memory-graph:read",
+        "description": "Read memories and knowledge graph slices",
+        "default_roles": [
+          "owner",
+          "admin",
+          "member",
+          "viewer"
+        ]
+      },
+      {
+        "id": "agistack.memory-graph:write",
+        "description": "Create, distill, or delete memories",
+        "default_roles": [
+          "owner",
+          "admin",
+          "member"
+        ]
+      }
+    ]
+  },
+  "events": {
+    "publishes": [],
+    "subscribes": [],
+    "handles": [
+      {
+        "topic": "tools.invoke.memory_save",
+        "description": "Execute memory_save"
+      },
+      {
+        "topic": "tools.invoke.memory_search",
+        "description": "Execute memory_search"
+      },
+      {
+        "topic": "tools.invoke.graph_query",
+        "description": "Execute graph_query"
+      },
+      {
+        "topic": "tools.invoke.graph_upsert",
+        "description": "Execute graph_upsert"
+      }
+    ],
+    "intercepts": [
+      {
+        "topic": "tools.catalog",
+        "priority": 25,
+        "description": "Advertise memory_save, memory_search, graph_query, graph_upsert tools"
+      }
+    ]
+  },
+  "routes": [
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/memories",
+      "auth": "required",
+      "permission": "agistack.memory-graph:read",
+      "description": "List or search memories"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/memories",
+      "auth": "required",
+      "permission": "agistack.memory-graph:write",
+      "description": "Create a memory record"
+    },
+    {
+      "response_mode": "unary",
+      "method": "DELETE",
+      "path": "/memories/{id}",
+      "auth": "required",
+      "permission": "agistack.memory-graph:write",
+      "description": "Delete a memory record"
+    },
+    {
+      "response_mode": "unary",
+      "method": "GET",
+      "path": "/graph",
+      "auth": "required",
+      "permission": "agistack.memory-graph:read",
+      "description": "Read knowledge graph nodes and edges"
+    },
+    {
+      "response_mode": "unary",
+      "method": "POST",
+      "path": "/distill/{session_id}",
+      "auth": "required",
+      "permission": "agistack.memory-graph:write",
+      "description": "Distill a session transcript into memories and graph entities"
+    }
+  ],
+  "settings": {
+    "scope": "tenant",
+    "secret_fields": [],
+    "defaults": {},
+    "ui_schema": {}
+  },
+  "ui": {
+    "isolation": "sandbox",
+    "slots": [],
+    "external_imports": [],
+    "views": [
+      {
+        "id": "memory",
+        "title": "Memory & Graph",
+        "description": "Semantic memory cards, search, and knowledge graph",
+        "icon": "brain",
+        "nav_group": "insights",
+        "order": 50,
+        "chrome": "standard",
+        "renderer": "client_module",
+        "entry": "ui/client.mjs"
+      }
+    ],
+    "commands": [
+      {
+        "id": "open-memory",
+        "title": "Open Memory & Knowledge Graph",
+        "keywords": [
+          "memory",
+          "graph",
+          "knowledge"
+        ],
+        "view_id": "agistack.memory-graph:memory"
+      }
+    ],
+    "notifications": {
+      "types": [
+        "notice"
+      ],
+      "actions": [
+        "open_record"
+      ]
+    }
+  },
+  "assets": {
+    "ui_dir": "ui"
+  }
+}

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Observability & Audit",
-    "description": "Review token usage, cache hits, routing decisions and supervisor audits for the active Agent."
+    "description": "Review token usage, cache hits, and routing decisions for the active Agent."
   },
   "ui": {
     "title": "Observability, KV-Cache Telemetry & Agent-First Audit Ledger",

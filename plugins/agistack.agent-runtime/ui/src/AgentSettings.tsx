@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useI18n, type PluginSettingsViewProps } from '@agistack/plugin-ui-sdk';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useI18n, usePluginScope, type PluginSettingsViewProps } from '@agistack/plugin-ui-sdk';
 import type { PermissionPresetDto } from '@agistack/plugin-contracts/generated/PermissionPresetDto';
+import { PermissionScopeSummary } from './PermissionScopeSummary';
 import { createAgentRuntimeClient } from './agentRuntimeClient';
 import { beginPermissionRead, getSessionStoreResetEpoch, permissionTiers as tiers } from './sessionStore';
 
@@ -10,10 +11,12 @@ export function AgentSettings({
   sdk, section, canManageConfig, onSave, onRefreshAssembly, onReloadConfig, registerCloseGuard,
 }: PluginSettingsViewProps) {
   const { t } = useI18n();
+  const { capabilityGeneration } = usePluginScope(sdk);
   const client = useMemo(() => createAgentRuntimeClient(sdk), [sdk]);
   const [current, setCurrent] = useState<PermissionPresetDto | null>(null);
   const [draft, setDraft] = useState<Partial<Record<Scope, string>>>({});
   const [confirm, setConfirm] = useState<Scope>();
+  const [verified, setVerified] = useState<Scope>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const mounted = useRef(false);
@@ -50,16 +53,28 @@ export function AgentSettings({
     update(value?.preset ?? null);
     setCurrent(value);
     if (!value) setError('permissions.readFailed');
+    return value;
   }, [client]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mounted.current = true;
+    setCurrent(null);
+    setConfirm(undefined);
+    setVerified(undefined);
     void read();
-    return () => { mounted.current = false; };
-  }, [read]);
+    return () => {
+      mounted.current = false;
+      request.current++;
+    };
+  }, [read, capabilityGeneration]);
+
+  useLayoutEffect(() => {
+    setConfirm(undefined);
+  }, [saved, canManageConfig]);
 
   const reload = async () => {
     setBusy(true);
+    setVerified(undefined);
     setConfirm(undefined);
     setError(undefined);
     try {
@@ -75,26 +90,37 @@ export function AgentSettings({
     (scope === 'runtime' || canManageConfig === true) && !error && !busy;
 
   const apply = async (scope: Scope, preset = draft[scope]) => {
-    if (!editable(scope) || locked.current || !preset || !tiers.includes(preset)) return;
+    if (!editable(scope) || locked.current || !preset || !tiers.includes(preset) ||
+        sdk.scope.getSnapshot().capabilityGeneration !== capabilityGeneration) return;
     if (preset === 'full_access' && confirm !== scope) {
       setConfirm(scope);
       return;
     }
     setConfirm(undefined);
+    setVerified(undefined);
     locked.current = true;
     setBusy(true);
+    let acknowledged = false;
     try {
       if (scope === 'runtime') {
         await client.setPermissionPreset({ preset });
       } else {
         await onSave(section.plugin_id, { ...section.value, preset });
       }
-      setDraft(prev => ({ ...prev, [scope]: undefined }));
+      acknowledged = true;
     } catch {
       // Never retry writes after a lost acknowledgement or a revision conflict.
       setError('permissions.saveFailed');
     } finally {
-      if (mounted.current) await read();
+      if (mounted.current && sdk.scope.getSnapshot().capabilityGeneration === capabilityGeneration) {
+        const actual = await read();
+        if (acknowledged && actual) {
+          if (actual.preset === preset) {
+            setDraft(prev => ({ ...prev, [scope]: undefined }));
+            setVerified(scope);
+          } else setError('permissions.saveFailed');
+        }
+      }
       locked.current = false;
       setBusy(false);
     }
@@ -104,6 +130,7 @@ export function AgentSettings({
     <section className="settings-group">
       <h3 className="settings-group-title">{t('permissions.global')}</h3>
       <div className="settings-card">
+        <PermissionScopeSummary sdk={sdk} current={error ? null : current} verified={verified} />
         {(['runtime', 'default'] as const).map(scope => {
           const title = t('permissions.' + scope);
           const baseline = scope === 'runtime' ? current?.preset ?? '' : saved;
@@ -124,6 +151,7 @@ export function AgentSettings({
                   onChange={event => {
                     const value = event.currentTarget.value;
                     setConfirm(undefined);
+                    setVerified(undefined);
                     setDraft(prev => ({ ...prev, [scope]: value === baseline ? undefined : value }));
                   }}>
                   {!tiers.includes(selected) && <option value={selected} disabled>{t('permissions.unknown')}</option>}

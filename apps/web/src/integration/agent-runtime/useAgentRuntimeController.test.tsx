@@ -5,7 +5,7 @@ import { PlanProvider, usePlan } from '@agistack/plan-todo-ui/provider';
 import { createPluginUiSdk } from '@/integration/packages';
 import { WorkspaceProvider } from '@/integration/WorkspaceFixtures';
 import { useWorkspaceStore } from '@agistack/dev-workspace-ui/testing';
-import { act, fireEvent, screen } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { WorkspaceTreeSidebar } from '@/integration/views';
@@ -206,7 +206,7 @@ describe('useAgentRuntimeController targeted hydration & SSE lifecycle', () => {
       }
       if (url === '/api/v1/p/agistack.plan-todo/sessions/sess-1/plan') return jsonRes(null);
       if (url === '/api/v1/p/agistack.plan-todo/sessions/sess-1/todos') return jsonRes([]);
-      if (url === '/api/v1/p/agistack.deliverables/sessions/sess-1/deliverables?limit=32') {
+      if (url === '/api/v1/p/agistack.deliverables/sessions/sess-1/deliverables?latest=true') {
         return jsonRes([]);
       }
       return jsonRes({}, 404);
@@ -317,7 +317,7 @@ describe('useAgentRuntimeController targeted hydration & SSE lifecycle', () => {
       await vi.advanceTimersByTimeAsync(200);
     });
     expect(requestedUrls).toEqual([
-      '/api/v1/p/agistack.deliverables/sessions/sess-1/deliverables?limit=32',
+      '/api/v1/p/agistack.deliverables/sessions/sess-1/deliverables?latest=true',
     ]);
     requestedUrls.length = 0;
 
@@ -419,7 +419,7 @@ describe('useAgentRuntimeController targeted hydration & SSE lifecycle', () => {
         url.endsWith('/approvals') ||
         url.endsWith('/attachments') ||
         url.endsWith('/todos') ||
-        url.endsWith('/deliverables?limit=32')
+        url.endsWith('/deliverables?latest=true')
       ) {
         return jsonRes([]);
       }
@@ -549,6 +549,9 @@ describe('useAgentRuntimeController targeted hydration & SSE lifecycle', () => {
         return jsonRes({ current_root: '/repo/a', recent_workspaces: ['/repo/a'] });
       }
       if (url === '/api/v1/p/agistack.agent-runtime/presets') return jsonRes([]);
+      if (url.startsWith('/api/v1/p/agistack.agent-runtime/presets?view=model&session_id=')) {
+        return jsonRes({target:'local',binding:null});
+      }
       if (url === '/api/v1/p/agistack.agent-runtime/permissions') {
         return jsonRes({ preset: 'full_access' });
       }
@@ -580,7 +583,7 @@ describe('useAgentRuntimeController targeted hydration & SSE lifecycle', () => {
         url.endsWith('/approvals') ||
         url.endsWith('/attachments') ||
         url.endsWith('/todos') ||
-        url.endsWith('/deliverables?limit=32')
+        url.endsWith('/deliverables?latest=true')
       ) {
         return jsonRes([]);
       }
@@ -621,6 +624,7 @@ describe('useAgentRuntimeController targeted hydration & SSE lifecycle', () => {
       await vi.advanceTimersByTimeAsync(250);
     });
     expect(requestedUrls.sort()).toEqual([
+      '/api/v1/p/agistack.agent-runtime/presets?view=model&session_id=sess-A',
       '/api/v1/p/agistack.agent-runtime/sessions/sess-A',
       '/api/v1/p/agistack.agent-runtime/sessions/sess-A/events?limit=200',
     ]);
@@ -635,7 +639,7 @@ describe('useAgentRuntimeController targeted hydration & SSE lifecycle', () => {
     expect(requestedUrls.sort()).toEqual([
       '/api/v1/p/agistack.agent-runtime/sessions/sess-A/approvals',
       '/api/v1/p/agistack.agent-runtime/sessions/sess-A/attachments',
-      '/api/v1/p/agistack.deliverables/sessions/sess-A/deliverables?limit=32',
+      '/api/v1/p/agistack.deliverables/sessions/sess-A/deliverables?latest=true',
       '/api/v1/p/agistack.plan-todo/sessions/sess-A/mode',
       '/api/v1/p/agistack.plan-todo/sessions/sess-A/plan',
       '/api/v1/p/agistack.plan-todo/sessions/sess-A/todos',
@@ -715,7 +719,12 @@ describe('useAgentRuntimeController targeted hydration & SSE lifecycle', () => {
   });
 
   it.each([1, 2])('defers every desktop entry and reconciles a lost create response (%i folders)', async count => {
+    vi.useRealTimers();
     const { sdk, hostRuntime } = makeSdkAndHost();
+    // Conditional draft writes need the same owner scope as the desktop bridge.
+    vi.spyOn(sdk.auth,'getPrincipal').mockReturnValue({
+      tenant_id:'desktop', user_id:crypto.randomUUID(), email:'', role:'member', permissions:[], auth_method:'local',
+    });
     const folders = [
       { path: '/repo/a', name: 'a', is_primary: true },
       { path: '/repo/b', name: 'b', is_primary: false },
@@ -757,12 +766,12 @@ describe('useAgentRuntimeController targeted hydration & SSE lifecycle', () => {
       </AgentRuntimeProvider>
       </WorkspaceProvider>,
     );
-    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
-    const click = async (name: string) => act(async () => {
+    await waitFor(() => expect(actions.localSession?.selection?.folders).toHaveLength(count));
+    const click = async (name: string) => {
+      vi.mocked(hostRuntime.navigate).mockClear();
       fireEvent.click(getByRole('button', { name }));
-      await vi.advanceTimersByTimeAsync(10);
-    });
-    expect(actions.localSession?.selection?.folders).toHaveLength(count);
+      await waitFor(()=>expect(hostRuntime.navigate).toHaveBeenCalledWith('agistack.agent-runtime:chat'));
+    };
     await click('New session');
     await click('New session in c');
     expect(actions.localSession?.selection?.workspace_id).toBe('other');
@@ -781,6 +790,10 @@ describe('useAgentRuntimeController targeted hydration & SSE lifecycle', () => {
     expect(useSessionStore.getState().activeSessionId).toBe(id);
     expect(useSessionStore.getState().sessionSummaries[id].workspace_binding?.folders).toHaveLength(count);
     expect(screen.getByTestId('plan-mode').textContent).toBe('execute');
+    // The unopened socket schedules a recovery read after send resolves.
+    // Let IndexedDB and the receipt check finish before tearing down the DOM.
+    await waitFor(() => expect(useSessionStore.getState().pendingInputsBySession[id])
+      .toMatchObject([{ text: 'hello', deferred: true }]));
     unmount();
   });
 });

@@ -1,6 +1,9 @@
 import { translateLocal } from '../locale';
+import { useSuggestions } from './useSuggestions';
 import { SessionOptions } from './SessionOptions';
-import { ContextMeter } from './ContextMeter';
+import { DraftPicker } from './DraftPicker';
+import { MissingAttachment } from './MissingAttachment';
+import { ComposerModel } from './ComposerModel';
 import { usePlusMenuPosition } from './usePlusMenuPosition';
 import { useComposerSize } from './useComposerSize';
 import { useAgentRuntime } from '../AgentRuntimeContext';
@@ -43,8 +46,6 @@ import { useAttachmentUrl } from '@agistack/ui-primitives';
 import type { AttachmentMetaDto } from '@agistack/plugin-contracts/generated/AttachmentMetaDto';
 import type { PresetSummaryDto } from '@agistack/plugin-contracts/generated/PresetSummaryDto';
 import type { SessionSnapshotDto } from '@agistack/plugin-contracts/generated/SessionSnapshotDto';
-import type { SkillSummaryDto } from '@agistack/skills-rules-contracts/generated/SkillSummaryDto';
-import type { WorkspaceFileEntryDto } from '@agistack/dev-workspace-contracts/generated/WorkspaceFileEntryDto';
 
 export interface ComposerDockProps {
   activeSessionId: string | null;
@@ -61,7 +62,6 @@ export interface ComposerDockProps {
   permissionPreset: string | null;
   unavailablePreset: boolean;
   steer: boolean;
-  reviewing?: boolean;
   awaitingApproval?: boolean;
   canSubmit: boolean;
   presets: readonly PresetSummaryDto[];
@@ -73,7 +73,7 @@ export interface ComposerDockProps {
   stagedAttachments: readonly AttachmentMetaDto[];
   uploading: boolean;
   uploadErr: string | null;
-  onAttachFiles: (files: FileList | null) => Promise<void>;
+  onAttachFiles: (files: FileList | null, replace?: string) => Promise<void>;
   onRemoveAttachment: (id: string) => void;
   snapshot?: SessionSnapshotDto;
   slashCommands: ReadonlyMap<string, (() => void) | undefined>;
@@ -136,7 +136,6 @@ export function ComposerDock({
   unavailablePreset,
   canSubmit: readyToSubmit,
   steer,
-  reviewing,
   awaitingApproval,
   onChangeExecutionMode,
   onOpenModelsSettings,
@@ -168,20 +167,18 @@ export function ComposerDock({
   const { localSession, editDraft, copyEnvironment } = useAgentRuntime();
   const summary = useSessionStore(s => activeSessionId ? s.sessionSummaries[activeSessionId] : undefined);
   const selection = localSession?.selection;
-  const { workspace, workspaceRevision: revision, skillsRevision, listSkills, ModelSelector, ModeToggle, TodoDock } = useAgentPorts();
+  const { workspace, ModeToggle, TodoDock } = useAgentPorts();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [plusOpen, setPlusOpen] = useState(false);
   const [changingMode, setChangingMode] = useState(false);
   const canSubmit = readyToSubmit && !changingMode;
   const [activeIndex, setActiveIndex] = useState(0);
-  const [atFiles, setAtFiles] = useState<WorkspaceFileEntryDto[]>([]);
-  const [skills, setSkills] = useState<SkillSummaryDto[]>([]);
   const [dismissed, setDismissed] = useState(false);
   const suggestions = useRef<HTMLDivElement>(null);
   const addButton = useRef<HTMLButtonElement>(null);
   const [draggingFiles, setDraggingFiles] = useState(false);
   const canAttach = !isStreaming && !sending;
-  const showSubmit = !awaitingApproval && (!isStreaming || reviewing || !!draft.trim() || stagedAttachments.length > 0);
+  const showSubmit = !awaitingApproval && (!isStreaming || !!draft.trim() || stagedAttachments.length > 0);
   usePlusMenuPosition(plusOpen, addButton, suggestions);
 
   const detected = useMemo(() => detectDraftTrigger(draft), [draft]);
@@ -209,53 +206,13 @@ export function ComposerDock({
   }, [activeMode, textareaRef]);
 
   const placeholder = steer
-    ? t(reviewing ? 'supervision.placeholder' : 'composer.placeholderSteer')
+    ? t('composer.placeholderSteer')
     : executionMode === 'plan'
       ? t('composer.placeholderPlan')
       : t('composer.placeholder');
   useComposerSize(textareaRef, draft, isWelcomeEmpty, placeholder);
 
-  useEffect(() => {
-    setAtFiles([]);
-    if (activeMode !== 'at' || !workspace || (!activeSessionId && workspace.draft && !selection)) return;
-    const params = new URLSearchParams({ q: detected?.query ?? '', limit: '12' });
-    if (activeSessionId) params.set('session_id', activeSessionId);
-    let cancelled = false;
-    const timer = setTimeout(() => {
-      void workspace.files(params,selection)
-        .then((files) => {
-          if (!cancelled) setAtFiles(files);
-        })
-        .catch(() => {
-          if (!cancelled) setAtFiles([]);
-        });
-    }, 90);
-    return () => {
-      clearTimeout(timer);
-      cancelled = true;
-    };
-  }, [activeMode, activeSessionId, detected?.query, workspace, revision, selection]);
-
-  useEffect(() => {
-    setSkills([]);
-    if (activeMode !== 'slash') return;
-    let cancelled = false;
-    const draftScope = !activeSessionId && workspace?.draft && !selection ? null : selection;
-    void listSkills(activeSessionId, draftScope)
-      .then((list) => {
-        if (!cancelled) {
-          setSkills(
-            list.filter((s) => s.enabled && (s.invocation?.user_invocable ?? true)),
-          );
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setSkills([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeMode, activeSessionId, listSkills, revision, skillsRevision, selection, workspace]);
+  const {atFiles,skills,feedback}=useSuggestions(activeMode,activeSessionId,detected?.query);
 
   // Document-level drag & drop intake
   useEffect(() => {
@@ -369,7 +326,7 @@ export function ComposerDock({
         onDraftChange(draft.replace(/@[^\s@]*$/, `@${item.drillPath}`));
       } else {
         onDraftChange(draft.replace(/@[^\s@]*$/, `@${item.value} `));
-        setAtFiles([]);
+        dismiss();
       }
       textareaRef.current?.focus();
       return;
@@ -437,7 +394,7 @@ export function ComposerDock({
 
         <TodoDock />
 
-        {activeMode && (plusOpen || flatIndexed.length > 0) && (
+        {activeMode && (
           <div
             key={activeMode}
             ref={suggestions}
@@ -506,6 +463,7 @@ export function ComposerDock({
               </div>
             )}
 
+            {feedback(flatIndexed.length===0,()=>textareaRef.current?.focus({preventScroll:true}))}
             {groupedSections.map((group) => (
               <div key={group.sec}>
                 {(activeMode === 'plus' || groupedSections.length > 1) && (
@@ -582,23 +540,23 @@ export function ComposerDock({
               </div>
             </React.Suspense>}
           <div className="composer-environment-actions">
+            <DraftPicker disabled={sending || uploading}/>
             <SlotHost name="composer.toolbar" props={{ sessionId: activeSessionId }} />
           </div>
         </div>
         <div className="composer-pill">
+          {localSession && !workspace?.draft && <div role="status" className="hitl-reason">
+            {translateLocal('composer.draftWorkspaceMissing', locale, t)}
+          </div>}
           {unavailablePreset && <div role="alert" className="pill warn">{t('composer.missingPreset')}</div>}
           {editCopy && <div role="status" className="hitl-reason">
             {translateLocal('composer.editingCopy', locale, t)}
             <button type="button" disabled={sending} onClick={editCopy}>{translateLocal('composer.returnToDraft', locale, t)}</button>
           </div>}
-          {fileState?.missing.map((id,i) => <div role="alert" className="hitl-reason" key={id}>
-            {translateLocal('composer.attachmentUnavailable', locale, t)} ({i+1})
-            <button type="button" onClick={()=>onRemoveAttachment(id)}>{translateLocal('composer.remove', locale, t)}</button>
-          </div>)}
+          {fileState?.missing.map((id,i) => <MissingAttachment key={id} id={id} index={i}
+            canAttach={canAttach} attach={onAttachFiles} remove={onRemoveAttachment} />)}
           {uploadErr && <div className="pill err">{uploadErr}</div>}
 
-          {reviewing && stagedAttachments.length > 0 &&
-            <div role="status" className="hitl-reason">{t('supervision.noAttachments')}</div>}
           {stagedAttachments.length > 0 && (
             <div className="composer-attachments">
               {stagedAttachments.map((att) => (
@@ -669,6 +627,11 @@ export function ComposerDock({
                 }
                 e.preventDefault();
                 suggestions.current?.querySelector<HTMLElement>('button:enabled, select:enabled')?.focus();
+                return;
+              }
+              if (activeMode && !flatIndexed.length && e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                dismiss();
                 return;
               }
               if (activeMode && flatIndexed.length > 0) {
@@ -753,12 +716,12 @@ export function ComposerDock({
             </div>
 
             <div className="composer-actions-right">
-              <ContextMeter
+              <ComposerModel
+                onOpenModelsSettings={onOpenModelsSettings}
                 snapshot={snapshot}
                 canCompact={Boolean(slashCommands.get('/compact')) && !isStreaming}
                 onCompact={() => slashCommands.get('/compact')?.()}
               />
-              <ModelSelector onOpenModelsSettings={onOpenModelsSettings} />
             </div>
 
             <div className="composer-submit">

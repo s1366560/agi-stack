@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "LSP Code Intelligence (MCP Sidecar)",
+    "title": "LSP Code Intelligence",
     "description": "Find definitions, references and implementations or inspect symbols. Requires MCP, a Desktop workspace and a language server."
   },
   "ui": {}

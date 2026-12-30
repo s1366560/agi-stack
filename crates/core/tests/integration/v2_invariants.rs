@@ -1,14 +1,14 @@
 //! Executable verification tests for all 6 Wave 1 V2 Core invariants:
 //! 1. Leading `SystemMessage` survives Stage-2 compaction & realistic image token budgeting.
-//! 2. `ToolCallRecovery` prevents orphaned `ToolCall`s on supervisor doom-loop abort.
-//! 3. `SupervisorPort::review` receives real bounded transcript entries (never `&[]`).
+//! 2. Repeated proposals proceed through the hard budget.
+//! 3. An over-budget batch is closed without dispatching any of its calls.
 //! 4. Pending `NextStep` steer inbox messages continue the turn before completion.
 //! 5. `ToolExecutionPipeline` supports `AroundExecuteMiddleware`, preserves media attachments,
 //!    runs `post_policies` on guard denials, and truncates safely on spill failure.
 //! 6. `SessionProjectionRegistry` enforces `TeamTaskBoard` CAS/DAG/fork-prefix invariants.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use agistack_core::agent::types::MediaAttachment;
 use agistack_core::ports::{Clock, CoreError, CoreResult, ToolHost, ToolResult};
@@ -16,14 +16,13 @@ use agistack_core::tool_definition::ToolDefinition;
 use agistack_core::{
     enqueue_session_input, select_balanced_compaction_span, AgentLoopDriver, AnchoredTokenMeter,
     AroundExecuteMiddleware, CharEstimateTokenMeter, CompactStreamFrame, ContentBlock, CostBudget,
-    DerivedModelMessage, DerivedRole, EpochHeader, Health, InboxTarget, LoopCancellation,
-    LoopHookPort, MessageSource, ModelStepOutput, ModelStepRequest, NextAction, NoopLoopHook,
-    PostExecutePolicy, PreExecutePolicy, PreToolDecision, QueuedInput, SessionEventPayload,
-    SessionLog, SessionProjectionRegistry, SpillPolicyConfig, SpillStorePort, StopReason,
-    SupervisorPort, SupervisorVerdict, SurfaceModelPort, SurfaceOp, TeamTaskSnapshot,
-    TeamTaskStatus, TokenMeterPort, TokenUsage, ToolCallSpec, ToolCardView, ToolExecuteNext,
-    ToolExecutionPipeline, ToolExecutionView, ToolGuard, ToolGuardDenial, ToolPipelineOutcome,
-    ToolPresenter, ToolStep, TranscriptEntry, TriggerReason, TurnEndReason,
+    DerivedModelMessage, DerivedRole, EpochHeader, InboxTarget, LoopCancellation, LoopHookPort,
+    MessageSource, ModelStepOutput, ModelStepRequest, NoopLoopHook, PostExecutePolicy,
+    PreExecutePolicy, PreToolDecision, QueuedInput, SessionEventPayload, SessionLog,
+    SessionProjectionRegistry, SpillPolicyConfig, SpillStorePort, StopReason, SurfaceModelPort,
+    SurfaceOp, TeamTaskSnapshot, TeamTaskStatus, TokenMeterPort, TokenUsage, ToolCallSpec,
+    ToolCardView, ToolExecuteNext, ToolExecutionPipeline, ToolExecutionView, ToolGuard,
+    ToolGuardDenial, ToolPipelineOutcome, ToolPresenter, ToolStep, TurnEndReason,
 };
 use async_trait::async_trait;
 use serde_json::json;
@@ -102,7 +101,7 @@ fn compaction_span_preserves_leading_system_prompt_and_meters_images_realistical
 }
 
 #[test]
-fn doom_loop_supervisor_receives_real_transcript_and_recovers_orphaned_tool_calls() {
+fn repeated_batches_run_until_the_hard_cap_and_overflow_is_settled_before_dispatch() {
     struct LoopingModel;
     #[async_trait]
     impl SurfaceModelPort for LoopingModel {
@@ -113,7 +112,7 @@ fn doom_loop_supervisor_receives_real_transcript_and_recovers_orphaned_tool_call
         ) -> CoreResult<ModelStepOutput> {
             Ok(ModelStepOutput {
                 content: vec![],
-                // Same logical JSON with reordered keys -> canonical JCS detects doom loop!
+                // The same action is allowed both within a batch and across steps.
                 tool_calls: vec![
                     ToolCallSpec {
                         call_id: "c1".into(),
@@ -132,45 +131,33 @@ fn doom_loop_supervisor_receives_real_transcript_and_recovers_orphaned_tool_call
                     },
                 ],
                 stream: vec![],
-                usage: Some(TokenUsage::default()),
+                usage: Some(TokenUsage {
+                    prompt_tokens: 3,
+                    completion_tokens: 1,
+                    cached_tokens: 2,
+                    cache_write_tokens: 1,
+                }),
                 stop_reason: Some(StopReason::ToolUse),
                 resolved_route: None,
             })
         }
     }
 
-    struct CapturingSupervisor(Mutex<Vec<TranscriptEntry>>);
-    #[async_trait]
-    impl SupervisorPort for CapturingSupervisor {
-        async fn review(
-            &self,
-            _reason: TriggerReason,
-            _round: u64,
-            transcript: &[TranscriptEntry],
-        ) -> CoreResult<SupervisorVerdict> {
-            *self.0.lock().unwrap() = transcript.to_vec();
-            Ok(SupervisorVerdict::new(
-                Health::Looping,
-                NextAction::Escalate,
-                "halt repeated identical read calls",
-            ))
-        }
-    }
-
-    struct DummyHost;
+    struct DummyHost(AtomicUsize);
     #[async_trait]
     impl ToolHost for DummyHost {
         fn list_tools(&self) -> Vec<String> {
             vec!["read".into()]
         }
         async fn call(&self, _tool: &str, _input: &str) -> CoreResult<String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
             Ok("ok".into())
         }
     }
 
-    let mut session = SessionLog::new("s-doom");
+    let mut initial = SessionLog::new("s-repeated");
     enqueue_session_input(
-        &mut session,
+        &mut initial,
         InboxTarget::NextTurn,
         QueuedInput {
             message_id: "m1".into(),
@@ -183,7 +170,7 @@ fn doom_loop_supervisor_receives_real_transcript_and_recovers_orphaned_tool_call
     )
     .unwrap();
 
-    let sup = CapturingSupervisor(Mutex::new(Vec::new()));
+    let host = DummyHost(AtomicUsize::new(0));
     let pipe = ToolExecutionPipeline::default();
     let step = ToolStep::from_definitions(
         vec![ToolDefinition::new("read", "read", json!({}))],
@@ -198,51 +185,40 @@ fn doom_loop_supervisor_receives_real_transcript_and_recovers_orphaned_tool_call
     };
     let driver = AgentLoopDriver {
         model: &LoopingModel,
-        tools: &DummyHost,
+        tools: &host,
         pipeline: &pipe,
         spill: None,
         hooks: &NoopLoopHook,
         clock: &FixedClock(10),
-        supervisor: Some(&sup),
-        max_steps_per_turn: 5,
+        max_steps_per_turn: 20,
     };
 
-    let res = futures::executor::block_on(driver.run_turn(
-        &mut session,
-        1,
-        &header,
-        &step,
-        CostBudget::default(),
-    ))
-    .unwrap();
-
-    assert_eq!(res.reason, TurnEndReason::AwaitingHuman);
-    let decisions: Vec<_> = session
-        .iter_events()
-        .filter_map(|event| match &event.payload {
-            SessionEventPayload::PluginCustom {
-                event_type,
-                payload,
-                ..
-            } if event_type == "supervisor.review.v1" => payload["decision"].as_str(),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(decisions, ["corrected", "paused"]);
-    assert_eq!(session.iter_events().filter(|event| matches!(&event.payload,
-      SessionEventPayload::UserMessage{source: MessageSource::Injected {producer, ..}, ..} if producer == "runtime-supervisor")).count(), 1);
-    assert_eq!(session.iter_events().filter(|event| matches!(&event.payload,
-      SessionEventPayload::ToolResult{error:Some(e), ..} if e.code=="TOOL_BATCH_SKIPPED" && !e.outcome_unknown())).count(), 6);
-    // Supervisor MUST receive non-empty real transcript!
-    assert!(!sup.0.lock().unwrap().is_empty());
-    // Every orphaned ToolCall MUST have a synthesized ToolResult on surface!
-    let derived = session.derive_messages();
-    let tool_results: Vec<_> = derived
-        .iter()
-        .filter(|m| m.role == DerivedRole::Tool)
-        .collect();
-    assert_eq!(tool_results.len(), 6);
-    assert!(tool_results.iter().all(|r| r.is_error));
+    for (budget, steps, executed, skipped) in [
+        (CostBudget::rounds(8), 8, 24, 0),
+        (CostBudget::tool_calls(24), 8, 24, 0),
+        (CostBudget::tool_calls(25), 9, 24, 3),
+        (CostBudget::tokens(12), 3, 6, 3),
+    ] {
+        let mut session = initial.clone();
+        host.0.store(0, Ordering::Relaxed);
+        let res =
+            futures::executor::block_on(driver.run_turn(&mut session, 1, &header, &step, budget))
+                .unwrap();
+        assert_eq!(res.reason, TurnEndReason::MaxSteps);
+        assert_eq!(res.steps_executed, steps);
+        assert_eq!(host.0.load(Ordering::Relaxed), executed);
+        assert_eq!(session.iter_events().filter(|event| matches!(&event.payload,
+            SessionEventPayload::ToolResult { step, error: Some(err), .. }
+                if *step == steps && err.code == "TOOL_BATCH_SKIPPED" && !err.outcome_unknown()
+        )).count(), skipped);
+        let derived = session.derive_messages();
+        let tools: Vec<_> = derived
+            .iter()
+            .filter(|m| m.role == DerivedRole::Tool)
+            .collect();
+        assert_eq!(tools.len(), executed + skipped);
+        assert_eq!(tools.iter().filter(|m| m.is_error).count(), skipped);
+    }
 }
 
 #[test]
@@ -342,7 +318,6 @@ fn pending_next_step_steer_continues_turn_and_awaiting_human_suspends_cleanly() 
         spill: None,
         hooks: &hook,
         clock: &FixedClock(10),
-        supervisor: None,
         max_steps_per_turn: 5,
     };
     let res = futures::executor::block_on(driver.run_turn(
@@ -415,7 +390,6 @@ fn pending_next_step_steer_continues_turn_and_awaiting_human_suspends_cleanly() 
         spill: None,
         hooks: &NoopLoopHook,
         clock: &FixedClock(10),
-        supervisor: None,
         max_steps_per_turn: 5,
     };
     let hitl_res = futures::executor::block_on(hitl_driver.run_turn(
@@ -642,16 +616,30 @@ fn stream_step_honors_cooperative_cancellation_before_dispatch() {
 }
 
 #[test]
-fn uncertain_write_survives_restart_and_cannot_be_replayed_with_fresh_call_id() {
+fn failed_write_returns_to_model_and_can_be_requested_again_after_restart() {
     struct RetryModel(AtomicUsize);
     #[async_trait]
     impl SurfaceModelPort for RetryModel {
         async fn generate_step(
             &self,
             _: &EpochHeader,
-            _: &[DerivedModelMessage],
+            messages: &[DerivedModelMessage],
         ) -> CoreResult<ModelStepOutput> {
             let n = self.0.fetch_add(1, Ordering::Relaxed);
+            if n % 2 == 1 {
+                let result = messages.last().expect("tool result");
+                assert_eq!(result.role, DerivedRole::Tool);
+                assert!(result.content.iter().any(|b| matches!(b,
+                    ContentBlock::Text { text } if text.contains("receipt lost")
+                )));
+                return Ok(ModelStepOutput {
+                    content: vec![ContentBlock::Text {
+                        text: "done".into(),
+                    }],
+                    stop_reason: Some(StopReason::EndTurn),
+                    ..Default::default()
+                });
+            }
             Ok(ModelStepOutput {
                 content: vec![],
                 tool_calls: vec![ToolCallSpec {
@@ -692,7 +680,6 @@ fn uncertain_write_survives_restart_and_cannot_be_replayed_with_fresh_call_id() 
         spill: None,
         hooks: &NoopLoopHook,
         clock: &FixedClock(10),
-        supervisor: None,
         max_steps_per_turn: 5,
     };
     let header = EpochHeader {
@@ -704,6 +691,7 @@ fn uncertain_write_survives_restart_and_cannot_be_replayed_with_fresh_call_id() 
     };
     let step = ToolStep::from_definitions(vec![ToolDefinition::name_only("write")], &[]);
     let run = |session: &mut SessionLog, turn| {
+        let calls = host.0.load(Ordering::Relaxed);
         enqueue_session_input(
             session,
             InboxTarget::NextTurn,
@@ -725,12 +713,12 @@ fn uncertain_write_survives_restart_and_cannot_be_replayed_with_fresh_call_id() 
             CostBudget::default(),
         ))
         .unwrap();
-        assert_eq!(r.reason, TurnEndReason::Error);
-        assert_eq!(host.0.load(Ordering::Relaxed), 1);
+        assert_eq!(r.reason, TurnEndReason::Completed);
+        assert_eq!(host.0.load(Ordering::Relaxed), calls + 1);
     };
     let mut session = SessionLog::new("receipt");
     run(&mut session, 1);
-    assert_eq!(model.0.load(Ordering::Relaxed), 1);
+    assert_eq!(model.0.load(Ordering::Relaxed), 2);
     let cut = session
         .iter_events()
         .position(|e| matches!(e.payload, SessionEventPayload::ToolResult { .. }))
@@ -739,6 +727,20 @@ fn uncertain_write_survives_restart_and_cannot_be_replayed_with_fresh_call_id() 
         let mut restarted =
             SessionLog::from_events("receipt", session.events()[..persisted].to_vec(), 0).unwrap();
         run(&mut restarted, 2);
-        assert!(restarted.iter_events().any(|e|matches!(&e.payload,SessionEventPayload::ToolResult{error:Some(err),..} if err.code=="TOOL_OUTCOME_UNKNOWN" && err.outcome_unknown())));
+        let codes: Vec<_> = restarted
+            .iter_events()
+            .filter_map(|e| match &e.payload {
+                SessionEventPayload::ToolResult {
+                    error: Some(err), ..
+                } => Some(err.code.as_str()),
+                _ => None,
+            })
+            .collect();
+        let first = if persisted == cut {
+            "TOOL_CALL_INTERRUPTED"
+        } else {
+            "EXECUTION_FAILED"
+        };
+        assert_eq!(codes, [first, "EXECUTION_FAILED"]);
     }
 }

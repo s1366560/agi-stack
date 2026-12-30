@@ -445,3 +445,24 @@ it('resolves cluster-degraded alert and emits pluginDone when a degraded replica
   expect(store.read().recent.filter((row) => /completed/i.test(row.title))).toHaveLength(1);
 });
 
+it('applies monotonic SSE task events without losing terminal notifications to stale frames', () => {
+  const store = new NotificationStore();
+  const panel = new PanelIssues(store, vi.fn()).for('plugins:tasks');
+  const run = new PluginTaskWatch(panel);
+  run.observe([]);
+  run.applyEvent({ ...sample, id: 'sse-1', status: 'pending', progress: 0, stage: 'queued' });
+  expect(run.progress.active()).toHaveLength(1);
+  run.applyEvent({ ...sample, id: 'sse-1', status: 'running', progress: 50, stage: 'installing', lines: ['step 1'] });
+  expect(run.progress.receipt('sse-1')?.progress).toBe(50);
+  // Stale lower-progress SSE event is ignored
+  run.applyEvent({ ...sample, id: 'sse-1', status: 'running', progress: 20, stage: 'checking', lines: [] });
+  expect(run.progress.receipt('sse-1')?.progress).toBe(50);
+  // Terminal completion triggers recent notice and cannot be overwritten by stale running frame
+  run.applyEvent({ ...sample, id: 'sse-1', status: 'done', progress: 100, stage: 'done', lines: ['step 1', 'done'] });
+  run.applyEvent({ ...sample, id: 'sse-1', status: 'running', progress: 90, stage: 'installing', lines: ['step 1'] });
+  expect(run.progress.receipt('sse-1')?.status).toBe('done');
+  expect(run.progress.active()).toHaveLength(0);
+  expect(store.read().recent).toHaveLength(1);
+  expect(store.read().recent[0].title).toMatch(/completed/i);
+});
+

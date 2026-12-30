@@ -41,20 +41,20 @@ it('keeps deferred delivery quiet and retains the original if verification fails
   expect(useSessionStore.getState().pendingInputsBySession.s).toHaveLength(1);
 });
 
-it('keeps missing steering receipts pending without submitting guidance as a new turn', async () => {
+it('keeps missing steering receipts pending without submitting the follow-up as a new turn', async () => {
   const fetch = vi.fn().mockResolvedValue({operation_id:'mail',session_id:'s',status:'not_found'});
   const confirm = vi.spyOn(window,'confirm').mockReturnValue(true);
   const { forget } = mount(fetch,undefined,{...input,placement:'steering'});
   fireEvent.click(screen.getByText('Check receipt'));
-  await screen.findByText(/Guidance receipt unavailable/);
+  await screen.findByText(/Follow-up receipt unavailable/);
   expect(confirm).not.toHaveBeenCalled();
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(forget).not.toHaveBeenCalled();
 });
 
-it('keeps a paused remote task linked to its original receipt even if a later check misses it', async () => {
+it('keeps a remote approval request linked to its original receipt even if a later check misses it', async () => {
   const fetch = vi.fn().mockResolvedValueOnce({operation_id:'mail',session_id:'s',task_id:'remote',
-    status:'awaiting_user',failure:{code:'REMOTE_LOOP_PAUSED'}})
+    status:'awaiting_user',failure:{code:'REMOTE_AWAITING_HUMAN'}})
     .mockResolvedValueOnce({operation_id:'mail',session_id:'s',status:'not_found'});
   const confirm = vi.spyOn(window,'confirm').mockReturnValue(true);
   const { forget } = mount(fetch);

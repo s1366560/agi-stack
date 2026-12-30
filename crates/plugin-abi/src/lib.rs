@@ -8,8 +8,9 @@ mod transport;
 pub use manifest::*;
 pub use scope::ScopePath;
 pub use transport::{
-    CallContext, EventEnvelope, PluginError, PluginHttpRequest, PluginHttpResponse,
-    ProjectionFoldInput, ToolInput,
+    AbiJournalAppendBatch, AbiJournalAppendResult, AbiJournalEntry, AbiJournalLoad,
+    AbiJournalPageQuery, CallContext, EventEnvelope, PluginError, PluginHttpRequest,
+    PluginHttpResponse, ProjectionFoldInput, ToolInput,
 };
 
 /// Explicit dispatch contracts. Legacy publishers without a mode retain serial delivery.

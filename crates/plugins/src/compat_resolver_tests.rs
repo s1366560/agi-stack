@@ -84,6 +84,7 @@ fn empty_summary(
         installed: false,
         installed_version: None,
         update_available: false,
+        listed_by_default: true,
         compatibility: None,
         resolution: None,
     }

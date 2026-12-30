@@ -5,6 +5,53 @@ use agistack_automation_control::{AutomationRequest, Refusal};
 use agistack_plugin_sdk::native::{route_handler, PluginHttpResponse as Response};
 
 pub(super) fn register(host: &ScopedHostApi, engine: Arc<DshCuaEngine>) -> RuntimeResult<()> {
+    if host.runtime_profile() == "desktop"
+        && host
+            .manifest()
+            .events
+            .handles
+            .iter()
+            .any(|h| h.topic == "cua.permission.check")
+    {
+        let eng = engine.clone();
+        let api = host.clone();
+        host.events_handle(
+            "cua.permission.check",
+            Arc::new(move |env| {
+                let eng = eng.clone();
+                let api = api.clone();
+                Box::pin(async move {
+                    if env.source_plugin != AGENT_RUNTIME_PLUGIN_ID
+                        || env.caller_auth_method != "local_ipc"
+                        || api
+                            .check_principal_permission(&env.to_principal(), "agistack.cua:manage")
+                            .is_err()
+                    {
+                        return Ok(json!({"ready":false}));
+                    }
+                    use agistack_cua_contracts::CuaPermissionStatus::Granted;
+                    let sys = eng
+                        .system_status()
+                        .await
+                        .map_err(|e| RuntimeError::Other(e.to_string()))?;
+                    let granted = sys.helper_available
+                        && sys.accessibility == Granted
+                        && match env.payload["permission"].as_str() {
+                            Some("screen_recording") => sys.screen_recording == Granted,
+                            Some("accessibility") => true,
+                            _ => false,
+                        };
+                    let mut ready = granted;
+                    if granted && env.payload["confirm"] == true {
+                        let sid = env.payload["session_id"].as_str().unwrap_or_default();
+                        ready = validate_session_id(sid).is_ok()
+                            && eng.recheck_target(sid, &env.payload["target"]).await;
+                    }
+                    Ok(json!({"ready":ready}))
+                })
+            }),
+        )?;
+    }
     for route in host
         .manifest()
         .routes

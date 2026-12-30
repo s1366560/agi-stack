@@ -147,6 +147,18 @@ impl<P: DesktopPort> DevWorkspaceFactory<P> {
     }
 }
 
+pub fn legacy_service_manifest(profile: &str, base_version: &str) -> Option<PluginManifestV2> {
+    if profile != "desktop" || !matches!(base_version, "0.2.2" | "0.2.3") {
+        return None;
+    }
+    // The removed workspace settings page declared an empty object and predated parallel mounts.
+    let mut contract = crate::build_manifest();
+    contract.version = base_version.into();
+    contract.runtime.parallel = false;
+    contract.settings.schema = Some(json!({"type": "object", "properties": {}}));
+    Some(contract)
+}
+
 impl<P: DesktopPort> PluginFactory for DevWorkspaceFactory<P> {
     fn guest_contract(&self) -> PluginManifestV2 {
         crate::build_manifest()
@@ -155,13 +167,7 @@ impl<P: DesktopPort> PluginFactory for DevWorkspaceFactory<P> {
         DevWorkspacePlugin::<P>::build_manifest()
     }
     fn legacy_guest_contract(&self, profile: &str, base_version: &str) -> Option<PluginManifestV2> {
-        if profile != "desktop" || !matches!(base_version, "0.2.2" | "0.2.3") {
-            return None;
-        }
-        // The removed workspace settings page declared an empty object.
-        let mut contract = self.guest_contract();
-        contract.settings.schema = Some(json!({"type": "object", "properties": {}}));
-        Some(contract)
+        legacy_service_manifest(profile, base_version)
     }
     fn build(&self) -> Arc<dyn ZeroPrivilegePlugin> {
         Arc::new(self.0.clone())

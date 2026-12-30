@@ -27,6 +27,9 @@ impl PluginManager {
         cascade: bool,
         expected_patch_revision: Option<u64>,
     ) -> Result<PluginToggleResult, String> {
+        if plugin_id == crate::agipkg::automations::ID {
+            return Err("Manage each automation component separately".into());
+        }
         self.ensure_writes_allowed()?;
         if self.is_cluster_mode() {
             return self

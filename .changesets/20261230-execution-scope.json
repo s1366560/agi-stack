@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "id": "20261230-execution-scope",
+  "summary": "Verify cloud and memory destinations, narrow Bot stop actions, preserve routine edits and clarify unavailable Opensky workflows.",
+  "changes": [
+    {
+      "plugin_id": "agistack.cloud-edge",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Allow organization selection during account login, verify the bound tenant and show the destination before dispatch."
+    },
+    {
+      "plugin_id": "agistack.memory-graph",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Reject memory, graph and session responses outside the requested scope before showing results or clearing drafts."
+    },
+    {
+      "plugin_id": "agistack.opensky",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Distinguish unavailable workflows from an empty list, retire stale controls and keep route diagnostics private."
+    },
+    {
+      "plugin_id": "agistack.bot",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Stop only the displayed task, confirm wider cancellations and preserve routine edits across version conflicts."
+    }
+  ]
+}

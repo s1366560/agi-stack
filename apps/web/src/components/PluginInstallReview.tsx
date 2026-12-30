@@ -1,7 +1,10 @@
+import { usePluginProgress } from '@/host/notifications/pluginTasks';
+import { incompatibleProfile, missingDependencies } from './pluginRequirements';
 import { declaresNotifications, NotificationGrant } from './NotificationGrant';
 import React, { useId, useState } from 'react';
 import { ShieldAlert, ShieldCheck } from 'lucide-react';
 
+import { formatPluginGrant } from './pluginGrantLabels';
 import { needsApproval, PluginUpdateChanges, validReview } from './PluginUpdateReview';
 import { useI18n } from '@/i18n/localeRuntime';
 import type { PluginInspectDto } from '@/generated/PluginInspectDto';
@@ -80,7 +83,9 @@ export function PluginInstallReview({
   onInstall,
   onUpdate,
   onCancel,
+  confirmTestId='plugin-confirm-install',
 }: {
+  confirmTestId?: string;
   report: PluginInspectDto;
   spec: string;
   profile: string | undefined;
@@ -158,9 +163,13 @@ export function PluginInstallReview({
         : addedPerms)
     : [];
   const downgradeAddsPermissions = ungrantedDowngradePerms.length > 0;
+  const feed=usePluginProgress();
+  const running=feed?.locked(report.id,spec);
+  const missing=missingDependencies(report,installedPlugins);
+  const profileBlock=incompatibleProfile(report.platforms,profile);
   const blocked =
     writesPaused ||
-    busy ||
+    busy || running || profileBlock !== null || missing.length>0 ||
     missingDigest ||
     (review && !matchesReport) ||
     (requiresConsent && (!reviewed || incompatible || !canManageGrants || approvedReview !== review.review_token)) ||
@@ -174,6 +183,8 @@ export function PluginInstallReview({
 
   async function submit() {
     if (blocked) return;
+    const release=feed?.reserve(report.id,spec);
+    if (feed && !release) return;
     setBusy(true);
     try {
       const approval = migration && approvedMigration === migration
@@ -204,6 +215,7 @@ export function PluginInstallReview({
         });
       }
     } finally {
+      release?.();
       setBusy(false);
     }
   }
@@ -217,12 +229,20 @@ export function PluginInstallReview({
       data-testid={incompatible ? 'compat-risk-confirm' : undefined}
     >
       <PluginPublisher report={report} />
+      {profileBlock && <span role="status">{t(profileBlock === 'desktop' ? 'plugin.review.desktop' : 'plugin.review.cloud')}</span>}
+      {!!missing.length && <span role="status">{t('plugin.review.missing',{names:missing.join(', ')})}</span>}
+      {running && !busy && <span role="status">{t('plugin.review.busy')}</span>}
       {!report.entries_valid && (
         <div role="alert" data-testid="plugin-entry-invalid-alert">
           {t('plugin.entryInvalid')}
         </div>
       )}
-      {!report.installed && (
+      {report.id === 'agistack.automations' && <section className="panel-stack">
+        <strong>{t('plugin.bundle.help')}</strong>
+        <span>{t('plugin.bundle.install')}</span>
+        {report.readme_markdown && <pre className="mono plugin-detail-readme">{report.readme_markdown}</pre>}
+      </section>}
+      {!report.installed && report.id !== 'agistack.automations' && (
         <div
           style={{ display: 'grid', gap: 6, fontSize: 12 }}
           data-testid="install-permissions-summary"
@@ -259,7 +279,7 @@ export function PluginInstallReview({
                             className="pill mono"
                             style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}
                           >
-                            {p}
+                            {formatPluginGrant(p, t)}
                           </code>
                         </li>
                       ))}
@@ -287,7 +307,7 @@ export function PluginInstallReview({
                           className="pill mono"
                           style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}
                         >
-                          {p}
+                          {formatPluginGrant(p, t)}
                         </code>
                       </li>
                     ))}
@@ -413,7 +433,7 @@ export function PluginInstallReview({
         />
       )}
       <div style={{ display: 'flex', gap: 8 }}>
-        <button type="button" className="btn primary" data-testid="plugin-confirm-install" disabled={blocked} onClick={() => void submit()}>
+        <button type="button" className="btn primary" data-testid={confirmTestId} disabled={blocked} onClick={() => void submit()}>
           {incompatible || needsTrust ? t('plugin.acceptRisk', { action: actionLabel }) : actionLabel}
         </button>
         {onCancel && (

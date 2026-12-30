@@ -755,7 +755,7 @@ impl SubagentCoordinator {
 
 impl HarnessRuntime {
     /// Finish a bounded tool request without losing a launched child when
-    /// supervision takes longer than the caller's transport deadline.
+    /// an approval takes longer than the caller's transport deadline.
     pub async fn spawn_subagent_until(
         self: &Arc<Self>,
         req: SubagentSpawnRequest,

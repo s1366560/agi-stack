@@ -46,6 +46,19 @@ pub struct AgentModelStateDto {
     pub context_limit: Option<usize>,
 }
 
+/// Confirmed per-session destination and its current, non-secret model metadata.
+/// A missing binding means that the destination cannot currently confirm a model.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(
+    export,
+    export_to = "../../../packages/plugin-contracts/src/generated/"
+)]
+pub struct SessionModelStateDto {
+    // "local", "cloud", or "device:<id>" as selected in the session toolbar.
+    pub target: String,
+    pub binding: Option<AgentModelStateDto>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(
     export,

@@ -8,6 +8,10 @@ pub const TOPIC_BRIDGE_EVENT_V2: &str = "bot.v2.event.bridge";
 /// HostEventBus topic for durable Bot state change notifications (v2).
 pub const TOPIC_BOT_CHANGED_V2: &str = "bot.v2.changed";
 
+fn possible_effects() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(
     export,
@@ -91,7 +95,7 @@ pub enum BotEventPayload {
         message: String,
         #[serde(default)]
         retryable: bool,
-        #[serde(default)]
+        #[serde(default = "possible_effects")]
         side_effects_possible: bool,
     },
     TaskTimedOut {
@@ -207,6 +211,21 @@ pub fn is_milestone_code(code: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delegation_retry_requires_an_explicit_effect_flag() {
+        let event: BotEventPayload = serde_json::from_value(serde_json::json!({
+            "kind": "task_failed", "message": "lost response", "retryable": true,
+        }))
+        .unwrap();
+        assert!(matches!(
+            event,
+            BotEventPayload::TaskFailed {
+                side_effects_possible: true,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn domain_event_roundtrip_and_helpers() {

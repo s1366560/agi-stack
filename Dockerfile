@@ -23,6 +23,7 @@ COPY apps/plugin-host apps/plugin-host
 COPY apps/execd apps/execd
 COPY apps/browser-mcp apps/browser-mcp
 COPY apps/cua-mcp apps/cua-mcp
+COPY apps/cua-helper apps/cua-helper
 COPY apps/lsp-mcp apps/lsp-mcp
 COPY apps/opensky-ui apps/opensky-ui
 COPY apps/guest-adapters apps/guest-adapters

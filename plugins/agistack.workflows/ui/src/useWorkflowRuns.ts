@@ -20,6 +20,7 @@ export function useWorkflowRuns(sdk:PluginUiSdk, session:string|null, generation
   const [recent,setRecent] = useState<Run[]>([]);
   const [selected,setSelected] = useState<Run|null>(null);
   const [loading,setLoading] = useState(false);
+  const reading = useRef(false);
   const [pending,setPending] = useState<Set<string>>(new Set());
   const confirmed = useRef(new Map<string,Run>()).current;
   const locks = useRef(new Set<string>()).current;
@@ -31,6 +32,7 @@ export function useWorkflowRuns(sdk:PluginUiSdk, session:string|null, generation
     setPending(new Set());
     setRecent([]);
     setSelected(null);
+    reading.current = false;
     setLoading(false);
   };
   const claim = (key:string) => {
@@ -55,23 +57,33 @@ export function useWorkflowRuns(sdk:PluginUiSdk, session:string|null, generation
     setSelected(previous => focus || previous?.run_id===row.run_id ? row : previous);
     setRecent(previous => withActiveRuns([row,...previous.filter(r=>r.run_id!==row.run_id)],20));
   };
-  const load = async () => {
-    if (loading) return;
+  const load = async (silent = false) => {
+    if (reading.current) return;
+    reading.current = true;
     const ticket=generation.current;
     const params = new URLSearchParams({limit:'20'});
     if (session) params.set('session_id',session);
-    setLoading(true);
-    setError(null);
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const runs=await sdk.routes.fetch<Run[]>('/runs?'+params);
       if (ticket!==generation.current) return;
+      if (!Array.isArray(runs) || runs.some(r => !r || typeof r.run_id !== 'string')) {
+        if (!silent) setError('workflows.historyFailed');
+        return;
+      }
       const rows=runs.filter(r=>!session || r.session_id===session).map(reconcile);
       setRecent(prev=>[...prev.filter(p=>cancellable.has(p.status) && !rows.some(r=>r.run_id===p.run_id)),...rows]);
       setSelected(prev=>rows.find(r=>r.run_id===prev?.run_id) ?? prev);
     } catch {
-      if (ticket===generation.current) setError('workflows.historyFailed');
+      if (ticket===generation.current && !silent) setError('workflows.historyFailed');
     } finally {
-      if (ticket===generation.current) setLoading(false);
+      if (ticket === generation.current) {
+        reading.current = false;
+        setLoading(false);
+      }
     }
   };
   const cancel = async (run:Run) => {

@@ -78,6 +78,8 @@ pub struct PluginManager {
     pub(crate) reviewed_archives: crate::market_download::ReviewedArchives,
     pub(crate) sidecars: crate::execution::PublishedSidecars,
     pub(crate) process_diagnostics: crate::process_diagnostics::ProcessDiagnostics,
+    pub(crate) process_preflights:
+        std::sync::Mutex<BTreeMap<String, crate::execution::process::ProcessPreflight>>,
     pub(crate) ptc: Arc<dyn WasmJsExecutorPort>,
     pub(crate) native_factories: RwLock<BTreeMap<String, Arc<dyn PluginFactory>>>,
     pub(crate) default_enabled: RwLock<BTreeSet<String>>,
@@ -103,6 +105,7 @@ pub struct PluginManager {
         RwLock<Option<Arc<dyn crate::lifecycle::companion::NativeCompanionHostHook>>>,
     pub(crate) management_mode: RwLock<crate::cluster_backend::PluginManagementMode>,
     pub(crate) cluster: RwLock<Option<Arc<crate::cluster_sync::ClusterPluginRuntime>>>,
+    pub(crate) post_commit: crate::lifecycle::staged::PostCommitQueue,
 }
 
 impl PluginManager {
@@ -225,7 +228,33 @@ impl PluginManager {
         let compatibility = CompatibilityStore::load(&compat_path);
         let ledger = InstalledVersionsLedger::load(&ledger_path);
         let market = Arc::new(PluginMarketService::open(&profile_dir));
-        let tasks = Arc::new(PluginTaskQueue::new());
+        let task_kernel = kernel.clone();
+        let tasks = Arc::new(PluginTaskQueue::with_observer(Arc::new(move |snap| {
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            let kernel = task_kernel.clone();
+            let payload = serde_json::json!({
+                "id": snap.id,
+                "group_id": snap.group_id,
+                "kind": snap.kind,
+                "plugin_id": snap.plugin_id,
+                "spec": snap.spec,
+                "status": snap.status,
+                "progress": snap.progress,
+                "stage": snap.stage,
+                "lines": snap.lines,
+                "error": snap.error,
+                "needs_restart": snap.needs_restart,
+                "needs_reload": snap.needs_reload,
+                "created_at_ms": snap.created_at_ms,
+                "started_at_ms": snap.started_at_ms,
+                "finished_at_ms": snap.finished_at_ms,
+            });
+            handle.spawn(async move {
+                kernel.notify_plugin_task(payload).await;
+            });
+        })));
         let logs = Arc::new(PluginLogStore::open(log_path));
         let ui_leases = crate::ui::UiLeases::load(&profile_dir);
         let client_slots = Arc::new(crate::client_slots::ClientSlotsBroker::new());
@@ -251,6 +280,7 @@ impl PluginManager {
             kernel,
             sidecars: Default::default(),
             process_diagnostics: Default::default(),
+            process_preflights: Default::default(),
             reviewed_archives: Default::default(),
             ptc,
             native_factories: RwLock::new(BTreeMap::new()),
@@ -276,6 +306,7 @@ impl PluginManager {
             native_companion_hook: RwLock::new(None),
             management_mode: RwLock::new(crate::cluster_backend::PluginManagementMode::Dynamic),
             cluster: RwLock::new(None),
+            post_commit: Default::default(),
         });
         mgr.register_host_event_handlers();
         mgr
@@ -450,20 +481,19 @@ impl PluginManager {
         grants: Option<Vec<String>>,
         restoring: bool,
     ) -> Result<(), String> {
-        // Disk package takes precedence over statically packaged factory (zero privilege!).
-        if let Some(pkg) = self.disk_package_for(plugin_id) {
-            let mut manifest = pkg.manifest.clone();
-            manifest.id = plugin_id.into();
-            return self
-                .mount_zero_privilege(
-                    &manifest,
-                    self.prepare_disk_implementation(&pkg, false, restoring)
-                        .await?,
-                    grants,
-                )
-                .await;
-        }
-        self.activate_native_plugin(plugin_id, grants).await
+        Box::pin(async {
+            // Disk package takes precedence over statically packaged factory (zero privilege!).
+            if let Some(pkg) = self.disk_package_for(plugin_id) {
+                let mut manifest = pkg.manifest.clone();
+                manifest.id = plugin_id.into();
+                let plugin = self
+                    .prepare_disk_implementation(&pkg, false, restoring)
+                    .await?;
+                return self.mount_zero_privilege(&manifest, plugin, grants).await;
+            }
+            self.activate_native_plugin(plugin_id, grants).await
+        })
+        .await
     }
 
     pub(crate) async fn mount_installed_package(
@@ -643,10 +673,7 @@ impl PluginManager {
 
         for (id, manifest, is_disk) in all {
             let fiber = registry.get(&id);
-            let state = fiber
-                .as_ref()
-                .map(|f| f.state)
-                .unwrap_or(FiberState::Disposed);
+            let state = fiber.as_ref().map_or(FiberState::Disposed, |f| f.state);
             let last_error = fiber.and_then(|f| f.last_error);
             let enabled = state == FiberState::Active;
             let (config, config_revision) = self
@@ -669,6 +696,7 @@ impl PluginManager {
             } else {
                 "packaged".to_string()
             };
+            let managed_component = source == crate::agipkg::automations::SOURCE;
             let tools = manifest
                 .runtime
                 .tools
@@ -723,6 +751,7 @@ impl PluginManager {
                 config_revision,
                 compatibility: self.evaluate_manifest_compat(&manifest),
                 can_uninstall: is_disk
+                    && !managed_component
                     && self.instance_package(&id).is_none()
                     && !self.has_instances(&id),
                 last_error,

@@ -1,6 +1,6 @@
 import '@testing-library/jest-dom/vitest';
 import { expect, it, vi } from 'vitest';
-import { createTestUiSdk } from '@agistack/plugin-testkit/ui';
+import { workflowTestSdk } from './testSdk';
 import type { PluginNotice } from '@agistack/plugin-ui-sdk';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import { WorkflowPanel } from './WorkflowPanel';
@@ -25,13 +25,13 @@ it('reopens the verified workflow from a sanitized notice and clears it on recov
     };
     return [];
   });
-  const scope = createTestUiSdk('agistack.workflows', { scope: { sessionId: 's', locale: 'zh-CN' }, ui: { publishNotice, withdrawNotice, navigate }, fetch });
+  const scope = workflowTestSdk({ scope: { sessionId: 's', locale: 'zh-CN' }, ui: { publishNotice, withdrawNotice, navigate }, fetch });
   const runtime = { ...hostRuntime, onReconnect: (fn: () => void) => { reconnect = fn; return () => { }; } };
   const wrapper = (show: boolean) => <WorkflowProvider sdk={scope.sdk} hostRuntime={runtime}>{show && <WorkflowPanel />}</WorkflowProvider>;
   const { rerender } = render(wrapper(false));
   await waitFor(() => expect(publishNotice).toHaveBeenCalledTimes(1));
   const notice = publishNotice.mock.calls[0][0];
-  expect(notice).toMatchObject({ sessionId: 's', suppressWhenVisible: true, viewId: 'agistack.orchestration:schedules' });
+  expect(notice).toMatchObject({ sessionId: 's', suppressWhenVisible: true, viewId: 'host:workflows' });
   expect(JSON.stringify(notice)).not.toContain('private');
   await act(async () => notice.action?.run());
   expect(navigate).toHaveBeenCalledWith(notice.viewId);
@@ -60,7 +60,7 @@ it('keeps a late failure after leaving the workflow page and never resends the o
     }
     return [{ id: 'wf', name: 'Test flow', step_count: 1 }];
   });
-  const scope = createTestUiSdk('agistack.workflows', { scope: { sessionId: 's' }, ui: { publishNotice }, fetch });
+  const scope = workflowTestSdk({ scope: { sessionId: 's' }, ui: { publishNotice }, fetch });
   const wrapper = (show: boolean) => <WorkflowProvider sdk={scope.sdk} hostRuntime={hostRuntime}>{show && <WorkflowPanel />}</WorkflowProvider>;
   const { rerender } = render(wrapper(true));
   const run = await screen.findByRole('button', { name: 'Run' });
@@ -79,7 +79,7 @@ it('keeps a late failure after leaving the workflow page and never resends the o
 it('keeps a workflow notice actionable only while its hosting view is available', async () => {
   const publishNotice = vi.fn<(n: PluginNotice) => void>();
   const navigate = vi.fn();
-  const { sdk } = createTestUiSdk('agistack.workflows', {
+  const { sdk } = workflowTestSdk({
     scope: { sessionId: 's' },
     ui: { publishNotice, navigate }, fetch: async () => [{ run_id: 'r', status: 'failed' }]
   });
@@ -111,7 +111,7 @@ it('removes a visible execution record on access revocation without marking it r
     };
     return [];
   });
-  const { sdk } = createTestUiSdk('agistack.workflows', { scope: { sessionId: 's' }, ui: { publishNotice, withdrawNotice }, fetch });
+  const { sdk } = workflowTestSdk({ scope: { sessionId: 's' }, ui: { publishNotice, withdrawNotice }, fetch });
   const runtime = { ...hostRuntime, onReconnect: (fn: () => void) => { reconnect = fn; return () => { }; } };
   render(<WorkflowProvider sdk={sdk} hostRuntime={runtime}><WorkflowPanel /></WorkflowProvider>);
   const open = await screen.findByRole('button', { name: 'View details' });
@@ -123,4 +123,21 @@ it('removes a visible execution record on access revocation without marking it r
   expect(screen.queryByText('Authorized prefix')).toBeNull();
   expect(screen.queryByText(/private error/)).toBeNull();
   expect(withdrawNotice).toHaveBeenCalledWith(publishNotice.mock.calls[0][0].id, 'removed');
+});
+
+it('retains notification navigation on a host with only the legacy embedded workflow panel', async () => {
+  const oldView = 'agistack.orchestration:schedules';
+  const publishNotice = vi.fn<(notice:PluginNotice)=>void>();
+  const navigate = vi.fn();
+  const {sdk} = workflowTestSdk({
+    scope:{sessionId:'s'},ui:{publishNotice,navigate},fetch:async()=>[{run_id:'r',status:'failed'}],
+  });
+  const runtime = {...hostRuntime,isViewAvailable:(id:string)=>id === oldView};
+  const view = render(<WorkflowProvider sdk={sdk} hostRuntime={runtime}>{null}</WorkflowProvider>);
+  await waitFor(()=>expect(publishNotice).toHaveBeenCalledOnce());
+  const notice = publishNotice.mock.calls[0][0];
+  expect(notice.viewId).toBe(oldView);
+  await act(async()=>notice.action!.run());
+  expect(navigate).toHaveBeenCalledExactlyOnceWith(oldView);
+  view.unmount();
 });

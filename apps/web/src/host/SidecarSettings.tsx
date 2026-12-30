@@ -27,7 +27,8 @@ export function PresetField({ name, label, options, value, change }: {
 
 // The manifest opts into the standard read-only status route. It can never supply a URL,
 // choose another plugin, or use settings values as headers, query parameters or credentials.
-export function SidecarStatus({ routes, saving, revision }: {
+export function SidecarStatus({ routes, saving, revision, onNeedsProgram }: {
+  onNeedsProgram?: (needed:boolean)=>void;
   routes: Pick<PluginUiSdk['routes'],'fetch'>; saving:boolean; revision?:number;
 }) {
   const {t} = useI18n();
@@ -53,8 +54,12 @@ export function SidecarStatus({ routes, saving, revision }: {
     return () => {controller.abort(); clearTimeout(timer);};
   },[routes,saving,revision,attempt]);
   const active = server?.program_status;
+  const needsProgram = active?.state === 'missing_program' || active?.state === 'command_required';
+  useEffect(()=>onNeedsProgram?.(needsProgram),[onNeedsProgram,needsProgram]);
   function summary() {
     if (server === undefined) return t('settings.programChecking');
+    if (server?.error === 'indexing') return t('settings.programIndexing');
+    if (server?.error === 'reconnecting') return t('settings.sidecarReconnecting');
     if (server?.error === 'workspace_unavailable' || active?.state === 'workspace_unavailable')
       return t('settings.programWorkspace');
     if (server?.error === 'program_override_denied') return t('settings.programOverride');
@@ -67,6 +72,9 @@ export function SidecarStatus({ routes, saving, revision }: {
       case 'command_required': return t('settings.programCommand',{language});
       case 'language_required': return t('settings.programLanguage',{executable});
     }
+    if (server?.connected === false) return t('settings.sidecarDisconnected');
+    if (server?.connected === true && !active && Number.isSafeInteger(server.tool_count) && server.tool_count >= 0)
+      return t('settings.sidecarConnected',{count:server.tool_count});
     return t('settings.programUnavailable');
   }
   return <div style={{display:'flex',alignItems:'center',gap:8,flexWrap:'wrap'}}>

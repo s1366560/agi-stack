@@ -87,6 +87,7 @@ members = [
     "apps/execd",
     "apps/browser-mcp",
     "apps/cua-mcp",
+    "apps/cua-helper/linux",
     "apps/lsp-mcp",
     "apps/opensky-ui",
     "apps/host",
@@ -139,6 +140,11 @@ opt-level = 2
 strip = "symbols"
 
 [profile.dev.package.agistack-lsp-mcp]
+strip = "symbols"
+
+[profile.dev.package.agistack-cua-helper]
+opt-level = "z"
+debug = 0
 strip = "symbols"
 
 [profile.dev.package.agistack-opensky-ui]

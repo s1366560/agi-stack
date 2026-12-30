@@ -7,7 +7,6 @@ const summaryKeys = {
   sync: 'bot.notice.sync',
   control: 'bot.notice.control',
   delivery: 'bot.notice.delivery',
-  unknown: 'bot.notice.unknown',
   failed: 'bot.notice.failed',
 } as const satisfies Record<string, BotMessageKey>;
 export interface BotTarget {
@@ -65,9 +64,9 @@ class BotNotices {
     return false;
   }
 
-  private clear(keepSync = false) {
+  private clear() {
     for (const key of this.entries.keys()) {
-      if (key !== 'sync' || !keepSync) this.remove(key,'removed');
+      this.remove(key,'removed');
     }
     this.controlIds.clear();
     this.deliveries.clear();
@@ -144,7 +143,7 @@ class BotNotices {
 
   sync(failed: boolean, denied = false) {
     if (!this.valid()) return;
-    if (denied) this.clear(true);
+    if (denied) return this.clear();
     if (failed) this.show('sync',{kind:'sync'});
     else this.remove('sync');
   }
@@ -184,12 +183,11 @@ class BotNotices {
     for (const task of data.tasks) {
       const {conversation_id:conversation,task_id:taskId,state} = task;
       const key = JSON.stringify(['task',conversation,taskId]);
-      if (state === 'failed') failures.add(key);
-      if (muted.has(task.bot_id) || task.control || task.tracking_stopped || task.successor_id || !available.has(conversation)) continue;
-      if (state === 'failed') {
-        // Old closed tasks stay in history. Only raise newly observed failures.
-        if (this.revision == null || (this.failures.has(key) && !this.entries.has(key))) continue;
-      } else if (state !== 'unknown') continue;
+      if (state !== 'failed') continue;
+      failures.add(key);
+      if (muted.has(task.bot_id) || task.control || task.successor_id || !available.has(conversation)) continue;
+      // Old closed tasks stay in history. Only raise newly observed failures.
+      if (this.revision == null || (this.failures.has(key) && !this.entries.has(key))) continue;
       current.add(key);
       this.show(key,{kind:state,conversation,taskId,time:task.created_at});
     }

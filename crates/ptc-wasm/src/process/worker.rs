@@ -181,7 +181,7 @@ pub(super) async fn serve_ready(
                     return Ok(());
                 }
                 Some(HostFrame::Invoke { id, kind, request, config }) => {
-                    if active.contains_key(&id) || kind != 2 {
+                    if active.contains_key(&id) || !matches!(kind, 1..=3) {
                         return Err(invalid_frame());
                     }
                     if tasks.len() >= MAX_IN_FLIGHT {
@@ -189,7 +189,7 @@ pub(super) async fn serve_ready(
                     } else {
                         let channel = Callbacks { id, call_id: 0, calls: calls.clone() };
                         let allow_prefetch = served && module.matches_settings(&config);
-                        let invoke = module.invoke(config, request, channel);
+                        let invoke = module.invoke(kind, config, request, channel);
                         let handle = tasks.spawn(async move { (id, invoke.await) });
                         active.insert(id, Invocation { handle, allow_prefetch, waiting: None });
                         continue;

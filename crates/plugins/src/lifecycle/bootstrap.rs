@@ -64,6 +64,10 @@ impl PluginManager {
                 .record("error", "lifecycle", None, None, error, json!({}));
             return;
         }
+        if !options.disable_external_plugins {
+            let rules = super::migration::default_retirement_migrations();
+            let _ = self.migrate_retired_plugins(&rules, &["default"]).await;
+        }
 
         // Collect all candidate manifests that should be enabled.
         // Tuple: (plugin_id, manifest, use_native_only).

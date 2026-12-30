@@ -32,6 +32,7 @@
     "@agistack/llm-router-ui": "workspace:*",
     "@agistack/mcp-ui": "workspace:*",
     "@agistack/observability-ui": "workspace:*",
+    "@agistack/orchestration-contracts": "workspace:*",
     "@agistack/orchestration-ui": "workspace:*",
     "@agistack/plan-todo-ui": "workspace:*",
     "@agistack/plugin-bundler": "workspace:*",

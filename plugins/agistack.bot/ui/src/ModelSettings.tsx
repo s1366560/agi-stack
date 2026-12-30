@@ -54,6 +54,7 @@ export function ModelSettings({ value, patch, models = [] }: Props) {
     patch({ [field]: text });
   }
   return <>
+    <small>{bt('bot.model.scope')}</small>
     <div className="bot-fields bot-model-fields">
       <label>{bt('bot.model.botModel')}
         <select className="select-input" value={selected} onChange={e => select(e.target.value)}>

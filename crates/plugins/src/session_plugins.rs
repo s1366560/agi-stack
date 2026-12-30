@@ -314,6 +314,7 @@ impl SessionDynamicPluginManager {
                         .expect("backend checked above");
                     executor.validate_js_syntax(js).map_err(|e| e.to_string())?;
                     let runtime = PluginRuntimeSpec {
+                        desktop_helper: None,
                         execution: None,
                         activation: None,
                         parallel: false,

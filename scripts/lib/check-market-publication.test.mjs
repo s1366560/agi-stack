@@ -164,6 +164,9 @@ test('policy-aware dual-index gate verifies capped Legacy v1, complete v2, atomi
       );
     }
   }
+  if (Array.isArray(stagePolicyObj.legacy_v1_excluded)) {
+    stagePolicyObj.legacy_v1_excluded = stagePolicyObj.legacy_v1_excluded.filter((id) => stagedIds.has(id));
+  }
   stagePolicyObj.package_overrides['agistack.bot@0.3.6'].expected_sha256 = sha256Of(join(dist, 'agistack.bot-0.3.6.agipkg'));
   stagePolicyObj.package_overrides['agistack.bot@0.3.7'].expected_sha256 = sha256Of(join(dist, 'agistack.bot-0.3.7.agipkg'));
   const policyPath = join(stage, 'host-compatibility.json');
@@ -188,6 +191,28 @@ test('policy-aware dual-index gate verifies capped Legacy v1, complete v2, atomi
   const v1 = JSON.parse(readFileSync(v1Index, 'utf8'));
   const v2 = JSON.parse(readFileSync(v2Index, 'utf8'));
   const releases = officialPlugins(plugins);
+  const automation = {
+    id: 'agistack.automations', version: '0.1.0',
+    versions: [{
+      version: '0.1.0', signer_key_id: 'a'.repeat(32), sha256: 'b'.repeat(64),
+      download_url: 'https://example.org/agistack.automations-0.1.0.agipkg',
+      contracts: {
+        schema_version: '2.1',
+        required_capabilities: ['package:automations-v1'],
+        min_client_version: '0.4.5',
+      },
+    }],
+  };
+  const extended = { ...v2, packages: [...v2.packages, automation] };
+  const withAutomation = { ...policy, legacy_v1_excluded: [...(policy.legacy_v1_excluded ?? []), automation.id] };
+  assert.doesNotThrow(() => checkDualIndexPublication({ v1, v2: extended, policy: withAutomation, releases: [...releases, automation] }));
+  const staleClient = structuredClone(extended);
+  staleClient.packages.at(-1).versions[0].contracts.min_client_version = '0.4.4';
+  assert.throws(() => checkDualIndexPublication({ v1, v2: staleClient, policy: withAutomation }), /min_client_version/);
+  const leaked = { ...v1, packages: [...v1.packages, automation] };
+  assert.throws(() => checkDualIndexPublication({ v1: leaked, v2: extended, policy: withAutomation }), /Legacy v1/);
+  automation.versions[0].contracts.required_capabilities = [];
+  assert.throws(() => checkDualIndexPublication({ v1, v2: extended, policy: withAutomation }), /required host capability/);
   assert.equal(v1.generated_at, v2.generated_at);
   assert.equal(v1.packages.find(p => p.id === 'agistack.bot').version, '0.3.7');
   assert.deepEqual(v1.packages.find(p => p.id === 'agistack.bot').versions.map(v => v.version), ['0.3.7', '0.3.6']);
@@ -258,6 +283,24 @@ test('policy-aware dual-index gate verifies capped Legacy v1, complete v2, atomi
   probeV1.versions[0].contracts = { schema_version: '2.0', host_api: '>=9.0.0' };
   probeV2.versions[0].contracts = { schema_version: '2.0', host_api: '>=9.0.0' };
   assert.doesNotThrow(() => checkDualIndexPublication({ v1: v1OnToolLeak, v2: v2OnToolLeak, policy, releases }));
+
+  // Negative 6d: legacy_v1_excluded omits a brand-new desktop-0.2.0-incompatible package from v1
+  // while keeping it in v2, fails closed if leaked into v1, and rejects overlap with legacy_v1_caps.
+  const excludedPolicy = structuredClone(policy);
+  excludedPolicy.legacy_v1_excluded = ['agistack.probe'];
+  const v1WithoutProbe = structuredClone(v1);
+  v1WithoutProbe.packages = v1WithoutProbe.packages.filter((p) => p.id !== 'agistack.probe');
+  assert.doesNotThrow(() => checkDualIndexPublication({ v1: v1WithoutProbe, v2: v2OnToolLeak, policy: excludedPolicy, releases }));
+  assert.throws(
+    () => checkDualIndexPublication({ v1, v2: v2OnToolLeak, policy: excludedPolicy, releases }),
+    /leaked excluded package agistack\.probe/i,
+  );
+  const conflictPolicy = structuredClone(policy);
+  conflictPolicy.legacy_v1_excluded = ['agistack.bot'];
+  assert.throws(
+    () => checkDualIndexPublication({ v1: v1WithoutProbe, v2, policy: conflictPolicy, releases }),
+    /cannot appear in both legacy_v1_caps and legacy_v1_excluded/i,
+  );
 
   // Negative 7: Missing v2 contract metadata on agistack.bot@0.4.0 must fail closed.
   const v2NoContracts = structuredClone(v2);

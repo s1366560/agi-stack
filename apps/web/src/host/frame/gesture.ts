@@ -1,7 +1,7 @@
 // In Chromium an out-of-process frame can post its click before the parent
 // receives the focus change. Only defer actions already covered by transient
 // activation. The actual handler still checks both activation and focus.
-const interactions = new Set(['manageModels','settings','pickWorkspace','copyDiagnostic','planInvoke','panelShortcut','rescan','revealPluginFile']);
+const interactions = new Set(['navigate','manageModels','open','settings','pickWorkspace','copyDiagnostic','planInvoke','panelShortcut','rescan','revealPluginFile']);
 const channelActions = new Set([
   'showLayers','presentFullscreen','replace',
   'right','bottom','sidebar','palette','file','changes','settings','preferences','externalLink',
@@ -27,7 +27,8 @@ export function frameGestures(signal:AbortSignal, focused?:()=>boolean) {
     // close. A later geometry update must not overtake a pending overlay.
     const followUp=method==='close' || (method==='popup' && action===0) || (method==='channel' && typeof action==='string' &&
       ['close','closed','save','snapshot','present'].includes(action));
-    const gated=interactions.has(method) || method==='popup' && typeof action==='number' && action>0 ||
+    const gated=method==='command' && typeof action==='string' && (action.startsWith('memory.') || action.startsWith('automation.')) ||
+      interactions.has(method) || method==='popup' && typeof action==='number' && action>0 ||
       method==='agentTransport' && (action==='copy' || action==='download') ||
       method==='channel' && typeof action==='string' && channelActions.has(action);
     const active=gated && focused && navigator.userActivation?.isActive;

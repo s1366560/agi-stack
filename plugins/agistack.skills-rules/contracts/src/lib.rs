@@ -102,6 +102,10 @@ pub struct SkillDetailDto {
     #[cfg_attr(test, ts(type = "number"))]
     pub revision: u64,
     pub editable: bool,
+    // Bound to the authorized file path and its contents, independent of toggle revisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub file_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -154,12 +158,45 @@ impl Default for ToggleSkillRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
+#[serde(deny_unknown_fields)]
 pub struct UpsertSkillRequest {
     pub name: String,
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional, type = "number"))]
     pub expected_revision: Option<u64>,
+}
+
+/// Deliberately omit the legacy `content` field so older hosts cannot mistake
+/// either operation for an unconditional upsert.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
+#[serde(tag = "operation", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub enum SkillWriteRequest {
+    Create {
+        name: String,
+        markdown: String,
+        workspace_token: String,
+    },
+    Edit {
+        name: String,
+        markdown: String,
+        expected_file_version: String,
+    },
+}
+
+#[test]
+fn explicit_writes_cannot_downgrade_to_unconditional_upserts() {
+    for request in [
+        serde_json::json!({"operation":"create","name":"demo","markdown":"text","workspace_token":"target"}),
+        serde_json::json!({"operation":"edit","name":"demo","markdown":"text","expected_file_version":"a"}),
+    ] {
+        assert!(request.get("content").is_none());
+        assert!(serde_json::from_value::<SkillWriteRequest>(request.clone()).is_ok());
+        assert!(serde_json::from_value::<UpsertSkillRequest>(request).is_err());
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

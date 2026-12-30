@@ -47,9 +47,65 @@ describe('sandbox module resources', () => {
     expect(fetch).toHaveBeenCalledTimes(4);
     for (const url of files.keys()) {
       expect(fetch).toHaveBeenCalledWith(url, expect.objectContaining({
-        credentials: 'same-origin', redirect: 'error', signal,
+        credentials: 'same-origin', redirect: 'error', signal: expect.any(AbortSignal),
       }));
     }
+  });
+
+  it('fetches discovered chunks concurrently, preserves stylesheet discovery order, and aborts siblings on error', async () => {
+    const cssA = asset('assets/first.11111111.css');
+    const cssB = asset('assets/second.22222222.css');
+    const chunkA = asset('chunk-a.js');
+    const chunkB = asset('chunk-b.js');
+    const main = [
+      'import "./chunk-a.js";',
+      'import "./chunk-b.js";',
+      'export const __agistack_styles = [',
+      '  new URL("./assets/first.11111111.css", import.meta.url).href,',
+      '  new URL("./assets/second.22222222.css", import.meta.url).href',
+      '];',
+    ].join('\n');
+    let inflight = 0;
+    let maxInflight = 0;
+    const resolvers = new Map<string, (resp: Response) => void>();
+    const fetch = vi.fn((url: string) => {
+      if (url === entry) return Promise.resolve(response(main));
+      inflight++;
+      maxInflight = Math.max(maxInflight, inflight);
+      return new Promise<Response>((resolve) => {
+        resolvers.set(url, (resp) => {
+          inflight--;
+          resolve(resp);
+        });
+      });
+    });
+    vi.stubGlobal('fetch', fetch);
+    const loading = frameResources(entry, controller().signal);
+    await vi.waitFor(() => expect(resolvers.size).toBe(4));
+    expect(maxInflight).toBe(4);
+    // Resolve second stylesheet BEFORE first stylesheet — emitted styles must stay in discovery order.
+    resolvers.get(cssB)!(response('.second{}', 'text/css'));
+    resolvers.get(chunkB)!(response('export const b = 2;'));
+    resolvers.get(chunkA)!(response('export const a = 1;'));
+    resolvers.get(cssA)!(response('.first{}', 'text/css'));
+    const result = await loading;
+    expect(result.styles).toEqual(['.first{}', '.second{}']);
+
+    // Sibling abort on first error
+    let siblingAborted = false;
+    const abortFetch = vi.fn((url: string, init?: RequestInit) => {
+      if (url === entry) return Promise.resolve(response('import "./chunk-a.js"; import "./chunk-b.js";'));
+      if (url === chunkA) return Promise.resolve(response('bad', 'text/html'));
+      return new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          siblingAborted = true;
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    });
+    vi.stubGlobal('fetch', abortFetch);
+    await expect(frameResources(entry, controller().signal)).rejects.toThrow('Invalid plugin resource response');
+    expect(siblingAborted).toBe(true);
   });
 
   it.each([

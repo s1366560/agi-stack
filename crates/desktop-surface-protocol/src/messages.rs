@@ -230,6 +230,8 @@ pub struct LifecycleSnapshot {
     pub mode: HudMode,
     pub voice_active: bool,
     pub voice_muted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharing: Option<String>,
     pub realtime_available: bool,
     pub model_available: bool,
     pub window_locked: bool,
@@ -306,6 +308,8 @@ pub enum VoiceControlAction {
     Interrupt,
     Mute,
     Unmute,
+    StopSharing,
+    StartSharing,
 }
 
 /// Trigger source for an immediate host-side emergency stop.

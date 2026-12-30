@@ -253,16 +253,16 @@
 .bot-modal::backdrop { background: var(--bg-backdrop); }
 .bot-modal-title { padding: 15px 24px; justify-content: space-between; font-size: 16px; }
 .bot-modal .bot-form, .bot-manage { overflow-y: auto; overscroll-behavior: contain; padding: 20px 24px; min-height: 0; }
-.bot-modal label { display: flex; flex-direction: column; gap: 5px; min-width: 0; font-weight: 500; }
-.bot-modal .bot-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 12px; }
+:is(.bot-modal, .bot-routine-form) label { display: flex; flex-direction: column; gap: 5px; min-width: 0; font-weight: 500; }
+:is(.bot-modal, .bot-routine-form) .bot-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(165px, 100%), 1fr)); gap: 12px; }
 .bot-modal .bot-model-fields { grid-template-columns: minmax(0, 1fr) 145px; }
 @media (max-width: 499px) {
   .bot-modal .bot-model-fields { grid-template-columns: minmax(0, 1fr); }
 }
 .bot-modal .bot-row > label:first-of-type:not(.bot-check) { width: 100px; }
 .bot-modal .bot-row > label:nth-of-type(2):not(.bot-check), .bot-modal .bot-row textarea { flex: 1; min-width: 0; }
-.bot-modal :where(.text-area, .text-input, .select-input) { min-width: 0; }
-.bot-modal textarea { resize: vertical; }
+:is(.bot-modal, .bot-routine-form) :where(.text-area, .text-input, .select-input) { min-width: 0; }
+:is(.bot-modal, .bot-routine-form) textarea { resize: vertical; }
 .bot-modal { box-shadow: var(--shadow-modal); }
 .bot-modal:has(.bot-editor) { width: min(822px, 94vw); height: min(690px, 94dvh); }
 .bot-editor {
@@ -304,7 +304,7 @@
 .bot-proposal ul { padding-left: 16px; margin: 0; }
 .bot-modal .bot-form > [role=alert], .bot-modal p[role=alert] { color: var(--danger-text); }
 .bot-modal p { font-size: 12px; color: var(--text-secondary); }
-.bot-modal .bot-check { flex-direction: row; gap: 10px; align-items: center; font-weight: 400; }
+:is(.bot-modal, .bot-routine-form) .bot-check { flex-direction: row; gap: 10px; align-items: center; font-weight: 400; }
 .bot-check input { accent-color: var(--accent); width: 15px; height: 15px; flex-shrink: 0; }
 .bot-modal .bot-permission, .bot-modal .bot-connection { gap: 9px; }
 .bot-modal .bot-workspace-choice {
@@ -366,9 +366,6 @@
 .bot-folder-address { margin-bottom: 6px; }
 .bot-folder-address input { flex: 1; }
 
-.bot-outcome { border: none; padding: 0; margin: 0; min-width: 0; }
-.bot-outcome legend { color: var(--text-secondary); font-size: 12px; margin-bottom: 6px; }
-.bot-outcome label { cursor: pointer; font-size: 13px; line-height: 1.5; padding-block: 4px; }
 
 .bot-private-memory > .bot-stack { padding: 10px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); gap: 10px; }
 .bot-private-memory article { display: grid; gap: 6px; min-width: 0; overflow-wrap: anywhere; }

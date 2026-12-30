@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use agistack_cloud_edge_contracts::{
-    ConnectCloudRequest, DevicePresenceRequest, DispatchTaskRequest, ExecutionTarget,
+    CloudConnectResponse, ConnectCloudRequest, DevicePresenceRequest, DispatchTaskRequest,
+    ExecutionTarget,
 };
 use agistack_plugin_sdk::native::{
     route_handler, PluginHttpResponse, RuntimeResult, ScopedHostApi,
@@ -17,6 +18,15 @@ use crate::task_dispatcher::SharedTaskDispatcher;
 
 fn json_err(status: u16, msg: impl Into<String>) -> PluginHttpResponse {
     PluginHttpResponse::json(status, &json!({ "error": msg.into() }))
+}
+
+// Older clients treat every HTTP 200 as a completed binding. Only callers
+// opting into the interactive flow can handle an organization challenge.
+fn connect_response(outcome: CloudConnectResponse, interactive: bool) -> PluginHttpResponse {
+    if !interactive && !matches!(outcome, CloudConnectResponse::Bound(_)) {
+        return json_err(400, "cloud login could not be completed");
+    }
+    PluginHttpResponse::ok_json(&outcome)
 }
 
 pub(crate) fn register_routes(
@@ -330,8 +340,9 @@ pub(crate) fn register_routes(
                         Ok(v) => v,
                         Err(e) => return json_err(400, format!("invalid connect payload: {e}")),
                     };
+                    let interactive = req.query.get("interactive").is_some_and(|v| v == "true");
                     match c.connect(&req.principal, body).await {
-                        Ok(st) => PluginHttpResponse::ok_json(&st),
+                        Ok(st) => connect_response(st, interactive),
                         Err(e) => json_err(400, e.to_string()),
                     }
                 }
@@ -423,4 +434,24 @@ pub(crate) fn register_routes(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agistack_cloud_edge_contracts::CloudLoginIssue;
+
+    #[test]
+    fn legacy_clients_never_treat_a_login_challenge_or_failure_as_a_binding() {
+        let failure = CloudConnectResponse::Failed {
+            login_issue: CloudLoginIssue::Rejected,
+        };
+        let choice = CloudConnectResponse::Choose {
+            organizations: Vec::new(),
+        };
+        for outcome in [failure, choice] {
+            assert_eq!(connect_response(outcome.clone(), false).status, 400);
+            assert_eq!(connect_response(outcome, true).status, 200);
+        }
+    }
 }

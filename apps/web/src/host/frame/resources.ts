@@ -102,14 +102,29 @@ function rewriteModule(source: string, url: string, enqueue: Enqueue, dependency
   return output + source.slice(cursor);
 }
 
+const MAX_CONCURRENCY = 6;
+
 /** Load a graph-authorized entry as data. Only the sandbox evaluates its ESM. */
 export async function frameResources(url: string, signal: AbortSignal, scopes: Readonly<Record<string, Bindings>> = {}) {
+  signal.throwIfAborted();
   const queue = new Map<string, Resource>();
+  const pending: string[] = [];
+  const styleOrder: string[] = [];
+  const styleTexts = new Map<string, string>();
   const prefixes = Object.keys(scopes);
-  function add(href:string, resource:Resource) {
+  const waiters: (() => void)[] = [];
+  const wake = () => {
+    while (waiters.length) waiters.shift()!();
+  };
+  function add(href: string, resource: Resource) {
     if (!href.startsWith(resource.directory) || href.length > MAX_URL) throw Error('Invalid plugin asset path');
-    if (!queue.has(href)) queue.set(href, resource);
-    if (queue.size > MAX_FILES) throw Error('Too many plugin assets');
+    if (!queue.has(href)) {
+      if (queue.size >= MAX_FILES) throw Error('Too many plugin assets');
+      queue.set(href, resource);
+      if (resource.kind === 'style') styleOrder.push(href);
+      pending.push(href);
+      wake();
+    }
   }
   // Only a validated entry starts a new package scope. Relative chunks
   // inherit its directory and imports, never the caller's other grants.
@@ -120,29 +135,73 @@ export async function frameResources(url: string, signal: AbortSignal, scopes: R
       throw Error('Invalid plugin module URL');
     }
     const prefix = prefixes.find(key => entry.pathname.startsWith(key));
-    add(entry.href, {kind:'module', directory:new URL('./', entry).href, imports:prefix ? scopes[prefix] : undefined});
+    add(entry.href, { kind: 'module', directory: new URL('./', entry).href, imports: prefix ? scopes[prefix] : undefined });
     return entry.href;
   }
   entryUrl(url);
   const modules: Record<string, string> = {};
-  const styles: string[] = [];
   const budget = { bytes: MAX_BYTES };
   let remaining = MAX_BYTES;
-  // Iteration also visits newly enqueued chunks exactly once, including cycles.
-  for (const [href, {kind, directory, imports}] of queue) {
-    const source = await fetchText(href, kind, signal, budget);
-    if (kind === 'style') {
-      styles.push(source);
-      remaining -= source.length;
-    } else {
-      const enqueue: Enqueue = (path, kind) => add(path, {kind, directory, imports});
-      modules[href] = rewriteModule(source, href, enqueue, name => {
-        if (!imports || !Object.hasOwn(imports, name)) throw Error('Invalid plugin module import');
-        return entryUrl(imports[name]);
-      });
-      remaining -= modules[href].length;
+  const local = new AbortController();
+  const onParentAbort = () => local.abort(signal.reason);
+  signal.addEventListener('abort', onParentAbort, { once: true });
+  let firstError: unknown;
+  let hasError = false;
+  let active = 0;
+
+  const fail = (err: unknown) => {
+    if (!hasError) {
+      hasError = true;
+      firstError = err;
+      local.abort(err);
+      wake();
     }
-    if (remaining < 0) throw Error('Plugin resources exceed size limit');
+  };
+
+  const worker = async () => {
+    for (;;) {
+      if (hasError || local.signal.aborted) return;
+      const href = pending.shift();
+      if (!href) {
+        if (active === 0) return;
+        await new Promise<void>(resolve => { waiters.push(resolve); });
+        continue;
+      }
+      const { kind, directory, imports } = queue.get(href)!;
+      active++;
+      try {
+        const source = await fetchText(href, kind, local.signal, budget);
+        if (hasError || local.signal.aborted) return;
+        if (kind === 'style') {
+          styleTexts.set(href, source);
+          remaining -= source.length;
+        } else {
+          const enqueue: Enqueue = (path, nextKind) => add(path, { kind: nextKind, directory, imports });
+          modules[href] = rewriteModule(source, href, enqueue, name => {
+            if (!imports || !Object.hasOwn(imports, name)) throw Error('Invalid plugin module import');
+            return entryUrl(imports[name]);
+          });
+          remaining -= modules[href].length;
+        }
+        if (remaining < 0) throw Error('Plugin resources exceed size limit');
+      } catch (err) {
+        fail(err);
+        return;
+      } finally {
+        active--;
+        if (pending.length === 0 && active === 0) wake();
+      }
+    }
+  };
+
+  try {
+    await Promise.all(Array.from({ length: MAX_CONCURRENCY }, worker));
+  } finally {
+    signal.removeEventListener('abort', onParentAbort);
   }
+  if (hasError) throw firstError;
+  signal.throwIfAborted();
+  const styles = styleOrder.map(href => styleTexts.get(href)!);
   return { modules, styles };
 }
+

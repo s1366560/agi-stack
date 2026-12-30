@@ -400,16 +400,12 @@ impl StatePersistencePort for SqliteStateAdapter {
         Ok(out)
     }
 
+    fn create_workflow(&self, def: &WorkflowDefinition) -> CoreResult<bool> {
+        self.0.create_workflow(&stored_workflow(def)?)
+    }
+
     fn save_workflow(&self, def: &WorkflowDefinition) -> CoreResult<()> {
-        let steps_json = serde_json::to_string(&def.steps)
-            .map_err(|e| CoreError::Storage(format!("serialize workflow steps: {e}")))?;
-        self.0.save_workflow(&StoredWorkflowRow {
-            id: def.id.clone(),
-            name: def.name.clone(),
-            description: def.description.clone(),
-            steps_json,
-            updated_at_ms: chrono::Utc::now().timestamp_millis(),
-        })
+        self.0.save_workflow(&stored_workflow(def)?)
     }
 
     fn load_workflows(&self) -> CoreResult<Vec<WorkflowDefinition>> {
@@ -491,6 +487,18 @@ impl StatePersistencePort for SqliteStateAdapter {
         self.0
             .visit_session_workflow_runs(session_id, &mut |row| visit(workflow_result(row)?))
     }
+}
+
+fn stored_workflow(def: &WorkflowDefinition) -> CoreResult<StoredWorkflowRow> {
+    let steps_json = serde_json::to_string(&def.steps)
+        .map_err(|e| CoreError::Storage(format!("serialize workflow steps: {e}")))?;
+    Ok(StoredWorkflowRow {
+        id: def.id.clone(),
+        name: def.name.clone(),
+        description: def.description.clone(),
+        steps_json,
+        updated_at_ms: chrono::Utc::now().timestamp_millis(),
+    })
 }
 
 fn workflow_row(run: &WorkflowRunResult, created_at_ms: i64) -> CoreResult<StoredWorkflowRunRow> {

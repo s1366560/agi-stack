@@ -1,7 +1,7 @@
 schema_version = "2.1"
 id = "agistack.browser"
-name = "Browser Bridge Automation (MCP Sidecar)"
-version = "0.4.0"
+name = "Browser Bridge Automation"
+version = "0.4.2"
 description = "Control Chrome through a connected Browser Bridge. Requires the MCP plugin and a host that allows local stdio processes."
 category = "automation"
 keywords = ["browser", "automation", "mcp", "chrome"]
@@ -88,7 +88,7 @@ description = "Pause or resume automation across sessions on this target"
 [settings]
 placement = "plugin"
 scope = "tenant"
-category = "skills-mcp"
+category = "automation"
 secret_fields = []
 
 [settings.schema]
@@ -108,6 +108,24 @@ sidecar_bin = ""
 
 [settings.ui_schema]
 search_keywords = "浏览器 桥接 地址"
+status_path = "/status"
+
+[settings.ui_schema.bridge_url]
+label = "Browser bridge address"
+help = "Use the WebSocket address of your trusted browser bridge."
+
+[settings.ui_schema.bridge_url.translations.zh-CN]
+label = "浏览器桥接地址"
+help = "请填写受信任的浏览器桥接服务提供的 WebSocket 地址。"
+
+[settings.ui_schema.sidecar_bin]
+legacy_only = true
+label = "Legacy launcher path"
+help = "Clear this field to use the signed launcher."
+
+[settings.ui_schema.sidecar_bin.translations.zh-CN]
+label = "旧版启动器路径"
+help = "请清空此项以使用签名启动器。"
 
 [ui]
 isolation = "sandbox"
@@ -118,8 +136,8 @@ external_imports = []
 [[ui.slots]]
 slot = "rightbar.tab.body"
 id = "browser-live"
-title = "Browser Live"
-description = "Live browser preview with emergency Stop and Take Over controls"
+title = "Browser connection"
+description = "Check the browser connection and pause or resume automation for this browser"
 order = 50
 renderer = "client_module"
 scope = "session_maybe"

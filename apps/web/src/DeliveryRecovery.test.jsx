@@ -243,7 +243,7 @@ test('only a runtime discard clears the matching queued steering operation', asy
   });
   const discard = (plugin,seq,id='old') => ({wire:'session_event',session_id:sid,
     event:{event_type:'plugin_custom',seq,payload:{type:'plugin_custom',
-      data:{plugin_id:plugin,event_type:'supervisor.steering_discarded.v1',payload:{message:'op-'+id}}}}});
+      data:{plugin_id:plugin,event_type:'steering.discarded.v1',payload:{message:'op-'+id}}}}});
   const pending = () => useSessionStore.getState().pendingInputsBySession[sid]?.map(op=>op.id) ?? [];
   act(()=>hook.result.current.ingest(discard('unrelated.plugin',1)));
   expect(pending()).toEqual(['old','other']);
@@ -333,14 +333,14 @@ test('steering is never resubmitted or marked applied solely on an operation rec
   } finally {confirm.mockRestore();}
 });
 
-test('a remote supervision pause with no local turn can only be queried', async () => {
+test('a remote approval request with no local turn can only be queried', async () => {
   const {wrapper,store}=await recovery(agent);
   const {DeliveryNotice,useAgentDelivery,useSessionStore}=await import('@agistack/agent-runtime-ui/testing');
-  const id='remote-review';
+  const id='remote-approval';
   const socket={current:{send:vi.fn(()=>true)}};
   const sdk={routes:{fetch:vi.fn().mockResolvedValueOnce({
     session_id:sid,operation_id:id,status:'awaiting_user',task_id:'remote-task',
-    failure:{code:'REMOTE_SUPERVISOR_UNAVAILABLE',actions:[]},
+    failure:{code:'REMOTE_AWAITING_HUMAN',actions:[]},
   }).mockResolvedValueOnce({session_id:sid,operation_id:id,status:'not_found'})}};
   useSessionStore.setState({activeSessionId:sid,pendingInputsBySession:{}});
   const hook=renderHook(()=>useAgentDelivery(sdk,{},socket,sid,true),{wrapper});

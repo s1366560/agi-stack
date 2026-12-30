@@ -513,12 +513,6 @@ impl HarnessRuntime {
         target: &str,
         expected_tenant: Option<&str>,
     ) -> CoreResult<Vec<String>> {
-        if let Some(id) = self
-            .end_paused_subagent(caller_session_id, target, expected_tenant)
-            .await?
-        {
-            return Ok(vec![id]);
-        }
         self.subagents
             .cancel_subagent_for_tenant(self, caller_session_id, target, expected_tenant, None)
             .await

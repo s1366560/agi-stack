@@ -136,6 +136,9 @@ pub struct ImeInputBuffer {
     committed: String,
     preedit: String,
     cursor_byte: usize,
+    history: Vec<String>,
+    history_cursor: Option<usize>,
+    history_draft: String,
 }
 
 impl ImeInputBuffer {
@@ -143,6 +146,7 @@ impl ImeInputBuffer {
         Self::default()
     }
 
+    #[cfg(test)]
     pub fn committed(&self) -> &str {
         &self.committed
     }
@@ -151,10 +155,16 @@ impl ImeInputBuffer {
         &self.preedit
     }
 
+    #[cfg(test)]
+    pub fn cursor_byte(&self) -> usize {
+        self.clamped_cursor()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.committed.is_empty() && self.preedit.is_empty()
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub fn display_text(&self) -> String {
         if self.preedit.is_empty() {
             return self.committed.clone();
@@ -165,6 +175,30 @@ impl ImeInputBuffer {
         out.push_str(&self.preedit);
         out.push_str(&self.committed[split..]);
         out
+    }
+
+    /// Formats the active buffer for inline Quick Panel rendering, bracketing
+    /// active IME preedit at the exact cursor split or inserting a subtle caret
+    /// when the cursor is positioned inside committed text.
+    pub fn display_for_panel(&self) -> String {
+        let split = self.clamped_cursor();
+        if !self.preedit.is_empty() {
+            let mut out = String::with_capacity(self.committed.len() + self.preedit.len() + 2);
+            out.push_str(&self.committed[..split]);
+            out.push('[');
+            out.push_str(&self.preedit);
+            out.push(']');
+            out.push_str(&self.committed[split..]);
+            return out;
+        }
+        if split < self.committed.len() {
+            let mut out = String::with_capacity(self.committed.len() + 1);
+            out.push_str(&self.committed[..split]);
+            out.push('|');
+            out.push_str(&self.committed[split..]);
+            return out;
+        }
+        self.committed.clone()
     }
 
     pub fn set_preedit(&mut self, text: &str) {
@@ -178,9 +212,61 @@ impl ImeInputBuffer {
 
     pub fn commit_text(&mut self, text: &str) {
         self.preedit.clear();
+        self.history_cursor = None;
         let split = self.clamped_cursor();
         self.committed.insert_str(split, text);
         self.cursor_byte = split + text.len();
+    }
+
+    /// Inserts pasted text at the cursor, flattening line breaks into single spaces
+    /// so single-line prompt submission stays clean.
+    pub fn paste_text(&mut self, text: &str) {
+        let normalized = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+        if !normalized.is_empty() {
+            self.commit_text(&normalized);
+        }
+    }
+
+    pub fn move_left(&mut self) {
+        if !self.preedit.is_empty() {
+            return;
+        }
+        let split = self.clamped_cursor();
+        if split == 0 {
+            return;
+        }
+        self.cursor_byte = self.committed[..split]
+            .grapheme_indices(true)
+            .next_back()
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+    }
+
+    pub fn move_right(&mut self) {
+        if !self.preedit.is_empty() {
+            return;
+        }
+        let split = self.clamped_cursor();
+        if split >= self.committed.len() {
+            return;
+        }
+        let step = self.committed[split..]
+            .graphemes(true)
+            .next()
+            .map_or(0, str::len);
+        self.cursor_byte = (split + step).min(self.committed.len());
+    }
+
+    pub fn move_home(&mut self) {
+        if self.preedit.is_empty() {
+            self.cursor_byte = 0;
+        }
+    }
+
+    pub fn move_end(&mut self) {
+        if self.preedit.is_empty() {
+            self.cursor_byte = self.committed.len();
+        }
     }
 
     pub fn backspace(&mut self) {
@@ -192,6 +278,7 @@ impl ImeInputBuffer {
             }
             return;
         }
+        self.history_cursor = None;
         let split = self.clamped_cursor();
         if split == 0 {
             return;
@@ -205,6 +292,59 @@ impl ImeInputBuffer {
         self.cursor_byte = prev;
     }
 
+    pub fn delete_forward(&mut self) {
+        if !self.preedit.is_empty() {
+            return;
+        }
+        self.history_cursor = None;
+        let split = self.clamped_cursor();
+        if split >= self.committed.len() {
+            return;
+        }
+        let step = self.committed[split..]
+            .graphemes(true)
+            .next()
+            .map_or(0, str::len);
+        if step > 0 {
+            self.committed.drain(split..split + step);
+        }
+    }
+
+    pub fn history_prev(&mut self) {
+        if !self.preedit.is_empty() || self.history.is_empty() {
+            return;
+        }
+        let next_idx = match self.history_cursor {
+            None => {
+                self.history_draft = self.committed.clone();
+                self.history.len() - 1
+            }
+            Some(0) => 0,
+            Some(idx) => idx - 1,
+        };
+        self.history_cursor = Some(next_idx);
+        self.committed = self.history[next_idx].clone();
+        self.cursor_byte = self.committed.len();
+    }
+
+    pub fn history_next(&mut self) {
+        if !self.preedit.is_empty() {
+            return;
+        }
+        let Some(idx) = self.history_cursor else {
+            return;
+        };
+        if idx + 1 < self.history.len() {
+            let next_idx = idx + 1;
+            self.history_cursor = Some(next_idx);
+            self.committed = self.history[next_idx].clone();
+        } else {
+            self.history_cursor = None;
+            self.committed = std::mem::take(&mut self.history_draft);
+        }
+        self.cursor_byte = self.committed.len();
+    }
+
     pub fn take_submission(&mut self) -> Option<String> {
         if !self.preedit.is_empty() {
             let pending = std::mem::take(&mut self.preedit);
@@ -215,6 +355,12 @@ impl ImeInputBuffer {
         if trimmed.is_empty() {
             None
         } else {
+            if self.history.last().map(String::as_str) != Some(trimmed.as_str()) {
+                if self.history.len() >= MAX_HISTORY_TURNS {
+                    self.history.remove(0);
+                }
+                self.history.push(trimmed.clone());
+            }
             Some(trimmed)
         }
     }
@@ -223,6 +369,14 @@ impl ImeInputBuffer {
         self.committed.clear();
         self.preedit.clear();
         self.cursor_byte = 0;
+        self.history_cursor = None;
+        self.history_draft.clear();
+    }
+
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+        self.history_cursor = None;
+        self.history_draft.clear();
     }
 
     fn clamped_cursor(&self) -> usize {
@@ -367,14 +521,22 @@ pub struct ApprovalState {
     pub timeout_ms: u64,
     pub opened_at: Instant,
     pub scroll_offset: f32,
+    pub scroll_layout: Option<(f32, f32)>,
     pub scroll_reached_bottom: bool,
     pub min_settle_ms: u64,
     pub settle_completed_rendered: bool,
+    pub last_rendered_remaining_secs: Option<u64>,
 }
 
 impl ApprovalState {
     pub fn elapsed_ms(&self, now: Instant) -> u64 {
         now.saturating_duration_since(self.opened_at).as_millis() as u64
+    }
+
+    pub fn remaining_secs(&self, now: Instant) -> u64 {
+        self.timeout_ms
+            .saturating_sub(self.elapsed_ms(now))
+            .div_ceil(1000)
     }
 
     pub fn settle_progress(&self, now: Instant) -> f32 {
@@ -385,26 +547,47 @@ impl ApprovalState {
     }
 
     pub fn needs_settle_repaint(&self, now: Instant) -> bool {
-        self.settle_progress(now) < 1.0 || !self.settle_completed_rendered
+        self.settle_progress(now) < 1.0
+            || !self.settle_completed_rendered
+            || self.last_rendered_remaining_secs != Some(self.remaining_secs(now))
     }
 
     pub fn mark_rendered(&mut self, now: Instant) {
         if self.settle_progress(now) >= 1.0 {
             self.settle_completed_rendered = true;
         }
+        self.last_rendered_remaining_secs = Some(self.remaining_secs(now));
     }
 
     pub fn can_approve(&self, now: Instant) -> bool {
-        self.elapsed_ms(now) >= self.min_settle_ms
+        let elapsed = self.elapsed_ms(now);
+        elapsed < self.timeout_ms
+            && elapsed >= self.min_settle_ms
             && (!self.requires_scroll || self.scroll_reached_bottom)
     }
 
-    pub fn apply_scroll(&mut self, delta_y: f32, reached_bottom: bool) {
-        if delta_y.is_finite() {
-            self.scroll_offset = (self.scroll_offset + delta_y).max(0.0);
+    pub fn apply_scroll(&mut self, delta_y: f32) {
+        if let Some((scale, max_px)) = self.scroll_layout {
+            if delta_y.is_finite() {
+                self.scroll_offset = (self.scroll_offset + delta_y).clamp(0.0, max_px / scale);
+            }
         }
-        if reached_bottom {
-            self.scroll_reached_bottom = true;
+    }
+
+    // Only a rendered viewport can attest that the end was visible. Preserve review
+    // while scrolling back up, but recheck if scaling or wrapping changed.
+    pub fn record_summary_layout(&mut self, scale: f32, scroll: Option<(f32, f32)>) {
+        let layout = scroll.map(|(_, max_px)| (scale, max_px));
+        if self.scroll_layout != layout {
+            // Font fallback and explicit line breaks can overflow even when
+            // the caller expected a short summary.
+            self.requires_scroll |= layout.is_some_and(|(_, max_px)| max_px > 0.0);
+            self.scroll_reached_bottom = !self.requires_scroll;
+            self.scroll_layout = layout;
+        }
+        if let Some((offset_px, max_px)) = scroll {
+            self.scroll_offset = offset_px / scale;
+            self.scroll_reached_bottom |= offset_px.round() >= max_px;
         }
     }
 
@@ -415,7 +598,8 @@ impl ApprovalState {
         input_provenance: ConsentInputProvenance,
         now: Instant,
     ) -> Option<UiToHostMessage> {
-        if approved && !self.can_approve(now) {
+        // A stale key event or hit map cannot approve a newly opened card.
+        if approved && (!self.settle_completed_rendered || !self.can_approve(now)) {
             return None;
         }
         Some(UiToHostMessage::ConsentVerdict {

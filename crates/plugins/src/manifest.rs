@@ -193,6 +193,7 @@ fn lift_legacy_v1(v1: LegacyManifestV1) -> Result<PluginManifestV2, String> {
     let mut handles = Vec::new();
     let mut intercepts = Vec::new();
     let mut runtime = PluginRuntimeSpec {
+        desktop_helper: None,
         execution: None,
         activation: None,
         parallel: false,

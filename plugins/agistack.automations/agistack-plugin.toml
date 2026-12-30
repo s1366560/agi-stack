@@ -1,0 +1,16 @@
+schema_version = "2.1"
+id = "agistack.automations"
+name = "Automations"
+version = "0.1.0"
+description = "Schedules, goals, background jobs and workflows. Enable each component separately."
+category = "automation"
+listed_by_default = true
+
+[compatibility]
+host_api = "^0.2.0"
+platforms = ["*"]
+required_capabilities = ["package:automations-v1"]
+
+[runtime]
+kind = "declarative"
+parallel = true

@@ -126,7 +126,7 @@ def exercise(client, model, workspace, scenario):
     model.decide = decide
     model.calls = []
     receipt = client.api("messages", {"message_id": "team", "text": QUESTION,
-                                      "conversation_id": client.bot, "mentions": [reviewer]}, 202)
+                                      "conversation_id": client.bot}, 202)
     root = receipt["task_id"]
     try:
         if slow:
@@ -144,15 +144,9 @@ def exercise(client, model, workspace, scenario):
         release_observer.set()
 
     if scenario == "dns":
-        unresolved = client.wait(root, "acp:fixture", "unknown")
-        assert "DNS" in unresolved["result"]
-        client.wait(root, host, "waiting_children")
-        assert not client.api("deliveries?conversation_id=" + client.bot)
-        assert client.api("p/agistack.bot/operations/team")["status"] == "running"
-        assert (QUESTION, True) not in model.calls
-        client.api("control", {"action": "resolve", "task_id": unresolved["task_id"],
-                               "outcome": "not_executed", "operation_id": "resolution",
-                               "text": "The simulated provider confirms no work was performed."})
+        failed = client.wait(root, "acp:fixture", "failed")
+        assert "DNS" in failed["result"]
+        assert failed["side_effects_possible"]
     parent = client.wait(root, host, "failed" if scenario == "dns" else "completed")
     snap = client.api("snapshot")
     jobs = [t for t in snap["tasks"] if t["root_task_id"] == root]

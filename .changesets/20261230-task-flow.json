@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "20261230-task-flow",
+  "summary": "Streamline model setup and the first task.",
+  "changes": [
+    {
+      "plugin_id": "agistack.llm-router",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Explain when the selected model cannot execute tasks."
+    },
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Show one request at a time, preserve pending drafts and provide actionable feedback for model setup, file search and skills."
+    }
+  ]
+}

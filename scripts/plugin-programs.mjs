@@ -11,6 +11,7 @@ export const ARCHIVE_MAX_BYTES = 64 * MIB;
 
 export const PROGRAM_SPECS = Object.freeze([
   Object.freeze({ plugin: 'browser', program: 'agistack-browser-mcp', kind: 'mcp' }),
+  Object.freeze({ plugin: 'cua', program: 'agistack-cua-helper', kind: 'helper' }),
   Object.freeze({ plugin: 'lsp', program: 'agistack-lsp-mcp', kind: 'mcp' }),
   Object.freeze({ plugin: 'opensky', program: 'agistack-opensky-ui', kind: 'companion' }),
 ]);
@@ -117,7 +118,7 @@ export function assemblePrograms(downloads, plugins, specs = PROGRAM_SPECS) {
       return { file, name, target, size: stat.size };
     });
     const sizes = variants.map((v) => v.size);
-    if (kind === 'companion') checkCompanionSizes(sizes);
+    if (kind === 'companion' || kind === 'helper') checkCompanionSizes(sizes);
     else checkSizes(sizes);
     for (const { file, target } of variants) {
       if (!matches(readFileSync(file), target)) {

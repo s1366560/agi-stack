@@ -302,6 +302,29 @@ async fn auto_broker_stamps_resolved_route_and_honors_router_cancellation() {
     assert!(err.is_cancelled());
     assert_eq!(target_b_calls.load(Ordering::SeqCst), 1);
 
+    // Stop sharing exactly as the router publishes its decision. The
+    // selected target must not see the already prepared message.
+    let sharing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let stop = sharing.clone();
+    let broker = broker.with_audit_hook(Arc::new(move |_| stop.store(false, Ordering::Release)));
+    let mut images = msgs.clone();
+    images[0].content.push(ContentBlock::ImageRef {
+        media_id: "captured".into(),
+        mime_type: "image/png".into(),
+        offloaded: false,
+    });
+    let guarded = ModelStepRequest {
+        messages: &images,
+        ..req.clone()
+    };
+    let sent = agistack_llm::media_permission::with_permit(
+        move || Box::pin(std::future::ready(sharing.load(Ordering::Acquire))),
+        broker.stream_step(&guarded, &|_| {}, None),
+    )
+    .await;
+    assert!(sent.is_none());
+    assert_eq!(target_b_calls.load(Ordering::SeqCst), 1);
+
     // 3. Mid-flight cancel during slow router-agent call aborts immediately without calling target.
     let slow_broker = AutoBroker::new(
         vec![
@@ -378,30 +401,6 @@ async fn auto_broker_stamps_resolved_route_and_honors_router_cancellation() {
     broker.stream_step(&req, &|_| {}, None).await.unwrap();
     assert_eq!(audited.load(Ordering::SeqCst), 2);
 
-    // A review consumes only the previously authorized target. It must
-    // not send transcript data to the router or fallback on lookup failure.
-    let review = |provider: &str| agistack_core::agent::loop_driver::StepRoute {
-        supervisor_target: Some(agistack_core::agent::session::RequestContext {
-            provider: provider.into(),
-            model: "claude-sonnet-4".into(),
-            context_window: Some(200_000),
-        }),
-        ..Default::default()
-    };
-    for _ in 0..2 {
-        broker
-            .stream_attempt(&req, &|_| {}, None, &review("anthropic"))
-            .await
-            .unwrap();
-    }
-    assert!(broker
-        .stream_attempt(&req, &|_| {}, None, &review("retired"))
-        .await
-        .is_err());
-    assert_eq!(audited.load(Ordering::SeqCst), 2);
-    assert_eq!(target_a_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(target_b_calls.load(Ordering::SeqCst), 6);
-
     // Untrusted model output must supply one unambiguous, bounded decision.
     let mut broker = broker;
     for calls in [
@@ -433,32 +432,7 @@ async fn auto_broker_stamps_resolved_route_and_honors_router_cancellation() {
     }
     assert_eq!(audited.load(Ordering::SeqCst), 2);
     assert_eq!(target_a_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(target_b_calls.load(Ordering::SeqCst), 6);
-}
-
-#[test]
-fn supervisor_binding_changes_with_protocol_or_endpoint_but_never_credentials() {
-    let direct = |path: &str, key: &str| {
-        let mut config = LlmProviderConfig::openai(key, "test");
-        config.base_url = format!("https://api.example.org/{path}");
-        OpenAiCompatibleClient::new(config)
-            .unwrap()
-            .supervision_binding()
-            .unwrap()
-    };
-    let first = direct("v1", "dummy1");
-    assert_eq!(first.len(), 64);
-    assert_eq!(first, direct("v1", "dummy2"));
-    assert_ne!(first, direct("v2", "dummy1"));
-    let mut config = LlmProviderConfig::openai_responses("dummy1", "test");
-    config.base_url = "https://api.example.org/v1".into();
-    assert_ne!(
-        first,
-        OpenAiResponsesClient::new(config)
-            .unwrap()
-            .supervision_binding()
-            .unwrap()
-    );
+    assert_eq!(target_b_calls.load(Ordering::SeqCst), 4);
 }
 
 #[tokio::test]
@@ -590,5 +564,37 @@ async fn auto_broker_falls_back_on_router_timeout_and_error_without_marking_part
             "router stream must not poison target partial_decision"
         );
         assert_eq!(out.resolved_route.unwrap().model, "gpt-4o-mini");
+    }
+}
+
+#[tokio::test]
+async fn refused_media_opens_no_connection_to_the_local_provider() {
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = LlmProviderConfig::openai("", "fixture");
+    cfg.base_url = format!("http://{}/v1", socket.local_addr().unwrap());
+    cfg.allow_loopback = true;
+    let model = OpenAiCompatibleClient::new(cfg).unwrap();
+    let header = EpochHeader {
+        provider: "openai".into(),
+        model: "fixture".into(),
+        reasoning_effort: None,
+        max_tokens: Some(128),
+        tool_names: vec![],
+    };
+    let mut messages = sample_messages();
+    messages[0].content.push(ContentBlock::ImageRef {
+        media_id: "captured".into(),
+        mime_type: "image/png".into(),
+        offloaded: false,
+    });
+    let request = agistack_llm::media_permission::with_permit(
+        || Box::pin(std::future::ready(false)),
+        model.generate_step(&header, &messages),
+    );
+    tokio::select! {
+        biased;
+        _ = socket.accept() => panic!("a revoked image reached the provider"),
+        sent = request => assert!(sent.is_none()),
+        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("preflight stalled"),
     }
 }

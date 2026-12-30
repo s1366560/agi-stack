@@ -15,9 +15,9 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::acp_frames::{
-    build_wire_projection_resync_update, extract_prompt_text, extract_session_id,
+    approval_params, build_wire_projection_resync_update, extract_prompt_text, extract_session_id,
     pending_approval_to_update, send_error, send_json, send_update, session_event_to_acp_update,
-    wire_stream_frame_to_acp_update, ACP_OUTBOUND_CHANNEL_CAPACITY,
+    wire_stream_frame_to_acp_update, ACP_OUTBOUND_CHANNEL_CAPACITY, APPROVAL_HELP, UNCONFIRMED,
 };
 use crate::event_contracts::{
     TOPIC_AGENT_CMD_APPROVAL, TOPIC_AGENT_CMD_APPROVALS_LIST, TOPIC_AGENT_CMD_AUTHORIZE,
@@ -147,7 +147,7 @@ where
                     }
                     continue;
                 }
-                if let Err(err) = provider::request(
+                if provider::request(
                     &bus,
                     &principal,
                     TOPIC_AGENT_CMD_AUTHORIZE,
@@ -158,18 +158,31 @@ where
                     .payload(),
                 )
                 .await
+                .is_err()
                 {
                     if let Some(id) = id {
-                        send_error(&out_tx, id, -32000, &err.to_string()).await;
+                        send_error(
+                            &out_tx,
+                            id,
+                            -32000,
+                            "Session unavailable. Check agent access.",
+                        )
+                        .await;
                     }
                     continue;
                 }
                 let resolved_mode =
                     match bus_set_mode(&bus, ACP_SOURCE_ID, &principal, &sid, mode).await {
                         Ok(resolved) => resolved,
-                        Err(error) => {
+                        Err(_) => {
                             if let Some(id) = id {
-                                send_error(&out_tx, id, -32000, &error).await;
+                                send_error(
+                                    &out_tx,
+                                    id,
+                                    -32000,
+                                    "Mode change unconfirmed. Check session/load.",
+                                )
+                                .await;
                             }
                             continue;
                         }
@@ -192,13 +205,21 @@ where
             }
             "session/load" => {
                 let sid = extract_session_id(&params);
-                match provider::request(
-                    &bus,
-                    &principal,
-                    TOPIC_AGENT_SESSION_EVENTS,
-                    json!({ "session_id": sid }),
-                )
-                .await
+                let Ok(agent) = provider::Agent::bind(&bus, &principal, &sid) else {
+                    if let Some(id) = id {
+                        send_error(
+                            &out_tx,
+                            id,
+                            -32000,
+                            "Session unavailable. Check agent access.",
+                        )
+                        .await;
+                    }
+                    continue;
+                };
+                match agent
+                    .request(TOPIC_AGENT_SESSION_EVENTS, json!({"session_id":sid}))
+                    .await
                 {
                     Ok(resp) => {
                         let events = resp
@@ -217,6 +238,9 @@ where
                                 }
                             }
                         }
+                        for item in agent.pending().await {
+                            send_update(&out_tx, &sid, pending_approval_to_update(&item)).await;
+                        }
                         let mode = bus_get_mode(&bus, &principal, &sid).await;
                         if let Some(id) = id {
                             send_json(
@@ -234,9 +258,15 @@ where
                             .await;
                         }
                     }
-                    Err(err) => {
+                    Err(_) => {
                         if let Some(id) = id {
-                            send_error(&out_tx, id, -32000, &err.to_string()).await;
+                            send_error(
+                                &out_tx,
+                                id,
+                                -32000,
+                                "Session unavailable. Check agent access.",
+                            )
+                            .await;
                         }
                     }
                 }
@@ -258,9 +288,15 @@ where
                                 .await;
                             }
                         }
-                        Err(err) => {
+                        Err(_) => {
                             if let Some(id) = id {
-                                send_error(&out_tx, id, -32000, &err).await;
+                                send_error(
+                                    &out_tx,
+                                    id,
+                                    -32000,
+                                    "Mode change unconfirmed. Check session/load.",
+                                )
+                                .await;
                             }
                         }
                     }
@@ -301,30 +337,27 @@ where
                             .await;
                         }
                     }
-                    Err(err) => {
+                    Err(_) => {
                         if let Some(id) = id {
-                            send_error(&out_tx, id, -32000, &err.to_string()).await;
+                            send_error(
+                                &out_tx,
+                                id,
+                                -32000,
+                                "Cancellation unconfirmed. Check session/load.",
+                            )
+                            .await;
                         }
                     }
                 }
             }
             "session/resolve_approval" => {
                 let sid = extract_session_id(&params);
-                let call_id = params
-                    .get("callId")
-                    .or_else(|| params.get("call_id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let decision = params
-                    .get("decision")
-                    .and_then(Value::as_str)
-                    .unwrap_or("deny")
-                    .to_string();
-                let text = params
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                let Some((call_id, decision, text)) = approval_params(&params) else {
+                    if let Some(id) = id {
+                        send_error(&out_tx, id, -32602, APPROVAL_HELP).await;
+                    }
+                    continue;
+                };
                 let bus_bg = bus.clone();
                 let p_bg = principal.clone();
                 let tx_bg = out_tx.clone();
@@ -343,25 +376,8 @@ where
                     .await;
                     if let Some(id) = id {
                         match res {
-                            Ok(val) => {
-                                send_json(
-                                    &tx_bg,
-                                    json!({
-                                        "jsonrpc": "2.0",
-                                        "id": id,
-                                        "result": {
-                                            "pauseCode":val.get("pause_code"),
-                                            "stopReason": val.get("reason").and_then(Value::as_str).unwrap_or("completed"),
-                                            "turn": val.get("turn").and_then(Value::as_u64).unwrap_or(0),
-                                            "text": val.get("final_text").cloned().unwrap_or(Value::Null),
-                                        }
-                                    }),
-                                )
-                                .await;
-                            }
-                            Err(err) => {
-                                send_error(&tx_bg, id, -32000, &err.to_string()).await;
-                            }
+                            Ok(val) => send_turn_result(&tx_bg, id, None, &val).await,
+                            Err(_) => send_error(&tx_bg, id, -32000, UNCONFIRMED).await,
                         }
                     }
                 });
@@ -381,9 +397,15 @@ where
                     run_prompt_via_bus(bus_bg, p_bg, tx_bg, id, sid, prompt, preset).await;
                 });
             }
-            other => {
+            _ => {
                 if let Some(id) = id {
-                    send_error(&out_tx, id, -32601, &format!("unknown ACP method: {other}")).await;
+                    send_error(
+                        &out_tx,
+                        id,
+                        -32601,
+                        "Unknown ACP method. Use initialize to check capabilities.",
+                    )
+                    .await;
                 }
             }
         }
@@ -405,9 +427,9 @@ async fn run_prompt_via_bus(
 ) {
     let agent = match provider::Agent::bind(&bus, &principal, &sid) {
         Ok(agent) => Arc::new(agent),
-        Err(err) => {
+        Err(_) => {
             if let Some(id) = id {
-                send_error(&tx, id, -32000, &err.to_string()).await;
+                send_error(&tx, id, -32000, "Session unavailable. Check agent access.").await;
             }
             return;
         }
@@ -573,6 +595,14 @@ async fn run_prompt_via_bus(
 
     turn_effects.dispose().await;
     let empty = text_stream.lock().await.take() == Some(false);
+    // An old provider can still list a previous approval when it stops
+    // for an unrelated reason. Never reissue that card or its partial text.
+    if let Some(reply) = result.as_ref().ok().filter(|v| !v["pause_code"].is_null()) {
+        if let Some(id) = id {
+            send_turn_result(&tx, id, Some(&sid), reply).await;
+        }
+        return;
+    }
     if let Some(text) = result
         .as_ref()
         .ok()
@@ -619,29 +649,44 @@ async fn run_prompt_via_bus(
 
     if let Some(id) = id {
         match result {
-            Ok(val) => {
-                send_json(
-                    &tx,
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "sessionId": sid,
-                            "pauseCode":val.get("pause_code"),
-                                            "stopReason": val.get("reason").and_then(Value::as_str).unwrap_or("completed"),
-                            "turn": val.get("turn").and_then(Value::as_u64).unwrap_or(0),
-                            "steps_executed": val.get("steps_executed").and_then(Value::as_u64).unwrap_or(0),
-                            "text": val.get("final_text").cloned().unwrap_or(Value::Null),
-                        }
-                    }),
-                )
-                .await;
-            }
-            Err(err) => {
-                send_error(&tx, id, -32000, &err.to_string()).await;
-            }
+            Ok(val) => send_turn_result(&tx, id, Some(&sid), &val).await,
+            Err(_) => send_error(&tx, id, -32000, UNCONFIRMED).await,
         }
     }
+}
+
+async fn send_turn_result(
+    tx: &mpsc::Sender<String>,
+    id: Value,
+    session: Option<&str>,
+    reply: &Value,
+) {
+    // Both prompts and resolution requests can receive a legacy stop.
+    if !reply["pause_code"].is_null() {
+        send_error(
+            tx,
+            id,
+            -32000,
+            "Agent turn ended without a valid approval request.",
+        )
+        .await;
+        return;
+    }
+    let Some(reason) = reply["reason"].as_str().filter(|s| !s.trim().is_empty()) else {
+        send_error(tx, id, -32000, UNCONFIRMED).await;
+        return;
+    };
+    let pending = matches!(reason, "awaiting_human" | "awaiting_user");
+    let mut result = json!({
+        "stopReason": reason,
+        "turn": reply["turn"].as_u64().unwrap_or(0),
+        "text": if pending { None } else { reply.get("final_text") },
+    });
+    if let Some(sid) = session {
+        result["sessionId"] = json!(sid);
+        result["steps_executed"] = json!(reply["steps_executed"].as_u64().unwrap_or(0));
+    }
+    send_json(tx, json!({"jsonrpc":"2.0","id":id,"result":result})).await;
 }
 
 /// Only a new session with no mode field may default to execute.

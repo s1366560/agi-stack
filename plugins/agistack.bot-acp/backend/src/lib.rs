@@ -8,6 +8,14 @@ mod plugin;
 #[cfg(feature = "in-host")]
 pub use plugin::*;
 
+#[cfg(feature = "in-host")]
+pub fn legacy_service_manifest(
+    _profile: &str,
+    version: &str,
+) -> Option<agistack_plugin_sdk::PluginManifestV2> {
+    agistack_bot_bridge::legacy_bridge_contract(manifest(), true, version)
+}
+
 #[cfg(all(target_arch = "wasm32", not(feature = "in-host")))]
 mod guest;
 

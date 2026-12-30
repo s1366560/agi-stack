@@ -62,7 +62,7 @@ fn new_mount_cache() -> io::Result<tempfile::TempDir> {
 // The same plugin can be mounted again. Scope scratch space to an activation,
 // and release it even if a caller still holds a retired route handler.
 #[derive(Default)]
-pub(super) struct MountCache {
+pub(crate) struct MountCache {
     #[cfg(unix)]
     scratch: Mutex<Option<tempfile::TempDir>>,
 }
@@ -170,6 +170,27 @@ pub async fn validate_process_module(
         .map_err(|e| format!("plugin worker validation failed: {}", e.kind()))
 }
 
+/// Run a full `Purpose::Preflight` compile + embedded manifest + `__agistack_activate`
+/// check BEFORE acquiring `ProfileLock`, warming a reusable `MountCache` so
+/// `ProcessPlugin::activate` skips spawning a redundant 2nd worker under lock.
+pub(crate) async fn preflight_process_module(
+    manifest: &PluginManifestV2,
+    bytes: &[u8],
+    config: Value,
+) -> Result<ProcessPreflight, String> {
+    let cache = Arc::new(MountCache::default());
+    let module = Module {
+        manifest: manifest.clone(),
+        bytes: bytes.to_vec(),
+    };
+    Worker::start(&module, &cache, config.clone(), Purpose::Preflight)
+        .await
+        .map_err(|e| format!("plugin worker preflight failed: {e}"))?
+        .shutdown()
+        .await;
+    Ok(ProcessPreflight::new(cache, manifest, bytes, &config))
+}
+
 pub(super) struct Worker {
     child: Child,
     input: ChildStdin,
@@ -180,6 +201,7 @@ impl Worker {
     pub(super) async fn start(
         module: &Module,
         cache: &MountCache,
+        config: Value,
         purpose: Purpose,
     ) -> Result<Self, &'static str> {
         let start = async {
@@ -188,9 +210,7 @@ impl Worker {
             let hello = HostFrame::Init {
                 version: VERSION,
                 manifest: Box::new(module.manifest.clone()),
-                // This execution profile declares no settings, including when
-                // the previous version left configuration on disk.
-                config: serde_json::json!({}),
+                config,
                 wasm: encode_wasm(&module.bytes).map_err(|_| "invalid wasm size")?,
             };
             write_frame(&mut input, &hello)

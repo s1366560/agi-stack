@@ -3,4 +3,4 @@
 /**
  * Request payload for `POST /api/v1/p/agistack.opensky/workflows/{id}/run`.
  */
-export type OpenskyWorkflowRunRequest = { variables: { [key in string]?: string }, display_id: string | null, window_only: boolean | null, };
+export type OpenskyWorkflowRunRequest = { resume_run_id?: string, discard_run_id?: string, variables: { [key in string]?: string }, display_id: string | null, window_only: boolean | null, };

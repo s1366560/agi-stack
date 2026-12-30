@@ -3,11 +3,13 @@
 use std::sync::Arc;
 
 mod desktop;
+mod desktop_helper;
 mod events;
 pub mod guest;
 mod sandbox;
 pub use sandbox::{sanitize_confined_workspace_path, MAX_CONFINED_WORKSPACE_PATH_LEN};
 pub mod service;
+pub use desktop_helper::DesktopHelper;
 mod transport;
 
 use serde_json::Value;
@@ -33,6 +35,7 @@ use crate::ws_routes::{auth_mode_is_at_least_as_strict, ScopedWsHandler, ScopedW
 /// [`crate::PermissionGrantTable`] and strict `(tenant_id, plugin_id)` isolation.
 #[derive(Clone)]
 pub struct ScopedHostApi {
+    pub(crate) desktop_helper: Option<DesktopHelper>,
     pub(crate) service: Option<service::Service>,
     pub(crate) package_id: String,
     pub(crate) resource_id: String,
@@ -117,6 +120,22 @@ impl ScopedHostApi {
         self.kernel.after_publication(Box::pin(async move {
             if live.is_current() {
                 start().await;
+            }
+        }))
+    }
+
+    /// Register a synchronous hook that runs inside `LifecycleBatch::seal()`
+    /// under `host.lifecycle` lock on commit (and is dropped without running on
+    /// rollback). Use for in-memory pointer swaps that must never invert across
+    /// adjacent commits.
+    pub fn on_committed<F>(&self, work: F) -> RuntimeResult<()>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let live = self.clone();
+        self.kernel.on_committed(Box::new(move || {
+            if live.is_current() {
+                work();
             }
         }))
     }
@@ -702,84 +721,5 @@ impl ScopedHostApi {
     }
 }
 
-#[test]
-fn retiring_user_permissions_require_original_and_live_authority() {
-    use crate::{DeclaredPermission, PluginRuntimeKind, ZeroPrivilegePlugin};
-    use std::sync::OnceLock;
-    const ROW: &str = "demo.actor";
-    const PERMISSION: &str = "demo.actor:write";
-
-    struct Actor {
-        roles: Vec<String>,
-        api: Arc<OnceLock<ScopedHostApi>>,
-    }
-    #[async_trait::async_trait]
-    impl ZeroPrivilegePlugin for Actor {
-        fn manifest(&self) -> PluginManifestV2 {
-            let mut spec =
-                PluginManifestV2::new(ROW, "actor", "1.0.0", PluginRuntimeKind::NativeModule);
-            spec.permissions.declares.push(DeclaredPermission {
-                id: PERMISSION.into(),
-                description: "submit".into(),
-                default_roles: self.roles.clone(),
-            });
-            spec
-        }
-        async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
-            assert!(self.api.set(host.clone()).is_ok());
-            Ok(())
-        }
-    }
-
-    futures::executor::block_on(async {
-        let host = HostKernel::new("test");
-        let before = Arc::new(OnceLock::new());
-        host.mount_plugin(
-            Arc::new(Actor {
-                roles: vec!["member".into(), "owner".into()],
-                api: before.clone(),
-            }),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        let old = before.get().unwrap();
-        let caller = |tenant: &str, role: &str| {
-            let mut p = PrincipalContext::anonymous(tenant);
-            p.role = role.into();
-            p
-        };
-        let owner = caller("a", "owner");
-        let admission = host.events().bind_execution(host.scope(), &owner).unwrap();
-        let change = host.defer_lifecycle([ROW].into_iter()).unwrap();
-        change.preserve_executions(ROW).unwrap();
-        change
-            .view()
-            .run(async {
-                host.unload_plugin(ROW, false).await.unwrap();
-                host.mount_plugin(
-                    Arc::new(Actor {
-                        roles: vec!["viewer".into(), "owner".into()],
-                        api: Default::default(),
-                    }),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
-            })
-            .await;
-        change.commit().await;
-        let allowed = |p: &PrincipalContext| {
-            admission.select(|| old.check_principal_permission(p, PERMISSION).is_ok())
-        };
-        assert!(allowed(&owner));
-        assert!(!allowed(&caller("b", "owner")));
-        assert!(!allowed(&caller("a", "member")));
-        assert!(!allowed(&caller("a", "viewer")));
-        assert!(!admission.select(|| old.require_capability("a", PERMISSION).is_ok()));
-        host.unload_plugin(ROW, false).await.unwrap();
-        assert!(!allowed(&owner));
-    });
-}
+#[cfg(test)]
+mod tests;

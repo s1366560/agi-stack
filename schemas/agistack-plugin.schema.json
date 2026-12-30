@@ -24,9 +24,11 @@
     "processGrant": {
       "type": "string",
       "anyOf": [
-        { "enum": ["ui:view", "ui:client_module"] },
+        { "enum": ["ui:view", "ui:client_module", "storage:kv:self", "storage:journal:self"] },
         { "pattern": "^ui:slot:[^*]+$" },
         { "pattern": "^route:register:/[^*]*$" },
+        { "pattern": "^event:(publish|subscribe|handle|intercept):[A-Za-z0-9_.-]+$", "not": { "pattern": "^event:(publish|subscribe|handle|intercept):host(\\.|$)" } },
+        { "enum": ["event:request:host.ptc.eval", "event:request:host.memory", "event:request:host.graph"] },
         { "$ref": "#/$defs/externalRequest" }
       ]
     },
@@ -69,7 +71,7 @@
         { "required": ["activation"], "properties": { "activation": { "const": "on_request" } } }
       ] } } },
       "then": {
-        "required": ["routes", "permissions"],
+        "required": ["permissions"],
         "properties": {
           "schema_version": { "const": "2.2" },
           "runtime": {
@@ -79,7 +81,6 @@
               "execution": { "const": "process" },
               "activation": { "const": "on_request" },
               "parallel": { "const": true },
-              "tools": { "maxItems": 0 },
               "allowed_host_tools": { "maxItems": 0 },
               "mcp_servers": { "maxItems": 0 }
             }
@@ -88,29 +89,24 @@
             "required": ["required"],
             "properties": {
               "required": {
-                "contains": { "pattern": "^route:register:/" },
                 "items": { "$ref": "#/$defs/processGrant" }
               },
-              "optional": { "items": { "$ref": "#/$defs/processOptionalGrant" } },
-              "declares": { "maxItems": 0 }
+              "optional": { "items": { "$ref": "#/$defs/processOptionalGrant" } }
             }
           },
-          "provides": { "items": { "pattern": "^capability:" } },
+          "provides": { "items": { "pattern": "^(capability|tool):" } },
           "routes": {
-            "minItems": 1,
             "items": { "properties": {
-              "method": { "const": "GET" },
+              "method": { "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"] },
               "auth": { "const": "required" },
               "response_mode": { "const": "unary" }
             } }
           },
-          "events": { "additionalProperties": { "maxItems": 0 } },
           "projections": { "maxItems": 0 },
           "assets": {
             "properties": { "ui_dir": true },
             "additionalProperties": { "type": "null" }
           },
-          "settings": { "$ref": "#/$defs/defaultSettings" },
           "ui": { "properties": {
             "slots": {
               "items": {
@@ -122,9 +118,7 @@
                 }
               }
             },
-            "settings_view": { "type": "null" },
-            "native_companion": false,
-            "commands": { "items": { "properties": { "event_topic": { "type": "null" } } } }
+            "native_companion": false
           } }
         }
       }
@@ -194,6 +188,34 @@
               "native_companion": false
             },
             "additionalProperties": { "maxItems": 0 }
+          }
+        }
+      }
+    },
+    {
+      "if": { "required": ["runtime"], "properties": { "runtime": { "required": ["desktop_helper"] } } },
+      "then": {
+        "required": ["permissions"],
+        "properties": {
+          "runtime": {
+            "required": ["parallel", "kind"],
+            "properties": {
+              "kind": { "const": "wasm_module" },
+              "parallel": { "const": true },
+              "activation": false,
+              "execution": false,
+              "mcp_servers": { "maxItems": 0 }
+            }
+          },
+          "ui": { "properties": { "native_companion": false } },
+          "permissions": {
+            "required": ["required"],
+            "properties": {
+              "required": {
+                "contains": { "pattern": "^event:request:host[.]service[.][^*]+$" },
+                "maxContains": 1
+              }
+            }
           }
         }
       }
@@ -359,6 +381,10 @@
       },
       "additionalProperties": false,
       "properties": {
+        "desktop_helper": {
+          "$ref": "#/properties/ui/properties/native_companion",
+          "description": "Signed desktop helper delivered only to the bound native adapter of a parallel Wasm service."
+        },
         "parallel": {
           "type": "boolean",
           "default": false,

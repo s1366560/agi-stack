@@ -7,7 +7,10 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}
+  # Each main push has its own before..sha plugin selection. Keep waiting
+  # pushes, even when several PRs merge while a full CI run is in progress.
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && 'ci-main-push' || format('ci-run-{0}', github.run_id) }}
+  queue: ${{ github.event_name == 'push' && 'max' || 'single' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -41,9 +44,9 @@ jobs:
       run_signed_automation: ${{ steps.impact.outputs.run_signed_automation }}
       run_tools_e2e: ${{ steps.impact.outputs.run_tools_e2e }}
       run_plugin_host: ${{ steps.impact.outputs.run_plugin_host }}
-      plugin_ids: ${{ steps.plugins.outputs.plugin_ids }}
+      portable_batches: ${{ steps.plugins.outputs.portable_batches }}
       native_ids: ${{ steps.plugins.outputs.native_ids }}
-      portable_ids: ${{ steps.plugins.outputs.portable_ids }}
+      native_batches: ${{ steps.plugins.outputs.native_batches }}
       run_plugins: ${{ steps.plugins.outputs.run_plugins }}
       run_native: ${{ steps.plugins.outputs.run_native }}
       run_frontend: ${{ steps.impact.outputs.run_frontend }}
@@ -323,9 +326,10 @@ jobs:
     name: Rust Workspace, Wasm32 & Benchmarks
     needs: [plan, rust, rust-lint-wasm, bench]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
       - name: Verify Rust and benchmark gate
+        shell: bash
         run: |
           set -euo pipefail
           test "${{ needs.plan.result }}" = success
@@ -381,13 +385,13 @@ jobs:
       - name: Build and archive sibling executables with their permissions
         run: |
           make plugin-test-host
-          # Leave Cargo outputs intact. Browser, LSP, and Opensky UI are already stripped.
+          # Leave Cargo outputs intact. The packaged programs are already stripped.
           stage=$(mktemp -d)
           for bin in agistack-{host,plugin-host,cua-mcp}; do
             strip --strip-debug -o "$stage/$bin" "target/debug/$bin"
           done
-          cp target/debug/agistack-{browser-mcp,lsp-mcp,opensky-ui} "$stage/"
-          tar -C "$stage" -I 'zstd -T2 -1' -cf "$RUNNER_TEMP/plugin-host.tar.zst" agistack-{host,plugin-host,browser-mcp,cua-mcp,lsp-mcp,opensky-ui}
+          cp target/debug/agistack-{browser-mcp,cua-helper,lsp-mcp,opensky-ui} "$stage/"
+          tar -C "$stage" -I 'zstd -T2 -1' -cf "$RUNNER_TEMP/plugin-host.tar.zst" agistack-{host,plugin-host,browser-mcp,cua-mcp,cua-helper,lsp-mcp,opensky-ui}
       - uses: actions/upload-artifact@v7
         with:
           name: plugin-host
@@ -405,22 +409,46 @@ jobs:
     uses: ./.github/workflows/plugin-programs.yml
     with:
       native_ids: ${{ needs.plan.outputs.native_ids }}
+      max_parallel: ${{ needs.plan.outputs.mode == 'full' && (github.event_name == 'push' || github.event_name == 'pull_request') && 4 || 6 }}
 
-  plugin-build:
-    needs: [plan, plugin-host, plugin-programs]
+  # The signed suites retain their own builds when sharing is disabled. In that
+  # case (or when no signed suite runs) build just one CLI for both pack jobs.
+  plugin-cli:
+    needs: plan
     if: >-
-      ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run_plugins == 'true'
-        && (needs.plugin-host.result == 'success' || needs.plugin-host.result == 'skipped')
-        && ((needs.plan.outputs.run_native == 'true' && needs.plugin-programs.result == 'success')
-          || (needs.plugin-programs.result == 'failure' && needs.plan.outputs.portable_ids != '[]')
-          || (needs.plan.outputs.run_native == 'false' && needs.plugin-programs.result == 'skipped')) }}
+      ${{ needs.plan.outputs.run_plugins == 'true'
+        && (vars.CI_SHARE_PLUGIN_HOST == 'false' || needs.plan.outputs.run_plugin_host != 'true') }}
     permissions:
       contents: read
-    uses: ./.github/workflows/plugin-build.yml
+    uses: ./.github/workflows/plugin-cli.yml
+
+  plugin-portable:
+    needs: [plan, plugin-host, plugin-cli]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.portable_batches != '[]'
+        && (needs.plugin-host.result == 'success' || needs.plugin-cli.result == 'success') }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/plugin-pack.yml
     with:
-      plugin_ids: ${{ needs.plugin-programs.result == 'failure' && needs.plan.outputs.portable_ids || needs.plan.outputs.plugin_ids }}
-      native_ids: ${{ needs.plan.outputs.native_ids }}
-      shared_host: ${{ needs.plugin-host.result == 'success' }}
+      batches: ${{ needs.plan.outputs.portable_batches }}
+      native: false
+      # run_plugin_host means at least one signed suite was selected, even
+      # when host sharing is off. Leave room for those longer-running jobs.
+      max_parallel: ${{ needs.plan.outputs.run_plugin_host == 'true' && 2 || 4 }}
+
+  plugin-native:
+    needs: [plan, plugin-host, plugin-cli, plugin-programs]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.run_native == 'true'
+        && (needs.plugin-host.result == 'success' || needs.plugin-cli.result == 'success')
+        && needs.plugin-programs.result == 'success' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/plugin-pack.yml
+    with:
+      batches: ${{ needs.plan.outputs.native_batches }}
+      native: true
 
   signed-catalog:
     name: Signed packages and isolated runtime profiles (catalog)
@@ -446,10 +474,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && env.SUITE == 'catalog' }}
       - *cache-hit
       - uses: Swatinem/rust-cache@v2
-        if: vars.CI_SHARE_PLUGIN_HOST != 'false' && env.SUITE != 'catalog'
+        if: vars.CI_SHARE_PLUGIN_HOST != 'false'
         id: staged-cargo-cache
         with:
-          # Upgrade fixtures compile outside the workspace with Cargo's default release profile.
+          # Every suite builds staged upgrades, including Catalog's OpenSky companion.
           shared-key: signed-guests-staged
           workspaces: '. -> target/plugin-wasm-staged'
           save-if: ${{ github.ref == 'refs/heads/main' && env.SUITE == 'sessions' }}
@@ -463,7 +491,7 @@ jobs:
         run: |
           mkdir -p target/debug
           tar -C target/debug --zstd -xf "$RUNNER_TEMP/plugin-host.tar.zst"
-          for bin in target/debug/agistack-{host,plugin-host,browser-mcp,cua-mcp,lsp-mcp,opensky-ui}; do
+          for bin in target/debug/agistack-{host,plugin-host,browser-mcp,cua-mcp,cua-helper,lsp-mcp,opensky-ui}; do
             test -x "$bin"
           done
       - uses: pnpm/action-setup@v6
@@ -477,11 +505,15 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
         run: pnpm install --frozen-lockfile
-      - name: Install clangd for workspace definition lookups
+      - name: Install clangd and private GTK test dependencies
         if: env.SUITE == 'tools-e2e'
         run: |
-          test -x /usr/bin/clangd || (sudo apt-get update && sudo apt-get install -y clangd)
+          sudo apt-get update
+          packages=(at-spi2-core dbus-daemon python3-gi python3-pil gir1.2-gtk-3.0 xvfb xauth weston xwayland)
+          test -x /usr/bin/clangd || packages+=(clangd)
+          sudo apt-get install --no-install-recommends -y "${packages[@]}"
           test -x /usr/bin/clangd
+          test -x /usr/bin/Xvfb
       - name: Build, sign and exercise local packages
         env:
           AGISTACK_SDK_ROOT: ${{ github.workspace }}
@@ -492,11 +524,21 @@ jobs:
         run: |
           AGISTACK_E2E_UNSIGNED_CACHE=$(mktemp -d "$RUNNER_TEMP/unsigned.XXXXXXXX")
           export AGISTACK_E2E_UNSIGNED_CACHE
+          # Only Catalog and Tools E2E use this override.
+          if (( $(nproc) >= 4 )); then
+            export SIGNED_TEST_WORKERS=3
+          fi
           if [[ "${{ needs.plugin-host.result }}" == success ]]; then
             make -o plugin-test-host "test-plugin-$SUITE"
           else
             make "test-plugin-$SUITE"
           fi
+      - name: Exercise native Linux CUA with isolated AT-SPI, X11 and Wayland
+        if: env.SUITE == 'tools-e2e'
+        env:
+          AGISTACK_XVFB: /usr/bin/Xvfb
+          AGISTACK_CUA_TEST_WAYLAND: "1"
+        run: make test-cua-linux-fixtures
 
   signed-sessions:
     name: Signed packages and isolated runtime profiles (sessions)
@@ -529,9 +571,10 @@ jobs:
     name: Signed packages and isolated runtime profiles (tools)
     needs: [plan, tools-rust, tools-e2e]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
       - name: Verify tools native and E2E gate
+        shell: bash
         run: |
           set -euo pipefail
           test "${{ needs.plan.result }}" = success

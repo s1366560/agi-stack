@@ -154,8 +154,18 @@ describe('RealtimeModelCard', () => {
       clear: false,
     });
 
-    // Clear the realtime slot cleanly.
+    // Clear the realtime slot requires confirmation; cancel preserves active state.
     fireEvent.click(screen.getByTestId('llm-realtime-clear-btn'));
+    const clearCancelDlg = screen.getByRole('dialog');
+    fireEvent.click(Array.from(clearCancelDlg.querySelectorAll('button'))[0]);
+    expect(requests).toHaveLength(1);
+    expect(screen.getByTestId('llm-realtime-status-pill').textContent).toBe('Active');
+
+    // Confirming clears the realtime slot cleanly.
+    fireEvent.click(screen.getByTestId('llm-realtime-clear-btn'));
+    const clearConfirmDlg = screen.getByRole('dialog');
+    const clearConfirmBtns = Array.from(clearConfirmDlg.querySelectorAll('button'));
+    fireEvent.click(clearConfirmBtns[clearConfirmBtns.length - 1]);
     await waitFor(() => {
       expect(screen.getByTestId('llm-realtime-status-pill').textContent).toBe('Not configured');
       expect(screen.queryByTestId('llm-realtime-clear-btn')).toBeNull();

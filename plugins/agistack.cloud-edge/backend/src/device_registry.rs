@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use agistack_cloud_edge_contracts::{
-    DeviceKind, DevicePresenceRequest, DeviceStatus, DeviceTunnelFrame, UserDeviceDto,
+    DeviceKind, DevicePresenceRequest, DeviceStatus, DeviceTunnelFrame, ExecutionModelDto,
+    UserDeviceDto,
 };
 use agistack_plugin_sdk::native::{PrincipalContext, RuntimeError, RuntimeResult, ScopedHostApi};
 use serde_json::json;
@@ -89,6 +90,7 @@ pub(crate) struct TunnelDeviceInfo {
     pub app_version: String,
     pub capabilities: Vec<String>,
     pub workspaces: Vec<String>,
+    pub execution_model: Option<ExecutionModelDto>,
 }
 
 impl DeviceRegistry {
@@ -149,6 +151,7 @@ impl DeviceRegistry {
             app_version: info.app_version,
             capabilities: info.capabilities,
             workspaces: info.workspaces,
+            execution_model: info.execution_model.filter(ExecutionModelDto::valid),
             status: DeviceStatus::Online,
             connected_at_ms: now,
             last_seen_at_ms: now,
@@ -199,6 +202,7 @@ impl DeviceRegistry {
             app_version: req.app_version,
             capabilities: Vec::new(),
             workspaces: Vec::new(),
+            execution_model: None,
             status: DeviceStatus::Online,
             connected_at_ms: now,
             last_seen_at_ms: now,
@@ -229,8 +233,12 @@ impl DeviceRegistry {
             ),
             None => (None, None),
         };
+        // Keep model metadata in the live, fenced presence only. Recorded
+        // device history and generic change events must not disclose it.
+        let mut history = dto.clone();
+        history.execution_model = None;
         let record = PersistedDeviceRecord {
-            dto: dto.clone(),
+            dto: history,
             owner_replica_id,
             owner_connection_id,
         };
@@ -246,7 +254,7 @@ impl DeviceRegistry {
             },
         );
         drop(writer);
-        self.publish_device_changed(principal, &dto).await;
+        self.publish_device_changed(principal, &record.dto).await;
         Ok(dto)
     }
 
@@ -256,6 +264,7 @@ impl DeviceRegistry {
         device_id: &str,
         connection_id: &str,
         active_tasks: usize,
+        execution_model: Option<ExecutionModelDto>,
     ) -> bool {
         let key = DeviceKey::new(&principal.tenant_id, &principal.user_id, device_id);
         let Ok(mut devices) = self.devices.write() else {
@@ -273,6 +282,7 @@ impl DeviceRegistry {
         }
         dev.dto.last_seen_at_ms = now_ms();
         dev.dto.active_tasks = active_tasks;
+        dev.dto.execution_model = execution_model.filter(ExecutionModelDto::valid);
         dev.dto.status = if active_tasks > 0 {
             DeviceStatus::Busy
         } else {
@@ -331,6 +341,7 @@ impl DeviceRegistry {
             }
         }
         device.dto.status = DeviceStatus::Offline;
+        device.dto.execution_model = None;
         device.dto.active_tasks = 0;
         let (owner_replica_id, owner_connection_id) = match self.relay.as_ref() {
             Some(relay) => (Some(relay.replica_id().to_string()), removed_connection_id),
@@ -425,6 +436,7 @@ impl DeviceRegistry {
             {
                 continue;
             }
+            record.dto.execution_model = None;
             if record.dto.kind == DeviceKind::Web {
                 if !record.dto.device_id.starts_with("web-")
                     || now.saturating_sub(record.dto.last_seen_at_ms) >= ttl_ms
@@ -449,6 +461,9 @@ impl DeviceRegistry {
                 && k.user_id == principal.user_id
             {
                 let mut dto = device.dto.clone();
+                if now.saturating_sub(dto.last_seen_at_ms) >= ttl_ms {
+                    dto.execution_model = None;
+                }
                 if let Some(tunnel) = device.tunnel.as_ref().filter(|t| t.tx.is_closed()) {
                     let peer_online = self.relay.as_ref().is_some_and(|relay| {
                         by_id.get(&k.device_id).is_some_and(|persisted| {
@@ -463,6 +478,7 @@ impl DeviceRegistry {
                         continue;
                     }
                     dto.status = DeviceStatus::Offline;
+                    dto.execution_model = None;
                     dto.active_tasks = 0;
                 }
                 by_id.insert(

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 import type { PluginSettingsViewProps } from '@agistack/plugin-ui-sdk';
 import { CloudSandboxSettingsView } from './client';
@@ -250,3 +250,100 @@ it('isolates old edits after a target change, guards unsaved data and hides comp
   expect((screen.getByRole('button',{name:/Apply/}) as HTMLButtonElement).disabled).toBe(true);
   third.unmount();
 });
+
+function sandboxStorage(persistence: string, supported: boolean | undefined = true) {
+  const scope = { locale: 'en' };
+  const configure = vi.fn();
+  const status = {
+    active_provider: 'cubesandbox', lifecycle: 'per_session', idle_timeout_secs: 600,
+    allow_internet_access: false, cubesandbox_api_url: 'https://cube.example',
+    cubesandbox_domain: 'cube.example', cubesandbox_proxy_node_ip: '', cubesandbox_proxy_port: 80,
+    cubesandbox_template_id: 'base', docker_image: 'image', persistence_mode: persistence,
+    durable_workspace_supported: persistence === 'durable_volume',
+  };
+  const providers = [
+    { provider_id: 'cubesandbox', display_name: 'Cube', capabilities: {
+      supports_volumes: true, supports_durable_workspace: supported,
+    } },
+    { provider_id: 'docker', display_name: 'Docker', capabilities: {
+      supports_volumes: false, supports_durable_workspace: false,
+    } },
+  ];
+  const props = { sdk: {
+    scope: { getSnapshot: () => scope, subscribe: () => () => {} },
+    routes: { fetch: async (path: string, init?: RequestInit) => {
+      if (path === '/configure') return configure(JSON.parse(String(init?.body)));
+      if (path === '/status') return status;
+      return { providers, sandboxes: [] };
+    } },
+  } } as unknown as PluginSettingsViewProps;
+  return { ...render(<CloudSandboxSettingsView {...props}/>), configure };
+}
+
+it('offers durable storage only for a provider that reports both volume capabilities', async () => {
+  const page = sandboxStorage('ephemeral_local_dev');
+  const select = await screen.findByLabelText('Cloud sandbox provider');
+  expect(screen.queryByRole('option', { name: /Durable volume/i })).toBeTruthy();
+  fireEvent.change(select, { target: { value: 'docker' } });
+  expect(screen.queryByRole('option', { name: /Durable volume/i })).toBeNull();
+  expect(page.configure).not.toHaveBeenCalled();
+  page.unmount();
+  const unsupported = sandboxStorage('ephemeral_local_dev', false);
+  await screen.findByLabelText('Cloud sandbox provider');
+  expect(screen.queryByRole('option', { name: /Durable volume/i })).toBeNull();
+  unsupported.unmount();
+});
+
+it('keeps a durable draft during a provider conflict and requires explicit acknowledgement to downgrade', async () => {
+  const page = sandboxStorage('durable_volume');
+  const select = await screen.findByLabelText('Cloud sandbox provider');
+  const storage = screen.getByLabelText('Workspace Persistence Mode') as HTMLSelectElement;
+  const submit = screen.getByRole('button', { name: /Apply/ }) as HTMLButtonElement;
+  fireEvent.change(select, { target: { value: 'docker' } });
+  expect(screen.getByRole('alert').textContent).toContain('docker');
+  expect(storage.value).toBe('durable_volume');
+  expect(submit.disabled).toBe(true);
+  fireEvent.click(submit);
+  expect(page.configure).not.toHaveBeenCalled();
+  fireEvent.change(select, { target: { value: 'cubesandbox' } });
+  expect(storage.value).toBe('durable_volume');
+  expect(submit.disabled).toBe(false);
+  fireEvent.change(storage, { target: { value: 'ephemeral_local_dev' } });
+  expect(submit.disabled).toBe(true);
+  fireEvent.click(screen.getByRole('checkbox', { name: /temporary storage/i }));
+  expect(submit.disabled).toBe(false);
+  fireEvent.change(select, { target: { value: 'docker' } });
+  expect(submit.disabled).toBe(true);
+  expect(page.configure).not.toHaveBeenCalled();
+  page.unmount();
+});
+
+it('retains the requested durability when a successful write reads back as temporary', async () => {
+  const page = sandboxStorage('ephemeral_local_dev');
+  const storage = await screen.findByLabelText('Workspace Persistence Mode') as HTMLSelectElement;
+  fireEvent.change(storage, {target:{value:'durable_volume'}});
+  const submit = screen.getByRole('button',{name:/Apply/}) as HTMLButtonElement;
+  await act(async () => fireEvent.click(submit));
+  expect(page.configure).toHaveBeenCalledOnce();
+  expect(page.configure).toHaveBeenCalledWith(expect.objectContaining({persistence_mode:'durable_volume'}));
+  expect(screen.getByRole('alert').textContent).toContain('unconfirmed');
+  expect(submit.disabled).toBe(true);
+  expect(storage.value).toBe('durable_volume');
+  page.unmount();
+});
+
+it('shows idle timeout for cubesandbox and provides inline refresh inside write-error alerts', async () => {
+  const page = sandboxStorage('ephemeral_local_dev');
+  const timeout = await screen.findByLabelText('Idle Timeout (seconds)');
+  expect((timeout as HTMLInputElement).value).toBe('600');
+  fireEvent.change(timeout, { target: { value: '900' } });
+  expect((timeout as HTMLInputElement).value).toBe('900');
+  page.configure.mockRejectedValueOnce(new Error('network timeout'));
+  fireEvent.click(screen.getByRole('button', { name: /Apply/ }));
+  const alert = await screen.findByRole('alert');
+  const inlineRefresh = within(alert).getByTestId('sandbox-error-refresh');
+  fireEvent.click(inlineRefresh);
+  await waitFor(() => expect(screen.queryByTestId('sandbox-error-refresh')).toBeNull());
+  page.unmount();
+});
+

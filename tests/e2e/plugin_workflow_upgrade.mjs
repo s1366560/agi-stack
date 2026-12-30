@@ -12,7 +12,7 @@ import {signedPackages} from './lib/signed_packages.mjs';
 import {release, withoutUi} from './lib/stream_upgrade.mjs';
 
 const workflows = '/api/v1/p/agistack.workflows/workflows';
-const route = workflows + '/same/run';
+const runRoute = id => workflows + '/' + encodeURIComponent(id) + '/run';
 const control = '/api/v1/plugins/agistack.workflows';
 
 function packages(kit) {
@@ -25,13 +25,14 @@ function packages(kit) {
     (_,base,n) => base + (Number(n)+1) + '"');
   writeFileSync(manifest,next);
   const third = kit.pack('workflows',source,{cacheKey:'workflows-third'});
-  // 0.3.0 added only UI grants. A UI migration cannot authorize the
-  // journal capability introduced in the next release.
-  writeFileSync(manifest,next.replace(/^version = ".+"$/m,'version = "0.3.0"')
+  // 0.3.0 added only UI grants and predated explicit [compatibility.service_contracts].
+  // A UI migration cannot authorize the journal capability introduced in the next release.
+  const withoutServiceContract = text => text.replace(/\n?\[compatibility\.service_contracts\]\nworkflows = "\^1\.0\.0"\n/m, '\n');
+  writeFileSync(manifest,withoutServiceContract(next).replace(/^version = ".+"$/m,'version = "0.3.0"')
     .replace('    "storage:journal:self",\n',''));
   const uiOnly = kit.pack('workflows',source,{cacheKey:'workflows-ui-only'});
   // Reproduce the pre-slot delegate through the same signing path.
-  const delegate = withoutUi(next.replace('parallel = true\n','')
+  const delegate = withoutUi(withoutServiceContract(next).replace('parallel = true\n','')
     .replace(/^version = ".+"$/m,'version = "0.2.2"')
     .replace('    "storage:journal:self",\n',''));
   writeFileSync(manifest,delegate);
@@ -88,10 +89,9 @@ test('signed workflows preserve definition, inputs, completed branches and polic
       assert.equal(job.needs_restart,false);
       return get(control+'/release');
     };
-    const start = async (name,code,register=true) => {
+    const start = async (id,name,code) => {
       const {session_id} = await host.createSession({title:name});
-      if (register) await post(workflows,definition(name));
-      const run = await post(route,{session_id,input:{code,hidden:'private-input'}});
+      const run = await post(runRoute(id),{session_id,input:{code,hidden:'private-input'}});
       assert.equal(run.status,'awaiting_approval');
       assert.equal(JSON.parse(run.steps[1].output).prompt,name+' confirm '+code+'?');
       assert.equal(run.steps[0].status,'completed');
@@ -100,6 +100,7 @@ test('signed workflows preserve definition, inputs, completed branches and polic
       return run;
     };
     const resume = async (run,name,code,prefix) => {
+      const route = runRoute(run.workflow_id);
       const original = approval(run);
       const result = await post(route,original);
       assert.equal(result.status,'completed');
@@ -145,18 +146,27 @@ test('signed workflows preserve definition, inputs, completed branches and polic
     await kit.install(host,['llm-router','agent-runtime']);
     assert.equal((await host.configureMockLlm(mock)).ok,true);
     const v1 = await publish(first);
-    const old = await start('One','A');
+    await post(workflows,definition('One'));
+    const old = await start('same','One','A');
+    const route = runRoute(old.workflow_id);
     const pid = host.child.pid;
     const v2 = await publish(second);
     assert.equal(host.child.pid,pid);
     assert.equal(v2.previous_artifact,v1.artifact);
-    const fresh = await start('Two','B');
+    // A legacy client cannot overwrite the definition still used by V1.
+    const duplicate = () => host.request('POST',workflows,{json:definition('Two')});
+    assert.equal((await duplicate()).status,409);
+    assert.equal((await get(workflows)).find(d=>d.id==='same').name,'One');
+    const created = await post(workflows,{...definition('Two'),id:undefined});
+    assert.ok(created.id && created.id !== old.workflow_id);
+    const fresh = await start(created.id,'Two','B');
     assert.deepEqual(await get(inspect(old)),old);
     await host.stop({keepDirs:true});
     host = await startHost(options);
     await publish(third,true);
     assert.deepEqual(await get(inspect(old)),old);
     assert.deepEqual(await get(inspect(fresh)),fresh);
+    assert.equal((await duplicate()).status,409);
     assert.equal((await host.request('GET',inspect(old,fresh.session_id))).status,404);
     const wrong = {...approval(old),session_id:fresh.session_id};
     assert.equal((await host.request('POST',route,{json:wrong})).status,409);
@@ -172,16 +182,18 @@ test('signed workflows preserve definition, inputs, completed branches and polic
     assert.equal(rolled.needs_restart,false);
     assert.equal(host.child.pid,livePid);
     assert.equal((await get(control+'/release')).artifact,v1.artifact);
-    assert.equal((await get(workflows)).find(d=>d.id==='same').name,'Two');
+    const stored = await get(workflows);
+    assert.equal(stored.find(d=>d.id==='same').name,'One');
+    assert.equal(stored.find(d=>d.id===created.id).name,'Two');
     await publish(third,true);
     // Same stored workflow. A fresh run after rollback must use V1 while
     // the still waiting V2 run keeps its original prompts and checkpoint.
-    const restored = await start('Two','C',false);
+    const restored = await start(created.id,'Two','C');
     await resume(restored,'Two','C','');
     const newer = await resume(fresh,'Two','B','v2: ');
     await publish(third);
     assert.deepEqual(await post(route,approval(old)),done);
-    assert.deepEqual(await post(route,approval(fresh)),newer);
+    assert.deepEqual(await post(runRoute(fresh.workflow_id),approval(fresh)),newer);
 
     // The original runs did not require either optional provider. Missing
     // PTC must stop execution before the next step. A newly installed PTC

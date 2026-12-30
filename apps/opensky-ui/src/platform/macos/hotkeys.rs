@@ -4,7 +4,6 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -81,7 +80,6 @@ struct HotkeyCallbackState {
     events: Arc<Mutex<VecDeque<SurfaceEvent>>>,
     waker: Arc<Mutex<Option<Arc<Notify>>>>,
     main_hotkey_id: Mutex<String>,
-    approval_open: AtomicBool,
     last_escape: Mutex<Option<Instant>>,
 }
 
@@ -118,16 +116,12 @@ unsafe extern "C" fn carbon_hotkey_handler(
             SurfaceEvent::HotkeyTriggered(id)
         }
         HOTKEY_ID_ESCAPE => {
-            if state.approval_open.load(Ordering::Acquire) {
-                SurfaceEvent::ApprovalHotkeyDeny
-            } else {
-                let now = Instant::now();
-                let mut last = state.last_escape.lock().unwrap_or_else(|e| e.into_inner());
-                let double_escape =
-                    last.is_some_and(|prev| now.duration_since(prev) <= DOUBLE_ESCAPE_WINDOW);
-                *last = Some(now);
-                SurfaceEvent::EscapePressed { double_escape }
-            }
+            let now = Instant::now();
+            let mut last = state.last_escape.lock().unwrap_or_else(|e| e.into_inner());
+            let double_escape =
+                last.is_some_and(|prev| now.duration_since(prev) <= DOUBLE_ESCAPE_WINDOW);
+            *last = Some(now);
+            SurfaceEvent::EscapePressed { double_escape }
         }
         HOTKEY_ID_APPROVAL_CONFIRM => SurfaceEvent::ApprovalHotkeyApprove,
         _ => return 0,
@@ -168,7 +162,6 @@ impl MacHotkeyManager {
             events,
             waker,
             main_hotkey_id: Mutex::new(String::new()),
-            approval_open: AtomicBool::new(false),
             last_escape: Mutex::new(None),
         }));
         let spec: EventTypeSpec = [K_EVENT_CLASS_KEYBOARD, K_EVENT_HOT_KEY_PRESSED];
@@ -266,11 +259,6 @@ impl MacHotkeyManager {
     }
 
     pub fn sync_approval_hotkey(&mut self, approval_open: bool) {
-        unsafe {
-            (*self.state_ptr)
-                .approval_open
-                .store(approval_open, Ordering::Release);
-        }
         if approval_open == !self.approval_ref.is_null() {
             return;
         }
@@ -366,8 +354,46 @@ fn parse_macos_accelerator(accel: &str) -> Option<(u32, u32)> {
             "k" => keycode = Some(40),
             "n" => keycode = Some(45),
             "m" => keycode = Some(46),
+            "0" => keycode = Some(29),
+            "1" => keycode = Some(18),
+            "2" => keycode = Some(19),
+            "3" => keycode = Some(20),
+            "4" => keycode = Some(21),
+            "5" => keycode = Some(23),
+            "6" => keycode = Some(22),
+            "7" => keycode = Some(26),
+            "8" => keycode = Some(28),
+            "9" => keycode = Some(25),
+            "f1" => keycode = Some(122),
+            "f2" => keycode = Some(120),
+            "f3" => keycode = Some(99),
+            "f4" => keycode = Some(118),
+            "f5" => keycode = Some(96),
+            "f6" => keycode = Some(97),
+            "f7" => keycode = Some(98),
+            "f8" => keycode = Some(100),
+            "f9" => keycode = Some(101),
+            "f10" => keycode = Some(109),
+            "f11" => keycode = Some(103),
+            "f12" => keycode = Some(111),
             _ => return None,
         }
     }
     Some((mods, keycode?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_digits_and_function_keys_on_macos() {
+        assert_eq!(
+            parse_macos_accelerator("CommandOrControl+Shift+1"),
+            Some((CMD_KEY | SHIFT_KEY, 18))
+        );
+        assert_eq!(parse_macos_accelerator("Alt+F8"), Some((OPTION_KEY, 100)));
+        assert_eq!(parse_macos_accelerator("Command+F12"), Some((CMD_KEY, 111)));
+        assert!(parse_macos_accelerator("Command+UnknownKey").is_none());
+    }
 }

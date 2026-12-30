@@ -154,11 +154,14 @@ impl WaylandInputState {
     }
 
     pub fn handle_key(&mut self, linux_evdev_key: u32, emit: &mut impl FnMut(SurfaceEvent)) {
+        let card_focused = self.approval_open
+            && self.keyboard_surface.is_some()
+            && self.keyboard_surface == self.surfaces.approval;
         // Linux evdev keycodes (Wayland wl_keyboard sends raw evdev scancodes).
         match linux_evdev_key {
             1 => {
                 // KEY_ESC
-                if self.approval_open {
+                if card_focused {
                     emit(SurfaceEvent::ApprovalHotkeyDeny);
                     return;
                 }
@@ -172,8 +175,29 @@ impl WaylandInputState {
             14 if self.panel_editing && !self.preedit_active => {
                 emit(SurfaceEvent::ImeBackspace);
             }
+            111 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeDeleteForward);
+            }
+            105 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeCursorLeft);
+            }
+            106 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeCursorRight);
+            }
+            102 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeCursorHome);
+            }
+            107 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeCursorEnd);
+            }
+            103 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeHistoryPrev);
+            }
+            108 if self.panel_editing && !self.preedit_active => {
+                emit(SurfaceEvent::ImeHistoryNext);
+            }
             28 | 96 => {
-                if self.approval_open && self.ctrl_down && self.shift_down {
+                if card_focused && self.ctrl_down && self.shift_down {
                     emit(SurfaceEvent::ApprovalHotkeyApprove);
                 } else if self.panel_editing && !self.preedit_active {
                     emit(SurfaceEvent::ImeSubmit {
@@ -238,12 +262,15 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                     state.emit(SurfaceEvent::ApprovalClick { x, y });
                 }
             }
-            wl_pointer::Event::Axis { value, .. }
-                if state.input.pointer_surface == state.input.surfaces.approval =>
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value,
+                ..
+            } if state.input.pointer_surface.is_some()
+                && state.input.pointer_surface == state.input.surfaces.approval =>
             {
                 state.emit(SurfaceEvent::ApprovalScroll {
                     delta_y: (value as f32) * 3.0,
-                    reached_bottom: false,
                 });
             }
             _ => {}
@@ -340,12 +367,40 @@ fn evdev_us_ascii(code: u32, shift: bool) -> Option<char> {
             let shifted = b"!@#$%^&*()"[(code - 2) as usize];
             (if shift { shifted } else { unshifted }) as char
         }
+        12 => {
+            if shift {
+                '_'
+            } else {
+                '-'
+            }
+        }
+        13 => {
+            if shift {
+                '+'
+            } else {
+                '='
+            }
+        }
         16..=25 => {
             let base = b"qwertyuiop"[(code - 16) as usize] as char;
             if shift {
                 base.to_ascii_uppercase()
             } else {
                 base
+            }
+        }
+        26 => {
+            if shift {
+                '{'
+            } else {
+                '['
+            }
+        }
+        27 => {
+            if shift {
+                '}'
+            } else {
+                ']'
             }
         }
         30..=38 => {
@@ -356,12 +411,61 @@ fn evdev_us_ascii(code: u32, shift: bool) -> Option<char> {
                 base
             }
         }
+        39 => {
+            if shift {
+                ':'
+            } else {
+                ';'
+            }
+        }
+        40 => {
+            if shift {
+                '"'
+            } else {
+                '\''
+            }
+        }
+        41 => {
+            if shift {
+                '~'
+            } else {
+                '`'
+            }
+        }
+        43 => {
+            if shift {
+                '|'
+            } else {
+                '\\'
+            }
+        }
         44..=50 => {
             let base = b"zxcvbnm"[(code - 44) as usize] as char;
             if shift {
                 base.to_ascii_uppercase()
             } else {
                 base
+            }
+        }
+        51 => {
+            if shift {
+                '<'
+            } else {
+                ','
+            }
+        }
+        52 => {
+            if shift {
+                '>'
+            } else {
+                '.'
+            }
+        }
+        53 => {
+            if shift {
+                '?'
+            } else {
+                '/'
             }
         }
         57 => ' ',
@@ -414,6 +518,48 @@ mod tests {
     }
 
     #[test]
+    fn wayland_keyboard_maps_slash_commands_and_url_punctuation() {
+        let mut input = WaylandInputState {
+            panel_editing: true,
+            ..Default::default()
+        };
+        let mut out = String::new();
+        let press = |input: &mut WaylandInputState, code: u32, shift: bool, out: &mut String| {
+            input.shift_down = shift;
+            input.handle_key(code, &mut |ev| {
+                if let SurfaceEvent::ImeCommit(s) = ev {
+                    out.push_str(&s);
+                }
+            });
+        };
+        // Type: /a-b_c=1:2.3?k,v[0]
+        for (code, shift) in [
+            (53, false), // /
+            (30, false), // a
+            (12, false), // -
+            (48, false), // b
+            (12, true),  // _
+            (46, false), // c
+            (13, false), // =
+            (2, false),  // 1
+            (39, true),  // :
+            (3, false),  // 2
+            (52, false), // .
+            (4, false),  // 3
+            (53, true),  // ?
+            (37, false), // k
+            (51, false), // ,
+            (47, false), // v
+            (26, false), // [
+            (11, false), // 0
+            (27, false), // ]
+        ] {
+            press(&mut input, code, shift, &mut out);
+        }
+        assert_eq!(out, "/a-b_c=1:2.3?k,v[0]");
+    }
+
+    #[test]
     fn wayland_approval_physical_hotkeys_route_escape_and_ctrl_shift_enter() {
         let mut input = WaylandInputState {
             approval_open: true,
@@ -423,6 +569,15 @@ mod tests {
         };
 
         let mut events = Vec::new();
+        input.handle_key(28, &mut |ev| events.push(ev));
+        input.handle_key(1, &mut |ev| events.push(ev));
+        assert!(matches!(
+            events.as_slice(),
+            [SurfaceEvent::EscapePressed { .. }]
+        ));
+        events.clear();
+        input.surfaces.approval = Some(ObjectId::null());
+        input.keyboard_surface = input.surfaces.approval.clone();
         input.handle_key(28, &mut |ev| events.push(ev)); // KEY_ENTER
         input.handle_key(1, &mut |ev| events.push(ev)); // KEY_ESC
         assert_eq!(

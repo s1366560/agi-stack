@@ -69,6 +69,7 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
   const [appsError, setAppsError] = useState<string | null>(null);
   const appRead = useRef(0);
   const reads = useRef(0);
+  const systemReads = useRef(0);
   const uncertain = useRef(0);
   const [checked,setChecked] = useState(0);
   const [icons, setIcons] = useState<Record<string, string>>({});
@@ -105,12 +106,13 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
     const previous = uncertain.current;
     const latest = () => token === reads.current;
     const current = ++appRead.current;
+    const systemToken = ++systemReads.current;
     const system = fetchSystemPermissions(sdk).then(res => {
-      if (!latest()) return;
+      if (!latest() || systemToken !== systemReads.current) return;
       setSysPerms(res);
       setSysError(null);
     }, () => {
-      if (!latest()) return;
+      if (!latest() || systemToken !== systemReads.current) return;
       setSysPerms(null);
       setSysError(tr('cua.systemLoadFailed'));
       return false;
@@ -155,6 +157,7 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
     window.addEventListener('focus', onFocus);
     return () => {
       reads.current++;
+      systemReads.current++;
       appRead.current++;
       window.removeEventListener('focus', onFocus);
     };
@@ -186,11 +189,14 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
     setBusyAction(`req:${permission}`);
     setActionError(null);
     setNotice(null);
+    const token = ++systemReads.current;
     try {
       const updated = await requestSystemPermission(sdk, permission, locale || 'en');
+      if (token !== systemReads.current) return;
       setSysPerms(updated);
       setSysError(null);
     } catch {
+      if (token !== systemReads.current) return;
       report('write',true);
       setSysError(tr('cua.requestUnconfirmed'));
     } finally {
@@ -204,7 +210,8 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
     setActionError(null);
     setNotice(null);
     try {
-      await openSystemPermissionSettings(sdk, permission, locale || 'en');
+      const result = await openSystemPermissionSettings(sdk, permission, locale || 'en');
+      if (result.opened !== true) setActionError(tr('cua.settingsOpenFailed'));
     } catch {
       setActionError(tr('cua.settingsOpenFailed'));
     } finally {
@@ -349,8 +356,9 @@ export function ComputerUseSettingsPanel({ sdk, reportIssue, registerCloseGuard 
                 <div className="cua-perm-row" key={perm} data-testid={`cua-perm-${perm}`}>
                   <div className="cua-perm-info">
                     <span className="cua-perm-name">{label}</span>
+                    <span className="cua-muted">{tr(perm === 'accessibility' ? 'cua.axPurpose' : 'cua.screenPurpose')}</span>
                     {sysPerms?.responsible_process?.name && (
-                      <span className="cua-muted">{sysPerms.responsible_process.name}</span>
+                      <span className="cua-muted" title={sysPerms.responsible_process.path ?? undefined}>{sysPerms.responsible_process.name}</span>
                     )}
                   </div>
                   <div className="cua-perm-actions">

@@ -16,10 +16,9 @@ pub mod dispatch;
 
 mod checkpoint;
 mod follow_up;
-mod supervision_checkpoint;
+mod stopped_turn;
 pub use checkpoint::{InputFence, ResumeCheckpoint};
 pub use follow_up::FollowUp;
-pub use supervision_checkpoint::{SupervisionIntervention, SupervisionPause};
 
 mod durable_hitl;
 pub mod durable_inbox;
@@ -51,17 +50,18 @@ pub use turn_overrides::{
 };
 mod upgrade;
 pub use upgrade::AgentAdmission;
+mod shared_screen;
 mod workspace_model;
+pub use shared_screen::{capture_filename, user_upload_filename};
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
 use agistack_core::agent::compaction_seam::CompactionPolicy;
-use agistack_core::agent::doom_loop::SupervisorPort;
 use agistack_core::agent::loop_driver::SurfaceModelPort;
 use agistack_core::agent::ptc::PtcRuntimePort;
-use agistack_core::agent::session::{EpochHeader, SessionHeader, SessionPersistencePort};
+use agistack_core::agent::session::{SessionHeader, SessionPersistencePort};
 use agistack_core::agent::session_lease::SessionLeasePort;
 use agistack_core::agent::spill::SpillStorePort;
 use agistack_core::agent::subagent::SubagentProvider;
@@ -71,7 +71,7 @@ use agistack_runtime::{HostEventBus, Volatile};
 use tokio::sync::broadcast;
 
 use crate::attachments::AttachmentStorePort;
-use crate::audit_log::{AuditLogService, AuditPersistencePort, AuditRecordInput};
+use crate::audit_log::{AuditLogService, AuditPersistencePort};
 use crate::event_bridge::EventBusToolPolicy;
 use crate::fs_observation::{FsObservationPolicy, FsPortFactory, WorkspaceAuthValidator};
 use crate::guards::{
@@ -84,7 +84,6 @@ use crate::runtime::snapshot::HarnessApprovalNotifier;
 use crate::runtime::subagent_coordinator::SubagentCoordinator;
 use crate::session_ops::normalize_tenant_id;
 use crate::session_workspace::WorkspaceMounts;
-use crate::supervisor::LlmSupervisor;
 
 pub use crate::runtime_types::{HarnessConfig, HarnessEvent};
 
@@ -115,7 +114,6 @@ pub struct HarnessRuntime {
     pub(crate) repeat_tool_policy: RepeatToolReminderPolicy,
     pub(crate) spill: Option<Arc<dyn SpillStorePort>>,
     pub(crate) ptc: Option<Arc<dyn PtcRuntimePort>>,
-    pub(crate) supervisor: Arc<Volatile<Option<Arc<dyn SupervisorPort>>>>,
     pub(crate) tool_providers: Vec<Arc<dyn ToolHost>>,
     pub(crate) dynamic_tool_providers: Arc<RwLock<BTreeMap<String, Arc<dyn ToolHost>>>>,
     pub(crate) pipeline: Arc<ToolExecutionPipeline>,
@@ -211,7 +209,6 @@ impl HarnessRuntime {
             repeat_tool_policy,
             spill: None,
             ptc: None,
-            supervisor: Arc::new(Volatile::new(None)),
             tool_providers: Vec::new(),
             dynamic_tool_providers: Arc::new(RwLock::new(BTreeMap::new())),
             pipeline: Arc::new(base_pipeline),
@@ -337,11 +334,6 @@ impl HarnessRuntime {
 
     pub fn with_ptc(mut self, ptc: Arc<dyn PtcRuntimePort>) -> Self {
         self.ptc = Some(ptc);
-        self
-    }
-
-    pub fn with_supervisor(self, supervisor: Arc<dyn SupervisorPort>) -> Self {
-        self.supervisor.set(Some(supervisor));
         self
     }
 

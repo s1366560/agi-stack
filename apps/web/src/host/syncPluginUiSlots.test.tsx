@@ -301,7 +301,9 @@ it('opens the Bot view from its signed header while the page lease is pending', 
   const id = 'agistack.bot';
   const target = id + ':workspace';
   const navigate = vi.fn();
-  const sdk = createPluginUiSdk(id, { navigate, getPrincipal: () => null, notify: vi.fn() });
+  const sdk = createPluginUiSdk(id, { navigate, getPrincipal: () => ({
+    user_id:'user',tenant_id:'tenant',email:'',role:'member',permissions:['agistack.bot:use'],auth_method:'jwt',
+  }), notify: vi.fn() });
   const entry = 'ui/client.mjs';
   const module_url = '/api/v1/plugins/' + id + '/assets/' + entry + '?rev=' + rev;
   const load = vi.fn(async () => ({ BotHeaderAction }));
@@ -484,6 +486,22 @@ it('binds a multi-view header action SDK and indicator channel to its target vie
   } finally {
     clearPluginUiSlots(registry);
     vi.unstubAllGlobals();
+    cleanup();
+  }
+});
+
+it('hides even older Bot launchers without use permission while preserving other header actions', () => {
+  const registry = new SlotRegistry();
+  const navigate = vi.fn();
+  const user = {user_id:'user',tenant_id:'tenant',email:'',role:'viewer',permissions:['agistack.bot:admin'],auth_method:'jwt'};
+  const sdkFor = (id:string) => createPluginUiSdk(id,{navigate,notify:vi.fn(),getPrincipal:()=>user});
+  try {
+    syncPluginUiSlots(registry,[header('agistack.bot'),header('demo.other')],navigate,sdkFor);
+    render(<SlotRegistryProvider registry={registry}><SlotHost name="header.actions" props={{}}/></SlotRegistryProvider>);
+    expect(screen.queryByRole('button',{name:'agistack.bot'})).toBeNull();
+    expect(screen.getByRole('button',{name:'demo.other'})).toBeVisible();
+  } finally {
+    act(()=>clearPluginUiSlots(registry));
     cleanup();
   }
 });

@@ -1,39 +1,34 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Briefcase, CalendarClock, RefreshCw, Target, Trash2 } from 'lucide-react';
+import React, { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { Briefcase, CalendarClock, Target } from 'lucide-react';
 import { SlotHost, useI18n, usePluginScope } from '@agistack/plugin-ui-sdk';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { ScheduleDto } from '@agistack/orchestration-contracts/generated/ScheduleDto';
 import { translateOrchestration } from './locale';
 import type { OrchestrationI18nKey } from './locale';
-import { OccurrenceReview } from './OccurrenceReview';
 import { ScheduleIssues } from './SchedulesProvider';
 
+import { SessionRecords } from './SessionRecords';
+import { kinds } from './schedulePlan';
 import { ScheduleEditor } from './ScheduleEditor';
 import type { PlanScheduleRequest } from '@agistack/orchestration-contracts/generated/PlanScheduleRequest';
 type OrchestrationTab = 'schedules' | 'jobs' | 'goals';
 
-interface BackgroundJobItem {
-  id?: string;
-  job_id?: string;
-  name?: string;
-  title?: string;
-  status?: string;
-  updated_at_ms?: number;
-}
-
-interface SessionGoalItem {
-  summary?: string;
-  goal?: string;
-  status?: string;
-  updated_at_ms?: number;
+function canEditSchedules(sdk: PluginUiSdk) {
+  const user = sdk.auth.getPrincipal();
+  if (!user) return false;
+  if (user.role === 'superadmin' || ['local_ipc','system'].includes(user.auth_method)) return true;
+  const required = 'agistack.orchestration:write';
+  return user.permissions.some(p => p === required || (p.endsWith('*') && required.startsWith(p.slice(0,-1))));
 }
 
 export function SchedulesPanel({
   sdk,
   children,
+  params,
 }: {
   sdk: PluginUiSdk;
   children?: React.ReactNode;
+  params?: { scheduleTab?: OrchestrationTab; combinedTabs?: boolean };
 }) {
   const { routes } = sdk;
   const { t, locale: i18nLocale } = useI18n();
@@ -42,6 +37,7 @@ export function SchedulesPanel({
   const tr = (key: OrchestrationI18nKey, params?: Record<string, string | number>) =>
     translateOrchestration(key, activeLocale, t, params);
   const principal = sdk.auth.getPrincipal();
+  const editable = canEditSchedules(sdk);
   const scope = principal?.tenant_id || 'default';
   const owner = JSON.stringify([scope, principal?.project_id, principal?.user_id]);
   const access = JSON.stringify([owner, principal?.role, principal?.permissions, capabilityGeneration]);
@@ -53,12 +49,26 @@ export function SchedulesPanel({
   const locked = busy || feedback === 'unknown' || feedback === 'load';
   const generation = useRef(0);
 
-  const [tab, setTab] = useState<OrchestrationTab>('schedules');
+  const [localTab, setLocalTab] = useState<OrchestrationTab>('schedules');
+  const tab = params?.scheduleTab ?? localTab;
+  function setTab(next:OrchestrationTab) {
+    if (!params?.scheduleTab) return setLocalTab(next);
+    if (next !== tab) sdk.ui.navigate('agistack.orchestration:schedules' + (next === 'schedules' ? '' : '/' + next));
+  }
+  const listRequested = useRef(false);
   const [schedules, setSchedules] = useState<ScheduleDto[]>([]);
-  const [jobs, setJobs] = useState<BackgroundJobItem[]>([]);
-  const [goal, setGoal] = useState<SessionGoalItem | null>(null);
-  const [loadingAux, setLoadingAux] = useState(false);
-  const [auxError, setAuxError] = useState<OrchestrationI18nKey | null>(null);
+  const [hasList, setHasList] = useState(false);
+  const [confirming, setConfirming] = useState<ScheduleDto | null>(null);
+  const keepButton = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef<ScheduleDto | null>(null);
+  function keepSchedule() {
+    returnFocus.current = confirming;
+    setConfirming(null);
+  }
+  useLayoutEffect(() => {
+    if (confirming) keepButton.current?.focus();
+  }, [confirming]);
+  useLayoutEffect(() => { setConfirming(null); }, [tab, access, sessionId, schedules]);
   const load = useCallback(
     async (result: 'created' | 'cancelled' | 'unchanged' | null = null) => {
       const ticket = ++generation.current;
@@ -75,12 +85,14 @@ export function SchedulesPanel({
         const [tenant, session] = await Promise.all([list(scope), current]);
         if (ticket !== generation.current) return;
         setSchedules([...new Map([...tenant, ...session].map(row => [row.id, row])).values()]);
+        setHasList(true);
         setFeedback(result);
       } catch (error) {
         if (ticket !== generation.current) return;
         if ([401, 403, 404].includes((error as { status?: number })?.status ?? 0)) {
           setSchedules([]);
         }
+        setHasList(false);
         setFeedback('load');
       } finally {
         if (ticket === generation.current) setBusy(false);
@@ -89,69 +101,25 @@ export function SchedulesPanel({
     [routes, scope, sessionId],
   );
 
-  const auxRequest = useRef(0);
-  const loadJobs = useCallback(async () => {
-    const ticket = ++auxRequest.current;
-    setLoadingAux(true);
-    setAuxError(null);
-    try {
-      const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
-      const rows = await routes.fetch<BackgroundJobItem[]>(`/jobs${qs}`);
-      if (ticket === auxRequest.current) setJobs(Array.isArray(rows) ? rows : []);
-    } catch {
-      if (ticket !== auxRequest.current) return;
-      setJobs([]);
-      setAuxError('orchestration.loadJobsFailed');
-    } finally {
-      if (ticket === auxRequest.current) setLoadingAux(false);
-    }
-  }, [routes, sessionId]);
-
-  const loadGoal = useCallback(async () => {
-    const ticket = ++auxRequest.current;
-    if (!sessionId) {
-      setGoal(null);
-      return;
-    }
-    setLoadingAux(true);
-    setAuxError(null);
-    try {
-      const data = await routes.fetch<SessionGoalItem | null>(
-        `/goals/${encodeURIComponent(sessionId)}`,
-      );
-      if (ticket === auxRequest.current) setGoal(data ?? null);
-    } catch {
-      if (ticket !== auxRequest.current) return;
-      setGoal(null);
-      setAuxError('orchestration.loadGoalFailed');
-    } finally {
-      if (ticket === auxRequest.current) setLoadingAux(false);
-    }
-  }, [routes, sessionId]);
-
   useLayoutEffect(() => {
-    setLoadingAux(false);
-    setJobs([]);
-    setGoal(null);
-    setAuxError(null);
-    if (tab === 'jobs') void loadJobs();
-    if (tab === 'goals') void loadGoal();
-    return () => { auxRequest.current++; };
-  }, [access, tab, loadJobs, loadGoal]);
-
-  useEffect(() => {
     setSchedules([]);
+    setHasList(false);
     setFeedback(null);
-    setAuxError(null);
     setBusy(false);
-    void load();
+    listRequested.current = false;
     return () => {
       generation.current++;
     };
   }, [load, access]);
 
+  useLayoutEffect(() => {
+    if (tab !== 'schedules' || listRequested.current) return;
+    listRequested.current = true;
+    void load();
+  }, [load, access, tab]);
+
   const handleCreate = async (payload: PlanScheduleRequest) => {
-    if (locked) return false;
+    if (locked || !canEditSchedules(sdk)) return false;
     const ticket = ++generation.current;
     setBusy(true);
     setFeedback(null);
@@ -174,7 +142,8 @@ export function SchedulesPanel({
   };
 
   const handleCancel = async (id: string): Promise<void> => {
-    if (locked) return;
+    if (locked || !canEditSchedules(sdk) || !confirming?.active || confirming.id !== id || !schedules.includes(confirming)) return;
+    setConfirming(null);
     const ticket = ++generation.current;
     setBusy(true);
     setFeedback(null);
@@ -186,6 +155,7 @@ export function SchedulesPanel({
         },
       );
       if (ticket !== generation.current) return;
+      if (typeof result?.cancelled !== 'boolean') throw Error('Stop was not confirmed');
       await load(result.cancelled ? 'cancelled' : 'unchanged');
     } catch {
       if (ticket !== generation.current) return;
@@ -194,12 +164,16 @@ export function SchedulesPanel({
     }
   };
 
+  const kindLabel = (value: string) => {
+    const kind = kinds.find(option => option === value);
+    return kind ? tr(`orchestration.kind.${kind}`) : value;
+  };
   const activeScheduleCount = schedules.filter((s) => s.active).length;
 
   return (
     <div className="panel-stack">
-      <ScheduleIssues locale={activeLocale} tr={tr} />
-      {feedback && (
+      <ScheduleIssues locale={activeLocale} tr={tr} tab={params?.scheduleTab} />
+      {tab === 'schedules' && feedback && (
         <div className="card-title">
           <span role="status">
             {
@@ -227,13 +201,7 @@ export function SchedulesPanel({
           )}
         </div>
       )}
-      {auxError && (
-        <div role="alert">
-          <span className="pill err">{tr(auxError)}</span>
-        </div>
-      )}
-
-      <div className="segmented-control" role="tablist">
+      {!params?.combinedTabs && <div className="segmented-control" role="tablist">
         <button
           type="button"
           role="tab"
@@ -264,31 +232,30 @@ export function SchedulesPanel({
           <Target size={13} />
           {tr('orchestration.tab.goals')}
         </button>
-      </div>
+      </div>}
 
-      <div hidden={tab !== 'schedules'}>
-          <section className="card">
-            <div className="card-title">
+      {editable && <div className={tab === 'schedules' ? 'card' : undefined} hidden={tab !== 'schedules'}>
+            {tab === 'schedules' && <div className="card-title">
               <span className="card-title-left">
                 <CalendarClock size={15} />
                 {tr('orchestration.newSchedule')}
               </span>
-              <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>
+              {hasList && <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>
                 {tr('orchestration.summary', {
                   total: schedules.length,
                   active: activeScheduleCount,
                 })}
-              </span>
-            </div>
+              </span>}
+            </div>}
             <ScheduleEditor key={owner} access={access} sdk={sdk} scope={scope} sessionId={sessionId} locale={activeLocale} tr={tr}
               visible={tab === 'schedules'} locked={locked} onCreate={handleCreate}/>
-          </section>
-      </div>
+      </div>}
       {tab === 'schedules' && (
         <>
-          <OccurrenceReview sdk={sdk} locale={activeLocale} tr={tr} />
+          {!editable && <span className="pill">{tr('orchestration.readOnly')}</span>}
 
-          {schedules.length === 0 ? (
+          {!hasList && feedback !== 'load' && <div role="status">{tr('orchestration.loading')}</div>}
+          {hasList && (schedules.length === 0 ? (
             <div className="empty-state">{tr('orchestration.emptySchedules')}</div>
           ) : (
             <div className="panel-grid-3">
@@ -297,7 +264,7 @@ export function SchedulesPanel({
                   <div className="card-title">
                     <span>{s.title}</span>
                     <span className={s.active ? 'pill ok' : 'pill'}>
-                      {s.active ? tr('orchestration.active') : tr('orchestration.paused')}
+                      {s.active ? tr('orchestration.active') : tr('orchestration.inactiveLabel')}
                     </span>
                   </div>
                   <div className="schedule-kv">
@@ -305,7 +272,9 @@ export function SchedulesPanel({
                       <span style={{ color: 'var(--text-muted)' }}>
                         {tr('orchestration.kindLabel')}
                       </span>
-                      <span style={{ color: 'var(--text-primary)' }}>{s.kind}</span>
+                      <span style={{ color: 'var(--text-primary)' }}>
+                        {kindLabel(s.kind)}
+                      </span>
                     </div>
                     <div className="schedule-kv-row">
                       <span style={{ color: 'var(--text-muted)' }}>
@@ -318,92 +287,46 @@ export function SchedulesPanel({
                       </span>
                     </div>
                   </div>
-                  <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                    <button
-                      type="button"
-                      className="btn sm danger"
-                      disabled={locked}
-                      onClick={() => void handleCancel(s.id)}
-                    >
-                      <Trash2 size={12} />
-                      {tr('orchestration.cancel')}
-                    </button>
-                  </div>
+                  {editable && s.active && (confirming === s ? (
+                    <div className="schedule-stop" role="group" aria-label={s.title}
+                      onKeyDown={event => {
+                        if (event.key === 'Escape') {
+                          event.stopPropagation();
+                          keepSchedule();
+                        }
+                      }}>
+                      <p>{tr('orchestration.stopEffect', {title:s.title})}</p>
+                      <button type="button" className="btn sm" ref={keepButton}
+                        onClick={keepSchedule}>{tr('orchestration.keep')}</button>
+                      <button type="button" className="btn sm danger" disabled={locked}
+                        onClick={() => void handleCancel(s.id)}>{tr('orchestration.confirmStop')}</button>
+                    </div>
+                  ) : (
+                    <button type="button" className="btn sm" disabled={locked}
+                      ref={node => {
+                        if (node && returnFocus.current === s) {
+                          returnFocus.current = null;
+                          node.focus();
+                        }
+                      }}
+                      onClick={() => setConfirming(s)}>{tr('orchestration.stop')}</button>
+                  ))}
                 </article>
               ))}
             </div>
-          )}
+          ))}
         </>
       )}
 
-      {tab === 'jobs' && (
-        <section className="card">
-          <div className="card-title">
-            <span className="card-title-left">
-              <Briefcase size={15} />
-              {tr('orchestration.jobsTitle')}
-            </span>
-            <button
-              type="button"
-              className="btn sm"
-              disabled={loadingAux}
-              onClick={() => void loadJobs()}
-            >
-              <RefreshCw size={12} />
-              {loadingAux ? tr('orchestration.loading') : tr('orchestration.jobsRefresh')}
-            </button>
-          </div>
-          {jobs.length === 0 ? (
-            <div className="empty-state">{tr('orchestration.jobsEmpty')}</div>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {jobs.map((job, idx) => (
-                <div key={job.id ?? job.job_id ?? idx} className="schedule-kv-row">
-                  <span className="mono">{job.title ?? job.name ?? job.id ?? job.job_id}</span>
-                  <span className="pill">{job.status ?? 'running'}</span>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
+      {tab !== 'schedules' && (
+        <SessionRecords key={JSON.stringify([access, sessionId, tab])} routes={routes}
+          sessionId={sessionId} tab={tab} tr={tr} locale={activeLocale} Related={sdk.ui.SessionRecords} />
       )}
 
-      {tab === 'goals' && (
-        <section className="card">
-          <div className="card-title">
-            <span className="card-title-left">
-              <Target size={15} />
-              {tr('orchestration.goalsTitle')}
-            </span>
-            {sessionId && (
-              <button
-                type="button"
-                className="btn sm"
-                disabled={loadingAux}
-                onClick={() => void loadGoal()}
-              >
-                <RefreshCw size={12} />
-                {loadingAux ? tr('orchestration.loading') : tr('orchestration.goalsRefresh')}
-              </button>
-            )}
-          </div>
-          {!sessionId ? (
-            <div className="empty-state">{tr('orchestration.goalsNoSession')}</div>
-          ) : !goal || (!goal.summary && !goal.goal) ? (
-            <div className="empty-state">{tr('orchestration.goalsEmpty')}</div>
-          ) : (
-            <div className="schedule-kv">
-              <p style={{ margin: 0, color: 'var(--text-primary)' }}>
-                {goal.summary ?? goal.goal}
-              </p>
-              {goal.status && <span className="pill ok">{goal.status}</span>}
-            </div>
-          )}
-        </section>
-      )}
-
-      <SlotHost name="orchestration.workflows" props={{ sessionId }} />
-      {children}
+      {tab === 'schedules' && !params?.scheduleTab && <>
+        <SlotHost name="orchestration.workflows" props={{ sessionId }} />
+        {children}
+      </>}
     </div>
   );
 }

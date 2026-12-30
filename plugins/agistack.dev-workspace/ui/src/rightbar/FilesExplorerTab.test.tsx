@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createTestUiSdk } from '@agistack/plugin-testkit/ui';
 import { useWorkspaceStore } from '../activeWorkspace';
@@ -30,6 +30,31 @@ function setup(list?: () => unknown) {
   </WorkspacePortsProvider>);
   return fetch;
 }
+
+it('confirms unmounting a folder before interrupting terminals and invalidates stale choices', async () => {
+  const fetch = setup();
+  const change = (revision: number) => act(() => useWorkspaceStore.getState().setWorkspaceInfo({
+    current_root: '/workspace', recent_workspaces: [], workspaces: [], revision,
+    folders: [{path:'/workspace', name:'main', is_primary:true},{path:'/second', name:'other', is_primary:false}],
+  }));
+  change(2);
+  const open = () => fireEvent.click(screen.getByLabelText('workspace.removeFolder: other'));
+  await screen.findByTestId('files-root-other');
+  open();
+  expect(screen.getByRole('alertdialog')).toHaveTextContent(/terminals/);
+  const cancel = screen.getByRole('button',{name:'common.cancel'});
+  expect(cancel).toHaveFocus();
+  fireEvent.click(cancel);
+  open();
+  change(3);
+  expect(screen.queryByRole('alertdialog')).toBeNull();
+  expect(fetch.mock.calls.filter(([path])=>path.startsWith('/workspace/folders'))).toHaveLength(0);
+  open();
+  fireEvent.click(screen.getByTestId('confirm-remove-folder'));
+  await waitFor(() => expect(fetch).toHaveBeenCalledWith(
+    '/workspace/folders?path=%2Fsecond&workspace_root=%2Fworkspace&revision=3', expect.objectContaining({method:'DELETE'})));
+  await screen.findByText(/removal is unconfirmed/);
+});
 
 it('shows the tree or the preview at narrow pane widths, then both after widening', async () => {
   let resize!: (width: number) => void;

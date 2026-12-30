@@ -119,14 +119,12 @@ fn outcome(receipt: &mut OperationReceipt, reason: Option<&str>) -> Status {
     match reason {
         Some("completed") => Status::Completed,
         Some("accepted") if receipt.task_id.is_some() => Status::Accepted,
-        Some(reason @ ("supervisor_unavailable" | "loop_paused" | "awaiting_human"))
-            if receipt.task_id.is_some() =>
-        {
-            receipt.failure = failure(&format!("REMOTE_{}", reason.to_ascii_uppercase()));
+        Some("awaiting_human") if receipt.task_id.is_some() => {
+            receipt.failure = failure("REMOTE_AWAITING_HUMAN");
             Status::AwaitingUser
         }
         Some("aborted") => Status::Cancelled,
-        Some("error") => {
+        Some("error" | "supervisor_unavailable" | "loop_paused") => {
             receipt.failure = failure("REMOTE_EXECUTION_FAILED");
             Status::Failed
         }
@@ -217,7 +215,7 @@ pub(super) fn device_sender(env: &agistack_plugin_sdk::native::EventEnvelope) ->
 }
 
 // Device requests may only run on the bound desktop, never re-enter a router.
-// A query cannot create a session, dispatch a turn or submit an intervention.
+// A query cannot create a session or dispatch a turn.
 impl super::Operations {
     pub(super) async fn device_command(
         mut self,
@@ -259,15 +257,8 @@ impl super::Operations {
             Some(true) if v["message"].is_null() => (),
             _ => return Err(invalid()),
         }
-        self.automation_receipt(
-            &store,
-            sid,
-            (id, None),
-            None,
-            None,
-            Some(FinalText::default()),
-        )
-        .await
+        self.automation_receipt(&store, sid, (id, None), None, Some(FinalText::default()))
+            .await
     }
 }
 

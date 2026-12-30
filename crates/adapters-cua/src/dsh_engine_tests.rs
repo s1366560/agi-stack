@@ -168,3 +168,133 @@ fn window_input_does_not_accept_malformed_options() {
         assert_eq!(err.code, "INVALID_PARAMS", "{name}");
     }
 }
+
+#[tokio::test]
+async fn signed_helper_handoff_waits_for_the_entire_script_and_fences_uncertain_input() {
+    let registry = Arc::new(CuaProviderRegistry::new());
+    let old = Arc::new(MockCuaProvider::default());
+    registry.register("old", old.clone()).unwrap();
+    let engine = DshCuaEngine::new(
+        registry.clone(),
+        Arc::new(CuaPermissionStore::in_memory()),
+        "",
+    );
+    let request = DshCuaRequest {
+        method: "listApps".into(),
+        params: json!({}),
+    };
+    let script = engine.effects();
+    engine
+        .execute_tracked("s", &request, &script)
+        .await
+        .unwrap();
+    let next = Arc::new(MockCuaProvider::default());
+    let change = engine.replace_helper(next.clone(), "new".into());
+    tokio::pin!(change);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(10), &mut change)
+            .await
+            .is_err()
+    );
+    engine
+        .execute_tracked("s", &request, &script)
+        .await
+        .unwrap();
+    drop(script);
+    change.await.unwrap();
+    engine.execute("s", &request).await.unwrap();
+    assert_eq!(
+        old.dispatched_methods()
+            .iter()
+            .filter(|m| *m == "listApps")
+            .count(),
+        2
+    );
+    assert_eq!(next.dispatched_methods(), ["listApps"]);
+    assert_eq!(engine.status().await.helper_bin, "new");
+}
+
+#[test]
+fn macos_missing_access_is_not_an_unsupported_method() {
+    let blocked = crate::capabilities::Capabilities::from_response(&json!({
+        "platform":"darwin", "methods":["getApp"], "accessibility":false,"screenRecording":false
+    }))
+    .unwrap();
+    let req = DshCuaRequest {
+        method: "screenshot".into(),
+        params: json!({}),
+    };
+    assert_eq!(
+        blocked.check(&req).unwrap_err().code,
+        "CUA_ACCESSIBILITY_REQUIRED"
+    );
+    let ax = crate::capabilities::Capabilities::from_response(&json!({
+        "platform":"darwin", "methods":["getState"], "accessibility":true, "screenRecording":false
+    }))
+    .unwrap();
+    assert_eq!(
+        ax.check(&req).unwrap_err().code,
+        "CUA_SCREEN_RECORDING_REQUIRED"
+    );
+    let linux = crate::capabilities::Capabilities::from_response(&json!({
+        "platform":"linux", "methods":["getState"], "accessibility":true, "screenRecording":false
+    }))
+    .unwrap();
+    assert_eq!(linux.check(&req).unwrap_err().code, "UNSUPPORTED_OPERATION");
+}
+
+#[tokio::test]
+async fn failed_candidate_keeps_the_previous_provider_and_reports_failure() {
+    let registry = Arc::new(CuaProviderRegistry::new());
+    let old = Arc::new(MockCuaProvider::default());
+    registry.register("old", old.clone()).unwrap();
+    let engine = DshCuaEngine::new(
+        registry.clone(),
+        Arc::new(CuaPermissionStore::in_memory()),
+        "original",
+    );
+    let unconfigured = Arc::new(crate::HelperCuaProvider::new(
+        Arc::new(crate::CuaClient::builder().build()),
+        None,
+    ));
+    let err = engine
+        .replace_helper(unconfigured, "invalid".into())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "HELPER_START_FAILED");
+    assert_eq!(engine.status().await.helper_bin, "original");
+    assert!(engine
+        .system_status()
+        .await
+        .unwrap()
+        .recovery_guidance
+        .unwrap()
+        .contains("previous version"));
+    engine
+        .execute(
+            "s",
+            &DshCuaRequest {
+                method: "listApps".into(),
+                params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(old.dispatched_methods().contains(&"listApps".to_string()));
+}
+
+#[test]
+fn blocked_read_can_reach_the_permission_check_without_advertising_writes() {
+    let caps = crate::capabilities::Capabilities::from_response(&json!({
+        "platform":"darwin", "methods":["getApp"], "accessibility":false,"screenRecording":false
+    }))
+    .unwrap();
+    let mut tools = [json!({"name":"cua","input_schema":{"properties":{"method":{},"params":{}}}})];
+    caps.project(&mut tools);
+    let methods = tools[0]["input_schema"]["properties"]["method"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(methods.contains(&json!("listWindows")));
+    assert!(!methods.contains(&json!("click")));
+    assert!(!caps.methods.unwrap().contains(&"listWindows"));
+}

@@ -11,7 +11,7 @@ export interface NavGroupMeta {
 }
 
 export const NAV_GROUP_META: Readonly<Record<NavGroupId, NavGroupMeta>> = {
-  work: { id: 'work', labelKey: 'nav.group.work', routePrefix: '/chat' },
+  work: { id: 'work', labelKey: 'nav.group.work', routePrefix: '/work' },
   automations: { id: 'automations', labelKey: 'nav.group.automations', routePrefix: '/automations' },
   environment: { id: 'environment', labelKey: 'nav.group.environment', routePrefix: '/environment' },
   insights: { id: 'insights', labelKey: 'nav.group.insights', routePrefix: '/insights' },
@@ -34,7 +34,7 @@ const PLUGIN_DEFAULT_GROUP: Readonly<Record<string, NavGroupId>> = {
   'agistack.lsp': 'environment',
   'agistack.memory-graph': 'insights',
   'agistack.observability': 'insights',
-  'agistack.deliverables': 'insights',
+  'agistack.deliverables': 'work',
 };
 
 function normalizeNavGroup(raw: unknown): NavGroupId | null {
@@ -58,7 +58,7 @@ export interface GroupedNavSection {
   readonly views: readonly UiAssemblyViewDto[];
 }
 
-export function groupCanvasViews(views: readonly UiAssemblyViewDto[]): GroupedNavSection[] {
+export function groupCanvasViews(views: readonly UiAssemblyViewDto[], workflows = false): GroupedNavSection[] {
   const buckets: Record<NavGroupId, UiAssemblyViewDto[]> = {
     work: [],
     automations: [],
@@ -68,7 +68,7 @@ export function groupCanvasViews(views: readonly UiAssemblyViewDto[]): GroupedNa
   for (const view of views) {
     buckets[resolveNavGroup(view)].push(view);
   }
-  return NAV_GROUPS.filter((id) => buckets[id].length > 0).map((id) => ({
+  return NAV_GROUPS.filter((id) => buckets[id].length > 0 || (id === 'automations' && workflows)).map((id) => ({
     id,
     labelKey: NAV_GROUP_META[id].labelKey,
     views: buckets[id],

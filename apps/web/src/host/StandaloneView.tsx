@@ -1,3 +1,4 @@
+import { registerRestartGuard } from './desktopRestart';
 import { focusSurface } from '@/host/frame/focus';
 import { useLayoutEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from 'react';
 
@@ -8,10 +9,9 @@ import { pageServices } from './frame/hostPage';
 import { NotificationButton, StorageWarning } from './notifications/NotificationCenter';
 import { useI18n } from '@/i18n/localeRuntime';
 import type { UiAssemblyViewDto } from '@/generated/UiAssemblyViewDto';
+import { isStandalone } from './isStandalone';
 
-export function isStandalone(view: UiAssemblyViewDto): boolean {
-  return view.view.nav_group === 'standalone' && view.view.renderer === 'client_module';
-}
+export { isStandalone };
 
 // The mounted canvas may have window-level file handlers. Only the active view receives drops.
 function isolateDrag(event: DragEvent<HTMLDialogElement>): void {
@@ -48,6 +48,7 @@ export function StandaloneView(props: SurfaceProps & {
   const [modal,setModal] = useState(false);
   const [mounted,setMounted] = useState(false);
   const [dirty,setDirty] = useState(false);
+  useLayoutEffect(()=>dirty ? registerRestartGuard('editor',()=> 'dirty') : undefined,[dirty]);
   useLayoutEffect(()=>{
     if (!active || !dirty) return;
     const warn = (event:BeforeUnloadEvent)=>event.preventDefault();

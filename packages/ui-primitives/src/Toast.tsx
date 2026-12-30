@@ -11,18 +11,25 @@ import {
 
 export type ToastTone = 'info' | 'success' | 'warning' | 'danger';
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
 export interface ToastItem {
   id: string;
   message: string;
   title?: string;
   tone?: ToastTone;
   durationMs?: number;
+  action?: ToastAction;
 }
 
 export interface ToastProps {
   message: string;
   title?: string;
   tone?: ToastTone;
+  action?: ToastAction;
   onDismiss?: () => void;
   dismissLabel?: string;
   className?: string;
@@ -32,6 +39,7 @@ export function Toast({
   message,
   title,
   tone = 'info',
+  action,
   onDismiss,
   dismissLabel = 'Dismiss',
   className,
@@ -45,15 +53,31 @@ export function Toast({
         {title ? <div className="ui-toast-title">{title}</div> : null}
         <div className="ui-toast-message">{message}</div>
       </div>
-      {onDismiss ? (
-        <button
-          type="button"
-          className="btn ghost sm ui-toast-dismiss"
-          onClick={onDismiss}
-          aria-label={dismissLabel}
-        >
-          ×
-        </button>
+      {action || onDismiss ? (
+        <div className="ui-toast-actions">
+          {action ? (
+            <button
+              type="button"
+              className="btn ghost sm ui-toast-action"
+              onClick={() => {
+                action.onClick();
+                onDismiss?.();
+              }}
+            >
+              {action.label}
+            </button>
+          ) : null}
+          {onDismiss ? (
+            <button
+              type="button"
+              className="btn ghost sm ui-toast-dismiss"
+              onClick={onDismiss}
+              aria-label={dismissLabel}
+            >
+              ×
+            </button>
+          ) : null}
+        </div>
       ) : null}
     </div>
   );
@@ -71,9 +95,14 @@ const ToastContext = createContext<ToastContextValue | null>(null);
 export interface ToastProviderProps {
   children: ReactNode;
   defaultDurationMs?: number;
+  dismissLabel?: string;
 }
 
-export function ToastProvider({ children, defaultDurationMs = 4500 }: ToastProviderProps) {
+export function ToastProvider({
+  children,
+  defaultDurationMs = 4500,
+  dismissLabel,
+}: ToastProviderProps) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const seqRef = useRef(1);
@@ -105,6 +134,7 @@ export function ToastProvider({ children, defaultDurationMs = 4500 }: ToastProvi
         title: input.title,
         tone: input.tone ?? 'info',
         durationMs,
+        action: input.action,
       };
       setToasts((prev) => [...prev.filter((entry) => entry.id !== id), item]);
       const prevTimer = timersRef.current.get(id);
@@ -146,6 +176,8 @@ export function ToastProvider({ children, defaultDurationMs = 4500 }: ToastProvi
               title={item.title}
               message={item.message}
               tone={item.tone}
+              action={item.action}
+              dismissLabel={dismissLabel}
               onDismiss={() => dismissToast(item.id)}
             />
           ))}

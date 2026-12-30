@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use agistack_opensky_contracts::{OpenskyCommandRequest, OpenskyVoiceActionRequest};
 use agistack_plugin_sdk::native::PrincipalContext;
-use agistack_runtime::{DesktopSurfaceRequest, MAX_DESKTOP_HUD_TRANSCRIPT_CHARS};
+use agistack_runtime::{
+    DesktopInspectRequest, DesktopSurfaceRequest, MAX_DESKTOP_HUD_TRANSCRIPT_CHARS,
+};
 use serde_json::Value;
 
 use crate::commands::execute_command;
@@ -210,6 +212,10 @@ fn spawn_voice_start_from_surface(state: &Arc<OpenskyState>, principal: Principa
             if crate::voice::is_voice_startup_cancelled(status, &msg) {
                 return;
             }
+            if msg == "DESKTOP_PERMISSION_REQUIRED:microphone" {
+                request_mic_from_surface(&st, &principal).await;
+                return;
+            }
             publish_hud_note(
                 &st,
                 &principal,
@@ -224,6 +230,48 @@ fn spawn_voice_start_from_surface(state: &Arc<OpenskyState>, principal: Principa
     });
 }
 
+/// Only a physical Mic click reaches this path. The OS request never
+/// acquires audio. The next explicit click revalidates the session and model.
+async fn request_mic_from_surface(state: &OpenskyState, principal: &PrincipalContext) {
+    let api = state.host();
+    let locale = state.locale();
+    let chinese = locale.starts_with("zh");
+    let mut prompted = false;
+    if api.is_current()
+        && api
+            .check_principal_permission(principal, crate::routes::PERM_MANAGE)
+            .is_ok()
+        && api
+            .require_capability(&principal.tenant_id, "desktop:audio")
+            .is_ok()
+    {
+        prompted = api
+            .desktop_inspect_call(
+                principal,
+                DesktopInspectRequest::RequestPermission {
+                    permission: "microphone".into(),
+                },
+            )
+            .await
+            .is_ok_and(|r| r.ok && r.data["requested"] == true);
+    }
+    let note = match (prompted, chinese) {
+        (true, true) => "允许麦克风后，点语音继续。",
+        (true, false) => "Allow microphone access, then press Mic again.",
+        (false, true) => "请在系统隐私设置中为 AGI Stack 允许麦克风。",
+        (false, false) => "Allow microphone access for AGI Stack in privacy settings.",
+    };
+    publish_hud_note(
+        state,
+        principal,
+        "trouble",
+        Some("microphone_required"),
+        note,
+        false,
+    )
+    .await;
+}
+
 /// Handles upstream `desktop.surface.voice_control` events from the surface companion.
 pub(crate) async fn handle_voice_control_event(state: &Arc<OpenskyState>, payload: &Value) {
     let Some(action) = payload.get("action").and_then(Value::as_str) else {
@@ -231,6 +279,14 @@ pub(crate) async fn handle_voice_control_event(state: &Arc<OpenskyState>, payloa
     };
     let principal = PrincipalContext::local_desktop();
     match action {
+        "stop_sharing" | "start_sharing" => {
+            if let Err(e) = state
+                .set_sharing(&principal, action == "start_sharing")
+                .await
+            {
+                publish_hud_note(state, &principal, "trouble", Some("sharing"), &e, false).await;
+            }
+        }
         "start" => {
             spawn_voice_start_from_surface(state, principal);
         }

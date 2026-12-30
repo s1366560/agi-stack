@@ -228,7 +228,14 @@ fn approval_settle_time_and_history_ring_bounds_enforced() {
             start + Duration::from_millis(450),
         )
         .is_none());
-    approval.apply_scroll(120.0, true);
+    approval.record_summary_layout(2.0, Some((0.0, 200.0)));
+    approval.apply_scroll(120.0);
+    assert_eq!(approval.scroll_offset, 100.0);
+    approval.record_summary_layout(2.0, Some((200.0, 200.0)));
+    approval.record_summary_layout(1.5, Some((150.0, 180.0)));
+    assert!(!approval.can_approve(start + Duration::from_millis(450)));
+    approval.record_summary_layout(1.5, Some((180.0, 180.0)));
+    approval.mark_rendered(start + Duration::from_millis(450));
     let verdict = approval
         .build_verdict(
             true,
@@ -329,4 +336,134 @@ fn consent_prompt_fails_closed_when_approval_capability_unavailable() {
             request_id: "req-no-approval".into()
         }
     );
+}
+
+#[test]
+fn sharing_keeps_stop_control_visible_even_when_the_panel_is_dismissed() {
+    let mut state = UiState::from_bootstrap(&test_bootstrap(true));
+    state.apply_surface_command(SurfaceCommand::HidePill);
+    assert!(!state.pill_visible);
+    let mut snapshot = state.snapshot.clone();
+    snapshot.sharing = Some("sharing".into());
+    state.apply_snapshot(snapshot.clone());
+    assert!(state.pill_visible);
+    state.toggle_pill_visibility();
+    state.apply_surface_command(SurfaceCommand::HidePill);
+    assert!(state.pill_visible);
+    snapshot.sharing = Some("stopped".into());
+    state.apply_snapshot(snapshot);
+    state.toggle_pill_visibility();
+    assert!(!state.pill_visible);
+}
+
+#[test]
+fn overlapping_approvals_are_reviewed_separately_and_expire_on_their_original_clock() {
+    let mut state = UiState::from_bootstrap(&test_bootstrap(true));
+    let start = Instant::now();
+    let prompt = |id: &str| HostToUiMessage::ConsentPromptOpen {
+        request_id: id.into(),
+        generation: 1,
+        title: "Review".into(),
+        summary: id.into(),
+        action_kind: "click".into(),
+        preview_png_base64: None,
+        requires_scroll: false,
+        timeout_ms: 2_000,
+    };
+    let close = |id: &str| HostToUiMessage::ConsentPromptClose {
+        request_id: id.into(),
+        reason: "cancelled".into(),
+    };
+    for id in ["one", "two", "one", "three", "three"] {
+        state.apply_host_message(prompt(id), start);
+    }
+    let later = start + Duration::from_millis(900);
+    assert_eq!(state.approval.as_ref().unwrap().request_id, "one");
+    state.apply_host_message(close("two"), later);
+    state.apply_host_message(close("one"), later);
+    state.advance_timers(later);
+    state.apply_host_message(close("one"), later);
+    let third = state.approval.as_ref().unwrap();
+    assert_eq!(third.request_id, "three");
+    assert!(!third.can_approve(later));
+    assert!(third.can_approve(later + Duration::from_millis(450)));
+    assert!(!third.can_approve(start + Duration::from_millis(2_001)));
+    state.advance_timers(start + Duration::from_millis(2_001));
+    assert!(state.approval.is_none());
+}
+
+#[test]
+fn approval_backlog_is_bounded_and_reset_on_standby() {
+    let mut state = UiState::from_bootstrap(&test_bootstrap(true));
+    let now = Instant::now();
+    let open = |n: usize| HostToUiMessage::ConsentPromptOpen {
+        request_id: n.to_string(),
+        generation: 1,
+        title: "Review".into(),
+        summary: "Save".into(),
+        action_kind: "click".into(),
+        preview_png_base64: None,
+        requires_scroll: false,
+        timeout_ms: 2_000,
+    };
+    for n in 0..=MAX_WAITING_PROMPTS {
+        assert_eq!(
+            state.apply_host_message(open(n), now),
+            HostMessageEffect::None
+        );
+    }
+    let overflow = MAX_WAITING_PROMPTS + 1;
+    assert_eq!(
+        state.apply_host_message(open(overflow), now),
+        HostMessageEffect::ConsentUnavailable {
+            request_id: overflow.to_string()
+        }
+    );
+    let original = state.snapshot.clone();
+    let mut standby = original.clone();
+    standby.enabled = false;
+    state.apply_host_message(HostToUiMessage::LifecycleSnapshot(standby), now);
+    state.apply_host_message(HostToUiMessage::LifecycleSnapshot(original), now);
+    state.advance_timers(now);
+    assert!(state.approval.is_none());
+}
+
+#[test]
+fn ime_cursor_navigation_paste_and_command_history_are_grapheme_safe() {
+    let mut ime = ImeInputBuffer::new();
+    ime.commit_text("你好世界");
+    ime.move_left();
+    ime.move_left();
+    assert_eq!(ime.display_for_panel(), "你好|世界");
+    ime.commit_text("，");
+    assert_eq!(ime.committed(), "你好，世界");
+    ime.move_home();
+    assert_eq!(ime.cursor_byte(), 0);
+    ime.delete_forward();
+    assert_eq!(ime.committed(), "好，世界");
+    ime.move_end();
+    ime.paste_text("line1\r\nline2\n");
+    assert_eq!(ime.committed(), "好，世界line1 line2 ");
+    assert_eq!(
+        ime.take_submission().as_deref(),
+        Some("好，世界line1 line2")
+    );
+
+    ime.commit_text("second command");
+    assert_eq!(ime.take_submission().as_deref(), Some("second command"));
+
+    // Preserve active draft across history Up / Down browsing.
+    ime.commit_text("draft");
+    ime.history_prev();
+    assert_eq!(ime.committed(), "second command");
+    ime.history_prev();
+    assert_eq!(ime.committed(), "好，世界line1 line2");
+    ime.history_next();
+    assert_eq!(ime.committed(), "second command");
+    ime.history_next();
+    assert_eq!(ime.committed(), "draft");
+
+    ime.clear_history();
+    ime.history_prev();
+    assert_eq!(ime.committed(), "draft");
 }

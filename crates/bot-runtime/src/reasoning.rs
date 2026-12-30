@@ -178,11 +178,28 @@ impl Account {
         targets.dedup();
         targets
     }
+
+    // A fresh task ID must not reissue a failed assignment or race its pending
+    // cancellation. User-confirmed review requests use prepare_review_child.
+    fn check_assignment(&self, parent: &Job, target: &str, objective: &str) -> Result<()> {
+        if self.jobs.values().any(|prior| {
+            prior.task.parent_task_id.as_ref() == Some(&parent.task.task_id)
+                && prior.task.target == target
+                && prior.task.objective.trim() == objective.trim()
+                && (prior.stopping()
+                    || matches!(prior.task.state, BotState::Failed | BotState::Cancelled)
+                        && !prior.can_auto_retry())
+        }) {
+            return Err("assignment cannot be automatically repeated".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn prepare_child(&self, j: &Job, target: &str, objective: String) -> Result<Job> {
+        self.check_assignment(j, target, &objective)?;
         self.prepare_assignment(j, target, objective, Some(j))
     }
-    /// An independent Bot may have chosen a different repository than its
-    /// coordinator. A retry of that same assignment must preserve the choice.
+
     pub(super) fn replacement_child(
         &self,
         j: &Job,
@@ -190,9 +207,22 @@ impl Account {
         target: &str,
         objective: String,
     ) -> Result<Job> {
-        if prior.task.target != target || !prior.autonomous() {
-            return self.prepare_child(j, target, objective);
-        }
+        self.check_assignment(j, target, &objective)?;
+        self.prepare_review_child(j, Some(prior), target, objective)
+    }
+
+    /// An independent Bot may have chosen a different repository than its
+    /// coordinator. A retry of that same assignment must preserve the choice.
+    pub(super) fn prepare_review_child(
+        &self,
+        j: &Job,
+        prior: Option<&Job>,
+        target: &str,
+        objective: String,
+    ) -> Result<Job> {
+        let Some(prior) = prior.filter(|p| p.task.target == target && p.autonomous()) else {
+            return self.prepare_assignment(j, target, objective, Some(j));
+        };
         let child = self.prepare_assignment(j, target, objective, Some(prior))?;
         if prior.workspace_scope.is_some()
             && !child.workspace_matches(self.active(&child.task.bot_id)?)
@@ -345,6 +375,7 @@ impl Account {
     ) -> Result<()> {
         let mut children = Vec::with_capacity(planned.len());
         for (target, objective, required, choose_workspace) in planned {
+            self.check_assignment(j, &target, &objective)?;
             let child =
                 self.prepare_assignment(j, &target, objective, (!choose_workspace).then_some(j))?;
             children.push((child, required));

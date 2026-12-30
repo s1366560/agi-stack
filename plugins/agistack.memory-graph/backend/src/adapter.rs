@@ -142,4 +142,75 @@ impl Writer {
         result["indexed_vector"] = json!(status == "indexed");
         Ok(result)
     }
+
+    pub async fn update(
+        &self,
+        api: &ScopedHostApi,
+        caller: &PrincipalContext,
+        existing: Memory,
+        input: Value,
+    ) -> RuntimeResult<Value> {
+        let value = ask(api, caller, "memory.prepare", input).await?;
+        let body: CreateMemoryRequest =
+            serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+        if body.title.trim().is_empty()
+            || body.content.trim().is_empty()
+            || !body.project_id.is_empty()
+        {
+            return Err(invalid());
+        }
+        let fields = value["index_fields"]
+            .as_array()
+            .filter(|v| v.len() <= 2)
+            .ok_or_else(invalid)?;
+        let pieces = fields
+            .iter()
+            .map(|field| match field.as_str() {
+                Some("title") => Ok(body.title.as_str()),
+                Some("content") => Ok(body.content.as_str()),
+                _ => Err(invalid()),
+            })
+            .collect::<RuntimeResult<Vec<_>>>()?;
+        let text = (!pieces.is_empty()).then(|| pieces.join("\n"));
+        let memory = Memory {
+            id: existing.id,
+            project_id: existing.project_id,
+            title: body.title,
+            content: body.content,
+            author_id: existing.author_id,
+            content_type: existing.content_type,
+            tags: body.tags,
+            entities: existing.entities,
+            version: existing.version.saturating_add(1),
+            status: existing.status,
+            created_at_ms: existing.created_at_ms,
+            embedding: None,
+        };
+        let tenant = &caller.tenant_id;
+        let authorized = || {
+            api.require_capability(tenant, "route:register:/memories/{id}")
+                .is_ok()
+                && (!api.has_stream_policy()
+                    || api
+                        .require_capability(tenant, "event:request:host.service.memory-graph")
+                        .is_ok())
+                && api
+                    .check_principal_permission(caller, "agistack.memory-graph:write")
+                    .is_ok()
+        };
+        let (saved, status) = memory_tools::save_prepared(
+            memory,
+            &self.repo,
+            self.vectors.as_ref(),
+            self.embedder.as_ref(),
+            text.as_deref(),
+            authorized,
+        )
+        .await
+        .map_err(|_| RuntimeError::Other("memory write failed".into()))?;
+        let mut result = json!(saved);
+        result["index_status"] = json!(status);
+        result["indexed_vector"] = json!(status == "indexed");
+        Ok(result)
+    }
 }

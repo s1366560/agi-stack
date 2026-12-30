@@ -12,6 +12,11 @@ use std::{
 };
 
 pub const SESSION_DOCUMENT: &str = "host.session.document";
+pub const HOST_PTC_EVAL: &str = "host.ptc.eval";
+pub const HOST_MEMORY: &str = "host.memory";
+pub const HOST_GRAPH: &str = "host.graph";
+pub const CAP_HOST_PORT_PTC_EVAL: &str = "host_port:ptc_eval";
+pub const CAP_HOST_PORT_MEMORY_GRAPH: &str = "host_port:memory_graph";
 
 pub fn session_module(manifest: &PluginManifestV2) -> bool {
     manifest.runtime.parallel

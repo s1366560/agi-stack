@@ -369,3 +369,26 @@ it('keeps CUA issues across navigation, routes to the permissions view and only 
   await waitFor(()=>expect(active.size).toBe(0));
   expect(fetch.mock.calls.filter(([,init])=>init?.method==='POST')).toHaveLength(1);
 });
+
+it('keeps the manual privacy path visible when the OS does not open settings', async () => {
+  const { sdk, fetch } = makeMockSdk({ bothDenied: true });
+  render(<ComputerUseSettingsPanel sdk={sdk} />);
+  const open = await screen.findByTestId('cua-open-settings-screen_recording');
+  fetch.mockResolvedValueOnce({ opened: false });
+  fireEvent.click(open);
+  expect(await screen.findByText(/Open System Settings > Privacy & Security/)).toBeTruthy();
+  expect(fetch.mock.calls.some(([path]) => path === '/access/request-permission')).toBe(false);
+});
+
+it('ignores a late permission response after returning from system settings', async () => {
+  const { sdk, fetch } = makeMockSdk({ bothDenied: true });
+  render(<ComputerUseSettingsPanel sdk={sdk} />);
+  const request = await screen.findByTestId('cua-request-accessibility');
+  let complete!: (state: unknown) => void;
+  fetch.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+  fireEvent.click(request);
+  fireEvent.focus(window);
+  await waitFor(() => expect(fetch.mock.calls.filter(([path]) => path === '/access/system')).toHaveLength(2));
+  complete({ platform: 'darwin', helper_available: true, accessibility: 'granted' });
+  await waitFor(() => expect(screen.getByTestId('cua-request-accessibility')).toHaveProperty('disabled', false));
+});

@@ -321,7 +321,7 @@ pub(super) async fn unconfirmed(
                 .await
                 .is_ok_and(|v| v == e.session_identity)
             {
-                let mut row = json!(
+                let row = json!(
                     agistack_orchestration_contracts::ScheduleDeliveryNoticeDto {
                         schedule_id: e.schedule.id.clone(),
                         session_id: e.session_id.clone(),
@@ -329,12 +329,6 @@ pub(super) async fn unconfirmed(
                         failed: e.pending.is_none().then_some(true)
                     }
                 );
-                if let Some(op) = e.key(due_ms).filter(|_| view == delivery::ReadView::Review) {
-                    row["operation_id"] = json!(op);
-                    if let Ok(reply) = command(host, p, &e, due_ms, None, None).await {
-                        delivery::project(&mut row, &reply);
-                    }
-                }
                 result.push(row);
             }
         }
@@ -420,7 +414,7 @@ async fn fire(
             Some(false) => {}
         }
         if entry.key(due).is_some() {
-            let reply = command(&host, &p, &entry, due, None, None).await?;
+            let reply = command(&host, &p, &entry, due, None).await?;
             return settle(&host, &j, &p, &entry, due, &reply).await;
         }
         let response=host.events_request_to(&p,AGENT_RUNTIME_PLUGIN_ID,TOPIC_AGENT_CMD_AUTHORIZE,json!({
@@ -450,7 +444,7 @@ async fn fire(
             claim.schedule.title, id, due, claim.schedule.prompt
         )
     };
-    let reply = command(&host, &p, &claim, due, Some(message), None).await?;
+    let reply = command(&host, &p, &claim, due, Some(message)).await?;
     settle(&host, &j, &p, &claim, due, &reply).await
 }
 
@@ -460,13 +454,11 @@ async fn command(
     e: &Entry,
     due: i64,
     message: Option<String>,
-    request: Option<&delivery::Intervention>,
 ) -> RuntimeResult<Value> {
     let op = e.key(due).ok_or_else(unavailable)?;
     let mut payload = json!({
         "session_id":e.session_id, "require_existing":true,
-        "query_only":message.is_none(),"message":message,"supervision":request.map(|r| &r.supervision),
-        "current_operation_id":request.and_then(|r| r.current_operation_id.as_deref()),
+        "query_only":message.is_none(),"message":message,
         "expected_session_identity":e.session_identity, "operation_id":op,
     });
     if e.prompt_only && message.is_some() {
@@ -481,33 +473,6 @@ async fn command(
     if reply["session_id"] != e.session_id || reply["operation_id"] != op {
         return Err(unavailable());
     }
-    Ok(reply)
-}
-
-pub(super) async fn intervene(
-    host: &ScopedHostApi,
-    j: &ScopedJournal,
-    p: &PrincipalContext,
-    req: &delivery::Intervention,
-) -> RuntimeResult<Value> {
-    let entry = read(j, p)
-        .await?
-        .1
-        .entries
-        .remove(&req.schedule_id)
-        .filter(|e| {
-            e.schedule.id == req.schedule_id
-                && e.pending == Some(req.due_ms)
-                && e.key(req.due_ms) == Some(req.operation_id.as_str())
-                && req.supervision["session_id"] == e.session_id
-        })
-        .ok_or_else(unavailable)?;
-    if entry.session_identity != identity(host, p, &entry.session_id, false).await? {
-        return Err(unavailable());
-    }
-    j.check(&p.tenant_id, &p.user_id)?;
-    let reply = command(host, p, &entry, req.due_ms, None, Some(req)).await?;
-    settle(host, j, p, &entry, req.due_ms, &reply).await?;
     Ok(reply)
 }
 

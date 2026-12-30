@@ -556,7 +556,11 @@ fn process_activation_is_a_paired_opt_in_and_does_not_change_legacy_wire_data() 
 }
 
 #[test]
-fn process_runtime_only_accepts_independent_authenticated_unary_get_routes() {
+fn process_runtime_enforces_schema_v2_2_boundaries_and_grants() {
+    let base: PluginManifestV2 = serde_json::from_value(process_manifest()).unwrap();
+    base.validate().unwrap();
+    assert!(!base.requires_process_v2());
+
     for (path, value) in [
         ("/schema_version", json!("2.1")),
         ("/runtime/kind", json!("wasm_js")),
@@ -564,7 +568,7 @@ fn process_runtime_only_accepts_independent_authenticated_unary_get_routes() {
         ("/routes", json!([])),
         ("/routes/0/auth", json!("public")),
         ("/routes/0/auth", json!("optional")),
-        ("/routes/0/method", json!("POST")),
+        ("/routes/0/method", json!("HEAD")),
         ("/routes/0/response_mode", json!("sse_stream")),
         ("/runtime/tools", json!([{"name":"read"}])),
         ("/runtime/mcp_servers", json!([{}])),
@@ -574,16 +578,11 @@ fn process_runtime_only_accepts_independent_authenticated_unary_get_routes() {
         ("/events", json!({"publishes":[{"topic":"event"}]})),
         ("/events", json!({"intercepts":[{"topic":"before"}]})),
         ("/assets", json!({"skills_dir":"skills"})),
-        ("/settings", json!({"secret_fields":["token"]})),
-        (
-            "/settings",
-            json!({"schema":{"properties":{"token":{"writeOnly":true}}}}),
-        ),
         (
             "/projections",
             json!([{"id":"demo","event_types":["update"]}]),
         ),
-        ("/provides", json!(["tool:undeclared"])),
+        ("/provides", json!(["unknown:prefix"])),
         ("/permissions/required", json!([])),
     ] {
         let mut wire = process_manifest();
@@ -610,6 +609,69 @@ fn process_runtime_only_accepts_independent_authenticated_unary_get_routes() {
             assert!(manifest.validate().is_err(), "{key} {grant}");
         }
     }
+}
+
+#[test]
+fn process_v2_allows_crud_tools_events_kv_journal_and_allowlisted_host_ports() {
+    let wire = json!({
+        "schema_version": "2.2",
+        "id": "demo.process_v2",
+        "name": "Process V2",
+        "version": "1.0.0",
+        "provides": ["capability:notes", "tool:save_note"],
+        "runtime": {
+            "kind": "wasm_module",
+            "entry": "backend/plugin.wasm",
+            "parallel": true,
+            "execution": "process",
+            "activation": "on_request",
+            "tools": [{
+                "name": "save_note",
+                "description": "Save a note",
+                "input_schema": {"type": "object", "properties": {"title": {"type": "string"}}}
+            }]
+        },
+        "routes": [
+            {"method": "GET", "path": "/notes"},
+            {"method": "POST", "path": "/notes"},
+            {"method": "DELETE", "path": "/notes/{id}"}
+        ],
+        "events": {
+            "publishes": [{"topic": "notes.changed"}],
+            "subscribes": [{"topic": "agent.session.deleted"}],
+            "handles": [{"topic": "notes.lookup"}],
+            "intercepts": [{"topic": "tools.catalog", "priority": 25}]
+        },
+        "settings": {
+            "scope": "tenant",
+            "defaults": {"max_notes": 100}
+        },
+        "permissions": {
+            "required": [
+                "route:register:/notes",
+                "route:register:/notes/{id}",
+                "event:intercept:tools.catalog",
+                "event:handle:tools.invoke.save_note",
+                "event:publish:notes.changed",
+                "event:subscribe:agent.session.deleted",
+                "event:handle:notes.lookup",
+                "event:request:host.memory",
+                "event:request:host.graph",
+                "event:request:host.ptc.eval",
+                "storage:kv:self",
+                "storage:journal:self"
+            ],
+            "declares": [{
+                "id": "demo.process_v2:write",
+                "description": "Write notes",
+                "default_roles": ["owner", "admin", "member"]
+            }]
+        }
+    });
+    let manifest: PluginManifestV2 = serde_json::from_value(wire).unwrap();
+    manifest.validate().unwrap();
+    assert!(manifest.runtime.is_process());
+    assert!(manifest.requires_process_v2());
 }
 
 #[test]

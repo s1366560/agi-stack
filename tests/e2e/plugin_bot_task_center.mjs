@@ -133,7 +133,7 @@ test('Electron Bot task center keeps chat drafts, controls only the selected tas
     const pending=await send(objective);
     await waitUntil(async()=>{
       const row=(await snapshot()).tasks.find(item=>item.task_id===pending);
-      if(row && ['failed','waiting_input','unknown','completed'].includes(row.state))
+      if(row && ['failed','waiting_input','completed'].includes(row.state))
         throw new Error('Expected approval, got '+row.state+' '+row.failure?.code+' '+row.result);
       return row?.state==='waiting_approval';
     },{label:'real proposed write',timeoutMs:15000});
@@ -272,7 +272,7 @@ test('Electron Bot task center keeps chat drafts, controls only the selected tas
     await choose.click();
     const finished=await waitUntil(async()=>{
       const row=(await snapshot()).tasks.find(item=>item.task_id===project);
-      return row?.revision!==waiting.revision && ['waiting_input','waiting_approval','completed','failed','unknown','cancelled'].includes(row?.state) && row;
+      return row?.revision!==waiting.revision && ['waiting_input','waiting_approval','completed','failed','cancelled'].includes(row?.state) && row;
     },{label:'real workspace listing and terminal task receipt',timeoutMs:25000});
     assert.equal(finished.state,'completed',JSON.stringify(finished.failure));
     assert.equal(finished.workspace,projects[1]);

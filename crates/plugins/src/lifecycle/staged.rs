@@ -99,9 +99,137 @@ impl StagedLifecycle<'_> {
         self.notifications.rollback().await;
     }
 
-    /// Detach under the lock. Deliver after unlocking so subscribers can
-    /// safely read the committed profile or initiate another transaction.
-    pub(super) fn commit(self) -> impl Future<Output = ()> + Send + 'static {
-        self.notifications.commit()
+    /// Detach under the lock. Deliver after unlocking in strict commit order so
+    /// subscribers can safely read the committed profile or initiate another
+    /// transaction without adjacent commits inverting notifications or cleanup.
+    pub(super) fn commit(self) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let ticket = self.manager.post_commit.reserve();
+        let notify = self.notifications.commit();
+        Box::pin(async move {
+            ticket.run(notify).await;
+        })
+    }
+}
+
+/// Strict FIFO ticket queue for post-commit notifications.
+///
+/// Tickets are reserved synchronously while holding `config_serial` (zero
+/// blocking under the profile lock) and awaited after `config_serial` drops so
+/// commit `N + 1` never overtakes commit `N` in `published` hooks, cleanup, or
+/// lifecycle event delivery, even if an intermediate ticket is dropped early.
+#[derive(Clone, Default)]
+pub(crate) struct PostCommitQueue {
+    inner: std::sync::Arc<std::sync::Mutex<PostCommitState>>,
+}
+
+#[derive(Default)]
+struct PostCommitState {
+    next_seq: u64,
+    live: BTreeSet<u64>,
+    waiters: BTreeMap<u64, tokio::sync::oneshot::Sender<()>>,
+}
+
+pub(crate) struct PostCommitTicket {
+    inner: std::sync::Arc<std::sync::Mutex<PostCommitState>>,
+    seq: u64,
+    released: bool,
+}
+
+impl PostCommitQueue {
+    pub(crate) fn reserve(&self) -> PostCommitTicket {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.saturating_add(1);
+        state.live.insert(seq);
+        PostCommitTicket {
+            inner: std::sync::Arc::clone(&self.inner),
+            seq,
+            released: false,
+        }
+    }
+}
+
+impl PostCommitTicket {
+    pub(crate) async fn run<F: Future<Output = ()>>(mut self, fut: F) {
+        let wait = {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if state.live.first().copied() == Some(self.seq) {
+                None
+            } else {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                state.waiters.insert(self.seq, tx);
+                Some(rx)
+            }
+        };
+        if let Some(rx) = wait {
+            let _ = rx.await;
+        }
+        fut.await;
+        self.release();
+    }
+
+    pub(crate) fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let wake = {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            state.live.remove(&self.seq);
+            state.waiters.remove(&self.seq);
+            state
+                .live
+                .first()
+                .copied()
+                .and_then(|head| state.waiters.remove(&head))
+        };
+        if let Some(tx) = wake {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for PostCommitTicket {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn post_commit_queue_preserves_commit_order_and_survives_dropped_ticket() {
+        let queue = PostCommitQueue::default();
+        let t1 = queue.reserve();
+        let t2 = queue.reserve();
+        let t3 = queue.reserve();
+
+        let order = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let (release_t1_tx, release_t1_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let o1 = Arc::clone(&order);
+        let h1 = tokio::spawn(t1.run(async move {
+            let _ = release_t1_rx.await;
+            o1.lock().unwrap().push(1);
+        }));
+
+        // Drop t2 without ever running it: must NOT wedge t3!
+        drop(t2);
+
+        let o3 = Arc::clone(&order);
+        let h3 = tokio::spawn(t3.run(async move {
+            o3.lock().unwrap().push(3);
+        }));
+
+        tokio::task::yield_now().await;
+        assert!(order.lock().unwrap().is_empty(), "t3 must wait for t1");
+
+        let _ = release_t1_tx.send(());
+        h1.await.unwrap();
+        h3.await.unwrap();
+        assert_eq!(*order.lock().unwrap(), vec![1, 3]);
     }
 }

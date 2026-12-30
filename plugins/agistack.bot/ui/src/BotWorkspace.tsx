@@ -660,8 +660,9 @@ function Workspace({ sdk, host, visible = true }: WorkspaceProps) {
       />
     </aside>}
 
-    {memoryOpen && data && (entry?.bot || room) && (
+    {data && (entry?.bot || room) && client.offline !== 'auth' && client.offline !== 'permission' && (
       <MemoryModal
+        open={memoryOpen}
         bot={room ? undefined : entry?.bot}
         room={room}
         client={client}

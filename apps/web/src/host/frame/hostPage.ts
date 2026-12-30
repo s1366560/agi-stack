@@ -4,21 +4,25 @@ import type { BotCapabilities } from '@agistack/bot-contracts/generated/BotCapab
 import type { LocalOperation, PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import { recoveryStore } from '../useRecoveryStore';
 
-// Header and standalone view are separate documents. Only two counters cross
+// Header and standalone view are separate documents. Only counters and a bounded availability flag cross
 // between them, through the shared page SDK lifetime, never a task or message.
-type Indicator = {unread:number; pending:number} | null;
+type Indicator = {unread:number; pending:number; state?:'offline'|'denied'} | null;
 function counters() {
   let value:Indicator = null;
   const listeners = new Set<()=>void>();
   return {
     subscribe(listener:()=>void) { listeners.add(listener); return ()=>{ listeners.delete(listener); }; },
     read:()=>value,
-    publish(unread:unknown,pending:unknown) {
-      if (unread === null && pending === null) value = null;
+    publish(unread:unknown,pending:unknown,availability?:unknown) {
+      const state = availability === 'denied' || availability === 'offline' ? availability : undefined;
+      if (state === 'denied' || (unread === null && pending === null)) {
+        if (value?.state === state && (state || !value)) return;
+        value = state ? {unread:0,pending:0,state} : null;
+      }
       else if (typeof unread === 'number' && Number.isSafeInteger(unread) && unread >= 0 &&
           typeof pending === 'number' && Number.isSafeInteger(pending) && pending >= 0) {
-        if (value?.pending === pending && value.unread === unread) return;
-        value = {unread,pending};
+        if (value?.pending === pending && value.unread === unread && value.state === state) return;
+        value = state ? {unread,pending,state} : {unread,pending};
       } else return;
       listeners.forEach(listener=>listener());
     },
@@ -87,7 +91,7 @@ export function pageServices(sdk:PluginUiSdk, active:()=>boolean, modal:(open:bo
     lifetime?.throwIfAborted();
     if (!current()) throw Error();
     switch (method) {
-      case 'indicator': return channel(sdk).publish(a,b);
+      case 'indicator': return channel(sdk).publish(a,b,c);
       case 'modal': if (typeof a === 'boolean') return modal(a); break;
       case 'changes': if (typeof a === 'boolean') return changes?.(a); break;
       case 'copyDiagnostic':

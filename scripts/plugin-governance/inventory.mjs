@@ -80,6 +80,7 @@ export function extractCuratedPlugins(repoRoot) {
       dependencies: [],
       mcpPrograms: [],
       uiCompanionProgram: null,
+      desktopHelperProgram: null,
       hasUi: body.includes('ui/index.html'),
       dir: 'crates/plugins/src/builtin_catalog.rs',
       backendPackageName: null,
@@ -183,6 +184,8 @@ function loadOfficialPlugin(repoRoot, pluginDirName) {
     dependencies,
     mcpPrograms,
     uiCompanionProgram,
+    desktopHelperProgram: typeof runtime.desktop_helper?.program === 'string'
+      ? runtime.desktop_helper.program : null,
     hasUi: manifest.assets?.ui_dir === 'ui',
     dir: relDir,
     backendPackageName: backendCargo?.package?.name ?? null,

@@ -111,7 +111,7 @@ describe('Cloud login on startup', () => {
     fireEvent.change(screen.getByTestId('host-login-password'),{target:{value:password}});
     fireEvent.submit(screen.getByTestId('host-login'));
     const choose=await screen.findByRole('combobox');
-    expect(choose).toHaveFocus();
+    await waitFor(() => expect(choose).toHaveFocus());
     expect(choose).toHaveValue('');
     expect(getHostAuthToken()).toBeNull();
     expect(screen.getByTestId('host-login-submit')).toBeDisabled();
@@ -136,10 +136,14 @@ describe('Cloud login on startup', () => {
     fireEvent.change(await screen.findByTestId('host-login-password'),{target:{value:crypto.randomUUID()}});
     fireEvent.submit(screen.getByTestId('host-login'));
     expect(await screen.findByRole('option',{name:'Shared (two)'})).toBeInTheDocument();
+    const input = screen.getByTestId<HTMLInputElement>('host-login-email');
+    const focused = vi.fn();
+    input.addEventListener('focus', () => focused(input.readOnly));
     fireEvent.click(screen.getByRole('button',{name:'Use another account'}));
     expect(screen.queryByRole('combobox')).toBeNull();
     expect(screen.getByTestId('host-login-password')).toHaveValue('');
-    expect(screen.getByTestId('host-login-email')).toHaveFocus();
+    expect(focused).toHaveBeenCalledWith(false);
+    expect(input).toHaveFocus();
     expect(getHostAuthToken()).toBeNull();
   });
 

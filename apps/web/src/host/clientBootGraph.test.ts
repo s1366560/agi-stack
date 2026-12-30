@@ -160,4 +160,45 @@ describe('authorized module graph', () => {
     await expect(request).rejects.toThrow();
     expect(load).not.toHaveBeenCalled();
   });
+
+  it('caches frame resources only after live authorization and wipes cache on auth change', async () => {
+    setHostAuthToken('lru-user-1');
+    const plugins = [row('cached-demo')];
+    const url = entry('cached-demo');
+    const abs = new URL(url, location.origin).href;
+    let chunkFetches = 0;
+    let authFetches = 0;
+    const fetch = vi.fn(async (target: string) => {
+      if (target.includes('/ui/boot-graph')) {
+        authFetches++;
+        return Response.json({ plugins });
+      }
+      if (target === abs) {
+        chunkFetches++;
+        return new Response('export const ok = 1;', { headers: { 'content-type': 'text/javascript' } });
+      }
+      throw Error('Unexpected fetch ' + target);
+    });
+    vi.stubGlobal('fetch', fetch);
+
+    // 1st call: live auth + chunk fetch
+    const first = await loadClientEntry('cached-demo', url);
+    expect('resources' in first).toBe(true);
+    expect(authFetches).toBe(1);
+    expect(chunkFetches).toBe(1);
+
+    // 2nd call: MUST still perform live auth, but reuses in-memory cached chunks (0 extra chunk fetches)
+    const second = await loadClientEntry('cached-demo', url);
+    expect('resources' in second).toBe(true);
+    expect(authFetches).toBe(2);
+    expect(chunkFetches).toBe(1);
+
+    // Auth token change synchronously wipes the in-memory bundle cache
+    setHostAuthToken('lru-user-2');
+    const third = await loadClientEntry('cached-demo', url);
+    expect('resources' in third).toBe(true);
+    expect(authFetches).toBe(3);
+    expect(chunkFetches).toBe(2);
+  });
 });
+

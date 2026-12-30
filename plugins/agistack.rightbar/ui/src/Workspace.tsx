@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { useI18n, type PluginSlotProps, type RightbarLayoutProps, type RightbarTabProps } from '@agistack/plugin-ui-sdk';
 import { en, zhCN } from './locale';
 import { DockModel } from './model';
-import { minBottomHeight, type Layout, type Region, type Tab } from './layout';
+import { minBottomHeight, offers, type Layout, type Region, type Tab } from './layout';
 import { Floating, Menu } from './Overlay';
 import { Panel } from './Panels';
 import { loadPreferences } from './storage';
@@ -100,14 +100,27 @@ export function Rightbar({ props: port, sdk }: PluginSlotProps<RightbarLayoutPro
   const { locale } = useI18n();
   const mobile = port.compact || viewport[0] < 768;
   const show = visibility(layout, mobile);
+  const t = locale.startsWith('zh') ? zhCN : en;
+  const issues = useLayoutIssues(sdk, port, model, layout, prefs, show, mobile, t);
+  const recoverRight = issues.dirty || !!issues.switching || layout.tabs.some(tab => tab.location === 'right');
+  const recoverBottom = layout.tabs.some(tab => tab.location === 'bottom') ||
+    (issues.editing === 'bottom' && (issues.dirty || !!issues.switching));
+  const canRight = recoverRight || entries.some(entry => offers(entry, 'right'));
+  const canBottom = recoverBottom || entries.some(entry => offers(entry, 'bottom'));
+  useLayoutEffect(() => {
+    // A newly installed tool should add a launcher without reopening an old, empty guide.
+    model.collapseEmpty(canRight, canBottom);
+  }, [model, canRight, canBottom, layout.right.open, layout.bottom.open]);
   const right = mobile ? port.overlay : port.right;
   const bottom = mobile ? port.overlay : port.bottom;
-  const bottomHeight = show.bottom && !mobile ? Math.min(
+  const bottomHeight = show.bottom && canBottom && !mobile ? Math.min(
     Math.max(layout.height, minBottomHeight(!!layout.bottom.side)), Math.floor(viewport[1] * 0.72),
   ) : 0;
   useLayoutEffect(() => {
-    present({ expanded: show.right, fullscreen: show.right && layout.fullscreen, width: layout.width, bottomHeight });
-  }, [present, show.right, layout.fullscreen, layout.width, bottomHeight]);
+    const expanded = canRight && show.right;
+    present({ expanded, fullscreen: expanded && layout.fullscreen, width: layout.width, bottomHeight,
+      recoverRight, recoverBottom });
+  }, [present, show.right, canRight, layout.fullscreen, layout.width, bottomHeight, recoverRight, recoverBottom]);
   useEffect(() => {
     const resize = () => {
       menu(null);
@@ -123,8 +136,6 @@ export function Rightbar({ props: port, sdk }: PluginSlotProps<RightbarLayoutPro
     for (const tab of known.current) if (!alive.has(tab.id)) port.onTabClosed?.(tab.entryId, tab.id);
     known.current = layout.tabs;
   }, [layout.tabs, port.onTabClosed]);
-  const t = locale.startsWith('zh') ? zhCN : en;
-  const issues = useLayoutIssues(sdk, port, model, layout, prefs, show, mobile, t);
 
   const [nodes] = useState(() => new Map<string, HTMLElement>());
   const parking = useRef<HTMLDivElement>(null);
@@ -160,8 +171,8 @@ export function Rightbar({ props: port, sdk }: PluginSlotProps<RightbarLayoutPro
     mobile, nodes, parking, menu, dragging,
   }}>
     <div hidden inert ref={parking} data-rb-parking="" />
-    {show.right && right && surface(<Panel region="right" />, right, 'right')}
-    {show.bottom && bottom && surface(<Panel region="bottom" />, bottom, 'bottom')}
+    {canRight && show.right && right && surface(<Panel region="right" />, right, 'right')}
+    {canBottom && show.bottom && bottom && surface(<Panel region="bottom" />, bottom, 'bottom')}
     {port.overlay && surface(<>
       {show.floats.map((tab, index) => <Floating key={tab.id} tab={tab} order={index} />)}
       {popup && <Menu {...popup} />}

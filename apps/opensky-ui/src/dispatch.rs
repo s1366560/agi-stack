@@ -87,14 +87,8 @@ pub fn translate_fake_command(
         FakeControlCommand::ImeCancelPreedit => {
             surface_events.push(SurfaceEvent::ImeCancelPreedit);
         }
-        FakeControlCommand::ApprovalScroll {
-            delta_y,
-            reached_bottom,
-        } => {
-            surface_events.push(SurfaceEvent::ApprovalScroll {
-                delta_y,
-                reached_bottom,
-            });
+        FakeControlCommand::ApprovalScroll { delta_y } => {
+            surface_events.push(SurfaceEvent::ApprovalScroll { delta_y });
         }
         FakeControlCommand::ApprovalVerdict { approved } => {
             let rect = if approved {
@@ -132,6 +126,12 @@ pub fn handle_surface_event(
                 return;
             }
             match hit_maps.pill.hit_test(x, y) {
+                Some(PillHitTarget::StopSharing) => outbound.push(UiToHostMessage::VoiceControl {
+                    action: VoiceControlAction::StopSharing,
+                }),
+                Some(PillHitTarget::StartSharing) => outbound.push(UiToHostMessage::VoiceControl {
+                    action: VoiceControlAction::StartSharing,
+                }),
                 Some(PillHitTarget::Stop) => outbound.push(UiToHostMessage::EmergencyStop {
                     reason: EmergencyStopReason::PillStop,
                 }),
@@ -146,6 +146,11 @@ pub fn handle_surface_event(
                         enabled: true,
                         expected_patch_revision: state.snapshot.patch_revision,
                     });
+                }
+                Some(PillHitTarget::OpenWorkbench) => {
+                    outbound.push(UiToHostMessage::OpenHostSurface {
+                        target: HostSurfaceTarget::Workbench,
+                    })
                 }
                 Some(PillHitTarget::OpenMain) => outbound.push(UiToHostMessage::OpenHostSurface {
                     target: HostSurfaceTarget::Main,
@@ -223,12 +228,9 @@ pub fn handle_surface_event(
                 }
             }
         }
-        SurfaceEvent::ApprovalScroll {
-            delta_y,
-            reached_bottom,
-        } => {
+        SurfaceEvent::ApprovalScroll { delta_y } => {
             if let Some(approval) = state.approval.as_mut() {
-                approval.apply_scroll(delta_y, reached_bottom);
+                approval.apply_scroll(delta_y);
                 state.dirty.approval = true;
             }
         }
@@ -266,11 +268,43 @@ pub fn handle_surface_event(
             state.dirty.panel = true;
         }
         SurfaceEvent::ImeCommit(text) => {
-            state.input.commit_text(&text);
+            if text.contains('\n') || text.contains('\r') {
+                state.input.paste_text(&text);
+            } else {
+                state.input.commit_text(&text);
+            }
             state.dirty.panel = true;
         }
         SurfaceEvent::ImeBackspace => {
             state.input.backspace();
+            state.dirty.panel = true;
+        }
+        SurfaceEvent::ImeDeleteForward => {
+            state.input.delete_forward();
+            state.dirty.panel = true;
+        }
+        SurfaceEvent::ImeCursorLeft => {
+            state.input.move_left();
+            state.dirty.panel = true;
+        }
+        SurfaceEvent::ImeCursorRight => {
+            state.input.move_right();
+            state.dirty.panel = true;
+        }
+        SurfaceEvent::ImeCursorHome => {
+            state.input.move_home();
+            state.dirty.panel = true;
+        }
+        SurfaceEvent::ImeCursorEnd => {
+            state.input.move_end();
+            state.dirty.panel = true;
+        }
+        SurfaceEvent::ImeHistoryPrev => {
+            state.input.history_prev();
+            state.dirty.panel = true;
+        }
+        SurfaceEvent::ImeHistoryNext => {
+            state.input.history_next();
             state.dirty.panel = true;
         }
         SurfaceEvent::ImeSubmit { reset_session } => {

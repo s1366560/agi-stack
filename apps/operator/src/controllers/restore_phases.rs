@@ -19,8 +19,8 @@ use super::restore::{
     fail_restore, RestoreCtx, CONDITION_READY, CONDITION_VERIFYING, REQUEUE_FAST, REQUEUE_POLL,
 };
 use super::{
-    condition_at, is_job_failed, is_job_succeeded, is_restore_active, job_failure_reason,
-    make_k8s_name, parse_termination_summary, ControllerError, K8sEventSpec, ReconcileDecision,
+    condition_at, is_job_failed, is_job_succeeded, is_restore_active, make_k8s_name,
+    parse_termination_summary, ControllerError, K8sEventSpec, ReconcileDecision,
 };
 
 pub(crate) async fn active_lock_blocker(
@@ -155,7 +155,7 @@ pub(crate) async fn reconcile_quiescing(
         let total = dep.status.as_ref().and_then(|s| s.replicas).unwrap_or(0);
         if spec_replicas != Some(0) || ready != 0 || available != 0 || total != 0 {
             status.message = Some(format!(
-                "Waiting for Deployment '{res_name}' to drain (spec.replicas={spec_replicas:?}, total={total}, ready={ready})"
+                "Stop in progress. No restore writes requested. Waiting for all replicas to drain ({total} reported, {ready} ready)."
             ));
             ctx.api.update_restore_status(ctx.restore, status).await?;
             return Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL));
@@ -205,8 +205,18 @@ pub(crate) async fn start_restore_job(
 
     status.phase = RestorePhase::Restoring;
     status.restore_job_name = Some(restore_job_name.clone());
+    let stop = if ctx.restore.spec.suspend_cluster_during_restore {
+        "Workloads drained."
+    } else {
+        "No stop requested by this restore."
+    };
+    let target = if ctx.restore.spec.restore_s3_artifacts {
+        "PostgreSQL and S3"
+    } else {
+        "PostgreSQL"
+    };
     status.message = Some(format!(
-        "Restoring PostgreSQL and S3 via Job '{restore_job_name}'"
+        "{stop} Restore submitted. Writes to {target} may have started. Wait for the Job outcome."
     ));
     upsert_condition(
         &mut status.conditions,
@@ -233,51 +243,30 @@ pub(crate) async fn start_restore_job(
     Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL))
 }
 
-fn fail_locked_suffix(ctx: &RestoreCtx<'_>) -> &'static str {
-    if ctx.restore.spec.suspend_cluster_during_restore {
-        "(cluster remains safely quiesced)"
-    } else {
-        "(activeRestoreOwner remains fail-locked until preempted or cleared via forceResumeToken)"
-    }
-}
-
 pub(crate) async fn reconcile_restoring(
     ctx: &RestoreCtx<'_>,
     mut status: AgiStackRestoreStatus,
 ) -> Result<ReconcileDecision, ControllerError> {
-    let Some(restore_job_name) = status.restore_job_name.clone() else {
-        return start_restore_job(ctx, status).await;
-    };
+    let restore_job_name = status.restore_job_name.clone().unwrap_or_else(|| {
+        make_k8s_name(
+            &format!("{}-restore", ctx.name),
+            &format!("restore:{}:{:?}", ctx.name, ctx.gen),
+        )
+    });
     let Some(job) = ctx.api.get_job(&ctx.ns, &restore_job_name).await? else {
         return fail_restore(
             ctx,
             status,
-            "RestoreJobDeleted",
-            format!(
-                "Restore job '{restore_job_name}' was deleted before completion; refusing to auto-rerun restore {}",
-                fail_locked_suffix(ctx)
-            ),
+            "RestoreJobMissing",
+            "Restore Job missing. Its outcome is unknown. No replay was requested.".into(),
         )
         .await;
     };
 
     if is_job_failed(&job) {
-        // Keep cluster lock FAIL-LOCKED (do NOT clear maintenance_owner or active_restore_owner!).
-        let raw_term = ctx
-            .api
-            .get_job_termination_message(&ctx.ns, &restore_job_name)
-            .await?;
-        let msg = parse_termination_summary(raw_term.as_deref())
-            .and_then(|s| s.message)
-            .or_else(|| job_failure_reason(&job))
-            .unwrap_or_else(|| format!("Restore job '{restore_job_name}' failed"));
-        return fail_restore(
-            ctx,
-            status,
-            "RestoreFailed",
-            format!("{msg} {}", fail_locked_suffix(ctx)),
-        )
-        .await;
+        // Preserve any existing maintenance lock. The Job's raw diagnostics
+        // must not enter Kubernetes events or status.
+        return fail_restore(ctx, status, "RestoreFailed", "Restore Job failed.".into()).await;
     }
 
     if !is_job_succeeded(&job) {
@@ -290,14 +279,11 @@ pub(crate) async fn reconcile_restoring(
         .await?;
     if let Some(summary) = parse_termination_summary(raw_term.as_deref()) {
         if !summary.ok {
-            let msg = summary
-                .message
-                .unwrap_or_else(|| "Restore runner reported ok=false".to_string());
             return fail_restore(
                 ctx,
                 status,
                 "RestoreFailed",
-                format!("{msg} {}", fail_locked_suffix(ctx)),
+                "The restore runner reported failure.".into(),
             )
             .await;
         }
@@ -338,9 +324,7 @@ pub(crate) async fn reconcile_restoring(
         }
         status.phase = RestorePhase::PostRestoreMigrate;
         status.migration_job_name = Some(mig_job_name.clone());
-        status.message = Some(format!(
-            "Running post-restore migration Job '{mig_job_name}'"
-        ));
+        status.message = Some("Restore writes completed. Migration submitted. Wait for the migration result before serving traffic.".into());
         upsert_condition(
             &mut status.conditions,
             condition_at(
@@ -371,7 +355,7 @@ pub(crate) async fn reconcile_restoring(
 
 pub(crate) async fn reconcile_post_migrate(
     ctx: &RestoreCtx<'_>,
-    mut status: AgiStackRestoreStatus,
+    status: AgiStackRestoreStatus,
 ) -> Result<ReconcileDecision, ControllerError> {
     let mig_job_name = status.migration_job_name.clone().unwrap_or_else(|| {
         make_k8s_name(
@@ -380,33 +364,21 @@ pub(crate) async fn reconcile_post_migrate(
         )
     });
     let Some(job) = ctx.api.get_job(&ctx.ns, &mig_job_name).await? else {
-        let target_image = ctx
-            .cluster
-            .status
-            .as_ref()
-            .and_then(|s| s.current_image.clone())
-            .unwrap_or_else(|| ctx.cluster.spec.image.resolved_image());
-        let job = build_post_restore_migration_job(
-            ctx.cluster,
-            ctx.restore,
-            &target_image,
-            &mig_job_name,
-        );
-        ctx.api.create_job(&ctx.ns, &job).await?;
-        status.migration_job_name = Some(mig_job_name);
-        ctx.api.update_restore_status(ctx.restore, status).await?;
-        return Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL));
+        return fail_restore(
+            ctx,
+            status,
+            "PostRestoreMigrationJobMissing",
+            "Migration Job missing. Its outcome is unknown. No replay was requested.".into(),
+        )
+        .await;
     };
 
     if is_job_failed(&job) {
-        // Keep cluster lock FAIL-LOCKED on migration failure!
-        let reason = job_failure_reason(&job)
-            .unwrap_or_else(|| format!("Post-restore migration job '{mig_job_name}' failed"));
         return fail_restore(
             ctx,
             status,
             "PostRestoreMigrationFailed",
-            format!("{reason} {}", fail_locked_suffix(ctx)),
+            "Post-restore migration failed.".into(),
         )
         .await;
     }
@@ -458,7 +430,9 @@ async fn transition_after_data_restore(
             }
         }
         status.phase = RestorePhase::ResumingCluster;
-        status.message = Some("Released maintenance lock; resuming cluster workloads".to_string());
+        status.message = Some(
+            "Restore writes completed. Resuming workloads. Wait for the readiness check.".into(),
+        );
         upsert_condition(
             &mut status.conditions,
             condition_at(
@@ -551,11 +525,10 @@ async fn enter_verifying(
     mut status: AgiStackRestoreStatus,
 ) -> Result<ReconcileDecision, ControllerError> {
     status.phase = RestorePhase::Verifying;
-    status.message = Some(if ctx.restore.spec.suspend_cluster_during_restore {
-        "Waiting for restored cluster to report Ready".to_string()
-    } else {
-        "Waiting for post-restore Deployment rolling restart to complete".to_string()
-    });
+    status.message = Some(
+        "Restore writes completed. Waiting for the cluster and its replicas to report Ready."
+            .into(),
+    );
     upsert_condition(
         &mut status.conditions,
         condition_at(

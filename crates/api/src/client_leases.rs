@@ -2,7 +2,7 @@
 //! module and combo GET routes accept restricted browser cookies.
 use agistack_plugins::ui::{UiLeaseError, UiLeaseSnapshot};
 use agistack_runtime::PrincipalContext;
-use axum::extract::{Extension, OriginalUri, Path, State};
+use axum::extract::{Extension, OriginalUri, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -13,7 +13,8 @@ use crate::client_assets::{combo_response, module_response};
 use crate::client_tickets::{self, lease_owner, AssetAccess};
 use crate::contracts_host::{
     ClientBootGraphDto, ClientBootPluginDto, UiAssemblyDto, UiLeaseBatchRenewItemDto,
-    UiLeaseBatchRenewRequestDto, UiLeaseBatchRenewResponseDto, UiLeaseDto, UiLeaseRequestDto,
+    UiLeaseBatchRenewRequestDto, UiLeaseBatchRenewResponseDto, UiLeaseBlockingSummaryDto,
+    UiLeaseDto, UiLeaseReclaimReportDto, UiLeaseReclaimRequestDto, UiLeaseRequestDto,
 };
 use crate::state::ApiState;
 
@@ -22,6 +23,7 @@ const MAX_BATCH_RENEW: usize = 64;
 pub(crate) fn routes() -> Router<ApiState> {
     Router::new()
         .route("/ui/leases", get(list).post(acquire))
+        .route("/ui/leases/blocking", get(blocking_leases))
         .route("/ui/leases/reclaim", post(reclaim))
         .route("/ui/leases/renew-batch", post(renew_batch))
         .route("/ui/leases/{lease}/renew", post(renew))
@@ -105,6 +107,7 @@ fn response(
     rows: Vec<UiLeaseDto>,
     list: bool,
 ) -> Result<Response, StatusCode> {
+    let has_rows = !rows.is_empty();
     let mut result = if list {
         Json(&rows).into_response()
     } else {
@@ -113,12 +116,9 @@ fn response(
     result
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if principal.auth_method == "jwt" {
-        for row in rows {
-            let cookie =
-                client_tickets::issue_for(state, headers, &row.graph, Some(&row.lease_id))?;
-            result.headers_mut().append(header::SET_COOKIE, cookie);
-        }
+    if principal.auth_method == "jwt" && has_rows {
+        let cookie = client_tickets::issue_lease_session(state, headers)?;
+        result.headers_mut().append(header::SET_COOKIE, cookie);
     }
     Ok(result)
 }
@@ -301,32 +301,31 @@ async fn renew_batch(
     let owner = lease_owner(&state, &principal, &headers)?;
     let _issuing = state.asset_tickets.leases.read().await;
     let mut seen = std::collections::HashSet::with_capacity(req.lease_ids.len());
-    let mut results = Vec::with_capacity(req.lease_ids.len());
-    let mut cookies = Vec::new();
+    let mut keys = Vec::with_capacity(req.lease_ids.len());
     for raw_id in req.lease_ids {
         let key = raw_id.trim().to_string();
-        if key.is_empty() || !seen.insert(key.clone()) {
-            continue;
+        if !key.is_empty() && seen.insert(key.clone()) {
+            keys.push(key);
         }
-        match state
-            .plugin_manager
-            .ui_lease(&owner, &key, Some(&principal))
-            .await
-        {
+    }
+    if keys.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let outcomes = state
+        .plugin_manager
+        .renew_ui_leases_batch(&owner, &keys, &principal)
+        .await
+        .map_err(status)?;
+    let mut any_ok = false;
+    let mut results = Vec::with_capacity(outcomes.len());
+    for (key, outcome) in outcomes {
+        match outcome {
             Ok(snapshot) => {
-                let dto = project(snapshot);
-                if principal.auth_method == "jwt" {
-                    cookies.push(client_tickets::issue_for(
-                        &state,
-                        &headers,
-                        &dto.graph,
-                        Some(&dto.lease_id),
-                    )?);
-                }
+                any_ok = true;
                 results.push(UiLeaseBatchRenewItemDto {
                     lease_id: key,
                     status: StatusCode::OK.as_u16(),
-                    lease: Some(dto),
+                    lease: Some(project(snapshot)),
                     error: None,
                 });
             }
@@ -345,13 +344,11 @@ async fn renew_batch(
             }
         }
     }
-    if results.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
-    }
     let mut resp = Json(UiLeaseBatchRenewResponseDto { results }).into_response();
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    for cookie in cookies {
+    if principal.auth_method == "jwt" && any_ok {
+        let cookie = client_tickets::issue_lease_session(&state, &headers)?;
         resp.headers_mut().append(header::SET_COOKIE, cookie);
     }
     Ok(resp)
@@ -387,7 +384,8 @@ async fn close(
     // Logout must revoke credentials even if persistent cleanup failed.
     // Never echo an unverified path parameter into a cookie name.
     if principal.auth_method == "jwt" && (key.is_none() || result.is_ok()) {
-        for cookie in client_tickets::revoke(state, headers, key)? {
+        let revoke_session = key.is_none() || matches!(result, Ok(0));
+        for cookie in client_tickets::revoke_lease(state, headers, key, revoke_session)? {
             response.headers_mut().append(header::SET_COOKIE, cookie);
         }
     }
@@ -396,19 +394,45 @@ async fn close(
 }
 
 #[derive(Default, serde::Deserialize)]
-struct ReclaimUiLeasesRequest {
+struct BlockingLeasesQuery {
     #[serde(default)]
     plugin_id: Option<String>,
-    #[serde(default)]
-    idle_ms: Option<u64>,
+}
+
+async fn blocking_leases(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<PrincipalContext>,
+    Query(query): Query<BlockingLeasesQuery>,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    crate::routes_plugins::require_plugin_admin(
+        &state,
+        &principal,
+        agistack_runtime::HOST_PERM_PLUGINS_INSPECT,
+    )?;
+    let summaries: Vec<UiLeaseBlockingSummaryDto> = state
+        .plugin_manager
+        .blocking_ui_leases(query.plugin_id.as_deref())
+        .await
+        .map_err(|err| {
+            (
+                status(err),
+                Json(json!({ "error": "failed to inspect blocking UI leases" })),
+            )
+        })?
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    let mut resp = Json(summaries).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
 }
 
 async fn reclaim(
     State(state): State<ApiState>,
     Extension(principal): Extension<PrincipalContext>,
-    body: Option<Json<ReclaimUiLeasesRequest>>,
-) -> Result<Json<agistack_plugins::ui::UiLeaseReclaimReport>, (StatusCode, Json<serde_json::Value>)>
-{
+    body: Option<Json<UiLeaseReclaimRequestDto>>,
+) -> Result<Json<UiLeaseReclaimReportDto>, (StatusCode, Json<serde_json::Value>)> {
     crate::routes_plugins::require_plugin_admin(
         &state,
         &principal,
@@ -426,7 +450,7 @@ async fn reclaim(
                 Json(json!({ "error": "failed to reclaim UI leases" })),
             )
         })?;
-    Ok(Json(report))
+    Ok(Json(report.into()))
 }
 
 async fn module(

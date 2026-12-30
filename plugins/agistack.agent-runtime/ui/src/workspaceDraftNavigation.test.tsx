@@ -77,6 +77,50 @@ it('reports the failed session action without copying a server diagnostic into t
   expect(result.current.editor.text).toBe('saved session input');
 });
 
+it.each(['declined', 'mismatched', 'timeout'])('rechecks the list once after a %s deletion and keeps the composer', async scenario => {
+  const { result, host, fetch } = await setup();
+  fetch.mockClear();
+  if (scenario === 'timeout') fetch.mockRejectedValueOnce(new Error('private error'));
+  else fetch.mockResolvedValueOnce(scenario === 'declined' ? {id:'saved',deleted:false} : {id:'other',deleted:true});
+  await act(() => result.current.actions.handleDeleteSession('saved'));
+  expect(fetch.mock.calls.map(([path, init]) => [path, init?.method])).toEqual([
+    ['/sessions/saved', 'DELETE'], ['/sessions', undefined],
+  ]);
+  expect(host.notify).toHaveBeenCalledWith(scenario === 'declined'
+    ? 'Could not delete the session.' : 'Deletion is unconfirmed. Check the session list.');
+  expect(result.current.active).toBe('saved');
+  expect(result.current.editor.text).toBe('saved session input');
+});
+
+it('ignores a late delete receipt for a recreated session and prevents duplicate requests', async () => {
+  const { result, fetch } = await setup();
+  let finish!: () => void;
+  fetch.mockClear().mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve({id:'saved',deleted:true});
+  }));
+  const pending = result.current.actions.handleDeleteSession('saved');
+  await result.current.actions.handleDeleteSession('saved');
+  act(() => {
+    const store = useSessionStore.getState();
+    store.setSessionSummaries([{...store.sessionSummaries.saved, created_at_ms:123}]);
+  });
+  await act(async () => { finish(); await pending; });
+  expect(fetch.mock.calls.filter(([,init])=>init?.method==='DELETE')).toHaveLength(1);
+  expect(useSessionStore.getState().sessions).toEqual(['saved']);
+  expect(result.current.active).toBe('saved');
+  expect(result.current.editor.text).toBe('saved session input');
+});
+
+it('returns to the unsent draft after deleting the last saved session', async () => {
+  const { result, draft, attachment, fetch } = await setup();
+  fetch.mockResolvedValueOnce({id:'saved',deleted:true});
+  await act(() => result.current.actions.handleDeleteSession('saved'));
+  expect(result.current.active).toBeNull();
+  expect(result.current.actions.localSession).toEqual(draft);
+  expect(result.current.editor.text).toBe('unfinished');
+  expect(result.current.editor.staged).toEqual([attachment]);
+});
+
 it('keeps the active transport and composer when a hydration provider changes', async () => {
   const { ports, result, fetch, rerender, unmount, connect, close } = await setup();
   fetch.mockClear();
@@ -112,6 +156,15 @@ it.each(['workspace', 'copy'])('starts empty for an explicit %s action', async a
   expect(result.current.actions.localSession?.id).not.toBe(draft.id);
   expect(result.current.actions.localSession).toMatchObject({ selection: draft.selection, mode: 'execute', preset: null });
   expect(result.current.editor.text).toBe('');
+  expect(result.current.editor.staged).toEqual([]);
+  const fresh = result.current.actions.localSession!;
+  act(() => result.current.editor.setDraft('another message'));
+  await act(async () => result.current.actions.resumeDraft?.(draft.id));
+  expect(result.current.editor.text).toBe('unfinished');
+  expect(result.current.editor.staged).toEqual([expect.objectContaining({filename:'proof.txt'})]);
+  expect(result.current.actions.localSession).toEqual(draft);
+  await act(async () => result.current.actions.resumeDraft?.(fresh.id));
+  expect(result.current.editor.text).toBe('another message');
   expect(result.current.editor.staged).toEqual([]);
 });
 

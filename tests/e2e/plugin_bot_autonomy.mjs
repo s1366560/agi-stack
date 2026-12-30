@@ -85,7 +85,7 @@ test('signed autonomous Bots discover each other and aggregate live private Agen
         const page = await snapshot();
         const tasks = page.tasks.filter(row=>row.root_task_id===rootId);
         const root = tasks.find(row=>row.task_id===rootId);
-        if (['completed','failed','cancelled','waiting_input','waiting_approval','unknown'].includes(root?.state))
+        if (['completed','failed','cancelled','waiting_input','waiting_approval'].includes(root?.state))
           return {root,tasks,events:page.messages.filter(row=>row.root_task_id===rootId)};
       },{timeoutMs:30000,label:action+' from '+sender.name});
       assert.equal(root.state,expected,JSON.stringify(tasks.map(r=>[r.target,r.state,r.failure?.code,r.result])));

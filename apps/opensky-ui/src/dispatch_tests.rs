@@ -95,7 +95,7 @@ fn approval_settle_completes_final_enabled_repaint_then_idles() {
         .as_ref()
         .is_some_and(|a| a.settle_completed_rendered));
 
-    // t = 500 ms: post-settle frame already rendered -> stays idle without redundant repaints.
+    // t = 500 ms: post-settle frame already rendered and whole second unchanged (15s) -> stays idle.
     let t500 = start + Duration::from_millis(500);
     state.advance_timers(t500);
     assert!(!state.dirty.approval);
@@ -108,6 +108,22 @@ fn approval_settle_completes_final_enabled_repaint_then_idles() {
         t500,
     );
     assert_eq!(surface.approval_render_count, 3);
+
+    // t = 1100 ms: remaining countdown drops from 15s to 14s -> repaints once, then stays idle.
+    let t1100 = start + Duration::from_millis(1100);
+    state.advance_timers(t1100);
+    assert!(state.dirty.approval);
+    sync_dirty_surfaces(
+        &mut state,
+        &mut ctx,
+        &mut surface,
+        &mut tray,
+        &mut hits,
+        t1100,
+    );
+    assert_eq!(surface.approval_render_count, 4);
+    state.advance_timers(start + Duration::from_millis(1500));
+    assert!(!state.dirty.approval);
 }
 
 #[test]
@@ -209,6 +225,7 @@ fn overlay_honors_show_overlay_marks_and_expires_timed_primitives() {
 fn hidden_surfaces_ignore_clicks_and_explicit_power_buttons_never_invert() {
     let now = Instant::now();
     let mut state = UiState::from_bootstrap(&bootstrap_enabled(true));
+    state.snapshot.mode = HudMode::Acting;
     state.panel_expanded = true;
     state.snapshot.patch_revision = Some(7);
     let mut ctx = RenderContext::new();
@@ -347,4 +364,116 @@ async fn event_waker_notifies_immediately_on_surface_and_tray_events() {
     tokio::time::timeout(Duration::from_millis(50), waker.notified())
         .await
         .expect("tray action must wake Notify immediately");
+}
+
+#[test]
+fn consent_review_uses_the_rendered_summary_and_real_scroll_deltas() {
+    let start = Instant::now();
+    let ready = start + Duration::from_millis(450);
+    let mut state = UiState::from_bootstrap(&bootstrap_enabled(true));
+    let mut ctx = RenderContext::new();
+    let mut surface = FakeBackend::new();
+    let mut tray = FakeTrayBackend::new();
+    let mut hits = ActiveHitMaps::default();
+    let mut outbound = Vec::new();
+    for (id, summary) in [
+        ("short", "Open a new tab".to_owned()),
+        (
+            "wrapped",
+            "A detailed description of the action. ".repeat(24),
+        ),
+        ("lines", "检查当前窗口\n".repeat(16)),
+    ] {
+        state.apply_host_message(
+            HostToUiMessage::ConsentPromptOpen {
+                request_id: id.into(),
+                generation: 1,
+                title: "Review".into(),
+                summary,
+                action_kind: "click".into(),
+                preview_png_base64: None,
+                // A sender cannot predict how this screen wraps the text.
+                requires_scroll: id != "lines",
+                timeout_ms: 15_000,
+            },
+            start,
+        );
+        sync_dirty_surfaces(
+            &mut state,
+            &mut ctx,
+            &mut surface,
+            &mut tray,
+            &mut hits,
+            start,
+        );
+        assert!(!state.approval.as_ref().unwrap().can_approve(start));
+        // An event arriving before the first enabled frame must never approve
+        // the next request using a hit map from the previous frame.
+        handle_surface_event(
+            SurfaceEvent::ApprovalHotkeyApprove,
+            &mut state,
+            &hits,
+            ready,
+            &mut outbound,
+        );
+        assert!(outbound.is_empty());
+        if id != "short" {
+            handle_surface_event(
+                SurfaceEvent::ApprovalScroll { delta_y: 12.0 },
+                &mut state,
+                &hits,
+                ready,
+                &mut outbound,
+            );
+            sync_dirty_surfaces(
+                &mut state,
+                &mut ctx,
+                &mut surface,
+                &mut tray,
+                &mut hits,
+                ready,
+            );
+            handle_surface_event(
+                SurfaceEvent::ApprovalHotkeyApprove,
+                &mut state,
+                &hits,
+                ready,
+                &mut outbound,
+            );
+            assert!(outbound.is_empty());
+            handle_surface_event(
+                SurfaceEvent::ApprovalScroll { delta_y: 10000.0 },
+                &mut state,
+                &hits,
+                ready,
+                &mut outbound,
+            );
+            // Wheel input alone cannot attest that the final line was shown.
+            assert!(!state.approval.as_ref().unwrap().can_approve(ready));
+        }
+        state.advance_timers(ready);
+        sync_dirty_surfaces(
+            &mut state,
+            &mut ctx,
+            &mut surface,
+            &mut tray,
+            &mut hits,
+            ready,
+        );
+        assert!(surface.last_approval.unwrap().1, "{id}");
+        assert!(state.approval.as_ref().unwrap().scroll_offset < 10000.0);
+        assert!(outbound.is_empty());
+        handle_surface_event(
+            SurfaceEvent::ApprovalHotkeyApprove,
+            &mut state,
+            &hits,
+            ready,
+            &mut outbound,
+        );
+        assert!(
+            matches!(outbound.pop(), Some(UiToHostMessage::ConsentVerdict {
+            request_id, approved: true, scroll_reached_bottom: true, ..
+        }) if request_id == id)
+        );
+    }
 }

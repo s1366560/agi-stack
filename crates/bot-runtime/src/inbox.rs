@@ -179,98 +179,121 @@ impl Runtime {
         caller: &Caller,
         req: BotBatchModelRequest,
     ) -> Result<BotBatchModelResult> {
+        // Old UIs could send empty strings merely by opening the panel. No
+        // legacy request may reset the model implicitly, even with reasoning.
+        self.apply_batch_models(
+            caller,
+            req.bot_ids.into_iter().map(|id| (id, None)).collect(),
+            BotBatchModelSelection::Set {
+                provider: req.provider,
+                model: req.model,
+            },
+            req.reasoning,
+        )
+        .await
+    }
+
+    pub async fn batch_patch_models(
+        &self,
+        caller: &Caller,
+        req: BotBatchModelPatch,
+    ) -> Result<BotBatchModelResult> {
+        self.apply_batch_models(
+            caller,
+            req.targets
+                .into_iter()
+                .map(|target| (target.bot_id, Some(target.version)))
+                .collect(),
+            req.selection,
+            req.reasoning,
+        )
+        .await
+    }
+
+    async fn apply_batch_models(
+        &self,
+        caller: &Caller,
+        targets: Vec<(String, Option<u32>)>,
+        selection: BotBatchModelSelection,
+        reasoning: Option<String>,
+    ) -> Result<BotBatchModelResult> {
+        check((1..=256).contains(&targets.len()), "invalid bot_ids")?;
+        let model = match selection {
+            BotBatchModelSelection::Keep => None,
+            BotBatchModelSelection::Default => Some((String::new(), String::new())),
+            BotBatchModelSelection::Set { provider, model } => {
+                let (provider, model) = (provider.trim(), model.trim());
+                check(
+                    !provider.is_empty() && !model.is_empty(),
+                    "batch model selection requires explicit values",
+                )?;
+                check(
+                    provider.len() <= 128 && model.len() <= 256,
+                    "invalid model selection",
+                )?;
+                Some((provider.to_owned(), model.to_owned()))
+            }
+        };
+        let reasoning = reasoning.as_deref().map(str::trim);
         check(
-            !req.bot_ids.is_empty() && req.bot_ids.len() <= 256,
-            "invalid bot_ids",
-        )?;
-        let provider = req.provider.trim().to_owned();
-        let model = req.model.trim().to_owned();
-        let reasoning = req.reasoning.as_deref().map(|s| s.trim().to_owned());
-        check(
-            provider.len() <= 128
-                && model.len() <= 256
-                && reasoning.as_deref().is_none_or(|r| r.len() <= 64),
+            (model.is_some() || reasoning.is_some()) && reasoning.is_none_or(|s| s.len() <= 64),
             "invalid model selection",
         )?;
-
         let (result, changed_rev) = self
             .store
             .update(&caller.owner, |a| {
                 let mut seen = std::collections::BTreeSet::new();
-                let mut updated = 0u32;
-                let mut failed = 0u32;
-                let mut results = Vec::with_capacity(req.bot_ids.len());
-                for raw_id in &req.bot_ids {
-                    let bot_id = raw_id.trim();
-                    if bot_id.is_empty() {
-                        failed += 1;
-                        results.push(BotBatchModelItemResult {
-                            bot_id: raw_id.clone(),
-                            ok: false,
-                            error: Some("invalid bot_id".into()),
-                        });
-                        continue;
-                    }
-                    if !seen.insert(bot_id.to_owned()) {
-                        failed += 1;
-                        results.push(BotBatchModelItemResult {
-                            bot_id: bot_id.to_owned(),
-                            ok: false,
-                            error: Some("duplicate bot_id".into()),
-                        });
-                        continue;
-                    }
-                    match a.bots.get_mut(bot_id) {
-                        None => {
-                            failed += 1;
-                            results.push(BotBatchModelItemResult {
-                                bot_id: bot_id.to_owned(),
-                                ok: false,
-                                error: Some("unknown bot".into()),
-                            });
-                        }
-                        Some(bot_def) if bot_def.archived => {
-                            failed += 1;
-                            results.push(BotBatchModelItemResult {
-                                bot_id: bot_id.to_owned(),
-                                ok: false,
-                                error: Some("archived bot".into()),
-                            });
-                        }
-                        Some(bot_def) if bot_def.disabled => {
-                            failed += 1;
-                            results.push(BotBatchModelItemResult {
-                                bot_id: bot_id.to_owned(),
-                                ok: false,
-                                error: Some("disabled bot".into()),
-                            });
-                        }
-                        Some(bot_def) => {
-                            bot_def.provider = provider.clone();
-                            bot_def.model = model.clone();
-                            if let Some(ref r) = reasoning {
-                                bot_def.reasoning = r.clone();
+                let mut result = BotBatchModelResult::default();
+                for (raw_id, expected) in &targets {
+                    let id = raw_id.trim();
+                    let error = if id.is_empty() {
+                        Some("invalid bot_id")
+                    } else if !seen.insert(id) {
+                        Some("duplicate bot_id")
+                    } else {
+                        match a.bots.get_mut(id) {
+                            None => Some("unknown bot"),
+                            Some(bot) if bot.archived => Some("archived bot"),
+                            Some(bot) if bot.disabled => Some("disabled bot"),
+                            Some(bot) if expected.is_some_and(|v| bot.version != v) => {
+                                Some("stale bot version")
                             }
-                            bot_def.model_blocked = None;
-                            bot_def.version += 1;
-                            updated += 1;
-                            results.push(BotBatchModelItemResult {
-                                bot_id: bot_id.to_owned(),
-                                ok: true,
-                                error: None,
-                            });
+                            Some(bot) => {
+                                let model_change = model.as_ref().filter(|(provider, model)| {
+                                    bot.provider != *provider || bot.model != *model
+                                });
+                                let effort_change =
+                                    reasoning.filter(|effort| bot.reasoning != *effort);
+                                if model_change.is_some() || effort_change.is_some() {
+                                    bot.version =
+                                        bot.version.checked_add(1).ok_or("bot version overflow")?;
+                                    if let Some((provider, model)) = model_change {
+                                        bot.provider.clone_from(provider);
+                                        bot.model.clone_from(model);
+                                        bot.model_blocked = None;
+                                    }
+                                    if let Some(effort) = effort_change {
+                                        bot.reasoning = effort.to_owned();
+                                    }
+                                    result.updated += 1;
+                                }
+                                None
+                            }
                         }
-                    }
+                    };
+                    result.failed += u32::from(error.is_some());
+                    result.results.push(BotBatchModelItemResult {
+                        bot_id: if id.is_empty() {
+                            raw_id.clone()
+                        } else {
+                            id.to_owned()
+                        },
+                        ok: error.is_none(),
+                        error: error.map(str::to_owned),
+                    });
                 }
-                let rev = (updated > 0).then(|| a.tick());
-                Ok((
-                    BotBatchModelResult {
-                        updated,
-                        failed,
-                        results,
-                    },
-                    rev,
-                ))
+                let rev = (result.updated > 0).then(|| a.tick());
+                Ok((result, rev))
             })
             .await?;
 
@@ -280,6 +303,7 @@ impl Runtime {
         }
         Ok(result)
     }
+
     pub async fn room(&self, key: &Owner, r: BotRoom) -> Result<BotRoom> {
         self.save_room(
             &Caller {
@@ -312,7 +336,6 @@ impl Runtime {
                     check(prev.version == r.version, "version conflict")?;
                     Some(prev)
                 };
-                let clearing_pause = r.idle_paused == Some(false);
                 if let Some(prev) = &old {
                     if r.todos.is_none() {
                         r.todos.clone_from(&prev.todos);
@@ -326,17 +349,9 @@ impl Runtime {
                     if r.past_goals.is_none() {
                         r.past_goals.clone_from(&prev.past_goals);
                     }
-                    if r.idle_paused.is_none() {
-                        r.idle_paused = prev.idle_paused;
-                        r.idle_pause_reason.clone_from(&prev.idle_pause_reason);
-                    }
                     if r.part_cutoffs.is_none() {
                         r.part_cutoffs.clone_from(&prev.part_cutoffs);
                     }
-                }
-                if clearing_pause {
-                    r.idle_paused = None;
-                    r.idle_pause_reason = None;
                 }
                 check(
                     !r.name.trim().is_empty()
@@ -353,9 +368,6 @@ impl Runtime {
                 r.version += 1;
                 let room_id = r.id.clone();
                 let new_members = r.members.clone();
-                if clearing_pause {
-                    a.room_stagnation.remove(&room_id);
-                }
                 if prep.clear_approvals {
                     a.room_approvals.remove(&room_id);
                 } else if let Some(pins) = &prep.pinned_approvals {
@@ -367,11 +379,6 @@ impl Runtime {
                 a.tick();
                 a.cancel_removed_room_members(&room_id, &old_members, &new_members);
                 a.cancel_revoked();
-                if clearing_pause {
-                    a.enqueue_room_goal_check(&room_id, caller.auth.clone());
-                } else if saved.idle_paused == Some(true) {
-                    a.cancel_stale_room_goal_checks(&room_id, None, true);
-                }
                 Ok(saved)
             })
             .await?;

@@ -11,22 +11,26 @@ test('standalone Host runs signed Wasm and rejects missing ports without publish
   t.after(async () => { await host?.stop(); kit.cleanup(); });
   host = await startHost({...kit.options, skipDefaultPlugins: true});
   const pid = host.child.pid;
-  await kit.install(host, ['plugin-tools']);
+  await kit.install(host, ['plugin-tools', 'ptc-wasm']);
   const programs = async () => (await host.json('GET', '/api/v1/plugins')).plugins;
-  const checkTools = rows => {
-    const tools = rows.find(row => row.id === 'agistack.plugin-tools');
-    assert.equal(tools?.state, 'active');
-    assert.equal(tools.enabled, true);
+  const checkStandalone = rows => {
+    for (const id of ['agistack.plugin-tools', 'agistack.ptc-wasm']) {
+      const plugin = rows.find(row => row.id === id);
+      assert.equal(plugin?.state, 'active', `${id} must activate on standalone Host`);
+      assert.equal(plugin.enabled, true);
+    }
   };
-  checkTools(await programs());
-  const job = await installLocalPluginAndWait(host, kit.pack('ptc-wasm'), {acceptRisk: false});
+  checkStandalone(await programs());
+  const ptcStatus = await host.request('GET', '/api/v1/p/agistack.ptc-wasm/status');
+  assert.equal(ptcStatus.status, 200);
+  const job = await installLocalPluginAndWait(host, kit.pack('tools-workspace'), {acceptRisk: false});
   assert.equal(job.status, 'failed');
-  assert.match(job.error, /unavailable guest service: ptc-wasm/);
+  assert.match(job.error, /unavailable guest service: tools-workspace/);
   const active = await programs();
-  assert.ok(!active.some(row => row.id === 'agistack.ptc-wasm'));
-  const missing = await host.request('GET', '/api/v1/p/agistack.ptc-wasm/status');
+  assert.ok(!active.some(row => row.id === 'agistack.tools-workspace'));
+  const missing = await host.request('GET', '/api/v1/p/agistack.tools-workspace/status');
   assert.equal(missing.status, 503);
   assert.equal(missing.json.error, 'plugin_disabled');
-  checkTools(active);
+  checkStandalone(active);
   assert.equal(host.child.pid, pid);
 });

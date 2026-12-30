@@ -336,6 +336,7 @@ pub(crate) fn cluster_task_to_snapshot(rec: &ClusterTaskRecord) -> PluginTaskSna
 
     PluginTaskSnapshot {
         id: rec.task_id.clone(),
+        group_id: None,
         kind,
         plugin_id: rec.plugin_id.clone(),
         spec,

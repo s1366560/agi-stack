@@ -30,7 +30,9 @@ pub(super) fn already_started(event: &Event, turn: u32) -> bool {
             payload,
         } => {
             plugin_id == RUNTIME
-                && matches!(event_type.as_str(), ATTEMPT | "supervisor.attempt.v1")
+                // Older hosts could reserve a continuation before recording
+                // an ordinary model step. Those turns must not be reissued.
+                && matches!(event_type.as_str(), ATTEMPT | "supervisor.attempt.v1" | "supervisor.review.v1" | "supervisor.intervention.v1")
                 && payload["turn"] == turn
         }
         _ => false,

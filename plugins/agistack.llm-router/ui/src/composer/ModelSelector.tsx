@@ -6,6 +6,7 @@ import { denied } from '../llm/access';
 import type { ConfigureLlmProviderRequest } from '@agistack/llm-router-contracts/generated/ConfigureLlmProviderRequest';
 import type { ConfigureLlmProviderResponse } from '@agistack/llm-router-contracts/generated/ConfigureLlmProviderResponse';
 import type { ModelsDevCatalogResponseDto } from '@agistack/llm-router-contracts/generated/ModelsDevCatalogResponseDto';
+import type { ModelsDevProviderDetailDto } from '@agistack/llm-router-contracts/generated/ModelsDevProviderDetailDto';
 
 export interface ModelSelectorProps {
   llmSdk: PluginUiSdk;
@@ -21,6 +22,8 @@ export function ModelSelector({ llmSdk, onOpenModelsSettings }: ModelSelectorPro
 
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [catalog, setCatalog] = useState<ModelsDevCatalogResponseDto | null>(null);
+  const [providerDetail, setProviderDetail] = useState<ModelsDevProviderDetailDto | null>(null);
+  const [modelQuery, setModelQuery] = useState('');
   const [switching, setSwitching] = useState(false);
   const [feedback, setFeedback] = useState<'denied'|'offline'|'verified'|'unchanged'|'switchFailed'|'changing'>();
   const [confirmed, setConfirmed] = useState(false);
@@ -32,6 +35,8 @@ export function ModelSelector({ llmSdk, onOpenModelsSettings }: ModelSelectorPro
     setSwitching(false);
     setFeedback(undefined);
     setCatalog(null);
+    setProviderDetail(null);
+    setModelQuery('');
     return () => { scopeVersion.current++; };
   }, [routes]);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -46,8 +51,24 @@ export function ModelSelector({ llmSdk, onOpenModelsSettings }: ModelSelectorPro
     setConfirmed(false);
     setFeedback(undefined);
     setCatalog(null);
+    setProviderDetail(null);
+    setModelQuery('');
     void fetchStatus(routes).then(current => {
-      if (active) setConfirmed(!!current);
+      if (!active) return;
+      setConfirmed(!!current);
+      if (current && current.provider !== 'auto' && current.provider !== 'local') {
+        void routes
+          .fetch<ModelsDevProviderDetailDto>(
+            `/catalog/providers/${encodeURIComponent(current.provider)}`,
+            { cache: 'no-store' },
+          )
+          .then((detail) => {
+            if (active) setProviderDetail(detail);
+          })
+          .catch(() => {
+            // Provider switching still works even if model detail fetch fails.
+          });
+      }
     });
     void routes
       .fetch<ModelsDevCatalogResponseDto>('/catalog', { cache: 'no-store' })
@@ -106,8 +127,24 @@ export function ModelSelector({ llmSdk, onOpenModelsSettings }: ModelSelectorPro
       }));
   })();
 
+  const activeProviderModels =
+    status && status.provider !== 'auto' && status.provider !== 'local' && providerDetail?.provider.id === status.provider
+      ? providerDetail.models
+      : [];
+  const normalizedQuery = modelQuery.trim().toLowerCase();
+  const visibleActiveModels = normalizedQuery
+    ? activeProviderModels.filter(
+        (m) =>
+          m.name.toLowerCase().includes(normalizedQuery) ||
+          m.id.toLowerCase().includes(normalizedQuery),
+      )
+    : activeProviderModels;
+
   const handleSelectModel = async (providerId: string, modelId?: string) => {
-    if (!permitted || useLlmStore.getState().status?.can_configure !== true || providerId===status?.provider) return;
+    const sameSelection =
+      providerId === status?.provider &&
+      (providerId === 'auto' || !modelId || modelId === status?.model);
+    if (!permitted || useLlmStore.getState().status?.can_configure !== true || sameSelection) return;
     const version = scopeVersion.current;
     setSwitching(true);
     setFeedback('changing');
@@ -210,6 +247,58 @@ export function ModelSelector({ llmSdk, onOpenModelsSettings }: ModelSelectorPro
             </span>
             {status?.provider === 'auto' && <Check size={13} aria-hidden="true" />}
           </button>
+
+          {activeProviderModels.length > 1 && status && (
+            <>
+              <div className="model-selector-section-label">
+                {t('models.selector.modelsForProvider', {
+                  provider: status.provider_name || status.provider,
+                })}
+              </div>
+              {activeProviderModels.length > 6 && (
+                <input
+                  type="search"
+                  className="model-selector-search"
+                  data-testid="composer-model-search"
+                  aria-label={t('models.selector.searchModels')}
+                  placeholder={t('models.selector.searchModels')}
+                  value={modelQuery}
+                  onChange={(e) => setModelQuery(e.target.value)}
+                />
+              )}
+              <div className="model-selector-model-list">
+                {visibleActiveModels.length === 0 ? (
+                  <div className="model-selector-empty">{t('models.emptyModels')}</div>
+                ) : (
+                  visibleActiveModels.map((model) => {
+                    const isCurrent = status.model === model.id;
+                    return (
+                      <button
+                        key={model.id}
+                        type="button"
+                        role="option"
+                        aria-selected={isCurrent}
+                        className={`model-selector-option ${isCurrent ? 'active' : ''}`}
+                        disabled={!permitted || isCurrent}
+                        onClick={() => void handleSelectModel(status.provider, model.id)}
+                      >
+                        <span className="model-selector-option-copy">
+                          <Cpu size={13} aria-hidden="true" />
+                          <span>
+                            <strong>{model.name || model.id}</strong>
+                            {model.name && model.name !== model.id && (
+                              <small className="mono">{model.id}</small>
+                            )}
+                          </span>
+                        </span>
+                        {isCurrent && <Check size={13} aria-hidden="true" />}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </>
+          )}
 
           <div className="model-selector-section-label">
             {t('models.selector.configuredSection')}

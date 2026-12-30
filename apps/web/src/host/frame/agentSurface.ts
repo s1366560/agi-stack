@@ -7,14 +7,15 @@ import type { FrameChannel } from './channel';
 type Agent = typeof import('@agistack/agent-runtime-ui');
 type Source = Agent['activeSession'];
 type Navigation = ReturnType<Agent['useSessionNavigation']>;
-export type SessionList = Pick<Navigation,'activeSessionId'|'sessions'|'sessionSummaries'|'sessionStatusById'>;
+export type SessionList = {catalogReady?:boolean} & Pick<Navigation,'draftSessions'|'activeSessionId'|'sessions'|'sessionSummaries'|'sessionStatusById'>;
 export type Timeline = ReturnType<Agent['useTimelinePreferences']['getState']>;
 export type AgentState = Pick<AgentPorts,'workspaceRevision'|'skillsRevision'|'mode'|'todoCount'|'pendingApproval'|'planGate'> & {
   workspaceInfo?:WorkspaceInfoDto|null;
   session:string|null;headerWidth:number;
   turnTail?:string;
   plan:boolean; active:boolean; covered:boolean; timeline:Timeline;
-  sidebar:boolean; rightbar:boolean; canRight:boolean; canBottom:boolean;
+  sidebar:boolean; rightbar:boolean; canChanges:boolean; canRight:boolean; canBottom:boolean;
+  canConfigureModel?: boolean;
 };
 
 function read(key:string) {
@@ -44,7 +45,7 @@ export function agentSurface(component:unknown) {
   const listeners = new Set<()=>void>();
   const notify = ()=>listeners.forEach(fn=>fn());
   function subscribe(fn:()=>void) { listeners.add(fn); return ()=>{listeners.delete(fn);}; }
-  const empty:SessionList = {activeSessionId:null,sessions:[],sessionSummaries:{},sessionStatusById:{}};
+  const empty:SessionList = {activeSessionId:null,sessions:[],sessionSummaries:{},sessionStatusById:{},draftSessions:[]};
   let list = empty;
   let snapshot:ReturnType<Source['getSnapshot']> = {sessionId:null,projections:undefined,teamTasks:undefined};
   const activeSession:Source = {
@@ -70,7 +71,7 @@ export function agentSurface(component:unknown) {
   }
   return {
     Frame:component as Frame,activeSession,subscribe,invoke,
-    read:()=>list, timeline:()=>timeline,
+    read:()=>list, readForRestart:()=>list===empty ? undefined : list, timeline:()=>timeline,
     preferences(input:unknown) {
       timeline=preferences(input);
       notify();
@@ -98,8 +99,14 @@ export function agentSurface(component:unknown) {
       const data=value as SessionList;
       if (!Array.isArray(data?.sessions) || !data.sessions.every(s=>typeof s==='string') ||
         !data.sessionSummaries || typeof data.sessionSummaries!=='object') throw Error();
-      list={sessions:data.sessions,sessionSummaries:data.sessionSummaries,activeSessionId:data.activeSessionId,
-        sessionStatusById:data.sessionStatusById ?? {}};
+      const drafts = new Set(Array.isArray(data.draftSessions) ? data.draftSessions : []);
+      const states = data.sessions.flatMap(id=>{
+        const status=data.sessionStatusById?.[id];
+        return ['idle','running','awaiting_approval','error'].includes(status) ? [[id,status]] : [];
+      });
+      list={catalogReady:data.catalogReady===true,sessions:data.sessions,sessionSummaries:data.sessionSummaries,activeSessionId:data.activeSessionId,
+        sessionStatusById:Object.fromEntries(states),
+        draftSessions:data.sessions.filter(id=>drafts.has(id))};
       notify();
     },
     project(value:unknown) {

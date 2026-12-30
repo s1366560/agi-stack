@@ -1,6 +1,7 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { developerModeRuntime } from '@/host/developerMode';
 import { PanelFeedback } from '@/host/notifications/panels';
 import { NotificationStore } from '@/host/notifications/store';
 import { PluginsPanel } from '@/components/PluginsPanel';
@@ -13,19 +14,31 @@ import type { PluginTaskDto } from '@/generated/PluginTaskDto';
 import { admin, mockPluginPanel, sampleDiag, sampleInspection, sampleMarket, sampleOverview } from './PluginsPanel.fixtures';
 
 describe('PluginsPanel (Zero-Privilege Schema v2 Plugin Hub)', () => {
-  beforeEach(mockPluginPanel);
+  beforeEach(() => {
+    developerModeRuntime.resetDefaults();
+    mockPluginPanel();
+  });
+
+  afterEach(() => {
+    developerModeRuntime.resetDefaults();
+  });
 
   it('keeps an unconfirmed publisher removal after an empty index form and a successful log clear', async () => {
+    developerModeRuntime.setEnabled(true);
     vi.mocked(hostApiClient.listTrustedPublishers).mockResolvedValue([{key_id:'one', public_key_ed25519:'public'}]);
     const remove = vi.spyOn(hostApiClient,'removeTrustedPublisher').mockRejectedValue(Error('private'));
     const clear = vi.spyOn(hostApiClient,'clearPluginLogs').mockResolvedValue({ cleared:true });
     render(<PluginsPanel access={admin} />);
     fireEvent.click(screen.getByRole('tab',{name:'Indexes, Logs & Diagnostics'}));
     fireEvent.click(await screen.findByRole('button',{name:'Remove publisher one'}));
+    const removeDialog = await screen.findByRole('dialog');
+    fireEvent.click(within(removeDialog).getByRole('button',{name:'Remove publisher one'}));
     expect(await screen.findByRole('alert')).toHaveTextContent('Change unconfirmed');
     await act(async () => { fireEvent.click(screen.getByRole('button',{name:'Add Index'})); });
     expect(screen.getByRole('alert')).toHaveTextContent('Change unconfirmed');
-    await act(async () => { fireEvent.click(screen.getByRole('button',{name:'Clear'})); });
+    fireEvent.click(screen.getByRole('button',{name:'Clear'}));
+    const clearDialog = await screen.findByRole('dialog');
+    await act(async () => { fireEvent.click(within(clearDialog).getByRole('button',{name:'Clear'})); });
     expect(clear).toHaveBeenCalledOnce();
     expect(screen.getByRole('alert')).toHaveTextContent('Change unconfirmed');
     expect(document.body.textContent).not.toContain('private');
@@ -33,6 +46,7 @@ describe('PluginsPanel (Zero-Privilege Schema v2 Plugin Hub)', () => {
   });
 
   it('updates the selected tab and existing notices without reloading plugin data on locale changes', async () => {
+    developerModeRuntime.setEnabled(true);
     vi.spyOn(hostApiClient, 'listTrustedPublishers').mockResolvedValue([]);
     const sync = vi.spyOn(hostApiClient, 'refreshMarketIndexes').mockResolvedValue([]);
     const panel = render(<PluginsPanel access={admin} />);
@@ -297,7 +311,9 @@ describe('PluginsPanel (Zero-Privilege Schema v2 Plugin Hub)', () => {
       expect(screen.getByTestId('custom-inspect-preview')).toBeInTheDocument();
     });
 
-    // Diagnostics tab
+    // Diagnostics tab is hidden until Developer Mode is enabled (or an issue occurs)
+    expect(screen.queryByRole('tab', { name: 'Indexes, Logs & Diagnostics' })).toBeNull();
+    act(() => developerModeRuntime.setEnabled(true));
     fireEvent.click(screen.getByText('Indexes, Logs & Diagnostics'));
     expect(screen.getByTestId('plugin-diagnostics-card')).toBeInTheDocument();
     expect(await screen.findByText(/Installed and hot-mounted/)).toBeInTheDocument();
@@ -552,7 +568,7 @@ describe('PluginsPanel (Zero-Privilege Schema v2 Plugin Hub)', () => {
         available_versions: ['1.1.0'],
       },
     ]);
-    const previewSpy = vi.spyOn(hostApiClient, 'previewPluginUpdates').mockResolvedValue([]);
+    const previewSpy = vi.spyOn(hostApiClient, 'previewPluginUpdatesBatch').mockResolvedValue({ reviews: [], errors: [] });
     const applyAllSpy = vi.spyOn(hostApiClient, 'applyPluginUpdates');
     render(<PluginsPanel access={admin} />);
     fireEvent.click(await screen.findByRole('button', { name: 'Check Updates' }));
@@ -571,5 +587,18 @@ describe('PluginsPanel (Zero-Privilege Schema v2 Plugin Hub)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(toggleSpy).not.toHaveBeenCalled();
+  });
+
+  it('auto-surfaces the Diagnostics tab when any installed plugin fails even with Developer Mode off', async () => {
+    vi.mocked(hostApiClient.getPluginsOverview).mockResolvedValue({
+      ...sampleOverview,
+      patchRevision: 6,
+      plugins: [
+        { ...sampleOverview.plugins[0]!, state: 'failed', last_error: 'crash' },
+        sampleOverview.plugins[1]!,
+      ],
+    });
+    render(<PluginsPanel access={admin} />);
+    expect(await screen.findByRole('tab', { name: 'Indexes, Logs & Diagnostics' })).toBeVisible();
   });
 });

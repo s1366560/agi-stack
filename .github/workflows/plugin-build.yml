@@ -7,36 +7,17 @@ on:
         description: 'Official plugin IDs separated by commas (e.g. agistack.plan-todo,agistack.browser), or all'
         type: string
         required: true
-  workflow_call:
-    inputs:
-      plugin_ids:
-        description: Validated JSON array from the CI plan
-        type: string
-        required: true
-      native_ids:
-        description: Subset requiring all six native artifacts from this run
-        type: string
-        required: true
-      shared_host:
-        description: CI already built the Host and plugin worker in this run
-        type: boolean
-        required: true
 
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  # The CI caller already computed the plan and built native inputs in parallel with the Host.
-  manual-plan:
-    if: inputs.plugin_ids == ''
+  plan:
     runs-on: ubuntu-latest
     outputs:
-      plugin_ids: ${{ steps.select.outputs.plugin_ids }}
+      portable_batches: ${{ steps.select.outputs.portable_batches }}
+      native_batches: ${{ steps.select.outputs.native_batches }}
       native_ids: ${{ steps.select.outputs.native_ids }}
-      portable_ids: ${{ steps.select.outputs.portable_ids }}
       run_native: ${{ steps.select.outputs.run_native }}
     steps:
       - uses: actions/checkout@v7
@@ -53,138 +34,29 @@ jobs:
           node scripts/ci-plugin-plan.mjs --plugins="$PLUGINS" \
             --github-output="$GITHUB_OUTPUT" --step-summary="$GITHUB_STEP_SUMMARY"
 
-  manual-programs:
-    needs: manual-plan
-    if: needs.manual-plan.outputs.run_native == 'true'
+  plugin-cli:
+    needs: plan
+    uses: ./.github/workflows/plugin-cli.yml
+
+  plugin-programs:
+    needs: plan
+    if: needs.plan.outputs.run_native == 'true'
     uses: ./.github/workflows/plugin-programs.yml
     with:
-      native_ids: ${{ needs.manual-plan.outputs.native_ids }}
+      native_ids: ${{ needs.plan.outputs.native_ids }}
 
-  # A manual build or a CI run without the shared Host needs just one pair of executables.
-  host:
-    needs: manual-plan
-    if: ${{ !cancelled() && !inputs.shared_host && (inputs.plugin_ids != '' || needs.manual-plan.result == 'success') }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: plugin-host
-          save-if: false
-      - name: Build unsigned package tooling
-        run: |
-          set -euo pipefail
-          cargo build --locked -p agistack-host -p agistack-plugin-host
-          stage="$(mktemp -d)"
-          for bin in agistack-host agistack-plugin-host; do
-            strip --strip-debug -o "$stage/$bin" "target/debug/$bin"
-          done
-          tar -C "$stage" -I 'zstd -T2 -1' -cf "$RUNNER_TEMP/plugin-host.tar.zst" agistack-host agistack-plugin-host
-      - uses: actions/upload-artifact@v7
-        with:
-          name: plugin-host
-          path: ${{ runner.temp }}/plugin-host.tar.zst
-          if-no-files-found: error
-          compression-level: 0
-          overwrite: true
-          retention-days: 3
+  plugin-portable:
+    needs: [plan, plugin-cli]
+    if: needs.plan.outputs.portable_batches != '[]'
+    uses: ./.github/workflows/plugin-pack.yml
+    with:
+      batches: ${{ needs.plan.outputs.portable_batches }}
+      native: false
 
-  pack:
-    needs: [manual-plan, manual-programs, host]
-    if: >-
-      ${{ !cancelled() && (inputs.shared_host || needs.host.result == 'success')
-        && (inputs.plugin_ids != '' || (needs.manual-plan.result == 'success'
-          && (needs.manual-plan.outputs.run_native == 'false' || needs.manual-programs.result == 'success'
-            || (needs.manual-programs.result == 'failure' && needs.manual-plan.outputs.portable_ids != '[]')))) }}
-    name: Pack ${{ matrix.plugin }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      max-parallel: 4
-      matrix:
-        plugin: ${{ fromJSON(inputs.plugin_ids || (needs.manual-programs.result == 'failure' && needs.manual-plan.outputs.portable_ids) || needs.manual-plan.outputs.plugin_ids) }}
-    env:
-      PLUGIN_ID: ${{ matrix.plugin }}
-      NATIVE: ${{ contains(fromJSON(inputs.native_ids || needs.manual-plan.outputs.native_ids), matrix.plugin) }}
-      AGISTACK_SDK_ROOT: ${{ github.workspace }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          name: plugin-host
-          path: ${{ runner.temp }}
-      - name: Restore only the CLI and its worker
-        run: |
-          set -euo pipefail
-          mkdir -p target/debug
-          tar -C target/debug --zstd -xf "$RUNNER_TEMP/plugin-host.tar.zst" agistack-host agistack-plugin-host
-          test -x target/debug/agistack-host
-          test -x target/debug/agistack-plugin-host
-      - uses: pnpm/action-setup@v6
-        with:
-          version: 12.30.1
-      - uses: actions/setup-node@v7
-        with:
-          node-version-file: .node-version
-          cache: pnpm
-      - name: Check plugin identity and required build tools
-        id: tools
-        run: |
-          node --input-type=module >> "$GITHUB_OUTPUT" <<'NODE'
-          import { loadWorkspaceInventory } from './scripts/plugin-governance/inventory.mjs';
-          const plugin = loadWorkspaceInventory(process.cwd()).officialPlugins.find(p => p.id === process.env.PLUGIN_ID);
-          if (!plugin) throw new Error('Unknown official plugin');
-          const native = plugin.mcpPrograms.length > 0 || Boolean(plugin.uiCompanionProgram);
-          if (native !== (process.env.NATIVE === 'true')) throw new Error('Native build plan mismatch');
-          console.log('wasm=' + (plugin.kind === 'wasm_module'));
-          console.log('js=' + (plugin.hasUi || plugin.kind === 'wasm_js'));
-          NODE
-      - uses: dtolnay/rust-toolchain@1.100.1
-        if: steps.tools.outputs.wasm == 'true'
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-        if: steps.tools.outputs.wasm == 'true'
-        with:
-          shared-key: signed-guests
-          workspaces: '. -> target/plugin-wasm'
-          save-if: false
-      - name: Install JS workspace dependencies
-        if: steps.tools.outputs.js == 'true'
-        env:
-          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
-        run: pnpm install --frozen-lockfile
-      - uses: actions/download-artifact@v8
-        if: env.NATIVE == 'true'
-        with:
-          pattern: mcp-*
-          path: ${{ runner.temp }}/mcp-artifacts
-      - name: Require all six native variants for this plugin
-        if: env.NATIVE == 'true'
-        env:
-          ONE_PLUGIN: ${{ format('[{0}]', toJSON(matrix.plugin)) }}
-        run: node scripts/plugin-programs.mjs "$RUNNER_TEMP/mcp-artifacts" --plugins "$ONE_PLUGIN"
-      - name: Strictly build one unsigned package
-        run: |
-          set -euo pipefail
-          [[ "$PLUGIN_ID" =~ ^agistack\.[a-z0-9][a-z0-9._-]*$ ]]
-          test -f "plugins/$PLUGIN_ID/agistack-plugin.toml"
-          out="$RUNNER_TEMP/unsigned"
-          mkdir "$out"
-          ./target/debug/agistack-host plugin pack "plugins/$PLUGIN_ID" --out-dir "$out"
-          files=("$out/$PLUGIN_ID"-*.agipkg)
-          test "${#files[@]}" = 1
-          test -s "${files[0]}"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: unsigned-${{ matrix.plugin }}
-          path: ${{ runner.temp }}/unsigned/*.agipkg
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 3
+  plugin-native:
+    needs: [plan, plugin-cli, plugin-programs]
+    if: needs.plan.outputs.run_native == 'true'
+    uses: ./.github/workflows/plugin-pack.yml
+    with:
+      batches: ${{ needs.plan.outputs.native_batches }}
+      native: true

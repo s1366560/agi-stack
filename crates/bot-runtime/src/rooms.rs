@@ -1,14 +1,9 @@
 //! Group 3-way zero-echo protocol (`Visible` | `Invite` | `Call`), mention routing,
-//! sequential `Everyone` mode (`[PASS]`), `stop_room`, `resume_room`, and member removal.
+//! sequential `Everyone` mode (`[PASS]`), `stop_room`, and member removal.
 use super::*;
 
 mod permissions;
 mod post;
-mod stagnation;
-
-#[cfg(test)]
-pub(crate) use stagnation::StagnationOutcome;
-pub(crate) use stagnation::{RoomStagnation, StagnationReviewClaim};
 
 pub(crate) fn is_pass_reply(text: &str) -> bool {
     text.trim().eq_ignore_ascii_case("[PASS]")
@@ -154,9 +149,6 @@ impl Account {
             .filter(|r| !r.archived)
             .ok_or("unknown room")?
             .clone();
-        // Any user message in the room clears stagnation pause, goal waiting_user, and resets streaks.
-        self.clear_room_stagnation(room_id);
-        self.clear_room_goal_waiting(room_id);
         self.cancel_stale_room_goal_checks(room_id, None, true);
 
         if let Some(ref task) = m.reply_to {
@@ -362,21 +354,14 @@ impl Account {
                 e.room_mode = Some(BotRoomMessageKind::Visible);
             }
         }
-        // 3) Hard-signal stagnation check for Bot-to-Bot room relays.
-        let paused = self.record_room_stagnation(j, state, text);
-        if paused || state == BotState::Cancelled {
+        if state == BotState::Cancelled {
             j.room_round_queue.clear();
             return;
         }
-        // 4) Advance sequential Everyone queue (if any members remain and room is active/unpaused).
+        // 3) Advance the sequential Everyone queue for active members.
         let remaining = std::mem::take(&mut j.room_round_queue);
         if !remaining.is_empty() {
-            if let Some(room) = self
-                .rooms
-                .get(&room_id)
-                .filter(|r| !r.archived && r.idle_paused != Some(true))
-                .cloned()
-            {
+            if let Some(room) = self.rooms.get(&room_id).filter(|r| !r.archived).cloned() {
                 let mut iter = remaining.into_iter();
                 while let Some(next_id) = iter.next() {
                     if !room.members.contains(&next_id) {
@@ -406,7 +391,7 @@ impl Account {
                 }
             }
         }
-        // 5) Trigger Staged Group Goal idle auto-advance / stagnation check when room becomes idle.
+        // 4) Advance the active goal once room work finishes.
         self.on_room_goal_job_finished(&room_id, j, state, text);
     }
 
@@ -488,25 +473,6 @@ impl Account {
             self.cancel(&tid);
         }
     }
-
-    pub(crate) fn resume_room(&mut self, cmd: &BotControl, auth: Value) -> Result<String> {
-        let raw = if !cmd.task_id.trim().is_empty() {
-            cmd.task_id.trim()
-        } else {
-            cmd.text.as_deref().unwrap_or_default().trim()
-        };
-        let room_id = raw.strip_prefix("room:").unwrap_or(raw);
-        if room_id.is_empty() {
-            return Err("missing room_id".into());
-        }
-        if !self.rooms.get(room_id).is_some_and(|r| !r.archived) {
-            return Err("unknown room".into());
-        }
-        self.clear_room_stagnation(room_id);
-        self.enqueue_room_goal_check(room_id, auth);
-        self.tick();
-        Ok(room_id.to_owned())
-    }
 }
 
 impl Runtime {
@@ -557,7 +523,7 @@ impl Runtime {
                     .filter(|j| {
                         j.task.conversation_id == conv
                             && !j.task.state.terminal()
-                            && !matches!(j.task.state, BotState::Unknown | BotState::Cancelling)
+                            && j.task.state != BotState::Cancelling
                     })
                     .map(|j| {
                         (
@@ -587,10 +553,7 @@ impl Runtime {
                 let mut halted_members: BTreeMap<String, (String, String)> = BTreeMap::new();
                 for (_, tid, bot_id, req_id) in pre_active {
                     let halted = a.jobs.get(&tid).is_some_and(|j| {
-                        matches!(
-                            j.task.state,
-                            BotState::Cancelled | BotState::Cancelling | BotState::Unknown
-                        )
+                        matches!(j.task.state, BotState::Cancelled | BotState::Cancelling)
                     });
                     if halted {
                         if let Some(job) = a.jobs.get_mut(&tid) {

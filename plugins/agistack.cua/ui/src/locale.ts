@@ -22,7 +22,7 @@ export const en = {
   'cua.inputLoadFailed': 'Could not load the system input policy.',
   'cua.inputUnconfirmed': 'Input policy change unconfirmed. Refresh to check the current policy.',
   'cua.requestUnconfirmed': 'Permission request unconfirmed. Refresh to check system permissions.',
-  'cua.settingsOpenFailed': 'Could not open system settings. Check permissions there.',
+  'cua.settingsOpenFailed': 'Open System Settings > Privacy & Security and select the requested permission.',
   'cua.appSaveFailed': 'Application permission saved.',
   'cua.appChangeFailed': 'Application permission change unconfirmed. Refresh the list to check.',
   'cua.helperConnectionFailed': 'The desktop helper is unavailable.',
@@ -33,7 +33,9 @@ export const en = {
   'cua.refresh': 'Refresh',
   'cua.retry': 'Retry',
   'cua.status.granted': 'Allowed',
-  'cua.status.denied': 'Denied',
+  'cua.status.denied': 'Not authorized',
+  'cua.axPurpose': 'Read and operate accessible controls in an approved app.',
+  'cua.screenPurpose': 'Capture the selected window for visual inspection and text recognition.',
   'cua.status.not_determined': 'Not determined',
   'cua.status.unknown': 'Unknown',
   'cua.systemInputBlocked': 'System mouse and keyboard input blocked',
@@ -72,7 +74,12 @@ export const en = {
   'cua.decisionHint':
     'Your decision applies to all sessions on this desktop until changed or removed. Allowing an app lets the model read and control it, including window screenshots and background input where supported.',
   'cua.bundleIdLabel': 'Bundle ID',
-  'cua.live.title': 'Computer control',
+  'cua.live.title': 'Computer control status',
+  'cua.live.details': 'Connection details',
+  'cua.live.unlock': 'Unlock this computer to continue.',
+  'cua.live.noInput': 'This desktop cannot accept system input.',
+  'cua.live.captureUnavailable': 'Screen capture is unavailable.',
+  'cua.live.readFailed': 'Could not check the computer. Refresh to try again.',
   'cua.live.action': 'Last input',
   'cua.live.background': 'Background',
   'cua.live.system': 'System input',
@@ -122,7 +129,7 @@ export const zhCN: Record<CuaI18nKey, string> = {
   'cua.inputLoadFailed': '无法读取系统输入策略。',
   'cua.inputUnconfirmed': '尚未确认系统输入策略是否更改，请刷新后核对。',
   'cua.requestUnconfirmed': '尚未确认系统权限请求结果，请刷新后核对。',
-  'cua.settingsOpenFailed': '无法打开系统设置，请在系统设置中检查权限。',
+  'cua.settingsOpenFailed': '请手动打开“系统设置”中的“隐私与安全性”，选择对应的权限。',
   'cua.appSaveFailed': '应用授权已保存。',
   'cua.appChangeFailed': '尚未确认应用授权是否更改，请刷新列表后核对。',
   'cua.helperConnectionFailed': '桌面辅助进程不可用。',
@@ -133,7 +140,9 @@ export const zhCN: Record<CuaI18nKey, string> = {
   'cua.refresh': '刷新',
   'cua.retry': '重试',
   'cua.status.granted': '已允许',
-  'cua.status.denied': '已拒绝',
+  'cua.status.denied': '未授权',
+  'cua.axPurpose': '读取和操作已获准应用中的无障碍控件。',
+  'cua.screenPurpose': '截取所选窗口，用于查看画面和识别文字。',
   'cua.status.not_determined': '未授权',
   'cua.status.unknown': '未知',
   'cua.systemInputBlocked': '已禁止使用系统键鼠输入',
@@ -171,7 +180,12 @@ export const zhCN: Record<CuaI18nKey, string> = {
   'cua.decisionHint':
     '此决定适用于本机所有会话，直到你将其移除或更改。允许后，模型可读取并操作该应用，包括受支持的窗口截图和后台键鼠。',
   'cua.bundleIdLabel': '应用 ID',
-  'cua.live.title': '桌面操控实时画面',
+  'cua.live.title': '电脑控制状态',
+  'cua.live.details': '连接详情',
+  'cua.live.unlock': '请先解锁这台电脑。',
+  'cua.live.noInput': '当前桌面无法接收系统输入。',
+  'cua.live.captureUnavailable': '当前无法截取屏幕。',
+  'cua.live.readFailed': '无法读取电脑状态，请刷新。',
   'cua.live.action': '最近输入',
   'cua.live.background': '后台键鼠',
   'cua.live.system': '系统输入',
@@ -208,7 +222,11 @@ export function translateCua(
 ): string {
   const fromHost = hostT?.(key, params);
   if (fromHost && fromHost !== key) return fromHost;
-  const dict = DICTIONARIES[locale] ?? en;
+  const normalized = locale.trim().toLowerCase();
+  const dict =
+    normalized === 'zh' || normalized.startsWith('zh-') || normalized.startsWith('zh_')
+      ? zhCN
+      : (DICTIONARIES[locale] ?? en);
   let value = dict[key] ?? en[key] ?? key;
   if (params) {
     for (const [k, v] of Object.entries(params)) {

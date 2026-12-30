@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use agistack_runtime::{
     redact_event_payload, topic_matches, EffectStack, EventEnvelope, PrincipalContext,
-    HOST_PERM_EVENTS_INSPECT,
+    HOST_PERM_EVENTS_INSPECT, HOST_PERM_PLUGINS_INSPECT,
 };
 use axum::extract::{OriginalUri, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -243,6 +243,17 @@ impl SseStreamState {
             if self.last_seq.is_some_and(|floor| env.seq <= floor) {
                 continue;
             }
+            if env.topic == "host.plugin.task"
+                && (!self.is_superadmin
+                    || self
+                        .state
+                        .kernel
+                        .permissions()
+                        .check_principal_permission(&self.caller, HOST_PERM_PLUGINS_INSPECT)
+                        .is_err())
+            {
+                continue;
+            }
             if !self.is_superadmin {
                 if env.topic.starts_with("wire.") || !self.manifest_client_visible(&env) {
                     continue;
@@ -422,7 +433,9 @@ pub async fn stream_events(
                 if !pats.iter().any(|p| topic_matches(p, &env.topic)) {
                     return;
                 }
-                if !is_superadmin && env.topic.starts_with("wire.") {
+                if !is_superadmin
+                    && (env.topic.starts_with("wire.") || env.topic == "host.plugin.task")
+                {
                     return;
                 }
                 if let Err(mpsc::error::TrySendError::Full(_)) = tx_inner.try_send(env) {

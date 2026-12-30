@@ -32,7 +32,7 @@ def probe(client, model):
         root = client.send(question)
         while time.monotonic() - start < 60:
             job = next(j for j in client.api("snapshot")["tasks"] if j["task_id"] == root)
-            if job["state"] in ("completed", "failed", "waiting_input", "unknown"):
+            if job["state"] in ("completed", "failed", "waiting_input"):
                 # Keep the model's output visible for assessment. A well-formed
                 # answer alone does not establish that the calculation was right.
                 print(json.dumps({

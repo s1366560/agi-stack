@@ -12,9 +12,11 @@ interface Origin {
 
 type Current = Origin & PluginNotice;
 type RecordEntry = Origin & { title: string; time: number; detail?: string };
+type Check = { source: string; owner: number; state: 'checking' | 'failed'; showRetry: boolean; retry?: () => Promise<void> };
 interface Snapshot {
   current: Current[];
   recent: RecordEntry[];
+  checks: Check[];
 }
 
 export function isLocal(item: PluginNotice & {source?:string}, view: string | undefined,
@@ -48,7 +50,7 @@ export class NotificationStore {
   }
 
   private sequence = 0;
-  private snapshot: Snapshot = { current: [], recent: [] };
+  private snapshot: Snapshot = { current: [], recent: [], checks: [] };
   private listeners = new Set<() => void>();
   read = () => this.snapshot;
   subscribe = (listener: () => void) => {
@@ -68,12 +70,39 @@ export class NotificationStore {
     const first = recent[0];
     const repeat = !resolved && first?.owner === owner && first.source === source && first.title === title;
     const entry = { source, owner, title, detail: resolved?.detail, key: String(++this.sequence), time: Date.now() };
-    this.set({ current, recent: [entry, ...recent.slice(repeat ? 1 : 0)].slice(0, 30) });
+    this.set({ ...this.snapshot, current, recent: [entry, ...recent.slice(repeat ? 1 : 0)].slice(0, 30) });
   }
 
   remember(source: string, title: string) {
     const label = displayText(title);
     if (label) this.record(source, label);
+  }
+
+  // Only the host's authenticated reader can start or retry a check. Plugin
+  // notices cannot masquerade as checks by choosing a particular id or title.
+  trackCheck(source: string, signal: AbortSignal) {
+    const owner = ++this.sequence;
+    const clear = () => {
+      const { checks } = this.snapshot;
+      if (checks.some(row => row.owner === owner)) {
+        this.set({ ...this.snapshot, checks: checks.filter(row => row.owner !== owner) });
+      }
+    };
+    signal.addEventListener('abort', clear, { once: true });
+    return (state: Check['state'] | 'complete', retry?: () => Promise<void>) => {
+      if (signal.aborted) return;
+      if (state === 'complete') return clear();
+      const checks = this.snapshot.checks.slice();
+      const index = checks.findIndex(row => row.owner === owner);
+      const check: Check = { owner, source, state, showRetry: state === 'failed' || !!checks[index]?.showRetry };
+      if (state === 'failed' && retry) {
+        check.retry = async () => {
+          if (!signal.aborted && this.snapshot.checks.includes(check)) await retry();
+        };
+      }
+      checks[index < 0 ? checks.length : index] = check;
+      this.set({ ...this.snapshot, checks });
+    };
   }
 
   connect(source: string, signal: AbortSignal) {
@@ -83,7 +112,7 @@ export class NotificationStore {
       const { current, recent } = this.snapshot;
       const keep = (item: Origin) => item.owner !== owner;
       if (current.every(keep) && recent.every(keep)) return;
-      this.set({ current: current.filter(keep), recent: recent.filter(keep) });
+      this.set({ ...this.snapshot, current: current.filter(keep), recent: recent.filter(keep) });
     }, { once:true });
 
     return {

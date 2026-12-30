@@ -39,6 +39,7 @@ function baseStatus(overrides: Partial<OpenskyStatusDto> = {}): OpenskyStatusDto
     locked_window_title: null,
     selected_display_id: 'display-1',
     voice_active: false,
+    sharing: 'ready',
     recording_active: false,
     active_workflow_id: null,
     learning_workflow_name: null,
@@ -147,6 +148,7 @@ describe('agistack.opensky resilience and RBAC', () => {
       resolvePermissionStatus(
         {
           platform: 'macos',
+          permission_owner: 'agistack-host',
           surface_bridge_connected: false,
           permissions: { accessibility: 'unknown', screen: 'unknown', microphone: 'unknown' },
           bridge_permissions: null,
@@ -330,7 +332,9 @@ describe('agistack.opensky resilience and RBAC', () => {
 
     await waitFor(() => {
       const errBanner = screen.getByTestId('opensky-workbench-error');
-      expect(errBanner.textContent).toContain('Host Opensky service unreachable');
+      expect(errBanner.textContent).toContain('Refresh');
+      expect(errBanner.textContent).not.toContain('Host Opensky service unreachable');
+      expect(screen.queryByText('No saved workflows yet.')).toBeNull();
     });
     unmount();
 
@@ -373,8 +377,12 @@ describe('agistack.opensky resilience and RBAC', () => {
         is_selected: false,
       },
     ];
+    let workflowsDenied = false;
     const memberFetch = vi.fn(async (path: string, init?: RequestInit) => {
-      if (path === '/status') return baseStatus();
+      if (path === '/status') return baseStatus({ learning_workflow_name: 'draft-lesson' });
+      if (path === '/workflows' && workflowsDenied) {
+        throw Object.assign(new Error('private diagnostic'), { status: 403, failure: { code: 'private details' } });
+      }
       if (path === '/workflows') return workflows;
       if (path === '/diagnostics') {
         return { platform: 'linux', all_ok: true, items: [], checked_at_ms: 1700000000000 };
@@ -419,25 +427,16 @@ describe('agistack.opensky resilience and RBAC', () => {
       expect(screen.getByText('Secondary')).toBeTruthy();
     });
 
-    // Trigger review (allowed for :use) to render the active lesson Save button
-    fireEvent.click(screen.getByText('Review draft'));
-    await waitFor(() => {
-      expect(screen.getByTestId('opensky-learning-save-btn')).toBeTruthy();
-    });
-
-    // Manage-only buttons must be disabled for member without agistack.opensky:manage
+    // Members with :use can review the draft but must never reach manage-only actions.
+    expect(await screen.findByText('click 1')).toBeTruthy();
+    expect(screen.getByText('Review draft')).toBeTruthy();
     expect(
       (screen.getByTestId('opensky-toggle-create-workflow') as HTMLButtonElement).disabled,
     ).toBe(true);
-    expect(
-      (screen.getByTestId('opensky-delete-workflow-daily-sync') as HTMLButtonElement).disabled,
-    ).toBe(true);
-    expect(
-      (screen.getByTestId('opensky-learning-start-btn') as HTMLButtonElement).disabled,
-    ).toBe(true);
-    expect(
-      (screen.getByTestId('opensky-learning-save-btn') as HTMLButtonElement).disabled,
-    ).toBe(true);
+    expect(screen.queryByTestId('opensky-more-workflow-daily-sync')).toBeNull();
+    expect(screen.queryByTestId('opensky-delete-workflow-daily-sync')).toBeNull();
+    expect(screen.queryByTestId('opensky-learning-start-btn')).toBeNull();
+    expect(screen.queryByTestId('opensky-learning-save-btn')).toBeNull();
     expect(
       (screen.getByTestId('opensky-select-display-display-2') as HTMLButtonElement).disabled,
     ).toBe(true);
@@ -455,9 +454,19 @@ describe('agistack.opensky resilience and RBAC', () => {
     expect(
       (screen.getByTestId('opensky-run-diagnostics-btn') as HTMLButtonElement).disabled,
     ).toBe(false);
+
+    workflowsDenied = true;
+    fireEvent.click(screen.getByText('Refresh'));
+    await screen.findByText('Workflows could not be loaded. Refresh to check again.');
+    expect(screen.queryByText('Daily Sync')).toBeNull();
+    expect(screen.queryByText('No saved workflows yet.')).toBeNull();
+    expect(document.body.textContent).not.toContain('private');
+    workflowsDenied = false;
+    fireEvent.click(screen.getByText('Refresh'));
+    await screen.findByText('Daily Sync');
   });
 
-  it('exports_agistack_ui_contract_without_opensky_bar_and_renders_header_action', () => {
+  it('exports_agistack_ui_contract_without_opensky_bar_and_renders_header_action', async () => {
     expect(agistackUi.sdkVersion).toBe(1);
     expect('opensky-bar' in agistackUi.views).toBe(false);
     expect(agistackUi.views['opensky-workbench']).toBe(OpenskyWorkbench);
@@ -466,14 +475,11 @@ describe('agistack.opensky resilience and RBAC', () => {
     expect(Object.keys(agistackUi.translations).sort()).toEqual(['en', 'ko', 'zh-CN', 'zh-TW']);
 
     const open = vi.fn();
-    const sdk = makeSdk({ fetch: vi.fn(async () => ({})) });
-    const { rerender } = render(<OpenskyHeaderAction sdk={sdk} open={open} />);
+    const toggleFetch = vi.fn(async () => ({ handled_locally: true, status: 'completed' }));
+    render(<OpenskyHeaderAction sdk={makeSdk({ fetch: toggleFetch })} open={open} />);
     fireEvent.click(screen.getByTestId('opensky-header-action'));
-    expect(open).toHaveBeenCalledTimes(1);
-
-    rerender(<OpenskyHeaderAction sdk={sdk} />);
-    fireEvent.click(screen.getByTestId('opensky-header-action'));
-    expect(sdk.ui.navigate).toHaveBeenCalledWith('agistack.opensky:opensky-workbench');
+    await waitFor(() => expect(toggleFetch).toHaveBeenCalledWith('/command', expect.objectContaining({ method: 'POST' })));
+    expect(open).not.toHaveBeenCalled();
   });
 
   it('workbench_recording_reveal_reports_denied_reveal_and_falls_back_when_desktop_unavailable', async () => {
@@ -704,10 +710,10 @@ describe('agistack.opensky resilience and RBAC', () => {
     render(<OpenskyWorkbench sdk={sdk} host={makeHost()} />);
 
     const bridgeNotice = await screen.findByTestId('opensky-bridge-disconnected-notice');
-    expect(bridgeNotice.textContent).toMatch(/surface bridge disconnected/i);
+    expect(bridgeNotice.textContent).toMatch(/floating bar is disconnected/i);
     expect(
       (screen.getByTestId('opensky-perm-request-screen') as HTMLButtonElement).disabled,
-    ).toBe(true);
+    ).toBe(false);
 
     // Triggering a sandboxed 403 command denial renders an explicit HTTP 403 / permission-denied prompt,
     // never bare opaque "Plugin request failed".
@@ -716,6 +722,56 @@ describe('agistack.opensky resilience and RBAC', () => {
     expect(errBox.textContent).toMatch(/403|permission denied/i);
     expect(errBox.textContent).toContain('FORBIDDEN');
     expect(errBox.textContent).not.toBe('Plugin request failed');
+  });
+
+  it('keeps the native grant authoritative, rechecks on focus and never resumes a task on its own', async () => {
+    let microphone = 'not-determined';
+    let status = baseStatus({ sharing: 'permission-required', pending_workflow: {
+      workflow_id: 'example', run_id: 'run-1', step_index: 1, total_steps: 2,
+      permission: 'screen_recording', outcome_unknown: false,
+    } });
+    const fetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === '/status') return status;
+      if (path === '/workflows' || path === '/recordings' || path === '/displays') return [];
+      if (path === '/window-lock') return { window_locked: false };
+      if (path === '/diagnostics') return { items: [] };
+      if (path === '/permissions') return {
+        platform: 'macos', permission_owner: 'agistack-host',
+        permissions: { microphone, screen: status.sharing === 'permission-required' ? 'denied' : 'granted' },
+        bridge_permissions: { screen: 'granted' },
+      };
+      if (path === '/sharing') {
+        const enabled = JSON.parse(String(init?.body)).enabled;
+        status = { ...status, sharing: enabled ? 'sharing' : 'stopped' };
+        return status;
+      }
+      throw new Error(path);
+    });
+    render(<OpenskyWorkbench sdk={makeSdk({ fetch })} host={makeHost()} />);
+    await waitFor(() => expect(screen.getByTestId('opensky-perm-status-screen').textContent).toBe('denied'));
+    expect((screen.getByText('Continue') as HTMLButtonElement).disabled).toBe(true);
+    status = { ...status, sharing: 'sharing' };
+    fireEvent.focus(window);
+    await waitFor(() => expect(screen.getByTestId('opensky-perm-status-screen').textContent).toBe('granted'));
+    expect(screen.getByTestId('opensky-workflow-wait')).toBeTruthy();
+    expect((screen.getByText('Continue') as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(screen.getByTestId('opensky-sharing-toggle'));
+    await waitFor(() => expect(screen.getByTestId('opensky-sharing').dataset.state).toBe('stopped'));
+    expect(fetch.mock.calls.some(([path]) => path.endsWith('/run') || path === '/stop')).toBe(false);
+
+    // AVFoundation can complete asynchronously without returning window focus.
+    vi.useFakeTimers();
+    await act(async () => { fireEvent.click(screen.getByTestId('opensky-perm-request-microphone')); });
+    microphone = 'granted';
+    await act(async () => { await vi.advanceTimersByTimeAsync(1200); });
+    expect(screen.getByTestId('opensky-perm-status-microphone').textContent).toBe('granted');
+    await act(async () => { await vi.advanceTimersByTimeAsync(12000); });
+    const reads = () => fetch.mock.calls.filter(([path]) => path === '/permissions').length;
+    const finished = reads();
+    await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
+    expect(reads()).toBe(finished);
+    expect(fetch.mock.calls.filter(([path, init]) =>
+      path === '/permissions' && init?.method === 'POST')).toHaveLength(1);
   });
 
   it('formats recording_encoder_unavailable with localized guidance', () => {

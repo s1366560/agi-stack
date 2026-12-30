@@ -70,6 +70,10 @@ pub struct UiStrings {
     pub status_trouble: &'static str,
     pub status_standby: &'static str,
     pub input_placeholder: &'static str,
+    pub share_ready: &'static str,
+    pub share_stop: &'static str,
+    pub share_resume: &'static str,
+    pub share_pending: &'static str,
     pub mic_short: &'static str,
     pub mic_start: &'static str,
     pub mic_stop: &'static str,
@@ -131,6 +135,12 @@ impl UiStrings {
     }
 }
 
+pub const APPROVAL_HOTKEY_HINT: &str = if cfg!(target_os = "macos") {
+    "⌘⇧↵"
+} else {
+    "Ctrl+Shift+Enter"
+};
+
 pub const EN_STRINGS: UiStrings = UiStrings {
     app_title: "Opensky",
     status_ready: "Ready",
@@ -142,6 +152,10 @@ pub const EN_STRINGS: UiStrings = UiStrings {
     status_trouble: "Needs attention",
     status_standby: "Standby",
     input_placeholder: "Type a desktop command...",
+    share_ready: "Auto share · Stop",
+    share_stop: "Sharing · Stop",
+    share_resume: "Screen off · Resume",
+    share_pending: "Screen · Set up",
     mic_short: "Mic",
     mic_start: "Live voice",
     mic_stop: "Stop voice",
@@ -178,7 +192,7 @@ pub const EN_STRINGS: UiStrings = UiStrings {
     approval_deny: "Deny",
     approval_scroll_hint: "Scroll to bottom to enable Allow",
     approval_settling: "Verifying safety delay...",
-    approval_hotkey_hint: "Ctrl+Shift+Enter",
+    approval_hotkey_hint: APPROVAL_HOTKEY_HINT,
 };
 
 pub const ZH_CN_STRINGS: UiStrings = UiStrings {
@@ -192,6 +206,10 @@ pub const ZH_CN_STRINGS: UiStrings = UiStrings {
     status_trouble: "需要处理",
     status_standby: "待机",
     input_placeholder: "输入桌面指令...",
+    share_ready: "自动共享 · 停止",
+    share_stop: "共享中 · 停止",
+    share_resume: "已停止 · 恢复共享",
+    share_pending: "屏幕共享 · 设置",
     mic_short: "语音",
     mic_start: "实时语音",
     mic_stop: "停止语音",
@@ -228,7 +246,7 @@ pub const ZH_CN_STRINGS: UiStrings = UiStrings {
     approval_deny: "拒绝",
     approval_scroll_hint: "请滚动到底部以启用允许按钮",
     approval_settling: "正在等待安全确认延迟...",
-    approval_hotkey_hint: "Ctrl+Shift+Enter",
+    approval_hotkey_hint: APPROVAL_HOTKEY_HINT,
 };
 
 pub const ZH_TW_STRINGS: UiStrings = UiStrings {
@@ -242,6 +260,10 @@ pub const ZH_TW_STRINGS: UiStrings = UiStrings {
     status_trouble: "需要處理",
     status_standby: "待機",
     input_placeholder: "輸入桌面指令...",
+    share_ready: "自動分享 · 停止",
+    share_stop: "分享中 · 停止",
+    share_resume: "已停止 · 繼續分享",
+    share_pending: "螢幕分享 · 設定",
     mic_short: "語音",
     mic_start: "即時語音",
     mic_stop: "停止語音",
@@ -278,7 +300,7 @@ pub const ZH_TW_STRINGS: UiStrings = UiStrings {
     approval_deny: "拒絕",
     approval_scroll_hint: "請捲動到底部以啟用允許按鈕",
     approval_settling: "正在等待安全確認延遲...",
-    approval_hotkey_hint: "Ctrl+Shift+Enter",
+    approval_hotkey_hint: APPROVAL_HOTKEY_HINT,
 };
 
 pub const KO_STRINGS: UiStrings = UiStrings {
@@ -292,6 +314,10 @@ pub const KO_STRINGS: UiStrings = UiStrings {
     status_trouble: "확인 필요",
     status_standby: "대기",
     input_placeholder: "데스크톱 명령을 입력하세요...",
+    share_ready: "자동 공유 · 중지",
+    share_stop: "공유 중 · 중지",
+    share_resume: "공유 꺼짐 · 재개",
+    share_pending: "화면 공유 · 설정",
     mic_short: "음성",
     mic_start: "실시간 음성",
     mic_stop: "음성 중지",
@@ -328,7 +354,7 @@ pub const KO_STRINGS: UiStrings = UiStrings {
     approval_deny: "거부",
     approval_scroll_hint: "허용을 활성화하려면 아래로 스크롤하세요",
     approval_settling: "안전 확인 대기 중...",
-    approval_hotkey_hint: "Ctrl+Shift+Enter",
+    approval_hotkey_hint: APPROVAL_HOTKEY_HINT,
 };
 
 #[cfg(test)]
@@ -351,5 +377,8 @@ mod tests {
         assert_eq!(strings_for("zh-TW").standby_enable_now, "一鍵啟用");
         assert_eq!(strings_for("ko").emergency_stop, "긴급 중지");
         assert_eq!(Locale::ZhCn.code(), "zh-CN");
+        for tag in ["en", "zh-CN", "zh-TW", "ko"] {
+            assert_eq!(strings_for(tag).approval_hotkey_hint, APPROVAL_HOTKEY_HINT);
+        }
     }
 }

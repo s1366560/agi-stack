@@ -267,25 +267,6 @@ pub(crate) async fn deliver_parent_receipt(
     expected_tenant: Option<&str>,
     settled: &SubagentSettledEvent,
 ) {
-    deliver_parent_receipt_with_wakeup(
-        runtime,
-        parent_session_id,
-        expected_tenant,
-        settled,
-        runtime.config.auto_wakeup_on_subagent_settle,
-    )
-    .await;
-}
-
-/// Two-phase parent receipt delivery with optional automatic idle-parent wakeup
-/// so background subagent completions/errors proactively notify idle coordinators.
-pub(crate) async fn deliver_parent_receipt_with_wakeup(
-    runtime: &HarnessRuntime,
-    parent_session_id: &str,
-    expected_tenant: Option<&str>,
-    settled: &SubagentSettledEvent,
-    auto_wakeup: bool,
-) {
     let resolved_tenant = if let Some(exp) = expected_tenant {
         if runtime
             .verify_session_tenant(parent_session_id, exp)
@@ -319,7 +300,7 @@ pub(crate) async fn deliver_parent_receipt_with_wakeup(
         }
     };
 
-    let auto_wakeup = auto_wakeup && !settled.waiting();
+    let auto_wakeup = runtime.config.auto_wakeup_on_subagent_settle && !settled.waiting();
     let receipt = if settled.waiting() {
         let Some(notice) = pause::notice(runtime, parent_session_id, &resolved_tenant, settled)
         else {
@@ -610,10 +591,9 @@ pub(crate) async fn execute_managed_child(
             {
                 Ok(res) => {
                     if res.reason == TurnEndReason::AwaitingHuman {
-                        let reason = pause::reason(runtime, &spec.child_session_id).await;
                         return (
                             String::new(),
-                            reason.into(),
+                            "awaiting_human".into(),
                             false,
                             res.turn,
                             res.steps_executed,

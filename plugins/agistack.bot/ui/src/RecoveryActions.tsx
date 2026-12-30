@@ -1,17 +1,16 @@
-import { useEffect, useState } from 'react';
-import { PauseCircle, Play, RotateCcw, Settings } from 'lucide-react';
+import { useState } from 'react';
+import { RotateCcw, Settings } from 'lucide-react';
 import { ConfirmDialog } from '@agistack/ui-primitives';
 
 import { useDecision } from './ActionSessions';
 import { contextBlocked } from './budget';
-import { isActive, nameFor, type BotClient } from './client';
+import { canRetryTask, isActive, nameFor, retryNeedsConfirmation, type BotClient } from './client';
 import { useBotI18n } from './i18n';
 import { formatWorkspace, StateLabel } from './shared';
 import { DeepView, DeepViewActions } from './ui/DeepView';
 
 import type { BotDefinition } from '@agistack/bot-contracts/generated/BotDefinition';
 import type { BotReviewObligation } from '@agistack/bot-contracts/generated/BotReviewObligation';
-import type { BotRoom } from '@agistack/bot-contracts/generated/BotRoom';
 import type { BotTask } from '@agistack/bot-contracts/generated/BotTask';
 
 interface Props {
@@ -29,63 +28,6 @@ interface Props {
 type PendingConfirmation =
   | { kind: 'retry'; scope: string; review?: BotReviewObligation }
   | { kind: 'cancel_target'; target: BotTask };
-
-export interface RoomPausedCardProps {
-  room: BotRoom;
-  control: BotClient['control'];
-  settled?: boolean;
-}
-
-export function RoomPausedCard({ room, control, settled = false }: RoomPausedCardProps) {
-  const { bt } = useBotI18n();
-  const [working, setWorking] = useState(false);
-  const [resumed, setResumed] = useState(false);
-
-  useEffect(() => {
-    setResumed(false);
-  }, [room.id, room.version]);
-
-  if (!room.idle_paused && !settled && !resumed) return null;
-
-  const isSettled = settled || resumed;
-
-  async function handleResume() {
-    if (working || isSettled) return;
-    setWorking(true);
-    try {
-      const ok = await control({ action: 'resume_room', task_id: room.id });
-      if (ok) setResumed(true);
-    } finally {
-      setWorking(false);
-    }
-  }
-
-  return (
-    <DeepView
-      title={bt('bot.recovery.roomPausedTitle')}
-      detail={room.idle_pause_reason?.trim() || bt('bot.recovery.roomPausedDetail')}
-      icon={<PauseCircle size={16} />}
-      dotTone="warn"
-      settled={isSettled}
-      settledLabel={bt('bot.deepView.resumed')}
-      actions={
-        <DeepViewActions>
-          <button
-            type="button"
-            className="btn primary sm"
-            disabled={working}
-            onClick={() => void handleResume()}
-          >
-            <Play size={13} aria-hidden="true" />
-            {bt('bot.recovery.resumeRoom')}
-          </button>
-        </DeepViewActions>
-      }
-    >
-      {working && <small role="status">{bt('bot.action.checkingReceipt')}</small>}
-    </DeepView>
-  );
-}
 
 export function RecoveryActions({
   task,
@@ -122,9 +64,7 @@ export function RecoveryActions({
     checkpoint && contextBlocked(checkpoint, bot, task.requirements_revision, checkpointRevision);
 
   const retry = (review?: BotReviewObligation) => {
-    // Only a Host assessment can rule out repeated side effects. Keep
-    // confirmation for older snapshots and explicitly external reviews.
-    if (task.retry_requires_confirmation !== false || (review && !review.target.startsWith('bot:'))) {
+    if (retryNeedsConfirmation(task, review?.target)) {
       const scope = review ? nameFor(review.target, bots) + ' · ' + review.objective : task.objective;
       setConfirmation({ kind: 'retry', scope, review });
       return;
@@ -216,9 +156,7 @@ export function RecoveryActions({
         {task.blocked_tool && (
           <>
             {task.workspace && <code className="bot-text">{formatWorkspace(task.workspace, bt)}</code>}
-            <span className="bot-text">
-              {safe ? reason + bt('bot.recovery.operationDidNotRun') : bt('bot.recovery.checkHistoryFirst')}
-            </span>
+            {safe && <span className="bot-text">{reason + bt('bot.recovery.operationDidNotRun')}</span>}
             {task.failure && (
               <code className="bot-text">
                 {task.failure.code} · {task.failure.diagnostic_id}
@@ -233,9 +171,7 @@ export function RecoveryActions({
 
   const pending = compact && checkpoint ? [] : task.pending_reviews ?? [];
   if (!waiting && task.once_workspace) return <small className="bot-text">{bt('bot.recovery.onceEnded')}</small>;
-  if (!waiting && task.failure?.effect === 'unknown') return null;
-
-  const canRetry = !waiting && !task.parent_task_id && !task.control;
+  const canRetry = canRetryTask(task);
   const kind = task.pending_control;
   const select = waiting && (kind === 'status' || kind === 'cancel' || kind === 'append');
   const candidates = select
@@ -251,7 +187,7 @@ export function RecoveryActions({
           !t.parent_task_id &&
           !t.memory_receipt &&
           (kind !== 'append' || (!t.once_workspace && t.budget_block?.reason !== 'billed')) &&
-          (kind === 'status' || !['unknown', 'cancelling'].includes(t.state)),
+          (kind === 'status' || t.state !== 'cancelling'),
       )
     : [];
   const action =

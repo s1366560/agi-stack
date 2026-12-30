@@ -9,6 +9,7 @@ on:
       - market/host-compatibility.json
       - market/release-state.json
       - market/release-plan.json
+      - apps/cua-helper/**
       - apps/host/src/plugin_cli/**
       - crates/plugins/src/program.rs
       - crates/plugins/src/market_index/**
@@ -27,6 +28,7 @@ on:
     paths:
       - apps/*-mcp/**
       - apps/opensky-ui/**
+      - apps/cua-helper/**
       - apps/host/src/plugin_cli/**
       - crates/adapters-browser/**
       - crates/adapters-cua/**
@@ -124,6 +126,16 @@ jobs:
       contents: read
     with:
       reuse_published: true
+      publish_helpers: ${{ github.ref == 'refs/heads/main' && !inputs.read_only }}
+    secrets:
+      APPLE_CERT_B64: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.APPLE_CERT_B64 || '' }}
+      APPLE_CERT_PASSWORD: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.APPLE_CERT_PASSWORD || '' }}
+      APPLE_API_KEY_B64: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.APPLE_API_KEY_B64 || '' }}
+      APPLE_API_KEY: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.APPLE_API_KEY || '' }}
+      APPLE_API_KEY_ID: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.APPLE_API_KEY_ID || '' }}
+      APPLE_API_ISSUER: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.APPLE_API_ISSUER || '' }}
+      WINDOWS_CERT_B64: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.WINDOWS_CERT_B64 || '' }}
+      WINDOWS_CERT_PASSWORD: ${{ github.ref == 'refs/heads/main' && !inputs.read_only && secrets.WINDOWS_CERT_PASSWORD || '' }}
 
   build-and-verify:
     needs: [schedule-preflight, programs]
@@ -212,7 +224,7 @@ jobs:
         run: |
           set -euo pipefail
           # Must run on the clean source checkout BEFORE assembling generated native binaries
-          # into plugins/agistack.{browser,lsp,opensky}/programs so content_digest matches the plan.
+          # into plugins/agistack.{browser,cua,lsp,opensky}/programs so content_digest matches the plan.
           if [ "$PUBLISH" = true ]; then
             GH_RELEASES="$RUNNER_TEMP/gh-releases.json"
             rm -f "$GH_RELEASES" "$RUNNER_TEMP/dispatch.json"
@@ -312,6 +324,8 @@ jobs:
                 gh release download "$tag" --pattern "$pkg_file" --dir "$previous" --clobber
                 "$HOST" plugin verify "$DIST/$pkg_file" --trusted-keys market/trusted-publishers.json \
                   --same-payload-as "$previous/$pkg_file"
+                # Keep the original signature bytes when retrying an already staged component.
+                cp "$previous/$pkg_file" "$DIST/$pkg_file"
                 return
               fi
               PENDING_TAGS+=("$tag")
@@ -357,6 +371,27 @@ jobs:
             if [ "$origin" = "curated" ]; then
               test -d "$SRC/$tag" || { echo "Missing exported curated directory $SRC/$tag" >&2; exit 1; }
               "$HOST" plugin pack "$SRC/$tag" --prebuilt --out-dir "$DIST"
+            elif [ "$pkg_id" = "agistack.automations" ]; then
+              node --input-type=module - "$DISPATCH" "$RUNNER_TEMP/live-v2/index.json" > "$RUNNER_TEMP/automation-inputs.tsv" <<'NODE'
+          import { readFileSync } from 'node:fs';
+          import { resolveAutomationInputs } from './scripts/plugin-governance/automation-bundle.mjs';
+          const inputs = process.argv.slice(2).map((file) => JSON.parse(readFileSync(file, 'utf8')));
+          for (const { tag, file, sha256 } of resolveAutomationInputs(...inputs)) {
+            console.log([tag, file, sha256 ?? 'staged'].join('\t'));
+          }
+          NODE
+              components=()
+              while IFS=$'\t' read -r component_tag component_file digest; do
+                if [ "$digest" != staged ]; then
+                  gh release download "$component_tag" --pattern "$component_file" --dir "$DIST"
+                  printf '%s  %s\n' "$digest" "$DIST/$component_file" | sha256sum --check -
+                fi
+                proof="$("$HOST" plugin verify "$DIST/$component_file" --trusted-keys market/trusted-publishers.json)"
+                [[ "$proof" == "Verified $component_tag trusted "* ]] || exit 1
+                components+=("$DIST/$component_file")
+              done < "$RUNNER_TEMP/automation-inputs.tsv"
+              "$HOST" plugin bundle-automations --version "$pkg_ver" --out-dir "$DIST" \
+                --orchestration "${components[0]}" --workflows "${components[1]}"
             elif [ "$is_mcp" = "true" ]; then
               if [ "$PROGRAM_SOURCE" != "build" ]; then
                 echo "Planned MCP release $tag requires 6-platform program artifacts (got source=$PROGRAM_SOURCE)" >&2
@@ -370,7 +405,7 @@ jobs:
             "$HOST" plugin sign "$DIST/$pkg_file" --key "$KEY"
             "$HOST" plugin verify "$DIST/$pkg_file" --trusted-keys market/trusted-publishers.json
             stage_release "$tag" "$pkg_file" "$pkg_ver"
-          done < <(jq -r '.publish_targets[] | [.plugin_id, .origin, .version, .tag, .pkg_file, (.dir // ""), (.is_mcp | tostring)] | @tsv' "$DISPATCH")
+          done < <(jq -r '.publish_targets | sort_by(.plugin_id == "agistack.automations") | .[] | [.plugin_id, .origin, .version, .tag, .pkg_file, (.dir // ""), (.is_mcp | tostring)] | @tsv' "$DISPATCH")
 
           rm -f "$KEY"
 

@@ -341,11 +341,11 @@
   color: var(--text-primary);
 }
 
-.disclosure-row.failed > .disclosure-header {
+.disclosure-row.failed > :is(.disclosure-head, .disclosure-with-action) > .disclosure-header {
   color: var(--danger-text);
 }
 
-.disclosure-row.awaiting > .disclosure-header .disclosure-lead {
+.disclosure-row.awaiting > :is(.disclosure-head, .disclosure-with-action) > .disclosure-header .disclosure-lead {
   color: var(--warning-text);
 }
 
@@ -375,12 +375,12 @@
 }
 
 .disclosure-header:hover .disclosure-lead.swappable .disclosure-icon,
-.disclosure-row.open > .disclosure-header .disclosure-lead.swappable .disclosure-icon {
+.disclosure-row.open > :is(.disclosure-head, .disclosure-with-action) > .disclosure-header .disclosure-lead.swappable .disclosure-icon {
   opacity: 0;
 }
 
 .disclosure-header:hover .disclosure-lead.swappable .disclosure-chevron,
-.disclosure-row.open > .disclosure-header .disclosure-lead.swappable .disclosure-chevron {
+.disclosure-row.open > :is(.disclosure-head, .disclosure-with-action) > .disclosure-header .disclosure-lead.swappable .disclosure-chevron {
   opacity: 1;
   color: var(--text-primary);
 }
@@ -406,11 +406,11 @@
 }
 
 .disclosure-header:hover .disclosure-title,
-.disclosure-row.open > .disclosure-header .disclosure-title {
+.disclosure-row.open > :is(.disclosure-head, .disclosure-with-action) > .disclosure-header .disclosure-title {
   color: var(--text-primary);
 }
 
-.disclosure-row.failed > .disclosure-header .disclosure-title {
+.disclosure-row.failed > :is(.disclosure-head, .disclosure-with-action) > .disclosure-header .disclosure-title {
   color: var(--danger-text);
 }
 

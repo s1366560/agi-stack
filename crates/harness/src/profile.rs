@@ -458,6 +458,7 @@ mod tests {
                 "agistack.rightbar",
                 "agistack.dev-workspace",
                 "agistack.skills-rules",
+                "agistack.deliverables",
             ]
         );
         assert_eq!(
@@ -470,6 +471,7 @@ mod tests {
                 "agistack.cloud-edge",
                 "agistack.rightbar",
                 "agistack.skills-rules",
+                "agistack.deliverables",
             ]
         );
         assert_eq!(

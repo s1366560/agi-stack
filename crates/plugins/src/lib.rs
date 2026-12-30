@@ -49,7 +49,8 @@ pub use cluster_sync::{
 };
 pub use market_index::{
     generate_market_index, generate_market_index_with_options, push_oci_package,
-    verify_market_index, IndexGenOptions, VerifiedMarketIndex,
+    validate_market_base_url, validate_oci_publish_target, verify_market_index, IndexGenOptions,
+    VerifiedMarketIndex,
 };
 pub mod market_packs;
 pub mod market_parsers;
@@ -72,8 +73,9 @@ pub use diagnostics::{compute_dir_sha256, IndexHealthCheck, PluginDiagnosticsRep
 pub use fiber_bridge::{
     InstalledPluginView, PluginConfigUpdateResult, PluginExecutionView, PluginInspectResult,
     PluginInstallRequest, PluginPermissionsUpdateResult, PluginToggleResult, PluginUpdateCandidate,
-    PluginUpdateRequest, PluginUpdateReviewDto, UiAssemblyCommand, UiAssemblySettingsSection,
-    UiAssemblySlot, UiAssemblySnapshot, UiAssemblyView,
+    PluginUpdatePreviewBatch, PluginUpdatePreviewError, PluginUpdateRequest, PluginUpdateReviewDto,
+    UiAssemblyCommand, UiAssemblySettingsSection, UiAssemblySlot, UiAssemblySnapshot,
+    UiAssemblyView,
 };
 pub use host_plugin_events::{
     TOPIC_HOST_PLUGINS_MANAGE, TOPIC_HOST_PLUGINS_MARKET, TOPIC_HOST_PLUGINS_RUNTIME_INSPECT,

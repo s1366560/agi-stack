@@ -91,14 +91,16 @@ test('T1-PCONT-02: UI lease acquisition, POST /api/v1/ui/leases/renew-batch with
   const setCookies = typeof batchRes.headers.getSetCookie === 'function'
     ? batchRes.headers.getSetCookie()
     : [batchRes.headers.get('set-cookie') || ''];
+  const leaseSessionCookies = setCookies.filter((c) => c.includes('agistack_lease_session='));
+  assert.equal(
+    leaseSessionCookies.length,
+    1,
+    `Expected single agistack_lease_session Set-Cookie, got: ${JSON.stringify(setCookies)}`,
+  );
   for (let i = 0; i < acquired.length; i += 1) {
     const entry = items[i];
     assert.equal(entry.lease_id, acquired[i].lease_id);
     assert.ok(entry.lease?.expires_at_ms >= acquired[i].expires_at_ms, 'Expected renewed expires_at_ms');
-    assert.ok(
-      setCookies.some((c) => c.includes(`agistack_modules_${acquired[i].lease_id}=`)),
-      `Expected Set-Cookie for renewed lease ${acquired[i].lease_id}, got: ${JSON.stringify(setCookies)}`,
-    );
   }
 
   const delRes = await host.request('DELETE', `/api/v1/ui/leases/${acquired[0].lease_id}`, { auth: adminAuth });
@@ -459,7 +461,7 @@ test('T1-PCONT-08: Durable HITL approval suspends awaiting_human across restart 
   const snap = await restarted.json('GET', `/api/v1/p/agistack.agent-runtime/sessions/${sid}`);
   assert.ok((snap.total_usage?.input_tokens || snap.total_usage?.prompt_tokens || 0) > 0, 'Expected tracked token usage');
 
-  const doomLoopSrc = readRustNonTestFile(path.join(REPO_ROOT, 'crates/core/src/agent/doom_loop.rs'));
-  assert.match(doomLoopSrc, /\bmax_cost_micros\b/, 'F2.2d: CostBudget in doom_loop.rs must define max_cost_micros');
-  assert.match(doomLoopSrc, /\bmax_wall_ms\b/, 'F2.2d: CostBudget in doom_loop.rs must define max_wall_ms');
+  const budgetSrc = readRustNonTestFile(path.join(REPO_ROOT, 'crates/core/src/agent/budget.rs'));
+  assert.match(budgetSrc, /\bmax_cost_micros\b/, 'F2.2d: CostBudget in budget.rs must define max_cost_micros');
+  assert.match(budgetSrc, /\bmax_wall_ms\b/, 'F2.2d: CostBudget in budget.rs must define max_wall_ms');
 });

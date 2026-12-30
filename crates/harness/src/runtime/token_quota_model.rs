@@ -116,10 +116,6 @@ impl QuotaMeteredModel {
 
 #[async_trait]
 impl SurfaceModelPort for QuotaMeteredModel {
-    fn supervision_binding(&self) -> Option<String> {
-        self.inner.supervision_binding()
-    }
-
     async fn generate_step(
         &self,
         header: &EpochHeader,

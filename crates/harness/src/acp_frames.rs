@@ -12,6 +12,35 @@ use crate::runtime_types::HarnessEvent;
 /// Bounded outbound NDJSON queue depth for ACP stdio/stream writers.
 pub(crate) const ACP_OUTBOUND_CHANNEL_CAPACITY: usize = 512;
 
+pub(crate) const APPROVAL_HELP: &str =
+    "Provide the pending callId and an explicit decision (approve_once, approve_session, deny or answer with text). Use session/load to review pending requests.";
+pub(crate) const UNCONFIRMED: &str =
+    "Outcome unconfirmed. Use session/load to check this session before resubmitting.";
+
+// An incomplete or misspelled request must never consume the pending decision.
+pub(crate) fn approval_params(params: &Value) -> Option<(String, &'static str, Option<String>)> {
+    let call_id = params
+        .get("callId")
+        .or_else(|| params.get("call_id"))?
+        .as_str()
+        .filter(|id| !id.trim().is_empty())?;
+    let text = params.get("text").and_then(Value::as_str);
+    let decision = match params
+        .get("decision")?
+        .as_str()?
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "approve_once" => "approve_once",
+        "approve_session" => "approve_session",
+        "deny" => "deny",
+        "answer" | "respond" if text.is_some_and(|s| !s.trim().is_empty()) => "answer",
+        _ => return None,
+    };
+    Some((call_id.to_owned(), decision, text.map(str::to_owned)))
+}
+
 pub(crate) fn extract_session_id(params: &Value) -> String {
     params
         .get("sessionId")
@@ -104,15 +133,13 @@ pub(crate) fn harness_event_to_acp_update(
                 "sessionUpdate": "agent_thought_chunk",
                 "content": { "type": "text", "text": text }
             })),
-            CompactStreamFrame::ToolCallDelta {
-                call_id,
-                name,
-                delta,
-            } => Some(json!({
+            // Fragments may contain secrets and arrive before approval is known.
+            // Keep the frame shape and identifiers without streaming raw input.
+            CompactStreamFrame::ToolCallDelta { call_id, name, .. } => Some(json!({
                 "sessionUpdate": "tool_call_delta",
                 "toolCallId": call_id,
                 "name": name,
-                "delta": delta,
+                "delta": "",
             })),
         },
         HarnessEvent::SessionEvent {
@@ -132,7 +159,7 @@ pub(crate) fn session_event_to_acp_update(payload: &SessionEventPayload) -> Opti
                         "toolCallId": c.call_id,
                         "title": c.name,
                         "status": "in_progress",
-                        "rawInput": c.raw_arguments,
+                        "rawInput": "{}",
                     })
                 })
                 .collect();
@@ -145,8 +172,20 @@ pub(crate) fn session_event_to_acp_update(payload: &SessionEventPayload) -> Opti
             call_id,
             content,
             is_error,
+            error,
             ..
         } => {
+            if error
+                .as_ref()
+                .is_some_and(|e| matches!(e.code.as_str(), "AWAITING_HUMAN" | "APPROVAL_REQUIRED"))
+            {
+                return Some(json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": call_id,
+                    "status": "pending",
+                    "output": "",
+                }));
+            }
             let text = content
                 .iter()
                 .filter_map(|b| match b {
@@ -182,7 +221,7 @@ pub(crate) fn wire_stream_frame_to_acp_update(payload: &Value) -> Option<Value> 
             "sessionUpdate": "tool_call_delta",
             "toolCallId": frame.get("call_id").and_then(Value::as_str).unwrap_or(""),
             "name": frame.get("name").cloned().unwrap_or(Value::Null),
-            "delta": frame.get("delta").and_then(Value::as_str).unwrap_or(""),
+            "delta": "",
         })),
         _ => None,
     }

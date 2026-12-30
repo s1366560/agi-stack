@@ -408,7 +408,7 @@ async fn dispatch(
         && serde_json::from_str::<Value>(&output)
             .is_ok_and(|v| v["timed_out"] == true || v["cancelled"] == true)
     {
-        return Ok(json!({"outcome_unknown":true}));
+        return Err(error("Terminal command timed out or was cancelled"));
     }
     let output = if let Some(plan) = plan {
         plan.present(output)?

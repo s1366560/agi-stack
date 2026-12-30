@@ -41,10 +41,15 @@ enum Guest {
 }
 
 impl Guest {
-    async fn process_http(&mut self, callbacks: Callbacks, request: &Value) -> Result<Value> {
+    async fn process_invoke(
+        &mut self,
+        kind: u32,
+        callbacks: Callbacks,
+        request: &Value,
+    ) -> Result<Value> {
         match self {
-            Self::Native(guest) => guest.process_http(callbacks, request).await,
-            Self::Portable(guest) => guest.process_http(callbacks, request).await,
+            Self::Native(guest) => guest.process_invoke(kind, callbacks, request).await,
+            Self::Portable(guest) => guest.process_invoke(kind, callbacks, request).await,
         }
     }
 
@@ -59,6 +64,7 @@ impl Guest {
 struct Image {
     backend: Backend,
     wall: Duration,
+    outer_wall: Duration,
     settings: Value,
     // Scoped to this immutable module and its expected signed manifest.
     checked_manifest: OnceLock<Box<[u8]>>,
@@ -107,18 +113,38 @@ impl ProcessModule {
     pub(crate) async fn new(code: WasmModuleHost, settings: Value) -> Result<Self> {
         let linked = Prelinked::new(&code.module)?;
         let wall = code.limits.wall();
-        Self::prepare(Backend::Native(Box::new((code, linked))), wall, settings).await
+        let outer_wall = code.limits.outer_wall();
+        Self::prepare(
+            Backend::Native(Box::new((code, linked))),
+            wall,
+            outer_wall,
+            settings,
+        )
+        .await
     }
 
     pub(crate) async fn portable(program: PortableProgram, settings: Value) -> Result<Self> {
         let wall = program.limits.wall();
-        Self::prepare(Backend::Portable(Box::new(program)), wall, settings).await
+        let outer_wall = program.limits.outer_wall();
+        Self::prepare(
+            Backend::Portable(Box::new(program)),
+            wall,
+            outer_wall,
+            settings,
+        )
+        .await
     }
 
-    async fn prepare(backend: Backend, wall: Duration, settings: Value) -> Result<Self> {
+    async fn prepare(
+        backend: Backend,
+        wall: Duration,
+        outer_wall: Duration,
+        settings: Value,
+    ) -> Result<Self> {
         let image = Arc::new(Image {
             backend,
             wall,
+            outer_wall,
             settings,
             checked_manifest: OnceLock::new(),
         });
@@ -178,23 +204,30 @@ impl ProcessModule {
 
     pub(crate) fn invoke(
         &mut self,
+        kind: u32,
         settings: Value,
         request: Value,
         callbacks: Callbacks,
     ) -> impl Future<Output = Reply> + Send + 'static {
-        let wall = self.image.wall;
+        let outer_wall = self.image.outer_wall;
         let guest = self.checkout(settings);
         async move {
             let invoke = async {
                 let mut guest = guest.await?;
-                let result = guest.process_http(callbacks, &request).await;
+                let result = guest.process_invoke(kind, callbacks, &request).await;
                 guest.dispose().await;
                 result
             };
-            tokio::time::timeout(wall, invoke)
+            tokio::time::timeout(outer_wall, invoke)
                 .await
                 .map_err(|_| abi::PluginError::new("timeout", "wasm guest timed out"))?
-                .map_err(|_| abi::PluginError::new("unavailable", "wasm guest failed"))
+                .map_err(|err| {
+                    if let Some(g) = err.downcast_ref::<super::GuestCallError>() {
+                        abi::PluginError::new(g.code.clone(), g.message.clone())
+                    } else {
+                        abi::PluginError::new("unavailable", "wasm guest failed")
+                    }
+                })
         }
     }
 

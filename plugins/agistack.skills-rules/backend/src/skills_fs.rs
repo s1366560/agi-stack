@@ -1,11 +1,11 @@
-//! Filesystem scanning, resource listing, workspace upsert, and DTO mappers for `SkillCatalog`.
+//! Filesystem scanning, resource listing, and DTO mappers for `SkillCatalog`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use agistack_skill_core::{
-    is_valid_skill_name, parse_skill_markdown, parse_skill_markdown_with_fallback,
-    SkillInvocationPolicy, SkillResourceBase, SkillSummary as CoreSkillSummary,
+    is_valid_skill_name, parse_skill_markdown_with_fallback, SkillInvocationPolicy,
+    SkillResourceBase, SkillSummary as CoreSkillSummary,
 };
 use agistack_skills_rules_contracts::{
     SkillInvocationPolicyDto, SkillResourceBaseDto, SkillSummaryDto,
@@ -132,6 +132,13 @@ fn scan_bundle_dir(
             if target.contains_key(&parsed.name) {
                 return;
             }
+            let editable = cfg.editable
+                && parsed.name == dir_name
+                && cfg
+                    .workspace_boundary
+                    .as_ref()
+                    .and_then(|ws| ws.canonicalize().ok())
+                    .is_some_and(|ws| ws.join(".agents/skills").join(dir_name) == path);
             let base = Some(SkillResourceBase::Directory {
                 path: path.to_string_lossy().into_owned(),
                 host: None,
@@ -160,7 +167,7 @@ fn scan_bundle_dir(
                     origin: SkillOrigin::LocalFile {
                         source_file: skill_file,
                         root_dir: Some(path),
-                        editable: cfg.editable,
+                        editable,
                     },
                     raw_markdown: raw,
                     base,
@@ -223,7 +230,7 @@ fn scan_flat_md(
                     origin: SkillOrigin::LocalFile {
                         source_file: path,
                         root_dir: None,
-                        editable: cfg.editable,
+                        editable: false,
                     },
                     raw_markdown: raw,
                     base: None,
@@ -254,68 +261,4 @@ pub(crate) fn collect_bundled_resources(root: &Path, current: &Path, out: &mut V
             }
         }
     }
-}
-
-/// Create or update a local workspace skill under `<workspace_root>/.agents/skills/<name>/SKILL.md`.
-pub(crate) fn upsert_workspace_skill(
-    workspace_root: &Path,
-    name: &str,
-    raw_content: &str,
-) -> Result<PathBuf, (u16, String)> {
-    if !is_valid_skill_name(name) {
-        return Err((
-            400,
-            format!("invalid skill name '{name}': must be kebab-case ^[a-z0-9]+(?:-[a-z0-9]+)*$"),
-        ));
-    }
-    if raw_content.len() > MAX_SKILL_BYTES {
-        return Err((400, "skill content exceeds the 256 KiB limit".into()));
-    }
-    let parsed = parse_skill_markdown(raw_content)
-        .map_err(|e| (400, format!("invalid SKILL.md frontmatter: {e}")))?;
-    if parsed.name != name {
-        return Err((
-            400,
-            format!(
-                "frontmatter name '{}' does not match requested skill name '{name}'",
-                parsed.name
-            ),
-        ));
-    }
-    let canon_ws = workspace_root
-        .canonicalize()
-        .map_err(|e| (400, format!("workspace root unavailable: {e}")))?;
-    let skills_base = canon_ws.join(".agents").join("skills");
-    if skills_base.is_symlink() {
-        return Err((403, "workspace skills root cannot be a symlink".into()));
-    }
-    std::fs::create_dir_all(&skills_base)
-        .map_err(|e| (500, format!("create skills directory: {e}")))?;
-    let canon_base = skills_base
-        .canonicalize()
-        .map_err(|e| (500, format!("canonicalize skills directory: {e}")))?;
-    if !canon_base.starts_with(&canon_ws) {
-        return Err((
-            403,
-            "workspace skills directory escapes workspace root".into(),
-        ));
-    }
-    let skill_dir = canon_base.join(name);
-    if skill_dir.is_symlink() {
-        return Err((403, "skill directory cannot be a symlink".into()));
-    }
-    std::fs::create_dir_all(&skill_dir)
-        .map_err(|e| (500, format!("create skill directory: {e}")))?;
-    let target = skill_dir.join("SKILL.md");
-    if target.is_symlink() {
-        return Err((403, "SKILL.md cannot be a symlink".into()));
-    }
-    let tmp = skill_dir.join(format!(".SKILL.md.tmp.{}", uuid::Uuid::new_v4()));
-    std::fs::write(&tmp, raw_content)
-        .map_err(|e| (500, format!("write temporary skill file: {e}")))?;
-    std::fs::rename(&tmp, &target).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        (500, format!("commit skill file: {e}"))
-    })?;
-    Ok(target)
 }

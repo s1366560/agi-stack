@@ -184,6 +184,7 @@ test('companion_exit_while_main_window_closed_auto_quits_zero_orphan', async (t)
       },
       electronMod: createFakeElectron(),
       platform,
+      orphanQuitGraceMs: 0,
     });
     t.after(() => runtime.close());
 
@@ -205,11 +206,11 @@ test('companion_exit_while_main_window_closed_auto_quits_zero_orphan', async (t)
     mainWindowRef.current = null;
     assert.equal(quitCount, 0);
 
-    // 4. Companion exits while mainWindow === null -> immediate auto-quit (zero orphan!).
+    // 4. Companion exits while mainWindow === null -> auto-quit (zero orphan!).
     const deadResp = await call('companion.lifecycle', { companion_alive: false });
     assert.deepEqual(deadResp.result, { ok: true, companion_alive: false });
     assert.equal(runtime.hasActiveCompanion(), false);
-    assert.equal(quitCount, 1, `${platform} must auto-quit immediately when companion exits with mainWindow closed`);
+    assert.equal(quitCount, 1, `${platform} must auto-quit when companion exits with mainWindow closed`);
   }
 
   // 5. Bridge WebSocket teardown while mainWindow is closed and companion was alive also auto-quits.
@@ -224,6 +225,7 @@ test('companion_exit_while_main_window_closed_auto_quits_zero_orphan', async (t)
       },
       electronMod: createFakeElectron(),
       platform: 'linux',
+      orphanQuitGraceMs: 0,
     });
     t.after(() => runtime.close());
 
@@ -252,6 +254,7 @@ test('companion_exit_while_main_window_closed_auto_quits_zero_orphan', async (t)
       },
       electronMod: createFakeElectron(),
       platform: 'darwin',
+      orphanQuitGraceMs: 0,
     });
     t.after(() => runtime.close());
 
@@ -261,6 +264,46 @@ test('companion_exit_while_main_window_closed_auto_quits_zero_orphan', async (t)
     await call('companion.lifecycle', { companion_alive: false });
     assert.equal(quitCount, 0);
   }
+});
+
+test('companion_replacement_grace_timer_prevents_spurious_headless_quit', async (t) => {
+  const mainWindowRef = { current: null };
+  let quitCount = 0;
+  const runtime = await auxBridgeMod.startElectronAuxBridge({
+    mainWindowRef,
+    recreateMainWindow: () => null,
+    quitApp: () => {
+      quitCount += 1;
+    },
+    electronMod: createFakeElectron(),
+    platform: 'linux',
+    orphanQuitGraceMs: 120,
+  });
+  t.after(() => runtime.close());
+
+  const { ws, call } = await connectRpcClient(runtime);
+  t.after(() => ws.terminate());
+
+  await call('companion.lifecycle', { companion_alive: true });
+  // Replacement hint keeps Electron alive even if a transient false arrives.
+  await call('companion.lifecycle', { companion_alive: true, companion_replacing: true });
+  await call('companion.lifecycle', { companion_alive: false, companion_replacing: true });
+  await new Promise((r) => setTimeout(r, 160));
+  assert.equal(quitCount, 0, 'must not quit while companion_replacing is true');
+
+  // Re-establish alive, then send transient false cancelled before grace expires.
+  await call('companion.lifecycle', { companion_alive: true, companion_replacing: false });
+  await call('companion.lifecycle', { companion_alive: false, companion_replacing: false });
+  assert.equal(quitCount, 0, 'must wait for grace period before quitting');
+  await new Promise((r) => setTimeout(r, 40));
+  await call('companion.lifecycle', { companion_alive: true });
+  await new Promise((r) => setTimeout(r, 140));
+  assert.equal(quitCount, 0, 'returning companion_alive:true cancels grace timer');
+
+  // Persistent companion_alive:false past grace triggers zero-orphan quit.
+  await call('companion.lifecycle', { companion_alive: false });
+  await new Promise((r) => setTimeout(r, 180));
+  assert.equal(quitCount, 1, 'persistent exit past grace must still quit headless Electron');
 });
 
 test('startup_race_companion_false_or_disconnect_before_main_window_creation_does_not_abort_startup', async (t) => {
@@ -278,6 +321,7 @@ test('startup_race_companion_false_or_disconnect_before_main_window_creation_doe
       canQuitHeadless: () => startupComplete,
       electronMod: createFakeElectron(),
       platform,
+      orphanQuitGraceMs: 0,
     });
     t.after(() => runtime.close());
 
@@ -377,7 +421,14 @@ test('open_main_and_quit_app_rpc_from_companion_recreate_or_quit_cleanly', async
     plugin_id: 'agistack.opensky',
   });
   assert.equal(openSettings.result.ok, true);
-  assert.equal(openSettings.result.hash, '#/settings/general');
+  assert.equal(openSettings.result.hash, '#/settings/section%3Aagistack.opensky');
+  assert.equal(openedViews.at(-1)?.hash, '#/settings/section%3Aagistack.opensky');
+
+  const openGeneralSettings = await call('window.open_view', {
+    target: 'settings',
+  });
+  assert.equal(openGeneralSettings.result.ok, true);
+  assert.equal(openGeneralSettings.result.hash, '#/settings/general');
   assert.equal(openedViews.at(-1)?.hash, '#/settings/general');
 
   // 3. Invalid targets or traversal plugin IDs fail closed.

@@ -24,6 +24,7 @@ export function useMemoryReads(
   const [graph, setGraph] = useState<Read<GraphSliceDto>>({ status: 'loading' });
   const requests = useRef<Partial<Record<Resource, AbortController>>>({});
   const submitted = useRef('');
+  const graphRequested = useRef(false);
   const previous = useRef({ sdk, owner });
   const language = useRef(locale);
   useLayoutEffect(() => { language.current = locale; }, [locale]);
@@ -65,13 +66,13 @@ export function useMemoryReads(
         const value = await routes.fetch<MemoryItemDto[]>(url, { signal });
         if (signal.aborted) return false;
         if (!Array.isArray(value) || !value.every(m => typeof m?.id === 'string' &&
-          typeof m.title === 'string' && Array.isArray(m.tags))) throw Error('Invalid memories');
+          (!project || m.project_id === project) && typeof m.title === 'string' && Array.isArray(m.tags))) throw Error('Invalid memories');
         setVerified({sdk, scope});
         setMemories({ status: 'ready', value });
       } else {
         const value = await routes.fetch<GraphSliceDto>(url, { signal });
         if (signal.aborted) return false;
-        if (!Array.isArray(value?.nodes) || !Array.isArray(value.edges) ||
+        if (!Array.isArray(value?.nodes) || !Array.isArray(value.edges) || (project && value.project_id !== project) ||
           !value.nodes.every(n => typeof n?.uuid === 'string') ||
           !value.edges.every(e => typeof e?.uuid === 'string')) throw Error('Invalid graph');
         setGraph({ status: 'ready', value });
@@ -105,7 +106,8 @@ export function useMemoryReads(
     const sameOwner = previous.current.sdk === sdk && previous.current.owner === owner;
     previous.current = { sdk, owner };
     void read('memories', 'auto', sameOwner ? submitted.current : '');
-    void read('graph', 'auto');
+    if (!sameOwner) graphRequested.current = false;
+    if (graphRequested.current) void read('graph', 'auto');
     return abort;
   }, [sdk, owner, scope, read, abort]);
 
@@ -114,7 +116,7 @@ export function useMemoryReads(
     verified: verified?.sdk === sdk && verified.scope === scope,
     denied: memories.status === 'denied' || graph.status === 'denied',
     search: (query: string) => read('memories', 'search', query),
-    retryGraph: () => read('graph', 'check'),
+    retryGraph: () => { graphRequested.current=true; return read('graph', 'check'); },
     async reload(query: string, includeGraph: boolean, source: 'auto' | 'check') {
       // Start independent reads immediately. Only the explicit check for a
       // distillation has to confirm both sides before enabling another write.

@@ -71,7 +71,7 @@ pub struct RenderedApproval {
 
 pub fn render_approval(
     ctx: &mut RenderContext,
-    approval: &ApprovalState,
+    approval: &mut ApprovalState,
     strings: &UiStrings,
     scale_factor: f32,
     now: Instant,
@@ -174,7 +174,7 @@ pub fn render_approval(
         10.0 * s,
         Palette::SURFACE_ELEVATED,
     );
-    draw_text_wrapped(
+    let scroll = draw_text_wrapped(
         ctx,
         &mut pixmap,
         summary_viewport.inset(10.0 * s, 8.0 * s),
@@ -182,10 +182,12 @@ pub fn render_approval(
         TextStyle::wrapped(12.0 * s, 17.0 * s, Weight::NORMAL, Palette::INK_PRIMARY),
         approval.scroll_offset * s,
     );
+    approval.record_summary_layout(s, scroll);
     cursor_y += summary_h + 8.0 * s;
 
     let settle_progress = approval.settle_progress(now);
     let approve_enabled = approval.can_approve(now);
+    let remaining_secs = approval.remaining_secs(now);
 
     let hint_text = if approval.requires_scroll && !approval.scroll_reached_bottom {
         strings.approval_scroll_hint
@@ -194,12 +196,35 @@ pub fn render_approval(
     } else {
         strings.approval_hand_required
     };
+    let countdown_w = 42.0 * s;
     draw_text_single_line(
         ctx,
         &mut pixmap,
-        Rect::new(pad, cursor_y, inner_w, 16.0 * s),
+        Rect::new(
+            pad,
+            cursor_y,
+            (inner_w - countdown_w - 6.0 * s).max(40.0),
+            16.0 * s,
+        ),
         hint_text,
         TextStyle::single(10.5 * s, Weight::MEDIUM, Palette::ACCENT_AMBER, Align::Left),
+    );
+    let countdown_color = if remaining_secs <= 5 {
+        Palette::ACCENT_RED
+    } else {
+        Palette::INK_SECONDARY
+    };
+    draw_text_single_line(
+        ctx,
+        &mut pixmap,
+        Rect::new(
+            pw as f32 - pad - countdown_w,
+            cursor_y,
+            countdown_w,
+            16.0 * s,
+        ),
+        &format!("{remaining_secs}s"),
+        TextStyle::single(10.5 * s, Weight::SEMIBOLD, countdown_color, Align::Right),
     );
     cursor_y += 18.0 * s;
 

@@ -1,3 +1,4 @@
+import { teamAccess } from './access';
 import { useEffect, useRef, useState } from 'react';
 import { RotateCcw, Square } from 'lucide-react';
 import type { TeamActionReceipt } from '@agistack/plugin-contracts/generated/TeamActionReceipt';
@@ -27,10 +28,8 @@ export function TeamControls({ sdk, task, sid, zh }: {
     !!row.attempt_id && Number.isSafeInteger(row.descendants) && row.descendants >= 0 &&
     typeof row.can_cancel === 'boolean' && typeof row.can_retry === 'boolean' &&
     (!row.can_cancel || row.status === 'running') && (!row.can_retry || row.status === 'failed');
-  const principal = sdk.auth.getPrincipal();
   const enabled = !!owner && ['in_progress','pending'].includes(task.status) &&
-    ['read', 'write'].every(key => principal?.permissions.some(value =>
-      ['*', 'agistack.agent-runtime:*', 'agistack.agent-runtime:' + key].includes(value)));
+    teamAccess(sdk,'read') && teamAccess(sdk,'write');
 
   useEffect(() => {
     setBusy(undefined);

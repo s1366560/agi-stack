@@ -63,7 +63,10 @@ fn observe_changes(pm: &Arc<PluginManager>) -> Arc<std::sync::Mutex<Vec<u64>>> {
         "observer",
         "host.plugin.*",
         "*",
-        Arc::new(move |_| {
+        Arc::new(move |env| {
+            if env.topic == "host.plugin.task" {
+                return Box::pin(async {});
+            }
             let revision = weak.upgrade().unwrap().patch_revision().unwrap();
             subscriber.lock().unwrap().push(revision);
             Box::pin(async {})

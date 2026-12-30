@@ -196,6 +196,62 @@ impl GuestHostApi {
             serde_json::json!({ "session_id": session_id, "path": path }),
         )
     }
+
+    pub async fn check_principal_permission(&self, permission: &str) -> Result<bool, PluginError> {
+        self.require_active()?;
+        let reply = host_call(
+            "check_principal_permission",
+            serde_json::json!({ "permission": permission }),
+        )?;
+        reply
+            .as_bool()
+            .ok_or_else(|| PluginError::new("check_principal_permission", "invalid host reply"))
+    }
+
+    pub async fn journal_load(
+        &self,
+        permission: &str,
+    ) -> Result<Option<agistack_plugin_abi::AbiJournalLoad>, PluginError> {
+        self.require_active()?;
+        let reply = host_call(
+            "journal_load",
+            serde_json::json!({ "permission": permission }),
+        )?;
+        serde_json::from_value(reply)
+            .map_err(|_| PluginError::new("journal_load", "invalid journal snapshot from host"))
+    }
+
+    pub async fn journal_page(
+        &self,
+        permission: &str,
+        query: agistack_plugin_abi::AbiJournalPageQuery,
+    ) -> Result<Vec<agistack_plugin_abi::AbiJournalEntry>, PluginError> {
+        self.require_active()?;
+        let reply = host_call(
+            "journal_page",
+            serde_json::json!({ "permission": permission, "query": query }),
+        )?;
+        serde_json::from_value(reply)
+            .map_err(|_| PluginError::new("journal_page", "invalid journal page from host"))
+    }
+
+    pub async fn journal_compare_and_append(
+        &self,
+        permission: &str,
+        batch: agistack_plugin_abi::AbiJournalAppendBatch,
+    ) -> Result<agistack_plugin_abi::AbiJournalAppendResult, PluginError> {
+        self.require_active()?;
+        let reply = host_call(
+            "journal_compare_and_append",
+            serde_json::json!({ "permission": permission, "batch": batch }),
+        )?;
+        serde_json::from_value(reply).map_err(|_| {
+            PluginError::new(
+                "journal_compare_and_append",
+                "invalid journal append reply from host",
+            )
+        })
+    }
 }
 
 #[cfg(target_arch = "wasm32")]

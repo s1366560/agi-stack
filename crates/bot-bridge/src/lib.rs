@@ -11,7 +11,7 @@ use agistack_plugin_sdk::native::{
 };
 use async_trait::async_trait;
 use lifecycle::Owner;
-pub use lifecycle::{activate, shared_factory};
+pub use lifecycle::{activate, legacy_bridge_contract, shared_factory};
 pub use receipts::Receipts;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -266,22 +266,10 @@ fn progress_update_carries_code_only_within_limits() {
     assert!(v.get("progress_code").is_none());
 }
 
-/// Preserve an unresolved owner decision on transports without a supervision
-/// command. No approval ID or replay permission may be synthesized here.
-pub fn intervention(code: Option<&str>, external: bool) -> Value {
-    let code = code
-        .filter(|c| matches!(*c, "SUPERVISOR_UNAVAILABLE" | "LOOP_PAUSED"))
-        .unwrap_or("AWAITING_HUMAN");
-    let (location, note) = if external {
-        (
-            "original_endpoint",
-            "Check the original session at the configured ACP endpoint with its owner.",
-        )
-    } else {
-        ("owner_task","Check the delegated task with its owner in Bot task details. Do not resend the request.")
-    };
-    json!({"status":"waiting_intervention","text":format!("{code}. {note}"),"code":code,
-        "handling_location":location,"side_effects_possible":true})
+/// A paused peer without a typed approval cannot be resumed on this transport.
+pub fn missing_approval() -> Value {
+    json!({"status":"failed","text":"The delegated task ended without a valid approval request.",
+        "side_effects_possible":true,"retryable":false})
 }
 
 /// The harness has distinct typed question and permission records. A bare

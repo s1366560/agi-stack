@@ -127,6 +127,7 @@ mod native {
         fn AXIsProcessTrusted() -> u8;
         fn agistack_macos_ax_trusted_with_prompt(prompt: bool) -> bool;
         fn agistack_macos_microphone_status() -> i64;
+        fn agistack_macos_request_microphone();
     }
 
     pub(crate) fn preflight_screen_capture() -> bool {
@@ -158,6 +159,23 @@ mod native {
         MacOsPermissionStatus::from_av_authorization_status(raw as isize)
     }
 
+    pub(crate) fn request_permission(permission: &str) -> bool {
+        match permission {
+            "accessibility" if !is_ax_trusted() => {
+                is_ax_trusted_with_prompt(true);
+            }
+            "screen" if !preflight_screen_capture() => {
+                request_screen_capture_access();
+            }
+            "microphone" if probe_microphone_status() == MacOsPermissionStatus::NotDetermined => {
+                // SAFETY: no borrowed state or Rust callbacks cross the async AVFoundation call.
+                unsafe { agistack_macos_request_microphone() };
+            }
+            _ => return false,
+        }
+        true
+    }
+
     pub(crate) fn probe_permissions() -> MacOsPermissionsSnapshot {
         MacOsPermissionsSnapshot {
             accessibility: is_ax_trusted(),
@@ -172,6 +190,7 @@ mod native {
 #[cfg(target_os = "macos")]
 pub(crate) use native::{
     preflight_listen_event, preflight_post_event, preflight_screen_capture, probe_permissions,
+    request_permission,
 };
 
 /// Validates `permission` strictly against [`resolve_macos_settings_uri`] and
@@ -182,19 +201,6 @@ pub(crate) async fn open_macos_permission_settings(permission: &str) -> Result<b
 
     #[cfg(target_os = "macos")]
     {
-        // Trigger non-blocking OS registration prompt on explicit user settings
-        // action so macOS adds the host bundle to the Privacy list if absent.
-        match uri {
-            MACOS_SETTINGS_SCREEN_CAPTURE => {
-                let _ = tokio::task::spawn_blocking(native::request_screen_capture_access).await;
-            }
-            MACOS_SETTINGS_ACCESSIBILITY => {
-                let _ =
-                    tokio::task::spawn_blocking(|| native::is_ax_trusted_with_prompt(true)).await;
-            }
-            _ => {}
-        }
-
         let open_path = Path::new(OPEN_BIN);
         let open_available = tokio::fs::metadata(open_path)
             .await

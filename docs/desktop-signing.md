@@ -255,9 +255,30 @@ or release workflows.
   - `NSMicrophoneUsageDescription`: Declared for explicit user-consented microphone capture inside
     the isolated desktop capture window (`apps/desktop/electron/captureWindow.ts`).
   - Packaged `electron-builder.yml` intentionally omits `NSCameraUsageDescription`,
-    `NSScreenCaptureUsageDescription`, and `NSAppleEventsUsageDescription`. Local macOS CUA
-    (`agistack-cua-helper`, compiled on demand via `make dev-desktop LOCAL_MARKET=1 CUA=1`) is a
-    local development workflow only and is not bundled in packaged Desktop releases.
+    `NSScreenCaptureUsageDescription`, and `NSAppleEventsUsageDescription`.
+- **Computer Use helper**. The signed `agistack.cua` package carries the native helper
+  independently of the Electron installer. A Host with CUA service contract 1.1.0 verifies
+  the signed variant for the current OS and CPU and keeps a private copy for each live
+  implementation. Local builds use `make cua-helper` and an ad hoc macOS signature.
+  The publisher builds both Mac architectures with hardened runtime and identifier
+  `com.agistack.cua.helper`, signs with Developer ID and submits each binary for Apple
+  notarization before package assembly. Only a CUA release from `main` enters the
+  `desktop-release` environment in the isolated `sign-helpers` job. The unsigned Mac and
+  Windows build artifacts stay outside the market assembler's `mcp-*` selection until
+  this job succeeds. Missing Apple credentials or failed notarization stop publication.
+  Standalone executables rely on online ticket lookup. Windows x64 and ARM64 use
+  Authenticode when both `WINDOWS_CERT_B64` and `WINDOWS_CERT_PASSWORD` are configured.
+  Linux builds target GLIBC 2.35 or earlier. All releases require a trusted package
+  signature regardless of OS signing availability.
+
+If a CUA package reached GitHub Releases before the market index was deployed,
+use **Re-run failed jobs** in the original Plugin Market Index run while its six
+`mcp-*` artifacts remain available (three days). Keep the successful build and
+signing jobs intact. Re-signing with a new timestamp can change the helper bytes
+and cause `--same-payload-as` to reject the existing version. If the artifacts
+have expired, preserve the published asset and resolve the discrepancy through
+the [Unified Release process](plugin-version-governance.md). Never overwrite a
+released package or skip verification.
 
 ### 6.2 Electron Renderer & Desktop Shell Boundaries
 

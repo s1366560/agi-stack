@@ -151,7 +151,8 @@ describe('PluginMarket UX: detail visibility, icons, and official catalog locali
       'LLM Providers & Models.dev Catalog',
     );
     expect(within(detail).getByTestId('market-plugin-icon-fallback')).toBeInTheDocument();
-    expect(detail.querySelector('pre.plugin-detail-readme')).not.toBeNull();
+    expect(detail.querySelector('.plugin-detail-readme')).not.toBeNull();
+    expect(detail.querySelector('pre.plugin-detail-readme')).toBeNull();
     await waitFor(() => {
       expect(scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'nearest' });
       expect(document.activeElement).toBe(detail);

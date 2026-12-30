@@ -8,6 +8,7 @@ use agistack_runtime::{PrincipalContext, ScopedHostApi};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+pub(crate) mod checkpoint;
 mod runner;
 pub use runner::run_workflow;
 
@@ -20,6 +21,7 @@ const MAX_WORKFLOW_STEPS: usize = 64;
 #[derive(Debug, Clone)]
 pub enum WorkflowError {
     Invalid(String),
+    Conflict(String),
     NotFound(String),
     Execution(String),
     Storage(String),
@@ -28,9 +30,11 @@ pub enum WorkflowError {
 impl fmt::Display for WorkflowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Invalid(m) | Self::NotFound(m) | Self::Execution(m) | Self::Storage(m) => {
-                f.write_str(m)
-            }
+            Self::Invalid(m)
+            | Self::Conflict(m)
+            | Self::NotFound(m)
+            | Self::Execution(m)
+            | Self::Storage(m) => f.write_str(m),
         }
     }
 }
@@ -641,6 +645,7 @@ pub async fn find_saved_workflow(
 
 pub fn workflow_error_json(err: &WorkflowError) -> (u16, Value) {
     match err {
+        WorkflowError::Conflict(m) => (409, json!({ "error": "WORKFLOW_CONFLICT", "message": m })),
         WorkflowError::Invalid(m) => (400, json!({ "error": "INVALID_WORKFLOW", "message": m })),
         WorkflowError::NotFound(m) => (404, json!({ "error": "WORKFLOW_NOT_FOUND", "message": m })),
         WorkflowError::Execution(m) => (

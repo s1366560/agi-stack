@@ -57,13 +57,56 @@ impl Account {
 }
 
 impl Job {
+    // A timeout or lost worker ends that dispatch even if the bridge knows
+    // it did not change any files. Keep that fact separate from retry policy.
+    pub(super) fn can_auto_retry(&self) -> bool {
+        !self.auto_retry_blocked
+            && self.task.side_effects_possible != Some(true)
+            && !self.task.failure.as_ref().is_some_and(|failure| {
+                matches!(
+                    failure.code.as_str(),
+                    "DELEGATION_TIMED_OUT" | "DELEGATION_ORPHANED"
+                )
+            })
+    }
+
+    pub(super) fn inherit_retry_restriction(&mut self, child: &Job) {
+        if child.task.state.terminal() && !child.can_auto_retry() {
+            self.auto_retry_blocked = true;
+            if child.task.side_effects_possible == Some(true) {
+                self.task.side_effects_possible = Some(true);
+            }
+        }
+    }
+
+    /// Return a failed invocation to the next model decision. Do not retain
+    /// the approved command or archive a failure as successful file content.
+    pub(super) fn record_tool_error(&mut self, call: &Value, detail: &str) {
+        let tool = call["tool"].as_str().unwrap_or("tool");
+        let call_id = call["call_id"].as_str().map(str::to_owned);
+        if !is_workspace_read(tool) {
+            self.task.side_effects_possible = Some(true);
+        }
+        if tool == "bash" || tool.starts_with("mcp__") {
+            self.context.untrusted_material = true;
+        }
+        self.audit
+            .push(json!({"action":"tool_failed","tool":tool,"call_id":call_id,"at":now()}));
+        self.record(
+            context::Kind::Tool,
+            call_id,
+            format!("{tool} failed: {}", clip(detail, 2048)),
+        );
+        self.set(BotState::Reviewing, Phase::Review);
+    }
+
     // A failed model request alone never requires a payment dialog. Only
     // omit confirmation if the whole execution history supports that choice.
     pub(super) fn project_retry(&mut self) {
         self.task.retry_requires_confirmation = (self.task.state == BotState::Failed).then(|| {
             self.external()
                 || self.task.changes.is_some()
-                || self.task.outcome.is_some()
+                || !self.can_auto_retry()
                 || self.task.retry_of.is_some()
                 || self.task.routine_id.is_some()
                 || self.task.failure.is_none()
@@ -85,25 +128,17 @@ impl Job {
 
     pub(super) fn record_failure(&mut self, state: BotState, detail: &str) {
         use FailureDomain::*;
-        if !matches!(state, BotState::Failed | BotState::Unknown) {
+        if state != BotState::Failed {
             return;
         }
         let (domain, code) = match &self.phase {
             Phase::Bridge(_) => (Coordination, "DELEGATION_FAILED"),
             Phase::Tool(_) => (Tool, "TOOL_FAILED"),
             _ if self.external() => (Coordination, "DELEGATION_FAILED"),
-            _ if self.task.outcome.is_some() => (Coordination, "MANUAL_REVIEW"),
             _ => (Model, "DECISION_FAILED"),
         };
         let mut failure = FailureInfo::new(domain, code).operation(self.task.request_id.clone());
-        if state == BotState::Unknown {
-            failure.code = "OUTCOME_UNKNOWN".into();
-            failure.actions = vec![
-                RecoveryAction::ReviewEvidence,
-                RecoveryAction::StopTracking,
-                RecoveryAction::CopyDiagnostic,
-            ];
-        } else if domain == Model {
+        if domain == Model {
             let code = match detail {
                 "CONTEXT_WINDOW_EXCEEDED"
                 | "IMAGE_OFFLOAD_REQUIRED"
@@ -163,12 +198,6 @@ impl Job {
             }
         } else if matches!(self.phase, Phase::Tool(_)) && !self.phase.effect() {
             failure.effect = EffectStatus::None;
-        }
-        if self.task.outcome == Some(BotOutcome::NotExecuted) {
-            failure.effect = EffectStatus::None;
-        }
-        if self.task.outcome == Some(BotOutcome::Unsatisfactory) {
-            failure.effect = EffectStatus::Applied;
         }
         self.task.failure = Some(failure);
     }

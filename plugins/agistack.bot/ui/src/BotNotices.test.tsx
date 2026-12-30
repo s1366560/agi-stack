@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createTestUiSdk } from '@agistack/plugin-testkit/ui';
 import { UiSurfaceProvider, type PluginNotice } from '@agistack/plugin-ui-sdk';
@@ -8,7 +8,7 @@ import { BotHeaderAction } from './BotHeaderAction';
 import { botNotices } from './botNotices';
 import { draftBot } from './client';
 import { task } from './fixtures';
-import { FailureNotice } from './FailureNotice';
+import { FailureNotice, failureHint } from './FailureNotice';
 import { RecoveryActions } from './RecoveryActions';
 import { Section, TaskState } from './TaskFeed';
 
@@ -17,14 +17,63 @@ function setup(fetch?: (path: string, init?: RequestInit) => Promise<unknown>) {
   const withdrawNotice = vi.fn();
   const navigate = vi.fn();
   const { sdk } = createTestUiSdk('agistack.bot', {fetch, ui: {publishNotice,withdrawNotice,navigate}});
+  sdk.auth.getPrincipal = () => ({tenant_id:'tenant',project_id:'default',user_id:'user',role:'member',email:'',permissions:['agistack.bot:use'],auth_method:'cloud'});
   return {sdk, publishNotice, withdrawNotice, navigate};
 }
 const bot = {...draftBot(), id:'host', name:'private-bot'};
-const unknown = task({state:'unknown', task_id:'private-id', objective:'private-path'});
-const data: BotSnapshot = {revision:1, bots:[bot], rooms:[], messages:[], tasks:[unknown]};
+const failed = task({state:'failed', task_id:'private-id', objective:'private-path'});
+const data: BotSnapshot = {revision:1, bots:[bot], rooms:[], messages:[], tasks:[failed]};
 
 describe('Bot notice lifecycle', () => {
   afterEach(() => { vi.useRealTimers(); });
+  it('does not poll or offer a workspace without a Bot grant', () => {
+    const fetch = vi.fn();
+    const {sdk} = setup(fetch);
+    const user = sdk.auth.getPrincipal()!;
+    sdk.auth.getPrincipal = () => ({...user, permissions:['agistack.bot:admin']});
+    const open = vi.fn();
+    const view = render(<BotHeaderAction sdk={sdk} open={open} />);
+    expect(screen.queryByRole('button')).toBeNull();
+    sdk.auth.getPrincipal = () => null;
+    view.rerender(<BotHeaderAction sdk={sdk} indicator={{unread:3,pending:2}} open={open} />);
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+    sdk.auth.getPrincipal = () => ({...user, permissions:[], auth_method:'local_ipc'});
+    view.rerender(<BotHeaderAction sdk={sdk} indicator={{unread:3,pending:2}} open={open} />);
+    expect(screen.getByRole('button')).toHaveAccessibleName(/3 unread/);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([401,403])('retires stale actions and stops polling after access denial %s', async status => {
+    vi.useFakeTimers();
+    const fetch = vi.fn().mockRejectedValueOnce({status:503}).mockRejectedValue({status});
+    const {sdk,publishNotice,withdrawNotice,navigate} = setup(fetch);
+    const open = vi.fn();
+    const view = render(<BotHeaderAction sdk={sdk} open={open} />);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    const button = screen.getByRole('button',{name:/check connection/i});
+    button.click();
+    expect(open).toHaveBeenCalledOnce();
+    const notice = publishNotice.mock.calls[0][0];
+    await act(() => vi.advanceTimersByTimeAsync(15000));
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(withdrawNotice).toHaveBeenCalledWith(notice.id,'removed');
+    notice.action!.run();
+    expect(navigate).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
+  it('honors denial and transient states from a separate workspace document', () => {
+    const fetch = vi.fn();
+    const {sdk} = setup(fetch);
+    const view = render(<BotHeaderAction sdk={sdk} indicator={{unread:0,pending:0,state:'denied'}} open={vi.fn()} />);
+    expect(screen.queryByRole('button')).toBeNull();
+    view.rerender(<BotHeaderAction sdk={sdk} indicator={{unread:5,pending:1,state:'offline'}} open={vi.fn()} />);
+    expect(screen.getByRole('button',{name:/5 unread.*check connection/i})).toBeEnabled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it('preserves unread and approval counts through transient failures, then clears one badge', async () => {
     vi.useFakeTimers();
     let offline = false;
@@ -55,19 +104,18 @@ describe('Bot notice lifecycle', () => {
     view.unmount();
   });
 
-  it('restores only actionable unknowns, follows the exact task, and retires stale actions', async () => {
-    const fetch = vi.fn(async (path:string) => path === '/status' ? {revision:1,unread:1,pending_approvals:1} :
-      {...data,tasks:[unknown,task({state:'waiting_approval'}),task({task_id:'old',state:'failed'})]});
-    const {sdk, publishNotice, navigate, withdrawNotice} = setup(fetch);
-    Object.assign(sdk,{execution:{id:'lease',generation:'first'}});
-    const view = render(<BotHeaderAction sdk={sdk} open={vi.fn()} />);
-    await waitFor(() => expect(publishNotice).toHaveBeenCalledTimes(1));
+  it('ignores old failures, follows a new failure, and retires stale actions', () => {
+    const {sdk, publishNotice, navigate, withdrawNotice} = setup();
+    const notices = botNotices(sdk);
+    notices.snapshot({...data, revision:0, tasks:[task({state:'waiting_approval'}),task({task_id:'old',state:'failed'})]});
+    expect(publishNotice).not.toHaveBeenCalled();
+    notices.snapshot(data);
+    expect(publishNotice).toHaveBeenCalledTimes(1);
     const notice = publishNotice.mock.calls[0][0];
     expect(JSON.stringify(notice)).not.toContain('private');
     notice.action!.run();
     expect(navigate).toHaveBeenCalledWith('agistack.bot:workspace');
     const receive = vi.fn();
-    const notices = botNotices(sdk);
     const close = notices.mount(receive);
     expect(receive).toHaveBeenCalledWith(expect.objectContaining({conversation:'bot:host',taskId:'private-id'}));
     notices.visible('bot:host');
@@ -75,11 +123,10 @@ describe('Bot notice lifecycle', () => {
     expect(publishNotice.mock.lastCall![0]).toMatchObject({id:notice.id,inline:true});
     close();
     expect(publishNotice.mock.lastCall![0]).toMatchObject({id:notice.id,inline:false});
-    notices.snapshot({...data, revision:2, tasks:[{...unknown, tracking_stopped:true}]});
+    notices.snapshot({...data, revision:2, tasks:[{...failed, successor_id:"next"}]});
     expect(withdrawNotice).toHaveBeenCalledWith(notice.id,'resolved');
     notice.action!.run();
     expect(navigate).toHaveBeenCalledTimes(1);
-    view.unmount();
   });
 
   it('isolates owner changes, ignores muted tasks and never auto-resolves an uncertain delivery on close', () => {
@@ -133,13 +180,27 @@ describe('Bot notice lifecycle', () => {
     view.unmount();
   });
 
-  it('never echoes unrecognized diagnostics or offers replay for unknown effects', () => {
+  it.each([
+    ['TOOL_FAILED', '工具执行失败。', 'Tool execution failed.'],
+    ['DELEGATION_FAILED', '委派任务执行失败。', 'The delegated task failed.'],
+    ['DELEGATION_TIMED_OUT', '委派任务执行超时。', 'The delegated task timed out.'],
+    ['DELEGATION_ORPHANED', '委派任务中断，未返回最终结果。', 'The delegated task was interrupted before it returned a final result.'],
+  ])('describes %s in both locales without a manual review prompt', (code, zh, en) => {
+    expect(failureHint({ code, domain: code === 'TOOL_FAILED' ? 'tool' : 'coordination',
+      severity: 'error', effect: 'unknown', diagnostic_id: 'd', actions: [] })).toEqual([zh, en]);
+  });
+
+  it('keeps unrecognized diagnostics private and requires confirmation for risky retries', () => {
     const failure = {domain:'model',severity:'error',effect:'unknown',code:'constructor',diagnostic_id:'private-path',actions:[]} as const;
     const current = task({state:'failed',failure:{...failure,actions:[]},result:'private-path'});
+    const control = vi.fn();
     render(<><FailureNotice failure={current.failure} />
-      <RecoveryActions task={current} tasks={[current]} control={vi.fn()} bots={[bot]} settings={vi.fn()} reply={vi.fn()} /></>);
+      <RecoveryActions task={current} tasks={[current]} control={control} bots={[bot]} settings={vi.fn()} reply={vi.fn()} /></>);
+    expect(screen.getByText('Task incomplete')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', {name:'Retry'}));
+    expect(screen.getByRole('dialog')).toBeVisible();
     expect(document.body.textContent).not.toContain('private');
-    expect(screen.queryByRole('button',{name:'Retry'})).toBeNull();
+    expect(control).not.toHaveBeenCalled();
   });
 
   it('resolves TaskFeed labels through typed i18n keys in en, zh-CN, and host overrides', () => {
@@ -203,6 +264,7 @@ describe('Bot notice lifecycle', () => {
         title: expectedTitle,
         action: expect.objectContaining({ label: expectedAction }),
       });
+      notices.snapshot({...data, revision:0, tasks:[]});
       notices.snapshot(data);
       expect(publishNotice.mock.lastCall?.[0].action?.label).toBe(expectedTaskAction);
     }

@@ -128,6 +128,21 @@ pub(super) async fn preview_plugin_updates(
         .map_err(bad_request)
 }
 
+pub(super) async fn preview_plugin_updates_batch(
+    State(state): State<ApiState>,
+    Extension(principal): Extension<PrincipalContext>,
+    Json(req): Json<PluginUpdatePreviewRequest>,
+) -> Result<Json<crate::contracts_plugins::PluginUpdatePreviewBatchDto>, (StatusCode, Json<Value>)>
+{
+    require_plugin_admin(&state, &principal, HOST_PERM_PLUGINS_MANAGE)?;
+    state
+        .plugin_manager
+        .preview_updates_batch(req.plugin_ids)
+        .await
+        .map(|batch| Json(batch.into()))
+        .map_err(bad_request)
+}
+
 pub(super) async fn apply_plugin_updates(
     State(state): State<ApiState>,
     ctx: AuditedPrincipal,

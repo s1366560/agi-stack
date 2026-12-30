@@ -315,14 +315,9 @@ pub fn render_panel(
     let (input_display, input_color) = if state.input.is_empty() {
         (strings.input_placeholder.to_owned(), Palette::INK_MUTED)
     } else if has_preedit {
-        let display = if state.input.committed().is_empty() {
-            format!("[{}]", state.input.preedit())
-        } else {
-            format!("{}[{}]", state.input.committed(), state.input.preedit())
-        };
-        (display, Palette::ACCENT_SKY)
+        (state.input.display_for_panel(), Palette::ACCENT_SKY)
     } else {
-        (state.input.display_text(), Palette::INK_PRIMARY)
+        (state.input.display_for_panel(), Palette::INK_PRIMARY)
     };
     draw_text_single_line(
         ctx,

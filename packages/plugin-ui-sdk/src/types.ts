@@ -7,6 +7,26 @@ import type {
 
 export interface PluginScope {
   readonly sessionId: string | null;
+  /** Shared only by file review documents. No paths, file contents or write capability. */
+  readonly fileReview?: Readonly<{
+    epoch: string;
+    version?: string;
+    writable?: boolean;
+    action: 'select'|'begin'|'uncertain'|'changed'|'deleted'|'reverted'|'unchanged';
+  }>;
+  /** Only the memory and audit pages receive this summary. Never includes transcript text. */
+  readonly memoryReview?: Readonly<{
+    phase: 'idle' | 'pending' | 'done' | 'uncertain';
+    reviewing?: boolean;
+    project?: string;
+    filter?: string;
+    memories?: number;
+    edges?: number;
+    skipped?: boolean;
+    indexFailures?: number;
+    canReview?: boolean;
+    canReturn?: boolean;
+  }>;
   readonly workspaceRevision?: number;
   /** Local invalidation stamp, including provider reloads without a server revision. */
   readonly workspaceGeneration?: number;
@@ -98,6 +118,8 @@ export interface PluginUiSdk {
   readonly ui: {
     translate: (key: string, params?: Record<string, string | number>) => string;
     Markdown: React.ComponentType<{text: string; onOpenFile?: (path: string, line?: number) => void}>;
+    /** Optional links for records explicitly belonging to the current session. */
+    SessionRecords?: React.ComponentType<{ sessionId: string; onOpen?: () => void }>;
     navigate: (viewId: string) => void;
     notify: (message: string) => void;
     /** Upsert by opaque ID, scoped to the lifetime of this SDK. */
@@ -180,7 +202,7 @@ export interface HostViewContext {
   onToggleSidebar: () => void;
   onToggleRightbar?: () => void;
   onOpenFile: (path: string, line?: number) => void;
-  onOpenChanges: (path?: string) => void;
+  onOpenChanges?: (path?: string, folderRoot?: string) => void;
   onOpenSettings: (category?: string, target?: PluginSettingsTarget) => void;
   onOpenCommandPalette: () => void;
   onCloseView?: () => void;

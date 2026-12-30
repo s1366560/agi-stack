@@ -2,7 +2,7 @@ import { render } from '@/integration/render';
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { McpSettingsPanel } from '@/integration/views';
+import { McpSettingsPanel, SkillsView } from '@/integration/views';
 
 function jsonRes(body: unknown, status = 200): Response {
   return {
@@ -112,7 +112,12 @@ describe('McpSettingsPanel', () => {
       return jsonRes({}, 404);
     }) as unknown as typeof fetch;
 
-    const { container } = render(<McpSettingsPanel />);
+    const { container } = render(
+      <>
+        <McpSettingsPanel />
+        <SkillsView />
+      </>,
+    );
 
     await waitFor(() => expect(screen.getByText('docs')).toBeInTheDocument());
     expect(screen.getByText(/http · 3 tools/i)).toBeInTheDocument();
@@ -134,6 +139,7 @@ describe('McpSettingsPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: /Reload/i }));
     await waitFor(() => expect(reloadedNames).toEqual(['docs']));
 
+    fireEvent.click(screen.getByRole('button', { name:'Add connection' }));
     fireEvent.change(screen.getByLabelText('MCP server name'), {
       target: { value: 'github' },
     });

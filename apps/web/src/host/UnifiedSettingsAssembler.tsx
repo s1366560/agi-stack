@@ -15,6 +15,7 @@ import { useI18n } from '@/i18n/localeRuntime';
 import { HttpError } from '@/services/httpBase';
 import { hostApiClient, type ConfigSnapshot } from '@/services/hostApiClient';
 import { SlotEntryBoundary } from '@/slots/SlotRegistry';
+import { registerRestartGuard } from './desktopRestart';
 import type { PrincipalDto } from '@/generated/PrincipalDto';
 import type { UiAssemblySettingsSectionDto } from '@/generated/UiAssemblySettingsSectionDto';
 import type { UiLeaseDto } from '@/generated/UiLeaseDto';
@@ -39,14 +40,17 @@ function settingsPageLease(section: UiAssemblySettingsSectionDto, pages?: Readon
   return page.entry.split('?', 1)[0].endsWith('/' + entry) ? page : undefined;
 }
 
-/** A single editor owns one versioned instance. Changing its identity destroys its draft. */
+/**
+ * Remount immediately on any security-boundary change (tenant, project, user,
+ * plugin, role, permissions, view, active/manage state). Keep mounted across
+ * module-revision URL upgrades so dirty settings forms can pin safely instead
+ * of wiping unsaved user edits.
+ */
 export function UnifiedSettingsAssembler(props: UnifiedSettingsAssemblerProps) {
   const { principal: p, section: s, canManageConfig, inactive } = props;
-  const page = settingsPageLease(s, usePackageBindings().pages);
-  const key = JSON.stringify([p?.tenant_id, p?.project_id, p?.user_id, s.plugin_id,
-    p?.role, p?.permissions.slice().sort(), s.settings_view?.id, page?.entry ?? s.settings_module_url,
-    page?.entry ?? s.settings_asset_url, inactive, canManageConfig]);
-  return <Editor key={key} {...props} />;
+  const securityKey = JSON.stringify([p?.tenant_id, p?.project_id, p?.user_id, s.plugin_id,
+    p?.role, p?.permissions.slice().sort(), s.settings_view?.id, inactive, canManageConfig]);
+  return <Editor key={securityKey} {...props} />;
 }
 
 function Editor(props: UnifiedSettingsAssemblerProps) {
@@ -56,10 +60,75 @@ function Editor(props: UnifiedSettingsAssemblerProps) {
   const issues = inactive ? undefined : panel;
   const { t } = useI18n();
   const view = section.settings_view;
-  const {pages} = usePackageBindings();
+  const { pages } = usePackageBindings();
   const page = settingsPageLease(section, pages);
-  const moduleUrl = inactive ? undefined : page?.entry ?? settingsModuleUrl(section);
-  const loaded = useClientModule(id, moduleUrl, view?.id, undefined, 'settings', page?.generation, page);
+  const liveModuleUrl = inactive ? undefined : page?.entry ?? settingsModuleUrl(section);
+  const liveAssetUrl = inactive ? undefined : page?.entry ?? section.settings_asset_url ?? undefined;
+  const [pinned, setPinned] = useState(() => ({
+    moduleUrl: liveModuleUrl,
+    assetUrl: liveAssetUrl,
+    generation: page?.generation,
+    lease: page,
+    instance: 0,
+  }));
+  const [updatePending, setUpdatePending] = useState(false);
+  const writing = useRef(false);
+  const childGuards = useRef(new Set<() => boolean | string>());
+  const isDirty = useCallback(() => {
+    for (const guard of childGuards.current) {
+      const result = guard();
+      if (result === false || (typeof result === 'string' && result.length > 0)) return true;
+    }
+    return false;
+  }, []);
+  const childRegisterCloseGuard = useCallback((guard: () => boolean | string) => {
+    childGuards.current.add(guard);
+    const offParent = registerCloseGuard?.(guard);
+    return () => {
+      childGuards.current.delete(guard);
+      offParent?.();
+    };
+  }, [registerCloseGuard]);
+
+  useEffect(() => {
+    if (inactive) return;
+    return registerRestartGuard('settings', () => (writing.current ? 'busy' : isDirty() ? 'dirty' : 'ready'));
+  }, [inactive, isDirty]);
+
+  useEffect(() => {
+    if (pinned.moduleUrl === liveModuleUrl && pinned.assetUrl === liveAssetUrl) {
+      setUpdatePending(false);
+      return;
+    }
+    if (writing.current || isDirty()) {
+      setUpdatePending(true);
+      return;
+    }
+    setUpdatePending(false);
+    setPinned((prev) => ({
+      moduleUrl: liveModuleUrl,
+      assetUrl: liveAssetUrl,
+      generation: page?.generation,
+      lease: page,
+      instance: prev.instance + 1,
+    }));
+  }, [liveModuleUrl, liveAssetUrl, page, pinned.moduleUrl, pinned.assetUrl, isDirty]);
+
+  const applyUpdatedEditor = () => {
+    setUpdatePending(false);
+    setPinned((prev) => ({
+      moduleUrl: liveModuleUrl,
+      assetUrl: liveAssetUrl,
+      generation: page?.generation,
+      lease: page,
+      instance: prev.instance + 1,
+    }));
+  };
+
+  const moduleUrl = pinned.moduleUrl;
+  const loaded = useClientModule(
+    id, moduleUrl, view?.id, undefined, 'settings', pinned.generation, pinned.lease, undefined, undefined, updatePending,
+  );
   const latest = useRef(props);
   latest.current = props;
   const refresh = () => {
@@ -67,7 +136,7 @@ function Editor(props: UnifiedSettingsAssemblerProps) {
       .catch(() => latest.current.onNotify(t('settings.refreshFailed')));
   };
   // Inactive instances never execute plugin code. Embedded editors own their fallback SDK.
-  const shared = !inactive && makeSdk && (page || !pages?.has(id)) ? makeSdk(id) : undefined;
+  const shared = !inactive && makeSdk && (pinned.lease || !pages?.has(id)) ? makeSdk(id) : undefined;
   const sdk = useMemo(() => inactive ? null : shared ? forSettingsEditor(shared) : createPluginUiSdk(id, {
     getPrincipal: () => latest.current.principal,
     navigate: view => latest.current.onNavigateView(view),
@@ -82,8 +151,7 @@ function Editor(props: UnifiedSettingsAssemblerProps) {
   const [snapshot, setSnapshot] = useState<ConfigSnapshot>();
   const [failed, setFailed] = useState(false);
   const [attempt, retry] = useState(0);
-  const needsRead = canManageConfig && !!section.schema && (moduleUrl != null || !section.settings_asset_url);
-  const writing = useRef(false);
+  const needsRead = canManageConfig && !!section.schema && (moduleUrl != null || !pinned.assetUrl);
   const current = useRef(false);
   const reportIssue = useCallback<NonNullable<PluginSettingsViewProps['reportIssue']>>((kind, active) => {
     if (!current.current || !issues || (kind !== 'read' && kind !== 'write')) return;
@@ -209,10 +277,10 @@ function Editor(props: UnifiedSettingsAssemblerProps) {
       {t('settings.unavailable')} <button className="btn sm" onClick={loaded.retry}>{t('auth.retry')}</button>
     </div>;
     if (moduleUrl && !Component) return status(t('common.loading'));
-    if (sdk && Component) return <PluginSdkProvider sdk={sdk}><div data-plugin={id} style={{display:'contents'}}>
+    if (sdk && Component) return <PluginSdkProvider sdk={sdk}><div key={pinned.instance} data-plugin={id} style={{display:'contents'}}>
       <Component {...legacy}
       sdk={sdk} reportIssue={reportIssue} initialTarget={initialTarget?.viewId === viewId ? initialTarget : undefined}
-      section={{ ...section, value, revision }} onClose={onClose} registerCloseGuard={registerCloseGuard}
+      section={{ ...section, value, revision }} onClose={onClose} registerCloseGuard={childRegisterCloseGuard}
       canManageConfig={canManageConfig} onRefreshAssembly={props.onRefreshAssembly}
       onReloadConfig={canManageConfig ? async () => (await reload()).config : undefined}
       onPatch={canManageConfig && section.patch_fields?.length ? async changes => {
@@ -223,21 +291,29 @@ function Editor(props: UnifiedSettingsAssemblerProps) {
         props.onNotify(t(result.applied === false ? 'settings.pending' : 'common.saved'));
       }}
     /></div></PluginSdkProvider>;
-    if (sdk && view?.renderer === 'sandbox_iframe' && section.settings_asset_url) return <SandboxIframeHost
-      pluginId={id} title={section.plugin_name} assetUrl={section.settings_asset_url} sdk={sdk} height={360} />;
+    if (sdk && view?.renderer === 'sandbox_iframe' && pinned.assetUrl) return <SandboxIframeHost
+      key={pinned.instance} pluginId={id} title={section.plugin_name} assetUrl={pinned.assetUrl} sdk={sdk} height={360} />;
     if (!section.schema && !inactive) return status(t('settings.unavailable'));
-    return <SchemaSettingsRenderer routes={sdk?.routes} drafts={canManageConfig ? sdk?.drafts : undefined}
+    return <SchemaSettingsRenderer key={pinned.instance} routes={sdk?.routes} drafts={canManageConfig ? sdk?.drafts : undefined}
       pluginId={id} pluginName={section.plugin_name} description={section.description}
       scope={section.scope} schema={section.schema} uiSchema={section.ui_schema}
       secretFields={section.secret_fields} value={value} revision={revision}
       patchRevision={snapshot?.patchRevision} readOnly={!canManageConfig} onSave={save} onReload={reload}
-      registerCloseGuard={registerCloseGuard}
+      registerCloseGuard={childRegisterCloseGuard}
       focusTarget={initialTarget}
       extraActions={sdk && Action ? <Action sdk={sdk} value={value} /> : undefined}
     />;
   }
 
   return <div data-testid="unified-settings-assembler" className="settings-assembler-host">
+    {updatePending && (
+      <div className="card" role="status" data-testid="settings-update-banner" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 10 }}>
+        <span>{t('plugin.settings.updateAvailable')}</span>
+        <button type="button" className="btn sm" data-testid="settings-reload-updated" onClick={applyUpdatedEditor}>
+          {t('plugin.settings.reloadUpdated')}
+        </button>
+      </div>
+    )}
     <SlotEntryBoundary entryId={'settings:' + id}
       fallback={status(t('shell.viewIsolated'))}>
       <Suspense fallback={status(t('common.loading'))}>{content()}</Suspense>

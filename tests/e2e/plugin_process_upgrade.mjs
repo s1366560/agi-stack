@@ -173,10 +173,10 @@ test('signed Browser and LSP keep active calls on their original process and tar
     assert.equal((await status('lsp')).error,'no_tools');
   });
 
-// The current public CUA line uses signed Wasm policies with one host-owned
-// desktop helper. A different release must never acquire a second device.
-test('signed CUA versions share a desktop helper and retain their own app ordering',
-  {timeout:420000,skip:process.platform==='win32'},async t=>{
+// Exercise both policy-only updates and distinct verified helper bytes.
+for (const replace of [false,true]) test('signed CUA versions ' +
+  (replace ? 'replace the idle helper and roll back' : 'share a helper while policies drain'),
+  {timeout:420000},async t=>{
     const kit=signedPackages();
     const desktop=recordingDesktop(kit);
     const mock=await startMockLlm();
@@ -190,7 +190,12 @@ test('signed CUA versions share a desktop helper and retain their own app orderi
     });
     const [one,two]=release(kit,'cua',[
       ['backend/src/policy.rs','const ORDER: &str = "id";','const ORDER: &str = "displayName";'],
-    ]);
+    ],false,{desktopHelper:replace ? desktop.helper : undefined});
+    if (replace) {
+      writeFileSync(join(kit.stage,'authorized'),'');
+      writeFileSync(join(kit.stage,'drag'),'');
+    }
+    delete kit.options.env.AGISTACK_CUA_HELPER_BIN;
     host=await startHost(kit.options);
     await kit.install(host,['llm-router','agent-runtime']);
     const pid=host.child.pid;
@@ -205,7 +210,12 @@ test('signed CUA versions share a desktop helper and retain their own app orderi
     };
     async function list(id,ptc=false) {
       await host.createSession({session_id:id,title:id});
-      const tool=ptc?{name:'cua_run_code',arguments:{code:'return await cua.listApps()'}}:
+      const hold=replace && id==='cua-old';
+      const gesture=hold ? `const app = await cua.getApp("com.demo.Alpha");
+        const [win] = await app.getWindows();
+        await win.toggleMouse("left","down");
+        await win.mouseMove([10,12]);` : '';
+      const tool=ptc||hold ? {name:'cua_run_code',arguments:{code:gesture+'return await cua.listApps()'}}:
         {name:'cua',arguments:{method:'listApps',params:{}}};
       mock.enqueueTurn({toolCalls:[{id,...tool}]});
       await Promise.all([
@@ -221,6 +231,10 @@ test('signed CUA versions share a desktop helper and retain their own app orderi
     const before=/com\.demo\.Alpha[\s\S]*com\.demo\.Zeta/;
     const after=/com\.demo\.Zeta[\s\S]*com\.demo\.Alpha/;
     await install(one);
+    const installedVersion = async () => (await get('/api/v1/plugins')).plugins.find(p=>p.id==='agistack.cua')?.version;
+    const initial = await installedVersion();
+    assert.ok(initial);
+    if (replace) await post(access+'decision',{id:'com.demo.Alpha',decision:'always_allow'});
     const old=list('cua-old');
     let completed=false;
     old.then(()=>{completed=true;},()=>{completed=true;});
@@ -228,11 +242,30 @@ test('signed CUA versions share a desktop helper and retain their own app orderi
       waitUntil(desktop.ready,{timeoutMs:15000,label:'first recording helper request'}),
       old.then(()=>assert.fail('old listing finished early')),
     ]);
-    await install(two);
-    assert.match(await list('cua-current'),after);
-    assert.equal(completed,false);
-    desktop.resume();
-    assert.match(await old,before);
+    const updating = install(two);
+    if (replace) {
+      await waitUntil(async () => {
+        const version = await installedVersion();
+        return version && version !== initial;
+      },
+        {timeoutMs:15000,label:'new signed CUA policy published'});
+      assert.equal(completed,false);
+      assert.equal(desktop.pids().length,1);
+      assert.deepEqual(desktop.actions(),['down','drag']);
+      desktop.resume();
+      assert.match(await old,before);
+      await updating;
+      await waitUntil(() => desktop.pids().length === 2 && reaped(desktop.pids()[0]),
+        {label:'old CUA helper retired'});
+      assert.match(await list('cua-current'),after);
+      assert.deepEqual(desktop.actions(),['down','drag','released','next']);
+    } else {
+      await updating;
+      assert.match(await list('cua-current'),after);
+      assert.equal(completed,false);
+      desktop.resume();
+      assert.match(await old,before);
+    }
     assert.match(await list('cua-nested',true),after);
     const id='com.demo.Alpha';
     await post(access+'decision',{id,decision:'always_deny'});
@@ -245,7 +278,86 @@ test('signed CUA versions share a desktop helper and retain their own app orderi
     assert.match(await list('cua-restored'),before);
     assert.equal(host.child.pid,pid);
     const children=desktop.pids();
-    assert.equal(children.length,1);
+    assert.equal(children.length,replace ? 3 : 1);
+    assert.ok(children.slice(0,-1).every(reaped));
     await post(plugins+'cua/toggle',{enabled:false,cascade:false});
-    await waitUntil(()=>reaped(children[0]),{label:'last CUA release retired the helper'});
+    await waitUntil(()=>children.every(reaped),{label:'last CUA release retired the helper'});
+  });
+
+test('signed desktop permission pause survives a helper upgrade and Host restart',
+  {timeout: 420000}, async t => {
+    const kit = signedPackages();
+    const desktop = recordingDesktop(kit);
+    const mock = await startMockLlm();
+    mock.setDefaultTurn({text:'done'});
+    let host;
+    t.after(async () => {
+      await host?.stop();
+      await mock.close();
+      kit.cleanup();
+    });
+    const [one,two] = release(kit,'cua',[],false,{desktopHelper:desktop.helper});
+    delete kit.options.env.AGISTACK_CUA_HELPER_BIN;
+    const sid = 'permission-wait';
+    const op = api+'agent-runtime/operations/permission-pending';
+    const receipt = () => host.json('GET',op,{query:{session_id:sid}});
+    const install = async file => {
+      const task = await installLocalPluginAndWait(host,file,{acceptRisk:false});
+      assert.equal(task.status,'done',task.error);
+    };
+    const call = (id,code) => mock.enqueueTurn({toolCalls:[{
+      id,name:'cua_run_code',arguments:{code},
+    }]});
+    host = await startHost(kit.options);
+    await kit.install(host,['llm-router','agent-runtime']);
+    assert.ok((await host.configureMockLlm(mock)).ok);
+    await install(one);
+    await host.json('POST',api+'cua/access/decision',{json:{id:'com.demo.Alpha',decision:'always_allow'}});
+    await host.createSession({session_id:sid,title:sid});
+    const windows = 'const app = await cua.getApp("com.demo.Alpha"); return await app.getWindows()';
+    call('before','await cua.listApps(); '+windows);
+    await Promise.all([
+      host.request('POST',session(sid)+'/messages',{json:{message:'Select the window',operation_id:'permission-pending'},timeoutMs:60000}),
+      approveFixtureTools(host,sid,[['before','cua_run_code']]),
+    ]);
+    const paused = await receipt();
+    assert.equal(paused.failure?.code,'CUA_ACCESSIBILITY_REQUIRED', JSON.stringify(paused));
+    assert.deepEqual(desktop.actions(),['A']);
+    await install(two);
+    const pid = host.child.pid;
+    await host.stop({keepDirs:true});
+    if (process.env.AGISTACK_CUA_ELECTRON_RESTART === '1') {
+      const {reviewPermissions} = await import('./cua/review_permissions.mjs');
+      await reviewPermissions(kit,sid);
+      assert.deepEqual(desktop.actions(),['A']);
+    }
+    host = await startHost(kit.options);
+    assert.notEqual(host.child.pid,pid);
+    assert.ok((await host.configureMockLlm(mock)).ok);
+    assert.equal((await receipt()).failure.actions.includes('resume'),false);
+    writeFileSync(join(kit.stage,'authorized'),'');
+    const ready = await receipt();
+    assert.ok(ready.failure.actions.includes('resume'));
+    assert.deepEqual(desktop.actions(),['A']);
+    const confirm = () => host.request('POST',op+'/review?action=resume',{json:{
+      session_id:sid,request_id:'resume-permission',expected_revision:ready.revision,
+    },timeoutMs:60000});
+    const replaced = join(kit.stage,'changed');
+    writeFileSync(replaced, 'yes');
+    assert.equal((await confirm()).status,409);
+    assert.deepEqual(desktop.actions(),['A']);
+    writeFileSync(replaced, 'no');
+    call('after',windows);
+    await Promise.all([
+      confirm().then(response=>assert.equal(response.status,200)),
+      approveFixtureTools(host,sid,[['after','cua_run_code']]),
+    ]);
+    const parent = await receipt();
+    assert.ok(parent.successor_id);
+    assert.equal(parent.failure.actions.includes('resume'),false);
+    const child = api+'agent-runtime/operations/'+parent.successor_id;
+    await waitUntil(async () => (await host.json('GET',child,{query:{session_id:sid}})).status==='completed',
+      {label:'resumed operation'});
+    await confirm();
+    assert.deepEqual(desktop.actions(),['A','B']);
   });

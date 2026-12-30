@@ -8,6 +8,7 @@ import { isDeepStrictEqual, parseArgs } from 'node:util';
 
 import { planCiImpact, resolveChangedFiles } from './ci-impact.mjs';
 import { PROGRAM_SPECS } from './plugin-programs.mjs';
+import { AUTOMATIONS, COMPONENTS } from './plugin-governance/automation-bundle.mjs';
 import { loadBaseline } from './plugin-governance/baseline.mjs';
 import { affectedPluginsForFiles, resolvePluginGraph } from './plugin-governance/dependency-graph.mjs';
 import { loadWorkspaceInventory } from './plugin-governance/inventory.mjs';
@@ -16,9 +17,12 @@ import { verifyReleasePlan } from './plugin-governance/plan-validator.mjs';
 import { parseToml } from './plugin-governance/toml.mjs';
 
 const nativeIds = new Set(PROGRAM_SPECS.map(({ plugin }) => 'agistack.' + plugin));
+// Each slot has an independent artifact upload in plugin-pack.yml.
+export const MAX_BATCH_SIZE = 6;
 const globalInputs = new Set([
   'rust-toolchain.toml', '.node-version', 'pnpm-workspace.yaml', 'package.json', '.npmrc',
   '.github/workflows/plugin-build.yml', 'scripts/ci-plugin-plan.mjs', 'scripts/ci-impact.mjs',
+  '.github/workflows/plugin-pack.yml', '.github/workflows/plugin-cli.yml', 'scripts/ci-plugin-pack.mjs',
   'apps/host/src/plugin_cli.rs', 'schemas/agistack-plugin.schema.json',
 ]);
 const nativeInputs = new Set([
@@ -27,7 +31,7 @@ const nativeInputs = new Set([
   'crates/plugins/src/program.rs',
 ]);
 
-function inventoryForBuild(repoRoot) {
+export function inventoryForBuild(repoRoot) {
   if (!lstatSync(path.join(repoRoot, 'plugins')).isDirectory()) throw new Error('Invalid plugins directory');
   const inventory = loadWorkspaceInventory(repoRoot);
   for (const plugin of inventory.officialPlugins) {
@@ -36,7 +40,7 @@ function inventoryForBuild(repoRoot) {
         || !lstatSync(path.join(repoRoot, plugin.dir, 'agistack-plugin.toml')).isFile()) {
       throw new Error('Unsafe official plugin ID or manifest');
     }
-    const programs = [...plugin.mcpPrograms, plugin.uiCompanionProgram].filter(Boolean);
+    const programs = [...plugin.mcpPrograms, plugin.uiCompanionProgram, plugin.desktopHelperProgram].filter(Boolean);
     for (const program of programs) {
       if (!PROGRAM_SPECS.some(spec => 'agistack.' + spec.plugin === plugin.id && spec.program === program)) {
         throw new Error('Missing native PROGRAM_SPECS entry for ' + plugin.id);
@@ -46,11 +50,29 @@ function inventoryForBuild(repoRoot) {
   return inventory;
 }
 
+// Balance the last two batches as well (seven plugins run as 4 + 3, not 6 + 1).
+function batches(ids) {
+  const count = Math.ceil(ids.length / MAX_BATCH_SIZE);
+  return Array.from({ length: count }, (_, i) => ({
+    batch: i + 1,
+    plugins: ids.slice(Math.ceil(i * ids.length / count), Math.ceil((i + 1) * ids.length / count)),
+  }));
+}
+
 function selection(ids, reasons) {
-  const plugin_ids = [...new Set(ids)].sort();
+  // Unsigned CI builds the inputs. The signed catalog suite and official
+  // publisher assemble and verify the envelope after signing both components.
+  const selected = new Set(ids);
+  if (selected.delete(AUTOMATIONS)) {
+    for (const id of COMPONENTS) selected.add(id);
+    reasons = [...reasons, 'Automations is assembled from both signed components'];
+  }
+  const plugin_ids = [...selected].sort();
   const native_ids = plugin_ids.filter(id => nativeIds.has(id));
+  const portable_ids = plugin_ids.filter(id => !nativeIds.has(id));
   return {
-    plugin_ids, native_ids, portable_ids: plugin_ids.filter(id => !nativeIds.has(id)),
+    plugin_ids, native_ids, portable_ids,
+    portable_batches: batches(portable_ids), native_batches: batches(native_ids),
     run_plugins: plugin_ids.length > 0,
     run_native: native_ids.length > 0, reasons,
   };
@@ -201,6 +223,7 @@ function run() {
       '### Plugin build plan', '',
       '- Official plugins: ' + (plan.plugin_ids.join(', ') || 'none'),
       '- Native programs: ' + (plan.native_ids.join(', ') || 'none'),
+      '- Packaging runners: ' + plan.portable_batches.length + ' portable, ' + plan.native_batches.length + ' native',
       '- Reasons: ' + reasons.join(', '), '', '',
     ].join('\n'));
   }

@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agistack_opensky_contracts::{
-    OpenskyCommandRequest, OpenskyStreamEvent, OpenskyVoiceActionRequest, OpenskyWorkflowRunRequest,
+    OpenskyCommandRequest, OpenskyDeleteWorkflowRequest, OpenskyStopRequest, OpenskyStreamEvent,
+    OpenskyVoiceActionRequest, OpenskyWorkflowRunRequest,
 };
 use agistack_plugin_sdk::native::{
     route_handler, PluginHttpRequest, PluginHttpResponse, PrincipalContext, RuntimeResult,
@@ -63,8 +64,9 @@ struct StartLearningBody {
     name: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct SaveLearningBody {
+    expected_revision: String,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -100,9 +102,19 @@ fn register_core_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> Runti
             route_handler(move |req: PluginHttpRequest| {
                 let st = Arc::clone(&st);
                 async move {
-                    PluginHttpResponse::ok_json(
-                        &st.status_snapshot_for_tenant(&req.principal.tenant_id),
-                    )
+                    if let Some(denied) = require_perm(st.host(), &req.principal, PERM_USE) {
+                        return denied;
+                    }
+                    let mut status = st.status_snapshot_for_tenant(&req.principal.tenant_id);
+                    if st.host().runtime_profile() == "desktop" {
+                        status.pending_workflow =
+                            crate::workflows::checkpoint::load(&st, &req.principal)
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|c| c.pending);
+                    }
+                    PluginHttpResponse::ok_json(&status)
                 }
             }),
         )?;
@@ -165,6 +177,9 @@ fn register_core_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> Runti
             route_handler(move |req: PluginHttpRequest| {
                 let st = Arc::clone(&st);
                 async move {
+                    if let Some(denied) = require_perm(st.host(), &req.principal, PERM_USE) {
+                        return denied;
+                    }
                     let parsed: OpenskyCommandRequest = match req.json_body() {
                         Ok(v) => v,
                         Err(e) => return err_resp(400, "INVALID_BODY", &e),
@@ -195,11 +210,18 @@ fn register_core_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> Runti
             route_handler(move |req: PluginHttpRequest| {
                 let st = Arc::clone(&st);
                 async move {
-                    st.emergency_stop(&req.principal).await;
-                    PluginHttpResponse::ok_json(&json!({
-                        "stopped": true,
-                        "status": st.status_snapshot_for_tenant(&req.principal.tenant_id),
-                    }))
+                    if let Some(denied) = require_perm(st.host(), &req.principal, PERM_USE) {
+                        return denied;
+                    }
+                    // A missing or invalid correlation ID must never block an emergency stop.
+                    let id = req
+                        .json_body::<OpenskyStopRequest>()
+                        .ok()
+                        .and_then(|body| body.request_id)
+                        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                    let result = st.emergency_stop(&req.principal, id).await;
+                    PluginHttpResponse::json(if result.stopped { 200 } else { 503 }, &result)
                 }
             }),
         )?;
@@ -457,12 +479,14 @@ fn register_workflow_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> R
     }
 
     {
+        let st = Arc::clone(&state);
         let api = host.clone();
         host.routes_register(
             "POST",
             "/workflows",
             route_handler(move |req: PluginHttpRequest| {
                 let api = api.clone();
+                let st = Arc::clone(&st);
                 async move {
                     if let Some(resp) = require_perm(&api, &req.principal, PERM_MANAGE) {
                         return resp;
@@ -471,6 +495,7 @@ fn register_workflow_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> R
                         Ok(v) => v,
                         Err(e) => return err_resp(400, "INVALID_BODY", &e),
                     };
+                    let _write = st.workflow_write(&req.principal.tenant_id).await;
                     match create_workflow(&api, &req.principal.tenant_id, input).await {
                         Ok(wf) => PluginHttpResponse::ok_json(&wf),
                         Err(e) => {
@@ -508,12 +533,14 @@ fn register_workflow_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> R
     }
 
     {
+        let st = Arc::clone(&state);
         let api = host.clone();
         host.routes_register(
             "PUT",
             "/workflows/{id}",
             route_handler(move |req: PluginHttpRequest| {
                 let api = api.clone();
+                let st = Arc::clone(&st);
                 async move {
                     if let Some(resp) = require_perm(&api, &req.principal, PERM_MANAGE) {
                         return resp;
@@ -525,6 +552,7 @@ fn register_workflow_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> R
                         Ok(v) => v,
                         Err(e) => return err_resp(400, "INVALID_BODY", &e),
                     };
+                    let _write = st.workflow_write(&req.principal.tenant_id).await;
                     match update_workflow(&api, &req.principal.tenant_id, &id, input).await {
                         Ok(wf) => PluginHttpResponse::ok_json(&wf),
                         Err(e) => {
@@ -538,19 +566,59 @@ fn register_workflow_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> R
     }
 
     {
+        let st = Arc::clone(&state);
         let api = host.clone();
         host.routes_register(
             "DELETE",
             "/workflows/{id}",
             route_handler(move |req: PluginHttpRequest| {
                 let api = api.clone();
+                let st = Arc::clone(&st);
                 async move {
                     if let Some(resp) = require_perm(&api, &req.principal, PERM_MANAGE) {
                         return resp;
                     }
-                    let Some(id) = req.param("id").map(str::to_owned) else {
-                        return err_resp(400, "MISSING_ID", "workflow id required");
+                    // Legacy hosts ignore the body but reject '@' in workflow IDs.
+                    // Keep the existing route and permissions across host upgrades.
+                    let (Some("@checked"), Ok(body)) = (
+                        req.param("id"),
+                        req.json_body::<OpenskyDeleteWorkflowRequest>(),
+                    ) else {
+                        return err_resp(
+                            409,
+                            "REVIEW_REQUIRED",
+                            "Review the workflow before deleting it",
+                        );
                     };
+                    let id = body.workflow_id;
+                    let _write = st.workflow_write(&req.principal.tenant_id).await;
+                    if st.workflow_running(&req.principal.tenant_id, &id) {
+                        return err_resp(
+                            409,
+                            "WORKFLOW_RUNNING",
+                            "Cannot delete a running workflow",
+                        );
+                    }
+                    let current = match get_workflow(&api, &req.principal.tenant_id, &id).await {
+                        Ok(Some(wf)) => wf,
+                        Ok(None) => {
+                            return err_resp(404, "WORKFLOW_NOT_FOUND", "workflow not found")
+                        }
+                        Err(e) => {
+                            let (status, val) = workflow_error_json(&e);
+                            return PluginHttpResponse::json(status, &val);
+                        }
+                    };
+                    if current.id != id
+                        || current.version != body.expected_version
+                        || current.created_at_ms != body.expected_created_at_ms
+                    {
+                        return err_resp(
+                            409,
+                            "WORKFLOW_CHANGED",
+                            "Review the changed workflow before deleting it",
+                        );
+                    }
                     match delete_workflow(&api, &req.principal.tenant_id, &id).await {
                         Ok(deleted) => {
                             PluginHttpResponse::ok_json(&json!({ "deleted": deleted, "id": id }))
@@ -618,7 +686,10 @@ fn register_learning_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> R
                             st.sync_hotkeys_now().await;
                             PluginHttpResponse::ok_json(&dto)
                         }
-                        Err(e) => err_resp(400, "INVALID_LESSON", &e),
+                        Err(crate::workflows::WorkflowError::Invalid(e)) => {
+                            err_resp(400, "INVALID_LESSON", &e)
+                        }
+                        Err(e) => err_resp(409, "LESSON_ACTIVE", &e.to_string()),
                     }
                 }
             }),
@@ -655,12 +726,22 @@ fn register_learning_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> R
                     if let Some(resp) = require_perm(&api, &req.principal, PERM_MANAGE) {
                         return resp;
                     }
-                    let body: SaveLearningBody = match req.json_body_or_default() {
-                        Ok(v) => v,
-                        Err(e) => return err_resp(400, "INVALID_BODY", &e),
+                    let Ok(body) = req.json_body::<SaveLearningBody>() else {
+                        return err_resp(
+                            409,
+                            "REVIEW_REQUIRED",
+                            "Review the learning draft before saving it",
+                        );
                     };
-                    match learning::save_lesson(&st, &api, &req.principal, body.name, body.lines)
-                        .await
+                    match learning::save_lesson(
+                        &st,
+                        &api,
+                        &req.principal,
+                        body.name,
+                        body.lines,
+                        Some(&body.expected_revision),
+                    )
+                    .await
                     {
                         Ok(wf) => {
                             st.sync_hotkeys_now().await;
@@ -684,7 +765,23 @@ fn register_learning_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> R
             route_handler(move |req: PluginHttpRequest| {
                 let st = Arc::clone(&st);
                 async move {
-                    let dto = learning::cancel_lesson(&st, &req.principal.tenant_id);
+                    let Ok(body) = req.json_body::<SaveLearningBody>() else {
+                        return err_resp(
+                            409,
+                            "REVIEW_REQUIRED",
+                            "Review the learning draft before discarding it",
+                        );
+                    };
+                    let dto = match learning::cancel_lesson(
+                        &st,
+                        &req.principal.tenant_id,
+                        Some(&body.expected_revision),
+                    )
+                    .await
+                    {
+                        Ok(dto) => dto,
+                        Err(e) => return err_resp(409, "LESSON_CHANGED", &e.to_string()),
+                    };
                     st.sync_hotkeys_now().await;
                     PluginHttpResponse::ok_json(&dto)
                 }

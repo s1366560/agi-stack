@@ -341,6 +341,47 @@ async fn live_voice_session_skips_identical_1hz_frames_and_executes_desktop_tool
         "changed screen frame on subsequent 1Hz tick must be sent"
     );
 
+    // Stopping image sharing must not terminate the session or mute the mic.
+    let stop = call_route(
+        &h.kernel,
+        "POST",
+        "/sharing",
+        Some(json!({"enabled":false})),
+    )
+    .await;
+    assert_eq!(stop.status, 200);
+    h.driver.set_capture_frame(solid_png_frame(8, 100, 9));
+    let audio_count = || {
+        outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|f| matches!(f, RealtimeClientFrame::AudioPcm16 { .. }))
+            .count()
+    };
+    let count = audio_count();
+    assert!(h.audio.emit_mic_frame(vec![4; 640]));
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    assert!(audio_count() > count);
+    let images = || {
+        outbound
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|f| matches!(f, RealtimeClientFrame::ImageFrame { .. }))
+            .count()
+    };
+    assert_eq!(images(), 2);
+    let resume = call_route(&h.kernel, "POST", "/sharing", Some(json!({"enabled":true}))).await;
+    assert_eq!(resume.status, 200);
+    for _ in 0..60 {
+        if images() > 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(images(), 3);
+
     // Model emits a RISKY desktop tool call clicking "Delete Account" (500, 500 -> display 1920x1080 center).
     // Display is 1920x1080 -> normalized x = 560/1920*1000 = 291.7, y = 518/1080*1000 = 479.6.
     inbound_tx

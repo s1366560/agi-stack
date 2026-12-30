@@ -23,6 +23,7 @@ fn sample_snapshot(enabled: bool, voice_active: bool) -> LifecycleSnapshot {
         },
         voice_active,
         voice_muted: false,
+        sharing: None,
         realtime_available: true,
         model_available: true,
         window_locked: false,

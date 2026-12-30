@@ -124,10 +124,16 @@ pub struct MarketPluginSummary {
     pub installed_version: Option<String>,
     #[serde(default)]
     pub update_available: bool,
+    #[serde(default = "default_listed_by_default")]
+    pub listed_by_default: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compatibility: Option<CompatibilityReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<MarketPluginResolution>,
+}
+
+fn default_listed_by_default() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default)]

@@ -7,7 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agistack_agent_runtime_contracts::{validate_session_id, TOPIC_AGENT_CMD_SEND};
 use agistack_opensky_contracts::{
-    OpenskyCommandRequest, OpenskyCommandResponse, OpenskyStreamEvent, TOOL_DESKTOP,
+    OpenskyCommandRequest, OpenskyCommandResponse, OpenskyStopOutcome, OpenskyStreamEvent,
+    TOOL_DESKTOP,
 };
 use agistack_runtime::{PrincipalContext, RuntimeError};
 use serde_json::{json, Value};
@@ -69,12 +70,8 @@ fn resolve_desktop_session_id(
     principal: &PrincipalContext,
     requested: Option<&str>,
 ) -> String {
-    let user_key = format!(
-        "{}:{}",
-        principal.tenant_id,
-        sanitize_session_segment(&principal.user_id)
-    );
     let user_slug = sanitize_session_segment(&principal.user_id);
+    let user_key = format!("{}:{user_slug}", principal.tenant_id);
 
     if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
         if raw.eq_ignore_ascii_case("new") || raw.eq_ignore_ascii_case("reset") {
@@ -176,17 +173,6 @@ pub async fn run_floating_bar_agent_turn(
         ));
     }
 
-    let locked_window_id = state.locked_window_id();
-    let enforce_window_only = req.window_only.unwrap_or(false)
-        || state.window_only_enabled()
-        || locked_window_id.is_some();
-    if enforce_window_only && locked_window_id.is_none() {
-        return Err((
-            400,
-            "window_lock_violation: window_only mode is active but no window is locked".into(),
-        ));
-    }
-
     // Fail closed BEFORE capturing any screen pixels, foreground metadata, or
     // accessibility controls when agent-turn delegation is unauthorized or absent.
     let send_capability = format!("event:request:{TOPIC_AGENT_CMD_SEND}");
@@ -208,10 +194,28 @@ pub async fn run_floating_bar_agent_turn(
         .await);
     }
 
+    let cancel_epoch = state.cancel_epoch();
     let session_id = resolve_desktop_session_id(state, principal, req.session_id.as_deref());
     // Reset per-turn zoom crop budget for this desktop session when a new turn begins.
     state.clear_session_zoom_budget(&principal.tenant_id, &session_id);
 
+    // Read the grant before the capture target. A concurrent scope change
+    // must invalidate this frame even while foreground inspection is pending.
+    let _ = state.refresh_permissions(principal).await;
+    let epoch = state.sharing.epoch();
+    let locked_window_id = state.locked_window_id();
+    let enforce_window_only = req.window_only.unwrap_or(false)
+        || state.window_only_enabled()
+        || locked_window_id.is_some();
+    let missing_window = enforce_window_only && locked_window_id.is_none();
+    if missing_window && !state.sharing.stopped() {
+        return Err((
+            400,
+            "window_lock_violation: window_only mode is active but no window is locked".into(),
+        ));
+    }
+
+    let epoch = epoch.filter(|_| !missing_window);
     let display_id = req
         .display_id
         .as_deref()
@@ -220,21 +224,38 @@ pub async fn run_floating_bar_agent_turn(
         .map(str::to_owned)
         .or_else(|| state.selected_display_id());
 
-    let fg = query_foreground_identity(host, principal).await.ok();
+    crate::guard::display::current_display(host, principal, display_id.as_deref())
+        .await
+        .map_err(|err| (409, err.to_string()))?;
+    let fg = if missing_window {
+        None
+    } else {
+        query_foreground_identity(host, principal).await.ok()
+    };
     let fg_title = fg
         .as_ref()
         .map(|f| f.title.as_str())
         .unwrap_or("Unknown Window");
     let fg_app = fg.as_ref().map(|f| f.app_id.as_str()).unwrap_or("unknown");
 
-    let frame = query_capture_frame(
-        host,
-        principal,
-        display_id.clone(),
-        locked_window_id.clone(),
-    )
-    .await
-    .ok();
+    if state.cancel_epoch() != cancel_epoch {
+        return Err((409, "aborted_by_stop".into()));
+    }
+    state.set_activity(true, "acting");
+    state.broadcast_status_for_tenant(&principal.tenant_id);
+    crate::hud::publish_hud_state(state, principal).await;
+    if state.cancel_epoch() != cancel_epoch {
+        return Err((409, "aborted_by_stop".into()));
+    }
+    let frame = if let Some(ref grant) = epoch {
+        tokio::select! {
+            biased;
+            _ = state.sharing.invalidated(grant) => None,
+            frame = query_capture_frame(host, principal, display_id.clone(), locked_window_id.clone()) => frame.ok(),
+        }
+    } else {
+        None
+    };
     let mut inline_attachments = Vec::new();
     if let Some(ref f) = frame {
         inline_attachments.push(json!({
@@ -244,7 +265,7 @@ pub async fn run_floating_bar_agent_turn(
         }));
     }
 
-    let issued_controls = if state.share_controls() {
+    let issued_controls = if !missing_window && state.share_controls() {
         let raw_controls = query_active_controls(host, principal, locked_window_id.clone())
             .await
             .unwrap_or_default();
@@ -257,18 +278,27 @@ pub async fn run_floating_bar_agent_turn(
     let locale = req.locale.clone().unwrap_or_else(|| state.locale());
     let system_prompt = build_desktop_system_prompt(&locale, fg_title, fg_app, shared_controls);
 
-    state.set_activity(true, "acting");
-    state.broadcast_status_for_tenant(&principal.tenant_id);
-    crate::hud::publish_hud_state(state, principal).await;
+    if state.cancel_epoch() != cancel_epoch {
+        return Err((409, "aborted_by_stop".into()));
+    }
     let _turn_scope_guard = state.enter_session_turn_scope(
-        &principal.tenant_id,
+        principal,
         &session_id,
         display_id,
-        req.window_only,
+        if enforce_window_only {
+            Some(true)
+        } else {
+            req.window_only
+        },
     );
     let escape_guard = state.enter_active_escape_scope().await;
 
+    let grant = epoch.filter(|e| state.sharing.epoch().as_ref() == Some(e));
+    if grant.is_none() {
+        inline_attachments.clear();
+    }
     let payload = json!({
+        "opensky_sharing_epoch": grant.unwrap_or_default(),
         "session_id": session_id,
         "message": req.text,
         "bypass_execution_router": true,
@@ -277,11 +307,18 @@ pub async fn run_floating_bar_agent_turn(
         "inline_attachments": inline_attachments,
     });
 
+    if state.cancel_epoch() != cancel_epoch {
+        escape_guard.release().await;
+        return Err((409, "aborted_by_stop".into()));
+    }
     let reply = host
         .events_request(principal, TOPIC_AGENT_CMD_SEND, payload)
         .await;
     escape_guard.release().await;
 
+    if state.cancel_epoch() != cancel_epoch {
+        return Err((409, "aborted_by_stop".into()));
+    }
     match reply {
         Ok(val) => {
             let reason = val
@@ -328,43 +365,24 @@ pub async fn run_floating_bar_agent_turn(
     }
 }
 
-/// Best-effort cancellation of any active Opensky desktop agent session on Emergency Stop.
-pub async fn cancel_active_desktop_session(state: &OpenskyState, principal: &PrincipalContext) {
-    let user_key = format!(
-        "{}:{}",
-        principal.tenant_id,
-        sanitize_session_segment(&principal.user_id)
-    );
-    let Some(session_id) = state.desktop_session_id(&user_key) else {
-        return;
-    };
-    let _ = state
+pub(crate) async fn cancel_desktop_session(
+    state: &OpenskyState,
+    principal: &PrincipalContext,
+    session_id: &str,
+) -> OpenskyStopOutcome {
+    match state
         .host()
         .events_request(
             principal,
             TOPIC_AGENT_CMD_CANCEL,
-            json!({
-                "session_id": session_id,
-                "bypass_execution_router": true,
-            }),
+            json!({ "session_id": session_id, "bypass_execution_router": true }),
         )
-        .await;
-}
-
-/// Best-effort cancellation of all tracked Opensky desktop agent sessions across tenants
-/// when an OS-wide Escape or Tray Stop epoch bump arrives.
-pub async fn cancel_all_desktop_sessions(state: &OpenskyState, principal: &PrincipalContext) {
-    for session_id in state.all_desktop_session_ids() {
-        let _ = state
-            .host()
-            .events_request(
-                principal,
-                TOPIC_AGENT_CMD_CANCEL,
-                json!({
-                    "session_id": session_id,
-                    "bypass_execution_router": true,
-                }),
-            )
-            .await;
+        .await
+    {
+        Ok(response) if response.get("cancelled").and_then(Value::as_bool) == Some(true) => {
+            OpenskyStopOutcome::Confirmed
+        }
+        Ok(_) => OpenskyStopOutcome::Unconfirmed,
+        Err(_) => OpenskyStopOutcome::Failed,
     }
 }

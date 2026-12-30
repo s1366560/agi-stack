@@ -45,9 +45,9 @@ export function bindDesktopUpdateIpc(deps: BindDesktopUpdateIpcDeps): {
     return deps.manager.downloadUpdate();
   });
 
-  deps.ipcMain.handle('desktop:update-install', async (event) => {
+  deps.ipcMain.handle('desktop:update-install', async (event, expectedVersion?:unknown) => {
     deps.assertTrustedSender(event);
-    return deps.manager.installAndRestart();
+    return deps.manager.installAndRestart(expectedVersion);
   });
 
   deps.ipcMain.handle('desktop:update-set-preferences', async (event, patch: unknown) => {

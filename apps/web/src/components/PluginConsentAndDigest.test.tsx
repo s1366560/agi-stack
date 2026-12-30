@@ -59,9 +59,9 @@ describe('Track A: First-install permission disclosure, invalid entry alerts, an
     expect(summary).toHaveTextContent('Optional permissions (1)');
     const listItems = within(summary).getAllByRole('listitem');
     expect(listItems.map((el) => el.textContent)).toEqual([
-      'storage:kv:self',
-      'route:register:/status',
-      'llm:use',
+      'Read and save plugin data · storage:kv:self',
+      'Expose an endpoint · route:register:/status',
+      'Send requests to a language model · llm:use',
     ]);
     expect(screen.getByText(new RegExp(`Verified package SHA-256\\s+${FULL_SHA}`))).toBeInTheDocument();
 

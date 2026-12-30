@@ -1,3 +1,4 @@
+import type { PluginSettingsTarget } from '@agistack/plugin-ui-sdk';
 import type { InstalledPluginDto } from '@/generated/InstalledPluginDto';
 import type { UiAssemblySettingsSectionDto as Section } from '@/generated/UiAssemblySettingsSectionDto';
 import type { UiHostAccessDto } from '@/generated/UiHostAccessDto';
@@ -59,24 +60,39 @@ export function desktopSettings(section: Section, locale: string, t: (key: I18nK
   return { ...section, ui_schema };
 }
 
-export function searchResult(section: Section, term: string, locale = 'en') {
+export function searchResults(section: Section, term: string, locale = 'en') {
   // Index names and labels only, never defaults, submitted values or credentials.
   const has = (...parts: unknown[]) => parts.some(part =>
     typeof part === 'string' && part.toLowerCase().includes(term));
   const properties = metadata(section.schema?.properties);
+  const rows: {section: Section; label?: string; target?: PluginSettingsTarget}[] = [];
+  const aliases: Record<string,string> = {
+    'agistack.tools-workspace': 'file access process file access 文件访问 文件范围',
+    'agistack.agent-runtime': 'tool approval approval rules 工具审批 工具授权',
+    'agistack.llm-router': 'connect model connect models 连接模型 配置模型',
+  };
+  const alias = aliases[section.plugin_id];
+  const primary = section.plugin_id === 'agistack.tools-workspace' ? 'sandbox_mode'
+    : section.plugin_id === 'agistack.agent-runtime' ? 'preset' : undefined;
   for (const [field, schema] of Object.entries(properties)) {
     const fieldMeta = metadata(section.ui_schema[field]);
     const { label, search_keywords, tab } = fieldMeta;
-    const localized = metadata(metadata(fieldMeta.translations)[locale]);
+    if (fieldMeta.hidden) continue;
+    if (fieldMeta.legacy_only && !section.value[field]) continue;
+    const translations = metadata(fieldMeta.translations);
+    const localized = metadata(translations[locale]);
     const shown = typeof localized.label === 'string' ? localized.label : label;
     const { title } = metadata(schema);
-    if (has(field, title, label, shown, search_keywords, ...Object.values(metadata(localized.option_labels)),
+    if (has(field, title, label, shown, search_keywords, field === primary && alias,
+        ...Object.values(translations).flatMap(entry=>[metadata(entry).label, ...Object.values(metadata(metadata(entry).option_labels))]),
         ...Object.values(metadata(fieldMeta.option_labels)))) {
-      return { section, label: String(shown ?? title ?? field), target: {
+      rows.push({ section, label: String(shown ?? title ?? field), target: {
         viewId: targetOf(section), tab: typeof tab === 'string' ? tab : '', params: { field },
-      } };
+      } });
     }
   }
-  if (has(section.plugin_id, section.plugin_name, section.description, section.settings_view?.title,
-    section.category, section.ui_schema.search_keywords)) return { section };
+  if (rows.length) return rows;
+  if (has(alias, section.plugin_id, section.plugin_name, section.description, section.settings_view?.title,
+    section.category, section.ui_schema.search_keywords)) rows.push({ section });
+  return rows;
 }

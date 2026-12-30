@@ -37,7 +37,7 @@ const USAGE = `Usage: node scripts/plugin-governance/cli.mjs <command> [options]
   pr-gate            [--root <dir>] [--base-ref <ref>] [--pr-merge] [--changed-files <a,b>] [--mode strict|warn] [--policy <file>]
   snapshot-baseline  [--root <dir>]
   precheck           [--root <dir>] [--baseline <file>] [--base-ref <ref>] [--changed-files <a,b>] [--enforce-contract-audit] [--client-releases <file>] [--trusted-client-keys <file>] [--format json|markdown] [--strict-no-manual-bump]
-  plan               [--root <dir>] [--baseline <file>] [--base-ref <ref>] [--changed-files <a,b>] [--enforce-contract-audit] [--client-releases <file>] [--trusted-client-keys <file>] [--source-sha <sha>] [--format json|markdown]
+  plan               [--only <id,id,...> --published-dir <dir>] [--root <dir>] [--baseline <file>] [--base-ref <ref>] [--changed-files <a,b>] [--enforce-contract-audit] [--client-releases <file>] [--trusted-client-keys <file>] [--source-sha <sha>] [--format json|markdown]
   apply-plan         [--root <dir>] --plan <file> [--dry-run] [--write]
   verify-plan        [--root <dir>] [--plan <file>] [--baseline <file>] [--allow-resume]
   publish-dry-run    [--root <dir>] [--plan <file>] [--baseline <file>] [--client-releases <file>] [--trusted-client-keys <file>]
@@ -83,6 +83,7 @@ function runInventory(root, opts) {
       has_ui: p.hasUi,
       mcp_programs: p.mcpPrograms,
       ui_companion_program: p.uiCompanionProgram,
+      desktop_helper_program: p.desktopHelperProgram,
       version_parity_errors: p.versionParityErrors,
     })),
   };
@@ -223,7 +224,12 @@ function runPlanMode(root, opts, mode) {
   const hostCompatibilityPolicy = existsSync(policyPath)
     ? JSON.parse(readFileSync(policyPath, 'utf8'))
     : null;
+  if (opts.only !== undefined && (mode !== 'plan' || typeof opts.only !== 'string')) {
+    throw new Error('plan --only requires a comma-separated list of plugin IDs');
+  }
   const plan = buildReleasePlan({
+    only: opts.only?.split(',').map(id => id.trim()),
+    publishedDir: typeof opts['published-dir'] === 'string' ? path.resolve(root, opts['published-dir']) : null,
     inventory: inv,
     graph,
     baseline,

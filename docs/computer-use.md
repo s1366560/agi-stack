@@ -1,18 +1,24 @@
 # Desktop Computer Use
 
-Use the built-in `agistack.cua` plugin with the matching host and native helper.
-Rebuild both and the standalone MCP server after upgrading to `AgiStackComputerUseIPC-4`.
-A version mismatch fails during initialization. The helper runs over private
-stdio in the signed-in user's session.
+Install the signed `agistack.cua` plugin on a Desktop version supporting
+the CUA 1.1.0 service contract. The plugin includes the native helper for
+macOS, Windows and Linux on x86-64 and ARM64. Desktop verifies the local
+variant and connects over private stdio in the signed-in user's session.
+A mismatch with the `AgiStackComputerUseIPC-4` protocol fails during initialization.
 
 ## Getting started
 
-Run `make plugin-local PLUGIN=agistack.cua` followed by
-`make dev-desktop LOCAL_MARKET=1 CUA=1`. Install the local package and grant
-the intended running application in Computer Use settings. For use with an
-existing host, `make cua-helper` builds the helper for this OS. Set `helper_bin`
-to the absolute executable path. Check `await cua.getCapabilities()` after
-permission changes. A supported method may still be unavailable on a particular
+Enable Computer Use and grant access to the intended running application in
+its settings. The initial system permission check is silent. When an operation
+needs additional access, follow the prompt for that capability.
+
+For local testing, run `make plugin-local PLUGIN=agistack.cua` followed by
+`make dev-desktop LOCAL_MARKET=1` and install the local package. Both build
+the current platform's helper. Only older packages and direct development
+adapters without a packaged helper use `helper_bin` or `AGISTACK_CUA_HELPER_BIN`.
+
+Check `await cua.getCapabilities()` after permission changes.
+A supported method may still be unavailable on a particular
 control. The native helper verifies the application, window and control again
 before acting.
 
@@ -27,6 +33,41 @@ actions reuse the application's existing grant. The helpers never fall back
 to global input or activate a window to make an action work. A menu or window
 restoration can change focus through the application or OS. Use an advertised
 `AccessKey` only with its exact element and an entry from `row.accessKeys`.
+
+## Permission checks and interrupted tasks
+
+Opening the permissions page or returning from System Settings checks the
+active helper again. Refresh performs the same check. A successful settings
+jump alone cannot authorize an action. The desktop owner can request a missing
+macOS permission from the matching row. If the jump fails, open **System
+Settings > Privacy & Security**, choose **Accessibility** or **Screen Recording**
+and check the application named by macOS. Return to the desktop app to verify
+the result. If macOS asks you to reopen an app, follow that prompt.
+
+Windows requires an interactive, unlocked desktop and access to the intended
+target. On Linux, check the session bus and AT-SPI service. A native Wayland
+window can expose accessibility actions even when targeted keys and captures
+are unavailable. Changing a Computer Use grant does not grant OpenSky access.
+Its screen sharing controls are described in [OpenSky](opensky.md).
+
+If a tool stops before dispatch because a permission is missing, return to
+the original conversation after granting access. The client can check the
+permission automatically across restarts. Select **Continue** to verify the
+original process, application consent and, when applicable, the selected
+window. A moved or replaced window, expired app permission or unavailable
+target can prevent continuation. Check the target and the recorded progress
+before submitting a new instruction. When delivery was uncertain, check the
+actual result before deciding what to do next.
+
+## Helper updates
+
+A policy update with an unchanged helper reuses the active process. A changed
+helper waits for the running operation, including a whole QuickJS program.
+The host probes the candidate and verifies that the previous helper released
+held keys and buttons before switching. A failed startup keeps the previous
+helper active. Unconfirmed release blocks new input. Verify the input state
+before retrying the update. A successful switch refreshes permissions and
+invalidates old handles. It leaves paused tasks waiting for confirmation.
 
 ## Background mouse and keyboard
 
@@ -187,8 +228,19 @@ Notepad with its Win32 Edit control.
 AGISTACK_CUA_BACKGROUND_LIVE=1 AGISTACK_CUA_REAL_EDITORS=1 node --test --test-force-exit tests/e2e/cua/background_live.mjs
 ```
 
-The test creates a private profile, signs and verifies the local package,
-launches `make dev-desktop CUA=1`, and installs CUA from the Plugins tab.
+The test creates a private profile, launches `make dev-desktop CUA=1`, and
+installs CUA from the Plugins tab. By default it signs and verifies a local
+package. To test a published release, set the workflow input `public_version`
+or export `AGISTACK_CUA_PUBLIC_VERSION` with the expected stable version
+before running the command. For example, use `0.4.0` when that is the current
+release. In this mode the Host builds with the Desktop product version, the
+local market stays off, and all seven default plugins come from the official
+market. The test verifies the signed v2 index and CUA archive independently,
+then checks the install request, trusted signer, active version and source.
+For installation alone, use the same environment variable with
+`node --test --test-force-exit tests/e2e/cua/public_install.mjs`.
+
+The model test runs after installation.
 It grants access only to the editor and revokes it during cleanup. System
 input stays blocked. A pinned llama.cpp build runs Qwen2.5-3B-Instruct
 Q4_K_M on the runner CPU. The test checks the downloads against SHA-256

@@ -15,8 +15,7 @@ use agistack_plugin_sdk::native::{
     RuntimeError, RuntimeResult, ScopedHostApi, ZeroPrivilegePlugin,
 };
 use agistack_skills_rules_contracts::{
-    SkillDetailDto, ToggleSkillRequest, UpsertSkillRequest, TOPIC_SKILLS_CHANGED,
-    TOPIC_WORKSPACE_FILE_MUTATED,
+    SkillDetailDto, ToggleSkillRequest, TOPIC_SKILLS_CHANGED, TOPIC_WORKSPACE_FILE_MUTATED,
 };
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -298,7 +297,17 @@ impl SkillsRulesPlugin {
                             is_cloud,
                         )
                         .await;
-                        view.page(&req, revision)
+                        let profile_allows_writes =
+                            !is_cloud || req.principal.is_platform_superadmin();
+                        let token = roots
+                            .first()
+                            .filter(|root| {
+                                !legacy
+                                    && profile_allows_writes
+                                    && Some(*root) == catalog.workspace_roots().first()
+                            })
+                            .and_then(|root| crate::skill_write::workspace_token(root));
+                        view.page(&req, revision, token, profile_allows_writes)
                     }
                 }),
             )?;
@@ -307,6 +316,7 @@ impl SkillsRulesPlugin {
         // POST /skills (create/edit workspace skill)
         if !legacy {
             let skills = self.skills.clone();
+            let access = self.access.clone();
             let catalog = self.rules.clone();
             let api = host.clone();
             let mounts = self.mounts.clone();
@@ -317,6 +327,7 @@ impl SkillsRulesPlugin {
                 "/skills",
                 route_handler(move |req| {
                     let s = skills.clone();
+                    let access = access.clone();
                     let catalog = catalog.clone();
                     let api = api.clone();
                     let mounts = mounts.clone();
@@ -329,38 +340,47 @@ impl SkillsRulesPlugin {
                                 "forbidden: editing host workspace skills requires platform superadmin in cloud profile",
                             );
                         }
-                        let body: UpsertSkillRequest = match req.json_body() {
+                        let body: crate::skill_write::Request = match req.json_body() {
                             Ok(v) => v,
                             Err(e) => return PluginHttpResponse::error(400, e),
                         };
-                        let roots = catalog.workspace_roots();
-                        let Some(primary) = roots.first() else {
-                            return PluginHttpResponse::error(
-                                400,
-                                "no workspace folder available to save skill",
-                            );
+                        let dynamic = matches!(api.runtime_profile(), "desktop" | "test");
+                        let crate::skill_write::Intent {name, content, expected, workspace_token} = match body.into_write(dynamic) {
+                            Ok(v) => v,
+                            Err((status, msg)) => return PluginHttpResponse::error(status, msg),
                         };
-                        let tenant_ov = s
-                            .overrides
-                            .load_for_tenant(&api, &req.principal.tenant_id)
-                            .await;
-                        if let Some(expected) = body.expected_revision {
-                            if expected != tenant_ov.revision {
-                                return PluginHttpResponse::error(
-                                    409,
-                                    format!(
-                                        "skill revision conflict: expected {expected}, current {}",
-                                        tenant_ov.revision
-                                    ),
-                                );
+                        let name = name.trim().to_owned();
+                        let available = catalog.workspace_roots();
+                        let roots = match resolve_skill_roots(
+                            &api, &access, available.clone(), &req, false
+                        ).await {
+                            Ok(roots) => roots,
+                            Err(resp) => return resp,
+                        };
+                        let Some(primary) = roots.first() else {
+                            return PluginHttpResponse::error(400,"no workspace folder available to save skill");
+                        };
+                        if Some(primary) != available.first() {
+                            return PluginHttpResponse::error(403, "secondary workspace is read-only");
+                        }
+                        let (before, _) = Self::materialize_for_principal(
+                            &api, &s, &mounts, &hub, &req.principal, &roots, is_cloud,
+                        ).await;
+                        let version = match catalog.with_current_roots(&available, || {
+                            if !api.is_current() {
+                                return Err((409, "skill service changed".into()));
                             }
-                        }
-                        let name = body.name.trim().to_string();
-                        if let Err((code, msg)) =
-                            SkillCatalog::upsert_workspace_skill(primary, &name, &body.content)
-                        {
-                            return PluginHttpResponse::error(code, msg);
-                        }
+                            if let Some(token) = workspace_token.as_ref() {
+                                if crate::skill_write::workspace_token(primary).as_ref() != Some(token) {
+                                    return Err((409, "workspace changed".into()));
+                                }
+                            }
+                            crate::skill_write::save(primary, &before, &name, &content, expected.as_deref())
+                        }) {
+                            Some(Ok(version)) => version,
+                            Some(Err((status, msg))) => return PluginHttpResponse::error(status, msg),
+                            None => return PluginHttpResponse::error(409, "workspace changed"),
+                        };
                         watcher.bump_generation();
                         s.reload();
                         let _ = api
@@ -381,8 +401,9 @@ impl SkillsRulesPlugin {
                         )
                         .await;
                         match view.load_detail(&name, rev) {
-                            Some(detail) => PluginHttpResponse::ok_json(&detail),
-                            None => PluginHttpResponse::error(500, "failed to load saved skill"),
+                            Some(detail) if detail.file_version.as_deref() == Some(version.as_str()) =>
+                                PluginHttpResponse::ok_json(&detail),
+                            _ => PluginHttpResponse::error(503, "saved skill could not be verified"),
                         }
                     }
                 }),
@@ -448,10 +469,19 @@ impl SkillsRulesPlugin {
                                 content,
                                 revision: rev,
                                 editable: false,
+                                file_version: None,
                             });
                         }
                         match view.load_detail(&name, rev) {
-                            Some(detail) => PluginHttpResponse::ok_json(&detail),
+                            Some(mut detail) => {
+                                if (is_cloud && !req.principal.is_platform_superadmin())
+                                    || roots.first() != catalog.workspace_roots().first()
+                                {
+                                    detail.editable = false;
+                                    detail.file_version = None;
+                                }
+                                PluginHttpResponse::ok_json(&detail)
+                            }
                             None => {
                                 PluginHttpResponse::error(404, format!("unknown skill '{name}'"))
                             }
@@ -712,9 +742,13 @@ impl SkillsRulesFactory {
     }
 }
 
+pub fn legacy_service_manifest(_profile: &str, version: &str) -> Option<PluginManifestV2> {
+    legacy::contract(version)
+}
+
 impl PluginFactory for SkillsRulesFactory {
-    fn legacy_guest_contract(&self, _: &str, version: &str) -> Option<PluginManifestV2> {
-        legacy::contract(version)
+    fn legacy_guest_contract(&self, profile: &str, version: &str) -> Option<PluginManifestV2> {
+        legacy_service_manifest(profile, version)
     }
 
     fn guest_contract(&self) -> PluginManifestV2 {

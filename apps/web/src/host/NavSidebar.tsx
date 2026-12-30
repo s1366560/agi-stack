@@ -1,9 +1,10 @@
-import React, { Suspense, useLayoutEffect, useMemo, useRef } from 'react';
-import { Boxes, LogOut, PanelLeft, Settings } from 'lucide-react';
+import React, { Suspense, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Boxes, LogOut, PanelLeft, Settings, Workflow } from 'lucide-react';
 import { PluginSdkProvider } from '@agistack/plugin-ui-sdk';
-import { ResizeHandle } from '@agistack/ui-primitives';
+import { ConfirmDialog, ResizeHandle } from '@agistack/ui-primitives';
 
 import { BackgroundFailure } from './notifications/NotificationCenter';
+import { useDeveloperMode } from './developerMode';
 import { groupCanvasViews } from '@/host/layout/navGroups';
 import { ViewIcon } from '@/host/layout/ViewIcon';
 import { localizeViewTitle } from '@/host/layout/viewLabels';
@@ -21,6 +22,8 @@ const FOCUSABLE_SELECTOR =
 export interface NavSidebarProps {
   assembly: UiAssemblyDto;
   canvasViews: readonly UiAssemblyViewDto[];
+  workflows?: boolean;
+  combinedSchedules?: boolean;
   activeViewId: string;
   settingsOpen: boolean;
   rightIsFullscreen: boolean;
@@ -40,6 +43,8 @@ export interface NavSidebarProps {
 export function NavSidebar({
   assembly,
   canvasViews,
+  workflows = false,
+  combinedSchedules = false,
   activeViewId,
   settingsOpen,
   rightIsFullscreen,
@@ -56,11 +61,29 @@ export function NavSidebar({
   onDragLeft,
 }: NavSidebarProps): React.JSX.Element {
   const { t } = useI18n();
+  const developerMode = useDeveloperMode();
+  const [confirmSignOut, setConfirmSignOut] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
   const asideRef = useRef<HTMLElement>(null);
   const collapseBtnRef = useRef<HTMLButtonElement>(null);
   const restoreRef = useRef(onRestoreFocus);
   restoreRef.current = onRestoreFocus;
-  const navSections = useMemo(() => groupCanvasViews(canvasViews), [canvasViews]);
+  const schedules = 'agistack.orchestration:schedules';
+  const current = combinedSchedules && activeViewId === 'host:workflows' ? schedules : activeViewId;
+  const navSections = useMemo(() => groupCanvasViews(canvasViews, workflows), [canvasViews, workflows]);
+
+  const handleConfirmSignOut = async (): Promise<void> => {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await signOut();
+      setConfirmSignOut(false);
+    } catch {
+      setConfirmSignOut(false);
+    } finally {
+      setSigningOut(false);
+    }
+  };
 
   useLayoutEffect(() => {
     if (!showLeftDrawer) return;
@@ -149,16 +172,26 @@ export function NavSidebar({
                 key={v.full_view_id}
                 type="button"
                 data-testid={`nav-view-${v.full_view_id}`}
-                className={`nav-btn ${activeViewId === v.full_view_id ? 'active' : ''}`}
-                aria-current={activeViewId === v.full_view_id ? 'page' : undefined}
+                className={`nav-btn ${current === v.full_view_id ? 'active' : ''}`}
+                aria-current={current === v.full_view_id ? 'page' : undefined}
                 onClick={() => handleSelectView(v.full_view_id)}
               >
                 <ViewIcon name={v.view.icon} />
                 <span className="nav-btn-label">
-                  {localizeViewTitle(t, v.full_view_id, v.view.title)}
+                  {combinedSchedules && v.full_view_id === schedules ? t('shell.automationsCenter')
+                    : localizeViewTitle(t, v.full_view_id, v.view.title)}
                 </span>
               </button>
             ))}
+            {workflows && !combinedSchedules && section.id === 'automations' && (
+              <button type="button" data-testid="nav-view-host:workflows"
+                className={activeViewId === 'host:workflows' ? 'nav-btn active' : 'nav-btn'}
+                aria-current={activeViewId === 'host:workflows' ? 'page' : undefined}
+                onClick={() => handleSelectView('host:workflows')}>
+                <Workflow size={16} aria-hidden="true" />
+                <span className="nav-btn-label">{t('shell.workflows')}</span>
+              </button>
+            )}
           </div>
         ))}
       </nav>
@@ -216,33 +249,50 @@ export function NavSidebar({
             <span>{t('shell.settings')}</span>
           </button>
         </div>
-        <div className="sidebar-footer-meta">
-          {profile === 'cloud' && (
-            <button
-              className="btn ghost icon-only"
-              type="button"
-              data-testid="host-sign-out"
-              aria-label={t('auth.signOut')}
-              title={t('auth.signOut')}
-              onClick={() => void signOut().catch(() => {})}
-            >
-              <LogOut size={14} />
-            </button>
-          )}
-          <span className="sidebar-status-inline">
-            <span className={`status-dot ${isOnline ? 'ok' : 'warn'}`} />
-            <span>
-              {isOnline ? t('shell.online') : t('shell.offline')} ·{' '}
-              {t('shell.activePlugins', { count: assembly.active_plugins.length })}
-            </span>
-          </span>
-          <span className="mono">{profile}</span>
-        </div>
+        {(profile === 'cloud' || !isOnline || developerMode) && (
+          <div className="sidebar-footer-meta">
+            {profile === 'cloud' && (
+              <button
+                className="btn ghost icon-only"
+                type="button"
+                data-testid="host-sign-out"
+                aria-label={t('auth.signOut')}
+                title={t('auth.signOut')}
+                disabled={signingOut}
+                onClick={() => setConfirmSignOut(true)}
+              >
+                <LogOut size={14} />
+              </button>
+            )}
+            {(!isOnline || developerMode) && (
+              <span className="sidebar-status-inline">
+                <span className={`status-dot ${isOnline ? 'ok' : 'warn'}`} />
+                <span>
+                  {isOnline ? t('shell.online') : t('shell.offline')}
+                  {developerMode && ` · ${t('shell.activePlugins', { count: assembly.active_plugins.length })}`}
+                </span>
+              </span>
+            )}
+            {developerMode && <span className="mono">{profile}</span>}
+          </div>
+        )}
       </div>
 
       {!showLeftDrawer && (
         <ResizeHandle side="left" label={t('shell.resizeSidebar')} onDragDelta={onDragLeft} />
       )}
+
+      <ConfirmDialog
+        open={confirmSignOut}
+        destructive
+        busy={signingOut}
+        title={t('auth.signOutConfirmTitle')}
+        description={t('auth.signOutConfirmDesc')}
+        confirmLabel={signingOut ? t('auth.signingOut') : t('auth.signOut')}
+        cancelLabel={t('common.cancel')}
+        onCancel={() => { if (!signingOut) setConfirmSignOut(false); }}
+        onConfirm={() => void handleConfirmSignOut()}
+      />
     </aside>
   );
 }

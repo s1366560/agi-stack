@@ -9,6 +9,7 @@ import type {
 } from '../sessionStreamHelpers';
 
 import {
+  changeFolder,
   classifyToolCategory,
   extractUserContent,
   normalizeHitlDecision,
@@ -25,8 +26,7 @@ import {
 } from './timelineExtractors';
 
 export interface TimelineBuilderState {
-  readonly operationByTurn: Map<number, string | null>;
-  legacyOwnerTurn?: number;
+  readonly pendingApprovalTurn?: number;
   readonly cardByCallId: Map<string, ToolCardDto>;
   readonly turns: TimelineTurn[];
   readonly toolByCallId: Map<string, TimelineToolItem>;
@@ -177,8 +177,8 @@ export function createTimelineBuilderState(
   }
 
   return {
-    operationByTurn: new Map(),
     cardByCallId,
+    pendingApprovalTurn: snapshot?.pending_hitl_calls?.length ? snapshot.current_turn : undefined,
     turns: [],
     toolByCallId: new Map(),
     toolOwnerTurnByCallId: new Map(),
@@ -575,7 +575,6 @@ export function finalizeTimelineTurns(
       }
     }
 
-    if (turn.uncertainTool && turn.status === 'completed') turn.status = 'stopped';
     let finalReplyIdx = -1;
     let lastReplyIdx = -1;
     for (let idx = 0; idx < turn.items.length; idx += 1) {
@@ -613,9 +612,12 @@ export function finalizeTimelineTurns(
       for (const tool of item.tools) {
         allTools.push(tool);
         if (tool.card?.view?.card === 'diff') {
-          const prev = diffMap.get(tool.card.view.path);
-          diffMap.set(tool.card.view.path, {
+          const folderRoot = changeFolder(tool);
+          const key = JSON.stringify([folderRoot,tool.card.view.path]);
+          const prev = diffMap.get(key);
+          diffMap.set(key, {
             path: tool.card.view.path,
+            folderRoot,
             addedLines: (prev?.addedLines ?? 0) + tool.card.view.added_lines,
             removedLines: (prev?.removedLines ?? 0) + tool.card.view.removed_lines,
           });

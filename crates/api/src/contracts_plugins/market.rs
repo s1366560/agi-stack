@@ -470,6 +470,9 @@ pub struct MarketPluginSummaryDto {
     pub installed: bool,
     pub installed_version: Option<String>,
     pub update_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub listed_by_default: Option<bool>,
     pub compatibility: Option<CompatibilityReportDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -502,6 +505,7 @@ impl From<MarketPluginSummary> for MarketPluginSummaryDto {
             installed: s.installed,
             installed_version: s.installed_version,
             update_available: s.update_available,
+            listed_by_default: Some(s.listed_by_default),
             compatibility: s.compatibility.map(Into::into),
             resolution: s.resolution.map(Into::into),
         }
@@ -744,6 +748,49 @@ impl From<agistack_plugins::fiber_bridge::PluginReleaseView> for PluginReleaseDt
             artifact: v.artifact,
             previous_artifact: v.previous_artifact,
             unavailable_optional: v.unavailable_optional,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(
+    export,
+    export_to = "../../../packages/plugin-contracts/src/generated/"
+)]
+pub struct PluginUpdatePreviewErrorDto {
+    pub plugin_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_version: Option<String>,
+    pub error: String,
+}
+
+impl From<agistack_plugins::PluginUpdatePreviewError> for PluginUpdatePreviewErrorDto {
+    fn from(e: agistack_plugins::PluginUpdatePreviewError) -> Self {
+        Self {
+            plugin_id: e.plugin_id,
+            target_version: e.target_version,
+            error: e.error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(
+    export,
+    export_to = "../../../packages/plugin-contracts/src/generated/"
+)]
+pub struct PluginUpdatePreviewBatchDto {
+    #[ts(type = "Array<import('./PluginUpdateReviewDto').PluginUpdateReviewDto>")]
+    pub reviews: Vec<PluginUpdateReviewDto>,
+    pub errors: Vec<PluginUpdatePreviewErrorDto>,
+}
+
+impl From<agistack_plugins::PluginUpdatePreviewBatch> for PluginUpdatePreviewBatchDto {
+    fn from(b: agistack_plugins::PluginUpdatePreviewBatch) -> Self {
+        Self {
+            reviews: b.reviews,
+            errors: b.errors.into_iter().map(Into::into).collect(),
         }
     }
 }

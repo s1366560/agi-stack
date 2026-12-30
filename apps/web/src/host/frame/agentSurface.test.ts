@@ -1,11 +1,12 @@
 import { afterEach,expect,it,vi } from 'vitest';
 import { renderHook,act } from '@testing-library/react';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
+import { useRouteSession } from '../layout/useRouteSession';
 import { agentSurface } from './agentSurface';
 import { agentRecovery } from './agentRecovery';
 import { guestPage } from './guestPage';
 import type { Request } from './guestRoutes';
-import { placement, menuClip } from '@/plugins/packages/ChatSurface';
+import { placement, menuClip, confirmLocalTarget } from '@/plugins/packages/ChatSurface';
 import { useStorageRisks } from '@/host/notifications/storage';
 
 afterEach(()=>{localStorage.clear();vi.unstubAllGlobals();});
@@ -151,5 +152,64 @@ it('restores the selection without taking focus from the shell or a sibling gues
   } finally {
     sibling.remove();
     search.remove();
+  }
+});
+
+it('checks legacy locality only for the active session and rejects mismatched responses',async()=>{
+  const fetch=vi.fn().mockResolvedValueOnce({session_id:'other',target:{mode:'local'}})
+    .mockResolvedValueOnce({session_id:'one',target:{mode:'cloud'}})
+    .mockResolvedValueOnce({session_id:'one',target:{mode:'local'}});
+  const edge={routes:{fetch}} as unknown as PluginUiSdk;
+  expect(await confirmLocalTarget(undefined,'one','one')).toBe(true);
+  expect(await confirmLocalTarget(edge,'one','other')).toBe(false);
+  expect(fetch).not.toHaveBeenCalled();
+  expect(await confirmLocalTarget(edge,'one','one')).toBe(false);
+  expect(await confirmLocalTarget(edge,'one','one')).toBe(false);
+  expect(await confirmLocalTarget(edge,'one','one')).toBe(true);
+  expect(fetch).toHaveBeenCalledWith('/sessions/one/target',{cache:'no-store'});
+});
+
+it('resolves review links through the authorized chat catalog and cancels stale requests',()=>{
+  const chat=agentSurface(()=>null)!;
+  const post=vi.fn();
+  const unavailable=vi.fn();
+  const controller=new AbortController();
+  chat.connect(post,controller.signal);
+  const request={session:'s',view:'changes',scope:'one'};
+  const hook=renderHook(({scope})=>useRouteSession(chat,'changes',scope,null,unavailable),{initialProps:{scope:'one'}});
+  act(()=>hook.result.current.select(request));
+  expect(post).not.toHaveBeenCalled();
+  hook.rerender({scope:'other'});
+  act(()=>chat.sessions({sessions:['s'],sessionSummaries:{},catalogReady:true}));
+  expect(post).not.toHaveBeenCalled();
+  act(()=>hook.result.current.select({...request,scope:'other',session:'private'}));
+  expect(unavailable).toHaveBeenCalledOnce();
+  expect(post).not.toHaveBeenCalled();
+  act(()=>hook.result.current.select({...request,scope:'other'}));
+  expect(post).toHaveBeenCalledWith({method:'select',args:['s'],id:expect.any(Number)});
+  hook.unmount();
+  controller.abort();
+});
+
+it('releases a pending review when the chat provider fails or never publishes a catalog', () => {
+  vi.useFakeTimers();
+  try {
+    const unavailable = vi.fn();
+    const hook = renderHook(({failed}) => useRouteSession(undefined, 'changes', 'tenant', null, unavailable, failed),
+      {initialProps:{failed:false}});
+    const request = {session:'session', view:'changes', scope:'tenant'};
+    act(() => hook.result.current.select(request));
+    expect(hook.result.current.waiting).toBe(request.session);
+    hook.rerender({failed:true});
+    expect(hook.result.current.waiting).toBeUndefined();
+    expect(unavailable).toHaveBeenCalledOnce();
+    hook.rerender({failed:false});
+    act(() => hook.result.current.select({...request}));
+    act(() => vi.advanceTimersByTime(30000));
+    expect(hook.result.current.waiting).toBeUndefined();
+    expect(unavailable).toHaveBeenCalledTimes(2);
+    hook.unmount();
+  } finally {
+    vi.useRealTimers();
   }
 });

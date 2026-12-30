@@ -1,4 +1,8 @@
 export const en = {
+  'obs.reviewResult': 'Last result · {memories} memories, {edges} graph facts',
+  'obs.reviewHint': 'Check the session, model and destination in memory before confirming.',
+  'obs.reviewFailed': 'Session or access changed. Check the active session.',
+  'obs.review': 'Review in memory',
   'obs.distillSkippedShort': 'Distillation skipped.',
   'obs.distillUnconfirmed': 'Distillation could not be confirmed. Refresh and check memories and audit records before trying again.',
   'obs.indexFailure': '{count} index update failed. ',
@@ -56,13 +60,16 @@ export const en = {
   'obs.auditEmpty': 'No audited decisions recorded for this filter yet.',
   'obs.kind.all': 'All',
   'obs.kind.model_route': 'Model Route',
-  'obs.kind.supervisor_verdict': 'Supervisor',
   'obs.kind.memory_distill': 'Memory Distill',
   'obs.kind.workspace_switch': 'Workspace',
   'obs.kind.capability': 'Capabilities',
 } as const;
 
 export const zhCN: Record<keyof typeof en, string> = {
+  'obs.reviewResult': '上次结果 · {memories} 条记忆，{edges} 条图谱关系',
+  'obs.reviewHint': '在记忆页核对来源会话、模型和保存位置，确认后才会提炼。',
+  'obs.reviewFailed': '会话或权限已变化，请核对当前会话。',
+  'obs.review': '在记忆中提炼',
   'obs.distillSkippedShort': '已跳过本次提炼。',
   'obs.distillUnconfirmed': '未能确认提炼结果。请先刷新并核对记忆和审计记录。',
   'obs.indexFailure': '{count} 项索引更新失败。',
@@ -119,7 +126,6 @@ export const zhCN: Record<keyof typeof en, string> = {
   'obs.auditEmpty': '当前筛选条件下暂无已记录的审计决策。',
   'obs.kind.all': '全部',
   'obs.kind.model_route': '模型路由',
-  'obs.kind.supervisor_verdict': '监督裁决',
   'obs.kind.memory_distill': '记忆提炼',
   'obs.kind.workspace_switch': '工作区切换',
   'obs.kind.capability': '能力变更',

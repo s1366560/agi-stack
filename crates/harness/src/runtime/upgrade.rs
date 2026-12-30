@@ -1,5 +1,5 @@
 //! Only park between complete steps. In-flight requests, approval waits and
-//! unresolved writes keep the old generation pinned until the installer times out.
+//! unmatched tool calls keep the old generation pinned until the installer times out.
 use std::{collections::BTreeSet, path::PathBuf, sync::Weak};
 
 use agistack_core::{
@@ -170,18 +170,18 @@ fn settled(session: &SessionLog, turn: u32) -> bool {
         match &event.payload {
             Event::ToolResult {
                 turn: t,
+                step,
                 call_id,
-                error,
                 ..
             } if *t == turn => {
-                if error.as_ref().is_some_and(|e| e.outcome_unknown()) {
-                    return false;
-                }
-                pending.insert(call_id);
+                pending.insert((step, call_id));
             }
             Event::ToolCall {
-                turn: t, call_id, ..
-            } if *t == turn && !pending.remove(call_id) => return false,
+                turn: t,
+                step,
+                call_id,
+                ..
+            } if *t == turn && !pending.remove(&(step, call_id)) => return false,
             _ => {}
         }
     }
@@ -194,9 +194,53 @@ mod tests {
     use super::*;
     use crate::runtime::tests_m2c_iter5_support::{mk_reclaim_cfg, GatedEchoTool, GatedStepModel};
     use agistack_adapters_mem::InMemorySessionPersistence;
-    use agistack_core::agent::session::TurnEndReason;
+    use agistack_core::agent::session::{SurfaceOp, ToolEffect, ToolErrorInfo, TurnEndReason};
     use agistack_runtime::HostEventBus;
     use std::{sync::Arc, time::Duration};
+
+    #[test]
+    fn upgrade_requires_a_matching_result_but_accepts_a_failed_write() {
+        let mut log = SessionLog::new("upgrade");
+        log.append(
+            Event::ToolCall {
+                turn: 1,
+                step: 1,
+                call_id: "id".into(),
+                name: "write".into(),
+                raw_arguments: "{}".into(),
+            },
+            1,
+            None,
+            vec![],
+            "test",
+            false,
+        )
+        .unwrap();
+        assert!(!settled(&log, 1));
+        log.append(
+            Event::ToolResult {
+                turn: 1,
+                step: 1,
+                call_id: "id".into(),
+                content: vec![],
+                is_error: true,
+                error: Some(ToolErrorInfo {
+                    name: "ToolError".into(),
+                    code: "EXECUTION_FAILED".into(),
+                    reason: None,
+                    effect: Some(ToolEffect::Unknown),
+                }),
+                meta: None,
+            },
+            2,
+            Some(SurfaceOp::Append),
+            vec![],
+            "test",
+            false,
+        )
+        .unwrap();
+        assert!(settled(&log, 1));
+    }
 
     #[tokio::test]
     async fn checkpoint_after_tool_precedes_switch_and_resumes_only_verified_work() {

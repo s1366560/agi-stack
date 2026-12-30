@@ -48,6 +48,7 @@ async fn register(
                 app_version: "test".into(),
                 capabilities: vec!["local_agent".into()],
                 workspaces: vec![],
+                execution_model: Some(test_model("at-registration")),
             },
             "connection".into(),
             tx,
@@ -69,8 +70,8 @@ async fn expiry_drops_idle_tunnels_and_preserves_only_offline_metadata() {
         .record_web_presence(&owner, browser.clone())
         .await
         .unwrap();
-    assert!(devices.record_heartbeat(&owner, "mac", "connection", 2));
-    assert!(!devices.record_heartbeat(&owner, "mac", "old", 0));
+    assert!(devices.record_heartbeat(&owner, "mac", "connection", 2, None));
+    assert!(!devices.record_heartbeat(&owner, "mac", "old", 0, None));
     let live = devices.list_for_principal(&owner).await.unwrap();
     assert_eq!(live[0].status, DeviceStatus::Busy);
     assert_eq!(live[0].active_tasks, 2);
@@ -81,7 +82,7 @@ async fn expiry_drops_idle_tunnels_and_preserves_only_offline_metadata() {
     assert_eq!(refresh.connected_at_ms, initial.connected_at_ms);
     assert_eq!(devices.reap_stale(45).await, 1);
     assert!(rx.is_closed());
-    assert!(!devices.record_heartbeat(&owner, "mac", "connection", 2));
+    assert!(!devices.record_heartbeat(&owner, "mac", "connection", 2, None));
     let list = devices.list_for_principal(&owner).await.unwrap();
     assert_eq!(list[0].status, DeviceStatus::Offline);
     assert_eq!(list[0].active_tasks, 0);
@@ -169,6 +170,167 @@ async fn saturated_tunnel_does_not_leave_an_unsent_task_pending_forever() {
         matches!(rx.try_recv(),Ok(DeviceTunnelFrame::TaskReceiptQuery{task_id}) if task_id==first.task_id)
     );
     kernel.dispose().await;
+}
+
+#[tokio::test]
+async fn historical_device_holds_are_terminal_without_replaying_or_hiding_approvals() {
+    use agistack_plugin_sdk::native::journal::{JournalBatch, JournalQuery};
+
+    for code in ["LOOP_PAUSED", "SUPERVISOR_UNAVAILABLE", "AWAITING_HUMAN"] {
+        let (kernel, devices, owner) = registry().await;
+        let mut rx = register(&devices, &owner, "mac").await;
+        let tasks = TaskDispatcher::new(devices.host.clone(), devices.clone());
+        let store = agistack_storage_sqlite::SqliteStore::open_in_memory().unwrap();
+        let journal = ScopedJournal::owned(crate::CLOUD_EDGE_PLUGIN_ID, Arc::new(store.journal()));
+        let req = DispatchTaskRequest {
+            device_id: "mac".into(),
+            prompt: "probe".into(),
+            ..Default::default()
+        };
+        let mut task = tasks
+            .dispatch_task(&owner, &journal, req.clone())
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DeviceTunnelFrame::TaskDispatch { .. })
+        ));
+
+        // Recreate a pre-upgrade head while retaining its original pending index.
+        let (revision, body) = journal
+            .load(&owner.tenant_id, &owner.user_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut head = journal
+            .page(
+                &owner.tenant_id,
+                &owner.user_id,
+                JournalQuery {
+                    category: "edge.task.v1".into(),
+                    channel: task.task_id.clone(),
+                    through: i64::MAX,
+                    reverse: true,
+                    limit: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut saved: serde_json::Value = serde_json::from_str(&head.body).unwrap();
+        task.status = DispatchedTaskStatus::WaitingIntervention;
+        task.remote_session_id = Some("session".into());
+        task.error = Some(code.into());
+        saved["task"] = serde_json::json!(task);
+        head.seq = revision + 1;
+        head.body = saved.to_string();
+        assert!(journal
+            .compare_and_append(
+                &owner.tenant_id,
+                &owner.user_id,
+                JournalBatch {
+                    expected_revision: revision,
+                    body,
+                    append: vec![head],
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap());
+
+        let waiting = code == "AWAITING_HUMAN";
+        let current = tasks
+            .get_task(&owner, &journal, &task.task_id)
+            .await
+            .unwrap()
+            .unwrap();
+        if waiting {
+            assert_eq!(current, task);
+        } else {
+            assert_eq!(current.status, DispatchedTaskStatus::Failed);
+            assert_eq!(current.error.as_deref(), Some("AGENT_FAILED"));
+            assert!(current.final_text.is_none());
+        }
+        assert_eq!(
+            tasks.list_tasks(&owner, &journal).await.unwrap(),
+            vec![current.clone()]
+        );
+        assert_eq!(
+            tasks
+                .dispatch_task(&owner, &journal, req.clone())
+                .await
+                .unwrap(),
+            current
+        );
+        assert!(rx.try_recv().is_err());
+        let repeated = DeviceTunnelFrame::TaskPaused {
+            task_id: task.task_id.clone(),
+            remote_session_id: "session".into(),
+            code: code.into(),
+        };
+        tasks
+            .apply_frame(&owner, &journal, "mac", "connection", &repeated)
+            .await
+            .unwrap();
+        tasks
+            .query_pending(&owner, &journal, "mac", "connection", 0)
+            .await
+            .unwrap();
+        if waiting {
+            assert!(
+                matches!(rx.try_recv(),Ok(DeviceTunnelFrame::TaskReceiptQuery { task_id }) if task_id == task.task_id)
+            );
+        } else {
+            // A late completion or cancellation cannot reopen a retired operation.
+            let completed = DeviceTunnelFrame::TaskCompleted {
+                task_id: task.task_id.clone(),
+                final_text: "late".into(),
+            };
+            tasks
+                .apply_frame(&owner, &journal, "mac", "connection", &completed)
+                .await
+                .unwrap();
+            assert_eq!(
+                tasks
+                    .cancel_task(&owner, &journal, &task.task_id)
+                    .await
+                    .unwrap(),
+                current
+            );
+        }
+        assert!(rx.try_recv().is_err());
+
+        // The original KV store remains a replay barrier even with no journal head.
+        let key = format!("tasks/{}/{}", owner.user_id, task.task_id);
+        devices
+            .host
+            .storage_set(&owner.tenant_id, &key, saved["task"].clone())
+            .await
+            .unwrap();
+        devices
+            .host
+            .storage_set(
+                &owner.tenant_id,
+                &format!("{key}/request"),
+                saved["fingerprint"].clone(),
+            )
+            .await
+            .unwrap();
+        let old = agistack_storage_sqlite::SqliteStore::open_in_memory().unwrap();
+        let old_journal =
+            ScopedJournal::owned(crate::CLOUD_EDGE_PLUGIN_ID, Arc::new(old.journal()));
+        assert_eq!(
+            tasks
+                .dispatch_task(&owner, &old_journal, req)
+                .await
+                .unwrap(),
+            current
+        );
+        assert!(rx.try_recv().is_err());
+        kernel.dispose().await;
+    }
 }
 
 #[tokio::test]
@@ -304,5 +466,127 @@ async fn dropped_frames_counter_tracks_local_and_relayed_backpressure_drops() {
     assert!(!delivered);
     assert_eq!(devices.dropped_frames(), 2);
 
+    kernel.dispose().await;
+}
+
+fn test_model(name: &str) -> ExecutionModelDto {
+    ExecutionModelDto {
+        provider: "ollama".into(),
+        model: name.into(),
+        llm_intelligence: true,
+        context_limit: Some(8192),
+    }
+}
+
+#[test]
+fn legacy_or_malformed_heartbeats_omit_execution_model_and_keep_presence() {
+    let frame = json!({"type":"heartbeat","device_id":"mac","active_tasks":0,"ts_ms":1});
+    let mut variants = vec![frame.clone()];
+    for invalid in [
+        json!({"base_url":"https://example.invalid"}),
+        json!({"model":"\tforged"}),
+        json!({"model":"x".repeat(257)}),
+        json!({"model":"https://example.invalid"}),
+        json!({"provider":" "}),
+        json!({"provider":"x".repeat(65)}),
+        json!({"context_limit":0}),
+    ] {
+        let mut value = frame.clone();
+        let mut model = json!(test_model("qwen2.5:1.5b"));
+        model
+            .as_object_mut()
+            .unwrap()
+            .extend(invalid.as_object().unwrap().clone());
+        value["execution_model"] = model;
+        variants.push(value);
+    }
+    for input in variants {
+        let parsed = serde_json::from_value::<DeviceTunnelFrame>(input).unwrap();
+        assert_eq!(json!(parsed), frame);
+    }
+}
+
+#[tokio::test]
+async fn model_snapshot_follows_the_current_tunnel_only() {
+    let (kernel, devices, owner) = registry().await;
+    let old = register(&devices, &owner, "mac").await;
+    let read = || devices.execution_model(&owner, None, "mac");
+    assert_eq!(read().await.unwrap().unwrap().model, "at-registration");
+    let key = DeviceKey::new(&owner.tenant_id, &owner.user_id, "mac");
+    let history = devices
+        .host
+        .storage_get(&owner.tenant_id, &key.storage_key())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(history.get("execution_model").is_none());
+    let model = test_model("qwen2.5:1.5b");
+    assert!(devices.record_heartbeat(&owner, "mac", "connection", 0, Some(model.clone())));
+    assert!(!devices.record_heartbeat(&owner, "mac", "old", 1, Some(test_model("obsolete"))));
+    let active = read().await.unwrap().unwrap();
+    assert_eq!(active.model, model.model);
+    assert_eq!(active.context_limit, model.context_limit);
+    assert!(active.llm_intelligence);
+    for other in [
+        PrincipalContext {
+            user_id: "another".into(),
+            ..owner.clone()
+        },
+        PrincipalContext {
+            tenant_id: "different".into(),
+            ..owner.clone()
+        },
+    ] {
+        assert!(devices
+            .execution_model(&other, None, "mac")
+            .await
+            .unwrap()
+            .is_none());
+    }
+    assert!(devices.record_heartbeat(&owner, "mac", "connection", 1, Some(test_model("changed"))));
+    assert_eq!(read().await.unwrap().unwrap().model, "changed");
+    assert!(devices.record_heartbeat(&owner, "mac", "connection", 0, None));
+    assert!(read().await.unwrap().is_none());
+    assert!(devices.record_heartbeat(&owner, "mac", "connection", 0, Some(model)));
+    devices.backdate_last_seen_for_test(&owner, "mac", 0);
+    assert!(read().await.unwrap().is_none());
+    assert!(devices.list_for_principal(&owner).await.unwrap()[0]
+        .execution_model
+        .is_none());
+    assert!(devices.record_heartbeat(&owner, "mac", "connection", 0, Some(test_model("new"))));
+    drop(old);
+    assert!(read().await.unwrap().is_none());
+    devices.disconnect_tunnel(&owner, "mac", "connection").await;
+    assert!(devices.list_for_principal(&owner).await.unwrap()[0]
+        .execution_model
+        .is_none());
+    kernel.dispose().await;
+}
+
+#[tokio::test]
+async fn peer_reads_only_a_live_model_lease_and_cannot_renew_a_replaced_connection() {
+    use super::shared::PresenceChange;
+    let (kernel, devices, owner) = registry().await;
+    let store = agistack_storage_sqlite::SqliteStore::open_in_memory().unwrap();
+    let journal = ScopedJournal::owned(crate::CLOUD_EDGE_PLUGIN_ID, Arc::new(store.journal()));
+    let mut peer = DeviceRegistry::new(devices.host.clone());
+    peer.shared = true;
+    let _rx = register(&devices, &owner, "mac").await;
+    let sync = |change| devices.sync_tunnel(&owner, &journal, "mac", "connection", change);
+    let read = || peer.execution_model(&owner, Some(&journal), "mac");
+    assert!(devices.record_heartbeat(&owner, "mac", "connection", 0, Some(test_model("old"))));
+    sync(PresenceChange::Connect).await.unwrap();
+    assert_eq!(read().await.unwrap().unwrap().model, "old");
+    assert!(devices.record_heartbeat(&owner, "mac", "connection", 0, Some(test_model("new"))));
+    sync(PresenceChange::Renew).await.unwrap();
+    assert_eq!(read().await.unwrap().unwrap().model, "new");
+    assert!(devices
+        .sync_tunnel(&owner, &journal, "mac", "stale", PresenceChange::Renew)
+        .await
+        .is_err());
+    assert!(peer.execution_model(&owner, None, "mac").await.is_err());
+    sync(PresenceChange::Disconnect).await.unwrap();
+    assert!(read().await.unwrap().is_none());
+    assert!(sync(PresenceChange::Renew).await.is_err());
     kernel.dispose().await;
 }

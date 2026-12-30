@@ -17,7 +17,7 @@ use crate::{WorkflowDefinition, WorkflowExecutorPort, WorkflowService, WorkflowS
 use agistack_agent_runtime_contracts::{
     authorize_session_via_bus, tool_invoke_topic, TOPIC_AGENT_CMD_SEND,
 };
-use agistack_workflows_contracts::{RunWorkflowRequest, WorkflowSummaryDto};
+use agistack_workflows_contracts::{CreateWorkflowRequest, RunWorkflowRequest, WorkflowSummaryDto};
 use agistack_workflows_contracts::{TOPIC_WORKFLOWS_MOUNT_DIR, TOPIC_WORKFLOWS_UNMOUNT_DIR};
 use async_trait::async_trait;
 use serde_json::json;
@@ -101,7 +101,6 @@ impl CloudDocuments {
 
 struct EventBusWorkflowExecutor {
     session_identity: Option<String>,
-    intervention: Option<agistack_workflows_contracts::WorkflowIntervention>,
     session: Option<BoundSession>,
     host: ScopedHostApi,
     principal: PrincipalContext,
@@ -178,9 +177,6 @@ impl EventBusWorkflowExecutor {
 impl WorkflowExecutorPort for EventBusWorkflowExecutor {
     fn tracks_operations(&self) -> bool {
         self.session_identity.is_some()
-    }
-    fn intervention(&self) -> Option<&agistack_workflows_contracts::WorkflowIntervention> {
-        self.intervention.as_ref()
     }
     async fn agent_operation(
         &self,
@@ -392,7 +388,6 @@ impl ZeroPrivilegePlugin for WorkflowsPlugin {
                             None => None,
                         };
                         let exec = EventBusWorkflowExecutor {
-                            intervention: None,
                             session_identity: None,
                             session,
                             host: h,
@@ -496,17 +491,26 @@ impl ZeroPrivilegePlugin for WorkflowsPlugin {
                                 "forbidden: platform superadmin required to register global workflows",
                             );
                         }
-                        let def: WorkflowDefinition = match req.json_body() {
+                        let body: CreateWorkflowRequest = match req.json_body() {
                             Ok(d) => d,
                             Err(e) => return PluginHttpResponse::error(400, e),
+                        };
+                        let id = match body.custom_id {
+                            None => format!("wf-{}", uuid::Uuid::new_v4()),
+                            Some(id) if !id.trim().is_empty() => id,
+                            Some(_) => return PluginHttpResponse::error(400, "invalid workflow ID"),
+                        };
+                        let def = WorkflowDefinition {
+                            id, name: body.name, description: body.description, steps: body.steps,
                         };
                         if h.has_stream_policy() && !h.is_current() {
                             return PluginHttpResponse::error(409,"workflow version changed");
                         }
-                        if s.save_definition(def.clone()).is_err() {
-                            return PluginHttpResponse::error(503,"workflow persistence unavailable");
+                        match s.create_definition(&def) {
+                            Ok(true) => PluginHttpResponse::ok_json(&summary(def)),
+                            Ok(false) => PluginHttpResponse::error(409, "workflow ID already exists"),
+                            Err(_) => PluginHttpResponse::error(503, "workflow persistence unavailable"),
                         }
-                        PluginHttpResponse::ok_json(&summary(def))
                     }
                 }),
             )?;
@@ -539,11 +543,6 @@ impl ZeroPrivilegePlugin for WorkflowsPlugin {
                             Ok(v) => v,
                             Err(e) => return PluginHttpResponse::error(400, e),
                         };
-                        if body.intervention.is_some()
-                            && (body.resume_run_id.is_none() || req.body.len() > 32 * 1024)
-                        {
-                            return PluginHttpResponse::error(400, "invalid workflow intervention");
-                        }
                         let create = body.session_id.is_none();
                         if (create && (body.decision.is_some() || body.resume_run_id.is_some()))
                             || (body.decision.is_some() && body.resume_run_id.is_some())
@@ -597,7 +596,6 @@ impl ZeroPrivilegePlugin for WorkflowsPlugin {
                             None
                         };
                         let exec = EventBusWorkflowExecutor {
-                            intervention: body.intervention.clone(),
                             session_identity,
                             session,
                             host: h,
@@ -704,4 +702,4 @@ mod plugin_runs;
 
 #[path = "plugin_factory.rs"]
 mod factory;
-pub use factory::WorkflowsFactory;
+pub use factory::{legacy_service_manifest, WorkflowsFactory};

@@ -18,7 +18,7 @@ export function onlineProfileEnv(profile, rootDir) {
   return { ...storage, HOME: rootDir, LLM_PROVIDER: 'local', LLM_MODEL: 'echo', AGISTACK_MODELS_DEV_OFFLINE: '1' };
 }
 
-const market = 'https://s1366560.github.io/agi-stack/index.json';
+const market = 'https://s1366560.github.io/agi-stack/';
 const releases = 'https://github.com/s1366560/agi-stack/releases/download/';
 export const keys = join(REPO_ROOT,'market/trusted-publishers.json');
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -57,9 +57,10 @@ async function fetchBytes(url, release, signal) {
   return Buffer.from(await response.arrayBuffer());
 }
 
-export async function verifiedIndex(dir) {
+export async function verifiedIndex(dir, { fullCatalog = false } = {}) {
+  const url = market + (fullCatalog ? 'v2/index.json' : 'index.json');
   const path = join(dir,'index.json');
-  for (const suffix of ['', '.sig']) writeFileSync(path+suffix,await download(market+suffix));
+  for (const suffix of ['', '.sig']) writeFileSync(path+suffix,await download(url+suffix));
   verify('index-verify',path);
   return JSON.parse(readFileSync(path,'utf8')).packages;
 }
@@ -86,7 +87,7 @@ export async function verifiedPackage(dir, packages, id, version) {
 export async function publicReleases() {
   const dirs = await createEphemeralDirs('public-index-');
   try {
-    const packages = await verifiedIndex(dirs.rootDir);
+    const packages = await verifiedIndex(dirs.rootDir,{fullCatalog:true});
     checkVersions({packages}, publishedOfficialPlugins(join(REPO_ROOT, 'plugins'), join(REPO_ROOT, 'market/release-state.json')));
     return new Map(packages.map(pkg=>[pkg.id, pkg.versions.find(v=>v.version===pkg.version)]));
   } finally {

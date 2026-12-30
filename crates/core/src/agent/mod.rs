@@ -1,8 +1,8 @@
 //! Event-sourced agent orchestration primitives for AGI Stack.
 
+pub mod budget;
 pub mod compaction;
 pub mod compaction_seam;
-pub mod doom_loop;
 pub mod hitl_validation;
 pub mod image_offload;
 pub mod inbox;
@@ -24,15 +24,12 @@ pub mod team_task_commit;
 pub mod tool_pipeline;
 pub mod types;
 
+pub use budget::{CostBudget, CostTracker};
 pub use compaction_seam::{
     is_context_overflow_error, select_balanced_compaction_span, AnchoredTokenMeter,
     CharEstimateTokenMeter, CompactionLoopHook, CompactionPolicy, CompactionSeam,
     CompactionSeamReport, ExtractiveCompactionSummarizer, LiveCompactionPolicyFn,
     PrefixReusingLlmSummarizer, Stage1Report, SyncedSessionJournal, TokenMeterPort,
-};
-pub use doom_loop::{
-    CostBudget, CostTracker, DoomLoopDetector, Health, NextAction, SupervisorPort,
-    SupervisorVerdict, TriggerReason,
 };
 pub use loop_driver::{
     drain_agent_inbox_to_session, recover_orphaned_tool_calls, AgentLoopDriver, CancelRegistration,

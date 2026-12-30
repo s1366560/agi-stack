@@ -21,9 +21,9 @@ use uuid::Uuid;
 
 use crate::acp_bus::{available_modes, bus_set_mode, requested_mode};
 use crate::acp_frames::{
-    build_projection_resync_update, extract_prompt_text, extract_session_id,
+    approval_params, build_projection_resync_update, extract_prompt_text, extract_session_id,
     harness_event_to_acp_update, pending_approval_to_update, send_error, send_json, send_update,
-    session_event_to_acp_update, ACP_OUTBOUND_CHANNEL_CAPACITY,
+    session_event_to_acp_update, ACP_OUTBOUND_CHANNEL_CAPACITY, APPROVAL_HELP, UNCONFIRMED,
 };
 use crate::event_contracts::{TOPIC_PLAN_GET, TOPIC_PLAN_MODE_GET};
 use crate::guards::ApprovalDecision;
@@ -149,9 +149,15 @@ where
                 let resolved_mode =
                     match acp_set_mode(harness, &mut fallback_modes, &sid, mode).await {
                         Ok(resolved) => resolved,
-                        Err(error) => {
+                        Err(_) => {
                             if let Some(id) = id {
-                                send_error(&out_tx, id, -32000, &error).await;
+                                send_error(
+                                    &out_tx,
+                                    id,
+                                    -32000,
+                                    "Mode change unconfirmed. Check session/load.",
+                                )
+                                .await;
                             }
                             continue;
                         }
@@ -181,6 +187,9 @@ where
                                 send_update(&out_tx, &sid, update).await;
                             }
                         }
+                        for item in harness.list_pending_approvals_durable(&sid).await {
+                            send_update(&out_tx, &sid, pending_approval_to_update(&item)).await;
+                        }
                         let event_count = log.iter_events().count();
                         let mode = acp_get_mode(harness, &fallback_modes, &sid).await;
                         if let Some(id) = id {
@@ -199,9 +208,15 @@ where
                             .await;
                         }
                     }
-                    Err(err) => {
+                    Err(_) => {
                         if let Some(id) = id {
-                            send_error(&out_tx, id, -32000, &err.to_string()).await;
+                            send_error(
+                                &out_tx,
+                                id,
+                                -32000,
+                                "Session unavailable. Check agent access.",
+                            )
+                            .await;
                         }
                     }
                 }
@@ -223,9 +238,15 @@ where
                                 .await;
                             }
                         }
-                        Err(err) => {
+                        Err(_) => {
                             if let Some(id) = id {
-                                send_error(&out_tx, id, -32000, &err).await;
+                                send_error(
+                                    &out_tx,
+                                    id,
+                                    -32000,
+                                    "Mode change unconfirmed. Check session/load.",
+                                )
+                                .await;
                             }
                         }
                     }
@@ -256,21 +277,13 @@ where
             }
             "session/resolve_approval" => {
                 let sid = extract_session_id(&params);
-                let call_id = params
-                    .get("callId")
-                    .or_else(|| params.get("call_id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let decision_raw = params
-                    .get("decision")
-                    .and_then(Value::as_str)
-                    .unwrap_or("deny");
-                let text = params
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let decision = match decision_raw {
+                let Some((call_id, decision, text)) = approval_params(&params) else {
+                    if let Some(id) = id {
+                        send_error(&out_tx, id, -32602, APPROVAL_HELP).await;
+                    }
+                    continue;
+                };
+                let decision = match decision {
                     "approve_once" => ApprovalDecision::ApproveOnce,
                     "approve_session" => ApprovalDecision::ApproveSession,
                     "answer" | "respond" => ApprovalDecision::Answer {
@@ -294,16 +307,16 @@ where
                                         "result": {
                                             "stopReason": format!("{:?}", res.reason).to_lowercase(),
                                             "turn": res.turn,
-                                            "text": res.final_text,
+                                            "text": if res.reason == agistack_core::agent::session::TurnEndReason::AwaitingHuman { None } else { res.final_text.as_ref() },
                                         }
                                     }),
                                 )
                                 .await;
                             }
                         }
-                        Err(err) => {
+                        Err(_) => {
                             if let Some(id) = id {
-                                send_error(&tx, id, -32000, &err.to_string()).await;
+                                send_error(&tx, id, -32000, UNCONFIRMED).await;
                             }
                         }
                     }
@@ -425,20 +438,26 @@ where
                                             "stopReason": format!("{:?}", res.reason).to_lowercase(),
                                             "turn": res.turn,
                                             "steps_executed": res.steps_executed,
-                                            "text": res.final_text,
+                                            "text": if res.reason == agistack_core::agent::session::TurnEndReason::AwaitingHuman { None } else { res.final_text.as_ref() },
                                         }
                                     }),
                                 )
                                 .await;
                             }
-                            Err(err) => send_error(&tx, id, -32000, &err.to_string()).await,
+                            Err(_) => send_error(&tx, id, -32000, UNCONFIRMED).await,
                         }
                     }
                 });
             }
-            other => {
+            _ => {
                 if let Some(id) = id {
-                    send_error(&out_tx, id, -32601, &format!("unknown ACP method: {other}")).await;
+                    send_error(
+                        &out_tx,
+                        id,
+                        -32601,
+                        "Unknown ACP method. Use initialize to check capabilities.",
+                    )
+                    .await;
                 }
             }
         }

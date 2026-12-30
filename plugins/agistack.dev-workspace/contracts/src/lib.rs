@@ -4,12 +4,16 @@ mod access;
 mod desktop;
 mod folders;
 #[cfg(feature = "in-host")]
+pub mod sync;
+#[cfg(feature = "in-host")]
 pub use access::{WorkspaceAccess, WorkspaceUpdate};
 pub use desktop::{
     CreateDirectoryRequest, CreateTerminalRequest, CreateWorktreeRequest, DirectoryEntryDto,
     DirectoryListResponse, FileContentResponse, GitOptionsDto, TerminalSessionDto,
     WorkspaceFileEntryDto, WorkspaceMetadataDto, WorktreeDto, WorktreeMode,
 };
+#[cfg(feature = "in-host")]
+pub use sync::{validated_folders, WorkspaceFolderPort};
 
 pub use folders::{
     AddWorkspaceFolderRequest, SwitchWorkspaceRequest, SwitchWorkspaceResponse,
@@ -56,6 +60,10 @@ pub enum ReviewResponse {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
 pub struct WorkspaceChangeDto {
+    // Per-review capability. Older providers omit it and are read-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub can_revert: Option<bool>,
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]
     pub revision: Option<u32>,

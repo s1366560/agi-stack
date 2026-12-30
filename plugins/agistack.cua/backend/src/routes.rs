@@ -264,12 +264,21 @@ pub(crate) fn register_routes(
     }
     {
         let eng = Arc::clone(&engine);
+        let api = host.clone();
         host.routes_register(
             "POST",
             "/access/request-permission",
             route_handler(move |req| {
                 let eng = Arc::clone(&eng);
+                let host = api.clone();
                 async move {
+                    if req.principal.auth_method != "local_ipc"
+                        || host
+                            .check_principal_permission(&req.principal, "agistack.cua:manage")
+                            .is_err()
+                    {
+                        return refusal(403, "DESKTOP_OWNER_REQUIRED");
+                    }
                     let parsed: CuaPermissionActionRequest = match serde_json::from_slice(&req.body)
                     {
                         Ok(v) => v,
@@ -288,12 +297,21 @@ pub(crate) fn register_routes(
     }
     {
         let eng = Arc::clone(&engine);
+        let api = host.clone();
         host.routes_register(
             "POST",
             "/access/open-settings",
             route_handler(move |req| {
                 let eng = Arc::clone(&eng);
+                let host = api.clone();
                 async move {
+                    if req.principal.auth_method != "local_ipc"
+                        || host
+                            .check_principal_permission(&req.principal, "agistack.cua:manage")
+                            .is_err()
+                    {
+                        return refusal(403, "DESKTOP_OWNER_REQUIRED");
+                    }
                     let parsed: CuaPermissionActionRequest = match serde_json::from_slice(&req.body)
                     {
                         Ok(v) => v,

@@ -172,6 +172,66 @@ impl std::fmt::Display for PluginError {
 
 impl std::error::Error for PluginError {}
 
+/// Unprivileged journal entry wire DTO for standalone Wasm/process guests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbiJournalEntry {
+    pub category: String,
+    pub seq: i64,
+    pub channel: String,
+    pub item: String,
+    pub body: String,
+}
+
+/// Snapshot head returned by `journal_load`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbiJournalLoad {
+    pub revision: i64,
+    pub body: String,
+}
+
+/// Unprivileged page query accepted by `journal_page`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbiJournalPageQuery {
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub second_category: Option<String>,
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub item: String,
+    #[serde(default)]
+    pub after: i64,
+    #[serde(default)]
+    pub through: i64,
+    #[serde(default)]
+    pub reverse: bool,
+    pub limit: i64,
+}
+
+/// Unprivileged CAS batch accepted by `journal_compare_and_append`.
+/// Deliberately omits privileged Host fields (`due`, `publication`,
+/// `policy_admission`, and `expires_at`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbiJournalAppendBatch {
+    pub expected_revision: i64,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub append: Vec<AbiJournalEntry>,
+    #[serde(default)]
+    pub trim: Vec<(String, String, i64)>,
+}
+
+/// Result returned by `journal_compare_and_append`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbiJournalAppendResult {
+    pub committed: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -260,9 +260,18 @@ namespace AgiStack.Cua
             if (release) ValidateIdentity(true);
             else Verify();
             Check(target);
-            if (!release) Incoming.Pause(0);
+            if (!release)
+            {
+                Incoming.Pause(0);
+                DesktopAccess.RequireDesktop();
+            }
             if (!PostMessage(target, message, new IntPtr(value), new IntPtr(details)))
+            {
+                if (Marshal.GetLastWin32Error() == 5)
+                    throw new Failure("native_failure", "Windows blocked a window message. Verify earlier input, then choose a window without elevation.");
                 throw new Failure("dispatch_failed", "target rejected a message, verify before retrying");
+            }
+            Incoming.RecordDispatch();
         }
 
         public int Mouse(IntPtr target, uint message, int value, Point pixel)

@@ -256,6 +256,7 @@ async fn dev_deploys_verified_package_and_waits_for_completion() {
             finished_at_ms: None,
             target_desired_revision: None,
             cluster_sync: None,
+            group_id: None,
         })
     }
 

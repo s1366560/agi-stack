@@ -1,4 +1,5 @@
 export const en = {
+  'plan.locateDecision': 'Review in chat',
   'composer.mode.title': 'Session mode',
   'composer.mode.unknown': 'Mode unconfirmed',
   'composer.mode.retry': 'Check session mode again',
@@ -47,6 +48,7 @@ export const en = {
 } as const;
 
 export const zhCN: Record<keyof typeof en, string> = {
+  'plan.locateDecision': '在对话中查看审批',
   'composer.mode.title': '会话模式',
   'composer.mode.unknown': '模式未确认',
   'composer.mode.retry': '重新读取会话模式',
@@ -102,5 +104,10 @@ const DICTIONARIES: Readonly<Record<string, Readonly<Record<string, string>>>> =
 };
 
 export function lookupPlanMessage(locale: string, key: PlanMessageKey): string {
-  return DICTIONARIES[locale]?.[key] ?? en[key] ?? key;
+  const normalized = locale.trim().toLowerCase();
+  const dict =
+    normalized === 'zh' || normalized.startsWith('zh-') || normalized.startsWith('zh_')
+      ? zhCN
+      : (DICTIONARIES[locale] ?? en);
+  return dict[key] ?? en[key] ?? key;
 }

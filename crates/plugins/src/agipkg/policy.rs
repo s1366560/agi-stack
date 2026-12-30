@@ -59,19 +59,31 @@ fn read_dir_compatibility_contracts(
 /// These host request handlers were removed. A valid signature or a local risk
 /// override cannot make a required handler available. Optional grants may have
 /// a fallback, and independent implementations may use any package ID.
-fn check_host_requirements(manifest: &PluginManifestV2) -> Result<(), String> {
+///
+/// Exception: `event:request:host.ptc.eval` was reintroduced as a capability-gated
+/// generic Host EventBus port (`host_port:ptc_eval`); legacy pre-0.2.1 packages
+/// that omit `host_port:ptc_eval` remain rejected.
+fn check_host_requirements(
+    manifest: &PluginManifestV2,
+    contracts: &agistack_runtime::CompatibilityContracts,
+) -> Result<(), String> {
+    let has_ptc_port_cap = contracts
+        .required_capabilities
+        .iter()
+        .any(|cap| cap == agistack_runtime::CAP_HOST_PORT_PTC_EVAL);
     for grant in &manifest.permissions.required {
-        if matches!(
-            grant.as_str(),
+        let retired = match grant.as_str() {
+            "event:request:host.ptc.eval" => !has_ptc_port_cap,
             "event:request:host.agent.op"
-                | "event:request:host.llm.op"
-                | "event:request:host.dev_workspace.op"
-                | "event:request:host.mcp.op"
-                | "event:request:host.memory.op"
-                | "event:request:host.ptc.eval"
-                | "event:request:host.fs.catalog"
-                | "event:request:host.sandbox.tool_exec"
-        ) {
+            | "event:request:host.llm.op"
+            | "event:request:host.dev_workspace.op"
+            | "event:request:host.mcp.op"
+            | "event:request:host.memory.op"
+            | "event:request:host.fs.catalog"
+            | "event:request:host.sandbox.tool_exec" => true,
+            _ => false,
+        };
+        if retired {
             return Err(format!(
                 "{}@{} requires retired host capability '{grant}'. Install a compatible signed package (0.2.1 or newer for first-party plugins).",
                 manifest.id, manifest.version
@@ -129,8 +141,17 @@ impl PluginManager {
         dir: &Path,
     ) -> Result<(PluginManifestV2, PackageTrust), String> {
         let (manifest, contracts, trust) = self.read_package_metadata_with_contracts(dir)?;
+        let advertised = self.kernel.host_capabilities();
         for cap in &contracts.required_capabilities {
-            if cap == "execution:process" && crate::plugin_host_executable().is_err() {
+            let unavailable =
+                if matches!(cap.as_str(), "execution:process" | "execution:process:v2") {
+                    crate::plugin_host_executable().is_err()
+                } else if cap.starts_with("host_port:") {
+                    !advertised.iter().any(|h| h == cap)
+                } else {
+                    false
+                };
+            if unavailable {
                 return Err(format!(
                     "ERR_CLIENT_UPGRADE_REQUIRED: plugin '{}' v{} requires host capability '{cap}' which is unavailable on this client",
                     manifest.id, manifest.version
@@ -152,7 +173,12 @@ impl PluginManager {
                 }
             }
         }
-        if let Some(companion) = &manifest.ui.native_companion {
+        for companion in manifest
+            .ui
+            .native_companion
+            .iter()
+            .chain(manifest.runtime.desktop_helper.iter())
+        {
             if !companion.program_variants.is_empty() {
                 let target = crate::compat_resolver::current_host_os_arch();
                 if !companion.program_variants.contains_key(&target) {
@@ -205,7 +231,10 @@ impl PluginManager {
             let contracts = read_dir_compatibility_contracts(dir)?;
             (manifest, contracts, None, false)
         };
-        check_host_requirements(&manifest)?;
+        if manifest.id == super::automations::ID && !portable {
+            return Err("automations requires a signed component archive".into());
+        }
+        check_host_requirements(&manifest, &contracts)?;
         crate::manifest::check_package_transport(&manifest)?;
         if agistack_runtime::scoped_api::service::service_name(&manifest)
             .map_err(err)?

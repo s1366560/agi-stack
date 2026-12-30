@@ -1,3 +1,4 @@
+import { setMenuWorkspace } from '../desktopMenu';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { WorkspacePorts } from '@agistack/dev-workspace-ui/runtime';
 import type { WorkspaceTreeSidebarProps } from '@agistack/dev-workspace-ui/sidebar';
@@ -23,7 +24,7 @@ export type WorkspaceState = {
   open:boolean;
   sessionWorkspace?:WorkspacePorts['sessionWorkspace'];
   selection?:Pick<SelectorProps,'value'|'session'|'disabled'>;
-  navigation?:Pick<SidebarProps['navigation'],'sessions'|'activeSessionId'|'sessionSummaries'>;
+  navigation?:Pick<SidebarProps['navigation'],'sessions'|'activeSessionId'|'sessionSummaries'|'sessionStatusById'|'draftSessions'>;
 };
 type Options = {
   sdk:PluginUiSdk;
@@ -66,6 +67,7 @@ export function workspaceChannel(read:()=>Options):FrameChannel {
       const desktop = window.agistackDesktop;
       const picked = desktop?.onWorkspacePicked?.((...args)=>dispatch('picked',...args));
       const added = desktop?.onFoldersAdded?.((...args)=>dispatch('added',...args));
+      if (picked && added) setMenuWorkspace(signal);
       signal.addEventListener('abort',()=>{ picked?.(); added?.(); },{once:true});
     },
     request(method,args,gesture) {

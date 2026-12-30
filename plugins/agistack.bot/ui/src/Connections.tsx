@@ -1,4 +1,5 @@
 import { AcpAccess, permits } from './AcpAccess';
+import { availableAgent } from './delegation';
 import { isMcp } from './Permissions';
 import { nameFor } from './client';
 import { useBotI18n } from './i18n';
@@ -24,10 +25,15 @@ export function Connections({ value, patch, catalog, bots, suggested, moved, per
   const { bt } = useBotI18n();
   const available = new Set([
     ...bots.filter(b => !b.disabled && !b.archived && !b.private && b.id !== value.id).map(b => 'bot:' + b.id),
-    ...catalog?.targets.filter(t => !t.startsWith('bot:')) ?? [],
+    ...catalog?.targets.filter(t => availableAgent(t, catalog)) ?? [],
   ]);
   available.delete('bot:' + value.id);
   const targets = [...new Set([...available, ...value.targets, ...catalog?.endpoints?.map(ep => ep.target) ?? []])];
+  const groups = [
+    { targets: targets.filter(t => !t.startsWith('agent:') && !t.startsWith('acp:')) },
+    { targets: targets.filter(t => t.startsWith('agent:')), title: bt('bot.connections.workspaceAgents'), hint: bt('bot.connections.workspaceShare') },
+    { targets: targets.filter(t => t.startsWith('acp:')), title: bt('bot.connections.externalAgents'), hint: bt('bot.connections.externalShare') },
+  ];
   const inherited = (target: string) => !!value.autonomous && (target.startsWith('bot:') || target === 'agent:default');
   const servers = new Map<string, string[]>();
   for (const tool of new Set([...(catalog?.tools ?? []), ...value.tools].filter(isMcp))) {
@@ -58,16 +64,20 @@ export function Connections({ value, patch, catalog, bots, suggested, moved, per
         ? bt('bot.connections.botsAndAgentsAutonomousHint')
         : bt('bot.connections.botsAndAgentsHint')}</p>
       {!targets.length && <p>{bt('bot.connections.noCollaborators')}</p>}
-      {targets.map(target => <div className="bot-stack bot-connection" key={target}>
-        <label className="bot-check">
-          <input type="checkbox" checked={inherited(target) ? available.has(target) : value.targets.includes(target)}
-            aria-label={nameFor(target, bots)}
-            disabled={inherited(target) || (!available.has(target) && !value.targets.includes(target))}
-            onChange={() => patch({ targets: toggle(value.targets, target) })} />
-          <span className="bot-text">{nameFor(target, bots)}{!available.has(target) && (target.startsWith('agent:') ? unlisted : offline)}</span>{recommendation(target)}
-        </label>
-        {value.targets.includes(target) && <AcpAccess moved={moved} value={value} catalog={catalog} target={target} patch={patch} />}
-      </div>)}
+      {groups.map(group => group.targets.length > 0 &&
+        <div className="bot-stack" role="group" aria-label={group.title} key={group.title ?? 'bots'}>
+          {group.title && <><strong>{group.title}</strong><small>{group.hint}</small></>}
+          {group.targets.map(target => <div className="bot-stack bot-connection" key={target}>
+            <label className="bot-check">
+              <input type="checkbox" checked={inherited(target) ? available.has(target) : value.targets.includes(target)}
+                aria-label={nameFor(target, bots)}
+                disabled={inherited(target) || (!available.has(target) && !value.targets.includes(target))}
+                onChange={() => patch({ targets: toggle(value.targets, target) })} />
+              <span className="bot-text">{nameFor(target, bots)}{!available.has(target) && (target.startsWith('agent:') ? unlisted : offline)}</span>{recommendation(target)}
+            </label>
+            {available.has(target) && value.targets.includes(target) && <AcpAccess moved={moved} value={value} catalog={catalog} target={target} patch={patch} />}
+          </div>)}
+        </div>)}
     </section>
     <section className="bot-stack bot-connection">
       <strong>{bt('bot.connections.mcpTitle')}</strong>

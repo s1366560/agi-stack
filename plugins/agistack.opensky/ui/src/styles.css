@@ -306,3 +306,31 @@
   font-size: 12.5px;
   overflow-wrap: anywhere;
 }
+
+.opensky-sharing {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.45;
+  background-color: var(--bg-subcard);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.opensky-sharing[data-state="sharing"] {
+  border-color: var(--warning-border);
+  background-color: var(--warning-soft);
+}
+
+.opensky-sharing [role="status"] {
+  display: grid;
+  flex: 1 1 185px;
+  overflow-wrap: anywhere;
+}

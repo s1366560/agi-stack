@@ -79,7 +79,7 @@ actions = ["open_record"]
 
 `ui:notify` 只能作为可选权限，必须与 `ui.notifications` 一起声明。只需显示就地反馈的插件可以省略两者。普通通知使用 `notice`。如果没有详情入口，可以省略 `actions`。宿主负责全局显示位置，声明任意弹层位置或执行动作会导致清单校验失败。
 
-需要在重启后恢复待处理事项时，参考[聊天插件](../plugins/agistack.agent-runtime/agistack-plugin.toml)的声明。将 `action_required` 加入 `types` 后，必须提供 `actions = ["open_record"]`、非空的 `reasons` 和 `pending_source`。其中 `pending_source` 指向插件内部的具体相对路径，如 `/operations/pending-notices`。它必须匹配唯一的已声明 GET 路由，使用 `unary` 响应、强制认证和该插件的 `:read` 权限。宿主只在对应路由注册权限有效时提供读入口。打开记录后仍由插件完成业务核实。
+需要在重启后恢复待处理事项时，参考[待办插件示例](../tests/e2e/lib/pending_frame.mjs)的声明。将 `action_required` 加入 `types` 后，必须提供 `actions = ["open_record"]`、非空的 `reasons` 和 `pending_source`。其中 `pending_source` 指向插件内部的具体相对路径，如 `/pending`。它必须匹配唯一的已声明 GET 路由，使用 `unary` 响应、强制认证和该插件的 `:read` 权限。宿主只在对应路由注册权限有效时提供读入口。打开记录后仍由插件完成业务核实。
 
 管理员在安装或升级时可以选择授权。API 单项请求使用 `allow_notifications` 和检查结果中的 `expected_sha256`。批量安装在已确认的安装计划中用 `notification_grants` 列出勾选的插件 ID。批量更新在各自的 `reviewed_updates` 条目中选择 `allow_notifications`，其余预览字段保持原样。省略选择时，首次安装默认关闭，升级仅保留此前已授权且当前仍声明的通知权限。历史通配符不会自动开启普通通知。管理员单独授予或撤销 `ui:notify` 时，已打开的客户端会刷新授权，运行中的任务和插件界面保持可用。个人静音只影响本人的提醒。
 
@@ -114,7 +114,7 @@ function onSyncSuccess() {
 
 每个文档独享一条随文档销毁的消息通道。宿主从已装配的入口确定插件、角色和权限。插件之间不能传递组件、DOM 节点、函数或可变的状态容器。
 
-- 聊天主文档负责会话和核实流程。侧栏按版本更新会话摘要与状态，搜索、切换、改名等操作由主文档处理。发送消息后，客户端等待宿主返回实际写入结果。连接中断时按已有操作编号查询回执，不能把通道投递成功当作业务完成。
+- 聊天主文档管理会话并查询消息送达回执。侧栏按版本更新会话摘要与状态，搜索、切换、改名等操作由主文档处理。发送消息后，客户端等待宿主返回实际写入结果。连接中断时按已有操作编号查询回执，不能把通道投递成功当作业务完成。
 - 工作区控制器发布包含修订号的目录快照，聊天按快照读取草稿选项。创建工作树、文件操作、终端连接和系统目录选择仍由对应的受限接口处理。
 - 布局控制器返回标签位置和可见性。宿主将各标签的独立文档限制在批准的区域内。跨栏移动复用原文档及终端连接，切换会话时重新绑定。
 
@@ -159,7 +159,7 @@ make dev-desktop LOCAL_MARKET=1
 
 打开插件市场，默认进入 **本地开发**。点击 **刷新本地索引**，查看插件、预检权限并确认安装。修改源码后在另一终端重复第一条命令，刷新本地索引并选择 **重新安装**。调试时可以沿用同一版本号。如果预检后制品内容发生变化，请刷新并重新预检。打包本身不会触发安装。
 
-`PLUGIN` 也接受仓库外的源码目录，例如 `make plugin-local PLUGIN="$HOME/agistack-examples/acme.hello"`。要打包 `plugins/` 下所有带清单的项目，运行 `make plugin-local PLUGIN=all`。这些命令调用 `plugin publish` 进行严格构建、签名并原子替换同名制品。只对可信源码使用此命令，Rust 构建脚本会在开发机执行。
+`PLUGIN` 也接受仓库外的源码目录，例如 `make plugin-local PLUGIN="$HOME/agistack-examples/acme.hello"`。要打包 `plugins/` 下所有带清单的项目，运行 `make plugin-local PLUGIN=all`。开发脚本在独立的 `archives/` 目录显式调用 `plugin publish --overwrite`，保留同一版本反复构建、签名和原子替换的工作方式。只对可信源码使用此命令，Rust 构建脚本会在开发机执行。
 
 Web 开发使用 `make dev LOCAL_MARKET=1`，另开终端运行 `make dev-web`。此模式使用回环地址和独立 SQLite 数据目录，忽略项目 `.env` 中的存储配置。启动前仍需取消终端导出的 PostgreSQL 和 S3 连接变量。Cloud 保持登录验证，首次使用请按[本地管理员配置](model-network.md)初始化账户。
 
@@ -179,10 +179,24 @@ Web 开发使用 `make dev LOCAL_MARKET=1`，另开终端运行 `make dev-web`�
 
 ```sh
 export AGISTACK_LOCAL_MARKET_DIR="$PWD/dist"
-mkdir -p "$AGISTACK_LOCAL_MARKET_DIR"
 target/debug/agistack-host plugin publish plugins/agistack.plan-todo \
-  --key "$PUBLISHER_KEY" --target "dir://$AGISTACK_LOCAL_MARKET_DIR"
+  --key "$PUBLISHER_KEY" --target "dir://$AGISTACK_LOCAL_MARKET_DIR" --dry-run
 ```
+
+`--dry-run` 在临时目录中构建和验证制品，需要时签名。它检查目标格式、目录中的同名制品和索引参数，不写入目标目录或索引，也不向 OCI 仓库发起推送或验证远端凭据。标准输出保留 `Dry-run publish`、发布者和摘要。标准错误另行说明尚未发布。确认目标和摘要后，去掉 `--dry-run` 才会发布。
+
+手动发布到 `dir://` 时，完全相同的制品可复用。遇到同名不同内容，命令保留原件并以非零状态退出。要同时保留两份，请改用其他目标目录。确认需要替换后，可以显式加 `--overwrite`。使用 `oci://` 的发布命令及仓库策略保持不变。
+
+如需同时生成目录索引，传入 `--index-out` 和不含凭据、查询参数或片段的公开 HTTPS `--base-url`。以下示例只检查配置和制品。
+
+```sh
+target/debug/agistack-host plugin publish plugins/agistack.plan-todo \
+  --key "$PUBLISHER_KEY" --target "dir://$AGISTACK_LOCAL_MARKET_DIR" \
+  --index-out "$AGISTACK_LOCAL_MARKET_DIR/index.json" \
+  --base-url https://market.example/packages --sign-index --dry-run
+```
+
+正式发布时，制品与索引分两步写入。若已显示 `Published`，但索引更新失败，先用 `plugin verify` 和 `plugin index-verify` 检查各自结果。需要修复索引时，使用下文的 `plugin index-gen` 单独生成，避免再次发布制品。
 
 ### 本地索引与安装规则
 
@@ -230,10 +244,10 @@ agistack-host plugin verify "$pkg" --trusted-keys trusted-keys.json
 
 ### 首次安装
 
-`default_plugins` 定义首次安装的包。所有 Profile 都安装 `agistack.llm-router`、`agistack.agent-runtime` 和 `agistack.tools-workspace`。Cloud 和 Desktop 在后台安装这些包及 `agistack.rightbar`，Desktop 还安装 `agistack.dev-workspace`。Headless 与 ACP 等待安装完成后再接受首个请求。已有 Profile 可在市场单独安装侧栏，也可选择 Developer Workstation 组合包。文件、终端、变更和计划标签需要相应的业务插件声明入口，已安装旧包需单独升级。
+`default_plugins` 定义首次安装的包。所有 Profile 都安装 `agistack.llm-router`、`agistack.agent-runtime`、`agistack.tools-workspace` 和 `agistack.skills-rules`。Cloud 和 Desktop 在后台安装这些包及 `agistack.cloud-edge`、`agistack.rightbar` 和 `agistack.deliverables`。Cloud 另装 `agistack.cloud-sandbox`，Desktop 另装 `agistack.dev-workspace`。Headless 与 ACP 等待安装完成后再接受首个请求。已有 Profile 可在市场单独安装侧栏，也可选择 Developer Workstation 组合包。文件、终端、变更和计划标签需要相应的业务插件声明入口，已安装旧包需单独升级。
 
 1. 用 `--seed-plugins-dir <路径>` 或环境变量 `AGISTACK_SEED_PLUGINS_DIR` 指向宿主可读的签名制品目录，启动参数优先。先匹配 `<id>.agipkg`，否则选择 `<id>-<版本>.agipkg` 中最高的稳定语义版本。只有缺包时才访问内置官方签名索引。已找到的包校验失败会直接报错。
-2. 仓库开发可运行 `make plugin-seeds`，按输出设置两个临时目录变量并选择 Cloud 或 Desktop 启动命令。该目标构建七个签名包，仅将临时发布者公钥写入新目录的各个 Profile。开发用的制品目录还包含可选的变更和计划插件，可在插件管理页通过制品路径安装。结束时删除临时私钥。需要脱机首装时请备齐对应 Profile 所需的所有包。
+2. 仓库开发可运行 `make plugin-seeds`，按输出设置两个临时目录变量并选择 Cloud 或 Desktop 启动命令。脚本读取各 Profile 的默认清单，合并去重后构建签名包，并额外提供可选的计划插件。仅将临时发布者公钥写入新目录的各个 Profile，结束时删除临时私钥。
 3. 已有安装目录、配置补丁或版本记录的 Profile 不自动补装。首次安装状态保存在 `<data-dir>/profiles/<profile>/.bootstrap-state.json`，中断后从未成功的步骤继续。管理员通过 `GET /api/v1/plugins/bootstrap` 查询进度，修复错误后通过 `POST /api/v1/plugins/bootstrap/retry` 重试。已成功的步骤在用户停用、卸载后不会重做。
 4. `--skip-default-plugins` 仅跳过本次自动安装。显式传入 `--plugin-package` 时也跳过默认列表。安全模式 `--disable-external-plugins` 同时禁止启动补装、首装重试和市场批量安装。这些选项不会清除先前进度。
 

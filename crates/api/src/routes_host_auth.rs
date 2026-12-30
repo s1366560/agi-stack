@@ -379,7 +379,7 @@ async fn auth_logout(
             .headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         if principal.auth_method == "jwt" {
-            if let Ok(cookies) = crate::client_tickets::revoke(&state, &headers, None) {
+            if let Ok(cookies) = crate::client_tickets::revoke_lease(&state, &headers, None, true) {
                 for cookie in cookies {
                     response.headers_mut().append(header::SET_COOKIE, cookie);
                 }

@@ -305,6 +305,13 @@ int64_t agistack_macos_sc_capture(uint32_t target_display_id,
     }
 }
 
+void agistack_macos_request_microphone(void) {
+    @autoreleasepool {
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
+                                 completionHandler:^(BOOL granted) { (void)granted; }];
+    }
+}
+
 int64_t agistack_macos_microphone_status(void) {
     @autoreleasepool {
         return (int64_t)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];

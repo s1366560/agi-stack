@@ -9,6 +9,22 @@ import { planCiImpact } from './ci-impact.mjs';
 
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
+test('CI queues main pushes without displacing pending commits and cancels only superseded PRs', () => {
+  const workflow = readFileSync(path.join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const header = workflow.split('\njobs:')[0];
+  assert.match(header, /push:\s+branches: \[main\]/);
+  const concurrency = header.match(/^concurrency:\n((?:  .*\n)+)/m)?.[1];
+  assert.ok(concurrency);
+  const group = concurrency.match(/^  group: \$\{\{ (.*) \}\}$/m)?.[1];
+  assert.equal(group, [
+    "github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number)",
+    "github.event_name == 'push' && 'ci-main-push'",
+    "format('ci-run-{0}', github.run_id)",
+  ].join(' || '));
+  assert.match(concurrency, /^  queue: \$\{\{ github\.event_name == 'push' && 'max' \|\| 'single' \}\}$/m);
+  assert.match(concurrency, /^  cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m);
+});
+
 function collectLocalScriptClosure(startFiles) {
   const visited = new Set();
   const queue = [...startFiles];

@@ -16,6 +16,7 @@ import {
   SIGNED_SUITE_NAMES,
   WASM_CORE_CRATES,
   WASM_GUEST_CRATES,
+  affectsDesktopRelease,
   affectedE2eSuitesForPlugins,
   findCrateDirForFile,
   formatGithubOutputs,
@@ -299,9 +300,15 @@ export function planCiImpact({
         runWebFrontend = true;
         generatedDirsTouched.add(`plugins/${pluginId}/contracts/src/generated`);
       }
-      if (pluginId === 'agistack.browser' || pluginId === 'agistack.lsp' || pluginId === 'agistack.opensky') {
+      if (['agistack.browser', 'agistack.lsp', 'agistack.opensky', 'agistack.cua'].includes(pluginId)) {
         runMarketPrograms = true;
       }
+    }
+
+    if (file.startsWith('apps/cua-helper/')) {
+      directPlugins.add('agistack.cua');
+      runMarketPrograms = true;
+      classified = true;
     }
 
     if (file.startsWith('apps/desktop/')) {
@@ -381,14 +388,7 @@ export function planCiImpact({
       if (file.startsWith('scripts/lib/css-hygiene')) {
         runWebFrontend = true;
       }
-      if (
-        file.startsWith('scripts/desktop-')
-        || file === 'scripts/lib/rfc2253-dn.mjs'
-        || file === 'scripts/plugin-governance/client-readiness.mjs'
-        || file === 'scripts/plugin-governance/semver.mjs'
-      ) {
-        runDesktopFrontend = true;
-      }
+      if (affectsDesktopRelease(file)) runDesktopFrontend = true;
       if (
         file.startsWith('scripts/check-k8s-chart')
         || file === 'scripts/lib/dockerfile-workspace.mjs'
@@ -400,6 +400,7 @@ export function planCiImpact({
       if (
         file === 'scripts/check-market-publication.mjs'
         || file === 'scripts/plugin-local.mjs'
+        || file === 'scripts/lib/profile-defaults.mjs'
         || file === 'scripts/desktop-update-manifest.mjs'
         || file === 'scripts/plugin-governance/policy-parity.test.mjs'
         || (/^scripts\/plugin-governance\/[^/]+\.mjs$/.test(file) && !file.endsWith('.test.mjs'))
@@ -421,7 +422,7 @@ export function planCiImpact({
       }
     }
 
-    if (/^\.github\/workflows\/plugin-(?:build|market-index|programs)\.yml$/.test(file)) {
+    if (/^\.github\/workflows\/plugin-(?:build|cli|pack|market-index|programs)\.yml$/.test(file)) {
       runScriptTests = true;
     }
     if (file === '.github/workflows/plugin-programs.yml' || file === '.github/workflows/plugin-market-index.yml') {
@@ -465,6 +466,9 @@ export function planCiImpact({
     ) {
       runPgIntegration = true;
       classified = true;
+    } else if (file === 'tests/e2e/cua/linux.py' || file === 'tests/e2e/cua/linux_wayland.py') {
+      signedSuites.add('tools-e2e');
+      classified = true;
     } else if (/^tests\/e2e\//.test(file) && !classified) {
       const owner = E2E_TEST_OWNER.get(file);
       if (owner) {
@@ -473,10 +477,6 @@ export function planCiImpact({
         // Non-CI or newly added E2E test: fail-closed on signed suites if under tests/e2e/.
         runAllSigned = true;
       }
-      classified = true;
-    }
-
-    if (/^apps\/cua-helper\//.test(file)) {
       classified = true;
     }
 

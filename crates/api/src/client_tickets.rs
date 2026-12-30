@@ -16,6 +16,8 @@ use crate::contracts_host::ClientBootGraphDto;
 use crate::state::ApiState;
 
 const COOKIE: &str = "agistack_modules";
+const LEASE_SESSION_COOKIE: &str = "agistack_lease_session";
+const LEASE_SESSION_SCOPE_PREFIX: &str = "__session__:";
 const SANDBOX_ASSET_SCOPE_PREFIX: &str = "sandbox_asset_";
 const TTL: u64 = 120;
 const MAX_TICKETS: usize = 2048;
@@ -135,8 +137,19 @@ pub(crate) fn lease_owner(
     Ok(UiLeaseOwner::new(&state.project_id, principal, &session_id))
 }
 
+fn lease_session_scope(session_id: &str) -> String {
+    format!(
+        "{LEASE_SESSION_SCOPE_PREFIX}{}",
+        agistack_vault_auth::sha256_hex(session_id.as_bytes())
+    )
+}
+
 fn cookie_name(lease: Option<&str>) -> String {
-    lease.map_or_else(|| COOKIE.into(), |id| format!("{COOKIE}_{id}"))
+    match lease {
+        None => COOKIE.into(),
+        Some(id) if id.starts_with(LEASE_SESSION_SCOPE_PREFIX) => LEASE_SESSION_COOKIE.into(),
+        Some(id) => format!("{COOKIE}_{id}"),
+    }
 }
 
 fn asset_cookie(
@@ -151,6 +164,19 @@ fn asset_cookie(
         "{name}={key}; Max-Age={age}; Path=/api/v1/plugins/; HttpOnly; SameSite=Strict{secure}"
     ))
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// Issue one session-scoped `agistack_lease_session` cookie covering all live
+/// UI leases owned by this login session. Live lease membership and pinned
+/// module revisions are enforced authoritatively by `PluginManager::ui_lease_asset`
+/// and `PluginManager::ui_lease`.
+pub(crate) fn issue_lease_session(
+    state: &ApiState,
+    headers: &HeaderMap,
+) -> Result<HeaderValue, StatusCode> {
+    let session = bearer_session(state, headers)?;
+    let scope = lease_session_scope(&session.session_id);
+    issue_revisions(state, headers, BTreeMap::new(), Some(&scope))
 }
 
 pub(crate) fn issue_for(
@@ -289,17 +315,14 @@ fn issue_revisions(
     Ok(value)
 }
 
-/// Revoke every rotation of a released lease. Logout covers the entire
-/// authenticated session, including its ordinary boot-graph ticket.
-pub(crate) fn revoke(
+fn revoke_scope(
     state: &ApiState,
-    headers: &HeaderMap,
+    session: &AuthClaims,
+    current: u64,
     lease: Option<&str>,
-) -> Result<Vec<HeaderValue>, StatusCode> {
-    let session = bearer_session(state, headers)?;
-    let current = now()?;
-    let expired: BTreeSet<Option<String>> = if let Some(backend) = &state.asset_tickets.backend {
-        let mut set: BTreeSet<Option<String>> = backend
+) -> Result<BTreeSet<Option<String>>, StatusCode> {
+    if let Some(backend) = &state.asset_tickets.backend {
+        return backend
             .revoke_for_session(
                 &session.user_id,
                 &session.session_id,
@@ -307,47 +330,85 @@ pub(crate) fn revoke(
                 lease,
                 current,
             )
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-            .into_iter()
-            .collect();
-        set.insert(lease.map(str::to_owned));
-        set
-    } else {
-        let mut expired = BTreeSet::new();
-        // A successfully released lease can still have a browser cookie after
-        // the Host restarted or an earlier ticket was evicted from the cache.
-        expired.insert(lease.map(str::to_owned));
-        let mut tickets = state
-            .asset_tickets
-            .tickets
-            .lock()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        tickets.retain(|ticket| {
-            let remove = ticket.session.session_id == session.session_id
-                && ticket.session.user_id == session.user_id
-                && ticket.session.tenant_id == session.tenant_id
-                && (lease.is_none() || ticket.lease.as_deref() == lease);
-            if remove {
-                expired.insert(ticket.lease.clone());
-            }
-            !remove
-        });
-        if lease.is_none() {
-            // A restored window may have transferred the same lease to a new
-            // login. Its cookie shares the old name but belongs to that login.
-            for ticket in tickets
-                .iter()
-                .filter(|t| t.valid_until > current && t.lease.is_some())
-            {
-                expired.remove(&ticket.lease);
-            }
+            .map(|items| items.into_iter().collect())
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let mut expired = BTreeSet::new();
+    let mut tickets = state
+        .asset_tickets
+        .tickets
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    tickets.retain(|ticket| {
+        let remove = ticket.session.session_id == session.session_id
+            && ticket.session.user_id == session.user_id
+            && ticket.session.tenant_id == session.tenant_id
+            && (lease.is_none() || ticket.lease.as_deref() == lease);
+        if remove {
+            expired.insert(ticket.lease.clone());
         }
-        expired
-    };
-    expired
-        .into_iter()
-        .map(|id| asset_cookie(state.secure_transport, id.as_deref(), "", 0))
-        .collect()
+        !remove
+    });
+    if lease.is_none() {
+        // A restored window may have transferred the same legacy lease to a new
+        // login. Its cookie shares the old name but belongs to that login.
+        for ticket in tickets
+            .iter()
+            .filter(|t| t.valid_until > current && t.lease.is_some())
+        {
+            expired.remove(&ticket.lease);
+        }
+    }
+    Ok(expired)
+}
+
+fn has_cookie(headers: &HeaderMap, name: &str) -> bool {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|h| h.to_str().ok())
+        .flat_map(|h| h.split(';'))
+        .filter_map(|s| s.trim().split_once('='))
+        .any(|(k, _)| k == name)
+}
+
+/// Revoke lease asset cookies for either a single released lease or full logout.
+/// When `revoke_session_cookie` is `true` (logout or the owner's last active lease
+/// was released), revokes and expires `agistack_lease_session`.
+pub(crate) fn revoke_lease(
+    state: &ApiState,
+    headers: &HeaderMap,
+    lease: Option<&str>,
+    revoke_session_cookie: bool,
+) -> Result<Vec<HeaderValue>, StatusCode> {
+    let session = bearer_session(state, headers)?;
+    let current = now()?;
+    let session_scope = lease_session_scope(&session.session_id);
+    let mut expired = revoke_scope(state, &session, current, lease)?;
+    if let Some(key) = lease {
+        let legacy_name = cookie_name(Some(key));
+        if has_cookie(headers, &legacy_name) {
+            expired.insert(Some(key.to_owned()));
+        }
+        if revoke_session_cookie {
+            let session_expired = revoke_scope(state, &session, current, Some(&session_scope))?;
+            expired.extend(session_expired);
+            expired.insert(Some(session_scope));
+        }
+    } else {
+        // Logout always clears ordinary boot-graph and session-scoped lease cookies
+        // even after a Host restart or cache eviction.
+        expired.insert(None);
+        expired.insert(Some(session_scope));
+    }
+    let mut emitted_names = BTreeSet::new();
+    let mut out = Vec::new();
+    for id in expired {
+        if emitted_names.insert(cookie_name(id.as_deref())) {
+            out.push(asset_cookie(state.secure_transport, id.as_deref(), "", 0)?);
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) struct AssetAccess(Option<Arc<BTreeMap<String, String>>>);
@@ -363,11 +424,115 @@ impl AssetAccess {
         headers: &HeaderMap,
         lease: &str,
     ) -> Result<(Self, UiLeaseOwner), Response> {
+        if headers.contains_key(header::AUTHORIZATION)
+            || headers.contains_key("x-api-key")
+            || headers.contains_key("x-agistack-ipc-secret")
+            || !state.require_auth
+        {
+            let (access, owner) = Self::resolve_for(state, headers, Some(lease)).await?;
+            return Ok((
+                access,
+                owner.ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())?,
+            ));
+        }
+        if let Some(res) = Self::resolve_lease_session_cookie(state, headers).await {
+            return res;
+        }
+        // Rolling-upgrade read fallback for legacy per-lease `agistack_modules_{lease_id}` cookies.
         let (access, owner) = Self::resolve_for(state, headers, Some(lease)).await?;
         Ok((
             access,
             owner.ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())?,
         ))
+    }
+
+    async fn resolve_lease_session_cookie(
+        state: &ApiState,
+        headers: &HeaderMap,
+    ) -> Option<Result<(Self, UiLeaseOwner), Response>> {
+        let current = match now() {
+            Ok(ts) => ts,
+            Err(code) => return Some(Err(code.into_response())),
+        };
+        let keys: Vec<&str> = headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|h| h.to_str().ok())
+            .flat_map(|h| h.split(';'))
+            .filter_map(|s| s.trim().split_once('='))
+            .filter(|(name, _)| *name == LEASE_SESSION_COOKIE)
+            .map(|(_, v)| v)
+            .collect();
+        if keys.is_empty() {
+            return None;
+        }
+        let mut matched: Option<AuthClaims> = None;
+        for key in keys {
+            if let Some(backend) = &state.asset_tickets.backend {
+                let ticket_hash = agistack_vault_auth::sha256_hex(key.as_bytes());
+                let ticket = match backend.lookup(&ticket_hash, current) {
+                    Ok(v) => v,
+                    Err(_) => return Some(Err(StatusCode::SERVICE_UNAVAILABLE.into_response())),
+                };
+                if let Some(t) = ticket.filter(|t| {
+                    t.valid_until_secs > current
+                        && t.lease_id.as_deref()
+                            == Some(lease_session_scope(&t.session.session_id).as_str())
+                }) {
+                    matched = Some(t.session);
+                    break;
+                }
+            } else {
+                let tickets = match state.asset_tickets.tickets.lock() {
+                    Ok(guard) => guard,
+                    Err(_) => return Some(Err(StatusCode::SERVICE_UNAVAILABLE.into_response())),
+                };
+                if let Some(t) = tickets.iter().rev().find(|t| {
+                    t.key == key
+                        && t.valid_until > current
+                        && t.lease.as_deref()
+                            == Some(lease_session_scope(&t.session.session_id).as_str())
+                }) {
+                    matched = Some(t.session.clone());
+                    break;
+                }
+            }
+        }
+        let session = matched?;
+        if let Err(code) = verify_membership(state, &session) {
+            return Some(Err(code.into_response()));
+        }
+        let mut principal = PrincipalContext {
+            tenant_id: session.tenant_id.clone(),
+            user_id: session.user_id.clone(),
+            email: session.email.clone(),
+            role: session.role.as_str().into(),
+            permissions: state
+                .kernel
+                .permissions()
+                .effective_permissions_for_role(session.role.as_str()),
+            auth_method: "jwt".into(),
+        };
+        if let Some(resp) = crate::governance::enforce_principal_governance(
+            state,
+            &mut principal,
+            Some(session.session_id.as_str()),
+        )
+        .await
+        {
+            return Some(Err(resp));
+        }
+        let owner = UiLeaseOwner::from_parts(
+            &state.project_id,
+            &principal.tenant_id,
+            &principal.user_id,
+            &principal.role,
+            "jwt",
+            &session.session_id,
+        );
+        // Live lease ownership and pinned module revisions are enforced
+        // authoritatively by `PluginManager::ui_lease_asset` / `ui_lease`.
+        Some(Ok((Self(None), owner)))
     }
 
     async fn resolve_for(

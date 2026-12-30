@@ -53,6 +53,8 @@ test('manual builds select only declared official plugins and never accept paths
   assert.deepEqual(Object.fromEntries(fx.read('output').trim().split('\n').map(line => line.split('='))), {
     plugin_ids: '["agistack.bot","agistack.lsp"]', native_ids: '["agistack.lsp"]',
     portable_ids: '["agistack.bot"]', run_plugins: 'true', run_native: 'true',
+    portable_batches: '[{"batch":1,"plugins":["agistack.bot"]}]',
+    native_batches: '[{"batch":1,"plugins":["agistack.lsp"]}]',
   });
   assert.deepEqual(fx.run('--plugins=all').plugin_ids, all);
   for (const plugins of ['', 'bot', 'all,agistack.bot', 'agistack.bot,', 'agistack-plugin-json-tools',
@@ -128,6 +130,8 @@ test('unrelated lock edits, host changes and metadata do not schedule packages',
   fx.commit();
   const plan = fx.run('--event=push', '--before', fx.base, '--github-output', 'out');
   assert.deepEqual(plan.plugin_ids, []);
+  assert.deepEqual(plan.portable_batches, []);
+  assert.deepEqual(plan.native_batches, []);
   assert.equal(plan.run_plugins, false);
   assert.equal(plan.run_native, false);
   assert.match(fx.read('out'), /^native_ids=\[\]$/m);
@@ -155,7 +159,8 @@ test('missing diffs, unsafe changes, build inputs and packaging changes fail clo
   }
   assert.deepEqual(fx.run('--event=pull_request').plugin_ids, all);
   for (const f of ['rust-toolchain.toml', 'Cargo.toml', '.github/workflows/plugin-build.yml',
-    'scripts/ci-plugin-plan.mjs', 'apps/host/src/plugin_cli/project/check.rs', 'plugins/agistack.removed/agistack-plugin.toml',
+    'scripts/ci-plugin-plan.mjs', 'scripts/ci-plugin-pack.mjs', '.github/workflows/plugin-pack.yml',
+    '.github/workflows/plugin-cli.yml', 'apps/host/src/plugin_cli/project/check.rs', 'plugins/agistack.removed/agistack-plugin.toml',
     'unknown/build-system', 'new-toolchain.config']) {
     assert.deepEqual(fx.plan(f).plugin_ids, all, f);
   }
@@ -164,22 +169,50 @@ test('missing diffs, unsafe changes, build inputs and packaging changes fail clo
   assert.deepEqual(fx.run('--event=push', '--before', fx.base).plugin_ids, all);
 });
 
+test('batches isolate native dependencies and cover every selected ID once with bounded, balanced runners', () => {
+  const select = plugins => planPluginBuild({ repoRoot: root, plugins });
+  const full = select('all');
+  assert.deepEqual(full.native_batches, [{ batch: 1, plugins: full.native_ids }]);
+  assert.deepEqual(full.portable_batches.flatMap(b => b.plugins), full.portable_ids);
+  for (const n of [1, 2, 6, 7, 12, 13, full.portable_ids.length]) {
+    const ids = full.portable_ids.slice(0, n);
+    const plan = select([...ids].reverse().join(','));
+    assert.equal(plan.native_batches.length, 0);
+    assert.equal(plan.portable_batches.length, Math.ceil(n / 6));
+    assert.deepEqual(plan.portable_batches.flatMap(b => b.plugins), ids);
+    const sizes = plan.portable_batches.map(b => b.plugins.length);
+    assert.ok(Math.max(...sizes) <= 6 && Math.min(...sizes) >= 1);
+    assert.ok(Math.max(...sizes) - Math.min(...sizes) <= 1);
+    plan.portable_batches.forEach((b, i) => assert.equal(b.batch, i + 1));
+  }
+  const native = select('agistack.lsp');
+  assert.deepEqual(native.portable_batches, []);
+  assert.deepEqual(native.native_batches, [{ batch: 1, plugins: ['agistack.lsp'] }]);
+});
+
 test('real inventory maps native dependencies and distinguishes the CUA guest from its host sidecar', () => {
   const plan = (...changedFiles) => planPluginBuild({ repoRoot: root, changedFiles });
   const inventory = loadWorkspaceInventory(root);
   const manual = planPluginBuild({ repoRoot: root, plugins: 'all' });
-  assert.deepEqual(manual.plugin_ids, inventory.officialPlugins.map(p => p.id).sort());
-  assert.deepEqual(manual.native_ids, ['agistack.browser', 'agistack.lsp', 'agistack.opensky']);
+  const envelope = 'agistack.automations';
+  assert.deepEqual(manual.plugin_ids, inventory.officialPlugins.map(p => p.id).filter(id => id !== envelope).sort());
+  const components = ['agistack.orchestration', 'agistack.workflows'];
+  assert.deepEqual(planPluginBuild({ repoRoot: root, plugins: envelope }).plugin_ids, components);
+  assert.deepEqual(plan('plugins/' + envelope + '/agistack-plugin.toml').plugin_ids, components);
+  assert.deepEqual(manual.native_ids, ['agistack.browser', 'agistack.cua', 'agistack.lsp', 'agistack.opensky']);
   const cua = plan('plugins/agistack.cua/agistack-plugin.toml', 'apps/cua-mcp/src/main.rs');
   assert.deepEqual(cua.plugin_ids, ['agistack.cua']);
-  assert.deepEqual(cua.native_ids, []);
+  assert.deepEqual(cua.native_ids, ['agistack.cua']);
+  for (const file of ['macos/main.swift', 'windows/build.ps1', 'linux/src/main.rs']) {
+    assert.deepEqual(plan('apps/cua-helper/' + file).native_ids, ['agistack.cua']);
+  }
   assert.deepEqual(plan('crates/desktop-surface-protocol/src/lib.rs').plugin_ids, ['agistack.opensky']);
   assert.deepEqual(plan('crates/adapters-browser/assets/snapshot.js', 'apps/lsp-mcp/src/main.rs').native_ids,
     ['agistack.browser', 'agistack.lsp']);
   const sdk = plan('crates/plugin-sdk/src/lib.rs');
   assert.ok(sdk.plugin_ids.includes('agistack.agent-runtime'));
   assert.ok(sdk.plugin_ids.includes('agistack.bot'));
-  assert.deepEqual(sdk.native_ids, ['agistack.opensky']);
+  assert.deepEqual(sdk.native_ids, ['agistack.cua', 'agistack.opensky']);
   assert.deepEqual(plan('packages/plugin-ui-sdk/src/sessionNames.ts').plugin_ids,
     ['agistack.agent-runtime', 'agistack.dev-workspace']);
 });

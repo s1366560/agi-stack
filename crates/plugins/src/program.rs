@@ -262,6 +262,24 @@ pub fn stage_native_companion(
     stage: &Path,
     companion: &mut PluginNativeCompanionSpec,
 ) -> Result<(), String> {
+    stage_companion(source, stage, companion, "-ui")
+}
+
+/// Stage a service-only executable using the same size and digest checks as UI companions.
+pub fn stage_desktop_helper(
+    source: &Path,
+    stage: &Path,
+    helper: &mut PluginNativeCompanionSpec,
+) -> Result<(), String> {
+    stage_companion(source, stage, helper, "-helper")
+}
+
+fn stage_companion(
+    source: &Path,
+    stage: &Path,
+    companion: &mut PluginNativeCompanionSpec,
+    dev_sibling_suffix: &'static str,
+) -> Result<(), String> {
     let name = checked_program_name(&companion.program, "native companion")?.to_owned();
     if !companion.program_variants.is_empty() {
         return Err("program_variants is generated".into());
@@ -271,7 +289,7 @@ pub fn stage_native_companion(
         stage,
         &name,
         &StagePolicy {
-            dev_sibling_suffix: "-ui",
+            dev_sibling_suffix,
             limit: COMPANION_LIMIT,
             label: "native companion",
         },
@@ -394,7 +412,11 @@ pub(crate) fn validate(
             )?;
         }
     }
-    if let Some(companion) = &m.ui.native_companion {
+    for companion in
+        m.ui.native_companion
+            .iter()
+            .chain(m.runtime.desktop_helper.iter())
+    {
         let name = checked_program_name(&companion.program, "native companion")?;
         validate_named_program(
             name,
@@ -605,6 +627,46 @@ mod tests {
         }
         m.runtime.mcp_servers[0]["program"] = json!("../untrusted");
         assert!(crate::manifest::check_package_transport(&m).is_err());
+    }
+
+    #[test]
+    fn desktop_helper_is_signed_verified_and_pinned_until_its_owner_exits() {
+        let stage = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let folder = source.path().join("programs").join(target());
+        let name = "agistack-cua-helper";
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(filename(name, &target())), b"helper one").unwrap();
+        let mut m = PluginManifestV2::new(
+            "example.service",
+            "Service",
+            "1.0.0",
+            PluginRuntimeKind::WasmModule,
+        );
+        m.schema_version = agistack_runtime::PLUGIN_SCHEMA_VERSION_V2_1.into();
+        m.runtime.parallel = true;
+        m.runtime.entry = Some("backend/plugin.wasm".into());
+        m.permissions.required = vec!["event:request:host.service.example".into()];
+        let helper = m.runtime.desktop_helper.insert(PluginNativeCompanionSpec {
+            program: name.into(),
+            program_variants: BTreeMap::new(),
+        });
+        stage_desktop_helper(source.path(), stage.path(), helper).unwrap();
+        assert!(stage_desktop_helper(source.path(), stage.path(), helper).is_err());
+        let part = part_path(name, &target(), 0);
+        let files = BTreeMap::from([(part.clone(), b"helper one".to_vec())]);
+        assert!(validate(&m, &BTreeMap::new()).is_err());
+        validate(&m, &files).unwrap();
+        let helper = m.runtime.desktop_helper.as_ref().unwrap();
+        let resolved = resolve_native_companion(stage.path(), helper)
+            .unwrap()
+            .unwrap();
+        let path = resolved.path.clone();
+        fs::write(stage.path().join(part), b"helper two").unwrap();
+        assert!(resolve_native_companion(stage.path(), helper).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"helper one");
+        drop(resolved);
+        assert!(!path.exists());
     }
 
     #[test]

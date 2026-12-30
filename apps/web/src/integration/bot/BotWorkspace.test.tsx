@@ -10,7 +10,6 @@ import { localeRuntime } from '../../i18n/localeRuntime';
 import { draftBot } from '@agistack/bot-ui/testing';
 import { task, message } from '@agistack/bot-ui/testing';
 import BotWorkspace from '@agistack/bot-ui';
-import { BotHeaderAction } from '@agistack/bot-ui/header';
 
 function render(element: ReactElement) {
   const owner = crypto.randomUUID();
@@ -161,14 +160,6 @@ describe('Isolated Bot workspace', () => {
       model:'',workspace:'',tools:[],targets:[],allow_network:false,approval_mode:'ask_before_action'}));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
-  it('opens scoped status and exposes unread and approval counts', async () => {
-    const { sdk } = setup({});
-    const open = vi.fn();
-    render(<BotHeaderAction sdk={sdk} open={open} />);
-    fireEvent.click(await screen.findByLabelText(/1 unread · 3 pending approvals/));
-    expect(open).toHaveBeenCalledOnce();
-  });
-
   it('keeps drafts per conversation and reuses the nonce after a lost acknowledgement', async () => {
     const { sdk, sent, fetch } = setup({
       bots: [bot, { ...draftBot(), name: 'Research', id: 'research' }],
@@ -497,19 +488,16 @@ describe('Bot timeline and management', () => {
 });
 
 describe('Bot operation recovery', () => {
-  it('requires an explicit outcome and evidence and fences a manual resolution', async () => {
+  it('shows failed delegations without manual outcome controls or automatic retry', async () => {
     const { sdk, commands } = setup({
-      tasks:[task({revision:33,state:'unknown',target:'acp:checker',result:'No response'})],
+      tasks:[task({revision:33,state:'failed',target:'acp:checker',result:'No response',
+        failure:{domain:'coordination',severity:'error',effect:'unknown',code:'DELEGATION_FAILED',diagnostic_id:'d',actions:[]}})],
     });
     render(<BotWorkspace sdk={sdk} host={{}} />);
-    const button = await screen.findByRole('button', {name:'Confirm outcome'});
-    fireEvent.change(screen.getByPlaceholderText('Evidence'), {target:{value:'未执行'}});
-    expect(button).toBeDisabled();
-    fireEvent.click(screen.getByRole('radio', {name:'Confirmed not executed'}));
-    fireEvent.click(button);
-    await waitFor(() => expect(commands).toContainEqual({
-      action:'resolve',operation_id:expect.any(String),expected_revision:33,task_id:'task',outcome:'not_executed',text:'未执行',
-    }));
+    await screen.findByPlaceholderText('Send a message…');
+    expect(screen.queryByRole('button', {name:/Confirm outcome|Stop tracking/})).toBeNull();
+    expect(screen.queryByPlaceholderText('Evidence')).toBeNull();
+    expect(commands.some(c => ['resolve', 'stop_tracking', 'retry'].includes(c.action))).toBe(false);
   });
 
   it('recovers acknowledged requests by operation ID without issuing another POST', async () => {

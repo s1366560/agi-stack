@@ -36,6 +36,7 @@ function Harness({
   notices,
   tasks,
   reviewNotifications,
+  manage = true,
   onNotify,
   onAssemblyChanged,
 }: {
@@ -44,10 +45,11 @@ function Harness({
   notices?: NotificationStore;
   tasks?: ReturnType<PanelIssues['for']>;
   reviewNotifications?: boolean;
+  manage?: boolean;
   onNotify: (msg: string) => void;
   onAssemblyChanged: () => Promise<void>;
 }) {
-  useSessionDynamicPlugins(true, sessionId, registry, onNotify, onAssemblyChanged, false, 'default', notices, reviewNotifications);
+  useSessionDynamicPlugins(true, sessionId, registry, onNotify, onAssemblyChanged, false, 'default', notices, reviewNotifications, manage, 'cloud');
   return (
     <SlotRegistryProvider registry={registry}>
       <PluginTaskProvider panel={tasks}>
@@ -93,7 +95,7 @@ function renderSessions(notices?: NotificationStore, canReadTasks = true, review
       title, reason: 'Inspect telemetry', action: 'install', source, version: '0.1.0', permissions: ['ui:notify'],
     }),
     select: (sessionId: string | null) => rerender(<Harness {...props} sessionId={sessionId} />),
-    authorize: (allow: boolean) => rerender(<Harness {...props} sessionId="s1" reviewNotifications={allow} />),
+    authorize: (allow: boolean) => rerender(<Harness {...props} sessionId="s1" reviewNotifications={allow} manage={allow} />),
     mount: (sessionId: string, slot = 'conversation.composer') =>
       emit('host.session_plugin.mounted', {
         session_id: sessionId, plugin_id: 'acme.chart', rev: 'v1', title: 'Chart',
@@ -127,6 +129,37 @@ describe('useSessionDynamicPlugins (Section 3.6.2 & 3.6.3)', () => {
   const inspected = { ...sampleInspection, id: 'agistack.observability', permissions_optional: ['ui:notify'],
     trusted: true, signer_key_id: 'trusted' };
 
+  async function inspect() {
+    vi.mocked(hostApiClient.inspectPlugin).mockResolvedValueOnce(inspected);
+    await act(async()=>{ fireEvent.click(screen.getByTestId('recommend-review-notifications')); });
+    expect(screen.getByTestId('install-permissions-summary')).toBeVisible();
+  }
+
+  it('offers a safe request instead of submitting or inspecting after losing plugin management',async()=>{
+    const {recommend,authorize}=renderSessions(new NotificationStore());
+    authorize(false);
+    recommend();
+    expect(screen.queryByTestId('plugin-recommend-confirm-btn')).toBeNull();
+    expect(screen.queryByTestId('recommend-review-notifications')).toBeNull();
+    await act(async()=>{fireEvent.click(screen.getByRole('button',{name:'Copy request'}));});
+    expect(document.body.innerHTML).not.toContain('/private/');
+    expect(hostApiClient.inspectPlugin).not.toHaveBeenCalled();
+    expect(hostApiClient.installPlugin).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{platforms:['desktop']},/only in the desktop/i],
+    [{compatibility:{...sampleInspection.compatibility,state:'incompatible'}},/incompatible/i],
+  ] as const)('explains unsupported recommendations before submitting %o',async(override,message)=>{
+    const {recommend}=renderSessions();
+    vi.mocked(hostApiClient.inspectPlugin).mockResolvedValueOnce({...inspected,...override} as typeof inspected);
+    recommend();
+    await act(async()=>{fireEvent.click(screen.getByTestId('recommend-review-notifications'));});
+    expect(screen.getByText(message)).toBeVisible();
+    expect(screen.queryByTestId('plugin-recommend-confirm-btn')).toBeNull();
+    expect(hostApiClient.installPlugin).not.toHaveBeenCalled();
+  });
+
   it('binds an optional recommendation grant to the inspected package only after an explicit choice', async () => {
     const { recommend } = renderSessions(undefined, true, true);
     vi.mocked(hostApiClient.inspectPlugin).mockResolvedValueOnce(inspected);
@@ -134,7 +167,7 @@ describe('useSessionDynamicPlugins (Section 3.6.2 & 3.6.3)', () => {
     expect(hostApiClient.inspectPlugin).not.toHaveBeenCalled();
     expect(screen.queryByTestId('notification-grant')).toBeNull();
     fireEvent.click(screen.getByTestId('recommend-review-notifications'));
-    expect(screen.getByTestId('plugin-recommend-confirm-btn')).toBeDisabled();
+    expect(screen.getByTestId('recommend-review-notifications')).toBeDisabled();
     const toggle = await screen.findByTestId('notification-grant');
     expect(toggle).not.toBeChecked();
     expect(hostApiClient.inspectPlugin).toHaveBeenCalledWith({ spec: '/private/package.agipkg' });
@@ -163,6 +196,8 @@ describe('useSessionDynamicPlugins (Section 3.6.2 & 3.6.3)', () => {
     fireEvent.click(await screen.findByTestId('notification-grant'));
     recommend('Replacement', '/other/package.agipkg');
     expect(screen.queryByTestId('notification-grant')).toBeNull();
+    await inspect();
+    expect(screen.getByTestId('notification-grant')).not.toBeChecked();
     await act(async () => { fireEvent.click(screen.getByTestId('plugin-recommend-confirm-btn')); });
     expect(vi.mocked(hostApiClient.installPlugin).mock.calls[0][0]).not.toHaveProperty('allow_notifications');
   });
@@ -175,7 +210,8 @@ describe('useSessionDynamicPlugins (Section 3.6.2 & 3.6.3)', () => {
     fireEvent.click(screen.getByTestId('recommend-review-notifications'));
     authorize(false);
     expect(screen.queryByTestId('recommend-review-notifications')).toBeNull();
-    expect(screen.getByTestId('plugin-recommend-confirm-btn')).toBeEnabled();
+    expect(screen.queryByTestId('plugin-recommend-confirm-btn')).toBeNull();
+    expect(screen.getByRole('button',{name:'Copy request'})).toBeEnabled();
     authorize(true);
     await act(async () => finish(inspected));
     expect(screen.queryByTestId('notification-grant')).toBeNull();
@@ -221,6 +257,7 @@ describe('useSessionDynamicPlugins (Section 3.6.2 & 3.6.3)', () => {
     let finish!: (task: PluginTaskDto) => void;
     vi.mocked(hostApiClient.installPlugin).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
     recommend();
+    await inspect();
     const confirm = () => screen.getByTestId('plugin-recommend-confirm-btn');
     fireEvent.click(confirm());
     expect(confirm()).toBeDisabled();
@@ -232,7 +269,7 @@ describe('useSessionDynamicPlugins (Section 3.6.2 & 3.6.3)', () => {
     recommend('New recommendation');
     await act(async () => finish({ ...receipt, needs_restart: true }));
     expect(screen.getByText('New recommendation')).toBeVisible();
-    expect(confirm()).toBeEnabled();
+    expect(screen.getByTestId('recommend-review-notifications')).toBeEnabled();
     expect(notices.read().current).toMatchObject([{ title: expect.stringMatching(/restart/i) }]);
     notices.read().current[0].action?.run();
     expect(open).toHaveBeenCalledExactlyOnceWith('plugins:tasks');
@@ -245,6 +282,7 @@ describe('useSessionDynamicPlugins (Section 3.6.2 & 3.6.3)', () => {
     const { recommend, open, onNotify, onAssemblyChanged } = renderSessions(notices);
     vi.mocked(hostApiClient.installPlugin).mockRejectedValueOnce(new Error('private source'));
     recommend();
+    await inspect();
     await act(async () => { fireEvent.click(screen.getByTestId('plugin-recommend-confirm-btn')); });
     expect(notices.read().current).toMatchObject([{ id: 'submission' }]);
     expect(screen.queryByTestId('plugin-recommend-confirm-btn')).toBeNull();
@@ -271,8 +309,13 @@ describe('useSessionDynamicPlugins (Section 3.6.2 & 3.6.3)', () => {
     const { recommend, select, onNotify } = renderSessions(notices);
     vi.mocked(hostApiClient.installPlugin).mockResolvedValueOnce({ ...receipt, status: 'pending' });
     recommend();
+    await inspect();
     await act(async () => { fireEvent.click(screen.getByTestId('plugin-recommend-confirm-btn')); });
-    expect(screen.queryByTestId('plugin-recommendation-card')).toBeNull();
+    expect(screen.getByTestId('recommend-progress')).toHaveTextContent(/pending/i);
+    select('s2');
+    select('s1');
+    expect(screen.getByTestId('recommend-progress')).toHaveTextContent(/pending/i);
+    expect(screen.queryByTestId('plugin-recommend-confirm-btn')).toBeNull();
     expect(notices.read()).toMatchObject({ recent: [], current: [] });
     select('s2');
     vi.mocked(hostApiClient.listPluginTasks).mockResolvedValueOnce([receipt]);
@@ -288,6 +331,7 @@ describe('useSessionDynamicPlugins (Section 3.6.2 & 3.6.3)', () => {
     vi.mocked(hostApiClient.installPlugin).mockResolvedValueOnce(receipt);
     onAssemblyChanged.mockRejectedValueOnce(new Error('private diagnostics'));
     recommend();
+    await inspect();
     await act(async () => { fireEvent.click(screen.getByTestId('plugin-recommend-confirm-btn')); });
     expect(screen.queryByTestId('plugin-recommendation-card')).toBeNull();
     expect(notices.read().recent).toMatchObject([{ title: expect.stringMatching(/completed/i) }]);
@@ -305,6 +349,7 @@ describe('useSessionDynamicPlugins (Section 3.6.2 & 3.6.3)', () => {
     let finish!: (task: PluginTaskDto) => void;
     vi.mocked(hostApiClient.installPlugin).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
     recommend();
+    await inspect();
     fireEvent.click(screen.getByTestId('plugin-recommend-confirm-btn'));
     dispose('s1');
     await act(async () => finish({ ...receipt, status: 'failed' }));
@@ -317,6 +362,7 @@ describe('useSessionDynamicPlugins (Section 3.6.2 & 3.6.3)', () => {
     const { recommend, onNotify, onAssemblyChanged } = renderSessions();
     vi.mocked(hostApiClient.installPlugin).mockResolvedValueOnce(receipt);
     recommend();
+    await inspect();
     expect(screen.queryByTestId('recommend-review-notifications')).toBeNull();
     expect(screen.queryByTestId('notification-grant')).toBeNull();
     await act(async () => { fireEvent.click(screen.getByTestId('plugin-recommend-confirm-btn')); });
@@ -330,6 +376,7 @@ describe('useSessionDynamicPlugins (Section 3.6.2 & 3.6.3)', () => {
     const { recommend, onNotify, open } = renderSessions(notices, false);
     vi.mocked(hostApiClient.installPlugin).mockRejectedValueOnce(new Error('private diagnostics'));
     recommend();
+    await inspect();
     await act(async () => { fireEvent.click(screen.getByTestId('plugin-recommend-confirm-btn')); });
     expect(notices.read().current).toMatchObject([{ title: expect.stringMatching(/Change unconfirmed/i) }]);
     expect(JSON.stringify(notices.read())).not.toContain('private');

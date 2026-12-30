@@ -109,14 +109,12 @@ impl X11InputMapper {
                     None
                 }
             }
-            4 if ev.event == targets.approval => Some(SurfaceEvent::ApprovalScroll {
-                delta_y: -48.0,
-                reached_bottom: false,
-            }),
-            5 if ev.event == targets.approval => Some(SurfaceEvent::ApprovalScroll {
-                delta_y: 48.0,
-                reached_bottom: false,
-            }),
+            4 if ev.event == targets.approval => {
+                Some(SurfaceEvent::ApprovalScroll { delta_y: -48.0 })
+            }
+            5 if ev.event == targets.approval => {
+                Some(SurfaceEvent::ApprovalScroll { delta_y: 48.0 })
+            }
             _ => None,
         }
     }
@@ -140,9 +138,9 @@ impl X11InputMapper {
 
         let keysym = self.keysym_for_event(ev.detail, ev.state)?;
 
-        // Escape: global Approval Deny (when Approval Card is open) or EmergencyStop / double-Escape.
+        // Only Escape delivered to the card itself may deny. Root grabs are for stop.
         if keysym == 0xff1b {
-            if approval_open {
+            if approval_open && ev.event == targets.approval {
                 return Some(SurfaceEvent::ApprovalHotkeyDeny);
             }
             let now = Instant::now();
@@ -165,6 +163,13 @@ impl X11InputMapper {
         if ev.event == targets.panel {
             return match keysym {
                 0xff08 => Some(SurfaceEvent::ImeBackspace),
+                0xffff => Some(SurfaceEvent::ImeDeleteForward),
+                0xff51 => Some(SurfaceEvent::ImeCursorLeft),
+                0xff53 => Some(SurfaceEvent::ImeCursorRight),
+                0xff50 => Some(SurfaceEvent::ImeCursorHome),
+                0xff57 => Some(SurfaceEvent::ImeCursorEnd),
+                0xff52 => Some(SurfaceEvent::ImeHistoryPrev),
+                0xff54 => Some(SurfaceEvent::ImeHistoryNext),
                 0xff0d | 0xff8d => Some(SurfaceEvent::ImeSubmit {
                     reset_session: clean_mods.contains(KeyButMask::SHIFT),
                 }),
@@ -230,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn x11_approval_hotkeys_route_escape_and_ctrl_shift_return_on_root_grab() {
+    fn x11_only_focused_card_escape_denies_and_global_escape_still_stops() {
         let mut mapper = test_mapper();
         let targets = X11InputTargets {
             root: 1,
@@ -242,6 +247,13 @@ mod tests {
         let esc_on_root = key_event(targets.root, 9, KeyButMask::default());
         assert_eq!(
             mapper.map_key_press(&esc_on_root, targets, None, true),
+            Some(SurfaceEvent::EscapePressed {
+                double_escape: false
+            })
+        );
+        let esc_on_card = key_event(targets.approval, 9, KeyButMask::default());
+        assert_eq!(
+            mapper.map_key_press(&esc_on_card, targets, None, true),
             Some(SurfaceEvent::ApprovalHotkeyDeny)
         );
 
@@ -251,11 +263,14 @@ mod tests {
             Some(SurfaceEvent::ApprovalHotkeyApprove)
         );
 
+        let plain_return = key_event(targets.root, 10, KeyButMask::default());
         assert_eq!(
-            mapper.map_key_press(&esc_on_root, targets, None, false),
-            Some(SurfaceEvent::EscapePressed {
-                double_escape: false
-            })
+            mapper.map_key_press(&plain_return, targets, None, true),
+            None
         );
+        assert!(matches!(
+            mapper.map_key_press(&esc_on_root, targets, None, false),
+            Some(SurfaceEvent::EscapePressed { .. })
+        ));
     }
 }

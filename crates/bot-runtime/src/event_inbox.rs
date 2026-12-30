@@ -73,6 +73,24 @@ impl Job {
 }
 
 impl Account {
+    fn interrupted_bridge(&mut self, child: &mut Job, code: &str, message: &str, effects: bool) {
+        use agistack_contracts::recovery::{EffectStatus, FailureDomain, FailureInfo};
+        let mut failure = FailureInfo::new(FailureDomain::Coordination, code)
+            .operation(child.task.request_id.clone());
+        if !effects {
+            failure.effect = EffectStatus::None;
+        }
+        child.task.failure = Some(failure);
+        child.task.side_effects_possible = Some(effects);
+        self.publish_outcome(child, BotState::Failed, message);
+    }
+
+    // Publish activity without invalidating the approval card or its in-flight poll.
+    fn save_approval_activity(&mut self, mut child: Job) {
+        child.seq = self.tick();
+        self.jobs.insert(child.task.task_id.clone(), child);
+    }
+
     /// Ingest a pushed `BotDomainEvent` from `agistack.bot-agent-bridge` or
     /// `agistack.bot-acp`. Updates child task state durably and wakes the parent
     /// coordinator immediately without waiting for polling.
@@ -80,7 +98,13 @@ impl Account {
         let Some(mut child) = self.jobs.remove(&event.task_id) else {
             return false;
         };
-        if !child.external() || child.task.state.terminal() {
+        // A delayed question cannot replace an outstanding cancellation or
+        // create a new approval request in the coordinator's inbox.
+        if !child.external()
+            || child.task.state.terminal()
+            || (child.stopping()
+                && matches!(&event.payload, BotEventPayload::TaskApprovalRequired { .. }))
+        {
             self.jobs.insert(event.task_id, child);
             return false;
         }
@@ -103,10 +127,7 @@ impl Account {
         let conv_id = child.task.conversation_id.clone();
         child.task.last_heartbeat_ms = Some(ts);
         if child.refreshes_pending_approval(&event.payload) {
-            // Publish liveness to incremental readers without changing the
-            // decision revision, clearing an in-flight poll or echoing the question.
-            child.seq = self.tick();
-            self.jobs.insert(event.task_id, child);
+            self.save_approval_activity(child);
             self.sync_mission_tasks(&conv_id);
             return true;
         }
@@ -164,23 +185,21 @@ impl Account {
                         "changes": files,
                     });
                     if let Err(reason) = self.propose_changes(&mut child, &reply) {
-                        self.finish(&mut child, BotState::Unknown, &reason);
+                        self.fail_interrupted(&mut child, &reason);
                     }
                 } else if !result.trim().is_empty() {
                     self.finish(&mut child, BotState::Completed, result);
                 } else {
-                    self.finish(
-                        &mut child,
-                        BotState::Unknown,
-                        "Missing delegated completion evidence.",
-                    );
+                    self.fail_interrupted(&mut child, "Missing delegated completion evidence.");
                 }
             }
             BotEventPayload::TaskFailed {
                 message,
                 side_effects_possible,
+                retryable,
                 ..
             } => {
+                child.auto_retry_blocked |= !*retryable;
                 child.task.side_effects_possible = Some(*side_effects_possible);
                 self.finish(&mut child, BotState::Failed, message);
             }
@@ -188,12 +207,13 @@ impl Account {
                 elapsed_ms,
                 side_effects_possible,
             } => {
-                child.task.side_effects_possible = Some(*side_effects_possible);
-                let msg = format!(
-                    "Delegated task timed out after {}ms. Coordinator may retry or escalate.",
-                    elapsed_ms
+                let msg = format!("Delegated task timed out after {}ms.", elapsed_ms);
+                self.interrupted_bridge(
+                    &mut child,
+                    "DELEGATION_TIMED_OUT",
+                    &msg,
+                    *side_effects_possible,
                 );
-                self.finish(&mut child, BotState::Unknown, &msg);
             }
             BotEventPayload::TaskCancelled { reason } => {
                 self.finish(&mut child, BotState::Cancelled, reason);
@@ -203,13 +223,28 @@ impl Account {
                 side_effects_possible,
                 ..
             } => {
-                child.task.side_effects_possible = Some(*side_effects_possible);
-                self.finish(&mut child, BotState::Unknown, reason);
+                self.interrupted_bridge(
+                    &mut child,
+                    "DELEGATION_ORPHANED",
+                    reason,
+                    *side_effects_possible,
+                );
             }
             _ => {}
         }
 
-        self.save(child);
+        // Bridge deliveries run independently. Acceptance and progress can arrive
+        // after the question. Keep their events and coordinator wakeups.
+        if child.awaiting_peer()
+            && matches!(
+                &event.payload,
+                BotEventPayload::TaskAccepted { .. } | BotEventPayload::TaskProgress { .. }
+            )
+        {
+            self.save_approval_activity(child);
+        } else {
+            self.save(child);
+        }
         let milestone = event.is_progress_milestone();
         if event.needs_coordinator_attention() {
             if let Some(parent) = parent_id.as_ref().and_then(|pid| self.jobs.get_mut(pid)) {
@@ -319,9 +354,10 @@ mod tests {
             },
         };
         assert!(acc.ingest_bridge_event(timeout));
-        assert_eq!(acc.jobs[&child_id].task.state, BotState::Unknown);
+        assert_eq!(acc.jobs[&child_id].task.state, BotState::Failed);
         assert_eq!(acc.jobs[&child_id].task.side_effects_possible, Some(false));
-        assert_eq!(acc.jobs[&parent_id].phase, Phase::Observe);
+        assert!(!acc.jobs[&child_id].can_auto_retry());
+        assert_eq!(acc.jobs[&parent_id].phase, Phase::Review);
         assert_eq!(acc.jobs[&parent_id].coordinator_inbox.len(), 1);
     }
 
@@ -388,7 +424,7 @@ mod tests {
         let mut risky = acc
             .prepare_child(&parent, "acp:coder", "mutate".into())
             .unwrap();
-        risky.task.state = BotState::Unknown;
+        risky.task.state = BotState::Failed;
         risky.task.side_effects_possible = Some(true);
         let risky_id = risky.task.task_id.clone();
         acc.save(risky);
@@ -398,24 +434,12 @@ mod tests {
                 &json!({"action": "retry_child", "task_id": risky_id, "text": "try"})
             )
             .is_err());
-        // Older journals may lack the optional side-effect flag. Unknown
-        // execution cannot become a new call through either control path.
-        acc.jobs
-            .get_mut(&risky_id)
-            .unwrap()
-            .task
-            .side_effects_possible = None;
-        let count = acc.jobs.len();
-        for action in ["retry_child", "cancel_and_redelegate"] {
-            assert!(acc
-                .observe(
-                    &mut parent,
-                    &json!({"action": action, "task_id": risky_id, "text": "try"})
-                )
-                .is_err());
-            assert_eq!(acc.jobs.len(), count);
-            assert_eq!(acc.jobs[&risky_id].task.state, BotState::Unknown);
-        }
+        assert!(acc
+            .observe(
+                &mut parent,
+                &json!({"action":"cancel_and_redelegate","task_id":risky_id,"text":"try"})
+            )
+            .is_err());
 
         // Coordinator can answer a child bot waiting for input
         let mut waiting = acc

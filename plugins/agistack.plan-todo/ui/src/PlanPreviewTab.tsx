@@ -8,7 +8,7 @@ import { usePlan } from './provider';
 import { useFeedback } from './Feedback';
 
 function PlanHeading({ sdk }: { sdk: PluginUiSdk }) {
-  const { plan, approve, deciding } = usePlan();
+  const { plan, approve, deciding, locateDecision } = usePlan();
   const [submitting, setBusy] = useState(false);
   const feedback = useFeedback();
   const busy = submitting || !!deciding || feedback.busy;
@@ -36,7 +36,12 @@ function PlanHeading({ sdk }: { sdk: PluginUiSdk }) {
           {status}
         </span>
       </div>
-      {pending && (
+      {locateDecision && (pending || plan.receipt) && (
+        <Button className="btn ghost sm" type="button" onClick={locateDecision}>
+          {(sdk.scope.getSnapshot().locale.startsWith('zh') ? zhCN : en)['plan.locateDecision']}
+        </Button>
+      )}
+      {pending && !locateDecision && (
         <div className="rightbar-toolbar-actions">
           <Button className="btn primary sm" disabled={busy} onClick={() => submit(true)}>
             <CheckCircle2 size={12} />
@@ -49,8 +54,8 @@ function PlanHeading({ sdk }: { sdk: PluginUiSdk }) {
         </div>
       )}
     </div>
-    {pending && feedback.comparison}
-    {pending && <div style={{display:'flex', padding:'4px 10px'}}>{feedback.field(busy)}</div>}
+    {pending && !locateDecision && feedback.comparison}
+    {pending && !locateDecision && <div style={{display:'flex', padding:'4px 10px'}}>{feedback.field(busy)}</div>}
     </>
   );
 }
@@ -58,7 +63,7 @@ function PlanHeading({ sdk }: { sdk: PluginUiSdk }) {
 export function PlanPreviewTab({ host, sdk }: { host?: Pick<HostViewContext, 'onOpenFile'>; sdk: PluginUiSdk }): React.JSX.Element {
   const { translate: t, Markdown } = sdk.ui;
   const { sessionId, locale } = usePluginScope(sdk);
-  const { plan, todos, mode, modeUnconfirmed, changeMode, sdk: provider } = usePlan();
+  const { plan, todos, mode, modeUnconfirmed, changeMode, locateDecision, sdk: provider } = usePlan();
   const canPlan = !!sessionId && !!provider;
   const [switching, setSwitching] = useState(false);
   const [fileFailure, setFileFailure] = useState<typeof plan>();
@@ -75,8 +80,8 @@ export function PlanPreviewTab({ host, sdk }: { host?: Pick<HostViewContext, 'on
 
   return (
     <div className="plan-preview-tab" data-testid="rightbar-plan-tab">
-      {plan && <PlanHeading sdk={sdk} key={JSON.stringify([sessionId, plan.version])} />}
-      <PlanDecision />
+      {plan && <PlanHeading sdk={sdk} key={JSON.stringify([sessionId, plan.version,plan.updated_at_ms])} />}
+      {!locateDecision && <PlanDecision />}
       <ModeIssue />
       {plan && fileFailure === plan && <div role="alert" className="plan-dispatch">{text['plan.openFileFailed']}</div>}
       <div className="plan-preview-scroll">

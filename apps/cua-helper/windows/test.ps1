@@ -2,8 +2,16 @@ param([string]$BuildDir = 'target\cua-windows-test')
 $ErrorActionPreference = 'Stop'
 $helper = [System.IO.Path]::GetFullPath((Join-Path $BuildDir 'agistack-cua-helper.exe'))
 $fixture = [System.IO.Path]::GetFullPath((Join-Path $BuildDir 'Fixture.exe'))
+$policy = [System.IO.Path]::GetFullPath((Join-Path $BuildDir 'AccessTests.exe'))
+& "$PSScriptRoot\build.ps1" -Output $policy -AccessTests
+& $policy
+if ($LASTEXITCODE -ne 0) { throw 'Windows access policy tests failed.' }
 & "$PSScriptRoot\build.ps1" -Output $helper
 & "$PSScriptRoot\build.ps1" -Output $fixture -Fixture
+$windowTests = [System.IO.Path]::GetFullPath((Join-Path $BuildDir 'WindowTests.exe'))
+& "$PSScriptRoot\build.ps1" -Output $windowTests -WindowTests
+& $windowTests
+if ($LASTEXITCODE -ne 0) { throw 'Window identity checks failed.' }
 
 function Start-FixtureProcess([string]$Path, [string]$Arguments) {
     $config = New-Object System.Diagnostics.ProcessStartInfo
@@ -141,6 +149,21 @@ try {
     $mac.Key = [System.Text.Encoding]::UTF8.GetBytes($secret)
     $proof = $mac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($nonce))
     if ([System.BitConverter]::ToString($proof).Replace('-', '').ToLowerInvariant() -cne $hello.proof) { throw 'Bad proof.' }
+    foreach ($method in @('capabilities', 'requestPermission')) {
+        $status = Invoke-CuaFixture $method @{permission = 'accessibility'}
+        $expected = @{desktopLocked=$false; accessibility=$true; captureAvailable=$true;
+                      screenRecording=$true; systemInput=$false}
+        foreach ($field in $expected.Keys) {
+            if ($status.$field -isnot [bool] -or $status.$field -ne $expected[$field]) {
+                throw "Windows $method failed $field preflight. $($status.recoveryGuidance)"
+            }
+        }
+        if ($status.elevated -isnot [bool]) { throw "Windows $method missing elevation status." }
+        if ($status.responsibleProcess.pid -ne $proc.Id) { throw "Windows $method helper PID mismatch." }
+    }
+    if ((Invoke-CuaFixture 'openSettings' @{permission = 'accessibility'}).opened -ne $false) {
+        throw 'Windows helper must not open privacy settings.'
+    }
     $session = @{ session_id = 'fixture'; input_mode = 'background' }
     $session.input_generation = (Invoke-CuaFixture 'begin_session').input_generation
     Invoke-CuaFixture 'listApps' @{input_generation = 'wrong'} 'invalid_session'
@@ -154,6 +177,7 @@ try {
     if ($window.Count -ne 1) { throw 'Expected one fixture window.' }
     $session.windowId = $window[0].windowId
     Invoke-CuaFixture 'getState' @{windowId = 'wrong'} 'invalid_window'
+    Invoke-CuaFixture 'getInputCapabilities' @{windowId = 'wrong'} 'invalid_window'
     if (-not (Invoke-CuaFixture 'getState' @{maxElements = 1}).truncated) { throw 'Missing truncation.' }
     $snapshot = Invoke-CuaFixture 'getState' @{details = $true}
     $preview = @($snapshot.elements | Where-Object { $_.title -ceq 'Document preview' -and $_.role -eq 'ControlType.Document' })

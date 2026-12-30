@@ -244,8 +244,8 @@ impl AgentRuntimePlugin {
                                 Err(_) => PluginHttpResponse::error(503, "context unavailable"),
                             };
                         }
-                        match rt.snapshot(sid).await {
-                            Ok(snap) => {
+                        match super::auth::session_view(&rt, sid).await {
+                            Ok((snap, _)) => {
                                 PluginHttpResponse::ok_json(&SessionSnapshotDto::from(&snap))
                             }
                             Err(e) => PluginHttpResponse::error(500, e.to_string()),

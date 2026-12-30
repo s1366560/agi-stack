@@ -218,7 +218,16 @@ fn gdi_capture_rect(
 
 pub(crate) fn probe_capture_ready() -> (bool, bool) {
     let _dpi = PhysicalPixelsGuard::enter();
-    let gdi_ok = gdi_capture_rect(0, 0, 1, 1).is_ok();
+    // A capability probe must not blit even one pixel. The actual capture
+    // still checks for secure desktops and excluded targets at point of use.
+    // SAFETY: release the same DC on this thread, without reading its contents.
+    let gdi_ok = unsafe {
+        let dc = GetDC(null_mut());
+        if !dc.is_null() {
+            let _ = ReleaseDC(null_mut(), dc);
+        }
+        !dc.is_null()
+    };
     let wgc_ok = probe_wgc_available();
     (gdi_ok || wgc_ok, wgc_ok)
 }

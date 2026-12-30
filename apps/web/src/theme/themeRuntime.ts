@@ -60,7 +60,7 @@ function resolveTheme(pref: ThemePreference, systemDark: boolean): ResolvedTheme
 
 function parsePreference(raw: string | null): ThemePreference {
   if (raw === 'light' || raw === 'dark' || raw === 'system') return raw;
-  return 'dark';
+  return 'system';
 }
 
 /**
@@ -159,7 +159,7 @@ export class ThemeRuntime {
   }
 
   resetDefaults(): void {
-    this.setPreference('dark');
+    this.setPreference('system');
     this.setFontSize('text', 14);
     this.setFontSize('code', 12.5);
     this.setFontSize('terminal', 12.5);

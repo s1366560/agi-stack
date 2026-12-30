@@ -90,7 +90,9 @@ jobs:
           path: ${{ runner.temp }}/mcp-artifacts
       - name: Assemble signed program inputs
         if: needs.programs.outputs.source == 'build'
-        run: node scripts/plugin-programs.mjs "$RUNNER_TEMP/mcp-artifacts"
+        env:
+          NATIVE_IDS: ${{ needs.programs.outputs.native_ids }}
+        run: node scripts/plugin-programs.mjs "$RUNNER_TEMP/mcp-artifacts" --plugins "$NATIVE_IDS"
 
       - name: Pack, sign, and verify .agipkg
         env:

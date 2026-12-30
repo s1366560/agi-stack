@@ -39,6 +39,7 @@ export interface DesktopUpdatePreferences {
 }
 
 export interface DesktopUpdateState {
+  reviewing?: boolean;
   currentVersion: string;
   capability: DesktopUpdateCapabilityMode;
   phase: DesktopUpdateStatusPhase;
@@ -58,7 +59,8 @@ export interface DesktopUpdaterBridge {
   getState: () => Promise<DesktopUpdateState>;
   checkForUpdates: () => Promise<DesktopUpdateState>;
   downloadUpdate: () => Promise<DesktopUpdateState>;
-  installAndRestart: () => Promise<boolean>;
+  installAndRestart: (version?:string) => Promise<boolean>;
+  onRestartCheck?: (inspect:()=>Promise<{token:string;items:string[];blocked:boolean}>) => ()=>void;
   setPreferences: (
     patch: Partial<DesktopUpdatePreferences>,
   ) => Promise<DesktopUpdatePreferences>;
@@ -87,6 +89,7 @@ export interface AgiStackDesktopBridge {
   setLocale?: (locale: string) => Promise<boolean>;
   onWorkspacePicked?: (cb: (workspacePath: string, selected?: string[]) => void) => () => void;
   onFoldersAdded?: (cb: (folderPaths: string[]) => void) => () => void;
+  setMenuCommands?: (commands:string[]) => Promise<boolean>;
   onMenuCommand?: (cb: (command: string) => void) => () => void;
   updater?: DesktopUpdaterBridge;
 }

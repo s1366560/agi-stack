@@ -60,6 +60,7 @@ enum Win32Cmd {
     RenderPanel {
         pixmap: Pixmap,
         corner_radius_px: f32,
+        input_rect: crate::render::Rect,
     },
     RenderOverlay {
         display_id: String,
@@ -209,6 +210,7 @@ impl SurfaceBackend for Win32Backend {
         self.send_cmd(Win32Cmd::RenderPanel {
             pixmap: rendered.pixmap.clone(),
             corner_radius_px: rendered.corner_radius_px,
+            input_rect: rendered.hits.input_box,
         });
     }
 
@@ -325,6 +327,7 @@ fn run_win32_thread(
             pill_mask: RoundedHitMask::default(),
             panel_mask: RoundedHitMask::default(),
             approval_mask: RoundedHitMask::default(),
+            panel_input_rect: crate::render::Rect::default(),
             main_hotkey_id: String::new(),
             approval_open: false,
             high_surrogate: None,
@@ -409,8 +412,7 @@ impl Win32WorkerState {
                     let hk_id = self
                         .hotkeys
                         .sync_hotkey(self.pill.hwnd, bound_hotkey.as_ref());
-                    self.hotkeys
-                        .sync_escape_stop(self.pill.hwnd, escape_armed || approval_open);
+                    self.hotkeys.sync_escape_stop(self.pill.hwnd, escape_armed);
                     self.hotkeys
                         .sync_approval_hotkey(self.pill.hwnd, approval_open);
                     WNDPROC_STATE.with(|slot| {
@@ -445,6 +447,7 @@ impl Win32WorkerState {
                 Win32Cmd::RenderPanel {
                     pixmap,
                     corner_radius_px,
+                    input_rect,
                 } => {
                     let primary = primary_of(&self.displays);
                     let (wx, wy, ww, _) = primary.work_rect;
@@ -459,6 +462,7 @@ impl Win32WorkerState {
                                 height: pixmap.height(),
                                 radius_px: corner_radius_px,
                             };
+                            s.panel_input_rect = input_rect;
                         }
                     });
                     if !was_visible {

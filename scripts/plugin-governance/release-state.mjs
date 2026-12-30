@@ -140,6 +140,7 @@ export function buildReleaseStateFromLiveIndex({
   verifySourceShaMatchesHead = true,
   requireSignature = true,
   trustedKeysPath = null,
+  hostCompatibilityPolicy = null,
 }) {
   const root = path.resolve(repoRoot);
   const keysFile = trustedKeysPath ?? path.join(root, 'market/trusted-publishers.json');
@@ -275,6 +276,18 @@ export function buildReleaseStateFromLiveIndex({
     }
     if (entryContentDigest !== null) withDigestCount += 1;
 
+    // A retained version can have unpublished manifest changes. Fill gaps in
+    // its signed metadata only from the prior receipt, never the checkout.
+    const retained = prevPkg && !planItem;
+    const sameArchive = retained && prevPkg.archive_sha256 === activeRaw.sha256
+      && prevPkg.release_tag === `${plugin.id}@${activeVersion}`;
+    const fallback = retained ? (sameArchive ? prevPkg : {}) : {
+      schema_version: plugin.schemaVersion,
+      host_api: plugin.hostApiRange,
+      service_contracts: Object.keys(plugin.serviceContracts ?? {}).length ? plugin.serviceContracts : null,
+      contract_fingerprint: plugin.contractFingerprint,
+      required_capabilities: plugin.requiredCapabilities?.length ? plugin.requiredCapabilities : null,
+    };
     const entry = {
       kind: plugin.origin,
       latest_stable_version: latestStable,
@@ -282,7 +295,7 @@ export function buildReleaseStateFromLiveIndex({
       exported_versions: exportedSorted,
       source_sha: entrySourceSha,
       published_at: activeRaw?.published_at ?? null,
-      schema_version: livePkg.schema_version ?? plugin.schemaVersion ?? null,
+      schema_version: livePkg.schema_version ?? fallback.schema_version ?? null,
       input_digest: entryInputDigest,
       content_digest: entryContentDigest,
       checksums_sha256: livePkg.checksums_sha256 ?? null,
@@ -294,22 +307,36 @@ export function buildReleaseStateFromLiveIndex({
       release_tag: `${plugin.id}@${activeVersion}`,
     };
 
-    if (livePkg.host_api ?? plugin.hostApiRange) entry.host_api = livePkg.host_api ?? plugin.hostApiRange;
-    if (livePkg.service_contracts ?? (plugin.serviceContracts && Object.keys(plugin.serviceContracts).length > 0 ? plugin.serviceContracts : null)) {
-      entry.service_contracts = livePkg.service_contracts ?? plugin.serviceContracts;
+    const signed = sameArchive ? rawVersionsByVer.get(livePkg.validated_version) : null;
+    for (const field of [
+      'host_api', 'service_contracts', 'service_fingerprints', 'contract_fingerprint',
+      'required_capabilities', 'min_host_version', 'min_client_version', 'verified_baselines',
+    ]) {
+      // Normalization omits empty collections. An explicit empty value still
+      // supersedes prior metadata.
+      const declared = signed?.contracts?.[field] ?? signed?.compatibility?.[field]
+        ?? signed?.compatibility_hints?.[field] ?? signed?.[field];
+      const value = livePkg[field] ?? (declared === undefined ? fallback[field] : null);
+      if (value) entry[field] = value;
     }
-    if (livePkg.service_fingerprints) entry.service_fingerprints = livePkg.service_fingerprints;
-    if (livePkg.contract_fingerprint ?? plugin.contractFingerprint) {
-      entry.contract_fingerprint = livePkg.contract_fingerprint ?? plugin.contractFingerprint;
-    }
-    if (livePkg.required_capabilities ?? (plugin.requiredCapabilities?.length ? plugin.requiredCapabilities : null)) {
-      entry.required_capabilities = livePkg.required_capabilities ?? plugin.requiredCapabilities;
-    }
-    if (livePkg.min_host_version) entry.min_host_version = livePkg.min_host_version;
-    if (livePkg.min_client_version) entry.min_client_version = livePkg.min_client_version;
-    if (livePkg.verified_baselines) entry.verified_baselines = livePkg.verified_baselines;
 
     packages[plugin.id] = entry;
+  }
+
+  const retiredPolicyMap = hostCompatibilityPolicy?.retired_packages ?? {};
+  for (const prevId of Object.keys(prevState?.packages ?? {}).sort()) {
+    if (packages[prevId]) continue;
+    const prevPkg = prevState.packages[prevId];
+    const policySpec = retiredPolicyMap[prevId] ?? null;
+    const isRetired = prevPkg?.status === 'retired' || Boolean(policySpec);
+    if (!isRetired) continue;
+    const replacedBy = policySpec?.replaced_by ?? prevPkg?.replaced_by ?? null;
+    packages[prevId] = {
+      ...prevPkg,
+      status: 'retired',
+      ...(replacedBy ? { replaced_by: replacedBy } : {}),
+      ...(policySpec?.retired_in_host ? { retired_in_host: policySpec.retired_in_host } : {}),
+    };
   }
 
   const totalCount = Object.keys(packages).length;
@@ -346,6 +373,22 @@ export function validateReleaseStateIntegrity({ releaseState, inventory }) {
     if (!pkg || typeof pkg !== 'object') {
       issues.push({ code: 'BLOCK_INVALID_RELEASE_STATE', plugin_id: id, message: `Malformed release-state entry for ${id}` });
       continue;
+    }
+    if (pkg.status !== undefined && pkg.status !== 'active' && pkg.status !== 'retired') {
+      issues.push({
+        code: 'BLOCK_INVALID_RELEASE_STATE',
+        plugin_id: id,
+        message: `Invalid release-state status '${String(pkg.status)}' for ${id} (expected 'active' or 'retired')`,
+      });
+    }
+    if (pkg.replaced_by !== undefined && pkg.replaced_by !== null) {
+      if (typeof pkg.replaced_by !== 'string' || !pkg.replaced_by.trim() || pkg.replaced_by.trim() === id) {
+        issues.push({
+          code: 'BLOCK_INVALID_RELEASE_STATE',
+          plugin_id: id,
+          message: `Invalid release-state replaced_by '${String(pkg.replaced_by)}' for ${id}`,
+        });
+      }
     }
     if (pkg.corrupted === true) {
       issues.push({ code: 'BLOCK_CORRUPTED_BASELINE', plugin_id: id, message: `Release state marks ${id} as corrupted` });

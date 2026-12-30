@@ -96,3 +96,46 @@ fn native_companion_requires_desktop_parallel_and_desktop_surface() {
     assert!(packaged.validate_source().is_err());
     packaged.validate().unwrap();
 }
+
+#[test]
+fn desktop_helper_belongs_to_one_parallel_wasm_service() {
+    let source = json!({
+        "schema_version":"2.1", "id":"demo.desktop", "name":"Desktop", "version":"1.0.0",
+        "runtime":{"kind":"wasm_module","parallel":true,"entry":"backend/plugin.wasm",
+            "desktop_helper":{"program":"demo-helper"}},
+        "permissions":{"required":["event:request:host.service.demo"]}
+    });
+    let parsed = |v| serde_json::from_value::<PluginManifestV2>(v).map_err(|e| e.to_string());
+    parsed(source.clone()).unwrap().validate_source().unwrap();
+    for (path, invalid) in [
+        ("/runtime/desktop_helper", json!(null)),
+        (
+            "/runtime/desktop_helper",
+            json!({"program":"demo-helper","args":["--exec"]}),
+        ),
+        ("/runtime/desktop_helper/program", json!("../demo")),
+        ("/runtime/kind", json!("wasm_js")),
+        ("/runtime/parallel", json!(false)),
+        ("/permissions/required", json!([])),
+        (
+            "/permissions/required",
+            json!(["event:request:host.service.*"]),
+        ),
+    ] {
+        let mut v = source.clone();
+        *v.pointer_mut(path).unwrap() = invalid;
+        assert!(
+            parsed(v).and_then(|m| m.validate_source()).is_err(),
+            "{path}"
+        );
+    }
+    let mut packaged = source;
+    packaged["runtime"]["desktop_helper"]["program_variants"] = json!({
+        "linux-x86_64":{"size": 1024,"chunks":1, "sha256":"a".repeat(64)}
+    });
+    let m = parsed(packaged.clone()).unwrap();
+    m.validate().unwrap();
+    assert!(m.validate_source().is_err());
+    packaged["runtime"]["desktop_helper"]["program_variants"]["linux-x86_64"]["chunks"] = json!(2);
+    assert!(parsed(packaged).unwrap().validate().is_err());
+}

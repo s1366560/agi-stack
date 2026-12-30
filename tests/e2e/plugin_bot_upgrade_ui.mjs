@@ -10,7 +10,7 @@ import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
 import {installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
 import {signedPackages} from './lib/signed_packages.mjs';
-import {botSurfaces,assertGuestBoundary} from './lib/plugin_frames.mjs';
+import {botSurfaces,assertGuestBoundary,clickGuestControl} from './lib/plugin_frames.mjs';
 import {release} from './lib/stream_upgrade.mjs';
 
 const {chromium}=createRequire(join(REPO_ROOT,'apps/web/package.json'))('playwright-core');
@@ -116,7 +116,7 @@ test('Bot pages keep their original UI and send work to the live version through
       await assertGuestBoundary(openButton);
       const [snapshot]=await Promise.all([
         page.waitForResponse(r=>new URL(r.url()).pathname===api+'/snapshot'),
-        openButton.click().finally(gate.resolve),
+        clickGuestControl(openButton).finally(gate.resolve),
       ]);
       assert.equal(snapshot.status(),200);
       const key=snapshot.request().headers()['x-agistack-ui-lease'];

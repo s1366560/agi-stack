@@ -24,6 +24,21 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it('keeps only the Bot workspace in an overlay when its navigation moves to Work', async () => {
+  const { isStandalone } = await import('./StandaloneView');
+  const bot = {
+    ...baseAssembly.views[0], plugin_id: 'agistack.bot', full_view_id: 'agistack.bot:workspace',
+    view: { ...baseAssembly.views[0].view, id: 'workspace', nav_group: 'work', entry: 'ui/client.mjs' },
+  };
+  expect(isStandalone(bot)).toBe(true);
+  expect(isStandalone({ ...bot, plugin_id: 'other' })).toBe(false);
+  expect(isStandalone({ ...bot, full_view_id: 'agistack.bot:other' })).toBe(false);
+  expect(isStandalone({ ...bot, view: { ...bot.view, id: 'other' } })).toBe(false);
+  expect(isStandalone({ ...bot, view: { ...bot.view, nav_group: 'workspace' } })).toBe(false);
+  expect(isStandalone({ ...bot, view: { ...bot.view, renderer: 'sandbox_iframe' } })).toBe(false);
+  expect(isStandalone({ ...bot, view: { ...bot.view, chrome: 'fullscreen' } })).toBe(false);
+});
+
 it('opens standalone header actions over a live canvas, closes on unload and preserves drafts', async () => {
   vi.spyOn(hostApiClient, 'getHealth').mockRejectedValue(new Error('offline'));
   vi.spyOn(hostApiClient, 'getPrincipal').mockResolvedValue({
@@ -444,7 +459,7 @@ it('requires StandaloneProvider compatibility on owned provider header actions w
       slots: [{ ...slot, module_url: leasedUrl }],
     },
   };
-  const principal = { tenant_id: 't1', user_id: 'u1', auth_method: 'ipc', email: '', role: 'member', permissions: [] };
+  const principal = { tenant_id: 't1', user_id: 'u1', auth_method: 'ipc', email: '', role: 'member', permissions: ['agistack.bot:use'] };
   const pages = new Map([[pluginId, lease]]);
   const sdkHook = renderHook(() => useHostPluginSdk(
     [pluginId], principal, vi.fn(), vi.fn(), vi.fn(), { [pluginId]: 'gen-1' }, undefined, undefined, pages,

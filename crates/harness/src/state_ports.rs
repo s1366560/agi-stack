@@ -72,6 +72,8 @@ pub trait StatePersistencePort: Send + Sync {
     fn delete_goal(&self, session_id: &str) -> CoreResult<()>;
     fn load_goals(&self) -> CoreResult<Vec<(String, SessionGoal)>>;
 
+    /// Atomically insert a new definition. Return false on an existing ID.
+    fn create_workflow(&self, def: &WorkflowDefinition) -> CoreResult<bool>;
     fn save_workflow(&self, def: &WorkflowDefinition) -> CoreResult<()>;
     fn load_workflows(&self) -> CoreResult<Vec<WorkflowDefinition>>;
 
@@ -147,6 +149,9 @@ impl agistack_orchestration_contracts::GoalStore for GoalStorage {
 }
 
 impl agistack_workflows_contracts::WorkflowStore for WorkflowStorage {
+    fn create_workflow(&self, def: &WorkflowDefinition) -> CoreResult<bool> {
+        self.0.create_workflow(def)
+    }
     fn save_workflow(&self, def: &WorkflowDefinition) -> CoreResult<()> {
         self.0.save_workflow(def)
     }

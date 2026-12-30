@@ -513,3 +513,22 @@ test('static mode rejects non-graduate empty changeset bumps when stored package
   assert.equal(plan.status, 'BLOCKED');
   assert.ok(plan.blockers.some((b) => b.code === VERDICT.BLOCK_EMPTY_BUMP && b.plugin_id === 'agistack.agent-runtime'));
 });
+
+test('changing either component releases the automation envelope once', (t) => {
+  const fx = createSyntheticWorkspace(t);
+  for (const id of ['agistack.orchestration', 'agistack.workflows', 'agistack.automations']) {
+    fx.write(`plugins/${id}/agistack-plugin.toml`, `id = "${id}"\nname = "Example"\nversion = "0.1.0"\n[runtime]\nkind = "declarative"\n`);
+  }
+  const baseline = fx.buildBaseline();
+  fx.write('plugins/agistack.orchestration/agistack-plugin.toml',
+    'id = "agistack.orchestration"\nname = "Updated"\nversion = "0.1.0"\n[runtime]\nkind = "declarative"\n');
+  fx.writeChangeset('schedule.json', {
+    schema_version: 1, id: 'schedule', summary: 'Schedule change',
+    changes: [{ plugin_id: 'agistack.orchestration', bump: 'patch' }],
+  });
+  const { plan } = runPlan(fx.root, baseline);
+  const envelope = plan.items.find((row) => row.plugin_id === 'agistack.automations');
+  assert.equal(envelope.action, 'publish');
+  assert.equal(envelope.to_version, '0.1.1');
+  assert.equal(envelope.bump_source, 'transitive');
+});

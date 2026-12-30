@@ -1,0 +1,24 @@
+[package]
+name = "agistack-cua-helper"
+description = "Linux window-scoped AT-SPI2 and X11 Computer Use endpoint."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Keep cargo build --workspace from replacing the Swift or C# helper on other systems.
+[[bin]]
+name = "agistack-cua-helper-linux"
+path = "src/main.rs"
+
+[target.'cfg(unix)'.dependencies]
+base64 = "0.22"
+hmac = "0.12"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+x11rb = { version = "0.14", default-features = false, features = ["res", "shape", "composite"] }
+zbus = { version = "6", default-features = false, features = ["tokio"] }

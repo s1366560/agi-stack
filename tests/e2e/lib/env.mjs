@@ -55,7 +55,7 @@ export function resolveBinaryPath(kind) {
   if (fromEnv && fromEnv.trim().length > 0) {
     return path.resolve(fromEnv.trim());
   }
-  return path.join(REPO_ROOT, spec.defaultRel);
+  return path.join(REPO_ROOT, spec.defaultRel + (process.platform === 'win32' ? '.exe' : ''));
 }
 
 export function assertBinaryExists(kind) {

@@ -1,16 +1,9 @@
 //! `agistack-host`: pure 5-responsibility Zero-Privilege Host bootloader powering
 //! `--profile cloud`, `--profile desktop`, `--profile headless`, and `--profile acp`.
 //!
-//! Host responsibilities ONLY:
-//! 1. Plugin lifecycle (`HostKernel` + `PluginManager`)
-//! 2. UI assembly (`/api/v1/ui/assembly`)
-//! 3. Event-driven inter-plugin bus (`HostEventBus`)
-//! 4. Dynamic route & WS isolation (`/api/v1/p/{plugin_id}/*`)
-//! 5. Security, RBAC permissions, users, tenants, and encrypted vault.
-//!
-//! All domain capabilities (Agent Loop, LLM, Tools, Plan/Todo, Orchestration,
-//! Skills, Workflows, Deliverables, Team, Memory/Graph, Dev Workspace, MCP, LSP,
-//! Browser, CUA, Observability, Plugin Tools) are equal zero-privilege plugins!
+//! Host responsibilities: plugin lifecycle, UI assembly, event bus, dynamic
+//! route/WS isolation (`/api/v1/p/{plugin_id}/*`), and security/RBAC/vault.
+//! All domain capabilities run as equal zero-privilege plugins.
 
 mod adapters;
 mod auth_bootstrap;
@@ -24,12 +17,14 @@ mod headless;
 mod host_contracts_cli;
 mod identity_adapter;
 mod logging;
+mod memory_graph_port;
 #[cfg(test)]
 use agistack_llm::echo as mock_model;
 mod otel;
 mod plugin_cli;
 mod plugins;
 mod profile_lock;
+mod ptc_port;
 mod sandbox_quota_wiring;
 mod sandbox_wiring;
 mod session_document;
@@ -58,7 +53,7 @@ use agistack_tools_builtin::BuiltinToolsHost;
 #[cfg(test)]
 use agistack_vault_auth::TenantRole;
 use agistack_vault_auth::TenantUserStore;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::adapters::{
     load_legacy_settings_map, resolve_shared_vault_cipher, HostSandboxConfig,
@@ -527,16 +522,33 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     }
     plugin_manager.enforce_package_trust();
     desktop_control::wire_desktop_companion_lifecycle(desktop_port.as_ref(), &plugin_manager);
+    let embedder = Some(build_local_embedder(llm_allow_loopback));
+    let id_port: Arc<dyn agistack_runtime::ScopedIdentityPort> = current_identity;
+    let ptc_port_ref: Arc<dyn agistack_core::agent::ptc::PtcRuntimePort> = ptc_runtime.clone();
     session_document::register(
         &plugin_manager,
         storage.plugin_documents.clone(),
-        Some(current_identity),
+        Some(Arc::clone(&id_port)),
+    )?;
+    ptc_port::register(
+        plugin_manager.kernel(),
+        ptc_port_ref,
+        Some(Arc::clone(&id_port)),
+    )?;
+    memory_graph_port::register_with_graph_resolver(
+        plugin_manager.kernel(),
+        Arc::clone(&storage.memory_resolver),
+        Arc::clone(&storage.graph_resolver),
+        embedder.clone(),
+        Some(id_port),
     )?;
     if let Some(dir) = &cli.local_market_dir {
         plugin_manager.market().enable_local_dir(dir)?;
     }
     let sweeper_harness = Arc::clone(&harness);
     let reconciler_coord = storage.workspace_coordinator.clone();
+    let (legacy_plans, legacy_todos) =
+        crate::session_document::legacy_plan_pair(storage.plugin_documents);
     agistack_guest_adapters::Resources {
         runtime_profile: cli.profile.as_str().to_string(),
         workspace_root: cli.workspace.clone(),
@@ -550,13 +562,10 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         graph: storage.graph,
         graph_resolver: Some(storage.graph_resolver),
         vectors: storage.vectors,
-        embedder: Some(build_local_embedder(llm_allow_loopback)),
+        embedder,
         image_resolver: Some(image_resolver),
-        legacy_plans: crate::session_document::legacy_document(
-            storage.plugin_documents.clone(),
-            "plans",
-        ),
-        legacy_todos: crate::session_document::legacy_document(storage.plugin_documents, "todos"),
+        legacy_plans,
+        legacy_todos,
         session_documents: storage.session_documents,
         state_persistence: Arc::new(SqliteStateAdapter(state_store)),
         schedule_ledger: Arc::new(crate::wiring::schedule::ScheduleJournal::new(
@@ -734,16 +743,15 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 None => None,
             };
 
-            // Structured handshake line consumed by apps/desktop Electron shell.
+            // Structured JSON handshake for apps/desktop and pipes; friendly URL on interactive TTY.
             println!(
                 "{}",
-                json!({
-                    "ready": true,
-                    "profile": cli.profile.as_str(),
-                    "port": actual_addr.port(),
-                    "url": format!("http://{}", actual_addr),
-                    "safe_mode": cli.disable_external_plugins,
-                })
+                cli::format_ready_banner(
+                    cli.profile,
+                    actual_addr,
+                    cli.disable_external_plugins,
+                    std::io::IsTerminal::is_terminal(&std::io::stdout()),
+                )
             );
 
             let drain_cfg = cloud_bootstrap::resolve_shutdown_drain_config(

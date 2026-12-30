@@ -15,7 +15,7 @@ function setup() {
     withdrawNotice:vi.fn((id:string)=>notices.delete(id)) };
   const fetch = vi.fn(async (path:string) => {
     if (path.startsWith('/revert')) throw Error('private diagnostic');
-    if (path.startsWith('/changes')) return [{path:'private-name',diff:'+line',status:'modified',added_lines:1,removed_lines:0}];
+    if (path.startsWith('/changes')) return [{path:'private-name',can_revert:true,revision:3,file_version:'token',diff:'+line',status:'modified',added_lines:1,removed_lines:0}];
     return [];
   });
   const source = createTestUiSdk('agistack.deliverables', {fetch,ui,scope:{sessionId:'A',folderCount:1}});

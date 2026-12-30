@@ -26,9 +26,9 @@ use super::restore_phases::{
     validation_matches,
 };
 use super::{
-    condition_at, is_job_failed, is_job_succeeded, job_failure_reason, make_k8s_name,
-    parse_termination_summary, resolve_tools_image, ControllerConfig, ControllerError, K8sApiPort,
-    K8sEventSpec, ReconcileDecision,
+    condition_at, is_job_failed, is_job_succeeded, make_k8s_name, parse_termination_summary,
+    resolve_tools_image, ControllerConfig, ControllerError, K8sApiPort, K8sEventSpec,
+    ReconcileDecision,
 };
 
 use crate::metrics::{ControllerKind, OperatorMetrics};
@@ -120,11 +120,17 @@ pub async fn reconcile_restore(
 
     // 1. Self-contained validation BEFORE reading/touching cluster locks.
     if let Err(err) = restore.spec.validate() {
+        let detail = if err.starts_with("spec.externalSource.") {
+            "Check spec.externalSource.destination and ensure manifestKey is under its prefix."
+                .into()
+        } else {
+            err
+        };
         return fail_restore_early(
             restore,
             status,
             "RestoreValidationFailed",
-            err,
+            detail,
             api,
             metrics,
             now,
@@ -140,10 +146,7 @@ pub async fn reconcile_restore(
             restore,
             status,
             "ClusterNotFound",
-            format!(
-                "Referenced AgiStackCluster '{}' not found in namespace '{ns}'",
-                restore.spec.cluster_ref
-            ),
+            "Cluster unavailable. Check spec.clusterRef in this namespace.".into(),
             api,
             metrics,
             now,
@@ -151,23 +154,18 @@ pub async fn reconcile_restore(
         .await;
     };
 
-    // 2. Phases after restore Job creation (existing Restoring Job, PostRestoreMigrate,
-    // ResumingCluster, Verifying) do not require the source AgiStackBackup CR to still exist.
-    let needs_source = match status.phase {
-        RestorePhase::Pending | RestorePhase::Validating | RestorePhase::QuiescingCluster => true,
-        RestorePhase::Restoring => status.restore_job_name.is_none(),
-        RestorePhase::PostRestoreMigrate
-        | RestorePhase::ResumingCluster
-        | RestorePhase::Verifying
-        | RestorePhase::Succeeded
-        | RestorePhase::Failed => false,
-    };
+    // Once a write Job has been submitted, losing it does not authorize another
+    // attempt. Do not resolve a replacement backup or rewind to Pending.
+    let needs_source = matches!(
+        status.phase,
+        RestorePhase::Pending | RestorePhase::Validating | RestorePhase::QuiescingCluster
+    );
     let resolved_source = if needs_source {
         match resolve_and_validate_source(restore, &cluster, &ns, config, api).await? {
             SourceResolution::Ready(src) => Some(*src),
             SourceResolution::Waiting(msg) => {
                 status.phase = RestorePhase::Pending;
-                status.message = Some(msg.clone());
+                status.message = Some(format!("No restore writes requested. {msg}"));
                 upsert_condition(
                     &mut status.conditions,
                     condition_at(
@@ -206,12 +204,7 @@ pub async fn reconcile_restore(
 
     // A backupRef may have been deleted and recreated between reconciliations.
     // Once a restore Job exists, completion no longer depends on the source CR.
-    if needs_source
-        && matches!(
-            status.phase,
-            RestorePhase::QuiescingCluster | RestorePhase::Restoring
-        )
-    {
+    if status.phase == RestorePhase::QuiescingCluster {
         let validation = match status.validation_job_name.as_deref() {
             Some(name) => ctx.api.get_job(&ctx.ns, name).await?,
             None => None,
@@ -250,9 +243,7 @@ async fn resolve_and_validate_source(
         let Some(backup) = api.get_backup(ns, backup_name.trim()).await? else {
             return Ok(SourceResolution::Failed {
                 reason: "BackupNotFound",
-                message: format!(
-                    "Referenced AgiStackBackup '{backup_name}' not found in namespace '{ns}'"
-                ),
+                message: "Backup unavailable. Check spec.backupRef in this namespace.".into(),
             });
         };
         let phase = backup
@@ -306,36 +297,37 @@ async fn resolve_and_validate_source(
     };
 
     // Review Focus #4: validate disjoint S3 prefixes BEFORE locking or quiescing cluster!
-    if let Err(err) = restore
+    if restore
         .spec
         .validate_with_cluster(&cluster.spec, Some(&destination))
+        .is_err()
     {
         return Ok(SourceResolution::Failed {
             reason: "RestoreValidationFailed",
-            message: err,
+            message: "Purge blocked. Verify a nonempty storage.s3.keyPrefix separate from the backup prefix.".into(),
         });
     }
-    if let Err(err) =
-        ensure_key_under_prefix(&manifest_key, destination.prefix.as_deref(), "manifestKey")
+    if ensure_key_under_prefix(&manifest_key, destination.prefix.as_deref(), "manifestKey").is_err()
     {
         return Ok(SourceResolution::Failed {
             reason: "RestoreValidationFailed",
-            message: err,
+            message: "Check that manifestKey resides under the recorded backup prefix.".into(),
         });
     }
-    if restore.spec.purge_s3_prefix_before_restore {
-        if let Err(err) = validate_disjoint_s3_prefixes(
+    if restore.spec.purge_s3_prefix_before_restore
+        && validate_disjoint_s3_prefixes(
             &cluster.spec.storage.s3.bucket,
             cluster.spec.storage.s3.key_prefix.as_deref(),
             &destination.bucket,
             object_parent_prefix(&manifest_key),
             true,
-        ) {
-            return Ok(SourceResolution::Failed {
+        )
+        .is_err()
+    {
+        return Ok(SourceResolution::Failed {
                 reason: "RestoreValidationFailed",
-                message: err,
+                message: "Purge blocked. Verify that storage.s3.keyPrefix does not overlap the manifest location.".into(),
             });
-        }
     }
 
     let tools_image = resolve_tools_image(
@@ -369,7 +361,7 @@ async fn reconcile_pending(
             cluster_status.upgrade_phase
         );
         status.phase = RestorePhase::Pending;
-        status.message = Some(msg.clone());
+        status.message = Some(format!("No restore writes requested. {msg}"));
         upsert_condition(
             &mut status.conditions,
             condition_at(
@@ -397,7 +389,7 @@ async fn reconcile_pending(
         let msg =
             format!("Waiting for active AgiStackRestore '{active_other}' holding restore lock");
         status.phase = RestorePhase::Pending;
-        status.message = Some(msg.clone());
+        status.message = Some(format!("No restore writes requested. {msg}"));
         upsert_condition(
             &mut status.conditions,
             condition_at(
@@ -500,9 +492,7 @@ async fn reconcile_pending(
     status
         .started_at
         .get_or_insert_with(|| ctx.now.to_rfc3339());
-    status.message = Some(format!(
-        "Validating backup manifest via Job '{val_job_name}'"
-    ));
+    status.message = Some("Checking backup only. No restore writes requested. Wait for validation before taking action.".into());
     upsert_condition(
         &mut status.conditions,
         condition_at(
@@ -561,11 +551,14 @@ async fn reconcile_validating(
             .api
             .get_job_termination_message(&ctx.ns, &val_job_name)
             .await?;
-        let msg = parse_termination_summary(raw_term.as_deref())
-            .and_then(|s| s.message)
-            .or_else(|| job_failure_reason(&job))
-            .unwrap_or_else(|| format!("Validation job '{val_job_name}' failed"));
-        return fail_restore(ctx, status, "RestoreValidationFailed", msg).await;
+        let summary = parse_termination_summary(raw_term.as_deref());
+        return fail_restore(
+            ctx,
+            status,
+            "RestoreValidationFailed",
+            validation_issue(summary.as_ref().and_then(|s| s.message.as_deref())),
+        )
+        .await;
     }
 
     if !is_job_succeeded(&job) {
@@ -578,9 +571,7 @@ async fn reconcile_validating(
         .await?;
     if let Some(summary) = parse_termination_summary(raw_term.as_deref()) {
         if !summary.ok {
-            let msg = summary
-                .message
-                .unwrap_or_else(|| "Validation runner reported ok=false".to_string());
+            let msg = validation_issue(summary.message.as_deref());
             return fail_restore(ctx, status, "RestoreValidationFailed", msg).await;
         }
     }
@@ -682,7 +673,7 @@ async fn reconcile_validating(
     }
 
     status.phase = RestorePhase::QuiescingCluster;
-    status.message = Some("Quiescing cluster HPA and Deployment replicas to 0".to_string());
+    status.message = Some("Stop requested. No restore writes requested. Waiting for autoscaling to stop and all replicas to drain.".into());
     upsert_condition(
         &mut status.conditions,
         condition_at(
@@ -710,6 +701,15 @@ async fn reconcile_validating(
         .await?;
     ctx.api.update_restore_status(ctx.restore, status).await?;
     Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL))
+}
+
+// Job diagnostics may carry credentials, URLs and runner arguments. Only
+// recognized, static explanations may reach status, conditions and events.
+fn validation_issue(message: Option<&str>) -> String {
+    match message {
+        Some(text) if text.starts_with("vault key fingerprint mismatch") => "Backup validation failed due to a vault key fingerprint mismatch. Verify the original vault key.",
+        _ => "Backup validation failed. Verify the manifest, checksums and vault key in the validation Job.",
+    }.into()
 }
 
 pub(crate) async fn fail_restore(
@@ -740,6 +740,21 @@ async fn fail_restore_early(
     now: DateTime<Utc>,
 ) -> Result<ReconcileDecision, ControllerError> {
     let obj_ref = restore.object_ref(&());
+    let stop = if restore.spec.suspend_cluster_during_restore {
+        "Stop requested. Check the maintenance lock and replica count."
+    } else {
+        "No stop requested by this restore."
+    };
+    let message = match status.phase {
+        RestorePhase::Pending | RestorePhase::Validating => format!(
+            "No new stop or restore writes requested. {message} Check the backup and restore settings."
+        ),
+        RestorePhase::QuiescingCluster => format!("{stop} No restore writes requested. {message}"),
+        RestorePhase::Restoring | RestorePhase::PostRestoreMigrate => format!(
+            "{stop} Data may be partial. {message} Verify storage and maintenance state before retrying or resuming."
+        ),
+        _ => format!("Restore writes completed. Service readiness unconfirmed. {message} Check cluster readiness before allowing traffic."),
+    };
     status.phase = RestorePhase::Failed;
     status.completed_at = Some(now.to_rfc3339());
     status.message = Some(message.clone());

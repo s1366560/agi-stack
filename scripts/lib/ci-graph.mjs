@@ -55,11 +55,13 @@ export const SIGNED_SUITE_FILES = Object.freeze({
     'tests/e2e/tiers/tier2_core_store.test.mjs',
   ]),
   'tools-e2e': Object.freeze([
+    'tests/e2e/cua/packaged_helper.mjs',
     'tests/e2e/plugin_workspace.mjs',
     'tests/e2e/plugin_process_upgrade.mjs',
     'tests/e2e/plugin_mcp_upgrade.mjs',
     'tests/e2e/plugin_workspace_upgrade.mjs',
     'tests/e2e/plugin_bot_workspace.mjs',
+    'tests/e2e/plugin_ux_rollback.mjs',
   ]),
   sessions: Object.freeze([
     'tests/e2e/plugin_stream_upgrade.mjs',
@@ -105,6 +107,7 @@ export const PLUGIN_E2E_SUITES = Object.freeze({
   'agistack.memory-graph': Object.freeze(['catalog', 'tools-e2e', 'sessions']),
   'agistack.observability': Object.freeze(['catalog']),
   'agistack.opensky': Object.freeze(['catalog']),
+  'agistack.automations': Object.freeze(['catalog', 'automation']),
   'agistack.orchestration': Object.freeze(['catalog', 'sessions', 'automation']),
   'agistack.plan-todo': Object.freeze(['catalog', 'tools-e2e', 'sessions', 'automation']),
   'agistack.plugin-tools': Object.freeze(['catalog']),
@@ -122,12 +125,14 @@ export const MARKET_PROGRAM_CRATE_DIRS = Object.freeze([
   'apps/browser-mcp',
   'apps/lsp-mcp',
   'apps/opensky-ui',
+  'apps/cua-helper/linux',
 ]);
 
 // Extra-Cargo crate -> owning plugin mappings for native UI companions whose crate
 // is packaged into the plugin .agipkg without a direct Cargo.toml edge from backend/.
 export const PLUGIN_COMPANION_CRATES = Object.freeze({
   'apps/opensky-ui': 'agistack.opensky',
+  'apps/cua-helper/linux': 'agistack.cua',
 });
 
 function toPosix(rel) {
@@ -457,4 +462,16 @@ export function formatStepSummary(plan) {
     '',
   ];
   return `${lines.join('\n')}\n`;
+}
+
+// The desktop manifest checks client readiness before shipping a package.
+const DESKTOP_RELEASE_INPUTS = new Set([
+  'scripts/lib/rfc2253-dn.mjs',
+  'scripts/plugin-governance/client-readiness.mjs',
+  'scripts/plugin-governance/automation-bundle.mjs',
+  'scripts/plugin-governance/semver.mjs',
+]);
+
+export function affectsDesktopRelease(file) {
+  return file.startsWith('scripts/desktop-') || DESKTOP_RELEASE_INPUTS.has(file);
 }

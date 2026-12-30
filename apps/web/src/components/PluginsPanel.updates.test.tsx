@@ -26,7 +26,7 @@ const reviews: PluginUpdateReviewDto[] = candidates.map((candidate, index) => ({
 beforeEach(() => {
   mockPluginPanel();
   vi.spyOn(hostApiClient, 'checkPluginUpdates').mockResolvedValue(candidates);
-  vi.spyOn(hostApiClient, 'previewPluginUpdates').mockResolvedValue(reviews);
+  vi.spyOn(hostApiClient, 'previewPluginUpdatesBatch').mockResolvedValue({ reviews, errors: [] });
   vi.spyOn(hostApiClient, 'applyPluginUpdates').mockResolvedValue(sampleOverview.tasks);
 });
 
@@ -48,7 +48,7 @@ it('shows each new permission and signer change before applying exactly the appr
   const button = screen.getByTestId('plugin-update-all');
   fireEvent.click(button);
   const review = within(await screen.findByTestId('plugin-batch-update-review'));
-  expect(hostApiClient.previewPluginUpdates).toHaveBeenCalledWith(candidates.map(p => p.plugin_id), expect.anything());
+  expect(hostApiClient.previewPluginUpdatesBatch).toHaveBeenCalledWith(candidates.map(p => p.plugin_id), expect.anything());
   expect(review.getByText('event:request:host.session.document')).toBeVisible();
   expect(review.getByText('old-signer')).toBeVisible();
   expect(review.getByText('current-signer')).toBeVisible();
@@ -58,7 +58,7 @@ it('shows each new permission and signer change before applying exactly the appr
   expect(screen.queryByTestId('plugin-batch-update-review')).toBeNull();
   expect(hostApiClient.applyPluginUpdates).not.toHaveBeenCalled();
   const fresh = reviews.map(r => ({ ...r, review_token: 'b'.repeat(64) }));
-  vi.mocked(hostApiClient.previewPluginUpdates).mockResolvedValueOnce(fresh);
+  vi.mocked(hostApiClient.previewPluginUpdatesBatch).mockResolvedValueOnce({ reviews: fresh, errors: [] });
   fireEvent.click(button);
   const confirm = await screen.findByTestId('plugin-batch-update-confirm');
   fireEvent.click(confirm);
@@ -71,24 +71,26 @@ it('shows each new permission and signer change before applying exactly the appr
 it('applies the filtered selection immediately when there is no change in grants or signer', async () => {
   await check({ ...admin, can_manage_grants: false });
   const unchanged = { ...reviews[1], previous_signer_key_id: reviews[1].signer_key_id };
-  vi.mocked(hostApiClient.previewPluginUpdates).mockResolvedValueOnce([unchanged]);
+  vi.mocked(hostApiClient.previewPluginUpdatesBatch).mockResolvedValueOnce({ reviews: [unchanged], errors: [] });
   fireEvent.click(screen.getByText('Compiled WASM (1)'));
   fireEvent.click(screen.getByText('Update All (1)'));
   await screen.findByTestId('plugin-task-receipt');
   expect(screen.getByRole('tab',{name:/Installed/i, selected:true})).toBeVisible();
-  expect(hostApiClient.previewPluginUpdates).toHaveBeenCalledWith([unchanged.plugin_id], expect.anything());
+  expect(hostApiClient.previewPluginUpdatesBatch).toHaveBeenCalledWith([unchanged.plugin_id], expect.anything());
   expect(hostApiClient.applyPluginUpdates).toHaveBeenCalledExactlyOnceWith({ reviewed_updates: [unchanged] });
 });
 
 it('prevents duplicate previews and ignores even a safe result after leaving the tab', async () => {
   let finish!: (rows: PluginUpdateReviewDto[]) => void;
-  vi.mocked(hostApiClient.previewPluginUpdates).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  vi.mocked(hostApiClient.previewPluginUpdatesBatch).mockReturnValueOnce(
+    new Promise(resolve => { finish = (rows) => resolve({ reviews: rows, errors: [] }); }),
+  );
   await check();
   const button = screen.getByTestId('plugin-update-all');
   fireEvent.click(button);
   fireEvent.click(button);
   expect(button).toBeDisabled();
-  expect(hostApiClient.previewPluginUpdates).toHaveBeenCalledTimes(1);
+  expect(hostApiClient.previewPluginUpdatesBatch).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByRole('tab', { name: 'Market' }));
   await act(async () => finish(reviews.map(r => ({ ...r, previous_signer_key_id: r.signer_key_id, missing_permissions: [] }))));
   expect(hostApiClient.applyPluginUpdates).not.toHaveBeenCalled();
@@ -96,7 +98,7 @@ it('prevents duplicate previews and ignores even a safe result after leaving the
 
 it('requires approval for signer changes alone and localizes the review without replacing it', async () => {
   await check();
-  vi.mocked(hostApiClient.previewPluginUpdates).mockResolvedValueOnce([reviews[1]]);
+  vi.mocked(hostApiClient.previewPluginUpdatesBatch).mockResolvedValueOnce({ reviews: [reviews[1]], errors: [] });
   fireEvent.click(screen.getByText('Compiled WASM (1)'));
   fireEvent.click(screen.getByTestId('plugin-update-all'));
   const confirm = await screen.findByTestId('plugin-batch-update-confirm');
@@ -117,7 +119,8 @@ it('reports a denied Fake-IP lookup without stale update notices or raw HTTP dia
       debug: 'private backend detail',
     })),
   );
-  render(<PluginsPanel access={admin} />);
+  const check = vi.fn();
+  render(<PluginsPanel access={admin} onCheckMarket={check} />);
   const button = await screen.findByText('Check Updates');
   await waitFor(() => expect(button).toBeEnabled());
   fireEvent.click(button);
@@ -126,6 +129,8 @@ it('reports a denied Fake-IP lookup without stale update notices or raw HTTP dia
   const alert = await screen.findByRole('alert');
   expect(alert).toHaveTextContent(/Fake-IP.*s1366560.github.io/);
   expect(alert).not.toHaveTextContent('private');
+  fireEvent.click(screen.getByRole('button',{name:'Test marketplace connection'}));
+  expect(check).toHaveBeenCalledExactlyOnceWith('s1366560.github.io');
   expect(screen.queryByText(/up to date/i)).toBeNull();
   act(() => localeRuntime.setLocale('zh-CN'));
   expect(alert).toHaveTextContent(/网络安全.*s1366560.github.io/);
@@ -140,7 +145,7 @@ it('distinguishes unavailable market indexes from an outdated inspection', async
 });
 
 it('explains a failed review without exposing response text or falling back to an unreviewed batch', async () => {
-  vi.mocked(hostApiClient.previewPluginUpdates).mockRejectedValueOnce(new HttpError(400, 'raw response text'));
+  vi.mocked(hostApiClient.previewPluginUpdatesBatch).mockRejectedValueOnce(new HttpError(400, 'raw response text'));
   await check();
   fireEvent.click(screen.getByTestId('plugin-update-all'));
   const error = await screen.findByRole('alert');
@@ -152,12 +157,12 @@ it('explains a failed review without exposing response text or falling back to a
   expect(hostApiClient.applyPluginUpdates).not.toHaveBeenCalled();
   fireEvent.click(retry);
   await screen.findByTestId('plugin-batch-update-review');
-  expect(hostApiClient.previewPluginUpdates).toHaveBeenCalledTimes(2);
+  expect(hostApiClient.previewPluginUpdatesBatch).toHaveBeenCalledTimes(2);
   expect(hostApiClient.applyPluginUpdates).not.toHaveBeenCalled();
 });
 
 it('rejects a missing or mismatched preview instead of applying an unintended selection', async () => {
-  vi.mocked(hostApiClient.previewPluginUpdates).mockResolvedValueOnce([]);
+  vi.mocked(hostApiClient.previewPluginUpdatesBatch).mockResolvedValueOnce({ reviews: [], errors: [] });
   await check();
   fireEvent.click(screen.getByTestId('plugin-update-all'));
   expect(await screen.findByRole('alert')).toHaveTextContent(/check for updates again/i);
@@ -372,7 +377,7 @@ it('polls queued updates without piling up profile reads on each assembly event'
   const panel = await check(admin, refresh);
   const unchanged = { ...reviews[1], previous_signer_key_id: reviews[1].signer_key_id };
   const task = { ...sampleOverview.tasks[0], id: 'batch-1', kind: 'update', plugin_id: unchanged.plugin_id };
-  vi.mocked(hostApiClient.previewPluginUpdates).mockResolvedValueOnce([unchanged]);
+  vi.mocked(hostApiClient.previewPluginUpdatesBatch).mockResolvedValueOnce({ reviews: [unchanged], errors: [] });
   vi.mocked(hostApiClient.applyPluginUpdates).mockResolvedValueOnce([{ ...task, status: 'pending', progress: 0 }]);
   const poll = vi.spyOn(hostApiClient, 'listPluginTasks')
     .mockResolvedValueOnce([{ ...task, status: 'running', progress: 47 }])
@@ -476,9 +481,12 @@ it('keeps cards in queue display order and refreshes the assembly for a fast bat
     ...sampleOverview.tasks[0], id: 'fast-' + i, kind: 'update', plugin_id,
   }));
   const newestFirst = [...done].reverse();
-  vi.mocked(hostApiClient.previewPluginUpdates).mockResolvedValueOnce(reviews.map(row => ({
-    ...row, previous_signer_key_id: row.signer_key_id, missing_permissions: [],
-  })));
+  vi.mocked(hostApiClient.previewPluginUpdatesBatch).mockResolvedValueOnce({
+    reviews: reviews.map(row => ({
+      ...row, previous_signer_key_id: row.signer_key_id, missing_permissions: [],
+    })),
+    errors: [],
+  });
   vi.mocked(hostApiClient.applyPluginUpdates).mockResolvedValueOnce(
     done.map(task => ({ ...task, status: 'pending', progress: 0 })));
   vi.mocked(hostApiClient.getPluginsOverview).mockResolvedValue({
@@ -509,11 +517,31 @@ it('includes signed updates skipped at startup in All and submits their exact re
   fireEvent.click(screen.getByText('All (1)'));
   fireEvent.click(screen.getByTestId('plugin-update-all'));
   const confirm = await screen.findByTestId('plugin-batch-update-confirm');
-  expect(hostApiClient.previewPluginUpdates).toHaveBeenCalledWith(candidates.map(p => p.plugin_id), expect.anything());
+  expect(hostApiClient.previewPluginUpdatesBatch).toHaveBeenCalledWith(candidates.map(p => p.plugin_id), expect.anything());
   fireEvent.click(confirm);
   expect(hostApiClient.applyPluginUpdates).toHaveBeenCalledExactlyOnceWith({ reviewed_updates: reviews });
   await screen.findByTestId('plugin-task-receipt');
   expect(screen.getByRole('tab',{name:/Installed/i, selected:true})).toBeVisible();
+});
+
+it('surfaces partial preview-batch errors and lets admins selectively deselect plugins before confirming', async () => {
+  await check();
+  vi.mocked(hostApiClient.previewPluginUpdatesBatch).mockResolvedValueOnce({
+    reviews: [reviews[0]],
+    errors: [{ plugin_id: candidates[1].plugin_id, error: 'MARKET_UNAVAILABLE: market.example.org' }],
+  });
+  fireEvent.click(screen.getByTestId('plugin-update-all'));
+  const errorBox = await screen.findByTestId('plugin-batch-preview-errors');
+  expect(errorBox).toHaveTextContent(candidates[1].plugin_id);
+  expect(screen.getByTestId('plugin-batch-update-confirm')).toBeEnabled();
+  // Deselecting the only valid review disables Confirm
+  const checkbox = screen.getByTestId(`plugin-batch-select-${reviews[0].plugin_id}`);
+  fireEvent.click(checkbox);
+  expect(screen.getByTestId('plugin-batch-update-confirm')).toBeDisabled();
+  fireEvent.click(checkbox);
+  expect(screen.getByTestId('plugin-batch-update-confirm')).toBeEnabled();
+  fireEvent.click(screen.getByTestId('plugin-batch-update-confirm'));
+  expect(hostApiClient.applyPluginUpdates).toHaveBeenCalledExactlyOnceWith({ reviewed_updates: [reviews[0]] });
 });
 
 it('returns from tasks to the same filtered, expanded item and scroll position', async () => {

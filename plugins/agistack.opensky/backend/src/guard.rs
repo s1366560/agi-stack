@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 mod dispatch;
+pub(crate) mod display;
 pub mod risk_reviewer;
 mod sanitize;
 pub mod verify;
@@ -28,8 +29,8 @@ use crate::policy::{
 use dispatch::{dispatch_single_action, DispatchTarget};
 use verify::{
     capture_target_snapshot, compute_request_hash, display_point_to_normalized,
-    find_control_at_point, is_password_role, normalized_to_display_point, query_displays,
-    query_foreground_identity, verify_post_approval_no_drift, ControlRefEntry, DisplayGeometry,
+    find_control_at_point, is_password_role, normalized_to_display_point,
+    query_foreground_identity, verify_post_approval_no_drift, ControlRefEntry,
     SanitizedControlView, SnapshotTarget,
 };
 
@@ -140,7 +141,7 @@ fn consent_title_for_cost(cost: RiskCost) -> &'static str {
     }
 }
 
-fn is_mutating_action(action: &str) -> bool {
+pub(crate) fn is_mutating_action(action: &str) -> bool {
     matches!(
         action,
         "click"
@@ -161,7 +162,7 @@ fn is_keyboard_action(action: &str) -> bool {
     matches!(action, "type" | "press" | "key_down" | "key_up")
 }
 
-fn is_pointer_action(action: &str) -> bool {
+pub(crate) fn is_pointer_action(action: &str) -> bool {
     matches!(
         action,
         "click" | "double_click" | "right_click" | "middle_click" | "click_control" | "drag"
@@ -185,20 +186,6 @@ pub fn should_request_consent(
         ReviewMode::Matters => verdict.cost != RiskCost::None || verdict.needs_hand,
         ReviewMode::Never => false,
     }
-}
-
-fn resolve_display(displays: &[DisplayGeometry], requested: Option<&str>) -> DisplayGeometry {
-    if let Some(id) = requested {
-        if let Some(found) = displays.iter().find(|d| d.id == id) {
-            return found.clone();
-        }
-    }
-    displays
-        .iter()
-        .find(|d| d.primary)
-        .or_else(|| displays.first())
-        .cloned()
-        .unwrap_or_default()
 }
 
 /// Executes a validated closed-set batch of desktop actions through the Opensky Guard.
@@ -227,13 +214,23 @@ pub async fn execute_batch(
         )));
     }
 
+    // A stop received while the driver checks permissions cancels this batch too.
     let start_cancel_epoch = state.cancel_epoch();
-    let displays = query_displays(host, principal).await.unwrap_or_default();
+    let permissions = state
+        .check_batch_permissions(principal, &validated.actions)
+        .await;
+    if state.cancel_epoch() != start_cancel_epoch {
+        return Err(GuardError::Aborted(
+            "aborted_by_stop: permission check interrupted".into(),
+        ));
+    }
+    let (includes_images, epoch) = permissions?;
     let effective_display_id = req
         .display_id
         .clone()
         .or_else(|| state.selected_display_id());
-    let display = resolve_display(&displays, effective_display_id.as_deref());
+    let display =
+        display::current_display(host, principal, effective_display_id.as_deref()).await?;
     let locked_window_id = state.locked_window_id();
     let enforce_window_only = req.window_only.unwrap_or(false)
         || state.window_only_enabled()
@@ -265,6 +262,9 @@ pub async fn execute_batch(
             ));
         }
 
+        if includes_images && state.sharing.epoch() != epoch {
+            return Err(GuardError::Aborted("SCREEN_SHARING_STOPPED".into()));
+        }
         let fg = match query_foreground_identity(host, principal).await {
             Ok(id) => Some(id),
             Err(_) if !enforce_window_only && batch_is_strictly_read_only => None,
@@ -476,6 +476,7 @@ pub async fn execute_batch(
             step,
             &DispatchTarget {
                 session_id: &req.session_id,
+                sharing_epoch: epoch.as_deref(),
                 turn_key: &req.turn_key,
                 display: &display,
                 effective_display_id: effective_display_id.as_deref(),
@@ -518,6 +519,9 @@ pub async fn execute_batch(
 
     escape_guard.release().await;
 
+    if includes_images && state.sharing.epoch() != epoch {
+        media.clear();
+    }
     Ok(BatchExecutionOutcome {
         steps: step_outputs,
         sanitized_actions,
@@ -747,7 +751,7 @@ pub async fn execute_desktop_tool(
     // Share the 3-crop zoom budget across all `desktop` tool calls in the same turn/session.
     // Cleared at new turn start (`agent_turn.rs`), `emergency_stop`, and `agent.session.deleted`.
     let turn_key = OpenskyState::session_zoom_key(&env.tenant_id, session_id);
-    let outcome = execute_batch(
+    let execution = execute_batch(
         state,
         &env.to_principal(),
         BatchExecutionRequest {
@@ -759,8 +763,14 @@ pub async fn execute_desktop_tool(
             window_only,
         },
     )
-    .await
-    .map_err(|err| err.into_runtime_error(env))?;
+    .await;
+    let outcome = match execution {
+        Ok(value) => value,
+        Err(GuardError::Invalid(msg)) if msg.starts_with("DESKTOP_PERMISSION_REQUIRED:") => {
+            return crate::permission_wait::pause(state, env, session_id, &msg).await;
+        }
+        Err(err) => return Err(err.into_runtime_error(env)),
+    };
 
     let mut payload = json!({
         "ok": true,

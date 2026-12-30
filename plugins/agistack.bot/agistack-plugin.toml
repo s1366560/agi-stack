@@ -1,7 +1,7 @@
 schema_version = "2.1"
 id = "agistack.bot"
 name = "Bot"
-version = "0.4.1"
+version = "0.5.1"
 description = "Manage Bot conversations, delegate tasks and follow their progress and approvals."
 category = "productivity"
 keywords = ["bot", "assistant", "chat", "delegation"]
@@ -515,9 +515,9 @@ id = "workspace"
 title = "Bot"
 description = "Independent personal Bots, conversations and delegated tasks"
 icon = "bot"
-nav_group = "standalone"
+nav_group = "work"
 order = 15
-chrome = "fullscreen"
+chrome = "standard"
 renderer = "client_module"
 entry = "ui/client.mjs"
 
