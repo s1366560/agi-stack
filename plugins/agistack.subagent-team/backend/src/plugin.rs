@@ -74,7 +74,7 @@ fn catalog_tools(can_spawn: bool) -> Vec<Value> {
     arr.push(json!({
         "plugin_id": TEAM_PLUGIN_ID,
         "name": CANCEL_SUBAGENT_TOOL,
-        "description": "Cancel an active subtree or end a direct child paused for supervision. Use its original child_session_id.",
+        "description": "Cancel an active subtree. Use its original child_session_id.",
         "input_schema": {
             "type": "object",
             "required": ["target"],

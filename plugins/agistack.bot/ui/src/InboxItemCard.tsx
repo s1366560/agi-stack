@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type JSX } from 'react';
 import {
-  CircleAlert, MessageCircleQuestion, Pause, RotateCcw, Settings, Sparkles, Square, Target,
+  CircleAlert, MessageCircleQuestion, RotateCcw, Settings, Sparkles,
 } from 'lucide-react';
 import { ConfirmDialog } from '@agistack/ui-primitives';
 
@@ -9,7 +9,7 @@ import { ActionCard } from './ActionCard';
 import { canRetryTask, errorText, retryNeedsConfirmation, type BotClient } from './client';
 import { FailureNotice, failureHintKey } from './FailureNotice';
 import { useBotI18n, type BotMessageKey } from './i18n';
-import { RecoveryActions, RoomPausedCard } from './RecoveryActions';
+import { RecoveryActions } from './RecoveryActions';
 import { formatShortTime } from './sidebarModel';
 import { BotAvatar, RoomAvatar } from './ui/Avatar';
 import { DeepView, DeepViewActions } from './ui/DeepView';
@@ -90,7 +90,7 @@ export function InboxItemCard({
 
   const actorName = bot?.name ?? room?.name ?? item.conversation_id;
   const sourceName = room
-    ? bot && item.kind !== 'room_paused' && item.kind !== 'goal_waiting'
+    ? bot
       ? `${room.name} · ${bot.name}`
       : room.name
     : bot?.name ?? item.conversation_id;
@@ -105,7 +105,6 @@ export function InboxItemCard({
       return isQuestion ? bt('bot.deepView.answered') : bt('bot.deepView.approvedOnce');
     }
     if (req.action === 'deny') return bt('bot.deepView.rejected');
-    if (req.action === 'resume_room') return bt('bot.deepView.resumed');
     return bt('bot.deepView.handled');
   };
 
@@ -121,19 +120,6 @@ export function InboxItemCard({
     if (onReplyTask) onReplyTask(targetTask);
     else onOpenConversation(targetTask.conversation_id);
   };
-
-  async function runGoalAction(action: 'pause' | 'stop') {
-    if (!room || busy || isSettled) return;
-    setBusy(true);
-    try {
-      await client.mutateRoomGoal({ room_id: room.id, action });
-      if (mountedRef.current) onSettled(item, bt('bot.deepView.handled'));
-    } catch (err) {
-      client.setError(errorText(err, client.getLocale()));
-    } finally {
-      if (mountedRef.current) setBusy(false);
-    }
-  }
 
   async function runMemoryAction(action: BotMemoryAction) {
     if (busy || isSettled) return;
@@ -187,34 +173,6 @@ export function InboxItemCard({
           dotTone="warn"
           settled={isSettled}
           settledLabel={settledLabel}
-        />
-      );
-    }
-
-    if (item.kind === 'room_paused') {
-      if (room && (room.idle_paused || isSettled)) {
-        return <RoomPausedCard room={room} control={wrappedControl} settled={isSettled} />;
-      }
-      const roomId = item.room_id ?? item.ref_id;
-      return (
-        <DeepView
-          title={bt('bot.recovery.roomPausedTitle')}
-          detail={item.summary || bt('bot.recovery.roomPausedDetail')}
-          dotTone="warn"
-          settled={isSettled}
-          settledLabel={settledLabel}
-          actions={
-            <DeepViewActions>
-              <button
-                type="button"
-                className="btn primary sm"
-                disabled={busy}
-                onClick={() => void runSimpleControl({ action: 'resume_room', task_id: roomId })}
-              >
-                {bt('bot.recovery.resumeRoom')}
-              </button>
-            </DeepViewActions>
-          }
         />
       );
     }
@@ -314,79 +272,6 @@ export function InboxItemCard({
           }
         >
           {promptText ? <span className="bot-text">{promptText}</span> : null}
-        </DeepView>
-      );
-    }
-
-    if (item.kind === 'goal_waiting') {
-      const goal = room?.goal;
-      const totalStages = goal?.stages.length ?? 0;
-      const stageIdx = totalStages > 0 ? Math.min(totalStages - 1, Math.max(0, goal!.current_stage)) : -1;
-      const currentStage = stageIdx >= 0 ? goal?.stages[stageIdx] : undefined;
-      return (
-        <DeepView
-          title={goal?.title || item.title || bt('bot.goal.podLabel')}
-          detail={goal?.objective || item.summary}
-          icon={<Target size={16} />}
-          dotTone="warn"
-          badge={
-            totalStages > 0 ? (
-              <span className="pill warn">
-                {bt('bot.goal.stageProgress', { current: stageIdx + 1, total: totalStages })}
-              </span>
-            ) : (
-              <span className="pill warn">{bt('bot.inbox.goalWaitingBadge')}</span>
-            )
-          }
-          settled={isSettled}
-          settledLabel={settledLabel}
-          actions={
-            <DeepViewActions>
-              <button
-                type="button"
-                className="btn primary sm"
-                onClick={() => onOpenConversation(item.conversation_id)}
-              >
-                {bt('bot.inbox.openGroup')}
-              </button>
-              {room && goal?.status === 'active' ? (
-                <button
-                  type="button"
-                  className="btn sm"
-                  disabled={busy}
-                  onClick={() => void runGoalAction('pause')}
-                >
-                  <Pause size={12} aria-hidden="true" />
-                  {bt('bot.goal.pause')}
-                </button>
-              ) : null}
-              {room && (goal?.status === 'active' || goal?.status === 'paused' || goal?.status === 'drafting') ? (
-                <button
-                  type="button"
-                  className="btn ghost sm"
-                  disabled={busy}
-                  onClick={() => void runGoalAction('stop')}
-                >
-                  <Square size={11} aria-hidden="true" />
-                  {bt('bot.goal.stop')}
-                </button>
-              ) : null}
-            </DeepViewActions>
-          }
-        >
-          {currentStage ? (
-            <div className="bt-inbox-stage-meta">
-              <strong>
-                {bt('bot.goal.stageHeading', { index: stageIdx + 1, title: currentStage.title })}
-              </strong>
-              {currentStage.acceptance ? <span>{currentStage.acceptance}</span> : null}
-              {currentStage.rework_note ? (
-                <div className="bt-goal-callout" data-tone="warn">
-                  {currentStage.rework_note}
-                </div>
-              ) : null}
-            </div>
-          ) : null}
         </DeepView>
       );
     }

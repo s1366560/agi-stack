@@ -25,6 +25,10 @@ fn recovered(row: &Value) -> Value {
                 else { "External Agent stopped without a terminal receipt." },
         })
     });
+    // A saved legacy pause has no approval to present or command to replay.
+    if result["status"] == "waiting_intervention" {
+        return missing_approval();
+    }
     if result["status"] == "unknown" && row["dispatch"].is_object() {
         result["dispatch"] = row["dispatch"].clone();
     }
@@ -352,4 +356,15 @@ pub(super) fn unknown() -> Value {
         "unknown",
         "External Agent stopped without a terminal receipt.",
     )
+}
+
+#[test]
+fn retired_pause_receipt_closes_without_an_approval_or_retry() {
+    let result = recovered(&json!({
+        "receipt": {"status":"waiting_intervention","text":"old pause"}
+    }));
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["side_effects_possible"], true);
+    assert_eq!(result["retryable"], false);
+    assert!(result["approval_id"].is_null());
 }

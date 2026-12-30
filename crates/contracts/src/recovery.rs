@@ -34,10 +34,6 @@ vocabulary!(EffectStatus {
     Unknown
 });
 vocabulary!(RecoveryAction {
-    Reassess,
-    SkipOnce,
-    Guide,
-    EndTask,
     RetrySafe,
     Reconcile,
     Resume,
@@ -45,12 +41,6 @@ vocabulary!(RecoveryAction {
     OpenSettings,
     Reauthenticate,
     CopyDiagnostic
-});
-vocabulary!(SupervisionAction {
-    Reassess,
-    SkipOnce,
-    Guide,
-    EndTask
 });
 vocabulary!(OperationStatus {
     Accepted,
@@ -133,7 +123,17 @@ fn read_actions<'de, D: serde::Deserializer<'de>>(
 ) -> Result<Vec<RecoveryAction>, D::Error> {
     Vec::<String>::deserialize(deserializer)?
         .into_iter()
-        .filter(|s| !matches!(s.as_str(), "review_evidence" | "stop_tracking"))
+        .filter(|s| {
+            !matches!(
+                s.as_str(),
+                "review_evidence"
+                    | "stop_tracking"
+                    | "guide"
+                    | "end_task"
+                    | "reassess"
+                    | "skip_once"
+            )
+        })
         .map(|s| RecoveryAction::deserialize(serde::de::value::StringDeserializer::new(s)))
         .collect()
 }
@@ -213,32 +213,6 @@ impl FailureInfo {
     export,
     export_to = "../../../packages/plugin-contracts/src/generated/"
 )]
-pub struct SupervisionTarget {
-    pub provider: String,
-    pub model: String,
-    pub binding: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(
-    export,
-    export_to = "../../../packages/plugin-contracts/src/generated/"
-)]
-pub enum SupervisionRestriction {
-    History,
-    Budget,
-    Effects,
-    Binding,
-    Access,
-    Approval,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(
-    export,
-    export_to = "../../../packages/plugin-contracts/src/generated/"
-)]
 pub struct OperationReceipt {
     pub operation_id: String,
     pub status: OperationStatus,
@@ -264,15 +238,6 @@ pub struct OperationReceipt {
     #[ts(optional)]
     pub failure: Option<FailureInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub supervision_target: Option<SupervisionTarget>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub supervision_restriction: Option<SupervisionRestriction>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub reserved_supervision_action: Option<SupervisionAction>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub session_created_at_ms: Option<u64>,
 }
@@ -289,9 +254,6 @@ impl OperationReceipt {
             successor_id: None,
             revision: None,
             failure: None,
-            supervision_target: None,
-            supervision_restriction: None,
-            reserved_supervision_action: None,
             session_created_at_ms: None,
         }
     }
@@ -310,27 +272,6 @@ pub struct AgentResumeRequest {
     pub expected_revision: u64,
 }
 
-/// One decision against an immutable, authenticated supervisor pause.
-#[derive(Clone, Serialize, Deserialize, TS)]
-#[serde(deny_unknown_fields)]
-#[ts(
-    export,
-    export_to = "../../../packages/plugin-contracts/src/generated/"
-)]
-pub struct AgentSupervisionRequest {
-    pub session_id: String,
-    pub request_id: String,
-    #[ts(type = "number")]
-    pub expected_revision: u64,
-    pub action: SupervisionAction,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub guidance: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub confirmed_binding: Option<String>,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,8 +285,15 @@ mod tests {
             FailureDomain::Tool,
             "TOOL_OUTCOME_UNKNOWN"
         ));
-        row["failure"]["actions"] =
-            serde_json::json!(["review_evidence", "copy_diagnostic", "stop_tracking"]);
+        row["failure"]["actions"] = serde_json::json!([
+            "review_evidence",
+            "copy_diagnostic",
+            "stop_tracking",
+            "guide",
+            "end_task",
+            "reassess",
+            "skip_once"
+        ]);
         row["tool_review"] = serde_json::json!({"call_id":"c"});
         row["tool_reviews"] = serde_json::json!([]);
         let receipt: OperationReceipt = serde_json::from_value(row.clone()).unwrap();

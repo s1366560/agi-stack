@@ -268,7 +268,15 @@ impl Store {
             Some((rev, body)) => {
                 let mut account: Account = serde_json::from_str(&body).map_err(sql)?;
                 account.clean_sections();
-                let migrated = account.close_interrupted_jobs(&body)?;
+                // A retired check could already have queued a retry for the
+                // same room. Leave started jobs, approvals and user work alone.
+                if let Some(rooms) = account.legacy_goal_wakeup.clone() {
+                    for room_id in rooms.keys() {
+                        account.cancel_stale_room_goal_checks(room_id, None, true);
+                    }
+                }
+                let migrated =
+                    account.close_interrupted_jobs(&body)? || account.has_legacy_wakeup();
                 Ok((rev, account, migrated))
             }
         }

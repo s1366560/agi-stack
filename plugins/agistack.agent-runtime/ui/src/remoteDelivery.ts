@@ -1,6 +1,5 @@
 import type { OperationReceipt } from '@agistack/plugin-contracts/generated/OperationReceipt';
 import type { LocalOperation, RecoveryStore } from '@agistack/plugin-ui-sdk';
-import { remotePause } from './supervision';
 
 const supported = new Set<OperationReceipt['status']>([
   'accepted', 'running', 'pending', 'cancelling', 'unknown', 'awaiting_user',
@@ -21,7 +20,8 @@ export function remoteReceipt(
   const {task_id, status, revision, session_created_at_ms} = receipt;
   // Older clients returned a pause without version fields. Such a notice
   // only links to the original session and cannot authorize a final reply.
-  const legacyPause = remotePause(receipt) && revision == null && session_created_at_ms == null;
+  const needsInput = status === 'awaiting_user' && receipt.failure?.code === 'REMOTE_AWAITING_HUMAN';
+  const legacyPause = needsInput && revision == null && session_created_at_ms == null;
   if (!legacyPause && (session_created_at_ms == null || revision == null)) return;
   if (session_created_at_ms != null && (!Number.isSafeInteger(session_created_at_ms) || session_created_at_ms < 0 ||
       (created != null && created !== session_created_at_ms))) return;
@@ -30,7 +30,7 @@ export function remoteReceipt(
   if (prior?.revision != null && (revision == null || revision < prior.revision ||
       (revision === prior.revision && status !== prior.status))) return;
   if (status === 'completed' && receipt.failure) return;
-  if (status === 'awaiting_user' && !remotePause(receipt)) return;
+  if (status === 'awaiting_user' && !needsInput) return;
   return {task_id, status, revision, session_created_at_ms};
 }
 

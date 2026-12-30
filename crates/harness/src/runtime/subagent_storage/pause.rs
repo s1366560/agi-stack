@@ -1,22 +1,14 @@
-//! Child pauses use a separate durable notice and never masquerade as
-//! SubagentSettled. Only the directly owning parent may end a paused child.
+//! Approval notices remain readable after a child is evicted or the host restarts.
 use super::*;
-use crate::runtime::{HarnessEvent, SessionSlot, SupervisionPause};
-use agistack_agent_runtime_contracts::AGENT_RUNTIME_PLUGIN_ID as RUNTIME;
-use serde_json::json;
 use std::collections::BTreeMap;
 
 const PREFIX: &str = "sub-pause-v1:";
 const PRODUCER: &str = "runtime-subagent";
-const ENDED: &str = "subagent.ended.v1";
 
-pub(super) async fn reason(runtime: &HarnessRuntime, child: &str) -> &'static str {
-    let log = runtime.load_session(child).await;
-    match log.ok().and_then(|log| SupervisionPause::read(&log, child)) {
-        Some(pause) if pause.unavailable => "SUPERVISOR_UNAVAILABLE",
-        Some(_) => "LOOP_PAUSED",
-        None => "awaiting_human",
-    }
+/// Old model-review notices cannot be resumed. Read them as stopped children
+/// without mutating the journal or waking the parent.
+pub(super) fn retired(reason: &str) -> bool {
+    matches!(reason, "SUPERVISOR_UNAVAILABLE" | "LOOP_PAUSED")
 }
 
 pub(super) fn notice(
@@ -47,18 +39,25 @@ pub(super) fn parse(input: &QueuedInput, parent: &str) -> Option<SubagentRecordS
     if !matches!(&input.source, MessageSource::Injected { producer, .. } if producer == PRODUCER) {
         return None;
     }
-    let record: SubagentRecordSummary =
+    let mut record: SubagentRecordSummary =
         serde_json::from_str(input.message_id.strip_prefix(PREFIX)?).ok()?;
-    (record.parent_session_id == parent
-        && record.status == SubagentStatus::AwaitingHuman
-        && record
-            .stop_reason
-            .as_deref()
-            .is_some_and(SubagentSettledEvent::is_pause))
-    .then_some(record)
+    if record.parent_session_id != parent || record.status != SubagentStatus::AwaitingHuman {
+        return None;
+    }
+    let reason = record.stop_reason.as_deref()?;
+    if retired(reason) {
+        // Preserve the historical cancellation receipt so an explicit end
+        // already stored under this child id remains idempotent.
+        record.status = SubagentStatus::Failed;
+        record.stop_reason = Some("aborted".into());
+        record.summary = Some("Child task ended while awaiting review.".into());
+    } else if !SubagentSettledEvent::is_pause(reason) {
+        return None;
+    }
+    Some(record)
 }
 
-pub(super) fn waiting(record: SubagentRecordSummary) -> SubagentSettledEvent {
+pub(super) fn receipt(record: SubagentRecordSummary) -> SubagentSettledEvent {
     SubagentSettledEvent {
         path: record.path,
         child_session_id: record.child_session_id,
@@ -66,129 +65,12 @@ pub(super) fn waiting(record: SubagentRecordSummary) -> SubagentSettledEvent {
         stop_reason: record
             .stop_reason
             .unwrap_or_else(|| "awaiting_human".into()),
-        failed: false,
-        summary: String::new(),
+        failed: record.status == SubagentStatus::Failed,
+        summary: record.summary.unwrap_or_default(),
     }
-}
-
-fn stale() -> CoreError {
-    CoreError::Plan("subagent pause no longer current".into())
-}
-
-fn bound_to_parent(log: &SessionLog, parent: &str) -> bool {
-    log.iter_events()
-        .skip(log.inherited_event_count() as usize)
-        .any(|e| {
-            matches!(
-                &e.payload,
-                SessionEventPayload::UserMessage {
-                    message_id,
-                    source: MessageSource::AgentMessage { sender_session_id },
-                    ..
-                } if message_id == log.id() && sender_session_id == parent
-            )
-        })
-}
-
-fn mark_ended(receipt: &mut SubagentSettledEvent) {
-    receipt.stop_reason = "aborted".into();
-    receipt.summary = "Child task ended while awaiting review.".into();
-    receipt.failed = true;
 }
 
 impl HarnessRuntime {
-    // Check the child's authoritative end marker against both immutable
-    // session incarnations and the actual pause immediately preceding it.
-    // No attempt to continue the child or to impersonate the end user.
-    async fn verified_child_end(
-        &self,
-        parent: &str,
-        child: &str,
-        tenant: Option<&str>,
-    ) -> CoreResult<Option<String>> {
-        let Some(owner) = self.persistence.read_header(parent).await? else {
-            return Ok(None);
-        };
-        if tenant.is_some_and(|t| normalize_tenant_id(t) != owner.tenant_id) {
-            return Err(stale());
-        }
-        let tenant = &owner.tenant_id;
-        let Some(header) = self.persistence.read_header(child).await? else {
-            return Ok(None);
-        };
-        if header.tenant_id != *tenant || header.parent_session_id.as_deref() != Some(parent) {
-            return Err(stale());
-        }
-        let mut events = self.persistence.load_events(child).await?;
-        let Some(SessionEventPayload::PluginCustom {
-            plugin_id,
-            event_type,
-            payload,
-        }) = events.pop().map(|e| e.payload)
-        else {
-            return Ok(None);
-        };
-        if plugin_id != RUNTIME || event_type != ENDED {
-            return Ok(None);
-        }
-        let prior = SessionLog::from_events(child, events, header.inherited_event_count)?;
-        let pause = SupervisionPause::read(&prior, child).ok_or_else(stale)?;
-        if payload["parent"] != parent
-            || payload["operation_id"] != child
-            || payload["reason"] != "aborted"
-            || payload["parent_created_at_ms"] != owner.created_at_ms
-            || payload["child_created_at_ms"] != header.created_at_ms
-            || payload["turn"] != pause.turn
-            || payload["step"] != pause.step
-            || !bound_to_parent(&prior, parent)
-            || self
-                .verify_session_tenant(parent, tenant)
-                .await?
-                .created_at_ms
-                != owner.created_at_ms
-            || self
-                .verify_session_tenant(child, tenant)
-                .await?
-                .created_at_ms
-                != header.created_at_ms
-        {
-            return Err(stale());
-        }
-        Ok(Some(owner.tenant_id))
-    }
-
-    pub(super) async fn reconcile_child_end(
-        &self,
-        parent: &str,
-        tenant: Option<&str>,
-        receipt: &mut SubagentSettledEvent,
-    ) -> CoreResult<()> {
-        if !matches!(
-            receipt.stop_reason.as_str(),
-            "SUPERVISOR_UNAVAILABLE" | "LOOP_PAUSED"
-        ) {
-            return Ok(());
-        }
-        let Some(tenant) = self
-            .verified_child_end(parent, &receipt.child_session_id, tenant)
-            .await?
-        else {
-            return Ok(());
-        };
-        let log = self.parent_history(parent, Some(&tenant)).await?;
-        let current = recovery::settlement(&log, &receipt.child_session_id)?.ok_or_else(stale)?;
-        let waiting = current == *receipt;
-        mark_ended(receipt);
-        if waiting {
-            // Use the same deterministic receipt id as normal delivery. A
-            // recovery query must never wake the parent into a fresh turn.
-            deliver_parent_receipt_with_wakeup(self, parent, Some(&tenant), receipt, false).await;
-        } else if current != *receipt {
-            return Err(stale());
-        }
-        Ok(())
-    }
-
     /// List live children plus durable pauses after eviction or process restart.
     pub async fn list_subagents_with_pauses(
         &self,
@@ -241,159 +123,14 @@ impl HarnessRuntime {
                 }
             }
         }
-        for mut summary in stored.into_values() {
+        for summary in stored.into_values() {
             if !live
                 .iter()
                 .any(|r| r.child_session_id == summary.child_session_id)
             {
-                if summary.status == SubagentStatus::AwaitingHuman
-                    && summary.mode != SubagentMode::External
-                {
-                    let mut receipt = waiting(summary.clone());
-                    self.reconcile_child_end(parent, tenant, &mut receipt)
-                        .await?;
-                    if receipt.failed {
-                        summary.status = SubagentStatus::Failed;
-                        summary.stop_reason = Some(receipt.stop_reason);
-                        summary.summary = Some(receipt.summary);
-                    }
-                }
                 live.push(summary);
             }
         }
         Ok(live)
-    }
-
-    pub(in crate::runtime) async fn end_paused_subagent(
-        &self,
-        parent: &str,
-        target: &str,
-        tenant: Option<&str>,
-    ) -> CoreResult<Option<String>> {
-        // Cancellation must propagate stale ownership as an authorization error.
-        let mut records = self
-            .scoped_children(parent, tenant)
-            .await?
-            .into_iter()
-            .filter(|r| r.path == target || r.child_session_id == target);
-        let Some(record) = records.next() else {
-            return Ok(None);
-        };
-        if records.next().is_some() {
-            return Err(stale());
-        }
-        if record.status == SubagentStatus::Failed
-            && record.stop_reason.as_deref() == Some("aborted")
-            && record.child_session_id == target
-            && record.parent_session_id == parent
-            && record.mode != SubagentMode::External
-            && self
-                .verified_child_end(parent, target, tenant)
-                .await?
-                .is_some()
-        {
-            return Ok(Some(record.child_session_id));
-        }
-        if record.status != SubagentStatus::AwaitingHuman {
-            return Ok(None);
-        }
-        if record.parent_session_id != parent || record.mode == SubagentMode::External {
-            return Err(stale());
-        }
-        let mut receipt = waiting(record);
-        let child = receipt.child_session_id.clone();
-        let owner = self
-            .persistence
-            .read_header(parent)
-            .await?
-            .ok_or_else(stale)?;
-        if tenant.is_some_and(|t| normalize_tenant_id(t) != owner.tenant_id) {
-            return Err(stale());
-        }
-        let tenant = &owner.tenant_id;
-        let slot = self.actors.slot_for(&child).await;
-        let _lock = SessionSlot::try_lock_slot(&slot).ok_or_else(stale)?;
-        if !self.actors.is_current_slot(&child, &slot).await
-            || slot.is_deleted()
-            || slot.has_pending_delete_for_tenant(tenant)
-        {
-            return Err(stale());
-        }
-        let (lease, store) = self
-            .acquire_turn_lease_and_persistence(&child, Some(tenant))
-            .await?;
-        let ended = async {
-            let header = self.verify_session_tenant(&child, tenant).await?;
-            let current = self.verify_session_tenant(parent, tenant).await?;
-            if header.parent_session_id.as_deref() != Some(parent)
-                || current.created_at_ms != owner.created_at_ms
-                || header.created_at_ms < owner.created_at_ms
-                || !self.approvals.allows_resume(&child)
-            {
-                return Err(stale());
-            }
-            let mut log = self.load_session(&child).await?;
-            let pause = SupervisionPause::read(&log, &child).ok_or_else(stale)?;
-            if !bound_to_parent(&log, parent) {
-                return Err(stale());
-            }
-            let event = log.append(
-                SessionEventPayload::PluginCustom {
-                    plugin_id: RUNTIME.into(),
-                    event_type: ENDED.into(),
-                    payload: json!({
-                        "turn": pause.turn, "step": pause.step,
-                        "parent_created_at_ms": owner.created_at_ms,
-                        "child_created_at_ms": header.created_at_ms,
-                        "operation_id": child, "parent": parent, "reason": "aborted"
-                    }),
-                },
-                chrono::Utc::now().timestamp_millis().max(0) as u64,
-                None,
-                vec![],
-                "harness-v2",
-                true,
-            )?;
-            store
-                .append_events_for_tenant(&child, tenant, std::slice::from_ref(&event))
-                .await?;
-            self.broadcast_event(HarnessEvent::SessionEvent {
-                session_id: child.clone(),
-                tenant_id: Some(tenant.to_owned()),
-                event,
-            });
-            Ok(())
-        }
-        .await;
-        if let Some(lease) = lease {
-            lease.release().await;
-        }
-        drop(_lock);
-        ended?;
-        mark_ended(&mut receipt);
-        deliver_parent_receipt(self, parent, Some(tenant), &receipt).await;
-        if let Ok(mut state) = self.subagents.state.lock() {
-            let root = state.root_for_tenant(parent, Some(tenant)).to_owned();
-            if let Some(tree) = state
-                .trees
-                .get_mut(&root)
-                .filter(|tree| tree.tenant_id == *tenant)
-            {
-                if tree.tree.resolve(&receipt.path).is_some_and(|r| {
-                    r.child_session_id == child && r.status == SubagentStatus::AwaitingHuman
-                }) {
-                    tree.tree.settle_detached(
-                        &receipt.path,
-                        &receipt.summary,
-                        &receipt.stop_reason,
-                        true,
-                    )?;
-                    if let Some(sender) = state.settled_channels.get(&child) {
-                        sender.send_replace(Some(receipt));
-                    }
-                }
-            }
-        }
-        Ok(Some(child))
     }
 }

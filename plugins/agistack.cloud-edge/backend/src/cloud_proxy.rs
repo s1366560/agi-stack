@@ -18,7 +18,9 @@ use uuid::Uuid;
 
 use crate::binding_store::{CloudBinding, MAX_CLOUD_JSON_BYTES};
 use crate::cloud_ws_bridge::WsTurnDispatchParams;
-use crate::task_dispatcher::{dispatch_identity, terminal, TaskDispatcher};
+use crate::task_dispatcher::{
+    current_task, dispatch_identity, retired_hold, terminal, TaskDispatcher,
+};
 
 use super::{CloudEdgeClient, RemoteTurn};
 
@@ -51,8 +53,7 @@ pub(crate) fn deterministic_remote_session_id(
 
 fn pause_reason(code: Option<&str>) -> &'static str {
     match code {
-        Some("SUPERVISOR_UNAVAILABLE") => "supervisor_unavailable",
-        Some("LOOP_PAUSED") => "loop_paused",
+        Some(code) if retired_hold(code) => "error",
         _ => "awaiting_human",
     }
 }
@@ -72,12 +73,13 @@ fn device_answer(
     target: &ExecutionTarget,
     task: DispatchedTaskDto,
 ) -> RuntimeResult<Value> {
+    let task = current_task(task);
     let reason = match task.status {
         _ if task.error.as_deref() == Some("AGENT_COMPLETION_UNCONFIRMED") => "unknown",
         DispatchedTaskStatus::Completed if task.final_text.is_some() && task.error.is_none() => {
             "completed"
         }
-        DispatchedTaskStatus::WaitingIntervention => pause_reason(task.error.as_deref()),
+        DispatchedTaskStatus::WaitingIntervention => "awaiting_human",
         DispatchedTaskStatus::Failed => "error",
         DispatchedTaskStatus::Cancelled => "aborted",
         DispatchedTaskStatus::Running | DispatchedTaskStatus::WaitingApproval
@@ -210,6 +212,7 @@ impl ExecutionRoute<'_> {
             return Err(unconfirmed());
         }
         let reply = self.tasks.cancel_task(&p, &journal, &task.task_id).await?;
+        let reply = current_task(reply);
         Ok(json!({
             "cancelled": reply.status == DispatchedTaskStatus::Cancelled,
             "stop_requested": !terminal(&reply.status),
@@ -613,6 +616,14 @@ impl CloudEdgeClient {
             return Err(RuntimeError::Other("cloud turn unconfirmed".into()));
         }
         let turn = answer["turn"].as_u64().unwrap_or(1) as u32;
+        if answer["reason"] == "awaiting_human"
+            && answer["pause_code"].as_str().is_some_and(retired_hold)
+        {
+            answer = json!({
+                "turn": turn, "reason": "error", "steps_executed": answer["steps_executed"],
+                "final_text": null,
+            });
+        }
         let reason_str = answer["reason"].as_str().unwrap_or("completed").to_string();
         let final_text = answer
             .get("final_text")
@@ -746,6 +757,7 @@ impl CloudEdgeClient {
         let mut pending = list
             .tasks
             .into_iter()
+            .map(current_task)
             .filter(|t| belongs(t) && !terminal(&t.status));
         let task = pending.next().ok_or_else(unconfirmed)?;
         if pending.next().is_some() || !crate::task_dispatcher::valid_task_id(&task.task_id) {
@@ -773,6 +785,7 @@ impl CloudEdgeClient {
         {
             return Err(unconfirmed());
         }
+        let reply = current_task(reply);
         Ok(json!({
             "cancelled": reply.status == DispatchedTaskStatus::Cancelled,
             "stop_requested": !terminal(&reply.status),

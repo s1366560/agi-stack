@@ -46,14 +46,14 @@ it('keeps filters usable and never shows stale records, even after abort-insensi
   expect(screen.queryByText('Previous record')).toBeNull();
   expect(screen.getByText('25.0%')).toBeVisible();
   expect(screen.getByRole('status')).toHaveTextContent(/Loading.*Model Route/);
-  fireEvent.click(filter('Supervisor'));
+  fireEvent.click(filter('Workspace'));
   expect(model).toHaveAttribute('aria-pressed', 'false');
-  expect(screen.getByRole('status')).toHaveTextContent(/Loading.*Supervisor/);
-  await act(async () => newer(snapshot([row('supervisor_verdict', 'Confirmed verdict')])));
+  expect(screen.getByRole('status')).toHaveTextContent(/Loading.*Workspace/);
+  await act(async () => newer(snapshot([row('workspace_switch', 'Confirmed workspace')])));
   await act(async () => older(snapshot([row('model_route', 'Stale model')])));
-  expect(screen.getByText('Confirmed verdict')).toBeVisible();
+  expect(screen.getByText('Confirmed workspace')).toBeVisible();
   expect(screen.queryByText('Stale model')).toBeNull();
-  expect(screen.getByRole('status')).toHaveTextContent(/Supervisor.*1/);
+  expect(screen.getByRole('status')).toHaveTextContent(/Workspace.*1/);
 });
 
 it('rejects mismatched or incomplete audits and retries exactly the selected filter', async () => {

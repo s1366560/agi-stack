@@ -130,7 +130,7 @@ async fn room_approval_mode_requires_workspace_and_legacy_room_cannot_be_bypasse
 }
 
 #[tokio::test]
-async fn stagnation_guard_triggers_on_repeated_noop_bash_tool_relays_without_duplicate_notice() {
+async fn repeated_relays_finish_without_extra_model_calls_and_keep_distinct_tool_approvals() {
     let ports = Arc::new(GroupPorts::default());
     ports.set_catalog_tools(workspace_catalog());
     let rt = Runtime::new(
@@ -162,9 +162,6 @@ async fn stagnation_guard_triggers_on_repeated_noop_bash_tool_relays_without_dup
     let admin_delegations = Arc::new(AtomicUsize::new(0));
     let admin_delegations_cb = admin_delegations.clone();
     ports.set_handler(move |prompt, _| {
-        if prompt["mode"] == "room_stagnation_review" {
-            return pause_verdict("Repeated unchanged no-op bash relays.");
-        }
         let name = prompt["identity"]["name"].as_str().unwrap_or_default();
         let req = prompt["request"].as_str().unwrap_or_default();
         let has_tool_result = prompt
@@ -179,6 +176,9 @@ async fn stagnation_guard_triggers_on_repeated_noop_bash_tool_relays_without_dup
                         "text": ""
                     }
                 }));
+            }
+            if admin_delegations_cb.load(Ordering::SeqCst) == 3 {
+                return Ok(json!({"arguments":{"action":"answer","text":"Done","verified":true,"verification":"checked three results"}}));
             }
             admin_delegations_cb.fetch_add(1, Ordering::SeqCst);
             return Ok(json!({
@@ -224,7 +224,7 @@ async fn stagnation_guard_triggers_on_repeated_noop_bash_tool_relays_without_dup
     });
 
     let runner = serve(&rt);
-    let _req = rt.send(&c, msg(&conv, "Keep running bash")).await.unwrap();
+    let req = rt.send(&c, msg(&conv, "Keep running bash")).await.unwrap();
 
     // Delegated child tasks (depth > 0) require tool approval for bash; approve all 3 runs
     // so bash actually executes 3 times with 3 distinct random call_ids.
@@ -266,15 +266,16 @@ async fn stagnation_guard_triggers_on_repeated_noop_bash_tool_relays_without_dup
         .unwrap();
     }
 
-    wait_until(&rt, &c.owner, |s| {
-        s.rooms
+    let snap = wait_until(&rt, &c.owner, |s| {
+        s.tasks
             .iter()
-            .any(|r| r.id == room.id && r.idle_paused == Some(true))
+            .any(|t| t.task_id == req.task_id && t.state == BotState::Completed)
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    let snap = rt.snapshot(&c.owner, 0).await.unwrap();
-
+    assert!(!snap
+        .messages
+        .iter()
+        .any(|e| e.from == "system" && e.in_chat()));
     let invs = ports.tool_invocations.lock().unwrap().clone();
     assert_eq!(
         invs.len(),
@@ -290,26 +291,7 @@ async fn stagnation_guard_triggers_on_repeated_noop_bash_tool_relays_without_dup
         3,
         "each bash execution must have a unique random call_id"
     );
-    assert_eq!(
-        admin_delegations.load(Ordering::SeqCst),
-        3,
-        "Room must pause immediately after 3 identical no-op bash relays"
-    );
-    let pause_notices = snap
-        .messages
-        .iter()
-        .filter(|e| {
-            e.conversation_id == conv
-                && e.from == "system"
-                && e.in_chat()
-                && e.payload.text.to_ascii_lowercase().contains("paused")
-        })
-        .count();
-    assert_eq!(
-        pause_notices, 1,
-        "Stagnation pause must emit exactly one system pause notice"
-    );
-
+    assert_eq!(admin_delegations.load(Ordering::SeqCst), 3);
     runner.abort();
 }
 
@@ -615,8 +597,7 @@ async fn prefix_name_mention_wakes_only_longest_matching_member() {
 }
 
 #[tokio::test]
-async fn tightening_room_policy_revokes_in_flight_non_unified_jobs_and_clearing_pause_resets_stagnation(
-) {
+async fn tightening_room_policy_revokes_in_flight_non_unified_jobs() {
     let ports = Arc::new(GroupPorts::default());
     ports.set_catalog_tools(workspace_catalog());
     ports.hold_request("HOLD_NON_UNIFIED");
@@ -663,7 +644,7 @@ async fn tightening_room_policy_revokes_in_flight_non_unified_jobs_and_clearing_
 
     room.workspace = Some("/shared/tightened".into());
     room.approval_mode = Some(BotApprovalMode::AskBeforeAction);
-    let mut room = rt.save_room(&c, room, false).await.unwrap();
+    rt.save_room(&c, room, false).await.unwrap();
     ports.hold_release.notify_waiters();
 
     let snap = rt.snapshot(&c.owner, 0).await.unwrap();
@@ -676,122 +657,6 @@ async fn tightening_room_policy_revokes_in_flight_non_unified_jobs_and_clearing_
         task.state,
         BotState::Cancelled,
         "enabling unified room workspace/approval_mode must immediately revoke in-flight non-unified room jobs"
-    );
-
-    // Part B: Trigger stagnation pause, then clear pause via save_room(idle_paused: Some(false)).
-    let worker_target = format!("bot:{}", worker.id);
-    let room_id_cb = room.id.clone();
-    let worker_id_cb = worker.id.clone();
-    ports.set_handler(move |prompt, _| {
-        if prompt["mode"] == "room_stagnation_review" {
-            return Ok(json!({"tool": "bot_stagnation_verdict", "arguments": {"verdict": "pause_room", "reason": "Repeated unchanged relays."}}));
-        }
-        let name = prompt["identity"]["name"].as_str().unwrap_or_default();
-        let req = prompt["request"].as_str().unwrap_or_default();
-        let has_reviews = prompt
-            .get("reviews")
-            .and_then(Value::as_array)
-            .is_some_and(|r| !r.is_empty());
-        if name == "AutoAdmin" && req == "Loop pause" {
-            return Ok(json!({
-                "arguments": {
-                    "action": "delegate",
-                    "text": "",
-                    "announce": false,
-                    "report_first": "off",
-                    "assignments": [
-                        {"target": worker_target, "objective": "No progress"}
-                    ]
-                }
-            }));
-        }
-        if name == "AutoAdmin" && req == "Single DM relay after clear" && !has_reviews {
-            return Ok(json!({
-                "arguments": {
-                    "action": "post_to_group",
-                    "text": "No progress",
-                    "post_to_group": {
-                        "group_id": room_id_cb,
-                        "intent": "request",
-                        "targets": [worker_id_cb],
-                        "report_back": true
-                    }
-                }
-            }));
-        }
-        if name == "Worker" && req == "No progress" {
-            return Ok(json!({
-                "arguments": {
-                    "action": "answer",
-                    "text": "unchanged output",
-                    "verified": true,
-                    "verification": "checked"
-                }
-            }));
-        }
-        Ok(json!({
-            "arguments": {
-                "action": "answer",
-                "text": "ok",
-                "verified": true,
-                "verification": "ok"
-            }
-        }))
-    });
-
-    let _loop_req = rt.send(&c, msg(&conv, "Loop pause")).await.unwrap();
-    let snap_paused = wait_until(&rt, &c.owner, |s| {
-        s.rooms
-            .iter()
-            .any(|r| r.id == room.id && r.idle_paused == Some(true))
-    })
-    .await;
-    let paused_room = snap_paused
-        .rooms
-        .iter()
-        .find(|r| r.id == room.id)
-        .unwrap()
-        .clone();
-    assert_eq!(paused_room.idle_paused, Some(true));
-    assert!(paused_room.idle_pause_reason.is_some());
-
-    // Save room with idle_paused: Some(false) while keeping stale idle_pause_reason populated.
-    room = paused_room;
-    room.idle_paused = Some(false);
-    let cleared = rt.save_room(&c, room, false).await.unwrap();
-    assert_eq!(cleared.idle_paused, None);
-    assert_eq!(
-        cleared.idle_pause_reason, None,
-        "saving idle_paused: Some(false) must clear idle_pause_reason"
-    );
-
-    // One more identical stagnant relay via DM post_to_group (bypassing enqueue_room_message)
-    // MUST NOT immediately re-pause (proving save_room cleared room_stagnation streak).
-    let single_req = rt
-        .send(
-            &c,
-            msg(
-                &format!("bot:{}", auto_admin.id),
-                "Single DM relay after clear",
-            ),
-        )
-        .await
-        .unwrap();
-    let snap_after_one = wait_until(&rt, &c.owner, |s| {
-        s.tasks
-            .iter()
-            .any(|t| t.task_id == single_req.task_id && t.state == BotState::Completed)
-    })
-    .await;
-    let room_after_one = snap_after_one
-        .rooms
-        .iter()
-        .find(|r| r.id == cleared.id)
-        .unwrap();
-    assert_ne!(
-        room_after_one.idle_paused,
-        Some(true),
-        "stagnation streak must be reset when pause is cleared via save_room"
     );
 
     runner.abort();

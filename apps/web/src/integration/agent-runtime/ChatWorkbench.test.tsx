@@ -680,7 +680,7 @@ describe('ChatWorkbench', () => {
       />,
     );
 
-    // Stop is immediately available. Typing also exposes the mid-turn guidance action.
+    // Stop is immediately available. Typing also exposes the Steer action.
     expect(screen.getByRole('button', { name: /Stop/i })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Steer' })).toBeNull();
     const input = screen.getByPlaceholderText(/steer/i);

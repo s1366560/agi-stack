@@ -22,7 +22,6 @@ pub struct InputFence<'a> {
 }
 
 pub struct ResumeCheckpoint<'a> {
-    pub intervention: Option<super::SupervisionIntervention>,
     pub parent_message: &'a str,
     pub tail: u64,
     pub turn: u32,
@@ -68,6 +67,9 @@ impl ResumeCheckpoint<'_> {
     /// malformed batches may contain colliding IDs. Only a skip result for
     /// every call proves that none of those calls reached dispatch.
     pub fn turn_settled(session: &SessionLog, turn: u32, tail: u64) -> bool {
+        if super::stopped_turn::retired_pause(session) {
+            return false;
+        }
         let mut pending = std::collections::BTreeMap::new();
         for ev in session.iter_events() {
             match &ev.payload {
@@ -151,23 +153,8 @@ impl ResumeCheckpoint<'_> {
             })
             .ok_or_else(stale)?;
         let tail = session.last_event().map(|e| &e.payload);
-        let mut consumed = self.step.saturating_sub(1);
-        let mut checked_tail = session.next_seq();
+        let consumed = self.step.saturating_sub(1);
         let eligible = match self.upgrade {
-            None if self.intervention.is_some() => {
-                let pause = super::SupervisionPause::read(session, self.parent_message)
-                    .ok_or_else(stale)?;
-                // Only a supervision checkpoint can tolerate late input.
-                // Its reader has verified every event after the paused turn.
-                checked_tail = pause.tail;
-                consumed = pause.consumed;
-                self.intervention.as_ref().is_some_and(|i| {
-                    i.pause == pause
-                        && pause.turn == self.turn
-                        && pause.step == self.step
-                        && pause.permits(i.action)
-                })
-            }
             None => Self::turn_settled(session, self.turn, self.tail),
             Some(id) => {
                 operation.is_some_and(|f| f.message_id == self.parent_message)
@@ -178,7 +165,7 @@ impl ResumeCheckpoint<'_> {
                     && payload["tail"].as_u64().and_then(|n|n.checked_add(1))==Some(self.tail))
             }
         };
-        if checked_tail != self.tail
+        if session.next_seq() != self.tail
             || previous["message"] != self.parent_message
             || previous["policy"] != policy
             || previous["turn"] != self.turn
@@ -233,7 +220,6 @@ mod tests {
         };
         let remaining = |log: &SessionLog| {
             ResumeCheckpoint {
-                intervention: None,
                 parent_message: "op-parent",
                 tail: log.next_seq(),
                 turn: 1,
@@ -394,7 +380,6 @@ mod tests {
             authorized: &|| true,
         };
         let checkpoint = ResumeCheckpoint {
-            intervention: None,
             parent_message: "op-parent",
             tail: 1,
             turn: 1,

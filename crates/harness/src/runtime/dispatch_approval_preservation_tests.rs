@@ -102,7 +102,7 @@ async fn a1_rejected_input_preserves_all_approval_carriers_and_grants() {
     );
     let mut wakeup = send_req(sid, "tenant-a", "", &[], None);
     wakeup.enqueue_user_prompt = false;
-    assert_unknown(rejected(&rt, wakeup).await, "SUPERVISOR_DECISION_REQUIRED");
+    assert_unknown(rejected(&rt, wakeup).await, "STALE_OPERATION");
 
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(!ledger.allows_resume(sid));
@@ -119,7 +119,6 @@ async fn a1_rejected_input_preserves_all_approval_carriers_and_grants() {
 
     // Resume remains fail-closed while approvals are pending.
     let cp = ResumeCheckpoint {
-        intervention: None,
         parent_message: "seed-msg-1",
         tail: before.len() as u64,
         turn: 1,

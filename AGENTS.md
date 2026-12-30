@@ -13,7 +13,7 @@ Guidance for AI coding assistants working in this repository.
 - **Disk discipline**: inspect `df -h .` and `make disk-usage` before large builds. Default dev/test profiles use reduced debug info (`debug = 1`, `incremental = false`). Never reclaim space by deleting `.cache`, database files, Docker volumes, or unrelated files.
 - **Security first**: never paste or commit secrets (API keys, tokens, JWTs, passwords). Redact logs and settings payloads.
 - **Code style**: no emojis in code, docs, or commit messages. Prefer immutability and small focused files (200-400 lines typical, 800 max). Commit subjects MUST use Conventional Commit syntax with an optional scope (e.g. `feat(harness): add live steer inbox`, `fix(sandbox): enforce landlock read-only root`).
-- **Agent First (top-level architectural rule)**: every subjective decision point -- semantic understanding, intent inference, model routing (`AutoBroker`), loop health evaluation (`LlmSupervisor`), quality assessment, or ambiguity resolution -- MUST be made by an agent via a structured tool-call with audit logging. Deterministic rules are strictly reserved for structural, arithmetic, or protocol facts (allowlists, budget counters, FIFO queues, schema enforcement, timers, and circuit-breaker triggers whose verdict is still agent-judged).
+- **Agent First (top-level architectural rule)**: every subjective decision point -- semantic understanding, intent inference, model routing (`AutoBroker`), quality assessment, or ambiguity resolution -- MUST be made by an agent via a structured tool-call with audit logging. Deterministic rules are strictly reserved for structural, arithmetic, or protocol facts (allowlists, budget counters, FIFO queues, schema enforcement, timers, and circuit-breaker triggers whose verdict is still agent-judged).
 
 ## Quick Start
 
@@ -58,7 +58,7 @@ crates/
 ├── workspace-policy/  # Workspace authorization, mounted roots and access checks
 ├── bot-bridge/        # Shared delegation, approval and recovery for both Bot transports
 ├── llm/               # Native async streaming OpenAI, Anthropic (prompt caching), DeepSeek, Gemini + Agent-First AutoBroker
-├── harness/           # Unified HarnessRuntime, SessionActor, EventBusToolHost bridge, LlmSupervisor, PresetCatalog, Goals/Jobs/Schedules
+├── harness/           # Unified HarnessRuntime, SessionActor, EventBusToolHost bridge, PresetCatalog, Goals/Jobs/Schedules
 ├── storage-sqlite/    # Single-file SQLite (zero-copy segment forks, FTS5, Spill, Memories, Vector cosine, petgraph GraphStore)
 ├── storage-pg/        # PostgreSQL sessions scoped by tenant, project and session ID, with fenced leases
 ├── storage-s3/        # S3 / MinIO blob and artifact storage adapter
@@ -105,7 +105,7 @@ tests/
 1. **Wasm32 Portability**: `crates/core` and `crates/runtime` MUST compile cleanly on `wasm32-unknown-unknown` with zero `tokio` or `std::time` dependencies.
 2. **Three Canonical Wire Frames**: WebSocket traffic between `crates/api` and `apps/web` uses strictly `session_event`, `stream_frame`, and `projection` (plus terminal `error`), all strictly exported via `ts-rs` to `packages/plugin-contracts/src/generated/` (Web alias `@/generated/*`).
 3. **Compaction Safety**: Stage-2 compaction (`select_balanced_compaction_span`) MUST preserve leading `SystemMessage` (`nodes[0]`) and use realistic image token metering (`>= 1200` tokens) plus `AnchoredTokenMeter`.
-4. **Tool Pipeline & Recovery**: Every guard denial, cancellation, or error runs through `ToolPresenter` and `post_policies`; aborted or crashed turns synthesize error `ToolResult` entries via `recover_orphaned_tool_calls`; `SupervisorPort::review` always receives real bounded `TranscriptEntry` slices.
+4. **Tool Pipeline & Recovery**: Every guard denial, cancellation, or error runs through `ToolPresenter` and `post_policies`; aborted or crashed turns synthesize error `ToolResult` entries via `recover_orphaned_tool_calls`.
 5. **Desktop Security**: Local credentials stay exclusively in `ApplicationCredentialVault` (never add OS keychain / `keyring` / Secret Service dependencies). `apps/desktop` spawns `agistack-host --profile desktop --bind 127.0.0.1:0` with a one-shot CSPRNG `AGISTACK_IPC_SECRET` injected strictly via `webRequest.onBeforeSendHeaders`, with `contextIsolation: true`, `nodeIntegration: false`, and `sandbox: true`.
 6. **Zero Clippy Exemptions**: `cargo clippy --workspace --all-targets -- -D warnings` MUST pass cleanly with zero `-A clippy::await_holding_lock` or similar suppressions.
 7. **Zero-Privilege Plugin Architecture**: No privileged or protected plugins exist. The Host owns strictly 5 platform responsibilities (plugin lifecycle, UI/settings assembly, event-driven inter-plugin communication, isolated `/api/v1/p/{plugin_id}/*` route & WS management, and security/permissions/users/tenants/events). Every plugin (packaged `native_module`, `wasm_js`, `mcp`, or `declarative`) declares a Schema v2 manifest, runs Fail-Closed behind `ScopedHostApi` / `PluginUiSdk`, and can be toggled, permission-scoped, or replaced at runtime subject only to dependency-graph integrity.

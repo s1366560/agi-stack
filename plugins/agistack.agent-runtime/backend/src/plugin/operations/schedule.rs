@@ -52,7 +52,6 @@ struct Input {
     query_only: bool,
     #[serde(default)]
     local_only: bool,
-    supervision: Option<agistack_contracts::recovery::AgentSupervisionRequest>,
 }
 
 fn parse(payload: &Value) -> RuntimeResult<Input> {
@@ -67,7 +66,6 @@ fn parse(payload: &Value) -> RuntimeResult<Input> {
         || (!input.require_existing && !generated(&input.session_id, "sched-sched-"))
         || agistack_agent_runtime_contracts::validate_session_id(&input.session_id).is_err()
         || input.query_only == input.message.is_some()
-        || (!input.query_only && input.supervision.is_some())
         || input.message.as_ref().is_some_and(|m| m.trim().is_empty())
     {
         return Err(invalid());
@@ -100,7 +98,6 @@ impl Operations {
                     &store,
                     sid,
                     (id, input.current_operation_id.as_deref()),
-                    input.supervision,
                     None,
                     None,
                 )

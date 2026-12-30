@@ -336,7 +336,6 @@ impl Runtime {
                     check(prev.version == r.version, "version conflict")?;
                     Some(prev)
                 };
-                let clearing_pause = r.idle_paused == Some(false);
                 if let Some(prev) = &old {
                     if r.todos.is_none() {
                         r.todos.clone_from(&prev.todos);
@@ -350,17 +349,9 @@ impl Runtime {
                     if r.past_goals.is_none() {
                         r.past_goals.clone_from(&prev.past_goals);
                     }
-                    if r.idle_paused.is_none() {
-                        r.idle_paused = prev.idle_paused;
-                        r.idle_pause_reason.clone_from(&prev.idle_pause_reason);
-                    }
                     if r.part_cutoffs.is_none() {
                         r.part_cutoffs.clone_from(&prev.part_cutoffs);
                     }
-                }
-                if clearing_pause {
-                    r.idle_paused = None;
-                    r.idle_pause_reason = None;
                 }
                 check(
                     !r.name.trim().is_empty()
@@ -377,9 +368,6 @@ impl Runtime {
                 r.version += 1;
                 let room_id = r.id.clone();
                 let new_members = r.members.clone();
-                if clearing_pause {
-                    a.room_stagnation.remove(&room_id);
-                }
                 if prep.clear_approvals {
                     a.room_approvals.remove(&room_id);
                 } else if let Some(pins) = &prep.pinned_approvals {
@@ -391,11 +379,6 @@ impl Runtime {
                 a.tick();
                 a.cancel_removed_room_members(&room_id, &old_members, &new_members);
                 a.cancel_revoked();
-                if clearing_pause {
-                    a.enqueue_room_goal_check(&room_id, caller.auth.clone());
-                } else if saved.idle_paused == Some(true) {
-                    a.cancel_stale_room_goal_checks(&room_id, None, true);
-                }
                 Ok(saved)
             })
             .await?;

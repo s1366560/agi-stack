@@ -106,13 +106,13 @@ impl<'a> Pump<'a> {
             .await
             .map_err(|_| update("unknown", "Agent approval unavailable"))?;
         let Some([pending]) = snapshot["pending_approvals"].as_array().map(Vec::as_slice) else {
-            return Err(agistack_bot_bridge::intervention(None, false));
+            return Err(agistack_bot_bridge::missing_approval());
         };
         if pending["call_id"]
             .as_str()
             .is_none_or(|id| id.trim().is_empty())
         {
-            return Err(agistack_bot_bridge::intervention(None, false));
+            return Err(agistack_bot_bridge::missing_approval());
         }
         self.review(pending).await
     }

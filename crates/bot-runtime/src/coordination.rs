@@ -259,7 +259,6 @@ impl Account {
                 }
             }
             Some("spawn_child") => {
-                self.ensure_room_not_paused_for_job(j)?;
                 let target = d["target"].as_str().ok_or("missing target")?;
                 let objective = d["objective"]
                     .as_str()
@@ -305,7 +304,6 @@ impl Account {
                 }
             }
             Some("cancel_and_redelegate") => {
-                self.ensure_room_not_paused_for_job(j)?;
                 let old_id = d["task_id"].as_str().ok_or("missing task")?;
                 let old = self
                     .jobs
@@ -349,7 +347,6 @@ impl Account {
                 self.apply_observe_redelegate(j, old_id, &old, &target, &objective, text)?;
             }
             Some("retry_child") => {
-                self.ensure_room_not_paused_for_job(j)?;
                 const MAX_AUTO_RETRIES: u32 = 2;
                 let old_id = d["task_id"].as_str().ok_or("missing task")?;
                 let old = self

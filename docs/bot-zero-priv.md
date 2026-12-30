@@ -33,7 +33,7 @@ Schema v2 的 `events.metadata_only_topics` 为事件主题声明仅记录元数
 
 ### 执行上限
 
-Cloud、Desktop、Headless 和 `builtin:all-access` 的默认上限为 99999。显式限制、专用预设、Supervisor、成本控制和取消仍生效。回归测试通过脚本模型连续执行 33 次工具调用并完成回复。未运行 99999 轮真实模型。Bot 的独立预算不变。
+Cloud、Desktop、Headless 和 `builtin:all-access` 的默认上限为 99999。显式限制、专用预设、成本控制和取消仍生效。回归测试通过脚本模型连续执行 33 次工具调用并完成回复。未运行 99999 轮真实模型。Bot 的独立预算不变。
 
 ## 部署与回归
 

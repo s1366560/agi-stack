@@ -68,7 +68,7 @@ export function DeliveryNotice({sid, input, routes, restore, onReply}: {
     const applied = events.some(e => e.payload.type === 'user_message' && e.payload.data.message_id === 'op-'+input.id);
     const discarded = input.placement === 'steering' && events.some(e => discardedSteerId(e) === input.id);
     if (input.placement === 'steering' && !applied && !discarded && receipt.status === 'completed') {
-      setMessage(tr('delivery.guidanceDelivered'));
+      setMessage(tr('delivery.steerDelivered'));
     } else if (applied || discarded || ['completed','failed','cancelled'].includes(receipt.status)) {
       await forget();
     }
@@ -108,7 +108,7 @@ export function DeliveryNotice({sid, input, routes, restore, onReply}: {
       if (state().activeSessionId !== sid) return;
       if (!matches(receipt)) throw new Error();
       if (receipt.status === 'not_found' && (op?.kind === 'steer' || input.placement === 'steering')) {
-        setMessage(tr('delivery.guidanceMissing'));
+        setMessage(tr('delivery.steerMissing'));
         return;
       }
       if (receipt.status === 'not_found' && !receipt.task_id && op?.kind === 'send') {

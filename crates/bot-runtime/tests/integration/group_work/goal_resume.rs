@@ -1,240 +1,6 @@
 use super::*;
 
 #[tokio::test]
-async fn goal_stagnation_continue_verdict_recovers_from_transient_check_failures() {
-    let ports = Arc::new(GroupWorkPorts::default());
-    let (_dir, rt) = new_runtime(ports.clone());
-    let c = caller();
-    let admin = define_bot(&rt, &c, "Lead", false).await;
-    let room = create_room(&rt, &c, "TransientRoom", &admin.id, vec![admin.id.clone()]).await;
-    let room_conv = format!("room:{}", room.id);
-
-    rt.mutate_room_goal(
-        &c,
-        BotGroupGoalCommand {
-            room_id: room.id.clone(),
-            action: "draft".into(),
-            title: Some("Transient Goal".into()),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    rt.mutate_room_goal(
-        &c,
-        BotGroupGoalCommand {
-            room_id: room.id.clone(),
-            action: "start".into(),
-            acceptance: Some("Finished".into()),
-            stages: Some(vec![BotGoalStage {
-                title: "Ship".into(),
-                acceptance: "Verified".into(),
-                ..Default::default()
-            }]),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-
-    // User turn -> Check #1 transient error -> Check #2 transient error ->
-    // agent verdict inspects failed checks and chooses "continue" -> Check #3 completes goal!
-    ports.push_llm(Ok(json!({
-        "arguments": {"action": "answer", "text": "Kickoff", "verified": true, "verification": "ok"}
-    })));
-    ports.push_llm(Err("upstream rate limited".into()));
-    ports.push_llm(Err("temporary gateway timeout".into()));
-    ports.push_llm(Ok(json!({
-        "tool": "bot_goal_advance_verdict",
-        "arguments": {
-            "verdict": "continue",
-            "reason": "Both prior checks failed transiently; retry advancement without waiting for user."
-        }
-    })));
-    ports.push_llm(Ok(json!({
-        "arguments": {
-            "action": "room_action",
-            "text": "",
-            "room_action": {
-                "kind": "goal",
-                "op": "complete",
-                "summary": "Recovered after transient failure",
-                "evidence": "Check 3 succeeded"
-            }
-        }
-    })));
-    ports.push_llm(Ok(json!({
-        "arguments": {"action": "answer", "text": "Completed", "verified": true, "verification": "done"}
-    })));
-
-    rt.send(&c, msg(&room_conv, "Start work")).await.unwrap();
-    let runner = tokio::spawn({
-        let rt = rt.clone();
-        async move { rt.serve().await }
-    });
-
-    wait_until(|| {
-        let rt = rt.clone();
-        let key = c.owner.clone();
-        let rid = room.id.clone();
-        Box::pin(async move {
-            let snap = rt.snapshot(&key, 0).await.unwrap();
-            snap.rooms
-                .iter()
-                .find(|r| r.id == rid)
-                .and_then(|r| r.goal.as_ref())
-                .is_some_and(|g| g.status == BotGoalStatus::Complete)
-        })
-    })
-    .await;
-
-    let review_prompt = ports
-        .seen_prompts
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|p| p["mode"] == "room_goal_stagnation_review")
-        .cloned()
-        .expect("must invoke structured room_goal_stagnation_review");
-    let checks = review_prompt["recent_checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 2);
-    assert!(checks.iter().all(|ch| ch["state"] == "failed"));
-
-    let snap = rt.snapshot(&c.owner, 0).await.unwrap();
-    assert!(snap.messages.iter().any(|m| {
-        m.conversation_id == room_conv
-            && m.kind == BotKind::Progress
-            && m.payload
-                .text
-                .starts_with("Goal advancement verdict (continue):")
-    }));
-
-    runner.abort();
-}
-
-#[tokio::test]
-async fn goal_stagnation_unavailable_verdict_does_not_mark_waiting_user() {
-    let ports = Arc::new(GroupWorkPorts::default());
-    let (_dir, rt) = new_runtime(ports.clone());
-    let c = caller();
-    let admin = define_bot(&rt, &c, "Lead", false).await;
-    let room = create_room(&rt, &c, "UnavailRoom", &admin.id, vec![admin.id.clone()]).await;
-    let room_conv = format!("room:{}", room.id);
-
-    rt.mutate_room_goal(
-        &c,
-        BotGroupGoalCommand {
-            room_id: room.id.clone(),
-            action: "draft".into(),
-            title: Some("Resilient Goal".into()),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    rt.mutate_room_goal(
-        &c,
-        BotGroupGoalCommand {
-            room_id: room.id.clone(),
-            action: "start".into(),
-            acceptance: Some("Done".into()),
-            stages: Some(vec![BotGoalStage {
-                title: "Step 1".into(),
-                acceptance: "OK".into(),
-                ..Default::default()
-            }]),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-
-    ports.push_llm(Ok(json!({
-        "arguments": {"action": "answer", "text": "Kickoff", "verified": true, "verification": "ok"}
-    })));
-    ports.push_llm(Err("transient 502 #1".into()));
-    ports.push_llm(Err("transient 502 #2".into()));
-    // Verdict review itself fails transiently -> must log unavailable verdict, keep waiting_user=false,
-    // and schedule a bounded delayed Admin recovery check that completes the goal automatically!
-    ports.push_llm(Err("verdict model temporarily unavailable".into()));
-    ports.push_llm(Ok(json!({
-        "arguments": {
-            "action": "room_action",
-            "text": "",
-            "room_action": {
-                "kind": "goal",
-                "op": "complete",
-                "summary": "Recovered automatically after unavailable verdict",
-                "evidence": "Scheduled recovery check succeeded"
-            }
-        }
-    })));
-    ports.push_llm(Ok(json!({
-        "arguments": {"action": "answer", "text": "Recovered and completed", "verified": true, "verification": "done"}
-    })));
-
-    rt.send(&c, msg(&room_conv, "Begin")).await.unwrap();
-    let runner = tokio::spawn({
-        let rt = rt.clone();
-        async move { rt.serve().await }
-    });
-
-    wait_until(|| {
-        let rt = rt.clone();
-        let key = c.owner.clone();
-        let conv = room_conv.clone();
-        Box::pin(async move {
-            let snap = rt.snapshot(&key, 0).await.unwrap();
-            snap.messages.iter().any(|m| {
-                m.conversation_id == conv
-                    && m.kind == BotKind::Progress
-                    && m.payload
-                        .text
-                        .starts_with("Goal advancement verdict (unavailable):")
-            })
-        })
-    })
-    .await;
-
-    let snap_mid = rt.snapshot(&c.owner, 0).await.unwrap();
-    let goal_mid = snap_mid
-        .rooms
-        .iter()
-        .find(|r| r.id == room.id)
-        .and_then(|r| r.goal.as_ref())
-        .unwrap();
-    assert!(
-        !goal_mid.waiting_user,
-        "unavailable verdict must never unilaterally mark goal waiting_user"
-    );
-    assert!(
-        snap_mid
-            .tasks
-            .iter()
-            .any(|t| t.conversation_id == room_conv && !t.state.terminal()),
-        "unavailable verdict must schedule a bounded delayed Admin recovery check"
-    );
-
-    // Without any user message, the delayed recovery check wakes up and completes the goal.
-    wait_until(|| {
-        let rt = rt.clone();
-        let key = c.owner.clone();
-        let rid = room.id.clone();
-        Box::pin(async move {
-            let snap = rt.snapshot(&key, 0).await.unwrap();
-            snap.rooms
-                .iter()
-                .find(|r| r.id == rid)
-                .and_then(|r| r.goal.as_ref())
-                .is_some_and(|g| g.status == BotGoalStatus::Complete)
-        })
-    })
-    .await;
-
-    runner.abort();
-}
-
-#[tokio::test]
 async fn drafting_goal_hands_draft_to_group_admin_who_sees_draft_context_and_can_start() {
     let ports = Arc::new(GroupWorkPorts::default());
     let (_dir, rt) = new_runtime(ports.clone());
@@ -661,7 +427,7 @@ async fn main_bot_cross_room_goal_start_and_resume_schedule_idle_target_room_adm
 }
 
 #[tokio::test]
-async fn cross_room_main_bot_revise_on_waiting_goal_schedules_admin_check() {
+async fn cross_room_main_bot_revise_on_idle_goal_schedules_admin_check() {
     let ports = Arc::new(GroupWorkPorts::default());
     let (_dir, rt) = new_runtime(ports.clone());
     let c = caller();
@@ -670,7 +436,7 @@ async fn cross_room_main_bot_revise_on_waiting_goal_schedules_admin_check() {
     let room = create_room(&rt, &c, "ReviseTarget", &lead.id, vec![lead.id.clone()]).await;
     let chief_dm = format!("bot:{}", chief.id);
 
-    // Start goal via user, then let the scheduled Admin check return [PASS] so the goal enters waiting_user.
+    // Start goal via user, then let the scheduled Admin check return [PASS] so the goal stays active without more calls.
     ports.push_llm(Ok(json!({
         "arguments": {"action": "answer", "text": "[PASS]", "verified": true, "verification": "waiting"}
     })));
@@ -705,22 +471,9 @@ async fn cross_room_main_bot_revise_on_waiting_goal_schedules_admin_check() {
         let rt = rt.clone();
         async move { rt.serve().await }
     });
-    wait_until(|| {
-        let rt = rt.clone();
-        let key = c.owner.clone();
-        let rid = room.id.clone();
-        Box::pin(async move {
-            let snap = rt.snapshot(&key, 0).await.unwrap();
-            snap.rooms
-                .iter()
-                .find(|r| r.id == rid)
-                .and_then(|r| r.goal.as_ref())
-                .is_some_and(|g| g.waiting_user)
-        })
-    })
-    .await;
+    wait_for_goal_reply(&rt, &c.owner, &room.id, "[PASS]").await;
 
-    // Outside Main Bot revises the waiting_user active goal from DM -> once Chief finishes,
+    // Outside Main Bot revises the active goal from DM -> once Chief finishes,
     // idle target room automatically schedules Lead's check and completes the goal.
     ports.push_llm(Ok(json!({
         "arguments": {

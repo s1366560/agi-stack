@@ -52,8 +52,7 @@ function taskStatusKey(status: BotGoalTaskStatus): BotMessageKey {
   return `bot.goal.taskStatus.${status}`;
 }
 
-function goalDotTone(status: BotGoalStatus, waitingUser: boolean) {
-  if (waitingUser) return 'warn' as const;
+function goalDotTone(status: BotGoalStatus) {
   if (status === 'active' || status === 'complete') return 'green' as const;
   if (status === 'paused') return 'warn' as const;
   if (status === 'stopped') return 'danger' as const;
@@ -247,7 +246,7 @@ export function GoalIslandPod({
   return (
     <>
       <IslandPod
-        dotTone={goalDotTone(goal.status, goal.waiting_user)}
+        dotTone={goalDotTone(goal.status)}
         icon={<Target size={14} />}
         label={goal.title}
         meta={triggerMeta}
@@ -260,9 +259,6 @@ export function GoalIslandPod({
             <div className="bt-goal-summary">
               <div className="bt-goal-summary-row">
                 <span className="pill">{bt(goalStatusKey(goal.status))}</span>
-                {goal.waiting_user ? (
-                  <span className="pill warn">{bt('bot.inbox.goalWaitingBadge')}</span>
-                ) : null}
               </div>
               {goal.objective ? <p className="bt-goal-objective">{goal.objective}</p> : null}
               {goal.constraints.length > 0 ? (

@@ -64,7 +64,6 @@ function makeGoal(overrides: Partial<BotGroupGoal> = {}): BotGroupGoal {
     acceptance: 'All suites green',
     constraints: ['No regressions'],
     status: 'active',
-    waiting_user: false,
     current_stage: 0,
     stages: [
       { title: 'Verify', acceptance: 'CI green', status: 'active', tasks: [] },

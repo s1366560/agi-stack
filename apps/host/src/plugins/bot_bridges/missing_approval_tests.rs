@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn missing_approval_preserves_the_delegation_and_never_invents_a_call() {
+async fn missing_approval_fails_without_inventing_an_approval_or_new_call() {
     for code in [Some("LOOP_PAUSED"), Some("SUPERVISOR_UNAVAILABLE"), None] {
         let k = HostKernel::new("test");
         let effects = EffectStack::new();
@@ -15,6 +15,14 @@ async fn missing_approval_preserves_the_delegation_and_never_invents_a_call() {
                             Ok(match env.topic.as_str() {
                                 "agent.command.open_private" => json!({"opened":true}),
                                 "agent.command.targets" => json!({"targets":["agent:default"]}),
+                                // A legacy peer can retain a perfectly valid-looking
+                                // approval from an earlier call alongside the pause.
+                                "agent.session.events" if code.is_some() => json!({
+                                    "events":[], "pending_approvals":[{
+                                        "kind":"tool_approval","call_id":"stale",
+                                        "tool_name":"edit","reason":"modify file"
+                                    }]
+                                }),
                                 "agent.session.events" => {
                                     json!({"events":[],"pending_approvals":[]})
                                 }
@@ -37,10 +45,11 @@ async fn missing_approval_preserves_the_delegation_and_never_invents_a_call() {
             .request(request(AGENT, "start", target))
             .await
             .unwrap();
-        let paused = poll(&k, AGENT, target, "waiting_intervention").await;
-        assert_eq!(paused["code"], code.unwrap_or("AWAITING_HUMAN"));
-        assert!(paused["approval_id"].is_null());
-        assert_eq!(paused["handling_location"], "owner_task");
+        let failed = poll(&k, AGENT, target, "failed").await;
+        assert!(failed.get("approval_id").is_none());
+        assert!(failed.get("handling_location").is_none());
+        assert_eq!(failed["side_effects_possible"], true);
+        assert_eq!(failed["retryable"], false);
         effects.dispose_sync();
         k.dispose().await;
     }

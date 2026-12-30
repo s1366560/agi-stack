@@ -75,9 +75,6 @@ pub struct RunWorkflowRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     pub resume_run_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub intervention: Option<WorkflowIntervention>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,16 +115,6 @@ mod services;
 #[cfg(feature = "services")]
 pub use services::*;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[cfg_attr(test, ts(export, export_to = "../src/generated/"))]
-#[serde(deny_unknown_fields)]
-pub struct WorkflowIntervention {
-    pub operation_id: String,
-    #[cfg_attr(test, ts(type = "Record<string, unknown>"))]
-    pub supervision: Value,
-}
-
 /// Projection of the original Agent operation in a suspended workflow step.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -140,16 +127,7 @@ pub struct WorkflowAgentStep {
     pub revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
-    pub supervision_target: Option<std::collections::BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub supervision_restriction: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
     pub current_operation_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub reserved_supervision_action: Option<String>,
     pub actions: Vec<String>,
 }
 

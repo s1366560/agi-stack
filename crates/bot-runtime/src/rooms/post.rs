@@ -81,7 +81,6 @@ impl Account {
         let Some(room_id) = j.task.conversation_id.strip_prefix("room:") else {
             return Ok(());
         };
-        self.ensure_room_not_paused(room_id)?;
         let Some(bot_id) = target.strip_prefix("bot:") else {
             return Ok(());
         };
@@ -194,9 +193,6 @@ impl Account {
         let is_private = actor.private == Some(true);
         if !is_main && !is_private && !room.members.contains(&actor.id) {
             return Err("Only members of this group or a Main Bot can post to it.".into());
-        }
-        if intent == "request" {
-            self.ensure_room_not_paused(&group_id)?;
         }
         let resolved_targets = if intent == "request" {
             self.resolve_post_targets(j, &room, &actor, raw_targets.as_deref())?
@@ -355,7 +351,6 @@ impl Account {
             return Ok(());
         }
 
-        self.ensure_room_not_paused(group_id)?;
         let mut children = Vec::with_capacity(targets.len());
         for member_id in &targets {
             if !room.members.contains(member_id) {
@@ -364,11 +359,13 @@ impl Account {
             let cfg = self.active(member_id)?.clone();
             let mut child = self.new_job(cfg, j.auth.clone(), conv.clone(), text.to_owned());
             child.room_post_request = true;
+            // A detached request has a new root, but is still part of the
+            // same relay. Keep its route so B cannot echo A's request to A.
+            child.trail = j.trail.clone();
+            child.trail.push(bot(member_id));
             if report_back {
                 child.depth = j.depth + 1;
                 child.config.max_depth = child.config.max_depth.min(j.config.max_depth);
-                child.trail = j.trail.clone();
-                child.trail.push(bot(member_id));
                 child.task.parent_task_id = Some(j.task.task_id.clone());
                 child.task.root_task_id = j.task.root_task_id.clone();
                 child.task.request_id = j.task.request_id.clone();
@@ -413,5 +410,94 @@ impl Account {
             j.set(BotState::Reviewing, Phase::Review);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn room() -> Account {
+        let mut account = Account::default();
+        for id in ["lead", "worker"] {
+            account.bots.insert(
+                id.into(),
+                BotDefinition {
+                    id: id.into(),
+                    max_depth: 3,
+                    ..Default::default()
+                },
+            );
+        }
+        account.rooms.insert(
+            "team".into(),
+            BotRoom {
+                id: "team".into(),
+                host_id: "lead".into(),
+                members: vec!["lead".into(), "worker".into()],
+                goal: Some(BotGroupGoal {
+                    id: "project".into(),
+                    status: BotGoalStatus::Active,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        account
+    }
+
+    fn request(target: &str) -> Value {
+        json!({"post_to_group":{
+            "intent":"request", "group_id":"team", "targets":[target],
+            "report_back":false, "text":"Check"
+        }})
+    }
+
+    #[test]
+    fn independent_group_posts_keep_user_delivery_and_reject_only_the_relay_cycle() {
+        let mut account = room();
+        let mut lead = Job::new(
+            account.bots["lead"].clone(),
+            Value::Null,
+            "bot:lead".into(),
+            "Post".into(),
+        );
+        account
+            .post_to_group(&mut lead, &request("worker"))
+            .unwrap();
+        let (_, mut worker) = account.jobs.pop_first().unwrap();
+        assert!(worker.task.parent_task_id.is_none());
+        assert!(account
+            .post_to_group(&mut worker, &request("lead"))
+            .unwrap_err()
+            .contains("cycle"));
+        assert!(account.jobs.is_empty());
+        account.emit(&mut worker, BotKind::Result, "Done");
+        assert_eq!(account.events.last().unwrap().to, "user");
+
+        let mut fresh = Job::new(
+            account.bots["worker"].clone(),
+            Value::Null,
+            "bot:worker".into(),
+            "Post".into(),
+        );
+        account.post_to_group(&mut fresh, &request("lead")).unwrap();
+        assert_eq!(account.jobs.pop_first().unwrap().1.task.bot_id, "lead");
+    }
+
+    #[test]
+    fn finishing_detached_member_work_does_not_restart_its_own_goal_check() {
+        let mut account = room();
+        assert!(account.enqueue_room_goal_check("team", Value::Null));
+        let (_, mut lead) = account.jobs.pop_first().unwrap();
+        assert_eq!(account.events.last().unwrap().to, "user");
+        account
+            .post_to_group(&mut lead, &request("worker"))
+            .unwrap();
+        account.on_room_job_finished(&mut lead, BotState::Completed, "Sent");
+        let (_, mut worker) = account.jobs.pop_first().unwrap();
+        account.on_room_job_finished(&mut worker, BotState::Completed, "Done");
+        assert!(account.jobs.is_empty());
+        assert!(account.enqueue_room_goal_check("team", Value::Null));
     }
 }

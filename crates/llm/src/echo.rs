@@ -8,7 +8,7 @@ use agistack_core::agent::session::{
     CompactStreamFrame, ContentBlock, DerivedModelMessage, DerivedRole, EpochHeader, StopReason,
     TokenUsage,
 };
-use agistack_core::ports::{CoreError, CoreResult};
+use agistack_core::ports::CoreResult;
 use async_trait::async_trait;
 
 pub struct LocalEchoModel;
@@ -64,9 +64,6 @@ impl SurfaceModelPort for LocalEchoModel {
         cancel: Option<&LoopCancellation>,
         route: &StepRoute,
     ) -> CoreResult<ModelStepOutput> {
-        if route.supervisor_target.is_some() {
-            return Err(CoreError::Llm("SUPERVISOR_ROUTE_UNAVAILABLE".into()));
-        }
         // Runtime reminders share the user role. Only the originating log
         // can distinguish them from user-authored markup with identical text.
         let input = request

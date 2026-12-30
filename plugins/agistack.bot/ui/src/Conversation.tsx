@@ -11,7 +11,7 @@ import { ComposerMenus, insertMentionAtSelection, type SlashCommandId } from './
 import { Exchange, type ExchangeTarget } from './Exchange';
 import { useBotI18n } from './i18n';
 import { PrivateMemory } from './PrivateMemory';
-import { RecoveryActions, RoomPausedCard } from './RecoveryActions';
+import { RecoveryActions } from './RecoveryActions';
 import { Avatar } from './shared';
 import { LiveActivityRow, Older, Outgoing, ThreadRow } from './ThreadRows';
 import { useReadCursor, useReadingPosition, useTimeline, type Bookmarks, type Location } from './timeline';
@@ -342,7 +342,7 @@ export function Conversation({
 
   const hasThread = Boolean(
     visible.length || outbox.items.length || attention.length ||
-    runningTasks.length || room?.idle_paused || timeline.more || timeline.error,
+    runningTasks.length || timeline.more || timeline.error,
   );
   const isMultiline = draft.text.includes('\n');
 
@@ -383,7 +383,6 @@ export function Conversation({
                 <PrivateMemory client={client} bot={bot.id} receipt={task.memory_receipt} />}
             </div>;
           })}
-          {room?.idle_paused && <RoomPausedCard key={`${room.id}:${room.version}:paused`} room={room} control={client.control} />}
           <Outgoing outbox={outbox} />
           <LiveActivityRow
             tasks={tasks}

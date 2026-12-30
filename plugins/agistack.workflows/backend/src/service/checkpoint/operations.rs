@@ -24,26 +24,6 @@ pub(super) fn validate_request(
     executor: &dyn WorkflowExecutorPort,
 ) -> CoreResult<()> {
     let markers: Vec<_> = current.steps.iter().filter_map(marker).collect();
-    if let Some(request) = executor.intervention() {
-        if !request.supervision.is_object()
-            || request.supervision["session_id"] != current.session_id
-            || markers
-                .iter()
-                .filter(|m| {
-                    m["current_operation_id"]
-                        .as_str()
-                        .or(m["operation_id"].as_str())
-                        == Some(request.operation_id.as_str())
-                        && m["revision"].is_u64()
-                        && m["revision"] == request.supervision["expected_revision"]
-                        && m["status"] == "awaiting_user"
-                })
-                .count()
-                != 1
-        {
-            return Err(stale());
-        }
-    }
     if executor.tracks_operations() {
         let expected = current
             .steps
@@ -150,10 +130,6 @@ pub(super) async fn run(
     if send {
         command["message"] = json!(prompt);
         command["preset_id"] = json!(preset_id);
-    } else if let Some(input) = executor.intervention() {
-        if current == Some(input.operation_id.as_str()) {
-            command["supervision"] = input.supervision.clone();
-        }
     } else if data["status"] == "failed"
         && data["actions"]
             .as_array()
@@ -205,9 +181,6 @@ pub(super) async fn run(
         .as_array()
         .cloned()
         .unwrap_or_default());
-    data["supervision_target"] = reply["supervision_target"].clone();
-    data["supervision_restriction"] = reply["supervision_restriction"].clone();
-    data["reserved_supervision_action"] = reply["reserved_supervision_action"].clone();
     data["current_operation_id"] = reply["current_operation_id"].clone();
     WorkflowStepOutcome {
         output: data.to_string(),

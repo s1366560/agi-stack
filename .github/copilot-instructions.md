@@ -37,7 +37,7 @@ Use the [CI maintenance guide](../docs/ci-performance.md) for job placement, bui
 
 ## Key Conventions
 
-- **Agent First**: Subjective routing (`AutoBroker`) and loop supervision (`LlmSupervisor`) must use structured tool calls with audit logging, never regex/keyword heuristics.
+- **Agent First**: Subjective routing (`AutoBroker`) must use structured tool calls with audit logging, never regex/keyword heuristics.
 - **Zero Clippy Exemptions**: `cargo clippy --workspace --all-targets -- -D warnings` must pass without `-A clippy::await_holding_lock` or similar suppressions.
 - **Desktop Security**: Store local credentials strictly in `ApplicationCredentialVault` (never add OS keychain / `keyring` dependencies).
 - **API Keys**: Format `as_sk_` + 64 lowercase hex chars, stored as SHA-256 hash.

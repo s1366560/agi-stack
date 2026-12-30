@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { PauseCircle, Play, RotateCcw, Settings } from 'lucide-react';
+import { useState } from 'react';
+import { RotateCcw, Settings } from 'lucide-react';
 import { ConfirmDialog } from '@agistack/ui-primitives';
 
 import { useDecision } from './ActionSessions';
@@ -11,7 +11,6 @@ import { DeepView, DeepViewActions } from './ui/DeepView';
 
 import type { BotDefinition } from '@agistack/bot-contracts/generated/BotDefinition';
 import type { BotReviewObligation } from '@agistack/bot-contracts/generated/BotReviewObligation';
-import type { BotRoom } from '@agistack/bot-contracts/generated/BotRoom';
 import type { BotTask } from '@agistack/bot-contracts/generated/BotTask';
 
 interface Props {
@@ -29,63 +28,6 @@ interface Props {
 type PendingConfirmation =
   | { kind: 'retry'; scope: string; review?: BotReviewObligation }
   | { kind: 'cancel_target'; target: BotTask };
-
-export interface RoomPausedCardProps {
-  room: BotRoom;
-  control: BotClient['control'];
-  settled?: boolean;
-}
-
-export function RoomPausedCard({ room, control, settled = false }: RoomPausedCardProps) {
-  const { bt } = useBotI18n();
-  const [working, setWorking] = useState(false);
-  const [resumed, setResumed] = useState(false);
-
-  useEffect(() => {
-    setResumed(false);
-  }, [room.id, room.version]);
-
-  if (!room.idle_paused && !settled && !resumed) return null;
-
-  const isSettled = settled || resumed;
-
-  async function handleResume() {
-    if (working || isSettled) return;
-    setWorking(true);
-    try {
-      const ok = await control({ action: 'resume_room', task_id: room.id });
-      if (ok) setResumed(true);
-    } finally {
-      setWorking(false);
-    }
-  }
-
-  return (
-    <DeepView
-      title={bt('bot.recovery.roomPausedTitle')}
-      detail={room.idle_pause_reason?.trim() || bt('bot.recovery.roomPausedDetail')}
-      icon={<PauseCircle size={16} />}
-      dotTone="warn"
-      settled={isSettled}
-      settledLabel={bt('bot.deepView.resumed')}
-      actions={
-        <DeepViewActions>
-          <button
-            type="button"
-            className="btn primary sm"
-            disabled={working}
-            onClick={() => void handleResume()}
-          >
-            <Play size={13} aria-hidden="true" />
-            {bt('bot.recovery.resumeRoom')}
-          </button>
-        </DeepViewActions>
-      }
-    >
-      {working && <small role="status">{bt('bot.action.checkingReceipt')}</small>}
-    </DeepView>
-  );
-}
 
 export function RecoveryActions({
   task,

@@ -120,7 +120,6 @@ it('distinguishes an explicit schedule failure from an unknown delivery', async 
   await waitFor(() => expect(publishNotice).toHaveBeenCalledTimes(1));
   expect(publishNotice.mock.calls[0][0].title).not.toContain('unconfirmed');
   expect(fetch.mock.calls.map(([path]) => path).sort()).toEqual([
-    '/schedules?review=1',
     '/schedules?scope=default',
     '/schedules?unconfirmed=1&view=attention',
   ]);
