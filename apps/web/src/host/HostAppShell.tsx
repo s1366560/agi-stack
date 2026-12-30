@@ -13,6 +13,7 @@ import { NavSidebar } from './NavSidebar';
 import { isWorkspaceStatusTopic, useWorkspaceStatusEvents, WORKSPACE_STATUS_TOPICS, WorkspaceStatusBar } from './WorkspaceStatusBar';
 import { RecoveryBanner, useIdentityPause } from './RecoveryBanner';
 import { useSafePageReload } from './PageReloadBanner';
+import { usePluginUpdateDiscovery } from './usePluginUpdateDiscovery';
 import {
   BackgroundFailure, NotificationButton, NotificationCenter, StorageWarning, TransientFeedback, UnavailableView,
 } from './notifications/NotificationCenter';
@@ -264,6 +265,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
     guard: paused ? '' : JSON.stringify([owner, grants, assembly.plugin_generations, assembly.active_plugins]) };
   useDesktopUpdater(notices, openSettings, desktopWork);
   const safeReload = useSafePageReload({ pageUpdates: composition.pageUpdates, profile: health?.profile, notices, work: desktopWork });
+  const pluginUpdates = usePluginUpdateDiscovery({ enabled: Boolean(assembly.host_access?.can_manage_plugins && !paused), generationKey: JSON.stringify([assembly.plugin_generations, assembly.active_plugins]) });
   usePendingNotifications(assembly, paused ? null : principal, notices, setActiveViewId, composition.pageUpdates, health?.profile);
   const showPalette = useCallback(() => setPaletteOpen(true), []);
   const showSettings = useCallback(() => openSettings('general'), [openSettings]);
@@ -598,6 +600,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
           onSelectView={setActiveViewId}
           onOpenSettings={() => openSettings('general')}
           onDragLeft={handleDragLeft}
+          pluginUpdatesCount={pluginUpdates.actionableCount}
         />
       )}
 
@@ -685,6 +688,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
             ? null : pending ? pausedUi(pending) ?? <UnavailableView retry={retry(pending)} /> : <HostCanvasRenderer
             profile={health?.profile}
             pageUpdates={composition.pageUpdates}
+            discoveredUpdates={pluginUpdates.updates}
             onReloadPage={() => void safeReload.requestReload()}
             navigation={{ tab: pluginTab, select: selectPluginTab }}
             onConfigure={configure}

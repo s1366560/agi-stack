@@ -13,6 +13,7 @@ import type { PluginInspectDto } from '@/generated/PluginInspectDto';
 import type { InstalledPluginDto } from '@/generated/InstalledPluginDto';
 import type { PluginTaskDto } from '@/generated/PluginTaskDto';
 import type { UiLeaseBlockingSummaryDto } from '@/generated/UiLeaseBlockingSummaryDto';
+import { broadcastHostSignal } from '@/host/crossTab';
 import { useI18n } from '@/i18n/localeRuntime';
 import { hostApiClient } from '@/services/hostApiClient';
 
@@ -186,6 +187,7 @@ function ParallelSlotsBusyHelp({
       });
       const reclaimed = report.reclaimed_expired + report.reclaimed_idle;
       if (reclaimed > 0) {
+        broadcastHostSignal({ type: 'leases:reclaimed', pluginId, at: Date.now() });
         setReclaimNotice(t('plugin.ops.reclaimedSummary', { count: reclaimed }));
         await onRetryTask?.(task);
       } else {

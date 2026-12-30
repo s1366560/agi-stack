@@ -59,6 +59,7 @@ export const ZH_CN_DICTIONARY: I18nDictionary = {
   'shell.searchPlaceholder': '搜索会话与工作区...',
   'shell.newSession': '新建会话',
   'shell.plugins': '插件中心',
+  'shell.pluginUpdatesBadge': '{count} 个插件可更新',
   'shell.settings': '设置',
   'shell.security': '安全与权限',
   'shell.inspector': '事件与路由检查器',
