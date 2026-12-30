@@ -82,10 +82,12 @@ pub(crate) fn additive_events(before: &PluginEventsSpec, after: &PluginEventsSpe
             .handles
             .iter()
             .all(|e| after.handles.iter().any(|c| c == e))
-        && before
-            .intercepts
-            .iter()
-            .all(|e| after.intercepts.iter().any(|c| c == e))
+        && before.intercepts.iter().all(|e| {
+            after
+                .intercepts
+                .iter()
+                .any(|c| c.topic == e.topic && c.priority == e.priority)
+        })
         && before
             .metadata_only_topics
             .iter()

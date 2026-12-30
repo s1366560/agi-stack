@@ -27,6 +27,35 @@ impl RouteResponseMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(
+    test,
+    ts(
+        export,
+        export_to = "../../../packages/plugin-contracts/src/generated/"
+    )
+)]
+pub enum InterceptPhase {
+    #[default]
+    Pre,
+    Post,
+}
+
+impl InterceptPhase {
+    pub fn is_pre(phase: &Self) -> bool {
+        *phase == Self::Pre
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pre => "pre",
+            Self::Post => "post",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]

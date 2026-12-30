@@ -20,6 +20,7 @@ mod logging;
 mod memory_graph_port;
 #[cfg(test)]
 use agistack_llm::echo as mock_model;
+mod plugin_assets_port;
 mod plugin_cli;
 mod plugins;
 mod profile_lock;
@@ -33,6 +34,8 @@ mod task_port;
 mod timer_service;
 mod wiring;
 mod wiring_llm;
+mod workspace_fs_ops;
+mod workspace_fs_port;
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -530,6 +533,7 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             graph: Arc::clone(&storage.graph),
             embedder: embedder.clone(),
             journal: Arc::clone(&journal),
+            default_workspace_root: cli.workspace.clone(),
             identity: Some(id_port),
             start_timer_dispatcher: true,
         },

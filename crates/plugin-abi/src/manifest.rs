@@ -289,6 +289,9 @@ pub struct EventInterceptSpec {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub short_circuit: bool,
+    #[serde(default, skip_serializing_if = "InterceptPhase::is_pre")]
+    #[cfg_attr(test, ts(as = "Option<InterceptPhase>", optional))]
+    pub phase: InterceptPhase,
     pub topic: String,
     #[serde(default)]
     pub priority: i32,

@@ -293,6 +293,7 @@ async fn wasm_package_wires_custom_handles_intercepts_and_real_tool_principal() 
     });
     manifest.events.intercepts.push(EventInterceptSpec {
         short_circuit: false,
+        phase: Default::default(),
         topic: "custom.pipe".into(),
         priority: 10,
         description: "Tag or block payload".into(),

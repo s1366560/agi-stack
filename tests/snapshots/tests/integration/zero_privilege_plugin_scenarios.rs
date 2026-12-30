@@ -155,6 +155,7 @@ impl PlanPolicyPlugin {
         ];
         m.events.intercepts = vec![EventInterceptSpec {
             short_circuit: false,
+            phase: Default::default(),
             topic: TOPIC_TOOLS_PIPELINE.into(),
             priority: 10,
             description: "Block write in Plan Mode".into(),

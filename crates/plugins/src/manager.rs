@@ -321,6 +321,11 @@ impl PluginManager {
         pkg.package_binding.filter(|s| !s.is_empty())
     }
 
+    /// Return the installed disk package directory for `plugin_id`, if any.
+    pub fn package_dir(&self, plugin_id: &str) -> Option<PathBuf> {
+        self.disk_package_for(plugin_id).map(|pkg| pkg.dir)
+    }
+
     pub fn kernel(&self) -> &HostKernel {
         &self.kernel
     }

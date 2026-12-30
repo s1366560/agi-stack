@@ -474,7 +474,7 @@ impl ToolHost for EventBusToolHost {
         let permission_id = desktop::bind(tool, &self.tools[tool].plugin_id, &mut payload);
         let topic = tool_invoke_topic(tool);
         let env = EventEnvelope::new(
-            topic,
+            &topic,
             agistack_agent_runtime_contracts::AGENT_RUNTIME_PLUGIN_ID,
             &self.principal,
             payload,
@@ -490,8 +490,11 @@ impl ToolHost for EventBusToolHost {
                     "TOOL_CANCELLED: '{tool}' cancelled while awaiting EventBus response"
                 )));
             }
-            res = workspace::with_binding(&self.session_id, self.workspace_binding.as_ref(),
-                self.requests.request_to_with_journal(&self.tools[tool].plugin_id, env, owner.as_ref())) => desktop::decode(tool, &self.tools[tool].plugin_id, permission_id, res)?
+            res = workspace::with_binding(
+                &self.session_id, self.workspace_binding.as_ref(), self.workspace_root.as_deref(),
+                self.workspace_snapshot.as_deref(), &topic,
+                self.requests.request_to_with_journal(&self.tools[tool].plugin_id, env, owner.as_ref()),
+            ) => desktop::decode(tool, &self.tools[tool].plugin_id, permission_id, res)?
         };
 
         if let Some(arr) = resp.get("session_events").and_then(Value::as_array) {
@@ -756,18 +759,17 @@ pub(crate) async fn collect_bound_prompt_sections(
         ),
         Arc::new(|env| Box::pin(async move { Ok(env.payload) })),
     );
-    let res = workspace::with_binding(session_id, binding, sections)
-        .await
-        .unwrap_or_else(|_| json!({ "sections": [] }));
-
+    let res = workspace::with_binding(
+        session_id, binding, root, digest, TOPIC_PROMPT_ASSEMBLE, sections,
+    )
+    .await
+    .unwrap_or_else(|_| json!({ "sections": [] }));
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     if let Some(arr) = res.get("sections").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                if seen.insert(s.to_string()) {
-                    out.push(s.to_string());
-                }
+        for s in arr.iter().filter_map(|v| v.as_str().map(str::trim)).filter(|s| !s.is_empty()) {
+            if seen.insert(s.to_string()) {
+                out.push(s.to_string());
             }
         }
     }
@@ -777,21 +779,21 @@ pub(crate) async fn collect_bound_prompt_sections(
 mod desktop;
 mod workspace;
 pub(crate) use workspace::with_binding;
-pub use workspace::{resolve_call_roots, resolve_tool_roots};
+pub use workspace::{
+    current_turn_workspace, resolve_call_roots, resolve_tool_roots, with_turn_context,
+    TurnWorkspaceContext,
+};
 mod registration;
 #[cfg(test)]
 mod screenshot_history_tests;
 pub use registration::{
     mount_tool_host_on_bus, register_scoped_tool_host, register_tool_host_on_event_bus,
 };
-
 #[cfg(test)]
 #[path = "event_bridge_tests.rs"]
 mod tests;
-
 #[cfg(test)]
 #[path = "event_bridge_rejection_tests.rs"]
 mod rejection_tests;
-
 #[cfg(test)]
 mod consent_tests;

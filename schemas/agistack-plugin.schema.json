@@ -631,6 +631,7 @@
             "properties": {
               "topic": { "type": "string" },
               "short_circuit": { "type": "boolean", "default": false },
+              "phase": { "type": "string", "enum": ["pre", "post"], "default": "pre" },
               "priority": { "type": "integer", "default": 0 },
               "description": { "type": "string", "default": "" }
             }

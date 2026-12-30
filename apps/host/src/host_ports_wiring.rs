@@ -1,5 +1,7 @@
 //! Centralized registration of zero-privilege Host ports (`host.session.document`,
-//! `host.ptc.eval`, `host.memory`, `host.graph`, `host.task`, `ScopedTimerPort`).
+//! `host.ptc.eval`, `host.memory`, `host.graph`, `host.task`, `host.workspace_fs`,
+//! `host.plugin_assets`, `ScopedTimerPort`).
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use agistack_core::agent::ptc::PtcRuntimePort;
@@ -16,6 +18,7 @@ pub(crate) struct HostPortInputs {
     pub graph: Arc<dyn GraphStore>,
     pub embedder: Option<Arc<dyn EmbeddingPort>>,
     pub journal: Arc<dyn ScopedJournalPort>,
+    pub default_workspace_root: PathBuf,
     pub identity: Option<Arc<dyn ScopedIdentityPort>>,
     pub start_timer_dispatcher: bool,
 }
@@ -44,6 +47,16 @@ pub(crate) fn register_all(
         inputs.identity.clone(),
         inputs.start_timer_dispatcher,
     );
-    crate::task_port::register(kernel, inputs.identity)?;
+    crate::task_port::register(kernel, inputs.identity.clone())?;
+    crate::workspace_fs_port::register(
+        kernel,
+        inputs.default_workspace_root,
+        inputs.identity.clone(),
+    )?;
+    let _ = crate::plugin_assets_port::register(
+        kernel,
+        Some(Arc::downgrade(plugin_manager)),
+        inputs.identity,
+    )?;
     Ok(())
 }

@@ -219,6 +219,7 @@ fn lift_legacy_v1(v1: LegacyManifestV1) -> Result<PluginManifestV2, String> {
             required_perms.push("event:intercept:tools.catalog".into());
             intercepts.push(EventInterceptSpec {
                 short_circuit: false,
+                phase: Default::default(),
                 topic: "tools.catalog".into(),
                 priority: 50,
                 description: "Advertise plugin WASM tools".into(),

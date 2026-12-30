@@ -227,6 +227,10 @@ fn build_in_memory_kernel(profile: HostProfile) -> Result<HostKernel, String> {
     crate::timer_service::register(&kernel, Arc::clone(&journal), None, false);
     crate::task_port::register(&kernel, None)
         .map_err(|err| format!("failed to register host.task port: {err}"))?;
+    crate::workspace_fs_port::register(&kernel, PathBuf::from("."), None)
+        .map_err(|err| format!("failed to register host.workspace_fs port: {err}"))?;
+    let _ = crate::plugin_assets_port::register(&kernel, None, None)
+        .map_err(|err| format!("failed to register host.plugin_assets port: {err}"))?;
     agistack_guest_adapters::Resources {
         runtime_profile: profile.as_str().to_owned(),
         workspace_root: PathBuf::from("."),

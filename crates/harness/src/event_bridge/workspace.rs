@@ -6,26 +6,48 @@ use agistack_runtime::{RuntimeError, RuntimeResult};
 use std::future::Future;
 use std::path::PathBuf;
 
+/// Host-attested workspace context scoped strictly to the active turn or tool
+/// invocation. Never populated from guest payloads.
 #[derive(Clone)]
-struct Grant {
-    session_id: String,
-    binding: Arc<SessionWorkspaceBinding>,
+pub struct TurnWorkspaceContext {
+    pub session_id: String,
+    pub workspace_root: Option<PathBuf>,
+    pub workspace_snapshot: Option<String>,
+    pub binding: Option<Arc<SessionWorkspaceBinding>>,
+    pub origin_topic: String,
 }
 
 tokio::task_local! {
-    static WORKSPACE: Option<Grant>;
+    static WORKSPACE: Option<TurnWorkspaceContext>;
+}
+
+pub fn current_turn_workspace() -> Option<TurnWorkspaceContext> {
+    WORKSPACE.try_with(Clone::clone).ok().flatten()
+}
+
+pub async fn with_turn_context<T>(
+    ctx: TurnWorkspaceContext,
+    request: impl Future<Output = T>,
+) -> T {
+    WORKSPACE.scope(Some(ctx), request).await
 }
 
 pub(crate) async fn with_binding<T>(
     session_id: &str,
     binding: Option<&Arc<SessionWorkspaceBinding>>,
+    workspace_root: Option<&str>,
+    workspace_snapshot: Option<&str>,
+    origin_topic: &str,
     request: impl Future<Output = T>,
 ) -> T {
-    let grant = binding.map(|binding| Grant {
+    let ctx = TurnWorkspaceContext {
         session_id: session_id.into(),
-        binding: binding.clone(),
-    });
-    WORKSPACE.scope(grant, request).await
+        workspace_root: workspace_root.map(PathBuf::from),
+        workspace_snapshot: workspace_snapshot.map(ToOwned::to_owned),
+        binding: binding.cloned(),
+        origin_topic: origin_topic.into(),
+    };
+    WORKSPACE.scope(Some(ctx), request).await
 }
 
 pub fn resolve_call_roots(
@@ -38,9 +60,11 @@ pub fn resolve_call_roots(
         env,
         available,
         is_cloud,
-        grant
-            .as_ref()
-            .map(|g| (g.session_id.as_str(), g.binding.as_ref())),
+        grant.as_ref().and_then(|g| {
+            g.binding
+                .as_ref()
+                .map(|b| (g.session_id.as_str(), b.as_ref()))
+        }),
     )
 }
 
@@ -101,18 +125,27 @@ mod tests {
                 },
                 json!({"session_id": id, "workspace_root": live[0], "workspace_snapshot": format!("bound:{digest}")}),
             );
-            with_binding(id, Some(&binding), async {
-                tokio::task::yield_now().await;
-                let (_, roots) = resolve_tool_roots(env.clone(), live.clone(), false)
-                    .await
-                    .unwrap();
-                assert_eq!(roots, live);
-                with_binding("unbound", None, async {
-                    assert!(resolve_call_roots(&env, live.clone(), false).is_err());
-                })
-                .await;
-                assert_eq!(resolve_call_roots(&env, live.clone(), false).unwrap(), live);
-            })
+            let root_str = live[0].display().to_string();
+            let snap_str = format!("bound:{digest}");
+            with_binding(
+                id,
+                Some(&binding),
+                Some(&root_str),
+                Some(&snap_str),
+                "tools.invoke.read",
+                async {
+                    tokio::task::yield_now().await;
+                    let (_, roots) = resolve_tool_roots(env.clone(), live.clone(), false)
+                        .await
+                        .unwrap();
+                    assert_eq!(roots, live);
+                    with_binding("unbound", None, None, None, "tools.invoke.read", async {
+                        assert!(resolve_call_roots(&env, live.clone(), false).is_err());
+                    })
+                    .await;
+                    assert_eq!(resolve_call_roots(&env, live.clone(), false).unwrap(), live);
+                },
+            )
             .await;
             assert!(resolve_call_roots(&env, live, false).is_err());
         };
