@@ -473,9 +473,9 @@ pub(super) fn build_pkg(
     agipkg::pack(&stage, &archive).unwrap();
     agipkg::sign(&archive, key).unwrap();
     let bytes = std::fs::read(&archive).unwrap();
-    let sha = agipkg::sha256(&bytes);
+    let sha = agistack_plugins::cluster_sync::package_sha256(&bytes);
     let extract = dir.join(format!("x-{id}-{version}"));
-    agipkg::extract(&bytes, &extract, true).unwrap();
+    agistack_plugins::cluster_sync::extract_package(&bytes, &extract, true).unwrap();
     let dir_sha = agistack_plugins::compute_dir_sha256(&extract).unwrap();
     (bytes, sha, dir_sha, m)
 }

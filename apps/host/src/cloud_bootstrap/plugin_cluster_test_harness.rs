@@ -280,9 +280,9 @@ pub(super) fn build_signed_echo_pkg(
     agipkg::pack(&stage, &archive).unwrap();
     agipkg::sign(&archive, key_path).unwrap();
     let bytes = std::fs::read(&archive).unwrap();
-    let archive_sha = agipkg::sha256(&bytes);
+    let archive_sha = agistack_plugins::cluster_sync::package_sha256(&bytes);
     let extract = market_dir.join(format!("extract-test.echo-{version}"));
-    agipkg::extract(&bytes, &extract, true).unwrap();
+    agistack_plugins::cluster_sync::extract_package(&bytes, &extract, true).unwrap();
     let dir_sha = agistack_plugins::compute_dir_sha256(&extract).unwrap();
     let _ = std::fs::remove_dir_all(&stage);
     let _ = std::fs::remove_dir_all(&extract);

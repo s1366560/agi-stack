@@ -7,8 +7,8 @@ mod codec;
 mod policy;
 pub mod publishers;
 mod signature;
-pub(crate) use policy::{copy_source, has_metadata, is_package, unchanged};
-pub use policy::{extract, PackageTrust};
+pub use policy::PackageTrust;
+pub(crate) use policy::{copy_source, extract, has_metadata, is_package, unchanged};
 pub use publishers::{TrustedPublisherEntry, TrustedPublisherStore};
 
 use std::{collections::BTreeMap, path::Path};
@@ -46,7 +46,7 @@ fn canonical(value: &impl Serialize) -> Result<Vec<u8>, String> {
 }
 // Native package tools already use ring for signatures. Use its optimized
 // SHA-256 implementation for large payloads in development builds too.
-pub fn sha256(bytes: &[u8]) -> String {
+pub(crate) fn sha256(bytes: &[u8]) -> String {
     digest_hex(digest::digest(&digest::SHA256, bytes))
 }
 

@@ -46,6 +46,16 @@ use crate::task_queue::{PluginTaskKind, PluginTaskSnapshot, PluginTaskStatus};
 pub use catchup::CatchUpOutcome;
 pub use control_plane_ops::{ClusterInstallOptions, ClusterUpdateOptions};
 
+/// Compute the canonical SHA-256 hex digest of a `.agipkg` archive or payload.
+pub fn package_sha256(bytes: &[u8]) -> String {
+    crate::agipkg::sha256(bytes)
+}
+
+/// Extract a verified `.agipkg` archive into `dest`.
+pub fn extract_package(bytes: &[u8], dest: &std::path::Path, portable: bool) -> Result<(), String> {
+    crate::agipkg::extract(bytes, dest, portable)
+}
+
 /// Runtime coordinator attached to a [`PluginManager`] when running in Cloud multi-replica mode.
 pub struct ClusterPluginRuntime {
     pub(crate) backend: Arc<ClusterPluginBackend>,

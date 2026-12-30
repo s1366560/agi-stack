@@ -59,7 +59,7 @@ async fn s3_plugin_artifact_blob_adapter_put_get_delete_and_tamper_over_loopback
     let adapter = S3PluginArtifactBlobAdapter::new(store);
 
     let payload = b"immutable-signed-agipkg-payload".to_vec();
-    let sha = agipkg::sha256(&payload);
+    let sha = agistack_plugins::cluster_sync::package_sha256(&payload);
     adapter
         .put_once_expected(&sha, 1, payload.clone())
         .await
@@ -330,8 +330,8 @@ async fn pg16_dual_host_plugin_sync_dropped_notify_cold_start_rollback_and_tampe
     assert_eq!(st_asset2, 200);
     assert_eq!(asset2_body, "export const VER = 'v2';");
     assert_eq!(
-        agipkg::sha256(asset2_body.as_bytes()),
-        agipkg::sha256(b"export const VER = 'v2';")
+        agistack_plugins::cluster_sync::package_sha256(asset2_body.as_bytes()),
+        agistack_plugins::cluster_sync::package_sha256(b"export const VER = 'v2';")
     );
 
     // Hard proof (d): Pod B GET /api/v1/p/test.echo/version returns 200 with v2 + updated config.
