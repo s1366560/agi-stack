@@ -20,6 +20,7 @@ import { evaluatePrGovernanceGate } from './pr-gate.mjs';
 import { DISPATCH_MODE, evaluatePublishDispatch } from './publish-dispatch.mjs';
 import { buildReleaseStateFromLiveIndex, computeKeyId } from './release-state.mjs';
 import { applyReleasePlanTransaction } from './tx-sync.mjs';
+import { computePlanSha256 } from './version-planner.mjs';
 
 const REPO_ROOT = path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const CLI_PATH = path.join(REPO_ROOT, 'scripts/plugin-governance/cli.mjs');
@@ -202,6 +203,52 @@ test('Stage 4B L1: digestless bootstrap ledger blocks plan without impact eviden
   assert.equal(byId.get('agistack.agent-runtime').to_version, '0.3.15');
   assert.equal(byId.get('agistack.lsp').action, 'reuse');
   assert.equal(byId.get('agistack-plugin-json-tools').action, 'reuse');
+});
+
+test('ledger refresh keeps signed contracts separate from deferred manifest edits', (t) => {
+  const fx = createSyntheticWorkspace(t);
+  const kp = makeSigner();
+  fx.write('market/trusted-publishers.json', JSON.stringify({ [kp.keyId]: kp.pubB64 }));
+  const index = makeLiveV2(fx, kp.keyId);
+  const refresh = (prevState, fulfilledPlan) => {
+    const v2Bytes = Buffer.from(JSON.stringify(index));
+    return buildReleaseStateFromLiveIndex({
+      repoRoot: fx.root, v2Bytes, v2SigBytes: kp.signBytes(v2Bytes), prevState, fulfilledPlan,
+    });
+  };
+  const id = 'agistack.bot';
+  const version = index.packages.find((pkg) => pkg.id === id).versions[0];
+  const before = refresh();
+  const manifest = `plugins/${id}/agistack-plugin.toml`;
+  fx.write(manifest, readFileSync(path.join(fx.root, manifest), 'utf8')
+    .replace('[runtime]', 'required_capabilities = ["execution:process"]\n[compatibility.service_contracts]\nbot = "^2.0.0"\n[runtime]'));
+
+  // A bootstrap can fill gaps from its manifest. A retained release cannot.
+  assert.deepEqual(refresh().packages[id].service_contracts, { bot: '^2.0.0' });
+  assert.deepEqual(refresh(before).packages[id], before.packages[id]);
+  const plan = { schema_version: 1, items: [{ plugin_id: id, action: 'publish', to_version: version.version }] };
+  plan.plan_sha256 = computePlanSha256(plan);
+  assert.deepEqual(refresh(before, plan).packages[id].service_contracts, { bot: '^2.0.0' });
+
+  version.contracts = { service_contracts: { bot: '^1.0.0' }, required_capabilities: ['signed'] };
+  version.sha256 = 'e'.repeat(64);
+  const updated = refresh(before);
+  assert.deepEqual(updated.packages[id].service_contracts, { bot: '^1.0.0' });
+  assert.deepEqual(updated.packages[id].required_capabilities, ['signed']);
+  assert.equal(updated.packages[id].archive_sha256, version.sha256);
+
+  delete version.contracts;
+  assert.deepEqual(refresh(updated).packages[id], updated.packages[id]);
+  const priorDigest = version.sha256;
+  version.sha256 = 'f'.repeat(64);
+  const different = refresh(updated).packages[id];
+  assert.equal(different.service_contracts, undefined);
+  assert.equal(different.required_capabilities, undefined);
+  version.sha256 = priorDigest;
+  version.contracts = { service_contracts: {}, required_capabilities: [] };
+  const cleared = refresh(updated).packages[id];
+  assert.equal(cleared.service_contracts, undefined);
+  assert.equal(cleared.required_capabilities, undefined);
 });
 
 test('Stage 4B L2: post-publication ledger refresh preserves unpublished post-release dev edits and rejects forged/premature refreshes', (t) => {
