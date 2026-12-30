@@ -26,6 +26,7 @@ use crate::auth::{
 use crate::error::{AdminError, AdminResult};
 use crate::operator_port::{
     validate_cluster_spec_patch, validate_create_cubesandbox, validate_cubesandbox_d1,
+    validate_k8s_name,
 };
 use crate::state::{AppState, AuditDetails, ConfirmRedeemRequest};
 
@@ -81,6 +82,8 @@ pub async fn get_cluster(
     Extension(principal): Extension<AdminPrincipal>,
     Path((ns, name)): Path<(String, String)>,
 ) -> AdminResult<Json<ClusterDetailDto>> {
+    let ns = validate_k8s_name(&ns, "namespace")?;
+    let name = validate_k8s_name(&name, "name")?;
     let target_ref = format!("{ns}/{name}");
     require_namespace_scope(
         &state,
@@ -140,6 +143,8 @@ pub async fn patch_cluster_spec(
     Path((ns, name)): Path<(String, String)>,
     Json(req): Json<PatchClusterSpecRequest>,
 ) -> AdminResult<Json<DeclarativeActionReceiptDto>> {
+    let ns = validate_k8s_name(&ns, "namespace")?;
+    let name = validate_k8s_name(&name, "name")?;
     let target_ref = format!("{ns}/{name}");
     let target = AuditTarget {
         action: "cluster.spec_update",
@@ -158,6 +163,11 @@ pub async fn patch_cluster_spec(
     )
     .await?;
     validate_cluster_spec_patch(&req)?;
+    state
+        .operator_port
+        .get_cluster(&ns, &name)
+        .await?
+        .ok_or_else(|| AdminError::NotFound(format!("cluster '{target_ref}' not found")))?;
 
     let high_risk =
         req.image_tag.is_some() || req.image_digest.is_some() || req.replicas == Some(0);
@@ -223,6 +233,8 @@ pub async fn cluster_maintenance(
     Path((ns, name)): Path<(String, String)>,
     Json(req): Json<ClusterMaintenanceRequest>,
 ) -> AdminResult<Json<DeclarativeActionReceiptDto>> {
+    let ns = validate_k8s_name(&ns, "namespace")?;
+    let name = validate_k8s_name(&name, "name")?;
     let target_ref = format!("{ns}/{name}");
     let target = AuditTarget {
         action: "cluster.maintenance",
@@ -240,6 +252,11 @@ pub async fn cluster_maintenance(
         PlatformAuditAccessKind::Write,
     )
     .await?;
+    state
+        .operator_port
+        .get_cluster(&ns, &name)
+        .await?
+        .ok_or_else(|| AdminError::NotFound(format!("cluster '{target_ref}' not found")))?;
 
     let payload = json!({
         "paused": req.paused,
@@ -288,6 +305,8 @@ pub async fn trigger_backup(
     Path((ns, name)): Path<(String, String)>,
     Json(req): Json<TriggerBackupRequest>,
 ) -> AdminResult<Json<DeclarativeActionReceiptDto>> {
+    let ns = validate_k8s_name(&ns, "namespace")?;
+    let name = validate_k8s_name(&name, "name")?;
     let target_ref = format!("{ns}/{name}");
     let target = AuditTarget {
         action: "cluster.backup",
@@ -310,6 +329,9 @@ pub async fn trigger_backup(
         return Err(AdminError::BadRequest(
             "idempotency_key is required for backup creation".into(),
         ));
+    }
+    if let Some(custom_name) = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_k8s_name(custom_name, "name")?;
     }
 
     let receipt = state.operator_port.create_backup(&ns, &name, &req).await?;
@@ -337,6 +359,8 @@ pub async fn trigger_restore(
     Path((ns, name)): Path<(String, String)>,
     Json(req): Json<TriggerRestoreRequest>,
 ) -> AdminResult<Json<DeclarativeActionReceiptDto>> {
+    let ns = validate_k8s_name(&ns, "namespace")?;
+    let name = validate_k8s_name(&name, "name")?;
     let target_ref = format!("{ns}/{name}");
     let target = AuditTarget {
         action: "cluster.restore",
@@ -360,6 +384,15 @@ pub async fn trigger_restore(
             "backup_ref must be non-empty".into(),
         ));
     }
+    if let Some(custom_name) = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_k8s_name(custom_name, "name")?;
+    }
+    state
+        .operator_port
+        .get_cluster(&ns, &name)
+        .await?
+        .ok_or_else(|| AdminError::NotFound(format!("cluster '{target_ref}' not found")))?;
+
     let payload = json!({
         "backup_ref": req.backup_ref,
         "restore_s3_artifacts": req.restore_s3_artifacts,
@@ -418,6 +451,8 @@ pub async fn get_cubesandbox(
     Extension(principal): Extension<AdminPrincipal>,
     Path((ns, name)): Path<(String, String)>,
 ) -> AdminResult<Json<CubeSandboxDeploymentDto>> {
+    let ns = validate_k8s_name(&ns, "namespace")?;
+    let name = validate_k8s_name(&name, "name")?;
     let target_ref = format!("{ns}/{name}");
     require_namespace_scope(
         &state,
@@ -510,6 +545,8 @@ pub async fn patch_cubesandbox(
     Path((ns, name)): Path<(String, String)>,
     Json(req): Json<UpdateCubeSandboxDeploymentRequest>,
 ) -> AdminResult<Json<DeclarativeActionReceiptDto>> {
+    let ns = validate_k8s_name(&ns, "namespace")?;
+    let name = validate_k8s_name(&name, "name")?;
     let target_ref = format!("{ns}/{name}");
     let target = AuditTarget {
         action: "cubesandbox.update",
@@ -603,6 +640,8 @@ async fn delete_cubesandbox_inner(
     cs_name: &str,
     confirm_body: ConfirmBody,
 ) -> AdminResult<Json<DeclarativeActionReceiptDto>> {
+    let ns = validate_k8s_name(ns, "namespace")?;
+    let cs_name = validate_k8s_name(cs_name, "name")?;
     let target_ref = format!("{ns}/{cs_name}");
     let target = AuditTarget {
         action: "cubesandbox.delete",
@@ -615,11 +654,19 @@ async fn delete_cubesandbox_inner(
         state,
         principal,
         trace_id,
-        ns,
+        &ns,
         target,
         PlatformAuditAccessKind::Write,
     )
     .await?;
+
+    state
+        .operator_port
+        .get_cubesandbox(&ns, &cs_name)
+        .await?
+        .ok_or_else(|| {
+            AdminError::NotFound(format!("AgiStackCubeSandbox '{target_ref}' not found"))
+        })?;
 
     let submission = confirm_body.into_submission();
     let payload = json!({ "namespace": ns, "name": cs_name });
@@ -638,7 +685,10 @@ async fn delete_cubesandbox_inner(
         )
         .await?;
 
-    let receipt = state.operator_port.delete_cubesandbox(ns, cs_name).await?;
+    let receipt = state
+        .operator_port
+        .delete_cubesandbox(&ns, &cs_name)
+        .await?;
     state
         .record_audit(
             principal,

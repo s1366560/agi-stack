@@ -8,10 +8,9 @@ use std::time::Duration;
 
 use agistack_admin_contracts::{
     BackupSummaryDto, ClusterMaintenanceRequest, ClusterOverviewDto,
-    CreateCubeSandboxDeploymentRequest, CubeSandboxDeployMode, CubeSandboxDeploymentDto,
-    DeclarativeActionReceiptDto, FreshnessState, OperatorStatusDto, PatchClusterSpecRequest,
-    PodSummaryDto, RestoreSummaryDto, TriggerBackupRequest, TriggerRestoreRequest,
-    UpdateCubeSandboxDeploymentRequest,
+    CreateCubeSandboxDeploymentRequest, CubeSandboxDeploymentDto, DeclarativeActionReceiptDto,
+    FreshnessState, OperatorStatusDto, PatchClusterSpecRequest, PodSummaryDto, RestoreSummaryDto,
+    TriggerBackupRequest, TriggerRestoreRequest, UpdateCubeSandboxDeploymentRequest,
 };
 use agistack_saas_governance::now_ms;
 use async_trait::async_trait;
@@ -28,13 +27,10 @@ use crate::error::{AdminError, AdminResult};
 use crate::http_guard::{build_ssrf_safe_http_client, extract_url_host};
 pub use crate::kube_mapping::parse_prom_metric_sum;
 use crate::kube_mapping::{
-    dynamic_to_backup, dynamic_to_cluster_overview, dynamic_to_cubesandbox, dynamic_to_restore,
-    map_kube_err,
+    build_cluster_spec_patch_json, build_cubesandbox_cr_json, dynamic_to_backup,
+    dynamic_to_cluster_overview, dynamic_to_cubesandbox, dynamic_to_restore, map_kube_err,
 };
-use crate::operator_port::{
-    validate_cluster_spec_patch, validate_create_cubesandbox, validate_cubesandbox_d1,
-    validate_k8s_name, OperatorControlPort,
-};
+use crate::operator_port::{validate_cubesandbox_d1, validate_k8s_name, OperatorControlPort};
 
 const CR_GROUP: &str = "agistack.io";
 const CR_VERSION: &str = "v1alpha1";
@@ -157,7 +153,29 @@ impl OperatorControlPort for KubeOperatorPort {
 
         match client.get(url).send().await {
             Ok(resp) if resp.status().is_success() => {
-                let text = resp.text().await.unwrap_or_default();
+                let text = match agistack_net_guard::read_response_text_strict(
+                    resp,
+                    OPERATOR_METRICS_MAX_BYTES,
+                )
+                .await
+                {
+                    Ok(t) => t,
+                    Err(err) => {
+                        return Ok(OperatorStatusDto {
+                            freshness: FreshnessState::Unknown,
+                            reachable: false,
+                            ready: false,
+                            is_leader: false,
+                            watch_namespace: self.watch_namespace.clone(),
+                            version: None,
+                            reconciles_total: None,
+                            reconcile_errors_total: None,
+                            uptime_seconds: None,
+                            observed_at_ms,
+                            error_detail: Some(format!("operator metrics body rejected: {err}")),
+                        });
+                    }
+                };
                 let reconciles_total =
                     parse_prom_metric_sum(&text, "agistack_operator_reconciles_total");
                 let reconcile_errors_total =
@@ -316,36 +334,8 @@ impl OperatorControlPort for KubeOperatorPort {
         name: &str,
         req: &PatchClusterSpecRequest,
     ) -> AdminResult<DeclarativeActionReceiptDto> {
-        validate_cluster_spec_patch(req)?;
+        let patch_body = build_cluster_spec_patch_json(req)?;
         let api = self.namespaced_api(namespace, "AgiStackCluster", "agistackclusters");
-        let mut spec = Map::new();
-        if let Some(replicas) = req.replicas {
-            spec.insert("replicas".into(), json!(replicas));
-        }
-        let mut autoscaling = Map::new();
-        if let Some(enabled) = req.autoscaling_enabled {
-            autoscaling.insert("enabled".into(), json!(enabled));
-        }
-        if let Some(min_r) = req.min_replicas {
-            autoscaling.insert("minReplicas".into(), json!(min_r));
-        }
-        if let Some(max_r) = req.max_replicas {
-            autoscaling.insert("maxReplicas".into(), json!(max_r));
-        }
-        if !autoscaling.is_empty() {
-            spec.insert("autoscaling".into(), Value::Object(autoscaling));
-        }
-        let mut image = Map::new();
-        if let Some(ref tag) = req.image_tag {
-            image.insert("tag".into(), json!(tag.trim()));
-        }
-        if let Some(ref digest) = req.image_digest {
-            image.insert("digest".into(), json!(digest.trim()));
-        }
-        if !image.is_empty() {
-            spec.insert("image".into(), Value::Object(image));
-        }
-        let patch_body = json!({ "spec": Value::Object(spec) });
         api.patch(name, &PatchParams::default(), &Patch::Merge(&patch_body))
             .await
             .map_err(map_kube_err)?;
@@ -397,9 +387,10 @@ impl OperatorControlPort for KubeOperatorPort {
     ) -> AdminResult<DeclarativeActionReceiptDto> {
         let backup_name = match req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(n) => validate_k8s_name(n, "name")?,
-            None => format!(
-                "{cluster_name}-backup-{}",
-                &Uuid::new_v4().simple().to_string()[..8]
+            None => crate::operator_port::safe_k8s_generated_name(
+                cluster_name,
+                "backup",
+                &Uuid::new_v4().simple().to_string()[..8],
             ),
         };
         let api = self.namespaced_api(namespace, "AgiStackBackup", "agistackbackups");
@@ -443,9 +434,10 @@ impl OperatorControlPort for KubeOperatorPort {
     ) -> AdminResult<DeclarativeActionReceiptDto> {
         let restore_name = match req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(n) => validate_k8s_name(n, "name")?,
-            None => format!(
-                "{cluster_name}-restore-{}",
-                &Uuid::new_v4().simple().to_string()[..8]
+            None => crate::operator_port::safe_k8s_generated_name(
+                cluster_name,
+                "restore",
+                &Uuid::new_v4().simple().to_string()[..8],
             ),
         };
         let api = self.namespaced_api(namespace, "AgiStackRestore", "agistackrestores");
@@ -509,46 +501,14 @@ impl OperatorControlPort for KubeOperatorPort {
         &self,
         req: &CreateCubeSandboxDeploymentRequest,
     ) -> AdminResult<DeclarativeActionReceiptDto> {
-        validate_create_cubesandbox(req)?;
+        let cr_json = build_cubesandbox_cr_json(req)?;
         let api = self.namespaced_api(
             &req.namespace,
             "AgiStackCubeSandbox",
             "agistackcubesandboxes",
         );
-        let mode_str = match req.mode {
-            CubeSandboxDeployMode::OperatorManaged => "OperatorManaged",
-            CubeSandboxDeployMode::External => "External",
-        };
-        let mut spec = Map::new();
-        spec.insert("mode".into(), json!(mode_str));
-        spec.insert("domain".into(), json!(req.domain.trim()));
-        spec.insert("apiReplicas".into(), json!(req.api_replicas.unwrap_or(1)));
-        spec.insert("computeEnabled".into(), json!(req.compute_enabled));
-        if let Some(ref ext) = req.external_api_url {
-            spec.insert("externalApiUrl".into(), json!(ext.trim()));
-        }
-        if let Some(ref secret_name) = req.api_key_secret_name {
-            spec.insert(
-                "apiKeySecretRef".into(),
-                json!({ "name": secret_name.trim(), "key": "CUBE_API_KEY" }),
-            );
-        }
-        if let Some(ref wh) = req.webhook_receiver_url {
-            spec.insert("webhookReceiverUrl".into(), json!(wh.trim()));
-        }
-        let obj: DynamicObject = serde_json::from_value(json!({
-            "apiVersion": format!("{CR_GROUP}/{CR_VERSION}"),
-            "kind": "AgiStackCubeSandbox",
-            "metadata": {
-                "name": req.name.trim(),
-                "namespace": req.namespace.trim(),
-                "annotations": {
-                    "agistack.io/idempotency-key": req.idempotency_key.trim(),
-                }
-            },
-            "spec": Value::Object(spec),
-        }))
-        .map_err(|e| AdminError::Internal(format!("serialize AgiStackCubeSandbox: {e}")))?;
+        let obj: DynamicObject = serde_json::from_value(cr_json)
+            .map_err(|e| AdminError::Internal(format!("serialize AgiStackCubeSandbox: {e}")))?;
         api.create(&PostParams::default(), &obj)
             .await
             .map_err(map_kube_err)?;

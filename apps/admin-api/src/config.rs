@@ -32,6 +32,8 @@ Options:
   --watch-namespace <ns>              Optional namespace scope (env: AGISTACK_OPERATOR_WATCH_NAMESPACE)
   --operator-metrics-url <url>        Optional Operator metrics URL (env: AGISTACK_OPERATOR_METRICS_URL)
   --cors-origins <csv>                Explicit CORS origin allowlist (env: AGISTACK_ADMIN_CORS_ORIGINS)
+  --allowed-internal-hosts <csv>      Explicit internal host allowlist for outbound provider HTTP (env: AGISTACK_ADMIN_ALLOWED_INTERNAL_HOSTS)
+  --trust-proxy-headers[=bool]        Trust X-Forwarded-For for login rate-limiting (env: AGISTACK_ADMIN_TRUST_PROXY_HEADERS, default: false)
   --bootstrap-admin-email <email>     Optional bootstrap superadmin email (env: AGISTACK_BOOTSTRAP_ADMIN_EMAIL)
   --bootstrap-admin-password <pw>     Optional bootstrap superadmin password (env: AGISTACK_BOOTSTRAP_ADMIN_PASSWORD)
   --webhook-secret <secret>           Optional CubeSandbox webhook HMAC secret (env: AGISTACK_CUBESANDBOX_WEBHOOK_SECRET)
@@ -57,6 +59,8 @@ pub struct AdminApiConfig {
     pub watch_namespace: Option<String>,
     pub operator_metrics_url: Option<String>,
     pub cors_origins: Vec<String>,
+    pub allowed_internal_hosts: Vec<String>,
+    pub trust_proxy_headers: bool,
     pub bootstrap_admin_email: Option<String>,
     pub bootstrap_admin_password: Option<String>,
     pub webhook_secret: Option<String>,
@@ -85,6 +89,8 @@ impl std::fmt::Debug for AdminApiConfig {
             .field("watch_namespace", &self.watch_namespace)
             .field("operator_metrics_url", &self.operator_metrics_url)
             .field("cors_origins", &self.cors_origins)
+            .field("allowed_internal_hosts", &self.allowed_internal_hosts)
+            .field("trust_proxy_headers", &self.trust_proxy_headers)
             .field("bootstrap_admin_email", &self.bootstrap_admin_email)
             .field("has_webhook_secret", &self.webhook_secret.is_some())
             .field("host_url_override", &self.host_url_override)
@@ -160,6 +166,13 @@ where
     let mut cors_origins = non_empty(lookup("AGISTACK_ADMIN_CORS_ORIGINS"))
         .map(|v| parse_cors_origins(&v))
         .unwrap_or_default();
+    let mut allowed_internal_hosts = non_empty(lookup("AGISTACK_ADMIN_ALLOWED_INTERNAL_HOSTS"))
+        .map(|v| parse_cors_origins(&v))
+        .unwrap_or_default();
+    let mut trust_proxy_headers = non_empty(lookup("AGISTACK_ADMIN_TRUST_PROXY_HEADERS"))
+        .map(|v| parse_bool_str(&v, "AGISTACK_ADMIN_TRUST_PROXY_HEADERS"))
+        .transpose()?
+        .unwrap_or(false);
     let mut bootstrap_admin_email = non_empty(lookup("AGISTACK_BOOTSTRAP_ADMIN_EMAIL"));
     let mut bootstrap_admin_password = non_empty(lookup("AGISTACK_BOOTSTRAP_ADMIN_PASSWORD"));
     let mut webhook_secret = non_empty(lookup("AGISTACK_CUBESANDBOX_WEBHOOK_SECRET"));
@@ -232,6 +245,15 @@ where
             cors_origins = parse_cors_origins(&take_value(args, &mut idx, "--cors-origins")?);
         } else if let Some(val) = arg.strip_prefix("--cors-origins=") {
             cors_origins = parse_cors_origins(val);
+        } else if arg == "--allowed-internal-hosts" {
+            allowed_internal_hosts =
+                parse_cors_origins(&take_value(args, &mut idx, "--allowed-internal-hosts")?);
+        } else if let Some(val) = arg.strip_prefix("--allowed-internal-hosts=") {
+            allowed_internal_hosts = parse_cors_origins(val);
+        } else if arg == "--trust-proxy-headers" {
+            trust_proxy_headers = true;
+        } else if let Some(val) = arg.strip_prefix("--trust-proxy-headers=") {
+            trust_proxy_headers = parse_bool_str(val, "--trust-proxy-headers")?;
         } else if arg == "--bootstrap-admin-email" {
             bootstrap_admin_email =
                 non_empty(Some(take_value(args, &mut idx, "--bootstrap-admin-email")?));
@@ -314,6 +336,8 @@ where
         watch_namespace,
         operator_metrics_url,
         cors_origins,
+        allowed_internal_hosts,
+        trust_proxy_headers,
         bootstrap_admin_email,
         bootstrap_admin_password,
         webhook_secret,

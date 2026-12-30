@@ -60,6 +60,47 @@ pub fn validate_k8s_name(raw: &str, field: &str) -> AdminResult<String> {
     Ok(s.to_string())
 }
 
+/// Strictly validate a single URL path segment (`^[A-Za-z0-9._-]{1,256}$`, excluding `.` and `..`).
+/// Rejects `/`, `\`, `?`, `#`, `%`, whitespace, and control characters to prevent path/query injection.
+pub fn validate_safe_path_segment(raw: &str, field: &str) -> AdminResult<String> {
+    if raw.is_empty()
+        || raw.len() > 256
+        || raw == "."
+        || raw == ".."
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(AdminError::BadRequest(format!(
+            "{field} must match ^[A-Za-z0-9._-]{{1,256}}$ and must not be '.' or '..'"
+        )));
+    }
+    Ok(raw.to_string())
+}
+
+/// Construct a deterministic RFC 1123 Kubernetes CR name `<prefix>-<infix>-<suffix>` guaranteed
+/// to be `<= 63` characters even when `cluster_name` is itself 63 characters long.
+pub fn safe_k8s_generated_name(cluster_name: &str, infix: &str, suffix: &str) -> String {
+    let tail = format!("-{infix}-{suffix}");
+    let max_prefix = 63usize.saturating_sub(tail.len());
+    let sanitized: String = cluster_name
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let truncated: String = sanitized.chars().take(max_prefix).collect();
+    let prefix = truncated.trim_matches('-');
+    let prefix = if prefix.is_empty() { "c" } else { prefix };
+    format!("{prefix}{tail}")
+}
+
 /// Validate allowlisted `PatchClusterSpecRequest` fields before touching Kubernetes.
 pub fn validate_cluster_spec_patch(req: &PatchClusterSpecRequest) -> AdminResult<()> {
     let any_field = req.replicas.is_some()
@@ -124,7 +165,17 @@ pub fn validate_cluster_spec_patch(req: &PatchClusterSpecRequest) -> AdminResult
     Ok(())
 }
 
-/// Validate `CreateCubeSandboxDeploymentRequest` including Decision D-1.
+fn validate_container_image(raw: &str, field: &str) -> AdminResult<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(AdminError::BadRequest(format!(
+            "{field} must be a non-empty container image reference without whitespace"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate `CreateCubeSandboxDeploymentRequest` including Decision D-1 and Operator CRD parity.
 pub fn validate_create_cubesandbox(req: &CreateCubeSandboxDeploymentRequest) -> AdminResult<()> {
     validate_cubesandbox_d1(req.mode, req.compute_enabled)?;
     validate_k8s_name(&req.namespace, "namespace")?;
@@ -144,16 +195,31 @@ pub fn validate_create_cubesandbox(req: &CreateCubeSandboxDeploymentRequest) -> 
             ));
         }
     }
-    if req.mode == CubeSandboxDeployMode::External {
-        let Some(ref ext) = req.external_api_url else {
-            return Err(AdminError::BadRequest(
-                "external_api_url is required when mode is external".into(),
-            ));
-        };
-        if !ext.starts_with("http://") && !ext.starts_with("https://") {
-            return Err(AdminError::BadRequest(
-                "external_api_url must start with http:// or https://".into(),
-            ));
+    if let Some(ref images) = req.control_plane_images {
+        validate_container_image(&images.api, "control_plane_images.api")?;
+        validate_container_image(&images.master, "control_plane_images.master")?;
+        validate_container_image(&images.proxy, "control_plane_images.proxy")?;
+    }
+    match req.mode {
+        CubeSandboxDeployMode::External => {
+            let Some(ref ext) = req.external_api_url else {
+                return Err(AdminError::BadRequest(
+                    "external_api_url is required when mode is external".into(),
+                ));
+            };
+            if !ext.starts_with("http://") && !ext.starts_with("https://") {
+                return Err(AdminError::BadRequest(
+                    "external_api_url must start with http:// or https://".into(),
+                ));
+            }
+        }
+        CubeSandboxDeployMode::OperatorManaged => {
+            if req.control_plane_images.is_none() {
+                return Err(AdminError::BadRequest(
+                    "control_plane_images.{api,master,proxy} are required when mode is operator_managed"
+                        .into(),
+                ));
+            }
         }
     }
     if let Some(ref url) = req.webhook_receiver_url {

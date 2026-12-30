@@ -87,6 +87,18 @@ pub async fn build_ssrf_safe_http_client(
     timeout: Duration,
     max_response_bytes: usize,
 ) -> Result<(reqwest::Client, Url), NetGuardError> {
+    if target_url.chars().any(char::is_control) {
+        return Err(NetGuardError::InvalidUrl(
+            "URL must not contain control characters".into(),
+        ));
+    }
+    let parsed =
+        Url::parse(target_url.trim()).map_err(|e| NetGuardError::InvalidUrl(e.to_string()))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(NetGuardError::InvalidUrl(
+            "embedded URL credentials are disallowed".into(),
+        ));
+    }
     let policy = build_policy_for_target(
         target_url,
         allowed_internal_hosts,
@@ -159,5 +171,34 @@ mod tests {
         assert!(!ext.allow_private_ips);
         assert!(!ext.allow_loopback);
         assert!(!ext.allow_special_ips);
+    }
+
+    #[tokio::test]
+    async fn rejects_embedded_credentials_and_control_characters() {
+        let cred_err = build_ssrf_safe_http_client(
+            "http://admin:secret@127.0.0.1:8080/api",
+            &["127.0.0.1".to_string()],
+            Duration::from_secs(2),
+            65536,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            cred_err.to_string().contains("credentials"),
+            "expected credential rejection, got {cred_err}"
+        );
+
+        let crlf_err = build_ssrf_safe_http_client(
+            "http://127.0.0.1:8080/api\r\nX-Injected: 1",
+            &["127.0.0.1".to_string()],
+            Duration::from_secs(2),
+            65536,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            crlf_err.to_string().contains("control"),
+            "expected control char rejection, got {crlf_err}"
+        );
     }
 }

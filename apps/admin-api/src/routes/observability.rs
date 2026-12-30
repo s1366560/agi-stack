@@ -16,7 +16,8 @@ use serde_json::json;
 use crate::auth::{
     require_namespace_scope, require_superadmin, AdminPrincipal, AuditTarget, RequestTraceId,
 };
-use crate::error::AdminResult;
+use crate::error::{AdminError, AdminResult};
+use crate::operator_port::{validate_k8s_name, validate_safe_path_segment};
 use crate::state::{AppState, AuditDetails};
 
 #[derive(Debug, Deserialize, Default)]
@@ -39,6 +40,8 @@ pub async fn cluster_plugins(
     Path((ns, name)): Path<(String, String)>,
     Query(query): Query<PluginOverviewQuery>,
 ) -> AdminResult<Json<ClusterPluginSyncOverviewDto>> {
+    let ns = validate_k8s_name(&ns, "namespace")?;
+    let name = validate_k8s_name(&name, "name")?;
     let target_ref = format!("{ns}/{name}");
     require_namespace_scope(
         &state,
@@ -84,6 +87,8 @@ pub async fn cluster_workspaces(
     Path((ns, name)): Path<(String, String)>,
     Query(query): Query<WorkspaceOverviewQuery>,
 ) -> AdminResult<Json<ClusterWorkspacesOverviewDto>> {
+    let ns = validate_k8s_name(&ns, "namespace")?;
+    let name = validate_k8s_name(&name, "name")?;
     let target_ref = format!("{ns}/{name}");
     require_namespace_scope(
         &state,
@@ -107,20 +112,31 @@ pub async fn cluster_workspaces(
         .filter(|s| !s.is_empty())
         .unwrap_or(&state.pg_project_id);
 
-    let tenant_filter: Option<Vec<String>> = if let Some(ref tid) = query.tenant_id {
-        let clean = tid.trim();
-        (!clean.is_empty()).then(|| vec![clean.to_string()])
-    } else {
-        let bindings = state.auth_store.list_cluster_bindings().await?;
-        let bound: Vec<String> = bindings
-            .into_iter()
-            .filter(|b| b.cluster_namespace == ns && b.cluster_name == name)
-            .map(|b| b.tenant_id)
-            .collect();
-        if bound.is_empty() {
-            None
-        } else {
-            Some(bound)
+    let bindings = state.auth_store.list_cluster_bindings().await?;
+    let bound: Vec<String> = bindings
+        .into_iter()
+        .filter(|b| b.cluster_namespace == ns && b.cluster_name == name)
+        .map(|b| b.tenant_id)
+        .collect();
+    let tenant_filter: Option<Vec<String>> = match query
+        .tenant_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(requested) => {
+            if bound.is_empty() || bound.iter().any(|b| b == requested) {
+                Some(vec![requested.to_string()])
+            } else {
+                Some(Vec::new())
+            }
+        }
+        None => {
+            if bound.is_empty() {
+                None
+            } else {
+                Some(bound)
+            }
         }
     };
 
@@ -143,6 +159,17 @@ pub async fn forward_plugin_write(
     Path((ns, name)): Path<(String, String)>,
     Json(req): Json<ForwardHostPluginWriteRequest>,
 ) -> AdminResult<Json<HostForwardResponseDto>> {
+    let target_ref_raw = format!("{ns}/{name}");
+    let target_raw = AuditTarget {
+        action: "admin.host.plugins.forward",
+        resource_type: "host_plugin_write",
+        resource_id: &target_ref_raw,
+        target_tenant_id: None,
+    };
+
+    require_superadmin(&state, &principal, &trace_id.0, target_raw).await?;
+    let ns = validate_k8s_name(&ns, "namespace")?;
+    let name = validate_k8s_name(&name, "name")?;
     let target_ref = format!("{ns}/{name}");
     let target = AuditTarget {
         action: "admin.host.plugins.forward",
@@ -150,8 +177,6 @@ pub async fn forward_plugin_write(
         resource_id: &target_ref,
         target_tenant_id: None,
     };
-
-    require_superadmin(&state, &principal, &trace_id.0, target).await?;
     require_namespace_scope(
         &state,
         &principal,
@@ -161,6 +186,12 @@ pub async fn forward_plugin_write(
         PlatformAuditAccessKind::Write,
     )
     .await?;
+
+    state
+        .operator_port
+        .get_cluster(&ns, &name)
+        .await?
+        .ok_or_else(|| AdminError::NotFound(format!("cluster '{target_ref}' not found")))?;
 
     let resp = state
         .host_forward_client
@@ -195,6 +226,18 @@ pub async fn forward_workspace_recover(
     Path((ns, name, workspace_id)): Path<(String, String, String)>,
     Json(req): Json<ForwardHostWorkspaceRecoverRequest>,
 ) -> AdminResult<Json<HostForwardResponseDto>> {
+    let target_ref_raw = format!("{ns}/{name}/workspaces/{workspace_id}");
+    let target_raw = AuditTarget {
+        action: "admin.host.workspaces.recover",
+        resource_type: "host_workspace_recover",
+        resource_id: &target_ref_raw,
+        target_tenant_id: Some(&req.tenant_id),
+    };
+
+    require_superadmin(&state, &principal, &trace_id.0, target_raw).await?;
+    let ns = validate_k8s_name(&ns, "namespace")?;
+    let name = validate_k8s_name(&name, "name")?;
+    let workspace_id = validate_safe_path_segment(&workspace_id, "workspace_id")?;
     let target_ref = format!("{ns}/{name}/workspaces/{workspace_id}");
     let target = AuditTarget {
         action: "admin.host.workspaces.recover",
@@ -202,8 +245,6 @@ pub async fn forward_workspace_recover(
         resource_id: &target_ref,
         target_tenant_id: Some(&req.tenant_id),
     };
-
-    require_superadmin(&state, &principal, &trace_id.0, target).await?;
     require_namespace_scope(
         &state,
         &principal,
@@ -213,6 +254,12 @@ pub async fn forward_workspace_recover(
         PlatformAuditAccessKind::Write,
     )
     .await?;
+
+    state
+        .operator_port
+        .get_cluster(&ns, &name)
+        .await?
+        .ok_or_else(|| AdminError::NotFound(format!("cluster '{ns}/{name}' not found")))?;
 
     let resp = state
         .host_forward_client

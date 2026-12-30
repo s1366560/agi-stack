@@ -31,6 +31,7 @@ export type { ConfirmSubmissionDto } from './generated/ConfirmSubmissionDto';
 export type { CreateAdminTenantRequest } from './generated/CreateAdminTenantRequest';
 export type { CreateAdminUserRequest } from './generated/CreateAdminUserRequest';
 export type { CreateCubeSandboxDeploymentRequest } from './generated/CreateCubeSandboxDeploymentRequest';
+export type { CubeSandboxControlPlaneImagesDto } from './generated/CubeSandboxControlPlaneImagesDto';
 export type { CubeSandboxDeployMode } from './generated/CubeSandboxDeployMode';
 export type { CubeSandboxDeploymentDto } from './generated/CubeSandboxDeploymentDto';
 export type { DeclarativeActionReceiptDto } from './generated/DeclarativeActionReceiptDto';

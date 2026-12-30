@@ -88,6 +88,7 @@ async fn live_pg16_full_control_plane_and_d2_read_aggregation() {
         webhook_secret: None,
         session_ttl_secs: 3600,
         cors_origins: Vec::new(),
+        trust_proxy_headers: false,
         web_dist: None,
         auth_store: Arc::new(PgPlatformAuthStore::new(pool.clone())),
         quota_ledger: Arc::new(PgQuotaLedger::new(pool.clone())),
@@ -380,7 +381,77 @@ async fn live_pg16_full_control_plane_and_d2_read_aggregation() {
     assert_eq!(ws_ov["reconciling_count"], 1);
     assert_eq!(ws_ov["pending_gc_count"], 1);
 
-    // 7. Verify durable PG audit events persisted with zero secret leakage.
+    let (st, ws_cross) = send_json(
+        &api,
+        Method::GET,
+        &format!(
+            "/admin/api/v1/clusters/agistack-alpha/cluster-alpha/workspaces?tenant_id={FIXTURE_TENANT_BETA}"
+        ),
+        Some(&sa_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ws_cross["total_workspaces"], 0);
+
+    // 7. Verify legacy bootstrap superadmin (no platform_role_bindings row) works against real PG16.
+    let legacy = state
+        .auth_store
+        .create_user(
+            "pg-legacy-sa@agistack.local",
+            "PG Legacy SA",
+            FIXTURE_DEFAULT_PASSWORD,
+            FIXTURE_TENANT_ALPHA,
+            "superadmin",
+        )
+        .await
+        .expect("create PG legacy superadmin");
+    assert!(state
+        .auth_store
+        .get_platform_role(&legacy.id)
+        .await
+        .unwrap()
+        .is_none());
+    let (st, legacy_login) = send_json(
+        &api,
+        Method::POST,
+        "/admin/api/v1/auth/login",
+        None,
+        Some(json!({
+            "email": "pg-legacy-sa@agistack.local",
+            "password": FIXTURE_DEFAULT_PASSWORD
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "legacy login failed: {legacy_login}");
+    let legacy_tok = legacy_login["access_token"].as_str().unwrap();
+    let (st, legacy_me) = send_json(
+        &api,
+        Method::GET,
+        "/admin/api/v1/auth/me",
+        Some(legacy_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "legacy /auth/me failed: {legacy_me}");
+    assert_eq!(legacy_me["platform_role"], "platform_superadmin");
+
+    // 8. Unconfigured webhook secret fails closed with 503 on real PG16.
+    let (st, _) = send_json(
+        &api,
+        Method::POST,
+        "/admin/api/v1/webhooks/cubesandbox",
+        None,
+        Some(json!({
+            "delivery_id": "pg-unauth-1",
+            "event_type": "sandbox.terminated",
+            "external_resource_id": "sb-1"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+
+    // 9. Verify durable PG audit events persisted with zero secret leakage.
     let (st, audit) = send_json(
         &api,
         Method::GET,

@@ -78,28 +78,52 @@ impl AdminPrincipal {
     }
 
     /// Effective namespace allowlist for listing resources (`None` = all namespaces).
+    ///
+    /// - `PlatformSuperadmin`: cluster-wide (or constrained by `watch_namespace`).
+    /// - `PlatformOperator`: **fail-closed** when `allowed_namespaces` is empty (`Some(Vec::new())`).
+    /// - `PlatformAuditor`: read-only global visibility within `watch_namespace` when
+    ///   `allowed_namespaces` is empty, or strictly filtered to `allowed_namespaces` when non-empty.
     pub fn effective_namespace_filter<'a>(
         &'a self,
         watch_namespace: Option<&'a str>,
     ) -> Option<Vec<String>> {
-        if self.is_superadmin() {
-            return watch_namespace.map(|ns| vec![ns.to_string()]);
-        }
-        match (self.allowed_namespaces.is_empty(), watch_namespace) {
-            (true, None) => None,
-            (true, Some(ns)) => Some(vec![ns.to_string()]),
-            (false, None) => Some(self.allowed_namespaces.clone()),
-            (false, Some(ns)) => {
-                if self.allowed_namespaces.iter().any(|a| a == ns) {
-                    Some(vec![ns.to_string()])
-                } else {
-                    Some(Vec::new())
+        match self.platform_role {
+            PlatformRoleDto::PlatformSuperadmin => watch_namespace.map(|ns| vec![ns.to_string()]),
+            PlatformRoleDto::PlatformOperator => {
+                if self.allowed_namespaces.is_empty() {
+                    return Some(Vec::new());
+                }
+                match watch_namespace {
+                    None => Some(self.allowed_namespaces.clone()),
+                    Some(ns) => {
+                        if self.allowed_namespaces.iter().any(|a| a == ns) {
+                            Some(vec![ns.to_string()])
+                        } else {
+                            Some(Vec::new())
+                        }
+                    }
+                }
+            }
+            PlatformRoleDto::PlatformAuditor => {
+                match (self.allowed_namespaces.is_empty(), watch_namespace) {
+                    (true, None) => None,
+                    (true, Some(ns)) => Some(vec![ns.to_string()]),
+                    (false, None) => Some(self.allowed_namespaces.clone()),
+                    (false, Some(ns)) => {
+                        if self.allowed_namespaces.iter().any(|a| a == ns) {
+                            Some(vec![ns.to_string()])
+                        } else {
+                            Some(Vec::new())
+                        }
+                    }
                 }
             }
         }
     }
 
     /// Check whether this principal is authorized to inspect or operate within `namespace`.
+    ///
+    /// `PlatformOperator` fails closed (`false`) whenever `allowed_namespaces` is empty.
     pub fn permits_namespace(&self, namespace: &str, watch_namespace: Option<&str>) -> bool {
         let ns = namespace.trim();
         if ns.is_empty() {
@@ -110,13 +134,17 @@ impl AdminPrincipal {
                 return false;
             }
         }
-        if self.is_superadmin() {
-            return true;
+        match self.platform_role {
+            PlatformRoleDto::PlatformSuperadmin => true,
+            PlatformRoleDto::PlatformOperator => {
+                !self.allowed_namespaces.is_empty()
+                    && self.allowed_namespaces.iter().any(|a| a == ns)
+            }
+            PlatformRoleDto::PlatformAuditor => {
+                self.allowed_namespaces.is_empty()
+                    || self.allowed_namespaces.iter().any(|a| a == ns)
+            }
         }
-        if self.allowed_namespaces.is_empty() {
-            return true;
-        }
-        self.allowed_namespaces.iter().any(|a| a == ns)
     }
 }
 
@@ -233,7 +261,7 @@ pub async fn auth_middleware(
         .into_response();
     };
 
-    if identity.platform_role.is_none() {
+    let Some(resolved_role) = identity.platform_role else {
         state.metrics.inc_auth_denied();
         let _ = state
             .audit_store
@@ -258,17 +286,19 @@ pub async fn auth_middleware(
         .into_response();
     };
 
-    let Some(binding) = (match state.auth_store.get_platform_role(&identity.user_id).await {
-        Ok(b) => b,
-        Err(err) => {
-            tracing::error!(error = %err, "failed to resolve platform role namespace scope");
-            return AdminError::from(err).into_response();
-        }
-    }) else {
-        state.metrics.inc_auth_denied();
-        return AdminError::Forbidden("platform governance role has been revoked".into())
-            .into_response();
-    };
+    // `resolve_active_identity` already handles explicit `platform_role_bindings`, excludes
+    // explicitly revoked bindings, and supports legacy bootstrap `superadmin` accounts without a
+    // `platform_role_bindings` row. Fall back to `(resolved_role, Vec::new())` when no explicit
+    // binding row exists so legacy bootstrap superadmins remain interoperable.
+    let (platform_role, allowed_namespaces) =
+        match state.auth_store.get_platform_role(&identity.user_id).await {
+            Ok(Some(binding)) => (binding.role, binding.allowed_namespaces),
+            Ok(None) => (resolved_role, Vec::new()),
+            Err(err) => {
+                tracing::error!(error = %err, "failed to resolve platform role namespace scope");
+                return AdminError::from(err).into_response();
+            }
+        };
 
     req.extensions_mut().insert(AdminPrincipal {
         user_id: identity.user_id,
@@ -276,8 +306,8 @@ pub async fn auth_middleware(
         display_name: identity.display_name,
         tenant_id: identity.tenant_id,
         tenant_role: identity.tenant_role,
-        platform_role: binding.role,
-        allowed_namespaces: binding.allowed_namespaces,
+        platform_role,
+        allowed_namespaces,
         session_id: claims.session_id,
         raw_bearer_token: raw_token,
     });

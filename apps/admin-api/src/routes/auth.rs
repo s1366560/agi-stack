@@ -1,47 +1,61 @@
 //! Authentication (`/auth/login`, `/auth/logout`, `/auth/me`) and
 //! double-confirmation challenge issuance (`/confirm-challenges`) routes.
 
+use std::net::{IpAddr, SocketAddr};
+
 use agistack_admin_contracts::{
     AdminLoginRequest, AdminLoginResponse, AdminLogoutResponse, AdminPrincipalDto,
     ConfirmChallengeDto, ConfirmChallengeRequest, PlatformAuditAccessKind, PlatformAuditOutcome,
-    PlatformRoleDto,
 };
 use agistack_saas_governance::{now_ms, ConfirmChallengeInput, NewAuditEvent};
 use agistack_vault_auth::{sha256_hex, sign_session_token, AuthClaims, TenantRole};
-use axum::extract::{Extension, State};
+use axum::extract::{ConnectInfo, Extension, State};
 use axum::http::HeaderMap;
 use axum::Json;
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::auth::{
-    permissions_for_role, require_operator_or_superadmin, AdminPrincipal, AuditTarget,
-    RequestTraceId,
+    permissions_for_role, require_namespace_scope, require_operator_or_superadmin,
+    require_superadmin, AdminPrincipal, AuditTarget, RequestTraceId,
 };
 use crate::error::{AdminError, AdminResult};
+use crate::operator_port::{validate_k8s_name, validate_safe_path_segment};
 use crate::rate_limit::LoginLimitError;
 use crate::state::{AppState, AuditDetails};
 
-fn client_ip_from_headers(headers: &HeaderMap) -> String {
+fn resolve_client_ip(
+    headers: &HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    trust_proxy_headers: bool,
+) -> String {
+    let peer_ip = connect_info
+        .map(|Extension(ConnectInfo(addr))| addr.ip().to_string())
+        .unwrap_or_else(|| "direct".into());
+    if !trust_proxy_headers {
+        return peer_ip;
+    }
     headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("direct")
-        .to_string()
+        .and_then(|s| {
+            s.rsplit(',')
+                .map(str::trim)
+                .find_map(|part| part.parse::<IpAddr>().ok().map(|ip| ip.to_string()))
+        })
+        .unwrap_or(peer_ip)
 }
 
 /// `POST /admin/api/v1/auth/login`
 pub async fn login(
     State(state): State<AppState>,
     Extension(trace_id): Extension<RequestTraceId>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(req): Json<AdminLoginRequest>,
 ) -> AdminResult<Json<AdminLoginResponse>> {
     let normalized_email = req.email.trim().to_ascii_lowercase();
-    let client_ip = client_ip_from_headers(&headers);
+    let client_ip = resolve_client_ip(&headers, connect_info, state.trust_proxy_headers);
     let _permit = state
         .login_limiter
         .acquire(&client_ip, &normalized_email)
@@ -123,10 +137,10 @@ pub async fn login(
 
     let issued_at_secs = (issued_at_ms.max(0) / 1000) as u64;
     let expires_at_secs = issued_at_secs.saturating_add(state.session_ttl_secs);
-    let role_for_claim = match platform_role {
-        PlatformRoleDto::PlatformSuperadmin => TenantRole::Superadmin,
-        _ => TenantRole::parse(&identity.tenant_role).unwrap_or(TenantRole::Viewer),
-    };
+    // Always embed the user's actual tenant membership role into AuthClaims.role (matching
+    // crates/api/src/routes_host_auth.rs) so `agistack-host` verifies `has_current_membership`
+    // cleanly for D-3 promoted PlatformSuperadmins and elevates live via `platform_role_bindings`.
+    let role_for_claim = TenantRole::parse(&identity.tenant_role).unwrap_or(TenantRole::Viewer);
     let claims = AuthClaims {
         user_id: identity.user_id.clone(),
         tenant_id: identity.tenant_id.clone(),
@@ -215,34 +229,78 @@ pub async fn me(
 
 /// `POST /admin/api/v1/confirm-challenges`
 ///
-/// Computes real blast radius (`impact_summary`, `affected_tenants`, `rollback_guidance`) and
-/// signs a short-lived HMAC token bound to `(actor_user_id, session_id, platform_role, action,
-/// target_ref, canonical_payload_sha256)`.
+/// Enforces exact role & namespace scope matching the target mutation BEFORE computing blast
+/// radius (`impact_summary`, `affected_tenants`, `rollback_guidance`) or signing a short-lived
+/// HMAC token bound to `(actor_user_id, session_id, platform_role, action, target_ref,
+/// canonical_payload_sha256)`.
 pub async fn issue_confirm_challenge(
     State(state): State<AppState>,
     Extension(trace_id): Extension<RequestTraceId>,
     Extension(principal): Extension<AdminPrincipal>,
     Json(req): Json<ConfirmChallengeRequest>,
 ) -> AdminResult<Json<ConfirmChallengeDto>> {
-    require_operator_or_superadmin(
-        &state,
-        &principal,
-        &trace_id.0,
-        AuditTarget {
-            action: "admin.confirm.issue",
-            resource_type: "confirm_challenge",
-            resource_id: &req.target_ref,
-            target_tenant_id: None,
-        },
-    )
-    .await?;
-
     let action = req.action.trim();
     let target_ref = req.target_ref.trim();
     if action.is_empty() || target_ref.is_empty() {
         return Err(AdminError::BadRequest(
             "action and target_ref must be non-empty".into(),
         ));
+    }
+
+    let audit_target = AuditTarget {
+        action: "admin.confirm.issue",
+        resource_type: "confirm_challenge",
+        resource_id: target_ref,
+        target_tenant_id: matches!(action, "tenant.suspend" | "tenant.deprovision")
+            .then_some(target_ref),
+    };
+
+    match action {
+        "tenant.suspend" | "tenant.deprovision" => {
+            require_superadmin(&state, &principal, &trace_id.0, audit_target).await?;
+        }
+        "cluster.maintenance"
+        | "cluster.restore"
+        | "cluster.spec_update"
+        | "cubesandbox.delete" => {
+            require_operator_or_superadmin(&state, &principal, &trace_id.0, audit_target).await?;
+            let Some((ns, name)) = target_ref.split_once('/') else {
+                return Err(AdminError::BadRequest(
+                    "target_ref for cluster/cubesandbox actions must be '<namespace>/<name>'"
+                        .into(),
+                ));
+            };
+            let ns = validate_k8s_name(ns, "namespace")?;
+            validate_k8s_name(name, "name")?;
+            require_namespace_scope(
+                &state,
+                &principal,
+                &trace_id.0,
+                &ns,
+                audit_target,
+                PlatformAuditAccessKind::Write,
+            )
+            .await?;
+        }
+        "sandbox.terminate" => {
+            require_operator_or_superadmin(&state, &principal, &trace_id.0, audit_target).await?;
+            let Some((provider_id, sandbox_id)) = target_ref.split_once('/') else {
+                return Err(AdminError::BadRequest(
+                    "target_ref for sandbox.terminate must be '<provider_id>/<sandbox_id>'".into(),
+                ));
+            };
+            if provider_id.trim().is_empty() {
+                return Err(AdminError::BadRequest(
+                    "provider_id must be non-empty".into(),
+                ));
+            }
+            validate_safe_path_segment(sandbox_id, "sandbox_id")?;
+        }
+        other => {
+            return Err(AdminError::BadRequest(format!(
+                "unsupported confirmation action '{other}'"
+            )));
+        }
     }
 
     let (impact_summary, affected_tenants, rollback_guidance) =
@@ -343,11 +401,9 @@ async fn compute_blast_radius(
             Vec::new(),
             "Recreate the AgiStackCubeSandbox CR via POST /admin/api/v1/cubesandbox-deployments".into(),
         )),
-        _ => Ok((
-            format!("Will execute high-risk action '{action}' against '{target_ref}'"),
-            Vec::new(),
-            "Verify state after execution and apply inverse declarative operation if needed".into(),
-        )),
+        _ => Err(AdminError::BadRequest(format!(
+            "unsupported confirmation action '{action}'"
+        ))),
     }
 }
 

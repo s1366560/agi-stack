@@ -386,10 +386,18 @@ pub async fn terminate_sandbox(
     };
     require_operator_or_superadmin(&state, &principal, &trace_id.0, target).await?;
 
+    let clean_sandbox_id =
+        crate::operator_port::validate_safe_path_segment(&sandbox_id, "sandbox_id")?;
+    let provider = state
+        .external_store
+        .get_provider(&provider_id)
+        .await?
+        .ok_or_else(|| AdminError::NotFound(format!("provider '{provider_id}' not found")))?;
+
     let submission = confirm_body.into_submission();
     let payload = json!({
         "provider_id": provider_id,
-        "sandbox_id": sandbox_id,
+        "sandbox_id": clean_sandbox_id,
     });
     state
         .redeem_confirmation(
@@ -406,11 +414,6 @@ pub async fn terminate_sandbox(
         )
         .await?;
 
-    let provider = state
-        .external_store
-        .get_provider(&provider_id)
-        .await?
-        .ok_or_else(|| AdminError::NotFound(format!("provider '{provider_id}' not found")))?;
     let api_key = state
         .secret_store
         .get_provider_api_key(&provider_id)
@@ -418,11 +421,11 @@ pub async fn terminate_sandbox(
 
     state
         .cubesandbox_client
-        .terminate_sandbox(&provider, api_key.as_deref(), &sandbox_id)
+        .terminate_sandbox(&provider, api_key.as_deref(), &clean_sandbox_id)
         .await?;
     let _ = state
         .external_store
-        .update_instance_state(&provider_id, &sandbox_id, "terminated", None)
+        .update_instance_state(&provider_id, &clean_sandbox_id, "terminated", None)
         .await?;
 
     state
@@ -437,7 +440,7 @@ pub async fn terminate_sandbox(
     Ok(Json(json!({
         "terminated": true,
         "provider_id": provider_id,
-        "sandbox_id": sandbox_id,
+        "sandbox_id": clean_sandbox_id,
     })))
 }
 
@@ -481,43 +484,64 @@ struct CubeSandboxWebhookBody {
 
 /// `POST /admin/api/v1/webhooks/cubesandbox`
 ///
-/// Verifies optional HMAC-SHA256 signature (`AGISTACK_CUBESANDBOX_WEBHOOK_SECRET`), persists an
-/// idempotent receipt in `external_webhook_receipts`, and reflects lifecycle state changes.
+/// Fail-closed HMAC-SHA256 authenticated webhook ingestion (`AGISTACK_CUBESANDBOX_WEBHOOK_SECRET`),
+/// persisting idempotent receipts in `external_webhook_receipts` and reflecting lifecycle changes.
 pub async fn cubesandbox_webhook(
     State(state): State<AppState>,
     Extension(trace_id): Extension<RequestTraceId>,
     headers: HeaderMap,
     body: Bytes,
 ) -> AdminResult<Json<Value>> {
-    if let Some(ref secret) = state.webhook_secret {
-        let sig = headers
-            .get("x-cubesandbox-signature")
-            .or_else(|| headers.get("x-webhook-signature"))
-            .or_else(|| headers.get("x-signature-256"))
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if sig.is_empty() || !verify_hmac_signature(secret, &body, sig) {
-            state.metrics.inc_auth_denied();
-            state
-                .record_audit_event(NewAuditEvent {
-                    trace_id: trace_id.0,
-                    actor_user_id: "webhook:cubesandbox".into(),
-                    actor_role: "webhook".into(),
-                    actor_tenant_id: "platform".into(),
-                    target_tenant_id: None,
-                    action: "webhook.cubesandbox".into(),
-                    resource_type: "webhook".into(),
-                    resource_id: "signature_verification".into(),
-                    access_kind: PlatformAuditAccessKind::Write,
-                    outcome: PlatformAuditOutcome::Denied,
-                    reason: Some("missing or invalid webhook HMAC signature".into()),
-                    summary: json!({ "body_bytes": body.len() }),
-                })
-                .await;
-            return Err(AdminError::Unauthorized(
-                "invalid or missing webhook signature".into(),
-            ));
-        }
+    let Some(ref secret) = state.webhook_secret else {
+        state.metrics.inc_auth_denied();
+        state
+            .record_audit_event(NewAuditEvent {
+                trace_id: trace_id.0,
+                actor_user_id: "webhook:cubesandbox".into(),
+                actor_role: "webhook".into(),
+                actor_tenant_id: "platform".into(),
+                target_tenant_id: None,
+                action: "webhook.cubesandbox".into(),
+                resource_type: "webhook".into(),
+                resource_id: "configuration".into(),
+                access_kind: PlatformAuditAccessKind::Write,
+                outcome: PlatformAuditOutcome::Denied,
+                reason: Some("webhook_secret_not_configured".into()),
+                summary: json!({ "body_bytes": body.len() }),
+            })
+            .await;
+        return Err(AdminError::ServiceUnavailable(
+            "webhook_secret_not_configured: configure AGISTACK_CUBESANDBOX_WEBHOOK_SECRET to accept CubeSandbox webhooks".into(),
+        ));
+    };
+
+    let sig = headers
+        .get("x-cubesandbox-signature")
+        .or_else(|| headers.get("x-webhook-signature"))
+        .or_else(|| headers.get("x-signature-256"))
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if sig.is_empty() || !verify_hmac_signature(secret, &body, sig) {
+        state.metrics.inc_auth_denied();
+        state
+            .record_audit_event(NewAuditEvent {
+                trace_id: trace_id.0,
+                actor_user_id: "webhook:cubesandbox".into(),
+                actor_role: "webhook".into(),
+                actor_tenant_id: "platform".into(),
+                target_tenant_id: None,
+                action: "webhook.cubesandbox".into(),
+                resource_type: "webhook".into(),
+                resource_id: "signature_verification".into(),
+                access_kind: PlatformAuditAccessKind::Write,
+                outcome: PlatformAuditOutcome::Denied,
+                reason: Some("missing or invalid webhook HMAC signature".into()),
+                summary: json!({ "body_bytes": body.len() }),
+            })
+            .await;
+        return Err(AdminError::Unauthorized(
+            "invalid or missing webhook signature".into(),
+        ));
     }
 
     let parsed: CubeSandboxWebhookBody = serde_json::from_slice(&body)

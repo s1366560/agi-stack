@@ -2,15 +2,17 @@
 //! Prometheus text exposition lines into `agistack-admin-contracts` DTOs.
 
 use agistack_admin_contracts::{
-    BackupSummaryDto, ClusterConditionDto, ClusterOverviewDto, CubeSandboxDeployMode,
-    CubeSandboxDeploymentDto, RestoreSummaryDto,
+    BackupSummaryDto, ClusterConditionDto, ClusterOverviewDto, CreateCubeSandboxDeploymentRequest,
+    CubeSandboxDeployMode, CubeSandboxDeploymentDto, PatchClusterSpecRequest, RestoreSummaryDto,
 };
 use agistack_saas_governance::now_ms;
 use kube::api::DynamicObject;
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 
-use crate::error::AdminError;
-use crate::operator_port::compute_cr_freshness;
+use crate::error::{AdminError, AdminResult};
+use crate::operator_port::{
+    compute_cr_freshness, validate_cluster_spec_patch, validate_create_cubesandbox,
+};
 
 pub fn map_kube_err(err: kube::Error) -> AdminError {
     match &err {
@@ -265,9 +267,92 @@ pub fn parse_prom_metric_sum(body: &str, metric_name: &str) -> Option<u64> {
     found.then_some(total.round() as u64)
 }
 
+/// Build the typed allowlisted merge-patch JSON for `AgiStackCluster.spec`.
+/// Explicitly sets `spec.image.digest = null` when updating `image_tag` without a new `image_digest`
+/// so containerd/kubelet does not stay pinned to a stale digest.
+pub fn build_cluster_spec_patch_json(req: &PatchClusterSpecRequest) -> AdminResult<Value> {
+    validate_cluster_spec_patch(req)?;
+    let mut spec = Map::new();
+    if let Some(replicas) = req.replicas {
+        spec.insert("replicas".into(), json!(replicas));
+    }
+    let mut autoscaling = Map::new();
+    if let Some(enabled) = req.autoscaling_enabled {
+        autoscaling.insert("enabled".into(), json!(enabled));
+    }
+    if let Some(min_r) = req.min_replicas {
+        autoscaling.insert("minReplicas".into(), json!(min_r));
+    }
+    if let Some(max_r) = req.max_replicas {
+        autoscaling.insert("maxReplicas".into(), json!(max_r));
+    }
+    if !autoscaling.is_empty() {
+        spec.insert("autoscaling".into(), Value::Object(autoscaling));
+    }
+    let mut image = Map::new();
+    if let Some(ref tag) = req.image_tag {
+        image.insert("tag".into(), json!(tag.trim()));
+        if req.image_digest.is_none() {
+            image.insert("digest".into(), Value::Null);
+        }
+    }
+    if let Some(ref digest) = req.image_digest {
+        image.insert("digest".into(), json!(digest.trim()));
+    }
+    if !image.is_empty() {
+        spec.insert("image".into(), Value::Object(image));
+    }
+    Ok(json!({ "spec": Value::Object(spec) }))
+}
+
+/// Build a schema-valid `AgiStackCubeSandbox` (`agistack.io/v1alpha1`) CR payload matching
+/// `apps/operator/src/crd/cubesandbox.rs` 1:1 (including `spec.controlPlaneImages` for `OperatorManaged`).
+pub fn build_cubesandbox_cr_json(req: &CreateCubeSandboxDeploymentRequest) -> AdminResult<Value> {
+    validate_create_cubesandbox(req)?;
+    let mode_str = match req.mode {
+        CubeSandboxDeployMode::External => "External",
+        CubeSandboxDeployMode::OperatorManaged => "OperatorManaged",
+    };
+    let mut spec = Map::new();
+    spec.insert("mode".into(), json!(mode_str));
+    spec.insert("domain".into(), json!(req.domain.trim()));
+    spec.insert("apiReplicas".into(), json!(req.api_replicas.unwrap_or(1)));
+    spec.insert("computeEnabled".into(), json!(req.compute_enabled));
+    if let Some(ref ext) = req.external_api_url {
+        spec.insert("externalApiUrl".into(), json!(ext.trim()));
+    }
+    if let Some(ref images) = req.control_plane_images {
+        spec.insert(
+            "controlPlaneImages".into(),
+            json!({
+                "api": images.api.trim(),
+                "master": images.master.trim(),
+                "proxy": images.proxy.trim(),
+            }),
+        );
+    }
+    if let Some(ref webhook) = req.webhook_receiver_url {
+        spec.insert("webhookReceiverUrl".into(), json!(webhook.trim()));
+    }
+    Ok(json!({
+        "apiVersion": "agistack.io/v1alpha1",
+        "kind": "AgiStackCubeSandbox",
+        "metadata": {
+            "name": req.name.trim(),
+            "namespace": req.namespace.trim(),
+            "annotations": {
+                "agistack.io/idempotency-key": req.idempotency_key.trim(),
+            }
+        },
+        "spec": Value::Object(spec),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operator_port::{safe_k8s_generated_name, validate_k8s_name};
+    use agistack_admin_contracts::CubeSandboxControlPlaneImagesDto;
 
     #[test]
     fn parses_labeled_and_unlabeled_prometheus_samples_strictly() {
@@ -296,5 +381,82 @@ agistack_active_ws_connections 17
             parse_prom_metric_sum(sample, "agistack_missing_metric"),
             None
         );
+    }
+
+    #[test]
+    fn operator_managed_cubesandbox_cr_emits_control_plane_images_and_rejects_missing() {
+        let missing_req = CreateCubeSandboxDeploymentRequest {
+            namespace: "agistack-alpha".into(),
+            name: "cube-cp".into(),
+            mode: CubeSandboxDeployMode::OperatorManaged,
+            domain: "cube.internal".into(),
+            external_api_url: None,
+            api_replicas: Some(2),
+            compute_enabled: false,
+            control_plane_images: None,
+            api_key_secret_name: None,
+            webhook_receiver_url: None,
+            idempotency_key: "idem-cs-missing".into(),
+        };
+        assert!(build_cubesandbox_cr_json(&missing_req).is_err());
+
+        let valid_req = CreateCubeSandboxDeploymentRequest {
+            control_plane_images: Some(CubeSandboxControlPlaneImagesDto {
+                api: "ghcr.io/agistack/cube-api:0.2.0".into(),
+                master: "ghcr.io/agistack/cube-master:0.2.0".into(),
+                proxy: "ghcr.io/agistack/cube-proxy:0.2.0".into(),
+            }),
+            ..missing_req
+        };
+        let cr = build_cubesandbox_cr_json(&valid_req).expect("valid OperatorManaged CR");
+        assert_eq!(cr["apiVersion"], "agistack.io/v1alpha1");
+        assert_eq!(cr["kind"], "AgiStackCubeSandbox");
+        assert_eq!(cr["spec"]["mode"], "OperatorManaged");
+        assert_eq!(cr["spec"]["computeEnabled"], false);
+        assert_eq!(cr["spec"]["apiReplicas"], 2);
+        assert_eq!(
+            cr["spec"]["controlPlaneImages"]["api"],
+            "ghcr.io/agistack/cube-api:0.2.0"
+        );
+        assert_eq!(
+            cr["spec"]["controlPlaneImages"]["master"],
+            "ghcr.io/agistack/cube-master:0.2.0"
+        );
+        assert_eq!(
+            cr["spec"]["controlPlaneImages"]["proxy"],
+            "ghcr.io/agistack/cube-proxy:0.2.0"
+        );
+    }
+
+    #[test]
+    fn image_tag_only_patch_explicitly_nulls_stale_digest() {
+        let req = PatchClusterSpecRequest {
+            replicas: None,
+            autoscaling_enabled: None,
+            min_replicas: None,
+            max_replicas: None,
+            image_tag: Some("0.3.0".into()),
+            image_digest: None,
+            idempotency_key: "idem-tag-only".into(),
+            confirm: None,
+        };
+        let patch = build_cluster_spec_patch_json(&req).expect("patch");
+        assert_eq!(patch["spec"]["image"]["tag"], "0.3.0");
+        assert!(patch["spec"]["image"]["digest"].is_null());
+        assert!(patch["spec"]["image"]
+            .as_object()
+            .is_some_and(|m| m.contains_key("digest")));
+    }
+
+    #[test]
+    fn generated_backup_and_restore_names_truncate_safely_within_63_chars() {
+        let long_cluster = format!("{}a-b", "x".repeat(60));
+        assert_eq!(long_cluster.len(), 63);
+        let backup = safe_k8s_generated_name(&long_cluster, "backup", "12345678");
+        let restore = safe_k8s_generated_name(&long_cluster, "restore", "abcdef12");
+        assert!(backup.len() <= 63, "backup too long: {}", backup.len());
+        assert!(restore.len() <= 63, "restore too long: {}", restore.len());
+        validate_k8s_name(&backup, "backup").expect("valid RFC 1123 backup name");
+        validate_k8s_name(&restore, "restore").expect("valid RFC 1123 restore name");
     }
 }

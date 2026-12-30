@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::error::{AdminError, AdminResult};
-use crate::http_guard::{build_ssrf_safe_http_client, extract_url_host};
+use crate::http_guard::build_ssrf_safe_http_client;
 
 const PROVIDER_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const PROVIDER_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -68,22 +68,20 @@ pub trait CubeSandboxAdminClient: Send + Sync {
 
 /// SSRF-safe live HTTP client calling public CubeAPI / E2B-compatible endpoints.
 #[derive(Debug, Clone, Default)]
-pub struct HttpCubeSandboxClient;
+pub struct HttpCubeSandboxClient {
+    allowed_internal_hosts: Vec<String>,
+}
 
 impl HttpCubeSandboxClient {
-    pub fn new() -> Self {
-        Self
+    pub fn new(allowed_internal_hosts: Vec<String>) -> Self {
+        Self {
+            allowed_internal_hosts,
+        }
     }
 
     fn endpoint_path(provider: &ExternalProviderDto, suffix: &str) -> String {
         let base = provider.endpoint_url.trim().trim_end_matches('/');
         format!("{base}{suffix}")
-    }
-
-    fn allowed_hosts(provider: &ExternalProviderDto) -> Vec<String> {
-        extract_url_host(&provider.endpoint_url)
-            .into_iter()
-            .collect()
     }
 }
 
@@ -211,10 +209,9 @@ impl CubeSandboxAdminClient for HttpCubeSandboxClient {
         api_key: Option<&str>,
     ) -> AdminResult<String> {
         let target = Self::endpoint_path(provider, "/health");
-        let hosts = Self::allowed_hosts(provider);
         let (client, url) = build_ssrf_safe_http_client(
             &target,
-            &hosts,
+            &self.allowed_internal_hosts,
             PROVIDER_HTTP_TIMEOUT,
             PROVIDER_MAX_RESPONSE_BYTES,
         )
@@ -237,10 +234,9 @@ impl CubeSandboxAdminClient for HttpCubeSandboxClient {
         api_key: Option<&str>,
     ) -> AdminResult<Vec<RemoteTemplateInfo>> {
         let target = Self::endpoint_path(provider, "/templates");
-        let hosts = Self::allowed_hosts(provider);
         let (client, url) = build_ssrf_safe_http_client(
             &target,
-            &hosts,
+            &self.allowed_internal_hosts,
             PROVIDER_HTTP_TIMEOUT,
             PROVIDER_MAX_RESPONSE_BYTES,
         )
@@ -259,9 +255,12 @@ impl CubeSandboxAdminClient for HttpCubeSandboxClient {
                 resp.status().as_u16()
             )));
         }
-        let payload: Value = resp.json().await.map_err(|e| {
-            AdminError::BadGateway(format!("invalid provider /templates JSON: {e}"))
-        })?;
+        let payload: Value =
+            agistack_net_guard::read_response_json_strict(resp, PROVIDER_MAX_RESPONSE_BYTES)
+                .await
+                .map_err(|e| {
+                    AdminError::BadGateway(format!("invalid provider /templates JSON: {e}"))
+                })?;
         Ok(parse_templates_payload(&payload))
     }
 
@@ -271,10 +270,9 @@ impl CubeSandboxAdminClient for HttpCubeSandboxClient {
         api_key: Option<&str>,
     ) -> AdminResult<Vec<RemoteSandboxInfo>> {
         let target = Self::endpoint_path(provider, "/sandboxes");
-        let hosts = Self::allowed_hosts(provider);
         let (client, url) = build_ssrf_safe_http_client(
             &target,
-            &hosts,
+            &self.allowed_internal_hosts,
             PROVIDER_HTTP_TIMEOUT,
             PROVIDER_MAX_RESPONSE_BYTES,
         )
@@ -293,9 +291,12 @@ impl CubeSandboxAdminClient for HttpCubeSandboxClient {
                 resp.status().as_u16()
             )));
         }
-        let payload: Value = resp.json().await.map_err(|e| {
-            AdminError::BadGateway(format!("invalid provider /sandboxes JSON: {e}"))
-        })?;
+        let payload: Value =
+            agistack_net_guard::read_response_json_strict(resp, PROVIDER_MAX_RESPONSE_BYTES)
+                .await
+                .map_err(|e| {
+                    AdminError::BadGateway(format!("invalid provider /sandboxes JSON: {e}"))
+                })?;
         Ok(parse_sandboxes_payload(&payload))
     }
 
@@ -305,21 +306,14 @@ impl CubeSandboxAdminClient for HttpCubeSandboxClient {
         api_key: Option<&str>,
         external_sandbox_id: &str,
     ) -> AdminResult<()> {
-        let clean_id = external_sandbox_id.trim();
-        if clean_id.is_empty()
-            || clean_id.contains('/')
-            || clean_id.contains("..")
-            || clean_id.chars().any(char::is_whitespace)
-        {
-            return Err(AdminError::BadRequest(
-                "external_sandbox_id contains invalid path characters".into(),
-            ));
-        }
+        let clean_id = crate::operator_port::validate_safe_path_segment(
+            external_sandbox_id,
+            "external_sandbox_id",
+        )?;
         let target = Self::endpoint_path(provider, &format!("/sandboxes/{clean_id}"));
-        let hosts = Self::allowed_hosts(provider);
         let (client, url) = build_ssrf_safe_http_client(
             &target,
-            &hosts,
+            &self.allowed_internal_hosts,
             PROVIDER_HTTP_TIMEOUT,
             PROVIDER_MAX_RESPONSE_BYTES,
         )
@@ -439,5 +433,108 @@ impl CubeSandboxAdminClient for MockCubeSandboxClient {
             list.retain(|s| s.external_sandbox_id != external_sandbox_id);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn sample_provider(endpoint_url: &str) -> ExternalProviderDto {
+        ExternalProviderDto {
+            provider_id: "prov-test".into(),
+            kind: agistack_admin_contracts::ExternalProviderKind::CubeSandbox,
+            display_name: "test".into(),
+            endpoint_url: endpoint_url.into(),
+            domain: Some("cube.internal".into()),
+            enabled: true,
+            has_credentials: false,
+            operator_cr_ref: None,
+            health_status: "unknown".into(),
+            freshness: agistack_admin_contracts::FreshnessState::Unknown,
+            last_health_check_ms: None,
+            capabilities: agistack_admin_contracts::ProviderCapabilityMatrixDto::default(),
+            limitations_note: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn blocks_loopback_and_rfc1918_provider_endpoints_by_default() {
+        let client = HttpCubeSandboxClient::new(Vec::new());
+        for url in ["http://127.0.0.1:8080", "http://10.0.0.5:8080"] {
+            let prov = sample_provider(url);
+            let err = client.list_templates(&prov, None).await.expect_err(
+                "internal provider endpoint must be blocked without explicit allowlist",
+            );
+            assert!(
+                err.to_string().contains("SSRF_DENIED"),
+                "expected SSRF_DENIED for {url}, got {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_provider_json_response_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let oversized = format!(
+                    "{{\"templates\":[{{\"id\":\"{}\"}}]}}",
+                    "a".repeat(PROVIDER_MAX_RESPONSE_BYTES + 1024)
+                );
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    oversized.len()
+                );
+                let _ = stream.write_all(headers.as_bytes()).await;
+                let _ = stream.write_all(oversized.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client = HttpCubeSandboxClient::new(vec!["127.0.0.1".into()]);
+        let prov = sample_provider(&format!("http://{addr}"));
+        let err = client
+            .list_templates(&prov, None)
+            .await
+            .expect_err("oversized JSON response must be rejected");
+        assert!(
+            err.to_string().contains("response")
+                || err.to_string().contains("limit")
+                || err.to_string().contains("too large")
+                || err.to_string().contains("max"),
+            "unexpected error for oversized body: {err}"
+        );
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn terminate_sandbox_rejects_query_fragment_backslash_and_traversal() {
+        let client = HttpCubeSandboxClient::new(vec!["127.0.0.1".into()]);
+        let prov = sample_provider("http://127.0.0.1:1");
+        for bad in [
+            "sb?force=1",
+            "sb#frag",
+            "sb\\x",
+            "sb%2f1",
+            "..",
+            ".",
+            "a/b",
+            "sb 1",
+        ] {
+            let err = client
+                .terminate_sandbox(&prov, None, bad)
+                .await
+                .expect_err("unsafe external_sandbox_id must fail");
+            assert!(
+                matches!(err, AdminError::BadRequest(_)),
+                "expected 400 BadRequest for '{bad}', got {err}"
+            );
+        }
     }
 }

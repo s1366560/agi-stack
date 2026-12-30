@@ -133,14 +133,28 @@ pub async fn update_user(
     )
     .await?;
 
+    let active_sessions_before = if req.is_active == Some(false) {
+        state
+            .auth_store
+            .list_user_sessions(&user_id)
+            .await?
+            .into_iter()
+            .filter(|s| s.revoked_at_ms.is_none())
+            .count() as u64
+    } else {
+        0
+    };
+
     let updated = state
         .auth_store
         .update_user(&user_id, req.display_name.as_deref(), req.is_active)
         .await?;
 
     let mut revoked_sessions = 0_u64;
-    if req.is_active == Some(false) {
-        revoked_sessions = state.auth_store.revoke_all_user_sessions(&user_id).await?;
+    let sessions_revoked_atomically = req.is_active == Some(false);
+    if sessions_revoked_atomically {
+        let extra = state.auth_store.revoke_all_user_sessions(&user_id).await?;
+        revoked_sessions = extra.max(active_sessions_before);
     }
 
     state
@@ -156,6 +170,7 @@ pub async fn update_user(
             AuditDetails::allowed_write(json!({
                 "is_active": updated.is_active,
                 "revoked_sessions": revoked_sessions,
+                "sessions_revoked_atomically": sessions_revoked_atomically,
             })),
         )
         .await;
@@ -460,14 +475,21 @@ pub async fn set_platform_role(
     )
     .await?;
 
+    let mut allowed_namespaces: Vec<String> = Vec::new();
+    for raw_ns in req.allowed_namespaces {
+        let trimmed = raw_ns.trim();
+        if !trimmed.is_empty()
+            && !allowed_namespaces
+                .iter()
+                .any(|existing| existing == trimmed)
+        {
+            allowed_namespaces.push(trimmed.to_string());
+        }
+    }
+
     let binding = state
         .auth_store
-        .set_platform_role(
-            &user_id,
-            req.role,
-            req.allowed_namespaces,
-            &principal.user_id,
-        )
+        .set_platform_role(&user_id, req.role, allowed_namespaces, &principal.user_id)
         .await?;
 
     state

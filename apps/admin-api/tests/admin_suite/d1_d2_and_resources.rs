@@ -54,11 +54,39 @@ async fn decision_d1_rejects_operator_managed_compute_before_touching_k8s() {
         Some(&sa_tok),
         Some(json!({
             "namespace": "agistack-alpha",
+            "name": "cube-missing-imgs",
+            "mode": "operator_managed",
+            "domain": "cube.internal",
+            "api_replicas": 2,
+            "compute_enabled": false,
+            "idempotency_key": "cs-missing-imgs"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "got {body}");
+    assert_eq!(
+        h.fake_op.mutation_calls(),
+        0,
+        "must reject missing control_plane_images before K8s"
+    );
+
+    let (st, _, body) = send_json(
+        &h.api,
+        Method::POST,
+        "/admin/api/v1/cubesandbox-deployments",
+        Some(&sa_tok),
+        Some(json!({
+            "namespace": "agistack-alpha",
             "name": "cube-ctrl",
             "mode": "operator_managed",
             "domain": "cube.internal",
             "api_replicas": 2,
             "compute_enabled": false,
+            "control_plane_images": {
+                "api": "ghcr.io/agistack/cube-api:0.2.0",
+                "master": "ghcr.io/agistack/cube-master:0.2.0",
+                "proxy": "ghcr.io/agistack/cube-proxy:0.2.0"
+            },
             "idempotency_key": "cs-ok-1"
         })),
     )

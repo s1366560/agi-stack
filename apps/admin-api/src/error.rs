@@ -83,6 +83,12 @@ impl AdminError {
     }
 }
 
+impl std::fmt::Display for AdminError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
 impl From<GovernanceError> for AdminError {
     fn from(err: GovernanceError) -> Self {
         match err {

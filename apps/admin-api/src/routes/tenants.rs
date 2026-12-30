@@ -60,7 +60,7 @@ pub async fn overview(
     let freshness = match operator_status.as_ref().map(|s| s.freshness) {
         Some(FreshnessState::Fresh) => FreshnessState::Fresh,
         Some(FreshnessState::Stale) => FreshnessState::Stale,
-        _ => FreshnessState::Fresh,
+        _ => FreshnessState::Unknown,
     };
 
     Ok(Json(AdminOverviewDto {
@@ -122,6 +122,42 @@ pub async fn create_tenant(
         },
     )
     .await?;
+
+    if let Some(ref binding_req) = req.cluster_binding {
+        crate::operator_port::validate_k8s_name(
+            &binding_req.cluster_namespace,
+            "cluster_namespace",
+        )?;
+        crate::operator_port::validate_k8s_name(&binding_req.cluster_name, "cluster_name")?;
+        if !principal.permits_namespace(
+            &binding_req.cluster_namespace,
+            state.watch_namespace.as_deref(),
+        ) {
+            state.metrics.inc_rbac_denied();
+            let reason = format!(
+                "namespace '{}' is outside watch scope",
+                binding_req.cluster_namespace
+            );
+            state
+                .record_audit(
+                    &principal,
+                    &trace_id.0,
+                    AuditTarget {
+                        action: "admin.tenants.create",
+                        resource_type: "tenant_cluster_binding",
+                        resource_id: &req.id,
+                        target_tenant_id: Some(&req.id),
+                    },
+                    AuditDetails::denied(
+                        PlatformAuditAccessKind::Write,
+                        reason.clone(),
+                        json!({ "cluster_namespace": binding_req.cluster_namespace }),
+                    ),
+                )
+                .await;
+            return Err(AdminError::Forbidden(reason));
+        }
+    }
 
     let tier = req
         .tier
@@ -219,6 +255,12 @@ pub async fn update_tenant(
     )
     .await?;
 
+    state
+        .auth_store
+        .get_tenant(&tenant_id)
+        .await?
+        .ok_or_else(|| AdminError::NotFound(format!("tenant '{tenant_id}' not found")))?;
+
     if let Some(status @ (AdminTenantStatus::Suspended | AdminTenantStatus::Deprovisioning)) =
         req.status
     {
@@ -304,6 +346,9 @@ pub async fn upsert_cluster_binding(
         },
     )
     .await?;
+
+    crate::operator_port::validate_k8s_name(&req.cluster_namespace, "cluster_namespace")?;
+    crate::operator_port::validate_k8s_name(&req.cluster_name, "cluster_name")?;
 
     if !principal.permits_namespace(&req.cluster_namespace, state.watch_namespace.as_deref()) {
         state.metrics.inc_rbac_denied();

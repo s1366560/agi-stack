@@ -358,18 +358,14 @@ impl OperatorControlPort for FakeOperatorPort {
             )));
         }
         g.mutation_calls += 1;
-        let backup_name = req
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!(
-                    "{cluster_name}-backup-{}",
-                    &Uuid::new_v4().simple().to_string()[..8]
-                )
-            });
+        let backup_name = match req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(n) => crate::operator_port::validate_k8s_name(n, "name")?,
+            None => crate::operator_port::safe_k8s_generated_name(
+                cluster_name,
+                "backup",
+                &Uuid::new_v4().simple().to_string()[..8],
+            ),
+        };
         g.backups
             .entry((namespace.to_string(), cluster_name.to_string()))
             .or_default()
@@ -417,19 +413,15 @@ impl OperatorControlPort for FakeOperatorPort {
                 "cluster '{namespace}/{cluster_name}' not found"
             )));
         }
+        let restore_name = match req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(n) => crate::operator_port::validate_k8s_name(n, "name")?,
+            None => crate::operator_port::safe_k8s_generated_name(
+                cluster_name,
+                "restore",
+                &Uuid::new_v4().simple().to_string()[..8],
+            ),
+        };
         g.mutation_calls += 1;
-        let restore_name = req
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!(
-                    "{cluster_name}-restore-{}",
-                    &Uuid::new_v4().simple().to_string()[..8]
-                )
-            });
         g.restores
             .entry((namespace.to_string(), cluster_name.to_string()))
             .or_default()

@@ -124,8 +124,9 @@ async fn build_runtime_state(cfg: &AdminApiConfig) -> Result<AppState, String> {
         })
     };
 
-    let cubesandbox_client: Arc<dyn CubeSandboxAdminClient> =
-        Arc::new(HttpCubeSandboxClient::new());
+    let cubesandbox_client: Arc<dyn CubeSandboxAdminClient> = Arc::new(HttpCubeSandboxClient::new(
+        cfg.allowed_internal_hosts.clone(),
+    ));
     let host_metrics_scraper = Arc::new(HttpHostMetricsScraper::new(cfg.host_url_override.clone()));
     let host_forward_client = Arc::new(HttpHostForwardClient::new(cfg.host_url_override.clone()));
 
@@ -137,6 +138,7 @@ async fn build_runtime_state(cfg: &AdminApiConfig) -> Result<AppState, String> {
         webhook_secret: cfg.webhook_secret.clone(),
         session_ttl_secs: cfg.session_ttl_secs,
         cors_origins: cfg.cors_origins.clone(),
+        trust_proxy_headers: cfg.trust_proxy_headers,
         web_dist: cfg.web_dist.clone(),
         auth_store: stores.auth_store,
         quota_ledger: stores.quota_ledger,
@@ -262,8 +264,11 @@ async fn main() {
 
     let api_cancel = cancel.clone();
     let metrics_cancel = cancel.clone();
-    let api_fut = axum::serve(api_listener, api_router)
-        .with_graceful_shutdown(async move { api_cancel.cancelled().await });
+    let api_fut = axum::serve(
+        api_listener,
+        api_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move { api_cancel.cancelled().await });
     let metrics_fut = axum::serve(metrics_listener, metrics_router)
         .with_graceful_shutdown(async move { metrics_cancel.cancelled().await });
 

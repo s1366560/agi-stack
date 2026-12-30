@@ -22,6 +22,7 @@ pub use crate::cluster_observability::{
 use crate::error::{AdminError, AdminResult};
 use crate::http_guard::{build_ssrf_safe_http_client, extract_url_host};
 use crate::kube_mapping::parse_prom_metric_sum;
+use crate::operator_port::{validate_k8s_name, validate_safe_path_segment};
 
 const HOST_METRICS_TIMEOUT: Duration = Duration::from_secs(2);
 const HOST_METRICS_MAX_BYTES: usize = 1_048_576;
@@ -70,12 +71,16 @@ impl HttpHostMetricsScraper {
         Self { host_url_override }
     }
 
-    fn resolve_metrics_url(&self, namespace: &str, cluster_name: &str) -> String {
+    fn resolve_metrics_url(&self, namespace: &str, cluster_name: &str) -> AdminResult<String> {
+        let ns = validate_k8s_name(namespace, "namespace")?;
+        let name = validate_k8s_name(cluster_name, "cluster_name")?;
         if let Some(ref base) = self.host_url_override {
             let trimmed = base.trim().trim_end_matches('/');
-            return format!("{trimmed}/metrics");
+            return Ok(format!("{trimmed}/metrics"));
         }
-        format!("http://{cluster_name}.{namespace}.svc.cluster.local:{HOST_METRICS_PORT}/metrics")
+        Ok(format!(
+            "http://{name}.{ns}.svc.cluster.local:{HOST_METRICS_PORT}/metrics"
+        ))
     }
 }
 
@@ -86,7 +91,14 @@ impl HostMetricsScraper for HttpHostMetricsScraper {
         namespace: &str,
         cluster_name: &str,
     ) -> HostMetricsSnapshot {
-        let target_url = self.resolve_metrics_url(namespace, cluster_name);
+        let target_url = match self.resolve_metrics_url(namespace, cluster_name) {
+            Ok(url) => url,
+            Err(err) => {
+                return HostMetricsSnapshot::unknown(format!(
+                    "invalid cluster target for metrics scrape: {err}"
+                ));
+            }
+        };
         let allowed_hosts: Vec<String> = self
             .host_url_override
             .as_deref()
@@ -111,7 +123,19 @@ impl HostMetricsScraper for HttpHostMetricsScraper {
 
         match client.get(url).send().await {
             Ok(resp) if resp.status().is_success() => {
-                let text = resp.text().await.unwrap_or_default();
+                let text = match agistack_net_guard::read_response_text_strict(
+                    resp,
+                    HOST_METRICS_MAX_BYTES,
+                )
+                .await
+                {
+                    Ok(body) => body,
+                    Err(err) => {
+                        return HostMetricsSnapshot::unknown(format!(
+                            "host /metrics body rejected: {err}"
+                        ));
+                    }
+                };
                 HostMetricsSnapshot {
                     freshness: FreshnessState::Fresh,
                     active_ws_connections: parse_prom_metric_sum(
@@ -170,6 +194,9 @@ impl HostMetricsScraper for MockHostMetricsScraper {
 }
 
 /// Validate a forwarded RFC 0001 plugin write method & path strictly against `/api/v1/plugins/*`.
+/// Rejects traversal, backslashes, fragments, control/whitespace chars, percent-encoded dot/slash/
+/// backslash/fragment/NUL tokens, and verifies normalized URL parsing preserves `host.invalid`
+/// under `/api/v1/plugins/` with zero `.` or `..` segments.
 pub fn validate_plugin_forward_request(
     req: &ForwardHostPluginWriteRequest,
 ) -> AdminResult<(reqwest::Method, String)> {
@@ -185,17 +212,55 @@ pub fn validate_plugin_forward_request(
             )));
         }
     };
-    let path = req.path.trim();
+    let path = req.path.as_str();
+    let lower = path.to_ascii_lowercase();
     if !path.starts_with("/api/v1/plugins/")
+        || path.starts_with("//")
         || path.contains("..")
         || path.contains("://")
         || path.contains('@')
+        || path.contains('\\')
+        || path.contains('#')
         || path.chars().any(|c| c.is_whitespace() || c.is_control())
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%23")
+        || lower.contains("%00")
     {
         return Err(AdminError::BadRequest(
             "forwarded plugin path must be a clean relative path under /api/v1/plugins/".into(),
         ));
     }
+
+    let base = agistack_net_guard::url::Url::parse("http://host.invalid")
+        .map_err(|e| AdminError::Internal(format!("base URL parse failed: {e}")))?;
+    let parsed = base.join(path).map_err(|_| {
+        AdminError::BadRequest(
+            "forwarded plugin path must be a clean relative path under /api/v1/plugins/".into(),
+        )
+    })?;
+    let has_dot_segment = parsed
+        .path_segments()
+        .map(|mut segs| segs.any(|s| s == "." || s == ".."))
+        .unwrap_or(true);
+    let raw_path_only = path.split('?').next().unwrap_or(path);
+    let raw_has_dot_segment = raw_path_only.split('/').any(|s| s == "." || s == "..");
+    if parsed.scheme() != "http"
+        || parsed.host_str() != Some("host.invalid")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.path().starts_with("/api/v1/plugins/")
+        || has_dot_segment
+        || raw_has_dot_segment
+    {
+        return Err(AdminError::BadRequest(
+            "forwarded plugin path must stay strictly within /api/v1/plugins/ without traversal"
+                .into(),
+        ));
+    }
+
     Ok((method, path.to_string()))
 }
 
@@ -245,18 +310,22 @@ impl HttpHostForwardClient {
         Self { host_url_override }
     }
 
-    fn resolve_base_url(&self, namespace: &str, cluster_name: &str) -> String {
+    fn resolve_base_url(&self, namespace: &str, cluster_name: &str) -> AdminResult<String> {
+        let ns = validate_k8s_name(namespace, "namespace")?;
+        let name = validate_k8s_name(cluster_name, "cluster_name")?;
         if let Some(ref base) = self.host_url_override {
-            return base.trim().trim_end_matches('/').to_string();
+            return Ok(base.trim().trim_end_matches('/').to_string());
         }
-        format!("http://{cluster_name}.{namespace}.svc.cluster.local:{HOST_HTTP_PORT}")
+        Ok(format!(
+            "http://{name}.{ns}.svc.cluster.local:{HOST_HTTP_PORT}"
+        ))
     }
 
     async fn send_forwarded(
         &self,
         env: ForwardEnvelope<'_>,
     ) -> AdminResult<HostForwardResponseDto> {
-        let base = self.resolve_base_url(env.namespace, env.cluster_name);
+        let base = self.resolve_base_url(env.namespace, env.cluster_name)?;
         let full_url = format!("{base}{}", env.path);
         let allowed_hosts: Vec<String> = self
             .host_url_override
@@ -291,7 +360,11 @@ impl HttpHostForwardClient {
             .await
             .map_err(|e| AdminError::BadGateway(format!("target host unreachable: {e}")))?;
         let upstream_status = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
+        let text = agistack_net_guard::read_response_text_strict(resp, HOST_FORWARD_MAX_BYTES)
+            .await
+            .map_err(|e| {
+                AdminError::BadGateway(format!("target host response body rejected: {e}"))
+            })?;
         let parsed_body =
             serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "raw_body": text }));
         Ok(HostForwardResponseDto {
@@ -336,14 +409,7 @@ impl HostForwardClient for HttpHostForwardClient {
         trace_id: &str,
         req: &ForwardHostWorkspaceRecoverRequest,
     ) -> AdminResult<HostForwardResponseDto> {
-        let clean_ws = workspace_id.trim();
-        if clean_ws.is_empty()
-            || clean_ws.contains('/')
-            || clean_ws.contains("..")
-            || clean_ws.chars().any(char::is_whitespace)
-        {
-            return Err(AdminError::BadRequest("invalid workspace_id".into()));
-        }
+        let clean_ws = validate_safe_path_segment(workspace_id, "workspace_id")?;
         if !req.confirm_cube_master_checked {
             return Err(AdminError::BadRequest(
                 "confirm_cube_master_checked must be true before recovering a reconciling workspace"
@@ -406,18 +472,20 @@ impl HostForwardClient for MockHostForwardClient {
         _trace_id: &str,
         req: &ForwardHostPluginWriteRequest,
     ) -> AdminResult<HostForwardResponseDto> {
+        let ns = validate_k8s_name(namespace, "namespace")?;
+        let name = validate_k8s_name(cluster_name, "cluster_name")?;
         let (method, path) = validate_plugin_forward_request(req)?;
         if let Ok(mut g) = self.calls.write() {
             g.push(RecordedHostForwardCall {
-                namespace: namespace.to_string(),
-                cluster_name: cluster_name.to_string(),
+                namespace: ns.clone(),
+                cluster_name: name.clone(),
                 method: method.as_str().to_string(),
                 path: path.clone(),
                 bearer_token: caller_bearer_token.to_string(),
             });
         }
         Ok(HostForwardResponseDto {
-            target_cluster: format!("{namespace}/{cluster_name}"),
+            target_cluster: format!("{ns}/{name}"),
             forwarded_path: path,
             upstream_status: 200,
             body: json!({ "forwarded": true, "ok": true }),
@@ -433,27 +501,91 @@ impl HostForwardClient for MockHostForwardClient {
         _trace_id: &str,
         req: &ForwardHostWorkspaceRecoverRequest,
     ) -> AdminResult<HostForwardResponseDto> {
+        let ns = validate_k8s_name(namespace, "namespace")?;
+        let name = validate_k8s_name(cluster_name, "cluster_name")?;
+        let clean_ws = validate_safe_path_segment(workspace_id, "workspace_id")?;
         if !req.confirm_cube_master_checked {
             return Err(AdminError::BadRequest(
                 "confirm_cube_master_checked must be true before recovering a reconciling workspace"
                     .into(),
             ));
         }
-        let path = format!("/api/v1/p/agistack.cloud-sandbox/workspaces/{workspace_id}/recover");
+        let path = format!("/api/v1/p/agistack.cloud-sandbox/workspaces/{clean_ws}/recover");
         if let Ok(mut g) = self.calls.write() {
             g.push(RecordedHostForwardCall {
-                namespace: namespace.to_string(),
-                cluster_name: cluster_name.to_string(),
+                namespace: ns.clone(),
+                cluster_name: name.clone(),
                 method: "POST".into(),
                 path: path.clone(),
                 bearer_token: caller_bearer_token.to_string(),
             });
         }
         Ok(HostForwardResponseDto {
-            target_cluster: format!("{namespace}/{cluster_name}"),
+            target_cluster: format!("{ns}/{name}"),
             forwarded_path: path,
             upstream_status: 200,
-            body: json!({ "recovered": true, "workspace_id": workspace_id }),
+            body: json!({ "recovered": true, "workspace_id": clean_ws }),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req_with_path(path: &str) -> ForwardHostPluginWriteRequest {
+        ForwardHostPluginWriteRequest {
+            method: "POST".into(),
+            path: path.into(),
+            body: None,
+            idempotency_key: None,
+        }
+    }
+
+    #[test]
+    fn rejects_traversal_percent_encoded_backslash_and_fragment_in_plugin_forward() {
+        for bad in [
+            "/api/v1/plugins/%2e%2e/tenants/x",
+            "/api/v1/plugins/%2E%2E/tenants/x",
+            "/api/v1/plugins/foo%2f..%2fbar",
+            "/api/v1/plugins/foo\\bar",
+            "/api/v1/plugins/foo%5cbar",
+            "/api/v1/plugins/foo#frag",
+            "/api/v1/plugins/foo%23frag",
+            "/api/v1/plugins/foo%00bar",
+            "/api/v1/plugins/./foo",
+            "/api/v1/plugins/../tenants/t1",
+            "//evil.example/api/v1/plugins/x",
+            "/api/v1/plugins/foo\r\nX-Test: 1",
+        ] {
+            assert!(
+                validate_plugin_forward_request(&req_with_path(bad)).is_err(),
+                "path '{bad}' must be rejected"
+            );
+        }
+
+        assert!(validate_plugin_forward_request(&req_with_path(
+            "/api/v1/plugins/agistack.demo/enable"
+        ))
+        .is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_k8s_names_in_base_and_metrics_url_resolution() {
+        let forwarder = HttpHostForwardClient::new(None);
+        assert!(forwarder
+            .resolve_base_url("agistack-alpha", "evil.example#")
+            .is_err());
+        assert!(forwarder
+            .resolve_base_url("agistack-alpha", "evil.example%23")
+            .is_err());
+        assert!(forwarder
+            .resolve_base_url("agistack-alpha", "cluster-alpha")
+            .is_ok());
+
+        let scraper = HttpHostMetricsScraper::new(None);
+        assert!(scraper
+            .resolve_metrics_url("agistack-alpha", "evil.example#")
+            .is_err());
     }
 }

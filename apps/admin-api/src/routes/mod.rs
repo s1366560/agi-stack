@@ -212,10 +212,16 @@ pub fn build_api_router(state: AppState) -> Router {
             auth_middleware,
         ));
 
-    let public_api = Router::new().route("/auth/login", post(auth::login)).route(
-        "/webhooks/cubesandbox",
-        post(resources::cubesandbox_webhook),
-    );
+    let webhook_route = Router::new()
+        .route(
+            "/webhooks/cubesandbox",
+            post(resources::cubesandbox_webhook),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(256 * 1024));
+
+    let public_api = Router::new()
+        .route("/auth/login", post(auth::login))
+        .merge(webhook_route);
 
     let api_v1 = public_api.merge(protected).fallback(api_not_found);
 
