@@ -20,6 +20,19 @@ struct EventTargetReq {
     payload: Value,
 }
 
+// A hard stop from the native evaluator terminates this invocation. Carry
+// only its fixed code across the Wasm boundary, never guest-supplied text.
+#[derive(Debug)]
+pub(super) struct PtcLimit(&'static str);
+
+impl std::fmt::Display for PtcLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PtcLimit {}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EventCapabilityReq {
@@ -283,10 +296,25 @@ pub(super) async fn dispatch_host_op(
                     .map(|v| json!(v))
                     .map_err(|e| map_host_err("event_request_bound", e)));
             }
-            Ok(host
+            let ptc = host.package_id() == "agistack.ptc-wasm"
+                && req.target_plugin_id == "host"
+                && req.topic == agistack_runtime::HOST_PTC_EVAL;
+            let reply = host
                 .events_request_to(principal, &req.target_plugin_id, req.topic, req.payload)
-                .await
-                .map_err(|e| map_host_err("event_request_to", e)))
+                .await;
+            if let (true, Err(RuntimeError::Other(message))) = (ptc, &reply) {
+                match message.as_str() {
+                    "tool error: PTC_FUEL_EXHAUSTED: wasm trap: out of fuel" => {
+                        return Err(Error::new(PtcLimit("PTC_FUEL_EXHAUSTED")))
+                    }
+                    "tool error: PTC_TIMEOUT: wall-clock limit exceeded"
+                    | "tool error: PTC_TIMEOUT: wasm trap: epoch interrupt" => {
+                        return Err(Error::new(PtcLimit("PTC_TIMEOUT")))
+                    }
+                    _ => (),
+                }
+            }
+            Ok(reply.map_err(|e| map_host_err("event_request_to", e)))
         }
         b"events_publish" => {
             let req = event_request(raw)?;

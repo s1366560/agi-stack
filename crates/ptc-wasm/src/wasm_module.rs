@@ -57,6 +57,11 @@ pub(super) fn map_guest_event_error(
     env: &agistack_runtime::EventEnvelope,
     err: &Error,
 ) -> RuntimeError {
+    if env.topic == "tools.invoke.run_code" && env.source_plugin == "agistack.agent-runtime" {
+        if let Some(limit) = err.downcast_ref::<host_ops::PtcLimit>() {
+            return RuntimeError::Other(limit.to_string());
+        }
+    }
     if let Some(g) = err.downcast_ref::<GuestCallError>() {
         return match g.code.as_str() {
             "conflict" => RuntimeError::Other(
