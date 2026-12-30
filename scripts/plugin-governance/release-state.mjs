@@ -276,6 +276,18 @@ export function buildReleaseStateFromLiveIndex({
     }
     if (entryContentDigest !== null) withDigestCount += 1;
 
+    // A retained version can have unpublished manifest changes. Fill gaps in
+    // its signed metadata only from the prior receipt, never the checkout.
+    const retained = prevPkg && !planItem;
+    const sameArchive = retained && prevPkg.archive_sha256 === activeRaw.sha256
+      && prevPkg.release_tag === `${plugin.id}@${activeVersion}`;
+    const fallback = retained ? (sameArchive ? prevPkg : {}) : {
+      schema_version: plugin.schemaVersion,
+      host_api: plugin.hostApiRange,
+      service_contracts: Object.keys(plugin.serviceContracts ?? {}).length ? plugin.serviceContracts : null,
+      contract_fingerprint: plugin.contractFingerprint,
+      required_capabilities: plugin.requiredCapabilities?.length ? plugin.requiredCapabilities : null,
+    };
     const entry = {
       kind: plugin.origin,
       latest_stable_version: latestStable,
@@ -283,7 +295,7 @@ export function buildReleaseStateFromLiveIndex({
       exported_versions: exportedSorted,
       source_sha: entrySourceSha,
       published_at: activeRaw?.published_at ?? null,
-      schema_version: livePkg.schema_version ?? plugin.schemaVersion ?? null,
+      schema_version: livePkg.schema_version ?? fallback.schema_version ?? null,
       input_digest: entryInputDigest,
       content_digest: entryContentDigest,
       checksums_sha256: livePkg.checksums_sha256 ?? null,
@@ -295,20 +307,18 @@ export function buildReleaseStateFromLiveIndex({
       release_tag: `${plugin.id}@${activeVersion}`,
     };
 
-    if (livePkg.host_api ?? plugin.hostApiRange) entry.host_api = livePkg.host_api ?? plugin.hostApiRange;
-    if (livePkg.service_contracts ?? (plugin.serviceContracts && Object.keys(plugin.serviceContracts).length > 0 ? plugin.serviceContracts : null)) {
-      entry.service_contracts = livePkg.service_contracts ?? plugin.serviceContracts;
+    const signed = sameArchive ? rawVersionsByVer.get(livePkg.validated_version) : null;
+    for (const field of [
+      'host_api', 'service_contracts', 'service_fingerprints', 'contract_fingerprint',
+      'required_capabilities', 'min_host_version', 'min_client_version', 'verified_baselines',
+    ]) {
+      // Normalization omits empty collections. An explicit empty value still
+      // supersedes prior metadata.
+      const declared = signed?.contracts?.[field] ?? signed?.compatibility?.[field]
+        ?? signed?.compatibility_hints?.[field] ?? signed?.[field];
+      const value = livePkg[field] ?? (declared === undefined ? fallback[field] : null);
+      if (value) entry[field] = value;
     }
-    if (livePkg.service_fingerprints) entry.service_fingerprints = livePkg.service_fingerprints;
-    if (livePkg.contract_fingerprint ?? plugin.contractFingerprint) {
-      entry.contract_fingerprint = livePkg.contract_fingerprint ?? plugin.contractFingerprint;
-    }
-    if (livePkg.required_capabilities ?? (plugin.requiredCapabilities?.length ? plugin.requiredCapabilities : null)) {
-      entry.required_capabilities = livePkg.required_capabilities ?? plugin.requiredCapabilities;
-    }
-    if (livePkg.min_host_version) entry.min_host_version = livePkg.min_host_version;
-    if (livePkg.min_client_version) entry.min_client_version = livePkg.min_client_version;
-    if (livePkg.verified_baselines) entry.verified_baselines = livePkg.verified_baselines;
 
     packages[plugin.id] = entry;
   }
