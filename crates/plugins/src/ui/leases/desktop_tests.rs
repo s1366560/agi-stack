@@ -10,6 +10,74 @@ use uuid::Uuid;
 
 const PROJECT: &str = "desktop-project";
 
+#[tokio::test]
+async fn desktop_restart_releases_only_an_outdated_root_layout() {
+    let root = tempfile::tempdir().unwrap();
+    let pm = manager(root.path(), "desktop");
+    let owner = UiLeaseOwner::new(PROJECT, &PrincipalContext::local_desktop(), "");
+    let scope = format!("tab-{}", "ab".repeat(32));
+    trust_publisher(root.path(), &pm);
+    install_panel(root.path(), &pm, "1.0.0", true).await;
+    let old = acquire(&pm, &owner, &scope).await.unwrap();
+    assert_eq!(
+        pm.reclaim_desktop_renderer_leases(PROJECT).await.unwrap(),
+        0
+    );
+    install_panel(root.path(), &pm, "1.1.0", true).await;
+    // A live window retains its existing layout until the exclusive host restarts.
+    assert_eq!(
+        acquire(&pm, &owner, &scope).await.unwrap().lease_id,
+        old.lease_id
+    );
+    drop(pm);
+
+    let pm = manager(root.path(), "desktop");
+    pm.bootstrap_all(&[]).await;
+    assert_eq!(
+        pm.reclaim_desktop_renderer_leases("other").await.unwrap(),
+        0
+    );
+    assert_eq!(
+        pm.reclaim_desktop_renderer_leases(PROJECT).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        pm.reclaim_desktop_renderer_leases(PROJECT).await.unwrap(),
+        0
+    );
+    let current = acquire(&pm, &owner, &scope).await.unwrap();
+    assert_ne!(current.lease_id, old.lease_id);
+    install_panel(root.path(), &pm, "1.2.0", true).await;
+    assert_eq!(
+        acquire(&pm, &owner, &scope).await.unwrap().lease_id,
+        current.lease_id
+    );
+}
+
+#[tokio::test]
+async fn desktop_restart_preserves_an_outdated_non_layout_panel() {
+    let root = tempfile::tempdir().unwrap();
+    let pm = manager(root.path(), "desktop");
+    let owner = UiLeaseOwner::new(PROJECT, &PrincipalContext::local_desktop(), "");
+    let scope = format!("tab-{}", "ab".repeat(32));
+    trust_publisher(root.path(), &pm);
+    install(root.path(), &pm, "1.0.0").await;
+    let old = acquire(&pm, &owner, &scope).await.unwrap();
+    install(root.path(), &pm, "1.1.0").await;
+    drop(pm);
+
+    let pm = manager(root.path(), "desktop");
+    pm.bootstrap_all(&[]).await;
+    assert_eq!(
+        pm.reclaim_desktop_renderer_leases(PROJECT).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        acquire(&pm, &owner, &scope).await.unwrap().lease_id,
+        old.lease_id
+    );
+}
+
 fn page() -> String {
     format!("page-{}", Uuid::new_v4())
 }

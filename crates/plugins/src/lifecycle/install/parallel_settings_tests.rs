@@ -166,3 +166,118 @@ fn navigation_cannot_bypass_session_pinning_or_infer_missing_grants() {
         assert!(!parallel_ui::compatible(&next, &base, &[], true));
     }
 }
+
+fn view_only() -> (PluginManifestV2, PluginManifestV2) {
+    let (_, mut next) = navigation();
+    next.ui.slots.clear();
+    next.ui.settings_view = None;
+    next.permissions
+        .required
+        .retain(|p| !p.starts_with("ui:slot:"));
+    let mut base = next.clone();
+    base.version = "1.0.0".into();
+    base.ui.commands.clear();
+    (base, next)
+}
+
+#[test]
+fn an_existing_view_can_gain_a_navigation_command_and_rollback_removes_it() {
+    let (base, next) = view_only();
+    assert!(parallel_ui::compatible(&base, &next, &[], false));
+    assert!(!parallel_ui::compatible(&next, &base, &[], false));
+    assert!(parallel_ui::compatible(&next, &base, &[], true));
+
+    let deny = |edit: fn(&mut PluginManifestV2)| {
+        let mut candidate = next.clone();
+        edit(&mut candidate);
+        assert!(!parallel_ui::compatible(&base, &candidate, &[], false));
+        assert!(!parallel_ui::compatible(&candidate, &base, &[], true));
+    };
+    deny(|m| m.ui.commands[0].event_topic = Some("notes.write".into()));
+    deny(|m| m.ui.commands[0].view_id = Some("other:notes".into()));
+    deny(|m| m.ui.commands.clear());
+    deny(|m| m.ui.commands.push(m.ui.commands[0].clone()));
+    deny(|m| m.ui.views[0].entry = Some("ui/new.mjs".into()));
+    deny(|m| m.permissions.required.push("storage:kv:self".into()));
+    for grant in ["ui:view", "ui:client_module"] {
+        let (mut base, mut next) = view_only();
+        for manifest in [&mut base, &mut next] {
+            manifest.permissions.required.retain(|p| p != grant);
+        }
+        assert!(!parallel_ui::compatible(&base, &next, &[grant], false));
+    }
+}
+
+#[test]
+fn a_fullscreen_view_can_rejoin_the_host_without_rebinding_its_command() {
+    let (_, mut next) = view_only();
+    next.permissions
+        .required
+        .push("ui:slot:header.actions".into());
+    next.ui.slots = serde_json::from_value(json!([{
+        "slot":"header.actions", "id":"open-notes", "title":"Notes",
+        "renderer":"client_module", "entry":"ui/client.mjs", "export_name":"OpenNotes",
+        "action_view":"test.notes:notes"
+    }]))
+    .unwrap();
+    next.ui.views[0].nav_group = "work".into();
+    let mut base = next.clone();
+    base.version = "1.0.0".into();
+    base.ui.views[0].chrome = agistack_runtime::PluginUiViewChrome::Fullscreen;
+    base.ui.views[0].nav_group = "standalone".into();
+    assert!(parallel_ui::compatible(&base, &next, &[], false));
+    assert!(parallel_ui::compatible(&next, &base, &[], true));
+    let mut changed = next.clone();
+    changed.ui.slots[0].action_view = Some("other:notes".into());
+    assert!(!parallel_ui::compatible(&base, &changed, &[], false));
+    next.ui.commands[0].event_topic = Some("notes.write".into());
+    assert!(!parallel_ui::compatible(&base, &next, &[], false));
+}
+
+#[test]
+fn a_panel_can_change_its_copy_without_changing_its_lease_or_behavior() {
+    let (mut base, _) = view_only();
+    base.permissions
+        .required
+        .push("ui:slot:rightbar.tab.body".into());
+    base.ui.slots = serde_json::from_value(json!([{
+        "slot":"rightbar.tab.body", "id":"live", "title":"Live", "description":"Live status",
+        "scope":"session_maybe", "renderer":"client_module", "entry":"ui/client.mjs",
+        "export_name":"LiveTab"
+    }]))
+    .unwrap();
+    let mut next = base.clone();
+    next.version = "1.1.0".into();
+    next.ui.slots[0].title = "Activity".into();
+    next.ui.slots[0].description = "Inspect or pause activity".into();
+    // Backend service and grant changes are reviewed outside the UI check.
+    next.permissions
+        .required
+        .push("route:register:/activity".into());
+    assert!(parallel_ui::compatible(&base, &next, &[], false));
+    assert!(parallel_ui::compatible(&next, &base, &[], true));
+
+    let deny = |edit: fn(&mut PluginManifestV2)| {
+        let mut candidate = next.clone();
+        edit(&mut candidate);
+        assert!(!parallel_ui::compatible(&base, &candidate, &[], false));
+        assert!(!parallel_ui::compatible(&candidate, &base, &[], true));
+    };
+    deny(|m| m.ui.slots[0].entry = Some("ui/new.mjs".into()));
+    deny(|m| m.ui.slots[0].action_event = Some("activity.start".into()));
+    deny(|m| m.ui.slots[0].export_name = Some("OtherTab".into()));
+    deny(|m| m.ui.views[0].id = "other".into());
+    deny(|m| m.ui.isolation = None);
+    deny(|m| {
+        m.permissions
+            .required
+            .retain(|p| !p.starts_with("ui:slot:"))
+    });
+    deny(|m| m.permissions.required.push("ui:slot:header.actions".into()));
+    deny(|m| {
+        m.permissions
+            .required
+            .push("event:request:host.session.document".into())
+    });
+    deny(|m| m.runtime.parallel = false);
+}

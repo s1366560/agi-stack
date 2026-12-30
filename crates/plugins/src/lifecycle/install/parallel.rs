@@ -304,7 +304,10 @@ impl PluginManager {
                         && !stream_service(before)
                         && !agistack_runtime::session_module(before)
                         && (!same_ui_contract(&before.ui, &manifest.ui)
-                            || before.routes != manifest.routes
+                            || (before.routes != manifest.routes
+                                && !parallel_routes::compatible(
+                                    before, &manifest, approved, restoring,
+                                ))
                             || before.runtime.kind != manifest.runtime.kind))
                     || ((stream_service(before) || stream_service(&manifest))
                         && (service_name(before).ok() != service_name(&manifest).ok()
@@ -580,6 +583,8 @@ fn check_dependencies<'a>(
     Ok(())
 }
 
+#[path = "parallel_routes.rs"]
+mod parallel_routes;
 #[path = "parallel_ui.rs"]
 mod parallel_ui;
 

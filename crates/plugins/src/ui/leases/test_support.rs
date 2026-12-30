@@ -29,6 +29,15 @@ pub(super) fn trust_publisher(root: &Path, pm: &PluginManager) {
 }
 
 pub(super) async fn install(root: &Path, pm: &Arc<PluginManager>, version: &str) {
+    install_panel(root, pm, version, false).await;
+}
+
+pub(super) async fn install_panel(
+    root: &Path,
+    pm: &Arc<PluginManager>,
+    version: &str,
+    layout: bool,
+) {
     let stage = root.join("stage");
     fs::create_dir_all(stage.join("ui")).unwrap();
     fs::write(
@@ -36,7 +45,7 @@ pub(super) async fn install(root: &Path, pm: &Arc<PluginManager>, version: &str)
         format!("export const version = '{version}'"),
     )
     .unwrap();
-    let spec = json!({
+    let mut spec = json!({
         "schema_version":"2.1", "id":ID, "name":"Panel", "version":version,
         "runtime":{"kind":"declarative", "parallel":true},
         "permissions":{"required":["ui:client_module","ui:slot:header.actions"]},
@@ -45,6 +54,14 @@ pub(super) async fn install(root: &Path, pm: &Arc<PluginManager>, version: &str)
             "entry":"ui/main.mjs","export_name":"Panel","match_key":"test"}]},
         "assets":{"ui_dir":"ui"}
     });
+    if layout {
+        spec["permissions"]["required"][1] = json!("ui:slot:workspace.rightbar");
+        spec["ui"]["slots"][0] = json!({
+            "slot":"workspace.rightbar","id":"panel","title":"Layout",
+            "renderer":"client_module","scope":"root","entry":"ui/main.mjs",
+            "export_name":"Layout"
+        });
+    }
     fs::write(stage.join("agistack-plugin.json"), spec.to_string()).unwrap();
     let pack = root.join("panel.agipkg");
     agipkg::pack(&stage, &pack).unwrap();
