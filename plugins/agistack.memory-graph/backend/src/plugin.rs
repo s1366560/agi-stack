@@ -373,6 +373,12 @@ impl ZeroPrivilegePlugin for MemoryGraphPlugin {
                 }),
             )?;
         }
+        // Older signed guests declare DELETE on this path but have no edit route.
+        if host
+            .manifest()
+            .routes
+            .iter()
+            .any(|route| route.path == "/memories/{id}" && route.method.eq_ignore_ascii_case("PUT"))
         {
             let resolver = Arc::clone(&self.memory_resolver);
             let emb = self.embedder.clone();

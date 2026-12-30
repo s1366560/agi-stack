@@ -179,7 +179,15 @@ export async function businessProbe(options) {
         const memory = { title:'Memory ' + stage, content:'Note ' + stage };
         const saved = await post(plugin + '/memories', memory);
         assert.ok(saved.id && !records.has(saved.id));
-        records.set(saved.id, memory);
+        // The prior signed guest only declares DELETE on this path. Rollback
+        // must remove the edit route while retaining previously edited rows.
+        const edit = { ...memory, content:'Edited ' + stage };
+        const response = await host.request('PUT', plugin + '/memories/' + encodeURIComponent(saved.id), {
+          auth, json:edit,
+        });
+        const editable = stage === 'updated';
+        assert.equal(response.status, editable ? 200 : 404);
+        records.set(saved.id, editable ? edit : memory);
         const rows = await get(plugin + '/memories');
         for (const [key, item] of records) {
           const row = rows.find(r => r.id === key);
