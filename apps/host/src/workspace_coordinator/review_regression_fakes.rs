@@ -67,9 +67,10 @@ impl SandboxTokenSecretPort for FaultyTokenVault {
 
 #[derive(Clone)]
 pub(super) struct LeaseSlot {
-    owner: Option<String>,
+    pub(super) owner: Option<String>,
     pub(super) epoch: i64,
     expires_at: Option<Instant>,
+    pub(super) dirty_exec_in_flight: bool,
 }
 
 #[derive(Default)]
@@ -80,6 +81,7 @@ pub(super) struct FakeCoordState {
     pub(super) renew_count: usize,
     pub(super) release_count: usize,
     pub(super) fail_commit_expired: bool,
+    pub(super) last_acquire_owner: Option<String>,
 }
 
 pub(super) struct FakeCoordinator {
@@ -211,6 +213,7 @@ impl WorkspaceCoordinationPort for FakeCoordinator {
             owner: None,
             epoch: 0,
             expires_at: None,
+            dirty_exec_in_flight: false,
         });
         Ok(ws)
     }
@@ -291,10 +294,12 @@ impl WorkspaceCoordinationPort for FakeCoordinator {
     ) -> SandboxProviderResult<WorkspaceLeaseAcquireResult> {
         let mut s = self.state.lock().unwrap();
         let key = (tenant_id.into(), project_id.into(), workspace_id.into());
+        s.last_acquire_owner = Some(owner.into());
         let slot = s.leases.entry(key).or_insert(LeaseSlot {
             owner: None,
             epoch: 0,
             expires_at: None,
+            dirty_exec_in_flight: false,
         });
         let now = Instant::now();
         if let Some(ref cur) = slot.owner {
@@ -306,6 +311,7 @@ impl WorkspaceCoordinationPort for FakeCoordinator {
             }
         }
         let took_over_expired = slot.owner.is_some() && slot.expires_at.is_some_and(|e| e <= now);
+        let prev_dirty = slot.dirty_exec_in_flight;
         slot.owner = Some(owner.into());
         slot.epoch += 1;
         slot.expires_at = Some(now + Duration::from_millis(ttl_ms.max(100) as u64));
@@ -314,7 +320,7 @@ impl WorkspaceCoordinationPort for FakeCoordinator {
             lease_epoch: slot.epoch,
             lease_expires_at_ms: 9_999,
             took_over_expired,
-            dirty_exec_in_flight: false,
+            dirty_exec_in_flight: prev_dirty,
         }))
     }
 
@@ -363,6 +369,7 @@ impl WorkspaceCoordinationPort for FakeCoordinator {
             if slot.owner.as_deref() == Some(owner) && slot.epoch == epoch {
                 slot.owner = None;
                 slot.expires_at = None;
+                slot.dirty_exec_in_flight = false;
                 true
             } else {
                 false
@@ -376,14 +383,24 @@ impl WorkspaceCoordinationPort for FakeCoordinator {
 
     async fn set_dirty_exec(
         &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: i64,
-        _: bool,
+        tenant_id: &str,
+        project_id: &str,
+        workspace_id: &str,
+        owner: &str,
+        epoch: i64,
+        dirty: bool,
     ) -> SandboxProviderResult<bool> {
-        Ok(true)
+        let mut s = self.state.lock().unwrap();
+        let key = (tenant_id.into(), project_id.into(), workspace_id.into());
+        let ok = s.leases.get_mut(&key).is_some_and(|slot| {
+            if slot.owner.as_deref() == Some(owner) && slot.epoch == epoch {
+                slot.dirty_exec_in_flight = dirty;
+                true
+            } else {
+                false
+            }
+        });
+        Ok(ok)
     }
 
     async fn tx_record_create_intent(

@@ -49,20 +49,27 @@ impl SessionSandboxManager {
             .filter(|cur| cur.sandbox_id == sandbox_id)
             .ok_or_else(|| SandboxProviderError::NotFound(sandbox_id.to_string()))?;
         let provider = self.resolve_provider(Some(&current.provider_id))?;
-        if let Some(coord) = self.workspace_coordinator() {
+        let newly_acquired = if let Some(coord) = self.workspace_coordinator() {
             self.acquire_or_renew_coordinated_lease_for_lifecycle(&coord, &key, sandbox_id)
-                .await?;
-        }
+                .await?
+                .1
+        } else {
+            false
+        };
         if let Err(err) = provider.pause_sandbox(sandbox_id).await {
             if matches!(err, SandboxProviderError::NotFound(_)) {
                 self.mark_lease_missing(&key, &current.provider_id, sandbox_id)
                     .await;
+                self.release_coordinated_lease_for_session(&key).await;
+            } else if newly_acquired {
+                self.release_coordinated_lease_for_session(&key).await;
             }
             return Err(err);
         }
         self.sync_lease_state(&key, sandbox_id, SandboxState::Paused);
         self.sync_coordinated_sandbox_state(&key, sandbox_id, "paused")
             .await;
+        self.release_coordinated_lease_for_session(&key).await;
         self.notify_quota_sandbox_state(&current.provider_id, sandbox_id, "paused")
             .await;
         Ok(())
@@ -90,104 +97,119 @@ impl SessionSandboxManager {
 
         let is_durable = self.persistence_mode() == WorkspacePersistenceMode::DurableVolume;
         let coordinated = self.workspace_coordinator();
-        let coord_ws = if let Some(ref coord) = coordinated {
-            Some(
-                self.acquire_or_renew_coordinated_lease_for_lifecycle(coord, &key, sandbox_id)
-                    .await?,
-            )
+        let (coord_ws, newly_acquired) = if let Some(ref coord) = coordinated {
+            let (ws, reacq) = self
+                .acquire_or_renew_coordinated_lease_for_lifecycle(coord, &key, sandbox_id)
+                .await?;
+            (Some(ws), reacq)
         } else {
-            None
+            (None, false)
         };
-        let mounts = if is_durable {
-            if let Some(ref ws) = coord_ws {
-                if self
-                    .session_volume_mounts(&current.tenant_id, &current.session_id)
-                    .is_empty()
-                {
-                    if let Some(ref vol_id) = ws.cube_volume_id {
-                        let mount_path = if ws.mount_path.trim().is_empty() {
-                            "/workspace".to_string()
-                        } else {
-                            ws.mount_path.clone()
-                        };
-                        let _ = self.bind_session_volume_mounts(
-                            &current.tenant_id,
-                            &current.session_id,
-                            vec![crate::provider_workspace::VolumeMountSpec {
-                                volume_id: vol_id.clone(),
-                                mount_path,
-                                read_only: false,
-                            }],
-                        );
+        let mut not_found_cleaned = false;
+        let resume_outcome: SandboxProviderResult<crate::provider::SandboxInstance> = async {
+            let mounts = if is_durable {
+                if let Some(ref ws) = coord_ws {
+                    if self
+                        .session_volume_mounts(&current.tenant_id, &current.session_id)
+                        .is_empty()
+                    {
+                        if let Some(ref vol_id) = ws.cube_volume_id {
+                            let mount_path = if ws.mount_path.trim().is_empty() {
+                                "/workspace".to_string()
+                            } else {
+                                ws.mount_path.clone()
+                            };
+                            let _ = self.bind_session_volume_mounts(
+                                &current.tenant_id,
+                                &current.session_id,
+                                vec![crate::provider_workspace::VolumeMountSpec {
+                                    volume_id: vol_id.clone(),
+                                    mount_path,
+                                    read_only: false,
+                                }],
+                            );
+                        }
                     }
+                } else if self.has_pending_durable_create(&current.tenant_id, &current.session_id) {
+                    return Err(SandboxProviderError::Conflict(format!(
+                        "WORKSPACE_RECONCILING: cannot resume sandbox '{sandbox_id}' while a durable create intent is unresolved"
+                    )));
                 }
-            } else if self.has_pending_durable_create(&current.tenant_id, &current.session_id) {
-                return Err(SandboxProviderError::Conflict(format!(
-                    "WORKSPACE_RECONCILING: cannot resume sandbox '{sandbox_id}' while a durable create intent is unresolved"
-                )));
-            }
-            let bound = self.session_volume_mounts(&current.tenant_id, &current.session_id);
-            if bound.is_empty() {
-                return Err(SandboxProviderError::DurabilityViolation(format!(
-                    "paused sandbox '{sandbox_id}' has no DurableVolume bindings for session ({}, {})",
-                    current.tenant_id, current.session_id
-                )));
-            }
-            bound
-        } else {
-            Vec::new()
-        };
+                let bound = self.session_volume_mounts(&current.tenant_id, &current.session_id);
+                if bound.is_empty() {
+                    return Err(SandboxProviderError::DurabilityViolation(format!(
+                        "paused sandbox '{sandbox_id}' has no DurableVolume bindings for session ({}, {})",
+                        current.tenant_id, current.session_id
+                    )));
+                }
+                bound
+            } else {
+                Vec::new()
+            };
 
-        let live = match provider.get_sandbox(sandbox_id).await? {
-            Some(inst) => inst,
-            None => {
-                self.mark_lease_missing(&key, &current.provider_id, sandbox_id)
-                    .await;
-                return Err(SandboxProviderError::NotFound(sandbox_id.to_string()));
-            }
-        };
-        if live.tenant_id != current.tenant_id
-            || (!live.session_id.is_empty() && live.session_id != current.session_id)
-        {
-            return Err(SandboxProviderError::DurabilityViolation(format!(
-                "sandbox '{sandbox_id}' remote tenant/session identity does not match authorized session ({}, {})",
-                current.tenant_id, current.session_id
-            )));
-        }
-        if is_durable {
-            if !Self::instance_matches_durable_mounts(&live, &mounts) {
-                return Err(SandboxProviderError::DurabilityViolation(format!(
-                    "paused sandbox '{sandbox_id}' mounts do not satisfy DurableVolume bindings for session ({}, {})",
-                    current.tenant_id, current.session_id
-                )));
-            }
-            if coordinated.is_none()
-                && !self.session_owns_writable_mounts(&key, &live.volume_mounts)
-            {
-                return Err(SandboxProviderError::Conflict(format!(
-                    "WORKSPACE_LEASE_HELD: session ({}, {}) does not hold writer ownership for paused sandbox '{sandbox_id}' writable mounts",
-                    current.tenant_id, current.session_id
-                )));
-            }
-        }
-        if live.state != SandboxState::Paused {
-            self.sync_lease_state(&key, sandbox_id, live.state);
-            if live.state == SandboxState::Stopped {
-                self.notify_quota_sandbox_state(&current.provider_id, sandbox_id, "stopped")
-                    .await;
-            }
-            return Err(SandboxProviderError::Conflict(format!(
-                "cannot resume sandbox '{sandbox_id}' in state {:?}; expected Paused",
-                live.state
-            )));
-        }
-
-        let resumed = match provider.resume_sandbox(sandbox_id).await {
-            Ok(inst) => inst,
-            Err(err) => {
-                if matches!(err, SandboxProviderError::NotFound(_)) {
+            let live = match provider.get_sandbox(sandbox_id).await? {
+                Some(inst) => inst,
+                None => {
                     self.mark_lease_missing(&key, &current.provider_id, sandbox_id)
                         .await;
+                    not_found_cleaned = true;
+                    return Err(SandboxProviderError::NotFound(sandbox_id.to_string()));
+                }
+            };
+            if live.tenant_id != current.tenant_id
+                || (!live.session_id.is_empty() && live.session_id != current.session_id)
+            {
+                return Err(SandboxProviderError::DurabilityViolation(format!(
+                    "sandbox '{sandbox_id}' remote tenant/session identity does not match authorized session ({}, {})",
+                    current.tenant_id, current.session_id
+                )));
+            }
+            if is_durable {
+                if !Self::instance_matches_durable_mounts(&live, &mounts) {
+                    return Err(SandboxProviderError::DurabilityViolation(format!(
+                        "paused sandbox '{sandbox_id}' mounts do not satisfy DurableVolume bindings for session ({}, {})",
+                        current.tenant_id, current.session_id
+                    )));
+                }
+                if coordinated.is_none()
+                    && !self.session_owns_writable_mounts(&key, &live.volume_mounts)
+                {
+                    return Err(SandboxProviderError::Conflict(format!(
+                        "WORKSPACE_LEASE_HELD: session ({}, {}) does not hold writer ownership for paused sandbox '{sandbox_id}' writable mounts",
+                        current.tenant_id, current.session_id
+                    )));
+                }
+            }
+            if live.state != SandboxState::Paused {
+                self.sync_lease_state(&key, sandbox_id, live.state);
+                if live.state == SandboxState::Stopped {
+                    self.notify_quota_sandbox_state(&current.provider_id, sandbox_id, "stopped")
+                        .await;
+                }
+                return Err(SandboxProviderError::Conflict(format!(
+                    "cannot resume sandbox '{sandbox_id}' in state {:?}; expected Paused",
+                    live.state
+                )));
+            }
+
+            match provider.resume_sandbox(sandbox_id).await {
+                Ok(inst) => Ok(inst),
+                Err(err) => {
+                    if matches!(err, SandboxProviderError::NotFound(_)) {
+                        self.mark_lease_missing(&key, &current.provider_id, sandbox_id)
+                            .await;
+                        not_found_cleaned = true;
+                    }
+                    Err(err)
+                }
+            }
+        }
+        .await;
+        let resumed = match resume_outcome {
+            Ok(inst) => inst,
+            Err(err) => {
+                if not_found_cleaned || newly_acquired {
+                    self.release_coordinated_lease_for_session(&key).await;
                 }
                 return Err(err);
             }
@@ -437,7 +459,7 @@ impl SessionSandboxManager {
             let Ok(provider) = self.resolve_provider(Some(&current.provider_id)) else {
                 continue;
             };
-            if let Some(coord) = self.workspace_coordinator() {
+            let newly_acquired = if let Some(coord) = self.workspace_coordinator() {
                 match self
                     .acquire_or_renew_coordinated_lease_for_lifecycle(
                         &coord,
@@ -446,7 +468,7 @@ impl SessionSandboxManager {
                     )
                     .await
                 {
-                    Ok(_) => {}
+                    Ok((_, reacq)) => reacq,
                     Err(SandboxProviderError::Conflict(_)) => {
                         self.evict_stale_local_lease_cache(&key, &current.sandbox_id);
                         continue;
@@ -460,7 +482,9 @@ impl SessionSandboxManager {
                         continue;
                     }
                 }
-            }
+            } else {
+                false
+            };
             if provider.capabilities().supports_pause_resume {
                 match provider.pause_sandbox(&current.sandbox_id).await {
                     Ok(()) => {
@@ -473,6 +497,7 @@ impl SessionSandboxManager {
                         }
                         self.sync_coordinated_sandbox_state(&key, &current.sandbox_id, "paused")
                             .await;
+                        self.release_coordinated_lease_for_session(&key).await;
                         self.notify_quota_sandbox_state(
                             &current.provider_id,
                             &current.sandbox_id,
@@ -484,9 +509,14 @@ impl SessionSandboxManager {
                     Err(SandboxProviderError::NotFound(_)) => {
                         self.mark_lease_missing(&key, &current.provider_id, &current.sandbox_id)
                             .await;
+                        self.release_coordinated_lease_for_session(&key).await;
                         reaped += 1;
                     }
-                    Err(_) => {}
+                    Err(_) => {
+                        if newly_acquired {
+                            self.release_coordinated_lease_for_session(&key).await;
+                        }
+                    }
                 }
             } else if self.persistence_mode() == WorkspacePersistenceMode::DurableVolume {
                 if self
@@ -495,6 +525,8 @@ impl SessionSandboxManager {
                     .is_ok()
                 {
                     reaped += 1;
+                } else if newly_acquired {
+                    self.release_coordinated_lease_for_session(&key).await;
                 }
             } else if matches!(
                 provider.destroy_sandbox(&current.sandbox_id).await,

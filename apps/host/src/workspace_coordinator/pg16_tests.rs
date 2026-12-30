@@ -231,15 +231,30 @@ async fn start_loopback_cube_server() -> (u16, Arc<Mutex<LoopbackCubeState>>) {
     (port, state)
 }
 
-#[tokio::test]
-#[ignore = "requires TEST_DATABASE_URL pointing to PostgreSQL 16"]
-async fn pg16_dual_pod_warm_reconnect_shutdown_reconciling_and_volume_gc_end_to_end() {
+static PG16_CLUSTER_TEST_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+async fn connect_pg16() -> (
+    tokio::sync::MutexGuard<'static, ()>,
+    agistack_storage_pg::PgStore,
+) {
+    let guard = PG16_CLUSTER_TEST_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
     let url =
         std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must point to PostgreSQL 16");
     let pg = agistack_storage_pg::PgStore::connect(&url, 8)
         .await
         .unwrap();
     pg.migrate().await.unwrap();
+    (guard, pg)
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to PostgreSQL 16"]
+async fn pg16_dual_pod_warm_reconnect_shutdown_reconciling_and_volume_gc_end_to_end() {
+    let (_cluster_guard, pg) = connect_pg16().await;
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let tenant = format!("t-dual-{suffix}");
@@ -457,12 +472,7 @@ async fn pg16_dual_pod_warm_reconnect_shutdown_reconciling_and_volume_gc_end_to_
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL pointing to PostgreSQL 16"]
 async fn pg16_c1_healthy_inflight_and_i4_coordinated_pause_resume_destroy() {
-    let url =
-        std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must point to PostgreSQL 16");
-    let pg = agistack_storage_pg::PgStore::connect(&url, 8)
-        .await
-        .unwrap();
-    pg.migrate().await.unwrap();
+    let (_cluster_guard, pg) = connect_pg16().await;
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let tenant = format!("tenant-r1-{suffix}");
@@ -480,21 +490,23 @@ async fn pg16_c1_healthy_inflight_and_i4_coordinated_pause_resume_destroy() {
     ));
 
     let (port, _cube_state) = start_loopback_cube_server().await;
-    let prov = Arc::new(
-        CubeSandboxProvider::new(CubeSandboxConfig {
-            api_url: format!("http://127.0.0.1:{port}"),
-            domain: "localhost".into(),
-            api_key: Some("test-api-key".into()),
-            default_template_id: "base".into(),
-            proxy_node_ip: Some("127.0.0.1".into()),
-            proxy_port: port,
-            ..Default::default()
-        })
-        .unwrap(),
-    );
-    let reg = SandboxProviderRegistry::new();
+    let make_prov = || {
+        Arc::new(
+            CubeSandboxProvider::new(CubeSandboxConfig {
+                api_url: format!("http://127.0.0.1:{port}"),
+                domain: "localhost".into(),
+                api_key: Some("test-api-key".into()),
+                default_template_id: "base".into(),
+                proxy_node_ip: Some("127.0.0.1".into()),
+                proxy_port: port,
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+    };
+    let prov = make_prov();
     let mgr = SessionSandboxManager::new_durable(
-        reg,
+        SandboxProviderRegistry::new(),
         Arc::clone(&prov) as Arc<dyn agistack_sandbox_provider::CloudSandboxProvider>,
         SessionSandboxConfig {
             fallback_enabled: false,
@@ -576,16 +588,12 @@ async fn pg16_c1_healthy_inflight_and_i4_coordinated_pause_resume_destroy() {
     mgr.pause_sandbox_by_id(&tenant, &lease.sandbox_id)
         .await
         .unwrap();
-    assert_eq!(
-        coord
-            .get_workspace(&tenant, &project, &ws.workspace_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .active_sandbox_state
-            .as_deref(),
-        Some("paused")
-    );
+    let w = coord
+        .get_workspace(&tenant, &project, &ws.workspace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(w.active_sandbox_state.as_deref(), Some("paused"));
     let resumed = mgr
         .resume_sandbox_by_id(&tenant, &lease.sandbox_id)
         .await
@@ -594,16 +602,12 @@ async fn pg16_c1_healthy_inflight_and_i4_coordinated_pause_resume_destroy() {
         resumed.state,
         agistack_sandbox_provider::SandboxState::Running
     );
-    assert_eq!(
-        coord
-            .get_workspace(&tenant, &project, &ws.workspace_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .active_sandbox_state
-            .as_deref(),
-        Some("running")
-    );
+    let w = coord
+        .get_workspace(&tenant, &project, &ws.workspace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(w.active_sandbox_state.as_deref(), Some("running"));
     mgr.destroy_sandbox_by_id(&tenant, &lease.sandbox_id)
         .await
         .unwrap();
@@ -695,19 +699,6 @@ async fn pg16_c1_healthy_inflight_and_i4_coordinated_pause_resume_destroy() {
 
     // 4. NEW-I2: Live PG16 >TTL expired idle reap/resume + cross-Pod takeover isolation.
     let make_short_pod = |replica: &str| {
-        let p = Arc::new(
-            CubeSandboxProvider::new(CubeSandboxConfig {
-                api_url: format!("http://127.0.0.1:{port}"),
-                domain: "localhost".into(),
-                api_key: Some("test-api-key".into()),
-                default_template_id: "base".into(),
-                proxy_node_ip: Some("127.0.0.1".into()),
-                proxy_port: port,
-                ..Default::default()
-            })
-            .unwrap(),
-        );
-        let reg = SandboxProviderRegistry::new();
         let c = Arc::new(
             PgWorkspaceCoordinator::new(
                 pg.workspace_store(),
@@ -718,8 +709,8 @@ async fn pg16_c1_healthy_inflight_and_i4_coordinated_pause_resume_destroy() {
             .with_lease_ttl_ms(120),
         );
         let m = SessionSandboxManager::new_durable(
-            reg,
-            p as Arc<dyn agistack_sandbox_provider::CloudSandboxProvider>,
+            SandboxProviderRegistry::new(),
+            make_prov() as Arc<dyn agistack_sandbox_provider::CloudSandboxProvider>,
             SessionSandboxConfig {
                 idle_timeout_secs: 0,
                 fallback_enabled: false,
@@ -746,17 +737,30 @@ async fn pg16_c1_healthy_inflight_and_i4_coordinated_pause_resume_destroy() {
     // Wait for Pod X's real PG clock_timestamp() lease TTL (120ms) to expire.
     tokio::time::sleep(std::time::Duration::from_millis(180)).await;
     assert_eq!(pod_x.reap_idle().await, 1);
-    assert_eq!(
-        coord_x
-            .get_workspace(&tenant, &project, &ws_x.workspace_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .active_sandbox_state
-            .as_deref(),
-        Some("paused")
-    );
-    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+    let paused_ws = coord_x
+        .get_workspace(&tenant, &project, &ws_x.workspace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(paused_ws.active_sandbox_state.as_deref(), Some("paused"));
+    // NEW-R2-I1: reap_idle released PG lease -> peer Pod Y resumes immediately (0ms sleep).
+    let lease_after_reap = pg
+        .workspace_store()
+        .get_lease(&tenant, &project, &ws_x.workspace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(lease_after_reap.lease_owner.is_none());
+    let (_, ly0) = pod_y
+        .ensure_session_sandbox(&tenant, &s_xpod, None, None)
+        .await
+        .unwrap();
+    assert_eq!(ly0.sandbox_id, lx.sandbox_id);
+    // pause_sandbox_by_id releases PG lease -> Pod X resumes immediately (0ms sleep).
+    pod_y
+        .pause_sandbox_by_id(&tenant, &ly0.sandbox_id)
+        .await
+        .unwrap();
     let resumed_x = pod_x
         .resume_sandbox_by_id(&tenant, &lx.sandbox_id)
         .await

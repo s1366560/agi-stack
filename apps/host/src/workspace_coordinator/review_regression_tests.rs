@@ -25,6 +25,9 @@ use async_trait::async_trait;
 use self::fakes::FakeCoordinator;
 use super::{map_core_err, run_workspace_reconcile_pass};
 
+#[path = "review_r3_tests.rs"]
+mod r3_tests;
+
 #[derive(Default)]
 struct ControlledProvider {
     sandboxes: Mutex<HashMap<String, SandboxInstance>>,
@@ -33,6 +36,8 @@ struct ControlledProvider {
     pause_calls: AtomicUsize,
     destroy_calls: AtomicUsize,
     fail_destroy: AtomicBool,
+    fail_get_sandbox_once: AtomicBool,
+    fail_create_sandbox_once: AtomicBool,
     conflict_existing_volume_once: AtomicBool,
     exec_delay_ms: Mutex<u64>,
     seq: AtomicUsize,
@@ -88,6 +93,12 @@ impl CloudSandboxProvider for ControlledProvider {
         &self,
         spec: SandboxCreateSpec,
     ) -> SandboxProviderResult<SandboxInstance> {
+        if self.fail_create_sandbox_once.swap(false, Ordering::SeqCst) {
+            return Err(SandboxProviderError::Unavailable(
+                "cubesandbox".into(),
+                "503 create_sandbox transient failure".into(),
+            ));
+        }
         let id = format!("sbx-{}", self.seq.fetch_add(1, Ordering::SeqCst) + 1);
         let inst = SandboxInstance {
             sandbox_id: id.clone(),
@@ -114,6 +125,12 @@ impl CloudSandboxProvider for ControlledProvider {
         &self,
         sandbox_id: &str,
     ) -> SandboxProviderResult<Option<SandboxInstance>> {
+        if self.fail_get_sandbox_once.swap(false, Ordering::SeqCst) {
+            return Err(SandboxProviderError::Unavailable(
+                "cubesandbox".into(),
+                "503 get_sandbox transient timeout".into(),
+            ));
+        }
         Ok(self.sandboxes.lock().unwrap().get(sandbox_id).cloned())
     }
     async fn list_sandboxes(

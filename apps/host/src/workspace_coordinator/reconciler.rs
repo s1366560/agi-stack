@@ -188,11 +188,12 @@ pub async fn run_workspace_reconcile_pass(
                 if candidate.cube_volume_id.is_none() {
                     continue;
                 }
-                let reconciler_owner = format!(
-                    "reconciler:{}:{}",
-                    coord.replica_id(),
-                    candidate.workspace_id
-                );
+                let raw_owner = format!("reconciler:{}", coord.replica_id());
+                let mut end = raw_owner.len().min(256);
+                while !raw_owner.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let reconciler_owner = raw_owner[..end].to_string();
                 let grant = match coord
                     .acquire_lease(
                         &candidate.tenant_id,

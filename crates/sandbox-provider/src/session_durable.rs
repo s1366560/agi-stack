@@ -220,7 +220,8 @@ impl SessionSandboxManager {
         keep_writable_volumes: &[String],
     ) -> SandboxProviderResult<()> {
         if let Some(coord) = self.workspace_coordinator() {
-            self.acquire_or_renew_coordinated_lease_for_lifecycle(&coord, key, &old.sandbox_id)
+            let _ = self
+                .acquire_or_renew_coordinated_lease_for_lifecycle(&coord, key, &old.sandbox_id)
                 .await?;
         }
         let old_provider = self.registry.get(&old.provider_id).ok_or_else(|| {

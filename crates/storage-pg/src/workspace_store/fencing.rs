@@ -272,7 +272,7 @@ impl PgWorkspaceStore {
         }
         let now_ms = pg_clock_ms(&mut tx).await?;
         let lease_is_live = locked.lease_owner.is_some()
-            && locked.lease_expires_at_ms.is_some_and(|exp| exp > now_ms);
+            && locked.lease_expires_at_ms.is_some_and(|exp| exp >= now_ms);
         if input.caller_lease_owner.is_some() || input.caller_lease_epoch.is_some() {
             let (Some(caller_owner), Some(caller_epoch)) = (
                 input.caller_lease_owner.as_deref(),
@@ -356,7 +356,7 @@ impl PgWorkspaceStore {
         }
         let now_ms = pg_clock_ms(&mut tx).await?;
         let lease_is_live = locked.lease_owner.is_some()
-            && locked.lease_expires_at_ms.is_some_and(|exp| exp > now_ms);
+            && locked.lease_expires_at_ms.is_some_and(|exp| exp >= now_ms);
         let lease_absent_or_expired = !lease_is_live;
         let lease_owned_by_caller = match (
             input.caller_lease_owner.as_deref(),

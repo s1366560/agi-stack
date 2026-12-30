@@ -434,7 +434,7 @@ impl SessionSandboxManager {
         coord: &Arc<dyn WorkspaceCoordinationPort>,
         key: &SessionKey,
         sandbox_id: &str,
-    ) -> SandboxProviderResult<WorkspaceRecord> {
+    ) -> SandboxProviderResult<(WorkspaceRecord, bool)> {
         let cached = self.active_coordinated_lease(key);
         let (project_id, workspace_id) = match cached {
             Some(ref active) => (active.project_id.clone(), active.workspace_id.clone()),
@@ -507,9 +507,26 @@ impl SessionSandboxManager {
             }
         };
 
-        let ws_opt = coord
+        let ws_opt = match coord
             .get_workspace(&key.0, &project_id, &workspace_id)
-            .await?;
+            .await
+        {
+            Ok(ws) => ws,
+            Err(err) => {
+                if reacquired {
+                    let _ = coord
+                        .release_lease(
+                            &key.0,
+                            &project_id,
+                            &workspace_id,
+                            &grant.lease_owner,
+                            grant.lease_epoch,
+                        )
+                        .await;
+                }
+                return Err(err);
+            }
+        };
         let validation_err = match ws_opt {
             None => Some(format!(
                 "WORKSPACE_LEASE_HELD: workspace '{workspace_id}' no longer exists"
@@ -552,7 +569,30 @@ impl SessionSandboxManager {
 
         let ws = ws_opt.expect("validated Some(ws)");
         self.store_coordinated_lease(key, &ws, &grant);
-        Ok(ws)
+        Ok((ws, reacquired))
+    }
+
+    /// Remove the locally cached coordinated lease entry for `key` and release it in PG (NEW-R2-I1).
+    pub(crate) async fn release_coordinated_lease_for_session(&self, key: &SessionKey) {
+        let Some(coord) = self.workspace_coordinator() else {
+            return;
+        };
+        let active = self
+            .coordinated_leases
+            .write()
+            .ok()
+            .and_then(|mut g| g.remove(key));
+        if let Some(active) = active {
+            let _ = coord
+                .release_lease(
+                    &key.0,
+                    &active.project_id,
+                    &active.workspace_id,
+                    &active.lease_owner,
+                    active.lease_epoch,
+                )
+                .await;
+        }
     }
 
     /// Evict stale local in-memory lease cache entries without touching any remote sandbox or Vault token.

@@ -319,7 +319,7 @@ impl SessionSandboxManager {
         coord: &Arc<dyn WorkspaceCoordinationPort>,
         key: &SessionKey,
         ws: &WorkspaceRecord,
-    ) -> SandboxProviderResult<WorkspaceLeaseGrant> {
+    ) -> SandboxProviderResult<(WorkspaceLeaseGrant, bool)> {
         let lease_owner = format!("{}:{}:{}", coord.replica_id(), key.0, key.1);
         let ttl_ms = coord.lease_ttl_ms().max(100);
         if let Some(existing) = self.active_coordinated_lease(key) {
@@ -335,13 +335,16 @@ impl SessionSandboxManager {
                     )
                     .await?
                 {
-                    return Ok(WorkspaceLeaseGrant {
-                        lease_owner: existing.lease_owner,
-                        lease_epoch: existing.lease_epoch,
-                        lease_expires_at_ms: exp,
-                        took_over_expired: false,
-                        dirty_exec_in_flight: false,
-                    });
+                    return Ok((
+                        WorkspaceLeaseGrant {
+                            lease_owner: existing.lease_owner,
+                            lease_epoch: existing.lease_epoch,
+                            lease_expires_at_ms: exp,
+                            took_over_expired: false,
+                            dirty_exec_in_flight: false,
+                        },
+                        false,
+                    ));
                 }
             }
         }
@@ -355,7 +358,7 @@ impl SessionSandboxManager {
             )
             .await?
         {
-            WorkspaceLeaseAcquireResult::Acquired(grant) => Ok(grant),
+            WorkspaceLeaseAcquireResult::Acquired(grant) => Ok((grant, true)),
             WorkspaceLeaseAcquireResult::Held {
                 owner,
                 lease_expires_at_ms,
@@ -379,9 +382,10 @@ impl SessionSandboxManager {
             .ensure_coordinated_workspace_and_volume(coord, provider, key)
             .await?;
 
-        let grant = self
+        let (grant, newly_acquired) = self
             .acquire_or_renew_coordinated_lease(coord, key, &ws_initial)
             .await?;
+        let mut should_release_on_err = newly_acquired;
 
         let outcome: SandboxProviderResult<SessionSandboxLease> = async {
             // Re-read latest authoritative row after acquiring the PG single-writer lease.
@@ -413,6 +417,7 @@ impl SessionSandboxManager {
             || ws.pending_create_intent_id.is_some()
             || (grant.took_over_expired && grant.dirty_exec_in_flight);
         if must_reconcile {
+            should_release_on_err = true;
             let pending_intent =
                 ws.pending_create_intent_id
                     .as_ref()
@@ -522,6 +527,7 @@ impl SessionSandboxManager {
         }
 
         // Step C: TX-Intent -> POST /sandboxes -> save encrypted token -> TX-Commit.
+        should_release_on_err = true;
         let mut spec = Self::build_create_spec(CreateSpecParams {
             tenant_id: &key.0,
             session_id: &key.1,
@@ -763,7 +769,7 @@ impl SessionSandboxManager {
         }
         .await;
 
-        if outcome.is_err() {
+        if outcome.is_err() && should_release_on_err {
             if let Ok(mut map) = self.coordinated_leases.write() {
                 if map
                     .get(key)
