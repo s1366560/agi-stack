@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { waitUntil } from './env.mjs';
-import { findEventsByType, findToolResults } from './scenario_helpers.mjs';
+import { approveFixtureTools, findEventsByType, findToolResults } from './scenario_helpers.mjs';
 
 const api = '/api/v1/p/agistack.';
 const bot = api + 'bot';
@@ -115,7 +115,10 @@ export async function businessProbe(options) {
       { toolCalls:[{ id:call, name, arguments:args }] },
       { text:'Completed ' + call },
     ]);
-    const turn = await post(route + '/messages', { message:'Invoke ' + name + ' ' + call });
+    const [turn] = await Promise.all([
+      post(route + '/messages', { message:'Invoke ' + name + ' ' + call }),
+      name === 'run_code' ? approveFixtureTools(host, sessionId, [[call, name]], { auth }) : undefined,
+    ]);
     assert.equal(turn.reason, 'completed', name);
     const results = findToolResults(await get(route + '/events'), call);
     assert.equal(results.length, 1, name);

@@ -203,10 +203,14 @@ test('Skills adds just the settings view when upgrading from the single-tool rel
   });
   await api.update(target);
   assert.ok(sent[0].approved_review === report.update_review);
+  report.version = report.update_review.target_version = '0.5.0';
+  await api.update({ ...target, version:'0.5.0', spec:id+'@0.5.0' });
+  assert.ok(!('approved_review' in sent[1]));
+  report.version = report.update_review.target_version = target.version;
   report.added_permissions.push('event:handle:tools.invoke.skill');
   report.update_review.missing_permissions.push('event:handle:tools.invoke.skill');
   await assert.rejects(api.update(target));
-  assert.equal(sent.length, 1);
+  assert.equal(sent.length, 2);
 });
 
 test('Bot 0.3.0 -> 0.4.0 reviews only the exact 14 new route grants', async t => {
@@ -261,16 +265,18 @@ test('public upgrade baselines isolate obsolete guest contracts and verify Brows
   const load = async (id,version) => ({id,version,signer:pkg.signer,
     client: id === 'agistack.browser' && version === '0.3.0' ? undefined : 'client'});
   for (const [id, obsolete, first] of [
-    ['agistack.cua','0.3.2','0.3.7'],
+    ['agistack.cua','0.3.2','0.3.9'],
+    ['agistack.mcp','0.3.0','0.3.5'],
+    ['agistack.memory-graph','0.3.0','0.3.6'],
     ['agistack.workflows','0.3.0','0.3.6'],
   ]) {
     const pair = (await loadTargets([{id,version:first}], load)).get(id);
-    assert.equal(pair.rejected.version, obsolete);
+    assert.deepEqual(pair.rejected.map(p => p.version), id === 'agistack.cua' ? [obsolete, '0.3.7'] : [obsolete]);
     assert.equal(pair.original.version, first);
     assert.equal(pair.updated, undefined);
-    const next = (await loadTargets([{id,version:'0.3.8'}], load)).get(id);
+    const next = (await loadTargets([{id,version:'0.4.0'}], load)).get(id);
     assert.equal(next.original.version, first);
-    assert.equal(next.updated.version, '0.3.8');
+    assert.equal(next.updated.version, '0.4.0');
     await assert.rejects(loadTargets([{id,version:first}], async (id,version) => ({
       ...await load(id,version), signer:version,
     })), new RegExp(id));
@@ -350,8 +356,18 @@ test('Opensky debuts with a single 0.1.0 release and retains workflows across pr
 test('public CUA upgrade probes a packaged helper without discovering desktop applications', async () => {
   const { processProbe } = await import('../tests/e2e/lib/public_upgrade_process.mjs');
   const methods = [];
+  const approvals = [];
   const probe = await processProbe({
     id: pkg.id, profile: 'desktop', sessionId: 'demo',
+    host: { async json(method, path, { json }) {
+      const base = '/api/v1/p/agistack.agent-runtime/sessions/demo/approvals';
+      if (method === 'GET' && path === base) {
+        return [{ session_id:'demo', kind:'tool_approval', call_id:'cua-updated', tool_name:'cua' }];
+      }
+      assert.equal(method, 'POST');
+      assert.equal(path, base + '/cua-updated');
+      approvals.push(json.decision);
+    } },
     original: pkg, updated: { ...pkg, desktopHelper: 'agistack-cua-helper' },
     processes: { desktop: { pids: () => [42] } },
     mock: { enqueueTurn: turn => {
@@ -369,6 +385,7 @@ test('public CUA upgrade probes a packaged helper without discovering desktop ap
   });
   await probe('updated');
   assert.deepEqual(methods, ['getCapabilities']);
+  assert.deepEqual(approvals, ['approve_once']);
 });
 
 test('CUA public baseline to packaged helper requires precisely the new routes and permission check', async t => {
@@ -383,4 +400,47 @@ test('CUA public baseline to packaged helper requires precisely the new routes a
   report.update_review.missing_permissions.push('sandbox:exec');
   await assert.rejects(api.update(target));
   assert.equal(sent.length, 1);
+});
+
+test('public catalog accepts only reviewed grants for specific upgrade pairs', async t => {
+  for (const [name, from, version, added] of [
+    ['browser', '0.3.0', '0.4.2', ['ui:client_module', 'ui:slot:rightbar.tab.body',
+      'event:request:mcp.server.automation', 'route:register:/automation']],
+    ['mcp', '0.3.5', '0.4.2', ['event:handle:mcp.server.automation']],
+    ['opensky', '0.1.0', '0.2.0', ['event:handle:opensky.sharing.check', 'route:register:/sharing']],
+    ['subagent-team', '0.3.0', '0.5.1', ['route:register:/control']],
+    ['cua', '0.3.9', '0.5.0', ['route:register:/automation', 'route:register:/access/catalog', 'event:handle:cua.permission.check']],
+  ]) {
+    const {api, report, sent} = fixture(t);
+    const id = 'agistack.' + name;
+    const target = {id, version, signer:pkg.signer, spec:id+'@'+version};
+    if (name === 'cua') target.desktopHelper = 'agistack-cua-helper';
+    Object.assign(report, {id, version, installed_version:from, added_permissions:added});
+    Object.assign(report.update_review, {
+      plugin_id:id, current_version:from, target_version:version, missing_permissions:added,
+    });
+    await api.update(target);
+    assert.equal(sent[0].approved_review, report.update_review, name);
+    added.push('sandbox:exec');
+    await assert.rejects(api.update(target));
+    assert.equal(sent.length, 1);
+  }
+});
+
+test('a busy rollback must fail for the expected reason without changing the ledger', async t => {
+  const {api, host, root} = fixture(t);
+  const attempt = () => api.assertBusy(pkg.id, '2');
+  await assert.rejects(attempt());
+  host.pollPluginTask = async () => ({status:'failed', error:'permission denied'});
+  await assert.rejects(attempt());
+  const busy = {status:'failed', error:'plugin_manager/parallel_slots_busy: in use'};
+  host.pollPluginTask = async () => busy;
+  await attempt();
+  host.pollPluginTask = async () => {
+    const profile = join(root, 'profiles', 'desktop');
+    mkdirSync(profile, {recursive:true});
+    writeFileSync(join(profile, 'installed-versions.json'), JSON.stringify({packages:{[pkg.id]:pkg}}));
+    return busy;
+  };
+  await assert.rejects(attempt());
 });
