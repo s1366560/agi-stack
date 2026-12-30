@@ -39,7 +39,8 @@ async function releases(target) {
     };
     const one = await verify(target, target === agent ? '0.3.1' : routerBase);
     const two = await verify(target, target === agent ? agentPatch : routerPatch);
-    if (target === agent) assert.notEqual(one.client, two.client, 'the signed Agent UI must change');
+    assert.equal(one.signer, two.signer, target);
+    assert.notEqual(one.client, two.client, 'the signed UI must change for ' + target);
     const other = target === router ? await verify(agent, agentPatch) : await verify(router, routerPatch);
     const rejected = target === router ? [await verify(router, '0.3.0'), await verify(router, '0.3.1')] : [];
     return { one, two, rejected, unchanged: [other, await verify(tools, '0.3.0')] };
