@@ -2,6 +2,7 @@
 //! caller. Guest bytes can neither select a grant set nor invent a caller.
 #[cfg(test)]
 mod abi_v1_tests;
+pub mod host_cache;
 mod host_ops;
 mod instance;
 mod intervals;
@@ -33,7 +34,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use wasmtime::{Error, ExternType, Module, Result};
 
-use crate::ptc::shared_engine;
+use host_cache::wasm_module_engine as shared_engine;
 use instance::Guest;
 
 // Upper bound covering total async Host RPC waits (e.g. LLM distillation or

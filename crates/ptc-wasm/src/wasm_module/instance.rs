@@ -16,11 +16,11 @@ pub(super) const HOST_REQUEST: usize = MIB / 4;
 type ModuleCacheKey = ([u8; 32], WasmModuleLimits);
 
 pub(super) struct SharedModuleLru {
-    entries: std::collections::VecDeque<(ModuleCacheKey, Module)>,
+    pub(super) entries: std::collections::VecDeque<(ModuleCacheKey, Module)>,
 }
 
 impl SharedModuleLru {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             entries: std::collections::VecDeque::with_capacity(SHARED_MODULE_LRU_CAP),
         }
@@ -295,7 +295,7 @@ impl Guest {
         linked: &Prelinked,
         checked_manifest: Option<&OnceLock<Box<[u8]>>>,
     ) -> Result<Self> {
-        let _epoch_guard = crate::ptc::ActiveEpochGuard::acquire();
+        let _epoch_guard = super::host_cache::WasmEpochGuard::acquire();
         let mut store = Store::new(
             linked.0.module().engine(),
             State {
@@ -422,7 +422,7 @@ impl Guest {
         code: &WasmModuleHost,
         input: &abi::ProjectionFoldInput,
     ) -> Result<Value> {
-        let _epoch_guard = crate::ptc::ActiveEpochGuard::acquire();
+        let _epoch_guard = super::host_cache::WasmEpochGuard::acquire();
         let mut guest = Self::start(code, json!({})).await?;
         let out = async {
             let (ptr, len) = guest.write(encode(input)?).await?;
@@ -476,7 +476,7 @@ impl Guest {
         kind: u32,
         request: &T,
     ) -> Result<R> {
-        let _epoch_guard = crate::ptc::ActiveEpochGuard::acquire();
+        let _epoch_guard = super::host_cache::WasmEpochGuard::acquire();
         reset(&mut self.store, self.limits)?;
         let (ptr, len) = self.write(encode(request)?).await?;
         self.store.data_mut().caller = caller;
@@ -498,7 +498,7 @@ impl Guest {
     }
 
     pub(super) async fn dispose(mut self) {
-        let _epoch_guard = crate::ptc::ActiveEpochGuard::acquire();
+        let _epoch_guard = super::host_cache::WasmEpochGuard::acquire();
         if reset(&mut self.store, self.limits).is_ok() {
             let _ = self.dispose.call_async(&mut self.store, ()).await;
         }

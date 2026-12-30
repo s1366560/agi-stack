@@ -13,9 +13,7 @@ agent-runtime = ["dep:agistack-agent-runtime"]
 dev-workspace = ["dep:agistack-dev-workspace"]
 llm-router = ["dep:agistack-llm-router"]
 mcp = ["dep:agistack-mcp-plugin", "dep:agistack-automation-control"]
-legacy-memory-graph = ["dep:agistack-memory-graph-plugin"]
 opensky = ["dep:agistack-opensky-plugin"]
-legacy-ptc-wasm = ["dep:agistack-ptc-wasm-plugin"]
 tools-workspace = ["dep:agistack-tools-workspace"]
 bot = ["dep:agistack-bot"]
 bot-acp = ["dep:agistack-bot-acp"]
@@ -35,19 +33,15 @@ agistack-agent-runtime = { path = "../../plugins/agistack.agent-runtime/backend"
 agistack-dev-workspace = { path = "../../plugins/agistack.dev-workspace/backend", features = ["in-host"], optional = true }
 agistack-llm-router = { path = "../../plugins/agistack.llm-router/backend", features = ["in-host"], optional = true }
 agistack-mcp-plugin = { path = "../../plugins/agistack.mcp/backend", features = ["in-host"], optional = true }
-agistack-memory-graph-plugin = { path = "../../plugins/agistack.memory-graph/backend", features = ["in-host"], optional = true }
-agistack-ptc-wasm-plugin = { path = "../../plugins/agistack.ptc-wasm/backend", features = ["in-host"], optional = true }
 agistack-tools-workspace = { path = "../../plugins/agistack.tools-workspace/backend", features = ["in-host"], optional = true }
 agistack-bot = { path = "../../plugins/agistack.bot/backend", features = ["in-host"], optional = true }
 agistack-bot-acp = { path = "../../plugins/agistack.bot-acp/backend", features = ["in-host"], optional = true }
 agistack-bot-agent-bridge = { path = "../../plugins/agistack.bot-agent-bridge/backend", features = ["in-host"], optional = true }
-agistack-memory-graph-contracts = { path = "../../plugins/agistack.memory-graph/contracts", features = ["core-conversions"] }
 agistack-workspace-policy = { path = "../../crates/workspace-policy" }
 agistack-cloud-edge-contracts = { path = "../../plugins/agistack.cloud-edge/contracts", features = ["in-host"] }
 agistack-dev-workspace-contracts = { path = "../../plugins/agistack.dev-workspace/contracts", features = ["in-host"] }
 agistack-core = { path = "../../crates/core" }
 agistack-desktop-control = { path = "../../crates/desktop-control" }
-agistack-orchestration-contracts = { path = "../../plugins/agistack.orchestration/contracts", features = ["services"] }
 agistack-harness = { path = "../../crates/harness" }
 agistack-llm = { path = "../../crates/llm" }
 agistack-ptc-wasm = { path = "../../crates/ptc-wasm" }

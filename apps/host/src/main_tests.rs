@@ -189,7 +189,10 @@ async fn desktop_storage_bundle_wires_sqlite_checkpoints_vectors_and_durable_inb
     let bundle = open_storage(&cli, preconnected, &sqlite, false).unwrap();
     assert!(bundle.projection_checkpoints.is_some());
     assert!(bundle.durable_inbox.is_some());
-    assert!(bundle.vectors.is_some());
+    assert!(bundle
+        .memory_resolver
+        .vectors_for_tenant("default")
+        .is_some());
     assert!(bundle.session_leases.is_none());
     drop(bundle);
     drop(sqlite);

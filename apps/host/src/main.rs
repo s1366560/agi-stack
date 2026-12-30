@@ -75,7 +75,6 @@ use crate::sandbox_wiring::{initial_tool_permission, resolve_sandbox_config};
 use crate::storage_wiring::{open_storage, prepare_cloud_storage};
 use crate::wiring::{
     build_local_embedder, load_runtime_profile, SqliteAttachmentAdapter, SqliteAuditAdapter,
-    SqliteStateAdapter,
 };
 
 const BUILTIN_PRESETS_YAML: &str = include_str!("../../../profiles/presets/builtins.yaml");
@@ -212,7 +211,9 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let wasm_cache_dir = cli.data_dir.join("cache").join("wasm-host-v1");
     agistack_sandbox_local::register_default_denied_read_path(&wasm_cache_dir);
-    if let Err(err) = agistack_ptc_wasm::init_host_wasm_cache(&wasm_cache_dir) {
+    if let Err(err) =
+        agistack_ptc_wasm::wasm_module::host_cache::init_host_wasm_cache(&wasm_cache_dir)
+    {
         tracing::warn!(
             path = %wasm_cache_dir.display(),
             error = %err,
@@ -560,14 +561,7 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         harness,
         models_registry,
         ptc_runtime,
-        memories: storage.memories,
-        memory_resolver: Some(storage.memory_resolver),
-        graph: storage.graph,
-        vectors: storage.vectors,
-        embedder,
         image_resolver: Some(image_resolver),
-        session_documents: storage.session_documents,
-        state_persistence: Arc::new(SqliteStateAdapter(state_store)),
         tunnel_relay: storage.tunnel_relay,
         default_provider: provider_name,
         default_model: model_name,

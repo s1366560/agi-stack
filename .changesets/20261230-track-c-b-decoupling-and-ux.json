@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "id": "20261230-track-c-b-decoupling-and-ux",
+  "summary": "Migrate memory-graph, ptc-wasm, subagent-team, deliverables, and orchestration to Schema 2.2 process-v2 isolation, extract skills-rules, orchestration, and workflows to standalone Wasm guests, and expose session_generation on agent-runtime authorization",
+  "changes": [
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Expose session_generation on agent.command.authorize and accept host-owned session identity fencing"
+    },
+    {
+      "plugin_id": "agistack.deliverables",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Migrate agistack.deliverables to Schema 2.2 execution = \"process\" v2 isolation"
+    },
+    {
+      "plugin_id": "agistack.memory-graph",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Migrate standalone agistack.memory-graph to Schema 2.2 execution = \"process\" v2 isolation"
+    },
+    {
+      "plugin_id": "agistack.orchestration",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Extract agistack.orchestration to standalone Schema 2.2 execution = \"process\" v2 Wasm guest over wasm_abi:timer:v1 and wasm_abi:journal:v1"
+    },
+    {
+      "plugin_id": "agistack.ptc-wasm",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Migrate standalone agistack.ptc-wasm to Schema 2.2 execution = \"process\" v2 isolation"
+    },
+    {
+      "plugin_id": "agistack.skills-rules",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Extract agistack.skills-rules to standalone Wasm guest over host_port:workspace_fs, host_port:plugin_assets, and wasm_abi:interval:v1"
+    },
+    {
+      "plugin_id": "agistack.subagent-team",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Migrate agistack.subagent-team to Schema 2.2 execution = \"process\" v2 isolation"
+    },
+    {
+      "plugin_id": "agistack.workflows",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Extract agistack.workflows to standalone dual-slot Wasm guest over host_port:task, host_port:workspace_fs, host_port:plugin_assets, wasm_abi:shared_catalog:v1, and wasm_abi:policy_retention:v1"
+    }
+  ]
+}

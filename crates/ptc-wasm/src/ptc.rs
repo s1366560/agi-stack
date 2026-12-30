@@ -82,8 +82,6 @@ impl Drop for ActiveEpochGuard {
     }
 }
 
-pub mod host_cache;
-
 /// Match process-wide trap handler configuration across every Wasmtime engine.
 /// On macOS, mixing Mach ports and POSIX signal handlers inside one process
 /// panics inside Wasmtime's global trap-handler validation.
@@ -98,11 +96,7 @@ pub(crate) fn base_config() -> Config {
 /// A compiled guest can reuse the interrupt clock without loading QuickJS.
 pub(crate) fn shared_engine() -> Result<&'static Engine, String> {
     static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
-    let entry = ENGINE.get_or_init(|| {
-        let mut config = base_config();
-        host_cache::configure_engine_cache(&mut config);
-        engine_with_ticker(config)
-    });
+    let entry = ENGINE.get_or_init(|| engine_with_ticker(base_config()));
     entry.as_ref().map_err(Clone::clone)
 }
 
@@ -114,9 +108,6 @@ fn engine_with_ticker(mut config: Config) -> Result<Engine, String> {
     }
     if cfg!(debug_assertions) {
         config.cranelift_opt_level(wasmtime::OptLevel::None);
-        config.async_stack_size(4 * 1024 * 1024);
-    } else {
-        config.async_stack_size(2 * 1024 * 1024);
     }
     config.consume_fuel(true);
     config.epoch_interruption(true);

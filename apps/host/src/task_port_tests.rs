@@ -80,7 +80,7 @@ impl ZeroPrivilegePlugin for TestTaskPlugin {
                 }),
             )?;
         }
-        agistack_ptc_wasm::start_declarative_intervals(host);
+        agistack_ptc_wasm::wasm_module::start_declarative_intervals(host);
         Ok(())
     }
 }

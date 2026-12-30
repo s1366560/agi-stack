@@ -4,14 +4,102 @@
 //! a cache directory run cache-less and deterministically.
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
-use wasmtime::{Cache, CacheConfig, Config};
+use wasmtime::{Cache, CacheConfig, Config, Engine};
 
 const SOFT_SIZE_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 const SOFT_FILE_COUNT_LIMIT: u64 = 128;
+const EPOCH_TICK_MS: u64 = 10;
 
 static HOST_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+struct WasmEpochControl {
+    active_stores: Mutex<usize>,
+    wake: Condvar,
+}
+
+fn wasm_epoch_control() -> &'static WasmEpochControl {
+    static CTRL: OnceLock<WasmEpochControl> = OnceLock::new();
+    CTRL.get_or_init(|| WasmEpochControl {
+        active_stores: Mutex::new(0),
+        wake: Condvar::new(),
+    })
+}
+
+/// Active-store guard that wakes both the `wasm_module_engine` epoch ticker
+/// (in-process guests) and `ptc`'s epoch ticker (process workers).
+pub(crate) struct WasmEpochGuard {
+    _ptc: crate::ptc::ActiveEpochGuard,
+}
+
+impl WasmEpochGuard {
+    pub(crate) fn acquire() -> Self {
+        let ptc = crate::ptc::ActiveEpochGuard::acquire();
+        let ctrl = wasm_epoch_control();
+        if let Ok(mut count) = ctrl.active_stores.lock() {
+            *count += 1;
+            if *count == 1 {
+                ctrl.wake.notify_all();
+            }
+        }
+        Self { _ptc: ptc }
+    }
+}
+
+impl Drop for WasmEpochGuard {
+    fn drop(&mut self) {
+        let ctrl = wasm_epoch_control();
+        if let Ok(mut count) = ctrl.active_stores.lock() {
+            *count = count.saturating_sub(1);
+        }
+    }
+}
+
+/// Shared Wasmtime engine for compiled `wasm_module` plugins, wired with the
+/// optional Host-private disk cache and async fiber stack sizing.
+pub(crate) fn wasm_module_engine() -> Result<&'static Engine, String> {
+    static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
+    let entry = ENGINE.get_or_init(|| {
+        let mut config = crate::ptc::base_config();
+        configure_engine_cache(&mut config);
+        if cfg!(debug_assertions) {
+            config.cranelift_opt_level(wasmtime::OptLevel::None);
+            config.async_stack_size(4 * 1024 * 1024);
+        } else {
+            config.async_stack_size(2 * 1024 * 1024);
+        }
+        config.consume_fuel(true);
+        config.epoch_interruption(true);
+        let engine = Engine::new(&config).map_err(|e| format!("wasmtime module engine: {e:#}"))?;
+        let ticker_engine = engine.clone();
+        std::thread::Builder::new()
+            .name("agistack-wasm-epoch".into())
+            .spawn(move || {
+                let ctrl = wasm_epoch_control();
+                loop {
+                    {
+                        let mut guard = match ctrl.active_stores.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        while *guard == 0 {
+                            guard = match ctrl.wake.wait(guard) {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(EPOCH_TICK_MS));
+                    ticker_engine.increment_epoch();
+                }
+            })
+            .map_err(|e| format!("wasm module epoch ticker spawn: {e}"))?;
+        Ok(engine)
+    });
+    entry.as_ref().map_err(Clone::clone)
+}
 
 /// Validate and register the Host-private Wasmtime disk cache directory.
 ///

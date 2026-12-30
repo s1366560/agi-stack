@@ -199,19 +199,14 @@ pub async fn prepare_cloud_storage(
 fn sqlite_storage_bundle(sqlite: &SqliteStore, graph: Arc<dyn GraphStore>) -> StorageBundle {
     let memories: Arc<dyn MemoryRepository> = Arc::new(sqlite.memories());
     let vectors: Option<Arc<dyn VectorIndexPort>> = Some(Arc::new(sqlite.vectors()));
-    let memory_resolver: Arc<dyn TenantMemoryResolver> = Arc::new(StaticTenantMemoryResolver::new(
-        Arc::clone(&memories),
-        vectors.clone(),
-    ));
+    let memory_resolver: Arc<dyn TenantMemoryResolver> =
+        Arc::new(StaticTenantMemoryResolver::new(memories, vectors));
     StorageBundle {
         plugin_documents: Arc::new(sqlite.plugin_documents()),
-        session_documents: None,
         sessions: Arc::new(sqlite.sessions()),
         session_leases: None,
-        memories,
         memory_resolver,
         graph,
-        vectors,
         spills: Arc::new(sqlite.spills()),
         projection_checkpoints: Some(Arc::new(sqlite.projection_checkpoints())),
         durable_inbox: Some(Arc::new(SqliteDurableInboxAdapter(sqlite.state()))),
@@ -292,11 +287,6 @@ pub fn open_storage(
                 .with_key_prefix(s3_key_prefix.as_deref())?
                 .with_ledger(reservation_ledger);
 
-            let session_documents = crate::storage_adapters::SessionDocuments {
-                project: pg_project_id.clone(),
-                workflows: Arc::new(pg.session_documents(&pg_project_id, "workflows")),
-                goals: Arc::new(pg.session_documents(&pg_project_id, "goals")),
-            };
             let plugin_documents = Arc::new(pg.plugin_documents(&pg_project_id));
             let pg_sessions = Arc::new(pg.multi_tenant_sessions(&pg_project_id));
             let pg_checkpoints = Arc::new(pg.multi_tenant_projection_checkpoints(&pg_project_id));
@@ -325,7 +315,6 @@ pub fn open_storage(
                     pg.tunnel_broker(replica_id.clone()),
                 ));
             let pg_readiness = Arc::new(crate::cloud_bootstrap::PgReadinessCheck::new(pg.clone()));
-            let pg_multi_mem = Arc::new(pg.multi_tenant_memories());
             let memory_resolver: Arc<dyn TenantMemoryResolver> =
                 Arc::new(PgTenantMemoryResolver::new(pg));
 
@@ -338,13 +327,10 @@ pub fn open_storage(
 
             Ok(StorageBundle {
                 plugin_documents,
-                session_documents: Some(session_documents),
                 sessions: Arc::clone(&pg_sessions) as Arc<dyn SessionPersistencePort>,
                 session_leases: Some(pg_sessions as Arc<dyn SessionLeasePort>),
-                memories: Arc::clone(&pg_multi_mem) as Arc<dyn MemoryRepository>,
                 memory_resolver,
                 graph,
-                vectors: Some(pg_multi_mem as Arc<dyn VectorIndexPort>),
                 spills: Arc::new(s3_spills),
                 projection_checkpoints: Some(pg_checkpoints as Arc<dyn ProjectionCheckpointPort>),
                 durable_inbox: Some(pg_durable_inbox),

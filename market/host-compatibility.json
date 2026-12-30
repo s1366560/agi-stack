@@ -388,8 +388,8 @@
       "zh-CN": "记忆与知识图谱 0.5.0 及新版独立插件需要支持 memory-graph 1.0 或 host_port:memory_graph 的更新版客户端；当前客户端可安装的最高版本为 0.4.0。"
     },
     "agistack.orchestration": {
-      "en": "Newer release v0.4.0 requires AGI Stack Desktop/Host v0.4.0 supporting orchestration contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.8.",
-      "zh-CN": "新版本 v0.4.0 需要支持 orchestration v1.0 契约的 AGI Stack Desktop/Host v0.4.0（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.8）。"
+      "en": "Newer standalone process-isolated releases require a newer AGI Stack Desktop/Host supporting execution:process:v2 and wasm_abi:timer:v1 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.8.",
+      "zh-CN": "新版独立进程隔离版本需要支持 execution:process:v2 与 wasm_abi:timer:v1 的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.8）。"
     },
     "agistack.plugin-tools": {
       "en": "Newer release v0.3.0 requires AGI Stack Desktop/Host v0.4.0 supporting Schema 2.2 on_tool activation (incompatible with v0.2.0); this client shows verified compatible versions up to v0.2.7.",
@@ -400,8 +400,8 @@
       "zh-CN": "新独立版本需要支持 host_port:ptc_eval 的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.7）。"
     },
     "agistack.skills-rules": {
-      "en": "Newer releases require a newer AGI Stack Desktop/Host supporting skills-rules contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.9.",
-      "zh-CN": "新版本需要支持 skills-rules v1.0 契约的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.9）。"
+      "en": "Newer standalone releases require a newer AGI Stack Desktop/Host supporting host_port:workspace_fs, host_port:plugin_assets, and wasm_abi:interval:v1 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.3.9.",
+      "zh-CN": "新版独立版本需要支持 host_port:workspace_fs、host_port:plugin_assets 与 wasm_abi:interval:v1 的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.9）。"
     },
     "agistack.subagent-team": {
       "en": "Newer process-isolated releases require a newer AGI Stack Desktop/Host supporting execution:process:v2 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.5.1.",
@@ -412,8 +412,8 @@
       "zh-CN": "新版本需要支持 tools-workspace v1.0 契约的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.3.6）。"
     },
     "agistack.workflows": {
-      "en": "Newer releases require a newer AGI Stack Desktop/Host supporting workflows contract v1.0 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.4.0.",
-      "zh-CN": "新版本需要支持 workflows v1.0 契约的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.4.0）。"
+      "en": "Newer standalone releases require a newer AGI Stack Desktop/Host supporting host_port:task, wasm_abi:shared_catalog:v1, and wasm_abi:policy_retention:v1 (incompatible with v0.2.0); this client shows verified compatible versions up to v0.4.0.",
+      "zh-CN": "新版独立版本需要支持 host_port:task、wasm_abi:shared_catalog:v1 与 wasm_abi:policy_retention:v1 的更新版 AGI Stack Desktop/Host（当前 v0.2.0 不兼容，请升级至新版客户端后安装）；当前客户端仅展示已验证兼容版本（最高 v0.4.0）。"
     }
   },
   "package_overrides": {

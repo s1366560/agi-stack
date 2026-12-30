@@ -11,7 +11,6 @@ use agistack_core::agent::spill::SpillStorePort;
 use agistack_core::ports::{
     CoreError, CoreResult, GraphStore, MemoryRepository, ProjectionCheckpointPort, VectorIndexPort,
 };
-pub use agistack_guest_adapters::SessionDocuments;
 use agistack_harness::{
     AttachmentMeta, AttachmentStorePort, AuditEntry, AuditPersistencePort, DurableInboxEntry,
     DurableInboxPort,
@@ -467,13 +466,10 @@ impl SpillReservationLedger for PgSpillReservationAdapter {
 
 pub struct StorageBundle {
     pub plugin_documents: Arc<dyn agistack_core::ports::session_document::SessionDocumentStore>,
-    pub session_documents: Option<SessionDocuments>,
     pub sessions: Arc<dyn SessionPersistencePort>,
     pub session_leases: Option<Arc<dyn SessionLeasePort>>,
-    pub memories: Arc<dyn MemoryRepository>,
     pub memory_resolver: Arc<dyn TenantMemoryResolver>,
     pub graph: Arc<dyn GraphStore>,
-    pub vectors: Option<Arc<dyn VectorIndexPort>>,
     pub spills: Arc<dyn SpillStorePort>,
     pub projection_checkpoints: Option<Arc<dyn ProjectionCheckpointPort>>,
     pub durable_inbox: Option<Arc<dyn DurableInboxPort>>,

@@ -519,7 +519,7 @@ fn shared_module_lru_caches_on_shared_engine_and_evicts_oldest() {
 
     // Bounded LRU eviction test (cap = 64).
     let module = shared_module_cache().lock().unwrap().get(&key).unwrap();
-    let mut lru = SharedModuleLru::new();
+    let mut lru = super::instance::SharedModuleLru::new();
     for i in 0..(SHARED_MODULE_LRU_CAP + 4) {
         let mut hash = [0u8; 32];
         hash[..8].copy_from_slice(&(i as u64).to_le_bytes());

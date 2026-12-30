@@ -3,10 +3,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use agistack_core::ports::{EmbeddingPort, GraphStore, MemoryRepository, VectorIndexPort};
 use agistack_core::SandboxMode;
 use agistack_desktop_control::DesktopHardwareArbiter;
-use agistack_harness::{HarnessRuntime, StatePersistencePort};
+use agistack_harness::HarnessRuntime;
 use agistack_llm::{ImageBlobResolver, ModelsDevRegistry};
 use agistack_ptc_wasm::WasmtimePtcRuntime;
 use agistack_runtime::{HostKernel, RuntimeResult};
@@ -15,31 +14,16 @@ use agistack_sandbox_docker::DockerHardeningPolicy;
 pub use agistack_cloud_edge_contracts::{
     DeviceTunnelFrame, DeviceTunnelRelayPort, RelayedTunnelFrame,
 };
-use agistack_core::ports::session_document::SessionDocumentPort;
-use agistack_memory_graph_contracts::storage::TenantMemoryResolver;
 
 #[cfg(feature = "dev-workspace")]
 mod dev_workspace;
 pub mod dev_workspace_registry;
 pub mod workspace_sync;
 
-#[cfg(feature = "legacy-memory-graph")]
-pub mod memory_graph {
-    pub use agistack_memory_graph_plugin::{MemoryGraphFactory, MEMORY_PLUGIN_ID};
-}
-
 pub const DUPLEX_ENDPOINT_SOURCES: &[(&str, &str)] = &[
     #[cfg(feature = "bot-acp")]
     (agistack_bot_acp::PLUGIN_ID, "AGISTACK_BOT_ACP_ENDPOINTS"),
 ];
-
-/// Project-bound ports. Only the corresponding service can access each purpose.
-#[derive(Clone)]
-pub struct SessionDocuments {
-    pub project: String,
-    pub workflows: Arc<dyn SessionDocumentPort>,
-    pub goals: Arc<dyn SessionDocumentPort>,
-}
 
 pub struct Resources {
     pub runtime_profile: String,
@@ -49,14 +33,7 @@ pub struct Resources {
     pub harness: Arc<HarnessRuntime>,
     pub models_registry: Arc<ModelsDevRegistry>,
     pub ptc_runtime: Arc<WasmtimePtcRuntime>,
-    pub memories: Arc<dyn MemoryRepository>,
-    pub memory_resolver: Option<Arc<dyn TenantMemoryResolver>>,
-    pub graph: Arc<dyn GraphStore>,
-    pub vectors: Option<Arc<dyn VectorIndexPort>>,
-    pub embedder: Option<Arc<dyn EmbeddingPort>>,
     pub image_resolver: Option<Arc<dyn ImageBlobResolver>>,
-    pub session_documents: Option<SessionDocuments>,
-    pub state_persistence: Arc<dyn StatePersistencePort>,
     pub tunnel_relay: Option<Arc<dyn DeviceTunnelRelayPort>>,
     pub default_provider: String,
     pub default_model: String,
@@ -221,37 +198,6 @@ impl Resources {
                 agistack_bot_agent_bridge::legacy_service_manifest,
             ),
             || Arc::new(agistack_bot_agent_bridge::shared_factory()),
-        )?;
-        #[cfg(feature = "legacy-memory-graph")]
-        kernel.register_guest_adapter_with_contracts(
-            agistack_memory_graph_plugin::legacy_service_manifest(),
-            legacy_memory_graph_service_contracts(),
-            move || {
-                let factory = agistack_memory_graph_plugin::MemoryGraphFactory::new(
-                    self.memories,
-                    self.graph,
-                    self.vectors,
-                    self.embedder,
-                );
-                Arc::new(match self.memory_resolver {
-                    Some(resolver) => factory.with_memory_resolver(resolver),
-                    None => factory,
-                })
-            },
-        )?;
-        #[cfg(feature = "legacy-ptc-wasm")]
-        kernel.register_guest_adapter_with_contracts(
-            agistack_ptc_wasm_plugin::legacy_service_manifest(),
-            vec![agistack_runtime::ServiceContractSpec::from_manifest(
-                "ptc-wasm",
-                "1.0.0",
-                agistack_ptc_wasm_plugin::legacy_service_manifest(),
-            )],
-            move || {
-                Arc::new(agistack_ptc_wasm_plugin::PtcWasmFactory::new(
-                    self.ptc_runtime,
-                ))
-            },
         )?;
         #[cfg(feature = "mcp")]
         kernel.register_guest_adapter_with_contracts(
@@ -466,25 +412,6 @@ fn register_cloud_sandbox_adapter(
     )
 }
 
-/// Build the legacy `memory-graph` stream-service contract revisions supported by
-/// this Host binary during the one-release transition to standalone `host_port:memory_graph`:
-/// - `1.0.0`: Signed `0.5.0` packages with `PUT /memories/{id}` inline memory editing.
-/// - `0.3.7`: Legacy compatibility revision covering already-published
-///   `agistack.memory-graph@0.3.6`, `0.3.7`, and `0.4.0` packages for rollback continuity.
-#[cfg(feature = "legacy-memory-graph")]
-fn legacy_memory_graph_service_contracts() -> Vec<agistack_runtime::ServiceContractSpec> {
-    let mut legacy_v04 = agistack_memory_graph_plugin::legacy_service_v04_manifest();
-    legacy_v04.version = "0.3.7".into();
-    vec![
-        agistack_runtime::ServiceContractSpec::from_manifest(
-            "memory-graph",
-            "1.0.0",
-            agistack_memory_graph_plugin::legacy_service_manifest(),
-        ),
-        agistack_runtime::ServiceContractSpec::from_manifest("memory-graph", "0.3.7", legacy_v04)
-            .with_legacy_versions(["0.3.6", "0.3.7", "0.4.0"]),
-    ]
-}
 /// Build the independent `llm-router` service contract revisions supported by
 /// this Host binary from declaration metadata alone:
 /// - `0.3.8`: Optional Realtime multimodal model slot routes (`GET`/`POST /realtime`)

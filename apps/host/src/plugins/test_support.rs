@@ -103,7 +103,7 @@ async fn boot_packaged_profile_inner(
     use crate::adapters::SqliteScopedStorageAdapter;
     use crate::mock_model::LocalEchoModel;
 
-    use crate::wiring::{load_runtime_profile, SqliteStateAdapter};
+    use crate::wiring::load_runtime_profile;
 
     let ws = dir.join("workspace");
     std::fs::create_dir_all(&ws).unwrap();
@@ -133,20 +133,12 @@ async fn boot_packaged_profile_inner(
     let memory_resolver: Arc<dyn agistack_memory_graph_contracts::storage::TenantMemoryResolver> =
         Arc::new(
             agistack_memory_graph_contracts::storage::StaticTenantMemoryResolver::new(
-                Arc::clone(&memories),
-                None,
+                memories, None,
             ),
         );
     let ptc_port_ref: Arc<dyn agistack_core::agent::ptc::PtcRuntimePort> = ptc.clone();
     crate::ptc_port::register(pm.kernel(), ptc_port_ref, None).unwrap();
-    crate::memory_graph_port::register(
-        pm.kernel(),
-        Arc::clone(&memory_resolver),
-        Arc::clone(&graph),
-        None,
-        None,
-    )
-    .unwrap();
+    crate::memory_graph_port::register(pm.kernel(), memory_resolver, graph, None, None).unwrap();
     let test_journal: Arc<dyn agistack_runtime::ScopedJournalPort> = Arc::new(sqlite.journal());
     crate::timer_service::register(pm.kernel(), Arc::clone(&test_journal), None, false);
     crate::task_port::register(pm.kernel(), None).unwrap();
@@ -161,14 +153,7 @@ async fn boot_packaged_profile_inner(
         harness: Arc::clone(&harness),
         models_registry: Arc::new(ModelsDevRegistry::new(None, None)),
         ptc_runtime: ptc,
-        memories,
-        memory_resolver: Some(memory_resolver),
-        graph,
-        vectors: None,
-        embedder: None,
         image_resolver: None,
-        session_documents: None,
-        state_persistence: Arc::new(SqliteStateAdapter(sqlite.state())),
         tunnel_relay: None,
         default_provider: "local".to_string(),
         default_model: "echo".to_string(),
