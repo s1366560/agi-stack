@@ -234,7 +234,7 @@ async fn start_loopback_cube_server() -> (u16, Arc<Mutex<LoopbackCubeState>>) {
 static PG16_CLUSTER_TEST_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
     std::sync::OnceLock::new();
 
-async fn connect_pg16() -> (
+pub(super) async fn connect_pg16() -> (
     tokio::sync::MutexGuard<'static, ()>,
     agistack_storage_pg::PgStore,
 ) {

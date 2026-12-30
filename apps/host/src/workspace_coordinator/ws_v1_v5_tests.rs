@@ -423,12 +423,7 @@ async fn ws_v5_desktop_host_sandbox_adapter_never_invokes_cube_volumes() {
 #[ignore = "requires TEST_DATABASE_URL pointing to PostgreSQL 16"]
 async fn pg16_ws_v1_to_ws_v5_scoped_routes_encrypted_vault_and_acl_end_to_end() {
     with_global_policy_async(GlobalNetworkPolicyConfig::unrestricted(), || async {
-        let url = std::env::var("TEST_DATABASE_URL")
-            .expect("TEST_DATABASE_URL must point to PostgreSQL 16");
-        let pg = agistack_storage_pg::PgStore::connect(&url, 8)
-            .await
-            .unwrap();
-        pg.migrate().await.unwrap();
+        let (_pg_guard, pg) = super::pg16_tests::connect_pg16().await;
 
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let tenant_a = format!("t-s5a-{suffix}");
