@@ -16,14 +16,16 @@ import { allowMarketWithLoopbackModel, exerciseRelease, publicHost } from './lib
 const router = 'agistack.llm-router';
 const agent = 'agistack.agent-runtime';
 const tools = 'agistack.tools-workspace';
-const first = '0.3.0';
-const routerPatch = '0.3.1';
+// Earlier routers cannot run against the current guest contract. Use a
+// compatible patch pair with the same permissions for the live lease test.
+const routerBase = '0.4.1';
+const routerPatch = '0.4.2';
 const agentPatch = '0.3.2';
 
 async function releases(target) {
   const dir = await createEphemeralDirs('online-release-');
   try {
-    const index = await verifiedIndex(dir.rootDir);
+    const index = await verifiedIndex(dir.rootDir, { fullCatalog: true });
     const verify = async (id, version) => {
       const { signer, path } = await verifiedPackage(dir.rootDir, index, id, version);
       const pkg = { id, version, signer, spec: id + '@' + version };
@@ -35,17 +37,18 @@ async function releases(target) {
       }
       return pkg;
     };
-    const one = await verify(target, target === agent ? '0.3.1' : first);
+    const one = await verify(target, target === agent ? '0.3.1' : routerBase);
     const two = await verify(target, target === agent ? agentPatch : routerPatch);
     if (target === agent) assert.notEqual(one.client, two.client, 'the signed Agent UI must change');
     const other = target === router ? await verify(agent, agentPatch) : await verify(router, routerPatch);
-    return { one, two, unchanged: [other, await verify(tools, first)] };
+    const rejected = target === router ? [await verify(router, '0.3.0'), await verify(router, '0.3.1')] : [];
+    return { one, two, rejected, unchanged: [other, await verify(tools, '0.3.0')] };
   } finally {
     await dir.cleanup();
   }
 }
 
-async function run(t, profile, { one, two, unchanged }) {
+async function run(t, profile, { one, two, rejected, unchanged }) {
   const dirs = await createEphemeralDirs('online-upgrade-' + profile + '-');
   const { rootDir, dataDir, workspaceDir } = dirs;
   const sockets = [], gates = [];
@@ -62,6 +65,10 @@ async function run(t, profile, { one, two, unchanged }) {
     }));
     mock = await startMockLlm();
     const api = publicHost({ t, host, auth, profile, dataDir });
+    for (const obsolete of rejected) {
+      assert.equal(obsolete.signer, one.signer);
+      await assert.rejects(api.inspect(obsolete), /incompatible guest service contract: llm-router/);
+    }
     const initial = new Map([one, ...unchanged].map(pkg => [pkg.id, pkg]));
     for (const id of [router, agent, tools]) {
       await api.install(initial.get(id));

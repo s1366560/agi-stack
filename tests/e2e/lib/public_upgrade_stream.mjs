@@ -5,8 +5,8 @@ import { connectRawWs, connectTicketWs } from './ws_client.mjs';
 
 const agent = 'agistack.agent-runtime';
 
-// 0.3.1 normalizes arrays of text parts. Deliver the second array after
-// rollback, so finishing with 0.3.0 would lose text or fail the request.
+// Split arrays of text parts across the rollback. The in-flight request
+// must finish with all segments in their original order.
 function segmented(gate, first, last) {
   return async (_request, response) => {
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
