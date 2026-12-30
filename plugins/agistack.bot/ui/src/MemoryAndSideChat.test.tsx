@@ -575,7 +575,7 @@ describe('BotWorkspace integration: lazy fetch, /side, /new-part, and MemoryModa
     expect(composer).toHaveValue('/new-part @Coder ');
     fireEvent.keyDown(composer, { key: 'Enter' });
     await waitFor(() => expect(postedControls).toContainEqual(expect.objectContaining({ action: 'new_part', task_id: 'room:eng', text: '@Coder' })));
-    expect(composer).toHaveValue('');
+    await waitFor(() => expect(composer).toHaveValue(''));
     expect(within(log).getByText('Room history stays visible')).toBeInTheDocument();
 
     rejectNextNewPart = true;

@@ -22,6 +22,7 @@ const bridge = 'agistack.browser';
 const team = 'agistack.subagent-team';
 const edge = 'agistack.cloud-edge';
 const sandbox = 'agistack.cloud-sandbox';
+const opensky = 'agistack.opensky';
 
 test('production UI loads all signed packages from their authorized graphs and fails closed on a denied entry',
   { timeout: 900000 }, async t => {
@@ -31,7 +32,7 @@ test('production UI loads all signed packages from their authorized graphs and f
     const ids = readdirSync(plugins).filter(id => id.startsWith('agistack.') &&
       existsSync(join(plugins, id, 'ui', 'src')));
     assert.ok(ids.includes(agent) && ids.includes('agistack.llm-router'));
-    const unleased = [edge, sandbox, bridge];
+    const unleased = [edge, sandbox, bridge, opensky];
     for (const id of [cua, ...unleased]) assert.ok(ids.includes(id), id);
     const leased = ids.filter(id => !unleased.includes(id));
     // The Browser plugin now depends on the MCP service at activation.
@@ -128,6 +129,9 @@ test('production UI loads all signed packages from their authorized graphs and f
       const status = (id, path) => page.waitForResponse(response =>
         new URL(response.url()).pathname === '/api/v1/p/' + id + path && response.ok());
       await Promise.all([status(bridge, '/status'), checkSignedSurfaces(page, bar, navigate)]);
+      // OpenSky resolves its workbench through the authorized boot graph.
+      await navigate(opensky + ':opensky-workbench');
+      await checkGuest(page, opensky, guest => guest.getByTestId('opensky-workbench'), { styled: true });
       await navigate(cua + ':computer-use');
       const leaseId = await checkGuest(page, cua, guest => guest.getByTestId('cua-settings-panel'), {styled:true});
       const computerUse = leases.get(leaseId);
