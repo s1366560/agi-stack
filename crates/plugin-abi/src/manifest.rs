@@ -571,6 +571,7 @@ impl PluginManifestV2 {
                 mcp_servers: Vec::new(),
                 limits: PluginRuntimeLimits::default(),
                 intervals: Vec::new(),
+                policy_retention: None,
             },
             dependencies: Vec::new(),
             provides: Vec::new(),
@@ -694,6 +695,7 @@ impl PluginManifestV2 {
         self.validate_native_companion()?;
         self.validate_desktop_helper()?;
         self.validate_intervals()?;
+        self.validate_policy_retention()?;
         for route in &self.routes {
             let method = route.method.to_ascii_uppercase();
             if (method == "WS" && route.response_mode == RouteResponseMode::SseStream)

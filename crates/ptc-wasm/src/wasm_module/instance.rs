@@ -13,8 +13,28 @@ use wasmtime::{
 
 pub(super) const HOST_REQUEST: usize = MIB / 4;
 
+#[async_trait]
+pub(super) trait PinnedPolicyHost: Send + Sync {
+    fn current_artifact(&self) -> Option<&str>;
+    fn previous_artifact(&self) -> Option<&str>;
+    async fn eval_pinned_policy(
+        &self,
+        principal: PrincipalContext,
+        artifact: &str,
+        op: &str,
+        input: Value,
+    ) -> RuntimeResult<Value>;
+}
+
+pub(super) struct LocalImportContext {
+    pub(super) host: ScopedHostApi,
+    pub(super) principal: PrincipalContext,
+    pub(super) journal_caller: JournalCaller,
+    pub(super) policy: Option<Arc<dyn PinnedPolicyHost>>,
+}
+
 enum ImportTarget {
-    Local(Box<(ScopedHostApi, PrincipalContext, JournalCaller)>),
+    Local(Box<LocalImportContext>),
     Process(Callbacks),
 }
 
@@ -141,9 +161,7 @@ async fn host_call(
     // not charged against the 5s-30s Wasm execution wall budget.
     caller.as_context_mut().set_epoch_deadline(u64::MAX / 2);
     let reply = match &mut target {
-        ImportTarget::Local(binding) => {
-            dispatch_host_op(&op_bytes, &raw_bytes, &binding.0, &binding.1, &binding.2).await?
-        }
+        ImportTarget::Local(ctx) => dispatch_host_op(&op_bytes, &raw_bytes, ctx).await?,
         ImportTarget::Process(callbacks) => {
             callbacks
                 .request(process_call(&op_bytes, &raw_bytes)?)
@@ -392,6 +410,8 @@ impl Guest {
         host: &ScopedHostApi,
         principal: PrincipalContext,
         journal_caller: JournalCaller,
+        policy: Option<Arc<dyn PinnedPolicyHost>>,
+        pure_no_imports: bool,
         kind: u32,
         request: &T,
     ) -> Result<R> {
@@ -399,11 +419,19 @@ impl Guest {
         if host.has_stream_policy() {
             self.execution = host.execution_identity();
         }
-        // Policy calls operate only on adapter-supplied data. No service
-        // guest receives a host import, even if it exports a normal event ABI.
-        let caller = (kind != 5
+        // Policy calls operate only on adapter-supplied data. No pure policy
+        // or service guest receives a host import, even if it exports an event ABI.
+        let caller = (!pure_no_imports
+            && kind != 5
             && !agistack_runtime::scoped_api::service::stream_service(host.manifest()))
-        .then(|| ImportTarget::Local(Box::new((host.clone(), principal, journal_caller))));
+        .then(|| {
+            ImportTarget::Local(Box::new(LocalImportContext {
+                host: host.clone(),
+                principal,
+                journal_caller,
+                policy,
+            }))
+        });
         self.invoke_with(caller, kind, request).await
     }
 

@@ -306,6 +306,7 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         .events()
         .set_audit_clock(move || start.elapsed().as_millis() as u64);
     kernel.attach_journal_port(journal.clone());
+    if journal.shared_scheduling() { kernel.set_journal_project_id(project_id.clone()); }
     let current_identity = Arc::new(HostIdentity {
         desktop: cli.profile == HostProfile::Desktop,
         identity: Arc::clone(&identity),

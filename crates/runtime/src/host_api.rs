@@ -145,6 +145,8 @@ impl HostKernel {
                 "execution:process:v2".to_owned(),
                 "wasm_abi:journal:v1".to_owned(),
                 crate::CAP_WASM_ABI_INTERVAL_V1.to_owned(),
+                crate::CAP_WASM_ABI_SHARED_CATALOG_V1.to_owned(),
+                crate::CAP_WASM_ABI_POLICY_RETENTION_V1.to_owned(),
             ]))),
             verified_package_contracts: Arc::new(RwLock::new(BTreeMap::new())),
         }

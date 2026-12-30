@@ -574,6 +574,11 @@ impl GuestCallbacks for PoolHandle {
             GuestEventKind::Subscribe => format!("event:subscribe:{}", env.topic),
             GuestEventKind::Request => format!("event:handle:{}", env.topic),
             GuestEventKind::Intercept => format!("event:intercept:{}", env.topic),
+            GuestEventKind::PurePolicy => {
+                return Err(RuntimeError::Other(
+                    "pure policy evaluation requires in-process wasm_module".into(),
+                ));
+            }
         };
         let allow_retry = matches!(kind, GuestEventKind::Request)
             && env

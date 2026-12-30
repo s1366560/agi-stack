@@ -59,6 +59,9 @@ fn check(scope: &JournalScope) -> CoreResult<()> {
     Ok(())
 }
 
+#[path = "journal_policy.rs"]
+mod policy;
+
 #[derive(Clone)]
 pub struct SqliteJournal(SqliteDb);
 impl SqliteStore {
@@ -68,6 +71,102 @@ impl SqliteStore {
 }
 #[async_trait]
 impl ScopedJournalPort for SqliteJournal {
+    fn supports_policy_retention(&self) -> bool {
+        true
+    }
+
+    async fn policy_in_use(
+        &self,
+        plugin: &str,
+        spec: &agistack_runtime::journal::JournalRetention,
+        artifact: &str,
+    ) -> RuntimeResult<bool> {
+        let plugin = plugin.to_owned();
+        let spec = spec.clone();
+        let artifact = artifact.to_owned();
+        self.0
+            .read_async(move |db| policy::referenced(db, &plugin, &spec, &artifact))
+            .await
+            .map_err(failure)
+    }
+
+    async fn prepare_policies(
+        &self,
+        plugin: &str,
+        spec: &agistack_runtime::journal::JournalRetention,
+        retire: &[String],
+        install: Option<&str>,
+        ticket: &str,
+    ) -> RuntimeResult<bool> {
+        let plugin = plugin.to_owned();
+        let spec = spec.clone();
+        let retire = retire.to_vec();
+        let install = install.map(str::to_owned);
+        let ticket = ticket.to_owned();
+        self.0
+            .write_async(move |db| {
+                let tx = db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(db_error)?;
+                let ok = policy::prepare(&tx, &plugin, &spec, &retire, install.as_deref(), &ticket)?;
+                if ok {
+                    tx.commit().map_err(db_error)?;
+                }
+                Ok(ok)
+            })
+            .await
+            .map_err(failure)
+    }
+
+    async fn settle_policies(
+        &self,
+        plugin: &str,
+        spec: &agistack_runtime::journal::JournalRetention,
+        ticket: &str,
+        committed: bool,
+    ) -> RuntimeResult<()> {
+        let plugin = plugin.to_owned();
+        let spec = spec.clone();
+        let ticket = ticket.to_owned();
+        self.0
+            .write_async(move |db| {
+                let tx = db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(db_error)?;
+                policy::settle(&tx, &plugin, &spec, &ticket, committed)?;
+                tx.commit().map_err(db_error)?;
+                Ok(())
+            })
+            .await
+            .map_err(failure)
+    }
+
+    async fn transition_policies(
+        &self,
+        plugin: &str,
+        spec: &agistack_runtime::journal::JournalRetention,
+        retire: &[String],
+        install: Option<&str>,
+    ) -> RuntimeResult<bool> {
+        let plugin = plugin.to_owned();
+        let spec = spec.clone();
+        let retire = retire.to_vec();
+        let install = install.map(str::to_owned);
+        self.0
+            .write_async(move |db| {
+                let tx = db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(db_error)?;
+                let ok = policy::transition(&tx, &plugin, &spec, &retire, install.as_deref())?;
+                if ok {
+                    tx.commit().map_err(db_error)?;
+                }
+                Ok(ok)
+            })
+            .await
+            .map_err(failure)
+    }
+
     async fn load(&self, k: JournalScope) -> RuntimeResult<Option<(i64, String)>> {
         self.0.read_async(move|db|{
             check(&k)?;
@@ -139,9 +238,14 @@ impl ScopedJournalPort for SqliteJournal {
     }
 
     async fn compare_and_append(&self, k: JournalScope, b: JournalBatch) -> RuntimeResult<bool> {
-        self.0.write_async(move|db|{
+        let admission_closed = self.0.write_async(move|db|{
             let tx=db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_error)?;
             check(&k)?;
+            if let Some((project, artifact)) = &b.policy_admission {
+                if !policy::check_policy_admission(&tx, &k.plugin, project.as_deref(), artifact)? {
+                    return Ok(None);
+                }
+            }
             if let Some(ticket)=&b.publication {
                 let valid=tx.query_row("SELECT rev FROM plugin_journal_state WHERE plugin_id=?1 AND tenant='' AND owner='' AND body=?2",
                     params![ticket.namespace(),ticket.code()],|r|r.get::<_,i64>(0)).optional().map_err(db_error)?;
@@ -154,7 +258,7 @@ impl ScopedJournalPort for SqliteJournal {
                 tx.execute("UPDATE plugin_journal_state SET rev=rev+1,due=?4,body=?5 WHERE plugin_id=?1 AND tenant=?2 AND owner=?3 AND rev=?6",
                     params![k.plugin,k.tenant,k.user,b.due,b.body,b.expected_revision])
             }.map_err(db_error)?;
-            if changed!=1 {return Ok(false)}
+            if changed!=1 {return Ok(Some(false))}
             for (category,channel,seq) in b.trim {
                 tx.execute("DELETE FROM plugin_journal_entries WHERE plugin_id=?1 AND tenant=?2 AND owner=?3 AND category=?4 AND channel=?5 AND seq<=?6",
                     params![k.plugin,k.tenant,k.user,category,channel,seq]).map_err(db_error)?;
@@ -169,11 +273,19 @@ impl ScopedJournalPort for SqliteJournal {
             check(&k)?;
             if let Some(expiry)=b.expires_at {
                 if !tx.query_row("SELECT CAST(unixepoch('subsec')*1000 AS INTEGER) < ?1",[expiry],|row|row.get::<_,bool>(0)).map_err(db_error)? {
-                    return Ok(false)
+                    return Ok(Some(false))
                 }
             }
             tx.commit().map_err(db_error)?;
-            Ok(true)
-        }).await.map_err(failure)
+            Ok(Some(true))
+        }).await.map_err(failure)?;
+        match admission_closed {
+            Some(committed) => Ok(committed),
+            None => Err(RuntimeError::Other("policy admission closed".into())),
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "journal_policy_tests.rs"]
+mod policy_tests;

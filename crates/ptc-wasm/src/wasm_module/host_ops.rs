@@ -2,7 +2,6 @@
 use super::instance::map_host_err;
 use super::*;
 use crate::process::HostCall;
-use agistack_runtime::journal::JournalCaller;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -263,6 +262,50 @@ pub(super) fn process_call(op: &[u8], raw: &[u8]) -> Result<HostCall> {
         }
         b"timer_list" => HostCall::TimerList,
         b"timer_mint_id" => HostCall::TimerMintId,
+        b"shared_catalog_get" => {
+            let req: KeyReq =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
+            validate_key(&req.key)?;
+            HostCall::SharedCatalogGet { key: req.key }
+        }
+        b"shared_catalog_list" => {
+            let req: PrefixReq =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
+            if req.prefix.len() > 512 {
+                return Err(Error::msg("invalid guest storage prefix"));
+            }
+            HostCall::SharedCatalogList { prefix: req.prefix }
+        }
+        b"shared_catalog_create_if_absent" => {
+            let req: SetReq =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
+            validate_key(&req.key)?;
+            HostCall::SharedCatalogCreateIfAbsent {
+                key: req.key,
+                value: req.value,
+            }
+        }
+        b"shared_catalog_put" => {
+            let req: SetReq =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
+            validate_key(&req.key)?;
+            HostCall::SharedCatalogPut {
+                key: req.key,
+                value: req.value,
+            }
+        }
+        b"shared_catalog_delete" => {
+            let req: KeyReq =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
+            validate_key(&req.key)?;
+            HostCall::SharedCatalogDelete { key: req.key }
+        }
+        b"host_runtime_info" => HostCall::HostRuntimeInfo,
+        b"eval_pinned_policy" => {
+            let request: abi::AbiEvalPinnedPolicyRequest =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid policy request"))?;
+            HostCall::EvalPinnedPolicy { request }
+        }
         _ => return Err(Error::msg("unsupported process import")),
     })
 }
@@ -270,10 +313,11 @@ pub(super) fn process_call(op: &[u8], raw: &[u8]) -> Result<HostCall> {
 pub(super) async fn dispatch_host_op(
     op: &[u8],
     raw: &[u8],
-    host: &ScopedHostApi,
-    principal: &PrincipalContext,
-    journal_caller: &JournalCaller,
+    ctx: &super::instance::LocalImportContext,
 ) -> Result<std::result::Result<Value, abi::PluginError>> {
+    let host = &ctx.host;
+    let principal = &ctx.principal;
+    let journal_caller = &ctx.journal_caller;
     match op {
         b"events_request" => {
             let req = event_request(raw)?;
@@ -390,7 +434,95 @@ pub(super) async fn dispatch_host_op(
                 .map(|keys| json!(keys))
                 .map_err(|e| map_host_err("storage_list", e)))
         }
+        b"shared_catalog_get" => {
+            let req: KeyReq =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
+            validate_key(&req.key)?;
+            Ok(host
+                .shared_catalog_get(principal, &req.key)
+                .await
+                .map(|opt| json!({"found": opt.is_some(), "value": opt}))
+                .map_err(|e| map_host_err("shared_catalog_get", e)))
+        }
+        b"shared_catalog_list" => {
+            let req: PrefixReq =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
+            if req.prefix.len() > 512 {
+                return Err(Error::msg("invalid guest storage prefix"));
+            }
+            Ok(host
+                .shared_catalog_list(principal, &req.prefix)
+                .await
+                .map(|keys| json!(keys))
+                .map_err(|e| map_host_err("shared_catalog_list", e)))
+        }
+        b"shared_catalog_create_if_absent" => {
+            let req: SetReq =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
+            validate_key(&req.key)?;
+            match host
+                .shared_catalog_create_if_absent(principal, &req.key, req.value)
+                .await
+            {
+                Ok(true) => Ok(Ok(Value::Null)),
+                Ok(false) => Ok(Err(abi::PluginError::new(
+                    "conflict",
+                    "shared catalog key already exists",
+                ))),
+                Err(e) => Ok(Err(map_host_err("shared_catalog_create_if_absent", e))),
+            }
+        }
+        b"shared_catalog_put" => {
+            let req: SetReq =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
+            validate_key(&req.key)?;
+            Ok(host
+                .shared_catalog_put(principal, &req.key, req.value)
+                .await
+                .map(|()| Value::Null)
+                .map_err(|e| map_host_err("shared_catalog_put", e)))
+        }
+        b"shared_catalog_delete" => {
+            let req: KeyReq =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest request"))?;
+            validate_key(&req.key)?;
+            Ok(host
+                .shared_catalog_delete(principal, &req.key)
+                .await
+                .map(Value::Bool)
+                .map_err(|e| map_host_err("shared_catalog_delete", e)))
+        }
         b"runtime_profile" => Ok(Ok(Value::String(host.runtime_profile().to_owned()))),
+        b"host_runtime_info" => {
+            let info = abi::AbiHostRuntimeInfo {
+                profile: host.runtime_profile().to_owned(),
+                shared_scheduling: host.journal_shared_scheduling(),
+                project_id: host.journal_project_id(),
+                artifact: ctx
+                    .policy
+                    .as_deref()
+                    .and_then(|p| p.current_artifact())
+                    .map(str::to_owned),
+            };
+            Ok(Ok(json!(info)))
+        }
+        b"eval_pinned_policy" => {
+            let req: abi::AbiEvalPinnedPolicyRequest =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid policy request"))?;
+            if req.artifact.trim().is_empty() || req.op.trim().is_empty() {
+                return Err(Error::msg("invalid policy evaluation request"));
+            }
+            let Some(policy) = ctx.policy.as_ref() else {
+                return Ok(Err(abi::PluginError::new(
+                    "eval_pinned_policy",
+                    "pinned policy evaluator unavailable",
+                )));
+            };
+            Ok(policy
+                .eval_pinned_policy(principal.clone(), &req.artifact, &req.op, req.input)
+                .await
+                .map_err(|e| map_host_err("eval_pinned_policy", e)))
+        }
         b"clock_now_ms" => {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -446,8 +578,13 @@ pub(super) async fn dispatch_host_op(
                     Ok(bound) => bound,
                     Err(e) => return Ok(Err(map_host_err("permission_denied", e))),
                 };
+            let policy_ctx = agistack_runtime::journal::GuestPolicyCommitContext {
+                host,
+                current_artifact: ctx.policy.as_deref().and_then(|p| p.current_artifact()),
+                previous_artifact: ctx.policy.as_deref().and_then(|p| p.previous_artifact()),
+            };
             Ok(journal
-                .compare_and_append_guest(&tenant, &user, req.batch)
+                .compare_and_append_guest(&tenant, &user, req.batch, Some(policy_ctx))
                 .await
                 .map(|res| json!(res))
                 .map_err(|e| map_host_err("journal_compare_and_append", e)))

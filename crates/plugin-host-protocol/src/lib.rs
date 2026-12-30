@@ -148,6 +148,27 @@ pub enum HostCall {
     },
     TimerList,
     TimerMintId,
+    SharedCatalogGet {
+        key: String,
+    },
+    SharedCatalogList {
+        prefix: String,
+    },
+    SharedCatalogCreateIfAbsent {
+        key: String,
+        value: Value,
+    },
+    SharedCatalogPut {
+        key: String,
+        value: Value,
+    },
+    SharedCatalogDelete {
+        key: String,
+    },
+    HostRuntimeInfo,
+    EvalPinnedPolicy {
+        request: agistack_plugin_abi::AbiEvalPinnedPolicyRequest,
+    },
 }
 
 pub fn encode_wasm(bytes: &[u8]) -> io::Result<String> {

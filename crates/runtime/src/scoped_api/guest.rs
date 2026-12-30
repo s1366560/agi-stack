@@ -5,11 +5,12 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum GuestEventKind {
     Subscribe,
     Request,
     Intercept,
+    PurePolicy,
 }
 
 #[async_trait]

@@ -7,8 +7,10 @@ use agistack_plugin_abi::{
     AbiJournalPageQuery,
 };
 
-use super::{denied, JournalBatch, JournalEntry, JournalQuery, ScopedJournal};
-use crate::{EventEnvelope, PrincipalContext, RuntimeResult, ScopedHostApi};
+use super::{
+    denied, JournalBatch, JournalEntry, JournalQuery, ScopedJournal, JOURNAL_CAPABILITY,
+};
+use crate::{EventEnvelope, PrincipalContext, RuntimeError, RuntimeResult, ScopedHostApi};
 
 /// Non-serializable Host-side proof of the authenticated caller eligible for
 /// journal and timer binding inside a guest invocation.
@@ -92,6 +94,62 @@ impl ScopedHostApi {
     }
 }
 
+/// Host-attested policy admission context for standalone `[runtime.policy_retention]`
+/// Wasm guests. Never supplied by the guest payload.
+pub struct GuestPolicyCommitContext<'a> {
+    pub host: &'a ScopedHostApi,
+    pub current_artifact: Option<&'a str>,
+    pub previous_artifact: Option<&'a str>,
+}
+
+fn verify_policy_entries(
+    spec: &crate::PolicyRetentionSpec,
+    entries: &[AbiJournalEntry],
+    admit_policy: bool,
+    project: Option<&str>,
+    current: Option<&str>,
+    previous: Option<&str>,
+) -> RuntimeResult<()> {
+    for entry in entries {
+        if entry.category != spec.journal_category {
+            continue;
+        }
+        let body: serde_json::Value = serde_json::from_str(&entry.body)
+            .map_err(|_| RuntimeError::Other("invalid policy retention journal entry".into()))?;
+        if let Some(entry_proj) = body.get("project").and_then(serde_json::Value::as_str) {
+            if project != Some(entry_proj) {
+                return Err(RuntimeError::Other(
+                    "journal checkpoint project mismatch".into(),
+                ));
+            }
+        }
+        if let Some(cp) = body.get("checkpoint").filter(|v| !v.is_null()) {
+            let digest = cp
+                .get("artifact")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| RuntimeError::Other("missing checkpoint artifact".into()))?;
+            let allowed = if admit_policy {
+                current == Some(digest)
+            } else {
+                current == Some(digest) || previous == Some(digest)
+            };
+            if !allowed {
+                return Err(RuntimeError::PermissionDenied {
+                    plugin: "journal".into(),
+                    capability: JOURNAL_CAPABILITY.into(),
+                    reason: "forged checkpoint artifact digest rejected".into(),
+                });
+            }
+        } else if admit_policy {
+            return Err(RuntimeError::Other(
+                "admit_policy requires signed checkpoint artifact".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl ScopedJournal {
     pub async fn load_guest(
         &self,
@@ -143,14 +201,55 @@ impl ScopedJournal {
         tenant: &str,
         user: &str,
         batch: AbiJournalAppendBatch,
+        policy_ctx: Option<GuestPolicyCommitContext<'_>>,
     ) -> RuntimeResult<AbiJournalAppendResult> {
+        let mut _admission_guard = None;
+        let policy_admission = if let Some(ctx) = policy_ctx {
+            if let Some(spec) = &ctx.host.manifest().runtime.policy_retention {
+                let project = ctx.host.journal_project_id();
+                verify_policy_entries(
+                    spec,
+                    &batch.append,
+                    batch.admit_policy,
+                    project.as_deref(),
+                    ctx.current_artifact,
+                    ctx.previous_artifact,
+                )?;
+                if batch.admit_policy {
+                    let artifact = ctx
+                        .current_artifact
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            RuntimeError::Other("signed artifact required for policy admission".into())
+                        })?;
+                    _admission_guard = Some(ctx.host.admit_policy_run()?);
+                    Some((project, artifact.to_owned()))
+                } else {
+                    None
+                }
+            } else if batch.admit_policy {
+                return Err(RuntimeError::PermissionDenied {
+                    plugin: ctx.host.plugin_id().to_owned(),
+                    capability: JOURNAL_CAPABILITY.into(),
+                    reason: "admit_policy requires [runtime.policy_retention]".into(),
+                });
+            } else {
+                None
+            }
+        } else if batch.admit_policy {
+            return Err(RuntimeError::Other(
+                "admit_policy is unavailable in this execution context".into(),
+            ));
+        } else {
+            None
+        };
         let committed = self
             .compare_and_append(
                 tenant,
                 user,
                 JournalBatch {
                     publication: None,
-                    policy_admission: None,
+                    policy_admission,
                     expected_revision: batch.expected_revision,
                     due: None,
                     body: batch.body,
@@ -166,7 +265,7 @@ impl ScopedJournal {
                         })
                         .collect(),
                     trim: batch.trim,
-                    expires_at: None,
+                    expires_at: batch.expires_at_ms,
                 },
             )
             .await?;

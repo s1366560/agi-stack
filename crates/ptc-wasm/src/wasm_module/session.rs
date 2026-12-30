@@ -74,7 +74,15 @@ impl Mount {
         let invoke = async {
             let mut guest = code.start(code.guest_config(&self.host)).await?;
             let value = guest
-                .invoke(&self.host, principal, journal_caller, kind, input)
+                .invoke(
+                    &self.host,
+                    principal,
+                    journal_caller,
+                    self.policy_host(),
+                    false,
+                    kind,
+                    input,
+                )
                 .await?;
             guest.dispose().await;
             Result::<R>::Ok(value)

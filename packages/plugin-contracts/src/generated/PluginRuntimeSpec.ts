@@ -6,5 +6,6 @@ import type { PluginNativeCompanionSpec } from "./PluginNativeCompanionSpec";
 import type { PluginRuntimeKind } from "./PluginRuntimeKind";
 import type { PluginRuntimeLimits } from "./PluginRuntimeLimits";
 import type { PluginToolSpec } from "./PluginToolSpec";
+import type { PolicyRetentionSpec } from "./PolicyRetentionSpec";
 
-export type PluginRuntimeSpec = { kind: PluginRuntimeKind, desktop_helper?: PluginNativeCompanionSpec, execution?: PluginExecution, activation?: PluginActivation, parallel?: boolean, entry: string | null, bytecode_entry?: string, tools: Array<PluginToolSpec>, allowed_host_tools: Array<string>, mcp_servers: Array<import('../json').Json>, limits: PluginRuntimeLimits, intervals?: Array<PluginIntervalSpec>, };
+export type PluginRuntimeSpec = { kind: PluginRuntimeKind, desktop_helper?: PluginNativeCompanionSpec, execution?: PluginExecution, activation?: PluginActivation, parallel?: boolean, entry: string | null, bytecode_entry?: string, tools: Array<PluginToolSpec>, allowed_host_tools: Array<string>, mcp_servers: Array<import('../json').Json>, limits: PluginRuntimeLimits, intervals?: Array<PluginIntervalSpec>, policy_retention?: PolicyRetentionSpec, };

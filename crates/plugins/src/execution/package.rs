@@ -192,6 +192,9 @@ impl GuestCallbacks for WasmPluginToolHost {
             GuestEventKind::Subscribe => self.call_event(env).await,
             GuestEventKind::Request => self.call_event_request(env).await,
             GuestEventKind::Intercept => self.call_event_intercept(env).await,
+            GuestEventKind::PurePolicy => {
+                Err("pure policy evaluation requires in-process wasm_module".into())
+            }
         }
         .map_err(RuntimeError::Other)
     }

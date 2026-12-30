@@ -85,10 +85,10 @@ pub use manifest::{
     PluginIntervalSpec, PluginManifestV2, PluginNativeCompanionSpec, PluginPermissionsSpec,
     PluginProjectionSpec, PluginRouteSpec, PluginRuntimeKind, PluginRuntimeLimits,
     PluginRuntimeSpec, PluginSettingsSpec, PluginToolSpec, PluginUiCommandSpec, PluginUiRenderer,
-    PluginUiSlotSpec, PluginUiSpec, PluginUiViewChrome, PluginUiViewSpec, ProgramVariantSpec,
-    RouteAuthMode, RouteResponseMode, SettingsScope, NATIVE_COMPANION_CHUNK_BYTES,
-    NATIVE_COMPANION_MAX_BYTES, PLUGIN_SCHEMA_VERSION_V2, PLUGIN_SCHEMA_VERSION_V2_1,
-    PLUGIN_SCHEMA_VERSION_V2_2,
+    PluginUiSlotSpec, PluginUiSpec, PluginUiViewChrome, PluginUiViewSpec, PolicyRetentionSpec,
+    ProgramVariantSpec, RouteAuthMode, RouteResponseMode, SettingsScope,
+    NATIVE_COMPANION_CHUNK_BYTES, NATIVE_COMPANION_MAX_BYTES, PLUGIN_SCHEMA_VERSION_V2,
+    PLUGIN_SCHEMA_VERSION_V2_1, PLUGIN_SCHEMA_VERSION_V2_2, SHARED_CATALOG_CAPABILITY,
 };
 pub use plugin::{
     dependency_version_satisfies, CapabilityRegistry, FiberInfo, FiberState, PluginMetadata,
@@ -98,7 +98,9 @@ pub use routes::{
     format_sse_frame, HostRouteRegistry, MatchedRoute, PluginBodyStream, PluginHttpBody,
     PluginHttpRequest, PluginHttpResponse, PluginRouteHandler, RegisteredRouteInfo,
 };
-pub use scoped_api::{DesktopHelper, ScopedHostApi};
+pub use scoped_api::{
+    DesktopHelper, ScopedHostApi, CAP_WASM_ABI_POLICY_RETENTION_V1, CAP_WASM_ABI_SHARED_CATALOG_V1,
+};
 pub use security::{
     permission_matches, CatalogPermissionEntry, PermissionGrantTable, PrincipalContext,
     SecurityAuditRecord, HOST_PERM_EVENTS_INSPECT, HOST_PERM_EVENTS_PUBLISH,

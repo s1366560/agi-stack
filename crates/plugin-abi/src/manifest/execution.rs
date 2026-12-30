@@ -109,6 +109,9 @@ pub struct PluginRuntimeSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(test, ts(as = "Option<Vec<PluginIntervalSpec>>", optional))]
     pub intervals: Vec<PluginIntervalSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub policy_retention: Option<PolicyRetentionSpec>,
 }
 
 impl PluginRuntimeSpec {
@@ -146,6 +149,7 @@ impl PluginManifestV2 {
         if non_v1_routes
             || !self.runtime.tools.is_empty()
             || !self.runtime.intervals.is_empty()
+            || self.runtime.policy_retention.is_some()
             || self.events != PluginEventsSpec::default()
             || !self.permissions.declares.is_empty()
             || self.settings != PluginSettingsSpec::default()
@@ -219,6 +223,69 @@ impl PluginManifestV2 {
                 return Err(format!(
                     "runtime.intervals entry '{}' topic '{}' must be declared in events.handles with event:handle grant",
                     spec.id, spec.topic
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_policy_retention(&self) -> Result<(), String> {
+        let Some(spec) = &self.runtime.policy_retention else {
+            return Ok(());
+        };
+        if !self.supports_portable_runtime()
+            || self.runtime.kind != PluginRuntimeKind::WasmModule
+            || !self.runtime.parallel
+            || self.runtime.is_process()
+        {
+            return Err(
+                "runtime.policy_retention requires an in-process parallel Schema 2.1+ wasm_module"
+                    .into(),
+            );
+        }
+        if !self
+            .permissions
+            .required
+            .iter()
+            .any(|p| p == "storage:journal:self")
+        {
+            return Err(
+                "runtime.policy_retention requires 'storage:journal:self' in permissions.required"
+                    .into(),
+            );
+        }
+        let valid_ident = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        if !valid_ident(&spec.journal_category) {
+            return Err("runtime.policy_retention.journal_category is invalid".into());
+        }
+        if spec.active_states.is_empty()
+            || spec.active_states.len() > 16
+            || spec.terminal_states.is_empty()
+            || spec.terminal_states.len() > 16
+        {
+            return Err(
+                "runtime.policy_retention requires 1..=16 active_states and 1..=16 terminal_states"
+                    .into(),
+            );
+        }
+        let mut active = BTreeSet::new();
+        for s in &spec.active_states {
+            if !valid_ident(s) || !active.insert(s.as_str()) {
+                return Err(format!(
+                    "runtime.policy_retention.active_states has invalid or duplicate entry '{s}'"
+                ));
+            }
+        }
+        let mut terminal = BTreeSet::new();
+        for s in &spec.terminal_states {
+            if !valid_ident(s) || !terminal.insert(s.as_str()) || active.contains(s.as_str()) {
+                return Err(format!(
+                    "runtime.policy_retention.terminal_states has invalid, duplicate, or overlapping entry '{s}'"
                 ));
             }
         }
@@ -508,7 +575,15 @@ fn external_topic(topic: &str) -> bool {
 }
 
 fn allowed_process_host_port(topic: &str) -> bool {
-    matches!(topic, "host.ptc.eval" | "host.memory" | "host.graph")
+    matches!(
+        topic,
+        "host.ptc.eval"
+            | "host.memory"
+            | "host.graph"
+            | "host.task"
+            | "host.workspace_fs"
+            | "host.plugin_assets"
+    )
 }
 
 fn process_v1_permission(grant: &str, paths: &BTreeSet<&str>, slots: &BTreeSet<&str>) -> bool {
@@ -571,6 +646,7 @@ fn process_permission(grant: &str, ctx: &ProcessGrantContext<'_>) -> bool {
             | "ui:client_module"
             | "storage:kv:self"
             | "storage:journal:self"
+            | SHARED_CATALOG_CAPABILITY
             | crate::TIMER_CAPABILITY
     )
 }

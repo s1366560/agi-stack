@@ -14,9 +14,9 @@ pub use timer::{
     TIMER_CAPABILITY,
 };
 pub use transport::{
-    AbiJournalAppendBatch, AbiJournalAppendResult, AbiJournalEntry, AbiJournalLoad,
-    AbiJournalPageQuery, CallContext, EventEnvelope, PluginError, PluginHttpRequest,
-    PluginHttpResponse, ProjectionFoldInput, ToolInput,
+    AbiEvalPinnedPolicyRequest, AbiHostRuntimeInfo, AbiJournalAppendBatch, AbiJournalAppendResult,
+    AbiJournalEntry, AbiJournalLoad, AbiJournalPageQuery, CallContext, EventEnvelope, PluginError,
+    PluginHttpRequest, PluginHttpResponse, ProjectionFoldInput, ToolInput,
 };
 
 /// Explicit dispatch contracts. Legacy publishers without a mode retain serial delivery.

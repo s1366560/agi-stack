@@ -505,6 +505,44 @@
               }
             }
           }
+        },
+        "policy_retention": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["journal_category", "active_states", "terminal_states"],
+          "description": "Declarative journal retention metadata for standalone dual-slot policy-retaining Wasm plugins.",
+          "properties": {
+            "journal_category": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z0-9_.-]+$"
+            },
+            "active_states": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[A-Za-z0-9_.-]+$"
+              }
+            },
+            "terminal_states": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[A-Za-z0-9_.-]+$"
+              }
+            }
+          }
         }
       }
     },

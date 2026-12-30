@@ -508,8 +508,13 @@ async fn callback(
             let (journal, tenant, user) = host
                 .bind_journal_caller(&permission, journal_caller)
                 .map_err(|e| map_host_err("permission_denied", e))?;
+            let policy_ctx = agistack_runtime::journal::GuestPolicyCommitContext {
+                host,
+                current_artifact: None,
+                previous_artifact: None,
+            };
             journal
-                .compare_and_append_guest(&tenant, &user, batch)
+                .compare_and_append_guest(&tenant, &user, batch, Some(policy_ctx))
                 .await
                 .map(|res| json!(res))
                 .map_err(|e| map_host_err("journal_compare_and_append", e))
@@ -539,5 +544,46 @@ async fn callback(
             .await
             .map(Value::String)
             .map_err(|e| map_host_err("timer_mint_id", e)),
+        HostCall::SharedCatalogGet { key } => host
+            .shared_catalog_get(principal, &key)
+            .await
+            .map(|opt| json!({ "found": opt.is_some(), "value": opt }))
+            .map_err(|e| map_host_err("shared_catalog_get", e)),
+        HostCall::SharedCatalogList { prefix } => host
+            .shared_catalog_list(principal, &prefix)
+            .await
+            .map(|keys| json!(keys))
+            .map_err(|e| map_host_err("shared_catalog_list", e)),
+        HostCall::SharedCatalogCreateIfAbsent { key, value } => match host
+            .shared_catalog_create_if_absent(principal, &key, value)
+            .await
+        {
+            Ok(true) => Ok(Value::Null),
+            Ok(false) => Err(abi::PluginError::new(
+                "conflict",
+                "shared catalog key already exists",
+            )),
+            Err(e) => Err(map_host_err("shared_catalog_create_if_absent", e)),
+        },
+        HostCall::SharedCatalogPut { key, value } => host
+            .shared_catalog_put(principal, &key, value)
+            .await
+            .map(|()| Value::Null)
+            .map_err(|e| map_host_err("shared_catalog_put", e)),
+        HostCall::SharedCatalogDelete { key } => host
+            .shared_catalog_delete(principal, &key)
+            .await
+            .map(Value::Bool)
+            .map_err(|e| map_host_err("shared_catalog_delete", e)),
+        HostCall::HostRuntimeInfo => Ok(json!(abi::AbiHostRuntimeInfo {
+            profile: host.runtime_profile().to_owned(),
+            shared_scheduling: host.journal_shared_scheduling(),
+            project_id: host.journal_project_id(),
+            artifact: None,
+        })),
+        HostCall::EvalPinnedPolicy { .. } => Err(abi::PluginError::new(
+            "eval_pinned_policy",
+            "pinned policy evaluation requires in-process wasm_module",
+        )),
     }
 }

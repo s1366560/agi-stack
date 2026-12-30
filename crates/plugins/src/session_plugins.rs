@@ -326,6 +326,7 @@ impl SessionDynamicPluginManager {
                         allowed_host_tools: Vec::new(),
                         mcp_servers: Vec::new(),
                         intervals: Vec::new(),
+                        policy_retention: None,
                     };
                     WasmPluginToolHost::from_source(
                         revision.plugin_id.clone(),

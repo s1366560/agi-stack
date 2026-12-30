@@ -8,7 +8,9 @@ mod events;
 pub mod guest;
 mod sandbox;
 pub mod service;
+mod shared_catalog;
 pub use desktop_helper::DesktopHelper;
+pub use shared_catalog::{CAP_WASM_ABI_POLICY_RETENTION_V1, CAP_WASM_ABI_SHARED_CATALOG_V1};
 mod transport;
 
 use serde_json::Value;
@@ -554,6 +556,17 @@ impl ScopedHostApi {
 
     // ---- Isolated KV Storage API ----
 
+    fn reject_reserved_tenant(&self, tenant_id: &str) -> RuntimeResult<()> {
+        if tenant_id == crate::manifest::SHARED_CATALOG_TENANT {
+            return Err(RuntimeError::PermissionDenied {
+                plugin: self.plugin_id.clone(),
+                capability: "storage:kv:self".into(),
+                reason: "reserved host namespace is not accessible via storage:kv:self".into(),
+            });
+        }
+        Ok(())
+    }
+
     pub async fn storage_append_once(
         &self,
         tenant: &str,
@@ -561,6 +574,7 @@ impl ScopedHostApi {
         item: &str,
         value: Value,
     ) -> RuntimeResult<Value> {
+        self.reject_reserved_tenant(tenant)?;
         let cap = "storage:kv:self";
         self.require_capability(tenant, cap)?;
         if self.private_candidate()
@@ -586,12 +600,14 @@ impl ScopedHostApi {
     }
 
     pub async fn storage_get(&self, tenant_id: &str, key: &str) -> RuntimeResult<Option<Value>> {
+        self.reject_reserved_tenant(tenant_id)?;
         self.require_capability(tenant_id, "storage:kv:self")?;
         let port = self.kernel.storage_port()?;
         port.get_value(tenant_id, &self.resource_id, key).await
     }
 
     pub async fn storage_set(&self, tenant_id: &str, key: &str, value: Value) -> RuntimeResult<()> {
+        self.reject_reserved_tenant(tenant_id)?;
         self.require_capability(tenant_id, "storage:kv:self")?;
         let port = self.kernel.storage_port()?;
         self.current_writer()?;
@@ -600,6 +616,7 @@ impl ScopedHostApi {
     }
 
     pub async fn storage_delete(&self, tenant_id: &str, key: &str) -> RuntimeResult<bool> {
+        self.reject_reserved_tenant(tenant_id)?;
         self.require_capability(tenant_id, "storage:kv:self")?;
         let port = self.kernel.storage_port()?;
         self.current_writer()?;
@@ -607,6 +624,7 @@ impl ScopedHostApi {
     }
 
     pub async fn storage_list(&self, tenant_id: &str, prefix: &str) -> RuntimeResult<Vec<String>> {
+        self.reject_reserved_tenant(tenant_id)?;
         self.require_capability(tenant_id, "storage:kv:self")?;
         let port = self.kernel.storage_port()?;
         port.list_keys(tenant_id, &self.resource_id, prefix).await

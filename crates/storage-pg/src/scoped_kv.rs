@@ -163,6 +163,29 @@ impl ScopedStoragePort for PgScopedStorage {
         Ok(())
     }
 
+    async fn create_if_absent(
+        &self,
+        tenant_id: &str,
+        plugin_id: &str,
+        key: &str,
+        value: Value,
+    ) -> RuntimeResult<bool> {
+        let res = sqlx::query(
+            "INSERT INTO plugin_scoped_kv (tenant_id, plugin_id, key, value_json, updated_at_ms)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (tenant_id, plugin_id, key) DO NOTHING",
+        )
+        .bind(tenant_id)
+        .bind(plugin_id)
+        .bind(key)
+        .bind(value)
+        .bind(now_epoch_ms())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RuntimeError::Other(format!("pg scoped kv create_if_absent: {e}")))?;
+        Ok(res.rows_affected() == 1)
+    }
+
     async fn delete_value(
         &self,
         tenant_id: &str,

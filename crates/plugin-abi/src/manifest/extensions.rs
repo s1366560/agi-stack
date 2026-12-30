@@ -78,6 +78,27 @@ fn empty_state() -> Value {
     json!({})
 }
 
+pub const SHARED_CATALOG_CAPABILITY: &str = "storage:shared_catalog:self";
+pub const SHARED_CATALOG_TENANT: &str = "__host_shared_catalog__";
+
+/// Declarative journal retention metadata (`[runtime.policy_retention]`) allowing
+/// standalone dual-slot Wasm plugins to retain pinned policies across upgrades.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(
+    test,
+    ts(
+        export,
+        export_to = "../../../packages/plugin-contracts/src/generated/"
+    )
+)]
+pub struct PolicyRetentionSpec {
+    pub journal_category: String,
+    pub active_states: Vec<String>,
+    pub terminal_states: Vec<String>,
+}
+
 pub(super) fn validate_projections(specs: &[PluginProjectionSpec]) -> Result<(), String> {
     let mut ids = BTreeSet::new();
     for spec in specs {

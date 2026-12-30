@@ -13,10 +13,16 @@ const CATEGORY: &str = "workflow.run.v1";
 
 fn retention(project: Option<&str>) -> JournalRetention {
     JournalRetention {
-        category: CATEGORY,
+        category: CATEGORY.to_owned(),
         project: project.map(str::to_owned),
-        active: &["running", "awaiting_approval", "resumable"],
-        terminal: &["completed", "failed", "cancelled"],
+        active: ["running", "awaiting_approval", "resumable"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        terminal: ["completed", "failed", "cancelled"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
     }
 }
 

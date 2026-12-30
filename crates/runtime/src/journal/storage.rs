@@ -10,7 +10,7 @@ impl HostKernel {
     ) -> RuntimeResult<bool> {
         let port = self.journal.storage.read().map_err(|_| denied())?.clone();
         match port {
-            Some(port) if port.shared_scheduling() => {
+            Some(port) if port.supports_policy_retention() => {
                 port.policy_in_use(plugin, spec, artifact).await
             }
             _ if spec.project.is_some() => Err(denied()),
@@ -25,7 +25,7 @@ impl HostKernel {
     ) -> RuntimeResult<Option<PolicyJournal>> {
         let storage = self.journal.storage.read().map_err(|_| denied())?.clone();
         match storage {
-            Some(port) if port.shared_scheduling() => Ok(Some(PolicyJournal {
+            Some(port) if port.supports_policy_retention() => Ok(Some(PolicyJournal {
                 port,
                 plugin: plugin.to_owned(),
                 spec,
@@ -33,6 +33,17 @@ impl HostKernel {
             _ if spec.project.is_some() => Err(denied()),
             _ => Ok(None),
         }
+    }
+
+    pub fn policy_journal_for(
+        &self,
+        plugin: &str,
+        spec: &crate::PolicyRetentionSpec,
+    ) -> RuntimeResult<Option<PolicyJournal>> {
+        self.shared_policy_journal(
+            plugin,
+            JournalRetention::from_manifest(spec, self.journal_project_id()),
+        )
     }
 
     pub fn attach_journal_port(&self, port: Arc<dyn ScopedJournalPort>) {
@@ -46,15 +57,51 @@ impl HostKernel {
             *slot = Some(identity);
         }
     }
+
+    pub fn set_journal_project_id(&self, project_id: impl Into<String>) {
+        let id = project_id.into();
+        if let Ok(mut slot) = self.journal.project_id.write() {
+            *slot = (!id.trim().is_empty()).then_some(id);
+        }
+    }
+
+    pub fn journal_project_id(&self) -> Option<String> {
+        self.journal
+            .project_id
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+    }
+
+    pub fn journal_shared_scheduling(&self) -> bool {
+        self.journal
+            .storage
+            .read()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|port| port.shared_scheduling()))
+            .unwrap_or(false)
+    }
 }
 
 /// Host-only retention query for versioned journal runs. The adapter returns
 /// a boolean for one digest, never private records or owner identifiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JournalRetention {
-    pub category: &'static str,
+    pub category: String,
     pub project: Option<String>,
-    pub active: &'static [&'static str],
-    pub terminal: &'static [&'static str],
+    pub active: Vec<String>,
+    pub terminal: Vec<String>,
+}
+
+impl JournalRetention {
+    pub fn from_manifest(spec: &crate::PolicyRetentionSpec, project: Option<String>) -> Self {
+        Self {
+            category: spec.journal_category.clone(),
+            project,
+            active: spec.active_states.clone(),
+            terminal: spec.terminal_states.clone(),
+        }
+    }
 }
 
 #[async_trait]
@@ -62,6 +109,12 @@ pub trait ScopedJournalPort: Send + Sync {
     /// Whether independent Host processes can compete for the same due work.
     fn shared_scheduling(&self) -> bool {
         false
+    }
+
+    /// Whether this journal supports policy retention queries and 2-phase policy
+    /// preparation/settlement (true for both PostgreSQL and SQLite journals).
+    fn supports_policy_retention(&self) -> bool {
+        self.shared_scheduling()
     }
 
     /// Stage admission changes under the profile's durable intent digest.

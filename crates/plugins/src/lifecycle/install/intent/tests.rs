@@ -115,10 +115,10 @@ impl PluginFactory for Durable {
 
     fn journal_retention(&self) -> Option<agistack_runtime::journal::JournalRetention> {
         Some(agistack_runtime::journal::JournalRetention {
-            category: "demo.run",
+            category: "demo.run".into(),
             project: None,
-            active: &["waiting"],
-            terminal: &["done"],
+            active: vec!["waiting".into()],
+            terminal: vec!["done".into()],
         })
     }
 

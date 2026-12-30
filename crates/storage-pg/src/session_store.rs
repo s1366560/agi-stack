@@ -329,6 +329,26 @@ impl SessionPersistencePort for PgSessionStore {
         load_events_range_query(self.scope(), session_id, start_seq, end_seq_exclusive).await
     }
 
+    async fn read_document_generation(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+    ) -> CoreResult<Option<i64>> {
+        let rows = sqlx::query_as::<_, (String, i64)>(
+            "SELECT tenant_id, document_generation FROM session_headers
+             WHERE project_id = $1 AND session_id = $2 LIMIT 2",
+        )
+        .bind(&self.project_id)
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CoreError::Storage(format!("pg read document_generation: {e}")))?;
+        match rows.as_slice() {
+            [(owner, gen)] if owner == tenant_id => Ok(Some(*gen)),
+            _ => Ok(None),
+        }
+    }
+
     async fn read_header(&self, session_id: &str) -> CoreResult<Option<SessionHeader>> {
         let rows = if let Some(ref scope) = self.tenant_scope {
             sqlx::query(
