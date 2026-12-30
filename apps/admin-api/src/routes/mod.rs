@@ -92,6 +92,19 @@ async fn api_not_found() -> impl IntoResponse {
     )
 }
 
+async fn metrics_not_exposed() -> impl IntoResponse {
+    (
+        StatusCode::NOT_FOUND,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(json!({
+            "error": {
+                "code": "not_found",
+                "message": "metrics are served exclusively on the internal metrics listener",
+            }
+        })),
+    )
+}
+
 /// Build the main Admin Portal HTTP router mounted on `--bind` (`:8080`).
 pub fn build_api_router(state: AppState) -> Router {
     let protected = Router::new()
@@ -228,6 +241,7 @@ pub fn build_api_router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/readyz", get(readyz_handler))
+        .route("/metrics", get(metrics_not_exposed))
         .nest("/admin/api/v1", api_v1);
 
     if let Some(ref dist_dir) = state.web_dist {

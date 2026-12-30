@@ -390,6 +390,8 @@ export const PG_INTEGRATION_PATTERNS = Object.freeze([
   /^apps\/operator\/src\/backup_exec\//,
   /^apps\/operator\/tests\/pg_restore_docker\.rs$/,
   /^crates\/api\/src\/network_policy\.rs$/,
+  /^tests\/e2e\/admin_portal_isolation\.mjs$/,
+  /^tests\/e2e\/lib\/admin_portal_harness\.mjs$/,
 ]);
 
 export function formatGithubOutputs(plan) {

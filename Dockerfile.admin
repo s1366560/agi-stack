@@ -1,0 +1,56 @@
+# syntax=docker/dockerfile:1.7
+
+FROM node:26-slim AS web-builder
+WORKDIR /app
+RUN npm install -g pnpm@12.30.1 --no-audit --no-fund
+COPY pnpm-workspace.yaml pnpm-lock.yaml ./
+# Preserve workspace-relative paths so frozen-lockfile resolves @agistack/admin-web cleanly.
+RUN --mount=type=bind,target=/source \
+    cd /source && find apps/web apps/admin-web apps/desktop packages plugins -name package.json \
+        -exec cp --parents -t /app/ '{}' +
+RUN ELECTRON_SKIP_BINARY_DOWNLOAD=1 pnpm install --frozen-lockfile
+COPY apps/admin-web apps/admin-web
+COPY packages/admin-contracts packages/admin-contracts
+COPY packages/ui-primitives packages/ui-primitives
+RUN pnpm --filter @agistack/admin-web build
+
+FROM rust:1.100.1-trixie AS rust-builder
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+COPY crates crates
+COPY apps/host apps/host
+COPY apps/plugin-host apps/plugin-host
+COPY apps/execd apps/execd
+COPY apps/browser-mcp apps/browser-mcp
+COPY apps/cua-mcp apps/cua-mcp
+COPY apps/lsp-mcp apps/lsp-mcp
+COPY apps/opensky-ui apps/opensky-ui
+COPY apps/guest-adapters apps/guest-adapters
+COPY apps/operator apps/operator
+COPY apps/admin-api apps/admin-api
+COPY tests tests
+COPY plugins plugins
+COPY schemas schemas
+COPY profiles profiles
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/app/target \
+    cargo build --locked --release -p agistack-admin-api \
+    && mkdir -p /out \
+    && cp /app/target/release/agistack-admin-api /out/
+
+FROM debian:trixie-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 agistack \
+    && useradd -m -u 10001 -g 10001 agistack
+WORKDIR /srv/agistack
+COPY --from=rust-builder /out/agistack-admin-api /usr/local/bin/agistack-admin-api
+COPY --from=web-builder /app/apps/admin-web/dist /srv/agistack/admin-web-dist
+RUN chown -R root:root /srv/agistack/admin-web-dist && chmod -R a+rX,go-w /srv/agistack/admin-web-dist
+USER 10001:10001
+EXPOSE 8080 9091
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["curl", "-fsS", "http://127.0.0.1:9091/healthz"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/agistack-admin-api"]
+CMD ["--bind", "0.0.0.0:8080", "--metrics-bind", "0.0.0.0:9091", "--web-dist", "/srv/agistack/admin-web-dist"]

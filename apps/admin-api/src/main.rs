@@ -116,7 +116,10 @@ async fn build_runtime_state(cfg: &AdminApiConfig) -> Result<AppState, String> {
             cfg.watch_namespace.clone(),
             cfg.operator_metrics_url.clone(),
         ))
-    } else if cfg.in_memory && cfg.seed_dual_tenant_fixture {
+    } else if cfg.seed_dual_tenant_fixture {
+        tracing::warn!(
+            "using offline FakeOperatorPort for --seed-dual-tenant-fixture dev/E2E mode (--operator-control=false)"
+        );
         Arc::new(FakeOperatorPort::with_sample_clusters())
     } else {
         Arc::new(DisabledOperatorPort {

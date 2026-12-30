@@ -6,7 +6,7 @@ RUN npm install -g pnpm@12.30.1 --no-audit --no-fund
 COPY pnpm-workspace.yaml pnpm-lock.yaml ./
 # Preserve workspace-relative paths for optional UI, QuickJS and contract packages.
 RUN --mount=type=bind,target=/source \
-    cd /source && find apps/web apps/desktop packages plugins -name package.json \
+    cd /source && find apps/web apps/admin-web apps/desktop packages plugins -name package.json \
         -exec cp --parents -t /app/ '{}' +
 RUN ELECTRON_SKIP_BINARY_DOWNLOAD=1 pnpm install --frozen-lockfile
 COPY apps/web apps/web

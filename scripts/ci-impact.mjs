@@ -313,7 +313,7 @@ export function planCiImpact({
       }
     }
 
-    if (/^(?:apps\/web\/|pnpm-lock\.yaml$|pnpm-workspace\.yaml$)/.test(file)) {
+    if (/^(?:apps\/(?:web|admin-web)\/|pnpm-lock\.yaml$|pnpm-workspace\.yaml$)/.test(file)) {
       runWebFrontend = true;
       classified = true;
       if (file.startsWith('apps/web/src/generated/')) {
@@ -458,6 +458,12 @@ export function planCiImpact({
 
     if (file === 'tests/e2e/cua/window_filter.test.mjs' || file === 'tests/e2e/cua/window_filter.mjs') {
       runScriptTests = true;
+      classified = true;
+    } else if (
+      file === 'tests/e2e/admin_portal_isolation.mjs' ||
+      file === 'tests/e2e/lib/admin_portal_harness.mjs'
+    ) {
+      runPgIntegration = true;
       classified = true;
     } else if (/^tests\/e2e\//.test(file) && !classified) {
       const owner = E2E_TEST_OWNER.get(file);

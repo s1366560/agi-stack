@@ -15,7 +15,7 @@ function cloneChartFixture(t) {
   cpSync(path.join(REPO_ROOT, 'charts'), path.join(tmp, 'charts'), { recursive: true });
   cpSync(path.join(REPO_ROOT, 'deploy'), path.join(tmp, 'deploy'), { recursive: true });
   cpSync(path.join(REPO_ROOT, 'Cargo.toml'), path.join(tmp, 'Cargo.toml'));
-  for (const df of ['Dockerfile', 'Dockerfile.operator', 'Dockerfile.backup']) {
+  for (const df of ['Dockerfile', 'Dockerfile.operator', 'Dockerfile.backup', 'Dockerfile.admin']) {
     cpSync(path.join(REPO_ROOT, df), path.join(tmp, df));
   }
   return tmp;
@@ -629,5 +629,23 @@ test('accepts single- or double-quoted externalApiUrl in External AgiStackCubeSa
     assert.equal(result.ok, true, result.failures.join('\n'));
   }
 });
+
+test('rejects Dockerfile.admin omitting non-root USER 10001:10001, 9091/healthz, or admin-web-dist', (t) => {
+  const root = cloneChartFixture(t);
+  const dfPath = path.join(root, 'Dockerfile.admin');
+  writeFileSync(
+    dfPath,
+    readFileSync(dfPath, 'utf8')
+      .replace(/^USER\s+10001:10001$/m, 'USER root')
+      .replace('127.0.0.1:9091/healthz', '127.0.0.1:8080/healthz')
+      .replaceAll('/srv/agistack/admin-web-dist', '/tmp/dist'),
+  );
+  const result = checkK8sChart(root, { runHelm: false });
+  assert.equal(result.ok, false);
+  assert.ok(result.failures.some((f) => f.includes('USER 10001:10001')), result.failures.join('\n'));
+  assert.ok(result.failures.some((f) => f.includes('127.0.0.1:9091/healthz')), result.failures.join('\n'));
+  assert.ok(result.failures.some((f) => f.includes('/srv/agistack/admin-web-dist')), result.failures.join('\n'));
+});
+
 
 

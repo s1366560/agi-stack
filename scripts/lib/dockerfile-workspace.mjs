@@ -5,6 +5,7 @@ export const WORKSPACE_DOCKERFILES = [
   'Dockerfile',
   'Dockerfile.operator',
   'Dockerfile.backup',
+  'Dockerfile.admin',
 ];
 
 function normalizePath(value) {
@@ -196,6 +197,21 @@ export function checkDockerfilesWorkspaceMembers(
         failures.push(
           `${name}: runtime CMD must pass "--workspace", "/var/lib/agistack/workspace" so non-root USER 10001:10001 never writes into root-owned /srv/agistack`,
         );
+      }
+    }
+    if (name === 'Dockerfile.admin') {
+      const dfText = readFileSync(dfPath, 'utf8');
+      const logical = joinDockerfileContinuations(dfText);
+      const cmdLine = [...logical].reverse().find((line) => /^CMD\s+/i.test(line)) ?? '';
+      const healthLine = [...logical].reverse().find((line) => /^HEALTHCHECK\s+/i.test(line)) ?? '';
+      if (!logical.some((line) => /^USER\s+10001:10001$/i.test(line))) {
+        failures.push(`${name}: runtime stage must run as non-root numeric USER 10001:10001`);
+      }
+      if (!healthLine.includes('127.0.0.1:9091/healthz')) {
+        failures.push(`${name}: HEALTHCHECK must target internal metrics/probe port http://127.0.0.1:9091/healthz`);
+      }
+      if (!cmdLine.includes('--web-dist') || !cmdLine.includes('/srv/agistack/admin-web-dist')) {
+        failures.push(`${name}: runtime CMD must serve read-only --web-dist /srv/agistack/admin-web-dist`);
       }
     }
   }

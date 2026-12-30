@@ -590,6 +590,12 @@ jobs:
         if: ${{ needs.plan.outputs.frontend_scope != 'desktop_only' }}
         run: make test-web
 
+      - name: Test and build SaaS Admin Portal SPA
+        if: ${{ needs.plan.outputs.frontend_scope != 'desktop_only' }}
+        run: |
+          pnpm --filter @agistack/admin-web test
+          pnpm --filter @agistack/admin-web build
+
       - name: Test Electron desktop shell and release scripts
         run: make test-desktop
 
@@ -639,6 +645,7 @@ jobs:
           cargo test --locked -p agistack-host --bin agistack-host sandbox_quota_wiring -- --ignored
           cargo test --locked -p agistack-host --bin agistack-host c1_attachment_session_reuse_cannot_exfiltrate_or_inject_in_pg16 -- --ignored
           cargo test --locked -p agistack-host --bin agistack-host pg16_network_policy_cas_contention_and_cross_replica_refresh_worker -- --ignored
+          AGISTACK_TEST_DATABASE_URL="$TEST_DATABASE_URL" cargo test --locked -p agistack-admin-api --test pg_live_integration -- --ignored --nocapture
 
   containers:
     name: Container & Compose Validation
@@ -658,6 +665,6 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/check-k8s-chart.mjs
-          for df in Dockerfile Dockerfile.operator Dockerfile.backup; do
+          for df in Dockerfile Dockerfile.operator Dockerfile.backup Dockerfile.admin; do
             docker buildx build --check -f "$df" .
           done

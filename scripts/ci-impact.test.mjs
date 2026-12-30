@@ -737,6 +737,7 @@ test('planCiImpact triggers run_pg_integration and run_containers incrementally 
     'apps/host/src/storage_wiring.rs',
     'apps/operator/src/backup_exec/restore.rs',
     'crates/api/src/network_policy.rs',
+    'tests/e2e/admin_portal_isolation.mjs',
   ]) {
     const plan = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: [file] });
     assert.equal(plan.mode, 'incremental', `Expected incremental mode for ${file}`);
@@ -744,13 +745,19 @@ test('planCiImpact triggers run_pg_integration and run_containers incrementally 
     assert.equal(plan.run_containers, false, `Expected run_containers=false for ${file}`);
   }
 
-  for (const file of ['Dockerfile', 'Dockerfile.operator', 'Dockerfile.backup']) {
+  for (const file of ['Dockerfile', 'Dockerfile.operator', 'Dockerfile.backup', 'Dockerfile.admin']) {
     const plan = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: [file] });
     assert.equal(plan.mode, 'incremental', `Expected incremental mode for ${file}`);
     assert.equal(plan.run_containers, true, `Expected run_containers=true for ${file}`);
     assert.equal(plan.run_k8s, true, `Expected run_k8s=true for ${file}`);
     assert.equal(plan.run_pg_integration, false, `Expected run_pg_integration=false for ${file}`);
   }
+
+  const adminWeb = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: ['apps/admin-web/src/App.tsx'] });
+  assert.equal(adminWeb.mode, 'incremental');
+  assert.equal(adminWeb.run_frontend, true);
+  assert.equal(adminWeb.frontend_scope, 'full');
+  assert.equal(adminWeb.run_rust, false);
 
   const compose = planCiImpact({ repoRoot: REPO_ROOT, changedFiles: ['docker-compose.yml'] });
   assert.equal(compose.mode, 'incremental');
