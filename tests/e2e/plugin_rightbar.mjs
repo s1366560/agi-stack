@@ -617,6 +617,7 @@ test('signed changes page and panel keep selection and reject a stale delete', {
       await panel.getByRole('combobox').selectOption({index:1});
       await panel.locator('select[title$="b.txt"]').waitFor();
       await reviewNav.click();
+      await page.waitForURL(url=>url.hash==='#/work/changes/'+encodeURIComponent(session));
       await view.locator('select[title$="b.txt"]').waitFor();
       await view.getByRole('combobox').selectOption({index:0});
       await chatNav.click();

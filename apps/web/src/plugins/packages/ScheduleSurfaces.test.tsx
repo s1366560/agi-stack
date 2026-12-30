@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import type { UiAssemblyDto } from '@/generated/UiAssemblyDto';
 import { ScheduleSurfaces, hasWorkflowSlot } from './ScheduleSurfaces';
@@ -23,15 +23,18 @@ it('keeps both observers alive but mounts only the requested editor, even with W
   expect(observer).toHaveTextContent('false');
   app.rerender(tree(schedule.view));
   expect(scheduler).toBeVisible();
-  screen.getByRole('tab',{name:'Background jobs'}).click();
+  const selected = screen.getByRole('tab',{name:'Schedules',selected:true});
+  fireEvent.keyDown(selected, { key:'ArrowRight' });
+  expect(screen.getByRole('tab',{name:'Background Jobs'})).toHaveFocus();
   expect(open).toHaveBeenCalledWith(schedule.view + '/jobs');
-  screen.getByRole('tab',{name:'Workflows'}).click();
+  fireEvent.keyDown(document.activeElement!, { key:'End' });
   expect(open).toHaveBeenLastCalledWith('host:workflows');
   open.mockClear();
   expect(scheduler).toHaveTextContent('true');
   expect(observer).not.toBeVisible();
   expect(observer).toHaveTextContent('false');
   app.rerender(tree('host:workflows'));
+  expect(screen.getByRole('tab',{name:'Workflows',selected:true})).toHaveFocus();
   expect(observer).toBeVisible();
   expect(observer).toHaveTextContent('true');
   expect(scheduler).toHaveTextContent('false');

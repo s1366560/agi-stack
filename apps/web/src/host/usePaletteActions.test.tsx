@@ -53,7 +53,7 @@ const assembly: UiAssemblyDto = {
 };
 const navigate = vi.fn(),
   publish = vi.fn(async () => {});
-function Palette({ source = assembly, enabled = true }: { source?: UiAssemblyDto; enabled?: boolean }) {
+function Palette({ source = assembly, enabled = true, combined = false }: { source?: UiAssemblyDto; enabled?: boolean; combined?: boolean }) {
   const actions = usePaletteActions({
     assembly: source,
     canvasViews: source.views,
@@ -62,6 +62,7 @@ function Palette({ source = assembly, enabled = true }: { source?: UiAssemblyDto
     availableRightbar: false,
     availableBot: enabled,
     availableWorkflows: enabled,
+    combinedSchedules: combined,
     onToggleBottom: enabled ? vi.fn() : undefined,
     makeSdk: () => ({ events: { publish } }) as unknown as PluginUiSdk,
     onSelectSession: vi.fn(),
@@ -129,4 +130,16 @@ it('removes actions immediately when a grant, tool or workflow lease is lost', (
   rerender(<Palette key="revoked" enabled={false} />);
   fireEvent.change(screen.getByRole('combobox'), { target: { value: '' } });
   for (const label of labels) expect(screen.queryByText(label)).toBeNull();
+});
+
+it('finds the combined sidebar label exactly once and keeps a direct workflow action', () => {
+  act(() => localeRuntime.setLocale('zh-CN'));
+  render(<Palette combined />);
+  const input = screen.getByRole('combobox');
+  fireEvent.change(input, {target:{value:'定时任务与工作流'}});
+  fireEvent.click(screen.getByText('定时任务与工作流'));
+  expect(navigate).toHaveBeenCalledExactlyOnceWith('agistack.orchestration:schedules');
+  fireEvent.change(input, {target:{value:'工作流'}});
+  fireEvent.click(screen.getByText('工作流'));
+  expect(navigate).toHaveBeenLastCalledWith('host:workflows');
 });

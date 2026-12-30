@@ -98,7 +98,11 @@ async function previewAcrossLayouts(page) {
   const preview = chat(page).getByTestId('echo-preview');
   for (const width of [1440, 1280, 1100, 390]) {
     await page.setViewportSize({ width, height: 860 });
-    await clickGuestControl(chat(page).getByRole('button', { name: '试用回显' }));
+    const diagnostics = chat(page).locator('.model-notice details');
+    if (await diagnostics.getAttribute('open') === null) {
+      await clickGuestControl(diagnostics.getByText('连接测试', {exact:true}));
+    }
+    await clickGuestControl(diagnostics.getByRole('button', { name: '试用回显' }));
     await preview.waitFor();
     assert.equal(await preview.innerText(), draft);
     const box = await preview.boundingBox();

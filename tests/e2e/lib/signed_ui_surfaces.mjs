@@ -69,7 +69,11 @@ export async function checkSignedSurfaces(page, bar, navigate) {
   const editor = modal.frameLocator(guestSelector(model));
   await editor.getByTestId('llm-advanced').click();
   await editor.getByTestId('llm-tab-runtime').click();
-  const dirty = editor.getByTestId('llm-auto-sync');
+  const catalogOptions = editor.getByTestId('llm-catalog-advanced');
+  await catalogOptions.waitFor();
+  if (await catalogOptions.getAttribute('open') === null) await catalogOptions.locator('summary').click();
+  const dirty = catalogOptions.getByTestId('llm-auto-sync');
+  await dirty.waitFor();
   const before = await dirty.isChecked();
   await dirty.click();
   const close = modal.getByTestId('settings-close-btn');

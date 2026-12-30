@@ -1,3 +1,4 @@
+import { useMemo, type KeyboardEvent } from 'react';
 import type { HostRuntimeBridgeApi, PluginUiSdk } from '@agistack/plugin-ui-sdk';
 import { useI18n } from '@/i18n/localeRuntime';
 import type { ScheduleTab } from '@/host/layout/urlRouter';
@@ -32,32 +33,48 @@ export function ScheduleSurfaces({views:{schedule,flow},active,scheduleTab,makeS
   navigate:(target:string)=>void;
 }) {
   const { t } = useI18n();
-  const schedulesVisible = active === schedule?.view;
-  const workflowsVisible = active === 'host:workflows';
-  const combined = schedule && flow;
-  const navigation = combined && (
-    <div role="tablist" aria-label={t('shell.automationsCenter')} className="segmented-control" style={{flexWrap:'wrap'}}>
+  const schedulesVisible = !!schedule && active === schedule.view;
+  const workflowsVisible = !!flow && active === 'host:workflows';
+  const combined = !!schedule && !!flow;
+  const params = useMemo(() => {
+    const tab = tabs[scheduleTab ?? 'schedules'];
+    return combined ? {...tab, combinedTabs:true} : tab;
+  }, [scheduleTab, combined]);
+
+  const current = schedulesVisible && scheduleTab ? schedule.view + '/' + scheduleTab : active;
+  return <div className="workspace-body" style={{display: schedulesVisible || workflowsVisible ? 'flex' : 'none'}}>
+    {combined && <div role="tablist" aria-label={t('shell.automationsCenter')} className="segmented-control"
+      onKeyDown={moveTab} style={{display:'flex',flexWrap:'wrap'}}>
       {[
         [schedule.view, 'shell.view.agistack.orchestration:schedules'],
         [schedule.view + '/jobs', 'shell.jobs'],
         [schedule.view + '/goals', 'shell.goals'],
         ['host:workflows', 'shell.workflows'],
-      ].map(([id, label]) => {
-        const selected = id === (schedulesVisible && scheduleTab ? schedule.view + '/' + scheduleTab : active);
-        return <button type="button" role="tab" key={id} aria-selected={selected}
-          className={selected ? 'active' : ''} onClick={() => navigate(id)}>{t(label)}</button>;
-      })}
-    </div>
-  );
-  const params = tabs[scheduleTab ?? 'schedules'];
-  return <>
-    {schedule && <div key={schedule.key} className="workspace-body" style={{display:schedulesVisible?'flex':'none'}}>
-      {schedulesVisible && navigation}
-      <schedule.Component sdk={makeSdk(schedule.id)} params={combined ? {...params, combinedTabs:true} : params} onReconnect={onReconnect} viewMounted={schedulesVisible} />
+      ].map(([id, label]) => (
+        <button type="button" role="tab" key={id} aria-selected={id === current} style={{flex:'1 0 auto'}}
+          tabIndex={id === current ? 0 : -1} className={id === current ? 'active' : ''}
+          onClick={() => navigate(id)}>{t(label)}</button>
+      ))}
     </div>}
-    {flow && <div key={flow.key} className="workspace-body" style={{display:workflowsVisible?'flex':'none'}}>
-      {workflowsVisible && navigation}
+    {schedule && <div key={schedule.key} style={{display:schedulesVisible?'contents':'none'}}>
+      <schedule.Component sdk={makeSdk(schedule.id)} params={params} onReconnect={onReconnect} viewMounted={schedulesVisible} />
+    </div>}
+    {flow && <div key={flow.key} style={{display:workflowsVisible?'contents':'none'}}>
       <flow.Component sdk={makeSdk(flow.id)} onReconnect={onReconnect} viewMounted={workflowsVisible} open={() => navigate('host:workflows')} />
     </div>}
-  </>;
+  </div>;
+}
+
+function moveTab(event: KeyboardEvent<HTMLDivElement>) {
+  const buttons = Array.from(event.currentTarget.querySelectorAll('button'));
+  const index = buttons.findIndex(button => button === event.target);
+  if (index < 0) return;
+  const count = buttons.length;
+  const target = event.key === 'Home' ? 0 : event.key === 'End' ? count - 1 :
+    event.key === 'ArrowLeft' ? (index + count - 1) % count :
+    event.key === 'ArrowRight' ? (index + 1) % count : undefined;
+  if (target === undefined) return;
+  event.preventDefault();
+  buttons[target].focus();
+  buttons[target].click();
 }

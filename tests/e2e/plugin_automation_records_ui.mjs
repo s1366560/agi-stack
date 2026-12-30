@@ -76,7 +76,7 @@ test('signed workflow navigation keeps the same session, checks available destin
   ]);
   assert.equal(jobs.status(), 200);
   await page.waitForURL(url => url.hash === '#/automations/schedules/jobs');
-  await tabs.getByRole('tab', { name: 'Background jobs', exact: true, selected: true }).waitFor();
+  await tabs.getByRole('tab', { name: 'Background Jobs', exact: true, selected: true }).waitFor();
   const [restored] = await Promise.all([
     page.waitForResponse(response => {
       const url = new URL(response.url());

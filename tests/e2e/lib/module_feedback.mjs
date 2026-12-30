@@ -195,7 +195,7 @@ export async function exerciseModules(page, reload, dir, native) {
   await action.click();
   const scheduling = guest(page, 'agistack.orchestration');
   const tabs = page.getByRole('tablist', { name: /^(Schedules & workflows|定时任务与工作流)$/ });
-  const jobTab = { name: /^(Background jobs|后台任务)$/ };
+  const jobTab = { name: /^(Background Jobs|后台任务)$/ };
   const jobsSelected = tabs.getByRole('tab', { ...jobTab, selected: true });
   const issue = scheduling.getByRole('status').filter({ hasText: job });
   await page.waitForURL(url => url.hash === '#/automations/schedules/jobs');

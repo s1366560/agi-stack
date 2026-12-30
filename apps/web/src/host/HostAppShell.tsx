@@ -205,6 +205,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
   const overlay = assembly.views.find(v => v.full_view_id === overlayId && isStandalone(v));
   const composition = usePackageComposition(assembly, activeScopeKey, principalKey, activeViewId, overlay?.full_view_id, workflowSlot);
   const availableWorkflows = !!composition.scheduleViews.flow && workflowSlot;
+  const combinedSchedules = availableWorkflows && !!composition.scheduleViews.schedule;
   const statusEvents = useWorkspaceStatusEvents(canInspectHostEvents ? notices : undefined, setActiveViewId, {
     workflows: availableWorkflows,
     chat: canvasViews.some(view => view.full_view_id === 'agistack.agent-runtime:chat'),
@@ -296,7 +297,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
   }, [read, composition.sources.workspace, composition.sources.session, showNotice, t]);
   const { handleOpenChanges, params: changesParams } = useChangesNavigation({
     page: composition.retained.some(view => view.view === changesView) && canvasViews.some(v => v.full_view_id === changesView),
-    sidebar: dock.hasTab(changesView),
+    sidebar: dock.hasTab(changesView), profile: health?.profile ?? 'local', principal,
     active: activeViewId, session: activeScopeKey, grants,
     openTab: useCallback(spec => !!read()?.nav.openTab(spec), [read]),
     navigate: setActiveViewId, unavailable: useCallback(() => showNotice(t('shell.panelUnavailable')), [showNotice, t]),
@@ -444,7 +445,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
     recentSessions: useRecentSessions(bindings.chat,activeScopeKey,paletteOpen),
     availableRightbar: available,
     onToggleBottom: toggleBottom,
-    availableWorkflows,
+    availableWorkflows, combinedSchedules,
     availableBot,
     makeSdk,
     onSelectSession: id => {
@@ -574,7 +575,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
           assembly={assembly}
           canvasViews={canvasViews}
           workflows={availableWorkflows}
-          combinedSchedules={availableWorkflows && !!composition.scheduleViews.schedule}
+          combinedSchedules={combinedSchedules}
           activeViewId={activeViewId}
           settingsOpen={settingsOpen}
           rightIsFullscreen={rightIsFullscreen}
