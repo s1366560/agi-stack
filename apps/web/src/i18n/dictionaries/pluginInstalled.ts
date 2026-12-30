@@ -1,5 +1,6 @@
 export const pluginInstalledEn = {
   'plugin.rollback.checking': 'Checking rollback permissions…',
+  'plugin.rollback.toVersion': 'Review rollback (v{version})',
   'plugin.rollback.review': 'Review rollback',
   'plugin.rollback.builds': 'Current build → previous build',
   'plugin.rollback.impact': 'This replaces the active plugin with the previous build. Features available only in the current build may stop working.',
@@ -56,6 +57,7 @@ export const pluginInstalledEn = {
 
 export const pluginInstalledZh: Record<keyof typeof pluginInstalledEn, string> = {
   'plugin.rollback.checking': '正在检查回退权限…',
+  'plugin.rollback.toVersion': '查看回退版本（v{version}）',
   'plugin.rollback.review': '确认回退版本',
   'plugin.rollback.builds': '当前构建 → 上一构建',
   'plugin.rollback.impact': '此操作将用上一构建替换当前插件，仅在当前构建中提供的功能可能无法继续使用。',

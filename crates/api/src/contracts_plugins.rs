@@ -1,7 +1,7 @@
 //! Zero-privilege Plugin Hub & Lifecycle wire contracts exported via `ts-rs`
 //! to `packages/plugin-contracts/src/generated/`.
-
 mod market;
+mod release;
 pub use market::{
     AddTrustedPublisherRequest, BootstrapStateDto, InstallPlanDto, InstallPlanStepDto,
     MarketIndexConfigDto, MarketIndexRefreshRequest, MarketIndexRefreshResultDto,

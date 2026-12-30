@@ -179,3 +179,80 @@ it('makes cancellation the safe keyboard default and restores the reviewed plugi
   expect(button).toHaveFocus();
   expect(hostApiClient.rollbackPlugin).not.toHaveBeenCalled();
 });
+
+it('shows direct rollback with previous_version on the collapsed installed row without expanding details', async () => {
+  vi.mocked(hostApiClient.getPluginsOverview).mockResolvedValue({
+    ...sampleOverview,
+    plugins: [{ ...plugin, release: { ...release, previous_version: '0.9.0' } }],
+    patchRevision: 6,
+  });
+  render(<PluginsPanel access={admin} />);
+  const button = await screen.findByRole('button', { name: /Review rollback \(v0\.9\.0\)/i });
+  expect(button).toBeVisible();
+  expect(screen.queryByText('Active release')).toBeNull();
+  await act(async () => { fireEvent.click(button); });
+  expect(await screen.findByTestId('plugin-rollback-review')).toBeVisible();
+});
+
+it('surfaces a direct rollback action on completed update tasks on the Tasks tab', async () => {
+  const doneUpdate = {
+    ...sampleOverview.tasks[0],
+    id: 'task-done-1',
+    plugin_id: plugin.id,
+    kind: 'update' as const,
+    spec: `${plugin.id}@1.0.0`,
+    status: 'done' as const,
+    progress: 100,
+    stage: 'done',
+    error: null,
+  };
+  vi.mocked(hostApiClient.getPluginsOverview).mockResolvedValue({
+    ...sampleOverview,
+    plugins: [{ ...plugin, release: { ...release, previous_version: '0.9.0' } }],
+    tasks: [doneUpdate],
+    patchRevision: 6,
+  });
+  render(<PluginsPanel access={admin} />);
+  fireEvent.click(await screen.findByRole('tab', { name: /Tasks/i }));
+  const card = within(await screen.findByTestId('plugin-task-task-done-1'));
+  const btn = card.getByRole('button', { name: /Review rollback \(v0\.9\.0\)/i });
+  await act(async () => { fireEvent.click(btn); });
+  expect(await card.findByTestId('plugin-rollback-review')).toBeVisible();
+  await act(async () => { fireEvent.click(card.getByTestId('plugin-rollback-confirm')); });
+  expect(hostApiClient.rollbackPlugin).toHaveBeenCalledExactlyOnceWith(plugin.id, release.revision, review);
+  expect(await screen.findByTestId('plugin-task-ptask-1234')).toBeVisible();
+});
+
+it('retries a failed rollback task with the numeric release revision instead of the artifact digest', async () => {
+  const failedRollback = {
+    ...sampleOverview.tasks[0],
+    id: 'task-rb-busy',
+    plugin_id: plugin.id,
+    kind: 'update' as const,
+    spec: `rollback:${release.previous_artifact}`,
+    status: 'failed' as const,
+    progress: 50,
+    stage: 'mount',
+    error: 'plugin_manager/parallel_slots_busy: previous build still in use',
+  };
+  vi.mocked(hostApiClient.getPluginsOverview).mockResolvedValue({
+    ...sampleOverview,
+    plugins: [{ ...plugin, release: { ...release, previous_version: '0.9.0' } }],
+    tasks: [failedRollback],
+    patchRevision: 6,
+  });
+  vi.spyOn(hostApiClient, 'getBlockingUiLeases').mockResolvedValue([]);
+  vi.spyOn(hostApiClient, 'reclaimUiLeases').mockResolvedValue({
+    reclaimed_expired: 0,
+    reclaimed_idle: 1,
+    remaining: 0,
+  });
+  render(<PluginsPanel access={admin} />);
+  fireEvent.click(await screen.findByRole('tab', { name: /Tasks/i }));
+  const reclaimBtn = await screen.findByTestId('plugin-task-reclaim-task-rb-busy');
+  await act(async () => { fireEvent.click(reclaimBtn); });
+  await waitFor(() => {
+    expect(hostApiClient.rollbackPlugin).toHaveBeenCalledWith(plugin.id, release.revision);
+  });
+});
+

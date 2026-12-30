@@ -720,30 +720,32 @@ export function PluginsPanel({
       {selectedTab === 'tasks' && (
         <PluginTasksTab
           tasks={tasks} profile={profile ?? diagnostics?.profile} panel={panel} canManage={manage}
+          canInspect={access.can_inspect_plugins} canManageGrants={access.can_manage_grants}
+          plugins={overview?.plugins} patchRevision={overview?.patchRevision}
           pageUpdates={pageUpdates} onReloadPage={onReloadPage} pendingRestarts={overview?.pending_restarts ?? []}
+          onRollback={(id, ...args) => handleUpdate(id, undefined, args)}
           onRetryTask={async (task) => {
             if (task.spec.startsWith('rollback:')) {
-              const targetRev = task.spec.slice('rollback:'.length);
-              if (targetRev) await handleUpdate(task.plugin_id, undefined, [targetRev]);
+              const target = task.spec.slice('rollback:'.length);
+              const cached = overview?.plugins.find((p) => p.id === task.plugin_id)?.release;
+              const rel = cached ?? (await hostApiClient.getPluginRelease(task.plugin_id).catch(() => null));
+              if (rel?.revision && (!/^[0-9a-f]{64}$/i.test(target) || rel.previous_artifact === target)) {
+                await handleUpdate(task.plugin_id, undefined, [rel.revision]);
+              }
               return;
             }
             if (task.kind === 'update') {
               const ver = task.spec.startsWith(`${task.plugin_id}@`) ? task.spec.slice(task.plugin_id.length + 1) : undefined;
-              location.choose('installed');
-              activeTab.current = 'installed';
-              await handleReviewUpdate(task.plugin_id, ver);
-              return;
+              location.choose('installed'); activeTab.current = 'installed';
+              await handleReviewUpdate(task.plugin_id, ver); return;
             }
             if (task.kind === 'install') {
               await handleInstall({ spec: task.spec, allow_incompatible: false, accept_risk: false, risk_reason: null });
             }
           }}
           onCancelTask={async (taskId) => {
-            try {
-              await hostApiClient.cancelPluginTask(taskId);
-              panel.resolve('cancel');
-              refreshTasks();
-            } catch { panel.report('cancel','notice.checkTask'); }
+            try { await hostApiClient.cancelPluginTask(taskId); panel.resolve('cancel'); refreshTasks(); }
+            catch { panel.report('cancel', 'notice.checkTask'); }
           }}
         />
       )}

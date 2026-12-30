@@ -97,7 +97,9 @@ export function PluginRollback({
         id={labelId && labelId + ':rollback'}
         aria-labelledby={labelId && labelId + ':rollback ' + labelId}
         disabled={disabled || preview === 'checking' || !!review} onClick={() => void check()}>
-        {t('plugin.rollback')}
+        {release.previous_version
+          ? t('plugin.rollback.toVersion', { version: release.previous_version })
+          : t('plugin.rollback')}
       </button>
       {preview === 'checking' && <small role="status">{t('plugin.rollback.checking')}</small>}
       {(preview === 'stale' || preview === 'failed') && (

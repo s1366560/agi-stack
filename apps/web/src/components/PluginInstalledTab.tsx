@@ -358,6 +358,17 @@ export function PluginInstalledTab({
                   <Power size={12} />
                   {plugin.enabled ? t('plugin.disable') : t('plugin.enable')}
                 </button>}
+                {release && access.can_manage_plugins && access.can_inspect_plugins && onRollback && release.previous_artifact && (
+                  <PluginRollback
+                    pluginId={plugin.id} labelId={labelId} version={plugin.version} release={release}
+                    canManageGrants={!!access.can_manage_grants} disabled={!!updatesBusy}
+                    patchRevision={patchRevision}
+                    onRollback={(id, ...args) => {
+                      setBusyId(id);
+                      return onRollback(id, ...args).finally(() => setBusyId(null));
+                    }}
+                  />
+                )}
               </div>
               {open && <div className="plugin-details">
                 <div className="plugin-summary">
@@ -378,17 +389,6 @@ export function PluginInstalledTab({
                       {release.artifact.length > 12 ? `${release.artifact.slice(0, 12)}…` : release.artifact}
                     </code>
                   </span>
-                  {access.can_manage_plugins && access.can_inspect_plugins && onRollback && release.previous_artifact && (
-                    <PluginRollback
-                      pluginId={plugin.id} labelId={labelId} version={plugin.version} release={release}
-                      canManageGrants={!!access.can_manage_grants} disabled={!!updatesBusy}
-                      patchRevision={patchRevision}
-                      onRollback={(id, ...args) => {
-                        setBusyId(id);
-                        return onRollback(id, ...args).finally(() => setBusyId(null));
-                      }}
-                    />
-                  )}
                   {release.unavailable_optional.length > 0 && <small>
                     {t('plugin.optionalMissing', { names: release.unavailable_optional.join(', ') })}
                   </small>}
