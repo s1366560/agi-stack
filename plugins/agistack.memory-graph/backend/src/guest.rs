@@ -527,6 +527,9 @@ impl AgiStackPlugin for MemoryGraphGuest {
                     Err(agistack_agent_runtime_contracts::SessionAuthError::Forbidden(msg)) => {
                         return Ok(error_response(403, msg));
                     }
+                    Err(agistack_agent_runtime_contracts::SessionAuthError::QuotaExceeded(msg)) => {
+                        return Ok(error_response(429, msg));
+                    }
                     Err(agistack_agent_runtime_contracts::SessionAuthError::Internal(msg)) => {
                         return Ok(error_response(500, msg));
                     }
