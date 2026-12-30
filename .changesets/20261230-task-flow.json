@@ -10,6 +10,12 @@
       "reason": "Use the host's shared tabs when the workflow panel is available, keeping standalone navigation intact."
     },
     {
+      "plugin_id": "agistack.workflows",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Restore a selected workflow run once on return without consuming navigation during the preceding read."
+    },
+    {
       "plugin_id": "agistack.llm-router",
       "bump": "patch",
       "prerelease_tag": null,

@@ -7,6 +7,7 @@ import test from 'node:test';
 import { randomSecret, REPO_ROOT } from './lib/env.mjs';
 import { botSurfaces, chat, clickGuestControl, guest } from './lib/plugin_frames.mjs';
 import { startCloudWithSuperadmin } from './lib/scenario_helpers.mjs';
+import { seedPendingView } from './lib/pending_frame.mjs';
 import { signedPackages } from './lib/signed_packages.mjs';
 
 const { chromium } = createRequire(join(REPO_ROOT, 'apps/web/package.json'))('playwright-core');
@@ -224,7 +225,8 @@ test('Cloud preview, full sidebar searches and read-only reviews preserve the dr
   await reader.finish();
 
   // Keep the outage active through background reconnects until a real click retries it.
-  const pending = url => url.pathname === '/api/v1/p/agistack.agent-runtime/operations/pending-notices';
+  const source = await seedPendingView(kit, host, adminAuth, {empty:true});
+  const pending = url => url.pathname === source;
   const owner = await open(browser, host.url, adminEmail, adminPassword, async page => {
     await page.route(pending, async route => {
       if (await page.evaluate(() => window.retryClicked === true)) return route.continue();
