@@ -4,10 +4,8 @@ use std::collections::BTreeSet;
 use agistack_runtime::scoped_api::service::{service_name, stream_service};
 use agistack_runtime::{
     permission_matches, PluginEventsSpec, PluginManifestV2, PluginRouteSpec, PluginRuntimeKind,
-    PluginUiRenderer,
 };
 
-use super::session_approval;
 use crate::lifecycle::ui_contract::{compatible_ui_upgrade, same_ui_contract};
 use crate::market_packs::provides;
 
@@ -159,7 +157,7 @@ fn is_valid_shrinking_rollback(
 ) -> bool {
     before.runtime.kind == next.runtime.kind
         && (compatible_ui_upgrade(&next.ui, &before.ui, &["ui:view"])
-            || settings_transition(before, next, approved, true))
+            || super::parallel_ui::compatible(before, next, approved, true))
         && additive_routes(&next.routes, &before.routes)
         && additive_events(&next.events, &before.events)
         && all_added_permissions_approved(before, next, approved)
@@ -195,7 +193,8 @@ pub(crate) fn classify_replacement(
         if service_name(before).ok() != service_name(next).ok() {
             return Err(CONTRACT_CHANGED);
         }
-        if same_ui_contract(&before.ui, &next.ui)
+        if (same_ui_contract(&before.ui, &next.ui)
+            || super::parallel_ui::compatible(before, next, approved, restoring))
             && before.routes == next.routes
             && before.events == next.events
         {
@@ -205,7 +204,7 @@ pub(crate) fn classify_replacement(
             return Ok(ReplacementMode::ShrinkingRollback);
         }
         let forward_ok = (compatible_ui_upgrade(&before.ui, &next.ui, approved)
-            || settings_transition(before, next, approved, restoring))
+            || super::parallel_ui::compatible(before, next, approved, restoring))
             && additive_routes(&before.routes, &next.routes)
             && additive_events(&before.events, &next.events)
             && all_added_permissions_approved(before, next, approved);
@@ -214,6 +213,14 @@ pub(crate) fn classify_replacement(
         } else {
             Err(CONTRACT_CHANGED)
         };
+    }
+    if before.runtime.kind == PluginRuntimeKind::WasmModule
+        && !agistack_runtime::session_module(before)
+        && before.runtime.kind == next.runtime.kind
+        && same_ui_contract(&before.ui, &next.ui)
+        && super::parallel_routes::compatible(before, next, approved, restoring)
+    {
+        return Ok(ReplacementMode::Normal);
     }
     if restoring && is_shrinking_surface(before, next) {
         return if is_valid_shrinking_rollback(before, next, approved) {
@@ -305,56 +312,6 @@ pub(crate) fn check_dependencies<'a>(
     visiting.remove(m.id.as_str());
     done.insert(&m.id);
     Ok(())
-}
-
-// A parallel service can expose its existing client module in Settings
-// after explicit consent. Only rollback to the retained build can remove it.
-// All prior entry points stay identical for pages with outstanding leases.
-pub(super) fn settings_transition(
-    before: &PluginManifestV2,
-    next: &PluginManifestV2,
-    approved: &[&str],
-    restoring: bool,
-) -> bool {
-    let (base, extended) = match (&before.ui.settings_view, &next.ui.settings_view) {
-        (None, Some(_)) if approved.contains(&"ui:view") => (before, next),
-        (Some(_), None) if restoring => (next, before),
-        _ => return false,
-    };
-    if base.id != extended.id
-        || !stream_service(base)
-        || !stream_service(extended)
-        || service_name(base).ok() != service_name(extended).ok()
-        || base.runtime.kind != PluginRuntimeKind::WasmModule
-        || base.runtime.kind != extended.runtime.kind
-        || base.assets.ui_dir.is_none()
-        || base.assets.ui_dir != extended.assets.ui_dir
-        || !base.ui.views.is_empty()
-    {
-        return false;
-    }
-    let mut ui = extended.ui.clone();
-    let Some(settings) = ui.settings_view.take() else {
-        return false;
-    };
-    let [slot] = base.ui.slots.as_slice() else {
-        return false;
-    };
-    let declared = |m: &PluginManifestV2| {
-        session_approval::ui_grants(m).is_some_and(|required| {
-            required
-                .iter()
-                .all(|cap| m.permissions.required.iter().any(|p| p == cap))
-        })
-    };
-    ui.same_entries(&base.ui)
-        && slot.renderer == PluginUiRenderer::ClientModule
-        && slot.entry.as_deref().is_some_and(|entry| !entry.is_empty())
-        && settings.id == slot.id
-        && settings.nav_group == "settings"
-        && settings.declarative_spec.is_none()
-        && declared(base)
-        && declared(extended)
 }
 
 // A panel may add a read-only layout helper to an otherwise declarative UI.

@@ -404,7 +404,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
     embedded: embedded ? { sdk: makeSdk(embedded) } : undefined,
   }), [bindings, embedded, makeSdk, runtimes, assembly.active_plugins, availableWorkflows, skillsSection, browserSection, openSettings]);
 
-  useSkillsPage(ports.skillsSdk, openSettings);
+  useSkillsPage(ports.skillsSdk, openSettings, makeSdk);
   const activePluginView: UiAssemblyViewDto | undefined = useMemo(
     () => assembly.views.find((v) => v.full_view_id === activeViewId),
     [activeViewId, assembly.views],

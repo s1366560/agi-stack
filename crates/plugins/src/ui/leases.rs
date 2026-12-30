@@ -25,6 +25,7 @@ mod backend_tests;
 #[cfg(test)]
 mod cache_tests;
 mod configs;
+mod desktop;
 #[cfg(all(test, unix))]
 mod desktop_tests;
 mod graph;
@@ -381,25 +382,6 @@ impl UiLeases {
 }
 
 impl PluginManager {
-    /// Only the exclusive Electron host may call this, once before serving IPC.
-    /// A previous renderer can no longer release its references after host exit.
-    pub async fn reclaim_desktop_renderer_leases(&self, project_id: &str) -> Result<usize, String> {
-        if self.profile_name() != "desktop" {
-            return Ok(0);
-        }
-        let owner = UiLeaseOwner::new(project_id, &PrincipalContext::local_desktop(), "");
-        let _guard = self.lock_lease_profile().await?;
-        self.ui_leases.mutate_synced(
-            || UNAVAILABLE.to_string(),
-            |rows, _| {
-                let before = rows.len();
-                rows.retain(|_, row| row.owner != owner || !row.renderer_scoped());
-                let removed = before - rows.len();
-                Ok((removed > 0, removed))
-            },
-        )
-    }
-
     /// Reuse only the parsed file index. Callers verify the complete package
     /// digest and signature separately. Grants and imports remain live checks.
     pub(crate) fn parallel_client_index(

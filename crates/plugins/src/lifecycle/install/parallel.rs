@@ -6,8 +6,6 @@ use agistack_runtime::{permission_matches, PluginManifestV2};
 
 #[path = "parallel_checks.rs"]
 pub(crate) mod parallel_checks;
-#[cfg(test)]
-use parallel_checks::settings_transition;
 use parallel_checks::{
     can_drain_legacy, check_dependencies, classify_replacement, validate_consumers, ReplacementMode,
 };
@@ -564,9 +562,13 @@ impl PluginManager {
     }
 }
 
+#[path = "parallel_routes.rs"]
+mod parallel_routes;
 #[cfg(test)]
 #[path = "parallel_settings_tests.rs"]
 mod parallel_settings_tests;
+#[path = "parallel_ui.rs"]
+mod parallel_ui;
 
 #[cfg(test)]
 #[path = "parallel_tests.rs"]

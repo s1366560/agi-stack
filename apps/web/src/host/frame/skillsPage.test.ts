@@ -25,9 +25,29 @@ function fixture() {
     },
     routes:{fetch,fetchWithHeaders},
   } as unknown as PluginUiSdk;
-  renderHook(()=>useSkillsPage(sdk,open));
-  return {sdk,open,publishNotice,withdrawNotice,fetch,fetchWithHeaders,next:()=>{workspaceGeneration++; changed();}};
+  const view = {...sdk,ui:{...sdk.ui},execution:{...sdk.execution!, id:'new-view'}};
+  renderHook(()=>useSkillsPage(sdk,open,()=>view));
+  return {sdk,view,open,publishNotice,withdrawNotice,fetch,fetchWithHeaders,next:()=>{workspaceGeneration++; changed();}};
 }
+
+it('shares workspace protection with the new leased Skills view but keeps scan destinations private',async()=>{
+  const {sdk,view,next,fetchWithHeaders,fetch}=fixture();
+  const signal=new AbortController().signal;
+  expect(skillsFrame(view,'views','other',signal)).toBeUndefined();
+  expect(skillsFrame({...view,pluginId:'other.plugin'},'views','skills',signal)).toBeUndefined();
+  const editor=skillsFrame(view,'views','skills',signal)!;
+  const settings=skillsFrame(sdk,'settings','skills',signal)!;
+  expect(editor.slot).toBe(false);
+  const scan='{"workspace_token":"first"}';
+  fetchWithHeaders.mockResolvedValueOnce({data:[],headers:new Headers({'x-agistack-skills-scan':scan})});
+  await expect(editor.scan()).resolves.toEqual({data:[],scan});
+  const create={method:'POST',body:JSON.stringify({operation:'create',workspace_token:'first'})};
+  await expect(settings.routes.fetch('/skills',create)).rejects.toMatchObject({status:409});
+  await editor.routes.fetch('/skills',create);
+  next();
+  await expect(editor.routes.fetch('/skills',create)).rejects.toMatchObject({status:409});
+  expect(fetch).toHaveBeenCalledOnce();
+});
 
 it('keeps an unconfirmed write after its document closes, resolving only after both reads on the same page', async () => {
   const {sdk,open,publishNotice,withdrawNotice,fetch} = fixture();

@@ -111,7 +111,7 @@ describe('Cloud login on startup', () => {
     fireEvent.change(screen.getByTestId('host-login-password'),{target:{value:password}});
     fireEvent.submit(screen.getByTestId('host-login'));
     const choose=await screen.findByRole('combobox');
-    expect(choose).toHaveFocus();
+    await waitFor(() => expect(choose).toHaveFocus());
     expect(choose).toHaveValue('');
     expect(getHostAuthToken()).toBeNull();
     expect(screen.getByTestId('host-login-submit')).toBeDisabled();
