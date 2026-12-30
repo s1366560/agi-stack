@@ -74,7 +74,8 @@ impl PluginManager {
         &self,
         dir: &Path,
         signer: Option<&str>,
-    ) -> Result<String, String> {
+        bootstrap: bool,
+    ) -> Result<(String, Vec<PluginManifestV2>), String> {
         let signer = signer.ok_or("unsigned automations release")?;
         let digest = compute_dir_sha256(dir)?;
         let archive = agipkg::automations::open(dir, &self.profile_dir, &digest, signer)?;
@@ -92,6 +93,7 @@ impl PluginManager {
             .map_err(|_| "profile patch unavailable")?
             .clone();
         let mut report = Vec::new();
+        let mut components = Vec::new();
         for id in COMPONENTS {
             let (_, manifest, _, _) = self
                 .open_component(&archive, id, signer, &ledger, false)
@@ -119,14 +121,19 @@ impl PluginManager {
             if enabled {
                 self.validate_parallel_imports(&manifest)?;
             }
-            self.validate_release_dependencies(&manifest, enabled, None)?;
+            // Bootstrap validates new components against the ordered batch before
+            // enqueuing anything. Existing installations never rely on a future provider.
+            if !bootstrap || previous.is_some() {
+                self.validate_release_dependencies(&manifest, enabled, None)?;
+            }
             report.push(format!(
                 "{id} v{} ({state})\nRequired permissions / 必需权限\n  {}",
                 manifest.version,
                 manifest.permissions.required.join("\n  ")
             ));
+            components.push(manifest);
         }
-        Ok(report.join("\n\n"))
+        Ok((report.join("\n\n"), components))
     }
 
     /// Called only under the install profile lock. The archive's own previous

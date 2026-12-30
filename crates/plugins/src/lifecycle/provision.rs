@@ -53,12 +53,13 @@ impl PluginManager {
                 .to_str()
                 .ok_or("package path must be UTF-8")?
                 .to_owned();
-            let preview = self.inspect_spec(&spec).await?;
+            let archive = self.inspect_local_archive(path, true).await?;
+            let preview = &archive.preview;
             if !preview.trusted
                 || !preview.entries_valid
                 || preview.compatibility.state == CompatibilityState::Incompatible
             {
-                return Err(preview.entry_error.unwrap_or_else(|| {
+                return Err(preview.entry_error.clone().unwrap_or_else(|| {
                     format!("untrusted or incompatible package: {}", preview.id)
                 }));
             }
@@ -71,7 +72,7 @@ impl PluginManager {
             if let Some(reason) = self.blocked_install(&preview.id)? {
                 return Err(reason);
             }
-            pending.push((spec, preview));
+            pending.push((spec, archive));
         }
 
         use crate::agipkg::automations::{COMPONENTS, ID};
@@ -85,23 +86,31 @@ impl PluginManager {
         }
         let mut ordered = Vec::new();
         let mut provided = BTreeSet::new();
+        let mut providers = self.kernel.active_manifests();
         while !pending.is_empty() {
             let available =
                 |dep: &String| provided.contains(dep) || self.kernel.is_dependency_satisfied(dep);
             let Some(index) = pending
                 .iter()
-                .position(|(_, p)| p.dependencies.iter().all(available))
+                .position(|(_, p)| p.preview.dependencies.iter().all(available))
             else {
                 let missing = pending
                     .iter()
-                    .flat_map(|(_, p)| &p.dependencies)
+                    .flat_map(|(_, p)| &p.preview.dependencies)
                     .filter(|d| !available(d))
                     .collect::<BTreeSet<_>>();
                 return Err(format!(
                     "missing, disabled or cyclic plugin dependencies: {missing:?}"
                 ));
             };
-            let (spec, preview) = pending.remove(index);
+            let (spec, archive) = pending.remove(index);
+            let preview = archive.preview;
+            // Fresh components start disabled. Their requirements affect the
+            // order, but their own capabilities cannot satisfy other packages.
+            for component in &archive.components {
+                Self::validate_parallel_with_providers(component, providers.clone())?;
+            }
+            providers.push(archive.manifest);
             provided.insert(preview.id.clone());
             provided.extend(preview.provides);
             ordered.push((

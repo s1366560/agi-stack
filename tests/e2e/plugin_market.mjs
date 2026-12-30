@@ -166,6 +166,40 @@ function buildAutomationRelease(kit, files, packages) {
   return bundleFile;
 }
 
+test('fresh automation bootstrap orders a later runtime provider before its disabled components', async t => {
+  const kit = signedPackages();
+  t.after(kit.cleanup);
+  const components = ['orchestration', 'workflows'];
+  const files = new Map(components.map(name => ['agistack.' + name, kit.pack(name)]));
+  const bundle = buildAutomationRelease(kit, files, kit.stage);
+  kit.trust(kit.options.dataDir, 'desktop');
+  const bootstrap = (...files) => startHost({
+    ...kit.options, extraArgs: files.flatMap(file => ['--plugin-package', file]),
+  });
+  // An unrelated valid package cannot satisfy this dependency. The whole
+  // preflight must fail before even that first package is installed.
+  await assert.rejects(async () => {
+    const unexpected = await bootstrap(kit.pack('llm-router'), bundle);
+    await unexpected.stop();
+  }, /capability:agent-runtime/);
+  // Repeating the same bootstrap must not activate either component.
+  for (let boot = 0; boot < 2; boot++) {
+    const host = await bootstrap(bundle, kit.pack('agent-runtime'));
+    try {
+      const { plugins } = await host.json('GET', '/api/v1/plugins');
+      assert.ok(!plugins.some(row => row.id === 'agistack.llm-router'));
+      assert.equal(plugins.find(row => row.id === 'agistack.agent-runtime')?.enabled, true);
+      for (const id of files.keys()) {
+        const row = plugins.find(item => item.id === id);
+        assert.equal(row?.source, 'component:agistack.automations', id);
+        assert.equal(row.enabled, false, id);
+      }
+    } finally {
+      await host.stop();
+    }
+  }
+});
+
 test('signed automation package adopts a workflow run and preserves grants across restart', async t => {
   const kit=signedPackages();
   let host;

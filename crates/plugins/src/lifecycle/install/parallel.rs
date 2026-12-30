@@ -624,7 +624,13 @@ impl PluginManager {
         &self,
         manifest: &PluginManifestV2,
     ) -> Result<Vec<String>, String> {
-        let mut all = self.kernel.active_manifests();
+        Self::validate_parallel_with_providers(manifest, self.kernel.active_manifests())
+    }
+
+    pub(in crate::lifecycle) fn validate_parallel_with_providers(
+        manifest: &PluginManifestV2,
+        mut all: Vec<PluginManifestV2>,
+    ) -> Result<Vec<String>, String> {
         if let Some(old) = all.iter().find(|p| p.id == manifest.id) {
             validate_consumers(old, manifest, &all)?;
         }

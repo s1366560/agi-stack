@@ -38,6 +38,8 @@ agistack-host plugin verify "$release" --trusted-keys "$TRUSTED_KEYS"
 2. 在插件管理页选择自动化包，检查各组件版本、必需权限和接管后的状态。API 客户端可调用 `POST /api/v1/plugins/inspect`，确认 `entries_valid` 和 `trusted` 后，将返回的 `package_sha256` 作为 `expected_sha256` 传至 `POST /api/v1/plugins/install`。等待安装任务完成。
 3. 需要启用新功能时，单独打开对应组件。对一个组件授予的权限不会转移到另一个组件。外层包没有启停和授权开关。
 
+首次安装可以[重复传入 `--plugin-package`](plugin-cli.md)，同时提供自动化归档和 Agent Runtime。即使先列出自动化归档，宿主也会先安装所需的运行时。缺少必需依赖或存在循环依赖时，整批在写入前停止。再次启动不会改变组件开关。
+
 已有组件须有可验证的并行安装记录和原发布者签名。遇到旧式目录、损坏的制品、发布者变化、同版本不同内容、降级或新增必需权限时，先处理原组件的冲突，再重试接管。只补装缺失项的批处理不能接管旧组件，也不能同时选择外层和子组件。
 
 ## 更新、回滚与解除管理

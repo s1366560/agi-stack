@@ -57,6 +57,83 @@ async fn finish(
 }
 
 #[tokio::test]
+async fn bootstrap_orders_automation_dependencies_before_install_without_enabling_components() {
+    use agistack_runtime::PluginDependencySpec;
+    const TARGET: &str = "capability:agent-runtime";
+    let dependency = |target: &str| PluginDependencySpec {
+        target: target.into(),
+        version_range: Some("^1.0".into()),
+        optional: false,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let host = HostKernel::new("cloud");
+    let components = COMPONENTS.map(|id| {
+        let mut manifest = component(id, "1.0.0");
+        manifest.dependencies.push(dependency(TARGET));
+        let service = Durable(manifest.clone(), Default::default());
+        host.register_guest_adapter(service.guest_contract(), move || Arc::new(service))
+            .unwrap();
+        manifest
+    });
+    let pm = PluginManager::new("cloud", root, host, Arc::new(WasmtimePtcRuntime::new()));
+    let key = publisher(root, &pm);
+    let paths = components.map(|manifest| {
+        let path = root.join(format!("{}.agipkg", manifest.id));
+        fs::rename(package(root, &manifest, &key).spec, &path).unwrap();
+        path
+    });
+    let envelope = release(root, &key, "1.0.0", [&paths[0], &paths[1]]);
+    let bundle = PathBuf::from(&envelope.spec);
+    let preview = pm.inspect_spec(&envelope.spec).await.unwrap();
+    assert!(!preview.entries_valid);
+    assert!(preview.entry_error.unwrap().contains(TARGET));
+    let revision = pm.patch_revision().unwrap();
+    let error = pm
+        .provision_missing(std::slice::from_ref(&bundle))
+        .await
+        .unwrap_err();
+    assert!(error.contains(TARGET), "{error}");
+    let mut provider = PluginManifestV2::new(
+        "agistack.agent-runtime",
+        "Agent",
+        "1.0.0",
+        PluginRuntimeKind::Declarative,
+    );
+    provider.schema_version = "2.1".into();
+    provider.runtime.parallel = true;
+    provider.provides.push(TARGET.into());
+    let batch = |m: &PluginManifestV2| [bundle.clone(), PathBuf::from(package(root, m, &key).spec)];
+    provider.dependencies.push(dependency(automations::ID));
+    let cycle = pm.provision_missing(&batch(&provider)).await.unwrap_err();
+    assert!(cycle.contains("cyclic"), "{cycle}");
+    provider.dependencies.clear();
+    provider.version = "2.0.0".into();
+    assert!(pm
+        .provision_missing(&batch(&provider))
+        .await
+        .unwrap_err()
+        .contains(TARGET));
+    assert_eq!(pm.patch_revision().unwrap(), revision);
+    assert!(pm.manifest_for(&provider.id).is_none());
+    provider.version = "1.0.0".into();
+    let files = batch(&provider);
+    pm.provision_missing(&files).await.unwrap();
+    let installed = pm.patch_revision().unwrap();
+    pm.provision_missing(&files).await.unwrap();
+    assert_eq!(pm.patch_revision().unwrap(), installed);
+    assert!(pm.kernel.is_dependency_satisfied(TARGET));
+    let preview = pm.inspect_spec(&envelope.spec).await.unwrap();
+    assert!(preview.entries_valid, "{preview:?}");
+    assert_eq!(preview.dependencies, [TARGET]);
+    for id in COMPONENTS {
+        assert!(pm.manifest_for(id).is_some());
+        assert!(!pm.runtime().plugin_registry().is_active(id));
+        assert!(pm.kernel.permissions().plugin_grants(id).is_empty());
+    }
+}
+
+#[tokio::test]
 async fn migrate_disabled_and_active_identity_upgrade_rollback_and_restart() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
