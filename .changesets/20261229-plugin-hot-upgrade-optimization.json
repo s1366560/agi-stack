@@ -56,12 +56,6 @@
       "bump": "patch",
       "prerelease_tag": null,
       "reason": "Declare compatibility.service_contracts.tools-workspace = \"^1.0.0\" and explicit ServiceContractSpec"
-    },
-    {
-      "plugin_id": "agistack.workflows",
-      "bump": "patch",
-      "prerelease_tag": null,
-      "reason": "Declare compatibility.service_contracts.workflows = \"^1.0.0\" and explicit ServiceContractSpec"
     }
   ]
 }

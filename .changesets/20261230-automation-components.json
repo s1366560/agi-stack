@@ -8,6 +8,16 @@
       "initial": true,
       "bump": "minor",
       "reason": "Introduce a signed offline automation release with atomic adoption, updates and rollback for the existing orchestration and workflow identities"
+    },
+    {
+      "plugin_id": "agistack.orchestration",
+      "bump": "patch",
+      "reason": "Share navigation with workflows, keep standalone access and update execution guidance after retiring tool reviews."
+    },
+    {
+      "plugin_id": "agistack.workflows",
+      "bump": "patch",
+      "reason": "Declare the workflows service contract, restore the selected run on return and update execution guidance after retiring tool reviews."
     }
   ]
 }
