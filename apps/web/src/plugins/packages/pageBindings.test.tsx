@@ -267,25 +267,90 @@ it('keeps model ports inside the selector frame and rejects unknown revisions', 
   expect(selectorPorts(undefined, modules, '0.2.4')).toBe(modules);
 });
 
+function skillsPublication(rev: string, hasSettings: boolean): UiAssemblyDto {
+  const id = 'agistack.skills-rules';
+  const sample = publication(rev).settings_sections[0];
+  const url = sample.settings_module_url!.replace(model, id);
+  return {
+    active_plugins: [id], parallel_plugins: [id], plugin_generations: { [id]: rev }, commands: [], views: [],
+    slots: [{
+      plugin_id: id, slot: 'workspace.resources', id: 'skills', title: 'Skills', description: '', order: 0,
+      badge: null, renderer: 'client_module', action_view: null, action_event: null, scope: 'root',
+      entry: 'ui/client.mjs', export_name: 'SkillsPanel', match_key: null, module_url: url, asset_url: null,
+    }],
+    settings_sections: rev === 'b' || (rev === 'a' && hasSettings) ? [{
+      ...sample, plugin_id: id, settings_module_url: url, settings_view: { ...sample.settings_view!, id: 'skills' },
+    }] : [],
+  };
+}
+
+it.each([true, false])('acquires the new Skills view separately from the pre-upgrade slot (authorized %s)', async authorized => {
+  const id = 'agistack.skills-rules';
+  const full = id + ':skills';
+  const catalog = (rev: string) => {
+    const data = skillsPublication(rev, true);
+    const row = data.settings_sections[0];
+    if (rev === 'b') data.views.push({
+      plugin_id: id, plugin_name: 'Skills', full_view_id: full, asset_url: null,
+      module_url: row.settings_module_url!, view: { ...row.settings_view!, nav_group: 'environment' },
+    });
+    return data;
+  };
+  const opened: string[] = [];
+  const closed: string[] = [];
+  const renewals = new Map<string, object>();
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+    if (init.method === 'DELETE') {
+      closed.push(path.split('/').at(-1)!);
+      return new Response(null, { status: 204 });
+    }
+    if (path.endsWith('/renew')) return Response.json(renewals.get(path));
+    const { scope, entry: url } = JSON.parse(String(init.body));
+    const rev = url.split('rev=')[1];
+    const uuid = crypto.randomUUID();
+    opened.push(uuid);
+    const entry = '/api/v1/plugins/' + id + '/leases/' + uuid + '/modules/' + rev + '/ui/client.mjs';
+    const data = catalog(rev[0]);
+    const lease = {
+      scope, plugin_id:id, lease_id:uuid, entry, generation:rev, expires_at_ms:Date.now() + 90_000,
+      graph:{plugins:[{plugin_id:id, rev, sandbox:true, external_imports:[], entries:[entry]}]},
+      assembly:{...data, settings_sections:[], slots:[{...data.slots[0], module_url:entry}],
+        views:authorized ? data.views.map(row => ({...row, module_url:entry})) : []},
+    };
+    renewals.set('/api/v1/ui/leases/' + uuid + '/renew', lease);
+    return Response.json(lease);
+  });
+
+  const ui = renderHook(({rev, selected}) => usePackageComposition(catalog(rev), null, 'owner',
+    selected ? full : undefined), {initialProps:{rev:'a', selected:false}});
+  await waitFor(() => expect(ui.result.current.pages.has(id)).toBe(true));
+  const slot = ui.result.current.pages.get(id);
+  ui.rerender({rev:'b', selected:false});
+  expect(opened).toHaveLength(1);
+  ui.rerender({rev:'b', selected:true});
+  expect(ui.result.current.visible).toContain(id);
+  expect(ui.result.current.unavailable).toMatchObject([{fullViewId:full}]);
+  await waitFor(() => expect(opened).toHaveLength(2));
+  if (authorized) {
+    await waitFor(() => expect(ui.result.current.bindings.viewPages?.get(full)?.lease_id).toBe(opened[1]));
+    expect(ui.result.current.unavailable).toEqual([]);
+  } else {
+    await waitFor(() => expect(ui.result.current.unavailable).toMatchObject([{fullViewId:full, denied:true}]));
+    expect(ui.result.current.bindings.viewPages?.has(full)).toBe(false);
+  }
+  expect(ui.result.current.visible).toContain(id);
+  expect(ui.result.current.pages.get(id)).toBe(slot);
+  ui.rerender({rev:'a', selected:false});
+  await waitFor(() => expect(closed).toEqual([opened[1]]));
+  expect(ui.result.current.pages.get(id)).toBe(slot);
+  expect(ui.result.current.bindings.viewPages?.size).toBe(0);
+});
+
 it.each([false, true])('keeps a Settings entry only if the leased resource slot declared it (declared %s)', async (hasSettings) => {
   const { useClientModule } = await import('@/host/useClientModule');
   const original = vi.mocked(useClientModule).getMockImplementation()!;
   const id = 'agistack.skills-rules';
-  const data = (rev: string): UiAssemblyDto => {
-    const sample = publication(rev).settings_sections[0];
-    const url = sample.settings_module_url!.replace(model, id);
-    return {
-      active_plugins: [id], parallel_plugins: [id], plugin_generations: { [id]: rev }, commands: [], views: [],
-      slots: [{
-        plugin_id: id, slot: 'workspace.resources', id: 'skills', title: 'Skills', description: '', order: 0,
-        badge: null, renderer: 'client_module', action_view: null, action_event: null, scope: 'root',
-        entry: 'ui/client.mjs', export_name: 'SkillsPanel', match_key: null, module_url: url, asset_url: null,
-      }],
-      settings_sections: rev === 'b' || (rev === 'a' && hasSettings) ? [{
-        ...sample, plugin_id: id, settings_module_url: url, settings_view: { ...sample.settings_view!, id: 'skills' },
-      }] : [],
-    };
-  };
+  const data = (rev: string) => skillsPublication(rev, hasSettings);
   const uuid = crypto.randomUUID();
   const rev = 'a'.repeat(64);
   const entry = '/api/v1/plugins/' + id + '/leases/' + uuid + '/modules/' + rev + '/ui/client.mjs';

@@ -15,7 +15,11 @@ type Owner = {
 // publication channel. No frame, guest callback or payload is retained here.
 const pages = new WeakMap<PluginUiSdk['ui'],Owner>();
 
-export function useSkillsPage(sdk: PluginUiSdk | undefined, open: (category:string)=>void) {
+export function useSkillsPage(
+  sdk: PluginUiSdk | undefined, open: (category:string)=>void,
+  makeSdk?: (pluginId:string, viewId:string)=>PluginUiSdk,
+) {
+  const view = sdk?.pluginId === id ? makeSdk?.(id, id + ':skills') : undefined;
   useLayoutEffect(() => {
     if (!sdk?.execution || sdk.pluginId !== id) return;
     const owner: Owner = {
@@ -35,11 +39,22 @@ export function useSkillsPage(sdk: PluginUiSdk | undefined, open: (category:stri
       pages.delete(sdk.ui);
     };
   }, [sdk,open]);
+
+  // A newly added view can have a newer lease than the open settings and
+  // resource panel. Share pending writes and workspace invalidation only.
+  useLayoutEffect(() => {
+    if (!sdk || !view?.execution || view.pluginId !== id || view.ui === sdk.ui) return;
+    const owner = pages.get(sdk.ui);
+    if (!owner) return;
+    pages.set(view.ui,owner);
+    return () => { pages.delete(view.ui); };
+  }, [sdk,open,view]);
 }
 
 export function skillsFrame(sdk:PluginUiSdk, surface:string, name:string, signal:AbortSignal) {
   const slot = surface === 'slot' && name === 'SkillsPanel';
-  if (sdk.pluginId !== id || (!slot && !(surface === 'settings' && name === 'skills'))) return;
+  const editor = (surface === 'settings' || surface === 'views') && name === 'skills';
+  if (sdk.pluginId !== id || (!slot && !editor)) return;
   const owner = pages.get(sdk.ui);
   const current = (generation:number | undefined) => owner && pages.get(sdk.ui) === owner && owner.generation === generation;
   const publish = (notice: PluginNotice) => {

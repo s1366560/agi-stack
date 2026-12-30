@@ -54,7 +54,7 @@ export function withoutUi(manifest) {
     .replace(/^\[ui\]\n[\s\S]*$/m,'[assets]\n');
 }
 
-export function release(kit,id,edits,legacy,{desktopHelper}={}) {
+export function release(kit,id,edits,legacy,{desktopHelper,firstManifest}={}) {
   const {dir,backend,read,manifest}=fixtureSource(kit.stage,id);
   const pack=version=>{
     if (id==='cua') {
@@ -63,6 +63,7 @@ export function release(kit,id,edits,legacy,{desktopHelper}={}) {
     }
     return kit.pack(id,dir,{cacheKey:id+'-'+version});
   };
+  if (firstManifest) writeFileSync(join(dir,manifest),firstManifest(read(manifest)));
   const one=pack(1);
   const version=read(manifest).replace(/^(version = "\d+\.\d+\.)(\d+)"/m,
     (_,base,n)=>base+(Number(n)+1)+'"');

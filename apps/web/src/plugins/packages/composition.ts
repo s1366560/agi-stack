@@ -216,7 +216,10 @@ export function usePackageComposition(
   });
   // A session module can load, fail or change without rebuilding the shell's
   // provider tree. Its ports remain empty until the module is authorized.
-  const blocked = unbound.filter(item => !item.scoped).map(item => item.id).join(',');
+  // A separate view can be pending or denied while its pinned provider is
+  // still usable. Only the destination view is blocked in that case.
+  const blocked = unbound.filter(item => !item.scoped &&
+    !('fullViewId' in item && pageOwners.has(item.id) && pages.has(item.id))).map(item => item.id).join(',');
   const visible = useMemo(() => {
     const hidden = new Set(blocked.split(','));
     return assembly.active_plugins.filter(id => !hidden.has(id));
