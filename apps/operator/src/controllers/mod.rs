@@ -34,6 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 
@@ -285,4 +286,56 @@ pub(crate) fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     format!("{}...", &input[..end])
+}
+
+/// Return `true` only when a Kubernetes Deployment has converged on its latest
+/// `metadata.generation` with all desired replicas updated, ready, and available, zero
+/// unavailable replicas, and no lingering surge/old-revision replicas.
+pub(crate) fn is_deployment_rollout_ready(dep: &Deployment, desired: i32) -> bool {
+    let Some(status) = dep.status.as_ref() else {
+        return false;
+    };
+    if let Some(expected_gen) = dep.metadata.generation {
+        if status
+            .observed_generation
+            .is_none_or(|obs| obs < expected_gen)
+        {
+            return false;
+        }
+    }
+    let updated = status.updated_replicas.unwrap_or(0);
+    let ready = status.ready_replicas.unwrap_or(0);
+    let available = status.available_replicas.unwrap_or(0);
+    let unavailable = status.unavailable_replicas.unwrap_or(0);
+    let replicas = status.replicas.unwrap_or(0);
+    updated >= desired
+        && ready >= desired
+        && available >= desired
+        && unavailable == 0
+        && replicas <= updated
+}
+
+/// Return `true` when an unconverged Deployment is in an active rollout (stale
+/// `observedGeneration`, incomplete `updatedReplicas`, surge/old replicas, or unavailable surge
+/// pods while existing replicas still satisfy `desired`).
+pub(crate) fn is_deployment_rolling_out(dep: &Deployment, desired: i32) -> bool {
+    if is_deployment_rollout_ready(dep, desired) {
+        return false;
+    }
+    let Some(status) = dep.status.as_ref() else {
+        return true;
+    };
+    if let Some(expected_gen) = dep.metadata.generation {
+        if status
+            .observed_generation
+            .is_none_or(|obs| obs < expected_gen)
+        {
+            return true;
+        }
+    }
+    let updated = status.updated_replicas.unwrap_or(0);
+    let ready = status.ready_replicas.unwrap_or(0);
+    let unavailable = status.unavailable_replicas.unwrap_or(0);
+    let replicas = status.replicas.unwrap_or(0);
+    updated < desired || replicas > updated || (unavailable > 0 && ready >= desired)
 }

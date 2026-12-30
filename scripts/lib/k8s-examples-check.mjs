@@ -127,7 +127,7 @@ export function checkExamples(
               `${label}: AgiStackCubeSandbox violates Decision D-1 (mode: OperatorManaged with computeEnabled: true is forbidden)`,
             );
           }
-          if (mode === 'External' && !/\bexternalApiUrl:\s*https?:\/\//.test(doc)) {
+          if (mode === 'External' && !/\bexternalApiUrl:\s*['"]?https?:\/\//.test(doc)) {
             failures.push(`${label}: AgiStackCubeSandbox External mode requires spec.externalApiUrl`);
           }
           if (mode === 'OperatorManaged') {

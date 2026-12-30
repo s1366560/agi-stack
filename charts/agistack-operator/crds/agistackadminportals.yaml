@@ -87,6 +87,9 @@ spec:
                 required:
                 - secretKeyRef
                 type: object
+                x-kubernetes-validations:
+                - message: spec.auth.bootstrapAdminEmail and spec.auth.bootstrapAdminPasswordSecretRef must either both be set or both be omitted
+                  rule: has(self.bootstrapAdminEmail) == has(self.bootstrapAdminPasswordSecretRef)
               database:
                 description: External PostgreSQL database connection secret and pool settings.
                 properties:
@@ -519,7 +522,7 @@ spec:
                 type: object
                 x-kubernetes-validations:
                 - message: spec.operatorControl.serviceAccountName must reference an explicit non-default least-privilege ServiceAccount when set
-                  rule: '!has(self.serviceAccountName) || (size(self.serviceAccountName) > 0 && self.serviceAccountName != ''default'')'
+                  rule: '!has(self.serviceAccountName) || (size(self.serviceAccountName.trim()) > 0 && self.serviceAccountName.trim() != ''default'')'
                 - message: spec.operatorControl.operatorMetricsUrl must start with http:// or https:// when set
                   rule: '!has(self.operatorMetricsUrl) || self.operatorMetricsUrl.startsWith(''http://'') || self.operatorMetricsUrl.startsWith(''https://'')'
               pdb:

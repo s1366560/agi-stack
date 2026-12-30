@@ -614,4 +614,20 @@ test('rejects AgiStackCubeSandbox CRD missing Decision D-1 CEL rule or example e
   );
 });
 
+test('accepts single- or double-quoted externalApiUrl in External AgiStackCubeSandbox examples', (t) => {
+  for (const quote of ['"', "'"]) {
+    const root = cloneChartFixture(t);
+    const extPath = path.join(root, 'deploy/examples/cubesandbox-external.yaml');
+    writeFileSync(
+      extPath,
+      readFileSync(extPath, 'utf8').replace(
+        'externalApiUrl: https://cubesandbox.internal.example.com',
+        `externalApiUrl: ${quote}https://cubesandbox.internal.example.com${quote}`,
+      ),
+    );
+    const result = checkK8sChart(root, { runHelm: false });
+    assert.equal(result.ok, true, result.failures.join('\n'));
+  }
+});
+
 

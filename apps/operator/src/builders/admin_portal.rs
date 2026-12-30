@@ -40,6 +40,7 @@ const ADMIN_WEB_INIT_CONTAINER_NAME: &str = "admin-web-assets";
 const VOLUME_TMP: &str = "tmp";
 const VOLUME_ADMIN_WEB_DIST: &str = "admin-web-dist";
 const ADMIN_WEB_DIST_PATH: &str = "/srv/agistack/admin-web-dist";
+const ADMIN_WEB_STAGING_PATH: &str = "/mnt/admin-web-dist";
 const HOST_METRICS_PORT: i32 = 9090;
 const OPERATOR_METRICS_PORT: i32 = 8081;
 
@@ -207,13 +208,13 @@ pub fn build_admin_portal_deployment(portal: &AgiStackAdminPortal) -> Deployment
             command: Some(vec![
                 "sh".to_string(),
                 "-c".to_string(),
-                format!("cp -R /srv/agistack/admin-web-dist/. {ADMIN_WEB_DIST_PATH}/"),
+                format!("cp -R {ADMIN_WEB_DIST_PATH}/. {ADMIN_WEB_STAGING_PATH}/"),
             ]),
             resources: Some(resource_requirements("50m", "64Mi", "500m", "256Mi")),
             security_context: Some(hardened_container_security_context()),
             volume_mounts: Some(vec![VolumeMount {
                 name: VOLUME_ADMIN_WEB_DIST.to_string(),
-                mount_path: ADMIN_WEB_DIST_PATH.to_string(),
+                mount_path: ADMIN_WEB_STAGING_PATH.to_string(),
                 read_only: Some(false),
                 ..Default::default()
             }]),
@@ -248,9 +249,21 @@ pub fn build_admin_portal_deployment(portal: &AgiStackAdminPortal) -> Deployment
         env: Some(env),
         resources: Some(resources),
         security_context: Some(hardened_container_security_context()),
-        liveness_probe: Some(http_probe("/health", ADMIN_PORTAL_HTTP_PORT, 15, 3, 3)),
-        readiness_probe: Some(http_probe("/ready", ADMIN_PORTAL_HTTP_PORT, 5, 3, 3)),
-        startup_probe: Some(http_probe("/ready", ADMIN_PORTAL_HTTP_PORT, 5, 3, 24)),
+        liveness_probe: Some(http_probe(
+            "/healthz",
+            spec.monitoring.metrics_port,
+            15,
+            3,
+            3,
+        )),
+        readiness_probe: Some(http_probe("/readyz", spec.monitoring.metrics_port, 5, 3, 3)),
+        startup_probe: Some(http_probe(
+            "/readyz",
+            spec.monitoring.metrics_port,
+            5,
+            3,
+            24,
+        )),
         volume_mounts: Some(volume_mounts),
         ..Default::default()
     };
@@ -539,7 +552,7 @@ pub fn build_admin_portal_network_policy(portal: &AgiStackAdminPortal) -> Option
             np.dns_namespace_selector.as_ref(),
             np.dns_pod_selector.as_ref(),
         ),
-        // In-cluster Host metrics (:9090) and Operator metrics (:8081) egress.
+        // In-cluster Host metrics (:9090) egress.
         NetworkPolicyEgressRule {
             ports: Some(vec![tcp_port(HOST_METRICS_PORT)]),
             to: Some(vec![NetworkPolicyPeer {
@@ -560,7 +573,11 @@ pub fn build_admin_portal_network_policy(portal: &AgiStackAdminPortal) -> Option
                 ip_block: None,
             }]),
         },
-        NetworkPolicyEgressRule {
+    ];
+
+    if portal.spec.operator_control.enabled {
+        // In-cluster Operator metrics (:8081) egress when operator control is enabled.
+        egress_rules.push(NetworkPolicyEgressRule {
             ports: Some(vec![tcp_port(OPERATOR_METRICS_PORT)]),
             to: Some(vec![NetworkPolicyPeer {
                 namespace_selector: Some(LabelSelector::default()),
@@ -573,8 +590,8 @@ pub fn build_admin_portal_network_policy(portal: &AgiStackAdminPortal) -> Option
                 }),
                 ip_block: None,
             }]),
-        },
-    ];
+        });
+    }
 
     if np.egress_mode == NetworkPolicyEgressMode::RestrictedPublicHttps {
         egress_rules.push(restricted_public_https_egress_rule());
@@ -582,13 +599,20 @@ pub fn build_admin_portal_network_policy(portal: &AgiStackAdminPortal) -> Option
 
     for cidr in &np.extra_egress_cidrs {
         let trimmed = cidr.trim();
-        if !trimmed.is_empty() {
+        if let Ok((addr, prefix)) =
+            crate::crd::admin_portal::parse_safe_egress_cidr(trimmed, "extraEgressCidrs")
+        {
+            let except = crate::crd::admin_portal::imds_except_for_cidr(addr, prefix);
             egress_rules.push(NetworkPolicyEgressRule {
                 ports: None,
                 to: Some(vec![NetworkPolicyPeer {
                     ip_block: Some(IPBlock {
                         cidr: trimmed.to_string(),
-                        except: None,
+                        except: if except.is_empty() {
+                            None
+                        } else {
+                            Some(except)
+                        },
                     }),
                     namespace_selector: None,
                     pod_selector: None,

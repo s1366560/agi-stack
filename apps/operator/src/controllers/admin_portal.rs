@@ -14,7 +14,8 @@ use crate::crd::{
 
 use super::cluster::{CONDITION_READY, REQUEUE_POLL, REQUEUE_STEADY_DRIFT};
 use super::{
-    condition_at, ControllerConfig, ControllerError, K8sApiPort, K8sEventSpec, ReconcileDecision,
+    condition_at, is_deployment_rolling_out, is_deployment_rollout_ready, ControllerConfig,
+    ControllerError, K8sApiPort, K8sEventSpec, ReconcileDecision,
 };
 
 /// Reconcile an `AgiStackAdminPortal` CR.
@@ -101,16 +102,35 @@ pub async fn reconcile_admin_portal(
         .as_ref()
         .and_then(|s| s.ready_replicas)
         .unwrap_or(0);
+    let rollout_ready = is_deployment_rollout_ready(&applied_dep, desired);
+    let rolling_out = is_deployment_rolling_out(&applied_dep, desired);
 
-    let (phase, cond_status, cond_reason) = if ready >= desired {
-        (AdminPortalPhase::Ready, "True", "AdminPortalReady")
-    } else if matches!(
-        prev_phase,
-        AdminPortalPhase::Ready | AdminPortalPhase::Degraded
-    ) {
-        (AdminPortalPhase::Degraded, "False", "ReplicasNotReady")
+    let (phase, cond_status, cond_reason, cond_msg) = if rollout_ready {
+        (
+            AdminPortalPhase::Ready,
+            "True",
+            "AdminPortalReady",
+            format!("{ready}/{desired} admin portal replicas ready"),
+        )
+    } else if !rolling_out
+        && matches!(
+            prev_phase,
+            AdminPortalPhase::Ready | AdminPortalPhase::Degraded
+        )
+    {
+        (
+            AdminPortalPhase::Degraded,
+            "False",
+            "ReplicasNotReady",
+            format!("{ready}/{desired} admin portal replicas ready"),
+        )
     } else {
-        (AdminPortalPhase::Provisioning, "False", "Provisioning")
+        let msg = if ready >= desired {
+            format!("{ready}/{desired} admin portal replicas ready (waiting for Deployment rollout convergence)")
+        } else {
+            format!("{ready}/{desired} admin portal replicas ready")
+        };
+        (AdminPortalPhase::Provisioning, "False", "Provisioning", msg)
     };
 
     status.phase = phase;
@@ -129,7 +149,7 @@ pub async fn reconcile_admin_portal(
             CONDITION_READY,
             cond_status,
             cond_reason,
-            format!("{ready}/{desired} admin portal replicas ready"),
+            cond_msg,
             gen,
             now,
         ),
@@ -137,9 +157,9 @@ pub async fn reconcile_admin_portal(
 
     api.update_admin_portal_status(portal, status).await?;
 
-    if ready < desired {
-        Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL))
-    } else {
+    if rollout_ready {
         Ok(ReconcileDecision::RequeueAfter(REQUEUE_STEADY_DRIFT))
+    } else {
+        Ok(ReconcileDecision::RequeueAfter(REQUEUE_POLL))
     }
 }

@@ -19,7 +19,8 @@ use crate::crd::{
 
 use super::cluster::{CONDITION_READY, REQUEUE_POLL, REQUEUE_STEADY_DRIFT};
 use super::{
-    condition_at, ControllerConfig, ControllerError, K8sApiPort, K8sEventSpec, ReconcileDecision,
+    condition_at, is_deployment_rolling_out, is_deployment_rollout_ready, ControllerConfig,
+    ControllerError, K8sApiPort, K8sEventSpec, ReconcileDecision,
 };
 
 /// Optional read-only metadata annotation reporting external CubeSandbox ready compute nodes.
@@ -113,6 +114,54 @@ pub async fn reconcile_cubesandbox(
 
     match cs.spec.mode {
         CubeSandboxCrMode::External => {
+            // Defense-in-depth against mode switches bypassing CRD CEL transition validation:
+            // never report External Ready if OperatorManaged child Deployments still exist.
+            let mut orphaned = Vec::new();
+            for comp in [
+                CubeSandboxComponent::Api,
+                CubeSandboxComponent::Master,
+                CubeSandboxComponent::Proxy,
+            ] {
+                let dep_name = cubesandbox_component_name(cs, comp);
+                if api.get_deployment(&ns, &dep_name).await?.is_some() {
+                    orphaned.push(dep_name);
+                }
+            }
+            if !orphaned.is_empty() {
+                let msg = format!(
+                    "Cannot reconcile External mode while OperatorManaged control-plane Deployments still exist ({}); delete and recreate the AgiStackCubeSandbox CR to switch modes",
+                    orphaned.join(", ")
+                );
+                status.phase = CubeSandboxPhase::Invalid;
+                status.api_replicas_ready = 0;
+                status.master_replicas_ready = 0;
+                status.proxy_replicas_ready = 0;
+                status.compute_ready_nodes = 0;
+                status.compute_desired_nodes = 0;
+                upsert_condition(
+                    &mut status.conditions,
+                    condition_at(
+                        CONDITION_READY,
+                        "False",
+                        "ModeSwitchOrphanedWorkloads",
+                        &msg,
+                        gen,
+                        now,
+                    ),
+                );
+                api.emit_event(
+                    &obj_ref,
+                    K8sEventSpec::warning(
+                        "ModeSwitchOrphanedWorkloads",
+                        "ValidateModeTransition",
+                        msg,
+                    ),
+                )
+                .await?;
+                api.update_cubesandbox_status(cs, status).await?;
+                return Ok(ReconcileDecision::AwaitChange);
+            }
+
             let api_endpoint = cs
                 .spec
                 .external_api_url
@@ -199,19 +248,48 @@ pub async fn reconcile_cubesandbox(
                 .unwrap_or(0);
 
             let desired_api = cs.spec.api_replicas;
-            let all_ready = api_ready >= desired_api && master_ready >= 1 && proxy_ready >= 1;
-            let (phase, cond_status, cond_reason) = if all_ready {
-                (CubeSandboxPhase::Ready, "True", "ControlPlaneReady")
-            } else if matches!(
-                prev_phase,
-                CubeSandboxPhase::Ready | CubeSandboxPhase::Degraded
-            ) {
-                (CubeSandboxPhase::Degraded, "False", "ControlPlaneNotReady")
+            let all_ready = is_deployment_rollout_ready(&api_dep, desired_api)
+                && is_deployment_rollout_ready(&master_dep, 1)
+                && is_deployment_rollout_ready(&proxy_dep, 1);
+            let any_rolling_out = is_deployment_rolling_out(&api_dep, desired_api)
+                || is_deployment_rolling_out(&master_dep, 1)
+                || is_deployment_rolling_out(&proxy_dep, 1);
+            let (phase, cond_status, cond_reason, cond_msg) = if all_ready {
+                (
+                    CubeSandboxPhase::Ready,
+                    "True",
+                    "ControlPlaneReady",
+                    format!(
+                        "stateless control plane readiness: api {api_ready}/{desired_api}, master {master_ready}/1, proxy {proxy_ready}/1"
+                    ),
+                )
+            } else if !any_rolling_out
+                && matches!(
+                    prev_phase,
+                    CubeSandboxPhase::Ready | CubeSandboxPhase::Degraded
+                )
+            {
+                (
+                    CubeSandboxPhase::Degraded,
+                    "False",
+                    "ControlPlaneNotReady",
+                    format!(
+                        "stateless control plane readiness: api {api_ready}/{desired_api}, master {master_ready}/1, proxy {proxy_ready}/1"
+                    ),
+                )
             } else {
+                let suffix = if api_ready >= desired_api && master_ready >= 1 && proxy_ready >= 1 {
+                    " (waiting for Deployment rollout convergence)"
+                } else {
+                    ""
+                };
                 (
                     CubeSandboxPhase::Provisioning,
                     "False",
                     "ControlPlaneProvisioning",
+                    format!(
+                        "stateless control plane readiness: api {api_ready}/{desired_api}, master {master_ready}/1, proxy {proxy_ready}/1{suffix}"
+                    ),
                 )
             };
 
@@ -237,9 +315,7 @@ pub async fn reconcile_cubesandbox(
                     CONDITION_READY,
                     cond_status,
                     cond_reason,
-                    format!(
-                        "stateless control plane readiness: api {api_ready}/{desired_api}, master {master_ready}/1, proxy {proxy_ready}/1"
-                    ),
+                    cond_msg,
                     gen,
                     now,
                 ),

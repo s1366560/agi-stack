@@ -410,6 +410,8 @@ spec:
             - domain
             type: object
             x-kubernetes-validations:
+            - message: spec.mode is immutable; delete and recreate the AgiStackCubeSandbox CR to switch between External and OperatorManaged so Kubernetes garbage-collects owned workloads
+              rule: self.mode == oldSelf.mode
             - message: OperatorManaged mode only manages stateless control-plane Deployments and Services; set computeEnabled=false and deploy KVM/FUSE compute nodes via infrastructure or upstream Helm
               rule: '!(self.mode == ''OperatorManaged'' && self.computeEnabled)'
             - message: spec.externalApiUrl starting with http:// or https:// is required when spec.mode is External

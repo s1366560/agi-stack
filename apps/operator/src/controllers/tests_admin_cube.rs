@@ -319,3 +319,272 @@ async fn cubesandbox_operator_managed_stateless_transitions_provisioning_to_read
     assert_eq!(s3.compute_ready_nodes, 0);
     assert_eq!(s3.compute_desired_nodes, 0);
 }
+
+#[tokio::test]
+async fn cubesandbox_mode_switch_operator_managed_to_external_fails_closed_when_workloads_exist() {
+    let k8s = FakeK8sApiPort::new();
+    let cfg = ControllerConfig::default();
+    let clock = t0;
+
+    // 1. Reconcile OperatorManaged CR so child api/master/proxy Deployments exist.
+    let managed = k8s.put_cubesandbox(sample_cubesandbox_managed("switch-cube", false));
+    let _ = reconcile_cubesandbox(&managed, &k8s, &cfg, &clock)
+        .await
+        .expect("initial managed reconcile");
+    assert_eq!(k8s.all_deployments(TEST_NS).len(), 3);
+
+    // 2. Simulate an out-of-band spec switch to External while child Deployments still exist.
+    let mut switched = k8s.cubesandbox(TEST_NS, "switch-cube").unwrap();
+    switched.metadata.generation = Some(2);
+    switched.spec.mode = crate::crd::CubeSandboxCrMode::External;
+    switched.spec.external_api_url = Some("https://cube.external.example.com".into());
+    let stored = k8s.put_cubesandbox(switched);
+
+    let dec = reconcile_cubesandbox(&stored, &k8s, &cfg, &clock)
+        .await
+        .expect("mode switch rejected cleanly");
+    assert_eq!(dec, ReconcileDecision::AwaitChange);
+
+    let after = k8s.cubesandbox(TEST_NS, "switch-cube").unwrap();
+    let st = after.status.as_ref().unwrap();
+    assert_eq!(st.phase, CubeSandboxPhase::Invalid);
+    assert_eq!(st.conditions[0].status, "False");
+    assert_eq!(st.conditions[0].reason, "ModeSwitchOrphanedWorkloads");
+    assert!(k8s.events().iter().any(|e| {
+        e.event.event_type == K8sEventType::Warning
+            && e.event.reason == "ModeSwitchOrphanedWorkloads"
+    }));
+}
+
+#[tokio::test]
+async fn cubesandbox_enabling_compute_on_existing_managed_cr_fails_closed_without_applying() {
+    let k8s = FakeK8sApiPort::new();
+    let cfg = ControllerConfig::default();
+    let clock = t0;
+
+    let initial = k8s.put_cubesandbox(sample_cubesandbox_managed("mutate-compute", false));
+    let _ = reconcile_cubesandbox(&initial, &k8s, &cfg, &clock)
+        .await
+        .expect("initial stateless reconcile");
+    let applied_before = k8s.applied_deployments().len();
+    assert_eq!(applied_before, 3);
+
+    // Flip computeEnabled false -> true on an existing CR.
+    let mut mutated = k8s.cubesandbox(TEST_NS, "mutate-compute").unwrap();
+    mutated.metadata.generation = Some(2);
+    mutated.spec.compute_enabled = true;
+    let stored = k8s.put_cubesandbox(mutated);
+
+    let dec = reconcile_cubesandbox(&stored, &k8s, &cfg, &clock)
+        .await
+        .expect("compute toggle rejected cleanly");
+    assert_eq!(dec, ReconcileDecision::AwaitChange);
+    assert_eq!(
+        k8s.applied_deployments().len(),
+        applied_before,
+        "must not apply any workloads after computeEnabled flips to true"
+    );
+
+    let after = k8s.cubesandbox(TEST_NS, "mutate-compute").unwrap();
+    let st = after.status.as_ref().unwrap();
+    assert_eq!(st.phase, CubeSandboxPhase::Invalid);
+    assert_eq!(st.conditions[0].status, "False");
+    assert_eq!(st.conditions[0].reason, "ComputeNodesUnsupported");
+    assert!(k8s.events().iter().any(|e| {
+        e.event.event_type == K8sEventType::Warning && e.event.reason == "ComputeNodesUnsupported"
+    }));
+}
+
+#[tokio::test]
+async fn admin_portal_waits_for_full_deployment_rollout_convergence() {
+    use super::cluster::{REQUEUE_POLL, REQUEUE_STEADY_DRIFT};
+    use k8s_openapi::api::apps::v1::DeploymentStatus;
+
+    let k8s = FakeK8sApiPort::new();
+    let cfg = ControllerConfig::default();
+    let clock = t0;
+    let res_name = "rollout-portal-admin-portal";
+
+    // Bring portal to initial Ready.
+    let portal = k8s.put_admin_portal(sample_admin_portal("rollout-portal"));
+    let _ = reconcile_admin_portal(&portal, &k8s, &cfg, &clock)
+        .await
+        .expect("initial reconcile");
+    k8s.set_deployment_status(TEST_NS, res_name, 2, 2, 2);
+    let p1 = k8s.admin_portal(TEST_NS, "rollout-portal").unwrap();
+    let dec_ready = reconcile_admin_portal(&p1, &k8s, &cfg, &clock)
+        .await
+        .expect("ready reconcile");
+    assert_eq!(
+        dec_ready,
+        ReconcileDecision::RequeueAfter(REQUEUE_STEADY_DRIFT)
+    );
+    assert_eq!(
+        k8s.admin_portal(TEST_NS, "rollout-portal")
+            .unwrap()
+            .status
+            .unwrap()
+            .phase,
+        AdminPortalPhase::Ready
+    );
+
+    // 1. Trigger image update -> Deployment generation bumps to 2 while observed_generation stays 1.
+    let mut updated = k8s.admin_portal(TEST_NS, "rollout-portal").unwrap();
+    updated.metadata.generation = Some(2);
+    updated.spec.image.tag = "0.2.1".into();
+    let stored = k8s.put_admin_portal(updated);
+    let dec_stale = reconcile_admin_portal(&stored, &k8s, &cfg, &clock)
+        .await
+        .expect("stale observedGeneration reconcile");
+    assert_eq!(dec_stale, ReconcileDecision::RequeueAfter(REQUEUE_POLL));
+    let st_stale = k8s
+        .admin_portal(TEST_NS, "rollout-portal")
+        .unwrap()
+        .status
+        .unwrap();
+    assert_eq!(st_stale.phase, AdminPortalPhase::Provisioning);
+    assert_eq!(st_stale.conditions[0].status, "False");
+
+    // 2. Broken maxSurge=1 rollout: observed_generation=2, ready=2, but unavailable_replicas=1 & updated=1.
+    k8s.set_deployment_raw_status(
+        TEST_NS,
+        res_name,
+        DeploymentStatus {
+            observed_generation: Some(2),
+            replicas: Some(3),
+            updated_replicas: Some(1),
+            ready_replicas: Some(2),
+            available_replicas: Some(2),
+            unavailable_replicas: Some(1),
+            ..Default::default()
+        },
+    );
+    let p_rolling = k8s.admin_portal(TEST_NS, "rollout-portal").unwrap();
+    let dec_broken = reconcile_admin_portal(&p_rolling, &k8s, &cfg, &clock)
+        .await
+        .expect("broken surge rollout reconcile");
+    assert_eq!(dec_broken, ReconcileDecision::RequeueAfter(REQUEUE_POLL));
+    let st_broken = k8s
+        .admin_portal(TEST_NS, "rollout-portal")
+        .unwrap()
+        .status
+        .unwrap();
+    assert_eq!(st_broken.phase, AdminPortalPhase::Provisioning);
+    assert_eq!(st_broken.conditions[0].status, "False");
+
+    // 3. Full convergence on generation 2 transitions back to Ready.
+    k8s.set_deployment_status(TEST_NS, res_name, 2, 2, 2);
+    let p_conv = k8s.admin_portal(TEST_NS, "rollout-portal").unwrap();
+    let dec_conv = reconcile_admin_portal(&p_conv, &k8s, &cfg, &clock)
+        .await
+        .expect("converged reconcile");
+    assert_eq!(
+        dec_conv,
+        ReconcileDecision::RequeueAfter(REQUEUE_STEADY_DRIFT)
+    );
+    let st_conv = k8s
+        .admin_portal(TEST_NS, "rollout-portal")
+        .unwrap()
+        .status
+        .unwrap();
+    assert_eq!(st_conv.phase, AdminPortalPhase::Ready);
+    assert_eq!(st_conv.conditions[0].status, "True");
+}
+
+#[tokio::test]
+async fn cubesandbox_waits_for_full_deployment_rollout_convergence() {
+    use super::cluster::{REQUEUE_POLL, REQUEUE_STEADY_DRIFT};
+    use k8s_openapi::api::apps::v1::DeploymentStatus;
+
+    let k8s = FakeK8sApiPort::new();
+    let cfg = ControllerConfig::default();
+    let clock = t0;
+
+    // Bring stateless control plane to initial Ready.
+    let cr = k8s.put_cubesandbox(sample_cubesandbox_managed("rollout-cube", false));
+    let _ = reconcile_cubesandbox(&cr, &k8s, &cfg, &clock)
+        .await
+        .expect("initial reconcile");
+    k8s.set_deployment_status(TEST_NS, "rollout-cube-api", 2, 2, 2);
+    k8s.set_deployment_status(TEST_NS, "rollout-cube-master", 1, 1, 1);
+    k8s.set_deployment_status(TEST_NS, "rollout-cube-proxy", 1, 1, 1);
+    let c1 = k8s.cubesandbox(TEST_NS, "rollout-cube").unwrap();
+    let dec_ready = reconcile_cubesandbox(&c1, &k8s, &cfg, &clock)
+        .await
+        .expect("ready reconcile");
+    assert_eq!(
+        dec_ready,
+        ReconcileDecision::RequeueAfter(REQUEUE_STEADY_DRIFT)
+    );
+    assert_eq!(
+        k8s.cubesandbox(TEST_NS, "rollout-cube")
+            .unwrap()
+            .status
+            .unwrap()
+            .phase,
+        CubeSandboxPhase::Ready
+    );
+
+    // 1. Update cube-api image -> api Deployment generation bumps to 2 while observed_generation stays 1.
+    let mut updated = k8s.cubesandbox(TEST_NS, "rollout-cube").unwrap();
+    updated.metadata.generation = Some(2);
+    updated.spec.control_plane_images.as_mut().unwrap().api =
+        "ghcr.io/cubesandbox/cube-api:v0.9.2".into();
+    let stored = k8s.put_cubesandbox(updated);
+    let dec_stale = reconcile_cubesandbox(&stored, &k8s, &cfg, &clock)
+        .await
+        .expect("stale observedGeneration reconcile");
+    assert_eq!(dec_stale, ReconcileDecision::RequeueAfter(REQUEUE_POLL));
+    let st_stale = k8s
+        .cubesandbox(TEST_NS, "rollout-cube")
+        .unwrap()
+        .status
+        .unwrap();
+    assert_eq!(st_stale.phase, CubeSandboxPhase::Provisioning);
+    assert_eq!(st_stale.conditions[0].status, "False");
+
+    // 2. Broken maxSurge=1 rollout on cube-api: ready=2, but unavailable_replicas=1 & replicas=3.
+    k8s.set_deployment_raw_status(
+        TEST_NS,
+        "rollout-cube-api",
+        DeploymentStatus {
+            observed_generation: Some(2),
+            replicas: Some(3),
+            updated_replicas: Some(1),
+            ready_replicas: Some(2),
+            available_replicas: Some(2),
+            unavailable_replicas: Some(1),
+            ..Default::default()
+        },
+    );
+    let c_rolling = k8s.cubesandbox(TEST_NS, "rollout-cube").unwrap();
+    let dec_broken = reconcile_cubesandbox(&c_rolling, &k8s, &cfg, &clock)
+        .await
+        .expect("broken surge rollout reconcile");
+    assert_eq!(dec_broken, ReconcileDecision::RequeueAfter(REQUEUE_POLL));
+    let st_broken = k8s
+        .cubesandbox(TEST_NS, "rollout-cube")
+        .unwrap()
+        .status
+        .unwrap();
+    assert_eq!(st_broken.phase, CubeSandboxPhase::Provisioning);
+    assert_eq!(st_broken.conditions[0].status, "False");
+
+    // 3. Full convergence on generation 2 transitions back to Ready.
+    k8s.set_deployment_status(TEST_NS, "rollout-cube-api", 2, 2, 2);
+    let c_conv = k8s.cubesandbox(TEST_NS, "rollout-cube").unwrap();
+    let dec_conv = reconcile_cubesandbox(&c_conv, &k8s, &cfg, &clock)
+        .await
+        .expect("converged reconcile");
+    assert_eq!(
+        dec_conv,
+        ReconcileDecision::RequeueAfter(REQUEUE_STEADY_DRIFT)
+    );
+    let st_conv = k8s
+        .cubesandbox(TEST_NS, "rollout-cube")
+        .unwrap()
+        .status
+        .unwrap();
+    assert_eq!(st_conv.phase, CubeSandboxPhase::Ready);
+    assert_eq!(st_conv.conditions[0].status, "True");
+}

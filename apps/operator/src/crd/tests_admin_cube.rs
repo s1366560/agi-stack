@@ -91,8 +91,128 @@ fn admin_portal_spec_defaults_validation_and_cel_rules() {
     assert!(crd_json.contains(
         "self.metricsPort >= 1024 && self.metricsPort <= 65535 && self.metricsPort != 8080"
     ));
-    assert!(crd_json.contains("self.serviceAccountName != 'default'"));
+    assert!(crd_json.contains("self.serviceAccountName.trim() != 'default'"));
+    assert!(crd_json
+        .contains("has(self.bootstrapAdminEmail) == has(self.bootstrapAdminPasswordSecretRef)"));
     assert!(crd_json.contains("agiap"));
+}
+
+#[test]
+fn admin_portal_rejects_url_injection_imds_cidrs_and_unpaired_bootstrap_admin() {
+    let base: AgiStackAdminPortalSpec = serde_json::from_value(minimal_admin_portal_spec_json())
+        .expect("minimal admin portal spec");
+
+    // Embedded credentials, CRLF, and internal whitespace in operatorMetricsUrl MUST fail.
+    for bad_url in [
+        "https://user:pass@operator.internal:8081/metrics",
+        "http://admin@operator.internal:8081/metrics",
+        "http://operator.internal:8081/metrics\r\nX-Injected: 1",
+        "http://operator.internal:8081/metrics\nfoo",
+        "http://operator.internal:8081/my metrics",
+    ] {
+        let mut bad = base.clone();
+        bad.operator_control.operator_metrics_url = Some(bad_url.into());
+        assert!(
+            bad.validate().is_err(),
+            "operatorMetricsUrl '{bad_url}' must fail validation"
+        );
+    }
+
+    // Paired bootstrap admin email + password secret ref enforcement & email validation.
+    let mut email_only = base.clone();
+    email_only.auth.bootstrap_admin_email = Some("ops@example.com".into());
+    assert!(email_only.validate().is_err());
+
+    let mut password_only = base.clone();
+    password_only.auth.bootstrap_admin_password_secret_ref = Some(SecretKeyRef {
+        name: "admin-auth".into(),
+        key: "bootstrapPassword".into(),
+    });
+    assert!(password_only.validate().is_err());
+
+    for bad_email in [
+        "@example.com",
+        "ops@",
+        "ops@localhost",
+        "a@b@c.com",
+        "ops@.example.com",
+        "ops@example.com.",
+        "ops@ex..ample.com",
+        "ops@example.com\n",
+        "ops @example.com",
+    ] {
+        let mut bad = base.clone();
+        bad.auth.bootstrap_admin_email = Some(bad_email.into());
+        bad.auth.bootstrap_admin_password_secret_ref = Some(SecretKeyRef {
+            name: "admin-auth".into(),
+            key: "bootstrapPassword".into(),
+        });
+        assert!(
+            bad.validate().is_err(),
+            "bootstrapAdminEmail '{bad_email}' must fail validation"
+        );
+    }
+
+    let mut paired_ok = base.clone();
+    paired_ok.auth.bootstrap_admin_email = Some("ops-admin@example.com".into());
+    paired_ok.auth.bootstrap_admin_password_secret_ref = Some(SecretKeyRef {
+        name: "admin-auth".into(),
+        key: "bootstrapPassword".into(),
+    });
+    assert!(paired_ok.validate().is_ok());
+
+    // Strict extraEgressCidrs parsing: reject malformed, wildcard, link-local, and IMDS CIDRs.
+    for bad_cidr in [
+        "not-a-cidr",
+        "10.20.0.0",
+        "10.20.0.0/33",
+        "10.20.0.0/16/8",
+        "10.20.0.0/16\n",
+        " 10.20.0.0/16",
+        "0.0.0.0/0",
+        "::/0",
+        "169.254.169.254/32",
+        "169.254.0.0/16",
+        "169.254.10.0/24",
+        "fe80::/10",
+        "fe80::1/128",
+        "fd00:ec2::254/128",
+    ] {
+        let mut bad = base.clone();
+        bad.network_policy = Some(AdminPortalNetworkPolicySpec {
+            extra_egress_cidrs: vec![bad_cidr.into()],
+            ..Default::default()
+        });
+        assert!(
+            bad.validate().is_err(),
+            "extraEgressCidrs '{bad_cidr}' must fail validation"
+        );
+    }
+
+    // Valid private/public CIDRs and supernets (which receive IMDS except exclusions in builder) pass.
+    let mut good_cidrs = base;
+    good_cidrs.network_policy = Some(AdminPortalNetworkPolicySpec {
+        extra_egress_cidrs: vec![
+            "10.20.0.0/16".into(),
+            "169.0.0.0/8".into(),
+            "2001:db8::/32".into(),
+        ],
+        ..Default::default()
+    });
+    assert!(good_cidrs.validate().is_ok());
+
+    let (super_v4, super_v4_len) =
+        admin_portal::parse_safe_egress_cidr("169.0.0.0/8", "test").expect("supernet parses");
+    assert_eq!(
+        admin_portal::imds_except_for_cidr(super_v4, super_v4_len),
+        vec!["169.254.0.0/16", "169.254.169.254/32"]
+    );
+    let (super_v6, super_v6_len) =
+        admin_portal::parse_safe_egress_cidr("fe00::/7", "test").expect("v6 supernet parses");
+    assert_eq!(
+        admin_portal::imds_except_for_cidr(super_v6, super_v6_len),
+        vec!["fe80::/10"]
+    );
 }
 
 #[test]
@@ -112,14 +232,24 @@ fn cubesandbox_spec_enforces_decision_d1_in_cel_and_rust_validation() {
     assert!(!ext.is_unsupported_compute_config());
     assert!(ext.validate().is_ok());
 
-    // 2. External without externalApiUrl or with bad URL scheme fails.
+    // 2. External without externalApiUrl or with bad/credentialed/injected URL fails.
     let mut ext_missing_url = ext.clone();
     ext_missing_url.external_api_url = None;
     assert!(ext_missing_url.validate().is_err());
 
-    let mut ext_bad_url = ext;
-    ext_bad_url.external_api_url = Some("ftp://cube.internal".into());
-    assert!(ext_bad_url.validate().is_err());
+    for bad_ext_url in [
+        "ftp://cube.internal",
+        "https://user:secret@cube.internal",
+        "https://cube.internal\r\nX-Header: bad",
+        "https://cube.internal/bad path",
+    ] {
+        let mut ext_bad_url = ext.clone();
+        ext_bad_url.external_api_url = Some(bad_ext_url.into());
+        assert!(
+            ext_bad_url.validate().is_err(),
+            "externalApiUrl '{bad_ext_url}' must fail validation"
+        );
+    }
 
     // 3. Valid OperatorManaged stateless control plane (computeEnabled=false) passes.
     let managed: AgiStackCubeSandboxSpec = serde_json::from_value(json!({
@@ -161,8 +291,16 @@ fn cubesandbox_spec_enforces_decision_d1_in_cel_and_rust_validation() {
     empty_master.control_plane_images.as_mut().unwrap().master = "  ".into();
     assert!(empty_master.validate().is_err());
 
-    // 6. Invalid domain, apiReplicas, or webhookReceiverUrl fails.
-    for bad_domain in ["", "UPPER.example.com", "-bad.example.com", "bad..domain"] {
+    // 6. Invalid domain (including CRLF/whitespace), apiReplicas, or webhookReceiverUrl fails.
+    for bad_domain in [
+        "",
+        "UPPER.example.com",
+        "-bad.example.com",
+        "bad..domain",
+        "cube.internal\r\n",
+        " cube.internal",
+        "cube .internal",
+    ] {
         let mut bad = managed.clone();
         bad.domain = bad_domain.into();
         assert!(
@@ -174,12 +312,23 @@ fn cubesandbox_spec_enforces_decision_d1_in_cel_and_rust_validation() {
     bad_replicas.api_replicas = 0;
     assert!(bad_replicas.validate().is_err());
 
-    let mut bad_webhook = managed;
-    bad_webhook.webhook_receiver_url = Some("ws://invalid".into());
-    assert!(bad_webhook.validate().is_err());
+    for bad_webhook in [
+        "ws://invalid",
+        "http://user:pass@admin.internal:8080/webhook",
+        "http://admin.internal:8080/webhook\r\nInjected: true",
+        "http://admin.internal:8080/bad webhook",
+    ] {
+        let mut bad = managed.clone();
+        bad.webhook_receiver_url = Some(bad_webhook.into());
+        assert!(
+            bad.validate().is_err(),
+            "webhookReceiverUrl '{bad_webhook}' must fail validation"
+        );
+    }
 
-    // 7. Generated CRD embeds Decision D-1 CEL validation rule and status fields aligned with DTO.
+    // 7. Generated CRD embeds Decision D-1 + immutability CEL rules and status fields aligned with DTO.
     let crd_json = serde_json::to_string(&AgiStackCubeSandbox::crd()).expect("serialize CRD");
+    assert!(crd_json.contains("self.mode == oldSelf.mode"));
     assert!(crd_json.contains("!(self.mode == 'OperatorManaged' && self.computeEnabled)"));
     assert!(crd_json.contains("KVM/FUSE"));
     assert!(crd_json.contains("agics"));

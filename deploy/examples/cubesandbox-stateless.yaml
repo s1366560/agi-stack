@@ -47,6 +47,17 @@ spec:
         ports:
           - protocol: TCP
             port: 5432
+      - to:
+          - namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: agistack-admin
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: agistack
+                app.kubernetes.io/component: admin-portal
+        ports:
+          - protocol: TCP
+            port: 8080
   podResources:
     requests:
       cpu: 100m

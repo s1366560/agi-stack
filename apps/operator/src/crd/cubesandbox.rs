@@ -95,13 +95,17 @@ pub struct CubeSandboxNetworkPolicySpec {
 
 /// Validate a non-empty RFC 1123 DNS subdomain (e.g. `cube.internal` or `sandbox.example.com`).
 pub(crate) fn validate_rfc1123_domain(raw: &str, field: &str) -> Result<(), String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 253 {
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "{field} must not contain whitespace or control characters"
+        ));
+    }
+    if raw.is_empty() || raw.len() > 253 {
         return Err(format!(
             "{field} must be a non-empty RFC 1123 domain (1..=253 characters)"
         ));
     }
-    for label in trimmed.split('.') {
+    for label in raw.split('.') {
         if label.is_empty() || label.len() > 63 {
             return Err(format!(
                 "{field} '{raw}' contains an empty or overlong DNS label"
@@ -152,6 +156,7 @@ pub(crate) fn validate_rfc1123_domain(raw: &str, field: &str) -> Result<(), Stri
 )]
 #[serde(rename_all = "camelCase")]
 #[x_kube(
+    validation = Rule::new("self.mode == oldSelf.mode").message("spec.mode is immutable; delete and recreate the AgiStackCubeSandbox CR to switch between External and OperatorManaged so Kubernetes garbage-collects owned workloads"),
     validation = Rule::new("!(self.mode == 'OperatorManaged' && self.computeEnabled)").message("OperatorManaged mode only manages stateless control-plane Deployments and Services; set computeEnabled=false and deploy KVM/FUSE compute nodes via infrastructure or upstream Helm"),
     validation = Rule::new("self.mode != 'External' || (has(self.externalApiUrl) && (self.externalApiUrl.startsWith('http://') || self.externalApiUrl.startsWith('https://')))").message("spec.externalApiUrl starting with http:// or https:// is required when spec.mode is External"),
     validation = Rule::new("self.mode != 'OperatorManaged' || (has(self.controlPlaneImages) && size(self.controlPlaneImages.api) > 0 && size(self.controlPlaneImages.master) > 0 && size(self.controlPlaneImages.proxy) > 0)").message("spec.controlPlaneImages.{api,master,proxy} are required when spec.mode is OperatorManaged"),

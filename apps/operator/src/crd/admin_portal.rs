@@ -1,6 +1,7 @@
 //! `AgiStackAdminPortal` (`agistack.io/v1alpha1`) custom resource definition and validation.
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use k8s_openapi::api::core::v1::{
     Affinity, ResourceRequirements, Toleration, TopologySpreadConstraint,
@@ -32,14 +33,137 @@ fn default_admin_portal_egress_mode() -> NetworkPolicyEgressMode {
     NetworkPolicyEgressMode::DenyAllExceptExtra
 }
 
+fn ipv4_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    }
+}
+
+fn ipv6_mask(prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix)
+    }
+}
+
+const LINK_LOCAL_V4: (Ipv4Addr, u8) = (Ipv4Addr::new(169, 254, 0, 0), 16);
+const LINK_LOCAL_V6: (Ipv6Addr, u8) = (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10);
+const AWS_IMDS_V6: (Ipv6Addr, u8) = (Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254), 128);
+
+fn v4_within(a: Ipv4Addr, a_len: u8, b: Ipv4Addr, b_len: u8) -> bool {
+    a_len >= b_len && (u32::from(a) & ipv4_mask(b_len)) == (u32::from(b) & ipv4_mask(b_len))
+}
+
+fn v6_within(a: Ipv6Addr, a_len: u8, b: Ipv6Addr, b_len: u8) -> bool {
+    a_len >= b_len && (u128::from(a) & ipv6_mask(b_len)) == (u128::from(b) & ipv6_mask(b_len))
+}
+
+/// Parse and validate a non-wildcard egress CIDR, rejecting link-local and cloud IMDS ranges.
+pub(crate) fn parse_safe_egress_cidr(raw: &str, field: &str) -> Result<(IpAddr, u8), String> {
+    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "{field} entry '{raw}' must not contain whitespace or control characters"
+        ));
+    }
+    let Some((addr_str, prefix_str)) = raw.split_once('/') else {
+        return Err(format!(
+            "{field} entry '{raw}' must be a valid CIDR (e.g. 10.20.0.0/16)"
+        ));
+    };
+    if prefix_str.contains('/') {
+        return Err(format!("{field} entry '{raw}' is not a valid CIDR"));
+    }
+    let addr: IpAddr = addr_str
+        .parse()
+        .map_err(|_| format!("{field} entry '{raw}' has an invalid IP address"))?;
+    let prefix: u8 = prefix_str
+        .parse()
+        .map_err(|_| format!("{field} entry '{raw}' has an invalid CIDR prefix length"))?;
+
+    match addr {
+        IpAddr::V4(v4) => {
+            if prefix > 32 {
+                return Err(format!("{field} entry '{raw}' IPv4 prefix must be <= 32"));
+            }
+            if prefix == 0 {
+                return Err(format!(
+                    "{field} entry '{raw}' wildcard 0.0.0.0/0 is forbidden; use egressMode: RestrictedPublicHttps for IMDS-safe public HTTPS"
+                ));
+            }
+            if v4_within(v4, prefix, LINK_LOCAL_V4.0, LINK_LOCAL_V4.1) {
+                return Err(format!(
+                    "{field} entry '{raw}' targets link-local / cloud IMDS range 169.254.0.0/16 which is forbidden"
+                ));
+            }
+        }
+        IpAddr::V6(v6) => {
+            if prefix > 128 {
+                return Err(format!("{field} entry '{raw}' IPv6 prefix must be <= 128"));
+            }
+            if prefix == 0 {
+                return Err(format!(
+                    "{field} entry '{raw}' wildcard ::/0 is forbidden; use egressMode: RestrictedPublicHttps for IMDS-safe public HTTPS"
+                ));
+            }
+            if v6_within(v6, prefix, LINK_LOCAL_V6.0, LINK_LOCAL_V6.1) {
+                return Err(format!(
+                    "{field} entry '{raw}' targets IPv6 link-local range fe80::/10 which is forbidden"
+                ));
+            }
+            if v6_within(v6, prefix, AWS_IMDS_V6.0, AWS_IMDS_V6.1) {
+                return Err(format!(
+                    "{field} entry '{raw}' targets cloud IMDS address fd00:ec2::254/128 which is forbidden"
+                ));
+            }
+        }
+    }
+    Ok((addr, prefix))
+}
+
+/// Return any link-local / IMDS `except` exclusions required when a valid supernet strictly contains them.
+pub(crate) fn imds_except_for_cidr(addr: IpAddr, prefix: u8) -> Vec<String> {
+    let mut except = Vec::new();
+    match addr {
+        IpAddr::V4(v4) => {
+            if v4_within(LINK_LOCAL_V4.0, LINK_LOCAL_V4.1, v4, prefix) {
+                except.push("169.254.0.0/16".to_string());
+                except.push("169.254.169.254/32".to_string());
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6_within(LINK_LOCAL_V6.0, LINK_LOCAL_V6.1, v6, prefix) {
+                except.push("fe80::/10".to_string());
+            }
+            if v6_within(AWS_IMDS_V6.0, AWS_IMDS_V6.1, v6, prefix) {
+                except.push("fd00:ec2::254/128".to_string());
+            }
+        }
+    }
+    except
+}
+
 pub(crate) fn validate_http_url(raw: &str, field: &str) -> Result<(), String> {
+    if raw.chars().any(char::is_control) {
+        return Err(format!("{field} must not contain control characters"));
+    }
     let trimmed = raw.trim();
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(format!("{field} must not contain whitespace"));
+    }
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return Err(format!("{field} must start with http:// or https://"));
     }
     let parsed = Url::parse(trimmed).map_err(|err| format!("{field} is not a valid URL: {err}"))?;
     if parsed.host_str().is_none() {
         return Err(format!("{field} must include a valid host"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "{field} must not embed credentials; reference secrets via secretKeyRef"
+        ));
     }
     Ok(())
 }
@@ -130,8 +254,11 @@ impl AgiStackAdminPortalSpec {
 }
 
 /// Authentication and optional bootstrap administrator secret references for the Admin Portal.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, KubeSchema)]
 #[serde(rename_all = "camelCase")]
+#[x_kube(
+    validation = Rule::new("has(self.bootstrapAdminEmail) == has(self.bootstrapAdminPasswordSecretRef)").message("spec.auth.bootstrapAdminEmail and spec.auth.bootstrapAdminPasswordSecretRef must either both be set or both be omitted")
+)]
 pub struct AdminPortalAuthSpec {
     /// Secret key reference for the portal session/HMAC signing key (`SECRET_KEY`).
     pub secret_key_ref: SecretKeyRef,
@@ -152,9 +279,32 @@ impl AdminPortalAuthSpec {
         if let Some(ref vault_ref) = self.vault_master_key_ref {
             vault_ref.validate("spec.auth.vaultMasterKeyRef")?;
         }
+        if self.bootstrap_admin_email.is_some()
+            != self.bootstrap_admin_password_secret_ref.is_some()
+        {
+            return Err(
+                "spec.auth.bootstrapAdminEmail and spec.auth.bootstrapAdminPasswordSecretRef must either both be set or both be omitted"
+                    .into(),
+            );
+        }
         if let Some(ref email) = self.bootstrap_admin_email {
-            let trimmed = email.trim();
-            if trimmed.is_empty() || !trimmed.contains('@') {
+            if email.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(
+                    "spec.auth.bootstrapAdminEmail must not contain whitespace or control characters"
+                        .into(),
+                );
+            }
+            let Some((local, domain)) = email.split_once('@') else {
+                return Err("spec.auth.bootstrapAdminEmail must be a valid email address".into());
+            };
+            if local.is_empty()
+                || domain.is_empty()
+                || domain.contains('@')
+                || !domain.contains('.')
+                || domain.starts_with('.')
+                || domain.ends_with('.')
+                || domain.contains("..")
+            {
                 return Err("spec.auth.bootstrapAdminEmail must be a valid email address".into());
             }
         }
@@ -199,7 +349,7 @@ impl AdminPortalDatabaseSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, KubeSchema)]
 #[serde(rename_all = "camelCase")]
 #[x_kube(
-    validation = Rule::new("!has(self.serviceAccountName) || (size(self.serviceAccountName) > 0 && self.serviceAccountName != 'default')").message("spec.operatorControl.serviceAccountName must reference an explicit non-default least-privilege ServiceAccount when set"),
+    validation = Rule::new("!has(self.serviceAccountName) || (size(self.serviceAccountName.trim()) > 0 && self.serviceAccountName.trim() != 'default')").message("spec.operatorControl.serviceAccountName must reference an explicit non-default least-privilege ServiceAccount when set"),
     validation = Rule::new("!has(self.operatorMetricsUrl) || self.operatorMetricsUrl.startsWith('http://') || self.operatorMetricsUrl.startsWith('https://')").message("spec.operatorControl.operatorMetricsUrl must start with http:// or https:// when set")
 )]
 pub struct AdminPortalOperatorControlSpec {
@@ -304,12 +454,7 @@ impl Default for AdminPortalNetworkPolicySpec {
 impl AdminPortalNetworkPolicySpec {
     pub fn validate(&self) -> Result<(), String> {
         for cidr in &self.extra_egress_cidrs {
-            let trimmed = cidr.trim();
-            if trimmed.is_empty() || !trimmed.contains('/') {
-                return Err(format!(
-                    "spec.networkPolicy.extraEgressCidrs entry '{cidr}' must be a non-empty CIDR (e.g. 10.20.0.0/16)"
-                ));
-            }
+            parse_safe_egress_cidr(cidr, "spec.networkPolicy.extraEgressCidrs")?;
         }
         Ok(())
     }
