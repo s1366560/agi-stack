@@ -121,20 +121,21 @@ async function reviewRecords(page) {
   await schedules.getByText('暂无已注册的定时计划。').waitFor();
   assert.equal(await schedules.locator('.schedule-editor').count(), 0);
   await capture(page, '06-schedules');
-  const tab = name => schedules.getByRole('tab', { name, exact: true });
+  const tabs = page.getByRole('tablist', { name: '定时任务与工作流' });
+  const tab = name => tabs.getByRole('tab', { name, exact: true });
   await tab('后台任务').click();
   await page.waitForURL(url => url.hash === '#/automations/schedules/jobs');
   await tab('会话目标').click();
   await page.waitForURL(url => url.hash === '#/automations/schedules/goals');
   await page.goBack();
-  await schedules.getByRole('tab', { name: '后台任务', selected: true }).waitFor();
+  await tabs.getByRole('tab', { name: '后台任务', selected: true }).waitFor();
   await page.goForward();
-  await schedules.getByRole('tab', { name: '会话目标', selected: true }).waitFor();
+  await tabs.getByRole('tab', { name: '会话目标', selected: true }).waitFor();
   await schedules.getByText('当前会话尚未设置目标。').waitFor();
   assert.equal(await page.locator('iframe[data-slot="orchestration.workflows"]:visible').count(), 0);
   await capture(page, '07-goal');
 
-  await page.getByRole('tab', { name: '工作流', exact: true }).click();
+  await tab('工作流').click();
   await page.waitForURL(url => url.hash === '#/automations/workflows');
   await guest(page, 'agistack.workflows', 'orchestration.workflows').getByText('当前工作区暂无可用的工作流。').waitFor();
   await nav(page, 'mcp:mcp');

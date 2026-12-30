@@ -373,6 +373,7 @@ export function planCiImpact({
         file.startsWith('scripts/desktop-')
         || file === 'scripts/lib/rfc2253-dn.mjs'
         || file === 'scripts/plugin-governance/client-readiness.mjs'
+        || file === 'scripts/plugin-governance/automation-bundle.mjs'
         || file === 'scripts/plugin-governance/semver.mjs'
       ) {
         runDesktopFrontend = true;
@@ -383,6 +384,7 @@ export function planCiImpact({
       if (
         file === 'scripts/check-market-publication.mjs'
         || file === 'scripts/plugin-local.mjs'
+        || file === 'scripts/lib/profile-defaults.mjs'
         || file === 'scripts/desktop-update-manifest.mjs'
         || file === 'scripts/plugin-governance/policy-parity.test.mjs'
         || (/^scripts\/plugin-governance\/[^/]+\.mjs$/.test(file) && !file.endsWith('.test.mjs'))
