@@ -331,6 +331,15 @@ pub fn build_cubesandbox_cr_json(req: &CreateCubeSandboxDeploymentRequest) -> Ad
             }),
         );
     }
+    if let Some(ref secret_name) = req.api_key_secret_name {
+        let trimmed = secret_name.trim();
+        if !trimmed.is_empty() {
+            spec.insert(
+                "apiKeySecretRef".into(),
+                json!({ "name": trimmed, "key": "CUBE_API_KEY" }),
+            );
+        }
+    }
     if let Some(ref webhook) = req.webhook_receiver_url {
         spec.insert("webhookReceiverUrl".into(), json!(webhook.trim()));
     }
@@ -384,7 +393,7 @@ agistack_active_ws_connections 17
     }
 
     #[test]
-    fn operator_managed_cubesandbox_cr_emits_control_plane_images_and_rejects_missing() {
+    fn operator_managed_cubesandbox_cr_emits_control_plane_images_and_api_key_secret_ref() {
         let missing_req = CreateCubeSandboxDeploymentRequest {
             namespace: "agistack-alpha".into(),
             name: "cube-cp".into(),
@@ -406,7 +415,8 @@ agistack_active_ws_connections 17
                 master: "ghcr.io/agistack/cube-master:0.2.0".into(),
                 proxy: "ghcr.io/agistack/cube-proxy:0.2.0".into(),
             }),
-            ..missing_req
+            api_key_secret_name: Some("cube-api-key-secret".into()),
+            ..missing_req.clone()
         };
         let cr = build_cubesandbox_cr_json(&valid_req).expect("valid OperatorManaged CR");
         assert_eq!(cr["apiVersion"], "agistack.io/v1alpha1");
@@ -426,6 +436,23 @@ agistack_active_ws_connections 17
             cr["spec"]["controlPlaneImages"]["proxy"],
             "ghcr.io/agistack/cube-proxy:0.2.0"
         );
+        assert_eq!(
+            cr["spec"]["apiKeySecretRef"],
+            json!({ "name": "cube-api-key-secret", "key": "CUBE_API_KEY" })
+        );
+
+        for bad_secret in ["", "   ", "INVALID_SECRET", " cube-secret "] {
+            let bad_req = CreateCubeSandboxDeploymentRequest {
+                api_key_secret_name: Some(bad_secret.into()),
+                ..valid_req.clone()
+            };
+            let err = build_cubesandbox_cr_json(&bad_req)
+                .expect_err("invalid api_key_secret_name must fail");
+            assert!(
+                matches!(err, AdminError::BadRequest(_)),
+                "expected BadRequest for '{bad_secret}', got {err}"
+            );
+        }
     }
 
     #[test]

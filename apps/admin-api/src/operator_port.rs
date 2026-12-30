@@ -30,15 +30,20 @@ pub fn validate_cubesandbox_d1(
     Ok(())
 }
 
-/// Validate a Kubernetes RFC 1123 DNS label (`namespace` or CR `name`).
+/// Validate a Kubernetes RFC 1123 DNS label (`namespace`, CR `name`, or Secret `name`).
+/// Strictly rejects leading/trailing whitespace to prevent namespace/map-key mismatches.
 pub fn validate_k8s_name(raw: &str, field: &str) -> AdminResult<String> {
-    let s = raw.trim();
-    if s.is_empty() || s.len() > 63 {
+    if raw != raw.trim() {
+        return Err(AdminError::BadRequest(format!(
+            "{field} must not contain leading or trailing whitespace"
+        )));
+    }
+    if raw.is_empty() || raw.len() > 63 {
         return Err(AdminError::BadRequest(format!(
             "{field} must be 1..=63 characters"
         )));
     }
-    let bytes = s.as_bytes();
+    let bytes = raw.as_bytes();
     if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
         return Err(AdminError::BadRequest(format!(
             "{field} must start with lowercase alphanumeric character"
@@ -57,7 +62,7 @@ pub fn validate_k8s_name(raw: &str, field: &str) -> AdminResult<String> {
             "{field} must contain only lowercase ASCII alphanumeric characters and '-'"
         )));
     }
-    Ok(s.to_string())
+    Ok(raw.to_string())
 }
 
 /// Strictly validate a single URL path segment (`^[A-Za-z0-9._-]{1,256}$`, excluding `.` and `..`).
@@ -194,6 +199,9 @@ pub fn validate_create_cubesandbox(req: &CreateCubeSandboxDeploymentRequest) -> 
                 "api_replicas must be between 1 and 20".into(),
             ));
         }
+    }
+    if let Some(ref secret_name) = req.api_key_secret_name {
+        validate_k8s_name(secret_name, "api_key_secret_name")?;
     }
     if let Some(ref images) = req.control_plane_images {
         validate_container_image(&images.api, "control_plane_images.api")?;
@@ -498,5 +506,34 @@ impl OperatorControlPort for DisabledOperatorPort {
         Err(AdminError::ServiceUnavailable(
             "operator control is disabled".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_k8s_name_rejects_leading_and_trailing_whitespace() {
+        for padded in [
+            " agistack-alpha",
+            "agistack-alpha ",
+            " agistack-alpha ",
+            "\tagistack-alpha",
+            "agistack-alpha\n",
+            "   ",
+            "",
+        ] {
+            let err = validate_k8s_name(padded, "namespace")
+                .expect_err("padded or empty k8s name must be rejected");
+            assert!(
+                matches!(err, AdminError::BadRequest(_)),
+                "expected 400 BadRequest for '{padded:?}', got {err}"
+            );
+        }
+        assert_eq!(
+            validate_k8s_name("agistack-alpha", "namespace").expect("valid RFC 1123 name"),
+            "agistack-alpha"
+        );
     }
 }

@@ -36,9 +36,11 @@ fn resolve_client_ip(
         return peer_ip;
     }
     headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| {
+        .get_all("x-forwarded-for")
+        .iter()
+        .rev()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|s| {
             s.rsplit(',')
                 .map(str::trim)
                 .find_map(|part| part.parse::<IpAddr>().ok().map(|ip| ip.to_string()))
@@ -417,4 +419,60 @@ async fn bound_tenants_for_cluster(state: &AppState, target_ref: &str) -> AdminR
         .filter(|b| b.cluster_namespace == ns && b.cluster_name == name)
         .map(|b| b.tenant_id)
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn resolve_client_ip_handles_multi_header_and_comma_separated_xff() {
+        let peer: SocketAddr = "10.0.0.5:43210".parse().unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.1, 198.51.100.2"),
+        );
+        headers.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.7, not-an-ip"),
+        );
+
+        // Untrusted proxy mode ignores all X-Forwarded-For headers and uses peer IP.
+        assert_eq!(
+            resolve_client_ip(&headers, Some(Extension(ConnectInfo(peer))), false),
+            "10.0.0.5"
+        );
+
+        // Trusted proxy mode walks X-Forwarded-For headers in reverse and picks the rightmost valid IP.
+        assert_eq!(
+            resolve_client_ip(&headers, Some(Extension(ConnectInfo(peer))), true),
+            "203.0.113.7"
+        );
+
+        // Comma-separated single header picks the rightmost valid IP (immune to client-prepended spoof).
+        let mut single = HeaderMap::new();
+        single.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.99, 203.0.113.42"),
+        );
+        assert_eq!(
+            resolve_client_ip(&single, Some(Extension(ConnectInfo(peer))), true),
+            "203.0.113.42"
+        );
+
+        // If the last header line contains only invalid tokens, falls back to the earlier valid IP.
+        let mut fallback = HeaderMap::new();
+        fallback.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.8, 203.0.113.19"),
+        );
+        fallback.append("x-forwarded-for", HeaderValue::from_static("garbage"));
+        assert_eq!(
+            resolve_client_ip(&fallback, Some(Extension(ConnectInfo(peer))), true),
+            "203.0.113.19"
+        );
+    }
 }
