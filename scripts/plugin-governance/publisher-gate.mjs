@@ -129,14 +129,48 @@ function checkPublishedSelfImmutability({ plugin, selfAsset, audit, policy }) {
   const knownBaselines = Array.isArray(policy?.host_releases) ? policy.host_releases : [];
   const knownById = new Map(knownBaselines.filter((r) => r?.id).map((r) => [r.id, r]));
 
+  const selfCapSet = new Set(selfBase.required_capabilities ?? []);
+  const effCapSet = new Set(audit.requiredCapabilities ?? []);
+  const addedCapabilities = [...effCapSet].filter((c) => !selfCapSet.has(c));
+  const pluginServiceNames = Object.keys(audit.serviceFingerprints ?? plugin?.serviceFingerprints ?? {});
+
   for (const [svc, prevRange] of Object.entries(selfBase.service_contracts ?? {})) {
     const effRange = audit.requiredContracts?.[svc];
     if (!effRange) {
-      return {
-        code: 'BLOCK_DROPPED_SERVICE_CONTRACT',
-        plugin_id: plugin.id,
-        message: `Published ${plugin.id}@${plugin.version} cannot drop service_contracts.${svc} ('${prevRange}')`,
-      };
+      // On dev PRs (where formal version stays at the published version until
+      // the Unified Release PR bumps it), graduating completely off host.service.*
+      // onto a newly required Host capability (e.g. host_port:*) is permitted only
+      // when it strictly tightens constraints and unlocks zero baselines.
+      const graduatedWithStricterGate = !pluginServiceNames.includes(svc)
+        && pluginServiceNames.length === 0
+        && Object.keys(audit.requiredContracts ?? {}).length === 0
+        && addedCapabilities.length > 0;
+      const unlocksBaseline = graduatedWithStricterGate && knownBaselines.some((rel) => (
+        !baselineSupportsRequirements(rel, {
+          hostApi: selfBase.host_api,
+          schemaVersion: selfBase.schema_version,
+          requiredCapabilities: selfBase.required_capabilities ?? [],
+          serviceContracts: selfBase.service_contracts ?? {},
+          minHostVersion: selfBase.min_host_version,
+          minClientVersion: selfBase.min_client_version,
+        })
+        && baselineSupportsRequirements(rel, {
+          hostApi: audit.hostApi,
+          schemaVersion: audit.schemaVersion,
+          requiredCapabilities: audit.requiredCapabilities ?? [],
+          serviceContracts: audit.requiredContracts ?? {},
+          minHostVersion: audit.minHostVersion,
+          minClientVersion: audit.minClientVersion,
+        })
+      ));
+      if (!graduatedWithStricterGate || unlocksBaseline) {
+        return {
+          code: 'BLOCK_DROPPED_SERVICE_CONTRACT',
+          plugin_id: plugin.id,
+          message: `Published ${plugin.id}@${plugin.version} cannot drop service_contracts.${svc} ('${prevRange}')`,
+        };
+      }
+      continue;
     }
     if (effRange !== prevRange) {
       for (const rel of knownBaselines) {
@@ -162,7 +196,6 @@ function checkPublishedSelfImmutability({ plugin, selfAsset, audit, policy }) {
     };
   }
 
-  const effCapSet = new Set(audit.requiredCapabilities ?? []);
   for (const prevCap of selfBase.required_capabilities ?? []) {
     if (!effCapSet.has(prevCap)) {
       return {

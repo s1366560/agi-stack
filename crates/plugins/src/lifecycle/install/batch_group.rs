@@ -288,7 +288,7 @@ impl PluginManager {
             let evicted = previous.filter(|r| !same && r.sha256 != item.sha256);
             if !same
                 && ((evicted.is_some() && self.kernel.has_retired_executions(id))
-                    || self.kernel.retired_generations(id) >= 1)
+                    || self.kernel.retired_generations(id) >= 2)
             {
                 self.collect_unselected(id, Some(&item.sha256));
                 return Err(GROUP_BUSY.into());

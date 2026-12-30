@@ -243,12 +243,13 @@ impl PluginManager {
         let evicted = previous.filter(|r| !same && r.sha256 != sha256);
         // A retiring request can write its first durable checkpoint just
         // before it exits. Observe the drain before reading persistent pins.
-        // Rejecting `!same` upgrades whenever a retired generation is already
-        // draining also bounds rapid V1 <-> V2 ping-pong to at most 1 retired
-        // generation in memory.
+        // Forward upgrades that evict the rollback slot (`evicted.is_some()`)
+        // still require zero retired executions; rollbacks back to `previous`
+        // may leave both V1 and V2 draining (`retired_generations == 2`), while
+        // rejecting at `>= 2` bounds rapid V1 <-> V2 ping-pong memory growth.
         if !same
             && ((evicted.is_some() && self.kernel.has_retired_executions(id))
-                || self.kernel.retired_generations(id) >= 1)
+                || self.kernel.retired_generations(id) >= 2)
         {
             self.collect_unselected(id, Some(&sha256));
             return Err(BUSY.into());
