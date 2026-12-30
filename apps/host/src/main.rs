@@ -38,6 +38,7 @@ mod storage_plan;
 mod storage_wiring;
 mod wiring;
 mod wiring_llm;
+mod workspace_coordinator;
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -61,8 +62,7 @@ use serde_json::{json, Value};
 
 use crate::adapters::{
     load_legacy_settings_map, resolve_shared_vault_cipher, HostSandboxConfig,
-    HostScopedSandboxAdapter, PgScopedSecretAdapter, SqliteScopedStorageAdapter,
-    VaultScopedSecretAdapter,
+    HostScopedSandboxAdapter, SqliteScopedStorageAdapter,
 };
 #[cfg(test)]
 use crate::auth_bootstrap::{is_strong_jwt_secret, resolve_bootstrap_admin_config};
@@ -76,7 +76,7 @@ use crate::plugins::migrate_legacy_provider_keys_to_plugin_secrets;
 use crate::sandbox_wiring::{initial_tool_permission, resolve_sandbox_config};
 #[cfg(test)]
 use crate::storage_wiring::open_storage;
-use crate::storage_wiring::{open_storage_with_metrics, prepare_cloud_storage};
+use crate::storage_wiring::{open_storage_with_cloud_ports, prepare_cloud_storage};
 use crate::wiring::{
     build_local_embedder, load_runtime_profile, SqliteAttachmentAdapter, SqliteAuditAdapter,
     SqliteScheduleAdapter, SqliteStateAdapter,
@@ -247,12 +247,15 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     let legacy = load_legacy_settings_map(&state_store);
     let env_sandbox_mode = std::env::var("AGISTACK_SANDBOX_MODE").ok();
     let env_require_docker = std::env::var("AGISTACK_REQUIRE_DOCKER_ON_BOOT").ok();
+    let env_sandbox_provider = std::env::var("AGISTACK_SANDBOX_ACTIVE_PROVIDER").ok();
     let resolved_sandbox = resolve_sandbox_config(
         cli.profile,
         &profile_cfg.sandbox,
         &legacy,
         env_sandbox_mode.as_deref(),
         env_require_docker.as_deref(),
+        cloud_pg.is_some(),
+        env_sandbox_provider.as_deref(),
     )?;
     if resolved_sandbox.require_docker_on_boot {
         DockerContainerRuntime::connect().await.map_err(|err| {
@@ -276,12 +279,19 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         None => return Err("missing preflighted Cloud storage plan".into()),
     };
     let host_metrics = Arc::new(agistack_api::metrics::HostMetrics::new());
-    let storage = open_storage_with_metrics(
+    let has_shared_vault = shared_vault_cipher.is_some();
+    let host_secret_port = workspace_coordinator::build_host_secret_port(
+        cloud_pg.as_ref(),
+        shared_vault_cipher,
+        vault.clone(),
+    );
+    let storage = open_storage_with_cloud_ports(
         &cli,
         preconnected_cloud,
         &sqlite,
-        shared_vault_cipher.is_some(),
+        has_shared_vault,
         Some(Arc::clone(&host_metrics)),
+        host_secret_port.clone(),
     )?;
     let project_id = storage.sessions.session_project_id().to_owned();
 
@@ -344,26 +354,15 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         kernel.clone(),
     ));
     kernel.attach_sandbox_port(sandbox.clone());
-    if let (Some(pg), Some(cipher)) = (&cloud_pg, shared_vault_cipher) {
-        let adapter = Arc::new(PgScopedSecretAdapter::new(pg.secret_store(), cipher));
-        tracing::info!(
-            key_fingerprint = %adapter.key_fingerprint(),
-            "attached multi-replica PostgreSQL encrypted secret vault"
-        );
-        kernel.attach_secret_port(adapter);
-    } else {
-        if cloud_pg.is_some() {
-            tracing::warn!(
-                "cloud PostgreSQL mode booting without AGISTACK_VAULT_MASTER_KEY; falling back to pod-local ApplicationCredentialVault (set AGISTACK_VAULT_MASTER_KEY + AGISTACK_REQUIRE_SHARED_VAULT=1 for multi-replica)"
-            );
-        }
-        if let Some(v) = vault.clone() {
-            kernel.attach_secret_port(Arc::new(VaultScopedSecretAdapter::new(v)));
-        }
+    if let Some(secret_port) = host_secret_port {
+        kernel.attach_secret_port(secret_port);
     }
     cloud_bootstrap::apply_cubesandbox_env_seeding(
         &kernel,
-        &cloud_bootstrap::CubeSandboxEnvConfig::from_process_env(),
+        &cloud_bootstrap::CubeSandboxEnvConfig::from_process_env().with_d5_cloud_defaults(
+            cli.profile == HostProfile::Cloud,
+            resolved_sandbox.durable_cubesandbox,
+        ),
     )
     .await;
     let (desktop_port, desktop_arbiter) =
@@ -538,6 +537,7 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         plugin_manager.market().enable_local_dir(dir)?;
     }
     let sweeper_harness = Arc::clone(&harness);
+    let reconciler_coord = storage.workspace_coordinator.clone();
     agistack_guest_adapters::Resources {
         runtime_profile: cli.profile.as_str().to_string(),
         workspace_root: cli.workspace.clone(),
@@ -567,6 +567,7 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         schedule_persistence: Arc::new(SqliteScheduleAdapter(sqlite.schedules())),
         tunnel_relay: storage.tunnel_relay,
         sandbox_quota: storage.sandbox_quota,
+        workspace_coordinator: storage.workspace_coordinator,
         mcp_kv_storage: cloud_kv_storage,
         default_provider: provider_name,
         default_model: model_name,
@@ -645,6 +646,14 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 std::time::Duration::from_secs(60),
                 shutdown_token.subscribe(),
             );
+            let _workspace_reconciler_handle = reconciler_coord.map(|coord| {
+                workspace_coordinator::spawn_workspace_reconciler(
+                    coord,
+                    kernel.clone(),
+                    shutdown_token.clone(),
+                    workspace_coordinator::DEFAULT_WORKSPACE_RECONCILE_INTERVAL,
+                )
+            });
             let mut state = ApiState::new(
                 cli.profile.as_str(),
                 kernel.clone(),

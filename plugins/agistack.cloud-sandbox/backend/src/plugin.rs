@@ -16,7 +16,7 @@ use agistack_sandbox_docker::DockerHardeningPolicy;
 use agistack_sandbox_provider::{
     BoundCloudSandboxHandle, CloudSandboxProvider, CubeSandboxConfig, CubeSandboxProvider,
     DockerCloudSandboxConfig, DockerCloudSandboxProvider, SandboxProviderRegistry,
-    SandboxQuotaPort, SessionSandboxManager, WorkspacePersistenceMode,
+    SandboxQuotaPort, SessionSandboxManager, WorkspaceCoordinationPort, WorkspacePersistenceMode,
 };
 use async_trait::async_trait;
 use serde_json::json;
@@ -32,6 +32,7 @@ pub struct CloudSandboxFactory {
     docker_hardening: DockerHardeningPolicy,
     extra_providers: Vec<Arc<dyn CloudSandboxProvider>>,
     quota_port: Option<Arc<dyn SandboxQuotaPort>>,
+    workspace_coordinator: Option<Arc<dyn WorkspaceCoordinationPort>>,
 }
 
 impl CloudSandboxFactory {
@@ -44,6 +45,7 @@ impl CloudSandboxFactory {
             docker_hardening,
             extra_providers: Vec::new(),
             quota_port: None,
+            workspace_coordinator: None,
         }
     }
 
@@ -54,6 +56,14 @@ impl CloudSandboxFactory {
 
     pub fn with_quota_port(mut self, quota_port: Arc<dyn SandboxQuotaPort>) -> Self {
         self.quota_port = Some(quota_port);
+        self
+    }
+
+    pub fn with_workspace_coordinator(
+        mut self,
+        coordinator: Arc<dyn WorkspaceCoordinationPort>,
+    ) -> Self {
+        self.workspace_coordinator = Some(coordinator);
         self
     }
 }
@@ -78,6 +88,9 @@ impl PluginFactory for CloudSandboxFactory {
         if let Some(ref quota_port) = self.quota_port {
             plugin = plugin.with_quota_port(Arc::clone(quota_port));
         }
+        if let Some(ref coordinator) = self.workspace_coordinator {
+            plugin = plugin.with_workspace_coordinator(Arc::clone(coordinator));
+        }
         Arc::new(plugin)
     }
 }
@@ -87,6 +100,7 @@ pub struct CloudSandboxPlugin {
     docker_hardening: DockerHardeningPolicy,
     extra_providers: Vec<Arc<dyn CloudSandboxProvider>>,
     quota_port: Option<Arc<dyn SandboxQuotaPort>>,
+    workspace_coordinator: Option<Arc<dyn WorkspaceCoordinationPort>>,
     state: Arc<RwLock<Option<Arc<CloudSandboxState>>>>,
 }
 
@@ -110,12 +124,21 @@ impl CloudSandboxPlugin {
             docker_hardening,
             extra_providers,
             quota_port: None,
+            workspace_coordinator: None,
             state: Arc::new(RwLock::new(None)),
         }
     }
 
     pub fn with_quota_port(mut self, quota_port: Arc<dyn SandboxQuotaPort>) -> Self {
         self.quota_port = Some(quota_port);
+        self
+    }
+
+    pub fn with_workspace_coordinator(
+        mut self,
+        coordinator: Arc<dyn WorkspaceCoordinationPort>,
+    ) -> Self {
+        self.workspace_coordinator = Some(coordinator);
         self
     }
 
@@ -257,6 +280,7 @@ impl ZeroPrivilegePlugin for CloudSandboxPlugin {
             )),
         };
         manager.set_quota_port(self.quota_port.clone());
+        manager.set_workspace_coordinator(self.workspace_coordinator.clone());
 
         let degrade_host = host.clone();
         manager.set_degradation_hook(Arc::new(move |ev| {

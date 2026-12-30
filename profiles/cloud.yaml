@@ -24,7 +24,7 @@ storage:
   graph: neo4j_optional
 
 sandbox:
-  mode: docker
+  mode: cubesandbox
   default_image: "agistack/execd:latest"
   cap_drop: ["ALL"]
   no_new_privileges: true

@@ -36,7 +36,7 @@ pub(crate) struct PendingDurableCreate {
     pub reconcile_progress: ReconcileProgress,
 }
 
-fn is_definite_non_creating_error(err: &SandboxProviderError) -> bool {
+pub(crate) fn is_definite_non_creating_error(err: &SandboxProviderError) -> bool {
     matches!(
         err,
         SandboxProviderError::InvalidConfig(_)
@@ -86,6 +86,8 @@ impl SessionSandboxManager {
             on_degraded: RwLock::new(None),
             persistence_mode: RwLock::new(WorkspacePersistenceMode::DurableVolume),
             quota_port: RwLock::new(None),
+            workspace_coordinator: RwLock::new(None),
+            coordinated_leases: RwLock::new(HashMap::new()),
         })
     }
 

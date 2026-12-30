@@ -1,4 +1,4 @@
-//! Strict sandbox backend & Docker hardening resolution honoring `profiles/*.yaml`.
+//! Strict sandbox backend & Docker hardening resolution honoring `profiles/*.yaml` and Decision D-5.
 
 use std::collections::BTreeMap;
 
@@ -18,6 +18,9 @@ pub struct ResolvedSandboxConfig {
     /// Client preference for consumers with independent approval policies (e.g. Bots).
     pub configured_backend: SandboxBackendMode,
     pub forbid_local_backend: bool,
+    /// True in Cloud PG+S3 multi-replica CubeSandbox durable mode (Decision D-5:
+    /// `persistence_mode = durable_volume`, `fallback_enabled = false`, fail-closed).
+    pub durable_cubesandbox: bool,
     pub sandbox_mode: SandboxMode,
     pub allow_network: bool,
     pub timeout_ms: u64,
@@ -33,14 +36,18 @@ fn parse_bool_flag(raw: Option<&str>) -> bool {
     })
 }
 
-/// Resolve effective sandbox configuration from declarative `profiles/*.yaml` + optional
-/// legacy SQLite overrides, strictly enforcing Cloud Docker policy with zero local downgrade.
+/// Resolve effective sandbox configuration from declarative `profiles/*.yaml`, Cloud storage
+/// topology (`is_cloud_pg_s3`), optional `AGISTACK_SANDBOX_ACTIVE_PROVIDER` override, and
+/// legacy SQLite overrides, strictly enforcing Decision D-5 with zero local downgrade in Cloud.
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_sandbox_config(
     profile: HostProfile,
     section: &SandboxProfileSection,
     legacy: &BTreeMap<String, Value>,
     env_sandbox_mode: Option<&str>,
     env_require_docker_on_boot: Option<&str>,
+    is_cloud_pg_s3: bool,
+    env_active_provider: Option<&str>,
 ) -> Result<ResolvedSandboxConfig, String> {
     let profile_backend = SandboxBackendMode::parse(&section.mode).ok_or_else(|| {
         format!(
@@ -61,19 +68,55 @@ pub fn resolve_sandbox_config(
         .validate()
         .map_err(|err| format!("invalid docker sandbox hardening policy: {err}"))?;
 
-    let is_cloud_docker =
-        profile == HostProfile::Cloud && profile_backend == SandboxBackendMode::Docker;
+    let is_cloud = profile == HostProfile::Cloud;
+    let forbid_local_backend = is_cloud;
 
     let legacy_sandbox = legacy.get("sandbox");
-    let configured_backend = if is_cloud_docker {
-        // Cloud profile enforces Docker strictly; ignore any legacy SQLite "local" setting!
-        SandboxBackendMode::Docker
+    let (configured_backend, durable_cubesandbox) = if is_cloud {
+        // Decision D-5:
+        // - Cloud ALWAYS forbids local OS execution (`forbid_local_backend = true`).
+        // - Multi-replica PG+S3 defaults to CubeSandbox (`durable_volume`, fail-closed, no fallback)
+        //   when AGISTACK_SANDBOX_ACTIVE_PROVIDER is unset or "cubesandbox".
+        // - Explicit loopback SQLite dev mode (`!is_cloud_pg_s3`, e.g. `make dev --data-dir`) OR
+        //   explicit `AGISTACK_SANDBOX_ACTIVE_PROVIDER=docker` (docker-compose / Operator DinD)
+        //   resolves Docker (`ephemeral_local_dev`) with zero degradation.
+        let env_provider_clean = env_active_provider
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        match env_provider_clean.as_deref() {
+            Some("local") | Some("os_local") | Some("os") => {
+                return Err(
+                    "AGISTACK_SANDBOX_ACTIVE_PROVIDER cannot target local OS execution in cloud profile"
+                        .to_string(),
+                );
+            }
+            Some("docker") | Some("dind") | Some("container") => {
+                (SandboxBackendMode::Docker, false)
+            }
+            Some("cubesandbox") | Some("cube_sandbox") | Some("cube") => {
+                (SandboxBackendMode::CubeSandbox, is_cloud_pg_s3)
+            }
+            Some(other) => {
+                return Err(format!(
+                    "unsupported AGISTACK_SANDBOX_ACTIVE_PROVIDER '{other}' in cloud profile (expected 'cubesandbox' or 'docker')"
+                ));
+            }
+            None => {
+                if is_cloud_pg_s3 && profile_backend == SandboxBackendMode::CubeSandbox {
+                    (SandboxBackendMode::CubeSandbox, true)
+                } else {
+                    (SandboxBackendMode::Docker, false)
+                }
+            }
+        }
     } else {
-        legacy_sandbox
+        let resolved = legacy_sandbox
             .and_then(|v| v.get("backend"))
             .and_then(Value::as_str)
             .and_then(SandboxBackendMode::parse)
-            .unwrap_or(profile_backend)
+            .unwrap_or(profile_backend);
+        (resolved, false)
     };
 
     let profile_image = section
@@ -87,9 +130,9 @@ pub fn resolve_sandbox_config(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let docker_image = if is_cloud_docker {
+    let docker_image = if is_cloud {
         let fallback = profile_image
-            .ok_or_else(|| "cloud docker profile requires sandbox.default_image".to_string())?;
+            .ok_or_else(|| "cloud profile requires sandbox.default_image".to_string())?;
         // Do not let a stale legacy "alpine:3.20" overwrite the Cloud hardened execd image
         // unless an operator explicitly configured a custom image.
         match legacy_image {
@@ -132,7 +175,8 @@ pub fn resolve_sandbox_config(
             configured_backend
         },
         configured_backend,
-        forbid_local_backend: is_cloud_docker,
+        forbid_local_backend,
+        durable_cubesandbox,
         sandbox_mode,
         allow_network,
         timeout_ms,
@@ -168,8 +212,10 @@ mod tests {
     use crate::wiring::load_runtime_profile;
 
     #[test]
-    fn cloud_profile_enforces_docker_hardening_and_ignores_legacy_local_downgrade() {
+    fn cloud_pg_s3_defaults_to_durable_cubesandbox_and_forbids_local_downgrade() {
         let cloud_cfg = load_runtime_profile(HostProfile::Cloud).unwrap();
+        assert_eq!(cloud_cfg.sandbox.mode, "cubesandbox");
+
         let mut legacy = BTreeMap::new();
         legacy.insert(
             "sandbox".into(),
@@ -179,11 +225,20 @@ mod tests {
             }),
         );
 
-        let resolved =
-            resolve_sandbox_config(HostProfile::Cloud, &cloud_cfg.sandbox, &legacy, None, None)
-                .unwrap();
-        assert_eq!(resolved.backend, SandboxBackendMode::Docker);
+        let resolved = resolve_sandbox_config(
+            HostProfile::Cloud,
+            &cloud_cfg.sandbox,
+            &legacy,
+            None,
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved.backend, SandboxBackendMode::CubeSandbox);
+        assert_eq!(resolved.configured_backend, SandboxBackendMode::CubeSandbox);
         assert!(resolved.forbid_local_backend);
+        assert!(resolved.durable_cubesandbox);
         assert_eq!(resolved.docker_image, "agistack/execd:latest");
         assert_eq!(resolved.docker_hardening.cap_drop, vec!["ALL"]);
         assert!(resolved.docker_hardening.no_new_privileges);
@@ -191,6 +246,57 @@ mod tests {
         assert!(resolved.docker_hardening.bind_loopback_only);
         assert_eq!(resolved.max_output_bytes, 262_144);
         assert!(!resolved.require_docker_on_boot);
+    }
+
+    #[test]
+    fn cloud_loopback_sqlite_and_explicit_docker_provider_resolve_docker_ephemeral_without_local() {
+        let cloud_cfg = load_runtime_profile(HostProfile::Cloud).unwrap();
+        let legacy = BTreeMap::from([("sandbox".into(), json!({ "backend": "local" }))]);
+
+        // Explicit loopback SQLite dev mode (`!is_cloud_pg_s3`): Docker, ephemeral, no local!
+        let loopback = resolve_sandbox_config(
+            HostProfile::Cloud,
+            &cloud_cfg.sandbox,
+            &legacy,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(loopback.backend, SandboxBackendMode::Docker);
+        assert_eq!(loopback.configured_backend, SandboxBackendMode::Docker);
+        assert!(loopback.forbid_local_backend);
+        assert!(!loopback.durable_cubesandbox);
+        assert_eq!(loopback.docker_image, "agistack/execd:latest");
+
+        // Explicit `AGISTACK_SANDBOX_ACTIVE_PROVIDER=docker` even with PG+S3 (e.g. Operator DinD).
+        let dind = resolve_sandbox_config(
+            HostProfile::Cloud,
+            &cloud_cfg.sandbox,
+            &legacy,
+            None,
+            None,
+            true,
+            Some("docker"),
+        )
+        .unwrap();
+        assert_eq!(dind.backend, SandboxBackendMode::Docker);
+        assert_eq!(dind.configured_backend, SandboxBackendMode::Docker);
+        assert!(dind.forbid_local_backend);
+        assert!(!dind.durable_cubesandbox);
+
+        // Attempting local active provider in Cloud fails closed.
+        assert!(resolve_sandbox_config(
+            HostProfile::Cloud,
+            &cloud_cfg.sandbox,
+            &legacy,
+            None,
+            None,
+            true,
+            Some("local"),
+        )
+        .is_err());
     }
 
     #[test]
@@ -203,10 +309,13 @@ mod tests {
             &empty,
             None,
             None,
+            false,
+            None,
         )
         .unwrap();
         assert_eq!(resolved.backend, SandboxBackendMode::Local);
         assert!(!resolved.forbid_local_backend);
+        assert!(!resolved.durable_cubesandbox);
 
         let mut legacy = BTreeMap::new();
         legacy.insert("sandbox".into(), json!({ "backend": "docker" }));
@@ -216,6 +325,8 @@ mod tests {
             &legacy,
             Some("read_only"),
             Some("1"),
+            false,
+            None,
         )
         .unwrap();
         assert_eq!(overridden.backend, SandboxBackendMode::Local);
@@ -230,9 +341,11 @@ mod tests {
         for profile in [HostProfile::Headless, HostProfile::Acp] {
             let cfg = load_runtime_profile(profile).unwrap();
             let resolved =
-                resolve_sandbox_config(profile, &cfg.sandbox, &legacy, None, None).unwrap();
+                resolve_sandbox_config(profile, &cfg.sandbox, &legacy, None, None, false, None)
+                    .unwrap();
             assert_eq!(resolved.backend, SandboxBackendMode::Docker);
             assert_eq!(resolved.configured_backend, resolved.backend);
+            assert!(!resolved.durable_cubesandbox);
         }
     }
 }

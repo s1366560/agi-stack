@@ -24,7 +24,7 @@ pub use crate::session_fallback::{
     SessionSandboxConfig, SessionSandboxLease, DEFAULT_FALLBACK_COOLDOWN_MS,
 };
 
-type SessionKey = (String, String);
+pub(crate) type SessionKey = (String, String);
 type SessionLockMap = Mutex<HashMap<SessionKey, Arc<Mutex<()>>>>;
 
 pub(crate) struct CreateSpecParams<'a> {
@@ -38,15 +38,7 @@ pub(crate) struct CreateSpecParams<'a> {
     pub volume_mounts: Vec<VolumeMountSpec>,
 }
 
-struct MidSessionFallbackParams<'a> {
-    key: &'a SessionKey,
-    primary_id: &'a str,
-    dead_sandbox_id: &'a str,
-    fallback: &'a Arc<dyn CloudSandboxProvider>,
-    template_override: Option<&'a str>,
-    cfg: &'a SessionSandboxConfig,
-    primary_err: &'a SandboxProviderError,
-}
+use crate::session_lifecycle::MidSessionFallbackParams;
 
 /// Manages per-session isolated cloud sandboxes and supports runtime switching and
 /// transparent circuit-breaker degradation across providers.
@@ -65,6 +57,10 @@ pub struct SessionSandboxManager {
     pub(crate) on_degraded: RwLock<Option<DegradationCallback>>,
     pub(crate) persistence_mode: RwLock<WorkspacePersistenceMode>,
     pub(crate) quota_port: RwLock<Option<Arc<dyn crate::quota_port::SandboxQuotaPort>>>,
+    pub(crate) workspace_coordinator:
+        RwLock<Option<Arc<dyn crate::workspace_store_port::WorkspaceCoordinationPort>>>,
+    pub(crate) coordinated_leases:
+        RwLock<HashMap<SessionKey, crate::session_coordinated::ActiveCoordinatedLease>>,
 }
 
 impl SessionSandboxManager {
@@ -89,6 +85,8 @@ impl SessionSandboxManager {
             on_degraded: RwLock::new(None),
             persistence_mode: RwLock::new(WorkspacePersistenceMode::EphemeralLocalDev),
             quota_port: RwLock::new(None),
+            workspace_coordinator: RwLock::new(None),
+            coordinated_leases: RwLock::new(HashMap::new()),
         }
     }
 
@@ -343,7 +341,7 @@ impl SessionSandboxManager {
         }
     }
 
-    async fn provision_or_reuse_on_provider(
+    pub(crate) async fn provision_or_reuse_on_provider(
         &self,
         key: &SessionKey,
         provider: &Arc<dyn CloudSandboxProvider>,
@@ -352,6 +350,13 @@ impl SessionSandboxManager {
         is_fallback: bool,
     ) -> SandboxProviderResult<SessionSandboxLease> {
         let require_durable = self.persistence_mode() == WorkspacePersistenceMode::DurableVolume;
+        if require_durable {
+            if let Some(coord) = self.workspace_coordinator() {
+                return self
+                    .provision_or_reuse_coordinated(&coord, key, provider, template_override, cfg)
+                    .await;
+            }
+        }
         let mounts = self.session_volume_mounts(&key.0, &key.1);
         if require_durable && mounts.is_empty() {
             return Err(SandboxProviderError::DurabilityViolation(format!(
@@ -539,50 +544,6 @@ impl SessionSandboxManager {
         }
     }
 
-    async fn evict_dead_primary_lease(&self, key: &SessionKey, dead_sandbox_id: &str) {
-        let removed = self.leases.write().ok().and_then(|mut g| {
-            if g.get(key).is_some_and(|l| l.sandbox_id == dead_sandbox_id) {
-                g.remove(key)
-            } else {
-                None
-            }
-        });
-        self.destroy_superseded_lease(removed).await;
-    }
-
-    async fn provision_fallback_after_primary_failure(
-        &self,
-        params: MidSessionFallbackParams<'_>,
-    ) -> SandboxProviderResult<SessionSandboxLease> {
-        let _mode_guard = self.mode_transition_lock.read().await;
-        if self.persistence_mode() == WorkspacePersistenceMode::DurableVolume {
-            return Err(SandboxProviderError::DurabilityViolation(
-                "DurableVolume mode forbids mid-session fallback degradation".into(),
-            ));
-        }
-        let fallback_id = params.fallback.provider_id();
-        let lock = self.session_lock(params.key).await;
-        let _guard = lock.lock().await;
-        self.evict_dead_primary_lease(params.key, params.dead_sandbox_id)
-            .await;
-        self.trip_circuit(
-            params.primary_id,
-            fallback_id,
-            params.primary_err.to_string(),
-        );
-        self.provision_or_reuse_on_provider(
-            params.key,
-            params.fallback,
-            params.template_override,
-            params.cfg,
-            true,
-        )
-        .await
-        .map_err(|fb_err| {
-            combine_dual_failure_error(params.primary_id, params.primary_err, fallback_id, &fb_err)
-        })
-    }
-
     /// Execute a command inside the session's isolated sandbox (or an ephemeral sandbox).
     pub async fn exec_for_session(
         &self,
@@ -618,7 +579,11 @@ impl SessionSandboxManager {
             .await?;
 
         let primary_id = self.active_provider_id();
+        self.set_coordinated_dirty_exec(&key, true).await;
         let res = provider.exec(&lease.sandbox_id, req.clone()).await;
+        if res.is_ok() {
+            self.set_coordinated_dirty_exec(&key, false).await;
+        }
         match res {
             Ok(out) => {
                 self.touch_lease(&key);
@@ -705,10 +670,14 @@ impl SessionSandboxManager {
         let key = (tenant_id.to_string(), sid);
 
         let primary_id = self.active_provider_id();
+        let fs_op = req.op;
         let res = provider.fs_op(&lease.sandbox_id, req.clone()).await;
         match res {
             Ok(out) => {
                 self.touch_lease(&key);
+                if out.ok {
+                    self.record_coordinated_fs_write_outcome(&key, fs_op).await;
+                }
                 Ok(out)
             }
             Err(primary_err)

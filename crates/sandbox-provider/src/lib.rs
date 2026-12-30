@@ -17,12 +17,15 @@ pub mod mock_provider;
 pub mod provider;
 pub mod provider_workspace;
 pub mod quota_port;
+mod session_coordinated;
+mod session_coordinated_reconnect;
 mod session_durable;
 mod session_fallback;
 mod session_lifecycle;
 pub mod session_manager;
 mod session_transition;
 pub mod workspace_reconcile;
+pub mod workspace_store_port;
 
 pub use cubesandbox::{CubeSandboxConfig, CubeSandboxProvider};
 pub use cubesandbox_config::{default_envd_ready_timeout_ms, DEFAULT_ENVD_READY_TIMEOUT_MS};
@@ -58,6 +61,12 @@ pub use workspace_reconcile::{
     ReadOnlyIntentReconcileRequest, ReconcileClearReason, ReconcileProgress,
     WorkspaceReconcileOutcome, WorkspaceReconcileRequest, META_ACCESS_MODE, META_CREATE_INTENT_ID,
     META_LEASE_EPOCH, META_PROJECT_ID, META_TENANT_ID, META_VOLUME_ID, META_WORKSPACE_ID,
+};
+pub use workspace_store_port::{
+    CommitSandboxAttachSpec, CreateWorkspaceSpec, PersistenceStatusUpdate, SandboxTokenSecretPort,
+    WorkspaceCoordinationPort, WorkspaceLeaseAcquireResult, WorkspaceLeaseGrant, WorkspaceRecord,
+    WorkspaceSessionBinding, WorkspaceVmSnapshotRecord, WorkspaceVolumeGcRecord,
+    WorkspaceVolumeVersionRecord, DEFAULT_WORKSPACE_LEASE_TTL_MS,
 };
 
 #[cfg(test)]

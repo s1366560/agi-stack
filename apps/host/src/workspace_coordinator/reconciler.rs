@@ -1,0 +1,350 @@
+//! 30-second background cluster reconciler for Cloud Agent Workspaces (RFC 0002 Stages 3-4).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use agistack_api::state::ShutdownSignal;
+use agistack_runtime::HostKernel;
+use agistack_sandbox_provider::workspace_store_port::WorkspaceCoordinationPort;
+use agistack_sandbox_provider::{
+    reconcile_workspace_attachments, BoundCloudSandboxHandle, CloudSandboxProvider,
+    PendingCreateIntent, SandboxProviderError, WorkspacePersistenceMode, WorkspaceReconcileOutcome,
+    WorkspaceReconcileRequest,
+};
+
+/// Default periodic interval for the Cloud multi-replica workspace & volume GC reconciler.
+pub const DEFAULT_WORKSPACE_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Default age threshold before a `provisioning` workspace is probed via `GET /volumes/{id}`.
+pub const STALE_PROVISIONING_THRESHOLD_MS: i64 = 60_000;
+
+/// Summary counters returned by a single pass of the background workspace cluster reconciler.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WorkspaceReconcileReport {
+    pub reconciled_cleared: usize,
+    pub reconciled_held: usize,
+    pub provisioning_recovered_ready: usize,
+    pub provisioning_marked_failed: usize,
+    pub volumes_gc_deleted: usize,
+    pub volumes_gc_retried: usize,
+    pub errors: usize,
+}
+
+/// Execute one complete cluster reconciliation pass covering:
+/// 1. `reconciling` workspaces (Condition A via Cube native `GET /sandboxes` + `DELETE`,
+///    strictly remaining Fail-Closed when list is empty without Provider-side fencing);
+/// 2. stuck `provisioning` workspaces (`GET /volumes/{id}` -> `ready` or `failed`);
+/// 3. `workspace_volume_gc_queue` (`DELETE /volumes/{id}`, handling `409 VolumeInUse` by
+///    terminating orphan sandboxes before retrying, and calling `confirm_volume_deleted`
+///    strictly on confirmed deletion or `404`).
+pub async fn run_workspace_reconcile_pass(
+    coord: &dyn WorkspaceCoordinationPort,
+    provider: &dyn CloudSandboxProvider,
+) -> WorkspaceReconcileReport {
+    let mut report = WorkspaceReconcileReport::default();
+
+    // 1. Reconcile `reconciling` workspaces.
+    match coord.list_reconciling_workspaces(64).await {
+        Ok(workspaces) => {
+            for ws in workspaces {
+                let Some(vol_id) = ws.cube_volume_id.as_deref() else {
+                    continue;
+                };
+                let pending_intent =
+                    ws.pending_create_intent_id
+                        .as_ref()
+                        .map(|intent_id| PendingCreateIntent {
+                            intent_id: intent_id.clone(),
+                            lease_epoch: ws.pending_create_lease_epoch.unwrap_or(0),
+                            started_at_ms: ws.pending_create_started_at_ms.unwrap_or(0).max(0)
+                                as u64,
+                        });
+                let req = WorkspaceReconcileRequest {
+                    tenant_id: ws.tenant_id.clone(),
+                    project_id: ws.project_id.clone(),
+                    workspace_id: ws.workspace_id.clone(),
+                    volume_id: vol_id.to_string(),
+                    known_active_sandbox_id: ws.active_sandbox_id.clone(),
+                    current_lease_epoch: ws.pending_create_lease_epoch.unwrap_or(0),
+                    pending_intent,
+                    provider_enforced_fencing: coord.provider_enforced_fencing(),
+                    include_readonly_mounts: false,
+                };
+                match reconcile_workspace_attachments(provider, &req).await {
+                    Ok(WorkspaceReconcileOutcome::Cleared {
+                        destroyed_sandbox_ids,
+                        ..
+                    }) => {
+                        for dead_id in &destroyed_sandbox_ids {
+                            let _ = coord
+                                .token_vault()
+                                .delete_token(&ws.tenant_id, dead_id)
+                                .await;
+                        }
+                        if let Some(ref prev_sbx) = ws.active_sandbox_id {
+                            let _ = coord
+                                .token_vault()
+                                .delete_token(&ws.tenant_id, prev_sbx)
+                                .await;
+                        }
+                        match coord
+                            .tx_complete_reconcile_condition_a(
+                                &ws.tenant_id,
+                                &ws.project_id,
+                                &ws.workspace_id,
+                                false,
+                            )
+                            .await
+                        {
+                            Ok(true) => report.reconciled_cleared += 1,
+                            Ok(false) => {}
+                            Err(err) => {
+                                report.errors += 1;
+                                tracing::warn!(
+                                    workspace_id = %ws.workspace_id,
+                                    error = %err,
+                                    "failed to commit Condition A reconcile completion"
+                                );
+                            }
+                        }
+                    }
+                    Ok(WorkspaceReconcileOutcome::HoldReconciling {
+                        destroyed_sandbox_ids,
+                        reason,
+                        ..
+                    }) => {
+                        for dead_id in &destroyed_sandbox_ids {
+                            let _ = coord
+                                .token_vault()
+                                .delete_token(&ws.tenant_id, dead_id)
+                                .await;
+                        }
+                        report.reconciled_held += 1;
+                        tracing::debug!(
+                            workspace_id = %ws.workspace_id,
+                            reason = %reason,
+                            "holding workspace in reconciling state (fail-closed)"
+                        );
+                    }
+                    Err(err) => {
+                        report.errors += 1;
+                        tracing::warn!(
+                            workspace_id = %ws.workspace_id,
+                            error = %err,
+                            "reconciling workspace probe failed; keeping fail-closed"
+                        );
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            report.errors += 1;
+            tracing::warn!(error = %err, "failed to list reconciling workspaces");
+        }
+    }
+
+    // 2. Reconcile stuck `provisioning` workspaces.
+    match coord
+        .list_stale_provisioning_workspaces(STALE_PROVISIONING_THRESHOLD_MS, 64)
+        .await
+    {
+        Ok(stale) => {
+            for ws in stale {
+                let Some(vol_id) = ws.cube_volume_id.as_deref() else {
+                    continue;
+                };
+                match provider.get_volume(vol_id).await {
+                    Ok(Some(_)) => {
+                        if coord
+                            .mark_workspace_ready(&ws.tenant_id, &ws.project_id, &ws.workspace_id)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            report.provisioning_recovered_ready += 1;
+                        }
+                    }
+                    Ok(None) => {
+                        if coord
+                            .mark_workspace_failed(&ws.tenant_id, &ws.project_id, &ws.workspace_id)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            report.provisioning_marked_failed += 1;
+                        }
+                    }
+                    Err(err) => {
+                        report.errors += 1;
+                        tracing::warn!(
+                            workspace_id = %ws.workspace_id,
+                            volume_id = %vol_id,
+                            error = %err,
+                            "failed to probe stale provisioning workspace volume"
+                        );
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            report.errors += 1;
+            tracing::warn!(error = %err, "failed to list stale provisioning workspaces");
+        }
+    }
+
+    // 3. Drain 3-phase `workspace_volume_gc_queue`.
+    match coord.list_pending_volume_gc(64).await {
+        Ok(entries) => {
+            for entry in entries {
+                let del_res = provider.delete_volume(&entry.cube_volume_id).await;
+                match del_res {
+                    Ok(()) | Err(SandboxProviderError::VolumeNotFound(_)) => {
+                        if coord
+                            .confirm_volume_deleted(
+                                &entry.tenant_id,
+                                &entry.project_id,
+                                &entry.workspace_id,
+                                &entry.cube_volume_id,
+                            )
+                            .await
+                            .unwrap_or(false)
+                        {
+                            report.volumes_gc_deleted += 1;
+                        }
+                    }
+                    Err(SandboxProviderError::VolumeInUse(_)) => {
+                        // Scan and terminate every RW/RO orphan mounting this volume, then retry once.
+                        let gc_req = WorkspaceReconcileRequest {
+                            tenant_id: entry.tenant_id.clone(),
+                            project_id: entry.project_id.clone(),
+                            workspace_id: entry.workspace_id.clone(),
+                            volume_id: entry.cube_volume_id.clone(),
+                            known_active_sandbox_id: None,
+                            current_lease_epoch: 0,
+                            pending_intent: None,
+                            provider_enforced_fencing: coord.provider_enforced_fencing(),
+                            include_readonly_mounts: true,
+                        };
+                        if let Ok(
+                            WorkspaceReconcileOutcome::Cleared {
+                                destroyed_sandbox_ids,
+                                ..
+                            }
+                            | WorkspaceReconcileOutcome::HoldReconciling {
+                                destroyed_sandbox_ids,
+                                ..
+                            },
+                        ) = reconcile_workspace_attachments(provider, &gc_req).await
+                        {
+                            for dead_id in &destroyed_sandbox_ids {
+                                let _ = coord
+                                    .token_vault()
+                                    .delete_token(&entry.tenant_id, dead_id)
+                                    .await;
+                            }
+                        }
+                        match provider.delete_volume(&entry.cube_volume_id).await {
+                            Ok(()) | Err(SandboxProviderError::VolumeNotFound(_)) => {
+                                if coord
+                                    .confirm_volume_deleted(
+                                        &entry.tenant_id,
+                                        &entry.project_id,
+                                        &entry.workspace_id,
+                                        &entry.cube_volume_id,
+                                    )
+                                    .await
+                                    .unwrap_or(false)
+                                {
+                                    report.volumes_gc_deleted += 1;
+                                }
+                            }
+                            Err(retry_err) => {
+                                let msg = retry_err.to_string();
+                                let _ = coord
+                                    .record_volume_gc_attempt(
+                                        &entry.tenant_id,
+                                        &entry.project_id,
+                                        &entry.workspace_id,
+                                        &entry.cube_volume_id,
+                                        Some(&msg),
+                                    )
+                                    .await;
+                                report.volumes_gc_retried += 1;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let _ = coord
+                            .record_volume_gc_attempt(
+                                &entry.tenant_id,
+                                &entry.project_id,
+                                &entry.workspace_id,
+                                &entry.cube_volume_id,
+                                Some(&msg),
+                            )
+                            .await;
+                        report.volumes_gc_retried += 1;
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            report.errors += 1;
+            tracing::warn!(error = %err, "failed to list pending volume GC entries");
+        }
+    }
+
+    report
+}
+
+/// Spawn the periodic Cloud workspace cluster reconciler bound to `shutdown_token`.
+pub fn spawn_workspace_reconciler(
+    coord: Arc<dyn WorkspaceCoordinationPort>,
+    kernel: HostKernel,
+    shutdown: ShutdownSignal,
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let tick = interval.max(Duration::from_millis(250));
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(tick);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Skip immediate zero-delay tick so startup plugin activation finishes first.
+        timer.tick().await;
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = timer.tick() => {
+                    let Some((_, handle)) =
+                        kernel.active_sandbox_provider_handle::<BoundCloudSandboxHandle>()
+                    else {
+                        continue;
+                    };
+                    if handle.0.persistence_mode() != WorkspacePersistenceMode::DurableVolume {
+                        continue;
+                    }
+                    let provider = handle.0.active_provider();
+                    if !provider.capabilities().supports_volumes {
+                        continue;
+                    }
+                    let report = run_workspace_reconcile_pass(coord.as_ref(), provider.as_ref()).await;
+                    if report.reconciled_cleared > 0
+                        || report.provisioning_recovered_ready > 0
+                        || report.provisioning_marked_failed > 0
+                        || report.volumes_gc_deleted > 0
+                        || report.errors > 0
+                    {
+                        tracing::info!(
+                            reconciled_cleared = report.reconciled_cleared,
+                            reconciled_held = report.reconciled_held,
+                            provisioning_ready = report.provisioning_recovered_ready,
+                            provisioning_failed = report.provisioning_marked_failed,
+                            volumes_deleted = report.volumes_gc_deleted,
+                            volumes_retried = report.volumes_gc_retried,
+                            errors = report.errors,
+                            "cloud workspace cluster reconcile pass completed"
+                        );
+                    }
+                }
+            }
+        }
+    })
+}

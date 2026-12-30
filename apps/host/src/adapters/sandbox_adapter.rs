@@ -290,6 +290,12 @@ impl ScopedSandboxPort for HostScopedSandboxAdapter {
                     .await
                     .map_err(|e| RuntimeError::Other(e.to_string()))?
             }
+            SandboxBackendMode::CubeSandbox => {
+                return Err(RuntimeError::Other(
+                    "SANDBOX_REJECTED: cubesandbox backend requires active agistack.cloud-sandbox provider (fail-closed; no local fallback)"
+                        .into(),
+                ));
+            }
             SandboxBackendMode::Local => LocalSubprocessAdapter::new()
                 .run(subproc_req)
                 .await

@@ -124,6 +124,7 @@ pub async fn run_migrate_cli(args: &[String]) -> Result<(), Box<dyn std::error::
 #[derive(Clone, Default)]
 pub struct CubeSandboxEnvConfig {
     pub active_provider: Option<String>,
+    pub persistence_mode: Option<String>,
     pub fallback_enabled: Option<bool>,
     pub cubesandbox_api_url: Option<String>,
     pub cubesandbox_domain: Option<String>,
@@ -138,6 +139,7 @@ impl std::fmt::Debug for CubeSandboxEnvConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CubeSandboxEnvConfig")
             .field("active_provider", &self.active_provider)
+            .field("persistence_mode", &self.persistence_mode)
             .field("fallback_enabled", &self.fallback_enabled)
             .field("cubesandbox_api_url", &self.cubesandbox_api_url)
             .field("cubesandbox_domain", &self.cubesandbox_domain)
@@ -163,6 +165,7 @@ impl CubeSandboxEnvConfig {
         };
         Self {
             active_provider: non_empty("AGISTACK_SANDBOX_ACTIVE_PROVIDER"),
+            persistence_mode: non_empty("AGISTACK_SANDBOX_PERSISTENCE_MODE"),
             fallback_enabled: parse_bool_flag(
                 std::env::var("AGISTACK_SANDBOX_FALLBACK_ENABLED")
                     .ok()
@@ -184,6 +187,40 @@ impl CubeSandboxEnvConfig {
             .unwrap_or(false),
         }
     }
+
+    /// Apply Decision D-5 Cloud defaults without overriding explicit operator environment settings:
+    /// - Cloud PG+S3 (`durable_cubesandbox == true`): defaults to `active_provider = "cubesandbox"`,
+    ///   `persistence_mode = "durable_volume"`, and `fallback_enabled = false` (fail-closed).
+    /// - Cloud loopback SQLite / explicit Docker (`durable_cubesandbox == false`): defaults to
+    ///   `active_provider = "docker"` and `persistence_mode = "ephemeral_local_dev"`.
+    pub fn with_d5_cloud_defaults(
+        mut self,
+        is_cloud_profile: bool,
+        durable_cubesandbox: bool,
+    ) -> Self {
+        if !is_cloud_profile {
+            return self;
+        }
+        if durable_cubesandbox {
+            if self.active_provider.is_none() {
+                self.active_provider = Some("cubesandbox".into());
+            }
+            if self.persistence_mode.is_none() {
+                self.persistence_mode = Some("durable_volume".into());
+            }
+            if self.fallback_enabled.is_none() {
+                self.fallback_enabled = Some(false);
+            }
+        } else {
+            if self.active_provider.is_none() {
+                self.active_provider = Some("docker".into());
+            }
+            if self.persistence_mode.is_none() {
+                self.persistence_mode = Some("ephemeral_local_dev".into());
+            }
+        }
+        self
+    }
 }
 
 /// Build the non-secret default settings overlay for `agistack.cloud-sandbox`.
@@ -199,6 +236,17 @@ pub fn build_cubesandbox_settings_overlay(env: &CubeSandboxEnvConfig) -> Option<
         map.insert(
             "active_provider".into(),
             Value::String(provider.to_ascii_lowercase()),
+        );
+    }
+    if let Some(mode) = env
+        .persistence_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        map.insert(
+            "persistence_mode".into(),
+            Value::String(mode.to_ascii_lowercase()),
         );
     }
     if let Some(enabled) = env.fallback_enabled {

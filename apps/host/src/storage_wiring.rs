@@ -285,6 +285,7 @@ fn sqlite_storage_bundle(sqlite: &SqliteStore, graph: Arc<dyn GraphStore>) -> St
         ui_lease_backend: None,
         tunnel_relay: None,
         sandbox_quota: None,
+        workspace_coordinator: None,
         readiness_check: None,
         plugin_artifact_store: None,
         s3_key_prefix: None,
@@ -323,17 +324,18 @@ pub fn open_storage(
     sqlite: &SqliteStore,
     shared_vault: bool,
 ) -> Result<StorageBundle, Box<dyn std::error::Error>> {
-    open_storage_with_metrics(cli, preconnected, sqlite, shared_vault, None)
+    open_storage_with_cloud_ports(cli, preconnected, sqlite, shared_vault, None, None)
 }
 
 /// Finalize the active [`StorageBundle`] and optionally wire shared [`HostMetrics`]
-/// into sandbox quota adapters.
-pub fn open_storage_with_metrics(
+/// into sandbox quota adapters and [`ScopedSecretPort`] into [`PgWorkspaceCoordinator`].
+pub fn open_storage_with_cloud_ports(
     cli: &HostCli,
     preconnected: Option<PreconnectedCloudStorage>,
     sqlite: &SqliteStore,
     shared_vault: bool,
     metrics: Option<Arc<agistack_api::metrics::HostMetrics>>,
+    secret_port: Option<Arc<dyn agistack_runtime::ScopedSecretPort>>,
 ) -> Result<StorageBundle, Box<dyn std::error::Error>> {
     let Some(cloud) = preconnected else {
         return Ok(sqlite_storage_bundle(sqlite, Arc::new(sqlite.graph())));
@@ -421,6 +423,14 @@ pub fn open_storage_with_metrics(
                 crate::sandbox_quota_wiring::PgSandboxQuotaAdapter::from_pg_with_metrics(
                     &pg, metrics,
                 );
+            let workspace_coordinator = secret_port.map(|secrets| {
+                Arc::new(crate::workspace_coordinator::PgWorkspaceCoordinator::new(
+                    pg.workspace_store(),
+                    secrets,
+                    replica_id.clone(),
+                    pg_project_id.clone(),
+                )) as Arc<dyn agistack_sandbox_provider::WorkspaceCoordinationPort>
+            });
             let s3_probe = crate::cloud_bootstrap::CachedS3ReadinessProbe::for_s3(
                 s3_for_readiness,
                 crate::cloud_bootstrap::resolve_s3_readiness_ttl(),
@@ -437,7 +447,8 @@ pub fn open_storage_with_metrics(
                 project_id = %pg_project_id,
                 s3_bucket = %s3_bucket,
                 replica_id = %replica_id,
-                "connected cloud PostgreSQL (multi-tenant + lease fencing + checkpoints + graph + vectors + durable inbox + scoped kv + audit + ws/asset tickets + ui leases + tunnel relay) and S3 spill/attachment/plugin-artifact store"
+                workspace_coordinator_enabled = workspace_coordinator.is_some(),
+                "connected cloud PostgreSQL (multi-tenant + lease fencing + workspaces + checkpoints + graph + vectors + durable inbox + scoped kv + audit + ws/asset tickets + ui leases + tunnel relay) and S3 spill/attachment/plugin-artifact store"
             );
 
             Ok(StorageBundle {
@@ -462,6 +473,7 @@ pub fn open_storage_with_metrics(
                 ui_lease_backend: Some(pg_ui_leases),
                 tunnel_relay: Some(pg_tunnel_relay),
                 sandbox_quota: Some(pg_sandbox_quota),
+                workspace_coordinator,
                 readiness_check: Some(cloud_readiness),
                 plugin_artifact_store: Some(*s3_plugin_artifacts),
                 s3_key_prefix,

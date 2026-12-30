@@ -6,6 +6,8 @@ pub use agistack_deliverables_contracts::{
 #[cfg(feature = "in-host")]
 mod native;
 #[cfg(feature = "in-host")]
+mod remote_fs;
+#[cfg(feature = "in-host")]
 mod review;
 #[cfg(feature = "in-host")]
 mod service;

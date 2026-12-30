@@ -83,6 +83,8 @@ pub struct Resources {
     pub schedule_persistence: Arc<dyn SchedulePersistencePort>,
     pub tunnel_relay: Option<Arc<dyn DeviceTunnelRelayPort>>,
     pub sandbox_quota: Option<Arc<dyn agistack_sandbox_provider::SandboxQuotaPort>>,
+    pub workspace_coordinator:
+        Option<Arc<dyn agistack_sandbox_provider::WorkspaceCoordinationPort>>,
     pub mcp_kv_storage: Option<Arc<dyn agistack_runtime::ScopedStoragePort>>,
     pub default_provider: String,
     pub default_model: String,
@@ -136,12 +138,16 @@ impl Resources {
             let image = self.default_docker_image.clone();
             let policy = self.docker_hardening.clone();
             let sandbox_quota = self.sandbox_quota;
+            let workspace_coordinator = self.workspace_coordinator;
             register_cloud_sandbox_adapter(kernel, move || {
-                let factory = agistack_cloud_sandbox::CloudSandboxFactory::new(image, policy);
-                Arc::new(match sandbox_quota {
-                    Some(quota) => factory.with_quota_port(quota),
-                    None => factory,
-                })
+                let mut factory = agistack_cloud_sandbox::CloudSandboxFactory::new(image, policy);
+                if let Some(quota) = sandbox_quota {
+                    factory = factory.with_quota_port(quota);
+                }
+                if let Some(coord) = workspace_coordinator {
+                    factory = factory.with_workspace_coordinator(coord);
+                }
+                Arc::new(factory)
             })?;
         }
         #[cfg(feature = "cua")]

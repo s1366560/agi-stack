@@ -96,12 +96,18 @@ impl SkillsRulesPlugin {
                         })
                         .unwrap_or_default();
 
-                    let roots = agistack_harness::event_bridge::resolve_call_roots(
-                        &env,
-                        rules.workspace_roots(),
-                        is_cloud,
-                    )
-                    .unwrap_or_default();
+                    let session_opt = (!session_id.is_empty()).then_some(session_id.as_str());
+                    let use_remote_fs = api.sandbox_uses_remote_fs(session_opt);
+                    let roots = if use_remote_fs {
+                        Vec::new()
+                    } else {
+                        agistack_harness::event_bridge::resolve_call_roots(
+                            &env,
+                            rules.workspace_roots(),
+                            is_cloud,
+                        )
+                        .unwrap_or_default()
+                    };
 
                     // Run downstream admission guards first so we never inject into a rejected step.
                     let mut res = next(env).await?;
@@ -116,8 +122,10 @@ impl SkillsRulesPlugin {
                         .unwrap_or_default();
 
                     // Build scoped skill catalog (even when `roots` is empty, user/plugin/runtime skills remain available!).
-                    for r in &roots {
-                        watcher.watch_project(r);
+                    if !use_remote_fs {
+                        for r in &roots {
+                            watcher.watch_project(r);
+                        }
                     }
                     let root_strs: Vec<String> = roots
                         .iter()
@@ -131,7 +139,7 @@ impl SkillsRulesPlugin {
                     let (provider_candidates, providers_complete) = hub
                         .collect_provider_candidates(&api, &principal, &root_strs)
                         .await;
-                    let complete = providers_complete && watcher.is_healthy();
+                    let complete = providers_complete && (use_remote_fs || watcher.is_healthy());
                     let plugin_mounts = mounts.skill_dirs(&api);
                     let scoped = skills.materialize_view(
                         &roots,
@@ -141,6 +149,16 @@ impl SkillsRulesPlugin {
                         Some(&overrides.toggles),
                         Some(is_cloud),
                     );
+                    if use_remote_fs {
+                        let remote_skills = crate::remote_sandbox::discover_remote_skills(
+                            &api,
+                            &principal,
+                            session_opt,
+                        )
+                        .await;
+                        scoped
+                            .merge_remote_workspace_skills(remote_skills, Some(&overrides.toggles));
+                    }
 
                     // Phase A: Durable KV-cache-safe `skill-catalog` publication.
                     let has_skill_tool = tool_names.iter().any(|t| t == SKILL_TOOL);

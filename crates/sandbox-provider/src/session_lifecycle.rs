@@ -15,7 +15,7 @@ use crate::session_fallback::{
     combine_dual_failure_error, is_degradable_error, EphemeralSandboxGuard, SessionSandboxConfig,
     SessionSandboxLease,
 };
-use crate::session_manager::{CreateSpecParams, SessionSandboxManager};
+use crate::session_manager::{CreateSpecParams, SessionKey, SessionSandboxManager};
 
 impl SessionSandboxManager {
     pub fn list_leases(&self, tenant_id: Option<&str>) -> Vec<SessionSandboxLease> {
@@ -340,6 +340,7 @@ impl SessionSandboxManager {
     /// remote persistent MicroVMs or external Volumes (RFC 0002 section 5.1 SIGTERM pre-drain).
     pub async fn detach_local_leases_only(&self) -> Vec<SessionSandboxLease> {
         let _mode_guard = self.mode_transition_lock.read().await;
+        self.release_coordinated_leases_on_shutdown().await;
         let drained = self
             .leases
             .write()
@@ -590,4 +591,58 @@ impl SessionSandboxManager {
             .cloned()
             .ok_or_else(|| SandboxProviderError::NotFound(sandbox_id.to_string()))
     }
+
+    pub(crate) async fn evict_dead_primary_lease(&self, key: &SessionKey, dead_sandbox_id: &str) {
+        let removed = self.leases.write().ok().and_then(|mut g| {
+            if g.get(key).is_some_and(|l| l.sandbox_id == dead_sandbox_id) {
+                g.remove(key)
+            } else {
+                None
+            }
+        });
+        self.destroy_superseded_lease(removed).await;
+    }
+
+    pub(crate) async fn provision_fallback_after_primary_failure(
+        &self,
+        params: MidSessionFallbackParams<'_>,
+    ) -> SandboxProviderResult<SessionSandboxLease> {
+        let _mode_guard = self.mode_transition_lock.read().await;
+        if self.persistence_mode() == WorkspacePersistenceMode::DurableVolume {
+            return Err(SandboxProviderError::DurabilityViolation(
+                "DurableVolume mode forbids mid-session fallback degradation".into(),
+            ));
+        }
+        let fallback_id = params.fallback.provider_id();
+        let lock = self.session_lock(params.key).await;
+        let _guard = lock.lock().await;
+        self.evict_dead_primary_lease(params.key, params.dead_sandbox_id)
+            .await;
+        self.trip_circuit(
+            params.primary_id,
+            fallback_id,
+            params.primary_err.to_string(),
+        );
+        self.provision_or_reuse_on_provider(
+            params.key,
+            params.fallback,
+            params.template_override,
+            params.cfg,
+            true,
+        )
+        .await
+        .map_err(|fb_err| {
+            combine_dual_failure_error(params.primary_id, params.primary_err, fallback_id, &fb_err)
+        })
+    }
+}
+
+pub(crate) struct MidSessionFallbackParams<'a> {
+    pub(crate) key: &'a SessionKey,
+    pub(crate) primary_id: &'a str,
+    pub(crate) dead_sandbox_id: &'a str,
+    pub(crate) fallback: &'a Arc<dyn CloudSandboxProvider>,
+    pub(crate) template_override: Option<&'a str>,
+    pub(crate) cfg: &'a SessionSandboxConfig,
+    pub(crate) primary_err: &'a SandboxProviderError,
 }

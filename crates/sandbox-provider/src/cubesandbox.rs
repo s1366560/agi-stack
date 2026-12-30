@@ -230,6 +230,12 @@ impl CubeSandboxProvider {
             .and_then(|g| g.get(sandbox_id).cloned())
     }
 
+    /// Hydrate an externally-provisioned sandbox (with decrypted `envdAccessToken` and volume
+    /// mounts) into the local CubeSandbox instance cache for cross-Pod warm reconnect.
+    pub fn hydrate_sandbox_instance(&self, instance: SandboxInstance) -> SandboxProviderResult<()> {
+        self.register_external_instance(instance)
+    }
+
     pub(super) async fn fetch_remote_sandbox(
         &self,
         sandbox_id: &str,

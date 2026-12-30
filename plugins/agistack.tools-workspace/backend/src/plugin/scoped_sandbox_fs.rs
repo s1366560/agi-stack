@@ -10,10 +10,13 @@ use agistack_plugin_sdk::native::{
 use base64::Engine;
 use serde_json::{json, Value};
 
+#[path = "scoped_sandbox_patch_worktree.rs"]
+mod patch_worktree;
+
 pub(crate) fn is_remote_fs_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
-        "read" | "write" | "edit" | "list" | "glob" | "grep"
+        "read" | "write" | "edit" | "patch" | "list" | "glob" | "grep" | "worktree"
     )
 }
 
@@ -26,6 +29,10 @@ pub(crate) async fn invoke_remote_fs_tool(
 ) -> RuntimeResult<String> {
     let sid = session_id.map(str::to_string);
     match tool_name {
+        "patch" => patch_worktree::invoke_remote_patch(host, principal, session_id, args).await,
+        "worktree" => {
+            patch_worktree::invoke_remote_worktree(host, principal, session_id, args).await
+        }
         "read" => {
             let path = args
                 .get("path")

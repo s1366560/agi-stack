@@ -67,6 +67,7 @@ impl ScopedSecretPort for InMemorySecretPort {
 fn cubesandbox_env_seeding_disables_docker_fallback_when_requested() {
     let env = CubeSandboxEnvConfig {
         active_provider: Some("cubesandbox".into()),
+        persistence_mode: Some("durable_volume".into()),
         fallback_enabled: Some(false),
         cubesandbox_api_url: Some("http://cubesandbox.sandbox.svc:3000".into()),
         cubesandbox_domain: Some("sandbox.internal".into()),
@@ -79,6 +80,7 @@ fn cubesandbox_env_seeding_disables_docker_fallback_when_requested() {
     let overlay = build_cubesandbox_settings_overlay(&env)
         .expect("non-empty cubesandbox env must produce settings overlay");
     assert_eq!(overlay["active_provider"], "cubesandbox");
+    assert_eq!(overlay["persistence_mode"], "durable_volume");
     assert_eq!(overlay["fallback_enabled"], false);
     assert_eq!(
         overlay["cubesandbox_api_url"],
@@ -93,6 +95,18 @@ fn cubesandbox_env_seeding_disables_docker_fallback_when_requested() {
 
     // Empty env yields None.
     assert!(build_cubesandbox_settings_overlay(&CubeSandboxEnvConfig::default()).is_none());
+
+    // Decision D-5 Cloud PG+S3 defaults vs loopback SQLite/Docker defaults.
+    let d5_durable = CubeSandboxEnvConfig::default().with_d5_cloud_defaults(true, true);
+    let durable_overlay = build_cubesandbox_settings_overlay(&d5_durable).unwrap();
+    assert_eq!(durable_overlay["active_provider"], "cubesandbox");
+    assert_eq!(durable_overlay["persistence_mode"], "durable_volume");
+    assert_eq!(durable_overlay["fallback_enabled"], false);
+
+    let d5_docker = CubeSandboxEnvConfig::default().with_d5_cloud_defaults(true, false);
+    let docker_overlay = build_cubesandbox_settings_overlay(&d5_docker).unwrap();
+    assert_eq!(docker_overlay["active_provider"], "docker");
+    assert_eq!(docker_overlay["persistence_mode"], "ephemeral_local_dev");
 }
 
 #[tokio::test]

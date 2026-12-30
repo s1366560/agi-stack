@@ -325,6 +325,55 @@ impl SkillCatalog {
         *skills = resolved;
     }
 
+    /// Merge workspace skills discovered from a remote cloud sandbox `/workspace` via `sandbox_fs`,
+    /// preserving canonical precedence (`100` / `150` / `200` ahead of runtime/provider/plugin skills)
+    /// and re-applying tenant enable/disable toggles.
+    pub(crate) fn merge_remote_workspace_skills(
+        &self,
+        remote_skills: Vec<(i32, SkillDefinition)>,
+        tenant_overrides: Option<&BTreeMap<String, bool>>,
+    ) {
+        if remote_skills.is_empty() {
+            return;
+        }
+        if let Ok(mut skills) = self.skills.write() {
+            let mut candidates: Vec<LoadedSkill> = skills.values().cloned().collect();
+            for (idx, (rank, def)) in remote_skills.into_iter().enumerate() {
+                let summary = summary_from_core(&def.summary, true);
+                let base = def.summary.resource_base.clone();
+                let invocation = def.summary.invocation;
+                let raw = def.content.clone();
+                candidates.push(LoadedSkill {
+                    summary,
+                    rank,
+                    provider_order: 0,
+                    local_order: idx,
+                    origin: SkillOrigin::Runtime(Box::new(def)),
+                    raw_markdown: raw,
+                    base,
+                    invocation,
+                });
+            }
+            candidates.sort_by(|a, b| {
+                a.rank
+                    .cmp(&b.rank)
+                    .then_with(|| a.provider_order.cmp(&b.provider_order))
+                    .then_with(|| a.local_order.cmp(&b.local_order))
+                    .then_with(|| a.summary.name.cmp(&b.summary.name))
+            });
+            let mut resolved = BTreeMap::new();
+            for item in candidates {
+                resolved.entry(item.summary.name.clone()).or_insert(item);
+            }
+            *skills = resolved;
+        }
+        if let Some(toggles) = tenant_overrides {
+            for (name, enabled) in toggles {
+                self.set_enabled(name, *enabled);
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn set_override(
         &self,

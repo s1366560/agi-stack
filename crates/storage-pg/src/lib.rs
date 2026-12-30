@@ -23,6 +23,7 @@ mod session_visibility;
 pub mod spill_reservations;
 mod sql_util;
 pub mod tunnel_broker;
+pub mod workspace_store;
 
 use std::time::Duration;
 
@@ -56,6 +57,12 @@ pub use tunnel_broker::{
     TunnelBrokerEnvelope, TunnelBrokerHint, TunnelBrokerMessage, DEFAULT_TUNNEL_JOURNAL_TTL_MS,
     DEVICE_TUNNEL_JOURNAL_NAMESPACE, DEVICE_TUNNEL_JOURNAL_TENANT, DEVICE_TUNNEL_NOTIFY_CHANNEL,
     MAX_PG_NOTIFY_PAYLOAD_BYTES, MAX_TUNNEL_HINT_PAYLOAD_BYTES,
+};
+pub use workspace_store::{
+    generate_cube_volume_id, PgAgentWorkspaceRow, PgCommitSandboxAttach, PgCreateWorkspaceInput,
+    PgPersistenceStatusUpdate, PgRecordVmSnapshot, PgRecordVolumeVersion, PgVmSnapshotRow,
+    PgVolumeGcRow, PgVolumeVersionRow, PgWorkspaceActor, PgWorkspaceLeaseAcquireOutcome,
+    PgWorkspaceLeaseRow, PgWorkspaceSessionBindingRow, PgWorkspaceStore,
 };
 
 /// Default bounded connect / pool acquisition timeout for [`PgStore::connect`].
@@ -104,12 +111,16 @@ pub const MIGRATION_0013_SQL: &str =
 pub const MIGRATION_0016_SQL: &str = include_str!("../migrations/0016_cloud_plugin_registry.sql");
 
 /// Minimum applied `_sqlx_migrations` version required by this release.
-pub const MIN_REQUIRED_MIGRATION_VERSION: i64 = 18;
+pub const MIN_REQUIRED_MIGRATION_VERSION: i64 = 19;
 
 /// Static SQL for migration `0018` (SaaS governance hardening: UI lease tenant attribution,
 /// tenant status constraint, double-confirm redemption ledger, and retention indexes).
 pub const MIGRATION_0018_SQL: &str =
     include_str!("../migrations/0018_saas_governance_hardening.sql");
+
+/// Static SQL for migration `0019` (RFC 0002 Stage 3 Cloud multi-replica agent workspaces,
+/// single-writer fencing leases, separated VM snapshot & volume version ledgers, and GC queue).
+pub const MIGRATION_0019_SQL: &str = include_str!("../migrations/0019_cloud_agent_workspaces.sql");
 
 /// Connection handle to the AGI Stack PostgreSQL database.
 #[derive(Clone)]
@@ -369,6 +380,12 @@ impl PgStore {
     /// Cross-replica PostgreSQL `LISTEN`/`NOTIFY` hint-only plugin sync broker.
     pub fn plugin_sync_broker(&self, replica_id: impl Into<String>) -> PgPluginSyncBroker {
         PgPluginSyncBroker::new(self.pool.clone(), replica_id)
+    }
+
+    /// Authoritative Cloud multi-replica Agent Workspace store (RFC 0002 Stage 3),
+    /// routing lease & fencing transactions onto the dedicated `lease_pool`.
+    pub fn workspace_store(&self) -> PgWorkspaceStore {
+        PgWorkspaceStore::new(self.pool.clone(), self.lease_pool.clone())
     }
 }
 

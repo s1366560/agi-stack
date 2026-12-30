@@ -645,7 +645,7 @@ async fn multi_replica_stores_enforce_offline_validation_and_fast_path_guards() 
 
 #[test]
 fn migration_0018_hardening_invariants_and_min_version() {
-    assert_eq!(crate::MIN_REQUIRED_MIGRATION_VERSION, 18);
+    assert_eq!(crate::MIN_REQUIRED_MIGRATION_VERSION, 19);
     let sql = crate::MIGRATION_0018_SQL;
     for expected in [
         "ALTER TABLE client_ui_leases",
@@ -667,5 +667,9 @@ fn migration_0018_hardening_invariants_and_min_version() {
     assert!(
         migrator.migrations.iter().any(|m| m.version == 18),
         "embedded migrator must include migration version 18"
+    );
+    assert!(
+        migrator.migrations.iter().any(|m| m.version == 19),
+        "embedded migrator must include migration version 19"
     );
 }

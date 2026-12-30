@@ -60,6 +60,8 @@ mod plan_todo_dynamic_tests;
 #[cfg(test)]
 mod profile_snapshot_tests;
 #[cfg(test)]
+mod remote_workspace_convergence_tests;
+#[cfg(test)]
 mod session_concurrency_tests;
 #[cfg(test)]
 mod session_delete_race_tests;
