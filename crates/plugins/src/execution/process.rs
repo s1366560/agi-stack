@@ -209,6 +209,7 @@ struct CallSpec<'a> {
     kind: u32,
     request: Value,
     allow_retry: bool,
+    allow_isolation: bool,
 }
 
 enum CallError {
@@ -298,6 +299,7 @@ impl Pool {
             kind,
             request,
             allow_retry,
+            allow_isolation,
         } = spec;
         let tenant = &principal.tenant_id;
         if !authorized(host, tenant, cap) {
@@ -321,7 +323,7 @@ impl Pool {
                 };
                 client = next;
             }
-            let _permit = match client.admit().await {
+            let _permit = match client.admit(allow_isolation).await {
                 Ok(permit) => permit,
                 Err(client::AdmitError::ClosedAfterReady) if attempt + 1 < max_attempts => {
                     client.wait_closed().await;
@@ -409,6 +411,7 @@ impl Pool {
                 kind: 2,
                 request,
                 allow_retry,
+                allow_isolation: false,
             })
             .await
         {
@@ -458,6 +461,9 @@ fn map_callback_error(
                 capability: cap.to_owned(),
                 reason: error.message,
             },
+            "conflict" => RuntimeError::Other(
+                "conflict: operation identifier reused with different arguments".into(),
+            ),
             "tool_rejected" if calls_made == 0 => match event_env {
                 Some(env) => host.reject_zero_effect_guest_tool(env, error.message),
                 None => RuntimeError::Other(error.message),
@@ -491,6 +497,7 @@ impl GuestCallbacks for PoolHandle {
                 kind: 1,
                 request: input,
                 allow_retry,
+                allow_isolation: false,
             })
             .await
             .map_err(|err| map_callback_error(&self.0.host, &cap, None, err))
@@ -513,6 +520,20 @@ impl GuestCallbacks for PoolHandle {
                 .topic
                 .strip_prefix("tools.invoke.")
                 .is_some_and(|name| self.0.is_read_only_tool(name));
+        let allow_isolation = self.0.host.manifest().runtime.parallel
+            && session_tool
+            && (env.topic == "tools.catalog" || env.topic.starts_with("tools.invoke."))
+            && env.payload["session_id"].as_str().is_some_and(|sid| {
+                !sid.is_empty() && env.user_id.strip_prefix("session:") == Some(sid)
+            })
+            && self
+                .0
+                .host
+                .manifest()
+                .events
+                .intercepts
+                .iter()
+                .any(|i| i.topic == "tools.catalog");
         let request = serde_json::to_value(abi::EventEnvelope::from(env.clone()))
             .map_err(|e| RuntimeError::Other(e.to_string()))?;
         self.0
@@ -524,6 +545,7 @@ impl GuestCallbacks for PoolHandle {
                 kind: 3,
                 request,
                 allow_retry,
+                allow_isolation,
             })
             .await
             .map_err(|err| map_callback_error(&self.0.host, &cap, Some(&env), err))
@@ -575,5 +597,70 @@ mod tests {
         let mut changed_manifest = manifest.clone();
         changed_manifest.version = "1.0.1".into();
         assert!(!pf.matches(&changed_manifest, bytes, &config));
+    }
+
+    #[tokio::test]
+    async fn session_slots_admit_isolated_calls_when_primary_invocations_are_saturated() {
+        let (outbound, _rx) =
+            mpsc::channel(agistack_plugin_host_protocol::MAX_WORKER_IN_FLIGHT * 3);
+        let client = client::Client::new_ready_for_test(outbound);
+        let mut parked = Vec::new();
+        for _ in 0..MAX_IN_FLIGHT {
+            parked.push(client.admit(false).await.unwrap());
+        }
+        // Non-isolated call blocks when primary slots are saturated, while
+        // isolated session_tool call immediately obtains a session slot.
+        let non_isolated =
+            tokio::time::timeout(Duration::from_millis(30), client.admit(false)).await;
+        assert!(non_isolated.is_err(), "expected non-isolated call to wait");
+        let isolated = tokio::time::timeout(Duration::from_millis(100), client.admit(true))
+            .await
+            .expect("isolated call must not deadlock")
+            .expect("isolated call must acquire session_slot");
+        drop(isolated);
+        drop(parked);
+    }
+
+    #[tokio::test]
+    async fn conflict_error_mapping_matches_in_process_wasm_module() {
+        struct Capture(Arc<Mutex<Option<ScopedHostApi>>>);
+        #[async_trait]
+        impl agistack_runtime::ZeroPrivilegePlugin for Capture {
+            fn manifest(&self) -> PluginManifestV2 {
+                PluginManifestV2::new(
+                    "demo.proc",
+                    "Demo Proc",
+                    "1.0.0",
+                    agistack_runtime::PluginRuntimeKind::Declarative,
+                )
+            }
+            async fn activate(&self, api: &ScopedHostApi) -> RuntimeResult<()> {
+                *self.0.lock().unwrap() = Some(api.clone());
+                Ok(())
+            }
+        }
+        let kernel = agistack_runtime::HostKernel::new("cloud");
+        let slot = Arc::new(Mutex::new(None));
+        kernel
+            .mount_plugin(Arc::new(Capture(slot.clone())), None, None)
+            .await
+            .unwrap();
+        let host = slot.lock().unwrap().take().unwrap();
+        let err = map_callback_error(
+            &host,
+            "event:handle:tools.invoke.demo",
+            None,
+            CallError::Guest {
+                error: abi::PluginError::new("conflict", "duplicate id"),
+                calls_made: 0,
+            },
+        );
+        match err {
+            RuntimeError::Other(msg) => assert_eq!(
+                msg,
+                "conflict: operation identifier reused with different arguments"
+            ),
+            other => panic!("expected RuntimeError::Other, got {other:?}"),
+        }
     }
 }

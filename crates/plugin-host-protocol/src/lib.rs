@@ -11,6 +11,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const VERSION: u32 = 1;
 pub const MAX_IN_FLIGHT: usize = 16;
+pub const SESSION_SLOTS: usize = MAX_IN_FLIGHT;
+pub const MAX_WORKER_IN_FLIGHT: usize = MAX_IN_FLIGHT + SESSION_SLOTS;
 pub const MAX_HOST_CALLS: u32 = 128;
 const MIB: usize = 1024 * 1024;
 pub const MAX_WASM_BYTES: usize = 32 * MIB;

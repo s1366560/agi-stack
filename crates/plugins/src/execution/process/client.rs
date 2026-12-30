@@ -17,6 +17,7 @@ enum Status {
     Closed,
 }
 
+#[derive(Debug)]
 pub(super) enum AdmitError {
     /// Worker had already reached Ready and closed before admitting this call.
     ClosedAfterReady,
@@ -45,6 +46,7 @@ pub(super) struct Client {
     ever_ready: AtomicBool,
     next: AtomicU64,
     invocations: Semaphore,
+    session_slots: Semaphore,
     waiting: Semaphore,
     last_used: Mutex<Instant>,
 }
@@ -75,7 +77,8 @@ impl Drop for Ticket<'_> {
 
 impl Client {
     pub(super) fn launch(pool: &Arc<Pool>, tenant: String) -> Arc<Self> {
-        let (outbound, rx) = mpsc::channel(MAX_IN_FLIGHT * 3);
+        let (outbound, rx) =
+            mpsc::channel(agistack_plugin_host_protocol::MAX_WORKER_IN_FLIGHT * 3);
         let client = Arc::new(Self {
             pending: Mutex::default(),
             outbound,
@@ -84,12 +87,29 @@ impl Client {
             ever_ready: AtomicBool::new(false),
             next: AtomicU64::new(1),
             invocations: Semaphore::new(MAX_IN_FLIGHT),
+            session_slots: Semaphore::new(agistack_plugin_host_protocol::SESSION_SLOTS),
             waiting: Semaphore::new(128),
             last_used: Mutex::new(Instant::now()),
         });
         // Activation is shared. Cancelling the first waiter must not abort it.
         tokio::spawn(client.clone().supervise(pool.clone(), tenant, rx));
         client
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_ready_for_test(outbound: mpsc::Sender<HostFrame>) -> Self {
+        Self {
+            pending: Mutex::default(),
+            outbound,
+            status: watch::channel(Status::Ready).0,
+            stop: watch::channel(false).0,
+            ever_ready: AtomicBool::new(true),
+            next: AtomicU64::new(1),
+            invocations: Semaphore::new(MAX_IN_FLIGHT),
+            session_slots: Semaphore::new(agistack_plugin_host_protocol::SESSION_SLOTS),
+            waiting: Semaphore::new(128),
+            last_used: Mutex::new(Instant::now()),
+        }
     }
 
     pub(super) fn stopping(&self) -> bool {
@@ -109,7 +129,7 @@ impl Client {
             .await;
     }
 
-    pub(super) async fn admit(&self) -> Result<SemaphorePermit<'_>, AdmitError> {
+    pub(super) async fn admit(&self, allow_isolation: bool) -> Result<SemaphorePermit<'_>, AdmitError> {
         let _queue = match self.waiting.try_acquire() {
             Ok(permit) => permit,
             Err(TryAcquireError::Closed) if self.ever_ready.load(Ordering::Acquire) => {
@@ -128,6 +148,28 @@ impl Client {
             } else {
                 AdmitError::Unavailable
             });
+        }
+        if let Ok(permit) = self.invocations.try_acquire() {
+            return Ok(permit);
+        }
+        if allow_isolation {
+            if let Ok(permit) = self.session_slots.try_acquire() {
+                return Ok(permit);
+            }
+            let acquired = timeout(Duration::from_secs(30), async {
+                tokio::select! {
+                    r = self.invocations.acquire() => r,
+                    r = self.session_slots.acquire() => r,
+                }
+            })
+            .await;
+            return match acquired {
+                Ok(Ok(permit)) => Ok(permit),
+                Ok(Err(AcquireError { .. })) if self.ever_ready.load(Ordering::Acquire) => {
+                    Err(AdmitError::ClosedAfterReady)
+                }
+                _ => Err(AdmitError::Unavailable),
+            };
         }
         match timeout(Duration::from_secs(30), self.invocations.acquire()).await {
             Ok(Ok(permit)) => Ok(permit),
@@ -165,6 +207,7 @@ impl Client {
             "start_failed"
         };
         self.invocations.close();
+        self.session_slots.close();
         self.waiting.close();
         self.status.send_replace(Status::Stopping);
         pool.stats.stopping(&tenant);

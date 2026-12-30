@@ -321,6 +321,7 @@ impl PluginManifestV2 {
             subscribes: &subscribes,
             handles: &handles,
             intercepts: &intercepts,
+            has_ptc_eval: grants.iter().any(|g| g == "event:request:host.ptc.eval"),
         };
         if self
             .permissions
@@ -453,9 +454,13 @@ struct ProcessGrantContext<'a> {
     subscribes: &'a BTreeSet<&'a str>,
     handles: &'a BTreeSet<String>,
     intercepts: &'a BTreeSet<String>,
+    has_ptc_eval: bool,
 }
 
 fn process_permission(grant: &str, ctx: &ProcessGrantContext<'_>) -> bool {
+    if grant == "event:request:ptc.callback.*" {
+        return ctx.has_ptc_eval;
+    }
     if grant.contains('*') {
         return false;
     }

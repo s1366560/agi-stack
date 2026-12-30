@@ -28,7 +28,7 @@
         { "pattern": "^ui:slot:[^*]+$" },
         { "pattern": "^route:register:/[^*]*$" },
         { "pattern": "^event:(publish|subscribe|handle|intercept):[A-Za-z0-9_.-]+$", "not": { "pattern": "^event:(publish|subscribe|handle|intercept):host(\\.|$)" } },
-        { "enum": ["event:request:host.ptc.eval", "event:request:host.memory", "event:request:host.graph"] },
+        { "enum": ["event:request:host.ptc.eval", "event:request:host.memory", "event:request:host.graph", "event:request:ptc.callback.*"] },
         { "$ref": "#/$defs/externalRequest" }
       ]
     },
@@ -72,6 +72,16 @@
       ] } } },
       "then": {
         "required": ["permissions"],
+        "allOf": [
+          {
+            "if": { "properties": { "permissions": { "properties": {
+              "required": { "contains": { "const": "event:request:ptc.callback.*" } }
+            } } } },
+            "then": { "properties": { "permissions": { "properties": {
+              "required": { "contains": { "const": "event:request:host.ptc.eval" } }
+            } } } }
+          }
+        ],
         "properties": {
           "schema_version": { "const": "2.2" },
           "runtime": {
