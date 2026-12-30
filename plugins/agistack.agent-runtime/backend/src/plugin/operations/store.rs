@@ -1,14 +1,14 @@
 //! Durable single-writer receipt per authenticated user and operation.
 //! The input and acceptance share a CAS. No receipt or torn input can
 //! authorize a second dispatch. Only a confirmed finish removes the input.
-use agistack_contracts::recovery::{OperationReceipt, OperationStatus};
+use agistack_contracts::recovery::{OperationReceipt, OperationStatus, RecoveryAction};
 use agistack_plugin_sdk::native::{
     journal::{JournalBatch, JournalEntry, JournalQuery, ScopedJournal},
     PrincipalContext, RuntimeError, RuntimeResult,
 };
 use serde::{Deserialize, Serialize};
 
-pub(super) const RECEIPT: &str = "operation.v1";
+const RECEIPT: &str = "operation.v1";
 const INPUT: &str = "operation.input.v1";
 
 pub(super) fn input_digest(
@@ -60,8 +60,25 @@ fn unavailable() -> RuntimeError {
     RuntimeError::Other("OPERATION_STORAGE".into())
 }
 
+// Older hosts stored interrupted tool calls as nonterminal operations. Report
+// those as failures while preserving the diagnostic, revision and original log.
+fn normalize_legacy_receipt(receipt: &mut OperationReceipt) {
+    if receipt.status != OperationStatus::Unknown {
+        return;
+    }
+    if let Some(failure) = receipt
+        .failure
+        .as_mut()
+        .filter(|f| f.code == "TOOL_OUTCOME_UNKNOWN")
+    {
+        receipt.status = OperationStatus::Failed;
+        failure.code = "AGENT_EXECUTION_FAILED".into();
+        failure.actions = vec![RecoveryAction::CopyDiagnostic];
+    }
+}
+
 impl Store {
-    pub(super) fn channel(&self, id: &str) -> String {
+    fn channel(&self, id: &str) -> String {
         // IDs contain neither colons nor whitespace. The project is host-assigned.
         format!("{}:{id}", self.project)
     }
@@ -90,12 +107,14 @@ impl Store {
             .await?;
         rows.first()
             .map(|row| {
-                let value: Record = serde_json::from_str(&row.body).map_err(|_| unavailable())?;
+                let mut value: Record =
+                    serde_json::from_str(&row.body).map_err(|_| unavailable())?;
                 if value.receipt.operation_id != id
                     || value.receipt.revision != Some(row.seq as u64)
                 {
                     return Err(unavailable());
                 }
+                normalize_legacy_receipt(&mut value.receipt);
                 Ok(value)
             })
             .transpose()
@@ -289,5 +308,36 @@ impl Store {
             }
         }
         Err(unavailable())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agistack_contracts::recovery::{FailureDomain, FailureInfo};
+
+    #[test]
+    fn legacy_tool_pause_closes_without_changing_delivery_recovery() {
+        let mut receipt = OperationReceipt::new("op", OperationStatus::Unknown);
+        receipt.revision = Some(27);
+        receipt.failure = Some(FailureInfo::new(
+            FailureDomain::Coordination,
+            "OPERATION_UNCONFIRMED",
+        ));
+        let delivery = receipt.clone();
+        normalize_legacy_receipt(&mut receipt);
+        assert_eq!(receipt, delivery);
+
+        let failure = FailureInfo::new(FailureDomain::Tool, "TOOL_OUTCOME_UNKNOWN");
+        let diagnostic = failure.diagnostic_id.clone();
+        receipt.failure = Some(failure);
+        normalize_legacy_receipt(&mut receipt);
+        normalize_legacy_receipt(&mut receipt);
+        assert_eq!(receipt.status, OperationStatus::Failed);
+        assert_eq!(receipt.revision, Some(27));
+        let failure = receipt.failure.unwrap();
+        assert_eq!(failure.code, "AGENT_EXECUTION_FAILED");
+        assert_eq!(failure.diagnostic_id, diagnostic);
+        assert_eq!(failure.actions, [RecoveryAction::CopyDiagnostic]);
     }
 }

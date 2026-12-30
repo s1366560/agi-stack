@@ -4,7 +4,7 @@ import { ConfirmDialog } from '@agistack/ui-primitives';
 
 import { useDecision } from './ActionSessions';
 import { contextBlocked } from './budget';
-import { isActive, nameFor, type BotClient } from './client';
+import { canRetryTask, isActive, nameFor, retryNeedsConfirmation, type BotClient } from './client';
 import { useBotI18n } from './i18n';
 import { formatWorkspace, StateLabel } from './shared';
 import { DeepView, DeepViewActions } from './ui/DeepView';
@@ -122,9 +122,7 @@ export function RecoveryActions({
     checkpoint && contextBlocked(checkpoint, bot, task.requirements_revision, checkpointRevision);
 
   const retry = (review?: BotReviewObligation) => {
-    // Only a Host assessment can rule out repeated side effects. Keep
-    // confirmation for older snapshots and explicitly external reviews.
-    if (task.retry_requires_confirmation !== false || (review && !review.target.startsWith('bot:'))) {
+    if (retryNeedsConfirmation(task, review?.target)) {
       const scope = review ? nameFor(review.target, bots) + ' · ' + review.objective : task.objective;
       setConfirmation({ kind: 'retry', scope, review });
       return;
@@ -216,9 +214,7 @@ export function RecoveryActions({
         {task.blocked_tool && (
           <>
             {task.workspace && <code className="bot-text">{formatWorkspace(task.workspace, bt)}</code>}
-            <span className="bot-text">
-              {safe ? reason + bt('bot.recovery.operationDidNotRun') : bt('bot.recovery.checkHistoryFirst')}
-            </span>
+            {safe && <span className="bot-text">{reason + bt('bot.recovery.operationDidNotRun')}</span>}
             {task.failure && (
               <code className="bot-text">
                 {task.failure.code} · {task.failure.diagnostic_id}
@@ -233,9 +229,7 @@ export function RecoveryActions({
 
   const pending = compact && checkpoint ? [] : task.pending_reviews ?? [];
   if (!waiting && task.once_workspace) return <small className="bot-text">{bt('bot.recovery.onceEnded')}</small>;
-  if (!waiting && task.failure?.effect === 'unknown') return null;
-
-  const canRetry = !waiting && !task.parent_task_id && !task.control;
+  const canRetry = canRetryTask(task);
   const kind = task.pending_control;
   const select = waiting && (kind === 'status' || kind === 'cancel' || kind === 'append');
   const candidates = select
@@ -251,7 +245,7 @@ export function RecoveryActions({
           !t.parent_task_id &&
           !t.memory_receipt &&
           (kind !== 'append' || (!t.once_workspace && t.budget_block?.reason !== 'billed')) &&
-          (kind === 'status' || !['unknown', 'cancelling'].includes(t.state)),
+          (kind === 'status' || t.state !== 'cancelling'),
       )
     : [];
   const action =

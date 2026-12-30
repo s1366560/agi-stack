@@ -176,11 +176,7 @@ impl Account {
             // or a decision. A concurrent user command clears this poll's fence.
             j.phase = Phase::Bridge("poll".into());
             if !gate(&j.auth, j.provider()) {
-                self.finish(
-                    &mut j,
-                    BotState::Unknown,
-                    "Agent approval unavailable. Verify the outcome before continuing.",
-                );
+                self.fail_interrupted(&mut j, "Agent approval unavailable.");
                 self.save(j);
                 return Ok(None);
             }
@@ -196,11 +192,7 @@ impl Account {
             });
         if j.stopping() && (timed_out || stale) {
             if timed_out {
-                self.finish(
-                    &mut j,
-                    BotState::Unknown,
-                    "Cancellation was not confirmed. Verify the outcome.",
-                );
+                self.fail_interrupted(&mut j, "Delegated cancellation timed out.");
             } else {
                 j.set(BotState::Cancelling, Phase::Bridge("poll".into()));
             }
@@ -211,11 +203,7 @@ impl Account {
             if j.external() && j.task.changes.is_none() {
                 j.set(BotState::Running, Phase::Bridge("poll".into()));
             } else {
-                self.finish(
-                    &mut j,
-                    BotState::Unknown,
-                    "Execution interrupted. Confirm the outcome before continuing.",
-                );
+                self.fail_interrupted(&mut j, "Tool execution interrupted.");
             }
             self.save(j);
             return Ok(None);
@@ -347,18 +335,23 @@ impl Account {
                 j.set(BotState::WaitingChildren, Phase::Idle);
                 j.follow_up_observe();
             }
+            // During an observer decision the parent is held outside self.jobs.
+            // A synchronous cancellation of its last child cannot wake it there.
+            if j.task.state == BotState::WaitingChildren
+                && !self.jobs.values().any(|child| {
+                    child.task.parent_task_id.as_ref() == Some(&j.task.task_id)
+                        && !child.task.state.terminal()
+                })
+            {
+                j.set(BotState::Reviewing, Phase::Review);
+            }
         } else if matches!(reply, Err(e) if e == workspace::CHANGED) {
             self.workspace_changed(&mut j);
         } else if !self.valid(&j) {
-            self.finish(
-                &mut j,
-                if claim.phase.effect() {
-                    BotState::Unknown
-                } else {
-                    BotState::Failed
-                },
-                "Grant changed during execution",
-            )
+            if claim.phase.effect() {
+                j.task.side_effects_possible = Some(true);
+            }
+            self.finish(&mut j, BotState::Failed, "Grant changed during execution");
         } else {
             if let Phase::Tool(call) = &claim.phase {
                 match reply {
@@ -367,6 +360,12 @@ impl Account {
                         return Ok(());
                     }
                     Ok((response, _)) => j.capture_read(call, response),
+                    Err(e) if !j.external() && j.task.changes.is_none() => {
+                        j.capture_read(call, &json!({"denied":true}));
+                        j.record_tool_error(call, e);
+                        self.save(j);
+                        return Ok(());
+                    }
                     Err(_) => j.capture_read(call, &json!({"denied":true})),
                 }
             }
@@ -377,18 +376,8 @@ impl Account {
                     j.set(BotState::Running, Phase::Bridge("poll".into()));
                 }
                 Err(e) if j.context.repository.is_none() && j.reject_invalid_proposal(e) => {}
-                Err(e) => {
-                    let uncertain = claim.phase.effect() || j.external();
-                    self.finish(
-                        &mut j,
-                        if uncertain {
-                            BotState::Unknown
-                        } else {
-                            BotState::Failed
-                        },
-                        e,
-                    );
-                }
+                Err(e) if claim.phase.effect() || j.external() => self.fail_interrupted(&mut j, e),
+                Err(e) => self.finish(&mut j, BotState::Failed, e),
                 Ok((response, tools)) => match &claim.phase {
                     Phase::Decide | Phase::Review if j.context.repository.is_some() => {
                         if let Err(reason) = self.accept_repository_step(&mut j, response) {
@@ -441,11 +430,10 @@ impl Account {
                             "Terminal unavailable. Command not started. Use available alternatives or explain the remaining limits.".into());
                         j.set(BotState::Reviewing, Phase::Review);
                     }
-                    Phase::Tool(_) if response["denied"] == true => {
-                        self.finish(
-                            &mut j,
-                            BotState::Failed,
-                            response["output"].as_str().unwrap_or("Tool denied"),
+                    Phase::Tool(call) if response["denied"] == true => {
+                        j.record_tool_error(
+                            call,
+                            response["output"].as_str().unwrap_or("Tool failed"),
                         );
                     }
                     Phase::Tool(call) => {
@@ -490,7 +478,7 @@ impl Account {
 
 impl Runtime {
     /// Aborting this future on unload also aborts the JoinSet. Unfinished
-    /// calls are fenced, and ambiguous side effects require reconciliation.
+    /// calls are fenced, and interrupted writes are never dispatched twice.
     pub async fn serve(&self) {
         while self.publish().await.is_err() {
             if !self.ports.is_current() {

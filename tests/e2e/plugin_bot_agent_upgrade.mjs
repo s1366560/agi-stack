@@ -186,7 +186,7 @@ test('agent bridge keeps private turns and typed approvals separate during publi
     await setGrants(grants.filter(g=>g!=='event:request:agent.command.resolve_approval'));
     assert.equal(await ready(),false);
     await host.request('POST',bot+'/control',{json:vote(revoked)});
-    await waitFor(revoked.root,'unknown');
+    await waitFor(revoked.root,'failed');
     await setGrants(grants);
     assert.equal(await ready(),true);
     const disabled=await delegate('disabled');
@@ -197,7 +197,7 @@ test('agent bridge keeps private turns and typed approvals separate during publi
     assert.equal(offline.ok,false,'a disabled bridge must not accept a decision');
     await toggle(true);
     assert.equal(await ready(),true);
-    await waitFor(disabled.root,'unknown');
+    await waitFor(disabled.root,'failed');
     assert.equal(traces.get('revoked').length,1);
     assert.equal(traces.get('disabled').length,1);
     assert.equal(host.child.pid,pid);

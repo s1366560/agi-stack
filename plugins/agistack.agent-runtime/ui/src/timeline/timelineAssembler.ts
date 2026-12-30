@@ -17,7 +17,6 @@ import {
   extractToolCardViewFromMeta,
   extractToolErrorInfo,
   extractUserContent,
-  isUnknownToolOutcome,
   mergeUsage,
   parseHitlResolution,
   parseTokenUsage,
@@ -105,19 +104,7 @@ export function applyTimelineEvent(
   const evStep = typeof data.step === 'number' ? data.step : 0;
 
   switch (ev.event_type) {
-      // A resume binding can precede turn_start and supersede the original prompt.
-      case 'plugin_custom': {
-        if (data.plugin_id !== 'agistack.agent-runtime' || data.event_type !== 'operation.bound.v1') break;
-        const p = data.payload;
-        if (p && typeof p === 'object' && 'turn' in p && typeof p.turn === 'number' && 'message' in p) {
-          const id = typeof p.message === 'string' && p.message.startsWith('op-') ? p.message.slice(3) : null;
-          const previous = state.operationByTurn.get(p.turn);
-          state.operationByTurn.set(p.turn, previous === undefined || previous === id ? id : null);
-        }
-        break;
-      }
       case 'turn_start': {
-        state.legacyOwnerTurn = state.operationByTurn.has(evTurn) ? undefined : evTurn;
         const lastTurn = turns[turns.length - 1];
         if (lastTurn && lastTurn.status === 'awaiting_human') {
           const hasPendingResolving = Boolean(
@@ -158,7 +145,6 @@ export function applyTimelineEvent(
       }
       case 'turn_end':
       case 'turn_ended': {
-        state.legacyOwnerTurn = undefined;
         const turn =
           (evTurn > 0 ? absorbedTurnMap.get(evTurn) : undefined) ??
           ensureTurn(state, evTurn, ev.seq, ev.timestamp_ms);
@@ -220,15 +206,6 @@ export function applyTimelineEvent(
 
         if (sourceKind === 'compaction_checkpoint') {
           break;
-        }
-
-        if (sourceKind === 'user' && state.legacyOwnerTurn !== undefined) {
-          if (!state.operationByTurn.has(state.legacyOwnerTurn)) {
-            const id = typeof data.message_id === 'string' && data.message_id.startsWith('op-')
-              ? data.message_id.slice(3) : null;
-            state.operationByTurn.set(state.legacyOwnerTurn, id);
-          }
-          state.legacyOwnerTurn = undefined;
         }
 
         const hitlResolution = parseHitlResolution(source, text);
@@ -487,40 +464,26 @@ export function applyTimelineEvent(
         const callId = String(data.call_id ?? '');
         const isError = Boolean(data.is_error);
         const errInfo = extractToolErrorInfo(data);
-        const unknown = ev.payload.type === 'tool_result' && isUnknownToolOutcome(ev.payload.data.error);
         const isHitlPause =
           errInfo.code === 'APPROVAL_REQUIRED' || errInfo.code === 'AWAITING_HUMAN';
         const outputPreview = extractTextFromBlocks(data.content) || (ev.text ?? '');
         let existing = toolByCallId.get(callId);
-        if (unknown) {
-          const owner = absorbedTurnMap.get(evTurn) ?? turns.find(t => t.turn === evTurn) ??
-            (!evTurn ? toolOwnerTurnByCallId.get(callId) : undefined) ??
+        // A page may start with an error whose tool call is on an earlier page.
+        // Keep the error visible without attaching it to a reused call ID.
+        const error = ev.payload.type === 'tool_result' ? ev.payload.data.error : undefined;
+        const owner = absorbedTurnMap.get(evTurn);
+        if (error && isError && !isHitlPause && (!existing ||
+            (evTurn && existing.turn !== (owner?.turn ?? evTurn)) || (evStep && existing.step !== evStep))) {
+          const turn = owner ?? turns.find(t => t.turn === evTurn) ??
             ensureTurn(state, evTurn, ev.seq, ev.timestamp_ms);
-          owner.uncertainTool = true;
-          if (!existing || existing.turn !== owner.turn || existing.step !== evStep || existing.unknownOutcome) {
-            // A paged session may begin with the result. Keep it inspectable, and
-            // never attach an uncertain result to a different use of its call id.
-            const name = ev.payload.type === 'tool_result' ? ev.payload.data.error?.name ?? 'tool' : 'tool';
-            existing = {callId, name, category: classifyToolCategory(name), turn:owner.turn, step:evStep,
-              status:'failed', isError:true, subCalls:[]};
-            const group = ensureProcessGroup(owner, ev.seq);
-            group.tools.push(existing);
-            group.entries.push({kind:'tool',item:existing});
-          }
-          // A prevented retry is a reference to the original attempt, never a new task.
-          existing.replayPrevented = errInfo.code === 'TOOL_OUTCOME_UNKNOWN';
-          const id = !existing.replayPrevented && callId.trim() && state.operationByTurn.get(evTurn);
-          existing.unknownOutcome = true;
-          // Nested receipts carry only an error bit, not the effect of a write.
-          // A parent with an unknown effect cannot confirm any such failure.
-          for (const sub of existing.subCalls) if (sub.isError) sub.unknownOutcome = true;
-          existing.resultSeq = ev.seq;
-          existing.resultTurn = evTurn;
-          if (id) {
-            existing.reviewOperationId = id;
-            owner.reviewOperationIds ??= [];
-            if (!owner.reviewOperationIds.includes(id)) owner.reviewOperationIds.push(id);
-          }
+          const name = error.name ?? 'tool';
+          existing = {
+            callId, name, category: classifyToolCategory(name), turn: turn.turn, step: evStep,
+            status: 'failed', isError: true, subCalls: [], resultSeq: ev.seq,
+          };
+          const group = ensureProcessGroup(turn, ev.seq);
+          group.tools.push(existing);
+          group.entries.push({ kind: 'tool', item: existing });
         }
         if (existing) {
           if (errInfo.code === 'TOOL_BATCH_SKIPPED') {
@@ -584,10 +547,7 @@ export function applyTimelineEvent(
           subCalls: [],
         };
         const parent = toolByCallId.get(parentCallId);
-        if (parent) {
-          if (parent.unknownOutcome && isError) subItem.unknownOutcome = true;
-          parent.subCalls.push(subItem);
-        }
+        parent?.subCalls.push(subItem);
         break;
       }
       case 'assistant_message': {

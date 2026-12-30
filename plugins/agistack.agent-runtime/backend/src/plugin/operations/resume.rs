@@ -81,7 +81,6 @@ impl Operations {
                 return Err(stale());
             }
         }
-        let mut pending = BTreeSet::new();
         let mut saw_turn_end_for_bound = false;
         let mut last_bound = None;
         let mut failed = None;
@@ -100,33 +99,18 @@ impl Operations {
                 Event::TurnEnd { turn: t, .. } if *t == turn => {
                     saw_turn_end_for_bound = true;
                 }
-                Event::TurnStart { turn: t } if *t > turn => {
-                    return Err(stale());
-                }
-                Event::ToolCall { call_id, .. } => {
-                    pending.insert(call_id);
-                }
                 Event::ToolResult {
                     turn: t,
                     step,
-                    call_id,
-                    error,
+                    error: Some(error),
                     ..
-                } => {
-                    if *t == turn
-                        && error.as_ref().is_some_and(|e| {
-                            e.desktop_permission()
-                                && r.failure.as_ref().is_some_and(|f| {
-                                    f.domain == FailureDomain::Permission && f.code == e.code
-                                })
-                        })
-                    {
-                        failed = step.checked_add(1);
-                    }
-                    if error.as_ref().is_some_and(|e| e.outcome_unknown()) {
-                        return Err(stale());
-                    }
-                    pending.remove(call_id);
+                } if *t == turn
+                    && error.desktop_permission()
+                    && r.failure.as_ref().is_some_and(|f| {
+                        f.domain == FailureDomain::Permission && f.code == error.code
+                    }) =>
+                {
+                    failed = step.checked_add(1);
                 }
                 Event::AssistantAttempt {
                     turn: t,
@@ -160,7 +144,7 @@ impl Operations {
                     .get("operation_attempt")
                     .is_none_or(|attempt| attempt == &record.attempt)
         });
-        if !latest_matches || !pending.is_empty() {
+        if !latest_matches || !ResumeCheckpoint::turn_settled(&log, turn, log.next_seq()) {
             return Err(stale());
         }
         let step = if last_error_turn.is_some() {

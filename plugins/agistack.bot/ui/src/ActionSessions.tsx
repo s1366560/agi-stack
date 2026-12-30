@@ -1,12 +1,10 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 
-import type { BotOutcome } from '@agistack/bot-contracts/generated/BotOutcome';
 import type { BotTask } from '@agistack/bot-contracts/generated/BotTask';
 import type { BotClient } from './client';
 
 interface Decision {
   text: string;
-  outcome?: BotOutcome;
   working?: boolean;
   pendingAction?: string;
   acceptedAction?: string;
@@ -25,7 +23,7 @@ function useSessions() {
 const Sessions = createContext<ReturnType<typeof useSessions> | null>(null);
 
 // Both the chat and inspector can display the same decision. Keep transient
-// evidence in this account's mounted workspace only, fenced by task revision.
+// drafts in this account's mounted workspace only, fenced by task revision.
 export function ActionSessions({ tasks, children }: { tasks?: BotTask[]; children: React.ReactNode }) {
   const sessions = useSessions();
   const { update, locks } = sessions;
@@ -45,7 +43,7 @@ export function useDecision(task: BotTask, control: BotClient['control']) {
   const fallback = useSessions();
   const { drafts, update, locks } = shared ?? fallback;
   const id = identity(task);
-  const value: Decision = drafts.get(id) ?? {text:task.state === 'unknown' ? task.evidence ?? '' : ''};
+  const value: Decision = drafts.get(id) ?? {text:''};
   const patch = (fields: Partial<Decision>) => update(current =>
     new Map(current).set(id, {...(current.get(id) ?? value), ...fields}));
   async function submit(action: string, review?: string) {
@@ -58,8 +56,7 @@ export function useDecision(task: BotTask, control: BotClient['control']) {
         task_id:task.task_id, expected_revision:task.revision, action,
         approval_id:['approve','deny'].includes(action) ? task.approval_id ?? undefined : undefined,
         text:action === 'select_workspace' ? review :
-          ['resolve','approve'].includes(action) ? value.text.trim() || undefined : undefined,
-        outcome:action === 'resolve' ? value.outcome : undefined,
+          action === 'approve' ? value.text.trim() || undefined : undefined,
         review_id: action === 'retry_review' ? review : undefined,
         related_task_id: action === 'select_target' ? review : undefined,
       });

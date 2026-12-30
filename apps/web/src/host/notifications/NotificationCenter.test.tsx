@@ -98,7 +98,9 @@ it('shows only a dot for five background failures, and tracks each retry without
   fireEvent.click(summary);
   expect(within(dialog).getAllByRole('button', {name:/Retry Panel/})).toHaveLength(5);
   expect(dialog).not.toHaveTextContent('untrusted diagnostics');
-  fireEvent.click(screen.getByRole('button', {name:'Retry Panel 1'}));
+  const retry = screen.getByRole('button', {name:'Retry Panel 1'});
+  retry.focus();
+  fireEvent.click(retry);
   expect(status[0].loaded?.retry).toHaveBeenCalledOnce();
   expect(status[1].loaded?.retry).not.toHaveBeenCalled();
   const waiting = [{...status[0], loaded:undefined}, ...status.slice(1)];
@@ -112,7 +114,8 @@ it('shows only a dot for five background failures, and tracks each retry without
   rerender(<Shell store={store} session="b" status={status.map(item => ({...item,bound:true}))} />);
   expect(store.read().recent).toHaveLength(1);
   expect(screen.getByText('No current issues')).toBeVisible();
-  fireEvent.keyDown(dialog, { key:'Escape' });
+  expect(screen.getByRole('button', {name:'Close'})).toHaveFocus();
+  fireEvent.keyDown(document.activeElement!, { key:'Escape' });
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(bell).toHaveFocus();
   expect(draft).toHaveValue('keep me');
@@ -258,7 +261,10 @@ it('retries each failed binding and refreshes the assembly only once for missing
   render(<Shell store={new NotificationStore()} status={status} refresh={refresh} />);
   fireEvent.click(screen.getByRole('button', {name:/items need attention/}));
   fireEvent.click(screen.getByText('3 plugins unavailable'));
-  await act(async () => fireEvent.click(screen.getByRole('button', {name:'Retry all'})));
+  const retryAll = screen.getByRole('button', {name:'Retry all'});
+  retryAll.focus();
+  await act(async () => fireEvent.click(retryAll));
+  expect(screen.getByRole('button', {name:'Close'})).toHaveFocus();
   expect(retry).toHaveBeenCalledOnce();
   expect(refresh).toHaveBeenCalledOnce();
 });

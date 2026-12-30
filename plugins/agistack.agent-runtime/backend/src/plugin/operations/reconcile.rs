@@ -16,17 +16,10 @@ impl Operations {
             .session_id
             .as_deref()
             .ok_or_else(|| error("OPERATION_STORAGE"))?;
-        let candidate = attempts::candidate(&record);
         if !matches!(
             record.receipt.status,
             Status::Accepted | Status::Unknown | Status::Cancelling | Status::AwaitingUser
         ) {
-            if candidate {
-                let results = self.attempts(store, sid, &[&record]).await?.remove(0);
-                if results.unknown {
-                    return self.current_reviews(store, &record, results).await;
-                }
-            }
             return Ok(record.receipt);
         }
         let live = self
@@ -39,12 +32,6 @@ impl Operations {
             .await
             .map_err(|_| error("OPERATION_STORAGE"))?;
         let binding = OperationBinding::read(&record, &rows);
-        if candidate {
-            let results = attempts::from_events(&record, &rows);
-            if results.unknown {
-                return self.current_reviews(store, &record, results).await;
-            }
-        }
         let mut r = record.receipt;
         let mut current = None;
         let mut target = binding.owned_turn;
@@ -91,26 +78,6 @@ impl Operations {
                     if !binding.present && Some(&message_id) == r.message_id.as_ref() =>
                 {
                     target = current
-                }
-                Event::ToolResult {
-                    turn,
-                    error: Some(e),
-                    ..
-                } if (target == Some(turn) || record.cancel_turn == Some(turn))
-                    && e.outcome_unknown() =>
-                {
-                    r.status = Status::Unknown;
-                    if r.failure
-                        .as_ref()
-                        .is_none_or(|f| f.code != "TOOL_OUTCOME_UNKNOWN")
-                    {
-                        let mut failure =
-                            FailureInfo::new(FailureDomain::Tool, "TOOL_OUTCOME_UNKNOWN")
-                                .operation(&r.operation_id);
-                        failure.diagnostic_id = record.attempt;
-                        r.failure = Some(failure);
-                    }
-                    return Ok(r);
                 }
                 Event::ToolResult {
                     turn,

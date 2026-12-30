@@ -65,10 +65,7 @@ pub(crate) fn dispatch(op: &str, data: Value) -> Option<Value> {
             Some(if text.len() > MAX_BYTES {
                 update("unknown", "Agent response exceeds limit")
             } else if text.trim().is_empty() {
-                update(
-                    "unknown",
-                    "ACP ended without a result. Verify the outcome before retrying.",
-                )
+                update("unknown", "ACP ended without a result.")
             } else {
                 update("completed", text)
             })

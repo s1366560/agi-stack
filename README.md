@@ -15,7 +15,7 @@
 
 ## Recovering interrupted work
 
-Use [operation receipts and recovery](docs/recovery.md) to check delivery, review an uncertain tool result, or recover drafts after reconnecting. See the [fault tests and live verification](docs/recovery-acceptance.md) and the [Grok Bot client study](docs/grok-bot-error-handling.md).
+Use [operation receipts and recovery](docs/recovery.md) to check delivery, inspect tool errors, or recover drafts after reconnecting. See the [fault tests and live verification](docs/recovery-acceptance.md) and the [Grok Bot client study](docs/grok-bot-error-handling.md).
 
 ## Personal Bots
 

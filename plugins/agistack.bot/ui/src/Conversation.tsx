@@ -87,7 +87,7 @@ export function Conversation({
       if (legacyCheckpointNotice(event) && !byId.get(event.task_id)?.budget_block) return false;
       if (event.type === 'task.approval_required') {
         const task = byId.get(event.task_id);
-        return approvals.get(event.task_id) === event.seq && task?.state === 'waiting_approval' && !task.tracking_stopped;
+        return approvals.get(event.task_id) === event.seq && task?.state === 'waiting_approval';
       }
       if (inChat(event)) return true;
       // A direct result produces a receipt only. Its internal body remains
@@ -141,11 +141,11 @@ export function Conversation({
   const disabled = !bot || bot.disabled || bot.archived;
   // Pin each decision to its original turn so a newer independent answer
   // stays last. Older, unpaged actions are still available above the thread.
-  const attention = tasks.filter(t => !t.control && isActive(t) && (t.state === 'waiting_approval' || t.state === 'unknown' ||
+  const attention = tasks.filter(t => !t.control && isActive(t) && (t.state === 'waiting_approval' ||
     (t.state === 'waiting_input' && (t.blocked_tool || t.workspace_choices?.length) && !lastResponse.has(t.task_id))));
   const runningTasks = useMemo(
     () => tasks.filter(t =>
-      !t.control && isActive(t) && !['waiting_approval', 'waiting_input', 'unknown'].includes(t.state),
+      !t.control && isActive(t) && !['waiting_approval', 'waiting_input'].includes(t.state),
     ),
     [tasks],
   );
@@ -162,12 +162,10 @@ export function Conversation({
   const decisionAt = useMemo(() => {
     const positions = new Map<string, number>();
     for (const e of visible) {
-      const task = byId.get(e.task_id);
-      if (e.type === 'task.approval_required' ||
-          (task?.state === 'unknown' && !task.tracking_stopped && e.type === 'task.progress')) positions.set(e.task_id, e.seq);
+      if (e.type === 'task.approval_required') positions.set(e.task_id, e.seq);
     }
     return positions;
-  }, [visible, byId]);
+  }, [visible]);
   const introducing = !visible.length && tasks.some(task => task.control && isActive(task));
   const label = bt('bot.conversation.sendMessage');
   const prompt = room || authorized.length

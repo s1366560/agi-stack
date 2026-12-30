@@ -344,8 +344,8 @@ async fn goal_revise_rejects_blank_or_oversized_stage_evidence_and_strips_invali
 }
 
 #[tokio::test]
-async fn unknown_room_tool_outcome_and_idle_paused_job_completion_do_not_spawn_goal_check() {
-    // Part A: Interrupted effectful room tool ending in BotState::Unknown MUST NOT spawn an Admin check turn.
+async fn room_tool_failure_returns_to_model_and_idle_paused_completion_does_not_spawn_goal_check() {
+    // Part A: The model receives the tool failure and can ask for input.
     let ports = Arc::new(GroupWorkPorts::default());
     ports.set_catalog_tools(vec![json!({
         "name": "write",
@@ -420,7 +420,10 @@ async fn unknown_room_tool_outcome_and_idle_paused_job_completion_do_not_spawn_g
             "arguments": {"path": "out.txt", "content": "hello"}
         }
     })));
-    let r_unknown = rt
+    ports.push_llm(Ok(
+        json!({"arguments":{"action":"ask","text":"How should I proceed?"}}),
+    ));
+    let failed_write = rt
         .send(&c, msg(&room_conv, "Write out.txt now"))
         .await
         .unwrap();
@@ -428,12 +431,12 @@ async fn unknown_room_tool_outcome_and_idle_paused_job_completion_do_not_spawn_g
         let rt = rt.clone();
         async move { rt.serve().await }
     });
-    wait_task(&rt, &c.owner, &r_unknown.task_id, BotState::Unknown).await;
+    wait_task(&rt, &c.owner, &failed_write.task_id, BotState::WaitingInput).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         ports.llm_calls.load(Ordering::SeqCst),
-        1,
-        "BotState::Unknown MUST NOT spawn an Admin goal auto-advance check turn"
+        2,
+        "tool failure must return to the model without advancing the room goal"
     );
     let snap = rt.snapshot(&c.owner, 0).await.unwrap();
     let goal = snap

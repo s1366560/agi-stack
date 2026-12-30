@@ -33,15 +33,22 @@ impl Runtime {
             cmd.text.as_ref().is_none_or(|text| text.len() <= 65536),
             "control text too long",
         )?;
-        let digest = format!(
-            "control:{:x}",
-            Sha256::digest(serde_json::to_vec(&cmd).map_err(|_| "invalid control")?)
-        );
+        let encoded = serde_json::to_string(&cmd).map_err(|_| "invalid control")?;
+        let digest = format!("control:{:x}", Sha256::digest(&encoded));
         let receipt = self
             .store
             .update_for(&c.owner, op, Some(&cmd.task_id), |a| {
                 if let Some((saved, receipt)) = op.and_then(|id| a.receipts.get(id)) {
-                    check(saved == &digest, "operation id conflict")?;
+                    if saved != &digest {
+                        // Older control receipts included a null field immediately
+                        // before task_id. Verify that encoding only for a replay.
+                        let legacy =
+                            encoded.replacen(r#""task_id":"#, r#""outcome":null,"task_id":"#, 1);
+                        check(
+                            *saved == format!("control:{:x}", Sha256::digest(legacy)),
+                            "operation id conflict",
+                        )?;
+                    }
                     return Ok(Some(receipt.clone()));
                 }
                 if cmd.action == "read" {
@@ -196,7 +203,6 @@ impl Runtime {
                 | BotState::Reviewing
                 | BotState::WaitingChildren => OperationStatus::Running,
                 BotState::WaitingInput | BotState::WaitingApproval => OperationStatus::AwaitingUser,
-                BotState::Unknown => OperationStatus::Unknown,
                 BotState::Cancelled => OperationStatus::Cancelled,
                 BotState::Cancelling => OperationStatus::Cancelling,
                 BotState::Completed => OperationStatus::Completed,
@@ -233,7 +239,7 @@ impl Account {
         let text = cmd.text.as_deref().unwrap_or_default();
         let a = self;
         match cmd.action.as_str() {
-            "cancel" if !j.task.state.terminal() && j.task.state != BotState::Unknown => {
+            "cancel" if !j.task.state.terminal() => {
                 a.jobs.insert(cmd.task_id.clone(), j);
                 a.cancel(&cmd.task_id);
                 return Ok(receipt);
@@ -338,18 +344,6 @@ impl Account {
             "select_target" => a.select_target(&mut j, cmd)?,
             "retry_review" => a.retry_review(&mut j, cmd)?,
             "resume_budget" if j.task.state == BotState::WaitingInput => j.resume_budget(a)?,
-            "stop_tracking" if j.task.state == BotState::Unknown => {
-                j.task.tracking_stopped = Some(true);
-                if let Some(failure) = &mut j.task.failure {
-                    failure.actions.retain(|a| {
-                        *a != agistack_contracts::recovery::RecoveryAction::StopTracking
-                    });
-                }
-                j.audit.push(json!({"action":"stop_tracking","at":now()}));
-            }
-            "resolve" if j.task.state == BotState::Unknown => {
-                a.reconcile(&mut j, cmd.outcome, text)?
-            }
             "retry" if j.task.state == BotState::Failed && j.task.control != Some(true) => {
                 check(j.task.parent_task_id.is_none(), "retry via root task")?;
                 check(
@@ -364,7 +358,7 @@ impl Account {
                     !a.jobs.values().any(|other| {
                         other.task.root_task_id == j.task.task_id && !other.task.state.terminal()
                     }),
-                    "reconcile child outcomes first",
+                    "children still running",
                 )?;
                 let mut next = Job::new(
                     j.config.clone(),
@@ -417,49 +411,6 @@ impl Account {
         }
         a.save(j);
         Ok(receipt)
-    }
-
-    fn reconcile(&mut self, j: &mut Job, outcome: Option<BotOutcome>, text: &str) -> Result<()> {
-        let outcome = outcome.unwrap_or(BotOutcome::Uncertain);
-        check(
-            !text.trim().is_empty() || outcome == BotOutcome::Uncertain,
-            "evidence required",
-        )?;
-        j.task.outcome = Some(outcome);
-        j.task.evidence = Some(text.into());
-        j.audit
-            .push(json!({"action":"reconcile","outcome":outcome,"at":now()}));
-        j.record(
-            context::Kind::Reconciliation,
-            None,
-            format!("User evidence ({outcome:?}): {text}"),
-        );
-        if outcome == BotOutcome::Uncertain {
-            return Ok(());
-        }
-        check(
-            !self.jobs.values().any(|other| {
-                other.task.parent_task_id.as_ref() == Some(&j.task.task_id)
-                    && !other.task.state.terminal()
-            }),
-            "reconcile child outcomes first",
-        )?;
-        j.task.tracking_stopped = None;
-        j.task.failure = None;
-        match outcome {
-            BotOutcome::Verified if !j.external() => {
-                self.active(&j.task.bot_id)?;
-                j.set(BotState::Reviewing, Phase::Review)
-            }
-            // Peer evidence wakes the coordinator. Only its own structured review
-            // can produce a final delivery for the user's request.
-            BotOutcome::Verified => self.finish(j, BotState::Completed, text),
-            BotOutcome::Unsatisfactory | BotOutcome::NotExecuted => {
-                self.finish(j, BotState::Failed, text)
-            }
-            BotOutcome::Uncertain => unreachable!(),
-        }
-        Ok(())
     }
 
     fn emit_part_divider(

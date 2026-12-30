@@ -557,7 +557,11 @@ async fn scenario_agent_self_referential_plugin_tools_and_readonly_guard() {
         .send_message("sess-fa", "Install text metrics plugin", None)
         .await
         .unwrap();
-    assert_eq!(turn2.reason, TurnEndReason::Error);
+    // The model receives the denial and can finish its reply on the next step.
+    assert_eq!(turn2.reason, TurnEndReason::Completed);
+    assert_eq!(turn2.steps_executed, 2);
+    let reply = turn2.final_text.as_deref().unwrap_or_default();
+    assert!(reply.starts_with("observed:") && reply.contains("superadmin"));
     let events = harness.load_events_range("sess-fa", 0, None).await.unwrap();
     assert!(events.iter().any(|ev| matches!(&ev.payload,
         SessionEventPayload::ToolResult { call_id, is_error: true, error: Some(error), .. }

@@ -19,7 +19,6 @@ import type { SessionSnapshotDto } from '@agistack/plugin-contracts/generated/Se
 import type { UpdateSessionMetaRequest } from '@agistack/plugin-contracts/generated/UpdateSessionMetaRequest';
 import { useI18n, type HostRuntimeBridgeApi, type PluginUiSdk } from '@agistack/plugin-ui-sdk';
 
-import { useReviewNotifications, type ReviewState } from './useReviewNotifications';
 import {
   askUserCopy,
   classifyAskUserResolveError,
@@ -29,7 +28,6 @@ import {
 type RestoreIssue = 'catalog' | 'history' | 'creation' | 'draft';
 
 export interface AgentRuntimeActions extends AgentModel {
-  readonly reviews?: ReviewState;
   readonly refreshPermissions?: () => Promise<void>;
   readonly waitingForSession?: boolean;
   readonly restoreIssue?: RestoreIssue;
@@ -255,7 +253,7 @@ export function useAgentRuntimeController(
   );
 
   const selectAndHydrate = useCallback(
-    async (sessionId: string, ready?: () => void) => {
+    async (sessionId: string) => {
       const seq = ++selectSeqRef.current;
       const hydrateToken = beginSessionHydrate(sessionId);
       const cached = useSessionStore.getState().snapshotsBySession[sessionId];
@@ -278,7 +276,6 @@ export function useAgentRuntimeController(
           oldestSeq: page.oldestSeq,
         });
         setRestoreIssue(undefined);
-        ready?.();
       } catch {
         if (isStale()) return;
         setRestoreIssue('history');
@@ -298,8 +295,6 @@ export function useAgentRuntimeController(
       setActiveSession,
     ],
   );
-
-  const reviews = useReviewNotifications(sdk, hostRuntime, selectSeqRef, selectAndHydrate, handleLoadOlderEvents);
 
   // Targeted snapshot-transition hydration: 0 GETs for normal tools, targeted
   // fetches only for submit_plan / todo_write / present_deliverable / HITL / turn end.
@@ -754,7 +749,7 @@ export function useAgentRuntimeController(
     () => ({
       // A selected session can accept input while history loads. Without the
       // workspace plugin a settled, empty catalog also supports first send.
-      reviews, refreshPermissions,
+      refreshPermissions,
       waitingForSession: !activeSessionId && (workspace?.draft ? !session : restoring || !!restoreIssue),
       localSession: !activeSessionId ? session ?? undefined : undefined,
       drafts, resumeDraft,
@@ -779,7 +774,7 @@ export function useAgentRuntimeController(
     }),
     [
       activeSessionId, workspace, session, edit, copyEnvironment, drafts, resumeDraft,
-      reviews, restoreIssue, restoring, refreshPermissions, blockedDraft,
+      restoreIssue, restoring, refreshPermissions, blockedDraft,
       handleCancel,
       handleDeleteSession,
       handleFork,

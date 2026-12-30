@@ -557,7 +557,7 @@ impl Runtime {
                     .filter(|j| {
                         j.task.conversation_id == conv
                             && !j.task.state.terminal()
-                            && !matches!(j.task.state, BotState::Unknown | BotState::Cancelling)
+                            && j.task.state != BotState::Cancelling
                     })
                     .map(|j| {
                         (
@@ -587,10 +587,7 @@ impl Runtime {
                 let mut halted_members: BTreeMap<String, (String, String)> = BTreeMap::new();
                 for (_, tid, bot_id, req_id) in pre_active {
                     let halted = a.jobs.get(&tid).is_some_and(|j| {
-                        matches!(
-                            j.task.state,
-                            BotState::Cancelled | BotState::Cancelling | BotState::Unknown
-                        )
+                        matches!(j.task.state, BotState::Cancelled | BotState::Cancelling)
                     });
                     if halted {
                         if let Some(job) = a.jobs.get_mut(&tid) {

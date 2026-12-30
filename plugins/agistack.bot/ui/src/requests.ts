@@ -3,7 +3,7 @@ import { isActive } from './client';
 
 // This priority orders controls only. A message is never bound to a request
 // because it is first in this list.
-const priority = ['waiting_approval', 'unknown', 'waiting_input', 'failed'];
+const priority = ['waiting_approval', 'waiting_input', 'failed'];
 export interface RequestGroup {
   root: BotTask;
   primary: BotTask;
@@ -24,7 +24,7 @@ export function groupRequests(tasks: BotTask[]): RequestGroup[] {
   const result: RequestGroup[] = [];
   for (const members of groups.values()) {
     const root = members.find(t => !t.parent_task_id) ?? members[0];
-    const candidates = members.filter(t => !t.tracking_stopped && !t.successor_id && !root.successor_id &&
+    const candidates = members.filter(t => !t.successor_id && !root.successor_id &&
       (t === root || isActive(root) || isActive(t)));
     const need = priority.map(state => candidates.find(t => t.state === state)).find(Boolean);
     result.push({

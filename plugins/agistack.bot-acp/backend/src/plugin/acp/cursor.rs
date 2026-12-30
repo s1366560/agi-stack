@@ -26,7 +26,7 @@ pub(super) fn diagnostic(text: &str) -> Option<Value> {
         )),
         "Error: w: WritableIterable is closed" => Some(update(
             "unknown",
-            "Cursor ACP stream closed before a result was received. Verify the outcome before retrying.",
+            "Cursor ACP stream closed before a result was received.",
         )),
         // Prompt delivery has already started. A transport error cannot
         // establish whether the remote session ran or was charged.
@@ -43,14 +43,14 @@ pub(super) fn diagnostic(text: &str) -> Option<Value> {
                     }
                     Some(update(
                         "unknown",
-                        "Cursor DNS resolution failed. Verify the outcome before retrying.",
+                        "Cursor DNS resolution failed.",
                     ))
                 }
                 "unavailable" | "deadline_exceeded" | "aborted" | "canceled" | "internal"
                 | "unknown" | "resource_exhausted" | "unauthenticated" | "permission_denied" => {
                     Some(update(
                         "unknown",
-                        "Cursor returned a service error. Verify the outcome before retrying.",
+                        "Cursor returned a service error.",
                     ))
                 }
                 _ => None,

@@ -131,22 +131,13 @@ fn missing_or_empty_evidence_is_never_success() {
 }
 
 #[test]
-fn unknown_receipt_remains_open_until_reconciled() {
+fn failed_receipt_wakes_parent_without_satisfying_required_review() {
     let (mut a, root, bot, peer) = team(true);
-    end(&mut a, &peer, BotState::Unknown, "verify separately");
+    end(&mut a, &peer, BotState::Failed, "failed");
     end(&mut a, &bot, BotState::Completed, "partial");
-    assert_eq!(a.jobs[&root].task.state, BotState::WaitingChildren);
-    assert_eq!(
-        a.events
-            .iter()
-            .filter(|e| e.kind == BotKind::Progress && e.task_id == root && e.in_chat())
-            .count(),
-        2
-    );
-    end(&mut a, &peer, BotState::Completed, "confirmed evidence");
     assert_eq!(a.jobs[&root].phase, Phase::Review);
     accept(&mut a, &root);
-    assert_eq!(a.jobs[&root].task.state, BotState::Completed);
+    assert_eq!(a.jobs[&root].task.state, BotState::Failed);
 }
 
 #[test]

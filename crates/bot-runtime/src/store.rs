@@ -21,6 +21,57 @@ pub(super) struct Entry {
 }
 
 impl Account {
+    // The wire alias decodes old task states as failure. Identify the parked
+    // jobs in the original document before the first CAS archives them.
+    fn close_interrupted_jobs(&mut self, body: &str) -> Result<bool> {
+        use crate::BotState;
+        use agistack_contracts::recovery::{FailureDomain, FailureInfo, RecoveryAction};
+        // This check only skips the extra JSON projection for current
+        // journals. Unknown effects and file statuses remain valid data.
+        if !body.split(r#""state""#).skip(1).any(|rest| {
+            rest.trim_start()
+                .strip_prefix(':')
+                .is_some_and(|v| v.trim_start().starts_with(r#""unknown""#))
+        }) {
+            return Ok(false);
+        }
+        let raw: serde_json::Value = serde_json::from_str(body).map_err(sql)?;
+        let interrupted = self
+            .jobs
+            .keys()
+            .filter(|id| raw["jobs"][*id]["task"]["state"] == "unknown")
+            .cloned()
+            .collect::<Vec<_>>();
+        for id in &interrupted {
+            let Some(mut job) = self.jobs.remove(id) else {
+                continue;
+            };
+            job.task.side_effects_possible = Some(true);
+            let (domain, code, text) = if job.external() {
+                (
+                    FailureDomain::Coordination,
+                    "DELEGATION_FAILED",
+                    "Delegated task interrupted.",
+                )
+            } else {
+                (
+                    FailureDomain::Tool,
+                    "TOOL_FAILED",
+                    "Tool execution interrupted.",
+                )
+            };
+            let mut failure = FailureInfo::new(domain, code).operation(job.task.request_id.clone());
+            if let Some(previous) = job.task.failure.take() {
+                failure.diagnostic_id = previous.diagnostic_id;
+            }
+            failure.actions = vec![RecoveryAction::CopyDiagnostic];
+            job.task.failure = Some(failure);
+            self.publish_outcome(&mut job, BotState::Failed, text);
+            self.save(job);
+        }
+        Ok(!interrupted.is_empty())
+    }
+
     // Old documents migrate on their first write. Only the bounded recent
     // context is kept in the hot scheduling record after the same commit.
     fn collect_entries(&mut self) -> Result<Vec<Entry>> {
@@ -202,7 +253,7 @@ impl Store {
         ))
     }
 
-    async fn load(&self, key: &Owner) -> Result<(i64, Account)> {
+    async fn load(&self, key: &Owner) -> Result<(i64, Account, bool)> {
         let row = self.0.load(&key.tenant, &key.user).await.map_err(sql)?;
         match row {
             None => Ok((
@@ -212,17 +263,20 @@ impl Store {
                     unread: Some(Unread::default()),
                     ..Default::default()
                 },
+                false,
             )),
             Some((rev, body)) => {
                 let mut account: Account = serde_json::from_str(&body).map_err(sql)?;
                 account.clean_sections();
-                Ok((rev, account))
+                let migrated = account.close_interrupted_jobs(&body)?;
+                Ok((rev, account, migrated))
             }
         }
     }
     pub(crate) async fn read(&self, key: &Owner) -> Result<Account> {
-        let (_, a) = self.load(key).await?;
-        if (a.journal_seq == 0 && !a.events.is_empty())
+        let (_, a, migrated) = self.load(key).await?;
+        if migrated
+            || (a.journal_seq == 0 && !a.events.is_empty())
             || a.unread.is_none()
             || a.needs_policy_upgrade()
         {
@@ -331,7 +385,7 @@ impl Store {
         mut mutate: impl FnMut(&mut Account) -> Result<T>,
     ) -> Result<T> {
         for _ in 0..32 {
-            let (rev, mut a) = self.load(key).await?;
+            let (rev, mut a, migrated) = self.load(key).await?;
             // The read upper bound and conditional account revision together
             // prevent a retry from observing a different generation mid-write.
             let before = a.seq.saturating_add(1);
@@ -358,7 +412,7 @@ impl Store {
             let previous_read = a.read.clone();
             let result = mutate(&mut a)?;
             if replay {
-                if !upgrading {
+                if !upgrading && !migrated {
                     return Ok(result);
                 }
                 // A replay is read-only, including when a closed task was loaded
@@ -432,7 +486,7 @@ impl Store {
                     .map_err(sql)?
             };
             if committed {
-                if a.seq >= before {
+                if migrated || a.seq >= before {
                     self.1.publish(key);
                 }
                 return Ok(result);

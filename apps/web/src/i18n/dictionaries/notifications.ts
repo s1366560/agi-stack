@@ -3,7 +3,6 @@ import { notificationPreferencesEn, notificationPreferencesZh } from './notifica
 export const noticeEn = {
   ...notificationPreferencesEn,
   'notice.pendingTitle': 'Check the original record',
-  'notice.reason.agistack.agent-runtime.tool_outcome_unknown': 'Tool outcome unconfirmed',
   'notice.pendingWaiting': 'Open the plugin to review this record.',
   'notice.openRecord': 'View record',
   'notice.pendingRecord': 'Record {number}',
@@ -110,7 +109,6 @@ export const noticeEn = {
 export const noticeZh: typeof noticeEn = {
   ...notificationPreferencesZh,
   'notice.pendingTitle': '请核实原始记录',
-  'notice.reason.agistack.agent-runtime.tool_outcome_unknown': '工具执行结果待核实',
   'notice.pendingWaiting': '请打开插件后查看记录。',
   'notice.openRecord': '查看记录',
   'notice.pendingRecord': '记录 {number}',

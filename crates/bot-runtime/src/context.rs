@@ -268,7 +268,7 @@ impl Account {
         active.into_iter().map(|x|{
             let mut row=json!({"task_id":x.task.task_id,"root_task_id":x.task.root_task_id,"revision":x.task.revision,
                 "objective":clip(&x.task.objective,512),"target":x.task.target,
-                "can_steer":!x.task.target.starts_with("acp:") && !matches!(x.task.state,BotState::Unknown|BotState::Cancelling),
+                "can_steer":!x.task.target.starts_with("acp:") && x.task.state != BotState::Cancelling,
                 "state":x.task.state,"awaits_reminder_permission":x.context.pending_reminder,"progress":clip(&x.task.progress,512)});
             if j.steps == 0 {
                 if let Some(q)=self.question_for(j,x) {

@@ -71,7 +71,7 @@ export function BotDetails({
 
   const avatarState: AvatarState = useMemo(() => {
     const active = tasks.filter((t) => !t.control && isActive(t));
-    if (active.some((t) => t.state === 'waiting_approval' || t.state === 'waiting_input' || t.state === 'unknown')) {
+    if (active.some((t) => t.state === 'waiting_approval' || t.state === 'waiting_input')) {
       return 'waiting';
     }
     if (active.length > 0) return 'working';

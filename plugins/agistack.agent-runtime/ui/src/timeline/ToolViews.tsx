@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -15,7 +15,6 @@ import {
 import { useI18n } from '@agistack/plugin-ui-sdk';
 import { SlotHost } from '@agistack/plugin-ui-sdk';
 import { isProgram, programSummary, programTitle, stepLabel, toolState } from './executionSummary';
-import { useReviewFocus } from './reviewFocus';
 import { TextShimmer } from './MessagePrimitives';
 import {
   extractPartialByteSize,
@@ -162,7 +161,6 @@ function ProgramCallBranchBody({
 
   return (
     <div className="program-call-branch" data-testid={`program-branch-${tool.callId}`}>
-      {tool.replayPrevented && <p>{t('execution.noReplay')}</p>}
       {tool.subCalls.length>0 && <ol aria-label={t('execution.steps')} className="execution-steps">
         {tool.subCalls.slice(0,visibleLimit).map((sub,index)=>(
           <li key={JSON.stringify([sub.callId,index])}>
@@ -244,25 +242,6 @@ export function SpecializedToolRow({
 }: ToolRowProps): React.JSX.Element {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
-  const focus = useReviewFocus();
-  const token = focus?.selected === tool ? focus.token : undefined;
-  const row = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    if (!token) return;
-    setExpanded(true);
-    const header = row.current?.querySelector<HTMLElement>('.disclosure-header');
-    if (!header) return;
-    header.focus({preventScroll:true});
-    // Wait for the expanded row, paged-history anchoring and initial session
-    // scroll restoration to commit. Do not steal focus after another selection.
-    const scroll = () => {
-      if (document.activeElement === header) header.scrollIntoView?.({block:'center'});
-    };
-    if (typeof requestAnimationFrame === 'undefined') return scroll();
-    const frame = requestAnimationFrame(scroll);
-    return () => cancelAnimationFrame(frame);
-  }, [token]);
-
   const skipped = tool.status === 'skipped';
   const view = skipped ? undefined : tool.card?.view;
   const isPreparing = tool.status === 'preparing';
@@ -306,7 +285,7 @@ export function SpecializedToolRow({
     return extractPartialByteSize(tool.rawArguments);
   }, [tool.category, tool.rawArguments]);
 
-  const canExpand = !isPreparing && !!(tool.subCalls.length || tool.rawArguments || tool.outputPreview || view || tool.replayPrevented || token);
+  const canExpand = !isPreparing && !!(tool.subCalls.length || tool.rawArguments || tool.outputPreview || view);
   const stateText = toolState(tool,t);
   const file = !isProgramCall && (view?.card === 'diff' ||
     tool.category === 'edit' || tool.category === 'write' || tool.category === 'read') ? filePath : null;
@@ -353,7 +332,7 @@ export function SpecializedToolRow({
     if (skipped) return <span className="stopped-inline-pill">{t('timeline.tool.skipped')}</span>;
     const items: React.ReactNode[] = [];
 
-    if (!isProgramCall && !isStopped && !isAwaitingHuman && (isRunning || isFailed || tool.unknownOutcome)) {
+    if (!isProgramCall && !isStopped && !isAwaitingHuman && (isRunning || isFailed)) {
       items.push(<span className="execution-state" key="state">{stateText}</span>);
     }
     if (isPreparing && partialByteSize) {
@@ -416,7 +395,7 @@ export function SpecializedToolRow({
     }
 
     return items.length > 0 ? <>{items}</> : null;
-  }, [isProgramCall, stateText, isRunning, isFailed, tool.unknownOutcome, skipped, isAwaitingHuman, isPreparing, isStopped, partialByteSize, t, tool.hitlDecision, tool.name, view]);
+  }, [isProgramCall, stateText, isRunning, isFailed, skipped, isAwaitingHuman, isPreparing, isStopped, partialByteSize, t, tool.hitlDecision, tool.name, view]);
 
   const renderExpandedBody = (): React.ReactNode => {
     if (skipped && !isProgramCall) return <pre className="mono">{command || tool.rawArguments}</pre>;
@@ -464,7 +443,7 @@ export function SpecializedToolRow({
     tool.name === 'skill' ? (
       <SkillToolRow tool={tool} onOpenFile={onOpenFile} />
     ) : (
-      <div className="tool-item-wrap" ref={row} data-review-target={token ? true : undefined}>
+      <div className="tool-item-wrap">
         <DisclosureRow
           icon={pickToolIcon(tool)}
           title={title}
@@ -473,7 +452,7 @@ export function SpecializedToolRow({
           summary={summaryNode}
           trailing={trailingNode}
           running={isRunning}
-          failed={isFailed && !tool.unknownOutcome}
+          failed={isFailed}
           awaiting={isAwaitingHuman}
           expandable={canExpand}
           open={canExpand && expanded}

@@ -11,7 +11,7 @@ const RUNTIME: &str = "agistack.agent-runtime";
 
 /// A supervisor reservation is written before any middleware can be entered.
 /// A legacy call without this evidence, or a step which crossed the dispatch
-/// fence, must retain the ordinary unknown-effect recovery path.
+/// fence, is recorded as interrupted during crash repair.
 pub(super) fn unissued(session: &SessionLog, turn: u32, step: u32) -> bool {
     let mut reserved = false;
     for event in session.iter_events().rev() {

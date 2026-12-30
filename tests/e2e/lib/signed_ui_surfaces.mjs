@@ -69,6 +69,7 @@ export async function checkSignedSurfaces(page, bar, navigate) {
   const editor = modal.frameLocator(guestSelector(model));
   await editor.getByTestId('llm-advanced').click();
   await editor.getByTestId('llm-tab-runtime').click();
+  await editor.getByTestId('llm-catalog-advanced').locator('summary').click();
   const dirty = editor.getByTestId('llm-auto-sync');
   const before = await dirty.isChecked();
   await dirty.click();
@@ -100,7 +101,11 @@ export async function checkSignedSurfaces(page, bar, navigate) {
     await visibleInShell(page,trigger,'layout');
     await trigger.click();
   };
-  await tab('browser-live');
+  await Promise.all([
+    page.waitForResponse(response =>
+      new URL(response.url()).pathname === '/api/v1/p/agistack.browser/status' && response.ok()),
+    tab('browser-live'),
+  ]);
   await checkGuest(page, 'agistack.browser', guest => guest.getByTestId('browser-live-tab'), { slot: 'rightbar.tab.body' });
   const browserStatus = page.frameLocator(guestSelector('agistack.browser','rightbar.tab.body'));
   await browserStatus.getByText('Browser connection',{exact:true}).waitFor();
@@ -161,9 +166,10 @@ export async function checkSignedSurfaces(page, bar, navigate) {
   await page.getByTestId('settings-close-btn').click();
   assert.ok(await background.evaluate(node => node.isConnected), 'Team keeps its background document');
   await background.dispose();
-  await navigate('agistack.mcp:mcp');
+  await navigate('agistack.skills-rules:skills');
   await checkGuest(page, 'agistack.skills-rules', guest =>
-    guest.getByText('Progressive Skills',{exact:false}).first(), {slot:'workspace.resources'});
+    guest.getByText('Progressive Skills',{exact:false}).first());
+  await navigate('agistack.mcp:mcp');
   await checkGuest(page, 'agistack.mcp', guest => guest.getByText('MCP Servers', {exact:true}));
   await navigate('agistack.orchestration:schedules');
   await checkGuest(page, 'agistack.orchestration', guest =>
@@ -181,6 +187,7 @@ export async function checkSignedSurfaces(page, bar, navigate) {
   await navigate('agistack.dev-workspace:terminal');
   const terminal=page.frameLocator('iframe[data-workspace-role="terminal"]');
   await terminal.getByTestId('rightbar-terminal-tab').first().waitFor();
+  await terminal.getByTestId('execd-mount-disclosure').locator('summary').click();
   await terminal.getByLabel('Execd transport mode').waitFor();
 }
 

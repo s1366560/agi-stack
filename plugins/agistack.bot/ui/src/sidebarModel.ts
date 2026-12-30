@@ -144,8 +144,7 @@ function summarizeWorking(task: BotTask, bots: BotDefinition[], bt: BotTranslate
 
 function summarizeWaiting(task: BotTask, bt: BotTranslate): string {
   if (task.state === 'waiting_approval') return bt('bot.state.waiting_approval');
-  if (task.state === 'waiting_input') return bt('bot.sidebar.waitingForAnswer');
-  return bt('bot.state.unknown');
+  return bt('bot.sidebar.waitingForAnswer');
 }
 
 function cleanSnippet(text: string): string {
@@ -226,10 +225,10 @@ export function buildSidebarModel(data: BotSnapshot | null, bt: BotTranslate): S
     const convTasks = tasksByConv.get(key) ?? [];
     const activeTasks = convTasks.filter(isActive);
     const waitingTask = activeTasks.find((t) =>
-      t.state === 'waiting_approval' || t.state === 'waiting_input' || t.state === 'unknown',
+      t.state === 'waiting_approval' || t.state === 'waiting_input',
     );
     const workingTask = activeTasks.find((t) =>
-      t.state !== 'waiting_approval' && t.state !== 'waiting_input' && t.state !== 'unknown',
+      t.state !== 'waiting_approval' && t.state !== 'waiting_input',
     );
     const hasFailed = failedAttentionConvs.has(key);
 

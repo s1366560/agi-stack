@@ -12,8 +12,6 @@ export const executionEn = {
   'execution.running': 'Running',
   'execution.completed': 'Completed',
   'execution.failed': 'Execution failed',
-  'execution.unconfirmed': 'Outcome unconfirmed',
-  'execution.noReplay': 'Check the original action before continuing. It was not run again.',
   'execution.actions': '{count} completed',
   'execution.issue': 'Step {step} failed · {name}',
   'execution.moreFailures': '{count} failed',
@@ -33,8 +31,6 @@ export const executionZh: Record<keyof typeof executionEn,string> = {
   'execution.running': '执行中',
   'execution.completed': '已完成',
   'execution.failed': '执行失败',
-  'execution.unconfirmed': '结果待核实',
-  'execution.noReplay': '请先核对原操作的结果。系统没有再次执行。',
   'execution.actions': '已完成 {count} 步',
   'execution.issue': '第 {step} 步失败 · {name}',
   'execution.moreFailures': '共 {count} 步失败',
@@ -66,7 +62,6 @@ export function stepLabel(name: string, t:Translate) {
 }
 
 export function toolState(tool: TimelineToolItem, t:Translate) {
-  if (tool.unknownOutcome) return t('execution.unconfirmed');
   if (tool.status === 'skipped') return t('timeline.tool.skipped');
   if (tool.isAborted || tool.status === 'stopped') return t('timeline.stoppedBadge');
   if (tool.status === 'awaiting_human') return t(tool.name === 'ask_user' ? 'timeline.awaitingAnswer' : 'timeline.awaitingApproval');
@@ -85,13 +80,12 @@ export function programSummary(tool:TimelineToolItem,t:Translate) {
   let failures = 0;
   let firstFailure = -1;
   for (const [index, sub] of tool.subCalls.entries()) {
-    if (sub.unknownOutcome) continue;
     if (sub.status === 'failed') {
       if (!failures) firstFailure = index;
       failures++;
     } else if (sub.status === 'succeeded') completed++;
   }
-  if ((!completed && !failures) || tool.status !== 'succeeded' || tool.isError || tool.unknownOutcome) {
+  if ((!completed && !failures) || tool.status !== 'succeeded' || tool.isError) {
     parts.push(toolState(tool,t));
   }
   if (completed) parts.push(t('execution.actions',{count:completed}));
@@ -105,8 +99,7 @@ export function programSummary(tool:TimelineToolItem,t:Translate) {
 }
 
 export function summarizeProcess(tools:TimelineToolItem[], active:TimelineToolItem|undefined,t:Translate) {
-  const problem = tools.find(item=>item.unknownOutcome) ??
-    tools.find(item=>item.status === 'failed' || item.subCalls.some(step=>step.isError));
+  const problem = tools.find(item=>item.status === 'failed' || item.subCalls.some(step=>step.isError));
   const item = problem ?? active ?? (tools.length===1 && isProgram(tools[0]) ? tools[0] : undefined);
   if (!item) return tools.length ? t('timeline.stepsCount',{count:tools.length}) : '';
   if (isProgram(item)) return programTitle(item,t) + ' · ' + programSummary(item,t);

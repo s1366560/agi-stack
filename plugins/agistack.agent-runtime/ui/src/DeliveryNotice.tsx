@@ -12,7 +12,7 @@ import type { SessionEventDto } from '@agistack/plugin-contracts/generated/Sessi
 import type { SessionSnapshotDto } from '@agistack/plugin-contracts/generated/SessionSnapshotDto';
 import { useRecoveryStore } from './recovery';
 import { useSessionStore, type PendingUserInput } from './sessionStore';
-import { receiptPath } from './ReviewInbox';
+import { receiptPath } from './operationPath';
 import './DeliveryNotice.css';
 
 export function DeliveryNotice({sid, input, routes, restore, onReply}: {
@@ -59,7 +59,7 @@ export function DeliveryNotice({sid, input, routes, restore, onReply}: {
     }
     setStatus(receipt.status);
     if (['rejected','not_found'].includes(receipt.status)) return;
-    if (receipt.status === 'unknown' && !receipt.tool_reviews && !receipt.tool_review) return;
+    if (receipt.status === 'unknown') return;
     const [events,snapshot] = await Promise.all([
       routes.fetch<SessionEventDto[]>(base + '/events'), routes.fetch<SessionSnapshotDto>(base)]);
     if (state().activeSessionId !== sid) return;

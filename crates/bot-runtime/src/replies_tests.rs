@@ -133,7 +133,7 @@ fn cancellation_waits_for_receipt_and_survives_restart() {
 }
 
 #[test]
-fn unconfirmed_cancellation_requires_reconciliation() {
+fn interrupted_cancellation_fails_parent() {
     for status in ["unknown", "completed"] {
         let (mut a, root, child) = delegate("acp:peer");
         let claim = a.claim().unwrap().unwrap();
@@ -147,7 +147,7 @@ fn unconfirmed_cancellation_requires_reconciliation() {
         )
         .unwrap();
         assert_ne!(a.jobs[&child].task.state, BotState::Cancelled);
-        assert_eq!(a.jobs[&root].task.state, BotState::Unknown);
+        assert_eq!(a.jobs[&root].task.state, BotState::Failed);
         assert!(!a.events.iter().any(|e| e.kind == BotKind::Cancelled));
     }
 }
@@ -404,7 +404,7 @@ fn empty_or_unaccepted_result_has_no_completion_evidence() {
         let (mut a, _, child) = delegate("acp:peer");
         let claim = a.claim().unwrap().unwrap();
         a.complete(&claim, &Ok((reply, vec![]))).unwrap();
-        assert_eq!(a.jobs[&child].task.state, BotState::Unknown);
+        assert_eq!(a.jobs[&child].task.state, BotState::Failed);
     }
 }
 
@@ -450,7 +450,7 @@ fn typed_approval_is_stable_even_when_titles_are_identical() {
     let poll = a.claim().unwrap().unwrap();
     assert_eq!(poll.task.task_id, child);
     a.complete(&poll, &reply("question")).unwrap();
-    assert_eq!(a.jobs[&child].task.state, BotState::Unknown);
+    assert_eq!(a.jobs[&child].task.state, BotState::Failed);
     assert!(a.jobs[&child].task.approval.is_none());
 }
 
@@ -549,7 +549,7 @@ fn peer_approval_polls_once_per_interval_and_disconnect_wakes_owner_after_restar
             &Ok((json!({"status":"unknown","text":"Disconnected"}), vec![])),
         )
         .unwrap();
-        assert_eq!(a.jobs[&child].task.state, BotState::Unknown);
+        assert_eq!(a.jobs[&child].task.state, BotState::Failed);
         assert!(a.jobs[&child].task.approval_id.is_none());
         assert_ne!(a.jobs[&root].phase, Phase::Idle);
     }
@@ -571,7 +571,7 @@ fn peer_approval_deadline_does_not_depend_on_provider_or_execute_local_proposals
         .claim_slot(false, false, |_, topic| topic.is_empty())
         .unwrap()
         .is_none());
-    assert_eq!(a.jobs[&child].task.state, BotState::Unknown);
+    assert_eq!(a.jobs[&child].task.state, BotState::Failed);
     assert!(a.jobs[&child].task.approval_id.is_none());
 }
 
@@ -607,7 +607,7 @@ fn peer_approval_survives_startup_but_not_loss_of_authority_or_mutated_content()
         .claim_slot(false, false, |_, topic| topic.is_empty())
         .unwrap()
         .is_none());
-    assert_eq!(a.jobs[&child].task.state, BotState::Unknown);
+    assert_eq!(a.jobs[&child].task.state, BotState::Failed);
     let (mut a, _, child) = waiting_peer("agent:peer");
     a.jobs.get_mut(&child).unwrap().due = 0;
     let check = a.claim().unwrap().unwrap();
@@ -619,7 +619,7 @@ fn peer_approval_survives_startup_but_not_loss_of_authority_or_mutated_content()
         )),
     )
     .unwrap();
-    assert_eq!(a.jobs[&child].task.state, BotState::Unknown);
+    assert_eq!(a.jobs[&child].task.state, BotState::Failed);
     assert!(a.jobs[&child].task.approval_id.is_none());
 }
 

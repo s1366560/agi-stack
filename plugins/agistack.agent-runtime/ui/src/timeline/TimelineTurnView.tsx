@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bot,
   Brain,
@@ -30,7 +30,6 @@ import {
 import { isProgram, summarizeProcess } from './executionSummary';
 import { SkillContextRow, summarizeSkillProcessGroup, UserInvokedSkillChips } from './SkillTimelineViews';
 import { DisclosureRow, SpecializedToolRow } from './ToolViews';
-import { TurnReviewFocus, useReviewFocus, type ReviewTarget } from './reviewFocus';
 import { RetryChoices } from './RetryChoices';
 import { TurnErrorNotice } from './TurnErrorNotice';
 
@@ -49,9 +48,6 @@ import type {
 
 export interface TimelineTurnViewProps {
   turn: TimelineTurn;
-  toolReview?: React.ReactNode;
-  reviewTarget?: ReviewTarget;
-  reviewPending?: boolean;
   progress?: React.ReactNode;
   isLatestTurn: boolean;
   attachmentMetaById?: ReadonlyMap<string, AttachmentMetaDto>;
@@ -305,13 +301,9 @@ function ProcessGroupRow({
     timelineDensity === 'verbose' || (timelineDensity === 'detailed' && group.running) ||
     (group.entries.length === 1 && group.tools.length === 1 && isProgram(group.tools[0]));
   const userToggledRef = useRef(false);
+  const failedCount = group.tools.filter(tool => tool.status === 'failed').length;
   const skippedCount = group.tools.filter(tool => tool.status === 'skipped').length;
   const [open, setOpen] = useState(flatUncapped || group.running || skippedCount > 0);
-  const focus = useReviewFocus();
-  const token = focus?.selected && group.tools.includes(focus.selected) ? focus.token : undefined;
-  useLayoutEffect(() => {
-    if (token) setOpen(true);
-  }, [token]);
   const scrollBodyRef = useRef<HTMLDivElement | null>(null);
   const [fadeTop, setFadeTop] = useState(false);
   const [fadeBottom, setFadeBottom] = useState(false);
@@ -353,13 +345,14 @@ function ProcessGroupRow({
 
   const rawTitle = useMemo(() => {
     if (skippedCount) return t('timeline.toolsWithSkipped', {count: skippedCount});
+    if (failedCount && !group.running) return t('timeline.toolsWithErrors', {count: failedCount});
     if (group.categories.length > 0) {
       const joined = group.categories.map((c) => t(CATEGORY_KEY[c])).join(' · ');
       return group.running ? t('timeline.process.running', { label: joined }) : joined;
     }
     if (skillSummary && !group.running) return skillSummary.title;
     return group.running ? t('timeline.runningThinking') : t('timeline.thoughtLabel');
-  }, [group.categories, group.running, skillSummary, skippedCount, t]);
+  }, [failedCount, group.categories, group.running, skillSummary, skippedCount, t]);
 
   const rawDetail = useMemo(() => summarizeProcess(group.tools,group.running ? activeTool : undefined,t),
     [activeTool,group.running,group.tools,t]);
@@ -416,7 +409,7 @@ function ProcessGroupRow({
         icon={leadIcon}
         title={stableTitle}
         summary={open ? undefined : stableDetail || undefined}
-        detailedSummary={group.tools.some(tool=>isProgram(tool) || tool.isError || tool.unknownOutcome)}
+        detailedSummary={group.tools.some(tool=>isProgram(tool) || tool.isError)}
         running={group.running}
         expandable
         open={open}
@@ -440,9 +433,6 @@ function ProcessGroupRow({
 
 function TimelineTurnViewImpl({
   turn,
-  toolReview,
-  reviewTarget,
-  reviewPending,
   progress,
   isLatestTurn,
   attachmentMetaById,
@@ -461,7 +451,7 @@ function TimelineTurnViewImpl({
     groups[0].tools.length === 1 && isProgram(groups[0].tools[0]);
   const hasProcess = groups.length > 0 && !singleProgram;
   const terminal = [...turn.items].reverse().find(item => item.kind === 'turn_error' || item.kind === 'turn_max_tokens');
-  const hasNotice = Boolean(terminal || turn.uncertainTool);
+  const hasNotice = Boolean(terminal);
   const isTurnFoldable =
     hasProcess && !hasNotice &&
     turn.status === 'completed' &&
@@ -523,20 +513,17 @@ function TimelineTurnViewImpl({
     return segs;
   }, [foldedReplies, isTurnFoldable, turn.items]);
 
-  const notice = () => (
+  const notice = (item: Extract<TimelineBodyItem, { kind: 'turn_error' | 'turn_max_tokens' }>) => (
     <TurnErrorNotice
-      item={terminal}
+      item={item}
       duration={formattedDuration}
       latest={isLatestTurn}
       lastReply={lastReplyText}
       prompt={openingPrompt}
       images={turn.userMessages.flatMap(message => message.images)}
       hasToolCalls={turn.items.some(it => it.kind === 'process_group' && it.tools.length > 0)}
-      uncertain={turn.uncertainTool}
-      reviewPending={reviewPending}
-      toolReview={toolReview}
       progress={progress}
-      onRetry={turn.uncertainTool ? undefined : onRetry}
+      onRetry={onRetry}
       onOpenModelsSettings={onOpenModelsSettings}
     />
   );
@@ -629,7 +616,7 @@ function TimelineTurnViewImpl({
         );
       case 'turn_error':
       case 'turn_max_tokens':
-        return notice();
+        return notice(item);
       case 'system':
         return (
           <div key={item.id} className="turn-system-note">
@@ -735,23 +722,21 @@ function TimelineTurnViewImpl({
           </div>
         ))}
 
-      <TurnReviewFocus turn={turn} target={reviewTarget}>
-        {chronologicalSegments.map((seg, segIdx) =>
-          seg.foldable ? (
-            <FoldableSegment
-              key={`fold-${segIdx}`}
-              folded={turnFolded}
-              onReveal={() => setTurnFolded(false)}
-            >
-              {seg.items.map(renderBodyItem)}
-            </FoldableSegment>
-          ) : (
-            <React.Fragment key={`vis-${segIdx}`}>{seg.items.map(renderBodyItem)}</React.Fragment>
-          ),
-        )}
+      {chronologicalSegments.map((seg, segIdx) =>
+        seg.foldable ? (
+          <FoldableSegment
+            key={`fold-${segIdx}`}
+            folded={turnFolded}
+            onReveal={() => setTurnFolded(false)}
+          >
+            {seg.items.map(renderBodyItem)}
+          </FoldableSegment>
+        ) : (
+          <React.Fragment key={`vis-${segIdx}`}>{seg.items.map(renderBodyItem)}</React.Fragment>
+        ),
+      )}
 
-        {terminal ? renderBodyItem(terminal) : turn.uncertainTool ? notice() : progress}
-      </TurnReviewFocus>
+      {terminal ? renderBodyItem(terminal) : progress}
 
       {(turn.modifiedFiles.length > 0 || showAssistantActions) && (
         <div className="turn-tail-bar">

@@ -281,7 +281,7 @@ method = "POST"
 path = "/operations/{id}/review"
 auth = "required"
 permission = "agistack.agent-runtime:write"
-description = "Review an unconfirmed tool outcome or stop tracking it"
+description = "Resume an operation or respond to a supervision pause"
 
 [[routes]]
 response_mode = "unary"
@@ -542,7 +542,4 @@ entry = "ui/client.mjs"
 ui_dir = "ui"
 
 [ui.notifications]
-types = ["notice", "action_required"]
-actions = ["open_record"]
-reasons = ["tool_outcome_unknown"]
-pending_source = "/operations/pending-notices"
+types = ["notice"]

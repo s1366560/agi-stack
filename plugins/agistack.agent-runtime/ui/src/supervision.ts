@@ -1,3 +1,4 @@
+import { receiptPath } from './operationPath';
 import type { OperationReceipt } from '@agistack/plugin-contracts/generated/OperationReceipt';
 import type { SessionEventDto } from '@agistack/plugin-contracts/generated/SessionEventDto';
 import type { SupervisionAction } from '@agistack/plugin-contracts/generated/SupervisionAction';
@@ -96,10 +97,6 @@ export function reviewIssue(cause: unknown, operationId: string) {
   }
 }
 
-export function operationPath(id: string) {
-  return '/operations/' + encodeURIComponent(id);
-}
-
 // A lost POST reply is reconciled with GET, including any child committed before disconnect.
 export async function latestReceipt(
   routes: Pick<PluginUiSdk['routes'], 'fetch'>, sessionId: string, operationId: string,
@@ -109,7 +106,7 @@ export async function latestReceipt(
   while (id && !visited.has(id) && visited.size < 16) {
     visited.add(id);
     const receipt: OperationReceipt = await routes.fetch<OperationReceipt>(
-      operationPath(id) + '?session_id=' + encodeURIComponent(sessionId));
+      receiptPath(sessionId, id));
     if (receipt.operation_id !== id || receipt.session_id !== sessionId) throw new Error();
     if (!receipt.successor_id || reservedAction(receipt) ||
         (receipt.status === 'failed' && receipt.failure?.actions.includes('resume'))) return receipt;
