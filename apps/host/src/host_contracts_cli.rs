@@ -556,7 +556,6 @@ mod tests {
                 "bot-acp",
                 "bot-agent-bridge",
                 "workflows",
-                "skills-rules",
                 "tools-workspace",
                 "dev-workspace",
             ] {
@@ -595,8 +594,6 @@ mod tests {
             assert!(has_legacy("bot-agent-bridge", "0.2.2"));
             assert!(has_legacy("workflows", "0.2.1"));
             assert!(has_legacy("workflows", "0.3.1"));
-            assert!(has_legacy("skills-rules", "0.3.0"));
-            assert!(has_legacy("skills-rules", "0.3.4"));
             assert!(has_legacy("dev-workspace", "0.2.2"));
             assert!(has_legacy("dev-workspace", "0.2.3"));
         }

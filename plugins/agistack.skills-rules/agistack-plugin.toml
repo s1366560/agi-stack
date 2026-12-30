@@ -16,9 +16,11 @@ projections = []
 [compatibility]
 host_api = "^0.2.0"
 platforms = ["*"]
-
-[compatibility.service_contracts]
-skills-rules = "^1.0.0"
+required_capabilities = [
+    "host_port:plugin_assets",
+    "host_port:workspace_fs",
+    "wasm_abi:interval:v1",
+]
 
 [runtime]
 parallel = true
@@ -29,6 +31,11 @@ allowed_host_tools = []
 mcp_servers = []
 
 [runtime.limits]
+
+[[runtime.intervals]]
+id = "skills-watcher"
+topic = "skills.watcher.tick"
+interval_ms = 2000
 
 [[dependencies]]
 target = "capability:dev-workspace"
@@ -43,6 +50,7 @@ required = [
     "event:intercept:tools.catalog",
     "event:intercept:agent.pre_step",
     "event:handle:tools.invoke.skill",
+    "event:handle:skills.watcher.tick",
     "event:handle:skills.mount_dir",
     "event:handle:skills.unmount_dir",
     "event:handle:skills.register_runtime",
@@ -58,15 +66,13 @@ required = [
     "event:publish:skills.changed",
     "event:publish:skills.activated",
     "event:request:agent.command.authorize",
-    "event:request:host.service.skills-rules",
+    "event:request:host.workspace_fs",
+    "event:request:host.plugin_assets",
     "storage:kv:self",
     "route:register:/skills",
     "route:register:/skills/{name}",
     "route:register:/rules",
     "route:register:/reload",
-    "event:request:workspace.snapshot",
-    "event:subscribe:host.plugin.activated",
-    "event:subscribe:host.plugin.deactivated",
 ]
 optional = ["ui:notify"]
 
@@ -104,17 +110,13 @@ description = "Synchronously invalidate skill caches after host file mutations"
 topic = "skills.provider.invalidate"
 description = "Invalidate cached entries from an external skill provider"
 
-[[events.subscribes]]
-topic = "host.plugin.activated"
-description = "Reconcile the workspace provider lifecycle"
-
-[[events.subscribes]]
-topic = "host.plugin.deactivated"
-description = "Reconcile the workspace provider lifecycle"
-
 [[events.handles]]
 topic = "tools.invoke.skill"
 description = "Load canonical instructions and resource base for an enabled skill"
+
+[[events.handles]]
+topic = "skills.watcher.tick"
+description = "Poll workspace and user skill roots for external filesystem changes"
 
 [[events.handles]]
 topic = "skills.mount_dir"
@@ -161,6 +163,7 @@ description = "Advertise single skill tool"
 [[events.intercepts]]
 topic = "agent.pre_step"
 priority = 20
+phase = "post"
 description = "Publish durable KV-cache-safe skill catalog and resolve /name invocations"
 
 [[routes]]

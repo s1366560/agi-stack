@@ -81,7 +81,6 @@ export function release(kit,id,edits,legacy,{desktopHelper,firstManifest}={}) {
   const [name,old]={
     'agent-runtime':['AgentRuntimeGuest','0.2.6'],
     'llm-router':['LlmRouterGuest','0.2.4'],
-    'skills-rules':['SkillsRulesGuest','0.2.3'],
     'bot':['BotGuest','0.2.3'],
     'bot-agent-bridge':['AgentBridgeGuest','0.2.2'],
     'bot-acp':['AcpBridgeGuest','0.2.2'],
@@ -93,7 +92,6 @@ export function release(kit,id,edits,legacy,{desktopHelper,firstManifest}={}) {
     // The 0.2.6 signer never granted a dedicated continuation route.
     assert.doesNotMatch(previous, /\/operations\/\{id\}\/resume/);
   }
-  if (id==='skills-rules') previous=withoutUi(previous);
   writeFileSync(join(dir,manifest),previous);
   writeFileSync(join(backend,'src/guest.rs'),
     'agistack_plugin_sdk::delegate_service!('+name+', '+name+'Factory, "'+id+'");\n');

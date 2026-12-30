@@ -3,17 +3,12 @@
 //! read/write/fingerprint access to authorized workspace roots without ambient FS.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use agistack_agent_runtime_contracts::{AGENT_RUNTIME_PLUGIN_ID, TOPIC_AGENT_CMD_AUTHORIZE};
-use agistack_dev_workspace_contracts::{DEV_WORKSPACE_PLUGIN_ID, TOPIC_WORKSPACE_SNAPSHOT};
 use agistack_runtime::{
     EventEnvelope, HostKernel, PermissionGrantTable, PrincipalContext, RuntimeError, RuntimeResult,
     ScopedIdentityPort, CAP_HOST_PORT_WORKSPACE_FS, HOST_WORKSPACE_FS,
-};
-use agistack_workspace_policy::dev_workspace_fs::{
-    validate_mounted_root, validate_workspace_root_allowed,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -24,14 +19,18 @@ use crate::workspace_fs_ops::{
     MAX_TREE_DEPTH, MAX_TREE_ENTRIES,
 };
 
-const CAP_WORKSPACE_FS: &str = "event:request:host.workspace_fs";
+#[path = "workspace_fs_roots.rs"]
+mod roots;
+
+pub(super) const CAP_WORKSPACE_FS: &str = "event:request:host.workspace_fs";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum FsScope {
+pub(super) enum FsScope {
     ActiveWorkspace,
     SessionCall,
     Session,
+    Selection,
     UserHome,
 }
 
@@ -44,6 +43,10 @@ enum WorkspaceFsRequest {
         session_id: Option<String>,
         #[serde(default)]
         create_if_missing: bool,
+        #[serde(default)]
+        selection: Option<Value>,
+        #[serde(default)]
+        check_roots: Vec<String>,
     },
     ListDir {
         scope: FsScope,
@@ -53,6 +56,8 @@ enum WorkspaceFsRequest {
         rel_path: String,
         #[serde(default)]
         session_id: Option<String>,
+        #[serde(default)]
+        selection: Option<Value>,
         #[serde(default)]
         symlink_policy: SymlinkPolicy,
     },
@@ -64,6 +69,8 @@ enum WorkspaceFsRequest {
         rel_path: String,
         #[serde(default)]
         session_id: Option<String>,
+        #[serde(default)]
+        selection: Option<Value>,
         #[serde(default = "default_tree_depth")]
         max_depth: usize,
         #[serde(default = "default_tree_entries")]
@@ -78,6 +85,8 @@ enum WorkspaceFsRequest {
         rel_path: String,
         #[serde(default)]
         session_id: Option<String>,
+        #[serde(default)]
+        selection: Option<Value>,
         #[serde(default = "default_max_bytes")]
         max_bytes: usize,
         #[serde(default)]
@@ -129,12 +138,12 @@ struct WatcherState {
     registered_activations: BTreeSet<(String, u64)>,
 }
 
-struct WorkspaceFsAuthority {
-    kernel: HostKernel,
-    default_workspace_root: PathBuf,
-    permissions: PermissionGrantTable,
+pub(super) struct WorkspaceFsAuthority {
+    pub(super) kernel: HostKernel,
+    pub(super) default_workspace_root: PathBuf,
+    pub(super) permissions: PermissionGrantTable,
     identity: Option<Arc<dyn ScopedIdentityPort>>,
-    dev_workspace_seen: AtomicBool,
+    pub(super) dev_workspace_seen: AtomicBool,
     watchers: Arc<Mutex<WatcherState>>,
 }
 
@@ -177,7 +186,7 @@ fn event_principal(env: &EventEnvelope) -> PrincipalContext {
     principal
 }
 
-fn user_home_dir() -> Option<PathBuf> {
+pub(super) fn user_home_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)?;
@@ -203,11 +212,11 @@ fn check_user_home_rel(rel_path: &str) -> Result<(), (u16, String)> {
 }
 
 impl WorkspaceFsAuthority {
-    fn is_cloud(&self) -> bool {
+    pub(super) fn is_cloud(&self) -> bool {
         self.kernel.context().label() == "cloud"
     }
 
-    fn is_dynamic(&self) -> bool {
+    pub(super) fn is_dynamic(&self) -> bool {
         matches!(self.kernel.context().label(), "desktop" | "test")
     }
 
@@ -255,206 +264,6 @@ impl WorkspaceFsAuthority {
         Ok(())
     }
 
-    async fn resolve_active_workspace_roots(&self) -> (Vec<PathBuf>, u32) {
-        if self.is_dynamic() {
-            let snap_env = EventEnvelope::new(
-                TOPIC_WORKSPACE_SNAPSHOT,
-                "host",
-                &PrincipalContext::system(),
-                json!({}),
-            );
-            if let Ok(payload) = self
-                .kernel
-                .events()
-                .request_to_in(self.kernel.scope(), DEV_WORKSPACE_PLUGIN_ID, snap_env)
-                .await
-            {
-                let rev = payload
-                    .get("revision")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(0);
-                let raw_roots: Vec<String> = payload
-                    .get("roots")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .or_else(|| {
-                        payload
-                            .get("root")
-                            .and_then(Value::as_str)
-                            .map(|s| vec![s.to_owned()])
-                    })
-                    .unwrap_or_default();
-                let validated: Vec<PathBuf> = raw_roots
-                    .into_iter()
-                    .filter_map(|raw| {
-                        let p = PathBuf::from(raw).canonicalize().ok()?;
-                        validate_mounted_root(&p).ok()?;
-                        Some(p)
-                    })
-                    .collect();
-                if !validated.is_empty() {
-                    self.dev_workspace_seen.store(true, Ordering::Release);
-                    return (validated, rev);
-                }
-                if self.dev_workspace_seen.load(Ordering::Acquire) {
-                    return (Vec::new(), rev);
-                }
-            } else if self.dev_workspace_seen.load(Ordering::Acquire) {
-                // dev-workspace was previously active and is now deactivated/unavailable.
-                return (Vec::new(), 0);
-            }
-        }
-        let fallback = self
-            .default_workspace_root
-            .canonicalize()
-            .ok()
-            .filter(|p| p.is_dir() && validate_workspace_root_allowed(p).is_ok());
-        match fallback {
-            Some(root) => (vec![root], 0),
-            None => (Vec::new(), 0),
-        }
-    }
-
-    async fn resolve_session_call_roots(&self, principal: &PrincipalContext) -> RuntimeResult<Vec<PathBuf>> {
-        let Some(turn_ctx) = agistack_harness::event_bridge::current_turn_workspace() else {
-            return Err(RuntimeError::PermissionDenied {
-                plugin: "host.workspace_fs".into(),
-                capability: CAP_WORKSPACE_FS.into(),
-                reason: "session_call scope requires an active Host-attested turn context".into(),
-            });
-        };
-        let (available, _) = self.resolve_active_workspace_roots().await;
-        let is_cloud = self.is_cloud();
-        let mut payload = json!({ "session_id": turn_ctx.session_id });
-        if let Some(root) = &turn_ctx.workspace_root {
-            payload["workspace_root"] = json!(root);
-        }
-        if let Some(snap) = &turn_ctx.workspace_snapshot {
-            payload["workspace_snapshot"] = json!(snap);
-        }
-        let tool_principal = PrincipalContext {
-            tenant_id: principal.tenant_id.clone(),
-            user_id: format!("session:{}", turn_ctx.session_id),
-            email: String::new(),
-            role: "member".into(),
-            permissions: BTreeSet::new(),
-            auth_method: "session_tool".into(),
-        };
-        let attested_env = EventEnvelope::new(
-            &turn_ctx.origin_topic,
-            AGENT_RUNTIME_PLUGIN_ID,
-            &tool_principal,
-            payload,
-        );
-        let binding_pair = turn_ctx.binding.clone();
-        let sid = turn_ctx.session_id.clone();
-        tokio::task::spawn_blocking(move || {
-            agistack_workspace_policy::resolve_scoped_call_roots(
-                &attested_env,
-                available,
-                is_cloud,
-                binding_pair
-                    .as_ref()
-                    .map(|b| (sid.as_str(), b.as_ref())),
-            )
-        })
-        .await
-        .map_err(|e| RuntimeError::Other(e.to_string()))?
-    }
-
-    async fn resolve_session_roots(
-        &self,
-        principal: &PrincipalContext,
-        session_id: &str,
-        create_if_missing: bool,
-    ) -> RuntimeResult<Vec<PathBuf>> {
-        let auth_env = EventEnvelope::new(
-            TOPIC_AGENT_CMD_AUTHORIZE,
-            "host",
-            principal,
-            json!({
-                "session_id": session_id,
-                "create_if_missing": create_if_missing,
-                "include_workspace": true,
-            }),
-        );
-        let scope_reply = self
-            .kernel
-            .events()
-            .request_to_in(self.kernel.scope(), AGENT_RUNTIME_PLUGIN_ID, auth_env)
-            .await?;
-        let (active_roots, _) = self.resolve_active_workspace_roots().await;
-        if let Some(val) = scope_reply
-            .get("workspace_binding")
-            .filter(|v| !v.is_null())
-        {
-            if !self.is_dynamic()
-                || scope_reply["tenant_id"] != "default"
-                || scope_reply["session_id"] != session_id
-            {
-                return Err(RuntimeError::PermissionDenied {
-                    plugin: "host.workspace_fs".into(),
-                    capability: CAP_WORKSPACE_FS.into(),
-                    reason: "invalid session workspace binding".into(),
-                });
-            }
-            let binding: agistack_core::agent::session::SessionWorkspaceBinding =
-                serde_json::from_value(val.clone())
-                    .map_err(|_| RuntimeError::Other("invalid session workspace binding".into()))?;
-            if binding.is_no_workspace() {
-                return Ok(Vec::new());
-            }
-            let paths = tokio::task::spawn_blocking(move || {
-                agistack_workspace_policy::bound_workspace_roots(&binding)
-            })
-            .await
-            .map_err(|e| RuntimeError::Other(e.to_string()))?
-            .map_err(RuntimeError::Other)?;
-            if paths.first().and_then(|p| p.to_str()) != scope_reply["workspace_root"].as_str() {
-                return Err(RuntimeError::PermissionDenied {
-                    plugin: "host.workspace_fs".into(),
-                    capability: CAP_WORKSPACE_FS.into(),
-                    reason: "session primary workspace folder mismatch".into(),
-                });
-            }
-            return Ok(paths);
-        }
-        Ok(active_roots)
-    }
-
-    async fn resolve_roots_for_scope(
-        &self,
-        scope: FsScope,
-        principal: &PrincipalContext,
-        session_id: Option<&str>,
-        create_if_missing: bool,
-    ) -> RuntimeResult<(Vec<PathBuf>, u32)> {
-        match scope {
-            FsScope::ActiveWorkspace => Ok(self.resolve_active_workspace_roots().await),
-            FsScope::SessionCall => Ok((self.resolve_session_call_roots(principal).await?, 0)),
-            FsScope::Session => {
-                let sid = session_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| RuntimeError::Other("session_id is required".into()))?;
-                Ok((
-                    self.resolve_session_roots(principal, sid, create_if_missing)
-                        .await?,
-                    0,
-                ))
-            }
-            FsScope::UserHome => {
-                if self.is_cloud() {
-                    return Ok((Vec::new(), 0));
-                }
-                match user_home_dir() {
-                    Some(home) => Ok((vec![home], 0)),
-                    None => Ok((Vec::new(), 0)),
-                }
-            }
-        }
-    }
-
     fn ensure_watcher_cleanup(&self, plugin: &str, activation: u64) {
         if activation == 0 {
             return;
@@ -498,15 +307,33 @@ impl WorkspaceFsAuthority {
                 scope,
                 session_id,
                 create_if_missing,
+                selection,
+                check_roots,
             } => {
                 let (roots, revision) = self
                     .resolve_roots_for_scope(
+                        &plugin,
                         scope,
                         &principal,
                         session_id.as_deref(),
                         create_if_missing,
+                        selection.as_ref(),
                     )
                     .await?;
+                let active_roots = if scope == FsScope::ActiveWorkspace {
+                    roots.clone()
+                } else {
+                    self.resolve_active_workspace_roots().await.0
+                };
+                let is_primary_active = !roots.is_empty() && roots.first() == active_roots.first();
+                let check_match = if check_roots.is_empty() {
+                    None
+                } else {
+                    let parsed = self
+                        .validate_check_roots(&check_roots)
+                        .map_err(|(code, msg)| map_fs_err(&plugin, code, msg))?;
+                    Some(parsed == active_roots)
+                };
                 let items: Vec<Value> = roots
                     .iter()
                     .enumerate()
@@ -524,18 +351,25 @@ impl WorkspaceFsAuthority {
                         })
                     })
                     .collect();
-                Ok(json!({
+                let mut out = json!({
                     "roots": items,
                     "revision": revision,
                     "dynamic": self.is_dynamic(),
                     "is_cloud": self.is_cloud(),
-                }))
+                    "is_primary_active": is_primary_active,
+                    "caller_superadmin": principal.is_platform_superadmin(),
+                });
+                if let Some(matched) = check_match {
+                    out["check_roots_match_active"] = json!(matched);
+                }
+                Ok(out)
             }
             WorkspaceFsRequest::ListDir {
                 scope,
                 root_index,
                 rel_path,
                 session_id,
+                selection,
                 symlink_policy,
             } => {
                 if scope == FsScope::UserHome {
@@ -545,7 +379,14 @@ impl WorkspaceFsAuthority {
                     check_user_home_rel(&rel_path).map_err(|(_, m)| RuntimeError::Other(m))?;
                 }
                 let (roots, _) = self
-                    .resolve_roots_for_scope(scope, &principal, session_id.as_deref(), false)
+                    .resolve_roots_for_scope(
+                        &plugin,
+                        scope,
+                        &principal,
+                        session_id.as_deref(),
+                        false,
+                        selection.as_ref(),
+                    )
                     .await?;
                 let Some(root) = roots.get(root_index).cloned() else {
                     return Ok(json!({ "exists": false, "entries": [] }));
@@ -562,6 +403,7 @@ impl WorkspaceFsAuthority {
                 root_index,
                 rel_path,
                 session_id,
+                selection,
                 max_depth,
                 max_entries,
                 symlink_policy,
@@ -573,7 +415,14 @@ impl WorkspaceFsAuthority {
                     check_user_home_rel(&rel_path).map_err(|(_, m)| RuntimeError::Other(m))?;
                 }
                 let (roots, _) = self
-                    .resolve_roots_for_scope(scope, &principal, session_id.as_deref(), false)
+                    .resolve_roots_for_scope(
+                        &plugin,
+                        scope,
+                        &principal,
+                        session_id.as_deref(),
+                        false,
+                        selection.as_ref(),
+                    )
                     .await?;
                 let Some(root) = roots.get(root_index).cloned() else {
                     return Ok(json!({ "exists": false, "truncated": false, "entries": [] }));
@@ -590,6 +439,7 @@ impl WorkspaceFsAuthority {
                 root_index,
                 rel_path,
                 session_id,
+                selection,
                 max_bytes,
                 truncate,
                 include_file_version,
@@ -602,7 +452,14 @@ impl WorkspaceFsAuthority {
                     check_user_home_rel(&rel_path).map_err(|(_, m)| RuntimeError::Other(m))?;
                 }
                 let (roots, _) = self
-                    .resolve_roots_for_scope(scope, &principal, session_id.as_deref(), false)
+                    .resolve_roots_for_scope(
+                        &plugin,
+                        scope,
+                        &principal,
+                        session_id.as_deref(),
+                        false,
+                        selection.as_ref(),
+                    )
                     .await?;
                 let Some(root) = roots.get(root_index).cloned() else {
                     return Ok(json!({ "exists": false }));
@@ -709,7 +566,7 @@ impl WorkspaceFsAuthority {
                         continue;
                     }
                     let (roots, _) = self
-                        .resolve_roots_for_scope(s, &principal, None, false)
+                        .resolve_roots_for_scope(&plugin, s, &principal, None, false, None)
                         .await?;
                     let filtered_dirs: Vec<String> = if s == FsScope::UserHome {
                         dirs.iter()

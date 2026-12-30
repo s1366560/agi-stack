@@ -79,6 +79,26 @@ impl SkillsRulesPlugin {
     pub fn build_manifest() -> PluginManifestV2 {
         let mut manifest = crate::manifest();
         manifest.runtime.parallel = false;
+        manifest.runtime.intervals.clear();
+        for perm in [
+            "event:request:workspace.snapshot",
+            "event:subscribe:host.plugin.activated",
+            "event:subscribe:host.plugin.deactivated",
+        ] {
+            if !manifest.permissions.required.iter().any(|p| p == perm) {
+                manifest.permissions.required.push(perm.into());
+            }
+        }
+        for topic in ["host.plugin.activated", "host.plugin.deactivated"] {
+            if !manifest.events.subscribes.iter().any(|s| s.topic == topic) {
+                if let Ok(spec) = serde_json::from_value(json!({
+                    "topic": topic,
+                    "description": "Reconcile the workspace provider lifecycle",
+                })) {
+                    manifest.events.subscribes.push(spec);
+                }
+            }
+        }
         manifest
     }
 }

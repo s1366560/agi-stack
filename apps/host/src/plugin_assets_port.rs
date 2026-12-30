@@ -14,13 +14,13 @@ use agistack_runtime::{
     PrincipalContext, RuntimeError, RuntimeResult, ScopedIdentityPort, CAP_HOST_PORT_PLUGIN_ASSETS,
     HOST_PLUGIN_ASSETS,
 };
-use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::workspace_fs_ops::{
-    list_dir_entries, list_tree_entries, read_text_file, SymlinkPolicy, MAX_READ_BYTES,
-    MAX_TREE_DEPTH, MAX_TREE_ENTRIES,
-};
+use crate::workspace_fs_ops::{list_dir_entries, list_tree_entries, read_text_file, SymlinkPolicy};
+
+#[path = "plugin_assets_types.rs"]
+mod types;
+use types::PluginAssetsRequest;
 
 const CAP_PLUGIN_ASSETS: &str = "event:request:host.plugin_assets";
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(3);
@@ -32,6 +32,7 @@ struct MountEntry {
     activation_id: u64,
     kind: PluginAssetKind,
     canonical_dir: PathBuf,
+    compat: bool,
 }
 
 #[derive(Clone)]
@@ -68,96 +69,6 @@ pub(crate) struct PluginAssetsRegistry {
     identity: Option<Arc<dyn ScopedIdentityPort>>,
     state: Arc<Mutex<AssetsState>>,
     next_id: AtomicU64,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-enum PluginAssetsRequest {
-    ListMounts {
-        #[serde(default)]
-        kind: Option<String>,
-    },
-    ListDir {
-        mount_id: String,
-        #[serde(default)]
-        rel_path: String,
-    },
-    ListTree {
-        mount_id: String,
-        #[serde(default)]
-        rel_path: String,
-        #[serde(default = "default_depth")]
-        max_depth: usize,
-        #[serde(default = "default_entries")]
-        max_entries: usize,
-    },
-    ReadText {
-        mount_id: String,
-        rel_path: String,
-        #[serde(default = "default_max_bytes")]
-        max_bytes: usize,
-        #[serde(default)]
-        truncate: bool,
-    },
-    RegisterCompatMount {
-        owner_plugin: String,
-        kind: String,
-        dir: String,
-    },
-    UnregisterCompatMount {
-        owner_plugin: String,
-        kind: String,
-    },
-    EphemeralPut {
-        namespace: String,
-        owner_plugin: String,
-        key: String,
-        value: Value,
-    },
-    EphemeralDelete {
-        namespace: String,
-        owner_plugin: String,
-        key: String,
-    },
-    EphemeralList {
-        namespace: String,
-    },
-    ProviderRegister {
-        namespace: String,
-        owner_plugin: String,
-        provider_id: String,
-        #[serde(default)]
-        rank: i32,
-        list_topic: String,
-        load_topic: String,
-    },
-    ProviderUnregister {
-        namespace: String,
-        owner_plugin: String,
-        provider_id: String,
-    },
-    ProviderList {
-        namespace: String,
-    },
-    ProviderQuery {
-        namespace: String,
-        provider_key: String,
-        mode: String,
-        #[serde(default)]
-        payload: Value,
-    },
-}
-
-fn default_depth() -> usize {
-    MAX_TREE_DEPTH
-}
-
-fn default_entries() -> usize {
-    MAX_TREE_ENTRIES
-}
-
-fn default_max_bytes() -> usize {
-    MAX_READ_BYTES
 }
 
 pub(crate) fn register(
@@ -219,6 +130,7 @@ impl PluginAssetMountPort for PluginAssetsRegistry {
                 activation_id,
                 kind,
                 canonical_dir: canon,
+                compat: false,
             },
         );
         Ok(mount_id)
@@ -376,13 +288,18 @@ impl PluginAssetsRegistry {
                     })?),
                     None => None,
                 };
-                let mounts: Vec<MountEntry> = {
+                let mut mounts: Vec<MountEntry> = {
                     let guard = self
                         .state
                         .lock()
                         .map_err(|_| RuntimeError::Other("plugin assets lock poisoned".into()))?;
                     guard.mounts.values().cloned().collect()
                 };
+                mounts.sort_by(|a, b| {
+                    a.owner_plugin
+                        .cmp(&b.owner_plugin)
+                        .then_with(|| a.mount_id.cmp(&b.mount_id))
+                });
                 let items: Vec<Value> = mounts
                     .into_iter()
                     .filter(|m| filter.is_none_or(|k| m.kind == k))
@@ -455,6 +372,44 @@ impl PluginAssetsRegistry {
             } => {
                 let asset_kind = PluginAssetKind::parse(&kind)
                     .ok_or_else(|| RuntimeError::Other(format!("invalid asset kind '{kind}'")))?;
+                let candidate = PathBuf::from(&dir).canonicalize().map_err(|_| {
+                    RuntimeError::PermissionDenied {
+                        plugin: caller_plugin.clone(),
+                        capability: CAP_PLUGIN_ASSETS.into(),
+                        reason: "compat mount directory does not exist".into(),
+                    }
+                })?;
+                if !candidate.is_dir() {
+                    return Err(RuntimeError::PermissionDenied {
+                        plugin: caller_plugin,
+                        capability: CAP_PLUGIN_ASSETS.into(),
+                        reason: "compat mount path is not a directory".into(),
+                    });
+                }
+                let activation_id = self.kernel.execution_activation(&owner_plugin).unwrap_or(0);
+                // If the Host's trusted PluginAssetMountPort already registered this exact
+                // canonical directory from the plugin's verified [assets] block (including during
+                // parallel staging before PluginManager commits the new package), acknowledge it
+                // without duplicating the mount or requiring committed package_dir lookup.
+                let existing_id = {
+                    let guard = self
+                        .state
+                        .lock()
+                        .map_err(|_| RuntimeError::Other("plugin assets lock poisoned".into()))?;
+                    guard
+                        .mounts
+                        .values()
+                        .find(|m| {
+                            m.owner_plugin == owner_plugin
+                                && m.kind == asset_kind
+                                && m.canonical_dir == candidate
+                                && (!m.compat || m.activation_id == activation_id)
+                        })
+                        .map(|m| m.mount_id.clone())
+                };
+                if let Some(mount_id) = existing_id {
+                    return Ok(json!({ "mounted": true, "mount_id": mount_id }));
+                }
                 let pkg_dir = self
                     .manager
                     .as_ref()
@@ -468,14 +423,7 @@ impl PluginAssetsRegistry {
                             "compat mount denied: '{owner_plugin}' has no verified installed package directory"
                         ),
                     })?;
-                let candidate = PathBuf::from(&dir).canonicalize().map_err(|_| {
-                    RuntimeError::PermissionDenied {
-                        plugin: caller_plugin.clone(),
-                        capability: CAP_PLUGIN_ASSETS.into(),
-                        reason: "compat mount directory does not exist".into(),
-                    }
-                })?;
-                if !candidate.is_dir() || !candidate.starts_with(&pkg_dir) {
+                if !candidate.starts_with(&pkg_dir) {
                     return Err(RuntimeError::PermissionDenied {
                         plugin: caller_plugin,
                         capability: CAP_PLUGIN_ASSETS.into(),
@@ -483,14 +431,26 @@ impl PluginAssetsRegistry {
                             .into(),
                     });
                 }
-                let activation_id = self.kernel.execution_activation(&owner_plugin).unwrap_or(0);
                 self.ensure_owner_cleanup(&owner_plugin, activation_id);
-                let mount_id = self.mount_dir(
-                    &owner_plugin,
-                    activation_id,
-                    asset_kind,
-                    candidate.to_string_lossy().into_owned(),
-                )?;
+                let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+                let mount_id = format!("mnt-{seq}");
+                {
+                    let mut guard = self
+                        .state
+                        .lock()
+                        .map_err(|_| RuntimeError::Other("plugin assets lock poisoned".into()))?;
+                    guard.mounts.insert(
+                        mount_id.clone(),
+                        MountEntry {
+                            mount_id: mount_id.clone(),
+                            owner_plugin,
+                            activation_id,
+                            kind: asset_kind,
+                            canonical_dir: candidate,
+                            compat: true,
+                        },
+                    );
+                }
                 Ok(json!({ "mounted": true, "mount_id": mount_id }))
             }
             PluginAssetsRequest::UnregisterCompatMount { owner_plugin, kind } => {
@@ -502,9 +462,9 @@ impl PluginAssetsRegistry {
                         .lock()
                         .map_err(|_| RuntimeError::Other("plugin assets lock poisoned".into()))?;
                     let before = guard.mounts.len();
-                    guard
-                        .mounts
-                        .retain(|_, m| !(m.owner_plugin == owner_plugin && m.kind == asset_kind));
+                    guard.mounts.retain(|_, m| {
+                        !(m.compat && m.owner_plugin == owner_plugin && m.kind == asset_kind)
+                    });
                     before - guard.mounts.len()
                 };
                 Ok(json!({ "unmounted": removed > 0, "count": removed }))

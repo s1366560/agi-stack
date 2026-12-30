@@ -144,8 +144,8 @@ async fn activation_bound_mounts_ephemeral_and_compat_mount_fail_closed() {
     assert_eq!(text["exists"], true);
     assert_eq!(text["content"], "# Hello Skill\n");
 
-    // register_compat_mount fails closed when owner has no verified package_dir.
-    let compat_denied = reader_api
+    // register_compat_mount idempotently acknowledges an exact Host-verified [assets] mount.
+    let compat_ack = reader_api
         .events_request(
             &owner,
             HOST_PLUGIN_ASSETS,
@@ -154,6 +154,25 @@ async fn activation_bound_mounts_ephemeral_and_compat_mount_fail_closed() {
                 "owner_plugin": "demo.pack",
                 "kind": "skills",
                 "dir": skills_dir.to_string_lossy()
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(compat_ack["mounted"], true);
+    assert_eq!(compat_ack["mount_id"], mount_id);
+
+    // register_compat_mount fails closed when dir is outside verified [assets] mounts and owner has no verified package_dir.
+    let other_dir = tmp.path().join("unverified");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let compat_denied = reader_api
+        .events_request(
+            &owner,
+            HOST_PLUGIN_ASSETS,
+            json!({
+                "op": "register_compat_mount",
+                "owner_plugin": "demo.pack",
+                "kind": "skills",
+                "dir": other_dir.to_string_lossy()
             }),
         )
         .await;

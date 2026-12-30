@@ -8,7 +8,7 @@ rust-version.workspace = true
 
 [features]
 default = []
-current = ["cua", "opensky", "cloud-edge", "cloud-sandbox", "agent-runtime", "dev-workspace", "llm-router", "mcp", "skills-rules", "tools-workspace", "bot", "bot-acp", "bot-agent-bridge", "orchestration", "workflows"]
+current = ["cua", "opensky", "cloud-edge", "cloud-sandbox", "agent-runtime", "dev-workspace", "llm-router", "mcp", "tools-workspace", "bot", "bot-acp", "bot-agent-bridge", "orchestration", "workflows"]
 agent-runtime = ["dep:agistack-agent-runtime"]
 dev-workspace = ["dep:agistack-dev-workspace"]
 llm-router = ["dep:agistack-llm-router"]
@@ -16,7 +16,6 @@ mcp = ["dep:agistack-mcp-plugin", "dep:agistack-automation-control"]
 legacy-memory-graph = ["dep:agistack-memory-graph-plugin"]
 opensky = ["dep:agistack-opensky-plugin"]
 legacy-ptc-wasm = ["dep:agistack-ptc-wasm-plugin"]
-skills-rules = ["dep:agistack-skills-rules-plugin"]
 tools-workspace = ["dep:agistack-tools-workspace"]
 bot = ["dep:agistack-bot"]
 bot-acp = ["dep:agistack-bot-acp"]
@@ -40,7 +39,6 @@ agistack-llm-router = { path = "../../plugins/agistack.llm-router/backend", feat
 agistack-mcp-plugin = { path = "../../plugins/agistack.mcp/backend", features = ["in-host"], optional = true }
 agistack-memory-graph-plugin = { path = "../../plugins/agistack.memory-graph/backend", features = ["in-host"], optional = true }
 agistack-ptc-wasm-plugin = { path = "../../plugins/agistack.ptc-wasm/backend", features = ["in-host"], optional = true }
-agistack-skills-rules-plugin = { path = "../../plugins/agistack.skills-rules/backend", features = ["in-host"], optional = true }
 agistack-tools-workspace = { path = "../../plugins/agistack.tools-workspace/backend", features = ["in-host"], optional = true }
 agistack-bot = { path = "../../plugins/agistack.bot/backend", features = ["in-host"], optional = true }
 agistack-bot-acp = { path = "../../plugins/agistack.bot-acp/backend", features = ["in-host"], optional = true }

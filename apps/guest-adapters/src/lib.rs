@@ -25,17 +25,9 @@ mod dev_workspace;
     feature = "dev-workspace",
     feature = "agent-runtime",
     feature = "tools-workspace",
-    feature = "skills-rules",
     feature = "workflows"
 ))]
 pub mod dev_workspace_registry;
-#[cfg(any(
-    feature = "dev-workspace",
-    feature = "agent-runtime",
-    feature = "tools-workspace",
-    feature = "skills-rules",
-    feature = "workflows"
-))]
 pub mod workspace_sync;
 
 #[cfg(feature = "legacy-memory-graph")]
@@ -349,26 +341,6 @@ impl Resources {
                 Arc::new(factory)
             },
         )?;
-        #[cfg(feature = "skills-rules")]
-        {
-            let root = self.workspace_root.clone();
-            kernel.register_guest_adapter_with_contracts(
-                agistack_skills_rules_plugin::manifest(),
-                service_versions(
-                    "skills-rules",
-                    agistack_skills_rules_plugin::manifest(),
-                    &self.runtime_profile,
-                    &["0.3.0", "0.3.1", "0.3.2", "0.3.3", "0.3.4"],
-                    agistack_skills_rules_plugin::legacy_service_manifest,
-                ),
-                move || {
-                    Arc::new(agistack_skills_rules_plugin::SkillsRulesFactory::new(
-                        dev_workspace_registry::canonicalize_or_keep(&root),
-                        Arc::new(workspace_sync::WorkspaceAdapter),
-                    ))
-                },
-            )?;
-        }
         #[cfg(feature = "tools-workspace")]
         {
             let root = self.workspace_root.clone();
@@ -464,7 +436,6 @@ impl Resources {
     feature = "dev-workspace",
     feature = "mcp",
     feature = "orchestration",
-    feature = "skills-rules",
     feature = "workflows"
 ))]
 fn service_versions(
