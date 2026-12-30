@@ -516,6 +516,20 @@ mod tests {
         assert!(exported
             .capabilities
             .contains(&agistack_runtime::CAP_HOST_PORT_MEMORY_GRAPH.to_owned()));
+        for cap in [
+            agistack_runtime::CAP_WASM_ABI_TIMER_V1,
+            agistack_runtime::CAP_WASM_ABI_INTERVAL_V1,
+            agistack_runtime::CAP_WASM_ABI_SHARED_CATALOG_V1,
+            agistack_runtime::CAP_WASM_ABI_POLICY_RETENTION_V1,
+            agistack_runtime::CAP_HOST_PORT_TASK,
+            agistack_runtime::CAP_HOST_PORT_WORKSPACE_FS,
+            agistack_runtime::CAP_HOST_PORT_PLUGIN_ASSETS,
+        ] {
+            assert!(
+                exported.capabilities.contains(&cap.to_owned()),
+                "missing advertised capability {cap}"
+            );
+        }
         assert_eq!(exported.host_binary_sha256.len(), 64);
         assert_eq!(exported.host_binary_size, 28);
         assert_eq!(

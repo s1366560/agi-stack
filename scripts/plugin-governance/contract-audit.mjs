@@ -138,6 +138,7 @@ export function computeAuthorizationContractFingerprint(manifest) {
   }));
 
   const intercepts = (Array.isArray(manifest?.events?.intercepts) ? manifest.events.intercepts : []).map((e) => ({
+    ...(e.phase && e.phase !== 'pre' ? { phase: e.phase } : {}),
     priority: e.priority ?? 0,
     short_circuit: e.short_circuit === true,
     topic: e.topic,
@@ -160,6 +161,11 @@ export function computeAuthorizationContractFingerprint(manifest) {
         version_range: d.version_range ?? null,
       }
   ));
+
+  const intervals = Array.isArray(manifest?.runtime?.intervals) ? manifest.runtime.intervals : [];
+  const policyRetention = isPlainObject(manifest?.runtime?.policy_retention)
+    ? manifest.runtime.policy_retention
+    : null;
 
   const settings = manifest?.settings ?? {};
   const envelope = {
@@ -189,8 +195,26 @@ export function computeAuthorizationContractFingerprint(manifest) {
       activation: manifest?.runtime?.activation ?? null,
       execution: manifest?.runtime?.execution ?? null,
       ...(manifest?.runtime?.desktop_helper ? { desktop_helper: manifest.runtime.desktop_helper.program } : {}),
+      ...(intervals.length > 0
+        ? {
+          intervals: intervals.map((i) => ({
+            id: i.id,
+            interval_ms: i.interval_ms,
+            topic: i.topic,
+          })),
+        }
+        : {}),
       kind: manifest?.runtime?.kind ?? 'declarative',
       parallel: manifest?.runtime?.parallel === true,
+      ...(policyRetention
+        ? {
+          policy_retention: {
+            active_states: Array.isArray(policyRetention.active_states) ? policyRetention.active_states : [],
+            journal_category: policyRetention.journal_category,
+            terminal_states: Array.isArray(policyRetention.terminal_states) ? policyRetention.terminal_states : [],
+          },
+        }
+        : {}),
     },
     settings: {
       patch_fields: Array.isArray(settings.patch_fields) ? settings.patch_fields : null,
@@ -257,6 +281,8 @@ export function extractManifestContractSummary(manifest) {
   const serviceNames = extractRequestedHostServices(manifest);
   const requiredPerms = Array.isArray(manifest?.permissions?.required) ? manifest.permissions.required : [];
   const optionalPerms = Array.isArray(manifest?.permissions?.optional) ? manifest.permissions.optional : [];
+  const intervals = Array.isArray(manifest?.runtime?.intervals) ? manifest.runtime.intervals : [];
+  const hasPolicyRetention = isPlainObject(manifest?.runtime?.policy_retention);
   if (runtimeExecution === 'process' && runtimeActivation === 'on_request') {
     const routes = Array.isArray(manifest?.routes) ? manifest.routes : [];
     const routePaths = new Set(routes.map((r) => r?.path).filter(Boolean));
@@ -289,6 +315,8 @@ export function extractManifestContractSummary(manifest) {
     if (
       hasNonV1Route
       || tools.length > 0
+      || intervals.length > 0
+      || hasPolicyRetention
       || hasEvents
       || declares.length > 0
       || hasCustomSettings
@@ -308,11 +336,32 @@ export function extractManifestContractSummary(manifest) {
     if (requiredPerms.includes('storage:journal:self')) {
       implicitCapabilitiesSet.add('wasm_abi:journal:v1');
     }
+    if (requiredPerms.includes('timer:self')) {
+      implicitCapabilitiesSet.add('wasm_abi:timer:v1');
+    }
+    if (intervals.length > 0) {
+      implicitCapabilitiesSet.add('wasm_abi:interval:v1');
+    }
+    if (requiredPerms.includes('storage:shared_catalog:self')) {
+      implicitCapabilitiesSet.add('wasm_abi:shared_catalog:v1');
+    }
+    if (hasPolicyRetention) {
+      implicitCapabilitiesSet.add('wasm_abi:policy_retention:v1');
+    }
     if (requiredPerms.includes('event:request:host.ptc.eval')) {
       implicitCapabilitiesSet.add('host_port:ptc_eval');
     }
     if (requiredPerms.includes('event:request:host.memory') || requiredPerms.includes('event:request:host.graph')) {
       implicitCapabilitiesSet.add('host_port:memory_graph');
+    }
+    if (requiredPerms.includes('event:request:host.task')) {
+      implicitCapabilitiesSet.add('host_port:task');
+    }
+    if (requiredPerms.includes('event:request:host.workspace_fs')) {
+      implicitCapabilitiesSet.add('host_port:workspace_fs');
+    }
+    if (requiredPerms.includes('event:request:host.plugin_assets')) {
+      implicitCapabilitiesSet.add('host_port:plugin_assets');
     }
   }
   const implicitCapabilities = [...implicitCapabilitiesSet].sort(cmpCodepoint);
