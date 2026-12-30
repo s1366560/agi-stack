@@ -39,6 +39,23 @@ pub enum PluginActivation {
     OnTool,
 }
 
+/// Declarative Host-managed periodic interval tick (`[[runtime.intervals]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(
+    test,
+    ts(
+        export,
+        export_to = "../../../packages/plugin-contracts/src/generated/"
+    )
+)]
+pub struct PluginIntervalSpec {
+    pub id: String,
+    pub topic: String,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub interval_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(
@@ -89,6 +106,9 @@ pub struct PluginRuntimeSpec {
     pub mcp_servers: Vec<Value>,
     #[serde(default)]
     pub limits: PluginRuntimeLimits,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<PluginIntervalSpec>>", optional))]
+    pub intervals: Vec<PluginIntervalSpec>,
 }
 
 impl PluginRuntimeSpec {
@@ -125,6 +145,7 @@ impl PluginManifestV2 {
             .any(|route| route.method != "GET" || !route_paths.insert(route.path.as_str()));
         if non_v1_routes
             || !self.runtime.tools.is_empty()
+            || !self.runtime.intervals.is_empty()
             || self.events != PluginEventsSpec::default()
             || !self.permissions.declares.is_empty()
             || self.settings != PluginSettingsSpec::default()
@@ -144,6 +165,64 @@ impl PluginManifestV2 {
                 .optional
                 .iter()
                 .any(|g| g != PERM_UI_NOTIFY && !process_v1_permission(g, &route_paths, &slots))
+    }
+
+    pub(super) fn validate_intervals(&self) -> Result<(), String> {
+        let intervals = &self.runtime.intervals;
+        if intervals.is_empty() {
+            return Ok(());
+        }
+        if !self.supports_portable_runtime()
+            || self.runtime.kind != PluginRuntimeKind::WasmModule
+        {
+            return Err(
+                "runtime.intervals requires a Schema 2.1+ wasm_module manifest".into(),
+            );
+        }
+        if intervals.len() > 4 {
+            return Err("runtime.intervals supports at most 4 declared intervals".into());
+        }
+        let mut ids = BTreeSet::new();
+        for spec in intervals {
+            if spec.id.is_empty()
+                || spec.id.len() > 64
+                || !spec
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                || !ids.insert(spec.id.as_str())
+            {
+                return Err(format!(
+                    "runtime.intervals entry '{}' has invalid or duplicate id",
+                    spec.id
+                ));
+            }
+            if spec.interval_ms < 1000 {
+                return Err(format!(
+                    "runtime.intervals entry '{}' requires interval_ms >= 1000",
+                    spec.id
+                ));
+            }
+            if !external_topic(&spec.topic) {
+                return Err(format!(
+                    "runtime.intervals entry '{}' requires a non-host topic",
+                    spec.id
+                ));
+            }
+            if !self.events.handles.iter().any(|h| h.topic == spec.topic)
+                || !self
+                    .permissions
+                    .required
+                    .iter()
+                    .any(|p| p == &format!("event:handle:{}", spec.topic))
+            {
+                return Err(format!(
+                    "runtime.intervals entry '{}' topic '{}' must be declared in events.handles with event:handle grant",
+                    spec.id, spec.topic
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn validate_execution(&self) -> Result<(), String> {
@@ -342,6 +421,7 @@ impl PluginManifestV2 {
     fn validate_tool_activation(&self) -> Result<(), String> {
         let tools = &self.runtime.tools;
         if tools.is_empty()
+            || !self.runtime.intervals.is_empty()
             || !self.runtime.allowed_host_tools.is_empty()
             || !self.runtime.mcp_servers.is_empty()
             || !self.routes.is_empty()
@@ -487,6 +567,10 @@ fn process_permission(grant: &str, ctx: &ProcessGrantContext<'_>) -> bool {
     }
     matches!(
         grant,
-        "ui:view" | "ui:client_module" | "storage:kv:self" | "storage:journal:self"
+        "ui:view"
+            | "ui:client_module"
+            | "storage:kv:self"
+            | "storage:journal:self"
+            | crate::TIMER_CAPABILITY
     )
 }

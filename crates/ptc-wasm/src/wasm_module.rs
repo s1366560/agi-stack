@@ -4,11 +4,13 @@
 mod abi_v1_tests;
 mod host_ops;
 mod instance;
+mod intervals;
 mod portable;
 mod session;
 #[cfg(test)]
 pub(crate) mod tests;
 mod worker;
+pub use intervals::start_declarative_intervals;
 pub(crate) use portable::Program as PortableProgram;
 pub(crate) use worker::{configure_process_allocator, ProcessModule};
 
@@ -198,6 +200,8 @@ impl WasmModuleHost {
                         | "event:request:host.ptc.eval"
                         | "event:request:host.memory"
                         | "event:request:host.graph"
+                        | "event:request:host.task"
+                        | "timer:self"
                 ) || cap.starts_with("event:request:llm.")
             });
         WasmModuleLimits {
@@ -567,7 +571,9 @@ impl ZeroPrivilegePlugin for WasmModuleHost {
                 }),
             )?;
         }
-        bind_guest(host, mount)
+        bind_guest(host, mount)?;
+        start_declarative_intervals(host);
+        Ok(())
     }
 }
 

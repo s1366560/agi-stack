@@ -224,6 +224,9 @@ fn build_in_memory_kernel(profile: HostProfile) -> Result<HostKernel, String> {
         );
     crate::memory_graph_port::register(&kernel, mem_resolver, Arc::clone(&graph), None, None)
         .map_err(|err| format!("failed to register host.memory/graph ports: {err}"))?;
+    crate::timer_service::register(&kernel, Arc::clone(&journal), None, false);
+    crate::task_port::register(&kernel, None)
+        .map_err(|err| format!("failed to register host.task port: {err}"))?;
     agistack_guest_adapters::Resources {
         runtime_profile: profile.as_str().to_owned(),
         workspace_root: PathBuf::from("."),

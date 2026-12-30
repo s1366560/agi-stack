@@ -114,6 +114,7 @@ async fn executes_wasm_tool_route_and_event_with_live_config() {
             max_wall_ms: Some(5_000),
             max_memory_bytes: None,
         },
+        intervals: Vec::new(),
     };
 
     let cfg = Arc::new(Volatile::new(json!({ "prefix": "Welcome" })));

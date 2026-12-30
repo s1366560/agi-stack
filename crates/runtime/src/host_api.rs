@@ -76,6 +76,7 @@ pub struct HostKernel {
     storage: Arc<RwLock<Arc<dyn ScopedStoragePort>>>,
     pub(crate) session_artifacts: Arc<std::sync::OnceLock<Arc<dyn crate::SessionArtifactPort>>>,
     pub(crate) journal: crate::journal::JournalPorts,
+    pub(crate) timer: Arc<RwLock<Option<Arc<dyn crate::ScopedTimerPort>>>>,
     sandbox: Arc<RwLock<Option<Arc<dyn ScopedSandboxPort>>>>,
     desktop: Arc<RwLock<Option<Arc<dyn ScopedDesktopPort>>>>,
     active_model: Arc<Registry<Option<HostModelBinding>>>,
@@ -129,6 +130,7 @@ impl HostKernel {
             storage: Arc::new(RwLock::new(Arc::new(InMemoryScopedStorage::new()))),
             session_artifacts: Default::default(),
             journal: Default::default(),
+            timer: Arc::new(RwLock::new(None)),
             sandbox: Arc::new(RwLock::new(None)),
             desktop: Arc::new(RwLock::new(None)),
             active_model,
@@ -140,9 +142,32 @@ impl HostKernel {
                 "execution:process".to_owned(),
                 "execution:process:v2".to_owned(),
                 "wasm_abi:journal:v1".to_owned(),
+                crate::CAP_WASM_ABI_INTERVAL_V1.to_owned(),
             ]))),
             verified_package_contracts: Arc::new(RwLock::new(BTreeMap::new())),
         }
+    }
+
+    /// Return the active execution activation identifier for `plugin_id` in the
+    /// current execution binding (if mounted).
+    pub fn execution_activation(&self, plugin_id: &str) -> Option<u64> {
+        self.events.activation(self, plugin_id).map(|(id, _)| id)
+    }
+
+    /// Register a synchronous disposal callback bound to `plugin_id`'s exact
+    /// activation `EffectStack`.
+    pub fn on_activation_dispose(
+        &self,
+        plugin_id: &str,
+        activation: u64,
+        callback: impl FnOnce() + Send + 'static,
+    ) -> RuntimeResult<()> {
+        self.events
+            .activation(self, plugin_id)
+            .filter(|(id, _)| *id == activation)
+            .and_then(|(_, effects)| effects.try_push_sync(callback))
+            .map(|_| ())
+            .ok_or_else(|| RuntimeError::Other("activation no longer available".into()))
     }
 
     /// Replace the Host's advertised runtime capabilities (used by

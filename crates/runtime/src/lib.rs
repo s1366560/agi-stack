@@ -29,12 +29,17 @@ pub mod sandbox_duplex;
 pub mod scoped_api;
 pub mod security;
 mod session_artifact;
+pub mod timer;
 pub mod upgrade;
 pub use session_artifact::{
     current_session_artifact, current_session_invocation, resume_operation_id, session_module,
     SessionArtifactPort, SessionInvocation, SessionModule, SessionSender,
     CAP_HOST_PORT_MEMORY_GRAPH, CAP_HOST_PORT_PTC_EVAL, HOST_GRAPH, HOST_MEMORY, HOST_PTC_EVAL,
     SESSION_DOCUMENT,
+};
+pub use timer::{
+    ScopedTimerPort, CAP_HOST_PORT_TASK, CAP_WASM_ABI_INTERVAL_V1, CAP_WASM_ABI_TIMER_V1,
+    HOST_TASK,
 };
 pub mod volatile;
 pub mod waterfall;
@@ -72,12 +77,13 @@ pub use manifest::{
     is_valid_program_target, DeclaredPermission, EventHandleSpec, EventInterceptSpec,
     EventPublishSpec, EventSubscribeSpec, PluginActivation, PluginAssetsSpec,
     PluginCompatibilitySpec, PluginDependencySpec, PluginEventsSpec, PluginExecution,
-    PluginManifestV2, PluginNativeCompanionSpec, PluginPermissionsSpec, PluginProjectionSpec,
-    PluginRouteSpec, PluginRuntimeKind, PluginRuntimeLimits, PluginRuntimeSpec, PluginSettingsSpec,
-    PluginToolSpec, PluginUiCommandSpec, PluginUiRenderer, PluginUiSlotSpec, PluginUiSpec,
-    PluginUiViewChrome, PluginUiViewSpec, ProgramVariantSpec, RouteAuthMode, RouteResponseMode,
-    SettingsScope, NATIVE_COMPANION_CHUNK_BYTES, NATIVE_COMPANION_MAX_BYTES,
-    PLUGIN_SCHEMA_VERSION_V2, PLUGIN_SCHEMA_VERSION_V2_1, PLUGIN_SCHEMA_VERSION_V2_2,
+    PluginIntervalSpec, PluginManifestV2, PluginNativeCompanionSpec, PluginPermissionsSpec,
+    PluginProjectionSpec, PluginRouteSpec, PluginRuntimeKind, PluginRuntimeLimits,
+    PluginRuntimeSpec, PluginSettingsSpec, PluginToolSpec, PluginUiCommandSpec, PluginUiRenderer,
+    PluginUiSlotSpec, PluginUiSpec, PluginUiViewChrome, PluginUiViewSpec, ProgramVariantSpec,
+    RouteAuthMode, RouteResponseMode, SettingsScope, NATIVE_COMPANION_CHUNK_BYTES,
+    NATIVE_COMPANION_MAX_BYTES, PLUGIN_SCHEMA_VERSION_V2, PLUGIN_SCHEMA_VERSION_V2_1,
+    PLUGIN_SCHEMA_VERSION_V2_2,
 };
 pub use plugin::{
     dependency_version_satisfies, CapabilityRegistry, FiberInfo, FiberState, PluginMetadata,

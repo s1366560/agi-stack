@@ -137,6 +137,17 @@ pub enum HostCall {
         permission: String,
         batch: agistack_plugin_abi::AbiJournalAppendBatch,
     },
+    TimerArm {
+        request: agistack_plugin_abi::AbiTimerArmRequest,
+    },
+    TimerCancel {
+        timer_id: String,
+    },
+    TimerCancelBySession {
+        session_id: String,
+    },
+    TimerList,
+    TimerMintId,
 }
 
 pub fn encode_wasm(bytes: &[u8]) -> io::Result<String> {

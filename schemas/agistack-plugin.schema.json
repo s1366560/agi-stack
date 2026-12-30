@@ -24,7 +24,7 @@
     "processGrant": {
       "type": "string",
       "anyOf": [
-        { "enum": ["ui:view", "ui:client_module", "storage:kv:self", "storage:journal:self"] },
+        { "enum": ["ui:view", "ui:client_module", "storage:kv:self", "storage:journal:self", "timer:self"] },
         { "pattern": "^ui:slot:[^*]+$" },
         { "pattern": "^route:register:/[^*]*$" },
         { "pattern": "^event:(publish|subscribe|handle|intercept):[A-Za-z0-9_.-]+$", "not": { "pattern": "^event:(publish|subscribe|handle|intercept):host(\\.|$)" } },
@@ -153,7 +153,8 @@
                 "items": { "properties": { "name": { "pattern": "^[A-Za-z0-9_-]+$" } } }
               },
               "allowed_host_tools": { "maxItems": 0 },
-              "mcp_servers": { "maxItems": 0 }
+              "mcp_servers": { "maxItems": 0 },
+              "intervals": { "maxItems": 0 }
             }
           },
           "provides": { "minItems": 1, "uniqueItems": true, "items": { "pattern": "^tool:[A-Za-z0-9_-]+$" } },
@@ -474,6 +475,34 @@
               "minimum": 1048576,
               "maximum": 268435456,
               "description": "Schema 2.1 WASM linear memory limit in bytes. Defaults to 16777216."
+            }
+          }
+        },
+        "intervals": {
+          "type": "array",
+          "default": [],
+          "maxItems": 4,
+          "description": "Declarative Host-managed periodic interval ticks dispatched to declared handle topics.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "topic", "interval_ms"],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[A-Za-z0-9_.-]+$"
+              },
+              "topic": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.-]+$",
+                "not": { "pattern": "^host(\\.|$)" }
+              },
+              "interval_ms": {
+                "type": "integer",
+                "minimum": 1000
+              }
             }
           }
         }

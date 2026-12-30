@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use crate::DispatchMode;
 
 mod execution;
-pub use execution::{PluginActivation, PluginExecution, PluginRuntimeSpec};
+pub use execution::{PluginActivation, PluginExecution, PluginIntervalSpec, PluginRuntimeSpec};
 mod extensions;
 mod notifications;
 pub use extensions::*;
@@ -567,6 +567,7 @@ impl PluginManifestV2 {
                 allowed_host_tools: Vec::new(),
                 mcp_servers: Vec::new(),
                 limits: PluginRuntimeLimits::default(),
+                intervals: Vec::new(),
             },
             dependencies: Vec::new(),
             provides: Vec::new(),
@@ -689,6 +690,7 @@ impl PluginManifestV2 {
         self.validate_notifications()?;
         self.validate_native_companion()?;
         self.validate_desktop_helper()?;
+        self.validate_intervals()?;
         for route in &self.routes {
             let method = route.method.to_ascii_uppercase();
             if (method == "WS" && route.response_mode == RouteResponseMode::SseStream)

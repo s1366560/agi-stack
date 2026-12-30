@@ -1,8 +1,10 @@
 //! Shared plugin surface. Only the in-host adapter links the host kernel.
 pub use agistack_plugin_abi::{
     AbiJournalAppendBatch, AbiJournalAppendResult, AbiJournalEntry, AbiJournalLoad,
-    AbiJournalPageQuery, CallContext, EventEnvelope, PluginError, PluginExecution,
-    PluginHttpRequest, PluginHttpResponse, PluginManifestV2, PluginRuntimeSpec,
+    AbiJournalPageQuery, AbiTimerArmRequest, AbiTimerCallbackAction,
+    AbiTimerCancelBySessionRequest, AbiTimerCancelRequest, AbiTimerEntry, CallContext,
+    EventEnvelope, PluginError, PluginExecution, PluginHttpRequest, PluginHttpResponse,
+    PluginIntervalSpec, PluginManifestV2, PluginRuntimeSpec, TIMER_CAPABILITY,
 };
 pub use agistack_plugin_sdk_macros::{agistack_plugin, plugin_manifest};
 pub use async_trait::async_trait;

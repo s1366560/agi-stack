@@ -204,6 +204,7 @@ fn lift_legacy_v1(v1: LegacyManifestV1) -> Result<PluginManifestV2, String> {
         allowed_host_tools: Vec::new(),
         mcp_servers: v1.mcp_servers,
         limits: PluginRuntimeLimits::default(),
+        intervals: Vec::new(),
     };
 
     if let Some(wasm) = v1.wasm_js {

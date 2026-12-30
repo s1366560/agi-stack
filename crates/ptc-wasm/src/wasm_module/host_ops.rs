@@ -242,6 +242,27 @@ pub(super) fn process_call(op: &[u8], raw: &[u8]) -> Result<HostCall> {
                 batch: req.batch,
             }
         }
+        b"timer_arm" => {
+            let request: abi::AbiTimerArmRequest =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest timer request"))?;
+            HostCall::TimerArm { request }
+        }
+        b"timer_cancel" => {
+            let req: abi::AbiTimerCancelRequest =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest timer request"))?;
+            HostCall::TimerCancel {
+                timer_id: req.timer_id,
+            }
+        }
+        b"timer_cancel_by_session" => {
+            let req: abi::AbiTimerCancelBySessionRequest =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest timer request"))?;
+            HostCall::TimerCancelBySession {
+                session_id: req.session_id,
+            }
+        }
+        b"timer_list" => HostCall::TimerList,
+        b"timer_mint_id" => HostCall::TimerMintId,
         _ => return Err(Error::msg("unsupported process import")),
     })
 }
@@ -431,6 +452,43 @@ pub(super) async fn dispatch_host_op(
                 .map(|res| json!(res))
                 .map_err(|e| map_host_err("journal_compare_and_append", e)))
         }
+        b"timer_arm" => {
+            let req: abi::AbiTimerArmRequest =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest timer request"))?;
+            Ok(host
+                .timer_arm(journal_caller, req)
+                .await
+                .map(|()| Value::Null)
+                .map_err(|e| map_host_err("timer_arm", e)))
+        }
+        b"timer_cancel" => {
+            let req: abi::AbiTimerCancelRequest =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest timer request"))?;
+            Ok(host
+                .timer_cancel(journal_caller, &req.timer_id)
+                .await
+                .map(Value::Bool)
+                .map_err(|e| map_host_err("timer_cancel", e)))
+        }
+        b"timer_cancel_by_session" => {
+            let req: abi::AbiTimerCancelBySessionRequest =
+                serde_json::from_slice(raw).map_err(|_| Error::msg("invalid guest timer request"))?;
+            Ok(host
+                .timer_cancel_by_session(journal_caller, &req.session_id)
+                .await
+                .map(|count| json!(count))
+                .map_err(|e| map_host_err("timer_cancel_by_session", e)))
+        }
+        b"timer_list" => Ok(host
+            .timer_list(journal_caller)
+            .await
+            .map(|entries| json!(entries))
+            .map_err(|e| map_host_err("timer_list", e))),
+        b"timer_mint_id" => Ok(host
+            .timer_mint_id(principal)
+            .await
+            .map(Value::String)
+            .map_err(|e| map_host_err("timer_mint_id", e))),
         _ => Err(Error::msg("unsupported guest operation")),
     }
 }

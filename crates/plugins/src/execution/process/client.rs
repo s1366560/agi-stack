@@ -514,5 +514,30 @@ async fn callback(
                 .map(|res| json!(res))
                 .map_err(|e| map_host_err("journal_compare_and_append", e))
         }
+        HostCall::TimerArm { request } => host
+            .timer_arm(journal_caller, request)
+            .await
+            .map(|()| Value::Null)
+            .map_err(|e| map_host_err("timer_arm", e)),
+        HostCall::TimerCancel { timer_id } => host
+            .timer_cancel(journal_caller, &timer_id)
+            .await
+            .map(Value::Bool)
+            .map_err(|e| map_host_err("timer_cancel", e)),
+        HostCall::TimerCancelBySession { session_id } => host
+            .timer_cancel_by_session(journal_caller, &session_id)
+            .await
+            .map(|count| json!(count))
+            .map_err(|e| map_host_err("timer_cancel_by_session", e)),
+        HostCall::TimerList => host
+            .timer_list(journal_caller)
+            .await
+            .map(|entries| json!(entries))
+            .map_err(|e| map_host_err("timer_list", e)),
+        HostCall::TimerMintId => host
+            .timer_mint_id(principal)
+            .await
+            .map(Value::String)
+            .map_err(|e| map_host_err("timer_mint_id", e)),
     }
 }

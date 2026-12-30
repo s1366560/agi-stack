@@ -133,7 +133,9 @@ impl ScopedHostApi {
             .any(|cap| {
                 matches!(
                     cap.as_str(),
-                    JOURNAL_CAPABILITY | crate::sandbox_duplex::DUPLEX_CAPABILITY
+                    JOURNAL_CAPABILITY
+                        | agistack_plugin_abi::TIMER_CAPABILITY
+                        | crate::sandbox_duplex::DUPLEX_CAPABILITY
                 ) && self.require_capability(&p.tenant_id, cap).is_ok()
             })
         {

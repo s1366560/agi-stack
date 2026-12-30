@@ -224,6 +224,48 @@ impl GuestHostApi {
             )
         })
     }
+
+    pub async fn timer_arm(
+        &self,
+        req: agistack_plugin_abi::AbiTimerArmRequest,
+    ) -> Result<(), PluginError> {
+        self.require_active()?;
+        host_call("timer_arm", serde_json::json!(req))?;
+        Ok(())
+    }
+
+    pub async fn timer_cancel(&self, timer_id: &str) -> Result<bool, PluginError> {
+        self.require_active()?;
+        let reply = host_call("timer_cancel", serde_json::json!({ "timer_id": timer_id }))?;
+        Ok(reply.as_bool().unwrap_or(false))
+    }
+
+    pub async fn timer_cancel_by_session(&self, session_id: &str) -> Result<usize, PluginError> {
+        self.require_active()?;
+        let reply = host_call(
+            "timer_cancel_by_session",
+            serde_json::json!({ "session_id": session_id }),
+        )?;
+        Ok(reply.as_u64().unwrap_or(0) as usize)
+    }
+
+    pub async fn timer_list(
+        &self,
+    ) -> Result<Vec<agistack_plugin_abi::AbiTimerEntry>, PluginError> {
+        self.require_active()?;
+        let reply = host_call("timer_list", serde_json::json!({}))?;
+        serde_json::from_value(reply)
+            .map_err(|_| PluginError::new("timer_list", "invalid timer list from host"))
+    }
+
+    pub async fn timer_mint_id(&self) -> Result<String, PluginError> {
+        self.require_active()?;
+        let reply = host_call("timer_mint_id", serde_json::json!({}))?;
+        reply
+            .as_str()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| PluginError::new("timer_mint_id", "invalid timer id from host"))
+    }
 }
 
 #[cfg(target_arch = "wasm32")]

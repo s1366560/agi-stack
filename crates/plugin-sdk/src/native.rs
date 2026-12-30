@@ -229,6 +229,51 @@ impl GuestHostApi {
             .await
             .map_err(|e| PluginError::new("journal_compare_and_append", e.to_string()))
     }
+
+    pub async fn timer_arm(
+        &self,
+        req: agistack_plugin_abi::AbiTimerArmRequest,
+    ) -> Result<(), PluginError> {
+        let caller = self.require_journal_caller()?;
+        self.scoped
+            .timer_arm(caller, req)
+            .await
+            .map_err(|e| PluginError::new("timer_arm", e.to_string()))
+    }
+
+    pub async fn timer_cancel(&self, timer_id: &str) -> Result<bool, PluginError> {
+        let caller = self.require_journal_caller()?;
+        self.scoped
+            .timer_cancel(caller, timer_id)
+            .await
+            .map_err(|e| PluginError::new("timer_cancel", e.to_string()))
+    }
+
+    pub async fn timer_cancel_by_session(&self, session_id: &str) -> Result<usize, PluginError> {
+        let caller = self.require_journal_caller()?;
+        self.scoped
+            .timer_cancel_by_session(caller, session_id)
+            .await
+            .map_err(|e| PluginError::new("timer_cancel_by_session", e.to_string()))
+    }
+
+    pub async fn timer_list(
+        &self,
+    ) -> Result<Vec<agistack_plugin_abi::AbiTimerEntry>, PluginError> {
+        let caller = self.require_journal_caller()?;
+        self.scoped
+            .timer_list(caller)
+            .await
+            .map_err(|e| PluginError::new("timer_list", e.to_string()))
+    }
+
+    pub async fn timer_mint_id(&self) -> Result<String, PluginError> {
+        let principal = self.require_principal()?;
+        self.scoped
+            .timer_mint_id(&principal)
+            .await
+            .map_err(|e| PluginError::new("timer_mint_id", e.to_string()))
+    }
 }
 
 #[doc(hidden)]

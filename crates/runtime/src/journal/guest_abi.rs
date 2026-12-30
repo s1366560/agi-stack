@@ -11,34 +11,62 @@ use super::{denied, JournalBatch, JournalEntry, JournalQuery, ScopedJournal};
 use crate::{EventEnvelope, PrincipalContext, RuntimeResult, ScopedHostApi};
 
 /// Non-serializable Host-side proof of the authenticated caller eligible for
-/// journal binding inside a guest invocation.
+/// journal and timer binding inside a guest invocation.
 #[derive(Clone, Default)]
-pub struct JournalCaller(Option<PrincipalContext>);
+pub struct JournalCaller {
+    principal: Option<PrincipalContext>,
+    session_deleted_origin: Option<(String, String)>,
+}
 
 impl JournalCaller {
     pub fn none() -> Self {
-        Self(None)
+        Self::default()
     }
 
     pub(crate) fn principal(&self) -> Option<&PrincipalContext> {
-        self.0.as_ref()
+        self.principal.as_ref()
+    }
+
+    pub(crate) fn session_deleted_origin(&self) -> Option<(&str, &str)> {
+        self.session_deleted_origin
+            .as_ref()
+            .map(|(tenant, sid)| (tenant.as_str(), sid.as_str()))
     }
 }
 
 impl ScopedHostApi {
-    /// Extract a fail-closed journal caller from a Host-stamped event envelope.
+    /// Extract a fail-closed journal/timer caller from a Host-stamped event envelope.
     /// Plain `session_tool` callers without a lent native journal yield `None`.
     pub fn journal_caller_from_event(&self, env: &EventEnvelope) -> JournalCaller {
-        JournalCaller(env.journal_principal())
+        let session_deleted_origin = (env.topic == "agent.session.deleted"
+            && env.source_plugin == "agistack.agent-runtime"
+            && !env.tenant_id.trim().is_empty()
+            && env.tenant_id != "*")
+            .then(|| {
+                env.payload
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|sid| !sid.is_empty())
+                    .map(|sid| (env.tenant_id.clone(), sid.to_owned()))
+            })
+            .flatten();
+        JournalCaller {
+            principal: env.journal_principal(),
+            session_deleted_origin,
+        }
     }
 
-    /// Extract a fail-closed journal caller from an authenticated HTTP route
+    /// Extract a fail-closed journal/timer caller from an authenticated HTTP route
     /// principal. `session_tool` principals are never eligible.
     pub fn journal_caller_from_route(&self, principal: &PrincipalContext) -> JournalCaller {
         if principal.auth_method == "session_tool" {
             JournalCaller::none()
         } else {
-            JournalCaller(Some(principal.clone()))
+            JournalCaller {
+                principal: Some(principal.clone()),
+                session_deleted_origin: None,
+            }
         }
     }
 

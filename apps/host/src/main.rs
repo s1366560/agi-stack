@@ -14,6 +14,7 @@ mod desktop_watchdog;
 mod governance_wiring;
 mod headless;
 mod host_contracts_cli;
+mod host_ports_wiring;
 mod identity_adapter;
 mod logging;
 mod memory_graph_port;
@@ -28,6 +29,8 @@ mod session_document;
 mod storage_adapters;
 mod storage_plan;
 mod storage_wiring;
+mod task_port;
+mod timer_service;
 mod wiring;
 mod wiring_llm;
 
@@ -518,23 +521,18 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     desktop_control::wire_desktop_companion_lifecycle(desktop_port.as_ref(), &plugin_manager);
     let embedder = Some(build_local_embedder(llm_allow_loopback));
     let id_port: Arc<dyn agistack_runtime::ScopedIdentityPort> = current_identity;
-    let ptc_port_ref: Arc<dyn agistack_core::agent::ptc::PtcRuntimePort> = ptc_runtime.clone();
-    session_document::register(
+    host_ports_wiring::register_all(
         &plugin_manager,
-        storage.plugin_documents,
-        Some(Arc::clone(&id_port)),
-    )?;
-    ptc_port::register(
-        plugin_manager.kernel(),
-        ptc_port_ref,
-        Some(Arc::clone(&id_port)),
-    )?;
-    memory_graph_port::register(
-        plugin_manager.kernel(),
-        Arc::clone(&storage.memory_resolver),
-        Arc::clone(&storage.graph),
-        embedder.clone(),
-        Some(id_port),
+        host_ports_wiring::HostPortInputs {
+            plugin_documents: storage.plugin_documents,
+            ptc_runtime: ptc_runtime.clone(),
+            memory_resolver: Arc::clone(&storage.memory_resolver),
+            graph: Arc::clone(&storage.graph),
+            embedder: embedder.clone(),
+            journal: Arc::clone(&journal),
+            identity: Some(id_port),
+            start_timer_dispatcher: true,
+        },
     )?;
     if let Some(dir) = &cli.local_market_dir {
         plugin_manager.market().enable_local_dir(dir)?;

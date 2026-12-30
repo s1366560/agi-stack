@@ -147,6 +147,9 @@ async fn boot_packaged_profile_inner(
         None,
     )
     .unwrap();
+    let test_journal: Arc<dyn agistack_runtime::ScopedJournalPort> = Arc::new(sqlite.journal());
+    crate::timer_service::register(pm.kernel(), Arc::clone(&test_journal), None, false);
+    crate::task_port::register(pm.kernel(), None).unwrap();
     agistack_guest_adapters::Resources {
         runtime_profile: profile.as_str().to_string(),
         workspace_root: ws,
