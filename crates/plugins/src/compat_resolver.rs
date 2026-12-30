@@ -160,12 +160,13 @@ pub fn extract_version_contracts_from_manifest(
         push_cap("activation:on_tool");
     }
     let has_req = |perm: &str| manifest.permissions.required.iter().any(|p| p == perm);
-    let is_standalone_wasm = manifest.runtime.kind == PluginRuntimeKind::WasmModule
+    let is_parallel_standalone_wasm = manifest.runtime.kind == PluginRuntimeKind::WasmModule
+        && manifest.runtime.parallel
         && agistack_runtime::scoped_api::service::service_name(manifest)
             .ok()
             .flatten()
             .is_none();
-    if is_standalone_wasm && has_req(agistack_runtime::journal::JOURNAL_CAPABILITY) {
+    if is_parallel_standalone_wasm && has_req(agistack_runtime::journal::JOURNAL_CAPABILITY) {
         push_cap("wasm_abi:journal:v1");
     }
     if has_req("event:request:host.ptc.eval") {

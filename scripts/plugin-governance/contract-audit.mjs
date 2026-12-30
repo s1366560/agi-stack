@@ -300,7 +300,12 @@ export function extractManifestContractSummary(manifest) {
       implicitCapabilitiesSet.add('execution:process:v2');
     }
   }
-  if (runtimeKind === 'wasm_module' && serviceNames.length === 0 && requiredPerms.includes('storage:journal:self')) {
+  if (
+    runtimeKind === 'wasm_module'
+    && manifest?.runtime?.parallel === true
+    && serviceNames.length === 0
+    && requiredPerms.includes('storage:journal:self')
+  ) {
     implicitCapabilitiesSet.add('wasm_abi:journal:v1');
   }
   if (requiredPerms.includes('event:request:host.ptc.eval')) {
