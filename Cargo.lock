@@ -642,7 +642,6 @@ dependencies = [
  "agistack-runtime",
  "agistack-sandbox-docker",
  "agistack-tools-workspace",
- "agistack-workflows-plugin",
  "agistack-workspace-policy",
  "async-trait",
  "tokio",

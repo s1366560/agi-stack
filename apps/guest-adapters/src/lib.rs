@@ -20,12 +20,6 @@ use agistack_memory_graph_contracts::storage::TenantMemoryResolver;
 
 #[cfg(feature = "dev-workspace")]
 mod dev_workspace;
-#[cfg(any(
-    feature = "dev-workspace",
-    feature = "agent-runtime",
-    feature = "tools-workspace",
-    feature = "workflows"
-))]
 pub mod dev_workspace_registry;
 pub mod workspace_sync;
 
@@ -228,34 +222,6 @@ impl Resources {
             ),
             || Arc::new(agistack_bot_agent_bridge::shared_factory()),
         )?;
-        #[cfg(feature = "workflows")]
-        {
-            let root = self.workspace_root.clone();
-            let documents = self.session_documents.map(|d| (d.project, d.workflows));
-            kernel.register_guest_adapter_with_contracts(
-                agistack_workflows_plugin::manifest(),
-                service_versions(
-                    "workflows",
-                    agistack_workflows_plugin::manifest(),
-                    &self.runtime_profile,
-                    &["0.2.1", "0.2.2", "0.3.0", "0.3.1"],
-                    agistack_workflows_plugin::legacy_service_manifest,
-                ),
-                move || {
-                    let factory = agistack_workflows_plugin::WorkflowsFactory::new(
-                        dev_workspace_registry::canonicalize_or_keep(&root),
-                        Arc::new(workspace_sync::WorkspaceAdapter),
-                        Some(agistack_harness::state_ports::workflow_storage(
-                            self.state_persistence,
-                        )),
-                    );
-                    Arc::new(match documents {
-                        Some((project, port)) => factory.with_session_documents(project, port),
-                        None => factory,
-                    })
-                },
-            )?;
-        }
         #[cfg(feature = "legacy-memory-graph")]
         kernel.register_guest_adapter_with_contracts(
             agistack_memory_graph_plugin::legacy_service_manifest(),
@@ -398,8 +364,7 @@ impl Resources {
     feature = "cloud-edge",
     feature = "cua",
     feature = "dev-workspace",
-    feature = "mcp",
-    feature = "workflows"
+    feature = "mcp"
 ))]
 fn service_versions(
     service: &str,

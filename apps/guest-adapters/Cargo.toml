@@ -8,7 +8,7 @@ rust-version.workspace = true
 
 [features]
 default = []
-current = ["cua", "opensky", "cloud-edge", "cloud-sandbox", "agent-runtime", "dev-workspace", "llm-router", "mcp", "tools-workspace", "bot", "bot-acp", "bot-agent-bridge", "workflows"]
+current = ["cua", "opensky", "cloud-edge", "cloud-sandbox", "agent-runtime", "dev-workspace", "llm-router", "mcp", "tools-workspace", "bot", "bot-acp", "bot-agent-bridge"]
 agent-runtime = ["dep:agistack-agent-runtime"]
 dev-workspace = ["dep:agistack-dev-workspace"]
 llm-router = ["dep:agistack-llm-router"]
@@ -20,7 +20,6 @@ tools-workspace = ["dep:agistack-tools-workspace"]
 bot = ["dep:agistack-bot"]
 bot-acp = ["dep:agistack-bot-acp"]
 bot-agent-bridge = ["dep:agistack-bot-agent-bridge"]
-workflows = ["dep:agistack-workflows-plugin"]
 
 cua = ["dep:agistack-cua-plugin", "dep:agistack-automation-control"]
 cloud-edge = ["dep:agistack-cloud-edge"]
@@ -42,7 +41,6 @@ agistack-tools-workspace = { path = "../../plugins/agistack.tools-workspace/back
 agistack-bot = { path = "../../plugins/agistack.bot/backend", features = ["in-host"], optional = true }
 agistack-bot-acp = { path = "../../plugins/agistack.bot-acp/backend", features = ["in-host"], optional = true }
 agistack-bot-agent-bridge = { path = "../../plugins/agistack.bot-agent-bridge/backend", features = ["in-host"], optional = true }
-agistack-workflows-plugin = { path = "../../plugins/agistack.workflows/backend", features = ["in-host"], optional = true }
 agistack-memory-graph-contracts = { path = "../../plugins/agistack.memory-graph/contracts", features = ["core-conversions"] }
 agistack-workspace-policy = { path = "../../crates/workspace-policy" }
 agistack-cloud-edge-contracts = { path = "../../plugins/agistack.cloud-edge/contracts", features = ["in-host"] }

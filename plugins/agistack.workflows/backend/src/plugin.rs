@@ -305,7 +305,18 @@ impl WorkflowsPlugin {
     }
 
     pub fn build_manifest() -> PluginManifestV2 {
-        crate::manifest()
+        let mut m = crate::manifest();
+        m.runtime.policy_retention = None;
+        for cap in [
+            "event:request:workspace.snapshot",
+            "event:subscribe:host.plugin.activated",
+            "event:subscribe:host.plugin.deactivated",
+        ] {
+            if !m.permissions.required.iter().any(|c| c == cap) {
+                m.permissions.required.push(cap.to_owned());
+            }
+        }
+        m
     }
 }
 

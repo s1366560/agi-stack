@@ -9,7 +9,7 @@ import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
 import {findEventsByType, installLocalPluginAndWait} from './lib/scenario_helpers.mjs';
 import {signedPackages} from './lib/signed_packages.mjs';
-import {release, withoutUi} from './lib/stream_upgrade.mjs';
+import {release} from './lib/stream_upgrade.mjs';
 
 const workflows = '/api/v1/p/agistack.workflows/workflows';
 const runRoute = id => workflows + '/' + encodeURIComponent(id) + '/run';
@@ -25,21 +25,7 @@ function packages(kit) {
     (_,base,n) => base + (Number(n)+1) + '"');
   writeFileSync(manifest,next);
   const third = kit.pack('workflows',source,{cacheKey:'workflows-third'});
-  // 0.3.0 added only UI grants and predated explicit [compatibility.service_contracts].
-  // A UI migration cannot authorize the journal capability introduced in the next release.
-  const withoutServiceContract = text => text.replace(/\n?\[compatibility\.service_contracts\]\nworkflows = "\^1\.0\.0"\n/m, '\n');
-  writeFileSync(manifest,withoutServiceContract(next).replace(/^version = ".+"$/m,'version = "0.3.0"')
-    .replace('    "storage:journal:self",\n',''));
-  const uiOnly = kit.pack('workflows',source,{cacheKey:'workflows-ui-only'});
-  // Reproduce the pre-slot delegate through the same signing path.
-  const delegate = withoutUi(withoutServiceContract(next).replace('parallel = true\n','')
-    .replace(/^version = ".+"$/m,'version = "0.2.2"')
-    .replace('    "storage:journal:self",\n',''));
-  writeFileSync(manifest,delegate);
-  writeFileSync(join(source,'backend/src/guest.rs'),
-    'agistack_plugin_sdk::delegate_service!(WorkflowsGuest, WorkflowsGuestFactory, "workflows");\n');
-  const legacy = kit.pack('workflows',source,{cacheKey:'workflows-legacy'});
-  return {first, second, third, legacy, uiOnly};
+  return {first, second, third};
 }
 
 const definition = name => ({id:'same', name, steps:[
@@ -57,7 +43,7 @@ function approval(run) {
   }};
 }
 
-test('signed workflows preserve definition, inputs, completed branches and policy across reboot and rollback',
+test('signed standalone workflows preserve definition, inputs, completed branches and policy across reboot and rollback',
   {timeout:600000}, async t => {
     const kit = signedPackages();
     const mock = await startMockLlm();
@@ -67,7 +53,7 @@ test('signed workflows preserve definition, inputs, completed branches and polic
       await mock.close();
       kit.cleanup();
     });
-    const {first, second, third, legacy, uiOnly} = packages(kit);
+    const {first, second, third} = packages(kit);
     const options = {...kit.options, skipDefaultPlugins:true};
     host = await startHost(options);
     await kit.install(host,['llm-router','agent-runtime']);
@@ -119,32 +105,6 @@ test('signed workflows preserve definition, inputs, completed branches and polic
       return result;
     };
 
-    const initial = await installLocalPluginAndWait(host,legacy,{acceptRisk:false});
-    assert.equal(initial.status,'done',initial.error);
-    const denied = await installLocalPluginAndWait(host,first,{acceptRisk:false});
-    assert.equal(denied.status,'failed');
-    assert.match(denied.error,/additional permissions/);
-    const full = await post('/api/v1/plugins/inspect',{spec:first});
-    assert.ok(!full.ui_module_migration);
-    const preview = await post('/api/v1/plugins/inspect',{spec:uiOnly});
-    assert.match(preview.ui_module_migration,/^[0-9a-f]{64}$/);
-    const migrate = async key => {
-      const job = await post('/api/v1/plugins/install',{spec:uiOnly,
-        expected_sha256:preview.package_sha256,ui_module_migration:key});
-      return host.pollPluginTask(job.id);
-    };
-    assert.equal((await migrate('0'.repeat(64))).status,'failed');
-    const accepted = await migrate(preview.ui_module_migration);
-    assert.equal(accepted.status,'done',accepted.error);
-    assert.equal(accepted.needs_restart,false);
-    assert.equal((await installLocalPluginAndWait(host,first,{acceptRisk:false})).status,'failed');
-    await host.stop({keepDirs:true});
-    // Test current signed packages on a fresh profile with their own grants.
-    options.dataDir = join(kit.stage,'current-data');
-    mkdirSync(options.dataDir);
-    host = await startHost(options);
-    await kit.install(host,['llm-router','agent-runtime']);
-    assert.equal((await host.configureMockLlm(mock)).ok,true);
     const v1 = await publish(first);
     await post(workflows,definition('One'));
     const old = await start('same','One','A');

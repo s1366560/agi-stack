@@ -213,7 +213,7 @@ mod llm_router_contract_tests {
     }
 }
 
-#[cfg(all(feature = "workflows", feature = "cloud-edge"))]
+#[cfg(all(feature = "dev-workspace", feature = "cloud-edge"))]
 mod explicit_v1_contract_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -222,19 +222,19 @@ mod explicit_v1_contract_tests {
     fn explicit_v1_and_legacy_contracts_preflight_lazily_and_fail_closed() {
         let kernel = HostKernel::new("desktop");
         let loads = Arc::new(AtomicUsize::new(0));
-        let loads_wf = loads.clone();
+        let loads_dw = loads.clone();
         kernel
             .register_guest_adapter_with_contracts(
-                agistack_workflows_plugin::manifest(),
+                agistack_dev_workspace::build_manifest(),
                 service_versions(
-                    "workflows",
-                    agistack_workflows_plugin::manifest(),
+                    "dev-workspace",
+                    agistack_dev_workspace::build_manifest(),
                     "desktop",
-                    &["0.2.1", "0.2.2", "0.3.0", "0.3.1"],
-                    agistack_workflows_plugin::legacy_service_manifest,
+                    &["0.2.2", "0.2.3"],
+                    agistack_dev_workspace::legacy_service_manifest,
                 ),
                 move || {
-                    loads_wf.fetch_add(1, Ordering::SeqCst);
+                    loads_dw.fetch_add(1, Ordering::SeqCst);
                     unreachable!("preflight must stay lazy")
                 },
             )
@@ -257,18 +257,18 @@ mod explicit_v1_contract_tests {
             )
             .unwrap();
 
-        let wf = agistack_workflows_plugin::manifest();
+        let dw = agistack_dev_workspace::build_manifest();
         let mut req_v1 = agistack_runtime::CompatibilityContracts::default();
         req_v1
             .service_contracts
-            .insert("workflows".into(), "^1.0.0".into());
+            .insert("dev-workspace".into(), "^1.0.0".into());
         kernel
-            .preflight_guest_service_with_contracts(&wf, &req_v1)
+            .preflight_guest_service_with_contracts(&dw, &req_v1)
             .unwrap();
 
-        let legacy_wf = agistack_workflows_plugin::legacy_service_manifest("desktop", "0.3.1")
-            .expect("legacy 0.3.1 workflows manifest");
-        kernel.preflight_guest_service(&legacy_wf).unwrap();
+        let legacy_dw = agistack_dev_workspace::legacy_service_manifest("desktop", "0.2.3")
+            .expect("legacy 0.2.3 dev-workspace manifest");
+        kernel.preflight_guest_service(&legacy_dw).unwrap();
 
         let legacy_ce = agistack_cloud_edge::legacy_service_manifest("desktop", "0.2.1")
             .expect("legacy 0.2.1 cloud-edge manifest");
@@ -277,12 +277,12 @@ mod explicit_v1_contract_tests {
         let mut req_v2 = agistack_runtime::CompatibilityContracts::default();
         req_v2
             .service_contracts
-            .insert("workflows".into(), "^2.0.0".into());
+            .insert("dev-workspace".into(), "^2.0.0".into());
         assert!(kernel
-            .preflight_guest_service_with_contracts(&wf, &req_v2)
+            .preflight_guest_service_with_contracts(&dw, &req_v2)
             .is_err());
 
-        let mut tampered = wf.clone();
+        let mut tampered = dw.clone();
         tampered.permissions.required.push("sandbox:exec".into());
         assert!(kernel
             .preflight_guest_service_with_contracts(&tampered, &req_v1)

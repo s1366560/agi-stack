@@ -550,7 +550,6 @@ mod tests {
                 "opensky",
                 "bot-acp",
                 "bot-agent-bridge",
-                "workflows",
                 "tools-workspace",
                 "dev-workspace",
             ] {
@@ -564,6 +563,7 @@ mod tests {
                     "service {service} must advertise decoupled 1.0.0 contract"
                 );
             }
+            assert!(!exported.service_contracts.contains_key("workflows"));
             #[cfg(feature = "legacy-compat")]
             for service in ["memory-graph", "ptc-wasm"] {
                 let specs = exported
@@ -587,8 +587,6 @@ mod tests {
             assert!(has_legacy("bot-acp", "0.2.2"));
             assert!(has_legacy("bot-agent-bridge", "0.2.1"));
             assert!(has_legacy("bot-agent-bridge", "0.2.2"));
-            assert!(has_legacy("workflows", "0.2.1"));
-            assert!(has_legacy("workflows", "0.3.1"));
             assert!(has_legacy("dev-workspace", "0.2.2"));
             assert!(has_legacy("dev-workspace", "0.2.3"));
         }
