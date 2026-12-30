@@ -195,18 +195,9 @@ impl DoubleConfirmService {
         })
     }
 
-    /// Statelessly verify a submitted double-confirmation against the live actor, session,
-    /// platform role, action, target, and payload. Prefer [`Self::verify_and_redeem`] for
-    /// mutation execution to prevent single-TTL token replay.
-    pub fn verify_submission(
-        &self,
-        input: &ConfirmVerifyInput<'_>,
-        submission: &ConfirmSubmissionDto,
-    ) -> GovernanceResult<VerifiedConfirmToken> {
-        self.verify_submission_at(input, submission, now_ms())
-    }
-
-    pub fn verify_submission_at(
+    /// Internal stateless signature/claims check invoked by [`Self::verify_and_redeem_at`].
+    /// Kept `pub(crate)` so external callers cannot bypass atomic anti-replay redemption.
+    pub(crate) fn verify_submission_at(
         &self,
         input: &ConfirmVerifyInput<'_>,
         submission: &ConfirmSubmissionDto,

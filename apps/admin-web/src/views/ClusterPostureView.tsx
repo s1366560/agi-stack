@@ -31,7 +31,7 @@ export function ClusterPostureView() {
 
   // D-2 Superadmin-only Host plugin forward form
   const [fwdMethod, setFwdMethod] = useState('POST');
-  const [fwdPath, setFwdPath] = useState('/api/v1/plugins/agistack.demo/enable');
+  const [fwdPath, setFwdPath] = useState('/api/v1/plugins/agistack.cloud-sandbox/toggle');
   const [fwdBody, setFwdBody] = useState('{}');
   const [fwdResult, setFwdResult] = useState<HostForwardResponseDto | null>(null);
 

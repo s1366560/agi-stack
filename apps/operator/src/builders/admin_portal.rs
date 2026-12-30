@@ -31,8 +31,8 @@ use super::{
     controller_owner_refs, empty_dir_with_limit, env_field_ref, env_plain, env_secret,
     hardened_container_security_context, hardened_pod_security_context, http_probe,
     resource_requirements, sanitize_k8s_label_value, trimmed_opt, ADMIN_PORTAL_HTTP_PORT,
-    APP_NAME_VALUE, COMPONENT_ADMIN_PORTAL, COMPONENT_HOST, HTTP_PORT_NAME, MANAGED_BY_VALUE,
-    METRICS_PORT_NAME, SCRATCH_TMP_PATH,
+    APP_NAME_VALUE, COMPONENT_ADMIN_PORTAL, COMPONENT_HOST, HTTP_PORT, HTTP_PORT_NAME,
+    MANAGED_BY_VALUE, METRICS_PORT_NAME, SCRATCH_TMP_PATH,
 };
 
 const ADMIN_CONTAINER_NAME: &str = "admin-portal";
@@ -552,9 +552,9 @@ pub fn build_admin_portal_network_policy(portal: &AgiStackAdminPortal) -> Option
             np.dns_namespace_selector.as_ref(),
             np.dns_pod_selector.as_ref(),
         ),
-        // In-cluster Host metrics (:9090) egress.
+        // In-cluster Host HTTP (:8000 for D-2 Superadmin write forwarding) and metrics (:9090) egress.
         NetworkPolicyEgressRule {
-            ports: Some(vec![tcp_port(HOST_METRICS_PORT)]),
+            ports: Some(vec![tcp_port(HTTP_PORT), tcp_port(HOST_METRICS_PORT)]),
             to: Some(vec![NetworkPolicyPeer {
                 namespace_selector: Some(watch_ns_selector),
                 pod_selector: Some(LabelSelector {

@@ -205,6 +205,7 @@ fn admin_portal_builder_enforces_hardened_non_root_sa_and_secret_env_refs() {
     let np = build_admin_portal_network_policy(&portal).expect("default network policy enabled");
     let np_json = serde_json::to_string(&np).unwrap();
     assert!(np_json.contains("kube-dns"));
+    assert!(np_json.contains("8000"));
     assert!(np_json.contains("9090"));
     assert!(np_json.contains("8081"));
     let sm = build_admin_portal_service_monitor(&portal).expect("service monitor opt-in");

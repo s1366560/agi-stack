@@ -18,8 +18,10 @@ pub const FIXTURE_ALPHA_ADMIN_EMAIL: &str = "alpha-admin@agistack.test";
 pub const FIXTURE_ALPHA_MEMBER_EMAIL: &str = "alpha-member@agistack.test";
 pub const FIXTURE_BETA_ADMIN_EMAIL: &str = "beta-admin@agistack.test";
 
-/// Idempotently seed the configured bootstrap platform superadmin when both email and password
-/// are supplied via `AGISTACK_BOOTSTRAP_ADMIN_EMAIL` and `AGISTACK_BOOTSTRAP_ADMIN_PASSWORD`.
+/// Seed the configured bootstrap platform superadmin strictly on an empty user database
+/// when both email and password are supplied via `AGISTACK_BOOTSTRAP_ADMIN_EMAIL` and
+/// `AGISTACK_BOOTSTRAP_ADMIN_PASSWORD` (matching `agistack-host::bootstrap_admin_if_empty`
+/// and Decision D-3 so revoked bootstrap superadmins are never resurrected on restart).
 pub async fn bootstrap_admin_if_configured(
     state: &AppState,
     email: &str,
@@ -27,6 +29,9 @@ pub async fn bootstrap_admin_if_configured(
 ) -> AdminResult<()> {
     let clean_email = email.trim().to_ascii_lowercase();
     if clean_email.is_empty() || password.is_empty() {
+        return Ok(());
+    }
+    if !state.auth_store.list_users(None).await?.is_empty() {
         return Ok(());
     }
     ensure_tenant(state, "default", "Default Platform Tenant", "enterprise").await?;
@@ -39,22 +44,15 @@ pub async fn bootstrap_admin_if_configured(
         "superadmin",
     )
     .await?;
-    if state
+    state
         .auth_store
-        .get_platform_role(&user_id)
-        .await?
-        .is_none()
-    {
-        state
-            .auth_store
-            .set_platform_role(
-                &user_id,
-                PlatformRoleDto::PlatformSuperadmin,
-                Vec::new(),
-                "system:bootstrap",
-            )
-            .await?;
-    }
+        .set_platform_role(
+            &user_id,
+            PlatformRoleDto::PlatformSuperadmin,
+            Vec::new(),
+            "system:bootstrap",
+        )
+        .await?;
     Ok(())
 }
 
@@ -248,4 +246,58 @@ async fn ensure_baseline_quota(state: &AppState, tenant_id: &str) -> AdminResult
         )
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bootstrap_admin_if_configured_never_resurrects_revoked_superadmin_on_restart() {
+        let state = AppState::in_memory_default(b"0123456789abcdef0123456789abcdef".to_vec())
+            .expect("in-memory state");
+
+        bootstrap_admin_if_configured(&state, "root@agistack.test", "StrongPass!123")
+            .await
+            .expect("initial empty-db bootstrap");
+
+        let users = state.auth_store.list_users(None).await.expect("list users");
+        assert_eq!(users.len(), 1);
+        let root_id = users[0].id.clone();
+        let role = state
+            .auth_store
+            .get_platform_role(&root_id)
+            .await
+            .expect("get role");
+        assert_eq!(
+            role.map(|r| r.role),
+            Some(PlatformRoleDto::PlatformSuperadmin)
+        );
+
+        // Revoke bootstrap superadmin (Decision D-3 tombstone) and simulate pod restart.
+        state
+            .auth_store
+            .revoke_platform_role(&root_id)
+            .await
+            .expect("revoke role");
+        bootstrap_admin_if_configured(&state, "root@agistack.test", "StrongPass!123")
+            .await
+            .expect("restart bootstrap must no-op");
+
+        assert!(
+            state
+                .auth_store
+                .get_platform_role(&root_id)
+                .await
+                .expect("re-read role")
+                .is_none(),
+            "restarting admin-api must never clear a D-3 revocation tombstone"
+        );
+        let identity = state
+            .auth_store
+            .authenticate("root@agistack.test", "StrongPass!123", Some("default"))
+            .await
+            .expect("authenticate user");
+        assert_eq!(identity.platform_role, None);
+    }
 }
