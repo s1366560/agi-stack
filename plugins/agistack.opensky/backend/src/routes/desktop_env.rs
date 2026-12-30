@@ -10,6 +10,7 @@ use agistack_plugin_sdk::native::{
 use agistack_runtime::DesktopInspectRequest;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::time::{timeout, Duration};
 
 use crate::guard::display::resolve_display;
 use crate::guard::verify::{query_displays, query_foreground_identity};
@@ -65,7 +66,7 @@ pub(super) fn register_desktop_env_routes(
     register_display_routes(host, Arc::clone(&state))?;
     register_window_lock_routes(host, Arc::clone(&state))?;
     register_recording_routes(host, Arc::clone(&state))?;
-    register_permission_routes(host)?;
+    register_permission_routes(host, state)?;
     Ok(())
 }
 
@@ -452,6 +453,8 @@ fn build_permissions_snapshot(diag_data: &Value) -> Value {
     };
     json!({
         "platform": platform,
+        "driver_kind": diag_data["driver"]["driver_kind"],
+        "permission_owner": "agistack-host",
         "surface_bridge_connected": bridge_connected,
         "permissions": canonical_driver,
         "bridge_permissions": bridge_permissions,
@@ -459,28 +462,69 @@ fn build_permissions_snapshot(diag_data: &Value) -> Value {
     })
 }
 
-fn register_permission_routes(host: &ScopedHostApi) -> RuntimeResult<()> {
+fn register_permission_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> RuntimeResult<()> {
+    if state.has_sharing_controls() {
+        let st = Arc::clone(&state);
+        host.routes_register(
+            "POST",
+            "/sharing",
+            route_handler(move |req: PluginHttpRequest| {
+                let st = Arc::clone(&st);
+                async move {
+                    let Some(enabled) = req
+                        .json_body::<Value>()
+                        .ok()
+                        .and_then(|v| v["enabled"].as_bool())
+                    else {
+                        return err_resp(400, "INVALID_BODY", "enabled must be a boolean");
+                    };
+                    if enabled {
+                        if let Some(resp) = require_perm(st.host(), &req.principal, PERM_MANAGE) {
+                            return resp;
+                        }
+                    }
+                    match st.set_sharing(&req.principal, enabled).await {
+                        Ok(()) => PluginHttpResponse::ok_json(
+                            &st.status_snapshot_for_tenant(&req.principal.tenant_id),
+                        ),
+                        Err(e) => err_resp(503, "SHARING_UPDATE_FAILED", &e),
+                    }
+                }
+            }),
+        )?;
+    }
     {
         let api = host.clone();
+        let st = Arc::clone(&state);
         host.routes_register(
             "GET",
             "/permissions",
             route_handler(move |req: PluginHttpRequest| {
                 let api = api.clone();
+                let st = Arc::clone(&st);
                 async move {
-                    match api
-                        .desktop_inspect_call(&req.principal, DesktopInspectRequest::Diagnostics)
-                        .await
-                    {
-                        Ok(r) if r.ok => {
-                            PluginHttpResponse::ok_json(&build_permissions_snapshot(&r.data))
-                        }
-                        Ok(r) => err_resp(
-                            503,
-                            "PERMISSIONS_UNAVAILABLE",
-                            r.error.as_deref().unwrap_or("permissions check failed"),
+                    let native = match st.refresh_permissions(&req.principal).await {
+                        Ok(status) => status,
+                        Err(e) => return err_resp(503, "PERMISSIONS_UNAVAILABLE", &e),
+                    };
+                    match timeout(
+                        Duration::from_secs(1),
+                        api.desktop_inspect_call(
+                            &req.principal,
+                            DesktopInspectRequest::Diagnostics,
                         ),
-                        Err(e) => err_resp(503, "PERMISSIONS_UNAVAILABLE", &e.to_string()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(r)) if r.ok => {
+                            let mut snapshot = build_permissions_snapshot(&native);
+                            let diagnostics = build_permissions_snapshot(&r.data);
+                            snapshot["driver_helpers"] = diagnostics["driver_helpers"].clone();
+                            snapshot["bridge_permissions"] =
+                                diagnostics["bridge_permissions"].clone();
+                            PluginHttpResponse::ok_json(&snapshot)
+                        }
+                        _ => PluginHttpResponse::ok_json(&build_permissions_snapshot(&native)),
                     }
                 }
             }),
@@ -494,6 +538,7 @@ fn register_permission_routes(host: &ScopedHostApi) -> RuntimeResult<()> {
             "/permissions",
             route_handler(move |req: PluginHttpRequest| {
                 let api = api.clone();
+                let st = Arc::clone(&state);
                 async move {
                     if let Some(resp) = require_perm(&api, &req.principal, PERM_MANAGE) {
                         return resp;
@@ -502,7 +547,7 @@ fn register_permission_routes(host: &ScopedHostApi) -> RuntimeResult<()> {
                         Ok(v) => v,
                         Err(e) => return err_resp(400, "INVALID_BODY", &e),
                     };
-                    let target = body.permission.as_deref().unwrap_or("accessibility");
+                    let target = body.permission.as_deref().unwrap_or_default();
                     if !matches!(target, "accessibility" | "screen" | "microphone") {
                         return err_resp(
                             400,
@@ -510,15 +555,29 @@ fn register_permission_routes(host: &ScopedHostApi) -> RuntimeResult<()> {
                             "permission must be 'accessibility', 'screen', or 'microphone'",
                         );
                     }
-                    match api
-                        .desktop_inspect_call(&req.principal, DesktopInspectRequest::Diagnostics)
-                        .await
-                    {
+                    let request = api.desktop_inspect_call(
+                        &req.principal,
+                        DesktopInspectRequest::RequestPermission {
+                            permission: target.into(),
+                        },
+                    );
+                    let deadline = if target == "microphone" { 3 } else { 45 };
+                    let Ok(result) = timeout(Duration::from_secs(deadline), request).await else {
+                        return err_resp(
+                            503,
+                            "PERMISSIONS_UNAVAILABLE",
+                            "Permission request timed out. Check system settings.",
+                        );
+                    };
+                    match result {
                         Ok(r) if r.ok => {
-                            let mut snapshot = build_permissions_snapshot(&r.data);
-                            if let Some(obj) = snapshot.as_object_mut() {
-                                obj.insert("requested".into(), json!(target));
-                            }
+                            let data = match st.refresh_permissions(&req.principal).await {
+                                Ok(data) => data,
+                                Err(e) => return err_resp(503, "PERMISSIONS_UNAVAILABLE", &e),
+                            };
+                            let mut snapshot = build_permissions_snapshot(&data);
+                            snapshot["requested"] = json!(target);
+                            snapshot["prompt_initiated"] = r.data["requested"].clone();
                             PluginHttpResponse::ok_json(&snapshot)
                         }
                         Ok(r) => err_resp(
@@ -548,7 +607,7 @@ fn register_permission_routes(host: &ScopedHostApi) -> RuntimeResult<()> {
                         Ok(v) => v,
                         Err(e) => return err_resp(400, "INVALID_BODY", &e),
                     };
-                    let target = body.permission.as_deref().unwrap_or("accessibility");
+                    let target = body.permission.as_deref().unwrap_or_default();
                     if !matches!(
                         target,
                         "accessibility" | "screen" | "microphone" | "automation"

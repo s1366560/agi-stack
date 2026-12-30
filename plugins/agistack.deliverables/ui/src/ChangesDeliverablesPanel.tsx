@@ -174,7 +174,20 @@ export function ChangesDeliverablesPanel({ sdk }: { sdk: PluginUiSdk }): React.J
                         <span className="diff-file-path" title={item.folder_root ?? item.path}>
                           {displayName(item)}
                         </span>
-                        <span className={statusPillClass(item.status)}>{item.status}</span>
+                        <span className={statusPillClass(item.status)}>
+                          {(() => {
+                            const isZh = i18n.locale.toLowerCase().startsWith('zh');
+                            const map: Record<string, [string, string]> = {
+                              modified: ['Modified', '已修改'],
+                              added: ['Added', '新增'],
+                              untracked: ['New file', '新文件'],
+                              deleted: ['Deleted', '已删除'],
+                              renamed: ['Renamed', '已重命名'],
+                            };
+                            const pair = map[item.status];
+                            return pair ? (isZh ? pair[1] : pair[0]) : item.status.replace(/_/g, ' ');
+                          })()}
+                        </span>
                       </Button>
                       <div className="diff-file-meta">
                         <span className="diff-stats">
@@ -273,7 +286,21 @@ export function ChangesDeliverablesPanel({ sdk }: { sdk: PluginUiSdk }): React.J
                   }}
                 >
                   <strong>{d.title}</strong>
-                  <span className="pill ok">{d.kind}</span>
+                  <span className="pill ok">
+                    {(() => {
+                      const isZh = i18n.locale.toLowerCase().startsWith('zh');
+                      const map: Record<string, [string, string]> = {
+                        file_ref: ['File', '文件'],
+                        report: ['Report', '报告'],
+                        summary: ['Summary', '摘要'],
+                        diff: ['Diff', '差异'],
+                        patch: ['Patch', '补丁'],
+                        artifact: ['Artifact', '产出'],
+                      };
+                      const pair = map[d.kind];
+                      return pair ? (isZh ? pair[1] : pair[0]) : d.kind.replace(/_/g, ' ');
+                    })()}
+                  </span>
                 </div>
                 {d.path && (
                   <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>

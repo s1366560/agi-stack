@@ -41,7 +41,11 @@ export function translateBrowser(
 ): string {
   const fromHost = hostT?.(key, params);
   if (fromHost && fromHost !== key) return fromHost;
-  const dict = DICTIONARIES[locale] ?? en;
+  const normalized = locale.trim().toLowerCase();
+  const dict =
+    normalized === 'zh' || normalized.startsWith('zh-') || normalized.startsWith('zh_')
+      ? zhCN
+      : (DICTIONARIES[locale] ?? en);
   let value = dict[key] ?? en[key] ?? key;
   if (params) {
     for (const [k, v] of Object.entries(params)) {

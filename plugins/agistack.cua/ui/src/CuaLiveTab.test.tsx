@@ -88,7 +88,7 @@ it('separates denied macOS grants from the saved input policy and leaves takeove
   const snapshot={locale:'en',sessionId:null};
   const sdk={routes:{fetch},ui:{navigate},scope:{getSnapshot:()=>snapshot,subscribe:()=>()=>{}}} as unknown as PluginUiSdk;
   render(<CuaLiveTab sdk={sdk}/>);
-  expect(await screen.findByText(/Screen Recording · Denied/)).toBeTruthy();
+  expect(await screen.findByText('Screen Recording · Not authorized')).toBeTruthy();
   expect(screen.queryByText(/private/)).toBeNull();
   expect(screen.getByRole('button',{name:'Take over now'})).toBeTruthy();
   fireEvent.click(screen.getByRole('button',{name:'Check permissions'}));

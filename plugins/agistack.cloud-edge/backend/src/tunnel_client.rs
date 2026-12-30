@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agistack_cloud_edge_contracts::{DeviceKind, DeviceTunnelFrame};
+use agistack_cloud_edge_contracts::{DeviceKind, DeviceTunnelFrame, ExecutionModelDto};
 use agistack_harness::event_contracts::TOPIC_AGENT_CMD_STEER;
 use agistack_net_guard::{connect_ws_pinned, read_response_json_strict};
 use futures::{SinkExt, StreamExt};
@@ -90,6 +90,17 @@ impl CloudEdgeClient {
             .ok_or_else(|| TicketError::Transient("ws ticket response missing 'ticket'".into()))
     }
 
+    fn execution_model(&self) -> Option<ExecutionModelDto> {
+        let metadata = self.host.active_model_metadata()?;
+        let model = ExecutionModelDto {
+            provider: metadata.provider,
+            model: metadata.model,
+            llm_intelligence: metadata.llm_intelligence,
+            context_limit: metadata.context_limit.filter(|n| *n > 0),
+        };
+        model.valid().then_some(model)
+    }
+
     async fn open_tunnel(&self, binding: &CloudBinding) -> Result<Socket, TunnelOpenError> {
         let ticket = match self.mint_cloud_ws_ticket(binding).await {
             Ok(t) => t,
@@ -146,6 +157,7 @@ impl CloudEdgeClient {
                 "workspace".into(),
             ],
             workspaces: discover_local_workspaces(),
+            execution_model: self.execution_model(),
         };
         let text = serde_json::to_string(&hello)
             .map_err(|_| TunnelOpenError::Transient("invalid device hello"))?;
@@ -239,6 +251,11 @@ impl CloudEdgeClient {
         let (out_tx, mut out_rx) = mpsc::channel::<DeviceTunnelFrame>(128);
         let mut ticks = tokio::time::interval(heartbeat);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // Check the in-process binding while connected. Only changed metadata
+        // triggers an early heartbeat; unchanged models add no network traffic.
+        let mut model_checks = tokio::time::interval(Duration::from_secs(1));
+        model_checks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut advertised = None;
         let mut sent = VecDeque::new();
         let mut deadline = Instant::now() + heartbeat * 3;
         loop {
@@ -259,11 +276,19 @@ impl CloudEdgeClient {
                         sent.pop_front();
                     }
                     sent.push_back(ts_ms);
+                    advertised = self.execution_model();
                     DeviceTunnelFrame::Heartbeat {
                         device_id: self.device_id(),
                         active_tasks,
+                        execution_model: advertised.clone(),
                         ts_ms,
                     }
+                }
+                _ = model_checks.tick(), if heartbeat > Duration::from_secs(1) => {
+                    if self.execution_model() != advertised {
+                        ticks.reset_immediately();
+                    }
+                    continue;
                 }
                 outbound = out_rx.recv() => {
                     let Some(frame) = outbound else { return "device channel closed"; };

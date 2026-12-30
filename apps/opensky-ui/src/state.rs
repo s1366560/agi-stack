@@ -93,6 +93,7 @@ impl UiState {
             mode,
             voice_active: false,
             voice_muted: false,
+            sharing: None,
             realtime_available: false,
             model_available: false,
             window_locked: false,
@@ -352,6 +353,7 @@ impl UiState {
                     scroll_reached_bottom: !requires_scroll,
                     min_settle_ms: MIN_APPROVAL_SETTLE_MS,
                     settle_completed_rendered: false,
+                    last_rendered_remaining_secs: None,
                 };
                 self.waiting_prompts.push_back((prompt, preview_png_base64));
                 self.show_next_prompt(now);
@@ -392,8 +394,9 @@ impl UiState {
     }
 
     pub fn toggle_pill_visibility(&mut self) {
-        self.pill_visible = !self.pill_visible;
-        if !self.pill_visible {
+        let sharing = self.snapshot.sharing.as_deref() == Some("sharing");
+        self.pill_visible = sharing || !self.pill_visible;
+        if sharing || !self.pill_visible {
             self.panel_expanded = false;
         }
         self.dirty.pill = true;
@@ -425,10 +428,11 @@ impl UiState {
             self.waiting_prompts.clear();
             self.rms.reset();
             self.input.clear();
+            self.input.clear_history();
             self.panel_expanded = false;
             self.pill_visible = false;
             self.escape_stop_armed = false;
-        } else if !was_enabled {
+        } else if !was_enabled || self.snapshot.sharing.as_deref() == Some("sharing") {
             self.pill_visible = true;
         }
         self.dirty.mark_all();
@@ -445,7 +449,9 @@ impl UiState {
                 self.dirty.panel = true;
             }
             SurfaceCommand::HidePill => {
-                self.pill_visible = false;
+                // Keep an immediately reachable Stop Sharing control while
+                // the active session can send pixels to a model.
+                self.pill_visible = self.snapshot.sharing.as_deref() == Some("sharing");
                 self.panel_expanded = false;
                 self.dirty.pill = true;
                 self.dirty.panel = true;

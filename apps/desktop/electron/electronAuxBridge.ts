@@ -106,7 +106,9 @@ function parseOpenViewTarget(params: Record<string, unknown>): AuxOpenViewTarget
   }
   const hash =
     rawTarget === 'settings'
-      ? '#/settings/general'
+      ? pluginId
+        ? `#/settings/${encodeURIComponent(`section:${pluginId}`)}`
+        : '#/settings/general'
       : pluginId
         ? `#/environment/${encodeURIComponent(pluginId)}`
         : '#/environment';

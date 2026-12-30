@@ -36,6 +36,9 @@ export interface PermissionsSnapshotResponse {
   bridge_permissions?: Record<string, unknown> | null;
   driver_helpers?: Record<string, unknown> | null;
   surface_bridge_connected?: boolean;
+  permission_owner?: string;
+  driver_kind?: string;
+  prompt_initiated?: boolean;
   platform: string;
 }
 
@@ -196,10 +199,20 @@ export function fetchPermissions(sdk: PluginUiSdk): Promise<PermissionsSnapshotR
   return sdk.routes.fetch<PermissionsSnapshotResponse>('/permissions');
 }
 
+export function setScreenSharing(sdk: PluginUiSdk, enabled: boolean): Promise<OpenskyStatusDto> {
+  return postJson(sdk, '/sharing', { enabled });
+}
+
 export function requestPermission(
   sdk: PluginUiSdk,
   permission: DesktopPermissionTarget,
-): Promise<PermissionsSnapshotResponse & { requested: string }> {
+): Promise<
+  PermissionsSnapshotResponse & {
+    requested: string;
+    opened_settings?: boolean;
+    guidance?: string;
+  }
+> {
   return postJson(sdk, '/permissions', { permission });
 }
 

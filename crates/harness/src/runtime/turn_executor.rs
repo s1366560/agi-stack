@@ -446,7 +446,7 @@ impl HarnessRuntime {
 
         let current_model = super::turn_overrides::wrap_system_prompt_override(
             super::workspace_model::WorkspaceModel::for_turn(
-                selected.port, &tool_step_provider, &session,
+                selected.port, &tool_step_provider, &session, self.attachments.clone(),
             ),
             prompt_override.clone(),
         );

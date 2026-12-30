@@ -339,6 +339,24 @@ fn consent_prompt_fails_closed_when_approval_capability_unavailable() {
 }
 
 #[test]
+fn sharing_keeps_stop_control_visible_even_when_the_panel_is_dismissed() {
+    let mut state = UiState::from_bootstrap(&test_bootstrap(true));
+    state.apply_surface_command(SurfaceCommand::HidePill);
+    assert!(!state.pill_visible);
+    let mut snapshot = state.snapshot.clone();
+    snapshot.sharing = Some("sharing".into());
+    state.apply_snapshot(snapshot.clone());
+    assert!(state.pill_visible);
+    state.toggle_pill_visibility();
+    state.apply_surface_command(SurfaceCommand::HidePill);
+    assert!(state.pill_visible);
+    snapshot.sharing = Some("stopped".into());
+    state.apply_snapshot(snapshot);
+    state.toggle_pill_visibility();
+    assert!(!state.pill_visible);
+}
+
+#[test]
 fn overlapping_approvals_are_reviewed_separately_and_expire_on_their_original_clock() {
     let mut state = UiState::from_bootstrap(&test_bootstrap(true));
     let start = Instant::now();
@@ -408,4 +426,44 @@ fn approval_backlog_is_bounded_and_reset_on_standby() {
     state.apply_host_message(HostToUiMessage::LifecycleSnapshot(original), now);
     state.advance_timers(now);
     assert!(state.approval.is_none());
+}
+
+#[test]
+fn ime_cursor_navigation_paste_and_command_history_are_grapheme_safe() {
+    let mut ime = ImeInputBuffer::new();
+    ime.commit_text("你好世界");
+    ime.move_left();
+    ime.move_left();
+    assert_eq!(ime.display_for_panel(), "你好|世界");
+    ime.commit_text("，");
+    assert_eq!(ime.committed(), "你好，世界");
+    ime.move_home();
+    assert_eq!(ime.cursor_byte(), 0);
+    ime.delete_forward();
+    assert_eq!(ime.committed(), "好，世界");
+    ime.move_end();
+    ime.paste_text("line1\r\nline2\n");
+    assert_eq!(ime.committed(), "好，世界line1 line2 ");
+    assert_eq!(
+        ime.take_submission().as_deref(),
+        Some("好，世界line1 line2")
+    );
+
+    ime.commit_text("second command");
+    assert_eq!(ime.take_submission().as_deref(), Some("second command"));
+
+    // Preserve active draft across history Up / Down browsing.
+    ime.commit_text("draft");
+    ime.history_prev();
+    assert_eq!(ime.committed(), "second command");
+    ime.history_prev();
+    assert_eq!(ime.committed(), "好，世界line1 line2");
+    ime.history_next();
+    assert_eq!(ime.committed(), "second command");
+    ime.history_next();
+    assert_eq!(ime.committed(), "draft");
+
+    ime.clear_history();
+    ime.history_prev();
+    assert_eq!(ime.committed(), "draft");
 }

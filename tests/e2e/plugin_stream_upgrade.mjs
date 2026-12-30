@@ -2,7 +2,7 @@
 // network packets and tool calls so publication cannot race the assertion.
 import assert from 'node:assert/strict';
 import {existsSync,writeFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import test from 'node:test';
 import {DatabaseSync} from 'node:sqlite';
 import {waitUntil} from './lib/env.mjs';
@@ -38,7 +38,7 @@ test('stream upgrades keep turns pinned across tool execution, approval and roll
     kit.cleanup();
   });
   const {model1,model2,agent1,agent2,oldModel,oldAgent}=await streamPackages(kit,{legacy:true});
-  host=await startHost(kit.options);
+  host=await startHost({...kit.options,extraArgs:['--local-market-dir',dirname(agent1)]});
   const pid=host.child.pid;
   const get=url=>host.json('GET',url);
   const post=(url,json)=>host.json('POST',url,{json});
@@ -71,7 +71,28 @@ test('stream upgrades keep turns pinned across tool execution, approval and roll
   const legacy=await pause('legacy');
   check('legacy');
   await publish(model1,router);
-  const initial=await publish(agent1,agent);
+  // An unreviewed replacement must leave the legacy stream and grants intact.
+  const denied=await installLocalPluginAndWait(host,agent1,{acceptRisk:false});
+  assert.equal(denied.status,'failed');
+  assert.equal(denied.error,'parallel release requires additional permissions');
+  const index='agistack-local';
+  await post('/api/v1/plugins/market/indexes/refresh',{index_id:index});
+  const {items}=await get('/api/v1/plugins/market/search?index_id='+index);
+  const spec=items.find(row=>row.id===agent)?.install_spec;
+  assert.ok(spec,'expected signed agent package in the isolated local market');
+  const {update_review:review}=await post('/api/v1/plugins/inspect',{spec});
+  assert.equal(review.plugin_id,agent);
+  assert.deepEqual(review.missing_permissions.toSorted(),[
+    'event:request:cua.permission.check','event:request:opensky.sharing.check',
+  ]);
+  const update=await post('/api/v1/plugins/'+agent+'/update',{
+    local_spec:spec,approved_review:review,target_version:review.target_version,
+    expected_sha256:review.expected_sha256,
+  });
+  const applied=await host.pollPluginTask(update.id);
+  assert.equal(applied.status,'done',applied.error);
+  assert.equal(applied.needs_restart,false);
+  const initial=await get(release(agent));
   legacy.finish();
   await delta(legacy.ws,'legacy-b');
   await ended(legacy.ws);

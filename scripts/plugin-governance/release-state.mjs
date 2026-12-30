@@ -140,6 +140,7 @@ export function buildReleaseStateFromLiveIndex({
   verifySourceShaMatchesHead = true,
   requireSignature = true,
   trustedKeysPath = null,
+  hostCompatibilityPolicy = null,
 }) {
   const root = path.resolve(repoRoot);
   const keysFile = trustedKeysPath ?? path.join(root, 'market/trusted-publishers.json');
@@ -312,6 +313,22 @@ export function buildReleaseStateFromLiveIndex({
     packages[plugin.id] = entry;
   }
 
+  const retiredPolicyMap = hostCompatibilityPolicy?.retired_packages ?? {};
+  for (const prevId of Object.keys(prevState?.packages ?? {}).sort()) {
+    if (packages[prevId]) continue;
+    const prevPkg = prevState.packages[prevId];
+    const policySpec = retiredPolicyMap[prevId] ?? null;
+    const isRetired = prevPkg?.status === 'retired' || Boolean(policySpec);
+    if (!isRetired) continue;
+    const replacedBy = policySpec?.replaced_by ?? prevPkg?.replaced_by ?? null;
+    packages[prevId] = {
+      ...prevPkg,
+      status: 'retired',
+      ...(replacedBy ? { replaced_by: replacedBy } : {}),
+      ...(policySpec?.retired_in_host ? { retired_in_host: policySpec.retired_in_host } : {}),
+    };
+  }
+
   const totalCount = Object.keys(packages).length;
   const baselineMode = withDigestCount === 0
     ? 'stage4b_bootstrap'
@@ -346,6 +363,22 @@ export function validateReleaseStateIntegrity({ releaseState, inventory }) {
     if (!pkg || typeof pkg !== 'object') {
       issues.push({ code: 'BLOCK_INVALID_RELEASE_STATE', plugin_id: id, message: `Malformed release-state entry for ${id}` });
       continue;
+    }
+    if (pkg.status !== undefined && pkg.status !== 'active' && pkg.status !== 'retired') {
+      issues.push({
+        code: 'BLOCK_INVALID_RELEASE_STATE',
+        plugin_id: id,
+        message: `Invalid release-state status '${String(pkg.status)}' for ${id} (expected 'active' or 'retired')`,
+      });
+    }
+    if (pkg.replaced_by !== undefined && pkg.replaced_by !== null) {
+      if (typeof pkg.replaced_by !== 'string' || !pkg.replaced_by.trim() || pkg.replaced_by.trim() === id) {
+        issues.push({
+          code: 'BLOCK_INVALID_RELEASE_STATE',
+          plugin_id: id,
+          message: `Invalid release-state replaced_by '${String(pkg.replaced_by)}' for ${id}`,
+        });
+      }
     }
     if (pkg.corrupted === true) {
       issues.push({ code: 'BLOCK_CORRUPTED_BASELINE', plugin_id: id, message: `Release state marks ${id} as corrupted` });

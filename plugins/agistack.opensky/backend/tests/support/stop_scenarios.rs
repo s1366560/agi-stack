@@ -104,3 +104,25 @@ async fn emergency_stop_during_recording_start_never_acknowledges_idle_as_succes
     let status: Value = parse_json(&call_route(&kernel, "GET", "/status", None).await);
     assert_eq!(status["recording_active"], false);
 }
+
+#[tokio::test]
+async fn stop_during_permission_preflight_cancels_the_original_batch() {
+    let (kernel, spy) = mount_spy_opensky(None, &[]).await;
+    spy.pause_preflight.store(true, Ordering::SeqCst);
+    let request =
+        super::invoke_desktop_tool(&kernel, vec![super::make_action("screenshot", "none")]);
+    let stop = async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            spy.preflight_started.notified(),
+        )
+        .await
+        .unwrap();
+        let response = call_route(&kernel, "POST", "/stop", None).await;
+        spy.preflight_continue.notify_one();
+        assert_eq!(response.status, 200);
+    };
+    let (result, _) = tokio::join!(request, stop);
+    assert!(result.unwrap_err().to_string().contains("aborted_by_stop"));
+    assert_eq!(spy.capture_calls.load(Ordering::SeqCst), 0);
+}

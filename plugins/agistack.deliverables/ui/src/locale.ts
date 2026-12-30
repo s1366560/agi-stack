@@ -96,7 +96,12 @@ export function lookupDeliverablesMessage(
   key: DeliverablesMessageKey,
   params?: Record<string, string | number>,
 ): string {
-  const template = DICTIONARIES[locale]?.[key] ?? en[key] ?? key;
+  const normalized = locale.trim().toLowerCase();
+  const dict =
+    normalized === 'zh' || normalized.startsWith('zh-') || normalized.startsWith('zh_')
+      ? zhCN
+      : (DICTIONARIES[locale] ?? en);
+  const template = dict[key] ?? en[key] ?? key;
   if (!params) return template;
   return template.replace(/\{(\w+)\}/g, (match, token) =>
     Object.hasOwn(params, token) ? String(params[token]) : match,

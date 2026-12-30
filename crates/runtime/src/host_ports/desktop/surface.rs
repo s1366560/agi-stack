@@ -176,6 +176,8 @@ pub enum DesktopSurfaceRequest {
         voice_active: bool,
         #[serde(default)]
         voice_muted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sharing: Option<String>,
         #[serde(default)]
         realtime_available: bool,
         #[serde(default)]

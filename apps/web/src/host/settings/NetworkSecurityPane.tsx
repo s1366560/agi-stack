@@ -389,10 +389,12 @@ export function NetworkSecurityPane({ allowed = true, destination, registerClose
         <div
           role="status"
           data-testid="network-policy-saved"
-          className="host-issue"
+          className="ui-status-banner ui-status-banner-success"
         >
-          <ShieldCheck size={15} />
-          {t('settings.network.saved')}
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <ShieldCheck size={15} />
+            {t('settings.network.saved')}
+          </span>
         </div>
       )}
 

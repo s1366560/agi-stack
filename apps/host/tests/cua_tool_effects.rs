@@ -8,7 +8,7 @@ use agistack_core::{
     },
     ports::ToolHost,
 };
-use agistack_cua_plugin::{CuaFactory, CuaPlugin};
+use agistack_cua_plugin::CuaFactory;
 use agistack_harness::event_bridge::{session_tool_principal, EventBusToolHost};
 use agistack_ptc_wasm::WasmtimePtcRuntime;
 use agistack_runtime::{
@@ -18,7 +18,7 @@ use agistack_runtime::{
 };
 use serde_json::json;
 
-// Substitute only the guest's service selection. The kernel still checks
+// Substitute the guest's service selection and listing policy. The kernel still checks
 // the complete manifest and all operation grants before native dispatch.
 struct Guest;
 
@@ -27,12 +27,23 @@ impl GuestServiceGate for Guest {
     async fn select(&self, _: PrincipalContext, _: &str) -> RuntimeResult<String> {
         Ok("cua".into())
     }
+
+    async fn policy(
+        &self,
+        _: PrincipalContext,
+        op: &str,
+        input: serde_json::Value,
+    ) -> RuntimeResult<serde_json::Value> {
+        assert_eq!(op, "cua.list_order");
+        assert!(input.is_null());
+        Ok(json!("id"))
+    }
 }
 
 #[async_trait::async_trait]
 impl ZeroPrivilegePlugin for Guest {
     fn manifest(&self) -> PluginManifestV2 {
-        CuaPlugin::build_manifest()
+        agistack_cua_plugin::manifest()
     }
     async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
         host.activate_guest_service(Arc::new(Self)).await
@@ -250,7 +261,16 @@ while True:
     for (snapshot, kind, reason, unknown) in [
         ("old", "ignored", "STALE_SNAPSHOT", false),
         ("snap", "not_pressable", "not_pressable", false),
-        ("snap", "permission_required", "permission_required", false),
+        (
+            "snap",
+            "permission_required",
+            if cfg!(target_os = "macos") {
+                "CUA_ACCESSIBILITY_REQUIRED"
+            } else {
+                "permission_required"
+            },
+            false,
+        ),
         ("snap", "ax_press_failed", "ax_press_failed", true),
         ("snap", "ax_write_failed", "ax_write_failed", true),
     ] {
@@ -269,6 +289,10 @@ while True:
         let error = result.error.unwrap();
         assert!(error.reason.as_ref().unwrap().contains(reason), "{error:?}");
         assert_eq!(error.outcome_unknown(), unknown, "{error:?}");
+        assert_eq!(
+            error.desktop_permission(),
+            cfg!(target_os = "macos") && kind == "permission_required"
+        );
     }
     let setup = r#"
         const app = await cua.getApp("com.example.Demo");

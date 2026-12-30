@@ -4,7 +4,7 @@
     "description": "Save and search memories, explore related knowledge and distill session history."
   },
   "ui": {
-    "saveCardTitle": "Save Memory (Hybrid Vector + FTS5)",
+    "saveCardTitle": "Save Memory",
     "distillActiveSession": "Distill Active Session",
     "memoriesTitle": "Memories",
     "graphTitle": "Knowledge Graph",

@@ -249,6 +249,10 @@ export function connectFrame({sdk, surface, name, channel, endpoint, props, fail
       }
       case 'navigate':
         if (typeof a === 'string' && a.startsWith(sdk.pluginId+':')) sdk.ui.navigate(a);
+        // Only the visible chat's review action may open a desktop
+        // permission page. This does not invoke a permission API.
+        else if (transport && props().visible === true && gesture?.() &&
+          (a === 'agistack.cua:computer-use' || a === 'agistack.opensky:opensky-workbench')) sdk.ui.navigate(a);
         else if (workflowSlot && (a === 'host:workflows' || a === 'agistack.orchestration:schedules') &&
                  typeof props().open === 'function') invoke('open');
         return;
@@ -337,6 +341,13 @@ export function connectFrame({sdk, surface, name, channel, endpoint, props, fail
             return response.finally(release);
           }
           if (popup && c==='POST') return response.finally(()=>invalidateChatBinding('modelChanged'));
+          // The write can commit even if its reply is lost. Only signal invalidation;
+          // the chat frame obtains the confirmed destination from its own route.
+          if (sdk.pluginId==='agistack.cloud-edge' && typeof b==='string' &&
+              ((c==='PUT' && /^\/sessions\/[^/]+\/target$/.test(b)) ||
+               (c==='POST' && (b==='/cloud/connect' || b==='/cloud/disconnect')))) {
+            return response.finally(()=>invalidateChatBinding('executionChanged'));
+          }
           if (permissionEditor && b==='/permissions' && c==='PUT') {
             return response.finally(()=>invalidateChatBinding('permissionsChanged'));
           }

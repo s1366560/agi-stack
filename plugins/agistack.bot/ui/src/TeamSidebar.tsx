@@ -6,6 +6,7 @@ import {
   ArrowLeft, ChevronRight, ChevronsLeft, FolderPlus, Inbox, MoreHorizontal,
   PanelLeftClose, PanelLeftOpen, Plus, Search, Settings2, Users, Bot,
 } from 'lucide-react';
+import { ConfirmDialog } from '@agistack/ui-primitives';
 
 import { useBotI18n } from './i18n';
 import { BotAvatar, type BotInkKey } from './ui/Avatar';
@@ -74,6 +75,7 @@ export function TeamSidebar({
   const model = useMemo(() => buildSidebarModel(data, bt), [data, bt]);
   const [ctxMenu, setCtxMenu] = useState<RowContextMenuState | null>(null);
   const [dialog, setDialog] = useState<SidebarDialogState | null>(null);
+  const [pendingDissolve, setPendingDissolve] = useState<{ id: string; name: string } | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const dragRef = useRef<DragPayload | null>(null);
   const cleanupResizeRef = useRef<(() => void) | null>(null);
@@ -338,7 +340,7 @@ export function TeamSidebar({
                 },
                 {
                   id: 'dissolve', label: bt('bot.sidebar.dissolveSection'), danger: true, separatorBefore: true,
-                  onSelect: () => void onSectionAction({ action: 'dissolve', id: section.id }),
+                  onSelect: () => setPendingDissolve({ id: section.id, name: section.name }),
                 },
               ];
 
@@ -534,6 +536,21 @@ export function TeamSidebar({
       />
 
       <TeamSidebarDialogs dialog={dialog} onChange={setDialog} onSubmit={submitDialog} />
+
+      <ConfirmDialog
+        open={pendingDissolve !== null}
+        destructive
+        title={pendingDissolve ? bt('bot.sidebar.dissolveConfirmTitle', { name: pendingDissolve.name }) : ''}
+        description={bt('bot.sidebar.dissolveConfirmDesc')}
+        confirmLabel={bt('bot.sidebar.dissolveSection')}
+        cancelLabel={bt('bot.common.cancel')}
+        onCancel={() => setPendingDissolve(null)}
+        onConfirm={() => {
+          const target = pendingDissolve;
+          setPendingDissolve(null);
+          if (target) void onSectionAction({ action: 'dissolve', id: target.id });
+        }}
+      />
     </nav>
   );
 }

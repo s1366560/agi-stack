@@ -9,7 +9,7 @@ import { hostApiClient, subscribeHostEvents } from '@/services/hostApiClient';
 import type { SlotRegistry } from '@/slots/SlotRegistry';
 import type { NotificationStore } from './notifications/store';
 import { RecommendationActions, type RecommendationAccess } from './notifications/RecommendationActions';
-import { localeRuntime } from '@/i18n/localeRuntime';
+import { localeRuntime, useI18n } from '@/i18n/localeRuntime';
 
 export const SESSION_DYNAMIC_PLUGIN_TOPICS = [
   'host.session_plugin.proposed',
@@ -22,6 +22,77 @@ export const SESSION_DYNAMIC_PLUGIN_TOPICS = [
 type Registration = { sessionId: string | null; dispose: () => void };
 type MountedRegistration = Registration & { rev: string; slot: string; entryId: string };
 type RecommendationRegistration = Registration & { pending: StoreApi<boolean>; ticket:StoreApi<string|null> };
+
+function SessionPluginApprovalCard({
+  item,
+  onNotify,
+}: {
+  item: ProposedSessionPlugin;
+  onNotify: (message: string) => void;
+}) {
+  const { t } = useI18n();
+  const [busy, setBusy] = useState<'approve' | 'deny' | null>(null);
+  return (
+    <div
+      className="approval-card"
+      data-testid="session-plugin-approval-card"
+      data-plugin-id={item.plugin_id}
+      data-rev={item.rev}
+    >
+      <div className="approval-card-header">
+        <strong>{item.title || item.plugin_id}</strong>
+        <span>{`${item.plugin_id}@${item.rev}`}</span>
+      </div>
+      {item.description && <p className="approval-card-body">{item.description}</p>}
+      <div className="approval-card-actions">
+        <button
+          type="button"
+          className="btn primary sm"
+          data-testid="session-plugin-approve-btn"
+          disabled={busy !== null}
+          onClick={() => {
+            if (busy) return;
+            setBusy('approve');
+            void hostApiClient
+              .approveSessionPlugin(item.session_id, {
+                plugin_id: item.plugin_id,
+                rev: item.rev,
+                reason: null,
+              })
+              .catch(() => {
+                setBusy(null);
+                onNotify(localeRuntime.translate('notice.failed'));
+              });
+          }}
+        >
+          {busy === 'approve' ? t('sessionPlugin.working') : t('sessionPlugin.approve')}
+        </button>
+        <button
+          type="button"
+          className="btn ghost sm"
+          data-testid="session-plugin-deny-btn"
+          disabled={busy !== null}
+          onClick={() => {
+            if (busy) return;
+            setBusy('deny');
+            void hostApiClient
+              .denySessionPlugin(item.session_id, {
+                plugin_id: item.plugin_id,
+                rev: item.rev,
+                reason: 'denied by user',
+              })
+              .catch(() => {
+                setBusy(null);
+                onNotify(localeRuntime.translate('notice.failed'));
+              });
+          }}
+        >
+          {busy === 'deny' ? t('sessionPlugin.working') : t('sessionPlugin.deny')}
+        </button>
+      </div>
+    </div>
+  );
+}
 
 // Bare fragments have no color scheme, so Chromium paints an opaque white
 // canvas in dark workspaces. Complete documents control their own appearance.
@@ -133,52 +204,7 @@ export function useSessionDynamicPlugins(
             render: (props, next, children) => {
               return (
                 <>
-                  <div
-                    className="approval-card"
-                    data-testid="session-plugin-approval-card"
-                    data-plugin-id={item.plugin_id}
-                    data-rev={item.rev}
-                  >
-                    <div className="approval-card-header">
-                      <strong>{item.title || item.plugin_id}</strong>
-                      <span>{`${item.plugin_id}@${item.rev}`}</span>
-                    </div>
-                    {item.description && <p className="approval-card-body">{item.description}</p>}
-                    <div className="approval-card-actions">
-                      <button
-                        type="button"
-                        className="btn primary sm"
-                        data-testid="session-plugin-approve-btn"
-                        onClick={() => {
-                          void hostApiClient
-                            .approveSessionPlugin(item.session_id, {
-                              plugin_id: item.plugin_id,
-                              rev: item.rev,
-                              reason: null,
-                            })
-                            .catch(() => onNotify(localeRuntime.translate('notice.failed')));
-                        }}
-                      >
-                        Approve
-                      </button>
-                      <button
-                        type="button"
-                        className="btn ghost sm"
-                        data-testid="session-plugin-deny-btn"
-                        onClick={() => {
-                          void hostApiClient
-                            .denySessionPlugin(item.session_id, {
-                              plugin_id: item.plugin_id,
-                              rev: item.rev,
-                              reason: 'denied by user',
-                            })
-                            .catch(() => onNotify(localeRuntime.translate('notice.failed')));
-                        }}
-                      >
-                        Deny
-                      </button>
-                    </div>
-                  </div>
+                  <SessionPluginApprovalCard item={item} onNotify={onNotify} />
                   {next ? next(props) : children}
                 </>
               );

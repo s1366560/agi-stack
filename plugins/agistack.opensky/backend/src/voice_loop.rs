@@ -47,7 +47,7 @@ pub(crate) struct VoiceLoopContext {
     pub(crate) broker: Arc<dyn RealtimeModelBroker>,
     pub(crate) base_config: RealtimeSessionConfig,
     pub(crate) locale: String,
-    pub(crate) display_id: Option<String>,
+    pub(crate) display_override: Option<String>,
     pub(crate) window_only: Option<bool>,
     pub(crate) start_cancel_epoch: u64,
     pub(crate) start_rebind_epoch: u64,
@@ -56,6 +56,12 @@ pub(crate) struct VoiceLoopContext {
 }
 
 impl VoiceLoopContext {
+    fn display_id(&self) -> Option<String> {
+        self.display_override
+            .clone()
+            .or_else(|| self.state.selected_display_id())
+    }
+
     fn is_valid(&self) -> bool {
         self.state.host().is_current()
             && self.state.cancel_epoch() == self.start_cancel_epoch
@@ -96,7 +102,7 @@ pub(crate) async fn run_voice_loop(
     let mut frame_ticker = tokio::time::interval(FRAME_SAMPLE_INTERVAL);
     frame_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    let mut last_frame_sha256: Option<[u8; 32]> = None;
+    let mut last_frame_sha256: Option<(String, [u8; 32])> = None;
     let mut last_rms_emit: Option<Instant> = None;
     let mut resumption_handle: Option<String> = None;
     let mut go_away_reconnects: u8 = 0;
@@ -211,15 +217,33 @@ pub(crate) async fn run_voice_loop(
                 if !ctx.is_valid() {
                     break;
                 }
-                if let Some((mime_type, bytes, hash)) = sample_screen_frame(&ctx).await {
-                    if last_frame_sha256 == Some(hash) {
+                let sharing = &ctx.state.sharing;
+                if sharing.stopped() {
+                    last_frame_sha256 = None;
+                    continue;
+                }
+                let _ = ctx.state.refresh_permissions(&ctx.principal).await;
+                let Some(epoch) = sharing.epoch() else {
+                    last_frame_sha256 = None;
+                    continue;
+                };
+                let frame = tokio::select! {
+                    biased;
+                    _ = sharing.invalidated(&epoch) => continue,
+                    frame = sample_screen_frame(&ctx) => frame,
+                };
+                if let Some((mime_type, bytes, hash)) = frame {
+                    if last_frame_sha256.as_ref().is_some_and(|(id, prev)| id == &epoch && prev == &hash)
+                        || !ctx.is_valid() {
                         continue;
                     }
-                    last_frame_sha256 = Some(hash);
-                    if let Err(err) = session
-                        .send(RealtimeClientFrame::ImageFrame { mime_type, bytes })
-                        .await
-                    {
+                    last_frame_sha256 = Some((epoch.clone(), hash));
+                    let sent = tokio::select! {
+                        biased;
+                        _ = sharing.invalidated(&epoch) => continue,
+                        sent = session.send(RealtimeClientFrame::ImageFrame { mime_type, bytes }) => sent,
+                    };
+                    if let Err(err) = sent {
                         emit_voice_error(&ctx, "VOICE_FRAME_SEND_FAILED", &err.to_string()).await;
                         break;
                     }
@@ -349,7 +373,7 @@ pub(crate) async fn run_voice_loop(
                         let state_clone = Arc::clone(&ctx.state);
                         let principal_clone = ctx.principal.clone();
                         let session_id_clone = ctx.session_id.clone();
-                        let display_id_clone = ctx.display_id.clone();
+                        let display_id_clone = ctx.display_id();
                         let session_window_only = ctx.window_only;
                         let name_clone = name.clone();
                         let child = tokio::spawn(async move {
@@ -502,7 +526,7 @@ async fn sample_screen_frame(ctx: &VoiceLoopContext) -> Option<(String, Vec<u8>,
         .desktop_inspect_call(
             &ctx.principal,
             DesktopInspectRequest::CaptureFrame {
-                display_id: ctx.display_id.clone(),
+                display_id: ctx.display_id(),
                 window_id: locked_window_id,
                 max_width: Some(1024),
                 format: Some("jpeg".into()),

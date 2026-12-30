@@ -97,6 +97,40 @@ fn route_probe(actor: &PrincipalContext, sid: &str) -> Value {
     json!({"session_id":sid,"tenant_id":actor.tenant_id,"query_only":true})
 }
 
+/// Only a confirmed local route may use this Host's model. An unavailable
+/// remote, including an old router that cannot answer probes, must not.
+pub(super) async fn session_model(
+    host: &ScopedHostApi,
+    actor: &PrincipalContext,
+    sid: &str,
+) -> RuntimeResult<Option<agistack_contracts::session::SessionModelStateDto>> {
+    use agistack_contracts::session::SessionModelStateDto;
+    use agistack_plugin_sdk::native::RuntimeError;
+
+    if local_only(host) {
+        return Ok(None);
+    }
+    let mut probe = route_probe(actor, sid);
+    probe["view"] = json!("model");
+    let Some(reply) = host
+        .events_bail(actor, TOPIC_AGENT_EXECUTION_DISPATCH, probe)
+        .await?
+    else {
+        return Ok(None);
+    };
+    serde_json::from_value::<SessionModelStateDto>(reply)
+        .ok()
+        .filter(|state| {
+            state.target == "cloud"
+                || state
+                    .target
+                    .strip_prefix("device:")
+                    .is_some_and(|id| !id.is_empty())
+        })
+        .map(Some)
+        .ok_or_else(|| RuntimeError::Other("invalid execution model response".into()))
+}
+
 pub(super) async fn confirmed_local(
     host: &ScopedHostApi,
     actor: &PrincipalContext,

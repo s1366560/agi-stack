@@ -113,7 +113,7 @@ async function verify(t,storage) {
   await kit.install(cloud,plugins,auth);
   await kit.install(desktop,plugins);
   await allowLoopbackNetworkPolicy(cloud,auth);
-  await cloud.configureMockLlm(cloudModel,{auth});
+  await cloud.configureMockLlm(cloudModel,{auth,model:'gpt-4.1'});
   await desktop.configureMockLlm(localModel);
   function client(host,auth) {
     return (method,path,json)=>host.json(method,edge+path,{auth,json});
@@ -160,9 +160,16 @@ async function verify(t,storage) {
     const api=client(host,auth);
     const {session_id:sid}=await host.createSession({title:label},auth);
     const path='/sessions/'+sid+'/target';
+    const inspect=()=>host.json('GET',agent+'/presets?view=model&session_id='+encodeURIComponent(sid),{auth});
+    const original=await inspect();
+    assert.equal(original.target,'local');
+    assert.equal(original.binding.model,host===desktop ? 'mock-gpt-4' : 'gpt-4.1');
     assert.equal((await api('GET',path)).target.mode,'local');
     await api('PUT',path,selection);
     assert.deepEqual((await api('GET',path)).target,selection);
+    const remote=await inspect();
+    assert.equal(remote.target,selection.mode==='device' ? 'device:'+device_id : 'cloud');
+    assert.equal(remote.binding?.model,model===cloudModel ? 'gpt-4.1' : 'mock-gpt-4');
     model.enqueueTurns([{text:label}]);
     const operation_id='edge-'+randomSecret(8);
     const json={operation_id,message:'Answer on selected host'};
@@ -187,6 +194,7 @@ async function verify(t,storage) {
     assert.equal(answer.session_created_at_ms,result.session_created_at_ms);
     await api('PUT',path,{mode:'local'});
     assert.equal((await api('GET',path)).target.mode,'local');
+    assert.deepEqual(await inspect(),original);
     assert.equal((await host.request('GET',url+'&include_final_text=true',{auth})).json?.final_text,undefined);
   }
   await turn(desktop,undefined,{mode:'cloud'},cloudModel,'Desktop to cloud');

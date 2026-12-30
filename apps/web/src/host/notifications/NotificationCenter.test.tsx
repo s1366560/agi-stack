@@ -385,3 +385,19 @@ it('ignores an old rejected action after a newer revision or a successful retry'
   expect(run).toHaveBeenCalledTimes(3);
   expect(screen.queryByText(/Could not complete/)).toBeNull();
 });
+
+it('displays numeric pending badge and opens as a non-modal popover dismissable on outside click', () => {
+  const store = new NotificationStore();
+  render(<Shell store={store} status={[row('one'), row('two')]} />);
+  const badge = document.querySelector('.host-bell-count');
+  expect(badge).not.toBeNull();
+  expect(badge?.textContent).toBe('2');
+
+  const bell = screen.getByRole('button', { name: /items need attention/ });
+  fireEvent.click(bell);
+  const dialog = screen.getByRole('dialog');
+  expect(dialog).toHaveAttribute('aria-modal', 'false');
+
+  fireEvent.pointerDown(screen.getByRole('textbox'));
+  expect(screen.queryByRole('dialog')).toBeNull();
+});

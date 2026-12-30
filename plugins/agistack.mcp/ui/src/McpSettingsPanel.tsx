@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Cpu,
+  Pencil,
   Plug,
   Plus,
   RefreshCw,
@@ -207,14 +208,35 @@ export function McpSettingsPanel({ sdk, resources }: {
   const local = mcpTransport === 'stdio';
   const destination = (local ? mcpCommand : mcpUrl).trim();
   const invalidAddress = destination && (local ? !!protocol(destination) : protocol(destination) !== mcpTransport);
+  function urlOrigin(raw: string): string | null {
+    try {
+      const parsed = new URL(raw.trim());
+      return parsed.origin && parsed.origin !== 'null' ? parsed.origin : null;
+    } catch {
+      return null;
+    }
+  }
   function editDestination(value:string) {
     const inferred = protocol(value);
-    setMcpToken('');
+    const nextTransport = inferred && transports.includes(inferred) ? inferred : mcpTransport;
+    const sameOrigin = !local && nextTransport === mcpTransport && urlOrigin(mcpUrl) !== null && urlOrigin(mcpUrl) === urlOrigin(value);
+    if (!sameOrigin) setMcpToken('');
     if (inferred && transports.includes(inferred)) {
       if (inferred !== mcpTransport) update(mcpName, inferred);
       setMcpUrl(value);
-    } else if (local) setMcpCommand(value);
-    else setMcpUrl(value);
+    } else if (local) {
+      const trimmed = value.trim();
+      if (mcpArgs.rows.length === 0 && /\s/.test(trimmed) && !trimmed.includes('\n')) {
+        const parts = trimmed.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g);
+        if (parts && parts.length > 1) {
+          const [cmd, ...rest] = parts.map((p) => p.replace(/^['"]|['"]$/g, ''));
+          setMcpCommand(cmd);
+          setMcpArgs({ rows: rest });
+          return;
+        }
+      }
+      setMcpCommand(value);
+    } else setMcpUrl(value);
   }
 
   const handleAddMcp = async (e: React.FormEvent): Promise<void> => {
@@ -344,6 +366,19 @@ export function McpSettingsPanel({ sdk, resources }: {
                     </span>
                   </div>
                   {canManage && <div style={{ display: 'inline-flex', gap: 6 }}>
+                    {!s.sidecar && transports.includes(s.transport) && <button
+                      type="button"
+                      className="btn sm"
+                      disabled={mcpBusy}
+                      onClick={() => {
+                        setMcpToken('');
+                        update(s.name, s.transport);
+                        setExpanded(true);
+                      }}
+                    >
+                      <Pencil size={12} />
+                      {tr('mcp.edit')}
+                    </button>}
                     {!s.sidecar && <button
                       type="button"
                       className="btn sm"
@@ -365,7 +400,11 @@ export function McpSettingsPanel({ sdk, resources }: {
                   </div>}
                 </div>
                 <div className="mono" style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>
-                  {Number.isSafeInteger(s.call_timeout_ms) && tr('mcp.timeout', { ms: s.call_timeout_ms })}
+                  {Number.isSafeInteger(s.call_timeout_ms) && (
+                    s.call_timeout_ms >= 1000 && s.call_timeout_ms % 1000 === 0
+                      ? tr('mcp.timeoutSeconds', { seconds: s.call_timeout_ms / 1000 })
+                      : tr('mcp.timeout', { ms: s.call_timeout_ms })
+                  )}
                 </div>
               </article>
             ))}

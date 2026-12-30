@@ -348,3 +348,46 @@ it('does not expose a previous server after losing permission to read the list',
   expect(screen.queryByText('private-docs')).toBeNull();
   expect(screen.queryByRole('button',{name:'Delete configuration'})).toBeNull();
 });
+
+it('preserves bearer token on same-origin URL path edits while clearing on origin or protocol change', async () => {
+  const fetch = vi.fn(async (path: string) =>
+    path === '/capabilities'
+      ? { can_manage: true, transports: ['stdio', 'http', 'ws'], execd_modes: [] }
+      : [],
+  );
+  const { sdk } = createTestUiSdk('agistack.mcp', { fetch });
+  render(<McpSettingsPanel sdk={sdk} />);
+  await addConnection();
+  fireEvent.change(screen.getByLabelText('MCP transport'), { target: { value: 'http' } });
+  const url = screen.getByLabelText('MCP URL');
+  const token = screen.getByLabelText('MCP bearer token');
+  fireEvent.change(url, { target: { value: 'https://example.test/mcp' } });
+  fireEvent.change(token, { target: { value: 'keep-me-same-origin' } });
+  fireEvent.change(url, { target: { value: 'https://example.test/mcp/v2' } });
+  expect(token).toHaveValue('keep-me-same-origin');
+  fireEvent.change(url, { target: { value: 'https://other.test/mcp/v2' } });
+  expect(token).toHaveValue('');
+});
+
+it('auto-splits pasted stdio command lines into executable and args and formats timeouts in seconds', async () => {
+  const fetch = vi.fn(async (path: string) => {
+    if (path === '/capabilities') {
+      return { can_manage: true, transports: ['stdio', 'http', 'ws'], execd_modes: [] };
+    }
+    return [
+      { name: 'docs', transport: 'stdio', enabled: true, tool_count: 3, call_timeout_ms: 30000, sidecar: false },
+    ];
+  });
+  const { sdk } = createTestUiSdk('agistack.mcp', { fetch });
+  render(<McpSettingsPanel sdk={sdk} />);
+  expect(await screen.findByText('Timeout: 30s')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+  expect(screen.getByLabelText('MCP server name')).toHaveValue('docs');
+  const commandInput = screen.getByLabelText('MCP command');
+  fireEvent.change(commandInput, { target: { value: 'npx -y @modelcontextprotocol/server-filesystem /tmp' } });
+  expect(commandInput).toHaveValue('npx');
+  expect(screen.getByDisplayValue('-y')).toBeInTheDocument();
+  expect(screen.getByDisplayValue('@modelcontextprotocol/server-filesystem')).toBeInTheDocument();
+});
+
+

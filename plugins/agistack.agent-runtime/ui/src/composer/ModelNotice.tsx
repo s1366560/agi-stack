@@ -5,7 +5,7 @@ import { useI18n } from '@agistack/plugin-ui-sdk';
 import { useAgentPorts } from '../ports';
 
 export function ModelNotice({draft,configure}:{draft:string;configure?:()=>void}) {
-  const {modelState,refreshModel,changedModel}=useAgentRuntime();
+  const {modelState,refreshModel,changedModel,execution}=useAgentRuntime();
   const {media,canConfigureModel,refreshModelAccess}=useAgentPorts();
   const [preview,setPreview]=useState<string>();
   const [busy,setBusy]=useState(false);
@@ -16,13 +16,14 @@ export function ModelNotice({draft,configure}:{draft:string;configure?:()=>void}
     setPreview(undefined);
     setBusy(false);
     setCopy(undefined);
-  }, [draft, modelState, canConfigureModel]);
+  }, [draft, modelState, execution?.target, canConfigureModel]);
   const { t, locale } = useI18n();
   if (!modelState || modelState==='unknown') return null;
   if (modelState==='ready') return changedModel ? <div className="model-notice" role="status">
     {translateLocal('modelNotice.changed', locale, t)} {changedModel}
   </div> : null;
 
+  const remote=execution===null || (execution && execution.target!=='local');
   const echo=modelState==='echo';
   const allowSetup=canConfigureModel === true && configure;
   // This fixed request deliberately contains no user, session or provider data.
@@ -41,7 +42,7 @@ export function ModelNotice({draft,configure}:{draft:string;configure?:()=>void}
   const check=async (test:boolean)=>{
     const version = ++generation.current;
     setBusy(true);
-    refreshModelAccess?.();
+    if (!remote) refreshModelAccess?.();
     // Check the host connection with metadata alone. No draft, attachments,
     // conversation or system messages are ever sent to a model for this test.
     const state=await refreshModel?.().catch(()=>'unavailable');
@@ -49,6 +50,12 @@ export function ModelNotice({draft,configure}:{draft:string;configure?:()=>void}
     setPreview(state==='echo' && test ? draft : undefined);
     setBusy(false);
   };
+  if (remote) return <div className="model-notice">
+    <span role="status">{translateLocal('modelNotice.executionUnavailable',locale,t)}</span>
+    <button className="btn sm" type="button" disabled={busy} onClick={()=>void check(false)}>
+      {translateLocal(busy ? 'modelNotice.checking' : 'chat.checkAgain',locale,t)}
+    </button>
+  </div>;
   return <div className="model-notice">
     <span role="status">{echo
       ? translateLocal('modelNotice.echoOnly', locale, t)

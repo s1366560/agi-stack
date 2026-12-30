@@ -287,9 +287,15 @@ export function planCiImpact({
         runWebFrontend = true;
         generatedDirsTouched.add(`plugins/${pluginId}/contracts/src/generated`);
       }
-      if (pluginId === 'agistack.browser' || pluginId === 'agistack.lsp' || pluginId === 'agistack.opensky') {
+      if (['agistack.browser', 'agistack.lsp', 'agistack.opensky', 'agistack.cua'].includes(pluginId)) {
         runMarketPrograms = true;
       }
+    }
+
+    if (file.startsWith('apps/cua-helper/')) {
+      directPlugins.add('agistack.cua');
+      runMarketPrograms = true;
+      classified = true;
     }
 
     if (file.startsWith('apps/desktop/')) {
@@ -436,6 +442,9 @@ export function planCiImpact({
     if (file === 'tests/e2e/cua/window_filter.test.mjs' || file === 'tests/e2e/cua/window_filter.mjs') {
       runScriptTests = true;
       classified = true;
+    } else if (file === 'tests/e2e/cua/linux.py' || file === 'tests/e2e/cua/linux_wayland.py') {
+      signedSuites.add('tools-e2e');
+      classified = true;
     } else if (/^tests\/e2e\//.test(file) && !classified) {
       const owner = E2E_TEST_OWNER.get(file);
       if (owner) {
@@ -444,10 +453,6 @@ export function planCiImpact({
         // Non-CI or newly added E2E test: fail-closed on signed suites if under tests/e2e/.
         runAllSigned = true;
       }
-      classified = true;
-    }
-
-    if (/^apps\/cua-helper\//.test(file)) {
       classified = true;
     }
 

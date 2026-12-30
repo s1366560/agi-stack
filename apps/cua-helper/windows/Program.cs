@@ -9,12 +9,6 @@ using Map = System.Collections.Generic.Dictionary<string, object>;
 
 namespace AgiStack.Cua
 {
-    internal sealed class Failure : Exception
-    {
-        public readonly string Kind;
-        public Failure(string kind, string detail) : base(detail) { Kind = kind; }
-    }
-
     internal static class Fields
     {
         public static string Text(this Map obj, string name)
@@ -61,9 +55,20 @@ namespace AgiStack.Cua
 
         private static object Capabilities()
         {
-            bool available = Environment.UserInteractive;
+            var desktop = DesktopAccess.Observe();
+            bool available = desktop.Available;
             bool input = available && WindowFrame.Pixels;
             bool capture = input && WindowCapture.Supported;
+            bool? elevated = DesktopAccess.Elevated();
+            int pid;
+            using (var process = System.Diagnostics.Process.GetCurrentProcess()) pid = process.Id;
+            string recovery = desktop.Guidance;
+            if (available && !input)
+                recovery = "Use UI Automation controls. Pixel input requires per-monitor DPI support.";
+            else if (available && !capture)
+                recovery = "Use UI Automation controls or check Windows Graphics Capture and the graphics driver.";
+            else if (available && elevated == true)
+                recovery = "For ordinary windows, start Desktop without administrator privileges.";
             var methods = new List<string> { "getCapabilities", "getHeldInputs", "releaseHeldInputs" };
             if (available) methods.AddRange(new[] {
                 "listApps", "findApps", "getApp", "listWindows", "show", "getState", "listActions",
@@ -75,16 +80,23 @@ namespace AgiStack.Cua
             if (capture) methods.AddRange(new[] { "screenshot", "drag" });
             return new {
                 protocol_version = Version, platform = "windows", methods,
-                accessibility = available, keyboard = input ? new[] { "window" } : new string[0],
+                accessibility = available ? (object)true : "unavailable",
+                keyboard = input ? new[] { "window" } : new string[0],
                 systemInput = false, coordinateSpace = capture ? "screenshot" : "none",
-                rootElementId = available, screenRecording = capture, captureAvailable = capture,
+                rootElementId = available, screenRecording = capture ? (object)true : "unsupported",
+                captureAvailable = capture, desktopLocked = desktop.Locked, elevated,
+                recoveryGuidance = recovery, responsibleProcess = new { name = "agistack-cua-helper.exe", pid },
                 appLevelAccessibility = false
             };
         }
 
         public void Dispose()
         {
-            foreach (var session in sessions.Values) session.Stop();
+            foreach (var session in sessions.Values)
+            {
+                try { session.Stop(); }
+                catch (Failure) { /* On EOF, try the remaining sessions too. */ }
+            }
         }
 
         private object Dispatch(string method, Map p)
@@ -104,7 +116,8 @@ namespace AgiStack.Cua
                     return new { server_api_version = Version, nonce, proof };
                 }
             }
-            if (method == "capabilities") return Capabilities();
+            if (method == "capabilities" || method == "requestPermission") return Capabilities();
+            if (method == "openSettings") return new { opened = false };
             string sid = p.Text("session_id");
             if (String.IsNullOrEmpty(sid) || p.Text("input_mode") != "background")
                 throw new Failure("invalid_session", "expected a background session");
@@ -131,7 +144,8 @@ namespace AgiStack.Cua
             }
             try
             {
-                if (!Environment.UserInteractive || p.Flag("useSystemInput"))
+                DesktopAccess.RequireDesktop();
+                if (p.Flag("useSystemInput"))
                     throw new Failure("unsupported", "requires background operation in a desktop session");
                 if (method == "list_apps") return new { apps = session.Dispatch("listApps", p) };
                 return session.Dispatch(method, p);
@@ -145,6 +159,7 @@ namespace AgiStack.Cua
 
         private static object Reject(Failure failure)
         {
+            if (Incoming.WasDispatched) failure = failure.AfterDispatch();
             return new {
                 code = -32000, message = failure.Message,
                 data = new { kind = failure.Kind, server_api_version = Version }

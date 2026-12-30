@@ -1,11 +1,11 @@
 schema_version = "2.1"
 id = "agistack.tools-workspace"
 name = "Workspace & Sandbox Tools"
-version = "0.3.7"
+version = "0.3.8"
 description = "Search, read and edit files, run commands and manage Git worktrees within the authorized workspace."
 category = "developer-tools"
 keywords = ["workspace", "sandbox", "tools", "bash", "files"]
-listed_by_default = true
+listed_by_default = false
 provides = ["capability:workspace-tools"]
 projections = []
 

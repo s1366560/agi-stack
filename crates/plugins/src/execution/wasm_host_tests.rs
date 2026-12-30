@@ -92,6 +92,7 @@ async fn executes_wasm_tool_route_and_event_with_live_config() {
     .unwrap();
 
     let spec = PluginRuntimeSpec {
+        desktop_helper: None,
         execution: None,
         activation: None,
         parallel: false,

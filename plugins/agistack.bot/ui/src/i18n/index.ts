@@ -1,5 +1,5 @@
 import { useCallback } from 'react';
-import { useI18n } from '@agistack/plugin-ui-sdk';
+import { createPluginI18n, useI18n } from '@agistack/plugin-ui-sdk';
 import type { BotKind } from '@agistack/bot-contracts/generated/BotKind';
 import type { BotState } from '@agistack/bot-contracts/generated/BotState';
 import { consoleEn, consoleZh } from './console';
@@ -33,21 +33,14 @@ export type BotTranslate = (
   params?: Record<string, string | number>,
 ) => string;
 
-const DICTIONARIES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
-  en,
-  'zh-CN': zhCN,
-};
+const translateBot = createPluginI18n<BotMessageKey>({ en, zhCN });
 
 export function lookupBotMessage(
   locale: string,
   key: BotMessageKey,
   params?: Record<string, string | number>,
 ): string {
-  const template = DICTIONARIES[locale]?.[key] ?? en[key] ?? key;
-  if (!params) return template;
-  return template.replace(/\{(\w+)\}/g, (match, token) =>
-    Object.hasOwn(params, token) ? String(params[token]) : match,
-  );
+  return translateBot(locale, key, params);
 }
 
 export function eventKey(kind: BotKind): BotMessageKey {

@@ -2,7 +2,7 @@ import { translateLocal } from '../locale';
 import { SessionOptions } from './SessionOptions';
 import { DraftPicker } from './DraftPicker';
 import { MissingAttachment } from './MissingAttachment';
-import { ContextMeter } from './ContextMeter';
+import { ComposerModel } from './ComposerModel';
 import { usePlusMenuPosition } from './usePlusMenuPosition';
 import { useComposerSize } from './useComposerSize';
 import { useAgentRuntime } from '../AgentRuntimeContext';
@@ -170,7 +170,7 @@ export function ComposerDock({
   const { localSession, editDraft, copyEnvironment } = useAgentRuntime();
   const summary = useSessionStore(s => activeSessionId ? s.sessionSummaries[activeSessionId] : undefined);
   const selection = localSession?.selection;
-  const { workspace, workspaceRevision: revision, skillsRevision, listSkills, ModelSelector, ModeToggle, TodoDock } = useAgentPorts();
+  const { workspace, workspaceRevision: revision, skillsRevision, listSkills, ModeToggle, TodoDock } = useAgentPorts();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [plusOpen, setPlusOpen] = useState(false);
   const [changingMode, setChangingMode] = useState(false);
@@ -757,12 +757,12 @@ export function ComposerDock({
             </div>
 
             <div className="composer-actions-right">
-              <ContextMeter
+              <ComposerModel
+                onOpenModelsSettings={onOpenModelsSettings}
                 snapshot={snapshot}
                 canCompact={Boolean(slashCommands.get('/compact')) && !isStreaming}
                 onCompact={() => slashCommands.get('/compact')?.()}
               />
-              <ModelSelector onOpenModelsSettings={onOpenModelsSettings} />
             </div>
 
             <div className="composer-submit">

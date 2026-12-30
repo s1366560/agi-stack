@@ -17,12 +17,29 @@ pub(super) fn ui_grants(candidate: &PluginManifestV2) -> Option<Vec<&'static str
         "orchestration.workflows" => "ui:slot:orchestration.workflows",
         _ => return None,
     };
+    let cm = agistack_runtime::PluginUiRenderer::ClientModule;
+    let same_mod = |r, e: &Option<String>| r == cm && slot.entry.is_some() && e == &slot.entry;
+    let views = &candidate.ui.views;
+    if candidate
+        .ui
+        .settings_view
+        .as_ref()
+        .is_some_and(|sv| !same_mod(sv.renderer, &sv.entry))
+        || !views.iter().all(|v| same_mod(v.renderer, &v.entry))
+        || !candidate.ui.commands.iter().all(|c| {
+            c.event_topic.is_none()
+                && views.iter().any(|v| {
+                    matches!(
+                        c.view_id.as_deref(),
+                        Some(t) if t == v.id || t == format!("{}:{}", candidate.id, v.id)
+                    )
+                })
+        })
+    {
+        return None;
+    }
     let mut grants = vec!["ui:client_module", permission];
-    if let Some(sv) = &candidate.ui.settings_view {
-        if sv.renderer != agistack_runtime::PluginUiRenderer::ClientModule || sv.entry != slot.entry
-        {
-            return None;
-        }
+    if candidate.ui.settings_view.is_some() || !views.is_empty() {
         grants.push("ui:view");
     }
     Some(grants)
@@ -164,7 +181,6 @@ impl PluginManager {
     ) -> Option<String> {
         let grants = ui_grants(candidate)?;
         if !agistack_runtime::scoped_api::service::stream_service(candidate)
-            || !candidate.ui.views.is_empty()
             || !grants
                 .iter()
                 .all(|grant| candidate.permissions.required.iter().any(|p| p == grant))

@@ -354,8 +354,46 @@ fn parse_macos_accelerator(accel: &str) -> Option<(u32, u32)> {
             "k" => keycode = Some(40),
             "n" => keycode = Some(45),
             "m" => keycode = Some(46),
+            "0" => keycode = Some(29),
+            "1" => keycode = Some(18),
+            "2" => keycode = Some(19),
+            "3" => keycode = Some(20),
+            "4" => keycode = Some(21),
+            "5" => keycode = Some(23),
+            "6" => keycode = Some(22),
+            "7" => keycode = Some(26),
+            "8" => keycode = Some(28),
+            "9" => keycode = Some(25),
+            "f1" => keycode = Some(122),
+            "f2" => keycode = Some(120),
+            "f3" => keycode = Some(99),
+            "f4" => keycode = Some(118),
+            "f5" => keycode = Some(96),
+            "f6" => keycode = Some(97),
+            "f7" => keycode = Some(98),
+            "f8" => keycode = Some(100),
+            "f9" => keycode = Some(101),
+            "f10" => keycode = Some(109),
+            "f11" => keycode = Some(103),
+            "f12" => keycode = Some(111),
             _ => return None,
         }
     }
     Some((mods, keycode?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_digits_and_function_keys_on_macos() {
+        assert_eq!(
+            parse_macos_accelerator("CommandOrControl+Shift+1"),
+            Some((CMD_KEY | SHIFT_KEY, 18))
+        );
+        assert_eq!(parse_macos_accelerator("Alt+F8"), Some((OPTION_KEY, 100)));
+        assert_eq!(parse_macos_accelerator("Command+F12"), Some((CMD_KEY, 111)));
+        assert!(parse_macos_accelerator("Command+UnknownKey").is_none());
+    }
 }

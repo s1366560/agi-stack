@@ -57,11 +57,23 @@ pub(super) fn parse_send_overrides(payload: &Value) -> RuntimeResult<ParsedSendO
         }
     };
 
-    let inline_attachments = match payload.get("inline_attachments") {
+    let mut inline_attachments = match payload.get("inline_attachments") {
         None | Some(Value::Null) => Vec::new(),
         Some(val) => serde_json::from_value::<Vec<InlineAttachmentInput>>(val.clone())
             .map_err(|e| RuntimeError::Other(format!("invalid inline_attachments: {e}")))?,
     };
+
+    // Only the verified OpenSky sender may assign capture names after parsing.
+    for name in inline_attachments
+        .iter_mut()
+        .filter_map(|item| item.filename.as_mut())
+    {
+        if let std::borrow::Cow::Owned(upload) =
+            agistack_harness::runtime::user_upload_filename(name)
+        {
+            *name = upload;
+        }
+    }
 
     Ok(ParsedSendOverrides {
         overrides: TurnExecutionOverrides {

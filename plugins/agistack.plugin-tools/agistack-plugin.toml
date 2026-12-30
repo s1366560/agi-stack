@@ -1,11 +1,11 @@
 schema_version = "2.2"
 id = "agistack.plugin-tools"
 name = "Agent Plugin & Runtime Tools"
-version = "0.3.1"
+version = "0.3.2"
 description = "Let agents inspect runtime services, search the market and manage plugins within their granted permissions."
 category = "platform"
 keywords = ["plugins", "market", "runtime", "inspect", "agent-tools"]
-listed_by_default = true
+listed_by_default = false
 dependencies = []
 provides = [
     "tool:plugin_market",

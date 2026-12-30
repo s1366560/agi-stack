@@ -53,6 +53,14 @@ pub enum CoreError {
     /// An in-process host verified that this call had no external effect.
     #[error("tool error: {0}")]
     ToolRejected(String),
+    /// A privileged adapter has verified an OS prerequisite before dispatch.
+    /// Earlier confirmed writes in a program must not be replayed.
+    #[error("{code}: Desktop permission required. Verify the original target and current state before continuing. Never replay earlier input.")]
+    DesktopPermission {
+        code: &'static str,
+        target: serde_json::Value,
+        progress: bool,
+    },
     /// A native helper acknowledged interruption; the owning host verifies user intent.
     #[error("native control interrupted")]
     NativeControlInterrupted,

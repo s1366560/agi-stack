@@ -24,6 +24,7 @@ type Approval = (approved: boolean, feedback?: string) => void | Promise<void>;
 export interface AgentPorts {
   readonly canConfigureModel?: boolean;
   readonly refreshModelAccess?: () => void;
+  readonly confirmLocalTarget?: (session: string) => Promise<boolean>;
   readonly media?: {
     copyText(text:string): Promise<void>;
     download(path:string,name:string): Promise<void>;

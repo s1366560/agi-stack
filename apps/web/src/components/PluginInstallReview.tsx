@@ -1,9 +1,10 @@
 import { usePluginProgress } from '@/host/notifications/pluginTasks';
-import { desktopOnly, missingDependencies } from './pluginRequirements';
+import { incompatibleProfile, missingDependencies } from './pluginRequirements';
 import { declaresNotifications, NotificationGrant } from './NotificationGrant';
 import React, { useId, useState } from 'react';
 import { ShieldAlert, ShieldCheck } from 'lucide-react';
 
+import { formatPluginGrant } from './pluginGrantLabels';
 import { needsApproval, PluginUpdateChanges, validReview } from './PluginUpdateReview';
 import { useI18n } from '@/i18n/localeRuntime';
 import type { PluginInspectDto } from '@/generated/PluginInspectDto';
@@ -163,9 +164,9 @@ export function PluginInstallReview({
   const feed=usePluginProgress();
   const running=feed?.locked(report.id,spec);
   const missing=missingDependencies(report,installedPlugins);
-  const desktop=desktopOnly(report.platforms,profile);
+  const profileBlock=incompatibleProfile(report.platforms,profile);
   const blocked =
-    busy || running || desktop || missing.length>0 ||
+    busy || running || profileBlock !== null || missing.length>0 ||
     missingDigest ||
     (review && !matchesReport) ||
     (requiresConsent && (!reviewed || incompatible || !canManageGrants || approvedReview !== review.review_token)) ||
@@ -225,7 +226,7 @@ export function PluginInstallReview({
       data-testid={incompatible ? 'compat-risk-confirm' : undefined}
     >
       <PluginPublisher report={report} />
-      {desktop && <span role="status">{t('plugin.review.desktop')}</span>}
+      {profileBlock && <span role="status">{t(profileBlock === 'desktop' ? 'plugin.review.desktop' : 'plugin.review.cloud')}</span>}
       {!!missing.length && <span role="status">{t('plugin.review.missing',{names:missing.join(', ')})}</span>}
       {running && !busy && <span role="status">{t('plugin.review.busy')}</span>}
       {!report.entries_valid && (
@@ -270,7 +271,7 @@ export function PluginInstallReview({
                             className="pill mono"
                             style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}
                           >
-                            {p}
+                            {formatPluginGrant(p, t)}
                           </code>
                         </li>
                       ))}
@@ -298,7 +299,7 @@ export function PluginInstallReview({
                           className="pill mono"
                           style={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}
                         >
-                          {p}
+                          {formatPluginGrant(p, t)}
                         </code>
                       </li>
                     ))}

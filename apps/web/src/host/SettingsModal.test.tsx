@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { developerModeRuntime } from '@/host/developerMode';
 import { SettingsModal } from '@/host/SettingsModal';
 import { localeRuntime } from '@/i18n/localeRuntime';
 import { hostApiClient } from '@/services/hostApiClient';
@@ -35,6 +36,7 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   themeRuntime.resetDefaults();
+  developerModeRuntime.resetDefaults();
   localeRuntime.setLocale('en');
   localStorage.clear();
 });
@@ -541,4 +543,71 @@ it('prepares the denied market host without opening a URL, sending a test, or re
     expect(test).not.toHaveBeenCalled();
     view.unmount();
   }
+});
+
+it('gates Inspector behind Developer Mode, hides desktop multi-tenant chrome, and uses OS-aware shortcut hints', () => {
+  const access = {
+    can_manage_plugins: true,
+    can_admin_tenants: true,
+    can_inspect_events: true,
+    can_inspect_routes: true,
+  };
+  const { container } = render(
+    <SettingsModal
+      open
+      profile="desktop"
+      principal={{ user_id: 'u', tenant_id: 'default', role: 'admin', permissions: [], email: '', auth_method: 'local' }}
+      sections={sampleSections}
+      access={access}
+      onClose={vi.fn()}
+      onNotify={vi.fn()}
+      onRefreshAssembly={vi.fn()}
+      onNavigateView={vi.fn()}
+    />,
+  );
+
+  // Desktop hides multi-tenant Security, hides Inspector until Developer Mode, and hides profile footer.
+  expect(screen.queryByTestId('settings-cat-security')).toBeNull();
+  expect(screen.queryByTestId('settings-cat-inspector')).toBeNull();
+  expect(container.querySelector('.settings-rail-footer')).toBeNull();
+  // Shortcut hints never display raw "Cmd/Ctrl".
+  expect(container.textContent).not.toContain('Cmd/Ctrl');
+
+  // Toggling Developer Mode reveals Inspector and technical footer immediately.
+  fireEvent.click(screen.getByTestId('settings-developer-mode-toggle'));
+  expect(screen.getByTestId('settings-cat-inspector')).toBeVisible();
+  expect(container.querySelector('.settings-rail-footer')).not.toBeNull();
+});
+
+it('clears Settings search on first Escape before closing and jumps to first match on Enter', async () => {
+  const onClose = vi.fn();
+  render(
+    <SettingsModal
+      open
+      principal={null}
+      sections={sampleSections}
+      access={{ can_manage_plugins: true }}
+      onClose={onClose}
+      onNotify={vi.fn()}
+      onRefreshAssembly={vi.fn()}
+      onNavigateView={vi.fn()}
+    />,
+  );
+
+  const search = screen.getByRole('searchbox', { name: 'Search settings' });
+  fireEvent.change(search, { target: { value: 'Language' } });
+  fireEvent.keyDown(window, { key: 'Escape' });
+  expect(search).toHaveValue('');
+  expect(onClose).not.toHaveBeenCalled();
+
+  // Second Escape with empty query closes the modal.
+  fireEvent.keyDown(window, { key: 'Escape' });
+  expect(onClose).toHaveBeenCalledTimes(1);
+
+  // Pressing Enter in search jumps directly to the top matching destination.
+  fireEvent.change(search, { target: { value: 'developer' } });
+  fireEvent.keyDown(search, { key: 'Enter' });
+  await waitFor(() => {
+    expect(screen.getByTestId('settings-developer-mode-toggle')).toHaveFocus();
+  });
 });

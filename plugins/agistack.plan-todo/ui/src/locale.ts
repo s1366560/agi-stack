@@ -104,5 +104,10 @@ const DICTIONARIES: Readonly<Record<string, Readonly<Record<string, string>>>> =
 };
 
 export function lookupPlanMessage(locale: string, key: PlanMessageKey): string {
-  return DICTIONARIES[locale]?.[key] ?? en[key] ?? key;
+  const normalized = locale.trim().toLowerCase();
+  const dict =
+    normalized === 'zh' || normalized.startsWith('zh-') || normalized.startsWith('zh_')
+      ? zhCN
+      : (DICTIONARIES[locale] ?? en);
+  return dict[key] ?? en[key] ?? key;
 }

@@ -1,7 +1,7 @@
 schema_version = "2.1"
 id = "agistack.skills-rules"
 name = "Skills & Project Rules"
-version = "0.4.0"
+version = "0.5.0"
 description = "Browse workspace skills and load project guidance from SKILL.md, AGENTS.md and .agistack/rules."
 category = "knowledge"
 keywords = ["skills", "rules", "agents-md", "knowledge"]
@@ -221,9 +221,24 @@ search_keywords = "skills rules agents-md SKILL.md 技能 规则"
 
 [ui]
 isolation = "sandbox"
-views = []
-commands = []
 external_imports = []
+
+[[ui.views]]
+id = "skills"
+title = "Skills"
+description = "Browse and edit workspace skills (SKILL.md) and project rules"
+icon = "book-open"
+nav_group = "environment"
+order = 35
+chrome = "standard"
+renderer = "client_module"
+entry = "ui/client.mjs"
+
+[[ui.commands]]
+id = "open-skills"
+title = "Open Skills & Rules"
+keywords = ["skills", "rules", "agents-md", "skill.md"]
+view_id = "agistack.skills-rules:skills"
 
 [[ui.slots]]
 slot = "workspace.resources"

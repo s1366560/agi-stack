@@ -101,7 +101,6 @@ impl Palette {
     pub const ACCENT_AMBER: ColorRgba = ColorRgba::rgb(245, 158, 11);
     pub const ACCENT_AMBER_DIM: ColorRgba = ColorRgba::rgba(245, 158, 11, 56);
     pub const ACCENT_RED: ColorRgba = ColorRgba::rgb(239, 68, 68);
-    pub const ACCENT_RED_DIM: ColorRgba = ColorRgba::rgba(239, 68, 68, 64);
     pub const BUTTON_IDLE: ColorRgba = ColorRgba::rgba(51, 65, 85, 210);
     pub const BUTTON_DISABLED: ColorRgba = ColorRgba::rgba(30, 41, 59, 170);
 }
@@ -323,6 +322,41 @@ pub fn stroke_line(
         let stroke = Stroke {
             width: width.max(0.5),
             line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(
+            &path,
+            &anti_alias_paint(color),
+            &stroke,
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
+/// Draws a crisp anti-aliased vector chevron centered inside `rect` (`up = true`
+/// points upward for collapse, `up = false` points downward for expand).
+pub fn draw_chevron(pixmap: &mut Pixmap, rect: Rect, up: bool, width: f32, color: ColorRgba) {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    let (cx, cy) = rect.center();
+    let half_w = (rect.width * 0.42).max(1.5);
+    let half_h = (rect.height * 0.28).max(1.5);
+    let (y_edge, y_tip) = if up {
+        (cy + half_h, cy - half_h)
+    } else {
+        (cy - half_h, cy + half_h)
+    };
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - half_w, y_edge);
+    pb.line_to(cx, y_tip);
+    pb.line_to(cx + half_w, y_edge);
+    if let Some(path) = pb.finish() {
+        let stroke = Stroke {
+            width: width.max(0.75),
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
             ..Stroke::default()
         };
         pixmap.stroke_path(

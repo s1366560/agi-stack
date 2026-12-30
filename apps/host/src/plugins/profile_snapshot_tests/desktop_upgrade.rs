@@ -20,7 +20,10 @@ fn before_follow_up_and_starters() -> PluginManifestV2 {
     agent.permissions.required.retain(|c| {
         !matches!(
             c.as_str(),
-            "route:register:/sessions/{id}/follow-up" | "route:register:/starters"
+            "route:register:/sessions/{id}/follow-up"
+                | "route:register:/starters"
+                | "event:request:cua.permission.check"
+                | "event:request:opensky.sharing.check"
         )
     });
     agent
@@ -54,7 +57,7 @@ pub(super) fn local_agent_manifest() -> PluginManifestV2 {
 impl GuestServiceGate for LocalAgent {
     async fn select(&self, _: PrincipalContext, op: &str) -> RuntimeResult<String> {
         assert!(self.0.permissions.required.iter().any(|cap| cap == op));
-        Ok("agent-runtime".into())
+        Ok(self.0.id.strip_prefix("agistack.").unwrap().into())
     }
 }
 
@@ -67,6 +70,87 @@ impl ZeroPrivilegePlugin for LocalAgent {
     async fn activate(&self, host: &ScopedHostApi) -> RuntimeResult<()> {
         host.activate_guest_service(Arc::new(Self(self.manifest())))
             .await
+    }
+}
+
+#[tokio::test]
+async fn desktop_upgrade_preserves_the_original_agent_and_cua_grants_on_both_040_and_041() {
+    for version in ["0.4.0", "0.4.1"] {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = boot_packaged_profile(HostProfile::Desktop, temp.path()).await;
+        let kernel = manager.kernel();
+        let summaries = kernel.service_contract_summaries();
+        let mut agent = agistack_agent_runtime::manifest();
+        agent.permissions.required.retain(|cap| {
+            !matches!(
+                cap.as_str(),
+                "event:request:cua.permission.check" | "event:request:opensky.sharing.check"
+            )
+        });
+        let mut cua = agistack_cua_plugin::manifest();
+        cua.runtime.desktop_helper = None;
+        cua.events
+            .handles
+            .retain(|e| e.topic != "cua.permission.check");
+        cua.permissions
+            .required
+            .retain(|cap| cap != "event:handle:cua.permission.check");
+        for (service, mut manifest, legacy) in [
+            (
+                "agent-runtime",
+                agent,
+                agistack_agent_runtime::legacy_service_manifest("desktop", version),
+            ),
+            (
+                "cua",
+                cua,
+                agistack_cua_plugin::legacy_service_manifest("desktop", version),
+            ),
+        ] {
+            manifest.version = version.into();
+            assert_eq!(legacy.unwrap(), manifest);
+            let old = summaries[service]
+                .iter()
+                .filter(|s| s.contract_version == "1.0.0")
+                .collect::<Vec<_>>();
+            assert_eq!(old.len(), 1);
+            assert_eq!(old[0].legacy_versions, ["0.4.0", "0.4.1"]);
+            kernel.preflight_guest_service(&manifest).unwrap();
+            let mut contracts = agistack_runtime::CompatibilityContracts::default();
+            contracts
+                .service_contracts
+                .insert(service.into(), "^1.1.0".into());
+            assert!(kernel
+                .preflight_guest_service_with_contracts(&manifest, &contracts)
+                .is_err());
+            contracts
+                .service_contracts
+                .insert(service.into(), "^1.0.0".into());
+            kernel
+                .record_verified_package_contracts(&manifest, &contracts)
+                .unwrap();
+            let mut unknown = manifest.clone();
+            unknown.version = "0.4.2".into();
+            assert!(kernel.preflight_guest_service(&unknown).is_err());
+            let mut widened = manifest.clone();
+            widened
+                .permissions
+                .required
+                .push("event:request:cua.permission.check".into());
+            assert!(kernel
+                .preflight_guest_service_with_contracts(&widened, &contracts)
+                .is_err());
+            kernel
+                .mount_plugin(Arc::new(LocalAgent(manifest.clone())), None, None)
+                .await
+                .unwrap();
+            manifest.permissions.required.sort_unstable();
+            assert_eq!(
+                kernel.permissions().plugin_grants(&manifest.id),
+                manifest.permissions.required
+            );
+        }
+        kernel.dispose().await;
     }
 }
 
@@ -85,12 +169,14 @@ async fn desktop_upgrade_keeps_local_chat_without_granting_execution_routing() {
     let current = agistack_agent_runtime::manifest();
     assert_eq!(previous.routes.len() + 2, current.routes.len());
     assert_eq!(
-        previous.permissions.required.len() + 3,
+        previous.permissions.required.len() + 5,
         current.permissions.required.len()
     );
     previous.version = "0.3.14".into();
     kernel.preflight_guest_service(&previous).unwrap();
     for cap in [
+        "event:request:cua.permission.check",
+        "event:request:opensky.sharing.check",
         "route:register:/sessions/{id}/follow-up",
         "route:register:/starters",
     ] {
@@ -129,6 +215,8 @@ async fn desktop_upgrade_keeps_local_chat_without_granting_execution_routing() {
     for cap in [
         DISPATCH,
         CONTROL,
+        "event:request:cua.permission.check",
+        "event:request:opensky.sharing.check",
         "route:register:/sessions/{id}/follow-up",
         "route:register:/starters",
     ] {

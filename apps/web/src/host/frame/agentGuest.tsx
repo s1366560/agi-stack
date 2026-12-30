@@ -124,6 +124,7 @@ export function agentGuest(env:GuestEnvironment, transport?:ReturnType<typeof gu
   };
   const common:AgentPorts={
     refreshModelAccess:()=>send('settings','checkModels'),
+    confirmLocalTarget:session=>request('confirmLocalTarget',session),
     ...anchors,createSocket:transport.createSocket,media:transport.media,defaultWorkspaceRoot:null,
     restoreStage:(stage,work)=>restoreStage(stage,work,(name,result,ms)=>send('restore',name,result,ms)),
     listSkills:(session,draft)=>request('skills',session,draft),
@@ -212,6 +213,7 @@ export function agentGuest(env:GuestEnvironment, transport?:ReturnType<typeof gu
         paletteOrigin = undefined;
         return;
       case 'modelChanged':return actions?.refreshModel?.();
+      case 'executionChanged':return actions?.refreshModel?.(true);
       case 'permissionsChanged':return actions?.refreshPermissions?.();
       case 'resize':return anchors.resize(a,b);
       case 'change':return anchors.change(a);

@@ -1,6 +1,7 @@
 import { focusSurface } from '@/host/frame/focus';
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Command, CornerDownLeft, Search } from 'lucide-react';
+import { CornerDownLeft, Search } from 'lucide-react';
+import { formatShortcut } from '@agistack/ui-primitives';
 import { useI18n } from '@/i18n/localeRuntime';
 
 export interface CommandAction {
@@ -177,7 +178,7 @@ export function CommandPalette({
             }}
           />
           <span className="pill" style={{ fontSize: 10 }}>
-            <Command size={10} aria-hidden="true" />K
+            {formatShortcut('mod+k')}
           </span>
         </div>
 

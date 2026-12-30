@@ -381,3 +381,64 @@ it('preserves unversioned install_spec for bundled curated plugins without downl
   fireEvent.click(within(card).getByTestId('market-install-agistack-plugin-json-tools'));
   expect(onInspect).toHaveBeenCalledWith('agistack-plugin-json-tools');
 });
+
+it('hides unlisted plumbing and wrong-profile plugins by default in Market with a one-click reveal toggle', () => {
+  const hiddenPlumbing: MarketPluginSummaryDto = {
+    ...baseItem,
+    id: 'agistack.ptc-wasm',
+    name: 'PTC Engine',
+    listed_by_default: false,
+  };
+  const cloudOnlyPlugin: MarketPluginSummaryDto = {
+    ...baseItem,
+    id: 'agistack.cloud-sandbox',
+    name: 'Cloud Sandbox',
+    platforms: ['cloud'],
+    listed_by_default: true,
+  };
+  const commonProps = {
+    market: {
+      items: [baseItem, hiddenPlumbing, cloudOnlyPlugin],
+      categories: ['automation'],
+      total: 3,
+      page: 1,
+      page_size: 24,
+      warnings: [],
+    },
+    packs: [],
+    category: 'all',
+    sort: 'relevance',
+    loading: false,
+    profile: 'desktop',
+    onQueryChange: vi.fn(),
+    onCategoryChange: vi.fn(),
+    onSortChange: vi.fn(),
+    onSearch: vi.fn(),
+    onInspect: vi.fn(),
+    onInstall: vi.fn(),
+    onUpdate: vi.fn(),
+  };
+
+  const view = render(<PluginMarketTab {...commonProps} query="" />);
+  expect(screen.getByTestId('market-card-agistack.bot')).toBeVisible();
+  expect(screen.queryByTestId('market-card-agistack.ptc-wasm')).toBeNull();
+  expect(screen.queryByTestId('market-card-agistack.cloud-sandbox')).toBeNull();
+
+  const toggle = screen.getByTestId('market-show-system');
+  expect(toggle).toHaveTextContent('Show system & advanced (2)');
+  fireEvent.click(toggle);
+
+  expect(screen.getByTestId('market-card-agistack.ptc-wasm')).toBeVisible();
+  const cloudCard = screen.getByTestId('market-card-agistack.cloud-sandbox');
+  expect(cloudCard).toBeVisible();
+  expect(within(cloudCard).getByTestId('market-install-agistack.cloud-sandbox')).toBeDisabled();
+  expect(within(cloudCard).getByTestId('market-install-agistack.cloud-sandbox')).toHaveTextContent(
+    'Available only in cloud deployments.',
+  );
+
+  // Explicit search always surfaces matching system/profile items even when showSystem is off.
+  fireEvent.click(screen.getByTestId('market-show-system'));
+  expect(screen.queryByTestId('market-card-agistack.ptc-wasm')).toBeNull();
+  view.rerender(<PluginMarketTab {...commonProps} query="ptc" />);
+  expect(screen.getByTestId('market-card-agistack.ptc-wasm')).toBeVisible();
+});

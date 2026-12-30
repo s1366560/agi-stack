@@ -103,6 +103,7 @@ fn sample_hud_and_overlay_requests() -> Vec<(&'static str, DesktopSurfaceRequest
                 mode: "listening".into(),
                 voice_active: true,
                 voice_muted: false,
+                sharing: None,
                 realtime_available: true,
                 model_available: true,
                 window_locked: true,

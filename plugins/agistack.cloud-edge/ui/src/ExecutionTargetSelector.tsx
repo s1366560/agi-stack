@@ -110,7 +110,17 @@ function SessionTarget({
     }
   }, [sdk, path, id]);
 
-  const generation = useRefresh(refresh, saving || error === 'write' ? null : 5000);
+  const isIdleUnpairedDesktop =
+    !!state &&
+    state.status.runtime_profile !== 'cloud' &&
+    !state.status.connected &&
+    !state.status.cloud_url &&
+    state.status.tunnel_state === 'disconnected' &&
+    state.value === 'local';
+  const generation = useRefresh(
+    refresh,
+    saving || error === 'write' || isIdleUnpairedDesktop ? null : 5000,
+  );
   const cloud = state?.status.runtime_profile === 'cloud';
   useWebPresence(sdk, cloud);
 

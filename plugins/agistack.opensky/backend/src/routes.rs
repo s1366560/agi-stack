@@ -105,9 +105,16 @@ fn register_core_routes(host: &ScopedHostApi, state: Arc<OpenskyState>) -> Runti
                     if let Some(denied) = require_perm(st.host(), &req.principal, PERM_USE) {
                         return denied;
                     }
-                    PluginHttpResponse::ok_json(
-                        &st.status_snapshot_for_tenant(&req.principal.tenant_id),
-                    )
+                    let mut status = st.status_snapshot_for_tenant(&req.principal.tenant_id);
+                    if st.host().runtime_profile() == "desktop" {
+                        status.pending_workflow =
+                            crate::workflows::checkpoint::load(&st, &req.principal)
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|c| c.pending);
+                    }
+                    PluginHttpResponse::ok_json(&status)
                 }
             }),
         )?;

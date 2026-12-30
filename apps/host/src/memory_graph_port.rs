@@ -60,6 +60,15 @@ enum MemoryRequest {
         #[serde(default)]
         tool: bool,
     },
+    Update {
+        id: String,
+        title: String,
+        content: String,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        index_fields: Vec<String>,
+    },
     Delete {
         id: String,
     },
@@ -406,53 +415,7 @@ impl MemoryGraphAuthority {
                     created_at_ms: chrono::Utc::now().timestamp_millis(),
                     embedding: None,
                 };
-                let mounted_on_start = self.kernel.active_manifest(&plugin).is_some();
-                let perm_recheck = self.permissions.clone();
-                let kernel_recheck = self.kernel.clone();
-                let identity_recheck = self.identity.clone();
-                let plugin_recheck = plugin.clone();
-                let principal_recheck = principal.clone();
-                let write_perm = format!("{plugin}:write");
-                let authorized = move || {
-                    if mounted_on_start && kernel_recheck.active_manifest(&plugin_recheck).is_none()
-                    {
-                        return false;
-                    }
-                    if perm_recheck
-                        .check_plugin_capability(
-                            &plugin_recheck,
-                            &principal_recheck.tenant_id,
-                            CAP_MEMORY,
-                        )
-                        .is_err()
-                    {
-                        return false;
-                    }
-                    if principal_recheck.auth_method != "session_tool"
-                        && perm_recheck
-                            .check_principal_permission(&principal_recheck, &write_perm)
-                            .is_err()
-                    {
-                        return false;
-                    }
-                    if !matches!(
-                        principal_recheck.auth_method.as_str(),
-                        "session_tool" | "system" | "local_ipc" | "local_dev"
-                    ) {
-                        if let Some(id_port) = &identity_recheck {
-                            let Some(cur) = id_port.principal_for(
-                                &principal_recheck.tenant_id,
-                                &principal_recheck.user_id,
-                            ) else {
-                                return false;
-                            };
-                            if cur.role != principal_recheck.role {
-                                return false;
-                            }
-                        }
-                    }
-                    true
-                };
+                let authorized = self.make_write_recheck(&plugin, &principal);
                 match memory_tools::save_prepared(
                     memory,
                     &repo,
@@ -473,6 +436,91 @@ impl MemoryGraphAuthority {
                         } else {
                             json!(saved)
                         };
+                        body["index_status"] = json!(status);
+                        body["indexed_vector"] = json!(status == "indexed");
+                        Ok(ok_response(body))
+                    }
+                    Err(_) => Ok(err_response(503, "memory write unavailable")),
+                }
+            }
+            MemoryRequest::Update {
+                id,
+                title,
+                content,
+                tags,
+                index_fields,
+            } => {
+                self.authorize(&plugin, &principal, CAP_MEMORY, "write", false)?;
+                let trimmed = id.trim();
+                if trimmed.is_empty() {
+                    return Ok(err_response(400, "memory id is required"));
+                }
+                let title_trim = title.trim();
+                let content_trim = content.trim();
+                if title_trim.is_empty() || content_trim.is_empty() {
+                    return Ok(err_response(400, "title and content are required"));
+                }
+                if index_fields.len() > 2 {
+                    return Ok(err_response(400, "invalid index_fields"));
+                }
+                let mut pieces = Vec::new();
+                for field in &index_fields {
+                    match field.as_str() {
+                        "title" => pieces.push(title_trim),
+                        "content" => pieces.push(content_trim),
+                        _ => return Ok(err_response(400, "invalid index_fields")),
+                    }
+                }
+                let text = (!pieces.is_empty()).then(|| pieces.join("\n"));
+                let lookup_repo = if principal.is_platform_superadmin() {
+                    self.memory_resolver.superadmin_memories()
+                } else {
+                    let caller_tenant = normalize_tenant_id(&principal.tenant_id);
+                    self.memory_resolver.memories_for_tenant(&caller_tenant)
+                };
+                let existing = match lookup_repo.find_by_id(trimmed).await {
+                    Ok(Some(m)) => m,
+                    Ok(None) => {
+                        return Ok(err_response(404, format!("memory '{trimmed}' not found")))
+                    }
+                    Err(e) => return Ok(err_response(500, e.to_string())),
+                };
+                if !is_project_authorized(&principal, &existing.project_id) {
+                    return Ok(err_response(
+                        403,
+                        format!("cross-tenant update denied for memory '{trimmed}'"),
+                    ));
+                }
+                let target_tenant = resolve_memory_tenant_id(&principal, &existing.project_id);
+                let repo = self.memory_resolver.memories_for_tenant(&target_tenant);
+                let vectors = self.memory_resolver.vectors_for_tenant(&target_tenant);
+                let memory = Memory {
+                    id: existing.id,
+                    project_id: existing.project_id,
+                    title: title_trim.to_owned(),
+                    content: content_trim.to_owned(),
+                    author_id: existing.author_id,
+                    content_type: existing.content_type,
+                    tags,
+                    entities: existing.entities,
+                    version: existing.version.saturating_add(1),
+                    status: existing.status,
+                    created_at_ms: existing.created_at_ms,
+                    embedding: None,
+                };
+                let authorized = self.make_write_recheck(&plugin, &principal);
+                match memory_tools::save_prepared(
+                    memory,
+                    &repo,
+                    vectors.as_ref(),
+                    self.embedder.as_ref(),
+                    text.as_deref(),
+                    authorized,
+                )
+                .await
+                {
+                    Ok((saved, status)) => {
+                        let mut body = json!(saved);
                         body["index_status"] = json!(status);
                         body["indexed_vector"] = json!(status == "indexed");
                         Ok(ok_response(body))
@@ -513,6 +561,54 @@ impl MemoryGraphAuthority {
                     Err(e) => err_response(500, e.to_string()),
                 })
             }
+        }
+    }
+
+    fn make_write_recheck(
+        &self,
+        plugin: &str,
+        principal: &PrincipalContext,
+    ) -> impl Fn() -> bool + Send + Sync {
+        let mounted_on_start = self.kernel.active_manifest(plugin).is_some();
+        let perm_recheck = self.permissions.clone();
+        let kernel_recheck = self.kernel.clone();
+        let identity_recheck = self.identity.clone();
+        let plugin_recheck = plugin.to_owned();
+        let principal_recheck = principal.clone();
+        let write_perm = format!("{plugin}:write");
+        move || {
+            if mounted_on_start && kernel_recheck.active_manifest(&plugin_recheck).is_none() {
+                return false;
+            }
+            if perm_recheck
+                .check_plugin_capability(&plugin_recheck, &principal_recheck.tenant_id, CAP_MEMORY)
+                .is_err()
+            {
+                return false;
+            }
+            if principal_recheck.auth_method != "session_tool"
+                && perm_recheck
+                    .check_principal_permission(&principal_recheck, &write_perm)
+                    .is_err()
+            {
+                return false;
+            }
+            if !matches!(
+                principal_recheck.auth_method.as_str(),
+                "session_tool" | "system" | "local_ipc" | "local_dev"
+            ) {
+                if let Some(id_port) = &identity_recheck {
+                    let Some(cur) = id_port
+                        .principal_for(&principal_recheck.tenant_id, &principal_recheck.user_id)
+                    else {
+                        return false;
+                    };
+                    if cur.role != principal_recheck.role {
+                        return false;
+                    }
+                }
+            }
+            true
         }
     }
 
@@ -598,197 +694,5 @@ impl MemoryGraphAuthority {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use agistack_core::ports::CoreResult;
-    use agistack_memory_graph_contracts::storage::StaticTenantMemoryResolver;
-    use agistack_runtime::{DeclaredPermission, ScopePath};
-    use agistack_storage_sqlite::SqliteStore;
-    use async_trait::async_trait;
-    use std::collections::BTreeSet;
-    use tokio::sync::Notify;
-
-    struct BlockingEmbedder {
-        started: Arc<Notify>,
-        release: Arc<Notify>,
-    }
-
-    #[async_trait]
-    impl EmbeddingPort for BlockingEmbedder {
-        async fn embed(&self, _text: &str) -> CoreResult<Vec<f32>> {
-            self.started.notify_one();
-            self.release.notified().await;
-            Ok(vec![1.0, 0.0])
-        }
-    }
-
-    fn tenant_user(tenant: &str, user: &str, role: &str) -> PrincipalContext {
-        PrincipalContext {
-            tenant_id: tenant.into(),
-            user_id: user.into(),
-            email: format!("{user}@test.local"),
-            role: role.into(),
-            permissions: BTreeSet::new(),
-            auth_method: "jwt".into(),
-        }
-    }
-
-    fn setup_permissions(kernel: &HostKernel) {
-        kernel.permissions().register_declared_permissions(
-            "agistack.memory-graph",
-            &[
-                DeclaredPermission {
-                    id: "agistack.memory-graph:read".into(),
-                    description: String::new(),
-                    default_roles: vec![
-                        "owner".into(),
-                        "admin".into(),
-                        "member".into(),
-                        "viewer".into(),
-                    ],
-                },
-                DeclaredPermission {
-                    id: "agistack.memory-graph:write".into(),
-                    description: String::new(),
-                    default_roles: vec!["owner".into(), "admin".into(), "member".into()],
-                },
-            ],
-            kernel.context().effects(),
-        );
-        kernel.permissions().set_plugin_grants(
-            "agistack.memory-graph",
-            [CAP_MEMORY.into(), CAP_GRAPH.into()],
-        );
-    }
-
-    #[tokio::test]
-    async fn memory_graph_port_enforces_tenant_isolation_rbac_and_mid_embed_revocation() {
-        let store = SqliteStore::open_in_memory().unwrap();
-        let memories: Arc<dyn agistack_core::ports::MemoryRepository> = Arc::new(store.memories());
-        let vectors: Arc<dyn agistack_core::ports::VectorIndexPort> = Arc::new(store.vectors());
-        let graph: Arc<dyn GraphStore> = Arc::new(store.graph());
-        let resolver = Arc::new(StaticTenantMemoryResolver::new(memories, Some(vectors)));
-
-        let started = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let embedder: Arc<dyn EmbeddingPort> = Arc::new(BlockingEmbedder {
-            started: Arc::clone(&started),
-            release: Arc::clone(&release),
-        });
-
-        let kernel = HostKernel::new("cloud");
-        setup_permissions(&kernel);
-        register(&kernel, resolver, graph, Some(embedder), None).unwrap();
-        assert!(kernel
-            .host_capabilities()
-            .contains(&CAP_HOST_PORT_MEMORY_GRAPH.to_owned()));
-
-        let alice = tenant_user("tenant_a", "alice", "member");
-        let viewer = tenant_user("tenant_a", "bob", "viewer");
-        let mut session_tool = tenant_user("tenant_a", "session:s1", "member");
-        session_tool.auth_method = "session_tool".into();
-
-        // 1. Cross-tenant forged project_id fails with 403.
-        let cross = kernel
-            .events()
-            .request_to_in(
-                &ScopePath::Global,
-                "host",
-                EventEnvelope::new(
-                    HOST_MEMORY,
-                    "agistack.memory-graph",
-                    &alice,
-                    json!({ "op": "list", "project_id": "tenant_b" }),
-                ),
-            )
-            .await
-            .unwrap();
-        assert_eq!(cross["status"], json!(403));
-
-        // 2. Viewer cannot call write ops (save/delete/upsert).
-        let viewer_save = kernel
-            .events()
-            .request_to_in(
-                &ScopePath::Global,
-                "host",
-                EventEnvelope::new(
-                    HOST_MEMORY,
-                    "agistack.memory-graph",
-                    &viewer,
-                    json!({ "op": "save", "title": "t", "content": "c" }),
-                ),
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(viewer_save, RuntimeError::PermissionDenied { .. }));
-
-        // 3. session_tool can invoke graph upsert/query and tool_search, but NOT HTTP list/delete.
-        let tool_list_err = kernel
-            .events()
-            .request_to_in(
-                &ScopePath::Global,
-                "host",
-                EventEnvelope::new(
-                    HOST_MEMORY,
-                    "agistack.memory-graph",
-                    &session_tool,
-                    json!({ "op": "list" }),
-                ),
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            tool_list_err,
-            RuntimeError::PermissionDenied { .. }
-        ));
-
-        let upsert = kernel
-            .events()
-            .request_to_in(
-                &ScopePath::Global,
-                "host",
-                EventEnvelope::new(
-                    HOST_GRAPH,
-                    "agistack.memory-graph",
-                    &session_tool,
-                    json!({ "op": "upsert", "source": "Rust", "relation": "powers", "target": "Wasm" }),
-                ),
-            )
-            .await
-            .unwrap();
-        assert_eq!(upsert["status"], json!(200));
-
-        // 4. Mid-embedding capability revocation blocks vector upsert cleanly (`index_failed`).
-        let k_bg = kernel.clone();
-        let alice_bg = alice.clone();
-        let save_task = tokio::spawn(async move {
-            k_bg.events()
-                .request_to_in(
-                    &ScopePath::Global,
-                    "host",
-                    EventEnvelope::new(
-                        HOST_MEMORY,
-                        "agistack.memory-graph",
-                        &alice_bg,
-                        json!({
-                            "op": "save",
-                            "title": "revoked-mid-flight",
-                            "content": "body",
-                            "index_fields": ["title", "content"],
-                            "tool": false
-                        }),
-                    ),
-                )
-                .await
-        });
-        started.notified().await;
-        kernel
-            .permissions()
-            .set_plugin_grants("agistack.memory-graph", []);
-        release.notify_one();
-        let outcome = save_task.await.unwrap().unwrap();
-        assert_eq!(outcome["status"], json!(200));
-        assert_eq!(outcome["data"]["index_status"], json!("index_failed"));
-        assert_eq!(outcome["data"]["indexed_vector"], json!(false));
-    }
-}
+#[path = "memory_graph_port_tests.rs"]
+mod tests;

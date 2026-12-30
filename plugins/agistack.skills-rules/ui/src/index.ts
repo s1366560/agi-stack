@@ -8,6 +8,7 @@ export { SkillsPanel, SkillsSettingsView, SkillsProvider, useListSkills, useSkil
 export const agistackUi = {
   sdkVersion: 1,
   ports: { version: 1, bindings: { SkillsPanel, SkillsProvider, useListSkills, useSkillsRevision } },
+  views: { skills: SkillsSettingsView },
   settings: { skills: SkillsSettingsView },
   translations: { en, 'zh-CN': zhCN },
 } satisfies ClientUiContributions;

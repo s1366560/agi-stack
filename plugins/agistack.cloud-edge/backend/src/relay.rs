@@ -180,6 +180,7 @@ mod tests {
             app_version: "0.2.6".into(),
             capabilities: vec!["local_agent".into()],
             workspaces: vec![],
+            execution_model: None,
         }
     }
 
@@ -442,6 +443,7 @@ mod tests {
             app_version: "0.2.6".into(),
             capabilities: vec!["local_agent".into()],
             workspaces: vec![],
+            execution_model: None,
         };
         client_sink
             .send_frame(WsFrame::Text(serde_json::to_string(&hello).unwrap()))

@@ -30,7 +30,7 @@ import { useDesktopUpdater } from './useDesktopUpdater';
 import { useViewCommands } from './useViewCommands';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Command, PanelLeft, PanelRight, PanelBottom } from 'lucide-react';
-
+import { formatShortcut } from '@agistack/ui-primitives';
 import { CommandPalette } from '@/components/CommandPalette';
 import { FirstBootSetup } from '@/components/FirstBootSetupOverlay';
 import type { PluginNavigation } from '@/components/PluginsPanel';
@@ -304,7 +304,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
       if (e.key === 'Escape' && !paletteOpen && sidebarOpen && viewportWidth < SIDEBAR_DRAWER_BREAKPOINT) {
         e.preventDefault();
         setSidebarOpen(false);
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setPaletteOpen((v) => !v);
       } else if ((e.metaKey || e.ctrlKey) && e.key === ',') {
@@ -395,13 +395,14 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
   const browserSection = assembly.host_access?.can_manage_plugins &&
     composition.sections.find(s => s.plugin_id === 'agistack.browser' && s.schema);
   const ports = useMemo(() => ({ ...bindings, runtimes,
+    cloudEdgeSdk: assembly.active_plugins.includes('agistack.cloud-edge') ? makeSdk('agistack.cloud-edge') : undefined,
     openSkills: skillsSection ? () => openSettings(categoryOf(skillsSection), {viewId:targetOf(skillsSection), tab:''}) : undefined,
     openBrowserSettings: browserSection ? () => openSettings(categoryOf(browserSection), {viewId:targetOf(browserSection), tab:''}) : undefined,
     skillsSdk: bindings.pages?.has('agistack.skills-rules') ? makeSdk('agistack.skills-rules') : undefined,
     workflowSdk: availableWorkflows && bindings.pages?.has('agistack.workflows') ? makeSdk('agistack.workflows') : undefined,
     mcpSdk: bindings.pages?.has('agistack.mcp') ? makeSdk('agistack.mcp') : undefined,
     embedded: embedded ? { sdk: makeSdk(embedded) } : undefined,
-  }), [bindings, embedded, makeSdk, runtimes, availableWorkflows, skillsSection, browserSection, openSettings]);
+  }), [bindings, embedded, makeSdk, runtimes, assembly.active_plugins, availableWorkflows, skillsSection, browserSection, openSettings]);
 
   useSkillsPage(ports.skillsSdk, openSettings);
   const activePluginView: UiAssemblyViewDto | undefined = useMemo(
@@ -461,7 +462,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
     },
     onSelectView: setActiveViewId,
     onOpenSettings: openSettings,
-    onToggleRightbar: handleToggleRightbar,
+    onToggleSidebar: () => setSidebarOpen((v) => !v), onToggleRightbar: handleToggleRightbar,
     onNotify: showNotice,
   });
 
@@ -624,7 +625,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
                   : activeViewId === 'host:workflows' ? t('shell.workflows')
                   : activeViewId === 'host:plugins'
                     ? t('plugin.hub.title')
-                    : activeViewId.replace('host:', 'Host · ')}
+                    : activeViewId.replace(/^host:/, '')}
               </h1>
             </div>
             <div className="workspace-header-right">
@@ -640,7 +641,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
                 className="btn ghost sm workspace-command"
                 onClick={() => setPaletteOpen(true)}
                 aria-label={t('shell.commandPalette')}
-                title="Cmd/Ctrl+K"
+                title={formatShortcut('mod+k')}
               >
                 <Command size={13} />
                 <span>{t('shell.commandPalette')}</span>
@@ -653,7 +654,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
                 onClick={handleToggleRightbar}
                 aria-pressed={rightbarDock.expanded}
                 aria-label={t('shell.openRightSidebar')}
-                title={`${t('shell.openRightSidebar')} (Cmd/Ctrl+Alt+B)`}
+                title={`${t('shell.openRightSidebar')} (${formatShortcut('mod+alt+b')})`}
               >
                 <PanelRight size={15} />
               </button>}

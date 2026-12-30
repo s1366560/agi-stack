@@ -13,6 +13,7 @@ import type { OpenskyBadgeDto } from '@agistack/opensky-contracts/generated/Open
 import type { OpenskyStatusDto } from '@agistack/opensky-contracts/generated/OpenskyStatusDto';
 import type { OpenskyStreamEvent } from '@agistack/opensky-contracts/generated/OpenskyStreamEvent';
 
+import { ScreenSharing } from './ScreenSharing';
 import { translateOpensky, type OpenskyI18nKey } from './locale';
 import {
   fetchStatus,
@@ -105,19 +106,23 @@ function OpenskyStatus({sdk}: OpenskyLiveTabProps) {
     return () => { ++serial.current; };
   }, [loadSnapshot]);
 
+  const applyStatus = useCallback((next: OpenskyStatusDto) => {
+    ++serial.current;
+    setLoading(false);
+    updateTarget(next);
+    setStatus(next);
+    setWindowLockState((prev) => ({
+      window_locked: next.window_locked,
+      window_id: next.window_locked && prev?.title === next.locked_window_title ? prev.window_id : null,
+      title: next.locked_window_title,
+    }));
+  }, [updateTarget]);
+
   const handleEvent = useCallback(
     (event: OpenskyStreamEvent) => {
       switch (event.kind) {
         case 'status':
-          ++serial.current;
-          setLoading(false);
-          updateTarget(event.status);
-          setStatus(event.status);
-          setWindowLockState((prev) => ({
-            window_locked: event.status.window_locked,
-            window_id: event.status.window_locked ? prev?.window_id ?? null : null,
-            title: event.status.locked_window_title,
-          }));
+          applyStatus(event.status);
           break;
         case 'note':
           pushTimeline('note', event.text);
@@ -156,7 +161,7 @@ function OpenskyStatus({sdk}: OpenskyLiveTabProps) {
           break;
       }
     },
-    [pushTimeline, updateTarget],
+    [pushTimeline, applyStatus],
   );
 
   useOpenskyStream(sdk, handleEvent);
@@ -248,6 +253,7 @@ function OpenskyStatus({sdk}: OpenskyLiveTabProps) {
       </div>
 
       {emergency.notice('opensky-live-notice')}
+      <ScreenSharing sdk={sdk} status={status} onStatus={applyStatus} onError={setError} tr={tr} />
       {error && (
         <div className="opensky-error" role="alert" data-testid="opensky-live-error">
           {error}

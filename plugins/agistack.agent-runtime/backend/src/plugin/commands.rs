@@ -140,7 +140,18 @@ impl AgentRuntimePlugin {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        let parsed = overrides::parse_send_overrides(&env.payload)?;
+                        let mut parsed = overrides::parse_send_overrides(&env.payload)?;
+                        if env.source_plugin == "agistack.opensky" {
+                            let epoch = env.payload["opensky_sharing_epoch"]
+                                .as_str()
+                                .unwrap_or_default();
+                            for frame in &mut parsed.inline_attachments {
+                                frame.filename = Some(agistack_harness::runtime::capture_filename(
+                                    epoch,
+                                    &frame.media_type,
+                                ));
+                            }
+                        }
                         scoped.require_capability(&owner_tenant, "llm:use")?;
                         if !env
                             .payload

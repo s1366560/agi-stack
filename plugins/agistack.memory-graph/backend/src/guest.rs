@@ -431,6 +431,51 @@ impl AgiStackPlugin for MemoryGraphGuest {
                     Err(err) => Ok(map_port_err_http(err, 503, "memory write unavailable")),
                 }
             }
+            ("PUT", p) if p.starts_with("/memories/") => {
+                let id = req
+                    .path_params
+                    .get("id")
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if id.is_empty() {
+                    return Ok(error_response(400, "memory id is required"));
+                }
+                let body: CreateMemoryRequest = match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(e) => return Ok(error_response(400, format!("invalid JSON body: {e}"))),
+                };
+                let title = body.title.trim();
+                let content = body.content.trim();
+                if title.is_empty() || content.is_empty() {
+                    return Ok(error_response(400, "title and content are required"));
+                }
+                let Some(prepared) = prepare_memory(json!({
+                    "title": title,
+                    "content": content,
+                    "tags": body.tags,
+                })) else {
+                    return Ok(error_response(503, "memory write unavailable"));
+                };
+                match host
+                    .events_request_to(
+                        "host",
+                        HOST_MEMORY,
+                        json!({
+                            "op": "update",
+                            "id": id,
+                            "title": prepared.title,
+                            "content": prepared.content,
+                            "tags": prepared.tags,
+                            "index_fields": prepared.index_fields,
+                        }),
+                    )
+                    .await
+                {
+                    Ok(reply) => Ok(unwrap_port_http(reply, "memory write unavailable")),
+                    Err(err) => Ok(map_port_err_http(err, 503, "memory write unavailable")),
+                }
+            }
             ("DELETE", p) if p.starts_with("/memories/") => {
                 let id = req
                     .path_params

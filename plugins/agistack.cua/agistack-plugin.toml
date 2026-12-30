@@ -1,7 +1,7 @@
 schema_version = "2.1"
 id = "agistack.cua"
 name = "Desktop Computer Use"
-version = "0.4.1"
+version = "0.5.0"
 description = "Inspect and control desktop applications with per-app consent. Actual input requires operating system permissions."
 category = "automation"
 keywords = ["cua", "computer-use", "desktop", "automation", "ptc"]
@@ -20,7 +20,7 @@ host_api = "^0.2.0"
 platforms = ["*"]
 
 [compatibility.service_contracts]
-cua = "^1.0.0"
+cua = "^1.1.0"
 
 [runtime]
 parallel = true
@@ -29,6 +29,9 @@ entry = "backend/plugin.wasm"
 tools = []
 allowed_host_tools = []
 mcp_servers = []
+
+[runtime.desktop_helper]
+program = "agistack-cua-helper"
 
 [runtime.limits]
 
@@ -40,6 +43,7 @@ optional = true
 required = [
     "event:intercept:tools.catalog",
     "event:handle:tools.invoke.cua",
+    "event:handle:cua.permission.check",
     "event:handle:tools.invoke.cua_run_code",
     "event:handle:tools.invoke.cua_reset",
     "event:handle:tools.invoke.cua_get_api_reference",
@@ -89,6 +93,10 @@ description = "Published when a validated CUA operation is submitted after conse
 [[events.publishes]]
 topic = "cua.operation.prepare"
 description = "Published immediately before a CUA operation executes on the native provider"
+
+[[events.handles]]
+topic = "cua.permission.check"
+description = "Recheck the local desktop permission and paused target without sending input"
 
 [[events.handles]]
 topic = "tools.invoke.cua"
@@ -229,7 +237,7 @@ description = "Pause or resume automation across sessions on this target"
 [settings]
 placement = "settings"
 scope = "tenant"
-category = "skills-mcp"
+category = "automation"
 secret_fields = []
 
 [settings.schema]
@@ -254,6 +262,15 @@ max_click_hold_ms = 5000
 
 [settings.ui_schema]
 search_keywords = "电脑操作 辅助程序 computer use"
+
+[settings.ui_schema.helper_bin]
+legacy_only = true
+
+[settings.ui_schema.system_input_blocked]
+legacy_only = true
+
+[settings.ui_schema.max_click_hold_ms]
+legacy_only = true
 
 [ui]
 isolation = "sandbox"

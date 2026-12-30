@@ -1,7 +1,7 @@
 schema_version = "2.1"
 id = "agistack.opensky"
 name = "Opensky Desktop Assistant"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-privilege desktop assistant with floating surface bar, strict protocol directives, audited agent risk review, isolated browser control, and replayable workflows."
 category = "automation"
 keywords = ["opensky", "desktop", "assistant", "voice", "workflows", "automation"]
@@ -54,6 +54,7 @@ required = [
     "storage:journal:self",
     "event:intercept:tools.catalog",
     "event:handle:tools.invoke.desktop",
+    "event:handle:opensky.sharing.check",
     "event:subscribe:llm.model.rebound",
     "event:subscribe:llm.realtime.rebound",
     "event:subscribe:agent.session.deleted",
@@ -81,6 +82,7 @@ required = [
     "route:register:/window-lock",
     "route:register:/recordings",
     "route:register:/permissions",
+    "route:register:/sharing",
     "route:register:/permissions/open-settings",
     "ui:client_module",
     "ui:view",
@@ -144,6 +146,10 @@ description = "Execute a local directive or assistant prompt submitted from the 
 [[events.subscribes]]
 topic = "desktop.epoch.bumped"
 description = "Run emergency stop cleanup when Escape or Tray Stop bumps the desktop epoch"
+
+[[events.handles]]
+topic = "opensky.sharing.check"
+description = "Check the current desktop sharing generation before sending model media"
 
 [[events.handles]]
 topic = "tools.invoke.desktop"
@@ -348,6 +354,14 @@ description = "Start or stop a short screen recording (1-15 seconds)"
 
 [[routes]]
 response_mode = "unary"
+method = "POST"
+path = "/sharing"
+auth = "required"
+permission = "agistack.opensky:use"
+description = "Stop sharing or explicitly restore automatic screen sharing"
+
+[[routes]]
+response_mode = "unary"
 method = "GET"
 path = "/permissions"
 auth = "required"
@@ -373,7 +387,7 @@ description = "Open OS privacy settings for the specified desktop permission"
 [settings]
 placement = "settings"
 scope = "tenant"
-category = "skills-mcp"
+category = "automation"
 secret_fields = []
 
 [settings.schema]

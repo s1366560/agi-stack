@@ -20,6 +20,8 @@ mod cloud_ws_bridge;
 #[cfg(feature = "in-host")]
 mod device_registry;
 #[cfg(feature = "in-host")]
+mod execution_model;
+#[cfg(feature = "in-host")]
 mod plugin;
 #[cfg(feature = "in-host")]
 mod relay;

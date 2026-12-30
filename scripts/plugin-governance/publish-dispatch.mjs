@@ -440,7 +440,7 @@ export function evaluatePublishDispatch({
       pkg_file: `${item.plugin_id}-${item.to_version}.agipkg`,
       dir: plugin?.dir ?? null,
       prerelease: item.prerelease === true,
-      is_mcp: MCP_PLUGIN_IDS.has(item.plugin_id) || Boolean(plugin?.uiCompanionProgram),
+      is_mcp: MCP_PLUGIN_IDS.has(item.plugin_id) || Boolean(plugin?.uiCompanionProgram || plugin?.desktopHelperProgram),
       already_in_live_v2: false,
       ...(inGh !== null ? { already_in_github_releases: inGh } : {}),
     };

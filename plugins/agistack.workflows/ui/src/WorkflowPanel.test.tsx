@@ -56,7 +56,9 @@ it('drops slow responses from the previous session and hides the form when disab
   expect(screen.queryByText('Stale workflow')).toBeNull();
   expect(fetch.mock.calls.map(([path]) => path)).toEqual([
     '/workflows?session_id=first',
+    '/runs?limit=20&session_id=first',
     '/workflows?session_id=second',
+    '/runs?limit=20&session_id=second',
   ]);
   rerender(<WorkflowPanel />);
   expect(screen.queryByLabelText('Workflow id')).toBeNull();
@@ -300,6 +302,11 @@ it('loads workflow run history via GET /runs and cancels active runs via POST /r
   expect(await screen.findByText(/run-hist-1/)).toBeInTheDocument();
 
   fireEvent.click(screen.getByRole('button', { name: 'Cancel run' }));
+  expect(fetch).not.toHaveBeenCalledWith('/runs/run-hist-1/cancel?session_id=sid', { method: 'POST' });
+  fireEvent.click(screen.getByRole('button', { name: 'Keep running' }));
+  expect(fetch).not.toHaveBeenCalledWith('/runs/run-hist-1/cancel?session_id=sid', { method: 'POST' });
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel run' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Confirm cancel' }));
   expect(await screen.findByText('cancelled')).toBeInTheDocument();
   expect(fetch).toHaveBeenCalledWith('/runs/run-hist-1/cancel?session_id=sid', { method: 'POST' });
 });
@@ -489,9 +496,12 @@ it('stops two independent runs, waits for each receipt and rejects a stale histo
   const {sdk}=workflowTestSdk({fetch,scope:{sessionId:'sid'}});
   render(<WorkflowProvider sdk={sdk} hostRuntime={hostRuntime}><WorkflowPanel/></WorkflowProvider>);
   fireEvent.click(await screen.findByRole('button',{name:'Run'}));
-  fireEvent.click(await screen.findByRole('button',{name:'Cancel run'}));
-  fireEvent.click(screen.getByRole('button',{name:'Load history'}));
-  fireEvent.click(await screen.findByRole('button',{name:'Cancel run'}));
+  const firstCancel = (await screen.findAllByRole('button',{name:'Cancel run'}))[0];
+  fireEvent.click(firstCancel);
+  fireEvent.click(screen.getByRole('button',{name:'Confirm cancel'}));
+  const secondCancel = (await screen.findAllByRole('button',{name:'Cancel run'}))[0];
+  fireEvent.click(secondCancel);
+  fireEvent.click(screen.getByRole('button',{name:'Confirm cancel'}));
   expect(screen.queryByText('cancelled')).toBeNull();
   fireEvent.click(screen.getByRole('button',{name:'Load history'}));
   await act(async()=>finishB(run('B','cancelled')));
@@ -520,6 +530,7 @@ it('retains cancellation for older active runs when many newer records complete'
   fireEvent.click(screen.getByRole('button',{name:'Run'}));
   await screen.findByText(/latest/);
   fireEvent.click(screen.getByRole('button',{name:'Cancel run'}));
+  fireEvent.click(screen.getByRole('button',{name:'Confirm cancel'}));
   expect(await screen.findByText('cancelled')).toBeInTheDocument();
   expect(fetch).toHaveBeenCalledWith('/runs/old/cancel?session_id=sid',{method:'POST'});
 });
@@ -740,4 +751,40 @@ it('does not fetch records, publish or mount an editor after losing read access'
   expect(fetch).not.toHaveBeenCalled();
   expect(publishNotice).not.toHaveBeenCalled();
   expect(screen.queryByRole('button')).toBeNull();
+});
+
+it('extracts {{input.*}} placeholders into structured form fields synced with JSON input', async () => {
+  const sent: unknown[] = [];
+  const fetch = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path.includes('/run')) {
+      sent.push(JSON.parse(String(init?.body)));
+      return { run_id: 'r-1', workflow_id: 'deploy', session_id: 's', status: 'completed', steps: [] };
+    }
+    return [
+      {
+        id: 'deploy',
+        name: 'Deploy Release',
+        description: 'Ship {{input.env}}',
+        step_count: 1,
+        steps: [{ kind: 'agent_prompt', prompt: 'Deploy {{input.branch}} to {{input.env}}' }],
+      },
+    ];
+  });
+  const scope = workflowTestSdk({ fetch, scope: { sessionId: 's' } });
+  render(
+    <WorkflowProvider sdk={scope.sdk} hostRuntime={hostRuntime}>
+      <WorkflowPanel />
+    </WorkflowProvider>,
+  );
+
+  const envField = await screen.findByTestId('workflow-input-field-env');
+  const branchField = screen.getByTestId('workflow-input-field-branch');
+  fireEvent.change(envField, { target: { value: 'staging' } });
+  fireEvent.change(branchField, { target: { value: 'main' } });
+  expect(screen.getByLabelText('Workflow input (JSON)')).toHaveValue('{"env":"staging","branch":"main"}');
+
+  fireEvent.click(screen.getByRole('button', { name: 'Run' }));
+  await waitFor(() => {
+    expect(sent).toEqual([{ session_id: 's', input: { env: 'staging', branch: 'main' } }]);
+  });
 });

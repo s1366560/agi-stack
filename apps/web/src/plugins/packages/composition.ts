@@ -31,6 +31,7 @@ export type Bindings = {
   openBrowserSettings?: () => void;
   workflowSdk?: ClientPluginProviderProps['sdk'];
   skillsSdk?: ClientPluginProviderProps['sdk'];
+  cloudEdgeSdk?: ClientPluginProviderProps['sdk'];
   mcpSdk?: ClientPluginProviderProps['sdk'];
 };
 

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -248,7 +248,10 @@ test(
       ['plugin', 'check', join(REPO_ROOT, 'plugins', PLUGIN_ID), '--strict'],
       { encoding: 'utf8', timeout: 60000 },
     );
-    assert.match(strictCheck, /Checked agistack\.opensky@0\.1\.0/);
+    const sourceVersion = JSON.parse(
+      readFileSync(join(REPO_ROOT, 'plugins', PLUGIN_ID, 'ui/package.json'), 'utf8'),
+    ).version;
+    assert.equal(strictCheck.trim(), `Checked ${PLUGIN_ID}@${sourceVersion}`);
 
     // 2. Pack, sign, and verify the real agistack.opensky checkout (with compiled
     //    agistack-opensky-ui companion binary <= 9 MiB) plus V1 (0.1.0) and V2
@@ -267,7 +270,7 @@ test(
 
     const realPkg = kit.pack('opensky');
     const realManifest = readPackageManifest(realPkg);
-    assert.equal(realManifest.version, '0.1.0');
+    assert.equal(realManifest.version, sourceVersion);
     assert.equal(realManifest.ui?.native_companion?.program, 'agistack-opensky-ui');
     const hostTarget = hostProgramTarget();
     const realVariant = realManifest.ui?.native_companion?.program_variants?.[hostTarget];
@@ -427,11 +430,24 @@ test(
     assert.equal(permsV1.bridge_permissions?.accessibility, true);
     assert.equal(permsV1.bridge_permissions?.screen, 'granted');
     assert.equal(permsV1.bridge_permissions?.microphone, 'not-determined');
-    // macOS reports accessibility as a boolean. Drivers without that
-    // preflight expose "unknown". Neither should inherit the bridge's grant.
-    const accessibility = permsV1.driver_helpers?.accessibility;
-    assert.equal(permsV1.permissions?.accessibility,
-      typeof accessibility === 'boolean' ? accessibility : 'unknown');
+    // The bridge's grant belongs to a different process. Windows and Linux
+    // preflight the host's capabilities even when diagnostics omit them.
+    assert.equal(permsV1.permission_owner, 'agistack-host');
+    const accessibility = permsV1.permissions?.accessibility;
+    if (process.platform === 'darwin') {
+      assert.equal(permsV1.platform, 'macos');
+      assert.equal(typeof accessibility, 'boolean');
+      assert.equal(accessibility, permsV1.driver_helpers?.accessibility);
+    } else {
+      assert.equal(permsV1.platform, process.platform === 'win32' ? 'windows' : 'linux');
+      if (process.platform === 'win32') {
+        assert.equal(accessibility, 'available');
+      } else {
+        // AT-SPI may be absent on a headless runner.
+        assert.match(accessibility, /^(available|unavailable)$/);
+      }
+      assert.equal(permsV1.permissions?.microphone, 'unknown');
+    }
     assert.equal(typeof permsV1.permissions?.screen, 'string');
     assert.equal(typeof permsV1.permissions?.microphone, 'string');
 

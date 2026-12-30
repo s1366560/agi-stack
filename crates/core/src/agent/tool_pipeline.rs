@@ -425,7 +425,23 @@ impl ToolExecutionPipeline {
                     )
                 };
                 let mut out = self.err_outcome(call, err_name, code, err_text.clone());
-                if !verified_read && !matches!(err, CoreError::ToolRejected(_)) {
+                if let CoreError::DesktopPermission {
+                    code,
+                    target,
+                    progress,
+                } = &err
+                {
+                    if let Some(e) = out.error.as_mut() {
+                        e.code = (*code).to_owned();
+                        e.name = "DesktopPermission".into();
+                        if *progress {
+                            e.effect = None;
+                        }
+                    }
+                    out.meta = Some(
+                        serde_json::json!({"desktop_permission":{"target":target,"progress":progress}}),
+                    );
+                } else if !verified_read && !matches!(err, CoreError::ToolRejected(_)) {
                     if let Some(e) = out.error.as_mut() {
                         e.effect = Some(ToolEffect::Unknown);
                     }

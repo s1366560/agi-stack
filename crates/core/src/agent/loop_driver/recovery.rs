@@ -111,6 +111,7 @@ impl ReplayIndex {
                     call_id,
                     error,
                     is_error,
+                    meta,
                     ..
                 } => {
                     let key = (u64::from(*turn), u64::from(*step), call_id.as_str());
@@ -125,7 +126,12 @@ impl ReplayIndex {
                             index
                                 .unknown
                                 .insert(canonical_call_fingerprint(name, arguments));
-                        } else if (!is_error && lineage.contains(&u64::from(*turn)))
+                        } else if ((!is_error
+                            || (error.as_ref().is_some_and(|e| e.desktop_permission())
+                                && meta
+                                    .as_ref()
+                                    .is_some_and(|m| m["desktop_permission"]["progress"] == true)))
+                            && lineage.contains(&u64::from(*turn)))
                             || verified.remove(&key)
                         {
                             index.completed.insert(
@@ -174,11 +180,9 @@ impl AgentLoopDriver<'_> {
         blocked: &mut Option<TurnEndReason>,
         generation_digest: &str,
     ) -> CoreResult<()> {
-        if outcome
-            .error
-            .as_ref()
-            .is_some_and(|e| e.outcome_unknown() || e.code == "TOOL_PROVIDER_CHANGED")
-        {
+        if outcome.error.as_ref().is_some_and(|e| {
+            e.outcome_unknown() || e.desktop_permission() || e.code == "TOOL_PROVIDER_CHANGED"
+        }) {
             *blocked = Some(TurnEndReason::Error);
         } else if blocked.is_none()
             && outcome

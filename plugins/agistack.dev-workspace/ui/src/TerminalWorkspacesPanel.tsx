@@ -102,69 +102,71 @@ export function TerminalWorkspacesPanel({ sdk }: { sdk?: PluginUiSdk } = {}): Re
         </section>
 
         {execdMode && <section className="card">
-          <div className="card-title">
-            <span className="card-title-left">
-              <Plug size={15} />
-              Mount an execd workspace
-            </span>
-          </div>
-          <div className="card-subtitle">
-            Manage connected workspaces in MCP Servers.
-          </div>
-          <form
-            onSubmit={(e) => void handleConnectExecd(e)}
-            style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
-          >
-            <div className="execd-form-grid">
-              <input
-                aria-label="Mount name"
-                disabled={execdBusy}
-                className="text-input"
-                placeholder="Mount name (e.g. devbox)"
-                value={execdName}
-                onChange={(e) => setExecdName(e.target.value)}
-                required
-              />
-              <select
-                aria-label="Execd transport mode"
-                disabled={execdBusy}
-                className="select-input"
-                value={execdMode}
-                onChange={(e) => { setExecdMode(e.target.value); setExecdTarget(''); }}
-              >
-                {modes.map(mode => <option key={mode} value={mode}>
-                  {mode === 'local' ? 'Local' : mode === 'docker' ? 'Docker' : 'SSH'}
-                </option>)}
-              </select>
+          <details data-testid="execd-mount-disclosure">
+            <summary className="card-title" style={{ cursor: 'pointer' }}>
+              <span className="card-title-left">
+                <Plug size={15} />
+                {copy.execdAdvancedTitle}
+              </span>
+            </summary>
+            <div className="card-subtitle" style={{ marginTop: 8 }}>
+              {copy.execdSubtitle}
             </div>
-            {execdMode !== 'local' && (
-              <input
-                aria-label="Execd target"
-                disabled={execdBusy}
-                className="text-input mono"
-                placeholder={execdMode === 'docker' ? 'Container ID or name' : 'user@host'}
-                value={execdTarget}
-                onChange={(e) => setExecdTarget(e.target.value)}
-                required
-              />
-            )}
-            <div className="execd-submit-row">
-              <input
-                aria-label="Execd workspace root"
-                disabled={execdBusy}
-                className="text-input mono"
-                style={{ flex: 1, minWidth: 0 }}
-                placeholder="Workspace path (e.g. /workspace)"
-                value={execdWorkspace}
-                onChange={(e) => setExecdWorkspace(e.target.value)}
-                required
-              />
-              <button type="submit" className="btn primary" disabled={execdBusy}>
-                <Plug size={13} />
-                Mount
-              </button>
-            </div>
-          </form>
+            <form
+              onSubmit={(e) => void handleConnectExecd(e)}
+              style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}
+            >
+              <div className="execd-form-grid">
+                <input
+                  aria-label={copy.execdMountName}
+                  disabled={execdBusy}
+                  className="text-input"
+                  placeholder={copy.execdMountPlaceholder}
+                  value={execdName}
+                  onChange={(e) => setExecdName(e.target.value)}
+                  required
+                />
+                <select
+                  aria-label={copy.execdTransportMode}
+                  disabled={execdBusy}
+                  className="select-input"
+                  value={execdMode}
+                  onChange={(e) => { setExecdMode(e.target.value); setExecdTarget(''); }}
+                >
+                  {modes.map(mode => <option key={mode} value={mode}>
+                    {mode === 'local' ? copy.execdModeLocal : mode === 'docker' ? 'Docker' : 'SSH'}
+                  </option>)}
+                </select>
+              </div>
+              {execdMode !== 'local' && (
+                <input
+                  aria-label={copy.execdTargetLabel}
+                  disabled={execdBusy}
+                  className="text-input mono"
+                  placeholder={execdMode === 'docker' ? copy.execdTargetDocker : copy.execdTargetSsh}
+                  value={execdTarget}
+                  onChange={(e) => setExecdTarget(e.target.value)}
+                  required
+                />
+              )}
+              <div className="execd-submit-row">
+                <input
+                  aria-label={copy.execdWorkspaceRoot}
+                  disabled={execdBusy}
+                  className="text-input mono"
+                  style={{ flex: 1, minWidth: 0 }}
+                  placeholder={copy.execdWorkspacePlaceholder}
+                  value={execdWorkspace}
+                  onChange={(e) => setExecdWorkspace(e.target.value)}
+                  required
+                />
+                <button type="submit" className="btn primary" disabled={execdBusy}>
+                  <Plug size={13} />
+                  {copy.execdMountAction}
+                </button>
+              </div>
+            </form>
+          </details>
         </section>}
       </div>
     </div>

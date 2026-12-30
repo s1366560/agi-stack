@@ -549,6 +549,9 @@ describe('useAgentRuntimeController targeted hydration & SSE lifecycle', () => {
         return jsonRes({ current_root: '/repo/a', recent_workspaces: ['/repo/a'] });
       }
       if (url === '/api/v1/p/agistack.agent-runtime/presets') return jsonRes([]);
+      if (url.startsWith('/api/v1/p/agistack.agent-runtime/presets?view=model&session_id=')) {
+        return jsonRes({target:'local',binding:null});
+      }
       if (url === '/api/v1/p/agistack.agent-runtime/permissions') {
         return jsonRes({ preset: 'full_access' });
       }
@@ -621,6 +624,7 @@ describe('useAgentRuntimeController targeted hydration & SSE lifecycle', () => {
       await vi.advanceTimersByTimeAsync(250);
     });
     expect(requestedUrls.sort()).toEqual([
+      '/api/v1/p/agistack.agent-runtime/presets?view=model&session_id=sess-A',
       '/api/v1/p/agistack.agent-runtime/sessions/sess-A',
       '/api/v1/p/agistack.agent-runtime/sessions/sess-A/events?limit=200',
     ]);

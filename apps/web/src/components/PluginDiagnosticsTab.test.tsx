@@ -85,7 +85,11 @@ it('switches the diagnostics UI in place without translating custom data or chan
   expect(screen.getByRole('button', { name: '全部刷新' })).toBeVisible();
   expect(screen.getByRole('button', { name: '信任发布者' })).toBeVisible();
   expect(screen.getByLabelText('发布者标签')).toBeVisible();
-  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '移除索引 Research' })); });
+  fireEvent.click(screen.getByRole('button', { name: '移除索引 Research' }));
+  expect(props.onSaveIndexes).not.toHaveBeenCalled();
+  await act(async () => {
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '移除索引 Research' }));
+  });
   expect(props.onSaveIndexes).toHaveBeenCalledWith([index]);
   act(() => localeRuntime.setLocale('en'));
   expect(screen.getByText('Plugin Runtime Diagnostics')).toBeVisible();
@@ -153,3 +157,54 @@ it('drops legacy URL user information and query strings from diagnostic details 
   expect(document.body.innerHTML).not.toContain('private');
   expect(screen.getByText(/unreachable: https:\/\/example.org/)).toBeVisible();
 });
+
+it('guards index deletion, publisher removal, exemption revocation, and log clearing with ConfirmDialog', async () => {
+  const customIndex = { ...index, id: 'custom', name: 'Partner Market' };
+  const pub = { key_id: 'pub-1', public_key_ed25519: 'AAAA', label: 'Partner', added_at_ms: 1 };
+  const exemption = { plugin_id: 'demo.legacy', allowed_version: '0.1.0', host_api_version: '0.2.0', reason: 'explicitly allowed during install', granted_at_ms: 1 };
+
+  const { rerender } = render(
+    <PluginDiagnosticsTab
+      {...props}
+      indexes={[index, customIndex]}
+      publishers={[pub]}
+      exemptions={[exemption]}
+      logs={[log]}
+    />,
+  );
+
+  // 1. Remove publisher: Cancel aborts, Confirm executes.
+  fireEvent.click(screen.getByRole('button', { name: 'Remove publisher pub-1' }));
+  expect(props.onRemovePublisher).not.toHaveBeenCalled();
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
+  expect(props.onRemovePublisher).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: 'Remove publisher pub-1' }));
+  await act(async () => {
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Remove publisher pub-1' }));
+  });
+  expect(props.onRemovePublisher).toHaveBeenCalledWith('pub-1');
+
+  // 2. Revoke exemption: Cancel aborts, Confirm executes.
+  fireEvent.click(screen.getByRole('button', { name: 'Revoke' }));
+  expect(props.onRevokeExemption).not.toHaveBeenCalled();
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Revoke' }));
+  await act(async () => {
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Revoke' }));
+  });
+  expect(props.onRevokeExemption).toHaveBeenCalledWith('demo.legacy');
+
+  // 3. Clear logs: Cancel aborts, Confirm executes; empty logs disables Clear.
+  fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+  expect(props.onClearLogs).not.toHaveBeenCalled();
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+  await act(async () => {
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Clear' }));
+  });
+  expect(props.onClearLogs).toHaveBeenCalledOnce();
+
+  rerender(<PluginDiagnosticsTab {...props} logs={[]} />);
+  expect(screen.getByRole('button', { name: 'Clear' })).toBeDisabled();
+});
+

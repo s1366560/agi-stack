@@ -65,6 +65,7 @@ export const en = {
   'cloudSandbox.destroy': 'Destroy',
   'cloudSandbox.destroyTitle': 'Destroy cloud sandbox?',
   'cloudSandbox.destroyDesc': 'Permanently terminate sandbox {id} ({provider}) and discard ephemeral state.',
+  'cloudSandbox.checkStatus': 'Check status',
   'cloudSandbox.confirm': 'Destroy',
   'cloudSandbox.cancel': 'Cancel',
 } as const;
@@ -138,6 +139,7 @@ export const zhCN: Record<CloudSandboxI18nKey, string> = {
   'cloudSandbox.destroy': '销毁',
   'cloudSandbox.destroyTitle': '确认销毁云端沙箱？',
   'cloudSandbox.destroyDesc': '将永久终止沙箱 {id}（{provider}）并丢弃临时状态。',
+  'cloudSandbox.checkStatus': '检查状态',
   'cloudSandbox.confirm': '销毁',
   'cloudSandbox.cancel': '取消',
 };
@@ -155,7 +157,7 @@ export function translateCloudSandbox(
 ): string {
   const fromHost = hostT?.(key, params);
   if (fromHost && fromHost !== key) return fromHost;
-  const dict = DICTIONARIES[locale] ?? en;
+  const dict = DICTIONARIES[locale] ?? (locale.startsWith('zh') ? zhCN : en);
   let value = dict[key] ?? en[key] ?? key;
   if (params) {
     for (const [k, v] of Object.entries(params)) {

@@ -83,26 +83,29 @@ namespace AgiStack.Cua
             finally { Marshal.Release(item); }
         }
 
-        private static readonly Lazy<bool> DeviceReady = new Lazy<bool>(delegate
+        private static bool SupportsApi()
         {
-            using (var device = Device()) return device != null;
-        });
+            try { return WindowFrame.Pixels && GraphicsCaptureSession.IsSupported() &&
+                Windows.Foundation.Metadata.ApiInformation.IsPropertyPresent(
+                    "Windows.Graphics.Capture.GraphicsCaptureSession", "IsCursorCaptureEnabled") &&
+                Factory() != null; }
+            catch (Exception) { return false; }
+        }
 
         public static bool Supported
         {
             get
             {
-                try { return WindowFrame.Pixels && GraphicsCaptureSession.IsSupported() &&
-                    Windows.Foundation.Metadata.ApiInformation.IsPropertyPresent(
-                        "Windows.Graphics.Capture.GraphicsCaptureSession", "IsCursorCaptureEnabled") &&
-                    Factory() != null && DeviceReady.Value; }
+                // Connecting or disconnecting a remote session can change D3D availability.
+                if (!SupportsApi()) return false;
+                try { using (var device = Device()) return device != null; }
                 catch (Exception) { return false; }
             }
         }
 
         public static object Take(WindowFrame window)
         {
-            if (!Supported) throw new Failure("unsupported", "window capture is unavailable");
+            if (!SupportsApi()) throw new Failure("unsupported", "window capture is unavailable");
             window.Guard();
             try
             {
@@ -117,7 +120,9 @@ namespace AgiStack.Cua
                 {
                     capture.IsCursorCaptureEnabled = false;
                     window.Verify();
+                    DesktopAccess.RequireDesktop();
                     capture.StartCapture();
+                    Incoming.RecordDispatch();
                     var clock = Stopwatch.StartNew();
                     while (clock.ElapsedMilliseconds < 2500)
                     {
@@ -128,6 +133,7 @@ namespace AgiStack.Cua
                                 throw WindowFrame.Invalid();
                             object result = Copy(frame.Surface, window, clock);
                             window.Guard();
+                            DesktopAccess.RequireDesktop();
                             return result;
                         }
                     }

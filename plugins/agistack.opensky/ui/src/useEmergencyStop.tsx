@@ -51,9 +51,13 @@ export function useEmergencyStop(
     return () => { request.current = undefined; };
   }, [sdk, principal?.tenant_id, principal?.user_id]);
 
-  const report = (id: string, result: Feedback, status?: OpenskyStatusDto) => {
+  const report = (id: string, result: Feedback, status?: OpenskyStatusDto, scope: 'tenant' | 'user' = 'tenant') => {
     if (request.current !== id) return;
-    if (status) setStatus((prev) => prev && prev.updated_at_ms > status.updated_at_ms ? prev : status);
+    if (status) setStatus((prev) => {
+      if (prev && prev.updated_at_ms > status.updated_at_ms) return prev;
+      // Only GET /status includes the current user's workflow checkpoint.
+      return scope === 'user' ? status : { ...status, pending_workflow: prev?.pending_workflow };
+    });
     setFeedback(result);
     onResult?.(result.message);
   };
@@ -68,7 +72,7 @@ export function useEmergencyStop(
     const snapshot = await bounded(fetchStatus(sdk), 2500).catch(() => undefined);
     const receipt = snapshot?.last_stop;
     if (receipt?.request_id === id && receipt.scope === 'tenant') {
-      report(id, describeReceipt(receipt, tr), snapshot);
+      report(id, describeReceipt(receipt, tr), snapshot, 'user');
     } else {
       report(id, uncertain());
     }

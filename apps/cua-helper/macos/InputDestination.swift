@@ -1,7 +1,7 @@
 import AppKit
 import ApplicationServices
 
-private struct VisibleWindow {
+struct VisibleWindow {
   let number: CGWindowID
   let pid: pid_t
   let frame: CGRect

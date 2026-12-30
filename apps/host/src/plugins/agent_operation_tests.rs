@@ -593,6 +593,9 @@ async fn supervision_pause_reason_survives_restart_without_disclosing_evidence()
     }
 }
 
+#[path = "desktop_permission_resume.rs"]
+mod desktop_permission_resume;
+
 #[path = "agent_resume_integration.rs"]
 mod integration;
 

@@ -107,7 +107,16 @@ export function OccurrenceReview({ sdk, editable, locale, tr }: Localization & {
       }
     }
   }
-  return <section className="card">
+  if (rows.length === 0 && !error) {
+    return (
+      <div style={{ display: 'flex', justifyContent: 'flex-end' }} data-testid="occurrence-review-idle">
+        <button className="btn ghost sm" type="button" disabled={busy} onClick={() => void refresh()}>
+          {tr('orchestration.checkPending')}
+        </button>
+      </div>
+    );
+  }
+  return <section className="card" data-testid="occurrence-review-card">
     <button className="btn sm" type="button" disabled={busy} onClick={()=>void refresh()}>
       {tr('orchestration.checkPending')}
     </button>

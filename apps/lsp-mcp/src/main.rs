@@ -40,13 +40,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|| std::env::var("AGISTACK_LSP_LANGUAGE").ok())
         .filter(|s| !s.trim().is_empty());
 
+    let pinned = command.is_some() || language.is_some();
     let choice = discovery::select(&workspace, command.as_deref(), language.as_deref());
-    let host = choice.config.and_then(|config| LspHost::new(config).ok());
+    let mut hosts: std::collections::HashMap<String, LspHost> = std::collections::HashMap::new();
+    let default_lang = choice.config.and_then(|config| {
+        let lang = config.language_id.clone();
+        LspHost::new(config).ok().map(|h| {
+            hosts.insert(lang.clone(), h);
+            lang
+        })
+    });
     // Only expose the basename, never arguments, working directory or the executable path.
     let status = json!({
         "language": choice.language, "executable":choice.executable,
-        "state": if host.is_none() && choice.state=="selected" {"workspace_unavailable"} else {choice.state},
+        "state": if default_lang.is_none() && choice.state=="selected" {"workspace_unavailable"} else {choice.state},
     });
+
+    let mut router = LspRouter {
+        workspace: &workspace,
+        pinned,
+        default_lang: default_lang.as_deref(),
+        hosts,
+    };
 
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
@@ -75,7 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "isError":true,"content":[{"type":"text","text":"LSP workspace binding denied"}]
             }})
         } else {
-            handle_rpc(host.as_ref(), &status, req_id, method, params).await
+            handle_rpc(&mut router, &status, req_id, method, params).await
         };
         let out = serde_json::to_string(&response)?;
         stdout.write_all(out.as_bytes()).await?;
@@ -95,8 +110,46 @@ fn parse_arg(flag: &str) -> Option<String> {
     None
 }
 
+struct LspRouter<'a> {
+    workspace: &'a std::path::Path,
+    pinned: bool,
+    default_lang: Option<&'a str>,
+    hosts: std::collections::HashMap<String, LspHost>,
+}
+
+impl<'a> LspRouter<'a> {
+    fn default_host(&self) -> Option<&LspHost> {
+        self.default_lang.and_then(|lang| self.hosts.get(lang))
+    }
+
+    fn resolve_for_call(&mut self, arguments: &Value) -> Option<&LspHost> {
+        if !self.pinned {
+            let raw_file = arguments
+                .get("file_path")
+                .or_else(|| arguments.get("path"))
+                .and_then(Value::as_str);
+            if let Some(file) = raw_file {
+                let file_path = std::path::Path::new(file);
+                if let Some(lang) = discovery::language_for_file(file_path) {
+                    if !self.hosts.contains_key(lang) {
+                        if let Some(cfg) = discovery::select_for_file(self.workspace, file_path) {
+                            if let Ok(h) = LspHost::new(cfg) {
+                                self.hosts.insert(lang.to_owned(), h);
+                            }
+                        }
+                    }
+                    if let Some(h) = self.hosts.get(lang) {
+                        return Some(h);
+                    }
+                }
+            }
+        }
+        self.default_lang.and_then(|lang| self.hosts.get(lang))
+    }
+}
+
 async fn handle_rpc(
-    host: Option<&LspHost>,
+    router: &mut LspRouter<'_>,
     status: &Value,
     id: Value,
     method: &str,
@@ -114,7 +167,8 @@ async fn handle_rpc(
             }
         }),
         "tools/list" => {
-            let tools: Vec<Value> = host
+            let tools: Vec<Value> = router
+                .default_host()
                 .and_then(|h| h.tool_definitions().ok())
                 .unwrap_or_default()
                 .into_iter()
@@ -137,7 +191,12 @@ async fn handle_rpc(
             })
         }
         "tools/call" => {
-            let Some(host) = host else {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let Some(host) = router.resolve_for_call(&arguments) else {
                 return json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -147,11 +206,6 @@ async fn handle_rpc(
                     }
                 });
             };
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let arguments = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
             let raw_args = arguments.to_string();
             let res: Result<ToolResult, _> = host.call_with_content(name, &raw_args).await;
             match res {

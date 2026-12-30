@@ -30,6 +30,7 @@ function baseStatus(overrides: Partial<OpenskyStatusDto> = {}): OpenskyStatusDto
     locked_window_title: null,
     selected_display_id: 'display-1',
     voice_active: false,
+    sharing: 'ready',
     recording_active: false,
     active_workflow_id: null,
     learning_workflow_name: null,
@@ -355,6 +356,7 @@ describe('Opensky surviving web surfaces (Workbench, Settings, LiveTab)', () => 
     const sse = createSseController();
     let locked = true;
     const fetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === '/permissions') return { permissions: { screen: 'granted' } };
       if (path === '/status') {
         return baseStatus({
           mode: 'acting',
@@ -412,6 +414,15 @@ describe('Opensky surviving web surfaces (Workbench, Settings, LiveTab)', () => 
     });
     await waitFor(() => {
       expect(screen.getByTestId('opensky-live-badges').textContent).toContain('Compose');
+    });
+
+    // A lock changed in another view during authorization. A silent check
+    // must retire the old target's actions even without a stream update.
+    locked = true;
+    fireEvent.focus(window);
+    await waitFor(() => {
+      expect(screen.getByTestId('opensky-live-window-lock').textContent).toContain('Notes - Scratchpad');
+      expect(screen.queryByText(/Compose/)).toBeNull();
     });
 
     fireEvent.click(screen.getByTestId('opensky-live-stop-btn'));
@@ -651,6 +662,25 @@ describe('workflow safeguards', () => {
     expect(screen.getByText(/Daily Sync.*running/)).toBeTruthy();
     expect((screen.getByTestId('opensky-delete-workflow-daily-sync') as HTMLButtonElement).disabled).toBe(true);
     expect(action).not.toHaveBeenCalled();
+  });
+
+  it('keeps a permission checkpoint protected when a tenant stop returns only shared status', async () => {
+    const action = vi.fn().mockResolvedValueOnce({
+      stopped: true, status: baseStatus({ guarded_workflow_writes: true, sharing: 'stopped' }),
+    });
+    workflowSdk({ sharing: 'stopped', pending_workflow: {
+      workflow_id: 'daily-sync', run_id: 'paused', step_index: 0, total_steps: 1,
+      permission: 'accessibility', outcome_unknown: false,
+    } }, action);
+    await screen.findByTestId('opensky-workflow-wait');
+    fireEvent.click(screen.getByRole('button', { name: 'Emergency Stop' }));
+    await screen.findByTestId('opensky-workbench-stop-notice');
+    expect(screen.getByTestId('opensky-workflow-wait')).toBeTruthy();
+    expect(screen.getByTestId('opensky-sharing').dataset.state).toBe('stopped');
+    fireEvent.click(screen.getByTestId('opensky-more-workflow-daily-sync'));
+    expect(screen.getByTestId('opensky-delete-workflow-daily-sync').hasAttribute('disabled')).toBe(true);
+    expect(screen.getByTestId('opensky-run-workflow-daily-sync').hasAttribute('disabled')).toBe(true);
+    expect(action.mock.calls.map(([path]) => path)).toEqual(['/stop']);
   });
 
   const draft = {

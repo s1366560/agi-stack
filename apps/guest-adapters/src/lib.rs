@@ -160,7 +160,7 @@ impl Resources {
                     "cua",
                     agistack_cua_plugin::manifest(),
                     &self.runtime_profile,
-                    &["0.3.2", "0.3.3", "0.3.4", "0.3.9"],
+                    &["0.3.2", "0.3.3", "0.3.4", "0.3.9", "0.4.0"],
                     agistack_cua_plugin::legacy_service_manifest,
                 ),
                 move || {
@@ -193,23 +193,18 @@ impl Resources {
                 .flatten();
             kernel.register_guest_adapter_with_contracts(
                 agistack_opensky_plugin::manifest(),
-                vec![agistack_runtime::ServiceContractSpec::from_manifest(
-                    "opensky",
-                    "1.0.0",
-                    agistack_opensky_plugin::manifest(),
-                )],
+                OpenskyFactory::service_contracts(),
                 move || {
                     let mut opensky = OpenskyFactory::new();
                     if let Some(attachments) = attachments {
-                        let save: OpenskyImageStore = Arc::new(move |session, mime, bytes| {
-                            let filename = match mime {
-                                "image/jpeg" => "opensky-screenshot.jpg",
-                                _ => "opensky-screenshot.png",
-                            };
-                            attachments
-                                .save_bytes(session, filename, mime, bytes)
-                                .map(|meta| meta.id)
-                        });
+                        let save: OpenskyImageStore =
+                            Arc::new(move |session, mime, bytes, epoch| {
+                                let filename =
+                                    agistack_harness::runtime::capture_filename(epoch, mime);
+                                attachments
+                                    .save_bytes(session, &filename, mime, bytes)
+                                    .map(|meta| meta.id)
+                            });
                         opensky = opensky.with_image_store(Some(save));
                     }
                     Arc::new(opensky)
@@ -321,11 +316,7 @@ impl Resources {
         #[cfg(feature = "legacy-memory-graph")]
         kernel.register_guest_adapter_with_contracts(
             agistack_memory_graph_plugin::legacy_service_manifest(),
-            vec![agistack_runtime::ServiceContractSpec::from_manifest(
-                "memory-graph",
-                "1.0.0",
-                agistack_memory_graph_plugin::legacy_service_manifest(),
-            )],
+            legacy_memory_graph_service_contracts(),
             move || {
                 let factory = agistack_memory_graph_plugin::MemoryGraphFactory::new(
                     self.memories,
@@ -428,7 +419,7 @@ impl Resources {
                 &[
                     "0.2.1", "0.2.2", "0.2.3", "0.2.4", "0.2.5", "0.2.6", "0.2.7", "0.3.0",
                     "0.3.1", "0.3.2", "0.3.3", "0.3.4", "0.3.5", "0.3.6", "0.3.7", "0.3.8",
-                    "0.3.9", "0.3.10", "0.3.11", "0.3.12", "0.3.13", "0.3.14",
+                    "0.3.9", "0.3.10", "0.3.11", "0.3.12", "0.3.13", "0.3.14", "0.4.0",
                 ],
                 agistack_agent_runtime::legacy_service_manifest,
             ),
@@ -497,15 +488,26 @@ fn service_versions(
     legacy: fn(&str, &str) -> Option<agistack_runtime::PluginManifestV2>,
 ) -> Vec<agistack_runtime::ServiceContractSpec> {
     use agistack_runtime::ServiceContractSpec;
+    let current_version = match service {
+        "cua" | "agent-runtime" => "1.1.0",
+        _ => "1.0.0",
+    };
     let mut result = vec![ServiceContractSpec::from_manifest(
-        service, "1.0.0", current,
+        service,
+        current_version,
+        current,
     )];
     for version in versions {
         if let Some(previous) = legacy(profile, version) {
-            result.push(
-                ServiceContractSpec::from_manifest(service, *version, previous)
+            // 0.4.0 and 0.4.1 have the same original desktop authorization surface.
+            result.push(match (service, *version) {
+                ("cua" | "agent-runtime", "0.4.0") => {
+                    ServiceContractSpec::from_manifest(service, "1.0.0", previous)
+                        .with_legacy_versions(["0.4.0", "0.4.1"])
+                }
+                _ => ServiceContractSpec::from_manifest(service, *version, previous)
                     .with_legacy_versions([*version]),
-            );
+            });
         }
     }
     result
@@ -578,6 +580,25 @@ fn register_cloud_sandbox_adapter(
     )
 }
 
+/// Build the legacy `memory-graph` stream-service contract revisions supported by
+/// this Host binary during the one-release transition to standalone `host_port:memory_graph`:
+/// - `1.0.0`: Signed `0.5.0` packages with `PUT /memories/{id}` inline memory editing.
+/// - `0.3.7`: Legacy compatibility revision covering already-published
+///   `agistack.memory-graph@0.3.6`, `0.3.7`, and `0.4.0` packages for rollback continuity.
+#[cfg(feature = "legacy-memory-graph")]
+fn legacy_memory_graph_service_contracts() -> Vec<agistack_runtime::ServiceContractSpec> {
+    let mut legacy_v04 = agistack_memory_graph_plugin::legacy_service_v04_manifest();
+    legacy_v04.version = "0.3.7".into();
+    vec![
+        agistack_runtime::ServiceContractSpec::from_manifest(
+            "memory-graph",
+            "1.0.0",
+            agistack_memory_graph_plugin::legacy_service_manifest(),
+        ),
+        agistack_runtime::ServiceContractSpec::from_manifest("memory-graph", "0.3.7", legacy_v04)
+            .with_legacy_versions(["0.3.6", "0.3.7", "0.4.0"]),
+    ]
+}
 /// Build the independent `llm-router` service contract revisions supported by
 /// this Host binary from declaration metadata alone:
 /// - `0.3.8`: Optional Realtime multimodal model slot routes (`GET`/`POST /realtime`)

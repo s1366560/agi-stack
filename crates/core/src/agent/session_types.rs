@@ -268,6 +268,19 @@ pub struct ToolErrorInfo {
 }
 
 impl ToolErrorInfo {
+    pub fn desktop_permission(&self) -> bool {
+        self.name == "DesktopPermission"
+            && !self.outcome_unknown()
+            && matches!(
+                self.code.as_str(),
+                "CUA_ACCESSIBILITY_REQUIRED"
+                    | "CUA_SCREEN_RECORDING_REQUIRED"
+                    | "OPENSKY_ACCESSIBILITY_REQUIRED"
+                    | "OPENSKY_SCREEN_RECORDING_REQUIRED"
+                    | "OPENSKY_MICROPHONE_REQUIRED"
+            )
+    }
+
     /// Old interruption records have no effect metadata and must stay isolated.
     pub fn outcome_unknown(&self) -> bool {
         self.effect == Some(ToolEffect::Unknown)

@@ -208,6 +208,9 @@ pub(super) fn build_checked(
         PluginRuntimeKind::Declarative | PluginRuntimeKind::Mcp => {}
         PluginRuntimeKind::NativeModule => return Err("native_module is not a guest target".into()),
     }
+    if let Some(helper) = manifest.runtime.desktop_helper.as_mut() {
+        agistack_plugins::program::stage_desktop_helper(&dir, &stage, helper)?;
+    }
     if let Some(companion) = manifest.ui.native_companion.as_mut() {
         agistack_plugins::program::stage_native_companion(&dir, &stage, companion)?;
     }

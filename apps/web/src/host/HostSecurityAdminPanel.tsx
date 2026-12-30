@@ -507,9 +507,24 @@ function SecurityAdmin({ access, principal, destination, registerCloseGuard }: A
               <code className="mono" style={{ fontSize: 12, wordBreak: 'break-all' }}>
                 {mintedSecret}
               </code>
-              <button type="button" className="btn ghost sm" onClick={() => setMintedSecret(null)}>
-                {t('security.hideSecret')}
-              </button>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn primary sm"
+                  data-testid="copy-minted-api-key"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(mintedSecret).then(
+                      () => setKeyStatus(t('security.secretCopied')),
+                      () => setKeyStatus(t('notice.failed')),
+                    );
+                  }}
+                >
+                  {t('security.copySecret')}
+                </button>
+                <button type="button" className="btn ghost sm" onClick={() => setMintedSecret(null)}>
+                  {t('security.hideSecret')}
+                </button>
+              </div>
             </div>
           )}
           <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>

@@ -20,6 +20,21 @@ export function useRecentSessions(chat:Chat | undefined, active:string | null, o
     if (!list) return [];
     const names = sessionNames(list.sessions,list.sessionSummaries,locale);
     const available = new Set(list.sessions);
-    return recent.filter(id => available.has(id)).map(id => ({id,title:names(id)}));
+    const seen = new Set<string>();
+    const ordered: string[] = [];
+    for (const id of recent) {
+      if (available.has(id) && !seen.has(id)) {
+        seen.add(id);
+        ordered.push(id);
+      }
+    }
+    for (const id of list.sessions) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        ordered.push(id);
+      }
+      if (ordered.length >= 50) break;
+    }
+    return ordered.map(id => ({id,title:names(id)}));
   },[list,locale,recent]);
 }

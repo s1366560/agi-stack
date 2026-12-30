@@ -36,10 +36,12 @@ import {
   selectDisplay,
   setWindowLock,
   submitCommand,
+  useOpenskyStream,
   type DesktopPermissionTarget,
   type PermissionsSnapshotResponse,
   type WindowLockResponse,
 } from './openskyApi';
+import { ScreenSharing, WorkflowWait } from './ScreenSharing';
 import { WorkflowActions } from './WorkflowActions';
 import { LearningControls } from './LearningControls';
 import { useEmergencyStop } from './useEmergencyStop';
@@ -65,6 +67,7 @@ export function OpenskyWorkbench({
   const [displays, setDisplays] = useState<OpenskyDisplayDto[]>([]);
   const [windowLock, setWindowLockState] = useState<WindowLockResponse | null>(null);
   const [recordings, setRecordings] = useState<OpenskyRecordingDto[]>([]);
+  const [permissionRequest, setPermissionRequest] = useState(0);
   const [permissions, setPermissions] = useState<PermissionsSnapshotResponse | null>(null);
 
   const [varValues, setVarValues] = useState<Record<string, Record<string, string>>>({});
@@ -118,6 +121,15 @@ export function OpenskyWorkbench({
     };
   }, [refreshAll]);
 
+  useOpenskyStream(sdk, (event) => {
+    if (event.kind === 'status') {
+      setStatus((prev) => ({...event.status, pending_workflow: prev?.pending_workflow}));
+    }
+    if (event.kind === 'workflow_progress' && event.status === 'permission_required') {
+      void fetchStatus(sdk).then(setStatus).catch((err) => setError(formatOpenskyError(err, tr)));
+    }
+  });
+
   const handleRunDiagnostics = async (): Promise<void> => {
     setBusy('diagnostics');
     setError(null);
@@ -142,6 +154,11 @@ export function OpenskyWorkbench({
         display_id: status?.selected_display_id ?? null,
         window_only: null,
       });
+      if (result.status === 'permission_required') {
+        setPermissionRequest((request) => request + 1);
+        setPermissions(await fetchPermissions(sdk));
+        setStatus(await fetchStatus(sdk));
+      }
       setNotice(
         `${wf.name}: ${result.status} (${result.steps_executed} steps, run ${result.run_id})`,
       );
@@ -182,7 +199,8 @@ export function OpenskyWorkbench({
   };
 
   const handleDeleteWorkflow = async (wf: OpenskyWorkflowDto): Promise<void> => {
-    if (!canManage || !guardedWrites || busy !== null || status?.active_workflow_id === wf.id) return;
+    if (!canManage || !guardedWrites || busy !== null ||
+      status?.active_workflow_id === wf.id || status?.pending_workflow?.workflow_id === wf.id) return;
     setBusy(`del:${wf.id}`);
     setError(null);
     setNotice(null);
@@ -300,11 +318,16 @@ export function OpenskyWorkbench({
     try {
       if (openOs) {
         const res = await openPermissionSettings(sdk, target);
-        setNotice(res.guidance);
+        setNotice(res.opened ? res.guidance : tr('opensky.share.notOpened'));
       } else {
-        await requestPermission(sdk, target);
-        setPermissions(await fetchPermissions(sdk));
+        const res = await requestPermission(sdk, target);
+        setNotice(
+          res.guidance ?? (res.prompt_initiated === false ? tr('opensky.share.noPrompt') : null),
+        );
       }
+      setPermissionRequest((request) => request + 1);
+      setPermissions(await fetchPermissions(sdk));
+      setStatus(await fetchStatus(sdk));
     } catch (err) {
       setError(formatOpenskyError(err, tr));
     } finally {
@@ -401,6 +424,10 @@ export function OpenskyWorkbench({
       </header>
 
       {emergency.notice('opensky-workbench-stop-notice')}
+      <ScreenSharing sdk={sdk} status={status} onStatus={setStatus} onError={setError}
+        onPermissions={setPermissions} permissionRequest={permissionRequest} tr={tr} />
+      <WorkflowWait sdk={sdk} status={status} onStatus={setStatus} onError={setError}
+        variables={varValues} permissions={permissions} tr={tr} />
       {notice && (
         <div className="opensky-notice" role="status" data-testid="opensky-workbench-notice">
           {notice}
@@ -531,7 +558,7 @@ export function OpenskyWorkbench({
                     type="button"
                     className="btn primary sm"
                     data-testid={`opensky-run-workflow-${wf.id}`}
-                    disabled={busy !== null}
+                    disabled={busy !== null || Boolean(status?.pending_workflow)}
                     onClick={() => void handleRunWorkflow(wf)}
                   >
                     <Play size={12} />
@@ -542,7 +569,7 @@ export function OpenskyWorkbench({
                       key={`${wf.id}:${wf.created_at_ms}:${wf.version}`}
                       workflow={wf}
                       running={status?.active_workflow_id === wf.id || busy === `run:${wf.id}`}
-                      disabled={busy !== null || status === null}
+                      disabled={busy !== null || status === null || status.pending_workflow?.workflow_id === wf.id}
                       deleting={busy === `del:${wf.id}`}
                       onDelete={() => void handleDeleteWorkflow(wf)}
                       tr={tr}

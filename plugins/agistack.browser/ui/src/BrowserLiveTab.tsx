@@ -34,30 +34,44 @@ function BrowserStatus({sdk, open}: BrowserLiveTabProps) {
   const [error,setError] = useState(false);
   const [broken,setBroken] = useState(false);
   const serial = useRef(0);
-  const loadStatus = useCallback(async () => {
+  const inFlight = useRef(false);
+  const loadStatus = useCallback(async (silent = false) => {
+    if (silent && inFlight.current) return;
+    inFlight.current = true;
     const token = ++serial.current;
-    setLoading(true);
-    setError(false);
-    setStatus(null);
+    if (!silent) {
+      setLoading(true);
+      setError(false);
+      setStatus(null);
+    }
     try {
       const data = await sdk.routes.fetch<SidecarStatusDto>('/status', {cache:'no-store'});
       if (token !== serial.current) return;
       if (typeof data?.connected !== 'boolean') throw Error();
       setBroken(false);
+      setError(false);
       setStatus(data);
     } catch {
       if (token === serial.current) setError(true);
     } finally {
-      if (token === serial.current) setLoading(false);
+      if (token === serial.current) {
+        inFlight.current = false;
+        setLoading(false);
+      }
     }
   }, [sdk]);
   useEffect(() => {
-    void loadStatus();
-    const refresh = () => { if (!document.hidden) void loadStatus(); };
+    void loadStatus(false);
+    const refresh = () => { if (!document.hidden) void loadStatus(false); };
+    const timer = setInterval(() => {
+      if (!document.hidden) void loadStatus(true);
+    }, 10_000);
     window.addEventListener('focus', refresh);
     document.addEventListener('visibilitychange', refresh);
     return () => {
       ++serial.current;
+      inFlight.current = false;
+      clearInterval(timer);
       window.removeEventListener('focus', refresh);
       document.removeEventListener('visibilitychange', refresh);
     };

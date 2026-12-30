@@ -146,3 +146,37 @@ it('navigates to real dependencies and session records without editing or starti
   expect(screen.getByTestId('team-task-detail-child')).toBeVisible();
   expect(fetch).not.toHaveBeenCalled();
 });
+
+it('preserves inspected task selection when blocked filter hint toggles without remounting', () => {
+  const tasks: TeamTaskDto[] = [
+    {
+      id: 't-keep',
+      subject: 'Keep detail open',
+      description: 'Should survive blocked toggle',
+      status: 'in_progress',
+      owner_id: 'w-1',
+      owner_name: 'agent-1',
+      blocked_by: [],
+      write_scopes: [],
+      revision: 1,
+    },
+    {
+      id: 't-blk',
+      subject: 'Blocked task',
+      description: 'Waiting',
+      status: 'blocked',
+      owner_id: null,
+      owner_name: null,
+      blocked_by: ['t-keep'],
+      write_scopes: [],
+      revision: 1,
+    },
+  ];
+  const { rerender } = render(<TeamBoardPanel tasks={tasks} blocked={false} />);
+  fireEvent.click(screen.getAllByRole('button', { name: 'Inspect details' })[0]);
+  expect(screen.getByTestId('team-task-detail-t-keep')).toBeVisible();
+  rerender(<TeamBoardPanel tasks={tasks} blocked={true} />);
+  expect(screen.getByTestId('team-task-detail-t-keep')).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Blocked' })).toHaveAttribute('aria-pressed', 'true');
+});
+

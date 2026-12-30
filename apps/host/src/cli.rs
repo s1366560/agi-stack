@@ -135,6 +135,11 @@ impl HostCli {
                 Ok::<String, String>(text)
             };
             match arg.as_str() {
+                "--dev" => {
+                    profile = HostProfile::Cloud;
+                    bind.get_or_insert_with(|| "127.0.0.1:8000".to_owned());
+                    data_dir_explicit = true;
+                }
                 "--profile" => profile = HostProfile::parse(&value()?).ok_or(
                     "Invalid --profile. Use cloud, desktop, headless or acp. See agistack-host --help.")?,
                 "--bind" => bind = Some(value()?),
@@ -189,6 +194,31 @@ impl HostCli {
     }
 }
 
+/// Formats the HTTP ready announcement: human-friendly banner on interactive TTYs
+/// (outside desktop profile) and structured JSON handshake when piped or in Desktop mode.
+pub fn format_ready_banner(
+    profile: HostProfile,
+    actual_addr: SocketAddr,
+    safe_mode: bool,
+    is_tty: bool,
+) -> String {
+    if is_tty && profile != HostProfile::Desktop {
+        let suffix = if safe_mode { " [safe mode]" } else { "" };
+        return format!(
+            "AGI Stack ({}) listening at http://{actual_addr}{suffix}",
+            profile.as_str()
+        );
+    }
+    serde_json::json!({
+        "ready": true,
+        "profile": profile.as_str(),
+        "port": actual_addr.port(),
+        "url": format!("http://{actual_addr}"),
+        "safe_mode": safe_mode,
+    })
+    .to_string()
+}
+
 /// Standard top-level CLI metadata commands handled before loading profiles or storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetaCommand {
@@ -201,18 +231,26 @@ Usage:
   agistack-host [OPTIONS]
   agistack-host <COMMAND> [ARGS...]
 
+Quick Start:
+  agistack-host --dev                     Start local loopback dev server with SQLite on 127.0.0.1:8000
+  agistack-host -p \"Summarize this repo\"  Run a single headless prompt turn
+
 Commands:
   plugin <command>        Offline plugin developer and market CLI (run 'plugin --help')
   migrate                 Run Cloud PostgreSQL migrations (run 'migrate --help')
   export-contracts        Export compiled Host capabilities and binary digests (run 'export-contracts --help')
 
-Options:
+Common Options:
+  --dev                   Shortcut for loopback dev server (--profile cloud --bind 127.0.0.1:8000 with local SQLite)
   --profile <PROFILE>     Runtime profile: cloud | desktop | headless | acp (default: headless)
   --bind <ADDR>           HTTP listen address override (cloud/desktop profiles)
-  --metrics-bind <ADDR>   Isolated Prometheus /metrics listen address (env: AGISTACK_METRICS_BIND)
   --workspace <DIR>       Workspace root directory (default: current directory)
   --data-dir <DIR>        Data directory path (default: <workspace>/.agistack-data)
   --web-dist <DIR>        Static web SPA distribution directory
+  -h, --help              Print help information and exit
+  -V, --version           Print host release and plugin API version and exit
+
+Headless Mode:
   -p, --prompt <TEXT>     Single-turn prompt for headless profile
                           Use --prompt=<TEXT> for literal option names
                           Without -p, reads nonempty lines until /exit or EOF
@@ -220,6 +258,9 @@ Options:
                           unconfirmed turns before sending another task.
   --session <ID>          Session identifier (default: default-session)
   --preset <NAME>         Agent preset override
+
+Advanced & Testing:
+  --metrics-bind <ADDR>   Isolated Prometheus /metrics listen address (env: AGISTACK_METRICS_BIND)
   --plugin-package <PATH> Additional .agipkg package to provision (repeatable)
   --disable-external-plugins
                           Safe mode: disable external disk-installed plugins
@@ -228,9 +269,7 @@ Options:
   --local-market-dir <DIR>
                           Local loopback market directory (env: AGISTACK_LOCAL_MARKET_DIR)
   --dev-market-fake-dns   Enable development fake DNS on loopback Cloud host
-  --skip-default-plugins  Skip first-boot default plugin provisioning
-  -h, --help              Print help information and exit
-  -V, --version           Print host release and plugin API version and exit";
+  --skip-default-plugins  Skip first-boot default plugin provisioning";
 
 fn takes_value(flag: &str) -> bool {
     matches!(
@@ -522,5 +561,44 @@ mod tests {
         assert_eq!(cli.data_dir, PathBuf::from("/tmp/data"));
         assert!(cli.data_dir_explicit);
         assert!(cli.disable_external_plugins);
+    }
+
+    #[test]
+    fn dev_shortcut_sets_loopback_cloud_defaults_and_respects_overrides() {
+        let cli = HostCli::parse_from_args(["--dev"]).unwrap();
+        assert_eq!(cli.profile, HostProfile::Cloud);
+        assert_eq!(cli.bind.as_deref(), Some("127.0.0.1:8000"));
+        assert!(cli.data_dir_explicit);
+
+        let custom = HostCli::parse_from_args(["--dev", "--bind", "127.0.0.1:9000"]).unwrap();
+        assert_eq!(custom.profile, HostProfile::Cloud);
+        assert_eq!(custom.bind.as_deref(), Some("127.0.0.1:9000"));
+        assert!(custom.data_dir_explicit);
+
+        let bind_first = HostCli::parse_from_args(["--bind", "127.0.0.1:9100", "--dev"]).unwrap();
+        assert_eq!(bind_first.bind.as_deref(), Some("127.0.0.1:9100"));
+        assert!(help_text().contains("--dev"));
+    }
+
+    #[test]
+    fn format_ready_banner_is_human_on_tty_and_json_for_pipes_or_desktop() {
+        let addr: SocketAddr = "127.0.0.1:8000".parse().unwrap();
+        assert_eq!(
+            format_ready_banner(HostProfile::Cloud, addr, false, true),
+            "AGI Stack (cloud) listening at http://127.0.0.1:8000"
+        );
+        assert_eq!(
+            format_ready_banner(HostProfile::Cloud, addr, true, true),
+            "AGI Stack (cloud) listening at http://127.0.0.1:8000 [safe mode]"
+        );
+
+        let piped = format_ready_banner(HostProfile::Cloud, addr, false, false);
+        let piped_val: serde_json::Value = serde_json::from_str(&piped).unwrap();
+        assert_eq!(piped_val["ready"], true);
+        assert_eq!(piped_val["url"], "http://127.0.0.1:8000");
+
+        let desktop_tty = format_ready_banner(HostProfile::Desktop, addr, false, true);
+        let desktop_val: serde_json::Value = serde_json::from_str(&desktop_tty).unwrap();
+        assert_eq!(desktop_val["profile"], "desktop");
     }
 }

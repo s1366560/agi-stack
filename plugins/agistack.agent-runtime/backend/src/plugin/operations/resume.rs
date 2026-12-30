@@ -7,20 +7,21 @@ use agistack_contracts::recovery::{
 use agistack_harness::runtime::ResumeCheckpoint;
 
 pub(super) fn retryable(r: &OperationReceipt) -> bool {
-    r.failure.as_ref().is_some_and(|f| {
-        f.domain == FailureDomain::Model
-            && matches!(
-                f.code.as_str(),
-                "FIRST_TOKEN_TIMEOUT"
-                    | "CONNECT_FAILED"
-                    | "TRANSPORT_FAILED"
-                    | "STREAM_IDLE_TIMEOUT"
-                    | "STREAM_INTERRUPTED"
-                    | "PARTIAL_RESPONSE"
-                    | "RATE_LIMITED"
-                    | "PROVIDER_FAILURE"
-            )
-    })
+    desktop::permission(r).is_some()
+        || r.failure.as_ref().is_some_and(|f| {
+            f.domain == FailureDomain::Model
+                && matches!(
+                    f.code.as_str(),
+                    "FIRST_TOKEN_TIMEOUT"
+                        | "CONNECT_FAILED"
+                        | "TRANSPORT_FAILED"
+                        | "STREAM_IDLE_TIMEOUT"
+                        | "STREAM_INTERRUPTED"
+                        | "PARTIAL_RESPONSE"
+                        | "RATE_LIMITED"
+                        | "PROVIDER_FAILURE"
+                )
+        })
 }
 
 pub(super) fn resumable(r: &OperationReceipt) -> bool {
@@ -105,7 +106,23 @@ impl Operations {
                 Event::ToolCall { call_id, .. } => {
                     pending.insert(call_id);
                 }
-                Event::ToolResult { call_id, error, .. } => {
+                Event::ToolResult {
+                    turn: t,
+                    step,
+                    call_id,
+                    error,
+                    ..
+                } => {
+                    if *t == turn
+                        && error.as_ref().is_some_and(|e| {
+                            e.desktop_permission()
+                                && r.failure.as_ref().is_some_and(|f| {
+                                    f.domain == FailureDomain::Permission && f.code == e.code
+                                })
+                        })
+                    {
+                        failed = step.checked_add(1);
+                    }
                     if error.as_ref().is_some_and(|e| e.outcome_unknown()) {
                         return Err(stale());
                     }
@@ -269,6 +286,17 @@ impl Operations {
                 return Err(err);
             }
         };
+        if desktop::permission(&r).is_some() {
+            let log = self
+                .rt
+                .load_session(sid)
+                .await
+                .map_err(|_| error("OPERATION_STORAGE"))?;
+            let target = desktop::target(&log, cp.turn).ok_or_else(|| error("STALE_OPERATION"))?;
+            if !desktop::ready(store, &r, Some(target)).await {
+                return Err(error("STALE_OPERATION"));
+            }
+        }
         let mut receipt = OperationReceipt::new(
             &child,
             if ending {

@@ -188,6 +188,7 @@ export function computeAuthorizationContractFingerprint(manifest) {
     runtime: {
       activation: manifest?.runtime?.activation ?? null,
       execution: manifest?.runtime?.execution ?? null,
+      ...(manifest?.runtime?.desktop_helper ? { desktop_helper: manifest.runtime.desktop_helper.program } : {}),
       kind: manifest?.runtime?.kind ?? 'declarative',
       parallel: manifest?.runtime?.parallel === true,
     },
@@ -493,7 +494,15 @@ export function auditPluginContractChange({
 
   // 2) Hard fail-closed gate: a guest service plugin that changed its authorization
   // contract fingerprint MUST declare/bump its compatibility.service_contracts range.
-  if (isGuestServicePlugin && fingerprintChanged && !serviceContractsBumped) {
+  // A plugin that completely graduates off host.service.* onto standalone Host ports
+  // (`summary.serviceNames.length === 0`) is gated instead by its newly added
+  // compatibility constraints (e.g. `host_port:*`), which step 3 and
+  // `evaluateContractContinuity` still verify fail-closed against all baselines.
+  const graduatedOffHostService = summary.serviceNames.length === 0
+    && Object.keys(effectiveContracts).length === 0
+    && Object.keys(prevContracts).length > 0
+    && (addedCapabilities.length > 0 || schemaUpgraded || hostApiChanged);
+  if (isGuestServicePlugin && fingerprintChanged && !serviceContractsBumped && !graduatedOffHostService) {
     const targetServices = boundServices.join(', ');
     return makeBlockedAudit(
       'BLOCK_UNDECLARED_CONTRACT_CHANGE',

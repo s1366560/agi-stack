@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -23,7 +23,7 @@ const TARGETS = [
   'windows-aarch64',
 ];
 const CLI = join(import.meta.dirname, 'plugin-programs.mjs');
-const NATIVE_IDS = ['agistack.browser', 'agistack.lsp', 'agistack.opensky'];
+const NATIVE_IDS = ['agistack.browser', 'agistack.cua', 'agistack.lsp', 'agistack.opensky'];
 
 function runCli(root, ...args) {
   return execFileSync(process.execPath, [CLI, ...args], { cwd: root, encoding: 'utf8', stdio: 'pipe' });
@@ -62,6 +62,7 @@ function makeFixture(t) {
 
   for (const spec of [
     { plugin: 'browser', program: 'agistack-browser-mcp' },
+    { plugin: 'cua', program: 'agistack-cua-helper' },
     { plugin: 'lsp', program: 'agistack-lsp-mcp' },
     { plugin: 'opensky', program: 'agistack-opensky-ui' },
   ]) {
@@ -78,7 +79,7 @@ function makeFixture(t) {
 
 test('select emits a fixed Cargo package list for requested native IDs, with all programs on ambiguity', (t) => {
   const { root, plugins } = makeFixture(t);
-  const all = { source: 'build', ids: NATIVE_IDS, programs: 'agistack-browser-mcp agistack-lsp-mcp agistack-opensky-ui' };
+  const all = { source: 'build', ids: NATIVE_IDS, programs: 'agistack-browser-mcp agistack-cua-helper agistack-lsp-mcp agistack-opensky-ui' };
   const skip = { source: 'skip', ids: [], programs: '' };
   assert.deepEqual(select(root), all);
   assert.deepEqual(select(root, '--plugins', '[]'), skip);
@@ -169,6 +170,7 @@ test('assemblePrograms copies MCP programs and agistack-opensky-ui(.exe) for all
     PROGRAM_SPECS.map((s) => `${s.plugin}:${s.program}:${s.kind}`),
     [
       'browser:agistack-browser-mcp:mcp',
+      'cua:agistack-cua-helper:helper',
       'lsp:agistack-lsp-mcp:mcp',
       'opensky:agistack-opensky-ui:companion',
     ],
@@ -179,6 +181,8 @@ test('assemblePrograms copies MCP programs and agistack-opensky-ui(.exe) for all
 
   for (const target of TARGETS) {
     const ext = target.startsWith('windows-') ? '.exe' : '';
+    const helperBin = join(plugins, 'agistack.cua', 'programs', target, `agistack-cua-helper${ext}`);
+    assert.deepEqual(readFileSync(helperBin), stubBinary(target));
     const openskyBin = join(plugins, 'agistack.opensky', 'programs', target, `agistack-opensky-ui${ext}`);
     assert.equal(existsSync(openskyBin), true, `missing ${openskyBin}`);
     assert.deepEqual(readFileSync(openskyBin), stubBinary(target));
@@ -206,4 +210,37 @@ test('assemblePrograms rejects missing, wrong-arch, wrong-format, truncated, or 
   assert.throws(() => assemblePrograms(downloads, plugins), /9 MiB/);
   assert.equal(existsSync(join(plugins, 'agistack.opensky', 'programs')), false);
   assert.equal(existsSync(join(plugins, 'agistack.browser', 'programs')), false);
+});
+
+test('only trusted CUA releases use the desktop signing environment and publish signed outputs', (t) => {
+  const workflow = name => readFileSync(join(import.meta.dirname, '../.github/workflows', name), 'utf8');
+  const source = workflow('plugin-programs.yml');
+  const [build, signing] = source.split('\n  sign-helpers:\n');
+  assert.ok(signing, 'sign helpers in an isolated job');
+  assert.doesNotMatch(build, /environment: desktop-release|secrets\.(APPLE|WINDOWS)_/);
+  assert.match(build, /sign_helpers: .*inputs\.publish_helpers && github\.ref == 'refs\/heads\/main'/);
+  assert.match(build, /github\.event_name != 'pull_request' && github\.event_name != 'pull_request_target'/);
+  assert.match(build, /contains\(fromJSON\(steps\.choose\.outputs\.native_ids\), 'agistack\.cua'\)/);
+  assert.match(build, /needs\.select\.outputs\.sign_helpers == 'true' && runner\.os != 'Linux' && 'unsigned-'/);
+  assert.match(signing, /needs: \[select, compile\]/);
+  assert.match(signing, /if: needs\.select\.outputs\.sign_helpers == 'true'/);
+  assert.match(signing, /environment: desktop-release/);
+  assert.match(signing, /name: unsigned-mcp-.*[\s\S]*macos\/sign-release.sh[\s\S]*windows\/sign-release.ps1[\s\S]*name: mcp-/);
+  assert.match(workflow('plugin-market-index.yml'), /publish_helpers: .*github\.ref == 'refs\/heads\/main' && !inputs\.read_only/);
+  assert.match(build, /publish_helpers:\n +description: .*\n +type: boolean\n +default: false/);
+  assert.ok(build.includes("&& 'unsigned-' || '' }}mcp-${{ matrix.platform }}"));
+  for (const name of ['ci.yml', 'plugin-build.yml', 'plugin-release.yml']) {
+    assert.doesNotMatch(workflow(name), /publish_helpers: true|secrets\.(APPLE|WINDOWS)_/);
+  }
+  const { downloads, plugins } = makeFixture(t);
+  const helper = PROGRAM_SPECS.filter(spec => spec.kind === 'helper');
+  for (const target of TARGETS.filter(name => !name.startsWith('linux-'))) {
+    assert.ok(signing.includes(target), target);
+    const original = join(downloads, 'mcp-' + target);
+    const pending = join(downloads, 'unsigned-mcp-' + target);
+    renameSync(original, pending);
+    assert.throws(() => assemblePrograms(downloads, plugins, helper), /ENOENT/);
+    renameSync(pending, original);
+  }
+  assemblePrograms(downloads, plugins, helper);
 });

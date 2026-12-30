@@ -458,7 +458,7 @@ fn manifest_validates_against_abi_and_json_schema() {
         .expect("PluginManifestV2::validate must pass");
     assert_eq!(manifest.schema_version, "2.1");
     assert_eq!(manifest.id, "agistack.opensky");
-    assert_eq!(manifest.version, "0.1.0");
+    assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
     assert_eq!(manifest.compatibility.platforms, vec!["desktop"]);
     assert!(manifest.dependencies.iter().all(|dep| dep.optional));
 

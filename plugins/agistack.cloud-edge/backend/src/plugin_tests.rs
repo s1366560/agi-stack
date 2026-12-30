@@ -82,6 +82,12 @@ async fn device_registry_isolates_users_and_dispatches_tasks_over_ws_tunnel() {
     }));
 
     // Alice's Desktop sends DeviceHello.
+    let binding = agistack_cloud_edge_contracts::ExecutionModelDto {
+        provider: "ollama".into(),
+        model: "qwen2.5:1.5b".into(),
+        llm_intelligence: true,
+        context_limit: Some(8192),
+    };
     let hello = agistack_cloud_edge_contracts::DeviceTunnelFrame::DeviceHello {
         device_id: "dev-alice-mac".into(),
         device_name: "Alice MacBook".into(),
@@ -91,6 +97,7 @@ async fn device_registry_isolates_users_and_dispatches_tasks_over_ws_tunnel() {
         app_version: "0.2.0".into(),
         capabilities: vec!["local_agent".into()],
         workspaces: vec!["/Users/alice/repo".into()],
+        execution_model: Some(binding.clone()),
     };
     client_sink
         .send_frame(WsFrame::Text(serde_json::to_string(&hello).unwrap()))
@@ -111,6 +118,7 @@ async fn device_registry_isolates_users_and_dispatches_tasks_over_ws_tunnel() {
     assert_eq!(alice_resp.status, 200);
     let alice_json = body_json(alice_resp);
     assert_eq!(alice_json["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(alice_json["devices"][0]["execution_model"], json!(binding));
     assert_eq!(
         alice_json["devices"][0]["status"],
         json!(DeviceStatus::Online)

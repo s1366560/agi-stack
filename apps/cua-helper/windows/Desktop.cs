@@ -16,7 +16,7 @@ namespace AgiStack.Cua
         public string Name;
         public int Pid;
 
-        public static Application Resolve(int pid)
+        public static Application Resolve(int pid, bool checkedTarget = false)
         {
             try
             {
@@ -39,7 +39,11 @@ namespace AgiStack.Cua
             }
             catch (ArgumentException) { return null; }
             catch (InvalidOperationException) { return null; }
-            catch (System.ComponentModel.Win32Exception) { return null; }
+            catch (System.ComponentModel.Win32Exception error)
+            {
+                if (checkedTarget && error.NativeErrorCode == 5) throw DesktopAccess.Denied();
+                return null;
+            }
         }
 
         public static AutomationElementCollection Windows(Condition condition)
@@ -56,11 +60,12 @@ namespace AgiStack.Cua
             if (fields.Length != 3 || fields[0] != "windows" ||
                 !Int32.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out pid) ||
                 pid <= 0) return null;
-            var app = Resolve(pid);
+            var app = Resolve(pid, true);
             if (app == null || app.Id != selector) return null;
+            DesktopAccess.RequireTarget(pid);
             var condition = new PropertyCondition(AutomationElement.ProcessIdProperty, pid);
             if (AutomationElement.RootElement.FindFirst(TreeScope.Children, condition) == null) return null;
-            var current = Resolve(pid);
+            var current = Resolve(pid, true);
             return current != null && current.Id == selector ? current : null;
         }
 
@@ -119,6 +124,8 @@ namespace AgiStack.Cua
                 GetWindowThreadProcessId(handle, out owner) == 0 || owner != pid ||
                 !Automation.Compare(AutomationElement.FromHandle(handle), Element))
                 throw new Failure("invalid_window", "select one minimized window");
+            DesktopAccess.RequireDesktop();
+            DesktopAccess.RequireTarget(pid);
             if (!ShowWindowAsync(handle, ShowNoActivate))
                 throw new Failure("ax_write_failed", "restore not confirmed, re-observe window state");
             return new { dispatched = true, systemPointerMoved = false, effect = "unverified" };
@@ -133,9 +140,10 @@ namespace AgiStack.Cua
 
         private List<AutomationElement> CurrentWindows()
         {
-            Application live = Application.Resolve(App.Pid);
+            Application live = Application.Resolve(App.Pid, true);
             if (live == null || live.Id != App.Id)
                 throw new Failure("invalid_app_handle", "select the running application again");
+            DesktopAccess.RequireTarget(App.Pid);
             var condition = new PropertyCondition(AutomationElement.ProcessIdProperty, App.Pid);
             return Application.Windows(condition).Cast<AutomationElement>()
                 .Where(w => !w.Current.IsPassword && w.Current.NativeWindowHandle != 0).Take(128).ToList();
@@ -186,6 +194,7 @@ namespace AgiStack.Cua
                 }
                 var snapshot = new Snapshot(p, App.Pid, selected.Element);
                 object result = snapshot.Observe(root, p);
+                DesktopAccess.RequireDesktop();
                 latest = snapshot;
                 return result;
             }

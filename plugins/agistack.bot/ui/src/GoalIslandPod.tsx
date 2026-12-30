@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import { Pause, Play, Square, Target, Trash2 } from 'lucide-react';
+import { ConfirmDialog } from '@agistack/ui-primitives';
 
 import './InboxView.css';
 
@@ -82,9 +83,12 @@ export function GoalIslandPod({
     };
   }, []);
 
+  const [confirmClear, setConfirmClear] = useState(false);
+
   useEffect(() => {
     setPreviewStage(null);
     setLocalError('');
+    setConfirmClear(false);
   }, [goal?.id, goal?.current_stage]);
 
   const isOpen = controlledOpen ?? uncontrolledOpen;
@@ -226,7 +230,7 @@ export function GoalIslandPod({
           type="button"
           className="btn ghost sm"
           disabled={busy}
-          onClick={() => void runGoalAction('clear')}
+          onClick={() => setConfirmClear(true)}
         >
           <Trash2 size={12} aria-hidden="true" />
           {bt('bot.goal.clear')}
@@ -247,17 +251,18 @@ export function GoalIslandPod({
   );
 
   return (
-    <IslandPod
-      dotTone={goalDotTone(goal.status, goal.waiting_user)}
-      icon={<Target size={14} />}
-      label={goal.title}
-      meta={triggerMeta}
-      faces={activeMembers.length > 0 ? <RoomAvatar members={activeMembers} size={20} max={3} /> : undefined}
-      open={isOpen}
-      onClick={handleToggle}
-      panel={
-        <IslandPanel label={bt('bot.goal.podLabel')} footer={footer}>
-          <div className="bt-goal-panel">
+    <>
+      <IslandPod
+        dotTone={goalDotTone(goal.status, goal.waiting_user)}
+        icon={<Target size={14} />}
+        label={goal.title}
+        meta={triggerMeta}
+        faces={activeMembers.length > 0 ? <RoomAvatar members={activeMembers} size={20} max={3} /> : undefined}
+        open={isOpen}
+        onClick={handleToggle}
+        panel={
+          <IslandPanel label={bt('bot.goal.podLabel')} footer={footer}>
+            <div className="bt-goal-panel">
             <div className="bt-goal-summary">
               <div className="bt-goal-summary-row">
                 <span className="pill">{bt(goalStatusKey(goal.status))}</span>
@@ -405,5 +410,20 @@ export function GoalIslandPod({
         </IslandPanel>
       }
     />
+      <ConfirmDialog
+        open={confirmClear}
+        destructive
+        busy={busy}
+        title={bt('bot.goal.clearConfirmTitle')}
+        description={bt('bot.goal.clearConfirmDesc', { title: goal.title })}
+        confirmLabel={bt('bot.goal.clear')}
+        cancelLabel={bt('bot.common.cancel')}
+        onCancel={() => { if (!busy) setConfirmClear(false); }}
+        onConfirm={() => {
+          setConfirmClear(false);
+          void runGoalAction('clear');
+        }}
+      />
+    </>
   );
 }

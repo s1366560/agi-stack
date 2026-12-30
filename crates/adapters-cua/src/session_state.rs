@@ -13,6 +13,11 @@ pub struct CuaSessionHandle {
     pub app_handle: String,
     pub app_id: String,
     pub app_name: String,
+    #[serde(skip)]
+    pub(crate) process: Option<u64>,
+    pub(crate) process_start: Option<String>,
+    #[serde(skip)]
+    pub(crate) windows: BTreeMap<String, String>,
     pub latest_snapshot_id: Option<String>,
     pub latest_window_id: Option<String>,
 }
@@ -132,6 +137,9 @@ impl CuaSessionState {
                 app_handle,
                 app_id,
                 app_name,
+                process: None,
+                process_start: None,
+                windows: BTreeMap::new(),
                 latest_snapshot_id: None,
                 latest_window_id: None,
             },

@@ -10,10 +10,10 @@ pub use package_assets::{package_dir, package_owner};
 use super::{async_trait, AgiStackPlugin, PluginError};
 pub use agistack_plugin_abi::management;
 pub use agistack_runtime::{
-    journal, route_handler, validate_json_schema, EventEnvelope, EventRequestHandler,
-    PluginHttpBody, PluginHttpRequest, PluginHttpResponse, PluginManifestV2, PluginRouteHandler,
-    PluginWsSession, PrincipalContext, RouteAuthMode, RuntimeError, RuntimeResult, ScopedHostApi,
-    SessionSender, WsFrame,
+    journal, route_handler, validate_json_schema, DesktopHelper, EventEnvelope,
+    EventRequestHandler, PluginHttpBody, PluginHttpRequest, PluginHttpResponse, PluginManifestV2,
+    PluginRouteHandler, PluginWsSession, PrincipalContext, RouteAuthMode, RuntimeError,
+    RuntimeResult, ScopedHostApi, SessionSender, WsFrame,
 };
 pub use agistack_runtime::{
     sandbox_duplex, EffectState, ExecutionBinding, HostSandboxProviderMetadata, PluginFactory,

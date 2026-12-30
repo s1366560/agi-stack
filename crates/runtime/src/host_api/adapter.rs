@@ -161,6 +161,7 @@ impl Plugin for ZeroPrivilegeFiberAdapter {
         });
 
         let scoped_api = ScopedHostApi {
+            desktop_helper: None,
             service: None,
             package_id: self.package_id.clone(),
             resource_id: self.resource_id.clone(),

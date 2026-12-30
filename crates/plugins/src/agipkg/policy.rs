@@ -173,7 +173,12 @@ impl PluginManager {
                 }
             }
         }
-        if let Some(companion) = &manifest.ui.native_companion {
+        for companion in manifest
+            .ui
+            .native_companion
+            .iter()
+            .chain(manifest.runtime.desktop_helper.iter())
+        {
             if !companion.program_variants.is_empty() {
                 let target = crate::compat_resolver::current_host_os_arch();
                 if !companion.program_variants.contains_key(&target) {
