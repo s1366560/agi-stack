@@ -38,10 +38,8 @@ fn new_enums_use_snake_case_wire_representations() {
         (BotInboxKind::Question, "question"),
         (BotInboxKind::WorkspaceChoice, "workspace_choice"),
         (BotInboxKind::PolicyBlock, "policy_block"),
-        (BotInboxKind::GoalWaiting, "goal_waiting"),
         (BotInboxKind::Failed, "failed"),
         (BotInboxKind::MissingModel, "missing_model"),
-        (BotInboxKind::RoomPaused, "room_paused"),
         (BotInboxKind::MemoryProposal, "memory_proposal"),
         (BotInboxKind::Unknown, "unknown"),
     ] {

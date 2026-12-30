@@ -88,37 +88,6 @@ export function deriveFallbackInboxItems(data: BotSnapshot): BotInboxItem[] {
       });
     }
   }
-  for (const r of data.rooms) {
-    if (r.archived) continue;
-    if (r.goal && r.goal.status === 'active' && r.goal.waiting_user) {
-      items.push({
-        id: `goal_waiting:${r.goal.id}`,
-        group: 'decide',
-        kind: 'goal_waiting',
-        ref_id: r.goal.id,
-        conversation_id: 'room:' + r.id,
-        bot_id: r.host_id,
-        room_id: r.id,
-        title: r.goal.title,
-        summary: r.goal.objective,
-        created_at: Math.max(r.goal.updated_at, r.goal.created_at),
-      });
-    }
-    if (r.idle_paused) {
-      items.push({
-        id: `room_paused:${r.id}`,
-        group: 'fix',
-        kind: 'room_paused',
-        ref_id: r.id,
-        conversation_id: 'room:' + r.id,
-        bot_id: r.host_id,
-        room_id: r.id,
-        title: '',
-        summary: r.idle_pause_reason ?? '',
-        created_at: 0,
-      });
-    }
-  }
   for (const b of data.bots) {
     if (b.archived || b.disabled || !b.model_blocked?.trim()) continue;
     items.push({

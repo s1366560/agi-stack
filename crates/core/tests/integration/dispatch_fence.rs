@@ -104,7 +104,6 @@ fn failed_intent_or_result_stops_subsequent_writes() {
             spill: None,
             hooks: &p,
             clock: &p,
-            supervisor: None,
             max_steps_per_turn: 1,
         };
         let mut session = SessionLog::new("s");
@@ -220,7 +219,6 @@ fn check_resume(colliding_ids: bool) {
         spill: None,
         hooks: &p,
         clock: &p,
-        supervisor: None,
         max_steps_per_turn: 1,
     };
     let mut session = SessionLog::new("s");

@@ -149,7 +149,7 @@ async fn check(port: Arc<dyn ScopedJournalPort>) {
     .unwrap();
     for remote in ["wrong-id", "remote-id"] {
         tx.send_frame(WsFrame::Text(
-            json!({"type":"task_paused","task_id":id,"remote_session_id":remote,"code":"SUPERVISOR_UNAVAILABLE"}).to_string()
+            json!({"type":"task_paused","task_id":id,"remote_session_id":remote,"code":"AWAITING_HUMAN"}).to_string()
         )).await.unwrap();
         tx.send_frame(WsFrame::Text(
             json!({"type":"heartbeat","device_id":"node","active_tasks":0,"ts_ms":1}).to_string(),
@@ -173,7 +173,7 @@ async fn check(port: Arc<dyn ScopedJournalPort>) {
             assert_eq!(paused["status"], "running");
         } else {
             assert_eq!(paused["status"], "waiting_intervention");
-            assert_eq!(paused["error"], "SUPERVISOR_UNAVAILABLE");
+            assert_eq!(paused["error"], "AWAITING_HUMAN");
             assert_eq!(paused["remote_session_id"], remote);
             assert!(paused["final_text"].is_null());
         }

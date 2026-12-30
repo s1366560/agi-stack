@@ -6,7 +6,7 @@ import type { RunWorkflowRequest } from '@agistack/workflows-contracts/generated
 import type { WorkflowRunDto } from '@agistack/workflows-contracts/generated/WorkflowRunDto';
 import type { WorkflowSummaryDto } from '@agistack/workflows-contracts/generated/WorkflowSummaryDto';
 import { GateSummary, registrationStatus, useWorkflowDraft } from './WorkflowDraft';
-import { AgentStep, boundStep } from './AgentStep';
+import { boundStep } from './boundStep';
 import { workflowAccess } from './workflowAccess';
 import { useWorkflowReport, useWorkflowSdk } from './WorkflowProvider';
 import { translateWorkflows } from './locale';
@@ -698,20 +698,11 @@ function WorkflowEditor({ sdk }: { sdk: PluginUiSdk }) {
               <span style={{ color: 'var(--text-muted)' }}>({st.kind}):</span>{' '}
               <span style={{ color: 'var(--text-secondary)' }}>
                 {steps[idx] && ['running', 'resumable'].includes(lastRun.status) ? (
-                  <AgentStep
-                    key={JSON.stringify([lastRun.run_id, steps[idx]])}
-                    data={steps[idx]}
-                    tr={tr}
-                    session={lastRun.session_id}
-                    busy={deciding}
-                    submit={!canRun ? undefined : (intervention) =>
-                      void handleRunWorkflow(lastRun.workflow_id, {
-                        session_id: lastRun.session_id,
-                        resume_run_id: lastRun.run_id,
-                        intervention,
-                      })
-                    }
-                  />
+                  <span role="status">
+                    {steps[idx].status === 'awaiting_user'
+                      ? tr('workflows.checkStepRecord')
+                      : steps[idx].code || steps[idx].status} · {tr('workflows.laterSteps')}
+                  </span>
                 ) : (
                   <GateOutput
                     step={st}

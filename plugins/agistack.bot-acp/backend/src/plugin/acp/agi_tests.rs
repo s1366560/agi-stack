@@ -201,13 +201,18 @@ async fn suspended(server: DuplexStream, kind: &str) {
     }
     lines.next_line().await.unwrap().unwrap();
     let mut note = json!({"sessionUpdate":"approval_required","callId":"q"});
+    let retired = kind == "retired";
+    let kind = if retired { "ask_user" } else { kind };
     if !kind.is_empty() {
         note["kind"] = json!(kind);
         note["toolName"] = json!("ask_user");
         note["reason"] = json!("Which team?");
     }
     let update = json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test","update":note}});
-    let paused = json!({"jsonrpc":"2.0","id":3,"result":{"stopReason":"awaiting_human"}});
+    let mut paused = json!({"jsonrpc":"2.0","id":3,"result":{"stopReason":"awaiting_human"}});
+    if retired {
+        paused["result"]["pauseCode"] = json!("LOOP_PAUSED");
+    }
     w.write_all(format!("{update}\n{paused}\n{update}\n").as_bytes())
         .await
         .unwrap();
@@ -251,7 +256,9 @@ async fn exercise(fixture: Option<&'static str>) {
     let poll = || async {
         for _ in 0..300 {
             let r = k.events().request(request("poll")).await.unwrap();
-            if r["status"] != "running" {
+            if r["status"] != "running"
+                && !(fixture == Some("retired") && r["status"] == "waiting_approval")
+            {
                 return r;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -259,7 +266,7 @@ async fn exercise(fixture: Option<&'static str>) {
         panic!("prompt stalled")
     };
     let card = poll().await;
-    if matches!(fixture, Some("" | "future")) {
+    if matches!(fixture, Some("" | "future" | "retired")) {
         assert_eq!(card["status"], "unknown", "{card}");
         assert_eq!(peer.decisions.load(Ordering::SeqCst), 0);
         k.dispose().await;
@@ -300,4 +307,9 @@ async fn suspended_question_resumes_once_and_unknown_types_are_not_actionable() 
     for kind in ["ask_user", "", "future"] {
         exercise(Some(kind)).await;
     }
+}
+
+#[tokio::test]
+async fn retired_pause_invalidates_an_earlier_typed_approval() {
+    exercise(Some("retired")).await;
 }

@@ -83,10 +83,8 @@ pub enum BotInboxKind {
     Question,
     WorkspaceChoice,
     PolicyBlock,
-    GoalWaiting,
     Failed,
     MissingModel,
-    RoomPaused,
     MemoryProposal,
     #[default]
     #[serde(other)]

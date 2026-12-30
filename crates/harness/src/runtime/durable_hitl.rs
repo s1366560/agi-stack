@@ -207,7 +207,7 @@ impl HarnessRuntime {
         expected_turn: u32,
         call_id: &str,
     ) -> bool {
-        if super::SupervisionPause::blocks_idle_wakeup(session) {
+        if super::stopped_turn::retired_pause(session) {
             return false;
         }
         let expected_producer = format!("hitl_resolution|answer|{call_id}|ask_user");

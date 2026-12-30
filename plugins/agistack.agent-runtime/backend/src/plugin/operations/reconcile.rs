@@ -1,5 +1,17 @@
 use super::*;
 
+// Journals from older versions may end between a progress check and TurnEnd.
+// Close the hold without ever turning it into a resumable model failure.
+fn closed_hold(mut receipt: OperationReceipt, attempt: String) -> OperationReceipt {
+    receipt.status = Status::Failed;
+    let mut failure = FailureInfo::new(FailureDomain::Coordination, "AGENT_EXECUTION_FAILED")
+        .operation(&receipt.operation_id);
+    failure.diagnostic_id = attempt;
+    failure.actions = vec![agistack_contracts::recovery::RecoveryAction::CopyDiagnostic];
+    receipt.failure = Some(failure);
+    receipt
+}
+
 impl Operations {
     /// A cancelled client request and a confirmed cancelled turn are different.
     /// Recover from the exact message/turn pair only, never the latest assistant.
@@ -36,7 +48,7 @@ impl Operations {
         let mut current = None;
         let mut target = binding.owned_turn;
         let mut cause = None;
-        let mut pause = None;
+        let mut retired_hold = record.digest.starts_with("supervision:") && target.is_none();
         let mut upgrade_pending = false;
         for event in rows {
             match event.payload {
@@ -58,20 +70,23 @@ impl Operations {
                     event_type,
                     payload,
                 } if plugin_id == "agistack.agent-runtime"
-                    && event_type == "supervisor.review.v1"
+                    && matches!(
+                        event_type.as_str(),
+                        "supervisor.review.v1"
+                            | "supervisor.attempt.v1"
+                            | "supervisor.intervention.v1"
+                            | "model.attempt.v1"
+                            | "tool.dispatch.v1"
+                    )
                     && target.is_some_and(|turn| payload["turn"] == turn) =>
                 {
-                    let code = match payload["decision"].as_str() {
-                        Some("paused") => "LOOP_PAUSED",
-                        Some("unavailable") => "SUPERVISOR_UNAVAILABLE",
-                        _ => continue,
+                    retired_hold = match event_type.as_str() {
+                        "supervisor.review.v1" => {
+                            matches!(payload["decision"].as_str(), Some("paused" | "unavailable"))
+                        }
+                        "model.attempt.v1" | "tool.dispatch.v1" => false,
+                        _ => true,
                     };
-                    // Reconcile only the machine reason. The audit rationale
-                    // stays inside the originating session.
-                    let mut info = FailureInfo::new(FailureDomain::Coordination, code)
-                        .operation(&r.operation_id);
-                    info.diagnostic_id = record.attempt.clone();
-                    pause = Some(info);
                 }
                 Event::TurnStart { turn } => current = Some(turn),
                 Event::UserMessage { message_id, .. }
@@ -117,13 +132,34 @@ impl Operations {
                     r.status = status(store, reason, false).await?;
                     r.failure = match r.status {
                         Status::Failed => cause,
-                        Status::AwaitingUser => pause,
+                        Status::AwaitingUser if retired_hold => {
+                            // A real pending permission on this turn takes precedence
+                            // over a legacy marker, just as it does in the UI.
+                            let snapshot = self
+                                .rt
+                                .snapshot(
+                                    r.session_id
+                                        .as_deref()
+                                        .ok_or_else(|| error("OPERATION_STORAGE"))?,
+                                )
+                                .await
+                                .map_err(|_| error("OPERATION_STORAGE"))?;
+                            if snapshot.current_turn != turn
+                                || snapshot.pending_hitl_calls.is_empty()
+                            {
+                                return Ok(closed_hold(r, record.attempt));
+                            }
+                            None
+                        }
                         _ => None,
                     };
                     return Ok(r);
                 }
                 _ => {}
             }
+        }
+        if retired_hold && !live && record.cancel_turn.is_none() {
+            return Ok(closed_hold(r, record.attempt));
         }
         let cancelling = if let Some(turn) = record.cancel_turn {
             let sid = r

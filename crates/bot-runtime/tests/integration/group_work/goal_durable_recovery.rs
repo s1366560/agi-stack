@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn room_stagnation_continue_verdict_enqueues_deferred_active_goal_check() {
+async fn finishing_repeated_room_relays_schedules_one_active_goal_check() {
     let ports = Arc::new(GroupWorkPorts::default());
     let (_dir, rt) = new_runtime(ports.clone());
     let c = caller();
@@ -33,7 +33,7 @@ async fn room_stagnation_continue_verdict_enqueues_deferred_active_goal_check() 
         BotGroupGoalCommand {
             room_id: room.id.clone(),
             action: "start".into(),
-            acceptance: Some("Goal checked after continue verdict".into()),
+            acceptance: Some("Goal checked after final member report".into()),
             stages: Some(vec![BotGoalStage {
                 title: "Verify".into(),
                 acceptance: "Done".into(),
@@ -45,21 +45,10 @@ async fn room_stagnation_continue_verdict_enqueues_deferred_active_goal_check() 
     .await
     .unwrap();
 
-    // Admin sends 3 identical DM post_to_group relays into the room (report_back = false) so
-    // relay #3 is the final room job and simultaneously trips room_stagnation while goal is active!
     let room_id_cb = room.id.clone();
     let worker_id_cb = worker.id.clone();
     let admin_dm = format!("bot:{}", admin.id);
     ports.set_handler(move |prompt, _tool, _sys| {
-        if prompt["mode"] == "room_stagnation_review" {
-            return Ok(json!({
-                "tool": "bot_stagnation_verdict",
-                "arguments": {
-                    "verdict": "continue",
-                    "reason": "Relays were periodic readiness checks; allow the active goal check to proceed."
-                }
-            }));
-        }
         let name = prompt["identity"]["name"].as_str().unwrap_or_default();
         let req = prompt["request"].as_str().unwrap_or_default();
         if name == "Lead" && req.starts_with("Ping room") {
@@ -101,8 +90,8 @@ async fn room_stagnation_continue_verdict_enqueues_deferred_active_goal_check() 
                         "room_action": {
                             "kind": "goal",
                             "op": "complete",
-                            "summary": "Goal completed by deferred check after continue verdict",
-                            "evidence": "Stagnation verdict cleared and deferred check ran"
+                            "summary": "Goal completed by deferred check",
+                            "evidence": "Member report received"
                         }
                     }
                 }));
@@ -157,9 +146,7 @@ async fn room_stagnation_continue_verdict_enqueues_deferred_active_goal_check() 
         })
         .await;
     }
-    // Hold Worker on Ping #3, resume goal while Worker is actively running (so resume enqueues
-    // zero duplicate check), then release Worker -> streak=3 trips room stagnation while goal is
-    // Active -> on_room_goal_job_finished defers -> continue verdict enqueues the deferred check!
+    // Resuming while the member works must wait for that member to finish.
     ports.hold_request("Check status");
     rt.send(&c, msg(&admin_dm, "Ping room 3")).await.unwrap();
     ports.wait_hold_entered().await;
@@ -190,47 +177,45 @@ async fn room_stagnation_continue_verdict_enqueues_deferred_active_goal_check() 
     })
     .await;
 
-    assert!(
+    assert_eq!(
         ports
             .seen_prompts
             .lock()
             .unwrap()
             .iter()
-            .any(|p| p["mode"] == "room_stagnation_review"),
-        "room stagnation review must have run before deferred goal check"
+            .filter(|p| {
+                p["request"]
+                    .as_str()
+                    .is_some_and(|q| q.contains("Goal auto-advance check"))
+                    && !p["updates"]
+                        .as_array()
+                        .is_some_and(|u| u.iter().any(|x| x["source"] == "tool"))
+            })
+            .count(),
+        1
     );
-
     runner.abort();
 }
 
 #[tokio::test]
-async fn restarted_worker_durably_recovers_pending_and_expired_in_flight_goal_reviews() {
-    let db = agistack_storage_sqlite::SqliteStore::open_in_memory().unwrap();
-    let journal =
-        agistack_runtime::journal::ScopedJournal::owned("agistack.bot", Arc::new(db.journal()));
-    let ports = Arc::new(GroupWorkPorts::default());
-    let rt = Runtime::new(Store::new(journal.clone()), ports.clone());
-    let c = caller();
-    let admin = define_bot(&rt, &c, "Lead", false).await;
-    let room = create_room(&rt, &c, "DurableRoom", &admin.id, vec![admin.id.clone()]).await;
-
-    for (case_idx, (pending, in_flight, deadline)) in
-        [(true, false, 9_999_999_999_999i64), (false, true, 1i64)]
-            .into_iter()
-            .enumerate()
+async fn restarted_worker_drops_obsolete_wakeups_without_model_calls_or_user_prompts() {
+    for (case_idx, (pending, in_flight, deadline)) in [
+        (true, false, 9_999_999_999_999i64),
+        (false, true, 1i64),
+        (false, false, 1i64),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        if case_idx > 0 {
-            rt.mutate_room_goal(
-                &c,
-                BotGroupGoalCommand {
-                    room_id: room.id.clone(),
-                    action: "clear".into(),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        }
+        let db = agistack_storage_sqlite::SqliteStore::open_in_memory().unwrap();
+        let journal =
+            agistack_runtime::journal::ScopedJournal::owned("agistack.bot", Arc::new(db.journal()));
+        let ports = Arc::new(GroupWorkPorts::default());
+        let rt = Runtime::new(Store::new(journal.clone()), ports.clone());
+        let c = caller();
+        let admin = define_bot(&rt, &c, "Lead", false).await;
+        let room = create_room(&rt, &c, "DurableRoom", &admin.id, vec![admin.id.clone()]).await;
+
         rt.mutate_room_goal(
             &c,
             BotGroupGoalCommand {
@@ -259,15 +244,36 @@ async fn restarted_worker_durably_recovers_pending_and_expired_in_flight_goal_re
         .await
         .unwrap();
 
-        // Simulate host crash leaving persisted room_goal_review with ZERO runnable jobs.
+        // Cases cover a pending review, an expired claim and an unstarted
+        // follow-up check already queued by the old scheduler.
         let (rev, raw) = journal
             .load(&c.owner.tenant, &c.owner.user)
             .await
             .unwrap()
             .expect("account persisted");
         let mut acct: Value = serde_json::from_str(&raw).unwrap();
-        acct["jobs"] = json!({});
-        acct["room_goal_review"] = json!({
+        if pending || in_flight {
+            acct["jobs"] = json!({});
+        }
+        // Starting the goal can already have cancelled the draft's check.
+        let queued = acct["jobs"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, job)| job["room_goal_check"] == true && job["task"]["state"] == "accepted")
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(queued.is_empty(), pending || in_flight);
+        let original_jobs = acct["jobs"].as_object().unwrap().len();
+        acct["rooms"][&room.id]["idle_paused"] = json!(true);
+        acct["rooms"][&room.id]["idle_pause_reason"] = json!("old pause");
+        acct["rooms"][&room.id]["goal"]["waiting_user"] = json!(true);
+        let retired = if pending {
+            "room_stagnation"
+        } else {
+            "room_goal_review"
+        };
+        acct[retired] = json!({
             room.id.clone(): {
                 "review_pending": pending,
                 "review_in_flight": in_flight,
@@ -294,152 +300,44 @@ async fn restarted_worker_durably_recovers_pending_and_expired_in_flight_goal_re
             .unwrap();
         assert!(written);
 
-        // Fresh restarted Runtime instance with ZERO new user messages must durably pick up
-        // the persisted review, invoke bot_goal_advance_verdict, and complete the goal.
-        let fresh_ports = Arc::new(GroupWorkPorts::default());
-        fresh_ports.push_llm(Ok(json!({
-            "tool": "bot_goal_advance_verdict",
-            "arguments": {
-                "verdict": "continue",
-                "reason": "Recovered persisted goal review after host restart."
-            }
-        })));
-        fresh_ports.push_llm(Ok(json!({
-            "arguments": {
-                "action": "room_action",
-                "text": "",
-                "room_action": {
-                    "kind": "goal",
-                    "op": "complete",
-                    "summary": "Completed after durable recovery",
-                    "evidence": "Restart recovery check passed"
-                }
-            }
-        })));
-        fresh_ports.push_llm(Ok(json!({
-            "arguments": {"action": "answer", "text": "Recovered", "verified": true, "verification": "ok"}
-        })));
-
-        let fresh_rt = Runtime::new(Store::new(journal.clone()), fresh_ports.clone());
+        let fresh = Runtime::new(Store::new(journal.clone()), ports.clone());
         let runner = tokio::spawn({
-            let fresh_rt = fresh_rt.clone();
-            async move { fresh_rt.serve().await }
+            let fresh = fresh.clone();
+            async move { fresh.serve().await }
         });
         wait_until(|| {
-            let rt = fresh_rt.clone();
-            let key = c.owner.clone();
-            let rid = room.id.clone();
-            Box::pin(async move {
-                let snap = rt.snapshot(&key, 0).await.unwrap();
-                snap.rooms
-                    .iter()
-                    .find(|r| r.id == rid)
-                    .and_then(|r| r.goal.as_ref())
-                    .is_some_and(|g| g.status == BotGoalStatus::Complete)
-            })
+            let journal = journal.clone();
+            Box::pin(async move { journal.due(10, None).await.unwrap().0.is_empty() })
         })
         .await;
-        assert!(fresh_ports
-            .seen_prompts
-            .lock()
+        let snap = fresh.snapshot(&c.owner, 0).await.unwrap();
+        assert_eq!(
+            snap.rooms[0].goal.as_ref().unwrap().status,
+            BotGoalStatus::Active
+        );
+        assert!(snap.inbox.unwrap().items.is_empty());
+        assert_eq!(ports.llm_calls.load(Ordering::SeqCst), 0);
+        let (_, saved) = journal
+            .load(&c.owner.tenant, &c.owner.user)
+            .await
             .unwrap()
-            .iter()
-            .any(|p| p["mode"] == "room_goal_stagnation_review"));
+            .unwrap();
+        let saved: Value = serde_json::from_str(&saved).unwrap();
+        assert!(saved.get(retired).is_none());
+        // Keep the history of the queued check, but never run or requeue it.
+        assert_eq!(
+            saved["jobs"].as_object().map_or(0, |jobs| jobs.len()),
+            original_jobs
+        );
+        for id in queued {
+            assert_eq!(saved["jobs"][id]["task"]["state"], "cancelled");
+        }
+        assert!(saved["rooms"][&room.id].get("idle_paused").is_none());
+        assert!(saved["rooms"][&room.id]["goal"]
+            .get("waiting_user")
+            .is_none());
         runner.abort();
     }
-}
-
-#[tokio::test]
-async fn resuming_paused_room_restarts_eligible_active_goal_advancement() {
-    let ports = Arc::new(GroupWorkPorts::default());
-    let (_dir, rt) = new_runtime(ports.clone());
-    let c = caller();
-    let admin = define_bot(&rt, &c, "Lead", false).await;
-    let room = create_room(&rt, &c, "PausedRoomGoal", &admin.id, vec![admin.id.clone()]).await;
-
-    rt.mutate_room_goal(
-        &c,
-        BotGroupGoalCommand {
-            room_id: room.id.clone(),
-            action: "draft".into(),
-            title: Some("Resume Room Goal".into()),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    rt.mutate_room_goal(
-        &c,
-        BotGroupGoalCommand {
-            room_id: room.id.clone(),
-            action: "start".into(),
-            acceptance: Some("Goal restarts on room resume".into()),
-            stages: Some(vec![BotGoalStage {
-                title: "Ship".into(),
-                acceptance: "Done".into(),
-                ..Default::default()
-            }]),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-
-    // Pause room via idle_paused = Some(true) while room has zero active jobs.
-    let snap = rt.snapshot(&c.owner, 0).await.unwrap();
-    let mut paused = snap.rooms.into_iter().find(|r| r.id == room.id).unwrap();
-    paused.idle_paused = Some(true);
-    paused.idle_pause_reason = Some("Stagnation pause".into());
-    rt.save_room(&c, paused, false).await.unwrap();
-
-    let runner = tokio::spawn({
-        let rt = rt.clone();
-        async move { rt.serve().await }
-    });
-    ports.push_llm(Ok(json!({
-        "arguments": {
-            "action": "room_action",
-            "text": "",
-            "room_action": {
-                "kind": "goal",
-                "op": "complete",
-                "summary": "Restarted and completed after resume_room",
-                "evidence": "Admin goal check scheduled by resume_room"
-            }
-        }
-    })));
-    ports.push_llm(Ok(json!({
-        "arguments": {"action": "answer", "text": "Done", "verified": true, "verification": "ok"}
-    })));
-
-    // Clicking Resume in RoomPausedCard calls control(action="resume_room") -> must schedule Admin check!
-    rt.control(
-        &c,
-        BotControl {
-            task_id: format!("room:{}", room.id),
-            action: "resume_room".into(),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-
-    wait_until(|| {
-        let rt = rt.clone();
-        let key = c.owner.clone();
-        let rid = room.id.clone();
-        Box::pin(async move {
-            let snap = rt.snapshot(&key, 0).await.unwrap();
-            snap.rooms
-                .iter()
-                .find(|r| r.id == rid)
-                .and_then(|r| r.goal.as_ref())
-                .is_some_and(|g| g.status == BotGoalStatus::Complete)
-        })
-    })
-    .await;
-
-    runner.abort();
 }
 
 #[tokio::test]

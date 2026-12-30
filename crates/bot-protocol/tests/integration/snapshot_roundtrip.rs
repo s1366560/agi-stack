@@ -92,7 +92,6 @@ fn populated_snapshot_room_and_memory_roundtrip() {
                 acceptance: "Tests pass".into(),
                 constraints: vec!["Zero warnings".into()],
                 status: BotGoalStatus::Active,
-                waiting_user: false,
                 current_stage: 0,
                 stages: vec![BotGoalStage {
                     title: "Stage 1".into(),
@@ -115,8 +114,6 @@ fn populated_snapshot_room_and_memory_roundtrip() {
                 updated_at: 200,
             }),
             past_goals: Some(vec![]),
-            idle_paused: Some(false),
-            idle_pause_reason: None,
             part_cutoffs: Some(BTreeMap::from([("b1".into(), 12)])),
             ..Default::default()
         }],

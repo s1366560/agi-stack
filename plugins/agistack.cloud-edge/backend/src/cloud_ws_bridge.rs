@@ -83,6 +83,42 @@ pub(crate) struct ProxyTurnReceipt {
     pub error: Option<String>,
 }
 
+/// Older peers used the same end reason for approvals and progress checks.
+/// Only a matching review in this session and turn distinguishes them.
+fn normalize_legacy_hold(frame: &mut ServerWireFrame, held: &mut Option<u32>) {
+    match frame {
+        ServerWireFrame::SessionEvent { event, .. } => match &mut event.payload {
+            SessionEventPayloadDto::TurnStart { .. } => *held = None,
+            SessionEventPayloadDto::PluginCustom {
+                plugin_id,
+                event_type,
+                payload,
+            } if plugin_id == "agistack.agent-runtime" && event_type == "supervisor.review.v1" => {
+                *held = match payload["decision"].as_str() {
+                    Some("paused" | "unavailable") => {
+                        payload["turn"].as_u64().and_then(|n| u32::try_from(n).ok())
+                    }
+                    _ => None,
+                };
+            }
+            SessionEventPayloadDto::TurnEnd { turn, reason }
+                if *held == Some(*turn) && reason == "awaiting_human" =>
+            {
+                *reason = "error".into();
+            }
+            _ => {}
+        },
+        ServerWireFrame::Projection { snapshot, .. } if *held == Some(snapshot.current_turn) => {
+            if !snapshot.pending_hitl_calls.is_empty() {
+                *held = None;
+            } else if snapshot.last_turn_end_reason.as_deref() == Some("awaiting_human") {
+                snapshot.last_turn_end_reason = Some("error".into());
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Rewrite a canonical [`ServerWireFrame`] from Cloud's `remote_session_id` to Desktop's
 /// `local_session_id`, including the inner `Projection.snapshot.session_id` and matching
 /// error `operation_id`, and return the canonical `wire.*` bus topic.
@@ -289,6 +325,7 @@ impl CloudEdgeClient {
             let mut step_ends: u32 = 0;
             let mut max_step: u32 = 0;
             let mut observed_reason: Option<String> = None;
+            let mut legacy_hold = None;
             let mut accumulated_text = String::new();
             let mut terminal_status: Option<(String, Option<String>)> = None;
 
@@ -326,13 +363,15 @@ impl CloudEdgeClient {
                     Message::Pong(_) => {}
                     Message::Close(_) => break,
                     Message::Text(text) => {
-                        let Ok(wire_frame) = serde_json::from_str::<ServerWireFrame>(&text) else {
+                        let Ok(mut wire_frame) = serde_json::from_str::<ServerWireFrame>(&text)
+                        else {
                             continue;
                         };
                         if !frame_matches_session(&wire_frame, &remote_sid) {
                             continue;
                         }
 
+                        normalize_legacy_hold(&mut wire_frame, &mut legacy_hold);
                         match &wire_frame {
                             ServerWireFrame::StreamFrame { frame, .. } => match frame {
                                 StreamFrameDto::Start { turn, step }
@@ -386,9 +425,7 @@ impl CloudEdgeClient {
                                     let status = match reason.as_str() {
                                         "completed" => "completed",
                                         "aborted" => "cancelled",
-                                        "awaiting_human"
-                                        | "supervisor_unavailable"
-                                        | "loop_paused" => "awaiting_user",
+                                        "awaiting_human" => "awaiting_user",
                                         _ => "failed",
                                     };
                                     terminal_status = Some((status.to_string(), None));
@@ -556,5 +593,46 @@ impl CloudEdgeClient {
                 .events_publish(principal, TOPIC_WIRE_PROJECTION, payload)
                 .await;
         }
+    }
+}
+
+#[test]
+fn only_a_matching_retired_cloud_pause_converts_an_approval_end_to_an_error() {
+    use agistack_contracts::SessionEventDto;
+    let frame = |payload: SessionEventPayloadDto| ServerWireFrame::SessionEvent {
+        session_id: "remote".into(),
+        event: SessionEventDto {
+            ignorable: false,
+            seq: 1,
+            timestamp_ms: 100,
+            event_type: String::new(),
+            text: None,
+            payload,
+        },
+    };
+    for (decision, turn, expected) in [
+        ("paused", 1, "error"),
+        ("unavailable", 1, "error"),
+        ("continue", 1, "awaiting_human"),
+        ("paused", 2, "awaiting_human"),
+    ] {
+        let mut held = None;
+        let mut review = frame(SessionEventPayloadDto::PluginCustom {
+            plugin_id: "agistack.agent-runtime".into(),
+            event_type: "supervisor.review.v1".into(),
+            payload: json!({"turn":1,"decision":decision}),
+        });
+        normalize_legacy_hold(&mut review, &mut held);
+        let mut end = frame(SessionEventPayloadDto::TurnEnd {
+            turn,
+            reason: "awaiting_human".into(),
+        });
+        normalize_legacy_hold(&mut end, &mut held);
+        let ServerWireFrame::SessionEvent { event, .. } = end else {
+            unreachable!()
+        };
+        assert!(
+            matches!(event.payload, SessionEventPayloadDto::TurnEnd{reason, ..} if reason == expected)
+        );
     }
 }

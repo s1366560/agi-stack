@@ -62,7 +62,6 @@ export interface ComposerDockProps {
   permissionPreset: string | null;
   unavailablePreset: boolean;
   steer: boolean;
-  reviewing?: boolean;
   awaitingApproval?: boolean;
   canSubmit: boolean;
   presets: readonly PresetSummaryDto[];
@@ -137,7 +136,6 @@ export function ComposerDock({
   unavailablePreset,
   canSubmit: readyToSubmit,
   steer,
-  reviewing,
   awaitingApproval,
   onChangeExecutionMode,
   onOpenModelsSettings,
@@ -180,7 +178,7 @@ export function ComposerDock({
   const addButton = useRef<HTMLButtonElement>(null);
   const [draggingFiles, setDraggingFiles] = useState(false);
   const canAttach = !isStreaming && !sending;
-  const showSubmit = !awaitingApproval && (!isStreaming || reviewing || !!draft.trim() || stagedAttachments.length > 0);
+  const showSubmit = !awaitingApproval && (!isStreaming || !!draft.trim() || stagedAttachments.length > 0);
   usePlusMenuPosition(plusOpen, addButton, suggestions);
 
   const detected = useMemo(() => detectDraftTrigger(draft), [draft]);
@@ -208,7 +206,7 @@ export function ComposerDock({
   }, [activeMode, textareaRef]);
 
   const placeholder = steer
-    ? t(reviewing ? 'supervision.placeholder' : 'composer.placeholderSteer')
+    ? t('composer.placeholderSteer')
     : executionMode === 'plan'
       ? t('composer.placeholderPlan')
       : t('composer.placeholder');
@@ -559,8 +557,6 @@ export function ComposerDock({
             canAttach={canAttach} attach={onAttachFiles} remove={onRemoveAttachment} />)}
           {uploadErr && <div className="pill err">{uploadErr}</div>}
 
-          {reviewing && stagedAttachments.length > 0 &&
-            <div role="status" className="hitl-reason">{t('supervision.noAttachments')}</div>}
           {stagedAttachments.length > 0 && (
             <div className="composer-attachments">
               {stagedAttachments.map((att) => (

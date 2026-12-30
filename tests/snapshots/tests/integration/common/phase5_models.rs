@@ -326,35 +326,6 @@ impl SurfaceModelPort for UsageReportingModel {
     }
 }
 
-pub struct SupervisorVerdictModel;
-
-#[async_trait]
-impl SurfaceModelPort for SupervisorVerdictModel {
-    async fn generate_step(
-        &self,
-        _header: &EpochHeader,
-        _messages: &[DerivedModelMessage],
-    ) -> CoreResult<ModelStepOutput> {
-        Ok(ModelStepOutput {
-            content: vec![],
-            tool_calls: vec![ToolCallSpec {
-                call_id: "sup-1".into(),
-                name: "submit_supervisor_verdict".into(),
-                raw_arguments: json!({
-                    "health": "healthy",
-                    "next": "continue",
-                    "rationale": "Agent is making steady progress across steps."
-                })
-                .to_string(),
-            }],
-            stream: vec![],
-            usage: None,
-            stop_reason: Some(StopReason::ToolUse),
-            resolved_route: None,
-        })
-    }
-}
-
 fn text_reply(text: &str) -> ModelStepOutput {
     ModelStepOutput {
         content: vec![ContentBlock::Text {

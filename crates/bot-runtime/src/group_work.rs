@@ -4,10 +4,7 @@ use super::*;
 mod board;
 mod goal;
 mod goal_advance;
-mod goal_verdict;
 mod todos;
-
-pub(crate) use goal_verdict::{GoalReviewClaim, RoomGoalReview};
 
 #[derive(Clone, Debug)]
 pub(crate) enum RoomActor {
@@ -182,7 +179,7 @@ impl Account {
         }
         if j.room_goal_check {
             system.push_str(
-                "\nThis is an automated Group Goal check turn. Review active goal progress, advance or rework with evidence, delegate work, or answer [PASS] if waiting for user input.",
+                "\nThis is an automated Group Goal check turn. Review active goal progress, advance or rework with evidence, delegate work, or answer [PASS] if there is no further action.",
             );
         }
     }

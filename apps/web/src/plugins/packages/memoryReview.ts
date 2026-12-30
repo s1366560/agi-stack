@@ -19,7 +19,7 @@ type Ports = {
 };
 const memory = ids.MEMORY_GRAPH, audit = ids.OBSERVABILITY;
 const idle: State = Object.freeze({phase:'idle'});
-const filters = new Set(['all','model_route','supervisor_verdict','memory_distill','workspace_switch','capability']);
+const filters = new Set(['all','model_route','memory_distill','workspace_switch','capability']);
 const count = (value:number) => Number.isSafeInteger(value) && value >= 0;
 
 /** Owned by one authenticated shell. Survives a guest unmount, never crosses grants. */

@@ -78,27 +78,6 @@ impl Runtime {
                     }
                     return Ok(Some(receipt));
                 }
-                if cmd.action == "resume_room" {
-                    let room_id = a.resume_room(&cmd, c.auth.clone())?;
-                    if let Some(id) = op {
-                        let receipt = BotReceipt {
-                            message_id: id.into(),
-                            request_id: room_id.clone(),
-                            task_id: room_id,
-                        };
-                        let seq = a.tick();
-                        a.additions.push(store::Entry {
-                            category: "receipt",
-                            seq,
-                            channel: String::new(),
-                            item: id.into(),
-                            body: serde_json::to_string(&(&digest, &receipt))
-                                .map_err(|_| "invalid receipt")?,
-                        });
-                        return Ok(Some(receipt));
-                    }
-                    return Ok(None);
-                }
                 if matches!(cmd.action.as_str(), "recheck_policy" | "approve") {
                     if let Some(job) = a
                         .jobs

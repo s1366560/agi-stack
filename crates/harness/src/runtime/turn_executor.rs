@@ -4,12 +4,12 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use agistack_core::agent::budget::CostBudget;
 use agistack_core::agent::compaction::CompactionSummarizerPort;
 use agistack_core::agent::compaction_seam::{
     CompactionLoopHook, CompactionSeam, ExtractiveCompactionSummarizer, PrefixReusingLlmSummarizer,
     SyncedSessionJournal,
 };
-use agistack_core::agent::doom_loop::CostBudget;
 use agistack_core::agent::loop_driver::{
     AgentLoopDriver, LoopCancellation, LoopTurnResult, ToolStepProvider, TurnRunOptions,
 };
@@ -95,6 +95,16 @@ impl HarnessRuntime {
             max_steps_override,
             parked_ask_user,
         } = req;
+        // A saved, read-only preset must never fall back to the default tool grant.
+        if matches!(
+            preset_id.unwrap_or(&self.config.default_preset_id),
+            "builtin:workspace-supervisor" | "workspace-supervisor"
+        ) {
+            return Err(TurnDispatchError(
+                CoreError::Harness("Retired agent preset".into()),
+                rejection,
+            ));
+        }
         let execution = match operation.as_mut().and_then(|f| f.admission.take()) {
             Some(ticket) => Some(ticket),
             None => self
@@ -155,12 +165,6 @@ impl HarnessRuntime {
         let selected = self.admitted_model(operation.is_some()).map_err(|e| {
             if same_session { TurnDispatchError(e, rejection) } else { e.into() }
         })?;
-        let model_binding = operation.as_ref().and_then(|_|selected.supervision_target()).map(|t|t.binding);
-        if let Some(i) = resume.as_ref().and_then(|cp| cp.intervention.as_ref()) {
-            if selected.supervisor.is_none() || Some(&i.binding) != model_binding.as_ref() {
-                return Err(CoreError::Storage("supervision target changed".into()).into());
-            }
-        }
         let turn_spill = self.spill_for_tenant(&session_tenant_id)?;
         let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
         let mut preset = preset_id
@@ -244,8 +248,8 @@ impl HarnessRuntime {
         }
         // A different host may have committed a pause between the local
         // wakeup check and acquisition of this session's write lease.
-        if !enqueue_user_prompt && resume.is_none() && super::SupervisionPause::blocks_idle_wakeup(&session) {
-            return Err(CoreError::Checkpoint("SUPERVISOR_DECISION_REQUIRED".into()).into());
+        if !enqueue_user_prompt && resume.is_none() && super::stopped_turn::retired_pause(&session) {
+            return Err(CoreError::Checkpoint("STALE_OPERATION".into()).into());
         }
         let pinned = session.fold_workspace_root(header_workspace_root);
         let roots = self.resolve_turn_workspace(&session_tenant_id, pinned, workspace_binding).await?;
@@ -339,7 +343,7 @@ impl HarnessRuntime {
         }
 
         if let Some(user_blocks) = user_blocks {
-            super::SupervisionPause::discard_paused_steering(&mut session, now_ms)?;
+            super::stopped_turn::discard_steering(&mut session, now_ms)?;
             slot.inbox.live.open(operation.as_ref(), cancel);
             enqueue_session_input(
                 &mut session,
@@ -547,7 +551,6 @@ impl HarnessRuntime {
                 "limit": max_steps,
                 "parent": parent,
                 "operation_attempt": operation_attempt,
-                "model_binding": model_binding,
                 "preset_id": preset.id,
             });
             if !effective_overrides.is_empty() {
@@ -558,9 +561,6 @@ impl HarnessRuntime {
                 plugin_id:agistack_agent_runtime_contracts::AGENT_RUNTIME_PLUGIN_ID.into(),event_type:"operation.bound.v1".into(),
                 payload:bound_payload
             },now_ms,None,vec![],"harness-v2",true)?;
-            if let Some(i)=resume.as_ref().and_then(|cp|cp.intervention.as_ref()) {
-                i.record(&mut session,turn,now_ms)?;
-            }
         }
 
         let driver = AgentLoopDriver {
@@ -570,7 +570,6 @@ impl HarnessRuntime {
             spill: turn_spill.as_deref(),
             hooks: &hook,
             clock: &SystemClock,
-            supervisor: selected.supervisor.as_deref(),
             max_steps_per_turn: max_steps,
         };
 
@@ -642,7 +641,7 @@ impl HarnessRuntime {
 
             if turn_res.as_ref().is_ok_and(|r| matches!(r.reason, TurnEndReason::Aborted | TurnEndReason::MaxSteps)) {
                 let end_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-                super::SupervisionPause::discard_paused_steering(&mut session, end_ms)?;
+                super::stopped_turn::discard_steering(&mut session, end_ms)?;
             }
 
             let already_persisted = if !flushed_first {

@@ -344,7 +344,7 @@ async fn goal_revise_rejects_blank_or_oversized_stage_evidence_and_strips_invali
 }
 
 #[tokio::test]
-async fn room_tool_failure_returns_to_model_and_idle_paused_completion_does_not_spawn_goal_check() {
+async fn room_tool_failure_returns_to_model_and_explicitly_paused_goal_does_not_advance() {
     // Part A: The model receives the tool failure and can ask for input.
     let ports = Arc::new(GroupWorkPorts::default());
     ports.set_catalog_tools(vec![json!({
@@ -447,11 +447,10 @@ async fn room_tool_failure_returns_to_model_and_idle_paused_completion_does_not_
         .goal
         .as_ref()
         .unwrap();
-    assert!(!goal.waiting_user);
+    assert_eq!(goal.status, BotGoalStatus::Active);
     runner.abort();
 
-    // Part B: Finish an ACTUAL room job while room.idle_paused == Some(true) (exercising
-    // on_room_goal_job_finished) and confirm ZERO Admin check turn is spawned.
+    // Part B: A user can still explicitly pause a goal during a member task.
     let ports2 = Arc::new(GroupWorkPorts::default());
     let (_dir2, rt2) = new_runtime(ports2.clone());
     let c2 = caller();
@@ -500,7 +499,7 @@ async fn room_tool_failure_returns_to_model_and_idle_paused_completion_does_not_
     ports2.push_llm(Ok(json!({
         "arguments": {
             "action": "answer",
-            "text": "Finished while room paused",
+            "text": "Finished while goal paused",
             "verified": true,
             "verification": "done"
         }
@@ -512,12 +511,16 @@ async fn room_tool_failure_returns_to_model_and_idle_paused_completion_does_not_
     });
     ports2.wait_hold_entered().await;
 
-    // Pause the room while Coder's job is actively running, then release Coder to complete!
-    let snap2 = rt2.snapshot(&c2.owner, 0).await.unwrap();
-    let mut paused = snap2.rooms.into_iter().find(|r| r.id == room2.id).unwrap();
-    paused.idle_paused = Some(true);
-    paused.idle_pause_reason = Some("Paused mid-flight".into());
-    rt2.save_room(&c2, paused, false).await.unwrap();
+    rt2.mutate_room_goal(
+        &c2,
+        BotGroupGoalCommand {
+            room_id: room2.id.clone(),
+            action: "pause".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     ports2.hold_release.notify_one();
 
     wait_task(&rt2, &c2.owner, &r_job.task_id, BotState::Completed).await;
@@ -525,7 +528,7 @@ async fn room_tool_failure_returns_to_model_and_idle_paused_completion_does_not_
     assert_eq!(
         ports2.llm_calls.load(Ordering::SeqCst),
         1,
-        "Completing a room job while idle_paused == Some(true) must spawn zero Admin check turns"
+        "The member's completion must not advance a paused goal"
     );
 
     runner2.abort();

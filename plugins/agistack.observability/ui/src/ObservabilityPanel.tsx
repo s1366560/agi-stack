@@ -23,7 +23,6 @@ function distillationOutcome(result: DistillSessionResponse,
 const AUDIT_KINDS: ReadonlyArray<{ id: string; key: ObservabilityMessageKey }> = [
   { id: 'all', key: 'obs.kind.all' },
   { id: 'model_route', key: 'obs.kind.model_route' },
-  { id: 'supervisor_verdict', key: 'obs.kind.supervisor_verdict' },
   { id: 'memory_distill', key: 'obs.kind.memory_distill' },
   { id: 'workspace_switch', key: 'obs.kind.workspace_switch' },
   { id: 'capability', key: 'obs.kind.capability' },

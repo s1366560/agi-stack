@@ -30,7 +30,6 @@ mod resume;
 mod schedule;
 mod session;
 mod store;
-mod supervision;
 mod tool_origin;
 use store::{Record, Store};
 
@@ -550,11 +549,9 @@ impl Operations {
         if remote {
             result.session_created_at_ms = Some(created);
         }
-        if let Some(attempt) = reservation
-            .filter(|_| result.status == Status::Completed || supervision::is_pause(&result))
-        {
+        if let Some(attempt) = reservation.filter(|_| result.status == Status::Completed) {
             // TurnEnd may be visible before the writer commits the revision
-            // used to read the final answer or act on a supervision pause.
+            // used to read the final answer.
             // Check liveness before re-reading the journal: a writer that
             // just finished may already have replaced the reserved revision.
             let live = self
@@ -574,9 +571,6 @@ impl Operations {
                 // writer, so the event-derived result remains recoverable.
                 result = current.receipt;
             }
-        }
-        if direct && supervision::is_pause(&result) {
-            self.supervision_actions(store, &mut result).await?;
         }
         if direct && resume::resumable(&result) {
             let child = resume::successor(&result)?;

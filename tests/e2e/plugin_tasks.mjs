@@ -214,7 +214,8 @@ test('signed task packages persist approvals, schedules and Bot receipts', async
   assert.ok(JSON.stringify(await readScheduled()).includes(scheduled.id+'@'+scheduled.next_fire_at_ms));
   await waitUntil(async () => (await get(schedules+'?unconfirmed=1')).length===1, {timeoutMs:15000,label:'confirmed schedule receipt'});
   assert.deepEqual(await get(schedules+'?unconfirmed=1'),[{schedule_id:'prior',session_id:sid,due_ms:100}]);
-  assert.deepEqual(await get(schedules+'?review=1'),[], 'legacy notices cannot be acted on');
+  assert.deepEqual(await get(schedules+'?review=1'),[]);
+  assert.equal((await host.request('POST',schedules+'?action=supervision',{json:{schedule_id:'prior'}})).status,400);
   await host.stop({keepDirs:true});
   host = await startHost(kit.options);
   assert.equal((await readScheduled()).length,1);
@@ -253,11 +254,10 @@ test('signed task packages persist approvals, schedules and Bot receipts', async
     const {session_id:otherSid} = await cloud.createSession({title:'Other session'},actors.owner.auth);
     const otherPlan = api+'plan-todo/sessions/'+otherSid;
     for (const path of [workflows+'?legacy=1',schedules+'?unconfirmed=1',
-      schedules+'?unconfirmed=1&review=1',
       otherPlan+'/plan?legacy=1',otherPlan+'/todos?legacy=1',api+'orchestration/goals/'+otherSid+'?legacy=1']) {
       assert.equal((await cloud.request('GET',path,{auth:actors.owner.auth})).status,403,path);
     }
-    assert.deepEqual(await cloud.json('GET',schedules+'?review=1',{auth:actors.owner.auth}),[]);
+    assert.equal((await cloud.request('POST',schedules+'?action=supervision',{auth:actors.owner.auth,json:{}})).status,400);
   });
 });
 

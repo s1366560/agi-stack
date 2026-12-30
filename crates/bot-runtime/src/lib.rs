@@ -213,12 +213,12 @@ struct Account {
     private_archives: Vec<BotPrivateArchive>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     room_approvals: BTreeMap<String, BTreeMap<String, String>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    room_stagnation: BTreeMap<String, rooms::RoomStagnation>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    room_goal_stagnant: BTreeMap<String, u32>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    room_goal_review: BTreeMap<String, group_work::RoomGoalReview>,
+    // Old journals can have a due timestamp solely for a retired background
+    // check. Discard its payload and rewrite the scheduling index once.
+    #[serde(rename = "room_stagnation", default, skip_serializing)]
+    legacy_room_wakeup: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "room_goal_review", default, skip_serializing)]
+    legacy_goal_wakeup: Option<BTreeMap<String, serde::de::IgnoredAny>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     side_chat_counts: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -491,26 +491,8 @@ impl Runtime {
     }
 }
 impl Account {
-    fn review_due(&self) -> Option<i64> {
-        let room_due = self.room_stagnation.values().filter_map(|t| {
-            if t.review_pending && !t.review_in_flight {
-                Some(0)
-            } else if t.review_in_flight && t.review_deadline > 0 {
-                Some(t.review_deadline)
-            } else {
-                None
-            }
-        });
-        let goal_due = self.room_goal_review.values().filter_map(|r| {
-            if r.review_pending && !r.review_in_flight {
-                Some(0)
-            } else if r.review_in_flight && r.review_deadline > 0 {
-                Some(r.review_deadline)
-            } else {
-                None
-            }
-        });
-        room_due.chain(goal_due).min()
+    fn has_legacy_wakeup(&self) -> bool {
+        self.legacy_room_wakeup.is_some() || self.legacy_goal_wakeup.is_some()
     }
     fn next_due(&self) -> Option<i64> {
         self.jobs
@@ -518,7 +500,6 @@ impl Account {
             .filter(|j| j.runnable())
             .map(|j| j.due)
             .chain(self.routine_due())
-            .chain(self.review_due())
             .min()
     }
     fn tick(&mut self) -> i64 {
@@ -603,12 +584,13 @@ impl Account {
     fn emit(&mut self, j: &mut Job, kind: BotKind, text: &str) {
         let target = j.task.target.clone();
         // The parent can be temporarily absent from the map while walking
-        // a cancellation tree. Use the pinned route, never fall back to user.
+        // a cancellation tree. Only real children reply on the pinned route.
+        // Detached group requests have a trail but still reply to the user.
         let recipient = j
-            .trail
-            .iter()
-            .rev()
-            .nth(1)
+            .task
+            .parent_task_id
+            .as_ref()
+            .and_then(|_| j.trail.iter().rev().nth(1))
             .cloned()
             .unwrap_or_else(|| "user".into());
         self.event(j, kind, text, &target, &recipient)

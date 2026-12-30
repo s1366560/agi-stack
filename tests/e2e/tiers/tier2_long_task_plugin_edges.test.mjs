@@ -265,9 +265,9 @@ test('T2-PEDGE-04: F2.2b-F2.2d HITL lock release for sibling sessions, durable s
   const snapA = await restarted.json('GET', `/api/v1/p/agistack.agent-runtime/sessions/${sidA}`);
   assert.ok((snapA.pending_inbox_next_turn || 0) + (snapA.pending_inbox_next_step || 0) >= 1, `F2.2c: durable steer inbox must persist across restart: ${JSON.stringify(snapA)}`);
 
-  const doomSrc = readRustNonTestFile(path.join(REPO_ROOT, 'crates/core/src/agent/doom_loop.rs'));
-  assert.match(doomSrc, /\bmax_cost_micros\b/, 'F2.2d: CostBudget in doom_loop.rs missing max_cost_micros');
-  assert.match(doomSrc, /\bmax_wall_ms\b/, 'F2.2d: CostBudget in doom_loop.rs missing max_wall_ms');
+  const budgetSrc = readRustNonTestFile(path.join(REPO_ROOT, 'crates/core/src/agent/budget.rs'));
+  assert.match(budgetSrc, /\bmax_cost_micros\b/, 'F2.2d: CostBudget in budget.rs missing max_cost_micros');
+  assert.match(budgetSrc, /\bmax_wall_ms\b/, 'F2.2d: CostBudget in budget.rs missing max_wall_ms');
 });
 
 test('T2-PEDGE-05: F2.4a-F2.4b real subagent/TeamTaskBoard lineage + Drop-guard and MCP stdio P1/P2 setpgid/killpg cleanup', async (t) => {

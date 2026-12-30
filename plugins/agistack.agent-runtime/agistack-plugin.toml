@@ -281,7 +281,7 @@ method = "POST"
 path = "/operations/{id}/review"
 auth = "required"
 permission = "agistack.agent-runtime:write"
-description = "Resume an operation or respond to a supervision pause"
+description = "Resume an eligible failed operation"
 
 [[routes]]
 response_mode = "unary"

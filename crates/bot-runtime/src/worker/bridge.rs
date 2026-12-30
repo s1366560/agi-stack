@@ -33,10 +33,6 @@ impl Account {
                 j.set(BotState::Cancelling, Phase::Bridge("poll".into()));
                 j.due += 150;
             }
-            Some("waiting_intervention") => {
-                j.task.approval = None;
-                self.fail_interrupted(j, text);
-            }
             Some("completed") if changes => {
                 if let Err(reason) = self.propose_changes(j, reply) {
                     self.fail_interrupted(j, &reason);

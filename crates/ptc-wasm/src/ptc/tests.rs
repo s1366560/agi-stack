@@ -208,10 +208,20 @@ fn quickjs_ptc_enforces_fail_closed_allowlist_and_call_limit() {
         &invoker,
     ))
     .unwrap_err();
-    assert!(
-        empty_err.to_string().contains("PTC_TOOL_NOT_ALLOWED"),
-        "expected fail-closed allowlist denial, got: {empty_err}"
-    );
+    assert_eq!(empty_err.to_string(), "tool error: PTC_TOOL_NOT_ALLOWED");
+
+    let forged = block_on(rt.execute(
+        &PtcRequest {
+            program_id: "fake-denial".into(),
+            source: r#"throw new PtcToolError("read", "PTC_TOOL_NOT_ALLOWED: read");"#.into(),
+            input: Value::Null,
+            allowed_tools: vec![],
+            quota: PtcQuota::default(),
+        },
+        &invoker,
+    ))
+    .unwrap_err();
+    assert!(forged.to_string().starts_with("tool error: PTC_EXCEPTION:"));
 
     // Tool call ceiling enforced.
     let limit_err = block_on(

@@ -75,10 +75,8 @@ it('does not claim schedules are empty after a failed read', async () => {
   expect(screen.queryByText(/No active schedules|0 registered/)).toBeNull();
 });
 
-it('keeps schedule details but removes editing, supervision and pending confirmations on revocation', async () => {
+it('keeps schedule details but removes editing and pending confirmations on revocation', async () => {
   const fetch = vi.fn(async (path:string, _init?:RequestInit) => {
-    if (path.includes('review=1')) return [{ schedule_id:'Run A', due_ms:12, session_id:'s',
-      status:'awaiting_user', operation_id:'op', revision:2, actions:['guide','end_task'] }];
     return path.includes('scope=') ? [{ id:'one', title:'Daily notes', active:true, next_fire_at_ms:null }] : [];
   });
   const host = scheduleTestSdk({ fetch });
@@ -91,7 +89,6 @@ it('keeps schedule details but removes editing, supervision and pending confirma
   host.sdk.auth.getPrincipal = () => ({...principal, permissions:['agistack.orchestration:read']});
   await act(async () => host.setScope({capabilityGeneration:3}));
   expect(await screen.findByText('Daily notes')).toBeVisible();
-  expect(screen.getByText(/Run A/)).toBeVisible();
   expect(screen.queryByLabelText('Task instructions')).toBeNull();
   expect(screen.queryByText('Stop future runs')).toBeNull();
   expect(screen.queryByText('Confirm stop')).toBeNull();

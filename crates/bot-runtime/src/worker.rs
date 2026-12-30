@@ -3,11 +3,9 @@ use tokio::task::JoinSet;
 mod bridge;
 mod lease;
 mod ownership;
-mod review;
 pub(crate) use lease::Lease;
 use lease::LEASE_MS;
 use ownership::ClaimScope;
-use review::DueReviewClaim;
 
 impl Job {
     pub(super) fn holds(&self, claim: &Job) -> bool {
@@ -155,13 +153,13 @@ impl Account {
             .jobs
             .iter()
             .filter(|(_, j)| j.runnable() && j.due <= t && (!reserved || j.interactive()))
-            .filter(|(_, j)| !self.room_stagnation_review_blocks(j, t))
             .filter(|(_, j)| scope.accepts(j, t))
             .filter(|(_, j)| j.eligible(t, starting, &gate))
             .min_by_key(|(_, j)| (!j.stopping(), !j.interactive(), j.due, j.task.created_at))
             .map(|(k, _)| k.clone());
         let Some(key) = key else {
-            return if fired {
+            return if fired || self.has_legacy_wakeup() && matches!(scope, ClaimScope::Published(_))
+            {
                 Ok(None)
             } else {
                 Err("no work".into())
@@ -585,29 +583,6 @@ impl Runtime {
                         .flatten(),
                 };
                 let Some((job, binding)) = picked else {
-                    if self.ports.is_current() {
-                        if let Ok(Some(due)) =
-                            claims.update(&key, |a| Ok(a.claim_any_due_review())).await
-                        {
-                            let caller = Caller {
-                                owner: key.clone(),
-                                auth: due.auth(),
-                            };
-                            workers.spawn(async move {
-                                match due {
-                                    DueReviewClaim::Room(room_id, claim) => {
-                                        rt.finish_room_stagnation_review(&caller, &room_id, claim)
-                                            .await;
-                                    }
-                                    DueReviewClaim::Goal(room_id, claim) => {
-                                        rt.finish_goal_stagnation_review(&caller, &room_id, claim)
-                                            .await;
-                                    }
-                                }
-                            });
-                            self.notify.notify_one();
-                        }
-                    }
                     continue;
                 };
                 if let Some(channel) = ownership::Channel::launched(&key, &job) {
@@ -682,41 +657,17 @@ impl Runtime {
                 } else {
                     a.complete(&j, &result)?;
                 }
-                let review_room = j
-                    .task
-                    .conversation_id
-                    .strip_prefix("room:")
-                    .filter(|rid| a.has_pending_stagnation_review(rid))
-                    .map(str::to_owned);
-                let goal_review_room = j
-                    .task
-                    .conversation_id
-                    .strip_prefix("room:")
-                    .filter(|rid| a.has_pending_goal_stagnation_review(rid))
-                    .map(str::to_owned);
-                Ok((
-                    (a.events.len() != before).then_some(a.seq),
-                    review_room,
-                    goal_review_room,
-                ))
+                Ok((a.events.len() != before).then_some(a.seq))
             })
             .await;
         match committed {
-            Ok((revision, review_room, goal_review_room)) => {
-                if let Some(revision) = revision {
-                    self.notify.notify_one();
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(200),
-                        self.ports.changed(&c, revision),
-                    )
-                    .await;
-                }
-                if let Some(room_id) = review_room {
-                    self.judge_room_stagnation(&c, &room_id).await;
-                }
-                if let Some(room_id) = goal_review_room {
-                    self.judge_room_goal_stagnation(&c, &room_id).await;
-                }
+            Ok(Some(revision)) => {
+                self.notify.notify_one();
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    self.ports.changed(&c, revision),
+                )
+                .await;
             }
             Err(error) if error != "stale lease" => {
                 tracing::warn!(code = "COMMIT_UNCONFIRMED", "Bot completion not committed")

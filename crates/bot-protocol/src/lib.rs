@@ -145,10 +145,6 @@ dto!(BotRoom {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)] pub past_goals: Option<Vec<BotGroupGoal>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)] pub idle_paused: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)] pub idle_pause_reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "Record<string, number>")]
     pub part_cutoffs: Option<std::collections::BTreeMap<String, i64>>,
 });
@@ -522,8 +518,6 @@ mod selected_tests {
         assert_eq!(room.board_tasks, None);
         assert_eq!(room.goal, None);
         assert_eq!(room.past_goals, None);
-        assert_eq!(room.idle_paused, None);
-        assert_eq!(room.idle_pause_reason, None);
         assert_eq!(room.part_cutoffs, None);
 
         let env: BotEnvelope = serde_json::from_str(

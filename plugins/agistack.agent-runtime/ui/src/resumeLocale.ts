@@ -17,8 +17,6 @@ export const resumeEn = {
   'resume.verifyTarget': 'Could not confirm the target or permission. Check the original window and task progress.',
   'resume.recheck': 'Check again',
   'resume.modelRetry': 'Model retry',
-  'resume.supervisorUnavailable': 'Review unavailable. Progress saved.',
-  'resume.supervisorPaused': 'No progress after adjustment. Add instructions.',
 } as const;
 
 export const resumeZhCN = {
@@ -40,6 +38,4 @@ export const resumeZhCN = {
   'resume.verifyTarget': '未能确认目标或授权状态。请核对原窗口和任务进度。',
   'resume.recheck': '重新检查',
   'resume.modelRetry': '模型重试',
-  'resume.supervisorUnavailable': '无法评估执行进度，已暂停。',
-  'resume.supervisorPaused': '调整后仍无进展，请补充指令。',
 } as const;

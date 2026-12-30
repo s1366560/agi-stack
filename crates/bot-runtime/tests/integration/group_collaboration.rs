@@ -16,7 +16,7 @@ use crate::common::sqlite;
 
 mod post_and_permissions;
 mod review_fixes;
-mod stagnation_and_stop;
+mod stop;
 
 pub(crate) fn owner() -> Owner {
     Owner {
@@ -212,10 +212,7 @@ where
                 .iter()
                 .map(|t| (&t.task_id, &t.conversation_id, &t.bot_id, t.state))
                 .collect::<Vec<_>>(),
-            snap.rooms
-                .iter()
-                .map(|r| (&r.id, r.idle_paused))
-                .collect::<Vec<_>>(),
+            snap.rooms.iter().map(|r| &r.id).collect::<Vec<_>>(),
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -250,13 +247,6 @@ pub(crate) fn workspace_catalog() -> Vec<Value> {
         json!({"name": "patch", "binding": "b-patch", "parameters": {"type": "object", "properties": {}}}),
         json!({"name": "bash", "binding": "b-bash", "parameters": {"type": "object", "properties": {}}}),
     ]
-}
-
-pub(crate) fn pause_verdict(reason: &str) -> Result<Value> {
-    Ok(json!({
-        "tool": "bot_stagnation_verdict",
-        "arguments": {"verdict": "pause_room", "reason": reason}
-    }))
 }
 
 pub(crate) async fn new_bot(rt: &Runtime, c: &Caller, name: &str) -> BotDefinition {

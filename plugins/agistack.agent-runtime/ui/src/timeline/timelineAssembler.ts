@@ -67,6 +67,22 @@ export {
   type TimelineUserMessage,
 };
 
+// Old logs used the same end reason for approval requests and discontinued
+// progress checks. Only a recorded pause in this turn identifies the latter.
+function endedByLegacyPause(events: readonly SessionEventDto[], end: number, turn: number) {
+  for (let i = end - 1; i >= 0; i--) {
+    const {payload} = events[i];
+    if (payload.type === 'turn_start' || payload.type === 'turn_end') break;
+    if (payload.type !== 'plugin_custom' || payload.data.plugin_id !== 'agistack.agent-runtime' ||
+        payload.data.event_type !== 'supervisor.review.v1') continue;
+    const data = payload.data.payload;
+    if (data && typeof data === 'object' && 'turn' in data && data.turn === turn && 'decision' in data) {
+      return data.decision === 'paused' || data.decision === 'unavailable';
+    }
+  }
+  return false;
+}
+
 /**
  * Pure chronological event-sourced Timeline assembler aligned 1:1 with
  * `deepseek-harness` (`ui-chat/process-groups.ts` + `ui-conversation/message.ts`)
@@ -152,7 +168,10 @@ export function applyTimelineEvent(
         if (turn.startedAtMs > 0 && ev.timestamp_ms >= turn.startedAtMs) {
           turn.durationMs = ev.timestamp_ms - turn.startedAtMs;
         }
-        const reason = String(data.reason ?? 'completed').toLowerCase();
+        const recorded = String(data.reason ?? 'completed').toLowerCase();
+        const reason = recorded === 'awaiting_human' && state.pendingApprovalTurn !== evTurn &&
+          endedByLegacyPause(events, evIdx, evTurn)
+          ? 'error' : recorded;
         turn.endReason = reason;
         if (reason === 'aborted' || reason === 'cancelled') {
           turn.status = 'stopped';

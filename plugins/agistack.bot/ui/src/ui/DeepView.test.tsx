@@ -7,7 +7,7 @@ import { ActionCard } from '../ActionCard';
 import { draftBot, type BotClient } from '../client';
 import { Conversation } from '../Conversation';
 import { message, task } from '../fixtures';
-import { RecoveryActions, RoomPausedCard } from '../RecoveryActions';
+import { RecoveryActions } from '../RecoveryActions';
 import { ThreadRow } from '../ThreadRows';
 import { DeepView, DeepViewRow } from './DeepView';
 import { DeepViewDiff } from './DeepViewDiff';
@@ -166,7 +166,7 @@ describe('computeLineDiff and DeepViewDiff', () => {
   });
 });
 
-describe('DeepView cards: approvals, write/edit/patch previews, recovery and room pause', () => {
+describe('DeepView cards: approvals, write/edit/patch previews and recovery', () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
@@ -254,7 +254,7 @@ describe('DeepView cards: approvals, write/edit/patch previews, recovery and roo
     );
   });
 
-  it('renders recovery cards and room-pause Resume card inside DeepView', async () => {
+  it('renders tool permission recovery inside DeepView', () => {
     const control = vi.fn(async (_cmd: BotControl) => true);
     const blockedTask = task({
       state: 'waiting_input',
@@ -272,28 +272,18 @@ describe('DeepView cards: approvals, write/edit/patch previews, recovery and roo
     });
 
     const { container } = render(
-      <>
-        <RecoveryActions
-          task={blockedTask}
-          tasks={[blockedTask]}
-          control={control}
-          bots={[chief]}
-          settings={vi.fn()}
-          reply={vi.fn()}
-        />
-        <RoomPausedCard
-          room={{ ...activeRoom, idle_paused: true, idle_pause_reason: 'Stagnation limit reached' }}
-          control={control}
-        />
-      </>,
+      <RecoveryActions
+        task={blockedTask}
+        tasks={[blockedTask]}
+        control={control}
+        bots={[chief]}
+        settings={vi.fn()}
+        reply={vi.fn()}
+      />,
     );
 
-    expect(container.querySelectorAll('.bt-deepview').length).toBe(2);
-    expect(screen.getByText('Stagnation limit reached')).toBeVisible();
-    fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
-    await waitFor(() =>
-      expect(control).toHaveBeenCalledWith(expect.objectContaining({ action: 'resume_room', task_id: 'eng' })),
-    );
+    expect(container.querySelectorAll('.bt-deepview')).toHaveLength(1);
+    expect(screen.getByText(/Check tool permissions/)).toBeVisible();
   });
 });
 

@@ -166,7 +166,6 @@ async fn run(root: PathBuf, phase: &str) -> SessionLog {
         spill: None,
         hooks: &p,
         clock: &p,
-        supervisor: None,
         max_steps_per_turn: 1,
     };
     let mut session = if matches!(

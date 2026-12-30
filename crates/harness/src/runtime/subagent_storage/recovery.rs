@@ -16,7 +16,7 @@ pub(super) fn settlement(
             if let Some(record) = pause::parse(input, log.id())
                 .filter(|r| r.child_session_id == target || r.path == target)
             {
-                let receipt = pause::waiting(record);
+                let receipt = pause::receipt(record);
                 if found.as_ref().is_some_and(|prev| prev != &receipt) {
                     return Err(CoreError::Plan(
                         "ambiguous subagent receipt; verify child session id".into(),
@@ -93,11 +93,7 @@ impl HarnessRuntime {
         target: &str,
         tenant: Option<&str>,
     ) -> CoreResult<Option<SubagentSettledEvent>> {
-        let mut result = settlement(&self.parent_history(sid, tenant).await?, target)?;
-        if let Some(receipt) = &mut result {
-            self.reconcile_child_end(sid, tenant, receipt).await?;
-        }
-        Ok(result)
+        settlement(&self.parent_history(sid, tenant).await?, target)
     }
 }
 
@@ -159,7 +155,11 @@ pub(in crate::runtime) fn previous_spawn(
                 };
                 let mut outcome: SubagentSpawnOutcome =
                     serde_json::from_str(text).map_err(|_| unknown())?;
-                if SubagentSettledEvent::is_pause(&outcome.reason) {
+                if pause::retired(&outcome.reason) {
+                    outcome.status = "failed".into();
+                    outcome.reason = "aborted".into();
+                    outcome.final_text = None;
+                } else if SubagentSettledEvent::is_pause(&outcome.reason) {
                     outcome.status = "awaiting_human".into();
                     outcome.final_text = None;
                 }

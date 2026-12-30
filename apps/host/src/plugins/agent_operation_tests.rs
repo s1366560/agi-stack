@@ -389,6 +389,9 @@ async fn legacy_tool_errors_follow_the_turn_end_and_review_routes_are_retired() 
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[path = "legacy_hold_tests.rs"]
+mod legacy_hold_tests;
+
 #[tokio::test]
 async fn restart_before_second_step_competing_resume() {
     competing_resume(false).await;
@@ -505,85 +508,6 @@ async fn competing_resume(delayed: bool) {
     kernel.dispose().await;
     std::fs::remove_dir_all(dir).unwrap();
 }
-
-#[tokio::test]
-async fn supervision_pause_reason_survives_restart_without_disclosing_evidence() {
-    use agistack_core::{
-        ports::{CoreError, CoreResult},
-        DerivedModelMessage, EpochHeader, ModelStepOutput, StopReason, ToolCallSpec,
-    };
-    struct Repeated(bool);
-    #[async_trait::async_trait]
-    impl SurfaceModelPort for Repeated {
-        fn supervision_binding(&self) -> Option<String> {
-            Some("test-endpoint".into())
-        }
-        async fn generate_step(
-            &self,
-            h: &EpochHeader,
-            m: &[DerivedModelMessage],
-        ) -> CoreResult<ModelStepOutput> {
-            let mut output = LocalEchoModel.generate_step(h, m).await?;
-            output.stop_reason = Some(StopReason::ToolUse);
-            output.tool_calls = if h.tool_names == ["submit_supervisor_verdict"] {
-                if self.0 {
-                    return Err(CoreError::Llm("private-evidence".into()));
-                }
-                vec![ToolCallSpec {
-                    call_id: "review".into(),
-                    name: "submit_supervisor_verdict".into(),
-                    raw_arguments:
-                        json!({"health":"looping","next":"reassign","rationale":"private-evidence"})
-                            .to_string(),
-                }]
-            } else {
-                (1..=3)
-                    .map(|i| ToolCallSpec {
-                        call_id: format!("ping-{}-{i}", m.len()),
-                        name: "test_ping".into(),
-                        raw_arguments: "{}".into(),
-                    })
-                    .collect()
-            };
-            Ok(output)
-        }
-    }
-    let p = make_principal("tenant-a", "member");
-    for (failure, code) in [(true, "SUPERVISOR_UNAVAILABLE"), (false, "LOOP_PAUSED")] {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&dir).unwrap();
-        for restart in [false, true] {
-            let (kernel, _pm, rt, sqlite) =
-                boot_cloud_agent_stack(&dir, &dir.join("test.db")).await;
-            kernel.attach_journal_port(Arc::new(sqlite.journal()));
-            kernel.attach_identity_port(Arc::new(Members));
-            rt.rebind_model("test", "test", Arc::new(Repeated(failure)), true);
-            let (status, receipt) = if restart {
-                lookup(&kernel, &p).await
-            } else {
-                submit(&kernel, &p, "hello").await
-            };
-            assert_eq!(status, 200, "{receipt}");
-            assert_eq!(receipt["status"], "awaiting_user", "{receipt}");
-            assert_eq!(receipt["failure"]["code"], code, "{receipt}");
-            assert!(!receipt.to_string().contains("private-evidence"));
-            if restart {
-                let actions = receipt["failure"]["actions"].as_array().unwrap();
-                assert!(actions.contains(&json!("end_task")), "{receipt}");
-                assert!(actions.contains(&json!(if failure { "reassess" } else { "guide" })));
-                assert!(!actions.contains(&json!("resume")));
-            }
-            kernel.dispose().await;
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-}
-
-#[path = "desktop_permission_resume.rs"]
-mod desktop_permission_resume;
-
-#[path = "agent_resume_integration.rs"]
-mod integration;
 
 #[tokio::test]
 async fn upgrading_before_admission_does_not_consume_the_request_id() {
@@ -740,9 +664,6 @@ mod remote;
 
 #[path = "agent_quota_tests.rs"]
 mod agent_quota;
-
-#[path = "agent_supervision_tests.rs"]
-mod supervision;
 
 #[path = "agent_ask_user_tests.rs"]
 mod ask_user;

@@ -38,8 +38,6 @@ fn optional_none_fields_are_omitted_on_serialization() {
         "board_tasks",
         "goal",
         "past_goals",
-        "idle_paused",
-        "idle_pause_reason",
         "part_cutoffs",
     ] {
         assert!(room.get(key).is_none(), "BotRoom should omit {key}");

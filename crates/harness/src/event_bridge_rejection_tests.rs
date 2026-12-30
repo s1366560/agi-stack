@@ -268,7 +268,6 @@ async fn pre_dispatch_unregistered_and_malformed_json_are_rejected_without_unkno
         spill: None,
         hooks: &hook,
         clock: &clock,
-        supervisor: None,
         max_steps_per_turn: 4,
     };
     let mut session = SessionLog::new("sess-b1");
@@ -361,7 +360,6 @@ async fn provider_failures_preserve_effect_metadata_and_allow_further_calls() {
             spill: None,
             hooks: &hook,
             clock: &clock,
-            supervisor: None,
             max_steps_per_turn: 4,
         };
         let mut session = SessionLog::new(format!("sess-{label}"));
@@ -424,7 +422,6 @@ async fn provider_failures_preserve_effect_metadata_and_allow_further_calls() {
             spill: None,
             hooks: &hook,
             clock: &clock,
-            supervisor: None,
             max_steps_per_turn: 3,
         };
         let t2 = retry_driver

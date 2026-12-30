@@ -186,10 +186,6 @@ impl SystemPromptOverrideModel {
 
 #[async_trait]
 impl SurfaceModelPort for SystemPromptOverrideModel {
-    fn supervision_binding(&self) -> Option<String> {
-        self.inner.supervision_binding()
-    }
-
     async fn generate_step(
         &self,
         header: &EpochHeader,
@@ -216,12 +212,6 @@ impl SurfaceModelPort for SystemPromptOverrideModel {
         cancel: Option<&LoopCancellation>,
         route: &StepRoute,
     ) -> CoreResult<ModelStepOutput> {
-        if route.supervisor_target.is_some() {
-            return self
-                .inner
-                .stream_attempt(request, on_frame, cancel, route)
-                .await;
-        }
         let view = self.scoped_messages(request.messages);
         self.inner
             .stream_attempt(

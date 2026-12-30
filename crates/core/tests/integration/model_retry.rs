@@ -102,7 +102,6 @@ fn simulate_with_hooks(
         spill: None,
         hooks,
         clock,
-        supervisor: None,
         max_steps_per_turn: 1,
     };
     let _out = futures::executor::block_on(driver.run_turn_with_options(
@@ -325,6 +324,34 @@ fn a_replayed_turn_cannot_buy_another_budget() {
     let replay = SessionLog::from_events("session", original, 0).unwrap();
     simulate_with_hooks(&model, &VirtualClock::default(), &NoopLoopHook, replay);
     assert_eq!(model.calls.load(Ordering::SeqCst), 6);
+}
+
+#[test]
+fn retired_turn_reservations_cannot_restart_generation_after_a_crash() {
+    let model = Model::default();
+    for kind in [
+        "supervisor.attempt.v1",
+        "supervisor.review.v1",
+        "supervisor.intervention.v1",
+    ] {
+        let mut log = SessionLog::new("session");
+        log.append(
+            Event::PluginCustom {
+                plugin_id: "agistack.agent-runtime".into(),
+                event_type: kind.into(),
+                payload: serde_json::json!({"turn":1,"step":8}),
+            },
+            0,
+            None,
+            vec![],
+            "old",
+            true,
+        )
+        .unwrap();
+        let replay = SessionLog::from_events("session", log.events().to_vec(), 0).unwrap();
+        simulate_with_hooks(&model, &VirtualClock::default(), &NoopLoopHook, replay);
+        assert_eq!(model.calls.load(Ordering::SeqCst), 0, "{kind}");
+    }
 }
 
 #[test]

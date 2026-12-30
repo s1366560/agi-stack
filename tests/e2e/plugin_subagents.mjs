@@ -46,16 +46,11 @@ test('signed subagent tools create, wait for and cancel children within the pare
   const events = sid => get(sessions + sid + '/events');
   const blocked = Promise.withResolvers();
   const slow=Promise.withResolvers();
-  let holdingReview=false, slowReviews=0;
+  let slowRequests=0;
   let started = false;
   const queuedTools = new Map();
   mock.setDefaultTurn(async ({body}) => {
     const last = body.messages?.at(-1);
-    if (body.tools?.some(tool => tool.function?.name === 'submit_supervisor_verdict')) {
-      if (holdingReview) { slowReviews++; await slow.promise; }
-      return { toolCalls: [{ id: 'review', name: 'submit_supervisor_verdict',
-        arguments: { health: 'goal_drift', next: 'escalate', rationale: 'Request owner guidance.' } }] };
-    }
     if (last?.role === 'user') {
       const text = JSON.stringify(last);
       for (const [key, turn] of queuedTools) {
@@ -64,8 +59,13 @@ test('signed subagent tools create, wait for and cancel children within the pare
           return turn;
         }
       }
-      if (text.includes('paused-child')) {
-        return { toolCalls: [1, 2, 3].map(n => ({ id: 'paused-' + n, name: 'list_subagents', arguments: {} })) };
+      if (text.includes('slow-child')) {
+        slowRequests++;
+        await slow.promise;
+        return { text: 'slow child completed' };
+      }
+      if (text.includes('repeated-child')) {
+        return { toolCalls: [1, 2, 3].map(n => ({ id: 'repeated-' + n, name: 'list_subagents', arguments: {} })) };
       }
       if (text.includes('blocked-child')) {
         return { text: 'must never commit', beforeChunk: async () => { started = true; await blocked.promise; } };
@@ -87,7 +87,6 @@ test('signed subagent tools create, wait for and cancel children within the pare
         assert.ok(text, 'denial includes an error');
         return { error: text };
       }
-      // A repeated call may have a separate loop advisory after the tool output.
       return JSON.parse(result.content[0].text);
     } finally {
       queuedTools.delete(prompt);
@@ -156,45 +155,26 @@ test('signed subagent tools create, wait for and cancel children within the pare
     assert.deepEqual(entries.map(item => item.child_session_id), [target, second.child_session_id]);
     assert.ok(entries.every(item => item.parent_session_id === parent));
 
-    const paused = await invoke('create-pending', 'spawn_subagent', { mode: 'spawn', prompt: 'paused-child', wait: true });
-    assert.equal(paused.status, 'awaiting_human', paused.error);
-    assert.equal(paused.reason, 'LOOP_PAUSED');
-    assert.equal(paused.operation_id, paused.child_session_id);
-    const firstWaitRequest = mock.requests.length;
-    const pending = await invoke('wait-pending', 'wait_subagent', { target: paused.child_session_id });
-    const firstWaitMessages = mock.requests.slice(firstWaitRequest)
-      .find(request => request.body?.messages?.length)?.body.messages;
-    assert.ok(JSON.stringify(firstWaitMessages?.at(-1) ?? {}).includes('Tool request wait-pending'),
-      'a child pause notice must not displace the actual user prompt');
-    assert.equal(pending.status, 'awaiting_human');
-    assert.equal(pending.operation_id, paused.operation_id);
-    assert.equal(pending.stop_reason, paused.reason);
-    assert.ok(!Object.hasOwn(pending, 'failed'));
-    assert.ok((await invoke('other-end', 'cancel_subagent', { target: paused.child_session_id }, other)).error);
-    const ended = await invoke('end-pending', 'cancel_subagent', { target: paused.child_session_id });
-    assert.deepEqual(ended.cancelled, [paused.child_session_id]);
-    const stopped = await invoke('wait-ended', 'wait_subagent', { target: paused.child_session_id });
-    assert.equal(stopped.stop_reason, 'aborted');
-    assert.equal(stopped.failed, true);
+    const repeated = await invoke('create-repeated', 'spawn_subagent', {mode:'spawn', prompt:'repeated-child', wait:true});
+    assert.equal(repeated.reason,'completed',repeated.error);
+    const log=await events(repeated.child_session_id);
+    for (const n of [1,2,3]) assert.equal(findToolResults(log,'repeated-'+n).length,1);
+    assert.equal(findEventsByType(log,'plugin_custom').some(e=>getEventData(e).event_type.startsWith('supervisor.')),false);
 
-    // The review may outlive a single guest invocation. Only wait for the
-    // original child, even when no verdict is ready at the first poll.
-    holdingReview=true;
-    const running = await invoke('create-slow','spawn_subagent',{mode:'spawn',prompt:'paused-child slow',wait:true});
+    // A child may outlive a single guest invocation. Poll its original identity.
+    const running = await invoke('create-slow','spawn_subagent',{mode:'spawn',prompt:'slow-child',wait:true});
     assert.equal(running.status,'active',running.error);
     assert.equal(running.operation_id,running.child_session_id);
     assert.ok(running.child_session_id);
     const slowWait = await invoke('wait-slow','wait_subagent',{target:running.child_session_id});
     assert.equal(slowWait.status,'pending',slowWait.error);
     assert.equal(slowWait.target,running.child_session_id);
-    assert.equal(slowReviews,1);
-    holdingReview=false;
+    assert.equal(slowRequests,1);
     slow.resolve();
     const pendingSlow = await invoke('slow-settled','wait_subagent',{target:running.child_session_id});
-    assert.equal(pendingSlow.status,'awaiting_human',pendingSlow.error);
-    assert.equal(pendingSlow.operation_id,running.operation_id);
-    assert.equal(pendingSlow.stop_reason,'LOOP_PAUSED');
-    assert.deepEqual((await invoke('end-slow','cancel_subagent',{target:running.child_session_id})).cancelled,[running.child_session_id]);
+    assert.equal(pendingSlow.stop_reason,'completed',pendingSlow.error);
+    assert.equal(pendingSlow.failed,false);
+    assert.equal(pendingSlow.summary,'slow child completed');
     assert.equal((await catalog()).filter(entry=>entry.child_session_id===running.child_session_id).length,1);
 
     const edit = { id: task.id, expected_revision: 1, status: 'in_progress', owner_id: target };

@@ -275,20 +275,7 @@ impl Operations {
                             principal: req.principal.clone(),
                             journal: journal?,
                         };
-                        if req.body.len() > 32 * 1024 {
-                            return Err(error("INVALID_OPERATION"));
-                        }
                         match req.query_param("action") {
-                            Some("supervision_retry") => {
-                                let input =
-                                    req.json_body().map_err(|_| error("INVALID_OPERATION"))?;
-                                Box::pin(ops.retry_supervision(&store, id, input)).await
-                            }
-                            Some("supervision") => {
-                                let input =
-                                    req.json_body().map_err(|_| error("INVALID_OPERATION"))?;
-                                ops.supervise(&store, id, input).await
-                            }
                             Some("resume") if req.body.len() <= 4096 => {
                                 let input =
                                     req.json_body().map_err(|_| error("INVALID_OPERATION"))?;

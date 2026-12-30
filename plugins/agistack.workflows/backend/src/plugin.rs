@@ -101,7 +101,6 @@ impl CloudDocuments {
 
 struct EventBusWorkflowExecutor {
     session_identity: Option<String>,
-    intervention: Option<agistack_workflows_contracts::WorkflowIntervention>,
     session: Option<BoundSession>,
     host: ScopedHostApi,
     principal: PrincipalContext,
@@ -178,9 +177,6 @@ impl EventBusWorkflowExecutor {
 impl WorkflowExecutorPort for EventBusWorkflowExecutor {
     fn tracks_operations(&self) -> bool {
         self.session_identity.is_some()
-    }
-    fn intervention(&self) -> Option<&agistack_workflows_contracts::WorkflowIntervention> {
-        self.intervention.as_ref()
     }
     async fn agent_operation(
         &self,
@@ -392,7 +388,6 @@ impl ZeroPrivilegePlugin for WorkflowsPlugin {
                             None => None,
                         };
                         let exec = EventBusWorkflowExecutor {
-                            intervention: None,
                             session_identity: None,
                             session,
                             host: h,
@@ -548,11 +543,6 @@ impl ZeroPrivilegePlugin for WorkflowsPlugin {
                             Ok(v) => v,
                             Err(e) => return PluginHttpResponse::error(400, e),
                         };
-                        if body.intervention.is_some()
-                            && (body.resume_run_id.is_none() || req.body.len() > 32 * 1024)
-                        {
-                            return PluginHttpResponse::error(400, "invalid workflow intervention");
-                        }
                         let create = body.session_id.is_none();
                         if (create && (body.decision.is_some() || body.resume_run_id.is_some()))
                             || (body.decision.is_some() && body.resume_run_id.is_some())
@@ -606,7 +596,6 @@ impl ZeroPrivilegePlugin for WorkflowsPlugin {
                             None
                         };
                         let exec = EventBusWorkflowExecutor {
-                            intervention: body.intervention.clone(),
                             session_identity,
                             session,
                             host: h,

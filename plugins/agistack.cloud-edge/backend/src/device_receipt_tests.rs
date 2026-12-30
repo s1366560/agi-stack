@@ -364,7 +364,14 @@ async fn cloud_turn_queries_lost_receipt_without_promoting_acceptance_to_complet
     let server = tokio::spawn(async move {
         let mut ids = Vec::new();
         let mut sessions = Vec::new();
-        for first_status in ["accepted", "completed", "awaiting_user", "lost"] {
+        for first_status in [
+            "accepted",
+            "completed",
+            "awaiting_user",
+            "lost",
+            "LOOP_PAUSED",
+            "approval",
+        ] {
             let mut request = Vec::new();
             let (mut first, _) = listener.accept().await.unwrap();
             while !request.ends_with(b"}") {
@@ -379,6 +386,14 @@ async fn cloud_turn_queries_lost_receipt_without_promoting_acceptance_to_complet
                 .0
                 .to_owned();
             let body: Value = serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
+            if matches!(first_status, "LOOP_PAUSED" | "approval") {
+                assert!(body["operation_id"].is_null());
+                let reply = json!({"session_id":sid,"turn":1,"reason":"awaiting_human",
+                    "pause_code":(first_status != "approval").then_some(first_status)})
+                .to_string();
+                first.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",reply.len(),reply).as_bytes()).await.unwrap();
+                continue;
+            }
             let op = body["operation_id"].as_str().unwrap();
             ids.push(op.to_owned());
             sessions.push(sid.clone());
@@ -437,7 +452,7 @@ Connection: close
     for (op, reason) in [
         ("a", "accepted"),
         ("b", "completed"),
-        ("c", "supervisor_unavailable"),
+        ("c", "error"),
         ("d", "unknown"),
     ] {
         client.paired_cloud_sessions.write().unwrap().clear();
@@ -498,6 +513,23 @@ Connection: close
         );
         assert!(client.paired_cloud_sessions.read().unwrap().is_empty());
     }
+    for reason in ["error", "awaiting_human"] {
+        let answer = client
+            .proxy_turn_to_cloud(
+                &PrincipalContext::local_desktop(),
+                "local",
+                &ExecutionTarget::Cloud,
+                RemoteTurn::Dispatch {
+                    message: "same",
+                    preset_id: None,
+                    operation_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer["reason"], reason);
+        assert!(answer["pause_code"].is_null());
+    }
     server.await.unwrap();
     kernel.dispose().await;
 }
@@ -516,10 +548,25 @@ async fn agent_resume_on_original_device_is_reconciled_without_a_second_dispatch
         "cloud-task-{}",
         Uuid::new_v5(&Uuid::NAMESPACE_OID, key.as_bytes())
     );
+    // Cached legacy notices cannot trigger an Agent query or cancellation.
+    let client = CloudEdgeClient::new(host.clone(), "desktop".into()).unwrap();
+    client.set_allow_remote_dispatch(true);
+    for code in ["LOOP_PAUSED", "SUPERVISOR_UNAVAILABLE"] {
+        let retired = DeviceTunnelFrame::TaskPaused {
+            task_id: "task-1".into(),
+            remote_session_id: sid.clone(),
+            code: code.into(),
+        };
+        host.storage_set("default", &key, json!(retired))
+            .await
+            .unwrap();
+        assert!(matches!(client.saved_receipt(&key,"task-1").await.unwrap(),
+            Some(DeviceTunnelFrame::TaskFailed{error,..}) if error=="AGENT_FAILED"));
+    }
     let paused = DeviceTunnelFrame::TaskPaused {
         task_id: "task-1".into(),
         remote_session_id: sid.clone(),
-        code: "LOOP_PAUSED".into(),
+        code: "AWAITING_HUMAN".into(),
     };
     host.storage_set("default", &key, json!(paused))
         .await
@@ -536,7 +583,6 @@ async fn agent_resume_on_original_device_is_reconciled_without_a_second_dispatch
         Box::pin(async move{Ok(json!({"session_id":env.payload["session_id"],"operation_id":env.payload["operation_id"],
             "status":"completed","final_text":"finished"}))})
     }),&effects).unwrap();
-    let client = CloudEdgeClient::new(host.clone(), "desktop".into()).unwrap();
     client.set_allow_remote_dispatch(false);
     assert!(matches!(
         client.saved_receipt(&key, "task-1").await.unwrap(),

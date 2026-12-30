@@ -17,10 +17,8 @@ fn kind_slug(kind: BotInboxKind) -> &'static str {
         BotInboxKind::Question => "question",
         BotInboxKind::WorkspaceChoice => "workspace_choice",
         BotInboxKind::PolicyBlock => "policy_block",
-        BotInboxKind::GoalWaiting => "goal_waiting",
         BotInboxKind::Failed => "failed",
         BotInboxKind::MissingModel => "missing_model",
-        BotInboxKind::RoomPaused => "room_paused",
         BotInboxKind::MemoryProposal => "memory_proposal",
         BotInboxKind::Unknown => "unknown",
     }
@@ -202,49 +200,6 @@ impl Account {
                     });
                 }
                 _ => {}
-            }
-        }
-
-        for room in self.rooms.values().filter(|r| !r.archived) {
-            let conv = format!("room:{}", room.id);
-            if let Some(goal) = room
-                .goal
-                .as_ref()
-                .filter(|g| g.status == BotGoalStatus::Active && g.waiting_user)
-            {
-                let ref_id = goal.id.clone();
-                items.push(BotInboxItem {
-                    id: format!("{}:{ref_id}", kind_slug(BotInboxKind::GoalWaiting)),
-                    group: BotInboxGroup::Decide,
-                    kind: BotInboxKind::GoalWaiting,
-                    ref_id,
-                    conversation_id: conv.clone(),
-                    bot_id: Some(room.host_id.clone()),
-                    room_id: Some(room.id.clone()),
-                    task_id: None,
-                    title: clip(&goal.title, 120),
-                    summary: clip(&goal.objective, 200),
-                    created_at: goal.updated_at.max(goal.created_at),
-                });
-            }
-            if room.idle_paused == Some(true) {
-                let ref_id = room.id.clone();
-                items.push(BotInboxItem {
-                    id: format!("{}:{ref_id}", kind_slug(BotInboxKind::RoomPaused)),
-                    group: BotInboxGroup::Fix,
-                    kind: BotInboxKind::RoomPaused,
-                    ref_id,
-                    conversation_id: conv,
-                    bot_id: Some(room.host_id.clone()),
-                    room_id: Some(room.id.clone()),
-                    task_id: None,
-                    title: format!("{} paused", room.name),
-                    summary: room
-                        .idle_pause_reason
-                        .clone()
-                        .unwrap_or_else(|| "Room paused due to stagnation".into()),
-                    created_at: 0,
-                });
             }
         }
 

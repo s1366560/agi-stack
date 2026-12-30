@@ -24,7 +24,6 @@ pub mod session_workspace;
 mod starter;
 pub mod state_ports;
 pub mod subagent_tools;
-pub mod supervisor;
 pub mod terminal;
 pub mod worktree;
 
@@ -61,6 +60,5 @@ pub use subagent_tools::{
     CANCEL_SUBAGENT_TOOL, LIST_SUBAGENTS_TOOL, SPAWN_SUBAGENT_TOOL, TEAM_TASK_CREATE_TOOL,
     TEAM_TASK_LIST_TOOL, TEAM_TASK_UPDATE_TOOL, WAIT_SUBAGENT_TOOL,
 };
-pub use supervisor::{LlmSupervisor, SupervisorAuditHook, SupervisorAuditRecord};
 pub use terminal::{TerminalManager, TerminalSessionInfo};
 pub use worktree::{WorktreeInfo, WorktreeService};

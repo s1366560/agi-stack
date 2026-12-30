@@ -136,7 +136,6 @@ fn mid_stream_abort_persists_interrupted_assistant_message_and_skips_when_empty(
         spill: None,
         hooks: &NoopLoopHook,
         clock: &FixedClock(10),
-        supervisor: None,
         max_steps_per_turn: 4,
     };
     let res1 = futures::executor::block_on(driver1.run_turn_with_options(
@@ -197,7 +196,6 @@ fn mid_stream_abort_persists_interrupted_assistant_message_and_skips_when_empty(
         spill: None,
         hooks: &NoopLoopHook,
         clock: &FixedClock(10),
-        supervisor: None,
         max_steps_per_turn: 4,
     };
     let res2 = futures::executor::block_on(driver2.run_turn_with_options(
@@ -350,7 +348,6 @@ fn rolling_buffer_unordered_pool_avoids_hol_blocking_and_preserves_output_order(
         spill: None,
         hooks: &NoopLoopHook,
         clock: &FixedClock(10),
-        supervisor: None,
         max_steps_per_turn: 4,
     };
     let res = futures::executor::block_on(driver.run_turn_with_options(
@@ -530,7 +527,6 @@ fn per_step_tool_provider_mutable_pre_step_and_request_context_route_recording()
         spill: None,
         hooks: &RewritingHook,
         clock: &FixedClock(10),
-        supervisor: None,
         max_steps_per_turn: 4,
     };
     let res = futures::executor::block_on(driver.run_turn_with_options(
@@ -663,7 +659,6 @@ fn before_model_hook_fatal_error_closes_open_step_and_turn_for_fork() {
         spill: None,
         hooks: &FailingBeforeModelHook,
         clock: &FixedClock(10),
-        supervisor: None,
         max_steps_per_turn: 4,
     };
 

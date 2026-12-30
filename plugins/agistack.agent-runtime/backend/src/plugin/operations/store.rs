@@ -60,17 +60,22 @@ fn unavailable() -> RuntimeError {
     RuntimeError::Other("OPERATION_STORAGE".into())
 }
 
-// Older hosts stored interrupted tool calls as nonterminal operations. Report
-// those as failures while preserving the diagnostic, revision and original log.
+// Read retired holds as failures without rewriting history or re-dispatching.
 fn normalize_legacy_receipt(receipt: &mut OperationReceipt) {
-    if receipt.status != OperationStatus::Unknown {
+    let Some(failure) = receipt.failure.as_mut() else {
         return;
-    }
-    if let Some(failure) = receipt
-        .failure
-        .as_mut()
-        .filter(|f| f.code == "TOOL_OUTCOME_UNKNOWN")
-    {
+    };
+    if matches!(
+        (receipt.status, failure.code.as_str()),
+        (OperationStatus::Unknown, "TOOL_OUTCOME_UNKNOWN")
+            | (
+                OperationStatus::AwaitingUser,
+                "LOOP_PAUSED"
+                    | "SUPERVISOR_UNAVAILABLE"
+                    | "REMOTE_LOOP_PAUSED"
+                    | "REMOTE_SUPERVISOR_UNAVAILABLE"
+            )
+    ) {
         receipt.status = OperationStatus::Failed;
         failure.code = "AGENT_EXECUTION_FAILED".into();
         failure.actions = vec![RecoveryAction::CopyDiagnostic];
@@ -118,51 +123,6 @@ impl Store {
                 Ok(value)
             })
             .transpose()
-    }
-
-    /// Only the exact, still-open operation can supply a saved decision. Never
-    /// expose its guidance or model confirmation in a public receipt.
-    pub(super) async fn decision(
-        &self,
-        record: &Record,
-    ) -> RuntimeResult<Option<agistack_contracts::recovery::AgentSupervisionRequest>> {
-        let Some(seq) = record.receipt.revision.and_then(|s| i64::try_from(s).ok()) else {
-            return Err(unavailable());
-        };
-        if record.remote
-            || record.sender.is_some()
-            || record.receipt.status != OperationStatus::Accepted
-            || !record.digest.starts_with("supervision:")
-        {
-            return Ok(None);
-        }
-        let rows = self
-            .journal
-            .page(
-                &self.principal.tenant_id,
-                &self.principal.user_id,
-                JournalQuery {
-                    category: INPUT.into(),
-                    channel: self.channel(&record.receipt.operation_id),
-                    through: seq,
-                    reverse: true,
-                    limit: 1,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        let Some(row) = rows.first().filter(|row| row.seq == seq) else {
-            return Ok(None);
-        };
-        let input: agistack_contracts::recovery::AgentSupervisionRequest =
-            serde_json::from_str(&row.body).map_err(|_| unavailable())?;
-        if Some(&input.session_id) != record.receipt.session_id.as_ref()
-            || Some(&input.request_id) != record.receipt.request_id.as_ref()
-            || super::supervision::digest(&input)? != record.digest
-        {
-            return Err(unavailable());
-        }
-        Ok(Some(input))
     }
 
     /// Reservation and terminal writes share the same authenticated storage
@@ -215,9 +175,8 @@ impl Store {
                     // The durable turn may already have exposed a resumable
                     // failure while this terminal CAS was in flight. Preserve
                     // any child reserved against the earlier receipt.
-                    if (record.receipt.status == OperationStatus::Failed
-                        && super::resume::retryable(&record.receipt))
-                        || super::supervision::is_pause(&record.receipt)
+                    if record.receipt.status == OperationStatus::Failed
+                        && super::resume::retryable(&record.receipt)
                     {
                         let child = super::resume::successor(&old.receipt)?;
                         if self
@@ -315,6 +274,31 @@ impl Store {
 mod tests {
     use super::*;
     use agistack_contracts::recovery::{FailureDomain, FailureInfo};
+
+    #[test]
+    fn stale_holds_close_but_approvals_are_preserved() {
+        for code in [
+            "LOOP_PAUSED",
+            "SUPERVISOR_UNAVAILABLE",
+            "REMOTE_LOOP_PAUSED",
+            "REMOTE_SUPERVISOR_UNAVAILABLE",
+            "REMOTE_AWAITING_HUMAN",
+        ] {
+            let mut receipt = OperationReceipt::new("op", OperationStatus::AwaitingUser);
+            receipt.failure = Some(FailureInfo::new(FailureDomain::Coordination, code));
+            let original = receipt.clone();
+            normalize_legacy_receipt(&mut receipt);
+            if code == "REMOTE_AWAITING_HUMAN" {
+                assert_eq!(receipt, original);
+            } else {
+                assert_eq!(receipt.status, OperationStatus::Failed);
+                assert_eq!(
+                    receipt.failure.unwrap().actions,
+                    [RecoveryAction::CopyDiagnostic]
+                );
+            }
+        }
+    }
 
     #[test]
     fn legacy_tool_pause_closes_without_changing_delivery_recovery() {

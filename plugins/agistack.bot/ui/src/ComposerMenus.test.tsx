@@ -466,7 +466,6 @@ describe('BotWorkspace /goal slash command wiring', () => {
           status: 'drafting',
           stages: [],
           current_stage: 0,
-          waiting_user: false,
           created_at: 1700000000000,
           updated_at: 1700000000000,
         };
@@ -557,7 +556,6 @@ describe('BotWorkspace /goal slash command wiring', () => {
           status: 'drafting',
           stages: [],
           current_stage: 0,
-          waiting_user: false,
           created_at: 1700000000000,
           updated_at: 1700000000000,
         };

@@ -423,24 +423,24 @@ it('shows an inline alert when a selected remote device becomes unavailable', as
 });
 
 it('explains remote pauses in place and checks only the original unconfirmed receipt', async () => {
-  const rows = ['SUPERVISOR_UNAVAILABLE','LOOP_PAUSED','AWAITING_HUMAN','private data','AGENT_COMPLETION_UNCONFIRMED'].map((error, index) =>
-    ({ ...task, status: index === 4 ? 'running' : 'waiting_intervention', task_id:'r'+index,
+  const rows = ['AWAITING_HUMAN','private data','AGENT_COMPLETION_UNCONFIRMED'].map((error, index) =>
+    ({ ...task, status: index === 2 ? 'running' : 'waiting_intervention', task_id:'r'+index,
        remote_session_id:'chat'+index, idempotency_key:'key'+index, error }));
   const {view, fetch} = fixture(url => {
     if (url === '/cloud/status') return bound;
     if (url === '/devices') return { devices:[desktop] };
-    if (url === '/tasks/r4') return {...rows[4], status:'completed', error:null, final_text:'Done'};
+    if (url === '/tasks/r2') return {...rows[2], status:'completed', error:null, final_text:'Done'};
     return { tasks: rows };
   }, ['*'], 'zh-CN');
   render(<DevicesAndTasksView {...view} />);
   expect(await screen.findByText('Done')).toBeVisible();
-  for (const text of [/监督服务暂时不可用/, /运行已暂停/, /需要你补充信息/, /chat2/]) {
+  for (const text of [/需要你补充信息/, /chat0/]) {
     expect(screen.getByText(text)).toBeVisible();
   }
   expect(screen.queryByText(/private data/)).toBeNull();
   await act(async () => { fireEvent.click(screen.getByTestId('edge-refresh')); });
   expect(screen.getByText('Done')).toBeVisible();
-  expect(fetch.mock.calls.filter(([path]) => path.startsWith('/tasks/'))).toEqual([['/tasks/r4']]);
+  expect(fetch.mock.calls.filter(([path]) => path.startsWith('/tasks/'))).toEqual([['/tasks/r2']]);
   expect(fetch.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
 });
 

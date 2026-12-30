@@ -26,6 +26,7 @@ import {
 } from './timelineExtractors';
 
 export interface TimelineBuilderState {
+  readonly pendingApprovalTurn?: number;
   readonly cardByCallId: Map<string, ToolCardDto>;
   readonly turns: TimelineTurn[];
   readonly toolByCallId: Map<string, TimelineToolItem>;
@@ -177,6 +178,7 @@ export function createTimelineBuilderState(
 
   return {
     cardByCallId,
+    pendingApprovalTurn: snapshot?.pending_hitl_calls?.length ? snapshot.current_turn : undefined,
     turns: [],
     toolByCallId: new Map(),
     toolOwnerTurnByCallId: new Map(),

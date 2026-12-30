@@ -64,12 +64,7 @@ function issue(task: Task): CloudEdgeI18nKey | undefined {
   if (task.status === 'waiting_approval') return 'cloudEdge.approval';
   if (unconfirmed(task)) return 'cloudEdge.unconfirmed';
   if (task.status === 'waiting_intervention') {
-    switch (task.error) {
-      case 'SUPERVISOR_UNAVAILABLE': return 'cloudEdge.supervisor';
-      case 'LOOP_PAUSED': return 'cloudEdge.paused';
-      case 'AWAITING_HUMAN': return 'cloudEdge.human';
-    }
-    return 'cloudEdge.taskIssue';
+    return task.error === 'AWAITING_HUMAN' ? 'cloudEdge.human' : 'cloudEdge.taskIssue';
   }
   return task.error && task.status !== 'cancelled' ? 'cloudEdge.taskIssue' : undefined;
 }

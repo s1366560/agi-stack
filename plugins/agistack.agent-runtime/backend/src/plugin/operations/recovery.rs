@@ -255,7 +255,6 @@ impl Operations {
             return Err(storage());
         }
         let cp = ResumeCheckpoint {
-            intervention: None,
             upgrade: Some(id),
             parent_message: message,
             tail,
