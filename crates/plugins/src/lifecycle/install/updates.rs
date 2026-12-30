@@ -79,6 +79,7 @@ impl PluginManager {
             return Err("external plugins disabled".into());
         }
         let pid = plugin_id.trim().to_string();
+        self.check_component_owner(&pid)?;
         if !self
             .packages
             .read()

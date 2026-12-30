@@ -231,6 +231,9 @@ impl PluginManager {
             let contracts = read_dir_compatibility_contracts(dir)?;
             (manifest, contracts, None, false)
         };
+        if manifest.id == super::automations::ID && !portable {
+            return Err("automations requires a signed component archive".into());
+        }
         check_host_requirements(&manifest, &contracts)?;
         crate::manifest::check_package_transport(&manifest)?;
         if agistack_runtime::scoped_api::service::service_name(&manifest)

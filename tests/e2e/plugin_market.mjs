@@ -2,9 +2,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {basename, join} from 'node:path';
-import {copyFileSync, existsSync, mkdirSync, readdirSync, writeFileSync} from 'node:fs';
+import {copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync} from 'node:fs';
 import {signedPackages} from './lib/signed_packages.mjs';
 import {assertBinaryExists, DEFAULT_TIMEOUT_MS} from './lib/env.mjs';
+import {parseToml} from '../../scripts/plugin-governance/toml.mjs';
 import {verifyPublication} from '../../scripts/check-market-publication.mjs';
 import {startHost} from './lib/host_process.mjs';
 import {startMockLlm} from './lib/mock_llm.mjs';
@@ -39,7 +40,8 @@ test('6. signed offline market, DSH previews and full package restart', async t 
 
   const packages = join(stage,'packages');
   mkdirSync(packages);
-  const ids = readdirSync('plugins').filter(dir => dir.startsWith('agistack.') && existsSync(join('plugins',dir,'agistack-plugin.toml')));
+  const envelope = 'agistack.automations';
+  const ids = readdirSync('plugins').filter(dir => dir !== envelope && dir.startsWith('agistack.') && existsSync(join('plugins',dir,'agistack-plugin.toml')));
   assert.ok(ids.length >= 22);
   const files = new Map();
   const signedPaths = await kit.packAll(ids.map(id => id.slice('agistack.'.length)));
@@ -49,6 +51,7 @@ test('6. signed offline market, DSH previews and full package restart', async t 
     copyFileSync(signedPaths[i], target);
     files.set(id, target);
   }
+  buildAutomationRelease(kit,files,packages);
   const [first,second] = files.values();
   const compare = file => cli('verify',first,'--trusted-keys',join(stage,'trusted.json'),'--same-payload-as',file);
   compare(first);
@@ -56,8 +59,10 @@ test('6. signed offline market, DSH previews and full package restart', async t 
   const input = join(stage,'sources.yaml');
   const index = join(stage,'index.json');
   writeFileSync(input,'trusted_keys: trusted.json\nsources:\n  - kind: directory\n    path: packages\n    base_url: https://cdn.example.org/packages\n');
-  cli('index-gen','--input',input,'--output',index,'--sign-key',join(stage,'publisher.key'));
-  verifyPublication({host:assertBinaryExists('host'),index,keys:join(stage,'trusted.json'),plugins:'plugins'});
+  const v2 = join(stage,'v2','index.json');
+  cli('index-gen','--input',input,'--output',index,'--v2-output',v2,'--sign-key',join(stage,'publisher.key'));
+  cli('index-verify',index,'--trusted-keys',join(stage,'trusted.json'));
+  verifyPublication({host:assertBinaryExists('host'),index:v2,keys:join(stage,'trusted.json'),plugins:'plugins'});
   const parsed = JSON.parse(cli('preview',index,'--base-url','https://market.example/index.json'));
   assert.equal(parsed.kind,'agistack');
   assert.deepEqual(parsed.items.map(p=>p.id).sort(),ids.sort());
@@ -147,6 +152,81 @@ test('6. signed offline market, DSH previews and full package restart', async t 
   await assertStates('active');
   assert.equal((await items())[0].content,'Package result');
   assert.ok((await get('subagent-team/status')).active);
+});
+
+function buildAutomationRelease(kit, files, packages) {
+  const {cli,stage}=kit;
+  const envelope = 'agistack.automations';
+  const version = parseToml(readFileSync(join('plugins',envelope,'agistack-plugin.toml'),'utf8')).version;
+  cli('bundle-automations','--version',version,'--out-dir',packages,
+    '--orchestration',files.get('agistack.orchestration'),'--workflows',files.get('agistack.workflows'));
+  const bundleFile = join(packages,envelope+'-'+version+'.agipkg');
+  cli('sign',bundleFile,'--key',join(stage,'publisher.key'));
+  cli('verify',bundleFile,'--trusted-keys',join(stage,'trusted.json'));
+  return bundleFile;
+}
+
+test('signed automation package adopts a workflow run and preserves grants across restart', async t => {
+  const kit=signedPackages();
+  let host;
+  t.after(async () => {
+    await host?.stop();
+    kit.cleanup();
+  });
+  const envelope = 'agistack.automations';
+  const services = ['orchestration','workflows'];
+  const components = services.map(name=>'agistack.'+name);
+  const archives = join(kit.stage,'automation');
+  mkdirSync(archives);
+  const options = {...kit.options,extraArgs:['--local-market-dir',archives]};
+  host=await startHost(options);
+  await kit.install(host,['llm-router','agent-runtime','ptc-wasm',...services],undefined,{notifications:['workflows']});
+  const files = new Map(components.map((id,i)=>[id,kit.pack(services[i])]));
+  for (const file of files.values()) copyFileSync(file, join(archives,basename(file)));
+  buildAutomationRelease(kit,files,archives);
+  const api='/api/v1/plugins';
+  const market=async ()=>(await host.json('GET',api+'/market/search?index_id=agistack-local')).items;
+  const initial=await market();
+  assert.equal(initial.length,3);
+  const spec=initial.find(row=>row.id===envelope).install_spec;
+  const { session_id } = await host.createSession({title:'Migration'});
+  const base = '/api/v1/p/agistack.workflows';
+  await host.json('POST',base+'/workflows',{json:{id:'example',name:'Example',steps:[
+    {kind:'ptc_script',id:'value',source:'return 42;'},
+  ]}});
+  const run = await host.json('POST',base+'/workflows/example/run',{json:{session_id}});
+  assert.equal(run.status,'completed');
+  assert.ok(run.run_id);
+  const preview=await host.json('POST',api+'/inspect',{json:{spec}});
+  assert.ok(preview.trusted && preview.entries_valid,preview.entry_error);
+  assert.deepEqual(preview.permissions_required,[]);
+  const task=await host.json('POST',api+'/install',{json:{spec,expected_sha256:preview.package_sha256}});
+  const adopted=await host.pollPluginTask(task.id);
+  assert.equal(adopted.status,'done',adopted.error);
+  const check=async managed=>{
+    const offers=await market();
+    if (managed) assert.deepEqual(offers.map(row=>row.id),[envelope]);
+    else assert.equal(offers.length,3);
+    const rows=(await host.json('GET',api)).plugins.filter(row=>components.includes(row.id));
+    assert.deepEqual(rows.map(row=>row.id).sort(),components);
+    for (const row of rows) {
+      assert.equal(row.source,managed?'component:'+envelope:'local');
+      assert.equal(row.enabled,true);
+      assert.equal(row.can_uninstall,!managed);
+      assert.equal(row.permissions_granted.includes('ui:notify'),row.id===components[1]);
+    }
+    const history=await host.json('GET',base+'/runs?session_id='+encodeURIComponent(session_id));
+    assert.ok(history.some(entry=>entry.run_id===run.run_id && entry.status==='completed'));
+  };
+  await check(true);
+  await host.stop();
+  // A cold debug Host revalidates all five signed Wasm packages on restart.
+  host=await startHost({...options,bootTimeoutMs:90_000});
+  await check(true);
+  const detach=await host.json('DELETE',api+'/'+envelope);
+  const detached=await host.pollPluginTask(detach.id);
+  assert.equal(detached.status,'done',detached.error);
+  await check(false);
 });
 
 test('Cloud keeps development market DNS separate from persistent per-purpose rules', async t => {

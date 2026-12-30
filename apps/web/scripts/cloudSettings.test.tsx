@@ -102,7 +102,7 @@ it('does not offer a second dispatch before checking an uncertain result', async
   await screen.findByRole('option',{name:/Test desktop/});
   expect(screen.queryByText('private diagnostic')).toBeNull();
   fireEvent.change(screen.getByRole('textbox'),{target:{value:'Status'}});
-  const send = screen.getByRole('button',{name:'Dispatch Task'});
+  const send = screen.getByRole('button',{name:'Dispatch to Test desktop'});
   fireEvent.click(send);
   expect(await screen.findByRole('alert')).not.toHaveTextContent('private diagnostic');
   expect(send).toBeDisabled();

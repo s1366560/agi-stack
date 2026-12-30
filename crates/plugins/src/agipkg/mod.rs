@@ -1,5 +1,6 @@
 //! Portable, deterministic plugin artifacts. Verification and indexing are
 //! data-only operations. No guest execution or compiler runs here.
+pub mod automations;
 mod binding;
 pub(crate) use binding::{process_module, InstallBinding};
 mod codec;
@@ -205,6 +206,7 @@ pub fn verify(bytes: &[u8], trusted_keys: Option<&Path>) -> Result<VerifiedPacka
 
 fn verify_files(files: Files, trusted_keys: Option<&Path>) -> Result<VerifiedPackage, String> {
     let verified = verify_envelope(files, trusted_keys)?;
+    automations::verify(&verified, trusted_keys)?;
     crate::manifest::check_package_transport(&verified.manifest)?;
     Ok(verified)
 }
@@ -217,6 +219,7 @@ pub(crate) fn verify_index_release(
     trusted_keys: Option<&Path>,
 ) -> Result<VerifiedPackage, String> {
     let verified = verify_envelope(codec::decode(bytes)?, trusted_keys)?;
+    automations::verify(&verified, trusted_keys)?;
     if verified.signer_key_id.is_none() {
         return Err("unsigned agipkg".into());
     }

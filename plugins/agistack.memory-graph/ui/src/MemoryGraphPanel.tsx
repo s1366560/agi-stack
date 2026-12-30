@@ -250,6 +250,7 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
             .filter(Boolean),
         } satisfies CreateMemoryRequest),
       });
+      if (resolvedProjectId && saved.project_id !== resolvedProjectId) throw new Error();
       if (saved.index_status === 'embedding_failed' || saved.index_status === 'index_failed') {
         return {
           tone: 'warn',
@@ -283,6 +284,7 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
             .filter(Boolean),
         } satisfies CreateMemoryRequest),
       });
+      if (resolvedProjectId && saved.project_id !== resolvedProjectId) throw new Error();
       setEditingMemory(null);
       if (saved.index_status === 'embedding_failed' || saved.index_status === 'index_failed') {
         return { tone: 'warn', text: tr('memory.savedIndexFailed') };
@@ -324,7 +326,7 @@ export function MemoryGraphPanel({ sdk }: { sdk: PluginUiSdk }): React.JSX.Eleme
         `/distill/${encodeURIComponent(activeSessionId)}`,
         { method: 'POST' },
       );
-      if (res.session_id && res.session_id !== activeSessionId) throw new Error();
+      if (res.session_id !== activeSessionId) throw new Error();
       const summary = res.skipped
         ? tr('memory.distillSkippedShort')
         : tr('memory.distillSummary', { memories: res.memories_saved, edges: res.graph_edges_upserted, ms: res.latency_ms });

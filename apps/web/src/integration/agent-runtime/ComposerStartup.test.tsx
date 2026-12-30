@@ -162,6 +162,8 @@ it('keeps user text and files while explicitly previewing echo and configuring a
   expect(await screen.findByText('draft.txt')).toBeVisible();
   expect(document.querySelector('.composer-send-btn')).toBeDisabled();
   fireEvent.keyDown(editor,{key:'Enter'});
+  expect(screen.getByText('Connection test').closest('details')).not.toHaveAttribute('open');
+  fireEvent.click(screen.getByText('Connection test'));
   fireEvent.click(screen.getByRole('button',{name:/try echo/i}));
   const result=await screen.findByTestId('echo-preview');
   expect(result.textContent).toBe('show my files');

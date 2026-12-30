@@ -434,7 +434,7 @@ export function auditPhase5ChatWorkbench(repoRoot) {
   const attr = (tag, name) => extractJsxAttrExpr(tag ?? '', name)?.trim() ?? '';
   const dock = extractJsxOpeningTag(workbenchSrc, 'ComposerDock');
   const editor = extractJsxOpeningTag(composerSrc, 'textarea', /onKeyDown/);
-  const gatedSend = /hasHitlGate\s*\?\s*\(\s*<ComposerGate>\s*\{effectiveApprovals\.map\(/.test(workbenchSrc)
+  const gatedSend = /hasHitlGate\s*\?\s*\(\s*<ComposerGate\b[^>]*>\s*\{effectiveApprovals\.map\(/.test(workbenchSrc)
     && extractJsxOpeningTag(workbenchSrc, 'ApprovalCard', /onResolve\s*=/)
     && /blocked\s*=\s*awaitingHuman\s*\|\|\s*hasPendingPlan\s*\|\|\s*hasResolvingApprovals/.test(workbenchSrc)
     && /canSubmit\s*=\s*!blocked\s*&&/.test(workbenchSrc)
@@ -596,7 +596,10 @@ export function auditPhase5UiAndPlugins(repoRoot) {
     if (!/<ConfirmDialog\b/.test(src)) failures.push(`F5.3d: ${label} must wire <ConfirmDialog> for destructive actions`);
   }
   const webAll = readDirStripped(path.join(repoRoot, 'apps/web/src')).combined;
-  if (!/(OnboardingChecklist|onboarding.*checklist|setup.*checklist)/i.test(webAll)) failures.push('F5.3d: apps/web/src missing 3-step first-run onboarding checklist');
+  const agentOnboarding = readDirStripped(path.join(repoRoot, 'plugins/agistack.agent-runtime/ui/src')).combined;
+  if (!/<ModelNotice\b/.test(agentOnboarding) || !agentOnboarding.includes('/presets?view=model') || /hasConfiguredModelProvider/.test(webAll)) {
+    failures.push('F5.3d: first-run model guidance must use the active runtime binding in the composer');
+  }
   if (/project_id\s*:\s*['"]default['"]|encodeURIComponent\s*\(\s*['"]default['"]\s*\)/.test(memUi.combined)) failures.push("F5.3d: agistack.memory-graph/ui still hardcodes project_id 'default'");
   if (!/(nodeById|nodeMap|nodesById|nameById|nodes\.find)/i.test(memUi.combined)) failures.push('F5.3d: agistack.memory-graph/ui must resolve source_uuid/target_uuid to readable node names');
 

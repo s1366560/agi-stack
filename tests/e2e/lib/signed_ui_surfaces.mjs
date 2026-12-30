@@ -162,15 +162,18 @@ export async function checkSignedSurfaces(page, bar, navigate) {
   assert.ok(await background.evaluate(node => node.isConnected), 'Team keeps its background document');
   await background.dispose();
   await navigate('agistack.mcp:mcp');
-  await checkGuest(page, 'agistack.skills-rules', guest =>
-    guest.getByText('Progressive Skills',{exact:false}).first(), {slot:'workspace.resources'});
+  await page.getByTestId('nav-host:settings').click();
+  await page.getByTestId('settings-cat-section:agistack.skills-rules').click();
+  await checkGuest(page.getByTestId('settings-modal'), 'agistack.skills-rules', guest =>
+    guest.getByText('Progressive Skills',{exact:false}).first());
+  await page.getByTestId('settings-close-btn').click();
   await checkGuest(page, 'agistack.mcp', guest => guest.getByText('MCP Servers', {exact:true}));
   await navigate('agistack.orchestration:schedules');
   await checkGuest(page, 'agistack.orchestration', guest =>
     guest.getByText('New Civil-Time Schedule', {exact:false}).first(), {styled:true});
   const workflowFrame = page.locator(guestSelector('agistack.workflows','orchestration.workflows'));
   assert.equal(await workflowFrame.isVisible(),false,'Workflow editor must stay hidden on Schedules');
-  await navigate('host:workflows');
+  await page.getByRole('tab',{name:'Workflows',exact:true}).click();
   await checkGuest(page, 'agistack.workflows', guest =>
     guest.getByText('Declarative Workflows',{exact:false}).first(), {slot:'orchestration.workflows',styled:true});
   await navigate(changes + ':changes');

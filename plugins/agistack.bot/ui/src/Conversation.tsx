@@ -149,11 +149,6 @@ export function Conversation({
     ),
     [tasks],
   );
-  const stoppableTasks = useMemo(
-    () => runningTasks.filter(t => t.state !== 'cancelling'),
-    [runningTasks],
-  );
-  const allCancelling = runningTasks.length > 0 && stoppableTasks.length === 0;
   const mentionTargets = useMemo(() => {
     if (!room) return authorized;
     const roomMembers = data.bots.filter(b => !b.archived && !b.disabled && room.members.includes(b.id));
@@ -335,23 +330,11 @@ export function Conversation({
     }
   }
 
-  async function handleStopLive() {
-    if (stopping || stoppableTasks.length === 0) return;
+  async function handleStopLive(task: BotTask) {
+    if (stopping || task.state === 'cancelling') return;
     setStopping(true);
     try {
-      if (room) {
-        client.setError('');
-        await client.stopRoom(room.id);
-      } else {
-        const runningIds = new Set(stoppableTasks.map(t => t.task_id));
-        const targets = stoppableTasks.filter(t => !t.parent_task_id || !runningIds.has(t.parent_task_id));
-        const toCancel = targets.length > 0 ? targets : stoppableTasks;
-        await Promise.all(
-          toCancel.map(t =>
-            client.control({ action: 'cancel', task_id: t.task_id, expected_revision: t.revision }),
-          ),
-        );
-      }
+      await client.control({ action: 'cancel', task_id: task.task_id, expected_revision: task.revision });
     } catch (e) {
       client.setError(errorText(e, client.getLocale()));
     } finally {
@@ -409,8 +392,8 @@ export function Conversation({
             runningTasks={runningTasks}
             bots={data.bots}
             room={room}
-            stopping={stopping || allCancelling}
-            onStop={() => void handleStopLive()}
+            stopping={stopping}
+            onStop={task => void handleStopLive(task)}
           />
         </div>
         : <div className="bot-welcome">

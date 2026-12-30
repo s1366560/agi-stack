@@ -1,4 +1,5 @@
-import { CheckCheck, ChevronRight, CircleAlert, Clock3, Reply, RotateCcw, Square, X } from 'lucide-react';
+import { StopTaskButton } from './StopButtons';
+import { CheckCheck, ChevronRight, CircleAlert, Clock3, Reply, RotateCcw, X } from 'lucide-react';
 
 import { MarkdownBody } from '@agistack/ui-primitives';
 import { inChat, isActive, nameFor } from './client';
@@ -96,7 +97,7 @@ export function LiveActivityRow({
   bots: BotDefinition[];
   room?: BotRoom;
   stopping: boolean;
-  onStop: () => void;
+  onStop: (task: BotTask) => void;
 }) {
   const { bt } = useBotI18n();
   if (runningTasks.length === 0) return null;
@@ -118,7 +119,6 @@ export function LiveActivityRow({
     bots.find((b) => b.id === primary.bot_id) ?? bots.find((b) => 'bot:' + b.id === primary.target);
   const actorName = primaryActor?.name ?? nameFor(primary.target, bots);
   const statusText = formatLiveActivity(primary, tasks, bots, bt);
-  const stopLabel = stopping ? bt('bot.activity.stopping') : bt('bot.island.stop');
 
   return (
     <div className="bt-live-activity" role="status">
@@ -131,16 +131,9 @@ export function LiveActivityRow({
         <span className="bt-live-activity-name">{actorName}</span>
         <span className="bt-live-activity-text">{statusText}</span>
       </div>
-      <button
-        type="button"
-        className="btn ghost sm bt-activity-stop"
-        disabled={stopping}
-        aria-label={bt('bot.island.stop')}
-        onClick={onStop}
-      >
-        <Square size={11} aria-hidden="true" />
-        <span>{stopLabel}</span>
-      </button>
+      <StopTaskButton className="btn ghost sm bt-activity-stop"
+        task={primary} tasks={tasks} stopping={stopping || primary.state === 'cancelling'}
+        onStop={() => onStop(primary)} />
     </div>
   );
 }

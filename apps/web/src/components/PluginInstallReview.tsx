@@ -234,7 +234,12 @@ export function PluginInstallReview({
           {t('plugin.entryInvalid')}
         </div>
       )}
-      {!report.installed && (
+      {report.id === 'agistack.automations' && <section className="panel-stack">
+        <strong>{t('plugin.bundle.help')}</strong>
+        <span>{t('plugin.bundle.install')}</span>
+        {report.readme_markdown && <pre className="mono plugin-detail-readme">{report.readme_markdown}</pre>}
+      </section>}
+      {!report.installed && report.id !== 'agistack.automations' && (
         <div
           style={{ display: 'grid', gap: 6, fontSize: 12 }}
           data-testid="install-permissions-summary"

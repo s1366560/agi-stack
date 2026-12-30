@@ -126,6 +126,7 @@ impl PluginManager {
         plugin_id: &str,
     ) -> Result<PluginTaskSnapshot, String> {
         let pid = plugin_id.trim().to_string();
+        self.check_component_owner(&pid)?;
         if self.has_instances(&pid) {
             return Err("plugin_manager/row_conflict".into());
         }
@@ -377,6 +378,10 @@ impl PluginManager {
         if self.external_plugins_disabled() {
             return Err("external plugins disabled".into());
         }
+        self.check_component_owner(&manifest.id)?;
+        if manifest.id == agipkg::automations::ID && !manifest.runtime.parallel {
+            return Err("automations requires a signed parallel release".into());
+        }
         if options.only_missing {
             if !self
                 .patch
@@ -393,6 +398,7 @@ impl PluginManager {
                     needs_reload: false,
                 });
             }
+            self.check_missing_automation(&manifest.id)?;
             if self.parallel_entry(&manifest.id).is_some()
                 || self
                     .installed_dir

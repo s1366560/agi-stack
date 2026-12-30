@@ -114,6 +114,7 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
   const cloud = status?.runtime_profile === 'cloud';
   const reachable = !!status && canReach(status);
   const online = status && reachable ? available(devices, status) : [];
+  const destination = online.find(device => device.device_id === selected);
   const dispatch = can(sdk, 'dispatch');
   const current = sessionId ? tasks.filter(task => task.source_session_id === sessionId) : [];
   const filtered = !!sessionId && filter === sessionId && current.length > 0;
@@ -368,7 +369,9 @@ function Devices({ sdk }: { sdk: PluginUiSdk }) {
               onClick={send}
               disabled={locked || !selected || !prompt.trim()}
             >
-              <Send size={14} /> {tr('cloudEdge.dispatchBtn')}
+              <Send size={14} /> {destination
+                ? tr('cloudEdge.dispatchTo', { name: deviceLabel(destination, status, tr('cloudEdge.thisDeviceViaCloud')) })
+                : tr('cloudEdge.dispatchBtn')}
             </button>
           </div>
         </section>

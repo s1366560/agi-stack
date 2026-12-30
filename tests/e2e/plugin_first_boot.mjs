@@ -15,8 +15,8 @@ const bootstrap = root + '/bootstrap';
 const tasks = root + '/tasks';
 const core = ['agistack.llm-router','agistack.agent-runtime','agistack.tools-workspace'];
 const headless = [...core,'agistack.skills-rules'];
-const cloud = [...core,'agistack.cloud-sandbox','agistack.cloud-edge','agistack.rightbar','agistack.skills-rules'];
-const desktop = [...core,'agistack.cloud-edge','agistack.rightbar','agistack.dev-workspace','agistack.skills-rules'];
+const cloud = [...core,'agistack.cloud-sandbox','agistack.cloud-edge','agistack.rightbar','agistack.skills-rules','agistack.deliverables'];
+const desktop = [...core,'agistack.cloud-edge','agistack.rightbar','agistack.dev-workspace','agistack.skills-rules','agistack.deliverables'];
 const agent = '/api/v1/p/agistack.agent-runtime';
 
 async function settled(host, auth) {
@@ -60,6 +60,14 @@ test('first boot and starter packs with signed release archives', {timeout:Math.
     cpSync(seeds,recovery,{recursive:true});
     const recoveryOpts = {...opts,extraArgs:['--seed-plugins-dir',recovery]};
     const target = core[2];
+    const disabled = 'agistack.deliverables';
+    const remainsDisabled = async host => {
+      const row = (await host.json('GET',root)).plugins.find(p => p.id === disabled);
+      assert.equal(row?.enabled,false,'bootstrapping must respect an explicit disable');
+      const assembly = await host.json('GET','/api/v1/ui/assembly');
+      assert.ok(!assembly.views.some(view => view.plugin_id === disabled));
+      assert.ok(!assembly.slots.some(slot => slot.plugin_id === disabled));
+    };
     const damaged = join(recovery,basename(source(target)));
     copyFileSync(source(core[0]),damaged);
     for (let restart=0; restart<2; restart++) {
@@ -71,13 +79,19 @@ test('first boot and starter packs with signed release archives', {timeout:Math.
         assert.match(state.failed_plugins[target],/agistack.llm-router/);
         assert.deepEqual(state.installed_plugins,desktop.filter(id=>id!==target));
         assert.equal(diskState('desktop').completed,false);
-        if (!restart) continue;
+        if (!restart) {
+          await host.json('POST',root+'/'+disabled+'/toggle',{json:{enabled:false,cascade:false}});
+          await remainsDisabled(host);
+          continue;
+        }
+        await remainsDisabled(host);
         copyFileSync(source(target),damaged);
         const before = (await host.json('GET',tasks)).length;
         const replies = await Promise.all(Array.from({length:6},()=>host.json('POST',bootstrap+'/retry')));
         assert.ok(replies.every(s=>s.status==='running'||s.status==='completed'));
         const recovered = await settled(host);
         assert.ok(recovered.completed,JSON.stringify(recovered));
+        await remainsDisabled(host);
         assert.equal((await host.json('GET',tasks)).length,before+1);
         assert.deepEqual({current_plugin:null,...recovered},diskState('desktop'));
         assert.equal((await host.request('GET',agent+'/sessions')).status,200);
@@ -104,6 +118,7 @@ test('first boot and starter packs with signed release archives', {timeout:Math.
       assert.ok((await host.json('POST',bootstrap+'/retry')).completed);
       assert.deepEqual(await host.json('GET',tasks),[]);
       assert.ok(!existsSync(join(dataDir,'profiles/desktop/installed/agistack.dev-workspace')));
+      await remainsDisabled(host);
     } finally { await host.stop(); }
   });
 

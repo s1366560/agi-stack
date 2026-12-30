@@ -126,7 +126,7 @@ function ConversationRoutines({
   const { bt, locale } = useBotI18n();
   const [innerOpen, setInnerOpen] = useState(false);
   const open = controlledOpen ?? innerOpen;
-  const { items, targets, editing, edit, post, error, busy, reload } =
+  const { items, targets, editing, edit, post, error, busy, reload, conflict } =
     useRoutines({ sdk, data, conversation, open, hideTrigger, refresh });
   const active = targets.some(target => target.key === conversation);
   const enabled = items.filter(r => r.enabled);
@@ -149,7 +149,7 @@ function ConversationRoutines({
     {open && <Modal title={title} close={close}>
       {error && <div className="bot-banner" role="alert">{error}
         {!editing && <button className="btn sm" onClick={reload}>{bt('bot.common.retry')}</button>}</div>}
-      {editing ? <RoutineEditor initial={editing} targets={targets} busy={busy} back={() => edit(null)}
+      {editing ? <RoutineEditor initial={editing} conflict={conflict} targets={targets} busy={busy} back={() => edit(null)}
         save={item => void post(item)} /> : <div className="bot-stack bot-form">
         <div className="bot-row bot-wrap">
           <button className="btn primary sm" disabled={busy || !active} onClick={() => edit(draftRoutine(conversation, false))}>

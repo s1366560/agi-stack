@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { AUTOMATIONS, AUTOMATIONS_CAPABILITY } from './plugin-governance/automation-bundle.mjs';
 import { compareSemver, isPrerelease, trySatisfiesRange } from './plugin-governance/semver.mjs';
 import { parseToml } from './plugin-governance/toml.mjs';
 import {
@@ -490,6 +491,13 @@ export function checkDualIndexPublication({ v1, v2, policy, releases = null }) {
   }
 
   const v1Ids = [...v1ById.keys()].sort();
+  if (v1ById.has(AUTOMATIONS)) throw new Error('Legacy v1 cannot expose automation envelopes');
+  for (const asset of v2ById.get(AUTOMATIONS)?.verMap.values() ?? []) {
+    const required = asset.contracts?.required_capabilities;
+    if (!Array.isArray(required) || !required.includes(AUTOMATIONS_CAPABILITY)) {
+      throw new Error('Automation release is missing its required host capability');
+    }
+  }
   const expectedV1Ids = [...v2ById.keys()].filter((id) => !excludedSet.has(id)).sort();
   if (canonicalJson(v1Ids) !== canonicalJson(expectedV1Ids)) {
     throw new Error(`Dual-index package set mismatch between v1 (${v1Ids.length}) and expected v2 minus excluded (${expectedV1Ids.length})`);

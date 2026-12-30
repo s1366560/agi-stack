@@ -107,6 +107,7 @@ export const PLUGIN_E2E_SUITES = Object.freeze({
   'agistack.memory-graph': Object.freeze(['catalog', 'tools-e2e', 'sessions']),
   'agistack.observability': Object.freeze(['catalog']),
   'agistack.opensky': Object.freeze(['catalog']),
+  'agistack.automations': Object.freeze(['catalog', 'automation']),
   'agistack.orchestration': Object.freeze(['catalog', 'sessions', 'automation']),
   'agistack.plan-todo': Object.freeze(['catalog', 'tools-e2e', 'sessions', 'automation']),
   'agistack.plugin-tools': Object.freeze(['catalog']),

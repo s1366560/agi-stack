@@ -9,6 +9,7 @@ import type {
 } from '../sessionStreamHelpers';
 
 import {
+  changeFolder,
   classifyToolCategory,
   extractUserContent,
   normalizeHitlDecision,
@@ -613,9 +614,12 @@ export function finalizeTimelineTurns(
       for (const tool of item.tools) {
         allTools.push(tool);
         if (tool.card?.view?.card === 'diff') {
-          const prev = diffMap.get(tool.card.view.path);
-          diffMap.set(tool.card.view.path, {
+          const folderRoot = changeFolder(tool);
+          const key = JSON.stringify([folderRoot,tool.card.view.path]);
+          const prev = diffMap.get(key);
+          diffMap.set(key, {
             path: tool.card.view.path,
+            folderRoot,
             addedLines: (prev?.addedLines ?? 0) + tool.card.view.added_lines,
             removedLines: (prev?.removedLines ?? 0) + tool.card.view.removed_lines,
           });

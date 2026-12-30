@@ -74,6 +74,15 @@ impl PluginManager {
             pending.push((spec, preview));
         }
 
+        use crate::agipkg::automations::{COMPONENTS, ID};
+        if seen.contains(ID)
+            && COMPONENTS.iter().any(|id| {
+                seen.contains(*id)
+                    || (self.manifest_for(ID).is_none() && self.manifest_for(id).is_some())
+            })
+        {
+            return Err("Use a single automation archive. Existing component adoption requires an explicit installation".into());
+        }
         let mut ordered = Vec::new();
         let mut provided = BTreeSet::new();
         while !pending.is_empty() {

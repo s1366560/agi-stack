@@ -122,6 +122,7 @@ fn multi_folder_changes_aggregate_and_revert_scoped_folder() {
 
     let changes = svc.list_changes().unwrap();
     assert_eq!(changes.len(), 2);
+    assert!(changes.iter().all(|file| file.can_revert.is_none()));
     assert!(changes
         .iter()
         .any(|c| c.folder_name.as_deref() == Some("repo-a") && c.path == "README.md"));

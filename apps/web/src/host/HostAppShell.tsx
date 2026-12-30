@@ -24,6 +24,7 @@ import { useReconnect } from './notifications/useReconnect';
 import { useFeedback } from './notifications/useFeedback';
 import { useSkillsPage } from './frame/skillsPage';
 import { useHostPluginSdk } from './useHostPluginSdk';
+import { useShellRoutes } from './layout/useRouteSession';
 import { useRecentSessions } from './useRecentSessions';
 import { usePaletteActions } from './usePaletteActions';
 import { useDesktopUpdater } from './useDesktopUpdater';
@@ -43,11 +44,11 @@ import {
 } from '@/host/layout/columns';
 import { useSidebarLayout } from './layout/useSidebarLayout';
 import { localizeViewTitle } from '@/host/layout/viewLabels';
-import { resolveRouteToViewId, splitScheduleTarget, useHostUrlRouter, type HostParsedRoute } from '@/host/layout/urlRouter';
+import { splitScheduleTarget, useHostUrlRouter } from '@/host/layout/urlRouter';
 import type { HostRuntimeBridgeApi, HostViewContext, PluginSettingsTarget } from '@/host/PluginUiSdk';
 import { releaseDisabledLayouts } from './rightbar/panelLeases';
 import { useRightbar } from './rightbar/useRightbar';
-import { changesTab, fileResource } from '@/plugins/packages/navigation';
+import { changesView, fileResource, useChangesNavigation } from '@/plugins/packages/navigation';
 import { SettingsModal } from '@/host/SettingsModal';
 import { clearPluginUiSlots, syncPluginUiSlots } from '@/host/syncPluginUiSlots';
 import { CLIENT_SLOTS_TOPICS, useClientSlotsBridge } from '@/host/useClientSlotsBridge';
@@ -293,9 +294,14 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
     const spec = fileResource(composition.sources.workspace, path, line, undefined, composition.sources.session);
     if (!spec || !read()?.nav.openResource(spec)) showNotice(t('shell.panelUnavailable'));
   }, [read, composition.sources.workspace, composition.sources.session, showNotice, t]);
-  const handleOpenChanges = useCallback((path?: string) => {
-    if (!read()?.nav.openTab(changesTab(path))) showNotice(t('shell.panelUnavailable'));
-  }, [read, showNotice, t]);
+  const { handleOpenChanges, params: changesParams } = useChangesNavigation({
+    page: composition.retained.some(view => view.view === changesView) && canvasViews.some(v => v.full_view_id === changesView),
+    sidebar: dock.hasTab(changesView),
+    active: activeViewId, session: activeScopeKey, grants,
+    openTab: useCallback(spec => !!read()?.nav.openTab(spec), [read]),
+    navigate: setActiveViewId, unavailable: useCallback(() => showNotice(t('shell.panelUnavailable')), [showNotice, t]),
+    workspace: composition.sources.workspace, sessions: composition.sources.session,
+  });
 
   useEffect(() => {
     if (settingsOpen) return;
@@ -410,34 +416,18 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
     [activeViewId, assembly.views],
   );
 
-  const showSettingsRoute = settings.show;
-  const applyHostRoute = useCallback(
-    (route: HostParsedRoute) => {
-      if (route.kind === 'settings') {
-        setPaletteOpen(false);
-        showSettingsRoute(route.category, route.viewId ? {viewId:route.viewId, tab:''} : undefined);
-        return;
-      }
-      if (route.kind === 'plugins') {
-        if (route.tab) setPluginTab(route.tab);
-        setActiveViewId('host:plugins');
-        return;
-      }
-      const targetView = resolveRouteToViewId(route, canvasViews, hasWorkflowSlot(assemblyRef.current, principal));
-      if (targetView) {
-        setActiveViewId(targetView);
-      }
-      if (route.sessionId) {
-        setActiveScopeKey(route.sessionId);
-      }
-    },
-    [canvasViews, showSettingsRoute, setActiveViewId, principal],
-  );
+  const {waitingSession, applyHostRoute} = useShellRoutes({
+    chat:bindings.chat, activeViewId, grants, activeScopeKey, workflowSlot,
+    chatUnavailable:composition.unavailable.some(row =>
+      row.id === 'agistack.agent-runtime' && (row.denied || !!row.loaded?.error)),
+    showNotice, showSettingsRoute:settings.show, canvasViews, setPluginTab, setActiveViewId,
+    closePalette:useCallback(()=>setPaletteOpen(false),[]),
+  });
 
   useHostUrlRouter({
     activeViewId, scheduleTab,
     activePluginView,
-    activeSessionId: activeScopeKey,
+    activeSessionId: waitingSession ?? activeScopeKey,
     canvasViews,
     pluginTab,
     settingsOpen,
@@ -584,6 +574,7 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
           assembly={assembly}
           canvasViews={canvasViews}
           workflows={availableWorkflows}
+          combinedSchedules={availableWorkflows && !!composition.scheduleViews.schedule}
           activeViewId={activeViewId}
           settingsOpen={settingsOpen}
           rightIsFullscreen={rightIsFullscreen}
@@ -677,9 +668,10 @@ function MountedShell({ health, principal, initialAssembly }: HostSession): Reac
             modelSettingsView={modelSettings && targetOf(modelSettings)}
             chat={bindings.chat} session={activeScopeKey} sdk={makeSdk('agistack.agent-runtime')} host={hostContext}
             active={activeViewId === 'agistack.agent-runtime:chat'} covered={!!overlay || settingsOpen}/>}
-          <RetainedViews views={retained} active={activeViewId} makeSdk={makeSdk} onReconnect={onReconnect} />
+          {waitingSession && activeViewId === changesView && <div role="status">{t('common.loading')}</div>}
+          <RetainedViews views={retained} changesParams={changesParams} active={waitingSession ? '' : activeViewId} makeSdk={makeSdk} onReconnect={onReconnect} />
           <ScheduleSurfaces views={composition.scheduleViews} scheduleTab={scheduleTab} active={activeViewId} makeSdk={makeSdk}
-            onReconnect={onReconnect} openWorkflows={() => setActiveViewId('host:workflows')} />
+            onReconnect={onReconnect} navigate={setActiveViewId} />
           {(bindings.chat && activeViewId === 'agistack.agent-runtime:chat') || retained.some(view=>view.view === activeViewId) || composition.scheduleViews.schedule?.view === activeViewId
             || (activeViewId === 'host:workflows' && composition.scheduleViews.flow)
             ? null : pending ? pausedUi(pending) ?? <UnavailableView retry={retry(pending)} /> : <HostCanvasRenderer

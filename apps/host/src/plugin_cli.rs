@@ -14,6 +14,7 @@ const HELP: &str = "Usage: agistack-host plugin <command>
   preview <index.json|package.json> [--base-url <https://...>]
   dev <dir> [--host http://127.0.0.1:8000] [--once] [--accept-risk]
   pack <dir> [--prebuilt] [--out-dir ./dist] [--overwrite]
+  bundle-automations --orchestration <signed.agipkg> --workflows <signed.agipkg> --version <version> [--out-dir ./dist]
   keygen --out <publisher.key>
   sign <package.agipkg> --key <publisher.key>
   verify <package.agipkg> [--trusted-keys <keys.json>] [--same-payload-as <file>]
@@ -37,6 +38,11 @@ impl Args {
             "preview" => (true, &["--base-url"], &[]),
             "check" => (true, &[], &["--strict"]),
             "pack" => (true, &["--out-dir"], &["--prebuilt", "--overwrite"]),
+            "bundle-automations" => (
+                false,
+                &["--orchestration", "--workflows", "--version", "--out-dir"],
+                &[],
+            ),
             "keygen" => (false, &["--out"], &[]),
             "sign" => (true, &["--key"], &[]),
             "verify" => (true, &["--trusted-keys", "--same-payload-as"], &[]),
@@ -210,6 +216,17 @@ pub(crate) async fn run(args: &[String]) -> Result<(), String> {
                 args.flags.contains("--accept-risk"),
             )
             .await?
+        }
+        "bundle-automations" => {
+            let stage = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let manifest = agipkg::automations::stage(
+                stage.path(),
+                args.require("--version")?,
+                Path::new(args.require("--orchestration")?),
+                Path::new(args.require("--workflows")?),
+            )?;
+            let out = args.opts.get("--out-dir").map_or("./dist", String::as_str);
+            pack_to(stage.path(), Path::new(out), &manifest, false)?;
         }
         "keygen" => {
             let id = agipkg::keygen(Path::new(args.require("--out")?))?;
@@ -395,6 +412,12 @@ async fn publish_package(args: &Args) -> Result<(), String> {
 
     let pre_bytes = agipkg::read_archive(&artifact_path)?;
     let pre_verified = agipkg::verify(&pre_bytes, None)?;
+    if pre_verified.manifest.id == agipkg::automations::ID && args.opts.contains_key("--index-out")
+    {
+        return Err(
+            "automations requires index-gen --v2-output. Publish without --index-out first".into(),
+        );
+    }
     let signer_id = if let Some(existing) = pre_verified.signer_key_id {
         existing
     } else {

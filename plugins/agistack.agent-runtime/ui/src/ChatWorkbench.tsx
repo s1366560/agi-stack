@@ -78,7 +78,7 @@ export interface ChatWorkbenchProps {
   onOpenCommandPalette?: () => void;
   onOpenModelsSettings?: (error?: LlmNetworkErrorDto) => void;
   onOpenFile?: (path: string, line?: number) => void;
-  onOpenChanges?: (path?: string) => void;
+  onOpenChanges?: (path?: string, folderRoot?: string) => void;
   sidebarOpen?: boolean;
   onToggleSidebar?: () => void;
   rightbarOpen?: boolean;
@@ -494,7 +494,7 @@ export function ChatWorkbench({
             onOpenModelsSettings={onOpenModelsSettings}
           />
         ) : hasHitlGate ? (
-          <ComposerGate>
+          <ComposerGate key={`gate:${activeSessionId}`}>
             {effectiveApprovals.map((ap) => {
               const isAsk = ap.kind === 'ask_user';
               return (

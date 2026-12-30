@@ -183,9 +183,22 @@ impl PluginManager {
             return Err("installed package manifest changed".into());
         }
         trust.check_binding(&manifest, remote)?;
-        let entry_check = self
+        let mut entry_check = self
             .inspect_entries(dir, &manifest, !trust.portable && remote.is_none())
             .await;
+        let mut components = None;
+        if installed.is_none() && entry_check.is_ok() {
+            entry_check = self.check_component_owner(&manifest.id);
+        }
+        if manifest.id == crate::agipkg::automations::ID && entry_check.is_ok() {
+            match self
+                .inspect_components(dir, trust.signer_key_id.as_deref())
+                .await
+            {
+                Ok(details) => components = Some(details),
+                Err(error) => entry_check = Err(error),
+            }
+        }
         package_step(|| {
             let version = self.update_manifest(&manifest.id).map(|m| m.version);
             let readme = installed
@@ -193,7 +206,7 @@ impl PluginManager {
                 .unwrap_or_else(|| read_package_readme(dir));
             let mut result = self.inspect_from_manifest(
                 &manifest,
-                readme,
+                components.or(readme),
                 entry_check,
                 version.is_some(),
                 version,
@@ -469,6 +482,13 @@ impl PluginManager {
             .unwrap_or_default();
         let mut out = Vec::new();
         for item in resp.items {
+            if ledger
+                .packages
+                .get(&item.id)
+                .is_some_and(|r| r.source == crate::agipkg::automations::SOURCE)
+            {
+                continue;
+            }
             if ledger
                 .packages
                 .get(&item.id)

@@ -343,7 +343,7 @@ export const coreEn = {
   'bot.island.memberWorkingPlural': '{count} members working',
   'bot.island.tasksRunningSingle': '{count} task running',
   'bot.island.tasksRunningPlural': '{count} tasks running',
-  'bot.island.stop': 'Stop',
+  'bot.island.stop': 'Stop task',
   'bot.island.openChat': 'Open chat',
   'bot.island.activeWork': 'Active work',
 
@@ -723,7 +723,7 @@ export const coreZh: Record<keyof typeof coreEn, string> = {
   'bot.island.memberWorkingPlural': '{count} 位成员工作中',
   'bot.island.tasksRunningSingle': '{count} 项任务运行中',
   'bot.island.tasksRunningPlural': '{count} 项任务运行中',
-  'bot.island.stop': '停止',
+  'bot.island.stop': '停止任务',
   'bot.island.openChat': '打开对话',
   'bot.island.activeWork': '正在执行的工作',
 

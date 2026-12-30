@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "id": "20261230-workspace-review",
+  "summary": "Keep file reviews and deliveries consistent across conversation, panel and page, and verify file access before offering a revert.",
+  "changes": [
+    {
+      "plugin_id": "agistack.agent-runtime",
+      "bump": "patch",
+      "prerelease_tag": null,
+      "reason": "Carry the source folder from tool calls into file reviews and hide review actions when no review destination is available."
+    },
+    {
+      "plugin_id": "agistack.deliverables",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Use one review interface on the page and in the sidebar. Show the latest delivery first, fetch history on demand, and require an unambiguous authorized file for a revert."
+    },
+    {
+      "plugin_id": "agistack.dev-workspace",
+      "bump": "minor",
+      "prerelease_tag": null,
+      "reason": "Report the current permission to revert each file with its reviewed version."
+    }
+  ]
+}

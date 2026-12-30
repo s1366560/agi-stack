@@ -499,6 +499,7 @@ test('signed multi-repo workspace keeps the session worktree across workspace sw
   assert.equal(denied.status, 403);
   assert.deepEqual(originalChanges.map(c=>c.folder_root), [second]);
   assert.equal(changes.length, 1);
+  assert.equal(changes[0].can_revert, true);
   const {folder_root, path, revision: version, file_version} = changes[0];
   assert.equal(folder_root, tree.path);
   assert.equal(path, probe);

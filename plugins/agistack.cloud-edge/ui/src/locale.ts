@@ -1,4 +1,10 @@
 export const en = {
+  'cloudEdge.organization': 'Organization',
+  'cloudEdge.chooseOrganization': 'Choose an organization',
+  'cloudEdge.loginRejected': 'Check your email, password or organization and try again.',
+  'cloudEdge.loginNetwork': 'Could not reach the host. Check your connection and try again.',
+  'cloudEdge.loginService': 'Sign-in is currently unavailable. Try again later.',
+  'cloudEdge.dispatchTo': 'Dispatch to {name}',
   'cloudEdge.notLocal': 'Not local',
   'cloudEdge.remoteShort': 'Remote',
   'cloudEdge.noSync': 'No sync',
@@ -121,6 +127,12 @@ export const en = {
 export type CloudEdgeI18nKey = keyof typeof en;
 
 export const zhCN: Record<CloudEdgeI18nKey, string> = {
+  'cloudEdge.organization': '组织',
+  'cloudEdge.chooseOrganization': '选择要连接的组织',
+  'cloudEdge.loginRejected': '请检查邮箱、密码和组织后重试。',
+  'cloudEdge.loginNetwork': '无法连接云端，请检查网络后重试。',
+  'cloudEdge.loginService': '登录服务暂不可用，请稍后重试。',
+  'cloudEdge.dispatchTo': '派发到 {name}',
   'cloudEdge.notLocal': '非本地',
   'cloudEdge.remoteShort': '远程设备',
   'cloudEdge.noSync': '不同步',

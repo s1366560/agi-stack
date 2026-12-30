@@ -1,4 +1,5 @@
 import type { HostRuntimeBridgeApi, PluginUiSdk } from '@agistack/plugin-ui-sdk';
+import { useI18n } from '@/i18n/localeRuntime';
 import type { ScheduleTab } from '@/host/layout/urlRouter';
 import { principalPermission } from '@/host/principalPermission';
 import type { PrincipalDto } from '@/generated/PrincipalDto';
@@ -22,22 +23,41 @@ export function hasWorkflowSlot(assembly: UiAssemblyDto, principal: PrincipalDto
 // Each observer keeps its own lease, notification channel and React context.
 // Only the selected guest mounts its controls. Changing the other plugin's
 // availability must never reset a retained document or its active subscription.
-export function ScheduleSurfaces({views:{schedule,flow},active,scheduleTab,makeSdk,onReconnect,openWorkflows}:{
+export function ScheduleSurfaces({views:{schedule,flow},active,scheduleTab,makeSdk,onReconnect,navigate}:{
   views:Views;
   active?:string;
   scheduleTab?:ScheduleTab;
   makeSdk:(id:string)=>PluginUiSdk;
   onReconnect:HostRuntimeBridgeApi['onReconnect'];
-  openWorkflows:()=>void;
+  navigate:(target:string)=>void;
 }) {
+  const { t } = useI18n();
   const schedulesVisible = active === schedule?.view;
   const workflowsVisible = active === 'host:workflows';
+  const combined = schedule && flow;
+  const navigation = combined && (
+    <div role="tablist" aria-label={t('shell.automationsCenter')} className="segmented-control" style={{flexWrap:'wrap'}}>
+      {[
+        [schedule.view, 'shell.view.agistack.orchestration:schedules'],
+        [schedule.view + '/jobs', 'shell.jobs'],
+        [schedule.view + '/goals', 'shell.goals'],
+        ['host:workflows', 'shell.workflows'],
+      ].map(([id, label]) => {
+        const selected = id === (schedulesVisible && scheduleTab ? schedule.view + '/' + scheduleTab : active);
+        return <button type="button" role="tab" key={id} aria-selected={selected}
+          className={selected ? 'active' : ''} onClick={() => navigate(id)}>{t(label)}</button>;
+      })}
+    </div>
+  );
+  const params = tabs[scheduleTab ?? 'schedules'];
   return <>
     {schedule && <div key={schedule.key} className="workspace-body" style={{display:schedulesVisible?'flex':'none'}}>
-      <schedule.Component sdk={makeSdk(schedule.id)} params={tabs[scheduleTab ?? 'schedules']} onReconnect={onReconnect} viewMounted={schedulesVisible} />
+      {schedulesVisible && navigation}
+      <schedule.Component sdk={makeSdk(schedule.id)} params={combined ? {...params, combinedTabs:true} : params} onReconnect={onReconnect} viewMounted={schedulesVisible} />
     </div>}
     {flow && <div key={flow.key} className="workspace-body" style={{display:workflowsVisible?'flex':'none'}}>
-      <flow.Component sdk={makeSdk(flow.id)} onReconnect={onReconnect} viewMounted={workflowsVisible} open={openWorkflows} />
+      {workflowsVisible && navigation}
+      <flow.Component sdk={makeSdk(flow.id)} onReconnect={onReconnect} viewMounted={workflowsVisible} open={() => navigate('host:workflows')} />
     </div>}
   </>;
 }

@@ -56,6 +56,9 @@ export function ModelNotice({draft,configure}:{draft:string;configure?:()=>void}
       {translateLocal(busy ? 'modelNotice.checking' : 'chat.checkAgain',locale,t)}
     </button>
   </div>;
+  const checkButton = <button className="btn sm" type="button" disabled={busy || copy==='copying'} onClick={()=>void check(echo)}>
+      {translateLocal(busy ? 'modelNotice.checking' : echo ? 'modelNotice.tryEcho' : 'chat.checkAgain', locale, t)}
+    </button>;
   return <div className="model-notice">
     <span role="status">{echo
       ? translateLocal('modelNotice.echoOnly', locale, t)
@@ -68,9 +71,10 @@ export function ModelNotice({draft,configure}:{draft:string;configure?:()=>void}
       onClick={()=>void copyRequest()}>
       {translateLocal(copy==='copying' ? 'modelNotice.copying' : 'modelNotice.copy', locale, t)}
     </button>}
-    <button className="btn sm" type="button" disabled={busy || copy==='copying'} onClick={()=>void check(echo)}>
-      {translateLocal(busy ? 'modelNotice.checking' : echo ? 'modelNotice.tryEcho' : 'chat.checkAgain', locale, t)}
-    </button>
+    {echo && allowSetup ? <details onToggle={event=>{if (!event.currentTarget.open) setPreview(undefined);}}>
+      <summary>{translateLocal('modelNotice.diagnostics', locale, t)}</summary>
+      {checkButton}
+    </details> : checkButton}
     {!allowSetup && copy==='copied' && <span role="status">{translateLocal('modelNotice.copied',locale,t)}</span>}
     {!allowSetup && copy==='manual' && <section className="echo-test">
       <span role="status">{translateLocal('modelNotice.copyFailed',locale,t)}</span>

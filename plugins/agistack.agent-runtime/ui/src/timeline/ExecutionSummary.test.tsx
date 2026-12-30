@@ -112,3 +112,19 @@ it('does not call an unconfirmed write a failed action even if it returned an er
   fireEvent.click(screen.getByRole('button',{expanded:false}));
   expect(container).not.toHaveTextContent(/failed|retry/i);
 });
+
+it('reviews edits in their own project and does not send a missing review to a file opener', () => {
+  const tool = step({name:'edit',category:'edit',rawArguments:'{"path":"same.ts","folder_root":"/second"}'});
+  const open = vi.fn();
+  const review = vi.fn();
+  const row = (available:boolean) => <UiSurfaceProvider value={surface('en')}>
+    <SpecializedToolRow tool={tool} onOpenFile={open} onOpenChanges={available ? review : undefined}/>
+  </UiSurfaceProvider>;
+  const {container,rerender} = render(row(true));
+  fireEvent.click(screen.getByRole('button',{name:'same.ts'}));
+  expect(review).toHaveBeenCalledExactlyOnceWith('same.ts','/second');
+  expect(open).not.toHaveBeenCalled();
+  rerender(row(false));
+  expect(container).toHaveTextContent('same.ts');
+  expect(screen.queryByRole('button',{name:'same.ts'})).toBeNull();
+});

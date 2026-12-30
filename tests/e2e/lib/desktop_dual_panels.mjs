@@ -151,7 +151,7 @@ const deliverables = {
   edits: [
     ['backend/src/guest.rs', /\n(\s+)title,\n\s+kind,/,
       '\n$1title: title.split_whitespace().collect::<Vec<_>>().join(" "),\n$1kind,'],
-    ['ui/src/ChangesDeliverablesPanel.tsx', '<strong>{d.title}</strong>',
+    ['ui/src/ChangesReviewTab.tsx', '<strong>{d.title}</strong>',
       '$&<output data-dual="next">{d.content.split("\\n").length} lines</output>'],
   ],
   async probe(ctx) {

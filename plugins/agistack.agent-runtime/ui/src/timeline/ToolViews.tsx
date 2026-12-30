@@ -33,13 +33,13 @@ import {
   ToolCopyButton,
 } from './ToolBlockBodies';
 
-import type { TimelineToolItem } from './timelineExtractors';
+import { changeFolder, type TimelineToolItem } from './timelineExtractors';
 
 export interface ToolRowProps {
   tool: TimelineToolItem;
   nested?: boolean;
   onOpenFile?: (path: string, line?: number) => void;
-  onOpenChanges?: (path?: string) => void;
+  onOpenChanges?: (path?: string, folderRoot?: string) => void;
 }
 
 /**
@@ -313,10 +313,10 @@ export function SpecializedToolRow({
   const change = tool.category !== 'read' && onOpenChanges;
   const url = !isProgramCall && tool.category === 'web' && parsedFields.url?.trim();
   const linkedUrl = url && /^https?:\/\//i.test(url) ? url : null;
-  const rowAction = file && (change || onOpenFile) ? (
+  const rowAction = file && (change || (tool.category === 'read' && onOpenFile)) ? (
     <button type="button" className="disclosure-file-link mono"
-      onClick={()=>change ? change(file) : onOpenFile?.(file,startLine)}
-      title={t('timeline.openFile',{path:file})}>
+      onClick={()=>change ? change(file,changeFolder(tool)) : onOpenFile?.(file,startLine)}
+      title={change ? t('timeline.reviewInSidebar') : t('timeline.openFile',{path:file})}>
       {file}{startLine ? ':'+startLine : ''}
     </button>
   ) : linkedUrl ? (
@@ -435,7 +435,6 @@ export function SpecializedToolRow({
           tool={tool}
           filePath={filePath}
           onOpenChanges={onOpenChanges}
-          onOpenFile={onOpenFile}
         />
       );
     }

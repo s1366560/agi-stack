@@ -134,7 +134,8 @@ async function reviewRecords(page) {
   assert.equal(await page.locator('iframe[data-slot="orchestration.workflows"]:visible').count(), 0);
   await capture(page, '07-goal');
 
-  await page.getByTestId('nav-view-host:workflows').click();
+  await page.getByRole('tab', { name: '工作流', exact: true }).click();
+  await page.waitForURL(url => url.hash === '#/automations/workflows');
   await guest(page, 'agistack.workflows', 'orchestration.workflows').getByText('当前工作区暂无可用的工作流。').waitFor();
   await nav(page, 'mcp:mcp');
   const mcp = guest(page, 'agistack.mcp');

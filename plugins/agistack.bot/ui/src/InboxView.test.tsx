@@ -474,6 +474,9 @@ describe('GoalIslandPod & client room mutations', () => {
     });
 
     fireEvent.click(stopRoomBtn);
+    expect(onStopRoom).not.toHaveBeenCalled();
+    const stopDialog = screen.getByRole('dialog', { name: 'Stop all tasks in Engineering?' });
+    fireEvent.click(within(stopDialog).getByRole('button', { name: 'Stop all' }));
     await waitFor(() => {
       expect(onStopRoom).toHaveBeenCalledWith('eng');
       expect(stopRoomBtn).toBeEnabled();
@@ -528,6 +531,33 @@ describe('GoalIslandPod & client room mutations', () => {
       expect(setError).toHaveBeenCalledTimes(1);
       expect(pauseBtn).toBeEnabled();
     });
+  });
+
+  it('coalesces overlapping cancellation requests only when the scope matches', async () => {
+    const initial: BotSnapshot = { revision: 1, bots: [], rooms: [makeRoom()], tasks: [], messages: [] };
+    const fetch = vi.fn(async (path: string) => {
+      if (path === '/snapshot' || path.startsWith('/events')) return initial;
+      if (path === '/rooms/stop') return { ok: true, stopped: 1 };
+      return { ok: true };
+    });
+    const { sdk } = createTestUiSdk('agistack.bot', { fetch });
+    const { result } = renderHook(() => useBotClient(sdk), {
+      wrapper: ({ children }) => <RecoveryProvider value={emptyRecovery()}>{children}</RecoveryProvider>,
+    });
+    await waitFor(() => expect(result.current.data?.rooms).toHaveLength(1));
+    const cancel = { action: 'cancel', task_id: 'one', expected_revision: 2 };
+    await act(async () => {
+      await Promise.all([
+        result.current.control(cancel), result.current.control(cancel),
+        result.current.stopRoom('eng'), result.current.stopRoom('eng'),
+        result.current.stopRoom('eng', 'coder'),
+      ]);
+    });
+    await expect(result.current.stopRoom('eng', '   ')).rejects.toThrow();
+    expect(fetch.mock.calls.filter(([path]) => path === '/rooms/stop')).toHaveLength(2);
+    expect(fetch.mock.calls.filter(([path]) => path === '/control')).toHaveLength(1);
+    await act(async () => { await result.current.control(cancel); });
+    expect(fetch.mock.calls.filter(([path]) => path === '/control')).toHaveLength(2);
   });
 
   it('supports client.mutateRoomTodos, mutateRoomBoardTask, and mutateRoomGoal with optimistic room updates', async () => {

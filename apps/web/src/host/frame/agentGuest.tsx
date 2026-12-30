@@ -149,7 +149,7 @@ export function agentGuest(env:GuestEnvironment, transport?:ReturnType<typeof gu
     principal:boot.principal,sidebarOpen:false,rightbarOpen:false,
     storageWarning:anchors.storageWarning,
     onToggleSidebar:()=>send('sidebar'),onOpenSettings:category=>send('settings',category),
-    onOpenChanges:path=>send('changes',path),onOpenFile:(path,line)=>send('file',path,line),
+    onOpenFile:(path,line)=>send('file',path,line),
     onOpenCommandPalette:openPalette,onNotify:sdk.ui.notify,
     onNavigateView:runtime.navigate,onAssemblyChanged:async()=>{},
   };
@@ -173,8 +173,9 @@ export function agentGuest(env:GuestEnvironment, transport?:ReturnType<typeof gu
     const current=plugin.useAgentRuntime();
     const {activeSessionId,sessions,sessionSummaries,sessionStatusById,draftSessions}=nav;
     useLayoutEffect(()=>{navigation=nav;actions=current;});
-    useLayoutEffect(()=>send('sessions',{activeSessionId,sessions,sessionSummaries,sessionStatusById,draftSessions}),
-      [activeSessionId,sessions,sessionSummaries,sessionStatusById,draftSessions]);
+    const catalogReady = current.waitingForSession === false || current.restoreIssue === 'catalog';
+    useLayoutEffect(()=>send('sessions',{activeSessionId,sessions,sessionSummaries,sessionStatusById,draftSessions,catalogReady}),
+      [activeSessionId,sessions,sessionSummaries,sessionStatusById,draftSessions,catalogReady]);
     useLayoutEffect(()=>{
       let last:ReturnType<typeof activeSession.getSnapshot>|undefined;
       function update() {
@@ -192,7 +193,7 @@ export function agentGuest(env:GuestEnvironment, transport?:ReturnType<typeof gu
   const currentSession=()=>activeSession.getSnapshot().sessionId;
   function Component() {
     const bound=useSyncExternalStore(activeSession.subscribe,currentSession)===state().session;
-    const {timeline,active,sidebar,rightbar,canRight,canBottom,plan,workspaceInfo,workspaceRevision,
+    const {timeline,active,sidebar,rightbar,canChanges,canRight,canBottom,plan,workspaceInfo,workspaceRevision,
       skillsRevision,mode,todoCount,pendingApproval,planGate}=state();
     useLayoutEffect(()=>plugin.useTimelinePreferences.setState(timeline),[timeline]);
     useLayoutEffect(()=>bindChatLinks(href=>send('externalLink',href)),[]);
@@ -203,6 +204,7 @@ export function agentGuest(env:GuestEnvironment, transport?:ReturnType<typeof gu
       <Publish/>
       {active && <Chat sdk={sdk} host={{...host,sidebarOpen:sidebar,rightbarOpen:rightbar,
         notificationButton:<span style={{display:'inline-block',width:state().headerWidth}}/>,
+        onOpenChanges:bound&&canChanges?(path,folderRoot)=>send('changes',path,folderRoot):undefined,
         onToggleRightbar:bound&&canRight?right:undefined,onToggleBottom:bound&&canBottom?bottom:undefined}}/>}
     </Provider></Ports></RecoveryProvider>;
   }

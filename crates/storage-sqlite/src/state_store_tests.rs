@@ -6,6 +6,25 @@ use crate::sql_util::{escape_like_prefix, prefix_upper_bound};
 use crate::SqliteStore;
 
 #[test]
+fn workflow_registration_rejects_a_duplicate_across_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workflows.db");
+    let first = SqliteStore::open(&path).unwrap();
+    let second = SqliteStore::open(&path).unwrap();
+    let mut row = StoredWorkflowRow {
+        id: "wf-shared".into(),
+        name: "Original".into(),
+        description: String::new(),
+        steps_json: "[]".into(),
+        updated_at_ms: 10,
+    };
+    assert!(first.state().create_workflow(&row).unwrap());
+    row.name = "Replacement".into();
+    assert!(!second.state().create_workflow(&row).unwrap());
+    assert_eq!(second.state().load_workflows().unwrap()[0].name, "Original");
+}
+
+#[test]
 fn sqlite_state_store_roundtrips_settings_plans_todos_deliverables_goals_and_workflows() {
     let store = SqliteStore::open_in_memory().unwrap();
     let st = store.state();

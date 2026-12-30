@@ -22,7 +22,7 @@ const panels=[
   ['observability','observability','ObservabilityPanel','Agent-First Audit Ledger','obs.title'],
   ['memory-graph','memory','MemoryGraphPanel','New memory','memory.saveCardTitle'],
   ['subagent-team','team','TeamBoardPanel','No team tasks yet.','team.empty'],
-  ['deliverables','changes','ChangesDeliverablesPanel','Workspace Git Changes','deliverables.title'],
+  ['deliverables','changes','ChangesReviewTab','Workspace Git Changes','deliverables.title'],
 ];
 const names=panels.map(([name])=>name);
 const lazyPages=new Set(['observability','memory-graph']);
@@ -128,6 +128,11 @@ test('six signed record panels keep their own leases across independent live upg
       async function navigate(name){
         const [,view]=panels.find(([key])=>key===name);
         if(view){
+          if(name==='workflows' && await page.getByTestId('nav-view-agistack.orchestration:schedules').count()){
+            await navigate('orchestration');
+            await page.getByRole('tab',{name:'Workflows',exact:true}).click();
+            return;
+          }
           const id=view.startsWith('host:') ? view : plugin(name)+':'+view;
           const nav=page.getByTestId('nav-view-'+id);
           await page.getByTestId('host-sidebar').waitFor();

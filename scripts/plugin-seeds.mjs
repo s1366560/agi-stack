@@ -3,6 +3,8 @@
 import {copyFileSync, mkdirSync, mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {basename, join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {seedPluginIds} from './lib/profile-defaults.mjs';
 import {signedPackages} from '../tests/e2e/lib/signed_packages.mjs';
 
 const kit = signedPackages();
@@ -11,11 +13,11 @@ try {
   const dataDir = join(dir,'data');
   const seedDir = join(dir,'archives');
   mkdirSync(seedDir);
-  // The profiles select which archives to install. Keep the optional panel
-  // providers available offline under the same temporary signing key.
-  const plugins = ['llm-router','agent-runtime','tools-workspace','rightbar','dev-workspace','deliverables','plan-todo'];
+  const root = fileURLToPath(new URL('../', import.meta.url));
+  const plugins = seedPluginIds(root);
   for (const id of plugins) {
-    const archive = kit.pack(id);
+    const archive = id.startsWith('agistack.') ? kit.pack(id.slice('agistack.'.length))
+      : kit.pack(id,join(root,'plugins',id));
     copyFileSync(archive,join(seedDir,basename(archive)));
   }
   for (const profile of ['cloud','desktop','headless','acp']) kit.trust(dataDir,profile);

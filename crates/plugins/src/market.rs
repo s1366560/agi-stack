@@ -223,7 +223,13 @@ impl PluginMarketService {
         let mut categories_set = std::collections::BTreeSet::new();
         let mut scored: Vec<(i64, MarketPluginSummary)> = Vec::new();
 
+        let managed = installed_versions.contains_key(crate::agipkg::automations::ID);
         for mut item in merged.into_values() {
+            // Managed children can still be enabled and configured in Installed.
+            // Their individual archives cannot be installed until the user detaches.
+            if managed && crate::agipkg::automations::COMPONENTS.contains(&item.id.as_str()) {
+                continue;
+            }
             categories_set.insert(item.category.clone());
             if let Some(inst_ver) = installed_versions
                 .get(&item.id)

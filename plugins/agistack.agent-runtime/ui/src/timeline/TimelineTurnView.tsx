@@ -56,7 +56,7 @@ export interface TimelineTurnViewProps {
   isLatestTurn: boolean;
   attachmentMetaById?: ReadonlyMap<string, AttachmentMetaDto>;
   onOpenFile?: (path: string, line?: number) => void;
-  onOpenChanges?: (path?: string) => void;
+  onOpenChanges?: (path?: string, folderRoot?: string) => void;
   onFork?: () => void;
   onRewrite?: (reply:string)=>void;
   onRetry?: (prompt: string, attachmentIds?: string[]) => void;
@@ -297,7 +297,7 @@ function ProcessGroupRow({
 }: {
   group: TimelineProcessGroup;
   onOpenFile?: (path: string, line?: number) => void;
-  onOpenChanges?: (path?: string) => void;
+  onOpenChanges?: (path?: string, folderRoot?: string) => void;
 }): React.JSX.Element {
   const { t } = useI18n();
   const { timelineDensity } = useTimelinePreferences();
@@ -757,15 +757,15 @@ function TimelineTurnViewImpl({
         <div className="turn-tail-bar">
           {turn.modifiedFiles.length > 0 && (
             <div className="turn-tail-deliverables">
-              <button
+              {onOpenChanges ? <button
                 type="button"
                 className="turn-deliverable-chip"
-                onClick={() => onOpenChanges?.(turn.modifiedFiles[0]?.path)}
+                onClick={() => onOpenChanges(turn.modifiedFiles[0]?.path,turn.modifiedFiles[0]?.folderRoot)}
               >
                 <FileDiff size={13} style={{ color: 'var(--success-text)' }} />
                 <span>{t('timeline.modifiedFiles', { count: turn.modifiedFiles.length })}</span>
                 <span style={{ color: 'var(--text-muted)' }}>· {t('timeline.reviewInSidebar')}</span>
-              </button>
+              </button> : <span>{t('timeline.modifiedFiles', { count: turn.modifiedFiles.length })}</span>}
               <SlotHost name="conversation.chat.turnTail" props={{ turn }} />
             </div>
           )}

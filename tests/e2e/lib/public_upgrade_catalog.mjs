@@ -13,7 +13,10 @@ export const agent = 'agistack.agent-runtime';
 export function candidates() {
   const { parse } = createRequire(join(REPO_ROOT, 'packages/plugin-sdk/package.json'))('smol-toml');
   const root = join(REPO_ROOT, 'plugins');
-  const sources = publishedOfficialPlugins(root, join(REPO_ROOT, 'market/release-state.json'));
+  // This upgrade campaign covers original independent package histories.
+  // The v2-only envelope adopts both of those histories in plugin_market.mjs.
+  const sources = publishedOfficialPlugins(root, join(REPO_ROOT, 'market/release-state.json'))
+    .filter(({ id }) => id !== 'agistack.automations');
   const parallel = sources.filter(({ id }) => {
     const manifest = parse(readFileSync(join(root, id, 'agistack-plugin.toml'), 'utf8'));
     return manifest.runtime.parallel && id !== router && id !== agent;
@@ -75,7 +78,7 @@ export async function signedCatalog({ cloudOnly = false } = {}) {
   const { sources, targets, cloud } = candidates();
   const dir = await createEphemeralDirs('public-upgrades-');
   try {
-    const packages = await verifiedIndex(dir.rootDir);
+    const packages = await verifiedIndex(dir.rootDir, { fullCatalog: true });
     checkVersions({ packages }, sources);
     async function load(id, version) {
       const { path, signer } = await verifiedPackage(dir.rootDir, packages, id, version);

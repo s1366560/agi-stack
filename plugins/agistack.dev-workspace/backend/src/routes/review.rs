@@ -114,15 +114,37 @@ impl<P: WorkspaceFolderPort> WorkspaceRoutes<P> {
         } else {
             "agistack.dev-workspace:read"
         };
-        WorkspaceChangesService::from_snapshot(current).review(request.file.as_ref(), || {
-            (request.file.is_none() || host.is_current())
+        let mut result =
+            WorkspaceChangesService::from_snapshot(current).review(request.file.as_ref(), || {
+                (request.file.is_none() || host.is_current())
+                    && host
+                        .require_capability(&principal.tenant_id, &capability)
+                        .is_ok()
+                    && host
+                        .check_principal_permission(principal, permission)
+                        .is_ok()
+                    && roots.iter().all(|r| P::mounted(r).is_ok())
+            });
+        if let ReviewResponse::Changes(items) = &mut result {
+            // A successful read does not authorize the subsequent revert.
+            // The mutating route and event independently recheck these grants.
+            let can_revert = host.is_current()
                 && host
-                    .require_capability(&principal.tenant_id, &capability)
+                    .require_capability(
+                        &principal.tenant_id,
+                        &format!("event:handle:{TOPIC_WORKSPACE_REVERT}"),
+                    )
                     .is_ok()
                 && host
-                    .check_principal_permission(principal, permission)
+                    .check_principal_permission(principal, "agistack.dev-workspace:write")
                     .is_ok()
-                && roots.iter().all(|r| P::mounted(r).is_ok())
-        })
+                && host
+                    .check_principal_permission(principal, "agistack.deliverables:write")
+                    .is_ok();
+            for item in items {
+                item.can_revert = Some(can_revert);
+            }
+        }
+        result
     }
 }
