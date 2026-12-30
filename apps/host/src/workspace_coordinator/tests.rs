@@ -327,6 +327,7 @@ impl WorkspaceCoordinationPort for InMemoryCoordinator {
         _tenant_id: &str,
         _project_id: &str,
         _workspace_id: &str,
+        _expected_intent_id: Option<&str>,
     ) -> SandboxProviderResult<bool> {
         Ok(true)
     }

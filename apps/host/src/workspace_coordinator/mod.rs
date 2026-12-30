@@ -439,9 +439,10 @@ impl WorkspaceCoordinationPort for PgWorkspaceCoordinator {
         tenant_id: &str,
         project_id: &str,
         workspace_id: &str,
+        expected_intent_id: Option<&str>,
     ) -> SandboxProviderResult<bool> {
         self.store
-            .tx_admin_recover_reconciling(tenant_id, project_id, workspace_id)
+            .tx_admin_recover_reconciling(tenant_id, project_id, workspace_id, expected_intent_id)
             .await
             .map_err(map_core_err)
     }

@@ -431,6 +431,7 @@ pub trait WorkspaceCoordinationPort: Send + Sync {
         tenant_id: &str,
         project_id: &str,
         workspace_id: &str,
+        expected_intent_id: Option<&str>,
     ) -> SandboxProviderResult<bool>;
 
     async fn tx_clear_stale_active_sandbox(

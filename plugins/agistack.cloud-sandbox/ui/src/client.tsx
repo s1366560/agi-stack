@@ -732,6 +732,11 @@ function CloudSandboxEditor({
         tr={tr}
         locked={locked}
         refreshToken={capabilityGeneration ?? 0}
+        currentUserId={sdk.auth?.getPrincipal?.()?.user_id}
+        isTenantAdmin={
+          sdk.auth?.getPrincipal?.()?.role === 'owner' ||
+          sdk.auth?.getPrincipal?.()?.role === 'admin'
+        }
         isPlatformSuperadmin={
           sdk.auth?.getPrincipal?.()?.role === 'superadmin' ||
           sdk.auth?.getPrincipal?.()?.auth_method === 'local_ipc' ||

@@ -25,6 +25,7 @@ mod session_lifecycle;
 pub mod session_manager;
 mod session_transition;
 mod session_workspace_ops;
+mod session_workspace_snapshots;
 pub mod workspace_reconcile;
 pub mod workspace_store_port;
 
@@ -57,8 +58,10 @@ pub use session_manager::{
 };
 pub use session_transition::{RuntimeManagerSnapshot, RuntimeTransitionGuard};
 pub use session_workspace_ops::{
-    CreateCoordinatedSnapshotOutcome, DeleteCoordinatedWorkspaceOutcome,
-    RecoverReconcilingWorkspaceOutcome,
+    DeleteCoordinatedWorkspaceOutcome, RecoverReconcilingWorkspaceOutcome,
+};
+pub use session_workspace_snapshots::{
+    CreateCoordinatedSnapshotOutcome, RecordCoordinatedVolumeVersionSpec,
 };
 pub use workspace_reconcile::{
     apply_workspace_create_metadata, reconcile_readonly_create_intent_stateful,

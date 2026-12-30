@@ -764,4 +764,5 @@ fn cube_sandbox_volume_spec_validation_and_cel_rules() {
     let crd_json = serde_json::to_string(&AgiStackCluster::crd()).expect("serialize CRD JSON");
     assert!(crd_json.contains("self.persistenceMode == 'EphemeralLocalDev'"));
     assert!(crd_json.contains("self.mode == 'DinD'"));
+    assert!(crd_json.contains("^[a-z0-9_-]{1,64}$"));
 }

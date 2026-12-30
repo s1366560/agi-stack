@@ -547,16 +547,15 @@ mod bot_contract_tests {
 /// Build the independent `cloud-sandbox` service contract revisions supported by
 /// this Host binary from declaration metadata alone (without forcing the lazy
 /// runtime adapter loader):
-/// - `0.2.6`: Stage 2B CubeSandbox-native `durable_volume` persistence mode,
-///   `RuntimeTransitionGuard`, and extended status/capabilities fields.
+/// - `0.2.7`: Stage 5 scoped `/workspaces*` lifecycle, separated VM snapshots vs
+///   external volume versions, audited superadmin recovery, and 3-phase safe delete.
+/// - `0.2.6`: Shipped `desktop-0.4.0` Stage 2B CubeSandbox `durable_volume`
+///   persistence mode without `/workspaces*` routes or permissions.
 /// - `0.2.5`: Legacy pre-contract compatibility revision so already-published
 ///   `agistack.cloud-sandbox@0.2.5` packages remain loadable for rollback continuity.
 #[cfg(feature = "cloud-sandbox")]
-fn strip_post_025_cloud_sandbox_surface(manifest: &mut agistack_runtime::PluginManifestV2) {
-    manifest.version = "0.2.5".into();
-    if let Some(defaults) = manifest.settings.defaults.as_object_mut() {
-        defaults.remove("persistence_mode");
-    }
+fn strip_post_026_cloud_sandbox_surface(manifest: &mut agistack_runtime::PluginManifestV2) {
+    manifest.version = "0.2.6".into();
     manifest
         .permissions
         .required
@@ -567,12 +566,24 @@ fn strip_post_025_cloud_sandbox_surface(manifest: &mut agistack_runtime::PluginM
 }
 
 #[cfg(feature = "cloud-sandbox")]
+fn strip_post_025_cloud_sandbox_surface(manifest: &mut agistack_runtime::PluginManifestV2) {
+    strip_post_026_cloud_sandbox_surface(manifest);
+    manifest.version = "0.2.5".into();
+    if let Some(defaults) = manifest.settings.defaults.as_object_mut() {
+        defaults.remove("persistence_mode");
+    }
+}
+
+#[cfg(feature = "cloud-sandbox")]
 fn cloud_sandbox_service_contracts() -> Vec<agistack_runtime::ServiceContractSpec> {
     let current = agistack_cloud_sandbox::manifest();
+    let mut compat_026 = current.clone();
+    strip_post_026_cloud_sandbox_surface(&mut compat_026);
     let mut legacy_025 = current.clone();
     strip_post_025_cloud_sandbox_surface(&mut legacy_025);
     vec![
-        agistack_runtime::ServiceContractSpec::from_manifest("cloud-sandbox", "0.2.6", current),
+        agistack_runtime::ServiceContractSpec::from_manifest("cloud-sandbox", "0.2.7", current),
+        agistack_runtime::ServiceContractSpec::from_manifest("cloud-sandbox", "0.2.6", compat_026),
         agistack_runtime::ServiceContractSpec::from_manifest("cloud-sandbox", "0.2.5", legacy_025)
             .with_legacy_versions(["0.2.5"]),
     ]
@@ -595,8 +606,15 @@ mod cloud_sandbox_contract_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    fn req_contract(range: &str) -> agistack_runtime::CompatibilityContracts {
+        let mut c = agistack_runtime::CompatibilityContracts::default();
+        c.service_contracts
+            .insert("cloud-sandbox".into(), range.into());
+        c
+    }
+
     #[test]
-    fn host_kernel_advertises_cloud_sandbox_026_and_legacy_025_lazily() {
+    fn host_kernel_advertises_cloud_sandbox_027_026_and_legacy_025_lazily() {
         let kernel = HostKernel::new("desktop");
         let loads = Arc::new(AtomicUsize::new(0));
         let loads_cb = loads.clone();
@@ -614,53 +632,67 @@ mod cloud_sandbox_contract_tests {
             .iter()
             .map(|s| s.contract_version.as_str())
             .collect();
-        assert_eq!(versions, vec!["0.2.6", "0.2.5"]);
-        assert_eq!(summaries["cloud-sandbox"][1].legacy_versions, vec!["0.2.5"]);
+        assert_eq!(versions, vec!["0.2.7", "0.2.6", "0.2.5"]);
+        assert_eq!(summaries["cloud-sandbox"][2].legacy_versions, vec!["0.2.5"]);
 
-        // New Stage 2B/5 plugin declaring cloud-sandbox = "^0.2.6" passes lazily.
         let current = agistack_cloud_sandbox::manifest();
-        let mut req_026 = agistack_runtime::CompatibilityContracts::default();
-        req_026
-            .service_contracts
-            .insert("cloud-sandbox".into(), "^0.2.6".into());
-        kernel
-            .preflight_guest_service_with_contracts(&current, &req_026)
-            .unwrap();
-
-        // Published legacy 0.2.5 plugin without explicit service_contracts still passes lazily.
+        let mut compat_026 = current.clone();
+        strip_post_026_cloud_sandbox_surface(&mut compat_026);
         let mut legacy_025 = current.clone();
         strip_post_025_cloud_sandbox_surface(&mut legacy_025);
+
+        // New Host lazily accepts 0.2.7, immutable 0.2.6, and published legacy 0.2.5.
+        kernel
+            .preflight_guest_service_with_contracts(&current, &req_contract("^0.2.7"))
+            .unwrap();
+        kernel
+            .preflight_guest_service_with_contracts(&compat_026, &req_contract("^0.2.6"))
+            .unwrap();
         kernel.preflight_guest_service(&legacy_025).unwrap();
 
-        // Higher contract requirement fails closed; tampered permissions fail closed.
-        let mut req_027 = agistack_runtime::CompatibilityContracts::default();
-        req_027
-            .service_contracts
-            .insert("cloud-sandbox".into(), "^0.2.7".into());
+        // Higher contract requirement and tampered permissions fail closed.
         assert!(kernel
-            .preflight_guest_service_with_contracts(&current, &req_027)
+            .preflight_guest_service_with_contracts(&current, &req_contract("^0.2.8"))
             .is_err());
-
         let mut tampered = current.clone();
         tampered.permissions.required.push("sandbox:exec".into());
         assert!(kernel
-            .preflight_guest_service_with_contracts(&tampered, &req_026)
+            .preflight_guest_service_with_contracts(&tampered, &req_contract("^0.2.7"))
             .is_err());
         assert_eq!(loads.load(Ordering::SeqCst), 0);
 
-        // Verify a 0.2.5-only Host (e.g. Desktop v0.3.0) rejects the ^0.2.6 plugin fail-closed.
-        let legacy_host = HostKernel::new("desktop");
-        legacy_host
-            .register_guest_adapter(legacy_025, || {
-                Arc::new(agistack_cloud_sandbox::CloudSandboxFactory::new(
-                    "agistack/execd:latest",
-                    DockerHardeningPolicy::default(),
-                ))
-            })
+        // Shipped desktop-0.4.0 Host advertising only ["0.2.6", "0.2.5"] rejects ^0.2.7 fail-closed.
+        let host_026 = HostKernel::new("desktop");
+        host_026
+            .register_guest_adapter_with_contracts(
+                compat_026.clone(),
+                vec![
+                    agistack_runtime::ServiceContractSpec::from_manifest(
+                        "cloud-sandbox",
+                        "0.2.6",
+                        compat_026.clone(),
+                    ),
+                    agistack_runtime::ServiceContractSpec::from_manifest(
+                        "cloud-sandbox",
+                        "0.2.5",
+                        legacy_025.clone(),
+                    )
+                    .with_legacy_versions(["0.2.5"]),
+                ],
+                || {
+                    Arc::new(agistack_cloud_sandbox::CloudSandboxFactory::new(
+                        "agistack/execd:latest",
+                        DockerHardeningPolicy::default(),
+                    ))
+                },
+            )
             .unwrap();
-        assert!(legacy_host
-            .preflight_guest_service_with_contracts(&current, &req_026)
+        assert!(host_026
+            .preflight_guest_service_with_contracts(&current, &req_contract("^0.2.7"))
             .is_err());
+        host_026
+            .preflight_guest_service_with_contracts(&compat_026, &req_contract("^0.2.6"))
+            .unwrap();
     }
 }
 

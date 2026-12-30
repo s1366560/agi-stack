@@ -515,11 +515,16 @@ impl PgWorkspaceStore {
 
     /// Audited operator recovery clearing `reconciling` and `pending_create_intent_id` after
     /// verifying CubeAPI/CubeMaster has no in-flight create.
+    ///
+    /// Strictly refuses recovery unless `lifecycle_state == 'reconciling'`,
+    /// `pending_create_intent_id` matches `expected_intent_id`, and no live non-expired
+    /// single-writer lease is currently held.
     pub async fn tx_admin_recover_reconciling(
         &self,
         tenant_id: &str,
         project_id: &str,
         workspace_id: &str,
+        expected_intent_id: Option<&str>,
     ) -> CoreResult<bool> {
         let tenant_id = normalize_tenant(tenant_id);
         let project_id = normalize_project(project_id);
@@ -533,13 +538,18 @@ impl PgWorkspaceStore {
         else {
             return Ok(false);
         };
-        if locked.lifecycle_state != "reconciling" && locked.pending_create_intent_id.is_none() {
+        let now_ms = pg_clock_ms(&mut tx).await?;
+        let lease_is_live = locked.lease_owner.is_some()
+            && locked.lease_expires_at_ms.is_some_and(|exp| exp >= now_ms);
+        if locked.lifecycle_state != "reconciling"
+            || locked.pending_create_intent_id.as_deref() != expected_intent_id
+            || lease_is_live
+        {
             tx.commit()
                 .await
                 .map_err(|e| CoreError::Storage(format!("pg admin recover noop commit: {e}")))?;
             return Ok(false);
         }
-        let now_ms = pg_clock_ms(&mut tx).await?;
         sqlx::query(
             "UPDATE agent_workspaces
              SET lifecycle_state = 'ready',

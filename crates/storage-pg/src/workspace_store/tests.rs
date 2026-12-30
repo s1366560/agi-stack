@@ -415,7 +415,8 @@ async fn pg_workspace_tx_intent_commit_reconciling_and_admin_recovery() {
     assert!(after_cond_a.pending_create_intent_id.is_none());
     assert!(after_cond_a.active_sandbox_id.is_none());
 
-    // Audited admin recovery clears wedged reconciling workspace cleanly.
+    // Audited admin recovery rejects live leases and mismatched intents fail-closed,
+    // then succeeds once lease is released and intent matches.
     ws_store
         .tx_record_create_intent("tenant-a", "proj-1", "ws-tx", "pod-a", e1, "intent-admin")
         .await
@@ -431,8 +432,23 @@ async fn pg_workspace_tx_intent_commit_reconciling_and_admin_recovery() {
         })
         .await
         .unwrap());
+    // Live non-expired lease held -> MUST refuse recovery (Ok(false)).
+    assert!(!ws_store
+        .tx_admin_recover_reconciling("tenant-a", "proj-1", "ws-tx", Some("intent-admin"))
+        .await
+        .unwrap());
     assert!(ws_store
-        .tx_admin_recover_reconciling("tenant-a", "proj-1", "ws-tx")
+        .release_lease("tenant-a", "proj-1", "ws-tx", "pod-a", e1)
+        .await
+        .unwrap());
+    // Mismatched expected_intent_id -> MUST refuse recovery (Ok(false)).
+    assert!(!ws_store
+        .tx_admin_recover_reconciling("tenant-a", "proj-1", "ws-tx", Some("intent-stale"))
+        .await
+        .unwrap());
+    // Exact intent + no live lease -> succeeds and moves to ready.
+    assert!(ws_store
+        .tx_admin_recover_reconciling("tenant-a", "proj-1", "ws-tx", Some("intent-admin"))
         .await
         .unwrap());
     let recovered = ws_store
@@ -443,14 +459,22 @@ async fn pg_workspace_tx_intent_commit_reconciling_and_admin_recovery() {
     assert_eq!(recovered.lifecycle_state, "ready");
     assert!(recovered.pending_create_intent_id.is_none());
 
-    // Persistence status honors RFC 0002 §3.4 fail-closed rules.
+    // Re-acquire lease to verify persistence status RFC 0002 §3.4 fail-closed rules.
+    let e2 = match ws_store
+        .acquire_lease("tenant-a", "proj-1", "ws-tx", "pod-a", 10_000)
+        .await
+        .unwrap()
+    {
+        PgWorkspaceLeaseAcquireOutcome::Acquired { lease_epoch, .. } => lease_epoch,
+        other => panic!("expected acquire, got {other:?}"),
+    };
     assert!(ws_store
         .update_workspace_persistence_status(PgPersistenceStatusUpdate {
             tenant_id: "tenant-a".into(),
             project_id: "proj-1".into(),
             workspace_id: "ws-tx".into(),
             lease_owner: "pod-a".into(),
-            lease_epoch: e1,
+            lease_epoch: e2,
             persistence_status: "durable_confirmed".into(),
             active_pause_snapshot_id: Some("psnap-1".into()),
             active_pause_remote_status: Some("inprogress".into()),
@@ -458,6 +482,25 @@ async fn pg_workspace_tx_intent_commit_reconciling_and_admin_recovery() {
         })
         .await
         .is_err());
+
+    // Transitioning to 'deleting' while an intent is active MUST forbid admin recovery!
+    ws_store
+        .tx_record_create_intent("tenant-a", "proj-1", "ws-tx", "pod-a", e2, "intent-del")
+        .await
+        .unwrap();
+    assert!(ws_store
+        .release_lease("tenant-a", "proj-1", "ws-tx", "pod-a", e2)
+        .await
+        .unwrap());
+    let vol_id = recovered.cube_volume_id.as_deref().unwrap();
+    assert!(ws_store
+        .mark_deleting_and_enqueue_volume_gc("tenant-a", "proj-1", "ws-tx", vol_id, "user_delete")
+        .await
+        .unwrap());
+    assert!(!ws_store
+        .tx_admin_recover_reconciling("tenant-a", "proj-1", "ws-tx", Some("intent-del"))
+        .await
+        .unwrap());
 
     teardown(&store, &schema).await;
 }

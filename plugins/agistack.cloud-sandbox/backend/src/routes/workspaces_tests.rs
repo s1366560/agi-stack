@@ -317,3 +317,174 @@ async fn workspace_routes_enforce_acl_snapshot_separation_recover_and_3phase_del
     assert_eq!(del_200["lifecycle_state"], "deleted");
     assert_eq!(del_200["gc_pending"], false);
 }
+
+#[tokio::test]
+async fn c2_m4_i1_cross_project_rejected_superadmin_cross_tenant_recover_and_version_guards() {
+    let mut ws_other_proj = make_ws("ws-proj-b", "tenant-a", "alice", "private", "attached");
+    ws_other_proj.project_id = "proj-secret".into();
+    let mut ws_tenant_b_rec = make_ws("ws-tb-rec", "tenant-b", "bob", "private", "reconciling");
+    ws_tenant_b_rec.pending_create_intent_id = Some("intent-tb-1".into());
+    let mut ws_buf = make_ws("ws-buf", "tenant-a", "alice", "private", "attached");
+    ws_buf.writeback_mode = "async_buffered".into();
+    ws_buf.persistence_status = "buffered_pending_flush".into();
+
+    let coord = MemCoordinator::new(vec![ws_other_proj, ws_tenant_b_rec, ws_buf]);
+    let fake_cube = FakeCubeProvider::new(FakeCubeState::default());
+
+    let kernel = HostKernel::new("cloud");
+    let factory =
+        CloudSandboxFactory::new("agistack/execd:latest", DockerHardeningPolicy::default())
+            .with_extra_provider(Arc::clone(&fake_cube) as Arc<dyn CloudSandboxProvider>)
+            .with_workspace_coordinator(Arc::clone(&coord) as Arc<dyn WorkspaceCoordinationPort>);
+    kernel
+        .mount_plugin(factory.build(), None, None)
+        .await
+        .unwrap();
+
+    let call_custom = |method: &'static str,
+                       path: &'static str,
+                       p: PrincipalContext,
+                       query: BTreeMap<String, String>,
+                       headers: BTreeMap<String, String>,
+                       body: Option<Value>| {
+        let kernel = kernel.clone();
+        async move {
+            let matched = kernel
+                .routes()
+                .match_route(CLOUD_SANDBOX_PLUGIN_ID, method, path)
+                .unwrap();
+            let req = PluginHttpRequest {
+                method: method.into(),
+                plugin_id: CLOUD_SANDBOX_PLUGIN_ID.into(),
+                relative_path: path.into(),
+                full_path: format!("/api/v1/p/{CLOUD_SANDBOX_PLUGIN_ID}{path}"),
+                path_params: matched.path_params,
+                query,
+                headers,
+                body: body
+                    .map(|v| serde_json::to_vec(&v).unwrap())
+                    .unwrap_or_default(),
+                principal: p,
+                trace_id: "trace-c2-m4".into(),
+            };
+            let resp = (matched.handler)(req).await;
+            let PluginHttpBody::Bytes(raw) = resp.body else {
+                panic!("expected JSON bytes");
+            };
+            (
+                resp.status,
+                serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null),
+            )
+        }
+    };
+
+    let tenant_a_owner = principal("tenant-a", "alice", "owner", "bearer");
+    let superadmin = principal("tenant-a", "root", "superadmin", "bearer");
+
+    // C2: Non-superadmin tenant owner MUST get 403 on mismatched ?project_id= or x-agistack-project-id!
+    let mut q_proj = BTreeMap::new();
+    q_proj.insert("project_id".into(), "proj-secret".into());
+    let (code, _) = call_custom(
+        "GET",
+        "/workspaces/ws-proj-b",
+        tenant_a_owner.clone(),
+        q_proj.clone(),
+        BTreeMap::new(),
+        None,
+    )
+    .await;
+    assert_eq!(code, 403);
+    let mut h_proj = BTreeMap::new();
+    h_proj.insert("x-agistack-project-id".into(), "proj-secret".into());
+    let (code, _) = call_custom(
+        "DELETE",
+        "/workspaces/ws-proj-b",
+        tenant_a_owner.clone(),
+        BTreeMap::new(),
+        h_proj,
+        None,
+    )
+    .await;
+    assert_eq!(code, 403);
+
+    // Superadmin CAN inspect across project partitions.
+    let (code, detail) = call_custom(
+        "GET",
+        "/workspaces/ws-proj-b",
+        superadmin.clone(),
+        q_proj,
+        BTreeMap::new(),
+        None,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(detail["workspace"]["project_id"], "proj-secret");
+
+    // M4: Non-superadmin passing mismatched ?tenant_id= gets 403; superadmin recovers tenant-b via body.tenant_id!
+    let mut q_tenant = BTreeMap::new();
+    q_tenant.insert("tenant_id".into(), "tenant-b".into());
+    let (code, _) = call_custom(
+        "GET",
+        "/workspaces",
+        tenant_a_owner.clone(),
+        q_tenant,
+        BTreeMap::new(),
+        None,
+    )
+    .await;
+    assert_eq!(code, 403);
+
+    let (code, rec) = call_route(
+        &kernel,
+        "POST",
+        "/workspaces/ws-tb-rec/recover",
+        superadmin,
+        Some(json!({
+            "reason": "verified CubeMaster empty for tenant-b",
+            "confirm_cube_master_checked": true,
+            "tenant_id": "tenant-b"
+        })),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(rec["recovered"], true);
+    assert_eq!(rec["lifecycle_state"], "ready");
+
+    // I1: POST /workspaces/{id}/versions rejects verified_durable=true on async_buffered pending flush (400)
+    //     and returns 409 WORKSPACE_LEASE_HELD when another Pod holds a live lease!
+    let (code, _) = call_route(
+        &kernel,
+        "POST",
+        "/workspaces/ws-buf/versions",
+        tenant_a_owner.clone(),
+        Some(json!({
+            "version_kind": "git_commit",
+            "ref_value": "deadbeef",
+            "verified_durable": true
+        })),
+    )
+    .await;
+    assert_eq!(code, 400);
+
+    coord
+        .acquire_lease("tenant-a", "default", "ws-buf", "peer-pod", 30_000)
+        .await
+        .unwrap();
+    let (code, held_body) = call_route(
+        &kernel,
+        "POST",
+        "/workspaces/ws-buf/versions",
+        tenant_a_owner,
+        Some(json!({
+            "version_kind": "git_commit",
+            "ref_value": "deadbeef",
+            "verified_durable": false
+        })),
+    )
+    .await;
+    assert_eq!(code, 409);
+    assert!(held_body["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("WORKSPACE_LEASE_HELD"));
+}

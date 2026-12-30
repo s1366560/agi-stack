@@ -235,6 +235,9 @@ pub struct RecoverWorkspaceRequest {
     pub reason: String,
     #[serde(default)]
     pub confirm_cube_master_checked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tenant_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

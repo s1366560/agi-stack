@@ -23,17 +23,10 @@ use crate::config::{
     map_caps, map_lease, parse_persistence_mode, persistence_mode_wire_str,
     SECRET_CUBESANDBOX_API_KEY, STORAGE_KEY_RUNTIME_CONFIG,
 };
-use crate::plugin::{CloudSandboxPlugin, CloudSandboxState};
+use crate::plugin::{require_durable_workspace_env, CloudSandboxPlugin, CloudSandboxState};
 
 pub(super) fn json_err(status: u16, msg: impl Into<String>) -> PluginHttpResponse {
     PluginHttpResponse::json(status, &json!({ "error": msg.into() }))
-}
-
-fn require_durable_workspace_env() -> bool {
-    std::env::var("AGISTACK_REQUIRE_DURABLE_WORKSPACE")
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
 }
 
 async fn restore_secret(h: &ScopedHostApi, prev_key: Option<&str>) {
@@ -259,7 +252,7 @@ pub(crate) fn register_routes(
                     }
 
                     // Enforce cluster-level requireDurableWorkspace policy fail-closed.
-                    if require_durable_workspace_env()
+                    if (st.require_durable_workspace || require_durable_workspace_env())
                         && target_mode != WorkspacePersistenceMode::DurableVolume
                     {
                         return json_err(

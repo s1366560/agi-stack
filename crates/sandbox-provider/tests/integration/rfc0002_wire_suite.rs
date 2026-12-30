@@ -16,13 +16,13 @@ use std::sync::{Arc, Mutex};
 
 use agistack_net_guard::{with_global_policy_async, GlobalNetworkPolicyConfig};
 use agistack_sandbox_provider::{
-    generate_scoped_volume_id, CloudSandboxProvider, CreateWorkspaceSpec, ReconcileClearReason,
-    RemotePersistenceStatus, SandboxCreateSpec, SandboxProviderError, SandboxProviderRegistry,
-    SandboxTokenSecretPort, SessionSandboxConfig, SessionSandboxManager, VmSnapshotCreateSpec,
-    VmSnapshotMode, VolumeAttachSpec, VolumeContentUrlSpec, VolumeCreateSpec, VolumeMountSpec,
+    generate_scoped_volume_id, CloudSandboxProvider, CreateWorkspaceSpec, RemotePersistenceStatus,
+    SandboxCreateSpec, SandboxProviderError, SandboxProviderRegistry, SandboxTokenSecretPort,
+    SessionSandboxConfig, SessionSandboxManager, VmSnapshotCreateSpec, VmSnapshotMode,
+    VolumeAttachSpec, VolumeContentUrlSpec, VolumeCreateSpec, VolumeMountSpec,
     WorkspaceActorContext, WorkspaceCoordinationPort, WorkspacePersistenceMode,
-    WorkspaceReconcileOutcome, WorkspaceVolumeVersionRecord, META_CREATE_INTENT_ID,
-    META_LEASE_EPOCH, META_PROJECT_ID, META_TENANT_ID, META_VOLUME_ID, META_WORKSPACE_ID,
+    WorkspaceVolumeVersionRecord, META_CREATE_INTENT_ID, META_LEASE_EPOCH, META_PROJECT_ID,
+    META_TENANT_ID, META_VOLUME_ID, META_WORKSPACE_ID,
 };
 use base64::Engine;
 
@@ -202,46 +202,32 @@ async fn ws_v2_cross_pod_handoff_crash_reconcile_delayed_create_and_provider_fen
         assert!(rd.ok);
         assert_eq!(unb64(&rd.content_base64.unwrap()), data);
 
-        // 2. Crash-after-201 `unknown` orphan + delayed-create-after-empty-list (Condition A).
-        let vol_id = generate_scoped_volume_id("tenant-a", "proj-v2").unwrap();
-        cube.create_volume(VolumeCreateSpec {
-            name: vol_id.clone(),
-            driver: Some("juicefs".into()),
-            private_data: None,
-        })
-        .await
-        .unwrap();
-        let mgr_single = durable_mgr(Arc::clone(&cube) as _, None);
-        mgr_single
-            .bind_session_volume_mounts(
-                "tenant-a",
-                "sess-delay",
-                vec![VolumeMountSpec {
-                    volume_id: vol_id.clone(),
-                    mount_path: "/workspace".into(),
-                    read_only: false,
-                }],
-            )
-            .unwrap();
-
-        wire.lock().await.fail_create_503 = true;
-        assert!(mgr_single.ensure_session_sandbox("tenant-a", "sess-delay", None, None).await.is_err());
-        wire.lock().await.fail_create_503 = false;
-
-        // First retry while `GET /sandboxes` returns empty MUST fail closed with `WORKSPACE_RECONCILING`.
-        wire.lock().await.list_calls = 0;
-        let first_rec = mgr_single
-            .ensure_session_sandbox("tenant-a", "sess-delay", None, None)
+        // 2. End-to-end coordinated `delayed-create-after-empty-list` + `DELETE 503` fail-closed ->
+        //    Condition A unlock (`DELETE 204`) -> `sbx-B` mounting same volume & reading `/workspace` data!
+        let persisted = b"ws-v2-delayed-reconcile-payload";
+        pod_a
+            .fs_op_for_session("tenant-a", Some("sess-delay"), fs_write_req("/workspace/v2.txt", b64(persisted)))
             .await
-            .err()
-            .expect("empty list MUST fail closed with WORKSPACE_RECONCILING");
-        assert!(
-            matches!(first_rec, SandboxProviderError::Conflict(ref m) if m.contains("WORKSPACE_RECONCILING")),
-            "expected WORKSPACE_RECONCILING, got {first_rec:?}"
-        );
+            .unwrap();
+        let (ws_delay, _) = coord_b
+            .find_workspace_for_session("tenant-a", "default", "sess-delay")
+            .await
+            .unwrap()
+            .unwrap();
+        let vol_id = ws_delay.cube_volume_id.clone().unwrap();
+        let sbx_initial = ws_delay.active_sandbox_id.clone().unwrap();
+        pod_a.destroy_sandbox_by_id("tenant-a", &sbx_initial).await.unwrap();
+        pod_a.detach_local_leases_only().await;
 
-        // Delayed-create-after-empty-list: list #1 empty -> HoldReconciling; list #2 materializes
-        // delayed `unknown` orphan with matching `intent_id` -> DELETE confirmed -> Condition A Cleared!
+        // Pod B attempts create during CubeAPI 503 -> enters fail-closed `reconciling` with persisted intent.
+        wire.lock().await.fail_create_503 = true;
+        assert!(pod_b.ensure_session_sandbox("tenant-a", "sess-delay", None, None).await.is_err());
+        wire.lock().await.fail_create_503 = false;
+        let ws_after_503 = coord_b.get_workspace("tenant-a", "default", &ws_delay.workspace_id).await.unwrap().unwrap();
+        assert_eq!(ws_after_503.lifecycle_state, "reconciling");
+        let intent_id = ws_after_503.pending_create_intent_id.clone().expect("intent recorded");
+
+        // Retry #1 while GET /sandboxes is empty -> MUST fail closed (`WORKSPACE_RECONCILING`, zero new create).
         wire.lock().await.list_calls = 0;
         wire.lock().await.delayed_visible_sandbox = Some(mk_sbx(
             "sbx-delayed-unknown",
@@ -251,44 +237,46 @@ async fn ws_v2_cross_pod_handoff_crash_reconcile_delayed_create_and_provider_fen
             &[
                 (META_TENANT_ID, "tenant-a"),
                 (META_PROJECT_ID, "default"),
-                (META_WORKSPACE_ID, "ws-delay-v2"),
+                (META_WORKSPACE_ID, &ws_delay.workspace_id),
                 (META_VOLUME_ID, &vol_id),
-                (META_CREATE_INTENT_ID, "intent-delay-v2"),
+                (META_CREATE_INTENT_ID, &intent_id),
             ],
         ));
-        let rec_req = agistack_sandbox_provider::WorkspaceReconcileRequest {
-            tenant_id: "tenant-a".into(),
-            project_id: "default".into(),
-            workspace_id: "ws-delay-v2".into(),
-            volume_id: vol_id.clone(),
-            known_active_sandbox_id: None,
-            pending_intent: Some(agistack_sandbox_provider::PendingCreateIntent {
-                intent_id: "intent-delay-v2".into(),
-                lease_epoch: 1,
-                started_at_ms: 1000,
-            }),
-            current_lease_epoch: 1,
-            provider_enforced_fencing: false,
-            include_readonly_mounts: false,
-        };
-        let hold = agistack_sandbox_provider::reconcile_workspace_attachments(cube.as_ref(), &rec_req)
+        let creates_before = wire.lock().await.create_calls;
+        let empty_err = pod_b.ensure_session_sandbox("tenant-a", "sess-delay", None, None).await.err().unwrap();
+        assert!(matches!(empty_err, SandboxProviderError::Conflict(ref m) if m.contains("WORKSPACE_RECONCILING")));
+        assert_eq!(wire.lock().await.create_calls, creates_before);
+
+        // Retry #2: delayed `unknown` orphan materializes, DELETE returns 503 -> MUST fail closed with ZERO `sbx-B` created!
+        wire.lock().await.fail_delete_503 = true;
+        let del503_err = pod_b.ensure_session_sandbox("tenant-a", "sess-delay", None, None).await.err().unwrap();
+        assert!(
+            matches!(del503_err, SandboxProviderError::Conflict(ref m) if m.contains("WORKSPACE_RECONCILING") && m.contains("503")),
+            "expected fail-closed WORKSPACE_RECONCILING conflict mentioning 503, got {del503_err:?}"
+        );
+        assert_eq!(wire.lock().await.create_calls, creates_before);
+        let ws_still_rec = coord_b.get_workspace("tenant-a", "default", &ws_delay.workspace_id).await.unwrap().unwrap();
+        assert_eq!(ws_still_rec.lifecycle_state, "reconciling");
+        assert!(wire.lock().await.sandboxes.contains_key("sbx-delayed-unknown"));
+
+        // Retry #3: DELETE recovers (204) -> Condition A terminates orphan, clears intent,
+        // provisions `sbx-B` mounting the exact same `vol_id`, and reads back `/workspace/v2.txt`!
+        wire.lock().await.fail_delete_503 = false;
+        let rd_v2 = pod_b
+            .fs_op_for_session("tenant-a", Some("sess-delay"), fs_read_req("/workspace/v2.txt"))
             .await
             .unwrap();
-        assert!(matches!(hold, WorkspaceReconcileOutcome::HoldReconciling { .. }));
-        let cleared = agistack_sandbox_provider::reconcile_workspace_attachments(cube.as_ref(), &rec_req)
-            .await
-            .unwrap();
-        assert!(matches!(
-            cleared,
-            WorkspaceReconcileOutcome::Cleared {
-                reason: ReconcileClearReason::ProviderConfirmedTerminal,
-                ..
-            }
-        ));
+        assert!(rd_v2.ok);
+        assert_eq!(unb64(&rd_v2.content_base64.unwrap()), persisted);
         assert!(!wire.lock().await.sandboxes.contains_key("sbx-delayed-unknown"));
+        let ws_recovered = coord_b.get_workspace("tenant-a", "default", &ws_delay.workspace_id).await.unwrap().unwrap();
+        assert_eq!(ws_recovered.lifecycle_state, "attached");
+        assert_eq!(ws_recovered.cube_volume_id.as_deref(), Some(vol_id.as_str()));
+        assert_ne!(ws_recovered.active_sandbox_id.as_deref(), Some(sbx_initial.as_str()));
 
         // 3. Audited manual recovery live safety probe refuses bypass while orphan is visible,
         //    then succeeds once live `GET /sandboxes` confirms absence.
+        let audit_vol_id = "vol-rec-audit-9".to_string();
         let mut ws_rec = coord_b
             .create_workspace(CreateWorkspaceSpec {
                 tenant_id: "tenant-a".into(),
@@ -299,7 +287,7 @@ async fn ws_v2_cross_pod_handoff_crash_reconcile_delayed_create_and_provider_fen
                 visibility: "private".into(),
                 provider_id: "cubesandbox".into(),
                 persistence_mode: "durable_volume".into(),
-                cube_volume_id: Some(vol_id.clone()),
+                cube_volume_id: Some(audit_vol_id.clone()),
                 volume_driver: Some("juicefs".into()),
                 mount_path: "/workspace".into(),
                 writeback_mode: "sync_on_close".into(),
@@ -319,7 +307,7 @@ async fn ws_v2_cross_pod_handoff_crash_reconcile_delayed_create_and_provider_fen
             mk_sbx(
                 "sbx-still-alive",
                 "unknown",
-                &vol_id,
+                &audit_vol_id,
                 false,
                 &[(META_WORKSPACE_ID, "ws-rec-audit"), (META_CREATE_INTENT_ID, "intent-stuck-9")],
             ),

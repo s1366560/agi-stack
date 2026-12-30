@@ -1,13 +1,12 @@
 //! Actor-scoped coordinated workspace lifecycle operations on [`SessionSandboxManager`]:
-//! - 3-phase safe workspace & volume deletion (RFC 0002 §5.1)
-//! - Audited platform-superadmin `reconciling` recovery with live remote safety probe
-//! - Separated VM snapshot creation with `covers_external_volume = false` and `remote_status` gating
+//! - 3-phase safe workspace & volume deletion (RFC 0002 §5.1) with fail-closed `HoldReconciling`
+//! - Audited platform-superadmin `reconciling` recovery with live remote safety probe & intent fencing
+
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
-use crate::provider::{now_ms, SandboxInstance, SandboxProviderError, SandboxProviderResult};
-use crate::provider_workspace::{RemotePersistenceStatus, VmSnapshotCreateSpec, VmSnapshotMode};
+use crate::provider::{SandboxInstance, SandboxProviderError, SandboxProviderResult};
 use crate::session_manager::SessionSandboxManager;
 use crate::workspace_reconcile::{
     reconcile_workspace_attachments, PendingCreateIntent, WorkspaceReconcileOutcome,
@@ -15,10 +14,12 @@ use crate::workspace_reconcile::{
     META_VOLUME_ID, META_WORKSPACE_ID,
 };
 use crate::workspace_store_port::{
-    WorkspaceActorContext, WorkspaceRecord, WorkspaceVmSnapshotRecord,
+    WorkspaceActorContext, WorkspaceCoordinationPort, WorkspaceLeaseAcquireResult, WorkspaceRecord,
 };
 
 const MAX_RECOVER_REASON_LEN: usize = 512;
+const OP_LEASE_TTL_MS: i64 = 15_000;
+const MAX_LEASE_OWNER_LEN: usize = 256;
 
 /// Result of 3-phase safe coordinated workspace deletion (`DELETE /workspaces/{workspace_id}`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,23 +41,19 @@ pub struct RecoverReconcilingWorkspaceOutcome {
     pub recovered: bool,
 }
 
-/// Result of creating a VM snapshot on a coordinated workspace's active sandbox.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreateCoordinatedSnapshotOutcome {
-    pub snapshot: WorkspaceVmSnapshotRecord,
-    pub cross_node_ready: bool,
+pub(crate) struct OpLeaseGuard {
+    lease_owner: String,
+    lease_epoch: i64,
+    owns_lease: bool,
+    _session_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
-fn remote_status_wire_str(status: RemotePersistenceStatus, backend: Option<&str>) -> &'static str {
-    if backend.is_some_and(|b| b.eq_ignore_ascii_case("xfs")) {
-        return "local_only";
-    }
-    match status {
-        RemotePersistenceStatus::Pending => "pending",
-        RemotePersistenceStatus::InProgress => "inprogress",
-        RemotePersistenceStatus::Ready => "ready",
-        RemotePersistenceStatus::Failed => "failed",
-        RemotePersistenceStatus::LocalOnly | RemotePersistenceStatus::Unknown => "local_only",
+fn format_op_lease_owner(replica_id: &str, suffix: &str) -> String {
+    let raw = format!("{replica_id}:{suffix}");
+    if raw.len() <= MAX_LEASE_OWNER_LEN {
+        raw
+    } else {
+        raw.chars().take(MAX_LEASE_OWNER_LEN).collect()
     }
 }
 
@@ -118,8 +115,96 @@ impl SessionSandboxManager {
         }
     }
 
-    /// Execute RFC 0002 §5.1 3-phase safe workspace deletion strictly honoring actor ACLs
-    /// and never dropping PG tracking rows prior to provider-confirmed volume deletion.
+    pub(crate) async fn acquire_op_lease(
+        &self,
+        coord: &Arc<dyn WorkspaceCoordinationPort>,
+        ws: &WorkspaceRecord,
+        op_suffix: &str,
+    ) -> SandboxProviderResult<OpLeaseGuard> {
+        let local_match = self.coordinated_leases.read().ok().and_then(|g| {
+            g.iter()
+                .find(|(key, active)| {
+                    key.0 == ws.tenant_id
+                        && active.project_id == ws.project_id
+                        && active.workspace_id == ws.workspace_id
+                })
+                .map(|(k, a)| (k.clone(), a.clone()))
+        });
+        if let Some((session_key, active)) = local_match {
+            let lock = self.session_lock(&session_key).await;
+            let session_guard = lock.lock_owned().await;
+            if coord
+                .renew_lease(
+                    &ws.tenant_id,
+                    &ws.project_id,
+                    &ws.workspace_id,
+                    &active.lease_owner,
+                    active.lease_epoch,
+                    OP_LEASE_TTL_MS,
+                )
+                .await?
+                .is_some()
+            {
+                return Ok(OpLeaseGuard {
+                    lease_owner: active.lease_owner,
+                    lease_epoch: active.lease_epoch,
+                    owns_lease: false,
+                    _session_guard: Some(session_guard),
+                });
+            }
+            drop(session_guard);
+        }
+
+        let op_owner = format_op_lease_owner(coord.replica_id(), op_suffix);
+        match coord
+            .acquire_lease(
+                &ws.tenant_id,
+                &ws.project_id,
+                &ws.workspace_id,
+                &op_owner,
+                OP_LEASE_TTL_MS,
+            )
+            .await?
+        {
+            WorkspaceLeaseAcquireResult::Acquired(grant) => Ok(OpLeaseGuard {
+                lease_owner: grant.lease_owner,
+                lease_epoch: grant.lease_epoch,
+                owns_lease: true,
+                _session_guard: None,
+            }),
+            WorkspaceLeaseAcquireResult::Held {
+                owner,
+                lease_expires_at_ms,
+            } => Err(SandboxProviderError::Conflict(format!(
+                "WORKSPACE_LEASE_HELD: workspace '{}' is currently leased by '{}' until {lease_expires_at_ms}",
+                ws.workspace_id, owner
+            ))),
+        }
+    }
+
+    pub(crate) async fn release_op_lease(
+        coord: &Arc<dyn WorkspaceCoordinationPort>,
+        ws: &WorkspaceRecord,
+        guard: OpLeaseGuard,
+        force_release: bool,
+    ) {
+        if guard.owns_lease || force_release {
+            let _ = coord
+                .release_lease(
+                    &ws.tenant_id,
+                    &ws.project_id,
+                    &ws.workspace_id,
+                    &guard.lease_owner,
+                    guard.lease_epoch,
+                )
+                .await;
+        }
+        drop(guard._session_guard);
+    }
+
+    /// Execute RFC 0002 §5.1 3-phase safe workspace deletion strictly honoring actor ACLs,
+    /// fail-closed `HoldReconciling` semantics, and never dropping PG tracking rows prior
+    /// to provider-confirmed volume deletion.
     pub async fn delete_coordinated_workspace(
         &self,
         actor: &WorkspaceActorContext,
@@ -154,12 +239,10 @@ impl SessionSandboxManager {
         }
 
         let provider = self.active_provider();
-        self.clear_local_workspace_state(&ws);
-
         if let Some(vol_id) = ws.cube_volume_id.as_deref() {
             // Phase 1: Atomically lock lifecycle='deleting' and enqueue volume GC FIRST
             // so all new leases and TX-Commit attachments are immediately blocked.
-            coord
+            let marked = coord
                 .mark_deleting_and_enqueue_volume_gc(
                     &ws.tenant_id,
                     &ws.project_id,
@@ -168,30 +251,71 @@ impl SessionSandboxManager {
                     "user_delete",
                 )
                 .await?;
+            if !marked {
+                let latest = coord
+                    .get_workspace(&ws.tenant_id, &ws.project_id, &ws.workspace_id)
+                    .await?;
+                return match latest {
+                    None => Err(SandboxProviderError::NotFound(format!(
+                        "workspace '{}' not found",
+                        ws.workspace_id
+                    ))),
+                    Some(row) if row.lifecycle_state == "deleted" => {
+                        Ok(DeleteCoordinatedWorkspaceOutcome {
+                            workspace_id: row.workspace_id,
+                            cube_volume_id: row.cube_volume_id,
+                            lifecycle_state: "deleted".into(),
+                            gc_pending: false,
+                            destroyed_sandbox_ids: Vec::new(),
+                            message: "workspace already deleted".into(),
+                        })
+                    }
+                    Some(row) => Err(SandboxProviderError::Conflict(format!(
+                        "workspace '{}' in state '{}' could not enter deleting state",
+                        row.workspace_id, row.lifecycle_state
+                    ))),
+                };
+            }
+
+            // Re-read post-lock workspace state only AFTER Phase 1 committed!
+            let fresh_ws = coord
+                .get_workspace(&ws.tenant_id, &ws.project_id, &ws.workspace_id)
+                .await?
+                .ok_or_else(|| {
+                    SandboxProviderError::NotFound(format!(
+                        "workspace '{}' not found after locking for deletion",
+                        ws.workspace_id
+                    ))
+                })?;
+            self.clear_local_workspace_state(&fresh_ws);
 
             // Phase 2: Reconcile and terminate every active, paused, creating (`unknown`),
             // or read-only sandbox mounting this volume or tagged with this workspace.
             let pending_intent =
-                ws.pending_create_intent_id
+                fresh_ws
+                    .pending_create_intent_id
                     .as_ref()
                     .map(|intent_id| PendingCreateIntent {
                         intent_id: intent_id.clone(),
-                        lease_epoch: ws.pending_create_lease_epoch.unwrap_or(0),
-                        started_at_ms: ws.pending_create_started_at_ms.unwrap_or(0).max(0) as u64,
+                        lease_epoch: fresh_ws.pending_create_lease_epoch.unwrap_or(0),
+                        started_at_ms: fresh_ws.pending_create_started_at_ms.unwrap_or(0).max(0)
+                            as u64,
                     });
             let reconcile_req = WorkspaceReconcileRequest {
-                tenant_id: ws.tenant_id.clone(),
-                project_id: ws.project_id.clone(),
-                workspace_id: ws.workspace_id.clone(),
+                tenant_id: fresh_ws.tenant_id.clone(),
+                project_id: fresh_ws.project_id.clone(),
+                workspace_id: fresh_ws.workspace_id.clone(),
                 volume_id: vol_id.to_string(),
-                known_active_sandbox_id: ws.active_sandbox_id.clone(),
-                current_lease_epoch: ws.pending_create_lease_epoch.unwrap_or(0),
+                known_active_sandbox_id: fresh_ws.active_sandbox_id.clone(),
+                current_lease_epoch: fresh_ws.pending_create_lease_epoch.unwrap_or(0),
                 pending_intent,
                 provider_enforced_fencing: coord.provider_enforced_fencing(),
                 include_readonly_mounts: true,
             };
 
             let mut destroyed_ids = Vec::new();
+            // Fail-Closed (RFC 0002 v1.2): NEVER bypass HoldReconciling even when
+            // `remaining_sandbox_ids` is empty (delayed-create-after-empty-list!).
             let reconcile_blocked_reason =
                 match reconcile_workspace_attachments(provider.as_ref(), &reconcile_req).await {
                     Ok(WorkspaceReconcileOutcome::Cleared {
@@ -203,15 +327,11 @@ impl SessionSandboxManager {
                     }
                     Ok(WorkspaceReconcileOutcome::HoldReconciling {
                         destroyed_sandbox_ids,
-                        remaining_sandbox_ids,
                         reason,
+                        ..
                     }) => {
                         destroyed_ids = destroyed_sandbox_ids;
-                        if remaining_sandbox_ids.is_empty() {
-                            None
-                        } else {
-                            Some(reason)
-                        }
+                        Some(reason)
                     }
                     Err(err) => Some(err.to_string()),
                 };
@@ -219,35 +339,50 @@ impl SessionSandboxManager {
             for dead_id in &destroyed_ids {
                 let _ = coord
                     .token_vault()
-                    .delete_token(&ws.tenant_id, dead_id)
+                    .delete_token(&fresh_ws.tenant_id, dead_id)
                     .await;
             }
-            if let Some(ref active_sbx) = ws.active_sandbox_id {
-                let _ = coord
-                    .token_vault()
-                    .delete_token(&ws.tenant_id, active_sbx)
-                    .await;
+            if reconcile_blocked_reason.is_none() {
+                if let Some(ref active_sbx) = fresh_ws.active_sandbox_id {
+                    let _ = coord
+                        .token_vault()
+                        .delete_token(&fresh_ws.tenant_id, active_sbx)
+                        .await;
+                }
             }
 
             if let Some(reason) = reconcile_blocked_reason {
+                tracing::warn!(
+                    tenant_id = %fresh_ws.tenant_id,
+                    project_id = %fresh_ws.project_id,
+                    workspace_id = %fresh_ws.workspace_id,
+                    volume_id = %vol_id,
+                    detail = %reason,
+                    "workspace delete held in deleting/gc_pending pending sandbox reconciliation"
+                );
                 let _ = coord
                     .record_volume_gc_attempt(
-                        &ws.tenant_id,
-                        &ws.project_id,
-                        &ws.workspace_id,
+                        &fresh_ws.tenant_id,
+                        &fresh_ws.project_id,
+                        &fresh_ws.workspace_id,
                         vol_id,
                         Some(&reason),
                     )
                     .await;
+                let client_msg = if actor.is_platform_superadmin {
+                    format!(
+                        "workspace marked deleting and queued for background volume GC: {reason}"
+                    )
+                } else {
+                    "workspace marked deleting and queued for background volume GC".to_string()
+                };
                 return Ok(DeleteCoordinatedWorkspaceOutcome {
-                    workspace_id: ws.workspace_id,
+                    workspace_id: fresh_ws.workspace_id,
                     cube_volume_id: Some(vol_id.to_string()),
                     lifecycle_state: "deleting".into(),
                     gc_pending: true,
                     destroyed_sandbox_ids: destroyed_ids,
-                    message: format!(
-                        "workspace marked deleting and queued for background volume GC: {reason}"
-                    ),
+                    message: client_msg,
                 });
             }
 
@@ -257,14 +392,14 @@ impl SessionSandboxManager {
                 Ok(()) | Err(SandboxProviderError::VolumeNotFound(_)) => {
                     coord
                         .confirm_volume_deleted(
-                            &ws.tenant_id,
-                            &ws.project_id,
-                            &ws.workspace_id,
+                            &fresh_ws.tenant_id,
+                            &fresh_ws.project_id,
+                            &fresh_ws.workspace_id,
                             vol_id,
                         )
                         .await?;
                     Ok(DeleteCoordinatedWorkspaceOutcome {
-                        workspace_id: ws.workspace_id,
+                        workspace_id: fresh_ws.workspace_id,
                         cube_volume_id: Some(vol_id.to_string()),
                         lifecycle_state: "deleted".into(),
                         gc_pending: false,
@@ -274,52 +409,104 @@ impl SessionSandboxManager {
                 }
                 Err(err) => {
                     let msg = err.to_string();
+                    tracing::warn!(
+                        tenant_id = %fresh_ws.tenant_id,
+                        project_id = %fresh_ws.project_id,
+                        workspace_id = %fresh_ws.workspace_id,
+                        volume_id = %vol_id,
+                        error = %msg,
+                        "immediate volume deletion deferred to background GC"
+                    );
                     let _ = coord
                         .record_volume_gc_attempt(
-                            &ws.tenant_id,
-                            &ws.project_id,
-                            &ws.workspace_id,
+                            &fresh_ws.tenant_id,
+                            &fresh_ws.project_id,
+                            &fresh_ws.workspace_id,
                             vol_id,
                             Some(&msg),
                         )
                         .await;
+                    let client_msg = if actor.is_platform_superadmin {
+                        format!(
+                            "workspace deletion accepted; background GC will retry volume deletion: {msg}"
+                        )
+                    } else {
+                        "workspace deletion accepted; background GC will retry volume deletion"
+                            .to_string()
+                    };
                     Ok(DeleteCoordinatedWorkspaceOutcome {
-                        workspace_id: ws.workspace_id,
+                        workspace_id: fresh_ws.workspace_id,
                         cube_volume_id: Some(vol_id.to_string()),
                         lifecycle_state: "deleting".into(),
                         gc_pending: true,
                         destroyed_sandbox_ids: destroyed_ids,
-                        message: format!(
-                            "workspace deletion accepted; background GC will retry volume deletion: {msg}"
-                        ),
+                        message: client_msg,
                     })
                 }
             }
         } else {
-            let mut destroyed_ids = Vec::new();
-            if let Some(sbx_id) = ws.active_sandbox_id.as_deref() {
-                match provider.destroy_sandbox(sbx_id).await {
-                    Ok(()) | Err(SandboxProviderError::NotFound(_)) => {
-                        destroyed_ids.push(sbx_id.to_string());
-                    }
-                    Err(err) => return Err(err),
+            // Ephemeral workspace (no external volume): fence with single-writer lease to
+            // prevent concurrent sandbox attach during teardown.
+            let lease = self.acquire_op_lease(&coord, &ws, "op-del").await?;
+            let result = async {
+                let Some(fresh_ws) = coord
+                    .get_workspace(&ws.tenant_id, &ws.project_id, &ws.workspace_id)
+                    .await?
+                else {
+                    return Err(SandboxProviderError::NotFound(format!(
+                        "workspace '{}' not found",
+                        ws.workspace_id
+                    )));
+                };
+                if fresh_ws.lifecycle_state == "deleted" {
+                    return Ok(DeleteCoordinatedWorkspaceOutcome {
+                        workspace_id: fresh_ws.workspace_id,
+                        cube_volume_id: None,
+                        lifecycle_state: "deleted".into(),
+                        gc_pending: false,
+                        destroyed_sandbox_ids: Vec::new(),
+                        message: "workspace already deleted".into(),
+                    });
                 }
-                let _ = coord
-                    .token_vault()
-                    .delete_token(&ws.tenant_id, sbx_id)
-                    .await;
+                if fresh_ws.cube_volume_id.is_some() {
+                    return Err(SandboxProviderError::Conflict(
+                        "workspace gained a durable external volume concurrently; retry deletion"
+                            .into(),
+                    ));
+                }
+                let mut destroyed_ids = Vec::new();
+                if let Some(sbx_id) = fresh_ws.active_sandbox_id.as_deref() {
+                    match provider.destroy_sandbox(sbx_id).await {
+                        Ok(()) | Err(SandboxProviderError::NotFound(_)) => {
+                            destroyed_ids.push(sbx_id.to_string());
+                        }
+                        Err(err) => return Err(err),
+                    }
+                    let _ = coord
+                        .token_vault()
+                        .delete_token(&fresh_ws.tenant_id, sbx_id)
+                        .await;
+                }
+                coord
+                    .mark_workspace_deleted_no_volume(
+                        &fresh_ws.tenant_id,
+                        &fresh_ws.project_id,
+                        &fresh_ws.workspace_id,
+                    )
+                    .await?;
+                self.clear_local_workspace_state(&fresh_ws);
+                Ok(DeleteCoordinatedWorkspaceOutcome {
+                    workspace_id: fresh_ws.workspace_id,
+                    cube_volume_id: None,
+                    lifecycle_state: "deleted".into(),
+                    gc_pending: false,
+                    destroyed_sandbox_ids: destroyed_ids,
+                    message: "ephemeral workspace deleted".into(),
+                })
             }
-            coord
-                .mark_workspace_deleted_no_volume(&ws.tenant_id, &ws.project_id, &ws.workspace_id)
-                .await?;
-            Ok(DeleteCoordinatedWorkspaceOutcome {
-                workspace_id: ws.workspace_id,
-                cube_volume_id: None,
-                lifecycle_state: "deleted".into(),
-                gc_pending: false,
-                destroyed_sandbox_ids: destroyed_ids,
-                message: "ephemeral workspace deleted".into(),
-            })
+            .await;
+            Self::release_op_lease(&coord, &ws, lease, result.is_ok()).await;
+            result
         }
     }
 
@@ -338,9 +525,12 @@ impl SessionSandboxManager {
             ));
         }
         let clean_reason = reason.trim();
-        if clean_reason.is_empty() || clean_reason.len() > MAX_RECOVER_REASON_LEN {
+        if clean_reason.is_empty()
+            || clean_reason.len() > MAX_RECOVER_REASON_LEN
+            || clean_reason.chars().any(char::is_control)
+        {
             return Err(SandboxProviderError::InvalidConfig(format!(
-                "recovery reason must be non-empty and <= {MAX_RECOVER_REASON_LEN} characters"
+                "recovery reason must be non-empty, <= {MAX_RECOVER_REASON_LEN} characters, and contain no control characters"
             )));
         }
         if !confirm_cube_master_checked {
@@ -389,11 +579,16 @@ impl SessionSandboxManager {
 
         let previous_intent_id = ws.pending_create_intent_id.clone();
         let recovered = coord
-            .tx_admin_recover_reconciling(&ws.tenant_id, &ws.project_id, &ws.workspace_id)
+            .tx_admin_recover_reconciling(
+                &ws.tenant_id,
+                &ws.project_id,
+                &ws.workspace_id,
+                previous_intent_id.as_deref(),
+            )
             .await?;
         if !recovered {
             return Err(SandboxProviderError::Conflict(format!(
-                "workspace '{}' was no longer in reconciling state during recovery",
+                "workspace '{}' changed state, intent, or acquired a live lease during recovery",
                 ws.workspace_id
             )));
         }
@@ -422,89 +617,6 @@ impl SessionSandboxManager {
             previous_intent_id,
             lifecycle_state: "ready".into(),
             recovered: true,
-        })
-    }
-
-    /// Trigger a VM snapshot on the workspace's active sandbox, persist it strictly with
-    /// `covers_external_volume = false`, classify `remote_status` (`xfs` empty -> `local_only`),
-    /// and reject `mode="fs-only"` when a writable external volume is mounted (`409`).
-    pub async fn create_coordinated_workspace_vm_snapshot(
-        &self,
-        actor: &WorkspaceActorContext,
-        workspace_id: &str,
-        spec: VmSnapshotCreateSpec,
-    ) -> SandboxProviderResult<CreateCoordinatedSnapshotOutcome> {
-        let coord = self.workspace_coordinator().ok_or_else(|| {
-            SandboxProviderError::Unsupported(
-                "workspace_coordinator".into(),
-                "workspace coordination is not enabled".into(),
-            )
-        })?;
-        let Some(ws) = coord.get_workspace_for_actor(actor, workspace_id).await? else {
-            return Err(SandboxProviderError::NotFound(format!(
-                "workspace '{workspace_id}' not found"
-            )));
-        };
-        if !actor.can_manage(&ws) {
-            return Err(SandboxProviderError::PermissionDenied(format!(
-                "actor '{}' is not authorized to snapshot workspace '{}'",
-                actor.user_id, ws.workspace_id
-            )));
-        }
-        let Some(sbx_id) = ws.active_sandbox_id.as_deref() else {
-            return Err(SandboxProviderError::Conflict(format!(
-                "workspace '{}' has no active sandbox to snapshot",
-                ws.workspace_id
-            )));
-        };
-        if spec.mode == VmSnapshotMode::FsOnly
-            && (ws.persistence_mode == "durable_volume" || ws.cube_volume_id.is_some())
-        {
-            return Err(SandboxProviderError::Conflict(
-                "snapshot_filesystem_only_shared_volume_unsupported: mode='fs-only' is rejected when a writable external volume is mounted".into(),
-            ));
-        }
-
-        let provider = self.active_provider();
-        let info = provider.create_vm_snapshot(sbx_id, spec).await?;
-        let backend = info
-            .backend
-            .clone()
-            .or_else(|| ws.active_sandbox_backend.clone());
-        let remote_status = remote_status_wire_str(info.remote_status, backend.as_deref());
-        let cross_node_ready = remote_status == "ready"
-            && !backend
-                .as_deref()
-                .is_some_and(|b| b.eq_ignore_ascii_case("xfs"));
-        let mut attached_volume_ids: Vec<String> = info
-            .volume_mounts
-            .iter()
-            .map(|m| m.volume_id.clone())
-            .collect();
-        if attached_volume_ids.is_empty() {
-            if let Some(ref vol_id) = ws.cube_volume_id {
-                attached_volume_ids.push(vol_id.clone());
-            }
-        }
-        let record = WorkspaceVmSnapshotRecord {
-            tenant_id: ws.tenant_id,
-            project_id: ws.project_id,
-            workspace_id: ws.workspace_id,
-            vm_snapshot_id: info.snapshot_id,
-            mode: info.mode.as_wire_str().to_string(),
-            backend,
-            remote_status: Some(remote_status.to_string()),
-            attached_volume_ids_json: json!(attached_volume_ids),
-            // Non-negotiable invariant (RFC 0002 §3.2): VM snapshots NEVER cover external volumes.
-            covers_external_volume: false,
-            expires_at_ms: info.expires_at_ms.map(|v| v as i64),
-            created_by_user_id: Some(actor.user_id.clone()),
-            created_at_ms: info.created_at_ms.unwrap_or_else(now_ms) as i64,
-        };
-        coord.record_vm_snapshot(&record).await?;
-        Ok(CreateCoordinatedSnapshotOutcome {
-            snapshot: record,
-            cross_node_ready,
         })
     }
 }

@@ -62,6 +62,8 @@ impl SandboxTokenSecretPort for StubTokenVault {
 #[derive(Default)]
 pub(super) struct StubCoordState {
     pub(super) workspaces: HashMap<(String, String, String), WorkspaceRecord>,
+    pub(super) leases: HashMap<(String, String, String), (String, i64)>,
+    pub(super) next_epoch: i64,
     pub(super) gc_queue: HashMap<(String, String, String), WorkspaceVolumeGcRecord>,
     pub(super) snapshots: Vec<WorkspaceVmSnapshotRecord>,
     pub(super) versions: Vec<WorkspaceVolumeVersionRecord>,
@@ -181,34 +183,79 @@ impl WorkspaceCoordinationPort for StubCoordinator {
     }
     async fn acquire_lease(
         &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
+        t: &str,
+        p: &str,
+        w: &str,
+        owner: &str,
         _: i64,
     ) -> SandboxProviderResult<WorkspaceLeaseAcquireResult> {
-        unreachable!()
+        let mut st = self.state.lock().unwrap();
+        let key = (t.into(), p.into(), w.into());
+        if let Some((cur, ep)) = st.leases.get(&key) {
+            if cur != owner {
+                return Ok(WorkspaceLeaseAcquireResult::Held {
+                    owner: cur.clone(),
+                    lease_expires_at_ms: i64::MAX,
+                });
+            }
+            return Ok(WorkspaceLeaseAcquireResult::Acquired(
+                crate::workspace_store_port::WorkspaceLeaseGrant {
+                    lease_owner: cur.clone(),
+                    lease_epoch: *ep,
+                    lease_expires_at_ms: i64::MAX,
+                    took_over_expired: false,
+                    dirty_exec_in_flight: false,
+                },
+            ));
+        }
+        st.next_epoch += 1;
+        let ep = st.next_epoch;
+        st.leases.insert(key, (owner.into(), ep));
+        Ok(WorkspaceLeaseAcquireResult::Acquired(
+            crate::workspace_store_port::WorkspaceLeaseGrant {
+                lease_owner: owner.into(),
+                lease_epoch: ep,
+                lease_expires_at_ms: i64::MAX,
+                took_over_expired: false,
+                dirty_exec_in_flight: false,
+            },
+        ))
     }
     async fn renew_lease(
         &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: i64,
+        t: &str,
+        p: &str,
+        w: &str,
+        owner: &str,
+        ep: i64,
         _: i64,
     ) -> SandboxProviderResult<Option<i64>> {
-        Ok(None)
+        let st = self.state.lock().unwrap();
+        Ok(st
+            .leases
+            .get(&(t.into(), p.into(), w.into()))
+            .filter(|(o, e)| o == owner && *e == ep)
+            .map(|_| i64::MAX))
     }
     async fn release_lease(
         &self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: i64,
+        t: &str,
+        p: &str,
+        w: &str,
+        owner: &str,
+        ep: i64,
     ) -> SandboxProviderResult<bool> {
-        Ok(true)
+        let mut st = self.state.lock().unwrap();
+        let key = (t.into(), p.into(), w.into());
+        if st
+            .leases
+            .get(&key)
+            .is_some_and(|(o, e)| o == owner && *e == ep)
+        {
+            st.leases.remove(&key);
+            return Ok(true);
+        }
+        Ok(false)
     }
     async fn set_dirty_exec(
         &self,
@@ -263,12 +310,19 @@ impl WorkspaceCoordinationPort for StubCoordinator {
         t: &str,
         p: &str,
         w: &str,
+        expected_intent_id: Option<&str>,
     ) -> SandboxProviderResult<bool> {
         let mut st = self.state.lock().unwrap();
-        let Some(ws) = st.workspaces.get_mut(&(t.into(), p.into(), w.into())) else {
+        let key = (t.into(), p.into(), w.into());
+        if st.leases.contains_key(&key) {
+            return Ok(false);
+        }
+        let Some(ws) = st.workspaces.get_mut(&key) else {
             return Ok(false);
         };
-        if ws.lifecycle_state != "reconciling" && ws.pending_create_intent_id.is_none() {
+        if ws.lifecycle_state != "reconciling"
+            || ws.pending_create_intent_id.as_deref() != expected_intent_id
+        {
             return Ok(false);
         }
         ws.lifecycle_state = "ready".into();

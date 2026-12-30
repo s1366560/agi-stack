@@ -497,12 +497,19 @@ impl WorkspaceCoordinationPort for SharedInMemoryCoordinator {
         t: &str,
         p: &str,
         w: &str,
+        expected_intent_id: Option<&str>,
     ) -> SandboxProviderResult<bool> {
         let mut st = self.state.lock().unwrap();
-        let Some(ws) = st.workspaces.get_mut(&(t.into(), p.into(), w.into())) else {
+        let key = (t.into(), p.into(), w.into());
+        if st.leases.contains_key(&key) {
+            return Ok(false);
+        }
+        let Some(ws) = st.workspaces.get_mut(&key) else {
             return Ok(false);
         };
-        if ws.lifecycle_state != "reconciling" && ws.pending_create_intent_id.is_none() {
+        if ws.lifecycle_state != "reconciling"
+            || ws.pending_create_intent_id.as_deref() != expected_intent_id
+        {
             return Ok(false);
         }
         ws.lifecycle_state = "ready".into();

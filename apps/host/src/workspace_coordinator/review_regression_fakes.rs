@@ -549,6 +549,7 @@ impl WorkspaceCoordinationPort for FakeCoordinator {
         _: &str,
         _: &str,
         _: &str,
+        _: Option<&str>,
     ) -> SandboxProviderResult<bool> {
         Ok(true)
     }

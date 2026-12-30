@@ -23,6 +23,8 @@ interface WorkspacesSectionProps {
   tr: (key: CloudSandboxI18nKey, params?: Record<string, string | number>) => string;
   locked: boolean;
   refreshToken: number;
+  currentUserId?: string;
+  isTenantAdmin?: boolean;
   isPlatformSuperadmin: boolean;
 }
 
@@ -96,8 +98,14 @@ export function WorkspacesSection({
   tr,
   locked,
   refreshToken,
+  currentUserId,
+  isTenantAdmin = false,
   isPlatformSuperadmin,
 }: WorkspacesSectionProps) {
+  const canManageWorkspace = (ws: CloudWorkspaceDto): boolean =>
+    isPlatformSuperadmin ||
+    isTenantAdmin ||
+    (Boolean(currentUserId) && ws.owner_user_id === currentUserId);
   const [coordinated, setCoordinated] = useState(false);
   const [workspaces, setWorkspaces] = useState<CloudWorkspaceDto[]>([]);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -344,15 +352,17 @@ export function WorkspacesSection({
                       </button>
                     )}
 
-                    <button
-                      type="button"
-                      className="btn sm danger"
-                      disabled={locked || submitting || ws.lifecycle_state === 'deleted'}
-                      aria-label={`${tr('cloudSandbox.workspaceDelete')} ${ws.workspace_id}`}
-                      onClick={() => setPendingDelete(ws)}
-                    >
-                      <Trash2 size={13} aria-hidden="true" />
-                    </button>
+                    {canManageWorkspace(ws) && (
+                      <button
+                        type="button"
+                        className="btn sm danger"
+                        disabled={locked || submitting || ws.lifecycle_state === 'deleted'}
+                        aria-label={`${tr('cloudSandbox.workspaceDelete')} ${ws.workspace_id}`}
+                        onClick={() => setPendingDelete(ws)}
+                      >
+                        <Trash2 size={13} aria-hidden="true" />
+                      </button>
+                    )}
                   </div>
                 </div>
 

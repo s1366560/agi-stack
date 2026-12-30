@@ -239,6 +239,8 @@ describe('WorkspacesSection', () => {
         tr={tr}
         locked={false}
         refreshToken={0}
+        currentUserId="alice"
+        isTenantAdmin={false}
         isPlatformSuperadmin={false}
       />,
     );
@@ -254,5 +256,33 @@ describe('WorkspacesSection', () => {
       '/workspaces/ws-alpha',
       expect.objectContaining({ method: 'DELETE' }),
     );
+  });
+
+  it('hides delete button for non-owner non-admin members on shared workspaces', async () => {
+    const sharedWs = sampleWorkspace({
+      workspace_id: 'ws-shared',
+      owner_user_id: 'alice',
+      visibility: 'project_shared',
+    });
+    const fetchMock = vi.fn(async () => ({
+      coordinated: true,
+      workspaces: [sharedWs],
+    }) satisfies CloudWorkspaceListResponse);
+    const sdk = { routes: { fetch: fetchMock } } as unknown as PluginUiSdk;
+
+    render(
+      <WorkspacesSection
+        sdk={sdk}
+        tr={tr}
+        locked={false}
+        refreshToken={0}
+        currentUserId="bob-member"
+        isTenantAdmin={false}
+        isPlatformSuperadmin={false}
+      />,
+    );
+
+    await screen.findByText('Alpha Repo (ws-shared)');
+    expect(screen.queryByRole('button', { name: /Delete workspace ws-shared/i })).toBeNull();
   });
 });

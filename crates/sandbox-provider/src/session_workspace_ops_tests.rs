@@ -346,3 +346,147 @@ async fn create_vm_snapshot_rejects_fs_only_with_writable_volume_and_maps_xfs_lo
     assert_eq!(ready.snapshot.remote_status.as_deref(), Some("ready"));
     assert!(ready.cross_node_ready);
 }
+
+#[tokio::test]
+async fn delete_never_bypasses_hold_reconciling_on_empty_list_and_redacts_non_superadmin_msg() {
+    let mut ws = sample_workspace("reconciling", Some("ws-000000000001-vol1"));
+    ws.pending_create_intent_id = Some("intent-in-flight".into());
+    ws.pending_create_lease_epoch = Some(3);
+    let coord = StubCoordinator::new(vec![ws]);
+    // Provider returns empty GET /sandboxes while pending create intent is unresolved!
+    let provider = StubCubeProvider::new(StubProviderState::default());
+    let mgr = make_manager(provider.clone(), coord.clone());
+    let alice = WorkspaceActorContext {
+        tenant_id: "tenant-a".into(),
+        project_id: "default".into(),
+        user_id: "alice".into(),
+        is_tenant_admin: false,
+        is_platform_superadmin: false,
+    };
+
+    let outcome = mgr
+        .delete_coordinated_workspace(&alice, "ws-1")
+        .await
+        .unwrap();
+    assert_eq!(outcome.lifecycle_state, "deleting");
+    assert!(outcome.gc_pending);
+    // MUST NOT call DELETE /volumes/{id} or confirm_volume_deleted!
+    assert!(provider.state.lock().unwrap().deleted_volumes.is_empty());
+    let gc = coord
+        .get_volume_gc_entry("tenant-a", "default", "ws-1")
+        .await
+        .unwrap()
+        .expect("GC entry must remain pending");
+    assert!(gc.last_error.is_some());
+    // M1: non-superadmin message must not leak internal reconcile/provider details.
+    assert_eq!(
+        outcome.message,
+        "workspace marked deleting and queued for background volume GC"
+    );
+}
+
+#[tokio::test]
+async fn snapshots_versions_and_recover_enforce_lifecycle_leases_durability_and_control_chars() {
+    let mut ws_buf = sample_workspace("attached", Some("ws-000000000001-vol1"));
+    ws_buf.writeback_mode = "async_buffered".into();
+    ws_buf.persistence_status = "buffered_pending_flush".into();
+    let mut ws_rec = sample_workspace("reconciling", Some("ws-000000000001-vol2"));
+    ws_rec.workspace_id = "ws-rec".into();
+    ws_rec.pending_create_intent_id = Some("intent-rec".into());
+    let coord = StubCoordinator::new(vec![ws_buf, ws_rec]);
+    let provider = StubCubeProvider::new(StubProviderState::default());
+    let mgr = make_manager(provider, coord.clone());
+    let alice = WorkspaceActorContext {
+        tenant_id: "tenant-a".into(),
+        project_id: "default".into(),
+        user_id: "alice".into(),
+        is_tenant_admin: false,
+        is_platform_superadmin: false,
+    };
+    let root = WorkspaceActorContext {
+        tenant_id: "tenant-a".into(),
+        project_id: "default".into(),
+        user_id: "root".into(),
+        is_tenant_admin: true,
+        is_platform_superadmin: true,
+    };
+
+    // M3: control characters in recovery reason rejected.
+    let ctrl_err = mgr
+        .admin_recover_reconciling_workspace(&root, "ws-rec", "checked\nforged=log", true)
+        .await
+        .unwrap_err();
+    assert!(matches!(ctrl_err, SandboxProviderError::InvalidConfig(_)));
+
+    // I1: reconciling workspace rejected for both snapshots and volume versions.
+    assert!(matches!(
+        mgr.create_coordinated_workspace_vm_snapshot(
+            &alice,
+            "ws-rec",
+            VmSnapshotCreateSpec::default(),
+        )
+        .await,
+        Err(SandboxProviderError::Conflict(_))
+    ));
+    assert!(matches!(
+        mgr.record_coordinated_workspace_volume_version(
+            &alice,
+            "ws-rec",
+            crate::RecordCoordinatedVolumeVersionSpec {
+                version_id: "v1".into(),
+                version_kind: "git_commit".into(),
+                ref_value: "abc1234".into(),
+                verified_durable: false,
+                summary_json: None,
+            },
+        )
+        .await,
+        Err(SandboxProviderError::Conflict(_))
+    ));
+
+    // I1: async_buffered without durable_confirmed rejects verified_durable=true (400).
+    let dur_err = mgr
+        .record_coordinated_workspace_volume_version(
+            &alice,
+            "ws-1",
+            crate::RecordCoordinatedVolumeVersionSpec {
+                version_id: "v2".into(),
+                version_kind: "git_commit".into(),
+                ref_value: "abc1234".into(),
+                verified_durable: true,
+                summary_json: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        dur_err,
+        SandboxProviderError::DurabilityViolation(_)
+    ));
+
+    // I1: active lease held by another Pod rejects both snapshot and version with WORKSPACE_LEASE_HELD.
+    coord
+        .acquire_lease("tenant-a", "default", "ws-1", "other-pod", 30_000)
+        .await
+        .unwrap();
+    let snap_held = mgr
+        .create_coordinated_workspace_vm_snapshot(&alice, "ws-1", VmSnapshotCreateSpec::default())
+        .await
+        .unwrap_err();
+    assert!(snap_held.to_string().contains("WORKSPACE_LEASE_HELD"));
+    let ver_held = mgr
+        .record_coordinated_workspace_volume_version(
+            &alice,
+            "ws-1",
+            crate::RecordCoordinatedVolumeVersionSpec {
+                version_id: "v3".into(),
+                version_kind: "git_commit".into(),
+                ref_value: "abc1234".into(),
+                verified_durable: false,
+                summary_json: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(ver_held.to_string().contains("WORKSPACE_LEASE_HELD"));
+}

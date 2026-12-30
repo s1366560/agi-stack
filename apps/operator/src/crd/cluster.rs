@@ -554,7 +554,7 @@ pub struct CubeSandboxSpec {
     pub persistence_mode: Option<CubeSandboxPersistenceMode>,
     /// Optional default external volume driver (Host defaults to `juicefs` when omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 1, max = 64))]
+    #[schemars(length(min = 1, max = 64), regex(pattern = r"^[a-z0-9_-]{1,64}$"))]
     pub default_volume_driver: Option<String>,
     /// When true, fails closed on startup and runtime config changes unless durable CubeSandbox workspaces are active.
     #[serde(default)]

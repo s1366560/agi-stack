@@ -15,7 +15,7 @@ host_api = "^0.2.0"
 platforms = ["*"]
 
 [compatibility.service_contracts]
-cloud-sandbox = "^0.2.6"
+cloud-sandbox = "^0.2.7"
 
 [runtime]
 kind = "wasm_module"

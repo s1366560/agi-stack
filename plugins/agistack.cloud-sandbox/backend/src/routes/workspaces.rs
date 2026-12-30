@@ -18,8 +18,9 @@ use agistack_plugin_sdk::native::{
     route_handler, PluginHttpRequest, PluginHttpResponse, RuntimeResult, ScopedHostApi,
 };
 use agistack_sandbox_provider::{
-    VmSnapshotCreateSpec, VmSnapshotMode, WorkspaceActorContext, WorkspaceCoordinationPort,
-    WorkspaceRecord, WorkspaceVmSnapshotRecord, WorkspaceVolumeVersionRecord,
+    RecordCoordinatedVolumeVersionSpec, VmSnapshotCreateSpec, VmSnapshotMode,
+    WorkspaceActorContext, WorkspaceCoordinationPort, WorkspaceRecord, WorkspaceVmSnapshotRecord,
+    WorkspaceVolumeVersionRecord,
 };
 use serde_json::json;
 
@@ -54,16 +55,25 @@ fn parse_limit(req: &PluginHttpRequest) -> i64 {
         .unwrap_or(DEFAULT_LIST_LIMIT)
 }
 
-fn resolve_actor(req: &PluginHttpRequest, default_project_id: &str) -> WorkspaceActorContext {
-    let project_id = req
-        .query
-        .get("project_id")
-        .or_else(|| req.headers.get("x-agistack-project-id"))
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_project_id)
-        .to_string();
-    let tenant_id = {
+fn validate_scope_ident(raw: &str, label: &str) -> Result<String, PluginHttpResponse> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+        return Err(json_err(
+            400,
+            format!("invalid {label}: must be 1..=128 printable characters"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn resolve_actor(
+    req: &PluginHttpRequest,
+    default_project_id: &str,
+    body_tenant_override: Option<&str>,
+) -> Result<WorkspaceActorContext, PluginHttpResponse> {
+    let is_platform_superadmin = req.principal.is_platform_superadmin();
+    let is_tenant_admin = matches!(req.principal.role.as_str(), "owner" | "admin");
+    let principal_tenant = {
         let t = req.principal.tenant_id.trim();
         if t.is_empty() {
             "default".to_string()
@@ -71,15 +81,50 @@ fn resolve_actor(req: &PluginHttpRequest, default_project_id: &str) -> Workspace
             t.to_string()
         }
     };
-    let is_tenant_admin = matches!(req.principal.role.as_str(), "owner" | "admin");
-    let is_platform_superadmin = req.principal.is_platform_superadmin();
-    WorkspaceActorContext {
+
+    // C2: Bind project_id strictly to coord.default_project_id() for non-superadmin callers;
+    // reject explicit mismatched project_id query/header fail-closed with 403 Forbidden.
+    let requested_project = req
+        .query
+        .get("project_id")
+        .or_else(|| req.headers.get("x-agistack-project-id"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let project_id = match requested_project {
+        Some(raw) if is_platform_superadmin => validate_scope_ident(raw, "project_id")?,
+        Some(raw) if raw != default_project_id => {
+            return Err(json_err(
+                403,
+                "cross-project workspace access requires platform superadmin role",
+            ));
+        }
+        _ => default_project_id.to_string(),
+    };
+
+    // M4: Honor explicit tenant_id override strictly for platform superadmin callers;
+    // reject mismatched tenant_id for non-superadmin callers with 403 Forbidden.
+    let requested_tenant = body_tenant_override
+        .or_else(|| req.query.get("tenant_id").map(String::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tenant_id = match requested_tenant {
+        Some(raw) if is_platform_superadmin => validate_scope_ident(raw, "tenant_id")?,
+        Some(raw) if raw != principal_tenant => {
+            return Err(json_err(
+                403,
+                "cross-tenant workspace access requires platform superadmin role",
+            ));
+        }
+        _ => principal_tenant,
+    };
+
+    Ok(WorkspaceActorContext {
         tenant_id,
         project_id,
         user_id: req.principal.user_id.clone(),
         is_tenant_admin,
         is_platform_superadmin,
-    }
+    })
 }
 
 fn map_workspace_dto(ws: WorkspaceRecord, gc_pending: bool) -> CloudWorkspaceDto {
@@ -228,7 +273,10 @@ pub(super) fn register_workspace_routes(
                             workspaces: Vec::new(),
                         });
                     };
-                    let actor = resolve_actor(&req, coord.default_project_id());
+                    let actor = match resolve_actor(&req, coord.default_project_id(), None) {
+                        Ok(a) => a,
+                        Err(resp) => return resp,
+                    };
                     let limit = parse_limit(&req);
                     let rows = match coord.list_workspaces_for_actor(&actor, limit).await {
                         Ok(rows) => rows,
@@ -265,7 +313,10 @@ pub(super) fn register_workspace_routes(
                         .get("workspace_id")
                         .cloned()
                         .unwrap_or_default();
-                    let actor = resolve_actor(&req, coord.default_project_id());
+                    let actor = match resolve_actor(&req, coord.default_project_id(), None) {
+                        Ok(a) => a,
+                        Err(resp) => return resp,
+                    };
                     let ws = match coord.get_workspace_for_actor(&actor, &workspace_id).await {
                         Ok(Some(ws)) => ws,
                         Ok(None) => return json_err(404, "workspace not found"),
@@ -313,7 +364,10 @@ pub(super) fn register_workspace_routes(
                         .get("workspace_id")
                         .cloned()
                         .unwrap_or_default();
-                    let actor = resolve_actor(&req, coord.default_project_id());
+                    let actor = match resolve_actor(&req, coord.default_project_id(), None) {
+                        Ok(a) => a,
+                        Err(resp) => return resp,
+                    };
                     let ws = match coord.get_workspace_for_actor(&actor, &workspace_id).await {
                         Ok(Some(ws)) => ws,
                         Ok(None) => return json_err(404, "workspace not found"),
@@ -371,7 +425,10 @@ pub(super) fn register_workspace_routes(
                         Ok(m) => m,
                         Err(msg) => return json_err(400, msg),
                     };
-                    let actor = resolve_actor(&req, coord.default_project_id());
+                    let actor = match resolve_actor(&req, coord.default_project_id(), None) {
+                        Ok(a) => a,
+                        Err(resp) => return resp,
+                    };
                     let spec = VmSnapshotCreateSpec {
                         name: body.name,
                         ttl_seconds: body.ttl_seconds,
@@ -411,7 +468,10 @@ pub(super) fn register_workspace_routes(
                         .get("workspace_id")
                         .cloned()
                         .unwrap_or_default();
-                    let actor = resolve_actor(&req, coord.default_project_id());
+                    let actor = match resolve_actor(&req, coord.default_project_id(), None) {
+                        Ok(a) => a,
+                        Err(resp) => return resp,
+                    };
                     let ws = match coord.get_workspace_for_actor(&actor, &workspace_id).await {
                         Ok(Some(ws)) => ws,
                         Ok(None) => return json_err(404, "workspace not found"),
@@ -491,34 +551,25 @@ pub(super) fn register_workspace_routes(
                         }
                         _ => generate_version_id(),
                     };
-                    let actor = resolve_actor(&req, coord.default_project_id());
-                    let ws = match coord.get_workspace_for_actor(&actor, &workspace_id).await {
-                        Ok(Some(ws)) => ws,
-                        Ok(None) => return json_err(404, "workspace not found"),
-                        Err(e) => return provider_err_response(e),
+                    let actor = match resolve_actor(&req, coord.default_project_id(), None) {
+                        Ok(a) => a,
+                        Err(resp) => return resp,
                     };
-                    if !actor.can_manage(&ws) {
-                        return json_err(
-                            403,
-                            "actor is not authorized to record volume versions for this workspace",
-                        );
-                    }
-                    let record = WorkspaceVolumeVersionRecord {
-                        tenant_id: ws.tenant_id,
-                        project_id: ws.project_id,
-                        workspace_id: ws.workspace_id,
+                    let spec = RecordCoordinatedVolumeVersionSpec {
                         version_id,
                         version_kind: kind,
                         ref_value,
                         verified_durable: body.verified_durable,
                         summary_json: body.summary,
-                        created_by_user_id: Some(actor.user_id),
-                        created_at_ms: now_epoch_ms(),
                     };
-                    if let Err(e) = coord.record_volume_version(&record).await {
-                        return provider_err_response(e);
+                    match st
+                        .manager
+                        .record_coordinated_workspace_volume_version(&actor, &workspace_id, spec)
+                        .await
+                    {
+                        Ok(record) => PluginHttpResponse::json(201, &map_volume_version_dto(record)),
+                        Err(e) => provider_err_response(e),
                     }
-                    PluginHttpResponse::json(201, &map_volume_version_dto(record))
                 }
             }),
         )?;
@@ -553,7 +604,14 @@ pub(super) fn register_workspace_routes(
                             return json_err(400, format!("invalid recovery payload: {e}"));
                         }
                     };
-                    let actor = resolve_actor(&req, coord.default_project_id());
+                    let actor = match resolve_actor(
+                        &req,
+                        coord.default_project_id(),
+                        body.tenant_id.as_deref(),
+                    ) {
+                        Ok(a) => a,
+                        Err(resp) => return resp,
+                    };
                     match st
                         .manager
                         .admin_recover_reconciling_workspace(
@@ -595,7 +653,10 @@ pub(super) fn register_workspace_routes(
                         .get("workspace_id")
                         .cloned()
                         .unwrap_or_default();
-                    let actor = resolve_actor(&req, coord.default_project_id());
+                    let actor = match resolve_actor(&req, coord.default_project_id(), None) {
+                        Ok(a) => a,
+                        Err(resp) => return resp,
+                    };
                     match st
                         .manager
                         .delete_coordinated_workspace(&actor, &workspace_id)

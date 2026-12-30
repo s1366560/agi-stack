@@ -26,6 +26,13 @@ use crate::config::{
 };
 use crate::routes::register_routes;
 
+pub(crate) fn require_durable_workspace_env() -> bool {
+    std::env::var("AGISTACK_REQUIRE_DURABLE_WORKSPACE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
 /// Factory wired into `apps/host` as guest service `"cloud-sandbox"`.
 pub struct CloudSandboxFactory {
     default_docker_image: String,
@@ -33,6 +40,7 @@ pub struct CloudSandboxFactory {
     extra_providers: Vec<Arc<dyn CloudSandboxProvider>>,
     quota_port: Option<Arc<dyn SandboxQuotaPort>>,
     workspace_coordinator: Option<Arc<dyn WorkspaceCoordinationPort>>,
+    require_durable_workspace: bool,
 }
 
 impl CloudSandboxFactory {
@@ -46,6 +54,7 @@ impl CloudSandboxFactory {
             extra_providers: Vec::new(),
             quota_port: None,
             workspace_coordinator: None,
+            require_durable_workspace: false,
         }
     }
 
@@ -66,6 +75,11 @@ impl CloudSandboxFactory {
         self.workspace_coordinator = Some(coordinator);
         self
     }
+
+    pub fn with_require_durable_workspace(mut self, enabled: bool) -> Self {
+        self.require_durable_workspace = enabled;
+        self
+    }
 }
 
 impl PluginFactory for CloudSandboxFactory {
@@ -84,7 +98,8 @@ impl PluginFactory for CloudSandboxFactory {
             self.default_docker_image.clone(),
             self.docker_hardening.clone(),
             self.extra_providers.clone(),
-        );
+        )
+        .with_require_durable_workspace(self.require_durable_workspace);
         if let Some(ref quota_port) = self.quota_port {
             plugin = plugin.with_quota_port(Arc::clone(quota_port));
         }
@@ -101,6 +116,7 @@ pub struct CloudSandboxPlugin {
     extra_providers: Vec<Arc<dyn CloudSandboxProvider>>,
     quota_port: Option<Arc<dyn SandboxQuotaPort>>,
     workspace_coordinator: Option<Arc<dyn WorkspaceCoordinationPort>>,
+    require_durable_workspace: bool,
     state: Arc<RwLock<Option<Arc<CloudSandboxState>>>>,
 }
 
@@ -111,6 +127,7 @@ pub(crate) struct CloudSandboxState {
     pub cube_provider: Arc<CubeSandboxProvider>,
     pub docker_provider: Arc<DockerCloudSandboxProvider>,
     pub docker_hardening: DockerHardeningPolicy,
+    pub require_durable_workspace: bool,
 }
 
 impl CloudSandboxPlugin {
@@ -125,6 +142,7 @@ impl CloudSandboxPlugin {
             extra_providers,
             quota_port: None,
             workspace_coordinator: None,
+            require_durable_workspace: false,
             state: Arc::new(RwLock::new(None)),
         }
     }
@@ -139,6 +157,11 @@ impl CloudSandboxPlugin {
         coordinator: Arc<dyn WorkspaceCoordinationPort>,
     ) -> Self {
         self.workspace_coordinator = Some(coordinator);
+        self
+    }
+
+    pub fn with_require_durable_workspace(mut self, enabled: bool) -> Self {
+        self.require_durable_workspace = enabled;
         self
     }
 
@@ -256,6 +279,19 @@ impl ZeroPrivilegePlugin for CloudSandboxPlugin {
         let persistence_mode = cfg
             .resolved_persistence_mode()
             .map_err(RuntimeError::Other)?;
+        let require_durable = self.require_durable_workspace || require_durable_workspace_env();
+        if require_durable {
+            if persistence_mode != WorkspacePersistenceMode::DurableVolume {
+                return Err(RuntimeError::Other(
+                    "AGISTACK_REQUIRE_DURABLE_WORKSPACE=1 forbids activating cloud-sandbox outside 'durable_volume' persistence_mode (check persisted runtime config)".into(),
+                ));
+            }
+            if cfg.fallback_enabled {
+                return Err(RuntimeError::Other(
+                    "AGISTACK_REQUIRE_DURABLE_WORKSPACE=1 forbids activating cloud-sandbox with fallback_enabled=true (check persisted runtime config)".into(),
+                ));
+            }
+        }
         cfg.normalize_for_mode(persistence_mode);
 
         let (registry, active) = Self::assemble_registry(
@@ -264,6 +300,12 @@ impl ZeroPrivilegePlugin for CloudSandboxPlugin {
             &self.extra_providers,
             &cfg.active_provider,
         )?;
+        if require_durable && !active.capabilities().supports_durable_workspace {
+            return Err(RuntimeError::Other(format!(
+                "AGISTACK_REQUIRE_DURABLE_WORKSPACE=1 forbids activating non-durable provider '{}' (check persisted runtime config)",
+                active.provider_id()
+            )));
+        }
         let manager = match persistence_mode {
             WorkspacePersistenceMode::DurableVolume => Arc::new(
                 SessionSandboxManager::new_durable(registry, active, cfg.build_session_config())
@@ -311,6 +353,7 @@ impl ZeroPrivilegePlugin for CloudSandboxPlugin {
             cube_provider,
             docker_provider,
             docker_hardening: self.docker_hardening.clone(),
+            require_durable_workspace: require_durable,
         });
         if let Ok(mut guard) = self.state.write() {
             *guard = Some(Arc::clone(&shared));
