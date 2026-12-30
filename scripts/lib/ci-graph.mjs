@@ -381,3 +381,15 @@ export function affectedE2eSuitesForPlugins(pluginIds) {
   }
   return { suites, unmappedPlugins };
 }
+
+// The desktop manifest checks client readiness before shipping a package.
+const DESKTOP_RELEASE_INPUTS = new Set([
+  'scripts/lib/rfc2253-dn.mjs',
+  'scripts/plugin-governance/client-readiness.mjs',
+  'scripts/plugin-governance/automation-bundle.mjs',
+  'scripts/plugin-governance/semver.mjs',
+]);
+
+export function affectsDesktopRelease(file) {
+  return file.startsWith('scripts/desktop-') || DESKTOP_RELEASE_INPUTS.has(file);
+}

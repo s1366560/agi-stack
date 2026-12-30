@@ -15,6 +15,7 @@ import {
   SIGNED_SUITE_NAMES,
   WASM_CORE_CRATES,
   WASM_GUEST_CRATES,
+  affectsDesktopRelease,
   affectedE2eSuitesForPlugins,
   findCrateDirForFile,
   forwardClosure,
@@ -369,15 +370,7 @@ export function planCiImpact({
       if (file.startsWith('scripts/lib/css-hygiene')) {
         runWebFrontend = true;
       }
-      if (
-        file.startsWith('scripts/desktop-')
-        || file === 'scripts/lib/rfc2253-dn.mjs'
-        || file === 'scripts/plugin-governance/client-readiness.mjs'
-        || file === 'scripts/plugin-governance/automation-bundle.mjs'
-        || file === 'scripts/plugin-governance/semver.mjs'
-      ) {
-        runDesktopFrontend = true;
-      }
+      if (affectsDesktopRelease(file)) runDesktopFrontend = true;
       if (file.startsWith('scripts/check-k8s-chart') || file === 'scripts/lib/dockerfile-workspace.mjs') {
         runK8s = true;
       }
