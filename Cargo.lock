@@ -638,7 +638,6 @@ dependencies = [
  "agistack-opensky-plugin",
  "agistack-orchestration-contracts",
  "agistack-orchestration-plugin",
- "agistack-plan-todo",
  "agistack-ptc-wasm",
  "agistack-ptc-wasm-plugin",
  "agistack-runtime",

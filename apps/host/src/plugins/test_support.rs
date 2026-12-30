@@ -161,14 +161,6 @@ async fn boot_packaged_profile_inner(
         vectors: None,
         embedder: None,
         image_resolver: None,
-        legacy_plans: Some(crate::session_document::legacy_document(
-            Arc::new(sqlite.plugin_documents()),
-            "plans",
-        )),
-        legacy_todos: Some(crate::session_document::legacy_document(
-            Arc::new(sqlite.plugin_documents()),
-            "todos",
-        )),
         session_documents: None,
         state_persistence: Arc::new(SqliteStateAdapter(sqlite.state())),
         schedule_ledger: Arc::new(crate::wiring::schedule::ScheduleJournal::new(

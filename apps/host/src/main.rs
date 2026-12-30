@@ -521,7 +521,7 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     let ptc_port_ref: Arc<dyn agistack_core::agent::ptc::PtcRuntimePort> = ptc_runtime.clone();
     session_document::register(
         &plugin_manager,
-        storage.plugin_documents.clone(),
+        storage.plugin_documents,
         Some(Arc::clone(&id_port)),
     )?;
     ptc_port::register(
@@ -540,8 +540,6 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         plugin_manager.market().enable_local_dir(dir)?;
     }
     let sweeper_harness = Arc::clone(&harness);
-    let (legacy_plans, legacy_todos) =
-        crate::session_document::legacy_plan_pair(storage.plugin_documents);
     agistack_guest_adapters::Resources {
         runtime_profile: cli.profile.as_str().to_string(),
         workspace_root: cli.workspace.clone(),
@@ -556,8 +554,6 @@ async fn run_main() -> Result<(), Box<dyn std::error::Error>> {
         vectors: storage.vectors,
         embedder,
         image_resolver: Some(image_resolver),
-        legacy_plans,
-        legacy_todos,
         session_documents: storage.session_documents,
         state_persistence: Arc::new(SqliteStateAdapter(state_store)),
         schedule_ledger: Arc::new(crate::wiring::schedule::ScheduleJournal::new(
