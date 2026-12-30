@@ -25,8 +25,6 @@ import {
 } from './timelineExtractors';
 
 export interface TimelineBuilderState {
-  readonly operationByTurn: Map<number, string | null>;
-  legacyOwnerTurn?: number;
   readonly cardByCallId: Map<string, ToolCardDto>;
   readonly turns: TimelineTurn[];
   readonly toolByCallId: Map<string, TimelineToolItem>;
@@ -177,7 +175,6 @@ export function createTimelineBuilderState(
   }
 
   return {
-    operationByTurn: new Map(),
     cardByCallId,
     turns: [],
     toolByCallId: new Map(),
@@ -575,7 +572,6 @@ export function finalizeTimelineTurns(
       }
     }
 
-    if (turn.uncertainTool && turn.status === 'completed') turn.status = 'stopped';
     let finalReplyIdx = -1;
     let lastReplyIdx = -1;
     for (let idx = 0; idx < turn.items.length; idx += 1) {

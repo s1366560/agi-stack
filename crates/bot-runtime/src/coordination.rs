@@ -1,5 +1,5 @@
 //! Owner wakeups and interleaved control turns. Delegation is an outstanding
-//! obligation until a peer sends a terminal result or the user reconciles it.
+//! obligation until a peer sends a terminal result.
 use super::*;
 mod observe;
 
@@ -61,6 +61,9 @@ impl Account {
             return;
         };
         let state = child.task.state;
+        if !parent.task.state.terminal() {
+            parent.inherit_retry_restriction(child);
+        }
         let pending = self
             .jobs
             .values()
@@ -100,11 +103,7 @@ impl Account {
             }
             BotState::Cancelling => {
                 if state != BotState::Cancelled {
-                    self.finish(
-                        &mut parent,
-                        BotState::Unknown,
-                        "A delegated operation may have finished. Verify the outcome before continuing.",
-                    );
+                    self.fail_interrupted(&mut parent, "Delegated operation failed to cancel.");
                 } else if !pending {
                     self.finish(&mut parent, BotState::Cancelled, "");
                 }
@@ -124,14 +123,14 @@ impl Account {
                 let payload = match state {
                     BotState::Completed => BotEventPayload::TaskCompleted {
                         result: clip(text, 12000),
-                        evidence: child.task.evidence.clone(),
+                        evidence: None,
                         changes: child.task.changes.clone(),
                         tokens: child.task.tokens,
                     },
                     BotState::Failed => BotEventPayload::TaskFailed {
                         code: String::new(),
                         message: clip(text, 12000),
-                        retryable: !child.task.side_effects_possible.unwrap_or(false),
+                        retryable: child.can_auto_retry(),
                         side_effects_possible: child.task.side_effects_possible.unwrap_or(false),
                     },
                     BotState::Cancelled => BotEventPayload::TaskCancelled {
@@ -275,6 +274,7 @@ impl Account {
                     return Err("unrelated or already terminal child".into());
                 }
                 self.cancel(id);
+                j.inherit_retry_restriction(&self.jobs[id]);
                 self.record_mission_decision(&j.task.conversation_id, format!("cancel_child {id}"));
                 if !text.trim().is_empty() {
                     self.progress(j, text, true);
@@ -289,10 +289,8 @@ impl Account {
                     .filter(|x| x.task.parent_task_id.as_ref() == Some(&j.task.task_id))
                     .ok_or("unrelated child")?
                     .clone();
-                if old.task.state == BotState::Unknown
-                    || old.task.side_effects_possible == Some(true)
-                {
-                    return Err("verify child outcome before redelegating".into());
+                if !old.can_auto_retry() {
+                    return Err("child is not eligible for redelegation".into());
                 }
                 let target = d["target"]
                     .as_str()
@@ -339,8 +337,8 @@ impl Account {
                 if old.task.state != BotState::Failed {
                     return Err("child is not in a retryable state".into());
                 }
-                if old.task.side_effects_possible == Some(true) {
-                    return Err("child may have side effects; human confirmation required".into());
+                if !old.can_auto_retry() {
+                    return Err("child is not eligible for automatic retry".into());
                 }
                 let next_retry = old.task.retry_count.unwrap_or(0).saturating_add(1);
                 if next_retry > MAX_AUTO_RETRIES {
@@ -431,7 +429,7 @@ impl Account {
         if j.task.control == Some(true)
             || j.task.blocked_tool.is_some()
             || j.task.state.terminal()
-            || matches!(j.task.state, BotState::Unknown | BotState::Cancelling)
+            || j.task.state == BotState::Cancelling
         {
             return Err("task cannot accept changes in this state".into());
         }
@@ -525,9 +523,7 @@ impl Account {
         let Some(mut j) = self.jobs.remove(id) else {
             return;
         };
-        if j.task.state.terminal()
-            || matches!(j.task.state, BotState::Cancelling | BotState::Unknown)
-        {
+        if j.task.state.terminal() || j.task.state == BotState::Cancelling {
             self.jobs.insert(id.into(), j);
             return;
         }
@@ -541,21 +537,19 @@ impl Account {
             .collect::<Vec<_>>();
         for child in &children {
             self.cancel(child);
+            j.inherit_retry_restriction(&self.jobs[child]);
         }
-        let uncertain = children
+        let failed = children
             .iter()
-            .any(|id| self.jobs[id].task.state == BotState::Unknown);
+            .any(|id| self.jobs[id].task.state == BotState::Failed);
         let outstanding = children
             .iter()
             .any(|id| !self.jobs[id].task.state.terminal());
-        if uncertain
-            || (matches!(j.phase, Phase::Tool(_)) && j.phase.effect() && !j.fence.is_empty())
-        {
-            self.finish(
-                &mut j,
-                BotState::Unknown,
-                "An operation may have taken effect. Verify before continuing.",
-            );
+        if matches!(j.phase, Phase::Tool(_)) && j.phase.effect() && !j.fence.is_empty() {
+            j.task.side_effects_possible = Some(true);
+        }
+        if failed {
+            self.fail_interrupted(&mut j, "Delegated operation failed to cancel.");
         } else if j.external() && j.task.changes.is_none() && j.task.state != BotState::Accepted {
             j.task.approval_id = None;
             j.task.approval_text.clear();
@@ -567,6 +561,13 @@ impl Account {
             self.finish(&mut j, BotState::Cancelled, "");
         }
         self.save(j);
+    }
+
+    // An interrupted dispatch is terminal. Keep the effect flag for the
+    // coordinator so it cannot automatically repeat an external action.
+    pub(super) fn fail_interrupted(&mut self, j: &mut Job, text: &str) {
+        j.task.side_effects_possible = Some(true);
+        self.finish(j, BotState::Failed, text);
     }
 
     pub(super) fn finish(&mut self, j: &mut Job, state: BotState, text: &str) {
@@ -590,7 +591,7 @@ impl Account {
             .flatten()
             .filter(|c| c.status == "pending")
         {
-            change.status = if state == BotState::Unknown {
+            change.status = if j.task.side_effects_possible == Some(true) {
                 "unknown"
             } else {
                 "not_applied"
@@ -604,7 +605,6 @@ impl Account {
         let kind = match state {
             BotState::Completed => BotKind::Result,
             BotState::Cancelled => BotKind::Cancelled,
-            BotState::Unknown => BotKind::Progress,
             _ => BotKind::Failed,
         };
         self.emit(j, kind, text);
@@ -614,8 +614,15 @@ impl Account {
         {
             self.mark_mission_completed(&j.task.conversation_id, j.context.origin.as_deref());
         }
-        self.on_room_job_finished(j, state, text);
-        self.flush_cross_room_goal_checks(j);
+        // An interrupted job must not launch a replacement round or goal
+        // check. Its existing parent still needs the failure notification.
+        if state == BotState::Failed && !j.can_auto_retry() {
+            j.room_round_queue.clear();
+            j.cross_room_goal_rooms.clear();
+        } else {
+            self.on_room_job_finished(j, state, text);
+            self.flush_cross_room_goal_checks(j);
+        }
         self.wake_owner(j, text);
         self.sync_mission_tasks_with(&j.task.conversation_id, Some(j));
     }

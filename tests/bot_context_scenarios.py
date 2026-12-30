@@ -76,7 +76,7 @@ PREFERENCE = "以后我的交接清单第一行固定写『交接简报』"
 PRIVATE = "松果-742"
 REMINDER = "核对蓝盒清单"
 INPUTS = {key: value for case in PROMPTS.values() for key, value in case.items()}
-BLOCKED = {"completed", "failed", "unknown", "cancelled", "waiting_input", "waiting_approval"}
+BLOCKED = {"completed", "failed", "cancelled", "waiting_input", "waiting_approval"}
 DEEPSEEK = {"provider": "deepseek", "model": "deepseek-flash"}
 SIMULATED = {"provider": "openai_compatible", "model": "scripted-sse"}
 

@@ -642,16 +642,30 @@ fn stream_step_honors_cooperative_cancellation_before_dispatch() {
 }
 
 #[test]
-fn uncertain_write_survives_restart_and_cannot_be_replayed_with_fresh_call_id() {
+fn failed_write_returns_to_model_and_can_be_requested_again_after_restart() {
     struct RetryModel(AtomicUsize);
     #[async_trait]
     impl SurfaceModelPort for RetryModel {
         async fn generate_step(
             &self,
             _: &EpochHeader,
-            _: &[DerivedModelMessage],
+            messages: &[DerivedModelMessage],
         ) -> CoreResult<ModelStepOutput> {
             let n = self.0.fetch_add(1, Ordering::Relaxed);
+            if n % 2 == 1 {
+                let result = messages.last().expect("tool result");
+                assert_eq!(result.role, DerivedRole::Tool);
+                assert!(result.content.iter().any(|b| matches!(b,
+                    ContentBlock::Text { text } if text.contains("receipt lost")
+                )));
+                return Ok(ModelStepOutput {
+                    content: vec![ContentBlock::Text {
+                        text: "done".into(),
+                    }],
+                    stop_reason: Some(StopReason::EndTurn),
+                    ..Default::default()
+                });
+            }
             Ok(ModelStepOutput {
                 content: vec![],
                 tool_calls: vec![ToolCallSpec {
@@ -704,6 +718,7 @@ fn uncertain_write_survives_restart_and_cannot_be_replayed_with_fresh_call_id() 
     };
     let step = ToolStep::from_definitions(vec![ToolDefinition::name_only("write")], &[]);
     let run = |session: &mut SessionLog, turn| {
+        let calls = host.0.load(Ordering::Relaxed);
         enqueue_session_input(
             session,
             InboxTarget::NextTurn,
@@ -725,12 +740,12 @@ fn uncertain_write_survives_restart_and_cannot_be_replayed_with_fresh_call_id() 
             CostBudget::default(),
         ))
         .unwrap();
-        assert_eq!(r.reason, TurnEndReason::Error);
-        assert_eq!(host.0.load(Ordering::Relaxed), 1);
+        assert_eq!(r.reason, TurnEndReason::Completed);
+        assert_eq!(host.0.load(Ordering::Relaxed), calls + 1);
     };
     let mut session = SessionLog::new("receipt");
     run(&mut session, 1);
-    assert_eq!(model.0.load(Ordering::Relaxed), 1);
+    assert_eq!(model.0.load(Ordering::Relaxed), 2);
     let cut = session
         .iter_events()
         .position(|e| matches!(e.payload, SessionEventPayload::ToolResult { .. }))
@@ -739,6 +754,20 @@ fn uncertain_write_survives_restart_and_cannot_be_replayed_with_fresh_call_id() 
         let mut restarted =
             SessionLog::from_events("receipt", session.events()[..persisted].to_vec(), 0).unwrap();
         run(&mut restarted, 2);
-        assert!(restarted.iter_events().any(|e|matches!(&e.payload,SessionEventPayload::ToolResult{error:Some(err),..} if err.code=="TOOL_OUTCOME_UNKNOWN" && err.outcome_unknown())));
+        let codes: Vec<_> = restarted
+            .iter_events()
+            .filter_map(|e| match &e.payload {
+                SessionEventPayload::ToolResult {
+                    error: Some(err), ..
+                } => Some(err.code.as_str()),
+                _ => None,
+            })
+            .collect();
+        let first = if persisted == cut {
+            "TOOL_CALL_INTERRUPTED"
+        } else {
+            "EXECUTION_FAILED"
+        };
+        assert_eq!(codes, [first, "EXECUTION_FAILED"]);
     }
 }

@@ -263,14 +263,12 @@ impl ToolExecutionPipeline {
 
         if let Some(code) = blocked {
             let reason = match code {
-                "TOOL_CALL_INTERRUPTED" => {
-                    "Previous call was interrupted. Verify the result before repeating."
-                }
+                "TOOL_CALL_INTERRUPTED" => "Previous tool call was interrupted.",
                 "TOOL_ALREADY_COMPLETED" => "This action succeeded before resumption. Use the original result and continue without repeating it.",
                 "TOOL_PROVIDER_CHANGED" => "The original tool provider cannot be verified. No action was taken.",
                 "TOOL_CANCELLED" => "Tool execution cancelled before dispatch.",
                 "TOOL_BATCH_SKIPPED" => "Tool batch stopped before dispatch.",
-                _ => "Previous tool outcome is unknown. Check its result before repeating.",
+                _ => "Tool was not dispatched.",
             };
             let mut out = self.err_outcome(call, "ToolCallRecovery", code, reason.into());
             if code == "TOOL_CALL_INTERRUPTED" {

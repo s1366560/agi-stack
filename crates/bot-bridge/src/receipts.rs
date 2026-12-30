@@ -22,7 +22,7 @@ fn recovered(row: &Value) -> Value {
             "code": "orphaned",
             "side_effects_possible": !reserved,
             "text": if reserved { "Delegated worker stopped before starting execution." }
-                else { "No durable confirmation from the external Agent. Verify its outcome before continuing." },
+                else { "External Agent stopped without a terminal receipt." },
         })
     });
     if result["status"] == "unknown" && row["dispatch"].is_object() {
@@ -350,6 +350,6 @@ impl Receipts {
 pub(super) fn unknown() -> Value {
     update(
         "unknown",
-        "No durable confirmation from the external Agent. Verify its outcome before continuing.",
+        "External Agent stopped without a terminal receipt.",
     )
 }

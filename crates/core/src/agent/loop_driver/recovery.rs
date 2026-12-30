@@ -3,11 +3,10 @@ use super::*;
 use crate::agent::session::ToolCallSpec;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// Uncertain writes fence every turn. Completed writes fence only resumptions
-/// of their own operation, so a new, independently requested task remains valid.
+/// Suppress completed writes only when resuming their original operation
+/// or when crash repair just verified a committed effect.
 #[derive(Default)]
 pub(super) struct ReplayIndex {
-    unknown: BTreeSet<String>,
     completed: BTreeMap<String, String>,
 }
 
@@ -109,7 +108,6 @@ impl ReplayIndex {
                     turn,
                     step,
                     call_id,
-                    error,
                     is_error,
                     ..
                 } => {
@@ -121,12 +119,8 @@ impl ReplayIndex {
                         if calls[&key].is_empty() {
                             calls.remove(&key);
                         }
-                        if error.as_ref().is_some_and(|e| e.outcome_unknown()) {
-                            index
-                                .unknown
-                                .insert(canonical_call_fingerprint(name, arguments));
-                        } else if (!is_error && lineage.contains(&u64::from(*turn)))
-                            || verified.remove(&key)
+                        if !is_error
+                            && (lineage.contains(&u64::from(*turn)) || verified.remove(&key))
                         {
                             index.completed.insert(
                                 canonical_call_fingerprint(name, arguments),
@@ -138,24 +132,14 @@ impl ReplayIndex {
                 _ => (),
             }
         }
-        // A compaction may have removed an interrupted call from the active
-        // model surface. Its absence there is not proof of no side effects.
-        for (name, arguments) in calls.into_values().flatten() {
-            index
-                .unknown
-                .insert(canonical_call_fingerprint(name, arguments));
-        }
         index
     }
 
     fn barrier(&self, call: &ToolCallSpec, host: &dyn ToolHost) -> Option<&'static str> {
-        if self.unknown.is_empty() && self.completed.is_empty() {
+        if self.completed.is_empty() {
             return None;
         }
         let key = canonical_call_fingerprint(&call.name, &call.raw_arguments);
-        if self.unknown.contains(&key) {
-            return Some("TOOL_OUTCOME_UNKNOWN");
-        }
         let owner = self.completed.get(&key)?;
         if owner.is_empty() || *owner != host.dispatch_provider(&call.name) {
             return Some("TOOL_PROVIDER_CHANGED");
@@ -177,7 +161,7 @@ impl AgentLoopDriver<'_> {
         if outcome
             .error
             .as_ref()
-            .is_some_and(|e| e.outcome_unknown() || e.code == "TOOL_PROVIDER_CHANGED")
+            .is_some_and(|e| e.code == "TOOL_PROVIDER_CHANGED")
         {
             *blocked = Some(TurnEndReason::Error);
         } else if blocked.is_none()

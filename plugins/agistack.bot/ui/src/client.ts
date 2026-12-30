@@ -64,7 +64,19 @@ export function memberMentions(text: string, members: BotDefinition[]): string[]
 }
 
 export function isActive(task: BotTask) {
-  return !task.tracking_stopped && !['completed', 'cancelled', 'failed'].includes(task.state);
+  return !['completed', 'cancelled', 'failed'].includes(task.state);
+}
+
+export function canRetryTask(task: BotTask) {
+  return task.state === 'failed' && !task.parent_task_id && !task.successor_id &&
+    !task.control && !task.once_workspace;
+}
+
+// A missing or stale exemption must never bypass confirmation of external effects.
+export function retryNeedsConfirmation(task: BotTask, target = task.target) {
+  return task.retry_requires_confirmation !== false || !target.startsWith('bot:') ||
+    task.side_effects_possible === true || Boolean(task.changes?.length) ||
+    (task.failure != null && task.failure.effect !== 'none');
 }
 
 export function inChat(event: BotEnvelope) {
@@ -96,7 +108,7 @@ export function combine(current: BotSnapshot, change: BotSnapshot): BotSnapshot 
   const all = [...tasks.values()];
   // Keep every member of open trees, including completed peers needed for
   // review. Closed trees and ordinary events are recoverable by conversation.
-  const open = new Set(all.filter(t => isActive(t) || t.state === 'unknown').map(t => t.root_task_id));
+  const open = new Set(all.filter(isActive).map(t => t.root_task_id));
   const closed = all.filter(t => !open.has(t.root_task_id));
   const recent = new Set(closed.sort((a,b) => (b.revision ?? 0) - (a.revision ?? 0))
     .slice(0,256).map(t => t.task_id));
@@ -115,8 +127,7 @@ export function combine(current: BotSnapshot, change: BotSnapshot): BotSnapshot 
   for (const event of messages) {
     const state = tasks.get(event.task_id)?.state;
     if ((state === 'waiting_input' && event.type === 'task.input_required') ||
-        (state === 'waiting_approval' && event.type === 'task.approval_required') ||
-        (state === 'unknown' && event.type === 'task.progress')) pending.set(event.task_id, event);
+        (state === 'waiting_approval' && event.type === 'task.approval_required')) pending.set(event.task_id, event);
   }
   return { ...mergedBase, tasks: kept, messages: messages.filter((event, i) =>
     i >= messages.length - 512 || pending.get(event.task_id) === event) };
@@ -124,7 +135,7 @@ export function combine(current: BotSnapshot, change: BotSnapshot): BotSnapshot 
 
 function executing(snapshot: BotSnapshot | null) {
   return snapshot?.tasks.some(task => isActive(task) &&
-    !['waiting_approval','waiting_input','unknown'].includes(task.state));
+    !['waiting_approval','waiting_input'].includes(task.state));
 }
 
 export function statusOf(e: unknown) {

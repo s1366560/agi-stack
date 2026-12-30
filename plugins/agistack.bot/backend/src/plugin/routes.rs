@@ -23,7 +23,7 @@ pub(super) fn failure_response(msg: &str) -> PluginHttpResponse {
         "Insufficient context window. Increase the context window or narrow the scope before continuing." => {
             (409, Model, "CONTEXT_WINDOW_INSUFFICIENT")
         }
-        "reconcile child outcomes first" => (409, Coordination, "OUTCOME_UNKNOWN"),
+        "children still running" => (409, Coordination, "CHILDREN_RUNNING"),
         "memory full" => (400, Client, "MEMORY_FULL"),
         "Memory rejected: looks like a secret or credential" => {
             (400, Client, "MEMORY_SECRET_REJECTED")

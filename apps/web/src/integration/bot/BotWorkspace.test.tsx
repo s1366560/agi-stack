@@ -497,19 +497,16 @@ describe('Bot timeline and management', () => {
 });
 
 describe('Bot operation recovery', () => {
-  it('requires an explicit outcome and evidence and fences a manual resolution', async () => {
+  it('shows failed delegations without manual outcome controls or automatic retry', async () => {
     const { sdk, commands } = setup({
-      tasks:[task({revision:33,state:'unknown',target:'acp:checker',result:'No response'})],
+      tasks:[task({revision:33,state:'failed',target:'acp:checker',result:'No response',
+        failure:{domain:'coordination',severity:'error',effect:'unknown',code:'DELEGATION_FAILED',diagnostic_id:'d',actions:[]}})],
     });
     render(<BotWorkspace sdk={sdk} host={{}} />);
-    const button = await screen.findByRole('button', {name:'Confirm outcome'});
-    fireEvent.change(screen.getByPlaceholderText('Evidence'), {target:{value:'未执行'}});
-    expect(button).toBeDisabled();
-    fireEvent.click(screen.getByRole('radio', {name:'Confirmed not executed'}));
-    fireEvent.click(button);
-    await waitFor(() => expect(commands).toContainEqual({
-      action:'resolve',operation_id:expect.any(String),expected_revision:33,task_id:'task',outcome:'not_executed',text:'未执行',
-    }));
+    await screen.findByPlaceholderText('Send a message…');
+    expect(screen.queryByRole('button', {name:/Confirm outcome|Stop tracking/})).toBeNull();
+    expect(screen.queryByPlaceholderText('Evidence')).toBeNull();
+    expect(commands.some(c => ['resolve', 'stop_tracking', 'retry'].includes(c.action))).toBe(false);
   });
 
   it('recovers acknowledged requests by operation ID without issuing another POST', async () => {

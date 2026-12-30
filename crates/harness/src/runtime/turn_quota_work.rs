@@ -370,7 +370,7 @@ pub(crate) async fn execute_external_child_with_quota(
         }
         Err(_) => {
             return (
-                "External subagent result unconfirmed; verify before retrying".into(),
+                "External subagent admission failed".into(),
                 "provider_error".into(),
                 true,
                 1u32,
@@ -399,7 +399,7 @@ pub(crate) async fn execute_external_child_with_quota(
             0u32,
         ),
         Err(_) => (
-            "External subagent result unconfirmed; verify before retrying".into(),
+            "External subagent request failed".into(),
             "provider_error".into(),
             true,
             1u32,

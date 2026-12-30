@@ -236,9 +236,9 @@ export function Inspector({ center, embedded, sdk, conversation, client, exchang
           }[item.status]}
         </small>)}
         {task.state === 'failed' ? <FailureNotice failure={task.failure} />
-          : task.result && task.state !== 'unknown' && task.state !== 'waiting_input' && <MarkdownBody text={task.result} variant="compact" allowImages={false} />}
+          : task.result && task.state !== 'waiting_input' && <MarkdownBody text={task.result} variant="compact" allowImages={false} />}
         <div className="bot-row bot-wrap">
-          {task.state !== 'cancelling' && task.state !== 'unknown' && !task.budget_block && !task.blocked_tool && !task.workspace_choices?.length &&
+          {task.state !== 'cancelling' && !task.budget_block && !task.blocked_tool && !task.workspace_choices?.length &&
             <button className="btn sm" onClick={() => reply(task)}>
               <MessageSquarePlus size={13} />{bt('bot.inspector.followUpAction')}</button>}
           {task.parent_task_id && <button className="btn sm" onClick={e => exchange({ taskId: task.task_id, opener: e.currentTarget })}>
@@ -247,7 +247,7 @@ export function Inspector({ center, embedded, sdk, conversation, client, exchang
             {bt('bot.inspector.viewRetry')}</button>}
           {task.retry_of && <button className="btn sm" onClick={() => setDetail(task.retry_of!)}>
             {bt('bot.inspector.viewOriginal')}</button>}
-          {isActive(task) && task.state !== 'cancelling' && task.state !== 'unknown' &&
+          {isActive(task) && task.state !== 'cancelling' &&
             !(task.state === 'waiting_input' && (task.blocked_tool || task.workspace_choices?.length)) &&
             <CancelAction task={task} control={control} />}
           <button className="btn ghost sm" onClick={() => jumpToMessage(task)}>{bt('bot.inspector.viewInChat')}</button>

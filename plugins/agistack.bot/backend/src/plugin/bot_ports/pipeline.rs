@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::{sync::Arc, time::Duration};
 
 use agistack_core::agent::session::{ContentBlock, ToolCallSpec};
@@ -8,9 +7,7 @@ use agistack_core::agent::tool_pipeline::{
 };
 use agistack_core::ports::{CoreError, CoreResult, ToolHost};
 use agistack_core::tool_definition::ToolDefinition;
-use agistack_plugin_sdk::native::{
-    EffectState, PrincipalContext, RuntimeError, RuntimeResult, ScopedHostApi,
-};
+use agistack_plugin_sdk::native::{EffectState, PrincipalContext, RuntimeResult, ScopedHostApi};
 use agistack_tools_builtin::BuiltinToolsHost;
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -140,7 +137,6 @@ struct Dispatch {
     binding_verified: bool,
     approved_challenge: Option<String>,
     blocked: std::sync::OnceLock<Blocked>,
-    uncertain: AtomicBool,
     observation: std::sync::OnceLock<Value>,
 }
 
@@ -281,16 +277,10 @@ impl ToolHost for Dispatch {
             return Err(CoreError::Tool("Bot tool grant revoked".into()));
         }
         let invocation = request(&self.host, &self.principal, topic, input);
-        let reply = match tokio::time::timeout(self.limit, invocation).await {
-            Ok(Ok(v)) if v["outcome_unknown"] != true => v,
-            Ok(Err(e)) => return Err(CoreError::Tool(e.to_string())),
-            _ => {
-                self.uncertain.store(true, Ordering::Relaxed);
-                return Err(CoreError::Tool(
-                    "Tool outcome unknown. Check the target before retrying.".into(),
-                ));
-            }
-        };
+        let reply = tokio::time::timeout(self.limit, invocation)
+            .await
+            .map_err(|_| CoreError::ToolTimeout("Bot tool timed out".into()))?
+            .map_err(|e| CoreError::Tool(e.to_string()))?;
         if reply["observation"].is_object() && topic == WORKSPACE {
             let _ = self.observation.set(reply["observation"].clone());
             if tool == "read" {
@@ -396,7 +386,6 @@ pub async fn execute(
         binding_verified,
         approved_challenge,
         blocked: std::sync::OnceLock::new(),
-        uncertain: AtomicBool::new(false),
         observation: std::sync::OnceLock::new(),
     });
     let mut pipe = ToolExecutionPipeline::default();
@@ -409,9 +398,6 @@ pub async fn execute(
     let Some(ContentBlock::Text { text }) = outcome.content.first() else {
         return Err(error("Missing Bot tool result"));
     };
-    if outcome.is_error && dispatch.uncertain.load(Ordering::Relaxed) {
-        return Err(RuntimeError::Other(text.clone()));
-    }
     let read_receipt = (dispatch.name == "read").then(|| {
         super::read_receipt::receipt(
             &dispatch.payload,

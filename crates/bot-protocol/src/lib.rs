@@ -169,10 +169,10 @@ pub enum BotState {
     WaitingChildren,
     Reviewing,
     Completed,
+    #[serde(alias = "unknown")]
     Failed,
     Cancelling,
     Cancelled,
-    Unknown,
 }
 
 impl BotState {
@@ -183,26 +183,9 @@ impl BotState {
     pub fn needs_coordinator_attention(self) -> bool {
         matches!(
             self,
-            Self::Failed
-                | Self::Cancelled
-                | Self::Unknown
-                | Self::WaitingInput
-                | Self::WaitingApproval
+            Self::Failed | Self::Cancelled | Self::WaitingInput | Self::WaitingApproval
         )
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(
-    export,
-    export_to = "../../../plugins/agistack.bot/contracts/src/generated/"
-)]
-pub enum BotOutcome {
-    Verified,
-    Unsatisfactory,
-    NotExecuted,
-    Uncertain,
 }
 
 // Evidence is metadata produced by the scoped provider. It contains no host
@@ -301,9 +284,6 @@ dto!(BotTask {
     #[ts(optional)] pub retry_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)] pub retry_requires_confirmation: Option<bool>,
-    #[ts(optional)] pub tracking_stopped: Option<bool>,
-    #[ts(optional)] pub outcome: Option<BotOutcome>,
-    #[ts(optional)] pub evidence: Option<String>,
     #[ts(optional)] pub changes: Option<Vec<BotFileChange>>,
     pub task_id: String, pub request_id: String, pub root_task_id: String,
     pub parent_task_id: Option<String>, pub conversation_id: String, pub bot_id: String,
@@ -427,7 +407,6 @@ dto!(BotControl {
     #[ts(optional)] pub review_id: Option<String>,
     #[ts(optional)] pub operation_id: Option<String>,
     #[ts(optional, type="number")] pub expected_revision: Option<i64>,
-    #[ts(optional)] pub outcome: Option<BotOutcome>,
     pub task_id: String, pub action: String,
     #[ts(optional)] pub text: Option<String>,
     #[ts(optional)] pub approval_id: Option<String>,

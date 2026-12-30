@@ -1,7 +1,7 @@
 import type { OperationReceipt } from '@agistack/plugin-contracts/generated/OperationReceipt';
 import type { SendMessageRequest } from '@agistack/plugin-contracts/generated/SendMessageRequest';
 import type { PluginUiSdk } from '@agistack/plugin-ui-sdk';
-import { receiptPath } from './ReviewInbox';
+import { receiptPath } from './operationPath';
 
 type Target = {session:string; created:number; turn:number};
 export type Request = Target & {

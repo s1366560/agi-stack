@@ -92,7 +92,7 @@ describe('scoped Bot synchronization', () => {
     const base = {...snapshot, tasks:[
       task({revision:9, state:'waiting_approval'}),
       task({task_id:'review', parent_task_id:'task', revision:2, state:'completed'}),
-      task({task_id:'unknown', root_task_id:'unknown', state:'unknown'}),
+      task({task_id:'closed', root_task_id:'closed', state:'failed', revision:1}),
     ]};
     const closed = Array.from({length:1000}, (_,i) => task({
       task_id:String(i), root_task_id:String(i), revision:i+10, state:'completed',
@@ -100,7 +100,8 @@ describe('scoped Bot synchronization', () => {
     const messages = closed.map(({task_id},i) => ({...message,task_id,root_task_id:task_id,message_id:task_id,seq:i+10}));
     const result = combine(base, {...snapshot,revision:1010,tasks:[...closed,task({revision:4})],messages});
     expect(result.tasks.find(t => t.task_id==='task')?.state).toBe('waiting_approval');
-    expect(result.tasks.map(t => t.task_id)).toEqual(expect.arrayContaining(['review','unknown','999']));
+    expect(result.tasks.map(t => t.task_id)).toEqual(expect.arrayContaining(['review','999']));
+    expect(result.tasks.some(t => t.task_id === 'closed')).toBe(false);
     expect(result.tasks.length).toBeLessThan(400);
     expect(result.messages.length).toBeLessThanOrEqual(512);
     expect(result.messages.at(-1)?.message_id).toBe('999');

@@ -449,7 +449,7 @@ async fn snapshot_03_zero_copy_sqlite_fork_and_team_dag_isolation() {
 }
 
 #[tokio::test]
-async fn snapshot_04_sqlite_restart_preserves_partial_answer_and_two_unconfirmed_calls() {
+async fn snapshot_04_sqlite_restart_preserves_partial_answer_and_repairs_two_interrupted_calls() {
     use agistack_core::agent::loop_driver::recover_orphaned_tool_calls;
     use agistack_core::agent::session::{MessageSource, SessionEventPayload as Event, SurfaceOp};
 
@@ -521,7 +521,7 @@ async fn snapshot_04_sqlite_restart_preserves_partial_answer_and_two_unconfirmed
         2
     );
     let partial = CompactStreamFrame::TextDelta {
-        text: "Both drafts need verification".into(),
+        text: "Both writes were interrupted".into(),
     };
     record(
         &mut recovered,
@@ -562,7 +562,7 @@ async fn snapshot_04_sqlite_restart_preserves_partial_answer_and_two_unconfirmed
             0
         );
         assert_eq!(replay.events(), recovered.events());
-        let reviews: Vec<_> = replay
+        let repairs: Vec<_> = replay
             .iter_events()
             .filter_map(|event| match &event.payload {
                 Event::ToolResult {
@@ -571,11 +571,13 @@ async fn snapshot_04_sqlite_restart_preserves_partial_answer_and_two_unconfirmed
                     call_id,
                     error: Some(err),
                     ..
-                } if err.outcome_unknown() => Some((*turn, *step, event.seq, call_id.as_str())),
+                } if err.code == "TOOL_CALL_INTERRUPTED" => {
+                    Some((*turn, *step, event.seq, call_id.as_str()))
+                }
                 _ => None,
             })
             .collect();
-        assert_eq!(reviews, [(1, 1, 5, "a"), (1, 1, 6, "b")]);
+        assert_eq!(repairs, [(1, 1, 5, "a"), (1, 1, 6, "b")]);
         assert!(replay.iter_events().any(|e| matches!(&e.payload,
             Event::AssistantAttempt {stream, ..} if stream.as_slice() == std::slice::from_ref(&partial))));
     }

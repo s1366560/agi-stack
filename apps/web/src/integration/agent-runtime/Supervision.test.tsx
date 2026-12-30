@@ -180,12 +180,15 @@ it('reloads a real missing approval without implying that an ordinary message ap
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it('retains the status control when a resumed operation has no user message', () => {
+it('renders an interrupted tool as a failed turn without a second status control', async () => {
   seed([bound,{type:'tool_call',data:{...info,call_id:'c',name:'bash',raw_arguments:'{}'}},
     {type:'tool_result',data:{...info,call_id:'c',is_error:true,content:[],
       error:{code:'TOOL_CALL_INTERRUPTED',name:'ToolCallRecovery',effect:'unknown'}}}],'error');
-  open();
-  expect(screen.getByRole('button',{name:'Inspect tool status'})).toBeVisible();
+  const {fetch} = open(vi.fn().mockResolvedValue({...paused,status:'failed',failure:{actions:[]}}));
+  expect(screen.getByText('Turn failed')).toBeVisible();
+  await waitFor(() => expect(fetch.mock.calls).toEqual([['/operations/original?session_id=s']]));
+  expect(screen.queryByRole('button',{name:/Inspect tool status|Stop tracking/})).toBeNull();
+  expect(screen.getByRole('textbox')).toBeEnabled();
 });
 
 it('requires explicit confirmation of a changed provider and never confirms ending a task', async () => {
@@ -293,7 +296,7 @@ it('does not display an old decision after an accepted continuation starts', asy
 it.each([
   ['history', /paused session history/i],
   ['budget', /budget is exhausted/i],
-  ['effects', /workspace, execution settings and tool outcomes/i],
+  ['effects', /workspace and execution settings/i],
   ['binding', /previous model connection/i],
   ['access', /Access to the session, workspace or model could not be verified/i],
   ['approval', /pending approval/i],

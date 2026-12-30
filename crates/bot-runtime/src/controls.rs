@@ -86,8 +86,7 @@ impl Account {
             && j.offered_revisions
                 .get(&task.task_id)
                 .is_none_or(|version| Some(*version) == task.revision)
-            && (action == "status"
-                || !matches!(task.state, BotState::Unknown | BotState::Cancelling))
+            && (action == "status" || task.state != BotState::Cancelling)
             && self.valid(other)
     }
 

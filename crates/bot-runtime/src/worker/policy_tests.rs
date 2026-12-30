@@ -145,13 +145,11 @@ async fn policy_block_parks_the_original_call_until_explicit_recheck_or_approval
         drop(runtime);
         let runtime = open();
         let mut state = runtime.store.read(&c.owner).await.unwrap();
-        let unknown = &state.jobs[&task.task_id].task;
-        assert_eq!(unknown.state, BotState::Unknown);
-        assert_eq!(
-            unknown.failure.as_ref().unwrap().effect,
-            EffectStatus::Unknown
-        );
-        assert!(state.claim().is_err());
+        let next = state.claim().unwrap().unwrap();
+        assert_eq!(next.phase, Phase::Review);
+        assert_eq!(next.task.state, BotState::Reviewing);
+        assert_eq!(next.task.side_effects_possible, Some(true));
+        assert!(next.input.last().unwrap().contains("interrupted"));
         assert_eq!(
             runtime.submit_control(&c, cmd.clone()).await.unwrap(),
             Some(receipt)
@@ -227,6 +225,6 @@ async fn provider_error_cannot_attest_that_a_workspace_call_never_started() {
     account.complete(&claim, &Err(reason)).unwrap();
     assert_eq!(
         account.jobs[&claim.task.task_id].task.state,
-        BotState::Unknown
+        BotState::Reviewing
     );
 }

@@ -43,7 +43,7 @@ fn takeover_only_reconciles_and_fences_late_results() {
             .is_err());
         a.complete(&check, &Ok((json!({"status":"unknown"}), vec![])))
             .unwrap();
-        assert_eq!(a.jobs[&child].task.state, BotState::Unknown);
+        assert_eq!(a.jobs[&child].task.state, BotState::Failed);
     }
 }
 
@@ -200,7 +200,7 @@ async fn lost_host_reconciles_the_original_key_once_without_relaunch() {
         .unwrap();
     let other = b.clone();
     let second = tokio::spawn(async move { other.serve().await });
-    wait_for(&b, &key, &child, |job| job.task.state == BotState::Unknown).await;
+    wait_for(&b, &key, &child, |job| job.task.state == BotState::Failed).await;
     second.abort();
     assert_eq!(*one.calls.lock().unwrap(), ["start"]);
     assert_eq!(*two.calls.lock().unwrap(), ["poll"]);

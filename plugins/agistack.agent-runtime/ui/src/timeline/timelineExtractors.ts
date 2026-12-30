@@ -4,14 +4,6 @@ import type { SessionEventPayloadDto } from '@agistack/plugin-contracts/generate
 import type { TokenUsageDto } from '@agistack/plugin-contracts/generated/TokenUsageDto';
 import type { ToolCardDto } from '@agistack/plugin-contracts/generated/ToolCardDto';
 import type { ToolCardViewDto } from '@agistack/plugin-contracts/generated/ToolCardViewDto';
-import type { ToolErrorInfoDto } from '@agistack/plugin-contracts/generated/ToolErrorInfoDto';
-
-/** Mirrors ToolErrorInfo::outcome_unknown, including records predating effect metadata. */
-export function isUnknownToolOutcome(error?: ToolErrorInfoDto): boolean {
-  return !!error && (error.effect === 'unknown' || error.code === 'TOOL_CALL_INTERRUPTED' ||
-    error.code === 'TOOL_OUTCOME_UNKNOWN' || (error.effect == null &&
-      ['TOOL_TIMEOUT', 'TOOL_CANCELLED', 'EXECUTION_FAILED'].includes(error.code)));
-}
 
 export type ProcessCategory =
   | 'read'
@@ -39,10 +31,6 @@ export type HitlDecisionKind = 'approve_once' | 'approve_session' | 'deny' | 'an
 
 export interface TimelineToolItem {
   resultSeq?: number;
-  resultTurn?: number;
-  unknownOutcome?: boolean;
-  replayPrevented?: boolean;
-  reviewOperationId?: string;
   callId: string;
   name: string;
   category: ProcessCategory;
@@ -188,8 +176,6 @@ export interface TimelineModifiedFile {
 }
 
 export interface TimelineTurn {
-  uncertainTool?: boolean;
-  reviewOperationIds?: string[];
   turn: number;
   anchorSeq: number;
   status: 'running' | 'awaiting_human' | 'completed' | 'stopped' | 'failed';

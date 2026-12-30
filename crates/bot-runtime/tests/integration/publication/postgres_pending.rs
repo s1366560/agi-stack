@@ -101,7 +101,7 @@ async fn state(rt: &Runtime, c: &Caller, root: &str, expected: BotState) -> BotT
                     return task;
                 }
                 assert!(
-                    !task.state.terminal() && task.state != BotState::Unknown,
+                    !task.state.terminal(),
                     "expected {expected:?}, got {:?}",
                     task.state
                 );

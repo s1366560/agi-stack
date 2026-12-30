@@ -18,15 +18,14 @@ fn working(phase: Phase) -> (Account, Job) {
     (a, j)
 }
 
+#[path = "worker/delegation_retry_tests.rs"]
+mod delegation_retry;
 #[path = "worker/policy_tests.rs"]
 mod policy;
 
 #[test]
-fn only_confirmed_sandbox_non_start_returns_to_review() {
-    for (execution, expected) in [
-        ("not_started", BotState::Reviewing),
-        ("unknown", BotState::Failed),
-    ] {
+fn only_confirmed_sandbox_non_start_reports_no_dispatch() {
+    for execution in ["not_started", "unknown"] {
         let (mut a, mut j) = working(Phase::Tool(json!({"tool":"bash","call_id":"c"})));
         j.config.tools = vec!["read".into(), "bash".into()];
         j.config.workspace = ".".into();
@@ -35,11 +34,14 @@ fn only_confirmed_sandbox_non_start_returns_to_review() {
         let response = json!({"denied":true, "code":"SANDBOX_UNAVAILABLE","execution":execution});
         a.complete(&j, &Ok((response, vec![]))).unwrap();
         let result = &a.jobs[&j.task.task_id];
-        assert_eq!(result.task.state, expected);
+        assert_eq!(result.task.state, BotState::Reviewing);
         if execution == "not_started" {
             assert_eq!(result.phase, Phase::Review);
             assert!(result.input.last().unwrap().contains("not started"));
             assert_eq!(result.config.tools, j.config.tools);
+        } else {
+            assert_eq!(result.task.side_effects_possible, Some(true));
+            assert!(!result.input.last().unwrap().contains("not started"));
         }
     }
 }
@@ -71,7 +73,7 @@ fn expired_write_is_never_replayed_and_late_success_is_fenced() {
     let (mut a, j) = working(Phase::Tool(json!({"tool":"write"})));
     a.jobs.get_mut(&j.task.task_id).unwrap().due = 0;
     assert!(a.claim().unwrap().is_none());
-    assert_eq!(a.jobs[&j.task.task_id].task.state, BotState::Unknown);
+    assert_eq!(a.jobs[&j.task.task_id].task.state, BotState::Failed);
     assert_eq!(a.next_due(), None);
     // Store drops a failed CAS attempt and mutations on this clone.
     let late = a.complete(&j, &Ok((json!({"output":"late"}), vec![])));
@@ -227,7 +229,11 @@ fn discarded_multiple_decisions_resume_the_same_job_without_running_a_tool() {
 #[test]
 fn malformed_output_never_reissues_effects_or_loops_without_progress() {
     for phase in [Phase::Review, Phase::Tool(json!({"tool":"write"}))] {
-        let (mut a, first) = working(phase.clone());
+        let (mut a, mut first) = working(phase.clone());
+        first.config.workspace = ".".into();
+        first.config.tools = vec!["write".into()];
+        a.bots.insert(first.config.id.clone(), first.config.clone());
+        a.jobs.insert(first.task.task_id.clone(), first.clone());
         let err = Err("MULTIPLE_DECISION_CALLS".into());
         a.jobs
             .get_mut(&first.task.task_id)
@@ -242,10 +248,12 @@ fn malformed_output_never_reissues_effects_or_loops_without_progress() {
                 .inference_started = true;
             a.complete(&second, &err).unwrap();
             assert_eq!(a.jobs[&first.task.task_id].task.state, BotState::Failed);
+            assert!(a.next_due().is_none());
         } else {
-            assert_eq!(a.jobs[&first.task.task_id].task.state, BotState::Unknown);
+            let next = a.claim().unwrap().unwrap();
+            assert_eq!(next.phase, Phase::Review);
+            assert_eq!(next.task.state, BotState::Reviewing);
         }
-        assert!(a.next_due().is_none());
     }
 }
 
@@ -270,11 +278,7 @@ fn repository_scope_is_not_downgraded_to_a_sample_by_a_verified_answer() {
 
 #[test]
 fn acp_preflight_rejection_differs_from_lost_dispatch() {
-    for (action, lost, state) in [
-        ("start", false, BotState::Failed),
-        ("start", true, BotState::Unknown),
-        ("poll", false, BotState::Unknown),
-    ] {
+    for (action, lost) in [("start", false), ("start", true), ("poll", false)] {
         let (mut a, mut j) = working(Phase::Bridge(action.into()));
         j.task.target = "acp:review".into();
         a.jobs.insert(j.task.task_id.clone(), j.clone());
@@ -288,16 +292,17 @@ fn acp_preflight_rejection_differs_from_lost_dispatch() {
         };
         a.complete(&j, &reply).unwrap();
         let task = &a.jobs[&j.task.task_id].task;
-        assert_eq!(task.state, state);
+        assert_eq!(task.state, BotState::Failed);
         let failure = task.failure.as_ref().unwrap();
-        if state == BotState::Failed {
+        if !lost && action == "start" {
             assert_eq!(failure.code, "ACP_SNAPSHOT_REJECTED");
             assert_eq!(
                 failure.effect,
                 agistack_contracts::recovery::EffectStatus::None
             );
         } else {
-            assert_eq!(failure.code, "OUTCOME_UNKNOWN");
+            assert_eq!(failure.code, "DELEGATION_FAILED");
+            assert_eq!(task.side_effects_possible, Some(true));
         }
     }
 }
@@ -473,4 +478,44 @@ async fn orphaned_private_channel_stops_only_after_durable_takeover() {
     assert_eq!(stopped.len(), 1);
     assert_eq!(stopped[0]["action"], "cancel");
     assert_eq!(stopped[0]["task_id"], id);
+}
+
+#[test]
+fn tool_failure_goes_to_the_model_and_a_new_write_uses_fresh_approval() {
+    for reply in [
+        Err("Operation timed out".to_owned()),
+        Ok((json!({"denied":true,"output":"write failed"}), vec![])),
+    ] {
+        let args = json!({"path":"note","content":"text"});
+        let (mut a, mut j) = working(Phase::Tool(json!({
+            "tool":"write","arguments":args,"call_id":"first","approved_policy":"consumed"
+        })));
+        j.config.tools = vec!["write".into()];
+        j.config.workspace = ".".into();
+        j.config.autonomous = Some(false);
+        a.bots.insert(j.config.id.clone(), j.config.clone());
+        a.jobs.insert(j.task.task_id.clone(), j.clone());
+        a.complete(&j, &reply).unwrap();
+        let next = a.claim().unwrap().unwrap();
+        assert_eq!(next.phase, Phase::Review);
+        assert_eq!(next.task.task_id, j.task.task_id);
+        assert!(next.task.failure.is_none());
+        let (_, rows, _) = next.context_inputs();
+        assert!(rows.iter().any(|row| row["source"] == "tool"
+            && row["reference"] == "first"
+            && row["text"].as_str().unwrap().contains("failed")));
+        let catalog =
+            vec![json!({"name":"write","parameters":{"type":"object"},"binding":"current"})];
+        let decision = json!({"arguments":{"action":"tool","tool":"write","arguments":args}});
+        a.complete(&next, &Ok((decision, catalog))).unwrap();
+        let proposal = &a.jobs[&j.task.task_id];
+        assert_eq!(proposal.task.state, BotState::WaitingApproval);
+        let Phase::Tool(call) = &proposal.phase else {
+            panic!("missing new proposal")
+        };
+        assert_ne!(call["call_id"], "first");
+        assert_eq!(call["arguments"], args);
+        assert!(call["approved_policy"].is_null());
+        assert!(a.next_due().is_none());
+    }
 }

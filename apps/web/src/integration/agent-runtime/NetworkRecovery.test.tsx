@@ -53,7 +53,7 @@ describe('Agent network failure recovery', () => {
     vi.restoreAllMocks();
   });
 
-  it('keeps visible partial text without exposing reasoning or retrying an unconfirmed write', () => {
+  it('keeps visible partial text and requires explicit confirmation before retrying a failed tool', () => {
     const partial = event(4, {type:'assistant_attempt',data:{
       turn:1,step:1,stream:[{kind:'thinking_delta',text:'private trace'},{kind:'text_delta',text:'partial output'}],
       failure:{code:'STREAM_INTERRUPTED',domain:'model',severity:'error',effect:'unknown',
@@ -62,14 +62,18 @@ describe('Agent network failure recovery', () => {
     const unknown = event(3, {type:'tool_result',data:{call_id:'write1',is_error:true,
       turn:1,step:1,content:[],error:{name:'write',code:'EXECUTION_FAILED',effect:'unknown'}}});
     const [turn] = assembleTimeline([start,input,unknown,partial,end]);
-    render(<TimelineTurnView turn={turn} isLatestTurn onRetry={vi.fn()} />);
+    const retry = vi.fn();
+    render(<TimelineTurnView turn={turn} isLatestTurn onRetry={retry} />);
     expect(screen.getByText('partial output')).toBeInTheDocument();
     expect(screen.queryByText('private trace')).toBeNull();
-    expect(screen.getByText(/Tool outcome unconfirmed/)).toBeInTheDocument();
-    expect(screen.queryByRole('button', {name: /Retry|Regenerate|Continue answer/})).toBeNull();
+    expect(screen.queryByText(/Tool outcome unconfirmed/)).toBeNull();
+    expect(screen.queryByRole('button', {name: 'Continue answer'})).toBeNull();
+    fireEvent.click(screen.getByRole('button', {name: 'Regenerate'}));
+    expect(screen.getByRole('dialog')).toHaveTextContent('already called tools');
+    expect(retry).not.toHaveBeenCalled();
   });
 
-  it('summarizes an unknown result once after the process and focuses only the matching step', () => {
+  it('renders failed tool calls in order without injecting a second status or moving focus', () => {
     const calls = [1, 2].flatMap(step => [
       event(2 * step + 1, { type: 'tool_call', data: {
         turn: 1, step, call_id: 'reused', name: 'bash', raw_arguments: '{}',
@@ -80,18 +84,20 @@ describe('Agent network failure recovery', () => {
       } }),
     ]);
     const [turn] = assembleTimeline([start, input, ...calls, { ...end, seq: 7 }]);
-    render(<TimelineTurnView turn={turn} isLatestTurn={false} onRetry={vi.fn()} onOpenModelsSettings={vi.fn()}
-      toolReview={<button type="button">Review evidence</button>}
-      reviewTarget={{callId:'reused',step:2,seq:6,token:'jump'}} />);
+    render(<TimelineTurnView turn={turn} isLatestTurn={false} />);
     const result = screen.getByTestId('turn-error-7');
-    expect(result).toHaveTextContent('Tool outcome unconfirmed');
-    expect(result).toHaveTextContent('Review evidence');
+    expect(result).toHaveTextContent('Turn failed');
+    expect(result).not.toHaveTextContent('Tool outcome unconfirmed');
+    expect(screen.queryByRole('button', {name: /Inspect tool status|View execution|Stop tracking/})).toBeNull();
     expect(screen.queryByTestId('turn-fold-1')).toBeNull();
-    expect(screen.queryByRole('button', { name: /Retry|Model settings|Continue answer/ })).toBeNull();
+    expect(screen.queryByRole('button', {name:/Ran commands/})).toBeNull();
+    fireEvent.click(screen.getByRole('button', {name:/Tool calls · 2 failed/}));
     const rows = screen.getAllByTestId('timeline-tool-reused');
-    expect(rows[0].querySelector('[role=button]')).toHaveAttribute('aria-expanded', 'false');
-    expect(rows[1].querySelector('[role=button]')).toHaveAttribute('aria-expanded', 'true');
-    expect(rows[1].querySelector('[role=button]')).toHaveFocus();
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.querySelector('[role=button]')).toHaveAttribute('aria-expanded', 'false');
+      expect(row.querySelector('[role=button]')).not.toHaveFocus();
+    }
     expect(rows[1].compareDocumentPosition(result) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 

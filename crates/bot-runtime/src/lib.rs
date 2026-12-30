@@ -292,6 +292,9 @@ struct Job {
     last_observed_at: i64,
     #[serde(default)]
     peer_accepted: bool,
+    // A peer can rule out a retry without reporting changes to the workspace.
+    #[serde(default)]
+    auto_retry_blocked: bool,
     #[serde(default)]
     retry_request_id: Option<String>,
     #[serde(default)]
@@ -533,7 +536,7 @@ impl Account {
             BotKind::Delegate => job.depth == 1,
             BotKind::Message => from == "user" || to == "user" || job.depth == 1,
             BotKind::Input | BotKind::Approval => true,
-            BotKind::Progress => t.state == BotState::Unknown,
+            BotKind::Progress => false,
             _ => job.depth == 0,
         };
         let audience = if to != "user" && from != "user" {
@@ -634,7 +637,7 @@ impl Job {
     fn set(&mut self, s: BotState, phase: Phase) {
         if self.task.blocked_tool.take().is_some() {
             self.blocked_call = None;
-            if !matches!(s, BotState::Unknown | BotState::Failed) {
+            if s != BotState::Failed {
                 self.task.failure = None;
             }
         }
@@ -730,6 +733,7 @@ impl Job {
             report_first: None,
             last_observed_at: 0,
             peer_accepted: false,
+            auto_retry_blocked: false,
             retry_request_id: None,
             inference_started: false,
             last_message_id: None,

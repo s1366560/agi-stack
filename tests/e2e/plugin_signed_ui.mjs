@@ -50,16 +50,11 @@ test('production UI loads all signed packages from their authorized graphs and f
       page.setDefaultTimeout(20000);
       const modules = new Set(), leases = new Map(), calls = new Set(), failures = [];
       const graphs = new Map();
-      let blocked = 0, agentRequests = 0, pendingReads = 0;
+      let blocked = 0, agentRequests = 0;
       page.on('request', request => {
         const url = new URL(request.url());
         if (url.origin === origin && url.pathname.startsWith('/api/v1/p/' + agent + '/')) {
-          // The host can recover pending business actions even with no
-          // usable UI. Only that exact unleased read is expected here.
-          const headers = request.headers();
-          if (request.method() === 'GET' && url.pathname === '/api/v1/p/' + agent + '/operations/pending-notices' &&
-              !headers['x-agistack-ui-lease'] && headers['x-agistack-plugin-generation']) pendingReads++;
-          else agentRequests++;
+          agentRequests++;
         }
       });
       page.on('pageerror', error => failures.push(error.name));
@@ -92,7 +87,7 @@ test('production UI loads all signed packages from their authorized graphs and f
       });
       if (native) await page.reload();
       else await page.goto(host.url);
-      return { page, leases, modules, graphs, calls, failures, blocked: () => blocked, agentRequests: () => agentRequests, pendingReads: () => pendingReads };
+      return { page, leases, modules, graphs, calls, failures, blocked: () => blocked, agentRequests: () => agentRequests };
     };
 
     const verify = async native => {
@@ -189,7 +184,6 @@ test('production UI loads all signed packages from their authorized graphs and f
     assert.ok(rejected.blocked() > 0);
     assert.equal(await sessionList(rejected.page).getByTestId('session-item-' + session).count(), 0);
     assert.equal(await rejected.page.locator('link[data-plugin="' + agent + '"]').count(), 0);
-    await waitUntil(() => rejected.pendingReads() > 0, { label: 'host recovery while the Agent UI is denied' });
     assert.equal(rejected.agentRequests(), 0, 'the rejected entry must not initiate any Agent calls');
     assert.deepEqual(rejected.failures, []);
     await rejected.page.close();

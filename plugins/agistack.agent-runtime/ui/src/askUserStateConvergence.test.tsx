@@ -732,7 +732,7 @@ describe('ask_user strictly read-only display state & baseline control parity', 
       : [];
     expect(entries).toEqual(['1:read_file:succeeded', '2:bash:stopped']);
 
-    // 6. Non-progression, cold tail at watermark, active overlay, gapped cache, and TOOL_OUTCOME_UNKNOWN MUST NOT reconcile.
+    // 6. Non-progression, cold tail at watermark, active overlay and gapped cache must not reconcile.
     expect(projectDisplayTimelineTurns(baseTurns, sameTurnCompleted, pausedAskEvents, false, true).viewTurns).toBe(baseTurns);
     expect(isTrustedTerminalSnapshotForTurn(sameTurnCompleted, 1, [], false)).toBe(false);
     const gapped = [pausedAskEvents[0], pausedAskEvents[1], { ...pausedAskEvents[3], seq: 5 }];
@@ -760,10 +760,11 @@ describe('ask_user strictly read-only display state & baseline control parity', 
       },
       { seq: 3, timestamp_ms: 13, event_type: 'turn_end', text: null, payload: { type: 'turn_end', data: { turn: 1, reason: 'awaiting_human' } } },
     ]);
-    expect(unknownTurns[0].uncertainTool).toBe(true);
     const unkProj = projectDisplayTimelineTurns(unknownTurns, sameTurnCompleted, pausedAskEvents, false, false);
     expect(unkProj.viewTurns).toBe(unknownTurns);
-    expect(unkProj.navigatorTurns).toBe(unknownTurns);
+    expect(unkProj.navigatorTurns[0].status).toBe('completed');
+    const group = unkProj.viewTurns[0].items.find(item => item.kind === 'process_group');
+    expect(group?.tools[0]).toMatchObject({ status: 'failed', isError: true });
   });
 
   it('cold-start answer completing after snapshot-less replay preserves receipt through initial hydration until genuine progress', async () => {

@@ -47,10 +47,6 @@ impl Index {
     }
 }
 
-pub(super) fn due(body: &str) -> RuntimeResult<Option<i64>> {
-    Ok(Index::parse(body)?.due())
-}
-
 pub(super) fn retire(
     body: &str,
     record: &Record,

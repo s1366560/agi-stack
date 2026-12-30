@@ -5,7 +5,7 @@ import {
 import { ConfirmDialog } from '@agistack/ui-primitives';
 
 import { ActionCard } from './ActionCard';
-import { errorText, type BotClient } from './client';
+import { canRetryTask, errorText, retryNeedsConfirmation, type BotClient } from './client';
 import { FailureNotice, failureHintKey } from './FailureNotice';
 import { useBotI18n, type BotMessageKey } from './i18n';
 import { RecoveryActions, RoomPausedCard } from './RecoveryActions';
@@ -167,8 +167,8 @@ export function InboxItemCard({
   }
 
   function renderCard(): JSX.Element {
-    if (item.kind === 'approval' || item.kind === 'unknown') {
-      if (task && (task.state === 'waiting_approval' || task.state === 'unknown')) {
+    if (item.kind === 'approval') {
+      if (task?.state === 'waiting_approval') {
         return (
           <ActionCard
             task={task}
@@ -181,11 +181,7 @@ export function InboxItemCard({
       }
       return (
         <DeepView
-          title={
-            item.kind === 'approval'
-              ? bt('bot.action.approvalNeeded')
-              : bt('bot.action.verifyOutcome')
-          }
+          title={bt('bot.action.approvalNeeded')}
           detail={task ? `${bot?.name ?? task.target} · ${task.objective}` : item.summary}
           dotTone="warn"
           settled={isSettled}
@@ -395,24 +391,8 @@ export function InboxItemCard({
     }
 
     if (item.kind === 'missing_model') {
-      const failureHint = bt(
-        failureHintKey(
-          item.summary
-            ? {
-                code: item.summary,
-                domain: 'model',
-                severity: 'error',
-                effect: 'none',
-                actions: [],
-                diagnostic_id: '',
-              }
-            : undefined,
-        ),
-      );
-      const detailText =
-        failureHint !== bt('bot.failure.defaultIncomplete')
-          ? failureHint
-          : bt('bot.inbox.modelBlockedDetail');
+      const hintKey = failureHintKey(item.summary ? { code: item.summary } : undefined);
+      const detailText = bt(hintKey === 'bot.failure.taskIncomplete' ? 'bot.inbox.modelBlockedDetail' : hintKey);
       return (
         <DeepView
           title={bt('bot.inbox.title.missingModel', { name: actorName })}
@@ -474,17 +454,10 @@ export function InboxItemCard({
     }
 
     // Failed task (never leak raw task.result diagnostic payloads)
-    const canRetry = Boolean(
-      task &&
-        !task.successor_id &&
-        !task.parent_task_id &&
-        !task.control &&
-        !task.once_workspace &&
-        task.failure?.effect !== 'unknown',
-    );
+    const canRetry = task && canRetryTask(task);
     const handleRetryClick = () => {
-      if (!task) return;
-      if (task.retry_requires_confirmation !== false) {
+      if (!canRetry) return;
+      if (retryNeedsConfirmation(task)) {
         setConfirmRetry(true);
         return;
       }
@@ -543,7 +516,7 @@ export function InboxItemCard({
         >
           <FailureNotice compact failure={task?.failure} />
         </DeepView>
-        {task ? (
+        {canRetry ? (
           <ConfirmDialog
             open={confirmRetry}
             destructive

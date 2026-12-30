@@ -66,8 +66,6 @@ impl SupervisionPause {
         let mut intervention = None;
         let mut generated = 0;
         let mut pending = BTreeSet::new();
-        // Other user tasks have independent budgets and effect histories.
-        // Core still fences each individual uncertain fingerprint on dispatch.
         // Walk just the active lineage. Do not flatten shared history or
         // rescan older independent turns on each status refresh.
         let mut ancestry = BTreeSet::from([turn]);
@@ -134,18 +132,15 @@ impl SupervisionPause {
                     ..
                 } if ancestry.contains(t) => {
                     pending.remove(&(*t, *step, call_id));
-                    if let Some(err) = error {
-                        if err.outcome_unknown()
-                            || (*t == turn
-                                && matches!(
-                                    err.code.as_str(),
-                                    "APPROVAL_REQUIRED"
-                                        | "AWAITING_HUMAN"
-                                        | "TOOL_PROVIDER_CHANGED"
-                                ))
-                        {
-                            safe = false;
-                        }
+                    if *t == turn
+                        && error.as_ref().is_some_and(|err| {
+                            matches!(
+                                err.code.as_str(),
+                                "APPROVAL_REQUIRED" | "AWAITING_HUMAN" | "TOOL_PROVIDER_CHANGED"
+                            )
+                        })
+                    {
+                        safe = false;
                     }
                 }
                 _ => (),
@@ -317,8 +312,8 @@ impl SupervisionIntervention {
 #[test]
 fn supervision_reads_only_the_owned_tail_of_long_history() {
     let mut log = SessionLog::new("history");
-    let mut append = |payload| {
-        let op = matches!(&payload, Event::AssistantMessage { .. }).then_some(SurfaceOp::Append);
+    let mut append = |payload: Event| {
+        let op = payload.is_surface_event().then_some(SurfaceOp::Append);
         log.append(payload, 1, op, vec![], "test", true).unwrap()
     };
     let marker = |event_type: &str, payload| Event::PluginCustom {
@@ -341,6 +336,27 @@ fn supervision_reads_only_the_owned_tail_of_long_history() {
         "operation.bound.v1",
         json!({"turn":turn,"message":"op-task","limit":32}),
     ));
+    append(Event::ToolCall {
+        turn,
+        step: 7,
+        call_id: "write-7".into(),
+        name: "write".into(),
+        raw_arguments: "{}".into(),
+    });
+    append(Event::ToolResult {
+        turn,
+        step: 7,
+        call_id: "write-7".into(),
+        content: vec![],
+        is_error: true,
+        error: Some(agistack_core::agent::session::ToolErrorInfo {
+            name: "ToolError".into(),
+            code: "EXECUTION_FAILED".into(),
+            reason: None,
+            effect: Some(agistack_core::agent::session::ToolEffect::Unknown),
+        }),
+        meta: None,
+    });
     append(Event::AssistantMessage {
         turn,
         step: 8,
