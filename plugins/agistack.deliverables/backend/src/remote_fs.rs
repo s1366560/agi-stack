@@ -228,6 +228,8 @@ pub(crate) async fn resolve_deliverable_content(
                     provider: None,
                     content_base64: None,
                     recursive: false,
+                    no_auto_provision: true,
+                    max_bytes: Some(MAX_NATIVE_REMOTE_DELIVERABLE_BYTES as u64),
                 },
             )
             .await?;

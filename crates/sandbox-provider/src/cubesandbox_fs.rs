@@ -36,9 +36,17 @@ impl CubeSandboxProvider {
 
         match req.op {
             SandboxFsOp::ReadFile => {
+                let file_limit = req
+                    .max_bytes
+                    .map(|limit| {
+                        usize::try_from(limit)
+                            .unwrap_or(MAX_CUBE_FILE_BYTES)
+                            .min(MAX_CUBE_FILE_BYTES)
+                    })
+                    .unwrap_or(MAX_CUBE_FILE_BYTES);
                 let url = format!("{}/files", envd_base.trim_end_matches('/'));
                 let (client, validated_url) =
-                    self.prepare_request(&url, &scope, FS_OP_TIMEOUT, MAX_CUBE_FILE_BYTES)?;
+                    self.prepare_request(&url, &scope, FS_OP_TIMEOUT, file_limit)?;
                 let resp = send_idempotent_with_retry(|| {
                     client
                         .get(validated_url.clone())
@@ -68,7 +76,7 @@ impl CubeSandboxProvider {
                         Some(&err_body),
                     ));
                 }
-                let bytes = read_response_bytes_strict(resp, MAX_CUBE_FILE_BYTES)
+                let bytes = read_response_bytes_strict(resp, file_limit)
                     .await
                     .map_err(map_net_guard_err)?;
                 let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);

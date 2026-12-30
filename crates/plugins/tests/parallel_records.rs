@@ -117,14 +117,31 @@ async fn compiled_wasm_deliverables_reads_remote_workspace_via_sandbox_fs() {
             _: &str,
             req: SandboxFsRequest,
         ) -> RuntimeResult<SandboxFsResult> {
-            assert_eq!(req.op, SandboxFsOp::ReadFile);
+            assert!(
+                req.no_auto_provision,
+                "Wasm sandbox_fs_read_file must set no_auto_provision=true"
+            );
             assert_eq!(req.path, "reports/wasm-live.md");
-            Ok(SandboxFsResult {
-                ok: true,
-                exists: true,
-                content_base64: Some("IyBMaXZlIFdhc20gRGVsaXZlcmFibGUK".into()),
-                ..Default::default()
-            })
+            match req.op {
+                SandboxFsOp::Stat => Ok(SandboxFsResult {
+                    ok: true,
+                    exists: true,
+                    is_dir: false,
+                    size_bytes: 24,
+                    ..Default::default()
+                }),
+                SandboxFsOp::ReadFile => {
+                    assert_eq!(req.max_bytes, Some(768 * 1024));
+                    Ok(SandboxFsResult {
+                        ok: true,
+                        exists: true,
+                        size_bytes: 24,
+                        content_base64: Some("IyBMaXZlIFdhc20gRGVsaXZlcmFibGUK".into()),
+                        ..Default::default()
+                    })
+                }
+                other => panic!("unexpected op {other:?}"),
+            }
         }
         fn uses_remote_fs(&self, _session_id: Option<&str>) -> bool {
             true
@@ -148,7 +165,15 @@ async fn compiled_wasm_deliverables_reads_remote_workspace_via_sandbox_fs() {
         .unwrap();
     kernel.mount_plugin(module, None, None).await.unwrap();
 
-    let caller = PrincipalContext::system();
+    // Production session_tool principal matching the invoked session_id succeeds.
+    let session_caller = PrincipalContext {
+        tenant_id: "default".into(),
+        user_id: "session:s-wasm-remote".into(),
+        email: String::new(),
+        role: "member".into(),
+        permissions: std::collections::BTreeSet::new(),
+        auth_method: "session_tool".into(),
+    };
     let resp = kernel
         .events()
         .request_to(
@@ -156,7 +181,7 @@ async fn compiled_wasm_deliverables_reads_remote_workspace_via_sandbox_fs() {
             EventEnvelope::new(
                 "tools.invoke.present_deliverable",
                 "agistack.agent-runtime",
-                &caller,
+                &session_caller,
                 json!({
                     "session_id": "s-wasm-remote",
                     "call_id": "wasm-remote-1",
@@ -172,5 +197,37 @@ async fn compiled_wasm_deliverables_reads_remote_workspace_via_sandbox_fs() {
         .unwrap();
     let item: serde_json::Value = serde_json::from_str(resp["output"].as_str().unwrap()).unwrap();
     assert_eq!(item["content"], "# Live Wasm Deliverable\n");
+
+    // Cross-session caller MUST be denied fail-closed at Host boundary.
+    let other_session = PrincipalContext {
+        tenant_id: "default".into(),
+        user_id: "session:other-session".into(),
+        email: String::new(),
+        role: "member".into(),
+        permissions: std::collections::BTreeSet::new(),
+        auth_method: "session_tool".into(),
+    };
+    assert!(kernel
+        .events()
+        .request_to(
+            ID,
+            EventEnvelope::new(
+                "tools.invoke.present_deliverable",
+                "agistack.agent-runtime",
+                &other_session,
+                json!({
+                    "session_id": "s-wasm-remote",
+                    "call_id": "wasm-remote-cross",
+                    "arguments": {
+                        "title": "Cross Session Attempt",
+                        "kind": "file_ref",
+                        "path": "/workspace/reports/wasm-live.md"
+                    }
+                }),
+            ),
+        )
+        .await
+        .is_err());
+
     kernel.dispose().await;
 }

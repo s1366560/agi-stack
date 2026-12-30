@@ -18,7 +18,19 @@ pub struct PgCompleteReconcileInput {
     pub workspace_id: String,
     pub expected_intent_id: Option<String>,
     pub caller_lease_owner: Option<String>,
+    pub caller_lease_epoch: Option<i64>,
     pub preserve_interrupted: bool,
+}
+
+/// Parameters for intent- and lease-fenced transition to `'reconciling'` (NEW-M2).
+#[derive(Debug, Clone)]
+pub struct PgMarkReconcilingInput {
+    pub tenant_id: String,
+    pub project_id: String,
+    pub workspace_id: String,
+    pub expected_intent_id: Option<String>,
+    pub caller_lease_owner: Option<String>,
+    pub caller_lease_epoch: Option<i64>,
 }
 
 /// Parameters for fenced `active_sandbox_state` transitions (e.g. `'paused'` / `'running'`).
@@ -128,6 +140,18 @@ impl PgWorkspaceStore {
         let now_ms = pg_clock_ms(&mut tx).await?;
         verify_live_lease_fence(&locked, &req.lease_owner, req.lease_epoch, now_ms)?;
 
+        if matches!(locked.lifecycle_state.as_str(), "deleting" | "deleted") {
+            return Err(CoreError::Storage(format!(
+                "WORKSPACE_DELETING: workspace '{workspace_id}' is in state '{}'; cannot attach sandbox",
+                locked.lifecycle_state
+            )));
+        }
+        if locked.lifecycle_state == "reconciling" {
+            return Err(CoreError::Storage(format!(
+                "WORKSPACE_RECONCILING: workspace '{workspace_id}' is reconciling; cannot attach sandbox"
+            )));
+        }
+
         if locked.pending_create_intent_id.as_deref() != Some(intent_id) {
             return Err(CoreError::Storage(format!(
                 "WORKSPACE_INTENT_MISMATCH: expected pending_create_intent_id '{intent_id}', found {:?}",
@@ -219,34 +243,60 @@ impl PgWorkspaceStore {
     /// Fail-closed transition to `reconciling` keeping `pending_create_intent_id` intact
     /// (used whenever `GET /sandboxes` returns empty on ambiguous create without Provider fencing,
     /// or `GET`/`DELETE` hits `5xx`/timeout).
-    pub async fn tx_mark_reconciling(
-        &self,
-        tenant_id: &str,
-        project_id: &str,
-        workspace_id: &str,
-        expected_intent_id: Option<&str>,
-    ) -> CoreResult<bool> {
-        let tenant_id = normalize_tenant(tenant_id);
-        let project_id = normalize_project(project_id);
+    ///
+    /// Enforces exact `pending_create_intent_id == expected_intent_id` (including `None`) and
+    /// `(caller_lease_owner, caller_lease_epoch)` fencing so a delayed stale caller cannot mark a
+    /// peer Pod's newly attached workspace `'reconciling'` (NEW-M2).
+    pub async fn tx_mark_reconciling(&self, input: PgMarkReconcilingInput) -> CoreResult<bool> {
+        let tenant_id = normalize_tenant(&input.tenant_id);
+        let project_id = normalize_project(&input.project_id);
+        let workspace_id = input.workspace_id.trim();
         let mut tx = self
             .lease_pool
             .begin()
             .await
             .map_err(|e| CoreError::Storage(format!("pg mark reconciling begin: {e}")))?;
         let Some(locked) =
-            lock_workspace_and_lease(&mut tx, &tenant_id, &project_id, workspace_id.trim()).await?
+            lock_workspace_and_lease(&mut tx, &tenant_id, &project_id, workspace_id).await?
         else {
             return Ok(false);
         };
         if matches!(locked.lifecycle_state.as_str(), "deleting" | "deleted") {
             return Ok(false);
         }
-        if let Some(exp) = expected_intent_id {
-            if locked.pending_create_intent_id.as_deref() != Some(exp) {
-                return Ok(false);
-            }
+        if locked.pending_create_intent_id != input.expected_intent_id {
+            tx.commit()
+                .await
+                .map_err(|e| CoreError::Storage(format!("pg mark reconciling noop commit: {e}")))?;
+            return Ok(false);
         }
         let now_ms = pg_clock_ms(&mut tx).await?;
+        let lease_is_live = locked.lease_owner.is_some()
+            && locked.lease_expires_at_ms.is_some_and(|exp| exp > now_ms);
+        if input.caller_lease_owner.is_some() || input.caller_lease_epoch.is_some() {
+            let (Some(caller_owner), Some(caller_epoch)) = (
+                input.caller_lease_owner.as_deref(),
+                input.caller_lease_epoch,
+            ) else {
+                tx.commit().await.map_err(|e| {
+                    CoreError::Storage(format!("pg mark reconciling partial fence commit: {e}"))
+                })?;
+                return Ok(false);
+            };
+            if locked.lease_epoch != caller_epoch
+                || locked.lease_owner.as_deref() != Some(caller_owner)
+            {
+                tx.commit().await.map_err(|e| {
+                    CoreError::Storage(format!("pg mark reconciling fence mismatch commit: {e}"))
+                })?;
+                return Ok(false);
+            }
+        } else if lease_is_live {
+            tx.commit().await.map_err(|e| {
+                CoreError::Storage(format!("pg mark reconciling live lease commit: {e}"))
+            })?;
+            return Ok(false);
+        }
         sqlx::query(
             "UPDATE agent_workspaces
              SET lifecycle_state = 'reconciling',
@@ -256,7 +306,7 @@ impl PgWorkspaceStore {
         )
         .bind(&tenant_id)
         .bind(&project_id)
-        .bind(workspace_id.trim())
+        .bind(workspace_id)
         .bind(now_ms)
         .execute(&mut *tx)
         .await
@@ -270,11 +320,14 @@ impl PgWorkspaceStore {
     /// Complete reconciliation strictly after Condition A (Provider confirmed `DELETE` of matching
     /// sandbox) or Condition B (Provider-side epoch fencing).
     ///
-    /// Rejects (`Ok(false)` without mutating) unless the locked row is in `'reconciling'` OR has
-    /// an unresolved `pending_create_intent_id` (or caller-owned dirty crash takeover) with the
-    /// lease absent/expired or owned by `caller_lease_owner`, AND matches `expected_intent_id`
-    /// when provided. Preserves `persistence_status = 'interrupted'` whenever
-    /// `dirty_exec_in_flight` or `preserve_interrupted` is true.
+    /// Rejects (`Ok(false)` without mutating) unless:
+    /// - the locked row is not `'deleting'`/`'deleted'`,
+    /// - `locked.pending_create_intent_id == input.expected_intent_id` (exact match including `None`),
+    /// - if caller passed `(caller_lease_owner, caller_lease_epoch)`, `locked.lease_epoch` matches
+    ///   and when the lease is live it is owned by `(caller_lease_owner, caller_lease_epoch)`,
+    /// - if caller passed no lease fence, the lease is absent/expired (never stomping a live lease),
+    /// - the row is in `'reconciling'` OR has an unresolved `pending_create_intent_id` OR
+    ///   caller holds a live lease recovering `dirty_exec_in_flight`.
     pub async fn tx_complete_reconcile_condition_a(
         &self,
         input: PgCompleteReconcileInput,
@@ -295,13 +348,41 @@ impl PgWorkspaceStore {
         if matches!(locked.lifecycle_state.as_str(), "deleting" | "deleted") {
             return Ok(false);
         }
+        if input.caller_lease_owner.is_some() != input.caller_lease_epoch.is_some() {
+            tx.commit().await.map_err(|e| {
+                CoreError::Storage(format!("pg complete reconcile partial fence commit: {e}"))
+            })?;
+            return Ok(false);
+        }
         let now_ms = pg_clock_ms(&mut tx).await?;
-        let lease_absent_or_expired = locked.lease_owner.is_none()
-            || locked.lease_expires_at_ms.is_none_or(|exp| exp < now_ms);
-        let lease_owned_by_caller = input
-            .caller_lease_owner
-            .as_deref()
-            .is_some_and(|owner| locked.lease_owner.as_deref() == Some(owner));
+        let lease_is_live = locked.lease_owner.is_some()
+            && locked.lease_expires_at_ms.is_some_and(|exp| exp > now_ms);
+        let lease_absent_or_expired = !lease_is_live;
+        let lease_owned_by_caller = match (
+            input.caller_lease_owner.as_deref(),
+            input.caller_lease_epoch,
+        ) {
+            (Some(owner), Some(epoch)) => {
+                lease_is_live
+                    && locked.lease_owner.as_deref() == Some(owner)
+                    && locked.lease_epoch == epoch
+            }
+            _ => false,
+        };
+        if let Some(caller_epoch) = input.caller_lease_epoch {
+            if locked.lease_epoch != caller_epoch {
+                tx.commit().await.map_err(|e| {
+                    CoreError::Storage(format!("pg complete reconcile epoch mismatch commit: {e}"))
+                })?;
+                return Ok(false);
+            }
+        }
+        if lease_is_live && !lease_owned_by_caller {
+            tx.commit().await.map_err(|e| {
+                CoreError::Storage(format!("pg complete reconcile live fence commit: {e}"))
+            })?;
+            return Ok(false);
+        }
         let eligible_pending = locked.pending_create_intent_id.is_some()
             && (lease_absent_or_expired || lease_owned_by_caller);
         let eligible_dirty_takeover = locked.dirty_exec_in_flight && lease_owned_by_caller;
@@ -312,13 +393,11 @@ impl PgWorkspaceStore {
             })?;
             return Ok(false);
         }
-        if let Some(exp) = input.expected_intent_id.as_deref() {
-            if locked.pending_create_intent_id.as_deref() != Some(exp) {
-                tx.commit().await.map_err(|e| {
-                    CoreError::Storage(format!("pg complete reconcile mismatch commit: {e}"))
-                })?;
-                return Ok(false);
-            }
+        if locked.pending_create_intent_id != input.expected_intent_id {
+            tx.commit().await.map_err(|e| {
+                CoreError::Storage(format!("pg complete reconcile mismatch commit: {e}"))
+            })?;
+            return Ok(false);
         }
         let keep_interrupted = input.preserve_interrupted || locked.dirty_exec_in_flight;
 

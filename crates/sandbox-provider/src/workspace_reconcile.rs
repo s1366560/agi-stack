@@ -171,6 +171,24 @@ fn sandbox_matches_pending_intent(
 }
 
 fn sandbox_should_terminate(sbx: &SandboxInstance, req: &WorkspaceReconcileRequest) -> bool {
+    if !req.include_readonly_mounts {
+        if let Some(sbx_epoch) = sbx
+            .metadata
+            .get(META_LEASE_EPOCH)
+            .and_then(|v| v.parse::<i64>().ok())
+        {
+            if sbx_epoch > req.current_lease_epoch {
+                tracing::warn!(
+                    sandbox_id = %sbx.sandbox_id,
+                    workspace_id = %req.workspace_id,
+                    sandbox_lease_epoch = sbx_epoch,
+                    reconciler_lease_epoch = req.current_lease_epoch,
+                    "skipping termination of remote sandbox tagged with a newer lease epoch"
+                );
+                return false;
+            }
+        }
+    }
     if req.known_active_sandbox_id.as_deref() == Some(sbx.sandbox_id.as_str()) {
         return true;
     }

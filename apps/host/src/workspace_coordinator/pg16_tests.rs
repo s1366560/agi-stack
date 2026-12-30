@@ -307,6 +307,8 @@ async fn pg16_dual_pod_warm_reconnect_shutdown_reconciling_and_volume_gc_end_to_
                     b"hello from pod-a",
                 )),
                 recursive: false,
+                no_auto_provision: false,
+                max_bytes: None,
             },
         )
         .await
@@ -345,6 +347,8 @@ async fn pg16_dual_pod_warm_reconnect_shutdown_reconciling_and_volume_gc_end_to_
                 provider: None,
                 content_base64: None,
                 recursive: false,
+                no_auto_provision: false,
+                max_bytes: None,
             },
         )
         .await
@@ -371,6 +375,8 @@ async fn pg16_dual_pod_warm_reconnect_shutdown_reconciling_and_volume_gc_end_to_
                 provider: None,
                 content_base64: None,
                 recursive: false,
+                no_auto_provision: false,
+                max_bytes: None,
             },
         )
         .await
@@ -626,4 +632,159 @@ async fn pg16_c1_healthy_inflight_and_i4_coordinated_pause_resume_destroy() {
         lease_after.lease_owner.is_none(),
         "destroy_sandbox_by_id must release PG single-writer workspace lease"
     );
+
+    // 3. NEW-C2: Live PG16 reconciler acquires a PG fencing lease before touching sandboxes,
+    //    skips actively leased workspaces, and always releases its lease after reconciling.
+    let ws_c2 = coord
+        .create_workspace(CreateWorkspaceSpec {
+            tenant_id: tenant.clone(),
+            project_id: project.clone(),
+            workspace_id: format!("ws-c2-pg-{suffix}"),
+            owner_user_id: "u1".into(),
+            name: "C2PG".into(),
+            visibility: "private".into(),
+            provider_id: "cubesandbox".into(),
+            persistence_mode: "durable_volume".into(),
+            cube_volume_id: None,
+            volume_driver: Some("juicefs".into()),
+            mount_path: "/workspace".into(),
+            writeback_mode: "sync_on_close".into(),
+            lifecycle_state: "reconciling".into(),
+            persistence_status: "interrupted".into(),
+            quota_max_bytes: None,
+        })
+        .await
+        .unwrap();
+    let WorkspaceLeaseAcquireResult::Acquired(held_grant) = coord
+        .acquire_lease(
+            &tenant,
+            &project,
+            &ws_c2.workspace_id,
+            "pod-peer-pg",
+            30_000,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected peer acquire");
+    };
+    let rec_skip = run_workspace_reconcile_pass(coord.as_ref(), prov.as_ref()).await;
+    assert_eq!(rec_skip.reconciled_cleared, 0);
+    coord
+        .release_lease(
+            &tenant,
+            &project,
+            &ws_c2.workspace_id,
+            &held_grant.lease_owner,
+            held_grant.lease_epoch,
+        )
+        .await
+        .unwrap();
+    let rec_clear = run_workspace_reconcile_pass(coord.as_ref(), prov.as_ref()).await;
+    assert_eq!(rec_clear.reconciled_cleared, 1);
+    let c2_lease_after = pg
+        .workspace_store()
+        .get_lease(&tenant, &project, &ws_c2.workspace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        c2_lease_after.lease_owner.is_none(),
+        "reconciler must always release its fencing lease in PG"
+    );
+
+    // 4. NEW-I2: Live PG16 >TTL expired idle reap/resume + cross-Pod takeover isolation.
+    let make_short_pod = |replica: &str| {
+        let p = Arc::new(
+            CubeSandboxProvider::new(CubeSandboxConfig {
+                api_url: format!("http://127.0.0.1:{port}"),
+                domain: "localhost".into(),
+                api_key: Some("test-api-key".into()),
+                default_template_id: "base".into(),
+                proxy_node_ip: Some("127.0.0.1".into()),
+                proxy_port: port,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let reg = SandboxProviderRegistry::new();
+        let c = Arc::new(
+            PgWorkspaceCoordinator::new(
+                pg.workspace_store(),
+                Arc::clone(&secrets),
+                replica,
+                &project,
+            )
+            .with_lease_ttl_ms(120),
+        );
+        let m = SessionSandboxManager::new_durable(
+            reg,
+            p as Arc<dyn agistack_sandbox_provider::CloudSandboxProvider>,
+            SessionSandboxConfig {
+                idle_timeout_secs: 0,
+                fallback_enabled: false,
+                fallback_provider: None,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .with_workspace_coordinator(Arc::clone(&c) as Arc<dyn WorkspaceCoordinationPort>);
+        (m, c)
+    };
+    let (pod_x, coord_x) = make_short_pod("pod-x");
+    let (pod_y, coord_y) = make_short_pod("pod-y");
+    let s_xpod = format!("sess-i2-{suffix}");
+    let (_, lx) = pod_x
+        .ensure_session_sandbox(&tenant, &s_xpod, None, None)
+        .await
+        .unwrap();
+    let (ws_x, _) = coord_x
+        .find_workspace_for_session(&tenant, &project, &s_xpod)
+        .await
+        .unwrap()
+        .unwrap();
+    // Wait for Pod X's real PG clock_timestamp() lease TTL (120ms) to expire.
+    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+    assert_eq!(pod_x.reap_idle().await, 1);
+    assert_eq!(
+        coord_x
+            .get_workspace(&tenant, &project, &ws_x.workspace_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .active_sandbox_state
+            .as_deref(),
+        Some("paused")
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+    let resumed_x = pod_x
+        .resume_sandbox_by_id(&tenant, &lx.sandbox_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        resumed_x.state,
+        agistack_sandbox_provider::SandboxState::Running
+    );
+    // Expire Pod X lease, let Pod Y take over, then verify Pod X cannot pause/destroy/reap Pod Y!
+    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+    let (_, ly) = pod_y
+        .ensure_session_sandbox(&tenant, &s_xpod, None, None)
+        .await
+        .unwrap();
+    assert_eq!(ly.sandbox_id, lx.sandbox_id);
+    assert!(matches!(
+        pod_x.pause_sandbox_by_id(&tenant, &lx.sandbox_id).await,
+        Err(SandboxProviderError::Conflict(_))
+    ));
+    assert!(matches!(
+        pod_x.destroy_sandbox_by_id(&tenant, &lx.sandbox_id).await,
+        Err(SandboxProviderError::Conflict(_))
+    ));
+    assert_eq!(pod_x.reap_idle().await, 0);
+    assert!(coord_y
+        .token_vault()
+        .load_token(&tenant, &lx.sandbox_id)
+        .await
+        .unwrap()
+        .is_some());
 }

@@ -111,6 +111,8 @@ pub(crate) async fn invoke_remote_patch(
                 provider: None,
                 content_base64: None,
                 recursive: false,
+                no_auto_provision: false,
+                max_bytes: None,
             },
         )
         .await?;
@@ -146,6 +148,8 @@ pub(crate) async fn invoke_remote_patch(
                 provider: None,
                 content_base64: Some(encoded),
                 recursive: false,
+                no_auto_provision: false,
+                max_bytes: None,
             },
         )
         .await?;

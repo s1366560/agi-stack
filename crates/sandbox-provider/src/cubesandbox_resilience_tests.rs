@@ -374,6 +374,8 @@ async fn cubesandbox_envd_fs_op_propagates_auth_and_server_errors_and_only_maps_
                     provider: None,
                     content_base64: None,
                     recursive: false,
+                    no_auto_provision: false,
+                    max_bytes: None,
                 },
             )
             .await
@@ -395,6 +397,8 @@ async fn cubesandbox_envd_fs_op_propagates_auth_and_server_errors_and_only_maps_
                         provider: None,
                         content_base64: None,
                         recursive: false,
+                        no_auto_provision: false,
+                        max_bytes: None,
                     },
                 )
                 .await
@@ -490,6 +494,73 @@ async fn cubesandbox_rejects_malformed_ids_before_issuing_any_http_request() {
             hits.load(Ordering::SeqCst),
             0,
             "malformed IDs must be rejected before issuing any HTTP request"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cubesandbox_read_file_enforces_streaming_max_bytes_cap() {
+    let app = Router::new().route(
+        "/files",
+        axum::routing::get(|| async move { (StatusCode::OK, vec![b'A'; 4096]) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    with_global_policy_async(GlobalNetworkPolicyConfig::unrestricted(), || async move {
+        let provider = CubeSandboxProvider::new(CubeSandboxConfig {
+            api_url: format!("http://127.0.0.1:{port}"),
+            proxy_node_ip: Some("127.0.0.1".into()),
+            proxy_port: port,
+            proxy_scheme: Some("http".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        provider
+            .register_external_instance(SandboxInstance {
+                sandbox_id: "sbx-stream-cap".into(),
+                provider_id: "cubesandbox".into(),
+                tenant_id: "t1".into(),
+                session_id: "s1".into(),
+                template_id: "t".into(),
+                state: SandboxState::Running,
+                workdir: "/workspace".into(),
+                access_token: Some("tok".into()),
+                endpoint: None,
+                created_at_ms: 0,
+                last_used_at_ms: 0,
+                volume_mounts: Vec::new(),
+                backend: None,
+                pause_snapshot_id: None,
+                pause_remote_status: None,
+                metadata: BTreeMap::new(),
+            })
+            .unwrap();
+
+        let err = provider
+            .fs_op(
+                "sbx-stream-cap",
+                SandboxFsRequest {
+                    op: SandboxFsOp::ReadFile,
+                    path: "huge.bin".into(),
+                    session_id: Some("s1".into()),
+                    sandbox_id: None,
+                    provider: None,
+                    content_base64: None,
+                    recursive: false,
+                    no_auto_provision: true,
+                    max_bytes: Some(128),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("128") || err.to_string().to_lowercase().contains("large"),
+            "expected streaming size cap rejection, got {err}"
         );
     })
     .await;

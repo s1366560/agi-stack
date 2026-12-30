@@ -49,6 +49,10 @@ impl SessionSandboxManager {
             .filter(|cur| cur.sandbox_id == sandbox_id)
             .ok_or_else(|| SandboxProviderError::NotFound(sandbox_id.to_string()))?;
         let provider = self.resolve_provider(Some(&current.provider_id))?;
+        if let Some(coord) = self.workspace_coordinator() {
+            self.acquire_or_renew_coordinated_lease_for_lifecycle(&coord, &key, sandbox_id)
+                .await?;
+        }
         if let Err(err) = provider.pause_sandbox(sandbox_id).await {
             if matches!(err, SandboxProviderError::NotFound(_)) {
                 self.mark_lease_missing(&key, &current.provider_id, sandbox_id)
@@ -86,10 +90,37 @@ impl SessionSandboxManager {
 
         let is_durable = self.persistence_mode() == WorkspacePersistenceMode::DurableVolume;
         let coordinated = self.workspace_coordinator();
+        let coord_ws = if let Some(ref coord) = coordinated {
+            Some(
+                self.acquire_or_renew_coordinated_lease_for_lifecycle(coord, &key, sandbox_id)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let mounts = if is_durable {
-            if let Some(ref coord) = coordinated {
-                self.verify_coordinated_resume_ownership(coord, &key, sandbox_id)
-                    .await?;
+            if let Some(ref ws) = coord_ws {
+                if self
+                    .session_volume_mounts(&current.tenant_id, &current.session_id)
+                    .is_empty()
+                {
+                    if let Some(ref vol_id) = ws.cube_volume_id {
+                        let mount_path = if ws.mount_path.trim().is_empty() {
+                            "/workspace".to_string()
+                        } else {
+                            ws.mount_path.clone()
+                        };
+                        let _ = self.bind_session_volume_mounts(
+                            &current.tenant_id,
+                            &current.session_id,
+                            vec![crate::provider_workspace::VolumeMountSpec {
+                                volume_id: vol_id.clone(),
+                                mount_path,
+                                read_only: false,
+                            }],
+                        );
+                    }
+                }
             } else if self.has_pending_durable_create(&current.tenant_id, &current.session_id) {
                 return Err(SandboxProviderError::Conflict(format!(
                     "WORKSPACE_RECONCILING: cannot resume sandbox '{sandbox_id}' while a durable create intent is unresolved"
@@ -406,6 +437,30 @@ impl SessionSandboxManager {
             let Ok(provider) = self.resolve_provider(Some(&current.provider_id)) else {
                 continue;
             };
+            if let Some(coord) = self.workspace_coordinator() {
+                match self
+                    .acquire_or_renew_coordinated_lease_for_lifecycle(
+                        &coord,
+                        &key,
+                        &current.sandbox_id,
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(SandboxProviderError::Conflict(_)) => {
+                        self.evict_stale_local_lease_cache(&key, &current.sandbox_id);
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            sandbox_id = %current.sandbox_id,
+                            error = %err,
+                            "skipping idle reap due to workspace coordinator error"
+                        );
+                        continue;
+                    }
+                }
+            }
             if provider.capabilities().supports_pause_resume {
                 match provider.pause_sandbox(&current.sandbox_id).await {
                     Ok(()) => {

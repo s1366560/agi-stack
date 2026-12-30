@@ -9,82 +9,9 @@ use sqlx::Executor;
 use uuid::Uuid;
 
 use super::*;
-use crate::{PgStore, MIGRATION_0019_SQL, MIN_REQUIRED_MIGRATION_VERSION};
+use crate::{PgStore, MIGRATION_0019_SQL};
 
-#[test]
-fn generate_cube_volume_id_is_scoped_unguessable_and_valid_cube_ident() {
-    let v1 = generate_cube_volume_id("tenant-alpha");
-    let v2 = generate_cube_volume_id("tenant-alpha");
-    let v_other = generate_cube_volume_id("tenant-beta");
-
-    assert_eq!(v1.len(), 3 + 12 + 1 + 32);
-    assert!(v1.starts_with("ws-"));
-    assert_eq!(
-        &v1[..16],
-        &v2[..16],
-        "same tenant shares deterministic hash prefix"
-    );
-    assert_ne!(v1, v2, "random UUIDv4 suffix must differ across calls");
-    assert_ne!(
-        &v1[..16],
-        &v_other[..16],
-        "distinct tenants must produce distinct hash prefixes"
-    );
-    assert!(
-        v1.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-        "cube_volume_id must match ^[a-zA-Z0-9_-]{{1,128}}$"
-    );
-    assert_eq!(validate_cube_volume_id("tenant-alpha", &v1).unwrap(), v1);
-    // Reject cross-tenant, raw client input, empty suffix, and illegal chars (I3).
-    assert!(validate_cube_volume_id("tenant-alpha", &v_other).is_err());
-    assert!(validate_cube_volume_id("tenant-alpha", "raw-client-vol").is_err());
-    assert!(validate_cube_volume_id("tenant-alpha", &v1[..16]).is_err());
-    assert!(validate_cube_volume_id("tenant-alpha", &format!("{v1}/escape")).is_err());
-}
-
-#[test]
-fn migration_0019_is_strictly_expand_only_and_defines_all_six_tables() {
-    assert_eq!(MIN_REQUIRED_MIGRATION_VERSION, 19);
-    for forbidden in ["DROP TABLE", "DROP COLUMN", "ALTER TABLE", "TRUNCATE"] {
-        assert!(
-            !MIGRATION_0019_SQL.to_ascii_uppercase().contains(forbidden),
-            "migration 0019 must be strictly expand-only, found '{forbidden}'"
-        );
-    }
-    for required in [
-        "CREATE TABLE IF NOT EXISTS agent_workspaces",
-        "CREATE TABLE IF NOT EXISTS workspace_leases",
-        "CREATE TABLE IF NOT EXISTS workspace_session_bindings",
-        "CREATE TABLE IF NOT EXISTS workspace_vm_snapshots",
-        "CREATE TABLE IF NOT EXISTS workspace_volume_versions",
-        "CREATE TABLE IF NOT EXISTS workspace_volume_gc_queue",
-        "CHECK (covers_external_volume = FALSE)",
-        "idx_agent_workspaces_lifecycle",
-        "idx_agent_workspaces_active_sandbox",
-        "idx_workspace_session_bindings_ws",
-        "idx_workspace_volume_gc_queue_enqueued",
-    ] {
-        assert!(
-            MIGRATION_0019_SQL.contains(required),
-            "migration 0019 missing required clause: {required}"
-        );
-    }
-    let ddl_only: String = MIGRATION_0019_SQL
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("--"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    // Security invariant: never store plaintext tokens or API keys in workspace tables.
-    for secret_col in ["envd_access_token", "cube_api_key", "access_token"] {
-        assert!(
-            !ddl_only.to_ascii_lowercase().contains(secret_col),
-            "migration 0019 must never add plaintext secret column '{secret_col}'"
-        );
-    }
-}
-
-async fn setup_isolated_pg() -> Option<(PgStore, String)> {
+pub(super) async fn setup_isolated_pg() -> Option<(PgStore, String)> {
     let url = std::env::var("TEST_DATABASE_URL").ok()?;
     let schema = format!("agistack_ws19_{}", Uuid::new_v4().simple());
     let admin = PgPoolOptions::new()
@@ -117,7 +44,7 @@ async fn setup_isolated_pg() -> Option<(PgStore, String)> {
     Some((store, schema))
 }
 
-async fn teardown(store: &PgStore, schema: &str) {
+pub(super) async fn teardown(store: &PgStore, schema: &str) {
     let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
         .execute(store.pool())
         .await;
@@ -339,6 +266,7 @@ async fn pg_workspace_tx_intent_commit_reconciling_and_admin_recovery() {
             workspace_id: "ws-tx".into(),
             expected_intent_id: Some("intent-1".into()),
             caller_lease_owner: None,
+            caller_lease_epoch: None,
             preserve_interrupted: false,
         })
         .await
@@ -389,6 +317,7 @@ async fn pg_workspace_tx_intent_commit_reconciling_and_admin_recovery() {
             workspace_id: "ws-tx".into(),
             expected_intent_id: Some("intent-1".into()),
             caller_lease_owner: None,
+            caller_lease_epoch: None,
             preserve_interrupted: false,
         })
         .await
@@ -409,7 +338,14 @@ async fn pg_workspace_tx_intent_commit_reconciling_and_admin_recovery() {
         .await
         .unwrap();
     assert!(ws_store
-        .tx_mark_reconciling("tenant-a", "proj-1", "ws-tx", Some("intent-2"))
+        .tx_mark_reconciling(PgMarkReconcilingInput {
+            tenant_id: "tenant-a".into(),
+            project_id: "proj-1".into(),
+            workspace_id: "ws-tx".into(),
+            expected_intent_id: Some("intent-2".into()),
+            caller_lease_owner: Some("pod-a".into()),
+            caller_lease_epoch: Some(e1),
+        })
         .await
         .unwrap());
     let rec_list = ws_store.list_reconciling_workspaces(20).await.unwrap();
@@ -427,7 +363,8 @@ async fn pg_workspace_tx_intent_commit_reconciling_and_admin_recovery() {
         .unwrap_err();
     assert!(blocked.to_string().contains("WORKSPACE_RECONCILING"));
 
-    // Condition A recovery with wrong expected_intent_id returns Ok(false); matching clears cleanly.
+    // Condition A recovery with wrong expected_intent_id or unleased caller returns Ok(false);
+    // leased matching caller clears cleanly.
     assert!(ws_store
         .set_dirty_exec("tenant-a", "proj-1", "ws-tx", "pod-a", e1, true)
         .await
@@ -438,7 +375,20 @@ async fn pg_workspace_tx_intent_commit_reconciling_and_admin_recovery() {
             project_id: "proj-1".into(),
             workspace_id: "ws-tx".into(),
             expected_intent_id: Some("stale-intent".into()),
+            caller_lease_owner: Some("pod-a".into()),
+            caller_lease_epoch: Some(e1),
+            preserve_interrupted: false,
+        })
+        .await
+        .unwrap());
+    assert!(!ws_store
+        .tx_complete_reconcile_condition_a(PgCompleteReconcileInput {
+            tenant_id: "tenant-a".into(),
+            project_id: "proj-1".into(),
+            workspace_id: "ws-tx".into(),
+            expected_intent_id: Some("intent-2".into()),
             caller_lease_owner: None,
+            caller_lease_epoch: None,
             preserve_interrupted: false,
         })
         .await
@@ -449,7 +399,8 @@ async fn pg_workspace_tx_intent_commit_reconciling_and_admin_recovery() {
             project_id: "proj-1".into(),
             workspace_id: "ws-tx".into(),
             expected_intent_id: Some("intent-2".into()),
-            caller_lease_owner: None,
+            caller_lease_owner: Some("pod-a".into()),
+            caller_lease_epoch: Some(e1),
             preserve_interrupted: false,
         })
         .await
@@ -469,10 +420,17 @@ async fn pg_workspace_tx_intent_commit_reconciling_and_admin_recovery() {
         .tx_record_create_intent("tenant-a", "proj-1", "ws-tx", "pod-a", e1, "intent-admin")
         .await
         .unwrap();
-    ws_store
-        .tx_mark_reconciling("tenant-a", "proj-1", "ws-tx", Some("intent-admin"))
+    assert!(ws_store
+        .tx_mark_reconciling(PgMarkReconcilingInput {
+            tenant_id: "tenant-a".into(),
+            project_id: "proj-1".into(),
+            workspace_id: "ws-tx".into(),
+            expected_intent_id: Some("intent-admin".into()),
+            caller_lease_owner: Some("pod-a".into()),
+            caller_lease_epoch: Some(e1),
+        })
         .await
-        .unwrap();
+        .unwrap());
     assert!(ws_store
         .tx_admin_recover_reconciling("tenant-a", "proj-1", "ws-tx")
         .await

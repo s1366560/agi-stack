@@ -320,61 +320,7 @@ async fn dispatch_host_op(
             )))
         }
         b"sandbox_fs_read_file" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct SandboxReadFileReq {
-                #[serde(default)]
-                session_id: Option<String>,
-                path: String,
-            }
-            let req: SandboxReadFileReq = serde_json::from_slice(raw)
-                .map_err(|_| Error::msg("invalid sandbox_fs_read_file request"))?;
-            if req.path.trim().is_empty() || req.path.len() > 1024 {
-                return Err(Error::msg("invalid guest sandbox_fs path"));
-            }
-            let res = host
-                .sandbox_fs(
-                    principal,
-                    agistack_runtime::SandboxFsRequest {
-                        op: agistack_runtime::SandboxFsOp::ReadFile,
-                        path: req.path,
-                        session_id: req.session_id,
-                        sandbox_id: None,
-                        provider: None,
-                        content_base64: None,
-                        recursive: false,
-                    },
-                )
-                .await;
-            match res {
-                Ok(out) => {
-                    if out
-                        .content_base64
-                        .as_ref()
-                        .is_some_and(|b64| b64.len() > MIB)
-                    {
-                        return Ok(Err(abi::PluginError::new(
-                            "too_large",
-                            "remote sandbox file exceeds guest response budget",
-                        )));
-                    }
-                    Ok(Ok(json!({
-                        "ok": out.ok,
-                        "exists": out.exists,
-                        "content_base64": out.content_base64,
-                        "error": out.error,
-                    })))
-                }
-                Err(err) => {
-                    let code = match err {
-                        agistack_runtime::RuntimeError::PermissionDenied { .. } => {
-                            "permission_denied"
-                        }
-                        _ => "sandbox_fs_read_file",
-                    };
-                    Ok(Err(map_host_err(code, err)))
-                }
-            }
+            super::sandbox_fs::handle_sandbox_fs_read_file(host, principal, raw).await
         }
         _ => Err(Error::msg("unsupported guest operation")),
     }

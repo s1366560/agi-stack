@@ -305,6 +305,8 @@ async fn primary_transport_error_degrades_to_fallback() {
                 provider: None,
                 content_base64: None,
                 recursive: false,
+                no_auto_provision: false,
+                max_bytes: None,
             },
         )
         .await

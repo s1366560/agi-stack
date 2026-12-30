@@ -2,6 +2,7 @@
 //! caller. Guest bytes can neither select a grant set nor invent a caller.
 mod instance;
 mod portable;
+mod sandbox_fs;
 mod session;
 #[cfg(test)]
 pub(crate) mod tests;

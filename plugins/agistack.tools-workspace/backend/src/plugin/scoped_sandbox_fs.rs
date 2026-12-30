@@ -50,6 +50,8 @@ pub(crate) async fn invoke_remote_fs_tool(
                         provider: None,
                         content_base64: None,
                         recursive: false,
+                        no_auto_provision: false,
+                        max_bytes: None,
                     },
                 )
                 .await?;
@@ -100,6 +102,8 @@ pub(crate) async fn invoke_remote_fs_tool(
                         provider: None,
                         content_base64: Some(encoded),
                         recursive: false,
+                        no_auto_provision: false,
+                        max_bytes: None,
                     },
                 )
                 .await?;
@@ -142,6 +146,8 @@ pub(crate) async fn invoke_remote_fs_tool(
                         provider: None,
                         content_base64: None,
                         recursive: false,
+                        no_auto_provision: false,
+                        max_bytes: None,
                     },
                 )
                 .await?;
@@ -171,6 +177,8 @@ pub(crate) async fn invoke_remote_fs_tool(
                         provider: None,
                         content_base64: Some(encoded),
                         recursive: false,
+                        no_auto_provision: false,
+                        max_bytes: None,
                     },
                 )
                 .await?;
@@ -195,6 +203,8 @@ pub(crate) async fn invoke_remote_fs_tool(
                         provider: None,
                         content_base64: None,
                         recursive: false,
+                        no_auto_provision: false,
+                        max_bytes: None,
                     },
                 )
                 .await?;
@@ -225,6 +235,8 @@ pub(crate) async fn invoke_remote_fs_tool(
                         provider: None,
                         content_base64: None,
                         recursive: true,
+                        no_auto_provision: false,
+                        max_bytes: None,
                     },
                 )
                 .await?;
@@ -254,6 +266,8 @@ pub(crate) async fn invoke_remote_fs_tool(
                         provider: None,
                         content_base64: None,
                         recursive: true,
+                        no_auto_provision: false,
+                        max_bytes: None,
                     },
                 )
                 .await?;
@@ -270,6 +284,8 @@ pub(crate) async fn invoke_remote_fs_tool(
                             provider: None,
                             content_base64: None,
                             recursive: false,
+                            no_auto_provision: false,
+                            max_bytes: None,
                         },
                     )
                     .await

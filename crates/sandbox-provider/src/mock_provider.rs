@@ -320,8 +320,33 @@ impl CloudSandboxProvider for MockCloudSandboxProvider {
                 }),
             },
             SandboxFsOp::ReadFile => {
-                let bytes = std::fs::read(&target)
-                    .map_err(|e| SandboxProviderError::Execution(e.to_string()))?;
+                let bytes = if let Some(limit) = req.max_bytes {
+                    use std::io::Read;
+                    let meta = std::fs::metadata(&target)
+                        .map_err(|e| SandboxProviderError::Execution(e.to_string()))?;
+                    if meta.len() > limit {
+                        return Err(SandboxProviderError::Execution(format!(
+                            "file exceeds max_bytes limit ({} > {limit})",
+                            meta.len()
+                        )));
+                    }
+                    let mut file = std::fs::File::open(&target)
+                        .map_err(|e| SandboxProviderError::Execution(e.to_string()))?;
+                    let mut buf = Vec::new();
+                    file.by_ref()
+                        .take(limit.saturating_add(1))
+                        .read_to_end(&mut buf)
+                        .map_err(|e| SandboxProviderError::Execution(e.to_string()))?;
+                    if buf.len() as u64 > limit {
+                        return Err(SandboxProviderError::Execution(format!(
+                            "file exceeds max_bytes limit ({limit})"
+                        )));
+                    }
+                    buf
+                } else {
+                    std::fs::read(&target)
+                        .map_err(|e| SandboxProviderError::Execution(e.to_string()))?
+                };
                 let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
                 Ok(SandboxFsResult {
                     ok: true,

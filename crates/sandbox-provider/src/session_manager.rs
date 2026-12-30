@@ -659,20 +659,29 @@ impl SessionSandboxManager {
                 }
             }
             let sid = trimmed_sid.unwrap_or("default").to_string();
-            let (provider, lease) = self
-                .ensure_session_sandbox_with_mode_read(
+            let (provider, lease) = if req.no_auto_provision {
+                self.resolve_existing_session_sandbox_with_mode_read(
+                    tenant_id,
+                    &sid,
+                    req.provider.as_deref(),
+                )
+                .await?
+            } else {
+                self.ensure_session_sandbox_with_mode_read(
                     tenant_id,
                     &sid,
                     req.provider.as_deref(),
                     None,
                 )
-                .await?;
+                .await?
+            };
             (cfg, sid, provider, lease)
         };
         let key = (tenant_id.to_string(), sid);
 
         let primary_id = self.active_provider_id();
         let fs_op = req.op;
+        let allow_fallback = !req.no_auto_provision;
         let res = provider.fs_op(&lease.sandbox_id, req.clone()).await;
         match res {
             Ok(out) => {
@@ -683,7 +692,8 @@ impl SessionSandboxManager {
                 Ok(out)
             }
             Err(primary_err)
-                if !has_override
+                if allow_fallback
+                    && !has_override
                     && provider.provider_id() == primary_id
                     && is_degradable_error(&primary_err) =>
             {

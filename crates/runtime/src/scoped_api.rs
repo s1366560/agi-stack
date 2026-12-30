@@ -6,6 +6,7 @@ mod desktop;
 mod events;
 pub mod guest;
 mod sandbox;
+pub use sandbox::{sanitize_confined_workspace_path, MAX_CONFINED_WORKSPACE_PATH_LEN};
 pub mod service;
 mod transport;
 

@@ -5,16 +5,18 @@
 use agistack_core::ports::CoreError;
 use agistack_runtime::ScopedSecretPort;
 use agistack_sandbox_provider::workspace_store_port::{
-    CommitSandboxAttachSpec, CompleteReconcileSpec, CreateWorkspaceSpec, PersistenceStatusUpdate,
-    ReconcilingWorkspaceRecord, SandboxTokenSecretPort, UpdateActiveSandboxStateSpec,
-    WorkspaceCoordinationPort, WorkspaceLeaseAcquireResult, WorkspaceLeaseGrant, WorkspaceRecord,
-    WorkspaceSessionBinding, WorkspaceVolumeGcRecord, DEFAULT_WORKSPACE_LEASE_TTL_MS,
+    CommitSandboxAttachSpec, CompleteReconcileSpec, CreateWorkspaceSpec, MarkReconcilingSpec,
+    PersistenceStatusUpdate, ReconcilingWorkspaceRecord, SandboxTokenSecretPort,
+    UpdateActiveSandboxStateSpec, WorkspaceCoordinationPort, WorkspaceLeaseAcquireResult,
+    WorkspaceLeaseGrant, WorkspaceRecord, WorkspaceSessionBinding, WorkspaceVolumeGcRecord,
+    DEFAULT_WORKSPACE_LEASE_TTL_MS,
 };
 use agistack_sandbox_provider::{SandboxProviderError, SandboxProviderResult};
 use agistack_storage_pg::{
     PgAgentWorkspaceRow, PgCommitSandboxAttach, PgCompleteReconcileInput, PgCreateWorkspaceInput,
-    PgPersistenceStatusUpdate, PgReconcilingWorkspaceRow, PgStore, PgUpdateActiveSandboxState,
-    PgVolumeGcRow, PgWorkspaceLeaseAcquireOutcome, PgWorkspaceSessionBindingRow, PgWorkspaceStore,
+    PgMarkReconcilingInput, PgPersistenceStatusUpdate, PgReconcilingWorkspaceRow, PgStore,
+    PgUpdateActiveSandboxState, PgVolumeGcRow, PgWorkspaceLeaseAcquireOutcome,
+    PgWorkspaceSessionBindingRow, PgWorkspaceStore,
 };
 use agistack_vault_auth::{ApplicationCredentialVault, SecretCipher};
 use async_trait::async_trait;
@@ -262,6 +264,12 @@ impl PgWorkspaceCoordinator {
             lease_ttl_ms: DEFAULT_WORKSPACE_LEASE_TTL_MS,
             provider_enforced_fencing,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_lease_ttl_ms(mut self, ttl_ms: i64) -> Self {
+        self.lease_ttl_ms = ttl_ms.max(100);
+        self
     }
 }
 
@@ -568,15 +576,16 @@ impl WorkspaceCoordinationPort for PgWorkspaceCoordinator {
             .map_err(map_core_err)
     }
 
-    async fn tx_mark_reconciling(
-        &self,
-        tenant_id: &str,
-        project_id: &str,
-        workspace_id: &str,
-        expected_intent_id: Option<&str>,
-    ) -> SandboxProviderResult<bool> {
+    async fn tx_mark_reconciling(&self, spec: MarkReconcilingSpec) -> SandboxProviderResult<bool> {
         self.store
-            .tx_mark_reconciling(tenant_id, project_id, workspace_id, expected_intent_id)
+            .tx_mark_reconciling(PgMarkReconcilingInput {
+                tenant_id: spec.tenant_id,
+                project_id: spec.project_id,
+                workspace_id: spec.workspace_id,
+                expected_intent_id: spec.expected_intent_id,
+                caller_lease_owner: spec.caller_lease_owner,
+                caller_lease_epoch: spec.caller_lease_epoch,
+            })
             .await
             .map_err(map_core_err)
     }
@@ -592,6 +601,7 @@ impl WorkspaceCoordinationPort for PgWorkspaceCoordinator {
                 workspace_id: spec.workspace_id,
                 expected_intent_id: spec.expected_intent_id,
                 caller_lease_owner: spec.caller_lease_owner,
+                caller_lease_epoch: spec.caller_lease_epoch,
                 preserve_interrupted: spec.preserve_interrupted,
             })
             .await

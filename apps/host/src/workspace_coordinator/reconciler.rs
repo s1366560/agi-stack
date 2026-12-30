@@ -30,9 +30,144 @@ pub struct WorkspaceReconcileReport {
     pub errors: usize,
 }
 
+/// Short PG fencing lease TTL acquired by the background cluster reconciler before inspecting
+/// or mutating any remote sandbox (NEW-C2).
+const RECONCILER_LEASE_TTL_MS: i64 = 30_000;
+
+async fn reconcile_leased_workspace(
+    coord: &dyn WorkspaceCoordinationPort,
+    provider: &dyn CloudSandboxProvider,
+    candidate: &agistack_sandbox_provider::WorkspaceRecord,
+    grant: &agistack_sandbox_provider::WorkspaceLeaseGrant,
+    report: &mut WorkspaceReconcileReport,
+) {
+    let ws = match coord
+        .get_workspace(
+            &candidate.tenant_id,
+            &candidate.project_id,
+            &candidate.workspace_id,
+        )
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return,
+        Err(err) => {
+            report.errors += 1;
+            tracing::warn!(
+                workspace_id = %candidate.workspace_id,
+                error = %err,
+                "failed to re-read workspace under reconciler lease"
+            );
+            return;
+        }
+    };
+    if matches!(ws.lifecycle_state.as_str(), "deleting" | "deleted") {
+        return;
+    }
+    let still_needs_reconcile = ws.lifecycle_state == "reconciling"
+        || (ws.pending_create_intent_id.is_some()
+            && ws.pending_create_intent_id == candidate.pending_create_intent_id);
+    if !still_needs_reconcile {
+        return;
+    }
+    let Some(vol_id) = ws.cube_volume_id.as_deref() else {
+        return;
+    };
+    let pending_intent =
+        ws.pending_create_intent_id
+            .as_ref()
+            .map(|intent_id| PendingCreateIntent {
+                intent_id: intent_id.clone(),
+                lease_epoch: ws.pending_create_lease_epoch.unwrap_or(0),
+                started_at_ms: ws.pending_create_started_at_ms.unwrap_or(0).max(0) as u64,
+            });
+    let req = WorkspaceReconcileRequest {
+        tenant_id: ws.tenant_id.clone(),
+        project_id: ws.project_id.clone(),
+        workspace_id: ws.workspace_id.clone(),
+        volume_id: vol_id.to_string(),
+        known_active_sandbox_id: ws.active_sandbox_id.clone(),
+        current_lease_epoch: grant.lease_epoch,
+        pending_intent,
+        provider_enforced_fencing: coord.provider_enforced_fencing(),
+        include_readonly_mounts: false,
+    };
+    match reconcile_workspace_attachments(provider, &req).await {
+        Ok(WorkspaceReconcileOutcome::Cleared {
+            destroyed_sandbox_ids,
+            ..
+        }) => {
+            for dead_id in &destroyed_sandbox_ids {
+                let _ = coord
+                    .token_vault()
+                    .delete_token(&ws.tenant_id, dead_id)
+                    .await;
+            }
+            if let Some(ref prev_sbx) = ws.active_sandbox_id {
+                let _ = coord
+                    .token_vault()
+                    .delete_token(&ws.tenant_id, prev_sbx)
+                    .await;
+            }
+            match coord
+                .tx_complete_reconcile_condition_a(
+                    agistack_sandbox_provider::CompleteReconcileSpec {
+                        tenant_id: ws.tenant_id.clone(),
+                        project_id: ws.project_id.clone(),
+                        workspace_id: ws.workspace_id.clone(),
+                        expected_intent_id: ws.pending_create_intent_id.clone(),
+                        caller_lease_owner: Some(grant.lease_owner.clone()),
+                        caller_lease_epoch: Some(grant.lease_epoch),
+                        preserve_interrupted: false,
+                    },
+                )
+                .await
+            {
+                Ok(true) => report.reconciled_cleared += 1,
+                Ok(false) => {}
+                Err(err) => {
+                    report.errors += 1;
+                    tracing::warn!(
+                        workspace_id = %ws.workspace_id,
+                        error = %err,
+                        "failed to commit Condition A reconcile completion"
+                    );
+                }
+            }
+        }
+        Ok(WorkspaceReconcileOutcome::HoldReconciling {
+            destroyed_sandbox_ids,
+            reason,
+            ..
+        }) => {
+            for dead_id in &destroyed_sandbox_ids {
+                let _ = coord
+                    .token_vault()
+                    .delete_token(&ws.tenant_id, dead_id)
+                    .await;
+            }
+            report.reconciled_held += 1;
+            tracing::debug!(
+                workspace_id = %ws.workspace_id,
+                reason = %reason,
+                "holding workspace in reconciling state (fail-closed)"
+            );
+        }
+        Err(err) => {
+            report.errors += 1;
+            tracing::warn!(
+                workspace_id = %ws.workspace_id,
+                error = %err,
+                "reconciling workspace probe failed; keeping fail-closed"
+            );
+        }
+    }
+}
+
 /// Execute one complete cluster reconciliation pass covering:
-/// 1. `reconciling` workspaces (Condition A via Cube native `GET /sandboxes` + `DELETE`,
-///    strictly remaining Fail-Closed when list is empty without Provider-side fencing);
+/// 1. `reconciling` workspaces (fenced by short PG lease, Condition A via Cube native
+///    `GET /sandboxes` + `DELETE`, strictly remaining Fail-Closed when list is empty without
+///    Provider-side fencing);
 /// 2. stuck `provisioning` workspaces (`GET /volumes/{id}` -> `ready` or `failed`);
 /// 3. `workspace_volume_gc_queue` (`DELETE /volumes/{id}`, handling `409 VolumeInUse` by
 ///    terminating orphan sandboxes before retrying, and calling `confirm_volume_deleted`
@@ -43,104 +178,56 @@ pub async fn run_workspace_reconcile_pass(
 ) -> WorkspaceReconcileReport {
     let mut report = WorkspaceReconcileReport::default();
 
-    // 1. Reconcile `reconciling` workspaces (and expired-lease abandoned TX-Intents).
+    // 1. Reconcile `reconciling` workspaces (and expired-lease abandoned TX-Intents) strictly
+    //    under a short PG fencing lease so a stale reconciler can never destroy a peer Pod's
+    //    newly attached sandbox or Vault token (NEW-C2).
     match coord.list_reconciling_workspaces(64).await {
         Ok(workspaces) => {
             for item in workspaces {
-                let ws = item.workspace;
-                let live_lease_epoch = item.lease_epoch;
-                let Some(vol_id) = ws.cube_volume_id.as_deref() else {
+                let candidate = item.workspace;
+                if candidate.cube_volume_id.is_none() {
                     continue;
-                };
-                let pending_intent =
-                    ws.pending_create_intent_id
-                        .as_ref()
-                        .map(|intent_id| PendingCreateIntent {
-                            intent_id: intent_id.clone(),
-                            lease_epoch: ws.pending_create_lease_epoch.unwrap_or(0),
-                            started_at_ms: ws.pending_create_started_at_ms.unwrap_or(0).max(0)
-                                as u64,
-                        });
-                let req = WorkspaceReconcileRequest {
-                    tenant_id: ws.tenant_id.clone(),
-                    project_id: ws.project_id.clone(),
-                    workspace_id: ws.workspace_id.clone(),
-                    volume_id: vol_id.to_string(),
-                    known_active_sandbox_id: ws.active_sandbox_id.clone(),
-                    current_lease_epoch: live_lease_epoch,
-                    pending_intent,
-                    provider_enforced_fencing: coord.provider_enforced_fencing(),
-                    include_readonly_mounts: false,
-                };
-                match reconcile_workspace_attachments(provider, &req).await {
-                    Ok(WorkspaceReconcileOutcome::Cleared {
-                        destroyed_sandbox_ids,
-                        ..
-                    }) => {
-                        for dead_id in &destroyed_sandbox_ids {
-                            let _ = coord
-                                .token_vault()
-                                .delete_token(&ws.tenant_id, dead_id)
-                                .await;
-                        }
-                        if let Some(ref prev_sbx) = ws.active_sandbox_id {
-                            let _ = coord
-                                .token_vault()
-                                .delete_token(&ws.tenant_id, prev_sbx)
-                                .await;
-                        }
-                        match coord
-                            .tx_complete_reconcile_condition_a(
-                                agistack_sandbox_provider::CompleteReconcileSpec {
-                                    tenant_id: ws.tenant_id.clone(),
-                                    project_id: ws.project_id.clone(),
-                                    workspace_id: ws.workspace_id.clone(),
-                                    expected_intent_id: ws.pending_create_intent_id.clone(),
-                                    caller_lease_owner: None,
-                                    preserve_interrupted: false,
-                                },
-                            )
-                            .await
-                        {
-                            Ok(true) => report.reconciled_cleared += 1,
-                            Ok(false) => {}
-                            Err(err) => {
-                                report.errors += 1;
-                                tracing::warn!(
-                                    workspace_id = %ws.workspace_id,
-                                    error = %err,
-                                    "failed to commit Condition A reconcile completion"
-                                );
-                            }
-                        }
+                }
+                let reconciler_owner = format!(
+                    "reconciler:{}:{}",
+                    coord.replica_id(),
+                    candidate.workspace_id
+                );
+                let grant = match coord
+                    .acquire_lease(
+                        &candidate.tenant_id,
+                        &candidate.project_id,
+                        &candidate.workspace_id,
+                        &reconciler_owner,
+                        RECONCILER_LEASE_TTL_MS,
+                    )
+                    .await
+                {
+                    Ok(agistack_sandbox_provider::WorkspaceLeaseAcquireResult::Acquired(g)) => g,
+                    Ok(agistack_sandbox_provider::WorkspaceLeaseAcquireResult::Held { .. }) => {
+                        continue;
                     }
-                    Ok(WorkspaceReconcileOutcome::HoldReconciling {
-                        destroyed_sandbox_ids,
-                        reason,
-                        ..
-                    }) => {
-                        for dead_id in &destroyed_sandbox_ids {
-                            let _ = coord
-                                .token_vault()
-                                .delete_token(&ws.tenant_id, dead_id)
-                                .await;
-                        }
-                        report.reconciled_held += 1;
-                        tracing::debug!(
-                            workspace_id = %ws.workspace_id,
-                            reason = %reason,
-                            "holding workspace in reconciling state (fail-closed)"
-                        );
-                    }
+                    Err(SandboxProviderError::Conflict(_)) => continue,
                     Err(err) => {
                         report.errors += 1;
                         tracing::warn!(
-                            workspace_id = %ws.workspace_id,
+                            workspace_id = %candidate.workspace_id,
                             error = %err,
-                            "reconciling workspace probe failed; keeping fail-closed"
+                            "failed to acquire reconciler lease"
                         );
+                        continue;
                     }
-                }
+                };
+                reconcile_leased_workspace(coord, provider, &candidate, &grant, &mut report).await;
+                let _ = coord
+                    .release_lease(
+                        &candidate.tenant_id,
+                        &candidate.project_id,
+                        &candidate.workspace_id,
+                        &grant.lease_owner,
+                        grant.lease_epoch,
+                    )
+                    .await;
             }
         }
         Err(err) => {

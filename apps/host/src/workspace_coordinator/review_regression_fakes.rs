@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 
 use agistack_core::ports::CoreError;
 use agistack_sandbox_provider::workspace_store_port::{
-    CommitSandboxAttachSpec, CompleteReconcileSpec, CreateWorkspaceSpec, PersistenceStatusUpdate,
-    ReconcilingWorkspaceRecord, SandboxTokenSecretPort, UpdateActiveSandboxStateSpec,
-    WorkspaceCoordinationPort, WorkspaceLeaseAcquireResult, WorkspaceLeaseGrant, WorkspaceRecord,
-    WorkspaceSessionBinding, WorkspaceVolumeGcRecord,
+    CommitSandboxAttachSpec, CompleteReconcileSpec, CreateWorkspaceSpec, MarkReconcilingSpec,
+    PersistenceStatusUpdate, ReconcilingWorkspaceRecord, SandboxTokenSecretPort,
+    UpdateActiveSandboxStateSpec, WorkspaceCoordinationPort, WorkspaceLeaseAcquireResult,
+    WorkspaceLeaseGrant, WorkspaceRecord, WorkspaceSessionBinding, WorkspaceVolumeGcRecord,
 };
 use agistack_sandbox_provider::{SandboxProviderError, SandboxProviderResult};
 use async_trait::async_trait;
@@ -83,8 +83,9 @@ pub(super) struct FakeCoordState {
 }
 
 pub(super) struct FakeCoordinator {
-    pub(super) state: Mutex<FakeCoordState>,
-    pub(super) vault: FaultyTokenVault,
+    pub(super) state: Arc<Mutex<FakeCoordState>>,
+    pub(super) vault: Arc<FaultyTokenVault>,
+    replica: String,
     ttl_ms: i64,
     provider_fencing: bool,
 }
@@ -92,10 +93,21 @@ pub(super) struct FakeCoordinator {
 impl FakeCoordinator {
     pub(super) fn new(ttl_ms: i64, provider_fencing: bool) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(FakeCoordState::default()),
-            vault: FaultyTokenVault::default(),
+            state: Arc::new(Mutex::new(FakeCoordState::default())),
+            vault: Arc::new(FaultyTokenVault::default()),
+            replica: "pod-reg".into(),
             ttl_ms,
             provider_fencing,
+        })
+    }
+
+    pub(super) fn as_peer(&self, replica_id: &str) -> Arc<Self> {
+        Arc::new(Self {
+            state: Arc::clone(&self.state),
+            vault: Arc::clone(&self.vault),
+            replica: replica_id.into(),
+            ttl_ms: self.ttl_ms,
+            provider_fencing: self.provider_fencing,
         })
     }
 }
@@ -103,7 +115,7 @@ impl FakeCoordinator {
 #[async_trait]
 impl WorkspaceCoordinationPort for FakeCoordinator {
     fn replica_id(&self) -> &str {
-        "pod-reg"
+        &self.replica
     }
     fn default_project_id(&self) -> &str {
         "proj-reg"
@@ -115,7 +127,7 @@ impl WorkspaceCoordinationPort for FakeCoordinator {
         self.provider_fencing
     }
     fn token_vault(&self) -> &dyn SandboxTokenSecretPort {
-        &self.vault
+        self.vault.as_ref()
     }
 
     async fn find_workspace_for_session(
@@ -440,18 +452,28 @@ impl WorkspaceCoordinationPort for FakeCoordinator {
         Ok(false)
     }
 
-    async fn tx_mark_reconciling(
-        &self,
-        tenant_id: &str,
-        project_id: &str,
-        workspace_id: &str,
-        _: Option<&str>,
-    ) -> SandboxProviderResult<bool> {
+    async fn tx_mark_reconciling(&self, spec: MarkReconcilingSpec) -> SandboxProviderResult<bool> {
         let mut s = self.state.lock().unwrap();
-        if let Some(ws) =
-            s.workspaces
-                .get_mut(&(tenant_id.into(), project_id.into(), workspace_id.into()))
-        {
+        let key = (spec.tenant_id, spec.project_id, spec.workspace_id);
+        let now = Instant::now();
+        let lease_live = s
+            .leases
+            .get(&key)
+            .is_some_and(|l| l.owner.is_some() && l.expires_at.is_some_and(|e| e > now));
+        if spec.caller_lease_owner.is_some() || spec.caller_lease_epoch.is_some() {
+            let matches = s.leases.get(&key).is_some_and(|l| {
+                l.owner == spec.caller_lease_owner && Some(l.epoch) == spec.caller_lease_epoch
+            });
+            if !matches {
+                return Ok(false);
+            }
+        } else if lease_live {
+            return Ok(false);
+        }
+        if let Some(ws) = s.workspaces.get_mut(&key) {
+            if ws.pending_create_intent_id != spec.expected_intent_id {
+                return Ok(false);
+            }
             ws.lifecycle_state = "reconciling".into();
             return Ok(true);
         }
@@ -464,16 +486,30 @@ impl WorkspaceCoordinationPort for FakeCoordinator {
     ) -> SandboxProviderResult<bool> {
         let mut s = self.state.lock().unwrap();
         let key = (spec.tenant_id, spec.project_id, spec.workspace_id);
+        if spec.caller_lease_owner.is_some() != spec.caller_lease_epoch.is_some() {
+            return Ok(false);
+        }
         let now = Instant::now();
-        let lease_absent_or_expired = s
+        let lease_is_live = s
             .leases
             .get(&key)
-            .is_none_or(|l| l.owner.is_none() || l.expires_at.is_none_or(|e| e <= now));
-        let owned = spec.caller_lease_owner.as_deref().is_some_and(|o| {
-            s.leases
+            .is_some_and(|l| l.owner.is_some() && l.expires_at.is_some_and(|e| e > now));
+        let lease_absent_or_expired = !lease_is_live;
+        let owned = match (spec.caller_lease_owner.as_deref(), spec.caller_lease_epoch) {
+            (Some(o), Some(ep)) => s
+                .leases
                 .get(&key)
-                .is_some_and(|l| l.owner.as_deref() == Some(o))
-        });
+                .is_some_and(|l| lease_is_live && l.owner.as_deref() == Some(o) && l.epoch == ep),
+            _ => false,
+        };
+        if let Some(caller_ep) = spec.caller_lease_epoch {
+            if s.leases.get(&key).is_none_or(|l| l.epoch != caller_ep) {
+                return Ok(false);
+            }
+        }
+        if lease_is_live && !owned {
+            return Ok(false);
+        }
         let Some(ws) = s.workspaces.get_mut(&key) else {
             return Ok(false);
         };
@@ -482,10 +518,8 @@ impl WorkspaceCoordinationPort for FakeCoordinator {
         {
             return Ok(false);
         }
-        if let Some(exp) = spec.expected_intent_id.as_deref() {
-            if ws.pending_create_intent_id.as_deref() != Some(exp) {
-                return Ok(false);
-            }
+        if ws.pending_create_intent_id != spec.expected_intent_id {
+            return Ok(false);
         }
         ws.lifecycle_state = "ready".into();
         ws.pending_create_intent_id = None;
@@ -507,15 +541,24 @@ impl WorkspaceCoordinationPort for FakeCoordinator {
         tenant_id: &str,
         project_id: &str,
         workspace_id: &str,
-        _: &str,
-        _: i64,
+        lease_owner: &str,
+        lease_epoch: i64,
         expected_sandbox_id: &str,
     ) -> SandboxProviderResult<bool> {
         let mut s = self.state.lock().unwrap();
-        if let Some(ws) =
-            s.workspaces
-                .get_mut(&(tenant_id.into(), project_id.into(), workspace_id.into()))
-        {
+        let key = (tenant_id.into(), project_id.into(), workspace_id.into());
+        let now = Instant::now();
+        let valid_lease = s.leases.get(&key).is_some_and(|l| {
+            l.owner.as_deref() == Some(lease_owner)
+                && l.epoch == lease_epoch
+                && l.expires_at.is_some_and(|e| e > now)
+        });
+        if !valid_lease {
+            return Err(SandboxProviderError::Conflict(
+                "WORKSPACE_LEASE_EXPIRED".into(),
+            ));
+        }
+        if let Some(ws) = s.workspaces.get_mut(&key) {
             if ws.active_sandbox_id.as_deref() == Some(expected_sandbox_id) {
                 ws.active_sandbox_id = None;
                 ws.active_sandbox_state = None;

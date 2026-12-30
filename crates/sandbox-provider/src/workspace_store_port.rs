@@ -185,7 +185,19 @@ pub struct CompleteReconcileSpec {
     pub workspace_id: String,
     pub expected_intent_id: Option<String>,
     pub caller_lease_owner: Option<String>,
+    pub caller_lease_epoch: Option<i64>,
     pub preserve_interrupted: bool,
+}
+
+/// Parameters for intent- and lease-fenced transition to `'reconciling'` (NEW-M2).
+#[derive(Debug, Clone)]
+pub struct MarkReconcilingSpec {
+    pub tenant_id: String,
+    pub project_id: String,
+    pub workspace_id: String,
+    pub expected_intent_id: Option<String>,
+    pub caller_lease_owner: Option<String>,
+    pub caller_lease_epoch: Option<i64>,
 }
 
 /// Parameters for fenced `active_sandbox_state` transitions (e.g. `'paused'` / `'running'`).
@@ -346,13 +358,7 @@ pub trait WorkspaceCoordinationPort: Send + Sync {
         intent_id: &str,
     ) -> SandboxProviderResult<bool>;
 
-    async fn tx_mark_reconciling(
-        &self,
-        tenant_id: &str,
-        project_id: &str,
-        workspace_id: &str,
-        expected_intent_id: Option<&str>,
-    ) -> SandboxProviderResult<bool>;
+    async fn tx_mark_reconciling(&self, spec: MarkReconcilingSpec) -> SandboxProviderResult<bool>;
 
     async fn tx_complete_reconcile_condition_a(
         &self,

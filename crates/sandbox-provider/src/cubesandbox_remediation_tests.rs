@@ -475,6 +475,8 @@ async fn envd_http_502_503_504_map_to_unavailable_and_trigger_mid_session_fallba
                             provider: None,
                             content_base64: Some("YQ==".into()),
                             recursive: false,
+                            no_auto_provision: false,
+                            max_bytes: None,
                         },
                     )
                     .await

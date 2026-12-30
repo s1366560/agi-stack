@@ -60,10 +60,10 @@ pub use tunnel_broker::{
 };
 pub use workspace_store::{
     generate_cube_volume_id, validate_cube_volume_id, PgAgentWorkspaceRow, PgCommitSandboxAttach,
-    PgCompleteReconcileInput, PgCreateWorkspaceInput, PgPersistenceStatusUpdate,
-    PgReconcilingWorkspaceRow, PgRecordVmSnapshot, PgRecordVolumeVersion,
-    PgUpdateActiveSandboxState, PgVmSnapshotRow, PgVolumeGcRow, PgVolumeVersionRow,
-    PgWorkspaceActor, PgWorkspaceLeaseAcquireOutcome, PgWorkspaceLeaseRow,
+    PgCompleteReconcileInput, PgCreateWorkspaceInput, PgMarkReconcilingInput,
+    PgPersistenceStatusUpdate, PgReconcilingWorkspaceRow, PgRecordVmSnapshot,
+    PgRecordVolumeVersion, PgUpdateActiveSandboxState, PgVmSnapshotRow, PgVolumeGcRow,
+    PgVolumeVersionRow, PgWorkspaceActor, PgWorkspaceLeaseAcquireOutcome, PgWorkspaceLeaseRow,
     PgWorkspaceSessionBindingRow, PgWorkspaceStore,
 };
 

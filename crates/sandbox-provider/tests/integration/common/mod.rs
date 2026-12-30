@@ -130,6 +130,8 @@ pub fn fs_write_req(path: &str, content_b64: String) -> SandboxFsRequest {
         provider: None,
         content_base64: Some(content_b64),
         recursive: false,
+        no_auto_provision: false,
+        max_bytes: None,
     }
 }
 
@@ -142,6 +144,8 @@ pub fn fs_read_req(path: &str) -> SandboxFsRequest {
         provider: None,
         content_base64: None,
         recursive: false,
+        no_auto_provision: false,
+        max_bytes: None,
     }
 }
 

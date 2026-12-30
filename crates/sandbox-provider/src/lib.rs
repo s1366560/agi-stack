@@ -63,11 +63,11 @@ pub use workspace_reconcile::{
     META_LEASE_EPOCH, META_PROJECT_ID, META_TENANT_ID, META_VOLUME_ID, META_WORKSPACE_ID,
 };
 pub use workspace_store_port::{
-    CommitSandboxAttachSpec, CompleteReconcileSpec, CreateWorkspaceSpec, PersistenceStatusUpdate,
-    ReconcilingWorkspaceRecord, SandboxTokenSecretPort, UpdateActiveSandboxStateSpec,
-    WorkspaceCoordinationPort, WorkspaceLeaseAcquireResult, WorkspaceLeaseGrant, WorkspaceRecord,
-    WorkspaceSessionBinding, WorkspaceVmSnapshotRecord, WorkspaceVolumeGcRecord,
-    WorkspaceVolumeVersionRecord, DEFAULT_WORKSPACE_LEASE_TTL_MS,
+    CommitSandboxAttachSpec, CompleteReconcileSpec, CreateWorkspaceSpec, MarkReconcilingSpec,
+    PersistenceStatusUpdate, ReconcilingWorkspaceRecord, SandboxTokenSecretPort,
+    UpdateActiveSandboxStateSpec, WorkspaceCoordinationPort, WorkspaceLeaseAcquireResult,
+    WorkspaceLeaseGrant, WorkspaceRecord, WorkspaceSessionBinding, WorkspaceVmSnapshotRecord,
+    WorkspaceVolumeGcRecord, WorkspaceVolumeVersionRecord, DEFAULT_WORKSPACE_LEASE_TTL_MS,
 };
 
 #[cfg(test)]
@@ -327,6 +327,8 @@ mod tests {
                             provider: None,
                             content_base64: Some(b64.clone()),
                             recursive: false,
+                            no_auto_provision: false,
+                            max_bytes: None,
                         },
                     )
                     .await
@@ -343,6 +345,8 @@ mod tests {
                             provider: None,
                             content_base64: None,
                             recursive: false,
+                            no_auto_provision: false,
+                            max_bytes: None,
                         },
                     )
                     .await
@@ -393,6 +397,8 @@ mod tests {
                     provider: None,
                     content_base64: Some(b64),
                     recursive: false,
+                    no_auto_provision: false,
+                    max_bytes: None,
                 },
             )
             .await

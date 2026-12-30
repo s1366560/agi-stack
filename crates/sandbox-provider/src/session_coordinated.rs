@@ -9,9 +9,7 @@ use agistack_runtime::SandboxFsOp;
 use crate::provider::{
     now_ms, CloudSandboxProvider, SandboxProviderError, SandboxProviderResult, SandboxState,
 };
-use crate::provider_workspace::{
-    verify_durable_volume_mounts_contract, VolumeCreateSpec, VolumeMountSpec,
-};
+use crate::provider_workspace::{verify_durable_volume_mounts_contract, VolumeMountSpec};
 use crate::session_coordinated_reconnect::{
     CoordinatedLeaseHeartbeat, PostCreateCleanupContext, WarmReconnectContext,
 };
@@ -212,13 +210,7 @@ impl SessionSandboxManager {
         })?;
         if ws.lifecycle_state == "provisioning" {
             if provider.get_volume(&vol_id).await?.is_none() {
-                provider
-                    .create_volume(VolumeCreateSpec {
-                        name: vol_id.clone(),
-                        driver: ws.volume_driver.clone(),
-                        private_data: None,
-                    })
-                    .await?;
+                Self::create_volume_idempotent(provider, &vol_id, ws.volume_driver.clone()).await?;
             }
             let _ = coord
                 .mark_workspace_ready(&ws.tenant_id, &ws.project_id, &ws.workspace_id)
@@ -302,14 +294,7 @@ impl SessionSandboxManager {
                 .await;
         }
 
-        if let Err(err) = provider
-            .create_volume(VolumeCreateSpec {
-                name: vol_id.clone(),
-                driver: Some(driver),
-                private_data: None,
-            })
-            .await
-        {
+        if let Err(err) = Self::create_volume_idempotent(provider, &vol_id, Some(driver)).await {
             if is_definite_non_creating_error(&err) {
                 let _ = coord
                     .mark_workspace_failed(&key.0, &project_id, &workspace_id)
@@ -398,8 +383,9 @@ impl SessionSandboxManager {
             .acquire_or_renew_coordinated_lease(coord, key, &ws_initial)
             .await?;
 
-        // Re-read latest authoritative row after acquiring the PG single-writer lease.
-        let mut ws = coord
+        let outcome: SandboxProviderResult<SessionSandboxLease> = async {
+            // Re-read latest authoritative row after acquiring the PG single-writer lease.
+            let mut ws = coord
             .get_workspace(
                 &ws_initial.tenant_id,
                 &ws_initial.project_id,
@@ -470,6 +456,7 @@ impl SessionSandboxManager {
                             workspace_id: ws.workspace_id.clone(),
                             expected_intent_id: ws.pending_create_intent_id.clone(),
                             caller_lease_owner: Some(grant.lease_owner.clone()),
+                            caller_lease_epoch: Some(grant.lease_epoch),
                             preserve_interrupted: grant.dirty_exec_in_flight,
                         })
                         .await?;
@@ -489,27 +476,25 @@ impl SessionSandboxManager {
                             .delete_token(&ws.tenant_id, dead_id)
                             .await;
                     }
-                    let _ = coord
-                        .tx_mark_reconciling(
-                            &ws.tenant_id,
-                            &ws.project_id,
-                            &ws.workspace_id,
-                            ws.pending_create_intent_id.as_deref(),
-                        )
-                        .await;
+                    self.mark_reconciling_fenced(
+                        coord,
+                        &ws,
+                        &grant,
+                        ws.pending_create_intent_id.as_deref(),
+                    )
+                    .await;
                     return Err(SandboxProviderError::Conflict(format!(
                         "WORKSPACE_RECONCILING: {reason}"
                     )));
                 }
                 Err(err) => {
-                    let _ = coord
-                        .tx_mark_reconciling(
-                            &ws.tenant_id,
-                            &ws.project_id,
-                            &ws.workspace_id,
-                            ws.pending_create_intent_id.as_deref(),
-                        )
-                        .await;
+                    self.mark_reconciling_fenced(
+                        coord,
+                        &ws,
+                        &grant,
+                        ws.pending_create_intent_id.as_deref(),
+                    )
+                    .await;
                     return Err(SandboxProviderError::Conflict(format!(
                         "WORKSPACE_RECONCILING: reconciliation probe failed: {err}"
                     )));
@@ -742,6 +727,7 @@ impl SessionSandboxManager {
                                 workspace_id: ws.workspace_id.clone(),
                                 expected_intent_id: Some(intent_id.clone()),
                                 caller_lease_owner: Some(grant.lease_owner.clone()),
+                                caller_lease_epoch: Some(grant.lease_epoch),
                                 preserve_interrupted: false,
                             })
                             .await;
@@ -758,26 +744,14 @@ impl SessionSandboxManager {
                                 .delete_token(&ws.tenant_id, dead_id)
                                 .await;
                         }
-                        let _ = coord
-                            .tx_mark_reconciling(
-                                &ws.tenant_id,
-                                &ws.project_id,
-                                &ws.workspace_id,
-                                Some(&intent_id),
-                            )
+                        self.mark_reconciling_fenced(coord, &ws, &grant, Some(&intent_id))
                             .await;
                         Err(SandboxProviderError::Conflict(format!(
                             "WORKSPACE_RECONCILING: ambiguous create_sandbox failure ({err}); {reason}"
                         )))
                     }
                     Err(rec_err) => {
-                        let _ = coord
-                            .tx_mark_reconciling(
-                                &ws.tenant_id,
-                                &ws.project_id,
-                                &ws.workspace_id,
-                                Some(&intent_id),
-                            )
+                        self.mark_reconciling_fenced(coord, &ws, &grant, Some(&intent_id))
                             .await;
                         Err(SandboxProviderError::Conflict(format!(
                             "WORKSPACE_RECONCILING: ambiguous create_sandbox failure ({err}) and reconciliation error ({rec_err})"
@@ -786,5 +760,28 @@ impl SessionSandboxManager {
                 }
             }
         }
+        }
+        .await;
+
+        if outcome.is_err() {
+            if let Ok(mut map) = self.coordinated_leases.write() {
+                if map
+                    .get(key)
+                    .is_some_and(|cur| cur.lease_epoch == grant.lease_epoch)
+                {
+                    map.remove(key);
+                }
+            }
+            let _ = coord
+                .release_lease(
+                    &ws_initial.tenant_id,
+                    &ws_initial.project_id,
+                    &ws_initial.workspace_id,
+                    &grant.lease_owner,
+                    grant.lease_epoch,
+                )
+                .await;
+        }
+        outcome
     }
 }

@@ -192,6 +192,8 @@ impl GuestHostApi {
                     provider: None,
                     content_base64: None,
                     recursive: false,
+                    no_auto_provision: true,
+                    max_bytes: Some(768 * 1024),
                 },
             )
             .await

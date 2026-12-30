@@ -234,8 +234,11 @@ impl PgWorkspaceStore {
     }
 
     /// Strictly called ONLY after CubeSandbox confirms `DELETE /volumes/{id}` (`200`/`204`/`404`):
-    /// removes the GC queue row and marks `agent_workspaces.lifecycle_state = 'deleted'`.
-    /// Returns `Ok(false)` without mutating `agent_workspaces` if the queue row does not exist.
+    /// locks `(agent_workspaces, workspace_leases)` FIRST (matching `mark_deleting_and_enqueue_volume_gc`
+    /// to prevent AB-BA deadlocks), verifies `lifecycle_state == 'deleting'`, removes the GC queue row,
+    /// and marks `agent_workspaces.lifecycle_state = 'deleted'`.
+    /// Returns `Ok(false)` without mutating `agent_workspaces` if the workspace is not `'deleting'`
+    /// or the queue row does not exist.
     pub async fn confirm_volume_deleted(
         &self,
         tenant_id: &str,
@@ -245,12 +248,28 @@ impl PgWorkspaceStore {
     ) -> CoreResult<bool> {
         let tenant_id = normalize_tenant(tenant_id);
         let project_id = normalize_project(project_id);
+        let workspace_id = workspace_id.trim();
 
         let mut tx = self
             .lease_pool
             .begin()
             .await
             .map_err(|e| CoreError::Storage(format!("pg confirm volume deleted begin: {e}")))?;
+
+        let Some(locked) =
+            lock_workspace_and_lease(&mut tx, &tenant_id, &project_id, workspace_id).await?
+        else {
+            tx.commit().await.map_err(|e| {
+                CoreError::Storage(format!("pg confirm volume deleted noop commit: {e}"))
+            })?;
+            return Ok(false);
+        };
+        if locked.lifecycle_state != "deleting" {
+            tx.commit().await.map_err(|e| {
+                CoreError::Storage(format!("pg confirm volume deleted noop commit: {e}"))
+            })?;
+            return Ok(false);
+        }
 
         let deleted = sqlx::query(
             "DELETE FROM workspace_volume_gc_queue
@@ -259,7 +278,7 @@ impl PgWorkspaceStore {
         )
         .bind(&tenant_id)
         .bind(&project_id)
-        .bind(workspace_id.trim())
+        .bind(workspace_id)
         .bind(cube_volume_id.trim())
         .execute(&mut *tx)
         .await
@@ -288,7 +307,7 @@ impl PgWorkspaceStore {
         )
         .bind(&tenant_id)
         .bind(&project_id)
-        .bind(workspace_id.trim())
+        .bind(workspace_id)
         .bind(now_ms)
         .execute(&mut *tx)
         .await

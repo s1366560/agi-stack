@@ -6,10 +6,10 @@ use agistack_runtime::{
     ScopedSecretPort,
 };
 use agistack_sandbox_provider::workspace_store_port::{
-    CommitSandboxAttachSpec, CompleteReconcileSpec, CreateWorkspaceSpec, PersistenceStatusUpdate,
-    ReconcilingWorkspaceRecord, SandboxTokenSecretPort, UpdateActiveSandboxStateSpec,
-    WorkspaceCoordinationPort, WorkspaceLeaseAcquireResult, WorkspaceLeaseGrant, WorkspaceRecord,
-    WorkspaceSessionBinding, WorkspaceVolumeGcRecord,
+    CommitSandboxAttachSpec, CompleteReconcileSpec, CreateWorkspaceSpec, MarkReconcilingSpec,
+    PersistenceStatusUpdate, ReconcilingWorkspaceRecord, SandboxTokenSecretPort,
+    UpdateActiveSandboxStateSpec, WorkspaceCoordinationPort, WorkspaceLeaseAcquireResult,
+    WorkspaceLeaseGrant, WorkspaceRecord, WorkspaceSessionBinding, WorkspaceVolumeGcRecord,
 };
 use agistack_sandbox_provider::{
     CloudSandboxProvider, ProviderHealth, SandboxCreateSpec, SandboxInstance,
@@ -220,15 +220,21 @@ impl WorkspaceCoordinationPort for InMemoryCoordinator {
     }
     async fn acquire_lease(
         &self,
-        _tenant_id: &str,
-        _project_id: &str,
-        _workspace_id: &str,
+        tenant_id: &str,
+        project_id: &str,
+        workspace_id: &str,
         owner: &str,
         _ttl_ms: i64,
     ) -> SandboxProviderResult<WorkspaceLeaseAcquireResult> {
+        let s = self.state.lock().unwrap();
+        let next_epoch = s
+            .workspaces
+            .get(&(tenant_id.into(), project_id.into(), workspace_id.into()))
+            .and_then(|ws| ws.pending_create_lease_epoch)
+            .map_or(1, |e| e + 1);
         Ok(WorkspaceLeaseAcquireResult::Acquired(WorkspaceLeaseGrant {
             lease_owner: owner.into(),
-            lease_epoch: 1,
+            lease_epoch: next_epoch,
             lease_expires_at_ms: i64::MAX,
             took_over_expired: false,
             dirty_exec_in_flight: false,
@@ -294,13 +300,7 @@ impl WorkspaceCoordinationPort for InMemoryCoordinator {
     ) -> SandboxProviderResult<bool> {
         Ok(true)
     }
-    async fn tx_mark_reconciling(
-        &self,
-        _tenant_id: &str,
-        _project_id: &str,
-        _workspace_id: &str,
-        _expected_intent_id: Option<&str>,
-    ) -> SandboxProviderResult<bool> {
+    async fn tx_mark_reconciling(&self, _spec: MarkReconcilingSpec) -> SandboxProviderResult<bool> {
         Ok(true)
     }
     async fn tx_complete_reconcile_condition_a(
@@ -312,10 +312,8 @@ impl WorkspaceCoordinationPort for InMemoryCoordinator {
             s.workspaces
                 .get_mut(&(spec.tenant_id, spec.project_id, spec.workspace_id))
         {
-            if let Some(exp) = spec.expected_intent_id.as_deref() {
-                if ws.pending_create_intent_id.as_deref() != Some(exp) {
-                    return Ok(false);
-                }
+            if ws.pending_create_intent_id != spec.expected_intent_id {
+                return Ok(false);
             }
             ws.lifecycle_state = "ready".into();
             ws.pending_create_intent_id = None;

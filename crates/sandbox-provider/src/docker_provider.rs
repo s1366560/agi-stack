@@ -664,8 +664,14 @@ impl CloudSandboxProvider for DockerCloudSandboxProvider {
                 }
             }
             SandboxFsOp::ReadFile => {
+                let file_limit = req
+                    .max_bytes
+                    .and_then(|n| usize::try_from(n).ok())
+                    .map_or(DEFAULT_MAX_ARCHIVE_FILE_BYTES, |n| {
+                        n.min(DEFAULT_MAX_ARCHIVE_FILE_BYTES)
+                    });
                 let maybe_bytes = runtime
-                    .download_file_from_container(sandbox_id, &path, DEFAULT_MAX_ARCHIVE_FILE_BYTES)
+                    .download_file_from_container(sandbox_id, &path, file_limit)
                     .await
                     .map_err(|e| {
                         SandboxProviderError::Execution(format!("docker read_file failed: {e}"))

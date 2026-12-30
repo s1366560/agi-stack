@@ -477,7 +477,13 @@ async fn projection_folds_use_abi_four_without_host_authority() {
 
 #[tokio::test]
 async fn wasm_guest_sandbox_fs_read_file_enforces_scope_and_reads_remote_workspace() {
-    struct StubSandbox;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StubSandbox {
+        stat_size: u64,
+        stat_calls: Arc<AtomicUsize>,
+        read_calls: Arc<AtomicUsize>,
+    }
     #[async_trait::async_trait]
     impl agistack_runtime::ScopedSandboxPort for StubSandbox {
         async fn exec(
@@ -494,36 +500,159 @@ async fn wasm_guest_sandbox_fs_read_file_enforces_scope_and_reads_remote_workspa
             _: &str,
             req: agistack_runtime::SandboxFsRequest,
         ) -> agistack_runtime::RuntimeResult<agistack_runtime::SandboxFsResult> {
-            assert_eq!(req.op, agistack_runtime::SandboxFsOp::ReadFile);
+            assert!(
+                req.no_auto_provision,
+                "sandbox_fs_read_file MUST set no_auto_provision=true"
+            );
             assert_eq!(req.path, "reports/cloud.md");
-            Ok(agistack_runtime::SandboxFsResult {
-                ok: true,
-                exists: true,
-                content_base64: Some("aGVsbG8td2FzbQ==".into()),
-                ..Default::default()
-            })
+            match req.op {
+                agistack_runtime::SandboxFsOp::Stat => {
+                    self.stat_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(agistack_runtime::SandboxFsResult {
+                        ok: true,
+                        exists: true,
+                        is_dir: false,
+                        size_bytes: self.stat_size,
+                        ..Default::default()
+                    })
+                }
+                agistack_runtime::SandboxFsOp::ReadFile => {
+                    self.read_calls.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(req.max_bytes, Some(768 * 1024));
+                    Ok(agistack_runtime::SandboxFsResult {
+                        ok: true,
+                        exists: true,
+                        size_bytes: 10,
+                        content_base64: Some("aGVsbG8td2FzbQ==".into()),
+                        ..Default::default()
+                    })
+                }
+                other => panic!("unexpected op {other:?}"),
+            }
         }
         fn uses_remote_fs(&self, _session_id: Option<&str>) -> bool {
             true
         }
     }
 
-    // 1. Authorized Wasm guest (with event:request:workspace.snapshot) reads remote file cleanly.
+    fn session_principal(tenant: &str, sid: &str) -> PrincipalContext {
+        PrincipalContext {
+            tenant_id: tenant.into(),
+            user_id: format!("session:{sid}"),
+            email: String::new(),
+            role: "member".into(),
+            permissions: std::collections::BTreeSet::new(),
+            auth_method: "session_tool".into(),
+        }
+    }
+
+    async fn invoke_as(kernel: &HostKernel, principal: &PrincipalContext) -> RuntimeResult<Value> {
+        kernel
+            .events()
+            .request(EventEnvelope::new("test.run", "test", principal, json!({})))
+            .await
+    }
+
+    // 1. Authorized Wasm guest invoked by matching session:s1 reads `/workspace/reports/cloud.md`.
     let mut allowed = manifest();
     allowed
         .permissions
         .required
         .push("event:request:workspace.snapshot".into());
+    let stat_calls = Arc::new(AtomicUsize::new(0));
+    let read_calls = Arc::new(AtomicUsize::new(0));
     let read_bytes = fixture_with_import(
         &allowed,
         "",
         "call $request",
         "sandbox_fs_read_file",
-        json!({"session_id":"s1","path":"reports/cloud.md"}),
+        json!({"session_id":"s1","path":"/workspace/reports/cloud.md"}),
     );
     let kernel = HostKernel::new("cloud");
-    kernel.attach_sandbox_port(Arc::new(StubSandbox));
+    kernel.attach_sandbox_port(Arc::new(StubSandbox {
+        stat_size: 10,
+        stat_calls: Arc::clone(&stat_calls),
+        read_calls: Arc::clone(&read_calls),
+    }));
     kernel
+        .mount_plugin(
+            Arc::new(WasmModuleHost::compile(&read_bytes, allowed.clone()).unwrap()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let out = invoke_as(&kernel, &session_principal("t1", "s1"))
+        .await
+        .unwrap();
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["exists"], true);
+    assert_eq!(out["content_base64"], "aGVsbG8td2FzbQ==");
+    assert_eq!(stat_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Cross-session caller (`session:s2` requesting `s1`) and unbound anonymous caller
+    //    MUST fail closed at Host boundary with ZERO sandbox fs calls (NEW-C1).
+    assert!(invoke_as(&kernel, &session_principal("t1", "s2"))
+        .await
+        .is_err());
+    assert!(invoke_as(&kernel, &PrincipalContext::anonymous("t1"))
+        .await
+        .is_err());
+    assert_eq!(stat_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+    kernel.dispose().await;
+
+    // 3. Adversarial raw-WAT escape paths & empty session_id MUST fail closed BEFORE fs_op!
+    for bad_req in [
+        json!({"session_id":"s1","path":"/etc/passwd"}),
+        json!({"session_id":"s1","path":"../../etc/passwd"}),
+        json!({"session_id":"s1","path":"/workspace/../etc/passwd"}),
+        json!({"session_id":"s1","path":"/workspace"}),
+        json!({"session_id":"","path":"reports/cloud.md"}),
+        json!({"path":"reports/cloud.md"}),
+    ] {
+        let sc = Arc::new(AtomicUsize::new(0));
+        let rc = Arc::new(AtomicUsize::new(0));
+        let bytes = fixture_with_import(
+            &allowed,
+            "",
+            "call $request",
+            "sandbox_fs_read_file",
+            bad_req.clone(),
+        );
+        let k = HostKernel::new("cloud");
+        k.attach_sandbox_port(Arc::new(StubSandbox {
+            stat_size: 10,
+            stat_calls: Arc::clone(&sc),
+            read_calls: Arc::clone(&rc),
+        }));
+        k.mount_plugin(
+            Arc::new(WasmModuleHost::compile(&bytes, allowed.clone()).unwrap()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            invoke_as(&k, &session_principal("t1", "s1")).await.is_err(),
+            "expected Fail-Closed denial for req={bad_req}"
+        );
+        assert_eq!(sc.load(Ordering::SeqCst), 0);
+        assert_eq!(rc.load(Ordering::SeqCst), 0);
+        k.dispose().await;
+    }
+
+    // 4. Oversized file (>768 KiB) is rejected at Stat pre-check BEFORE ReadFile (NEW-I3).
+    let sc_big = Arc::new(AtomicUsize::new(0));
+    let rc_big = Arc::new(AtomicUsize::new(0));
+    let k_big = HostKernel::new("cloud");
+    k_big.attach_sandbox_port(Arc::new(StubSandbox {
+        stat_size: 768 * 1024 + 1,
+        stat_calls: Arc::clone(&sc_big),
+        read_calls: Arc::clone(&rc_big),
+    }));
+    k_big
         .mount_plugin(
             Arc::new(WasmModuleHost::compile(&read_bytes, allowed).unwrap()),
             None,
@@ -531,13 +660,18 @@ async fn wasm_guest_sandbox_fs_read_file_enforces_scope_and_reads_remote_workspa
         )
         .await
         .unwrap();
-    let out = invoke(&kernel, "s1").await.unwrap();
-    assert_eq!(out["ok"], true);
-    assert_eq!(out["exists"], true);
-    assert_eq!(out["content_base64"], "aGVsbG8td2FzbQ==");
-    kernel.dispose().await;
+    assert!(invoke_as(&k_big, &session_principal("t1", "s1"))
+        .await
+        .is_err());
+    assert_eq!(sc_big.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rc_big.load(Ordering::SeqCst),
+        0,
+        "ReadFile must NEVER be called when Stat exceeds 768 KiB"
+    );
+    k_big.dispose().await;
 
-    // 2. Unauthorized Wasm guest (lacking sandbox:exec and workspace.snapshot) fails closed.
+    // 5. Unauthorized Wasm guest (lacking sandbox:exec and workspace.snapshot) fails closed.
     let denied = manifest();
     let denied_bytes = fixture_with_import(
         &denied,
@@ -547,7 +681,11 @@ async fn wasm_guest_sandbox_fs_read_file_enforces_scope_and_reads_remote_workspa
         json!({"session_id":"s1","path":"reports/cloud.md"}),
     );
     let kernel_denied = HostKernel::new("cloud");
-    kernel_denied.attach_sandbox_port(Arc::new(StubSandbox));
+    kernel_denied.attach_sandbox_port(Arc::new(StubSandbox {
+        stat_size: 10,
+        stat_calls: Arc::new(AtomicUsize::new(0)),
+        read_calls: Arc::new(AtomicUsize::new(0)),
+    }));
     kernel_denied
         .mount_plugin(
             Arc::new(WasmModuleHost::compile(&denied_bytes, denied).unwrap()),
@@ -556,6 +694,8 @@ async fn wasm_guest_sandbox_fs_read_file_enforces_scope_and_reads_remote_workspa
         )
         .await
         .unwrap();
-    assert!(invoke(&kernel_denied, "s1").await.is_err());
+    assert!(invoke_as(&kernel_denied, &session_principal("t1", "s1"))
+        .await
+        .is_err());
     kernel_denied.dispose().await;
 }
