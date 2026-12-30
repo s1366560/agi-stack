@@ -304,6 +304,9 @@ pub(super) async fn dispatch_host_op(
                 .await;
             if let (true, Err(RuntimeError::Other(message))) = (ptc, &reply) {
                 match message.as_str() {
+                    "tool error: PTC_TOOL_NOT_ALLOWED" => {
+                        return Err(Error::new(PtcLimit("PTC_TOOL_NOT_ALLOWED")))
+                    }
                     "tool error: PTC_FUEL_EXHAUSTED: wasm trap: out of fuel" => {
                         return Err(Error::new(PtcLimit("PTC_FUEL_EXHAUSTED")))
                     }

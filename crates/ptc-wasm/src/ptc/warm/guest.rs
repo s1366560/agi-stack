@@ -43,6 +43,7 @@ fn bridge(request: &JsExecRequest, tx: mpsc::UnboundedSender<HostCommand>) -> Br
         cmd_tx: tx,
         records: Vec::new(),
         timed_out: false,
+        last_denied_tool: None,
     }))
 }
 

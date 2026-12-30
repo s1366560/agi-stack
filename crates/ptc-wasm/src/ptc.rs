@@ -232,6 +232,7 @@ impl WasmtimePtcRuntime {
             cmd_tx,
             records: Vec::new(),
             timed_out: false,
+            last_denied_tool: None,
         }));
 
         let mut store = Store::new(
@@ -352,23 +353,32 @@ impl WasmtimePtcRuntime {
             ))
         })?;
 
-        let records = bridge
+        let guard = bridge
             .lock()
-            .map_err(|_| CoreError::Tool("ptc bridge lock poisoned".into()))?
-            .records
-            .clone();
+            .map_err(|_| CoreError::Tool("ptc bridge lock poisoned".into()))?;
 
         if !envelope.ok {
             let kind = envelope.kind.as_deref().unwrap_or("exception");
             let msg = envelope
                 .message
                 .unwrap_or_else(|| "PTC execution failed".into());
+            // A script can throw a PtcToolError itself. Expose a fixed denial
+            // only when the native bridge rejected the same tool in this call.
+            if kind == "exception"
+                && guard.last_denied_tool.as_deref().is_some_and(|tool| {
+                    msg.strip_prefix("PtcToolError: PTC_TOOL_NOT_ALLOWED: ") == Some(tool)
+                })
+            {
+                return Err(CoreError::Tool("PTC_TOOL_NOT_ALLOWED".into()));
+            }
             return Err(CoreError::Tool(format!(
                 "PTC_{}: {msg}",
                 kind.to_uppercase()
             )));
         }
 
+        let records = guard.records.clone();
+        drop(guard);
         let raw_output = if envelope.value.is_null() && !envelope.output.is_empty() {
             json!({ "console": envelope.output.concat() })
         } else {
